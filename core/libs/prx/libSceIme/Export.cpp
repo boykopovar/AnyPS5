@@ -111,6 +111,8 @@ struct Session {
     Param param{};
     ImeExtKeyboardFilter extKeyboardFilter = nullptr;
     std::u16string text;
+    std::u16string committedText;
+    bool hasCommittedText = false;
     std::uint32_t caret = 0;
     std::deque<ImeEvent> events;
     std::deque<PendingInput> hostInputs;
@@ -121,10 +123,12 @@ struct Session {
     std::uint64_t keyboardCaseEpoch = 0;
     std::uint64_t id = 0;
     std::uint64_t revision = 0;
+    std::uint64_t committedRevision = 0;
 };
 
 struct DeferredFilter {
     std::u16string oldText;
+    std::uint32_t oldCaret = 0;
 };
 
 struct EditOutcome {
@@ -203,14 +207,56 @@ bool TextDestinationsWritable(const Session& session, std::size_t units) {
            GuestWritable_nid_no_patch(session.param.work, bytes);
 }
 
+bool CopyBufferOut(void* destination, const char16_t* source, std::size_t units) {
+    return GuestCopyOut_nid_no_patch(destination, source, units * sizeof(char16_t));
+}
+
+void RestoreBuffer(void* destination, const std::vector<char16_t>& snapshot, bool hasSnapshot,
+                   const std::u16string* rollbackText) {
+    if (hasSnapshot && CopyBufferOut(destination, snapshot.data(), snapshot.size())) {
+        return;
+    }
+    if (rollbackText != nullptr) {
+        std::vector<char16_t> fallback(rollbackText->size() + 1, u'\0');
+        if (!rollbackText->empty()) {
+            std::memcpy(fallback.data(), rollbackText->data(), rollbackText->size() * sizeof(char16_t));
+        }
+        CopyBufferOut(destination, fallback.data(), fallback.size());
+    }
+}
+
 bool SyncBuffers(Session& session, const std::u16string& text) {
-    if (!TextDestinationsWritable(session, text.size() + 1)) return false;
-    const std::size_t bytes = text.size() * sizeof(char16_t);
-    std::memcpy(session.param.input_text_buffer, text.data(), bytes);
-    session.param.input_text_buffer[text.size()] = u'\0';
-    auto* work = static_cast<char16_t*>(session.param.work);
-    std::memcpy(work, text.data(), bytes);
-    work[text.size()] = u'\0';
+    const int savedErrno = errno;
+    const std::size_t units = text.size() + 1;
+    if (!TextDestinationsWritable(session, units)) {
+        errno = savedErrno;
+        return false;
+    }
+    const std::u16string* rollbackText = session.hasCommittedText ? &session.committedText : nullptr;
+    const std::size_t bytes = units * sizeof(char16_t);
+    std::vector<char16_t> inputSnapshot(units, u'\0');
+    const bool hasInputSnapshot = GuestCopyIn_nid_no_patch(inputSnapshot.data(), session.param.input_text_buffer, bytes);
+    std::vector<char16_t> workSnapshot(units, u'\0');
+    const bool hasWorkSnapshot = GuestCopyIn_nid_no_patch(workSnapshot.data(), session.param.work, bytes);
+    std::vector<char16_t> terminated(units, u'\0');
+    if (!text.empty()) {
+        std::memcpy(terminated.data(), text.data(), text.size() * sizeof(char16_t));
+    }
+    if (!CopyBufferOut(session.param.input_text_buffer, terminated.data(), units)) {
+        RestoreBuffer(session.param.input_text_buffer, inputSnapshot, hasInputSnapshot, rollbackText);
+        errno = savedErrno;
+        return false;
+    }
+    if (!CopyBufferOut(session.param.work, terminated.data(), units)) {
+        RestoreBuffer(session.param.input_text_buffer, inputSnapshot, hasInputSnapshot, rollbackText);
+        RestoreBuffer(session.param.work, workSnapshot, hasWorkSnapshot, rollbackText);
+        errno = savedErrno;
+        return false;
+    }
+    session.committedText = text;
+    session.hasCommittedText = true;
+    ++session.committedRevision;
+    errno = savedErrno;
     return true;
 }
 
@@ -279,11 +325,23 @@ bool RunTextFilter(ImeTextFilter filter, const std::u16string& text, std::uint32
     return true;
 }
 
-bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const std::u16string& oldText) {
+void RestoreRefusedFilteredEdit(Session& session, const std::u16string& oldText, std::uint32_t oldCaret,
+                                std::uint32_t tentativeCaret, std::uint32_t currentCaret) {
+    const std::int64_t navigated =
+        static_cast<std::int64_t>(currentCaret) - static_cast<std::int64_t>(tentativeCaret);
+    const std::int64_t restored = std::clamp<std::int64_t>(
+        static_cast<std::int64_t>(oldCaret) + navigated, 0, static_cast<std::int64_t>(oldText.size()));
+    session.text = oldText;
+    session.caret = static_cast<std::uint32_t>(restored);
+    NormalizeCaret(session);
+}
+
+bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const std::u16string& oldText,
+                        std::uint32_t oldCaret, std::uint32_t tentativeCaret) {
+    const std::uint32_t currentCaret = session.caret;
     if (filtered) {
         if (!TextDestinationsWritable(session, filtered->size() + 1)) {
-            session.text = oldText;
-            NormalizeCaret(session);
+            RestoreRefusedFilteredEdit(session, oldText, oldCaret, tentativeCaret, currentCaret);
             return false;
         }
         session.text = *filtered;
@@ -291,8 +349,7 @@ bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const 
     }
     if (session.text == oldText) return true;
     if (!SyncBuffers(session)) {
-        session.text = oldText;
-        NormalizeCaret(session);
+        RestoreRefusedFilteredEdit(session, oldText, oldCaret, tentativeCaret, currentCaret);
         return false;
     }
     const EditDelta edit = ComputeEditDelta(oldText, session.text);
@@ -300,13 +357,14 @@ bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const 
     return true;
 }
 
-EditOutcome CommitEdit(Session& session, const std::u16string& oldText, std::uint32_t plainIndex,
-                       std::int32_t plainDelta) {
+EditOutcome CommitEdit(Session& session, const std::u16string& oldText, std::uint32_t oldCaret,
+                       std::uint32_t plainIndex, std::int32_t plainDelta) {
     if (session.param.filter) {
-        return {DeferredFilter{oldText}, false};
+        return {DeferredFilter{oldText, oldCaret}, false};
     }
     if (!SyncBuffers(session)) {
         session.text = oldText;
+        session.caret = oldCaret;
         NormalizeCaret(session);
         return {std::nullopt, true};
     }
@@ -333,11 +391,11 @@ EditOutcome Insert(Session& session, std::u16string units) {
     const std::u16string accepted = AcceptedInsertUnits(units, session.text.size(), session.param.max_text_length, multiline);
     if (accepted.empty()) return {};
     if (!TextDestinationsWritable(session, session.text.size() + accepted.size() + 1)) return {std::nullopt, true};
-    const uint32_t index = session.caret;
+    const uint32_t oldCaret = session.caret;
     const std::u16string oldText = session.text;
-    session.text.insert(index, accepted);
+    session.text.insert(oldCaret, accepted);
     session.caret += static_cast<uint32_t>(accepted.size());
-    return CommitEdit(session, oldText, index, static_cast<int32_t>(accepted.size()));
+    return CommitEdit(session, oldText, oldCaret, oldCaret, static_cast<int32_t>(accepted.size()));
 }
 
 std::size_t UnitsBefore(const std::u16string& text, uint32_t caret) {
@@ -492,9 +550,10 @@ EditOutcome Apply(Session& session, const PendingInput& pending) {
         if (session.text.empty()) return {};
         if (!TextDestinationsWritable(session, 1)) return {std::nullopt, true};
         const std::u16string oldText = session.text;
+        const uint32_t oldCaret = session.caret;
         session.text.clear();
         session.caret = 0;
-        return CommitEdit(session, oldText, 0, -static_cast<int32_t>(oldText.size()));
+        return CommitEdit(session, oldText, oldCaret, 0, -static_cast<int32_t>(oldText.size()));
     }
     switch (input.kind) {
         case ImeHostInputKind::Text: {
@@ -507,17 +566,19 @@ EditOutcome Apply(Session& session, const PendingInput& pending) {
             if (units == 0) return {};
             if (!TextDestinationsWritable(session, session.text.size() - units + 1)) return {std::nullopt, true};
             const std::u16string oldText = session.text;
+            const uint32_t oldCaret = session.caret;
             session.caret -= static_cast<uint32_t>(units);
             session.text.erase(session.caret, units);
-            return CommitEdit(session, oldText, session.caret, -static_cast<int32_t>(units));
+            return CommitEdit(session, oldText, oldCaret, session.caret, -static_cast<int32_t>(units));
         }
         case ImeHostInputKind::Delete: {
             const std::size_t units = UnitsAfter(session);
             if (units == 0) return {};
             if (!TextDestinationsWritable(session, session.text.size() - units + 1)) return {std::nullopt, true};
             const std::u16string oldText = session.text;
+            const uint32_t oldCaret = session.caret;
             session.text.erase(session.caret, units);
-            return CommitEdit(session, oldText, session.caret, -static_cast<int32_t>(units));
+            return CommitEdit(session, oldText, oldCaret, session.caret, -static_cast<int32_t>(units));
         }
         case ImeHostInputKind::Left: {
             const std::size_t units = UnitsBefore(session);
@@ -1130,10 +1191,13 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
         ImeTextFilter filter = nullptr;
         std::u16string filterText;
         std::u16string filterOldText;
+        std::uint32_t filterOldCaret = 0;
+        std::uint32_t filterTentativeCaret = 0;
         std::uint32_t filterMaxLength = 0;
         bool filterMultiline = false;
         std::uint64_t sessionId = 0;
         std::uint64_t sessionRevision = 0;
+        std::uint64_t sessionCommittedRevision = 0;
         PendingOneShotShift filterOneShotShift = PendingOneShotShift::None;
         std::uint64_t filterShiftEpoch = 0;
         {
@@ -1157,10 +1221,13 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
                     filter = g_session->param.filter;
                     filterText = g_session->text;
                     filterOldText = outcome.deferred->oldText;
+                    filterOldCaret = outcome.deferred->oldCaret;
+                    filterTentativeCaret = g_session->caret;
                     filterMaxLength = g_session->param.max_text_length;
                     filterMultiline = (g_session->param.option & OptionMultiline) != 0;
                     sessionId = g_session->id;
                     sessionRevision = g_session->revision;
+                    sessionCommittedRevision = g_session->committedRevision;
                     filterOneShotShift = pending.oneShotShift;
                     filterShiftEpoch = pending.shiftEpoch;
                 } else {
@@ -1176,14 +1243,15 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
             std::lock_guard lock(g_imeMutex);
             if (g_session && g_session->id == sessionId) {
                 if (g_session->revision == sessionRevision) {
-                    if (!CommitFilteredEdit(*g_session, accepted ? &filtered : nullptr, filterOldText)) {
+                    if (!CommitFilteredEdit(*g_session, accepted ? &filtered : nullptr, filterOldText, filterOldCaret,
+                                            filterTentativeCaret)) {
                         ReconcileOneShotShift(*g_session, filterOneShotShift, filterShiftEpoch, false);
                         RefreshProjectedAfterMutation(*g_session);
                         return ErrorInvalidAddress;
                     }
                     ReconcileOneShotShift(*g_session, filterOneShotShift, filterShiftEpoch, g_session->text != filterOldText);
                 } else {
-                    if (g_session->text == filterText) {
+                    if (g_session->committedRevision == sessionCommittedRevision && g_session->text == filterText) {
                         g_session->text = filterOldText;
                         NormalizeCaret(*g_session);
                     }
