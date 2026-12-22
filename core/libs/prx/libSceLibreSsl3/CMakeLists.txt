@@ -2053,6 +2053,7 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+if(BUILD_TESTING)
     add_test_executable(guest_libressl3_aes_key_wrap_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/AesKeyWrap.cpp)
     target_include_directories(guest_libressl3_aes_key_wrap_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_libressl3_aes_key_wrap_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
