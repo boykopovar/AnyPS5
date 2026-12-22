@@ -1169,7 +1169,7 @@ int APS5_VABI sceKernelCreateUuidV4(std::uint8_t* uuid) {
     HostEntropy_nid_no_patch(value.data(), value.size());
     value[6] = static_cast<std::uint8_t>((value[6] & 0x0fu) | 0x40u);
     value[8] = static_cast<std::uint8_t>((value[8] & 0x3fu) | 0x80u);
-    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), value.size())) return SCE_KERNEL_ERROR_EFAULT;
+    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), value.size())) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

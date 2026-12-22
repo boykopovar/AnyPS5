@@ -5,6 +5,7 @@
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -161,7 +162,16 @@ void APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2E
 
 GuestLocale::OutputIterator APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE4_PutES3_St22_String_const_iteratorISt11_String_valISt13_Simple_typesIwEEEm_nid_postfix(GuestLocale::OutputIterator out, const std::uint16_t* source, std::size_t count) {
     if (count != 0 && source == nullptr) throw std::invalid_argument("money_put<wchar_t>::_Put: null source");
-    for (std::size_t index = 0; index < count && !out.failed; ++index) PutWideElement(out, source[index]);
+    constexpr std::size_t Chunk = 256;
+    std::uint16_t elements[Chunk];
+    std::size_t offset = 0;
+    while (offset < count && !out.failed) {
+        const std::size_t size = std::min(count - offset, Chunk);
+        if (!GuestCopyIn_nid_no_patch(elements, source + offset, size * sizeof(std::uint16_t)))
+            throw std::invalid_argument("money_put<wchar_t>::_Put: an unreadable source");
+        for (std::size_t index = 0; index < size && !out.failed; ++index) PutWideElement(out, elements[index]);
+        offset += size;
+    }
     return out;
 }
 

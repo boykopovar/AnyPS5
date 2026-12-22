@@ -457,9 +457,7 @@ int32_t APS5_VABI sceAudioInGetGain(int32_t handle, float* gain) {
     if (!gain) return AUDIO_IN_ERROR_INVALID_POINTER;
     constexpr float defaultGain = 1.0f;
     ErrnoGuard errnoGuard;
-    if (!GuestCopyOut_nid_no_patch(gain, &defaultGain, sizeof(defaultGain))) {
-        return AUDIO_IN_ERROR_INVALID_POINTER;
-    }
+    if (!GuestCopyOut_nid_no_patch(gain, &defaultGain, sizeof(defaultGain))) GuestFault_nid_no_patch(__func__);
     std::lock_guard lock(g_mutex);
     Port* port;
     if (const int error = findPort(handle, &port)) return error;

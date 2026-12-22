@@ -2,6 +2,7 @@ import argparse
 import bisect
 import codecs
 import collections
+import decimal
 import gzip
 import heapq
 import html
@@ -281,6 +282,20 @@ class Trace:
             bounds.append(self.window_end)
         return bounds
 
+    def summary_end(self, summary):
+        if not summary:
+            return None
+        window = summary["window"]
+        if not isinstance(window, dict):
+            raise ValueError("window must be an object")
+        ms = interval_number(window["ms"], "window.ms")
+        if self.window_end is not None and round(self.window_end / 1000, 3) == ms:
+            return self.window_end
+        end = ms * 1000.0
+        if not math.isfinite(end):
+            raise ValueError("window.ms is too large to convert to microseconds")
+        return end
+
     def frames(self, end):
         starts = [ts for ts, _ in self.presents]
         if end is None:
@@ -305,7 +320,10 @@ def load_trace(path, *, include_batches=True):
             raise ValueError(f"{path}: trace JSON nesting is too deep: {error}") from error
         except ValueError as error:
             raise ValueError(f"{path}: {error}") from error
-        return Trace(document, include_batches=include_batches)
+        try:
+            return Trace(document, include_batches=include_batches)
+        except ValueError as error:
+            raise ValueError(f"{error} (input: {path})") from error
 
 
 def resolve_summary_path(path):
@@ -401,7 +419,6 @@ def load_stacks(path):
 
 def persistent_peaks(values):
     parent = list(range(len(values)))
-    peak = list(range(len(values)))
     active = [False] * len(values)
 
     def find(index):
@@ -411,7 +428,7 @@ def persistent_peaks(values):
         return index
 
     peaks = []
-    for index in sorted(range(len(values)), key=lambda position: (-values[position], position)):
+    for index in sorted(range(len(values)), key=values.__getitem__, reverse=True):
         active[index] = True
         for neighbour in (index - 1, index + 1):
             if not 0 <= neighbour < len(values) or not active[neighbour]:
@@ -419,11 +436,13 @@ def persistent_peaks(values):
             first, second = find(index), find(neighbour)
             if first == second:
                 continue
-            low, high = sorted((first, second), key=lambda root: (-values[peak[root]], peak[root]))[::-1]
-            peaks.append((peak[low], values[peak[low]] - values[index]))
+            high, low = first, second
+            if values[second] > values[first] or (values[second] == values[first] and second < first):
+                high, low = second, first
+            peaks.append((low, values[low] - values[index]))
             parent[low] = high
     if values:
-        top = peak[find(0)]
+        top = find(0)
         peaks.append((top, values[top] - min(values)))
     return sorted((entry for entry in peaks if entry[1] > 0), key=lambda entry: (-entry[1], entry[0]))
 
@@ -493,14 +512,8 @@ def slowest_frames(trace, frames, worst):
 
 
 def digest(trace, summary=None, stacks=None, worst=5, top=10):
-    window_end = None
+    window_end = trace.summary_end(summary)
     if summary:
-        window = summary["window"]
-        if not isinstance(window, dict):
-            raise ValueError("window must be an object")
-        window_end = interval_number(window["ms"], "window.ms") * 1000.0
-        if not math.isfinite(window_end):
-            raise ValueError("window.ms is too large to convert to microseconds")
         validate_device_allocations(summary)
         submits_per_present(summary)
         gpu_write_waits_per_present(summary)
@@ -558,9 +571,10 @@ def digest(trace, summary=None, stacks=None, worst=5, top=10):
     result["threads"] = threads
     result["top_slices_ms_per_frame"] = [{"name": name, "ms": us / 1000.0 / count} for name, us in totals.most_common(top)]
     starts = [ts for ts, _ in trace.presents]
+    longest = sorted(waits, reverse=True) if top is None else heapq.nlargest(top, waits)
     result["longest_waits"] = [{"name": name, "thread": thread, "ms": dur / 1000.0, "at_ms": ts / 1000.0,
                                 "present": trace.presents[bisect.bisect_right(starts, ts) - 1][1] if starts and ts >= starts[0] else None}
-                               for dur, name, thread, ts in sorted(waits, reverse=True)[:top]]
+                               for dur, name, thread, ts in longest]
 
     gpu = {tid for tid, name in trace.threads.items() if name == "gpu"}
     batches = [entry for entry in trace.batched if entry[0] in gpu and entry[3] == "batch"]
@@ -916,12 +930,16 @@ def positive_budget(value):
     return budget
 
 
+def frame_duration_ms(start, end):
+    return float((decimal.Decimal(str(end)) - decimal.Decimal(str(start))) / 1000)
+
+
 def hitch_runs(frames, budget, top):
     runs = []
     slow = 0
     current = None
     for _, begin, end, present in frames:
-        duration = (end - begin) / 1000
+        duration = frame_duration_ms(begin, end)
         if duration <= budget:
             current = None
             continue
@@ -987,7 +1005,7 @@ def wait_context(trace, waits, top):
 def concurrency_times(trace, frames, budget, top):
     begin, end = frames[0][1], frames[-1][2]
     streams = [exclusive_segments(tid, slices, begin, end) for tid, slices in trace.slices.items()]
-    boundaries = ((start, None, None, (stop - start) / 1000 > budget) for _, start, stop, _ in frames)
+    boundaries = ((start, None, None, frame_duration_ms(start, stop) > budget) for _, start, stop, _ in frames)
     streams.append(boundaries)
     streams.append(iter([(end, None, None, False)]))
     clocks = [0.0, 0.0]
@@ -1190,7 +1208,7 @@ def main(arguments=None):
         if options.thread:
             result["thread_filter"] = sorted(set(options.thread))
         if options.budget_ms is not None:
-            end = interval_number(summary["window"]["ms"], "window.ms") * 1000 if summary else None
+            end = trace.summary_end(summary)
             result["diagnostics"] = frame_diagnostics(trace, end, options.budget_ms, options.top)
         output = json.dumps(result, indent=1) + "\n" if options.json else markdown(result)
         if not options.json and "diagnostics" in result:
