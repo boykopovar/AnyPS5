@@ -790,6 +790,22 @@ int APS5_VABI sceKernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int
         return fail(SCE_KERNEL_ERROR_EFAULT);
     }
     if (out == nullptr) GuestFault_nid_no_patch(__func__);
+    {
+        const int savedErrno = errno;
+        const bool writable = GuestWritable_nid_no_patch(ev, sizeof(*ev));
+        errno = savedErrno;
+        if (!writable) {
+            return fail(SCE_KERNEL_ERROR_EFAULT);
+        }
+    }
+    {
+        const int savedErrno = errno;
+        const bool writable = GuestWritable_nid_no_patch(out, sizeof(*out));
+        errno = savedErrno;
+        if (!writable) {
+            return SCE_KERNEL_ERROR_EFAULT;
+        }
+    }
     KernelUseconds localTimo{};
     if (timo != nullptr) {
         const int savedErrno = errno;
