@@ -211,11 +211,11 @@ public:
     static void FlushAtEnd() {
         auto& log = Get();
         if (log.abandoned.load(std::memory_order_acquire)) return;
+        log.TryEnqueueCoalesced(stderr);
         if (!log.FlushFor(EndFlushLimit)) {
             log.abandoned.store(true, std::memory_order_release);
             return;
         }
-        log.FlushCoalesced(stderr);
     }
 
     std::unique_lock<std::mutex> Hold() {
@@ -276,6 +276,39 @@ private:
     static int WriteNow(std::FILE* stream, const char* text, std::size_t length) {
         std::fwrite(text, 1, length, stream);
         return std::fflush(stream);
+    }
+
+    void TryEnqueueCoalesced(std::FILE* summaryStream) noexcept {
+        if (!asynchronous || summaryStream == nullptr) return;
+        bool notify = false;
+        try {
+            std::unique_lock coalesceLock(coalesceMutex, std::try_to_lock);
+            if (!coalesceLock.owns_lock() || windows.empty()) return;
+            std::unique_lock queueLock(mutex, std::try_to_lock);
+            if (!queueLock.owns_lock()) return;
+            std::uint64_t added = 0;
+            for (const auto& [line, window] : windows) {
+                if (window.suppressed == 0) continue;
+                AsyncLogDetail::Entry entry;
+                entry.stream = summaryStream;
+                entry.text = Summary(line, window.suppressed);
+                entry.cost = sizeof(entry) + entry.text.size();
+                bytes += entry.cost;
+                peak = std::max(peak, bytes);
+                pending.push_back(std::move(entry));
+                ++added;
+            }
+            windows.clear();
+            coalesceBytes = 0;
+            if (added > 0) {
+                queued.fetch_add(added, std::memory_order_release);
+                notify = sleeping;
+                sleeping = false;
+            }
+        } catch (...) {
+            return;
+        }
+        if (notify) wake.notify_one();
     }
 
     void Enqueue(AsyncLogDetail::Entry&& entry) {

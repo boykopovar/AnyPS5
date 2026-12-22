@@ -426,11 +426,58 @@ void LinesSurviveEnd(const std::string& self, const std::string& mode) {
     Check(text == expected, "lines queued before the process ended were lost or changed");
 }
 
+[[noreturn]] void CoalescedBlockedChild() {
+#ifdef _WIN32
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#else
+    const rlimit noCore{0, 0};
+    setrlimit(RLIMIT_CORE, &noCore);
+#endif
+#ifdef __linux__
+    prctl(PR_SET_DUMPABLE, 0);
+#endif
+    std::thread([] {
+        std::this_thread::sleep_for(6s);
+        std::_Exit(99);
+    }).detach();
+    AgcDriver::InstallAsyncLog_nid_no_patch();
+    auto& log = AgcDriver::AsyncLog::Get();
+    log.FlushCoalesced(nullptr);
+    for (int i = 0; i < 5; ++i) log.AdmitAt("[gpu] held stderr coalesced summary\n", Clock::now(), nullptr);
+    HeldStream held(stderr);
+    const auto start = Clock::now();
+    AgcDriver::AsyncLog::FlushAtEnd();
+    const auto elapsed = Clock::now() - start;
+    if (elapsed < 1900ms || elapsed >= 4500ms) std::_Exit(2);
+    held.Release();
+    std::_Exit(0);
+}
+
+void FlushAtEndBoundedWithHeldStderr(const std::string& self) {
+#ifdef _WIN32
+    (void)self;
+    std::wstring executable(32768, L'\0');
+    executable.resize(GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size())));
+    const std::wstring command = L"\"\"" + executable + L"\" child-coalesced-blocked\"";
+    const auto start = Clock::now();
+    const int status = _wsystem(command.c_str());
+#else
+    const std::string command = Quote(self) + " child-coalesced-blocked";
+    const auto start = Clock::now();
+    const int status = std::system(command.c_str());
+#endif
+    const auto lived = Clock::now() - start;
+    Check(status == 0, "FlushAtEnd with held stderr and pending coalesced summary failed or timed out");
+    Check(lived >= 1900ms && lived < 5500ms, "FlushAtEnd with held stderr did not return within the bounded window");
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
         ClearLogEnvironment();
+        if (argc == 2 && std::strcmp(argv[1], "child-coalesced-blocked") == 0) CoalescedBlockedChild();
         if (argc == 4 && std::strcmp(argv[1], "child") == 0) EndChild(argv[2], argv[3]);
         if (argc == 2 && std::strcmp(argv[1], "fatal") == 0) {
             LinesSurviveEnd(argv[0], "abort");
@@ -451,6 +498,7 @@ int main(int argc, char** argv) {
         FlushWaitsForHeldStream();
         BoundedFlushGivesUp();
         FullQueueBlocksCaller();
+        FlushAtEndBoundedWithHeldStderr(argv[0]);
     } catch (const std::exception& error) {
         std::cerr << error.what() << std::endl;
         return 1;
