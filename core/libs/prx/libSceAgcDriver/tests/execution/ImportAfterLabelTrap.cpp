@@ -391,7 +391,7 @@ bool MergeAfterLabel(AgcDriver::VulkanDevice& device) {
     return true;
 }
 
-bool Run(AgcDriver::VulkanDevice& device, bool mapTime) {
+bool Run(AgcDriver::VulkanDevice& device, bool mapTime, bool tiled) {
     auto context = device.graphicsContext();
     if (context.hostImportAlignment == 0) {
         std::puts("skipped, host imports are unavailable");
@@ -412,9 +412,14 @@ bool Run(AgcDriver::VulkanDevice& device, bool mapTime) {
     context.detiler = &detiler;
     Recorder recorder(context);
     recorder.Activate();
-    const auto resource = ImageResource(address + Unit, TextureTileMode::kStandard4KB);
+    auto resource = ImageResource(tiled ? address : address + Unit, tiled ? TextureTileMode::kR64KBX : TextureTileMode::kStandard4KB);
+    if (tiled) {
+        resource.width = 8 * Side;
+        resource.height = 4 * Side;
+    }
     const auto bytes = static_cast<std::size_t>(DescribeSurface(resource).guestBytes);
-    Require(bytes <= StorageTexture::SmallStoreBytes && bytes <= Unit, Text("the image is not a small storage image"));
+    if (tiled) Require(bytes > StorageTexture::SmallStoreBytes && bytes <= HalfBytes, Text("the tiled image is not an occasional store's size inside the imported half"));
+    else Require(bytes <= StorageTexture::SmallStoreBytes && bytes <= Unit, Text("the image is not a small storage image"));
     std::shared_ptr<StorageTexture> image;
     struct Cleanup {
         Recorder& recorder;
@@ -446,6 +451,17 @@ bool Run(AgcDriver::VulkanDevice& device, bool mapTime) {
     write(0x21);
     label();
     Require(trapped(), Text("a label did not trap the reads of the pending image"));
+    if (tiled) {
+        block.AddUpper();
+        Require(joined() == nullptr, Text("an import over a trapped tiled image was made"));
+        label();
+        Require(!trapped(), Text("the label after a refused import kept the tiled image's trap that refused it"));
+        recorder.Sync();
+        Require(holds(0x21), Text("the label after a refused import did not store the trapped tiled image"));
+        const auto* import = joined();
+        Require(import != nullptr && import->base <= address && import->base + import->bytes >= address + BlockBytes, Text("the import over the tiled image was refused again after the label"));
+        return true;
+    }
     if (mapTime) {
         {
             GuestBufferMemory build(context);
@@ -541,7 +557,13 @@ int main(int argc, char** argv) {
             std::puts("merge after label trap tests passed");
             return 0;
         }
-        if (!Run(*device, mode == "--map-time")) return VulkanTestSkipped;
+#ifndef _WIN32
+        if (mode == "--tiled") {
+            std::puts("skipped, label read traps of tiled images are Windows only");
+            return VulkanTestSkipped;
+        }
+#endif
+        if (!Run(*device, mode == "--map-time", mode == "--tiled")) return VulkanTestSkipped;
         std::puts("import after label trap tests passed");
         return 0;
     } catch (const std::exception& error) {

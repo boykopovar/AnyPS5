@@ -7365,12 +7365,13 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
 #ifdef _WIN32
             const auto address = static_cast<std::uintptr_t>(texture->descriptor.baseAddress);
             const auto bytes = static_cast<std::size_t>(texture->guestBytes);
+            const bool blocks = trap && blocksImport(texture);
             if (trap && texture->readTrapped.load(std::memory_order_acquire)) {
-                if (!completionCandidate && texture->readTrapGeneration == generation) continue;
+                if (!blocks && !completionCandidate && texture->readTrapGeneration == generation) continue;
                 texture->writtenOccasionally.store(false, std::memory_order_relaxed);
                 // A mapping aliasing the image may have appeared since the trap dropped; reads through it
                 // would not trip the trap, so an aliased image takes the occasional store instead.
-                if (!completionCandidate && !sharesPage(texture) && !DirectMemoryAliased_nid_postfix(address, bytes) && GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address, bytes)) {
+                if (!blocks && !completionCandidate && !sharesPage(texture) && !DirectMemoryAliased_nid_postfix(address, bytes) && GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address, bytes)) {
                     texture->readTrapGeneration = generation;
                     continue;
                 }
@@ -7386,7 +7387,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
             const bool writtenOccasionally = texture->writtenOccasionally.exchange(false, std::memory_order_relaxed);
             if (!writtenOccasionally && !completionCandidate) continue;
 #ifdef _WIN32
-            if (trap && writtenOccasionally && !completionCandidate && !sharesPage(texture) && storesOverImport(texture) && !DirectMemoryAliased_nid_postfix(address, bytes) && GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address, bytes)) {
+            if (trap && writtenOccasionally && !completionCandidate && !blocks && !sharesPage(texture) && storesOverImport(texture) && !DirectMemoryAliased_nid_postfix(address, bytes) && GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address, bytes)) {
                 texture->readTrapped.store(true, std::memory_order_release);
                 texture->readTrapGeneration = generation;
                 occasionalLabelTraps.fetch_add(1, std::memory_order_relaxed);
