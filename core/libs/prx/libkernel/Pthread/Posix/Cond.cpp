@@ -82,7 +82,7 @@ int APS5_VABI pthread_condattr_getclock_nid_postfix(const PthreadCondattr* attr,
     PthreadCondattr handle = nullptr;
     if (const int error = CondOperations::LoadAttribute(attr, handle)) return toPosix(error);
     const KernelClockid value = handle->_clockid;
-    if (!GuestCopyOut_nid_no_patch(clockId, &value, sizeof(value))) return PosixThread::GUEST_EFAULT;
+    if (!GuestCopyOut_nid_no_patch(clockId, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

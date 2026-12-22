@@ -917,6 +917,59 @@ void testMouseTouchpad() {
     check(!keyboard.Compose(idle).touch[0].active, "losing the window focus lifts a touch point the mouse holds");
 }
 
+void testMouseTouchpadDragAdvances() {
+    Pad::KeyboardMouse keyboard(defaults());
+    keyboard.SetViewport(960, 540);
+    keyboard.SetMouseTouchpad(true);
+    const PadInputState idle{};
+    const auto start = Pad::KeyboardMouse::Clock::now();
+    const auto at = [&](int ms) { return start + std::chrono::milliseconds(ms); };
+    auto button = [&](Uint32 type, int x, int y, int ms) {
+        SDL_Event event{};
+        event.type = type;
+        event.button.button = SDL_BUTTON_LEFT;
+        event.button.x = x;
+        event.button.y = y;
+        keyboard.HandleEvent(event, at(ms));
+    };
+    auto move = [&](int x, int y, int ms) {
+        SDL_Event event{};
+        event.type = SDL_MOUSEMOTION;
+        event.motion.x = x;
+        event.motion.y = y;
+        event.motion.xrel = 1;
+        keyboard.HandleEvent(event, at(ms));
+    };
+    keyboard.Advance(at(0));
+    move(100, 100, 1);
+    check(!keyboard.Advance(at(10)), "a cursor moved without a press asks for no new state");
+    button(SDL_MOUSEBUTTONDOWN, 480, 270, 11);
+    check(keyboard.Advance(at(20)), "a press that touches the pad asks for a new state");
+    check(!keyboard.Advance(at(30)), "a touch that stays still asks for no new state");
+    const std::uint16_t expected[] = {1080, 1200, 1320, 1440};
+    for (int step = 0; step < 4; ++step) {
+        move(540 + step * 60, 270, 31 + step * 10);
+        check(keyboard.Advance(at(40 + step * 10)), "each frame of a drag asks for a new state");
+        const auto point = keyboard.Compose(idle).touch[0];
+        check(point.active && point.x == expected[step] && point.y == 540, "each frame of a drag gives the cursor's place on the pad");
+    }
+    move(720, 270, 71);
+    check(!keyboard.Advance(at(80)), "motion that keeps the touch point in place asks for no new state");
+    button(SDL_MOUSEBUTTONUP, 720, 270, 81);
+    check(keyboard.Advance(at(90)), "lifting the touch asks for a new state");
+    check(!keyboard.Compose(idle).touch[0].active, "the lifted touch is gone");
+    move(10, 10, 91);
+    check(!keyboard.Advance(at(100)), "a cursor moved after the lift asks for no new state");
+    button(SDL_MOUSEBUTTONDOWN, 0, 0, 101);
+    keyboard.Advance(at(110));
+    keyboard.HandleEvent(PadSimulation::FocusLostEvent(), at(111));
+    check(keyboard.Advance(at(120)), "a touch lifted by a focus loss asks for a new state");
+    keyboard.SetMouseTouchpad(false);
+    button(SDL_MOUSEBUTTONDOWN, 480, 270, 121);
+    move(600, 300, 122);
+    check(!keyboard.Advance(at(130)), "with the touchpad option off a drag asks for no new state");
+}
+
 void testMouseGyro() {
     Pad::KeyboardMouse keyboard(defaults());
     const auto start = std::chrono::steady_clock::now();
@@ -954,6 +1007,7 @@ int main() {
             {"poll rate independence", testPollRateIndependence},
             {"vertical scale", testVerticalScale},
             {"mouse touchpad", testMouseTouchpad},
+            {"mouse touchpad drag advances", testMouseTouchpadDragAdvances},
             {"mouse gyro", testMouseGyro},
             {"mouse mode off", testMouseModeOff},
             {"keyboard sticks unchanged", testKeyboardSticksUnchanged},
