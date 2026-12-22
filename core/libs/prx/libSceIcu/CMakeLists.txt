@@ -491,6 +491,21 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+target_sources(libSceIcu PRIVATE UnicodeStringAccessors.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_unicode_string_accessors_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/UnicodeStringAccessors.cpp)
+    target_include_directories(guest_icu_unicode_string_accessors_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_unicode_string_accessors_tests PRIVATE libSceIcu libc)
+    configure_windows_unwind(guest_icu_unicode_string_accessors_tests)
+    add_test(NAME guest_icu_unicode_string_accessors COMMAND guest_icu_unicode_string_accessors_tests)
+    set_tests_properties(guest_icu_unicode_string_accessors PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_unicode_string_accessors PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
+
 target_sources(libSceIcu PRIVATE HashtableObject.cpp)
 
 if(BUILD_TESTING)
