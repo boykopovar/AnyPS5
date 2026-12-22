@@ -2131,6 +2131,7 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+if(BUILD_TESTING)
     add_test_executable(guest_libressl3_x509_corpus_golden_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/X509CorpusGolden.cpp)
     target_include_directories(guest_libressl3_x509_corpus_golden_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_libressl3_x509_corpus_golden_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
