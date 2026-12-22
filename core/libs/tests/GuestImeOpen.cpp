@@ -1113,6 +1113,26 @@ void CheckPadKeyboardOneShotShift() {
     Require(Drain().empty() && buffers.text[0] == u'\0', "filter strips the shifted key");
     Require(SelectedLabel() == upper && ShiftSymbol() == ImeKeySymbol::ShiftFilled, "rejected filtered key restores one-shot shift");
     Require(sceImeClose_nid_postfix() == 0, "filtered shift close");
+
+    buffers = Buffers{};
+    param = MakeParam(buffers, 2);
+    param.filter = reinterpret_cast<ImeTextFilter>(&StripXFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "freed-capacity shift open");
+    Drain();
+    Pad(0);
+    Publish(ImeHostInputKind::Text, "xx");
+    Press(PadL2);
+    Press(PadCross);
+    Require(SelectedLabel() == upper && ShiftSymbol() == ImeKeySymbol::ShiftFilled, "projected full buffer keeps shift before filter frees room");
+    events = Drain();
+    Require(events.size() == 1, "shifted key commits once filter frees capacity");
+    RequireText(events[0], EventUpdateText, upper, 1, 0, 1);
+    Require(SelectedLabel() == lower && ShiftSymbol() == ImeKeySymbol::ShiftOutline, "committed shifted key consumes one-shot shift");
+    Press(PadCross);
+    events = Drain();
+    Require(events.size() == 1, "next key after reconciled shift is lower case");
+    RequireText(events[0], EventUpdateText, upper + lower, 2, 1, 1);
+    Require(sceImeClose_nid_postfix() == 0, "freed-capacity shift close");
 }
 
 }
