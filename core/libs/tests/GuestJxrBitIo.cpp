@@ -630,6 +630,12 @@ void RunEdges() {
     RequireInvalidArgument([&] { attachISWrite_nid_postfix(&validIo, unmappedStream); }, "unmapped stream in attachISWrite");
     Require(errno == 71, "attachISWrite unmapped stream changed errno");
     errno = 71;
+    RequireInvalidArgument([&] { attachISRead_nid_postfix(&validIo, unmappedStream, nullptr); }, "unmapped stream in attachISRead");
+    Require(errno == 71, "attachISRead unmapped stream changed errno");
+    errno = 71;
+    RequireInvalidArgument([&] { attachISRead_nid_postfix(&validIo, reinterpret_cast<Jxr::Stream*>(0x10), nullptr); }, "low unmapped stream in attachISRead");
+    Require(errno == 71, "attachISRead low unmapped stream changed errno");
+    errno = 71;
     RequireInvalidArgument([&] { attachISWrite_nid_postfix(&validIo, reinterpret_cast<Jxr::Stream*>(0x10)); }, "low unmapped stream in attachISWrite");
     Require(errno == 71, "attachISWrite low unmapped stream changed errno");
     errno = 71;
