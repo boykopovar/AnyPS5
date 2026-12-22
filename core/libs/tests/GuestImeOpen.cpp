@@ -1158,6 +1158,15 @@ int32_t APS5_VABI ReprotectAndRejectFilter(char16_t*, uint32_t*, const char16_t*
     return 1;
 }
 
+int g_failedSetInsideRc = 0;
+
+int32_t APS5_VABI FailingSetInsideAndStripFilter(char16_t* outText, uint32_t* outTextLength, const char16_t*, uint32_t) {
+    g_failedSetInsideRc = sceImeSetText(u"wxyz", 4);
+    outText[0] = u'a';
+    *outTextLength = 1;
+    return 0;
+}
+
 void CheckGuardedFilteredEditCaretRollback() {
     GuardedTextPages guardedWork;
     char16_t* work = guardedWork.AtEnd(6);
@@ -1333,6 +1342,26 @@ void CheckFaultSafeSyncBuffers() {
     Require(std::u16string(reinterpret_cast<const char16_t*>(buffers.work)) == u"z",
             "fault-safe input subpage kept work buffer");
     Require(sceImeClose_nid_postfix() == 0, "close after fault-safe input subpage checks");
+
+    char16_t* workFourUnits = guardedWork.BoundaryUnits(4);
+    char16_t filterSetText[2049] = {u'a', u'\0'};
+    param = MakeParam(buffers, 16);
+    param.input_text_buffer = filterSetText;
+    param.work = workFourUnits;
+    param.filter = reinterpret_cast<ImeTextFilter>(&FailingSetInsideAndStripFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open for failing setText inside filter");
+    Drain();
+    g_failedSetInsideRc = 0;
+    Publish(ImeHostInputKind::Text, "bc");
+    Require(Drain().empty(), "stripped edit after failing setText inside filter sends no update event");
+    Require(g_failedSetInsideRc == InvalidAddress, "setText inside filter failed across unwritable work subpage");
+    Require(std::u16string(filterSetText) == u"a", "failing setText inside filter kept committed input text");
+    Require(std::u16string(workFourUnits) == u"a", "failing setText inside filter rolled work back to committed text");
+    Publish(ImeHostInputKind::Enter);
+    const auto enterEvents = Drain();
+    Require(enterEvents.size() == 1, "enter after failing setText inside filter");
+    RequireText(enterEvents[0], EventPressEnter, u"a", 1, 1, 0);
+    Require(sceImeClose_nid_postfix() == 0, "close after failing setText inside filter");
     g_events.clear();
 #endif
 }

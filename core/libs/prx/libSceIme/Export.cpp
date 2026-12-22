@@ -111,6 +111,8 @@ struct Session {
     Param param{};
     ImeExtKeyboardFilter extKeyboardFilter = nullptr;
     std::u16string text;
+    std::u16string committedText;
+    bool hasCommittedText = false;
     std::uint32_t caret = 0;
     std::deque<ImeEvent> events;
     std::deque<PendingInput> hostInputs;
@@ -222,13 +224,14 @@ void RestoreBuffer(void* destination, const std::vector<char16_t>& snapshot, boo
     }
 }
 
-bool SyncBuffers(Session& session, const std::u16string& text, const std::u16string* rollbackText = nullptr) {
+bool SyncBuffers(Session& session, const std::u16string& text) {
     const int savedErrno = errno;
     const std::size_t units = text.size() + 1;
     if (!TextDestinationsWritable(session, units)) {
         errno = savedErrno;
         return false;
     }
+    const std::u16string* rollbackText = session.hasCommittedText ? &session.committedText : nullptr;
     const std::size_t bytes = units * sizeof(char16_t);
     std::vector<char16_t> inputSnapshot(units, u'\0');
     const bool hasInputSnapshot = GuestCopyIn_nid_no_patch(inputSnapshot.data(), session.param.input_text_buffer, bytes);
@@ -249,6 +252,8 @@ bool SyncBuffers(Session& session, const std::u16string& text, const std::u16str
         errno = savedErrno;
         return false;
     }
+    session.committedText = text;
+    session.hasCommittedText = true;
     errno = savedErrno;
     return true;
 }
@@ -331,7 +336,7 @@ bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const 
         NormalizeCaret(session);
     }
     if (session.text == oldText) return true;
-    if (!SyncBuffers(session, session.text, &oldText)) {
+    if (!SyncBuffers(session)) {
         session.text = oldText;
         session.caret = oldCaret;
         NormalizeCaret(session);
@@ -347,7 +352,7 @@ EditOutcome CommitEdit(Session& session, const std::u16string& oldText, std::uin
     if (session.param.filter) {
         return {DeferredFilter{oldText, oldCaret}, false};
     }
-    if (!SyncBuffers(session, session.text, &oldText)) {
+    if (!SyncBuffers(session)) {
         session.text = oldText;
         session.caret = oldCaret;
         NormalizeCaret(session);
@@ -1141,7 +1146,7 @@ int APS5_VABI sceImeSetText(const char16_t* text, uint32_t length) {
     if (!ValidText(localText.data(), localText.size(), (session.param.option & OptionMultiline) != 0)) {
         return ErrorInvalidText;
     }
-    if (!SyncBuffers(session, localText, &session.text)) return ErrorInvalidAddress;
+    if (!SyncBuffers(session, localText)) return ErrorInvalidAddress;
     session.text = std::move(localText);
     ++session.revision;
     NormalizeCaret(session);
