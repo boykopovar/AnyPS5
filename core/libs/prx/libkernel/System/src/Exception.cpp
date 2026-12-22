@@ -1757,7 +1757,7 @@ bool RequestGuestThreadPark(PthreadPrivate* thread) {
             if (WaitForSingleObject(native, ExitWaitMillis) == WAIT_OBJECT_0) return false;
             throw std::system_error(static_cast<int>(error), std::system_category(), "pthread_suspend_np: cannot suspend the target thread");
         }
-        if (Exited(native)) {
+        if (thread->_finished.load(std::memory_order_acquire) || Exited(native)) {
             ResumeThread(native);
             return false;
         }
