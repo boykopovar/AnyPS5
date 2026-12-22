@@ -52,6 +52,11 @@ struct DriverTestAccess {
     static std::uint64_t BatchCap() { return Driver::batchCap(); }
     static void SubmitDueAfterCommit(VulkanDevice& device) { Driver::Get().submitDueAfterCommit(&device); }
     static void SubmitOpenWork() { Driver::Get().submitOpenWork({}, SubmitCause::Other); }
+    static void StoreBufferFill(VulkanDevice& device, std::uint64_t base, std::size_t bytes, std::uint32_t pattern, bool countedPacket) {
+        const std::shared_ptr<VulkanDevice> borrowed(&device, [](VulkanDevice*) {});
+        Driver::Get().storeBufferFill(ComputeQueueId, base, bytes, {pattern, pattern, pattern, pattern}, borrowed, false, false, countedPacket);
+    }
+    static constexpr std::uint32_t ComputeQueueId = 0x20;
     static void FlushBetweenPackets() { Driver::Get().flushBetweenPackets(0, 0xc0001000u, false); }
 };
 
@@ -231,6 +236,55 @@ void LabelDeadlineAtBatchCap(AgcDriver::VulkanDevice& device, const GuestBlock& 
     device.WaitIdle();
 }
 
+void CommittedWorkVisibility(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    {
+        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+        Recorder::NoteCommittedWork();
+    }
+    Require(!Recorder::WorkSinceSubmit(), "submit causes: noting committed work without an open batch marked work since submit");
+    OpenBatch(device, block);
+    {
+        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+        Recorder::NoteCommittedWork();
+    }
+    Require(Recorder::WorkSinceSubmit() && Recorder::RecordedWorkSinceSubmit() == 0, "submit causes: noting committed work did not mark open work without raising the batch cap count");
+    const auto beforeDue = PerformanceTrace::SubmitWaits();
+    CommitDue(device);
+    RequireNone(Since(beforeDue), "commit due with committed work below the batch cap");
+    Require(Recorder::WorkSinceSubmit(), "submit causes: commit due cleared committed work without submitting");
+    const auto beforeOpen = PerformanceTrace::SubmitWaits();
+    DriverTestAccess::SubmitOpenWork();
+    Require(!Recorder::WorkSinceSubmit(), "submit causes: submitting committed open work left work marked");
+    RequireOne(Since(beforeOpen), SubmitCause::Other, "an open-work submit of committed work without a calling cause site");
+    device.WaitIdle();
+    const auto cap = DriverTestAccess::BatchCap();
+    OpenBatch(device, block);
+    {
+        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+        Recorder::NoteCommittedWork();
+    }
+    for (std::uint64_t index = 0; index < cap; ++index) Recorder::CountRecordedWork();
+    const auto beforeCap = PerformanceTrace::SubmitWaits();
+    CommitDue(device);
+    Require(!Recorder::WorkSinceSubmit(), "submit causes: commit due at the batch cap left committed work marked");
+    RequireOne(Since(beforeCap), SubmitCause::BatchCap, "the batch cap at a commit with committed work");
+    device.WaitIdle();
+}
+
+void OnlyCountedFillsMarkWork(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    device.WaitIdle();
+    Require(!Recorder::WorkSinceSubmit(), "submit causes: an idle device has work since submit");
+    DriverTestAccess::StoreBufferFill(device, block.Address() + UnwrittenOffset, 4096, 0x11111111u, false);
+    Require(!Recorder::WorkSinceSubmit(), "submit causes: a DMA fill, which the driver does not count, marked open work");
+    DriverTestAccess::StoreBufferFill(device, block.Address() + UnwrittenOffset, 4096, 0x22222222u, true);
+    Require(Recorder::WorkSinceSubmit(), "submit causes: a dispatch stored as a fill did not mark open work");
+    device.WaitIdle();
+    std::uint32_t value = 0;
+    std::memcpy(&value, block.Data() + UnwrittenOffset, sizeof(value));
+    Require(value == 0x22222222u, "submit causes: the fills did not reach guest memory in order");
+    std::memset(block.Data() + UnwrittenOffset, 0, 4096);
+}
+
 void OpenWorkTakesItsCallersCause(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     OpenBatch(device, block);
     Recorder::CountRecordedWork();
@@ -320,6 +374,8 @@ int RunDirect() {
         LabelDeadlineAtBatchCap(*device, block);
         FlushAtBatchCap(*device, block);
         FlushPastLabelDeadline(*device, block);
+        CommittedWorkVisibility(*device, block);
+        OnlyCountedFillsMarkWork(*device, block);
         OpenWorkTakesItsCallersCause(*device, block);
         Untraced(*device, block);
         waitsChecked = GpuWriteWait(*device, block);
