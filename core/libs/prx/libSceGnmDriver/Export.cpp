@@ -68,7 +68,7 @@ constexpr std::uint32_t MarkerPop = 0x68750002u;
 constexpr std::uint32_t MarkerSet = 0x68750003u;
 constexpr std::uint32_t MarkerColorPush = 0x6875000eu;
 constexpr std::uint32_t MarkerColorSet = 0x6875000fu;
-constexpr std::uint32_t HeaderOnlyNopCount = 0x3fffu;
+constexpr std::uint32_t HeaderCountMask = 0x3fffu;
 constexpr std::uint32_t PrepareFlip = 0x68750777u;
 constexpr std::uint32_t PrepareFlipLabel = 0x68750778u;
 constexpr std::uint32_t WriteDataToMemory = 0x500u;
@@ -443,16 +443,19 @@ bool MarkerLength(const char* marker, std::size_t maximum, std::size_t& length) 
     return true;
 }
 
-int InsertMarker(std::uint32_t* cmd, std::uint32_t size, std::uint32_t kind, const char* marker, const std::uint32_t* color) {
+int InsertMarker(std::uint32_t* cmd, std::uint32_t size, std::uint32_t kind, const char* marker, const std::uint32_t* color, const char* exportName) {
     if (!cmd || !marker || size < 2) return -1;
     const std::size_t words = size - 2;
     std::size_t length = 0;
     if (!MarkerLength(marker, words * 4, length)) return -1;
     const auto bytes = length + (color ? sizeof(*color) : 0);
     if (((bytes + 8) >> 2) + ((bytes + 0xc) >> 3) * 2 != words) return -1;
-    if (words >= HeaderOnlyNopCount) NotImplemented_nid_no_patch("a marker too long for one NOP packet");
+    if (words > HeaderCountMask) {
+        const std::string message = std::string(exportName) + " for a marker whose packet count wraps; how such a buffer is walked is not measured";
+        NotImplemented_nid_no_patch(message.c_str());
+    }
     std::vector<std::uint32_t> packet(size);
-    packet[0] = Header(OpNop, size - 1);
+    packet[0] = Header(OpNop, ((size - 2) & HeaderCountMask) + 1);
     packet[1] = kind;
     auto* text = reinterpret_cast<std::uint8_t*>(packet.data() + 2);
     if (!GuestCopyIn_nid_no_patch(text, marker, length)) return -1;
@@ -630,15 +633,15 @@ int APS5_VABI sceGnmResetVgtControl_nid_disambig1(std::uint32_t* cmdbuf, std::ui
 }
 
 int APS5_VABI sceGnmInsertPushMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker) {
-    return InsertMarker(cmd, size, MarkerPush, marker, nullptr);
+    return InsertMarker(cmd, size, MarkerPush, marker, nullptr, "sceGnmInsertPushMarker");
 }
 
 int APS5_VABI sceGnmInsertSetMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker) {
-    return InsertMarker(cmd, size, MarkerSet, marker, nullptr);
+    return InsertMarker(cmd, size, MarkerSet, marker, nullptr, "sceGnmInsertSetMarker");
 }
 
 int APS5_VABI sceGnmInsertPushColorMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker, std::uint32_t color) {
-    return InsertMarker(cmd, size, MarkerColorPush, marker, &color);
+    return InsertMarker(cmd, size, MarkerColorPush, marker, &color, "sceGnmInsertPushColorMarker");
 }
 
 int APS5_VABI sceGnmInsertPopMarker(std::uint32_t* cmd, std::uint32_t size) {
@@ -652,7 +655,7 @@ int APS5_VABI sceGnmInsertDingDongMarker_nid_disambig1(std::uint32_t* cmd, std::
 }
 
 int APS5_VABI sceGnmInsertSetColorMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker, std::uint32_t color) {
-    return InsertMarker(cmd, size, MarkerColorSet, marker, &color);
+    return InsertMarker(cmd, size, MarkerColorSet, marker, &color, "sceGnmInsertSetColorMarker");
 }
 
 int APS5_VABI sceGnmInsertWaitFlipDone(std::uint32_t* cmd, std::uint32_t size, std::uint32_t handle, std::uint32_t index) {
