@@ -2942,7 +2942,8 @@ private:
         std::uint32_t badDword = 0;
         auto& memory = m_program.Resources().memoryInfo[memoryIndex];
         const auto access = BufferAccessOf(inst.Opcode());
-        const bool wholeWindow = m_program.Resources().stage == IrShaderStage::Compute && memory.kind == ResourceKind::Buffer && access != BufferAccess::None && knownBufferBytes(*handle) >= std::numeric_limits<std::uint32_t>::max();
+        const bool coherentPair = memory.coherent && (inst.Opcode() == IrOpcode::LoadBufferU32x2 || inst.Opcode() == IrOpcode::StoreBufferU32x2);
+        const bool wholeWindow = !coherentPair && m_program.Resources().stage == IrShaderStage::Compute && memory.kind == ResourceKind::Buffer && access != BufferAccess::None && knownBufferBytes(*handle) >= std::numeric_limits<std::uint32_t>::max() && (possibleU32Bits(handle->Argument(3)) >> 30u) == 0u;
         const bool addressed = m_runtimeBufferDescriptors || wholeWindow;
         if (!addressed && ValidateSource(descriptor, badDword)) {
             const auto source = InternSource(descriptor);

@@ -39,8 +39,8 @@ constexpr std::size_t Blocks = 8u;
 constexpr std::size_t StoredBlock = 2u;
 constexpr std::size_t GuestBytes = Blocks * BlockBytes;
 
-alignas(256) constexpr std::array<std::uint32_t, 11> Code{
-    0x8801ff01u, 0x00010000u, 0xbe8203c1u, 0x7da80004u, 0x160200b4u, 0x380400ffu, Marker, 0xe0701000u, 0x80000201u, 0xbf810000u, 0xbf810000u,
+alignas(256) constexpr std::array<std::uint32_t, 13> Code{
+    0x8801ff01u, 0x00010000u, 0xbe8203c1u, 0xbe8303ffu, 0x30005004u, 0x7da80004u, 0x160200b4u, 0x380400ffu, Marker, 0xe0701000u, 0x80000201u, 0xbf810000u, 0xbf810000u,
 };
 
 class Pages {
@@ -90,7 +90,7 @@ void Run(AgcDriver::VulkanDevice& device, const Pages& pages, std::uint32_t wave
     const auto before = GuestMemory::CollectWrites(pages.Address(0), GuestBytes);
     Require(before != 0 && GuestMemory::UnchangedSince(pages.Address(0), GuestBytes, before), name + "the guest pages are not tracked");
     const auto address = pages.Address(StoredBlock);
-    const std::vector<std::uint32_t> userData{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u) & 0xffffu, 0u, 0x30005004u, ActiveLanes};
+    const std::vector<std::uint32_t> userData{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u) & 0xffffu, 0u, 0u, ActiveLanes};
     const std::span<const std::uint32_t> code(Code);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Lanes, 1, 1}, 0u, {false, false, false}, false, 1};

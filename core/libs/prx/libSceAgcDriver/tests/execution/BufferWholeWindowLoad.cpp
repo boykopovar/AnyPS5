@@ -52,8 +52,8 @@ alignas(256) constexpr std::array<std::uint32_t, 11> ImageCode{
     0xd7460004u, 0x0401060eu, 0xd7460005u, 0x0405060fu, 0x7e100d04u, 0x7e120d05u, 0x7e140c0du, 0x7e1602f2u, 0xf0200f08u, 0x00000804u, 0xbf810000u,
 };
 
-alignas(256) constexpr std::array<std::uint32_t, 11> LoadCode{
-    0x8801ff01u, 0x00010000u, 0xbe8203c1u, 0x34020082u, 0xe0301000u, 0x80000201u, 0xbf8c0000u, 0xe0701000u, 0x80010201u, 0xbf810000u, 0xbf810000u,
+alignas(256) constexpr std::array<std::uint32_t, 13> LoadCode{
+    0x8801ff01u, 0x00010000u, 0xbe8203c1u, 0xbe8303ffu, 0x30005004u, 0x34020082u, 0xe0301000u, 0x80000201u, 0xbf8c0000u, 0xe0701000u, 0x80010201u, 0xbf810000u, 0xbf810000u,
 };
 
 class Pages {
@@ -131,7 +131,7 @@ void Run(AgcDriver::VulkanDevice& device, const Pages& pages, std::uint32_t wave
     const auto window = pages.Address(LoadedBlock);
     const auto result = pages.Address(ResultBlock);
     const std::vector<std::uint32_t> userData{
-        static_cast<std::uint32_t>(window), static_cast<std::uint32_t>(window >> 32u) & 0xffffu, 0u, 0x30005004u,
+        static_cast<std::uint32_t>(window), static_cast<std::uint32_t>(window >> 32u) & 0xffffu, 0u, 0u,
         static_cast<std::uint32_t>(result), static_cast<std::uint32_t>(result >> 32u) & 0xffffu, Lanes * 4u, 0x31016facu,
     };
     Dispatch(device, LoadCode, userData, {{Lanes, 1, 1}, 0u, {false, false, false}, false, 1}, waveSize, 1u, 1u);
