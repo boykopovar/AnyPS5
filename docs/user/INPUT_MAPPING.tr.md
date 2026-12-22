@@ -94,14 +94,14 @@ Dosya ya da oyunun profili değiştiğinde otomatik olarak yeniden yüklemek iç
 | `ToggleMute` | F8 |
 | `ReloadInputMapping` | F1 |
 
-Örneğin bu, Cross'u F veya Space'e değiştirir, sol çubuğu IJKL'ye taşır, Square ve R2 için fare düğmelerini kullanır, orta fare düğmesini tek `ToggleMouse` girdisi yapar (satır F7'nin yerini alır) ve diğer tüm yerleşik bağlamaları korur:
+Bu örnekte Cross için V veya Space, sol çubuk için U (yukarı), J (sol), K (aşağı) ve L (sağ), Square ve R2 için fare düğmeleri kullanılır. `ToggleMouse` yalnızca orta fare düğmesiyle çalışır (bu satır F7'nin yerini alır). Diğer tüm yerleşik bağlamalar korunur.
 
 ```ini
-Cross = KEY:F
+Cross = KEY:V
 Cross = KEY:Space
 LeftStickLeft = KEY:J
 LeftStickRight = KEY:L
-LeftStickUp = KEY:I
+LeftStickUp = KEY:U
 LeftStickDown = KEY:K
 Square = MOUSE:Left
 R2 = MOUSE:Right
@@ -211,11 +211,11 @@ Burada Z ilk basışta R2'ye basar, ikincide bırakır ve Q (varsayılan olarak 
 
 `anyps5-input.ini` yanında (ya da `ANYPS5_INPUT_CONFIG`'in adlandırdığı dosyanın yanında) `anyps5-input.<TITLEID>.ini` adlı bir dosya, çalışan oyunun o kimliği olduğunda, ondan sonra okunur; örneğin `anyps5-input.PPSA00001.ini`. Profil aynı biçime sahiptir ve yalnızca listelediği eylemleri, ayarları ve SDL kumanda düğmelerini geçersiz kılar. Diğer oyunlar onu okumaz. Bir oyun kimliği harf, rakam, `_` ve `-` içerebilir. Bir profildeki geçersiz satır, profilin dosyasını ve satır numarasını bildirir.
 
-Örneğin bir oyuna daha düşük fare hassasiyeti ve F'de Cross veren bir profil:
+Bu profil, tek bir oyun için fare hassasiyetini düşürür ve Cross eylemini V tuşuna atar.
 
 ```ini
 MouseSensitivity = 0.6
-Cross = KEY:F
+Cross = KEY:V
 ```
 
 ## Fare analog çubuk olarak
