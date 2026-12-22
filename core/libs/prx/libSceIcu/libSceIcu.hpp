@@ -11,6 +11,7 @@
 #include "Mutex.hpp"
 #include "Enumeration.hpp"
 #include "List.hpp"
+#include "UVector32Object.hpp"
 #include "ErrorName.hpp"
 #include "Invariant.hpp"
 #include "CaseProperties.hpp"
