@@ -214,7 +214,7 @@ void TestRootDirectoryBase() {
     g_stopReturn = 7;
     Require(nftw_nid_postfix("/", Recorder, 4, 0) == 7);
     Require(g_records.size() == 1);
-    Require(g_records[0].path == "/" && g_records[0].level == 0);
+    Require(g_records[0].path == "/" && g_records[0].type == FtwD && g_records[0].level == 0);
     Require(g_records[0].base == 0);
     g_stopAt = 0;
     g_stopReturn = 0;
