@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -52,6 +53,16 @@ static unsigned char* WritableThenProtectedPages() {
     return pages;
 }
 
+static FileStream* OpenableStream() {
+    { std::ofstream file("anyps5-fopen-name.txt"); file << "name"; }
+    FileStream* stream = fopen_nid_postfix("anyps5-fopen-name.txt", "r");
+    if (stream == nullptr) {
+        std::fprintf(stderr, "fopen name check could not open the probe file\n");
+        std::abort();
+    }
+    return stream;
+}
+
 static void ReleasePages(unsigned char* pages) {
 #ifdef _WIN32
     VirtualFree(pages, 0, MEM_RELEASE);
@@ -82,6 +93,20 @@ int main(int argc, char** argv) {
         errno = 777;
         Require(fopen_nid_postfix(unterminated, "r") == nullptr);
         Require(errno == 14);
+    }
+    if (selected(4)) {
+        FileStream* stream = OpenableStream();
+        errno = 777;
+        Require(freopen_nid_postfix(unreadable, "r", stream) == nullptr);
+        Require(errno == 14);
+        fclose_nid_postfix(stream);
+    }
+    if (selected(5)) {
+        FileStream* stream = OpenableStream();
+        errno = 777;
+        Require(freopen_nid_postfix(unterminated, "r", stream) == nullptr);
+        Require(errno == 14);
+        fclose_nid_postfix(stream);
     }
     ReleasePages(pages);
     return 0;
