@@ -221,6 +221,7 @@ struct Pass {
     std::uint32_t zFormat = 0;
     std::uint32_t aaMask = 0xffffffffu;
     std::uint32_t colorWidth = Width;
+    std::uint32_t countControl = 0;
 };
 
 void Submit(const Pass& pass, const char* what) {
@@ -246,7 +247,7 @@ void Submit(const Pass& pass, const char* what) {
         {0x111, std::bit_cast<std::uint32_t>(-(Height / 2.0f))}, {0x112, std::bit_cast<std::uint32_t>(Height / 2.0f)},
         {0x113, std::bit_cast<std::uint32_t>(1.0f)}, {0x114, 0}, {0xb4, 0}, {0xb5, std::bit_cast<std::uint32_t>(1.0f)},
         {0x2fe, 0}, {0x302, 0}, {0x306, 0}, {0x30a, 0},
-        {0x000, pass.renderControl}, {0x002, 0}, {0x007, ((Height - 1u) << 16u) | (Width - 1u)},
+        {0x000, pass.renderControl}, {0x001, pass.countControl}, {0x002, 0}, {0x007, ((Height - 1u) << 16u) | (Width - 1u)},
         {0x008, 0}, {0x009, std::bit_cast<std::uint32_t>(1.0f)}, {0x00a, 0}, {0x00b, 0},
         {0x010, 3}, {0x011, 0},
         {0x012, static_cast<std::uint32_t>(depth >> 8u)}, {0x014, static_cast<std::uint32_t>(depth >> 8u)},
@@ -358,6 +359,7 @@ void RunRefusedBeforeDepth(const ColorTargetLayout& layout, Refusal refusal) {
     if (maskExport) refusedPass.zFormat = 9u;
     if (refusal == Refusal::QuadMask) refusedPass.aaMask = 0x0000ffffu;
     if (refusal == Refusal::CountingQuery) {
+        refusedPass.countControl = 0x11000100u;
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         auto* recorder = AgcDriver::Graphics::Recorder::Active();
         Require(recorder != nullptr, what + ": the driver has no command recorder to count samples");
