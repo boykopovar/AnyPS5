@@ -1665,25 +1665,7 @@ int APS5_VABI sceSaveDataInitialize3(const void* init) {
     return SAVE_DATA_OK;
 }
 
-int APS5_VABI sceSaveDataLoadIcon(const SaveDataMountPoint* mount_point, SaveDataIcon* icon) {
-    SaveDataMountPoint localPoint{};
-    if (!copy_mount_point(mount_point, &localPoint) || icon == nullptr) {
-        return SAVE_DATA_ERROR_PARAMETER;
-    }
-    SaveDataIcon localIcon{};
-    if (!GuestCopyIn_nid_no_patch(&localIcon, icon, sizeof(localIcon)) || localIcon.buf == nullptr) {
-        return SAVE_DATA_ERROR_PARAMETER;
-    }
-    std::lock_guard lock(g_slots_mutex);
-    const int slot = find_slot_by_mount_point(localPoint.data);
-    if (slot == -1) {
-        return SAVE_DATA_ERROR_NOT_MOUNTED;
-    }
-    const auto path = ResolveDiskPath_nid_no_patch((g_slots[slot].mount_point + "/sce_sys/icon0.png").c_str());
-    std::error_code error;
-    const auto type = std::filesystem::status(path, error).type();
-    if (type == std::filesystem::file_type::not_found) return SAVE_DATA_ERROR_NOT_FOUND;
-    if (type != std::filesystem::file_type::regular) return SAVE_DATA_ERROR_INTERNAL;
+static int load_icon_file(const std::filesystem::path& path, SaveDataIcon* icon, const SaveDataIcon& localIcon) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) return SAVE_DATA_ERROR_INTERNAL;
     const std::streamoff size = file.tellg();
@@ -1706,6 +1688,28 @@ int APS5_VABI sceSaveDataLoadIcon(const SaveDataMountPoint* mount_point, SaveDat
         return SAVE_DATA_ERROR_PARAMETER;
     }
     return SAVE_DATA_OK;
+}
+
+int APS5_VABI sceSaveDataLoadIcon(const SaveDataMountPoint* mount_point, SaveDataIcon* icon) {
+    SaveDataMountPoint localPoint{};
+    if (!copy_mount_point(mount_point, &localPoint) || icon == nullptr) {
+        return SAVE_DATA_ERROR_PARAMETER;
+    }
+    SaveDataIcon localIcon{};
+    if (!GuestCopyIn_nid_no_patch(&localIcon, icon, sizeof(localIcon)) || localIcon.buf == nullptr) {
+        return SAVE_DATA_ERROR_PARAMETER;
+    }
+    std::lock_guard lock(g_slots_mutex);
+    const int slot = find_slot_by_mount_point(localPoint.data);
+    if (slot == -1) {
+        return SAVE_DATA_ERROR_NOT_MOUNTED;
+    }
+    const auto path = ResolveDiskPath_nid_no_patch((g_slots[slot].mount_point + "/sce_sys/icon0.png").c_str());
+    std::error_code error;
+    const auto type = std::filesystem::status(path, error).type();
+    if (type == std::filesystem::file_type::not_found) return SAVE_DATA_ERROR_NOT_FOUND;
+    if (type != std::filesystem::file_type::regular) return SAVE_DATA_ERROR_INTERNAL;
+    return load_icon_file(path, icon, localIcon);
 }
 
 static int mount3(const SaveDataMount3* mount, SaveDataMountResult* mount_result, SaveDataMount3* traceMount = nullptr, std::string* traceDir = nullptr, SaveDataMountResult* traceResult = nullptr) {
@@ -2603,7 +2607,16 @@ static int checkBackupData(const SaveDataCheckBackupData* check, std::string* tr
         return SAVE_DATA_ERROR_BUSY;
     }
     if (error) return SAVE_DATA_ERROR_INTERNAL;
-    return read_backup(dirName, localCheck.param);
+    const int result = read_backup(dirName, localCheck.param);
+    if (result != SAVE_DATA_OK || localCheck.icon == nullptr) return result;
+
+    const auto path = entry_save(backup_entry(BACKUP_DIR, dirName)) + "/sce_sys/icon0.png";
+    const auto type = std::filesystem::status(path, error).type();
+    if (type == std::filesystem::file_type::not_found) return SAVE_DATA_OK;
+    if (type != std::filesystem::file_type::regular) return SAVE_DATA_ERROR_INTERNAL;
+    SaveDataIcon icon{};
+    if (!readGuest(localCheck.icon, icon) || icon.buf == nullptr) return SAVE_DATA_ERROR_PARAMETER;
+    return load_icon_file(path, localCheck.icon, icon);
 }
 
 int APS5_VABI sceSaveDataCheckBackupData(const SaveDataCheckBackupData* check) {
