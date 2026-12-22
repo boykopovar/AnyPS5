@@ -759,6 +759,18 @@ void manifest() {
     require(based.find("main_target = \"main.elf\"\nlinux_base = 0x400000\n") != std::string::npos && ParsePatchFile(based).LinuxBase == 0x400000, "linux_base did not round-trip");
     rejectsText(header("linux_base = \"0x400000\"\n"), 2, "linux_base must be a non-negative integer");
     rejectsText(header("linux_base = -1\n"), 2, "linux_base must be a non-negative integer");
+    const auto entryWith = [&](const std::string& key, const std::string& value) {
+        std::string body = "[[patch]]\n" + key + " = " + value + "\n";
+        for (const std::string other : {"target = \"main.elf\"", "va = 0", "expected = \"00\"", "value = \"01\""})
+            if (!other.starts_with(key + " ")) body += other + "\n";
+        return header(body);
+    };
+    rejectsText(entryWith("name", "5"), 3, "name must be a nonempty string of [a-z0-9_]: `5`");
+    rejectsText(entryWith("target", "7"), 3, "target must be a nonempty string: `7`");
+    rejectsText(entryWith("va", "-16"), 3, "va must be a nonnegative integer: `-16`");
+    rejectsText(entryWith("output_rva", "0x100000000"), 3, "output_rva must be an integer from 0 to 0xffffffff: `0x100000000`");
+    rejectsText(entryWith("type", "32"), 3, "type must be a string: `32`");
+    rejectsText(entryWith("description", "12"), 3, "description must be a string: `12`");
 }
 
 void reservedNames() {

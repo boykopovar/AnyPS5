@@ -1246,7 +1246,46 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
     }
 }
 
+std::array<std::uint32_t, 8> FillMipMarks(std::span<std::uint8_t> bytes, std::uint32_t texture, const std::string& what);
+
+void RunMipmappedImageTableAnisoOverride(AgcDriver::VulkanDevice& device) {
+    if (BindlessHeap()) return;
+    auto sampler = PointClamp;
+    sampler[0] |= 2u << 9u;
+    sampler[2] |= (1u << 29u) | (2u << 20u) | (2u << 22u);
+
+    Table = {};
+    Keys = {};
+    Srt = {};
+    alignas(4096) static std::array<std::uint8_t, 65536> texels{};
+    const auto image = FillMipMarks(texels, 0u, "image table mipmapped ANISO_OVERRIDE");
+    alignas(256) auto directCode = DirectCode;
+    std::ranges::replace(directCode, 0xf4080900u, 0xf40c0900u);
+    std::ranges::replace(directCode, 0xf09c8f08u, 0xf09c0f08u);
+    const auto direct = RunDirectCode(device, directCode, sampler, image);
+    Require(!Faulted(direct), "image table mipmapped ANISO_OVERRIDE: the direct pair faulted:\n" + direct.log);
+    const auto expected = Group(direct, 0);
+    Require(std::ranges::any_of(expected, [](std::uint32_t word) { return word != 0u && word != 0xdeadbeefu; }),
+        "image table mipmapped ANISO_OVERRIDE: the direct pair did not sample any marked texels");
+
+    std::copy(image.begin(), image.end(), Table.begin() + 4);
+    alignas(256) auto tableCode = TableDirectSamplerCode;
+    std::ranges::replace(tableCode, 0xf4280902u, 0xf42c0902u);
+    std::ranges::replace(tableCode, 0xf09c8f08u, 0xf09c0f08u);
+    const auto table = RunDirectCode(device, tableCode, sampler, image);
+    Require(!Faulted(table) && Group(table, 0) == expected,
+        "image table mipmapped ANISO_OVERRIDE: the table image and direct sampler did not match the direct pair:\n" + table.log);
+
+    auto singleLevel = image;
+    singleLevel[5] &= ~(0xfu << 4u);
+    std::copy(singleLevel.begin(), singleLevel.end(), Table.begin() + 4);
+    const auto clamped = RunDirectCode(device, tableCode, sampler, image);
+    Require(Faulted(clamped) && Zeros(clamped) && clamped.log.find("anisotropic ANISO_OVERRIDE needs dynamic texture mip-level pairing") != std::string::npos,
+        "image table mipmapped ANISO_OVERRIDE: MAX_MIP clamped the image to one level but the table pair was not refused:\n" + clamped.log);
+}
+
 void RunAnisoOverrideTests(AgcDriver::VulkanDevice& device) {
+    RunMipmappedImageTableAnisoOverride(device);
     constexpr std::uint32_t overrideBit = 1u << 29u;
     constexpr std::uint32_t anisoFilters = (2u << 20u) | (2u << 22u);
     Fill();
