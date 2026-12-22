@@ -554,6 +554,44 @@ void testAutoDraw() {
     expectFailure([&] { AgcDriver::Pm4::ResolveDraw(makePacket(0x2d, {1, 2}), state); }, "GE_INDX_OFFSET");
 }
 
+void testGcnIndexOffset() {
+    struct GcnGuest {
+        GcnGuest() { ShaderRecompiler::SetGcnGuestShaders(true); }
+        ~GcnGuest() { ShaderRecompiler::SetGcnGuestShaders(false); }
+    };
+    AgcDriver::QueueState state;
+    alignas(4) std::array<std::uint32_t, 8> indices{};
+    const auto address = reinterpret_cast<std::uintptr_t>(indices.data());
+    state.indexBase = address;
+    state.indexType = 0;
+    state.userConfig[0x24a] = 9;
+    const auto autoDraw = makePacket(0x2d, {3, 2});
+    const auto offsetDraw = makePacket(0x35, {4, 2, 4, 0});
+    const auto explicitDraw = makePacket(0x27, {4, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 4, 0});
+    const auto firstVertices = [&](std::uint32_t expected) {
+        return AgcDriver::Pm4::ResolveDraw(autoDraw, state).firstVertex == expected && AgcDriver::Pm4::ResolveDraw(offsetDraw, state).firstVertex == expected && AgcDriver::Pm4::ResolveDraw(explicitDraw, state).firstVertex == expected;
+    };
+    {
+        const GcnGuest gcn;
+        check(firstVertices(0), "a PS4 draw without VGT_INDX_OFFSET took a base vertex");
+        state.context[0x102] = 80;
+        check(firstVertices(80), "a PS4 draw ignored VGT_INDX_OFFSET");
+        execute(state, makePacket(0x68, {0x8102, 640}));
+        check(firstVertices(640), "a PS4 config packet did not write VGT_INDX_OFFSET");
+        execute(state, makePacket(0x68, {0x83fe, 1, 2}));
+        check(state.context.at(0x3fe) == 1 && state.context.at(0x3ff) == 2, "a PS4 config packet did not write sequential context registers");
+        for (const auto& rejected : {makePacket(0x68, {0x102, 1}), makePacket(0x68, {0x7fff, 1, 2}), makePacket(0x68, {0x83ff, 1, 2}), makePacket(0x68, {0x8400, 1})}) {
+            expectFailure([&] { execute(state, rejected); }, "SET_CONFIG_REG outside the PS4 context registers is not implemented");
+        }
+        execute(state, makePacket(0x2f, {0}));
+        check(AgcDriver::Pm4::ResolveDraw(explicitDraw, state).instanceCount == 1, "a PS4 draw with zero instances was not drawn once");
+    }
+    check(firstVertices(9), "a PS5 draw read the PS4 VGT_INDX_OFFSET");
+    expectFailure([&] { execute(state, makePacket(0x68, {0x8102, 7})); }, "SET_CONFIG_REG outside the PS4 context registers is not implemented");
+    execute(state, makePacket(0x2f, {0}));
+    check(state.instanceCount == 0, "a PS5 draw with zero instances was drawn");
+}
+
 void testIndexedDraw() {
     AgcDriver::QueueState state;
     alignas(4) std::array<std::uint32_t, 8> indices{};
@@ -1856,9 +1894,11 @@ void testGcnIndirectDrawLocations() {
     AgcDriver::Pm4::Validate(makePacket(0x24, {0, 0x8d, 0x10c, 2}), 0);
     expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x24, {0, 0x0c, 0, 2}), 0); }, "invalid indirect draw register location");
     AgcDriver::QueueState state;
-    state.userConfig[0x24a] = 0;
+    state.userConfig[0x24a] = 9;
+    state.context[0x102] = 80;
     execute(state, makePacket(0x11, {1, 0x5d87fc40, 0x10}));
     const auto draw = AgcDriver::Pm4::ResolveDraw(makePacket(0x24, {0, 0x50, 0xd3, 2}), state);
+    check(draw.firstVertex == 80 && draw.indirect.has_value() && draw.indirect->indxOffset == 80, "a PS4 indirect draw did not take its base vertex from VGT_INDX_OFFSET");
     check(draw.indirect.has_value() && draw.indirect->baseVertexLocation == 0x50 && draw.indirect->startInstanceLocation == 0xd3, "a GCN indirect draw did not keep its VS and ES user-data register locations");
 }
 
@@ -4001,6 +4041,7 @@ int main(int argc, char** argv) {
         testRegisterFile();
         testContextAndBases();
         testIndexedDraw();
+        testGcnIndexOffset();
         testAutoDraw();
         testIndirectDrawRange();
         testIndirectDraw();
