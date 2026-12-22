@@ -1266,11 +1266,11 @@ void TestBatchStartPriority(std::uint32_t context) {
     std::uint8_t statistics[24]{};
     Require(sceAjmBatchInitialize(storage.data(), storage.size(), &info) == 0);
     Require(sceAjmBatchJobGetStatistics(&info, 1.0f, statistics) == 0);
-    for (const int priority : {19, 20, 100, 101, -1, std::numeric_limits<int>::max()}) {
+    for (const int priority : {9, 10, 19, 20, 100, 101, -1, std::numeric_limits<int>::max()}) {
         AjmBatchError error{};
         std::uint32_t id = 0xdeadbeefu;
         const int result = sceAjmBatchStart(context, &info, priority, &error, &id);
-        if (priority == SCE_AJM_PRIORITY_MIN || priority == SCE_AJM_PRIORITY_MAX) {
+        if (priority >= SCE_AJM_PRIORITY_MIN && priority <= SCE_AJM_PRIORITY_MAX) {
             Require(result == 0 && id != 0xdeadbeefu);
             Require(sceAjmBatchWait(context, id, 0, &error) == 0);
         } else {
@@ -1392,6 +1392,14 @@ void TestInstanceContextOwnership(std::uint32_t context) {
         Require(sceAjmInstanceCreate(context, 24, flags, &untouched) == invalidFlags);
         Require(sceAjmInstanceCreate(0, 24, flags, &untouched) == invalidFlags);
         Require(sceAjmInstanceCreate(context, 24, flags, nullptr) == invalidParameter);
+    }
+    Require(untouched == 0xfeedu);
+    for (const std::uint32_t codec : {32u, 0xffffffffu}) {
+        Require(sceAjmInstanceCreate(context, codec, 0x180, &untouched) == invalidFlags);
+        Require(sceAjmInstanceCreate(0, codec, 0x180, &untouched) == invalidFlags);
+        Require(sceAjmInstanceCreate(0, codec, 0, &untouched) == invalidContext);
+        Require(sceAjmInstanceCreate(0xffffffffu, codec, 0, &untouched) == invalidContext);
+        Require(sceAjmInstanceCreate(context, codec, 0x180, nullptr) == invalidParameter);
     }
     Require(untouched == 0xfeedu);
     errno = 71;

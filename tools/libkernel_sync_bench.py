@@ -62,15 +62,15 @@ def main():
     cpu = next(key for key in samples["base"][0][names[0]] if key.startswith("cpu_"))
     print(f"{'scenario':26} {'metric':12} {'base':>12} {'spread%':>8} {'change':>12} {'spread%':>8} {'change/base':>11}")
     for name in names:
-        for metric in ("wall_ns", cpu, "late_us_p50"):
+        for metric in ("wall_ns", cpu, "late_us_p50", "late_us_p99", "early"):
             if metric not in samples["base"][0][name]:
                 continue
             before = [run[name][metric] for run in samples["base"]]
             after = [run[name][metric] for run in samples["change"]]
             ratios = [a / b for a, b in zip(after, before) if b]
-            ratio = statistics.median(ratios) if ratios else 0.0
+            ratio = f"{statistics.median(ratios):11.3f}" if ratios else f"{'-':>11}"
             print(f"{name:26} {metric:12} {statistics.median(before):12.1f} {spread(before):8.1f} "
-                  f"{statistics.median(after):12.1f} {spread(after):8.1f} {ratio:11.3f}")
+                  f"{statistics.median(after):12.1f} {spread(after):8.1f} {ratio}")
 
 
 if __name__ == "__main__":
