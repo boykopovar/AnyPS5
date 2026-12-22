@@ -26,6 +26,16 @@ if(BUILD_TESTING)
         set_tests_properties(guest_nptrophy2 PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpTrophy2>")
     endif()
+    add_test_executable(guest_nptrophy2_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestNpTrophy2Bounds.cpp)
+    target_include_directories(guest_nptrophy2_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_nptrophy2_bounds_tests PRIVATE libSceNpTrophy2 libc)
+    configure_windows_unwind(guest_nptrophy2_bounds_tests)
+    add_test(NAME guest_nptrophy2_bounds COMMAND guest_nptrophy2_bounds_tests)
+    set_tests_properties(guest_nptrophy2_bounds PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_nptrophy2_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpTrophy2>")
+    endif()
 endif()
 
 add_test_executable(np_trophy2_store_tests EXCLUDE_FROM_ALL tests/TrophyStore.cpp)

@@ -6,7 +6,7 @@
 
 ## change [scePngDecDecodeWithInputControl]
 
-- [scePngDecDecodeWithInputControl](../../../core/libs/prx/libScePngDec/Export.cpp) (libScePngDec): native refill boundaries and callback call counts remain unmatched, and read-ahead at IEND is unmeasured. The host reads 16-byte header blocks and chunk-bounded body blocks of up to 1 KiB. ABI offsets and validation order come from firmware 11.00 disassembly, not console measurements. Decoding without a prior parse and concurrent use of a busy stream throw. Malformed data returns `0x80690010` and negative callback results propagate; the native `0x80690011` and `0x80690020` parse failures remain unmatched.
+- [scePngDecDecodeWithInputControl](../../../core/libs/prx/libScePngDec/Export.cpp) (libScePngDec): native refill boundaries and callback call counts remain unmatched, and read-ahead at IEND is unmeasured. The host reads header blocks of up to 16 bytes and stops refilling once the header can be parsed. It reads chunk-bounded body blocks of up to 1 KiB. ABI offsets and validation order come from firmware 11.00 disassembly, not console measurements. Decoding without a prior parse and concurrent use of a busy stream throw. Malformed data returns `0x80690010` and negative callback results propagate; the native `0x80690011` and `0x80690020` parse failures remain unmatched.
 
 ## add Functional
 

@@ -29,7 +29,7 @@
 #else
 #include <sys/mman.h>
 #include <unistd.h>
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 #include <sys/resource.h>
 #endif
 #endif
@@ -72,10 +72,14 @@ void RequireInvalidArgumentPreservingErrno(TAction action, std::source_location 
 }
 
 long PeakKilobytes() {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     rusage usage{};
     getrusage(RUSAGE_SELF, &usage);
+#ifdef __APPLE__
+    return usage.ru_maxrss / 1024;
+#else
     return usage.ru_maxrss;
+#endif
 #else
     return 0;
 #endif
@@ -400,16 +404,16 @@ int main() {
         errno = 71;
         auto* const readOnlyMethod = reinterpret_cast<LibreSsl::BioMethod*>(pages.ReadOnly());
         auto* const guardMethod = reinterpret_cast<LibreSsl::BioMethod*>(pages.Guard());
-        RequireInvalidArgument([&] { BIO_meth_set_write_nid_postfix(readOnlyMethod, &Write); });
-        RequireInvalidArgument([&] { BIO_meth_set_read_nid_postfix(readOnlyMethod, &Read); });
-        RequireInvalidArgument([&] { BIO_meth_set_ctrl_nid_postfix(readOnlyMethod, &Control); });
-        RequireInvalidArgument([&] { BIO_meth_set_create_nid_postfix(readOnlyMethod, &Create); });
-        RequireInvalidArgument([&] { BIO_meth_set_destroy_nid_postfix(readOnlyMethod, &Destroy); });
-        RequireInvalidArgument([&] { BIO_meth_set_write_nid_postfix(guardMethod, &Write); });
-        RequireInvalidArgument([&] { BIO_meth_set_read_nid_postfix(guardMethod, &Read); });
-        RequireInvalidArgument([&] { BIO_meth_set_ctrl_nid_postfix(guardMethod, &Control); });
-        RequireInvalidArgument([&] { BIO_meth_set_create_nid_postfix(guardMethod, &Create); });
-        RequireInvalidArgument([&] { BIO_meth_set_destroy_nid_postfix(guardMethod, &Destroy); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_write_nid_postfix(readOnlyMethod, &Write); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_read_nid_postfix(readOnlyMethod, &Read); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_ctrl_nid_postfix(readOnlyMethod, &Control); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_create_nid_postfix(readOnlyMethod, &Create); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_destroy_nid_postfix(readOnlyMethod, &Destroy); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_write_nid_postfix(guardMethod, &Write); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_read_nid_postfix(guardMethod, &Read); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_ctrl_nid_postfix(guardMethod, &Control); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_create_nid_postfix(guardMethod, &Create); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_destroy_nid_postfix(guardMethod, &Destroy); });
 
         nextZeroedBlock = pages.ReadOnly();
         RequireInvalidArgument([&] { BIO_meth_new_nid_postfix(9, Name); });
@@ -419,11 +423,16 @@ int main() {
     {
         errno = 71;
         auto* const unmapped = reinterpret_cast<LibreSsl::BioMethod*>(0x10);
-        RequireInvalidArgument([&] { BIO_meth_set_write_nid_postfix(unmapped, &Write); });
-        RequireInvalidArgument([&] { BIO_meth_set_read_nid_postfix(unmapped, &Read); });
-        RequireInvalidArgument([&] { BIO_meth_set_ctrl_nid_postfix(unmapped, &Control); });
-        RequireInvalidArgument([&] { BIO_meth_set_create_nid_postfix(unmapped, &Create); });
-        RequireInvalidArgument([&] { BIO_meth_set_destroy_nid_postfix(unmapped, &Destroy); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_write_nid_postfix(nullptr, &Write); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_read_nid_postfix(nullptr, &Read); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_ctrl_nid_postfix(nullptr, &Control); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_create_nid_postfix(nullptr, &Create); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_destroy_nid_postfix(nullptr, &Destroy); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_write_nid_postfix(unmapped, &Write); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_read_nid_postfix(unmapped, &Read); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_ctrl_nid_postfix(unmapped, &Control); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_create_nid_postfix(unmapped, &Create); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_destroy_nid_postfix(unmapped, &Destroy); });
         Require(errno == 71 && liveBlocks == 0);
     }
     TestAsn1ValuesBounds();

@@ -98,11 +98,11 @@ void ReleasePage(unsigned char* base) {
 #endif
 }
 
-bool ThrowsNotImplemented(EcGroup* group, EcPoint* point, LibreSsl3Bignum* x, LibreSsl3Bignum* y) {
+bool Faults(EcGroup* group, EcPoint* point, LibreSsl3Bignum* x, LibreSsl3Bignum* y) {
     try {
         EC_POINT_get_affine_coordinates_GFp_nid_postfix(group, point, x, y, nullptr);
     } catch (const std::runtime_error& error) {
-        return std::string(error.what()).find("not implemented") != std::string::npos;
+        return std::string(error.what()).find("faults on") != std::string::npos;
     }
     return false;
 }
@@ -118,8 +118,8 @@ void Run() {
     Require(EC_POINT_set_affine_coordinates_GFp_nid_postfix(group, point, AsNative(generatorX), AsNative(generatorY), nullptr) == 1);
 
     unsigned char* guard = ReservePage(false);
-    Require(ThrowsNotImplemented(group, point, reinterpret_cast<LibreSsl3Bignum*>(guard), nullptr));
-    Require(ThrowsNotImplemented(group, point, nullptr, reinterpret_cast<LibreSsl3Bignum*>(guard)));
+    Require(Faults(group, point, reinterpret_cast<LibreSsl3Bignum*>(guard), nullptr));
+    Require(Faults(group, point, nullptr, reinterpret_cast<LibreSsl3Bignum*>(guard)));
     ReleasePage(guard);
 
     unsigned char* recordPage = ReservePage(true);
@@ -130,9 +130,9 @@ void Run() {
     record->capacity = 4;
     record->negative = 0;
     record->flags = 0;
-    Require(ThrowsNotImplemented(group, point, record, nullptr));
-    record->capacity = 0;
-    Require(ThrowsNotImplemented(group, point, nullptr, record));
+    Require(Faults(group, point, record, nullptr));
+    record->capacity = 2;
+    Require(Faults(group, point, nullptr, record));
     ReleasePage(limbGuard);
     ReleasePage(recordPage);
 
