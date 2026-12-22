@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace AgcDriver {
 
@@ -118,6 +119,7 @@ public:
     void PrimeBindlessDraw(std::span<const std::shared_ptr<const ShaderRecompiler::RecompileResult>> programs) const;
     std::string DriverInfo() const;
     VkDriverId DriverId() const;
+    std::uint64_t PipelineJournalFingerprint() const;
     bool SupportsImageFormat(VkFormat format, VkImageUsageFlags usage) const;
     bool SupportsVertexBufferFormat(VkFormat format) const;
     bool BdaAtomicsUsable() const;
@@ -187,6 +189,7 @@ public:
     bool RecordedWritesSettled(std::uint64_t address, std::size_t bytes) const;
     bool StoresPendingOver(std::uint64_t address, std::size_t bytes) const;
     void SyncRecordedWrites(std::uint64_t address, std::size_t bytes);
+    bool CpuReadSettled(std::uint64_t address, std::size_t bytes) const;
     // Fills [address, address + bytes) of host-imported guest memory with a repeating 16-byte pattern,
     // recorded behind the open batch; false when the range is not imported (the caller stores it).
     // Recorded GPU stores over the range are ordered before the fill by its barrier; finished
@@ -270,6 +273,13 @@ public:
         std::uint64_t created, underGpuMutex, ahead, backgroundFallbacks, joined;
     };
     static ComputePipelineCreation ComputePipelineCounts();
+    struct ComputeBuildInFlight {
+        std::uint64_t program;
+        std::uint64_t words;
+        std::chrono::steady_clock::time_point started;
+        bool ahead;
+    };
+    std::vector<ComputeBuildInFlight> ComputeBuildsInFlight() const;
     static void SetComputeCreateHookForTest(void (*hook)(bool background));
     struct ColdIndirectCheck {
         std::uint64_t checked, emptySkipped, nonEmpty, unreadable;
@@ -361,6 +371,8 @@ public:
     // APS5_PROFILE_DRAW: the parts of a PrepareDispatch in milliseconds, in the order key, find,
     // precollect, presync, stage A (the driver's 'prepare:' rows).
     static std::span<const double, 5> PreparePhaseMs(const PreparedDispatch& prepared);
+    static bool PreparedUnlockedAddress(const PreparedDispatch& prepared);
+    static bool PreparedStaleUnlockedAddress(const PreparedDispatch& prepared);
     // `recipe`, when given, receives the Recipe a successful call built for its dispatch-cache
     // variant (design_cpu_final M4): only when the resource cache served or took the object
     // (reusable, cacheable) and recipes are on (APS5_NO_DISPATCH_RECIPE=1 builds none); else null.

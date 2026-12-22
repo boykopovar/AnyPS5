@@ -85,6 +85,19 @@ void GuestStackRegister_nid_no_patch(const void* pointer, std::size_t bytes) {
 #endif
 }
 
+bool GuestStackWritable_nid_no_patch(const void* pointer, std::size_t bytes) {
+#ifdef _WIN32
+    if (bytes == 0) return true;
+    const auto start = reinterpret_cast<std::uintptr_t>(pointer);
+    const auto bounds = CurrentBounds();
+    return start >= bounds.limit && start < bounds.base && bytes <= bounds.base - start;
+#else
+    (void)pointer;
+    (void)bytes;
+    return false;
+#endif
+}
+
 void APS5_VABI GuestStackSwitch_nid_no_patch(std::uintptr_t stackPointer) {
 #ifdef _WIN32
     const auto current = CurrentBounds();

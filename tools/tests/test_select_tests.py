@@ -999,6 +999,57 @@ class ChangedPathParsingTests(unittest.TestCase):
                     self.assertEqual(select_tests.changed_paths(path), expected)
 
 
+class ReferenceTests(unittest.TestCase):
+    def test_reference_candidates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            shared = "core/libs/tests/Shared test.cpp"
+            local = "core/libs/prx/libA/tests/nested/Local.cpp"
+            for name, text in [(shared, "probe(); probe();\nprobeMore();\nprobe();"), (local, "probe();"),
+                               ("core/libs/prx/libA/Export.cpp", "probe();")]:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            subprocess.run(["git", "add", "core"], cwd=root, check=True)
+            (root / "core/libs/tests/untracked.cpp").write_text("probe();", encoding="utf-8")
+            graph = {"tests": {"z": {"target": "bin/run"}, "a": {"target": "bin/run"},
+                               "other": {"target": "other"}, "script": {"target": None}},
+                     "closures": {"bin/run": [shared, shared], "other": [shared]}}
+            report = select_tests.test_references(root, "probe", graph)
+            self.assertEqual(report["references"], [
+                {"path": local, "lines": [1], "executables": []},
+                {"path": shared, "lines": [1, 3], "executables": [
+                    {"output": "bin/run", "tests": ["a", "z"]}, {"output": "other", "tests": ["other"]}]}])
+            self.assertEqual(select_tests.test_references(root, "absent", graph)["references"], [])
+            self.assertIsNone(select_tests.test_references(root, "probe", None)["references"][0]["executables"])
+            for test in graph["tests"].values():
+                test.update(registered=[], arguments=[], sets=[], requires=[], depends=[])
+            saved = root / "graph.json"
+            saved.write_text(json.dumps(graph), encoding="utf-8")
+            subprocess.run(["git", "config", "grep.column", "true"], cwd=root, check=True)
+            with mock.patch.object(select_tests, "__file__", str(root / "tools/select_tests.py")), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                self.assertEqual(select_tests.main(["references", "probe", "--graph", str(saved)]), 0)
+            self.assertEqual(json.loads(output.getvalue()), report)
+
+    def test_references_cli(self):
+        with tempfile.TemporaryDirectory() as directory:
+            graph = Path(directory) / "graph"
+            for content in (None, "{", '{"tests":{}}'):
+                if content is not None:
+                    graph.write_text(content, encoding="utf-8")
+                result = subprocess.run([sys.executable, "-I", str(TOOL), "references", "probe", "--graph", str(graph)],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertIn("error:", result.stderr)
+            with self.assertRaisesRegex(ValueError, "identifier"):
+                select_tests.test_references(directory, "probe\nother", None)
+            with self.assertRaises(ValueError):
+                select_tests.test_references(directory, "probe", None)
+
+
 class GitChangedPathTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_git_nul_preserves_a_leading_bom_in_the_first_filename(self):
@@ -1252,7 +1303,7 @@ class CTestIndexFileTests(unittest.TestCase):
                     self.assertNotRegex(result.stdout, r"Start\s+\d+: passed")
                     self.assertIn("preset reached retry", result.stdout)
 
-    def test_rerun_failed_rejects_changed_registration_under_preset_configuration(self):
+    def test_ctest_rejects_changed_registration_under_preset_configuration(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             runner = Path(sys.executable).as_posix()
@@ -1276,12 +1327,13 @@ class CTestIndexFileTests(unittest.TestCase):
             self.assertRegex(history.stdout, r"Start\s+2: retry")
             self.assertEqual(history.returncode, 8, history.stdout + history.stderr)
             for configuration in (["--preset", "release"], ["-C", "Release"]):
-                with self.subTest(configuration=configuration):
-                    command = [sys.executable, str(TOOL), "ctest", directory, *configuration, "--rerun-failed"]
-                    result = subprocess.run(command, cwd=root, capture_output=True, text=True)
-                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                    self.assertIn("CTest preset or configuration changes the saved test registration", result.stderr)
-                    self.assertNotRegex(result.stdout, r"Start\s+\d+:")
+                for run_options in ([], ["--rerun-failed"]):
+                    with self.subTest(configuration=configuration, run_options=run_options):
+                        command = [sys.executable, str(TOOL), "ctest", directory, *configuration, *run_options]
+                        result = subprocess.run(command, cwd=root, capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                        self.assertIn("CTest preset or configuration changes the saved test registration", result.stderr)
+                        self.assertNotRegex(result.stdout, r"Start\s+\d+:")
 
     def test_rerun_failed_distinguishes_same_named_tests_in_separate_directories(self):
         with tempfile.TemporaryDirectory() as directory:
