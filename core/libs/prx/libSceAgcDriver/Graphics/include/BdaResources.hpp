@@ -42,6 +42,7 @@ public:
     void NoteUse(std::uint64_t serial);
     bool TakeFaultSlot(const Context& context);
     bool HoldsFaultSlot() const { return faultChunk != nullptr; }
+    void KeepBytes(Recorder& recorder) const;
     static void NoteFinished(VkDevice device, std::uint64_t serial);
     struct FaultSlotCounts {
         std::uint64_t chunks = 0;
