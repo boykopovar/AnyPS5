@@ -2,10 +2,15 @@
 #include "prx/libc/include/Api.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#ifdef _WIN32
+#include <winsock2.h>
+#include "prx/libkernel/Socket/include/SocketPoll.hpp"
+#endif
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <memory>
 #include <new>
 #include <set>
 #include <cstdint>
@@ -449,6 +454,18 @@ static void CheckStreamClosedWithUnreadData() {
     Require(close_nid_postfix(pair[1]) == 0);
     Require(EndsAfter(pair[0], "reply"));
     Require(FailsWith(send_nid_postfix(pair[0], "x", 1, NoSignal), 32));
+    Require(close_nid_postfix(pair[0]) == 0);
+
+    Require(socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
+    {
+        std::shared_ptr<void> owner;
+        std::uintptr_t native = 0;
+        Require(KernelLookupSocketNative_nid_no_patch(pair[0], &owner, &native));
+        Require(::send(static_cast<SOCKET>(native), "request", 7, 0) == 7 && Readable(pair[1]));
+    }
+    Require(send_nid_postfix(pair[1], "reply", 5, NoSignal) == 5);
+    Require(close_nid_postfix(pair[1]) == 0);
+    Require(EndsAfter(pair[0], "reply"));
     Require(close_nid_postfix(pair[0]) == 0);
 
     const std::vector<char> block(65536, 'q');
