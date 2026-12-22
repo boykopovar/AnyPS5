@@ -151,11 +151,12 @@ void Check(bool int64Atomics, const std::string& layout) {
 void CheckConcurrentAtomics(AgcDriver::VulkanDevice& device, std::uint32_t threads) {
     constexpr std::uint32_t workgroups = 16u;
     Output.fill(0u);
+    const auto waves = (threads + 31u) / 32u;
     const auto result = Compile(device, ConcurrentCode, 32u, false, threads);
     device.Dispatch(result, workgroups, 1, 1, {}, reinterpret_cast<std::uintptr_t>(ConcurrentCode.data()));
     device.WaitIdle();
-    Require(Output[0] == 5u * workgroups, "s_atomic_add must update once per wave with EXEC=0");
-    Require(Output[1] == 5u * workgroups, "s_buffer_atomic_add must update once per wave with EXEC=0");
+    Require(Output[0] == 5u * workgroups * waves, "s_atomic_add must update once per wave with EXEC=0");
+    Require(Output[1] == 5u * workgroups * waves, "s_buffer_atomic_add must update once per wave with EXEC=0");
 }
 
 void CheckScratchStoreRejected(AgcDriver::VulkanDevice& device) {
@@ -202,6 +203,7 @@ int main() {
         if (!spannable) std::puts("skipped the spanned wave64 layout, the device has no full 32-lane compute subgroups");
         if (!int64Atomics) std::puts("skipped the 64-bit atomic rows, the device has no shaderBufferInt64Atomics");
         CheckConcurrentAtomics(*device, device->Target().subgroupSize < 32u ? 1u : 32u);
+        if (device->Target().subgroupSize >= 64u) CheckConcurrentAtomics(*device, 64u);
         CheckScratchStoreRejected(*device);
         std::puts("smem store/atomic tests passed");
         return 0;
