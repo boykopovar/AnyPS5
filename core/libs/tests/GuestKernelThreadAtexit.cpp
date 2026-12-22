@@ -32,6 +32,14 @@ int APS5_VABI secondaryThreadAtexitCount(KernelModule) {
     return 1;
 }
 
+void APS5_VABI primaryThreadDtors() {}
+
+void APS5_VABI secondaryThreadDtors() {}
+
+void APS5_VABI primaryThreadAtexitReport(KernelModule) {}
+
+void APS5_VABI secondaryThreadAtexitReport(KernelModule) {}
+
 void testSetThreadAtexitCount() {
     RequireThrowsRuntimeError([] { sceKernelSetThreadAtexitCount(nullptr); }, "Thread atexit count callback is null");
     RequireThrowsRuntimeError([] { _sceKernelSetThreadAtexitCount_nid_postfix(nullptr); }, "Thread atexit count callback is null");
@@ -44,10 +52,36 @@ void testSetThreadAtexitCount() {
     RequireThrowsRuntimeError([] { sceKernelSetThreadAtexitCount(nullptr); }, "Thread atexit count callback is null");
 }
 
+void testSetThreadAtexitReport() {
+    RequireThrowsRuntimeError([] { sceKernelSetThreadAtexitReport(nullptr); }, "Thread atexit report callback is null");
+    RequireThrowsRuntimeError([] { _sceKernelSetThreadAtexitReport_nid_postfix(nullptr); }, "Thread atexit report callback is null");
+
+    sceKernelSetThreadAtexitReport(&primaryThreadAtexitReport);
+
+    RequireThrowsRuntimeError([] { sceKernelSetThreadAtexitReport(&primaryThreadAtexitReport); }, "Thread atexit report callback is already registered");
+    RequireThrowsRuntimeError([] { sceKernelSetThreadAtexitReport(&secondaryThreadAtexitReport); }, "Thread atexit report callback is already registered");
+    RequireThrowsRuntimeError([] { _sceKernelSetThreadAtexitReport_nid_postfix(&secondaryThreadAtexitReport); }, "Thread atexit report callback is already registered");
+    RequireThrowsRuntimeError([] { sceKernelSetThreadAtexitReport(nullptr); }, "Thread atexit report callback is null");
+}
+
+void testSetThreadDtors() {
+    RequireThrowsRuntimeError([] { sceKernelSetThreadDtors(nullptr); }, "Thread destructor callback is null");
+    RequireThrowsRuntimeError([] { _sceKernelSetThreadDtors_nid_postfix(nullptr); }, "Thread destructor callback is null");
+
+    sceKernelSetThreadDtors(&primaryThreadDtors);
+
+    RequireThrowsRuntimeError([] { sceKernelSetThreadDtors(&primaryThreadDtors); }, "Thread destructor callback is already registered");
+    RequireThrowsRuntimeError([] { sceKernelSetThreadDtors(&secondaryThreadDtors); }, "Thread destructor callback is already registered");
+    RequireThrowsRuntimeError([] { _sceKernelSetThreadDtors_nid_postfix(&secondaryThreadDtors); }, "Thread destructor callback is already registered");
+    RequireThrowsRuntimeError([] { sceKernelSetThreadDtors(nullptr); }, "Thread destructor callback is null");
+}
+
 }
 
 int main() {
     testSetThreadAtexitCount();
+    testSetThreadAtexitReport();
+    testSetThreadDtors();
 
     int stackValue = 1;
     std::vector<std::uint8_t> heap(16);
