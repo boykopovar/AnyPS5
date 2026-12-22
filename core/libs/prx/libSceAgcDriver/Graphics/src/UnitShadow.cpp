@@ -305,6 +305,49 @@ void changedUnits(const UnitShadow& shadow, std::uint64_t first, std::uint64_t l
     GuestMemory::ChangedBlocks(begin, static_cast<std::size_t>(end - begin), std::span(shadow.generation).subspan(static_cast<std::size_t>(first), count), changed, cpu, observedGeneration);
 }
 
+constexpr std::uint8_t UnitNotCollected = 2;
+static_assert(UnitNotCollected != GuestMemory::BlockWritten && UnitNotCollected != GuestMemory::BlockUnchanged);
+
+void collectUnits(const UnitShadow& shadow, std::uint64_t first, std::uint64_t last, std::vector<std::uint64_t>& failedUnits) {
+    const auto begin = std::max(shadow.UnitBegin(first), shadow.importBase);
+    const auto end = std::min(shadow.UnitBegin(last + 1), shadow.ImportEnd());
+    if (end <= begin || GuestMemory::CollectWrites(begin, static_cast<std::size_t>(end - begin)) != 0) return;
+    if (first == last) {
+        failedUnits.push_back(first);
+        return;
+    }
+    const auto middle = first + (last - first) / 2;
+    collectUnits(shadow, first, middle, failedUnits);
+    collectUnits(shadow, middle + 1, last, failedUnits);
+}
+
+bool anyUnitIn(const std::vector<std::uint64_t>& units, std::uint64_t first, std::uint64_t last) {
+    const auto found = std::lower_bound(units.begin(), units.end(), first);
+    return found != units.end() && *found <= last;
+}
+
+void changedCollectedUnits(const UnitShadow& shadow, std::uint64_t first, std::uint64_t last, const std::vector<std::uint64_t>& failedUnits, std::vector<std::uint8_t>& changed, std::vector<std::uint8_t>& cpu, std::uint64_t* observedGeneration = nullptr) {
+    auto failed = std::lower_bound(failedUnits.begin(), failedUnits.end(), first);
+    if (failed == failedUnits.end() || *failed > last) {
+        changedUnits(shadow, first, last, changed, cpu, observedGeneration);
+        return;
+    }
+    if (observedGeneration != nullptr) *observedGeneration = 0;
+    const auto count = static_cast<std::size_t>(last - first + 1);
+    changed.assign(count, UnitNotCollected);
+    cpu.assign(count, 0);
+    std::vector<std::uint8_t> changedPart, cpuPart;
+    for (auto from = first; from <= last;) {
+        const auto stop = failed != failedUnits.end() && *failed <= last ? *failed++ : last + 1;
+        if (stop > from) {
+            changedUnits(shadow, from, stop - 1, changedPart, cpuPart);
+            std::copy(changedPart.begin(), changedPart.end(), changed.begin() + static_cast<std::ptrdiff_t>(from - first));
+            std::copy(cpuPart.begin(), cpuPart.end(), cpu.begin() + static_cast<std::ptrdiff_t>(from - first));
+        }
+        from = stop + 1;
+    }
+}
+
 std::shared_ptr<ShadowSlab> makeSlab(const Context& context, std::uint64_t firstUnit, std::uint32_t units) {
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = static_cast<VkDeviceSize>(units) * UnitBytes;
@@ -1127,7 +1170,7 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
         std::uint64_t first = 0;
         std::uint64_t last = 0;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> liveRuns;
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> failedRuns;
+        std::vector<std::uint64_t> failedUnits;
         std::vector<std::size_t> slabs;
     };
     std::vector<LiveCandidate> candidates;
@@ -1184,20 +1227,8 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
     }
     if (candidates.empty()) return {};
     for (auto& candidate : candidates) {
-        for (const auto& [runFirst, runLast] : candidate.liveRuns) {
-            const auto runBegin = std::max(candidate.shadow->UnitBegin(runFirst), candidate.shadow->importBase);
-            const auto runEnd = std::min(candidate.shadow->UnitBegin(runLast + 1), candidate.shadow->ImportEnd());
-            if (runEnd > runBegin && GuestMemory::CollectWrites(runBegin, static_cast<std::size_t>(runEnd - runBegin)) == 0) {
-                candidate.failedRuns.emplace_back(runFirst, runLast);
-            }
-        }
+        for (const auto& [runFirst, runLast] : candidate.liveRuns) collectUnits(*candidate.shadow, runFirst, runLast, candidate.failedUnits);
     }
-    const auto overlapsFailed = [](const std::vector<std::pair<std::uint64_t, std::uint64_t>>& failed, std::uint64_t a, std::uint64_t b) {
-        for (const auto& [f0, f1] : failed) {
-            if (a <= f1 && f0 <= b) return true;
-        }
-        return false;
-    };
     struct Fallback {
         std::shared_ptr<UnitShadow> shadow;
         std::uint64_t first = 0;
@@ -1226,7 +1257,7 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
                     const auto& cache = shadow->slabCache[s];
                     if (cache.liveUnits == 0) continue;
                     const auto& slab = shadow->slabs[s];
-                    const bool slabFailed = !candidate.failedRuns.empty() && !cache.runs.empty() && overlapsFailed(candidate.failedRuns, cache.runs.front().first, cache.runs.back().second);
+                    const bool slabFailed = !cache.runs.empty() && anyUnitIn(candidate.failedUnits, cache.runs.front().first, cache.runs.back().second);
                     if (!wasDirty && !slabFailed && !cache.hasFallback && slab != nullptr && slab->deviceAddress != 0 && shadow->importAddress != 0 && address <= cache.liveBegin && end >= cache.liveEnd && cache.liveEnd > cache.liveBegin) {
                         queryIndices[ci][si] = queries.size();
                         const auto checkGen = cache.verifiedGen != 0 ? cache.verifiedGen : cache.minGeneration;
@@ -1265,13 +1296,7 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
                         const auto runLast = std::min(r1, candidate.last);
                         if (runFirst > runLast) continue;
                         std::uint64_t observedGen = 0;
-                        if (!candidate.failedRuns.empty() && overlapsFailed(candidate.failedRuns, runFirst, runLast)) {
-                            const auto count = static_cast<std::size_t>(runLast - runFirst + 1);
-                            changed.assign(count, GuestMemory::BlockWritten);
-                            cpu.assign(count, 1);
-                        } else {
-                            changedUnits(*shadow, runFirst, runLast, changed, cpu, &observedGen);
-                        }
+                        changedCollectedUnits(*shadow, runFirst, runLast, candidate.failedUnits, changed, cpu, &observedGen);
                         anyRunChecked = true;
                         minObservedGen = std::min(minObservedGen, observedGen);
                         std::vector<std::uint8_t> selected;
@@ -1279,6 +1304,11 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
                         for (auto unit = runFirst; unit <= runLast; ++unit) {
                             if (!shadow->Live(unit)) continue;
                             const auto k = static_cast<std::size_t>(unit - runFirst);
+                            if (changed[k] == UnitNotCollected) {
+                                fallbacks.push_back({shadow, unit, unit, {1}});
+                                slabHadFallback = true;
+                                continue;
+                            }
                             if (changed[k] == GuestMemory::BlockWritten) {
                                 shadow->generation[unit] = 0;
                                 shadow->published[unit] = 0;
@@ -1335,18 +1365,16 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
                 bool droppedStale = false;
                 std::map<const ShadowSlab*, std::shared_ptr<ShadowSlabPin>> slabPins;
                 for (const auto& [runFirst, runLast] : candidate.liveRuns) {
-                    if (!candidate.failedRuns.empty() && overlapsFailed(candidate.failedRuns, runFirst, runLast)) {
-                        const auto count = static_cast<std::size_t>(runLast - runFirst + 1);
-                        changed.assign(count, GuestMemory::BlockWritten);
-                        cpu.assign(count, 1);
-                    } else {
-                        changedUnits(*shadow, runFirst, runLast, changed, cpu);
-                    }
+                    changedCollectedUnits(*shadow, runFirst, runLast, candidate.failedUnits, changed, cpu);
                     std::vector<std::uint8_t> selected;
                     bool anyFallback = false;
                     for (auto unit = runFirst; unit <= runLast; ++unit) {
                         if (!shadow->Live(unit)) continue;
                         const auto k = static_cast<std::size_t>(unit - runFirst);
+                        if (changed[k] == UnitNotCollected) {
+                            fallbacks.push_back({shadow, unit, unit, {1}});
+                            continue;
+                        }
                         if (changed[k] == GuestMemory::BlockWritten) {
                             shadow->generation[unit] = 0;
                             shadow->published[unit] = 0;

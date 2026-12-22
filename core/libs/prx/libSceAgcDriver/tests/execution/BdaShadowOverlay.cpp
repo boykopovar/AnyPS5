@@ -205,6 +205,47 @@ private:
     std::uint8_t* block = nullptr;
 };
 
+#ifdef _WIN32
+class SharedBlock {
+public:
+    explicit SharedBlock(std::size_t bytes) : bytes(bytes) {
+        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(2 * bytes, Unit));
+        section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, static_cast<DWORD>(bytes), nullptr);
+        Require(block != nullptr && section != nullptr, "BDA shadow overlay: cannot create the shared guest block");
+        GuestArena::GuestArenaForgetSection_nid_postfix(section);
+        GuestArena::GuestArenaMapDirect_nid_postfix(block, bytes, section, 0, PAGE_READWRITE);
+        GuestArena::GuestArenaMapDirect_nid_postfix(block + bytes, bytes, section, 0, PAGE_READWRITE);
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+        mutation.Add(block + bytes, bytes, true, true, true);
+    }
+
+    ~SharedBlock() {
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(block + bytes);
+            mutation.Remove(block);
+        }
+        GuestArena::GuestArenaReset_nid_postfix(block, 2 * bytes);
+        GuestArena::GuestArenaRelease_nid_postfix(block, 2 * bytes);
+        GuestArena::GuestArenaForgetSection_nid_postfix(section);
+        CloseHandle(section);
+    }
+
+    SharedBlock(const SharedBlock&) = delete;
+    SharedBlock& operator=(const SharedBlock&) = delete;
+
+    std::uint32_t* Words() const { return reinterpret_cast<std::uint32_t*>(block); }
+    std::uint64_t Address() const { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block)); }
+    std::size_t Bytes() const { return bytes; }
+
+private:
+    std::size_t bytes = 0;
+    std::uint8_t* block = nullptr;
+    HANDLE section = nullptr;
+};
+#endif
+
 class OutputBlock {
 public:
     OutputBlock() {
@@ -652,6 +693,95 @@ int main() {
             Require(output.Data()[0] == BdaWrite1, "BDA shadow overlay cache: BDA read after cross-slab failed CollectWrites missed CPU write");
             const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> rewatchRange{{{rightUnit, rightUnit + Unit}}};
             AgcDriver::GuestMemory::Rewatch(rewatchRange);
+        }
+
+        const auto checkFailedCollect = [&](const auto& block, std::uint64_t left, bool cached, bool refused, bool cpuWrite) {
+            const std::string what = std::string("BDA shadow overlay failed collect (") + (cached ? "cached, " : "uncached, ") + (refused ? "refused, " : "unwatched, ") + (cpuWrite ? "CPU write): " : "no CPU write): ");
+            const auto right = left + Unit;
+            const auto leftWord = static_cast<std::size_t>((left - block.Address()) / 4u);
+            const auto rightWord = leftWord + Unit / 4u;
+            struct RestoreSwitch {
+                bool previous = RuntimeSwitches::Set(RuntimeSwitch::NoShadowOverlayCache);
+                ~RestoreSwitch() { RuntimeSwitches::Assign(RuntimeSwitch::NoShadowOverlayCache, previous); }
+            } restoreSwitch;
+            RuntimeSwitches::Assign(RuntimeSwitch::NoShadowOverlayCache, !cached);
+            const auto readUnits = [&] {
+                output.Data()[0] = 0u;
+                output.Data()[1] = 0u;
+                const auto compiled = Compile(*device, LoadTwoCode, MakeUserData(left, right, output));
+                device->Dispatch(compiled, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(LoadTwoCode.data()));
+                device->WaitIdle();
+            };
+            readUnits();
+            const HostImport* blockImport = nullptr;
+            {
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                blockImport = HostImportFor(context, block.Address(), block.Bytes(), ImportRequester::Access);
+            }
+            Require(blockImport != nullptr && blockImport->address != 0, what + "the host import is unavailable");
+            Require(AgcDriver::GuestMemory::Watched(left, 2 * Unit), what + "the units are not write-watched after the import");
+            std::fill(block.Words() + leftWord, block.Words() + leftWord + Unit / 4u, InitialUnit1);
+            std::fill(block.Words() + rightWord, block.Words() + rightWord + Unit / 4u, InitialUnit2);
+            Require(AgcDriver::GuestMemory::CollectWritesUncached(left, 2 * Unit) != 0, what + "the units cannot collect writes");
+            if (refused) {
+#ifdef _WIN32
+                GuestArena::GuestArenaCompareWhenShared_nid_no_patch(static_cast<std::uintptr_t>(right), Unit);
+#endif
+                Require(AgcDriver::GuestMemory::CollectWritesUncached(right, Unit) == 0, what + "the right unit still collects writes");
+            }
+            ShadowFillRange(context, *blockImport, left, Unit, ShadowUnit1);
+            ShadowFillRange(context, *blockImport, right, Unit, ShadowUnit2);
+            const auto collect = [&] {
+                AgcDriver::GuestMemory::BumpCollectEpoch();
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                return CollectShadowBdaOverlays(context.device, block.Address(), block.Bytes(), false);
+            };
+            for (int pass = 0; !refused && pass < 2; ++pass) {
+                const auto before = collect();
+                Require(!before.empty() && before.front().begin == left && before.back().end == right + Unit, what + "the units were not both overlaid before the failure");
+            }
+            if (cpuWrite) block.Words()[leftWord] = BdaWrite1;
+            if (!refused) AgcDriver::GuestMemory::Unwatch(right, Unit);
+            Require(AgcDriver::GuestMemory::Watched(right, Unit) == refused, what + "the right unit has the wrong watch state");
+            Require(AgcDriver::GuestMemory::CollectWritesUncached(right, Unit) == 0, what + "the right unit still collects writes");
+            Require(AnyShadowedOverlaps(left, Unit) && AnyShadowedOverlaps(right, Unit), what + "a unit lost its shadow before the collect");
+            const auto after = collect();
+            SyncRecorder();
+            if (cpuWrite) {
+                Require(after.empty() && !AnyShadowedOverlaps(left, Unit), what + "the CPU-written unit kept its shadow");
+            } else {
+                Require(after.size() == 1 && after.front().begin == left && after.front().end == right, what + "the unaffected unit lost its overlay");
+                Require(AnyShadowedOverlaps(left, Unit), what + "the unaffected unit lost its shadow");
+            }
+            Require(!AnyShadowedOverlaps(right, Unit), what + "the unit that cannot be collected kept its shadow");
+            readUnits();
+            Require(output.Data()[0] == (cpuWrite ? BdaWrite1 : ShadowUnit1), what + "a BDA read of the left unit returned the wrong word");
+            if (refused) Require(output.Data()[1] == ShadowUnit2 && block.Words()[rightWord] == ShadowUnit2, what + "the GPU results of the refused unit were lost");
+        };
+        const auto shadowSlabBytes = static_cast<std::size_t>(SlabBoundary(*import, import->base) - (import->base & ~(Unit - 1u)));
+        for (const bool cached : {true, false}) {
+            for (const bool cpuWrite : {false, true}) {
+                {
+                    const GuestBlock block;
+                    checkFailedCollect(block, block.Address() + Unit, cached, false, cpuWrite);
+                }
+                {
+                    const GuestBlock block(shadowSlabBytes + 2 * Unit);
+                    const HostImport* blockImport = nullptr;
+                    {
+                        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                        blockImport = HostImportFor(context, block.Address(), block.Bytes(), ImportRequester::Access);
+                    }
+                    Require(blockImport != nullptr, "BDA shadow overlay failed collect: the cross-slab import is unavailable");
+                    checkFailedCollect(block, SlabBoundary(*blockImport, block.Address()) - Unit, cached, false, cpuWrite);
+                }
+#ifdef _WIN32
+                {
+                    const SharedBlock block(BlockBytes);
+                    checkFailedCollect(block, block.Address() + Unit, cached, true, cpuWrite);
+                }
+#endif
+            }
         }
 
         std::puts("BDA shadow overlay tests passed");
