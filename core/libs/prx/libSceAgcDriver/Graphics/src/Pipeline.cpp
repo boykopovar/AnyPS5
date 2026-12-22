@@ -378,11 +378,11 @@ bool ValidateSampleLocations(const Context& context, const State& state) {
 
 void ValidateMeshLimits(const Context& context, const ShaderRecompiler::MeshConfiguration& mesh, std::uint32_t invocations) {
     const auto& limits = context.meshLimits;
-    Require(invocations <= limits.maxMeshWorkGroupInvocations && invocations <= limits.maxMeshWorkGroupSize[0], "mesh workgroup of " + std::to_string(invocations) + " invocations exceeds device limits (" + std::to_string(limits.maxMeshWorkGroupInvocations) + " invocations, " + std::to_string(limits.maxMeshWorkGroupSize[0]) + " wide)");
-    Require(mesh.maxVertices <= limits.maxMeshOutputVertices, "mesh output vertices " + std::to_string(mesh.maxVertices) + " exceed the device limit " + std::to_string(limits.maxMeshOutputVertices));
-    Require(mesh.maxPrimitives <= limits.maxMeshOutputPrimitives, "mesh output primitives " + std::to_string(mesh.maxPrimitives) + " exceed the device limit " + std::to_string(limits.maxMeshOutputPrimitives));
+    if (invocations > limits.maxMeshWorkGroupInvocations || invocations > limits.maxMeshWorkGroupSize[0]) Require(false, "mesh workgroup of " + std::to_string(invocations) + " invocations exceeds device limits (" + std::to_string(limits.maxMeshWorkGroupInvocations) + " invocations, " + std::to_string(limits.maxMeshWorkGroupSize[0]) + " wide)");
+    if (mesh.maxVertices > limits.maxMeshOutputVertices) Require(false, "mesh output vertices " + std::to_string(mesh.maxVertices) + " exceed the device limit " + std::to_string(limits.maxMeshOutputVertices));
+    if (mesh.maxPrimitives > limits.maxMeshOutputPrimitives) Require(false, "mesh output primitives " + std::to_string(mesh.maxPrimitives) + " exceed the device limit " + std::to_string(limits.maxMeshOutputPrimitives));
     const auto sharedBytes = static_cast<std::uint64_t>(mesh.ldsSizeDwords) * 4;
-    Require(sharedBytes <= limits.maxMeshSharedMemorySize, "mesh LDS " + std::to_string(sharedBytes) + " bytes exceeds the device shared memory limit " + std::to_string(limits.maxMeshSharedMemorySize));
+    if (sharedBytes > limits.maxMeshSharedMemorySize) Require(false, "mesh LDS " + std::to_string(sharedBytes) + " bytes exceeds the device shared memory limit " + std::to_string(limits.maxMeshSharedMemorySize));
 }
 
 void ValidateLineWidth(const Context& context, float width) {
@@ -1347,6 +1347,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             _modules.clear();
             return;
         }
+        const PerformanceCounters::PipelineBuild building;
         if (prebuilding) {
             if (PipelineBuildStartLogging()) LogPipelineBuildStart("graphics prebuild libraries", shaders);
             static_cast<void>(LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, &optimized, true, _modules));
