@@ -21,7 +21,8 @@ namespace ShaderRecompiler {
 
 static_assert(PipelineSpecialization::ImageBase + ShaderInfo::MaxImages * PipelineSpecialization::ImageWords <= PipelineSpecialization::VertexBase);
 static_assert(PipelineSpecialization::MipCountBase + ShaderInfo::MaxImages <= PipelineSpecialization::StoreQuantizeBase);
-static_assert(PipelineSpecialization::CubeFaceLimitBase + ShaderInfo::MaxImages <= PipelineSpecialization::StoreQuantizeBase);
+static_assert(PipelineSpecialization::CubeFaceLimitBase + ShaderInfo::MaxImages <= PipelineSpecialization::MsaaArrayQueryBase);
+static_assert(PipelineSpecialization::MsaaArrayQueryBase + 4u * ShaderInfo::MaxImages <= PipelineSpecialization::StoreQuantizeBase);
 static_assert(PipelineSpecialization::StoreQuantizeBase + ShaderInfo::MaxImages * PipelineSpecialization::StoreQuantizeWords <= PipelineSpecialization::DescriptorIndexBase);
 static_assert(PipelineSpecialization::CompareBase + ShaderInfo::MaxImages * PipelineSpecialization::CompareWords <= PipelineSpecialization::FoldOffsetBase);
 static_assert(PipelineSpecialization::FoldOffsetBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::UnnormalizedBaseLevelBase);
@@ -49,6 +50,31 @@ namespace {
 
 [[noreturn]] void fail(const std::string& message) {
     throw std::runtime_error(message);
+}
+
+std::uint32_t bufferReadExtent(const BufferResource& buffer, std::uint32_t word3, const ResourceSnapshot& snapshot) {
+    if (!buffer.baseFormattedReads || !buffer.read || buffer.written || buffer.atomic || buffer.scalar || buffer.formattedReadMask == 0u) return 0u;
+    if (!buffer.baseReadZeroMasks.empty() && snapshot.nullRootReads != 0u) return 0u;
+    for (const auto& proof : buffer.baseReadZeroMasks) {
+        if (proof.slot >= snapshot.flattenedSrt.size() || (snapshot.flattenedSrt[proof.slot] & proof.mask) != 0u) return 0u;
+        if (std::ranges::any_of(snapshot.srtPoison, [&](const auto& poison) { return poison.slot == proof.slot; })) return 0u;
+    }
+    const auto format = (word3 >> 12u) & 0x7fu;
+    if (format == 0u || format > static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float)) return 0u;
+    const auto info = GetFormatInfo(static_cast<IrBufferFormat>(format));
+    if (info.packedBitfield || info.componentCount == 0u || info.componentCount > 4u) return 0u;
+    for (std::uint32_t component = 0; component < info.componentCount; ++component) {
+        if (info.componentBits[component] != 32u) return 0u;
+    }
+    std::uint32_t sources = 0u;
+    for (std::uint32_t output = 0; output < 4u; ++output) {
+        if ((buffer.formattedReadMask & (1u << output)) == 0u) continue;
+        const auto selector = (word3 >> (output * 3u)) & 7u;
+        if (selector <= 1u) continue;
+        if (selector < 4u) return 0u;
+        sources |= 1u << ResolveFormattedSource(info, selector).component;
+    }
+    return sources == (1u << info.componentCount) - 1u ? info.byteSize : 0u;
 }
 
 // Debug aid: APS5_TRACE_BUFFER_WRITTEN=1 prints, after every Populate, how many guest buffer
@@ -288,7 +314,7 @@ void RequireShaderMinLod(const ShaderInfo& info, const ResourceSnapshot& snapsho
         const auto& words = snapshot.samplers.at(pair.sampler).dwords;
         const bool unnormalized = (words[0] & ForceUnnormalizedBit) != 0u;
         const bool mipmapped = !unnormalized && ((words[2] >> 26u) & 3u) != 0u;
-        const auto maxLod = mipmapped ? (words[1] >> 12u) & 0xfffu : 0u;
+        const auto maxLod = mipmapped ? SamplerMaxLod(words[1]) : 0u;
         if (!unnormalized && maxLod == 0u) {
             if (((words[2] >> 20u) & 3u) != ((words[2] >> 22u) & 3u)) fail(prefix + " and " + name + ", which holds the LOD at 0, has different magnification and minification filters, between which the clamp moves the choice, which is not implemented");
             for (const auto& other : info.sampledPairs) {
@@ -460,6 +486,10 @@ bool BufferDescriptorPresent(const DescriptorValue& descriptor) {
     return descriptor.dwords[2] != 0u && (descriptor.dwords[0] != 0u || (descriptor.dwords[1] & 0xffffu) != 0u);
 }
 
+std::uint32_t BaseFormattedReadExtent(const BufferResource& buffer, std::uint32_t word3, const ResourceSnapshot& snapshot) {
+    return bufferReadExtent(buffer, word3, snapshot);
+}
+
 BufferFields BufferSpecializationFields(const DescriptorValue& descriptor) {
     if (!BufferDescriptorPresent(descriptor)) return {};
     const auto stride = (descriptor.dwords[1] >> 16u) & 0x3fffu;
@@ -490,7 +520,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
         if ((info.samplers[index].uses & SamplerUseGatherLod) != 0u && info.samplers[index].table == NoTable) {
             const auto& words = snapshot.samplers.at(index).dwords;
             const auto mipNone = ((words[2] >> 26u) & 3u) == 0u;
-            const auto state = (words[1] & 0xffffffu) | ((words[0] & 0x3fu) << 24u) | (mipNone ? 1u << 30u : 0u);
+            const auto state = SamplerMinLod(words[1]) | (SamplerMaxLod(words[1]) << 12u) | ((words[0] & 0x3fu) << 24u) | (mipNone ? 1u << 30u : 0u);
             const auto bias = static_cast<float>(static_cast<std::int32_t>(((words[2] & 0x3fffu) ^ 0x2000u) - 0x2000u)) / 256.0f;
             plan.specialization.push_back({PipelineSpecialization::GatherLodBase + index, state});
             plan.specialization.push_back({PipelineSpecialization::GatherLodBiasBase + index, std::bit_cast<std::uint32_t>(bias)});
@@ -576,6 +606,14 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
         const auto& modes = info.runtimeImageModes.at(index);
         if (std::ranges::any_of(modes, [](const ImageResource& mode) { return mode.conversionFormat == FmaskExpansion; })) plan.specialization.push_back({PipelineSpecialization::FmaskFormatBase + index, modes.at(imageModes[index]).conversionFormat == FmaskExpansion ? (snapshot.images.at(index).dwords[1] >> 20u) & 0x1ffu : 0u});
         if (std::ranges::any_of(modes, [](const ImageResource& mode) { return mode.packed && mode.written && mode.byElements != 0u; })) plan.specialization.push_back({PipelineSpecialization::PackedStoreSwizzleModeBase + index, (snapshot.images.at(index).dwords[3] >> 20u) & 0x1fu});
+        if (ResourceMaterializer::DescriptorOnlyMsaaArray(modes.at(imageModes[index]))) {
+            const auto& words = snapshot.images.at(index).dwords;
+            const auto id = PipelineSpecialization::MsaaArrayQueryBase + 4u * index;
+            plan.specialization.push_back({id, words[1] & 0xc0000000u});
+            plan.specialization.push_back({id + 1u, words[2] & 0x0fffcfffu});
+            plan.specialization.push_back({id + 2u, words[4] & 0x1fff1fffu});
+            plan.specialization.push_back({id + 3u, ResourceMaterializer::NullImageDescriptor(info.images[index], snapshot.images.at(index)) ? 1u : 0u});
+        }
         const auto first = PipelineSpecialization::ImageBase + index * PipelineSpecialization::ImageWords;
         plan.specialization.push_back({first, imageModes[index]});
         for (std::uint32_t component = 0; component < 4u; ++component) plan.specialization.push_back({first + 1u + component, (snapshot.images.at(index).dwords[3] >> (component * 3u)) & 7u});
@@ -661,7 +699,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
                 previous = resource;
                 {
                     const auto word = snapshot.images.at(resource).dwords[3];
-                    active = DescriptorBindingForImage(mode) == logical.kind && !mode.constantSwizzle && (image.mipMode != ImageMipMode::DynamicStorage || mip <= ((word >> 16u) & 0xfu) - ((word >> 12u) & 0xfu));
+                    active = DescriptorBindingForImage(mode) == logical.kind && !mode.constantSwizzle && !ResourceMaterializer::DescriptorOnlyMsaaArray(mode) && (image.mipMode != ImageMipMode::DynamicStorage || mip <= ((word >> 16u) & 0xfu) - ((word >> 12u) & 0xfu));
                 }
             } else if (samplerHeap) {
                 active = (samplerModes.at(resource) & (1u << (element & 1u))) != 0u;
@@ -690,6 +728,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
                 physical.bufferRead.push_back(buffer.read);
                 physical.bufferExtent.push_back(buffer.maxByteExtent);
                 physical.bufferReadBound.push_back(buffer.dynamicAccess || buffer.written || buffer.atomic ? 0u : buffer.staticReadExtent);
+                physical.bufferReadExtent.push_back(BaseFormattedReadExtent(buffer, BufferSpecializationFields(snapshot.buffers.at(resource)).word3, snapshot));
                 if (buffer.written || buffer.atomic) ++entry.writtenBuffers;
                 else ++entry.readOnlyBuffers;
             }
@@ -711,6 +750,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
                 physical.imageSamplers.push_back(0u);
                 physical.imageAtomic64.push_back(image.atomic64);
                 physical.imageOverwrites.push_back(image.overwrite);
+                physical.imageMips.push_back(element != 0 && compact.resources[element - 1] == resource ? physical.imageMips.back() + 1u : 0u);
             }
         } else if (physical.role == DescriptorRole::GuestSamplers) {
             for (std::uint32_t element = 0; element < compact.resources.size(); ++element) {
@@ -743,7 +783,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
         metadata.elementCount = 1u;
         if (imageModes[resource] > RuntimeAbi::ImageModeMask) fail("runtime image mode exceeds its metadata field");
         metadata.flags = imageModes[resource] << 1u | (registrationModules ? (compareStates[resource] & RuntimeAbi::CompareStateMask) << RuntimeAbi::CompareStateShift : 0u);
-        if (descriptor.dwords[0] == 0u && (descriptor.dwords[1] & 0xffu) == 0u) metadata.flags |= 1u;
+        if (ResourceMaterializer::NullImageDescriptor(info.images[resource], descriptor)) metadata.flags |= 1u;
         plan.imageMetadata.push_back({resource, layout.ImageMetadataDword() + resource * static_cast<std::uint32_t>(sizeof(metadata) / sizeof(std::uint32_t)), metadata});
     }
     if (layout.runtimeStateDwords != 0u) {

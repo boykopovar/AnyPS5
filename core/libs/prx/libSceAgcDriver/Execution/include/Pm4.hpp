@@ -55,6 +55,8 @@ struct DrawParameters {
         std::uint32_t startInstanceLocation;
         std::uint32_t drawIndexLocation;
         bool drawIndexEnabled;
+        std::uint32_t startIndexLocation;
+        bool startIndexEnabled;
         std::uint32_t indxOffset;
         bool indexLimitKnown = true;
         enum class Rule : std::uint8_t { InPlace, Constant };
@@ -65,6 +67,7 @@ struct DrawParameters {
         std::int32_t baseVertexSgpr = -1;
         std::int32_t startInstanceSgpr = -1;
         std::int32_t drawIndexSgpr = -1;
+        std::int32_t startIndexSgpr = -1;
         std::shared_ptr<const std::vector<DrawArguments>> capturedRecords {};
         // Bytes of the record range: (count - 1) * stride + recordBytes, or 0 for no records.
         std::uint64_t RangeBytes() const { return count == 0 ? 0 : static_cast<std::uint64_t>(count - 1) * stride + recordBytes; }
@@ -178,6 +181,7 @@ inline std::uint32_t CopyDataSource(std::span<const std::uint32_t> packet) { ret
 inline std::uint32_t CopyDataDestination(std::span<const std::uint32_t> packet) { return ((packet[1] >> 8u) & 0xfu) << 1u; }
 inline bool CopyDataImmediate(std::uint32_t source) { return source >= 10 && source != CopyDataGpuClockSource; }
 inline bool CopyDataToRegister(std::span<const std::uint32_t> packet) { return ((packet[1] >> 8u) & 0xfu) == 0; }
+inline bool WriteDataToRegister(std::span<const std::uint32_t> packet) { return packet.size() > 1 && ((packet[1] >> 8u) & 0xfu) == 0; }
 inline std::size_t CopyDataBytes(std::span<const std::uint32_t> packet) { return (packet[1] & 0x10000u) != 0 ? 8 : 4; }
 inline constexpr std::uint32_t RewindValid = 0x80000000u;
 inline constexpr std::uint32_t RewindOffloadEnable = 0x01000000u;

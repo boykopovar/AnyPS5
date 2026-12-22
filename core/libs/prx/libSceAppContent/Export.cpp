@@ -566,7 +566,16 @@ APS5_EXPORT("SWVxsi-ZBlw", sceAppContentUnknown_SWVxsi_ZBlw);
 int APS5_VABI sceAppContentUnknown_SWVxsi_ZBlw(const void* mdid, bool* matches) {
     if (!initialized.load()) return SCE_APP_CONTENT_ERROR_NOT_INITIALIZED;
     if (mdid == nullptr || matches == nullptr) return SCE_APP_CONTENT_ERROR_PARAMETER;
-    NotImplemented_nid_no_patch("sceAppContentUnknown_SWVxsi_ZBlw query to the SceAppContent service");
+    std::uint8_t localMdid[16]{};
+    const int savedErrno = errno;
+    const bool input = GuestCopyIn_nid_no_patch(localMdid, mdid, sizeof(localMdid));
+    errno = savedErrno;
+    if (!input) return SCE_APP_CONTENT_ERROR_PARAMETER;
+    const bool match = true;
+    const bool output = GuestCopyOut_nid_no_patch(matches, &match, sizeof(match));
+    errno = savedErrno;
+    if (!output) return SCE_APP_CONTENT_ERROR_PARAMETER;
+    return 0;
 }
 
 int APS5_VABI sceAppContentGetAddcontInfoByEntitlementId(const char* entitlementId, AppContentAddcontInfo* info) {

@@ -909,6 +909,55 @@ int main() {
     Require(sceAudioPropagationSystemUnregisterMaterial(lateMaterial) == 0, "orphaned material unregister is not a no-op");
     RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceDestroy(system, lateSource); }, "orphan destroyed twice");
     RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSystemDestroy(system); }, "destroy twice");
+    {
+        auto forgedMemory = Memory();
+        Require(sceAudioPropagationSystemQueryMemory(&options, &forgedMemory) == 0, "forged system memory query failed");
+        std::vector<std::uint64_t> forgedStorage((forgedMemory.size_cpu_mem + 7) / 8);
+        auto* forgedArena = reinterpret_cast<std::uint8_t*>(forgedStorage.data());
+        forgedMemory.p_cpu_mem = forgedArena;
+        AudioPropagationHandle forgedSystem = 0;
+        Require(sceAudioPropagationSystemCreate(&options, &forgedMemory, &forgedSystem) == 0, "forged system create failed");
+        AudioPropagation::SystemInfo forgedInfo{};
+        Require(sceAudioPropagationSystemQueryInfo(forgedSystem, &forgedInfo, sizeof(forgedInfo)) == 0 && forgedInfo.index == 0, "forged system slot index");
+        *reinterpret_cast<std::uint32_t*>(forgedArena + 24) = 0xFFFFFFFFu;
+        Require(sceAudioPropagationSystemDestroy(forgedSystem) == 0, "destroy with a guest-forged slot index");
+        AudioPropagationHandle reusedForged = 0;
+        Require(sceAudioPropagationSystemCreate(&options, &forgedMemory, &reusedForged) == 0, "create after a guest-forged destroy");
+        Require(sceAudioPropagationSystemQueryInfo(reusedForged, &forgedInfo, sizeof(forgedInfo)) == 0 && forgedInfo.index == 0, "guest-forged destroy released the slot");
+        Require(sceAudioPropagationSystemDestroy(reusedForged) == 0, "destroy of the recreated forged system");
+    }
+
+    {
+        std::array<std::vector<std::uint64_t>, 2> slotStorage;
+        std::array<AudioPropagationHandle, 2> slotSystems{};
+        std::array<std::uint8_t*, 2> slotArenas{};
+        for (std::size_t slot = 0; slot < slotStorage.size(); ++slot) {
+            auto slotMemory = Memory();
+            Require(sceAudioPropagationSystemQueryMemory(&options, &slotMemory) == 0, "slot memory query failed");
+            slotStorage[slot].assign((slotMemory.size_cpu_mem + 7) / 8, 0);
+            slotArenas[slot] = reinterpret_cast<std::uint8_t*>(slotStorage[slot].data());
+            slotMemory.p_cpu_mem = slotArenas[slot];
+            Require(sceAudioPropagationSystemCreate(&options, &slotMemory, &slotSystems[slot]) == 0, "slot system create failed");
+            AudioPropagation::SystemInfo slotInfo{};
+            Require(sceAudioPropagationSystemQueryInfo(slotSystems[slot], &slotInfo, sizeof(slotInfo)) == 0 && slotInfo.index == slot, "slot allocation order");
+        }
+        *reinterpret_cast<std::uint32_t*>(slotArenas[0] + 24) = 1u;
+        Require(sceAudioPropagationSystemDestroy(slotSystems[0]) == 0, "destroy with an in-range forged slot index");
+        std::array<std::vector<std::uint64_t>, 2> reuseStorage;
+        std::array<AudioPropagationHandle, 2> reuseSystems{};
+        for (std::size_t reuse = 0; reuse < reuseStorage.size(); ++reuse) {
+            auto reuseMemory = Memory();
+            Require(sceAudioPropagationSystemQueryMemory(&options, &reuseMemory) == 0, "reuse memory query failed");
+            reuseStorage[reuse].assign((reuseMemory.size_cpu_mem + 7) / 8, 0);
+            reuseMemory.p_cpu_mem = reinterpret_cast<std::uint8_t*>(reuseStorage[reuse].data());
+            Require(sceAudioPropagationSystemCreate(&options, &reuseMemory, &reuseSystems[reuse]) == 0, "reuse system create failed");
+            AudioPropagation::SystemInfo reuseInfo{};
+            Require(sceAudioPropagationSystemQueryInfo(reuseSystems[reuse], &reuseInfo, sizeof(reuseInfo)) == 0 && reuseInfo.index == reuse * 2u, "a forged in-range destroy cleared another system's slot");
+        }
+        Require(sceAudioPropagationSystemDestroy(slotSystems[1]) == 0, "slot system destroy failed");
+        Require(sceAudioPropagationSystemDestroy(reuseSystems[0]) == 0 && sceAudioPropagationSystemDestroy(reuseSystems[1]) == 0, "reuse system destroy failed");
+    }
+
     Require(sceAudioPropagationSystemCreate(&options, &memory, &system) == 0, "memory reuse after destroy failed");
     Require(sceAudioPropagationSystemQueryInfo(system, &systemInfo, sizeof(systemInfo)) == 0 && systemInfo.index == 0, "system slot was not reused");
     AudioPropagationHandle reusedSource = 0, reusedRoom = 0;
