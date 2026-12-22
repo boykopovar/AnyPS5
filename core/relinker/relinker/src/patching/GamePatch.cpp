@@ -183,6 +183,7 @@ RawValue ParseValue(const std::string_view text, const std::size_t line, const s
     if (text == "true" || text == "false") FailLine(line, "booleans are not supported", whole);
     if (text == "inf" || text == "nan" || text.front() == '+') FailLine(line, "unsupported value", whole);
     value.Number = ParseInteger(text, line, whole);
+    value.Text = std::string(text);
     return value;
 }
 
@@ -603,7 +604,10 @@ void CheckOverlaps(const std::string& target, const std::vector<PatchedRange>& p
         for (std::size_t position = 0; position + 24 <= table.size(); position += 24) {
             std::uint64_t relocation = 0;
             for (unsigned byte = 0; byte < 8; ++byte) relocation |= static_cast<std::uint64_t>(table[position + byte]) << (8 * byte);
-            if (Overlaps(range.VirtualAddress, range.Length, relocation, 8))
+            std::uint32_t type = 0;
+            for (unsigned byte = 0; byte < 4; ++byte) type |= static_cast<std::uint32_t>(table[position + 8 + byte]) << (8 * byte);
+            const std::uint64_t extent = type == Elfpatcher::R_X86_64_TLSDESC ? 16 : 8;
+            if (Overlaps(range.VirtualAddress, range.Length, relocation, extent))
                 throw Domain::RelinkerException("patch " + target + " va=" + HexValue(range.VirtualAddress) + " off=" + HexValue(range.Offset) + " overlaps " + name + " relocation target at va=" + HexValue(relocation), range.Offset);
         }
     };

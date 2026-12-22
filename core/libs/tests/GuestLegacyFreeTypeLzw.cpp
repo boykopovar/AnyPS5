@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
+#include <stdexcept>
 
 namespace {
 
@@ -34,6 +36,15 @@ void APS5_VABI Release(FreeType::GuestMemoryRec* memory, void* block) {
 
 void* APS5_VABI Reallocate(FreeType::GuestMemoryRec*, std::int64_t, std::int64_t size, void* block) {
     return std::realloc(block, static_cast<std::size_t>(size));
+}
+
+bool OpenFaults(LegacyFreeType::GuestStreamRec* stream, LegacyFreeType::GuestStreamRec* source) {
+    try {
+        FT_Stream_OpenLZW_nid_postfix(stream, source);
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    }
+    return false;
 }
 
 }
@@ -83,6 +94,31 @@ int main() {
     corruptOutput = untouched;
     Require(FT_Stream_OpenLZW_nid_postfix(&corruptOutput, &corruptSource) == InvalidFileFormat);
     Require(std::memcmp(&corruptOutput, &untouched, sizeof(untouched)) == 0 && corruptSource.pos == 2);
+
+    for (FreeType::GuestMemoryRec* faulting : {static_cast<FreeType::GuestMemoryRec*>(nullptr), reinterpret_cast<FreeType::GuestMemoryRec*>(std::uintptr_t{0x10})}) {
+        LegacyFreeType::GuestStreamRec validSource{};
+        validSource.base = compressed.data();
+        validSource.size = compressed.size();
+        validSource.memory = faulting;
+        corruptOutput = untouched;
+        Require(OpenFaults(&corruptOutput, &validSource));
+        Require(std::memcmp(&corruptOutput, &untouched, sizeof(untouched)) == 0);
+    }
+    Counter noFreeCounter;
+    FreeType::GuestMemoryRec noFree{&noFreeCounter, Allocate, nullptr, Reallocate};
+    LegacyFreeType::GuestStreamRec noFreeSource{};
+    noFreeSource.base = compressed.data();
+    noFreeSource.size = compressed.size();
+    noFreeSource.memory = &noFree;
+    LegacyFreeType::GuestStreamRec noFreeOutput{};
+    Require(FT_Stream_OpenLZW_nid_postfix(&noFreeOutput, &noFreeSource) == 0);
+    bool closeFaulted = false;
+    try {
+        noFreeOutput.close(&noFreeOutput);
+    } catch (const std::runtime_error& error) {
+        closeFaulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    }
+    Require(closeFaulted && noFreeCounter.allocations > 0 && noFreeCounter.frees == 0);
 
     Counter aliasCounter;
     FreeType::GuestMemoryRec aliasMemory{&aliasCounter, Allocate, Release, Reallocate};
