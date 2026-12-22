@@ -43,6 +43,7 @@ constexpr std::array<VkDynamicState, 15> dynamicStates{
 using Key = std::vector<std::byte>;
 
 struct DeviceLibraries {
+    std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
     PFN_vkDestroyPipeline destroyPipeline = nullptr;
     PFN_vkDestroyPipelineLayout destroyLayout = nullptr;
     PFN_vkDestroyShaderModule destroyModule = nullptr;
@@ -356,8 +357,8 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
         const auto cacheSynchronization = context.pipelineCacheSynchronization;
         const auto libraryLayout = fullLayout;
         const auto relinkBytes = shaderBytes.preRasterization + shaderBytes.fragment;
-        std::function<void()> relink = [slot, createPipelines, cache, cacheSynchronization, libraryLayout, libraries, sampleCounts, attachmentSamples, relinkBytes, compileMemory = context.compileMemory, &store, devicePointer = &device] {
-            if (slot->released.load()) return;
+        std::function<void()> relink = [slot, createPipelines, cache, cacheSynchronization, libraryLayout, libraries, sampleCounts, attachmentSamples, relinkBytes, compileMemory = context.compileMemory, &store, devicePointer = &device, deviceAlive = device.alive] {
+            if (slot->released.load() || !deviceAlive->load(std::memory_order_acquire)) return;
             const CompileMemory::Background admission(PipelineCompileMemory(compileMemory), relinkBytes, slot->stop.get_token());
             if (!admission.Admitted() || slot->released.load()) return;
             auto linkedSamples = sampleCounts ? attachmentSamples(*sampleCounts) : VkAttachmentSampleCountInfoNV{};
@@ -422,6 +423,7 @@ void ClearPipelineLibraries(VkDevice device) {
     const auto found = store.devices.find(device);
     if (found == store.devices.end()) return;
     auto& libraries = found->second;
+    libraries.alive->store(false, std::memory_order_release);
     for (auto& part : libraries.parts) {
         for (const auto& [key, handle] : part) libraries.destroyPipeline(device, handle, nullptr);
     }

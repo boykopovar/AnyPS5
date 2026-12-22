@@ -1739,14 +1739,17 @@ int APS5_VABI stat_nid_postfix(const char* path, FileStat* sb) {
 }
 
 int APS5_VABI lstat_nid_postfix(const char* path, FileStat* sb) {
+    const int savedErrno = *__error_nid_postfix();
     std::string copy;
     if (const int error = PathError(path, copy)) return PosixFailure(error);
     path = copy.c_str();
     std::filesystem::path native;
-    if (const int error = ResolvePathError_nid_no_patch(path, native, true)) return PosixFailure(error);
+    if (const int error = ResolvePathError_nid_no_patch(path, native, true, true)) return PosixFailure(error);
     FileStat result{};
-    if (!File::FillLinkStat(native, &result)) return PosixResult(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno));
+    if (!File::FillArchivedStat(native, &result) && !File::FillLinkStat(native, &result))
+        return PosixResult(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno));
     if (!GuestCopyOut_nid_no_patch(sb, &result, sizeof(result))) return PosixFailure(GUEST_EFAULT);
+    *__error_nid_postfix() = savedErrno;
     return 0;
 }
 
