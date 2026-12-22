@@ -100,7 +100,7 @@ std::array<std::uint32_t, 4> RawDescriptor(const void* data, std::uint32_t bytes
 bool AtomicElectionIncludesCandidate(std::span<const std::uint32_t> words) {
     using Binary = std::array<std::uint32_t, 3>;
     std::vector<std::uint32_t> ballotPredicates;
-    std::vector<std::uint32_t> shuffles;
+    std::vector<std::uint32_t> broadcasts;
     std::vector<Binary> comparisons;
     std::vector<Binary> conjunctions;
     Require(words.size() >= 5u, "smem atomic election: the SPIR-V header is missing");
@@ -109,7 +109,8 @@ bool AtomicElectionIncludesCandidate(std::span<const std::uint32_t> words) {
         Require(count != 0u && count <= words.size() - offset, "smem atomic election: a SPIR-V instruction is truncated");
         const auto opcode = static_cast<spv::Op>(words[offset] & 0xffffu);
         if (count == 5u && opcode == spv::OpGroupNonUniformBallot) ballotPredicates.push_back(words[offset + 4u]);
-        if (count == 6u && opcode == spv::OpGroupNonUniformShuffle) shuffles.push_back(words[offset + 2u]);
+        if (count == 6u && opcode == spv::OpGroupNonUniformShuffle) broadcasts.push_back(words[offset + 2u]);
+        if ((count == 6u || count == 7u) && opcode == spv::OpGroupNonUniformIAdd) broadcasts.push_back(words[offset + 2u]);
         if (count == 5u && (opcode == spv::OpIEqual || opcode == spv::OpLogicalAnd)) {
             const Binary instruction{words[offset + 2u], words[offset + 3u], words[offset + 4u]};
             (opcode == spv::OpIEqual ? comparisons : conjunctions).push_back(instruction);
@@ -121,7 +122,7 @@ bool AtomicElectionIncludesCandidate(std::span<const std::uint32_t> words) {
     };
     std::vector<std::uint32_t> elections;
     for (const auto& comparison : comparisons) {
-        if (contains(shuffles, comparison[1]) || contains(shuffles, comparison[2])) elections.push_back(comparison[0]);
+        if (contains(broadcasts, comparison[1]) || contains(broadcasts, comparison[2])) elections.push_back(comparison[0]);
     }
     Require(!ballotPredicates.empty() && !elections.empty(), "smem atomic election: cannot identify the candidate ballot and lane comparison");
     for (const auto& conjunction : conjunctions) {
