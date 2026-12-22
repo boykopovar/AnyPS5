@@ -21,6 +21,7 @@
 #include "Utf8.hpp"
 #include "Numeric.hpp"
 #include "Set.hpp"
+#include "BytesTrieObject.hpp"
 #include "UnicodeSetObject.hpp"
 #include "HashTable.hpp"
 #include "Version.hpp"
