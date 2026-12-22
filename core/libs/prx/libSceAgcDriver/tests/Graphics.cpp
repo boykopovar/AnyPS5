@@ -3866,6 +3866,40 @@ void DepthBoundsBiasTests() {
     };
     Require(polygonMode(0x8u) == VK_POLYGON_MODE_POINT, "POLY_MODE with point fronts and backs did not decode to the point polygon mode");
     Require(polygonMode(0x128u) == VK_POLYGON_MODE_LINE, "POLY_MODE with line fronts and backs did not decode to the line polygon mode");
+    queue.context[0x000] = 1u;
+    for (const auto mode : {0x0100192cu, 0x00001a48u}) {
+        queue.context[0x205] = mode;
+        state = AgcDriver::Graphics::DecodeState(queue);
+        Require(!state.depthBias && !state.depthBiasPerFace, "a depth clear retained a face split");
+    }
+    queue.context[0x000] = 0u;
+    Require(AgcDriver::Graphics::DecodeState(queue).depthBiasPerFace, "a depth clear suppressed per-face bias on the next filled draw");
+    expectFailure([&] { polygonMode(0x0100192cu); }, "per-face depth bias in line polygon mode");
+    Require(polygonMode(0x192au) == VK_POLYGON_MODE_LINE, "a culled back face forced a wireframe split");
+    for (const auto mode : {0x928u, 0x1128u}) {
+        auto zeroBias = queue;
+        zeroBias.context[0x205] = mode;
+        const auto scale = mode == 0x928u ? 0x2e0u : 0x2e2u;
+        zeroBias.context[scale] = bits(-0.0f);
+        zeroBias.context[scale + 1u] = 0u;
+        state = AgcDriver::Graphics::DecodeState(zeroBias);
+        Require(!state.depthBiasPerFace && state.depthBiasSlope == 0.0f && state.depthBiasConstant == 0.0f, "a disabled face forced a split against zero wireframe bias");
+        for (const auto offset : {scale, scale + 1u}) {
+            zeroBias.context[offset] = bits(1.0f);
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(zeroBias); }, "per-face depth bias in line polygon mode");
+            zeroBias.context[offset] = 0u;
+        }
+    }
+    auto wireframe = queue;
+    wireframe.context[0x2e2] = bits(32.0f);
+    wireframe.context[0x2e3] = bits(4.0f);
+    for (const auto mode : {0x0100192cu, 0x0100392cu}) {
+        wireframe.context[0x205] = mode;
+        state = AgcDriver::Graphics::DecodeState(wireframe);
+        Require(state.polygonMode == VK_POLYGON_MODE_LINE && state.lineWidth == 1.0f && state.frontFace == VK_FRONT_FACE_CLOCKWISE, "biased wireframe changed polygon mode, width or winding");
+        Require(state.depthBias && !state.depthBiasPerFace && state.depthBiasSlope == 2.0f && state.depthBiasConstant == 4.0f, "wireframe lost the shared depth bias");
+    }
+    expectFailure([&] { polygonMode(0x2128u); }, "depth bias or nonstandard rasterization");
     Require(polygonMode(0x248u) == VK_POLYGON_MODE_FILL, "POLY_MODE with filled fronts and backs did not decode to the fill polygon mode");
     Require(polygonMode(0x20u) == VK_POLYGON_MODE_FILL, "polygon types without POLY_MODE did not keep the triangles filled");
     Require(polygonMode(0x4au) == VK_POLYGON_MODE_FILL, "the point type of culled back faces changed the filled front faces");
