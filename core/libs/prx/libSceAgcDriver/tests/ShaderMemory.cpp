@@ -7394,21 +7394,22 @@ void verifyImageTableKeyBounds() {
     }
     {
         FillTableSrt(guest, heap.data(), 32u, 128u);
-        const auto bareShiftPlan = GetResourcePlan(TableRequest(wholeWith({0x7e007500u, 0x34000081u}), userData));
-        const auto bareShiftColumn = columnOf(*bareShiftPlan);
-        require(bareShiftColumn.maxKey == 62u && Abi::KeyRecords(bareShiftColumn.maxKey, bareShiftColumn.stride) == 63u, "image table key bounds: bare FindILsb32 shifted left by 1 must stay bounded to 62");
-        const auto clampedShiftPlan = GetResourcePlan(TableRequest(wholeWith({0x7e007500u, 0x34000081u, 0x260000ffu, 95u}), userData));
-        const auto clampedShiftColumn = columnOf(*clampedShiftPlan);
-        require(clampedShiftColumn.maxKey == 95u && Abi::KeyRecords(clampedShiftColumn.maxKey, clampedShiftColumn.stride) == 96u, "image table key bounds: clamping FindILsb32 << 1 by 95 must keep key 95 reachable");
-        const auto shiftedAddPlan = GetResourcePlan(TableRequest(wholeWith({0x7e007500u, 0x34000081u, 0x4a000081u, 0x260000ffu, 95u}), userData));
-        const auto shiftedAddColumn = columnOf(*shiftedAddPlan);
-        require(shiftedAddColumn.maxKey == 95u && Abi::KeyRecords(shiftedAddColumn.maxKey, shiftedAddColumn.stride) == 96u, "image table key bounds: clamping (FindILsb32 << 1) + 1 by 95 must keep key 95 reachable");
-        const auto sumClampedPlan = GetResourcePlan(TableRequest(wholeWith({0x7e007500u, 0x7e027501u, 0x4a000101u, 0x260000ffu, 95u}), userData));
-        const auto sumClampedColumn = columnOf(*sumClampedPlan);
-        require(sumClampedColumn.maxKey == 95u && Abi::KeyRecords(sumClampedColumn.maxKey, sumClampedColumn.stride) == 96u, "image table key bounds: clamping FindILsb32 + FindILsb32 by 95 must keep key 95 reachable");
-        const auto addOneClampedPlan = GetResourcePlan(TableRequest(wholeWith({0x7e007500u, 0x4a000081u, 0x260000c0u}), userData));
-        const auto addOneClampedColumn = columnOf(*addOneClampedPlan);
-        require(addOneClampedColumn.maxKey == 32u && Abi::KeyRecords(addOneClampedColumn.maxKey, addOneClampedColumn.stride) == 33u, "image table key bounds: clamping FindILsb32 + 1 by 64 must stay bounded to 32");
+        const auto checkCaptured = [&](const std::vector<std::uint32_t>& code, std::uint32_t maxKey, const char* boundMessage, const char* captureMessage, const char* coveredMessage) {
+            const auto request = TableRequest(code, userData);
+            const auto plan = GetResourcePlan(request);
+            const auto column = columnOf(*plan);
+            const auto count = maxKey + 1u;
+            require(column.maxKey == maxKey && Abi::KeyRecords(column.maxKey, column.stride) == count, boundMessage);
+            const auto compiled = CompileTable(request);
+            const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+            require(snapshot.keys == count && snapshot.records == count && !snapshot.outside && snapshot.codes.size() == count && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t entry) { return (entry & Abi::PoisonFlag) != 0u; }), captureMessage);
+            require(TableCovered(compiled.regions, heap[maxKey].data(), sizeof(heap[maxKey])), coveredMessage);
+        };
+        checkCaptured(wholeWith({0x7e007500u, 0x34000081u}), 62u, "image table key bounds: bare FindILsb32 shifted left by 1 must stay bounded to 62", "image table key bounds: bare FindILsb32 shifted left by 1 did not capture 63 keys", "image table key bounds: bare FindILsb32 shifted left by 1 key 62 record was not captured");
+        checkCaptured(wholeWith({0x7e007500u, 0x34000081u, 0x260000ffu, 95u}), 95u, "image table key bounds: clamping FindILsb32 << 1 by 95 must keep key 95 reachable", "image table key bounds: clamping FindILsb32 << 1 by 95 did not capture key 95", "image table key bounds: clamped FindILsb32 << 1 key 95 record was not captured");
+        checkCaptured(wholeWith({0x7e007500u, 0x34000081u, 0x4a000081u, 0x260000ffu, 95u}), 95u, "image table key bounds: clamping (FindILsb32 << 1) + 1 by 95 must keep key 95 reachable", "image table key bounds: clamping (FindILsb32 << 1) + 1 by 95 did not capture key 95", "image table key bounds: clamped (FindILsb32 << 1) + 1 key 95 record was not captured");
+        checkCaptured(wholeWith({0x7e007500u, 0x7e027501u, 0x4a000101u, 0x260000ffu, 95u}), 95u, "image table key bounds: clamping FindILsb32 + FindILsb32 by 95 must keep key 95 reachable", "image table key bounds: clamping FindILsb32 + FindILsb32 by 95 did not capture key 95", "image table key bounds: clamped FindILsb32 + FindILsb32 key 95 record was not captured");
+        checkCaptured(wholeWith({0x7e007500u, 0x4a000081u, 0x260000c0u}), 32u, "image table key bounds: clamping FindILsb32 + 1 by 64 must stay bounded to 32", "image table key bounds: clamping FindILsb32 + 1 by 64 did not capture 33 keys", "image table key bounds: clamped FindILsb32 + 1 key 32 record was not captured");
     }
 }
 
