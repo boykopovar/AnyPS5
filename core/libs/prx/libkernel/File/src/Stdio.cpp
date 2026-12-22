@@ -440,7 +440,8 @@ static std::int64_t NativePositionedTransfer(int descriptor, void* buf, std::siz
         throw std::runtime_error("NativePositioned: cannot restore the file offset");
     }
     if (error != ERROR_SUCCESS && done == 0) {
-        if (!write && error == ERROR_HANDLE_EOF) return 0;
+        const bool pastLimit = error == ERROR_INVALID_PARAMETER && nbytes > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max() - offset);
+        if (!write && (error == ERROR_HANDLE_EOF || pastLimit)) return 0;
         errno = write ? NativeWriteErrno(error) : error == ERROR_ACCESS_DENIED ? EBADF : EIO;
         return -1;
     }
