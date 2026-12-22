@@ -5584,7 +5584,7 @@ std::string VulkanDevice::DeviceName() const {
 }
 
 std::uint64_t VulkanDevice::PipelineJournalFingerprint() const {
-    return Graphics::PipelineJournalDeviceFingerprint(state->properties);
+    return Graphics::PipelineJournalDeviceFingerprint(state->properties, Target());
 }
 
 std::string VulkanDevice::DriverInfo() const {
