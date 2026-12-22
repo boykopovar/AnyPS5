@@ -623,6 +623,8 @@ int main() {
     efTimeout = 0;
     pattern = 0xdeadbeef;
     Require(sceKernelWaitEventFlag(ef, 0x04, EVF_WAITMODE_AND, &pattern, &efTimeout) == SCE_OK && pattern == 0x05 && efTimeout == 0);
+    pattern = 0xdeadbeef;
+    Require(sceKernelWaitEventFlag(ef, 0x06, EVF_WAITMODE_OR, &pattern, &efTimeout) == SCE_OK && pattern == 0x05 && efTimeout == 0);
     efTimeout = 0;
     pattern = 0xdeadbeef;
     Require(sceKernelWaitEventFlag(ef, 0x08, EVF_WAITMODE_OR, &pattern, &efTimeout) == SCE_KERNEL_ERROR_ETIMEDOUT && pattern == 0x05 && efTimeout == 0);

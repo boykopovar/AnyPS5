@@ -268,6 +268,7 @@ int APS5_VABI sceLibcInternalUnknown6_117_13xzrgS8N4o_nid_no_patch() {
 APS5_EXPORT("13xzrgS8N4o", sceLibcInternalUnknown6_117_13xzrgS8N4o_nid_no_patch);
 
 void APS5_VABI _ZNSt8numpunctIcED2Ev_nid_postfix(GuestLocale::NumpunctFacet* self) {
+    if (self == nullptr) GuestFault_nid_no_patch(__func__);
     NumpunctDestroy_nid_no_patch(self);
 }
 
