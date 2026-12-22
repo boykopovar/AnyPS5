@@ -491,7 +491,10 @@ int APS5_VABI sceFontSupportSystemFonts(FontLibrary library) {
 
 int APS5_VABI sceFontSetFontsOpenMode(FontLibrary library, std::uint32_t openMode) {
     auto* lib = static_cast<FontLibNative*>(library);
-    if (!lib || lib->magic != LIBRARY_MAGIC) return SCE_FONT_ERROR_INVALID_LIBRARY;
+    if (!lib) return SCE_FONT_ERROR_INVALID_LIBRARY;
+    std::uint16_t magic = 0;
+    if (!CopyInGuest(magic, &lib->magic)) GuestFault_nid_no_patch(__func__);
+    if (magic != LIBRARY_MAGIC) return SCE_FONT_ERROR_INVALID_LIBRARY;
     if (openMode > 2) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return SCE_FONT_OK;
 }

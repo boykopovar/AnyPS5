@@ -301,6 +301,8 @@ int main(int argc, char** argv) {
     Require(sceFontRendererGetOutlineBufferSize(renderer, &size) == SCE_FONT_OK && size == 0x4000);
     std::uint32_t subPixelCount = 1;
     Require(sceFontGetPixelResolution(library, &subPixelCount) == SCE_FONT_OK && subPixelCount == 64);
+    Require(Faults([] { sceFontSetFontsOpenMode(reinterpret_cast<FontLibrary>(0x1234), 5); }));
+    Require(Faults([] { sceFontSetFontsOpenMode(reinterpret_cast<FontLibrary>(0x1234), 0); }));
 
     auto* const unmappedAttribute = reinterpret_cast<std::int32_t*>(0x10);
     Require(sceFontSupportExternalFonts(library, 1, 0x52) == SCE_FONT_OK);
