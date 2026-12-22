@@ -22,6 +22,7 @@
 #include "ShaderDiskCache.hpp"
 #include "../NarrowConstantStoreFixture.hpp"
 #include "BindlessImageAbi.hpp"
+#include "CacheKey.hpp"
 #include "Recompiler.hpp"
 #include "ShaderDiskCache.hpp"
 #include "Optimization/ResourceProgram.hpp"
@@ -482,12 +483,17 @@ void BackgroundCreateFallback(AgcDriver::VulkanDevice& device) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     Require(backgroundCreateEntered.load(std::memory_order_acquire), "the background pipeline did not reach creation");
+    const auto inFlight = device.ComputeBuildsInFlight();
+    Require(inFlight.size() == 1, "the device listed " + std::to_string(inFlight.size()) + " compute pipeline builds in flight instead of the blocked one");
+    Require(inFlight[0].words == shader.spirv.size() && inFlight[0].program == address && inFlight[0].ahead && inFlight[0].started <= std::chrono::steady_clock::now(),
+            "the compute pipeline build in flight does not name the blocked build's SPIR-V size, program and origin");
     device.Dispatch(shader, 1, 1, 1, {}, address);
     device.WaitIdle();
     Require(prebuild.get(), "the background pipeline did not report the injected failure");
     ExpectConstantStore(output, "the dispatch after the background create failed");
     const auto after = VulkanDevice::ComputePipelineCounts();
     Require(after.joined == before.joined + 1 && after.backgroundFallbacks == before.backgroundFallbacks + 1 && after.created == before.created + 1 && after.ahead == before.ahead, "the dispatch did not join the background build and create exactly one foreground pipeline");
+    Require(device.ComputeBuildsInFlight().empty(), "a compute pipeline build was still listed in flight after the dispatch created its pipeline");
 }
 
 void KeepVulkanDriversLoaded() {
@@ -2128,6 +2134,13 @@ int main(int argc, char** argv) {
                 Require(PipelineInputTargetFields(restored.decoded.request.target) == input.target &&
                         PipelineInputContextFields(restored.decoded.request.context) == input.context && !restored.decoded.request.useCache,
                         "retranslation did not restore the request fields or disable the shader disk cache");
+                auto onDevice = restored.decoded.request;
+                onDevice.target = device->Target();
+                std::vector<std::uint64_t> restoredKey;
+                std::vector<std::uint64_t> deviceKey;
+                ShaderRecompiler::RecompileCacheKey::Build(restored.decoded.request, restoredKey);
+                ShaderRecompiler::RecompileCacheKey::Build(onDevice, deviceKey);
+                Require(restoredKey == deviceKey, "the restored request lost a target field that selects its translation");
                 const auto translated = AgcDriver::Tools::RetranslatePrepared(restored.decoded.request, input.imageViews);
                 Require(DescribedPipelineIdentity(translated) == input.output, "the restored request did not translate to the recorded compute identity");
                 Require(input.switches == CurrentPipelineInputSwitches(), "the recorded translation switches differ from the recording process");
