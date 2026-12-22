@@ -1466,8 +1466,7 @@ void SettleHeld(PassedGroups& held, PassedGroups& copies, bool closeOnExec) {
 }
 int LedgerSend(Socket& socket, const char* data, int length, int hostFlags, int guestFlags, PassedGroups* rights = nullptr) {
     if (!Ledgered(socket)) return ::send(socket.value, data, length, hostFlags);
-    const bool passing = rights != nullptr && !rights->empty();
-    const auto peer = passing ? socket.peer.lock() : nullptr;
+    std::shared_ptr<Socket> peer;
     std::unique_lock order(socket.sendOrder, std::defer_lock);
     if ((guestFlags & GuestDontWait) == 0) {
         order.lock();
@@ -1475,7 +1474,9 @@ int LedgerSend(Socket& socket, const char* data, int length, int hostFlags, int 
         WSASetLastError(WSAEWOULDBLOCK);
         return -1;
     }
+    const bool passing = rights != nullptr && !rights->empty();
     if (passing) {
+        peer = socket.peer.lock();
         if (!peer) {
             WSASetLastError(WSAESHUTDOWN);
             return -1;

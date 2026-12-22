@@ -498,6 +498,37 @@ static void CheckStreamClosedWithUnreadData() {
     Require(EndsAfter(pair[0], "reply"));
     Require(close_nid_postfix(pair[0]) == 0);
 
+    Require(socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
+    done = false;
+    refused = false;
+    std::thread filler([&] {
+        std::int64_t written = 0;
+        do written = send_nid_postfix(pair[0], block.data(), block.size(), NoSignal);
+        while (written > 0);
+        refused = FailsWith(written, 32);
+        done = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::atomic<bool> passed{false};
+    bool passRefused = false;
+    std::thread passer([&] {
+        std::uint32_t control[6]{20, 0xffff, 1, 0, static_cast<std::uint32_t>(pair[0]), 0};
+        char byte = 'p';
+        KernelIovec part{&byte, 1};
+        const GuestMsghdr message{nullptr, 0, &part, 1, control, sizeof(control), 0};
+        passRefused = FailsWith(sendmsg_nid_postfix(pair[0], &message, NoSignal), 32);
+        passed = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    Require(!done && !passed);
+    Require(send_nid_postfix(pair[1], "reply", 5, NoSignal) == 5);
+    Require(close_nid_postfix(pair[1]) == 0);
+    filler.join();
+    passer.join();
+    Require(refused && passRefused);
+    Require(EndsAfter(pair[0], "reply"));
+    Require(close_nid_postfix(pair[0]) == 0);
+
     for (int round = 0; round < 50; ++round) {
         Require(socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
         std::atomic<bool> writing{false};
