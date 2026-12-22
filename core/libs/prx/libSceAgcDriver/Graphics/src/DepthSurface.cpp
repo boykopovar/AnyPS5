@@ -1392,7 +1392,6 @@ public:
         context.Function<PFN_vkCmdBeginRenderPass>("vkCmdBeginRenderPass")(commands, &begin, VK_SUBPASS_CONTENTS_INLINE);
         context.Function<PFN_vkCmdEndRenderPass>("vkCmdEndRenderPass")(commands);
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, access);
-        rendered = RenderedSampleLocations{target.samples};
     }
 
     bool UnormStencilView(const GuestTextureResource& resource) const {
@@ -4770,17 +4769,16 @@ void SetDepthPublicationHookForTest(void (*hook)(DepthPublicationStage)) {
     depthPublicationHook.store(hook, std::memory_order_release);
 }
 
-void NoteDepthSurfaceWrite(const Context& context, const DepthTarget& target) {
-    if (target.samples == 1u) return;
+std::optional<RenderedSampleLocations> NoteDepthSurfaceWrite(const Context& context, const DepthTarget& target) {
+    if (target.samples == 1u) return std::nullopt;
     std::lock_guard lock(surfacesMutex());
-    bool attached = false;
+    const auto* drawn = drawnSurface(context, target);
+    Require(drawn != nullptr, "a native multisample depth attachment was retired while its draw resolved resources");
+    const auto rendered = drawn->rendered;
     for (const auto& surface : surfaces()) {
-        if (surface->active->load(std::memory_order_acquire) && surface->context.device == context.device && holdsTarget(surface->target, target)) {
-            surface->NoteHostWrite();
-            attached = true;
-        }
+        if (surface->active->load(std::memory_order_acquire) && surface->context.device == context.device && holdsTarget(surface->target, target)) surface->NoteHostWrite();
     }
-    Require(attached, "a native multisample depth attachment was retired while its draw resolved resources");
+    return rendered;
 }
 
 void NoteDepthSurfaceRendered(const Context& context, const DepthTarget& target, const RenderedSampleLocations& rendered) {
