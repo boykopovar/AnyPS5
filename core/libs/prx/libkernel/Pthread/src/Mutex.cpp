@@ -437,7 +437,7 @@ std::uint64_t MutexYieldsForTest_nid_no_patch() {
 
 int APS5_VABI pthread_mutex_setname_np_nid_postfix(PthreadMutex* mutex, const char* name) {
     if (!mutex)
-        throw std::invalid_argument("pthread_mutex_setname_np: null mutex");
+        GuestFault_nid_no_patch(__func__);
     PthreadMutex probe = nullptr;
     if (!GuestCopyIn_nid_no_patch(&probe, mutex, sizeof(probe)))
         return posixFault;
