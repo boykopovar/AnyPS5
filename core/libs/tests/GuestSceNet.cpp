@@ -2507,6 +2507,27 @@ static void CheckSendErrors() {
     Require(Failed(sent, 32));
     Require(sceNetSocketClose(reset) == 0);
     Require(sceNetSocketClose(client) == 0 && sceNetSocketClose(listener) == 0);
+    const int resetter = socket_nid_postfix(2, 1, 0);
+    address = {16, 2, 0, 0, 127, 0, 0, 1};
+    size = address.size();
+    Require(resetter >= 0 && bind_nid_postfix(resetter, address.data(), size) == 0 && listen_nid_postfix(resetter, 1) == 0);
+    Require(getsockname_nid_postfix(resetter, address.data(), &size) == 0);
+    for (int call = 0; call < 3; ++call) {
+        const int sender = sceNetSocket("send-errors-peer-reset", 2, 1, 6);
+        Require(sender >= 0 && sceNetConnect(sender, address.data(), size) == 0);
+        const int peer = accept_nid_postfix(resetter, nullptr, nullptr);
+        const std::array<std::int32_t, 2> resetOnClose{1, 0};
+        Require(peer >= 0 && setsockopt_nid_postfix(peer, 0xffff, 0x80, resetOnClose.data(), sizeof(resetOnClose)) == 0);
+        Require(close_nid_postfix(peer) == 0);
+        GuestPollDescriptor readable{sender, 1, 0};
+        Require(poll_nid_postfix(&readable, 1, 1000) == 1);
+        sent = call == 0 ? sceNetSend(sender, &byte, 1, NoSignal)
+            : call == 1 ? sceNetSendto(sender, &byte, 1, NoSignal, nullptr, 0)
+                        : sceNetSendmsg(sender, &message, NoSignal);
+        Require(Failed(sent, 32));
+        Require(sceNetSocketClose(sender) == 0);
+    }
+    Require(close_nid_postfix(resetter) == 0);
 }
 
 static void CheckUsleep() {
