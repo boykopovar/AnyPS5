@@ -1303,7 +1303,7 @@ class CTestIndexFileTests(unittest.TestCase):
                     self.assertNotRegex(result.stdout, r"Start\s+\d+: passed")
                     self.assertIn("preset reached retry", result.stdout)
 
-    def test_rerun_failed_rejects_changed_registration_under_preset_configuration(self):
+    def test_ctest_rejects_changed_registration_under_preset_configuration(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             runner = Path(sys.executable).as_posix()
@@ -1327,12 +1327,13 @@ class CTestIndexFileTests(unittest.TestCase):
             self.assertRegex(history.stdout, r"Start\s+2: retry")
             self.assertEqual(history.returncode, 8, history.stdout + history.stderr)
             for configuration in (["--preset", "release"], ["-C", "Release"]):
-                with self.subTest(configuration=configuration):
-                    command = [sys.executable, str(TOOL), "ctest", directory, *configuration, "--rerun-failed"]
-                    result = subprocess.run(command, cwd=root, capture_output=True, text=True)
-                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                    self.assertIn("CTest preset or configuration changes the saved test registration", result.stderr)
-                    self.assertNotRegex(result.stdout, r"Start\s+\d+:")
+                for run_options in ([], ["--rerun-failed"]):
+                    with self.subTest(configuration=configuration, run_options=run_options):
+                        command = [sys.executable, str(TOOL), "ctest", directory, *configuration, *run_options]
+                        result = subprocess.run(command, cwd=root, capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                        self.assertIn("CTest preset or configuration changes the saved test registration", result.stderr)
+                        self.assertNotRegex(result.stdout, r"Start\s+\d+:")
 
     def test_rerun_failed_distinguishes_same_named_tests_in_separate_directories(self):
         with tempfile.TemporaryDirectory() as directory:
