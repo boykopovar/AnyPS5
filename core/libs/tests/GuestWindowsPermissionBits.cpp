@@ -181,15 +181,47 @@ void AuditHostFiles(const std::string& root) {
 
 }
 
+bool VolumeHoldsExtendedAttributes() {
+    const auto directory = std::filesystem::absolute(std::filesystem::current_path()).wstring();
+    std::wstring volume(MAX_PATH + 1, L'\0');
+    Require(GetVolumePathNameW(directory.c_str(), volume.data(), static_cast<DWORD>(volume.size())) != 0, "GetVolumePathNameW failed");
+    DWORD flags = 0;
+    Require(GetVolumeInformationW(volume.c_str(), nullptr, 0, nullptr, nullptr, &flags, nullptr, 0) != 0, "GetVolumeInformationW failed");
+    return (flags & FILE_SUPPORTS_EXTENDED_ATTRIBUTES) != 0;
+}
+
+void AuditVolumeWithoutExtendedAttributes(const std::string& root) {
+    const std::string directory = root + "/directory";
+    Require(mkdir_nid_postfix(directory.c_str(), 0700) == 0, "mkdir on a volume without extended attributes failed");
+    Require(PathMode(directory) == (DirectoryType | 0777), "a directory on a volume without extended attributes reports 040777");
+
+    const std::string created = directory + "/created";
+    int descriptor = Create(created, SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0777);
+    Require(write_nid_postfix(descriptor, "abc", 3) == 3, "write to a created file failed");
+    Require(close_nid_postfix(descriptor) == 0, "close failed");
+    Require(PathMode(created) == (RegularType | 0666), "a created file on a volume without extended attributes reports 0100666");
+
+    descriptor = Create(created, SCE_KERNEL_O_RDWR | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC, 0600);
+    Require(close_nid_postfix(descriptor) == 0, "close failed");
+    Require(chmod_nid_postfix(created.c_str(), 0444) == 0, "chmod 0444 on a volume without extended attributes failed");
+    Require(PathMode(created) == (RegularType | 0444), "chmod 0444 keeps the read-only attribute");
+    Require(chmod_nid_postfix(created.c_str(), 0644) == 0, "chmod 0644 on a volume without extended attributes failed");
+    Require(PathMode(created) == (RegularType | 0666), "chmod 0644 clears the read-only attribute");
+}
+
 int main() {
     const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const std::string root = "anyps5-permission-bits-" + suffix;
     std::filesystem::remove_all(root);
     Require(umask_nid_postfix(022) == 022, "the initial umask must be 022");
     Require(mkdir_nid_postfix(root.c_str(), 0755) == 0, "mkdir root failed");
-    AuditDirectories(root);
-    AuditFiles(root);
-    AuditHostFiles(root);
+    if (VolumeHoldsExtendedAttributes()) {
+        AuditDirectories(root);
+        AuditFiles(root);
+        AuditHostFiles(root);
+    } else {
+        AuditVolumeWithoutExtendedAttributes(root);
+    }
     std::error_code error;
     std::filesystem::remove_all(root, error);
     std::puts("GuestWindowsPermissionBits tests passed");
