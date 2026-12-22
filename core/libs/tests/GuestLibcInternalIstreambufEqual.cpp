@@ -201,6 +201,18 @@ void CheckEqual(EqualFunction equal, const std::basic_string<TChar>& text) {
         UnmapPage(page);
     }
     {
+        GuestLocale::InputIterator bad{};
+        bad.words[0] = std::uintptr_t{0x10};
+        GuestLocale::InputIterator endIterator{};
+        Require(ThrowsInvalidArgument([&] { equal(&bad, &endIterator); }),
+            "an uncached iterator with an unreadable streambuf throws std::invalid_argument");
+        GuestLocale::InputIterator cached{};
+        cached.words[0] = std::uintptr_t{0x10};
+        cached.words[1] = 1;
+        GuestLocale::InputIterator endCached{};
+        Require(!equal(&cached, &endCached), "a cached iterator with an unreadable buffer compares without dereferencing it");
+    }
+    {
         FakeStreambuf<TChar> stream;
         stream.Setup({}, false);
         GuestLocale::InputIterator first = stream.Begin();

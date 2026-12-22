@@ -186,16 +186,33 @@ TChar Peek(GuestLocale::InputIterator& it) {
         SetIteratorEof(it);
         return TChar{};
     }
-    char** getNext = StreambufGetNext(buffer);
-    char** getEnd = StreambufGetEnd(buffer);
-    if (getNext != nullptr && *getNext != nullptr && getEnd != nullptr && *getEnd != nullptr &&
-        (*getEnd - *getNext) >= static_cast<std::ptrdiff_t>(sizeof(TChar))) {
+    GuestLocale::Streambuf local{};
+    if (!GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local)))
+        throw std::invalid_argument("std::istreambuf_iterator: unreadable streambuf");
+    char** getNext = reinterpret_cast<char**>(const_cast<void*>(local.reserved[6]));
+    char** getEnd = reinterpret_cast<char**>(const_cast<void*>(local.reservedCounts[2]));
+    char* next = nullptr;
+    char* end = nullptr;
+    const bool hasNext = getNext != nullptr && GuestCopyIn_nid_no_patch(&next, getNext, sizeof(next));
+    const bool hasEnd = getEnd != nullptr && GuestCopyIn_nid_no_patch(&end, getEnd, sizeof(end));
+    if (hasNext && next != nullptr && hasEnd && end != nullptr && (end - next) >= static_cast<std::ptrdiff_t>(sizeof(TChar))) {
         TChar value{};
-        std::memcpy(&value, *getNext, sizeof(TChar));
+        if (!GuestCopyIn_nid_no_patch(&value, next, sizeof(TChar)))
+            throw std::invalid_argument("std::istreambuf_iterator: unreadable buffer");
         SetIteratorCached<TChar>(it, value);
         return value;
     }
-    const int ch = CallStreambufVirtual(buffer, StreambufUnderflowSlot);
+    int ch = -1;
+    if (local.vtable != nullptr) {
+        std::uintptr_t function = 0;
+        if (!GuestCopyIn_nid_no_patch(&function, reinterpret_cast<const std::uint8_t*>(local.vtable) + StreambufUnderflowSlot * sizeof(std::uintptr_t),
+                                      sizeof(function)))
+            throw std::invalid_argument("std::istreambuf_iterator: unreadable streambuf vtable");
+        if (function != 0) {
+            using VirtualGet = int (APS5_VABI*)(GuestLocale::Streambuf*);
+            ch = reinterpret_cast<VirtualGet>(function)(buffer);
+        }
+    }
     if (ch == -1) {
         SetIteratorEof(it);
         return TChar{};
