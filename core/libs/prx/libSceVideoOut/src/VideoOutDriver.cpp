@@ -1172,7 +1172,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
                 if (pollShaders) {
                     const auto now = std::chrono::steady_clock::now();
                     if (now >= nextShaderPoll) {
-                        nextShaderPoll = now + std::chrono::milliseconds(250);
+                        nextShaderPoll = now + std::chrono::seconds(2);
                         bool pending;
                         if (AgcDriverShaderPreparationPending_nid_no_patch(pending)) window.SetCompilingShaders(pending);
                     }
