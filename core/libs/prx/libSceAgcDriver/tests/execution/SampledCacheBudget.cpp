@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -60,6 +61,7 @@ constexpr std::uint32_t Format32UInt = 20;
 constexpr std::uint32_t FormatBc5UNorm = 177;
 constexpr std::uint32_t TileR64KBX = 0x1b;
 constexpr std::uint32_t Type2D = 9;
+constexpr std::uint32_t Type2DArray = 13;
 constexpr std::size_t SurfaceBytes = std::size_t{Side} * Side * 4u;
 constexpr std::size_t Surfaces = 12;
 constexpr std::size_t BlockBytes = SurfaceBytes * Surfaces;
@@ -394,15 +396,15 @@ private:
 
 class PartialSurface {
 public:
-    explicit PartialSurface(const Context& context, std::size_t bytes = SurfaceBytes) : context(context), span(bytes) {
+    explicit PartialSurface(const Context& context, std::size_t bytes = SurfaceBytes, bool registered = true) : context(context), span(bytes), registered(registered) {
         memory = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, 65536));
         Require(memory != nullptr, "cannot reserve the partial surface");
-        GuestAllocations::Mutation().Add(memory, bytes, true, true, true);
+        if (registered) GuestAllocations::Mutation().Add(memory, bytes, true, true, true);
     }
 
     ~PartialSurface() {
         ClearCachedTextures(context.device);
-        GuestAllocations::Mutation().Remove(memory);
+        if (registered) GuestAllocations::Mutation().Remove(memory);
 #ifdef _WIN32
         GuestArena::GuestArenaReset_nid_postfix(memory, span);
 #else
@@ -410,6 +412,7 @@ public:
         munmap(memory, span);
 #endif
         GuestArena::GuestArenaRelease_nid_postfix(memory, span);
+        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(memory), span);
     }
 
     PartialSurface(const PartialSurface&) = delete;
@@ -431,6 +434,7 @@ public:
 private:
     const Context& context;
     std::size_t span = 0;
+    bool registered = true;
     std::uint8_t* memory = nullptr;
 };
 
@@ -2215,6 +2219,142 @@ void lookupMemoProofTests(const Context& context, const std::string& mode) {
     ClearCachedTextures(context.device);
 }
 
+void clampedSliceViewTests(Context context) {
+    PlaceholderImages placeholders(context);
+    context.placeholderImages = &placeholders;
+    TextureCache textures(context);
+    context.textureCache = &textures;
+    constexpr std::uint32_t side = 1024;
+    constexpr std::uint32_t layers = 256;
+    const auto sliceBytes = static_cast<std::size_t>(DescribeSurface(Resource(0x10000, side)).guestBytes);
+    PartialSurface surface(context, sliceBytes * layers, false);
+    surface.Commit(0, sliceBytes, 0x5a);
+    auto words = Descriptor(surface.Address(), side);
+    words[3] = (words[3] & 0x0fffffffu) | (Type2DArray << 28u);
+    words[4] = layers - 1u;
+    auto slice = DecodeTextureResource(words);
+    Require(DescribeSurface(slice).guestBytes >= (1ull << 30u), "the array fixture is smaller than the views that are read as their first slice");
+    slice.depthOrLastArray = 0;
+    GuestTextureResource gcn{};
+    gcn.baseAddress = 0x7e0000000000ull;
+    gcn.width = side;
+    gcn.height = side;
+    gcn.format = 20;
+    gcn.gcnPitch = side;
+    gcn.tileMode = TextureTileMode::kLinear;
+    gcn.dimension = TextureDimension::k2DArray;
+    gcn.depthOrLastArray = layers - 1u;
+    gcn.mipCount = 1;
+    Require(SurfaceGuestBytes(gcn) >= (1ull << 30u) && UnmappedArrayViewSlice(gcn).depthOrLastArray == 0u, "a huge single-level PS4 array view in no registered allocation was not read as its first slice");
+    gcn.mipCount = 2;
+    Require(DescribeSurface(gcn).levelMajor && UnmappedArrayViewSlice(gcn).depthOrLastArray == layers - 1u, "a huge level-major PS4 array view was clamped, which moves the levels after its first");
+    gcn.mipCount = 1;
+    gcn.fmaskCmaskAddress = 0x7e0100000000ull;
+    Require(UnmappedArrayViewSlice(gcn).depthOrLastArray == layers - 1u, "a huge FMASK array view was clamped, which lets a multi-slice request past the FMASK array check");
+    auto source = CachedStorageSurface(context, slice);
+    source->MarkDirty();
+    const auto clamped = CachedSampledTexture(context, words);
+    Require(clamped->SharedStorageSource() == source, "an unregistered array view with one readable slice was not served by the pending image of that slice");
+    const auto array = DecodeTextureResource(words);
+    VkDeviceSize deviceLocal = 0;
+    for (std::uint32_t heap = 0; heap < context.memory.memoryHeapCount; ++heap) {
+        if ((context.memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) deviceLocal = std::max(deviceLocal, context.memory.memoryHeaps[heap].size);
+    }
+    const bool wholeFits = deviceLocal >= 4 * DescribeSurface(array).guestBytes;
+    if (!wholeFits) {
+        std::puts("device-local memory below four whole arrays: the whole-array cases are not tested");
+    } else {
+        const auto whole = CachedStorageSurface(context, array);
+        Require(whole != nullptr, "no storage image over the whole array");
+        whole->MarkDirty();
+        Require(UnmappedArrayViewSlice(array).depthOrLastArray == layers - 1u, "an array view whose layers a pending storage image holds was read as its first slice");
+        whole->Flush();
+    }
+    Require(UnmappedArrayViewSlice(array).depthOrLastArray == 0u, "an array view was not read as its first slice once no pending image held its layers");
+    auto secondSlice = slice;
+    secondSlice.baseAddress += sliceBytes;
+    const auto second = CachedStorageSurface(context, secondSlice);
+    Require(second != nullptr, "no storage image over the second slice");
+    second->MarkDirty();
+    Require(UnmappedArrayViewSlice(array).depthOrLastArray == layers - 1u, "an array view whose later slice a pending storage image holds was read as its first slice");
+    second->Flush();
+    if (wholeFits) {
+        surface.Commit(sliceBytes, sliceBytes, 0x5a);
+        const auto grown = CachedSampledTexture(context, words);
+        Require(grown != clamped && !grown->ViewsStorageImage(), "an array view kept its one-slice view after a second slice became readable");
+    }
+    source->Flush();
+}
+
+void clampedSliceGuardTests(Context context) {
+    if ((context.limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0) {
+        std::puts("4x color targets unavailable: the clamped slice guard is not tested");
+        return;
+    }
+    PlaceholderImages placeholders(context);
+    context.placeholderImages = &placeholders;
+    TextureCache textures(context);
+    context.textureCache = &textures;
+    constexpr std::uint32_t side = 1024;
+    constexpr std::uint32_t layers = 256;
+    constexpr std::size_t targetOffset = std::size_t{1} << 20u;
+    constexpr std::size_t targetBytes = 65536u;
+    const auto sliceBytes = static_cast<std::size_t>(DescribeSurface(Resource(0x10000, side)).guestBytes);
+    PartialSurface surface(context, sliceBytes * layers, false);
+    surface.Commit(0, sliceBytes, 0);
+    auto* block = reinterpret_cast<void*>(surface.Address() + targetOffset);
+    struct Unregister {
+        const Context& context;
+        void* block;
+        ~Unregister() {
+            ClearMultisampleTargets(context.device);
+            ClearCachedTextures(context.device);
+            GuestAllocations::Mutation().Remove(block);
+        }
+    };
+    GuestAllocations::Mutation().Add(block, targetBytes, true, true, true);
+    const Unregister unregister{context, block};
+    auto words = Descriptor(surface.Address(), side);
+    words[3] = (words[3] & 0x0fffffffu) | (Type2DArray << 28u);
+    words[4] = layers - 1u;
+    const auto resource = DecodeTextureResource(words);
+    Require(UnmappedArrayViewSlice(resource).depthOrLastArray == 0u, "the guard fixture's array view was not read as its first slice");
+    auto slice = resource;
+    slice.depthOrLastArray = 0;
+    auto source = CachedStorageSurface(context, slice);
+    Require(source != nullptr, "no storage image over the first slice");
+    source->MarkDirty();
+    ColorTarget target{};
+    target.address = surface.Address() + targetOffset;
+    target.surfaceAddress = target.address;
+    target.extent = {64, 64};
+    target.surfaceExtent = target.extent;
+    target.format = VK_FORMAT_R8G8B8A8_UNORM;
+    target.bytes = targetBytes;
+    target.samples = 4;
+    {
+        Recorder recorder(context);
+        recorder.Activate();
+        Require(MultisampleTargetView(context, target) != VK_NULL_HANDLE, "the multisampled target inside the first slice has no view");
+        recorder.Sync();
+    }
+    std::string message;
+    try {
+        CachedTableTexture(context, words, resource, DescribeSurface(resource).guestBytes, false);
+    } catch (const std::exception& error) {
+        message = error.what();
+    }
+    Require(message.find("a texture read") != std::string::npos && message.find("multisampled color target") != std::string::npos, "a table read of an array view read as its first slice did not refuse a multisampled target inside that slice: " + message);
+    message.clear();
+    try {
+        CachedSampledTexture(context, words);
+    } catch (const std::exception& error) {
+        message = error.what();
+    }
+    Require(message.find("a texture read") != std::string::npos && message.find("multisampled color target") != std::string::npos, "a sampled read of an array view read as its first slice did not refuse a multisampled target inside that slice: " + message);
+    source->Flush();
+}
+
 int main(int argc, char** argv) {
     try {
         const bool memory = argc > 1 && std::string(argv[1]) == "memory";
@@ -2328,6 +2468,13 @@ int main(int argc, char** argv) {
             context.textureCache = &textures;
             if (!surfaceImportTests(context)) return VulkanTestSkipped;
             std::puts("sampled surface import tests passed");
+            return 0;
+        }
+        if (mode == "clamped-slice-view") {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            clampedSliceViewTests(context);
+            clampedSliceGuardTests(context);
+            std::puts("sampled clamped slice view tests passed");
             return 0;
         }
         if (mode == "stale-frame") {
