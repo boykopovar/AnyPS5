@@ -74,6 +74,7 @@ constexpr int Asn1UniversalString = 28;
 constexpr int Asn1BmpString = 30;
 
 constexpr std::int32_t ObjectDynamic = 0x01;
+constexpr std::int32_t DynamicStrings = 0x04;
 constexpr std::int32_t DynamicData = 0x08;
 constexpr std::int64_t StringFlagMstring = 0x040;
 
@@ -668,15 +669,19 @@ ResolvedObject ResolveField(const char* field) {
     int nid = OBJ_sn2nid_nid_postfix(field);
     const LibreSslAsn1Object* object = nullptr;
     if (nid != 0) {
-        if (nid >= LibreSsl3::ObjectCount) {
-            Asn1Object_nid_no_patch* copy = LibreSsl3::DuplicateRegisteredObject(nid);
+        const LibreSslAsn1Object* added = LibreSslAddedObjectByNid_nid_no_patch(nid);
+        if (!added && nid >= LibreSsl3::ObjectCount) added = TableObject(nid);
+        if (added) {
+            Asn1Object_nid_no_patch view = *reinterpret_cast<const Asn1Object_nid_no_patch*>(added);
+            view.flags |= DynamicStrings;
+            Asn1Object_nid_no_patch* copy = DuplicateObject_nid_no_patch(&view);
             if (!copy) return resolved;
             resolved.object = reinterpret_cast<const LibreSslAsn1Object*>(copy);
-            resolved.nid = nid;
+            resolved.nid = LibreSsl3::ObjectNid(resolved.object);
             resolved.owned = true;
             return resolved;
         }
-        object = TableObject(nid);
+        if (nid < LibreSsl3::ObjectCount) object = TableObject(nid);
     } else {
         nid = LookupName(field);
         if (nid != 0) object = TableObject(nid);

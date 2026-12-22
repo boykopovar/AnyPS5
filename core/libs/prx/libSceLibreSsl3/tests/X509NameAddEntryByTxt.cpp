@@ -159,15 +159,15 @@ void FirstArcTwoAcceptsAnySecondArc() {
 }
 
 void RegisteredFieldKeepsOwnedObject() {
-    OBJ_cleanup_nid_disambig1_nid_postfix();
-    const int nid = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.77", "aps5-name-own", nullptr);
-    Require(nid >= LibreSsl3::ObjectCount);
+    OBJ_cleanup_nid_postfix();
+    const int nid = OBJ_create_nid_postfix("1.3.6.1.4.1.99999.77", "aps5-name-own", nullptr);
+    Require(nid > 0);
     LibreSslX509Name* name = MakeName();
     Require(Add(name, "aps5-name-own", Asn1Utf8String, "x", -1, -1) == 1);
     Require(ObjectOf(name, 0)->nid == nid);
     const int length = ObjectOf(name, 0)->length;
     const std::vector<unsigned char> encoding(ObjectOf(name, 0)->data, ObjectOf(name, 0)->data + length);
-    OBJ_cleanup_nid_disambig1_nid_postfix();
+    OBJ_cleanup_nid_postfix();
     Require(ObjectOf(name, 0)->nid == nid);
     Require(ObjectOf(name, 0)->length == length);
     Require(std::memcmp(ObjectOf(name, 0)->data, encoding.data(), static_cast<std::size_t>(length)) == 0);
