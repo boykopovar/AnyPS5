@@ -346,6 +346,17 @@ int main() {
     Require(stat_nid_postfix(inRootPath.string().c_str(), &inRootStatus) == 0 && Same(inRootStatus.st_mtim, inRootTimes[1]),
         "dirfd-relative .. updates the in-root target");
     Require(close_nid_postfix(descriptor) == 0, "close guest directory descriptor");
+    const int rootDescriptor = sceKernelOpen("/", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(rootDescriptor >= 0, "open guest root descriptor");
+    const auto inRootTime = std::filesystem::last_write_time(inRootPath);
+    const KernelTimeval rootedTimes[2]{{1750000000, 0}, {1750000001, 0}};
+    for (const auto argument : {"\\" + inRootPath.filename().string(), std::string("\\\\server\\share\\x")}) {
+        *__error_nid_postfix() = 0;
+        Require(futimesat_nid_postfix(rootDescriptor, argument.c_str(), rootedTimes) == -1 && *__error_nid_postfix() == 2,
+            "a leading backslash dirfd argument reports ENOENT");
+    }
+    Require(std::filesystem::last_write_time(inRootPath) == inRootTime, "a leading backslash dirfd argument leaves the guest-root file alone");
+    Require(close_nid_postfix(rootDescriptor) == 0, "close guest root descriptor");
 #ifndef _WIN32
     const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const auto linkRoot = std::filesystem::path("anyps5-futimesat-link-root-" + stamp);
@@ -368,6 +379,8 @@ int main() {
         "a root link clamps .. to the guest root target");
     Require(std::filesystem::last_write_time(linkSubDirectory / "target.txt") == linkSubTime, "a root link leaves the descriptor target alone");
     Require(close_nid_postfix(linkDescriptor) == 0, "close the link-root descriptor");
+    Require(std::filesystem::remove(linkRootTarget), "remove the link-root target fixture");
+    Require(std::filesystem::remove_all(linkRoot) != 0, "remove the link-root fixture");
 
     const auto anchorRoot = std::filesystem::path("anyps5-futimesat-anchor-root-" + stamp);
     const auto anchorTarget = std::filesystem::path("anyps5-futimesat-anchor-target-" + stamp + ".txt");
@@ -390,6 +403,8 @@ int main() {
         "an anchored root link clamps .. to the guest root target");
     Require(std::filesystem::last_write_time(anchorSubDirectory / "target.txt") == anchorSubTime, "an anchored root link leaves the descriptor target alone");
     Require(close_nid_postfix(anchorDescriptor) == 0, "close the anchor-root descriptor");
+    Require(std::filesystem::remove(anchorTarget), "remove the anchor-root target fixture");
+    Require(std::filesystem::remove_all(anchorRoot) != 0, "remove the anchor-root fixture");
 
     const auto unmappedDirectory = std::filesystem::canonical(std::filesystem::current_path()).parent_path() / ("anyps5-futimesat-unmapped-" + stamp);
     Require(std::filesystem::create_directory(unmappedDirectory), "create unmapped fixture");
@@ -485,5 +500,6 @@ int main() {
     Require(std::filesystem::remove_all(longRoot) != 0, "remove the long fixture");
 #endif
     Require(std::filesystem::remove(escapePath), "remove escape fixture");
+    Require(std::filesystem::remove(inRootPath), "remove in-root fixture");
     std::filesystem::remove_all(root);
 }

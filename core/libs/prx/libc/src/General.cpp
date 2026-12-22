@@ -1309,6 +1309,7 @@ extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& 
             resolved = Resolve(state, path, aliases, ModuleLookup::None, true);
             return 0;
         }
+        if (path[0] == '\\') return 2;
         const auto guestDirectory = GuestPathOfHost(state, directory, aliases);
         if (!guestDirectory) {
             std::string relative;
