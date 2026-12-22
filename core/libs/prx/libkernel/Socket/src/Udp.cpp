@@ -3876,7 +3876,7 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
 #endif
     if (native.empty() && pipes.empty() && kqueues.empty()) {
         if (ready || timeout == 0) return ready;
-        if (timeout < 0) throw std::runtime_error("poll: an infinite wait without sockets or pipes never returns");
+        if (timeout < 0) return pause_nid_postfix();
         PreciseSleepUs(static_cast<unsigned long long>(timeout) * 1000);
         return 0;
     }

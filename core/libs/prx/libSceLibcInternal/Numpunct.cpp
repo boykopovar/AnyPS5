@@ -30,6 +30,7 @@ void APS5_VABI _ZNSt8numpunctIcEC2ERKSt8_Locinfomb_nid_postfix(GuestLocale::Nump
 }
 
 void APS5_VABI _ZNSt8numpunctIcED0Ev_nid_postfix(GuestLocale::NumpunctFacet* self) {
+    if (self == nullptr) GuestFault_nid_no_patch(__func__);
     NumpunctDelete_nid_no_patch(self);
 }
 
