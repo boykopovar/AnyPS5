@@ -393,6 +393,12 @@ void TestGfx1013OnlyFormsTranslate() {
             if (value->Opcode() == IrOpcode::AddressAtomicIAdd32) emitted = value;
         EXPECT_EQ(emitted != nullptr, true);
         EXPECT_EQ(emitted->ArgumentCount(), 5u);
+        const IrValue* active = emitted->Argument(4)->Resolve();
+        EXPECT_EQ(active->Opcode(), IrOpcode::IEqual32);
+        const IrValue* left = active->Argument(0)->Resolve();
+        const IrValue* right = active->Argument(1)->Resolve();
+        EXPECT_EQ(left->Opcode() == IrOpcode::LaneId || right->Opcode() == IrOpcode::LaneId, true);
+        EXPECT_EQ(left->Opcode() == IrOpcode::ReadFirstLane || right->Opcode() == IrOpcode::ReadFirstLane, true);
     }
     {
         const std::array<std::uint32_t, 2> words = {smemWord(0x81u, 3u, true), 0x10u};
@@ -409,7 +415,10 @@ void TestGfx1013OnlyFormsTranslate() {
         EXPECT_EQ(emitted->ArgumentCount(), 6u);
         bool writtenBack = false;
         for (const auto* value : block.Instructions())
-            if (value->Opcode() == IrOpcode::SetScalarRegister) writtenBack = value->Argument(1)->Resolve() == emitted;
+            if (value->Opcode() == IrOpcode::SetScalarRegister) {
+                const IrValue* source = value->Argument(1)->Resolve();
+                writtenBack = source->Opcode() == IrOpcode::ReadFirstLane && source->Argument(0)->Resolve() == emitted;
+            }
         EXPECT_EQ(writtenBack, true);
     }
     {
@@ -479,6 +488,21 @@ void TestGfx1013OnlyFormsTranslate() {
         for (const auto* value : block.Instructions())
             if (value->Opcode() == IrOpcode::StoreAddressU32) stores++;
         EXPECT_EQ(stores, 4u);
+    }
+    {
+        const std::array<std::uint32_t, 2> words = {smemWord(0x12u, 104u, false), 0x10u};
+        const RdnaInstruction store = DecodeRdnaMemoryOp(std::span<const std::uint32_t>(words), 0u);
+        IrProgram program;
+        auto& block = program.CreateBlock();
+        program.SetEntryBlock(block);
+        TranslationContext context(program, block, 256);
+        context.TranslateInstruction(store);
+        const IrValue* composite = nullptr;
+        for (const auto* value : block.Instructions())
+            if (value->Opcode() == IrOpcode::CompositeConstructU32x4) composite = value;
+        EXPECT_EQ(composite != nullptr, true);
+        EXPECT_EQ(composite->Argument(2)->Resolve()->Opcode(), IrOpcode::GetVccLo);
+        EXPECT_EQ(composite->Argument(3)->Resolve()->Opcode(), IrOpcode::GetVccHi);
     }
     {
         const std::array<std::uint32_t, 2> words = {smemWord(0x05u, 3u, false), 0x10u};

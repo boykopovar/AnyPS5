@@ -1823,11 +1823,13 @@ void StoreAddressWide(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint
         auto& state = ctx.state;
         const auto base = GuestAddressBase(ctx, inst, mem);
         const auto data = ctx.Arg(inst, inst.ArgumentCount() - 2u);
+        std::uint32_t offset = mem.offset;
+        if (mem.kind == ResourceKind::ScalarAddress) offset &= ~3u;
         if (!RoutesApertures(state, mem)) {
-            EmitBdaDwordWrites(ctx, inst, base, mem.offset, components, data);
+            EmitBdaDwordWrites(ctx, inst, base, offset, components, data);
             return;
         }
-        const auto split = SplitAperture(state, AddBdaImmediate(ctx, inst, base, static_cast<std::int32_t>(mem.offset)));
+        const auto split = SplitAperture(state, AddBdaImmediate(ctx, inst, base, static_cast<std::int32_t>(offset)));
         const auto storeAperture = [&](ResourceKind kind) {
             for (std::uint32_t component = 0; component < components; component++) {
                 const auto value = state.module.AllocateId();
@@ -1838,7 +1840,7 @@ void StoreAddressWide(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint
         EmitIfCondition(state, split.shared, [&] { storeAperture(ResourceKind::Lds); });
         EmitIfCondition(state, split.priv, [&] { storeAperture(ResourceKind::Scratch); });
         const auto global = Unary(state, spv::OpLogicalNot, TypeBool(state), Binary(state, spv::OpLogicalOr, TypeBool(state), split.shared, split.priv));
-        EmitIfCondition(state, global, [&] { EmitBdaDwordWrites(ctx, inst, base, mem.offset, components, data); });
+        EmitIfCondition(state, global, [&] { EmitBdaDwordWrites(ctx, inst, base, offset, components, data); });
     });
 }
 

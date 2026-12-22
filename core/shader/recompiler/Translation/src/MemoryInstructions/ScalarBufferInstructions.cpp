@@ -81,12 +81,12 @@ bool TranslationContext::sStore(const RdnaInstruction& inst, bool raw) {
                                         : IrOpcode::StoreBufferU32x4;
     }
     if (memory.dataDwords != 1u) {
-        const IrU32 second = readU32(offsetOperand(inst.destination, 1u));
+        const IrU32 second = readU32(scalarDestinationOperand(inst.destination, 1u));
         if (memory.dataDwords == 2u) {
             value = &ir.Emit(IrOpcode::CompositeConstructU32x2, IrType::U32x2, {&data.Value(), &second.Value()});
         } else {
-            const IrU32 third = readU32(offsetOperand(inst.destination, 2u));
-            const IrU32 fourth = readU32(offsetOperand(inst.destination, 3u));
+            const IrU32 third = readU32(scalarDestinationOperand(inst.destination, 2u));
+            const IrU32 fourth = readU32(scalarDestinationOperand(inst.destination, 3u));
             value = &ir.Emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4,
                              {&data.Value(), &second.Value(), &third.Value(), &fourth.Value()});
         }
@@ -114,21 +114,25 @@ bool TranslationContext::sAtomic(const RdnaInstruction& inst, bool raw, IrOpcode
     IrValue* value = nullptr;
     IrValue* comparator = nullptr;
     if (wide) {
-        const IrU64 data = readU64(inst.destination);
-        value = &data.Value();
+        const IrU32 low = readU32(scalarDestinationOperand(inst.destination, 0u));
+        const IrU32 high = readU32(scalarDestinationOperand(inst.destination, 1u));
+        value = &ir.ConstructU64(low.Value(), high.Value());
         if (scalarAtomicCompares(opcode)) {
-            const IrU64 other = readU64(offsetOperand(inst.destination, 2u));
-            comparator = &other.Value();
+            const IrU32 otherLow = readU32(scalarDestinationOperand(inst.destination, 2u));
+            const IrU32 otherHigh = readU32(scalarDestinationOperand(inst.destination, 3u));
+            comparator = &ir.ConstructU64(otherLow.Value(), otherHigh.Value());
         }
     } else {
         const IrU32 data = readU32(inst.destination);
         value = &data.Value();
         if (scalarAtomicCompares(opcode)) {
-            const IrU32 other = readU32(offsetOperand(inst.destination, 1u));
+            const IrU32 other = readU32(scalarDestinationOperand(inst.destination, 1u));
             comparator = &other.Value();
         }
     }
-    IrValue& uniform = ir.ConstantBool(true);
+    const IrU32 lane(ir.Emit(IrOpcode::LaneId, IrType::U32, {}));
+    const IrU32 first(ir.Emit(IrOpcode::ReadFirstLane, IrType::U32, {&lane.Value(), &ir.ConstantBool(true)}));
+    IrValue& uniform = ir.IEqual(lane.Value(), first.Value());
     const MemoryFlags flags = addMemoryInfo(memory, inst.programCounter);
     IrValue* result = nullptr;
     if (raw) {
@@ -144,7 +148,19 @@ bool TranslationContext::sAtomic(const RdnaInstruction& inst, bool raw, IrOpcode
             result = &ir.Emit(opcode, IrOpcodeType(opcode), {resource, &ir.Constant(0u), &offset.Value(), &ir.Constant(0u), value, &uniform}, flags);
         }
     }
-    if (inst.glc) writeOperand(inst.destination, result);
+    if (inst.glc) {
+        IrValue& active = ir.ConstantBool(true);
+        if (wide) {
+            IrValue& low = ir.CompositeExtract(*result, 0u);
+            IrValue& high = ir.CompositeExtract(*result, 1u);
+            IrValue& lowBroadcast = ir.Emit(IrOpcode::ReadFirstLane, IrType::U32, {&low, &active});
+            IrValue& highBroadcast = ir.Emit(IrOpcode::ReadFirstLane, IrType::U32, {&high, &active});
+            writeOperand(inst.destination, &ir.ConstructU64(lowBroadcast, highBroadcast));
+        } else {
+            IrValue& broadcast = ir.Emit(IrOpcode::ReadFirstLane, IrType::U32, {result, &active});
+            writeOperand(inst.destination, &broadcast);
+        }
+    }
     return true;
 }
 
@@ -164,7 +180,7 @@ bool TranslationContext::sScratch(const RdnaInstruction& inst, bool store) {
         memory.componentCount = 1u;
         const MemoryFlags flags = addMemoryInfo(memory, inst.programCounter);
         if (store) {
-            const IrU32 data = readU32(offsetOperand(inst.destination, component));
+            const IrU32 data = readU32(scalarDestinationOperand(inst.destination, component));
             (void)ir.Emit(IrOpcode::StoreAddressU32, IrOpcodeType(IrOpcode::StoreAddressU32), {resource, &offset.Value(), &ir.Constant(0u), &data.Value(), &uniform}, flags);
             continue;
         }
