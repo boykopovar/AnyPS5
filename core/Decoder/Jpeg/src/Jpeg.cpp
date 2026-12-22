@@ -177,6 +177,7 @@ std::optional<Image> decodeHalfWidthChroma(std::span<const std::uint8_t> jpeg) {
         tj3Get(handle, TJPARAM_SUBSAMP) != TJSAMP_422) {
         return std::nullopt;
     }
+    if (width <= 0 || height <= 0 || static_cast<std::int64_t>(width) * height > INT_MAX / 3) return std::nullopt;
     return DecodeScaled(jpeg, 1);
 }
 

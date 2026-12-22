@@ -1,10 +1,12 @@
 #include "Decoder/Jpeg.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -14,6 +16,17 @@
 #define STBI_ONLY_JPEG
 #define STBI_NO_STDIO
 #include "stb_image.h"
+
+void* operator new(std::size_t size) {
+    if (size <= INT_MAX) {
+        if (void* memory = std::malloc(size != 0 ? size : 1)) return memory;
+    }
+    throw std::bad_alloc();
+}
+
+void operator delete(void* memory) noexcept { std::free(memory); }
+
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -77,6 +90,20 @@ static void RequireFullScaleMatchesStbi(const std::vector<std::uint8_t>& jpeg, s
     const auto image = Decoder::Jpeg::Decode(jpeg);
     Require(image && image->width == width && image->height == height && image->channels == channels);
     Require(image->pixels == pixels);
+}
+
+static void RequireOversizedHalfWidthChromaRefused(std::vector<std::uint8_t> jpeg) {
+    constexpr std::uint8_t frame[]{0xFF, 0xC0, 0x00, 0x11, 0x08};
+    const auto header = std::search(jpeg.begin(), jpeg.end(), std::begin(frame), std::end(frame));
+    Require(jpeg.end() - header > 9);
+    const std::uint8_t size[]{40000 >> 8, 40000 & 0xFF, 40000 >> 8, 40000 & 0xFF};
+    std::copy(std::begin(size), std::end(size), header + std::size(frame));
+    Require(!Decoder::Jpeg::Decode(jpeg).has_value());
+    std::vector<std::uint8_t> output(4096);
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t channels = 0;
+    Require(!Decoder::Jpeg::DecodeInto(jpeg, 1, Decoder::Jpeg::PixelFormat::Rgb, output, 0, width, height, channels));
 }
 
 static void RequireHalfWidthChromaInterpolation() {
@@ -247,6 +274,7 @@ int main() {
     Require(image422 && image422->width == 31 && image422->height == 23 && image422->channels == 3);
     Require(boxError(odd, 31, 23, 3, *image422, 1) < 4);
     Require(IsJpeg(jpeg422));
+    RequireOversizedHalfWidthChromaRefused(jpeg422);
     jpeg422.resize(jpeg422.size() - 2);
     RequireFullScaleMatchesStbi(jpeg422, 31, 23, 3);
 
