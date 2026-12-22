@@ -830,11 +830,32 @@ int AddEntry(LibreSslX509Name* name, LibreSslX509NameEntry* entry, int loc, int 
         PutX509Error(AllocationFailure);
         return 0;
     }
+    const bool hasEncoding = name->bytes != nullptr;
+    const int previousModified = name->modified;
     name->modified = 1;
-    ReleaseCanonical(name);
+    if (!hasEncoding) ReleaseCanonical(name);
     entry->set = set;
     for (const auto& [following, value] : staged) following->set = value;
-    if (name->bytes) LibreSsl3ReencodeX509Name_nid_no_patch(name);
+    if (!hasEncoding) return 1;
+    const auto rollback = [&] {
+        --stack->num;
+        if (loc < stack->num) {
+            std::memmove(&stack->data[loc], &stack->data[loc + 1],
+                         static_cast<std::size_t>(stack->num - loc) * sizeof(char*));
+        }
+        for (const auto& [following, value] : staged) following->set = value - 1;
+        name->modified = previousModified;
+    };
+    try {
+        if (!LibreSsl3ReencodeX509Name_nid_no_patch(name)) {
+            rollback();
+            PutX509Error(AllocationFailure);
+            return 0;
+        }
+    } catch (...) {
+        rollback();
+        throw;
+    }
     return 1;
 }
 
