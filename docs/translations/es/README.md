@@ -10,7 +10,7 @@ Incluye un [relinker](../../../core/relinker) que convierte el ejecutable al for
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Uso](../../user/USAGE.md), [Instrucciones de compilación](../../dev/BUILD.md), [Arquitectura](../../dev/ARCHITECTURE.md), [Deuda técnica del proyecto](../../dev/TechnicalDebt.md), [convenciones de estilo de código](../../dev/CONVENTIONS.md), [cómo contribuir](../../../CONTRIBUTING.md)
 
-[**Líneas de desarrollo**](../../dev/ProjectDirection.md) - [Integración de AnyKyty](https://github.com/boykopovar/AnyPS5/discussions/32077), pruebas
+[**Líneas de desarrollo**](../../dev/ProjectDirection.md) - [Comparación de motores gráficos](https://github.com/boykopovar/AnyPS5/discussions/32098), pruebas
 
 ## Estado
 
