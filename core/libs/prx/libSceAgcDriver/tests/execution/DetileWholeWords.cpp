@@ -2,13 +2,18 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "VulkanTestDevice.hpp"
+#include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace AgcDriver {
 
@@ -19,7 +24,7 @@ struct VulkanDeviceTestAccess {
 namespace Graphics {
 
 struct TextureDetilerTestAccess {
-    static bool WordGroupModules(const TextureDetiler& detiler) { return detiler.wordModule != VK_NULL_HANDLE || detiler.imageWordModule != VK_NULL_HANDLE; }
+    static bool WordModules(const TextureDetiler& detiler) { return detiler.wordModule != VK_NULL_HANDLE || detiler.imageWordModule != VK_NULL_HANDLE; }
 };
 
 }
@@ -120,14 +125,105 @@ void retile(const Context& context, TextureDetiler& detiler, std::uint32_t bytes
     }
 }
 
-void moveSmallElements(const Context& context, bool wordGroups) {
+void linearWindow(const Context& context, TextureDetiler& detiler, std::uint32_t bytes, std::uint32_t width, const DetileWindow& window, const std::string& what) {
+    constexpr std::uint32_t height = 11u;
+    TileMipLayout layout{};
+    layout.width = width;
+    layout.height = height;
+    layout.pitchBytes = width * bytes + (bytes == 1u ? 3u : 2u);
+    layout.linearSize = static_cast<std::uint64_t>(layout.pitchBytes) * height;
+    layout.tiledSize = layout.linearSize;
+    const auto size = static_cast<std::size_t>(layout.linearSize);
+    Buffer source(context, (size + 3u) / 4u * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buffer destination(context, (size + 3u) / 4u * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    for (std::size_t index = 0; index < source.Bytes().size(); ++index) source.Bytes()[index] = static_cast<std::byte>(index * 37u + 11u);
+    std::memset(destination.Bytes().data(), 0xcd, destination.Bytes().size());
+    CommandBatch batch(context);
+    detiler.BeginBatch();
+    detiler.Dispatch(batch.Handle(), TextureTileMode::kLinear, bytes, source.Handle(), 0, destination.Handle(), 0, layout, false, 0, false, window);
+    submit(context, batch);
+    std::vector<bool> moved(destination.Bytes().size());
+    const auto gridEnd = window.columnEnd == 0u ? width : std::min(width, window.columnBegin + (window.columnEnd - window.columnBegin + 7u) / 8u * 8u);
+    for (std::uint32_t y = window.rowBegin; y < height; ++y) {
+        for (std::uint32_t x = window.columnBegin; x < gridEnd; ++x) {
+            const auto offset = y * layout.pitchBytes + x * bytes;
+            if (offset < window.rangeBegin || offset >= window.rangeEnd) continue;
+            for (std::uint32_t byte = 0; byte < bytes; ++byte) moved[offset + byte] = true;
+        }
+    }
+    for (std::size_t index = 0; index < moved.size(); ++index) {
+        const auto expected = moved[index] ? source.Bytes()[index] : std::byte{0xcd};
+        if (destination.Bytes()[index] != expected) Require(false, what + ": byte " + std::to_string(index) + " is " + std::to_string(std::to_integer<int>(destination.Bytes()[index])) + ", expected " + std::to_string(std::to_integer<int>(expected)));
+    }
+}
+
+void partialWords(const Context& context) {
+    TextureDetiler detiler(context);
+    for (const auto bytes : {1u, 2u}) {
+        for (const auto width : {1u, 2u, 3u, 5u, 31u, 32u, 33u, 67u}) {
+            const auto what = std::to_string(bytes) + "-byte linear move, width " + std::to_string(width);
+            linearWindow(context, detiler, bytes, width, {}, what);
+            DetileWindow range{};
+            range.rangeBegin = 3u * bytes;
+            range.rangeEnd = (width * 4u + 5u) * bytes;
+            linearWindow(context, detiler, bytes, width, range, what + ", range");
+            if (width < 5u) continue;
+            DetileWindow columns{};
+            columns.columnBegin = 3u;
+            columns.rowBegin = 2u;
+            linearWindow(context, detiler, bytes, width, columns, what + ", from column 3");
+            columns.columnEnd = 5u;
+            linearWindow(context, detiler, bytes, width, columns, what + ", columns 3 to 5");
+        }
+    }
+}
+
+void movesAfterIdle(const Context& context) {
+    constexpr std::uint32_t extent = 1024u;
+    constexpr std::uint32_t rounds = 24u;
+    TextureDetiler detiler(context);
+    for (const auto bytes : {1u, 2u}) {
+        TileMipLayout layout{};
+        layout.width = extent;
+        layout.height = extent;
+        layout.pitchBytes = extent * bytes;
+        layout.linearSize = static_cast<std::uint64_t>(layout.pitchBytes) * extent;
+        layout.tiledSize = layout.linearSize;
+        const auto size = static_cast<std::size_t>(layout.linearSize);
+        Buffer source(context, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        Buffer destination(context, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        std::vector<std::byte> expected(size);
+        std::uint32_t state = 0x9e3779b9u;
+        for (auto& value : expected) {
+            state = state * 1664525u + 1013904223u;
+            value = static_cast<std::byte>(state >> 24u);
+        }
+        std::memcpy(source.Bytes().data(), expected.data(), size);
+        for (std::uint32_t round = 0; round < rounds; ++round) {
+            std::memset(destination.Bytes().data(), round % 2u == 0u ? 0x00 : 0xff, size);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            CommandBatch batch(context);
+            detiler.BeginBatch();
+            detiler.Dispatch(batch.Handle(), TextureTileMode::kLinear, bytes, source.Handle(), 0, destination.Handle(), 0, layout);
+            submit(context, batch);
+            if (std::memcmp(destination.Bytes().data(), expected.data(), size) != 0) {
+                std::vector<std::byte> got(destination.Bytes().begin(), destination.Bytes().begin() + static_cast<std::ptrdiff_t>(size));
+                std::size_t wrong = 0;
+                for (std::size_t index = 0; index < size; ++index) wrong += got[index] != expected[index] ? 1u : 0u;
+                Require(false, std::to_string(bytes) + "-byte elements after an idle GPU: " + std::to_string(wrong) + " of " + std::to_string(size) + " bytes wrong in round " + std::to_string(round));
+            }
+        }
+    }
+}
+
+void moveSmallElements(const Context& context) {
     TextureDetiler detiler(context);
     using enum TextureTileMode;
     for (const auto bytes : {1u, 2u}) {
         for (const auto mode : {kGcnThin1D, kGcnDisplay2D, kGcnThin2D, kGcnDepth2D64}) detile(context, detiler, mode, bytes);
         retile(context, detiler, bytes);
     }
-    Require(AgcDriver::Graphics::TextureDetilerTestAccess::WordGroupModules(detiler) == wordGroups, wordGroups ? "a device that passed the word-group probe did not use the word-group shader for 1- and 2-byte elements" : "a device that failed the word-group probe created a word-group shader");
+    Require(AgcDriver::Graphics::TextureDetilerTestAccess::WordModules(detiler), "1- and 2-byte elements did not use the whole-word shader");
 }
 
 void selection() {
@@ -136,9 +232,7 @@ void selection() {
             for (const bool retile : {false, true}) {
                 for (const bool image : {false, true}) {
                     const bool expected = bytes < 4u && (image ? retile && !equation : !retile || !equation);
-                    const auto what = std::to_string(bytes) + " bytes, equation " + std::to_string(equation) + ", retile " + std::to_string(retile) + ", image " + std::to_string(image);
-                    Require(TextureDetiler::UsesWordGroups(false, bytes, equation, retile, image) == expected, "passed probe: wrong shader choice for " + what);
-                    Require(!TextureDetiler::UsesWordGroups(true, bytes, equation, retile, image), "failed probe: the word-group shader was chosen for " + what);
+                    Require(TextureDetiler::MovesWholeWords(bytes, equation, retile, image) == expected, "wrong shader choice for " + std::to_string(bytes) + " bytes, equation " + std::to_string(equation) + ", retile " + std::to_string(retile) + ", image " + std::to_string(image));
                 }
             }
         }
@@ -153,18 +247,14 @@ int main() {
         auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         {
-            auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
-            const auto probe = TextureDetiler::ProbeWordGroups(context);
-            Require(probe.compared == 256u * 256u * 3u && probe.mismatches <= probe.compared, "the word-group probe did not compare 256x256 elements of 1 and 2 bytes");
-            Require(context.detileWordGroupsFaulty || probe.mismatches == 0u, "the word-group shader passed the device's probe and moved " + std::to_string(probe.mismatches) + " of " + std::to_string(probe.compared) + " bytes wrong in a second run");
-            std::printf("word-group probe: %u of %u bytes wrong, device verdict %s\n", probe.mismatches, probe.compared, context.detileWordGroupsFaulty ? "faulty" : "reliable");
-            moveSmallElements(context, !context.detileWordGroupsFaulty);
-            context.detileWordGroupsFaulty = true;
-            moveSmallElements(context, false);
+            const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+            moveSmallElements(context);
+            partialWords(context);
+            movesAfterIdle(context);
             device->WaitIdle();
         }
         device.reset();
-        std::puts("detile word-group tests passed");
+        std::puts("detile whole-word tests passed");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
