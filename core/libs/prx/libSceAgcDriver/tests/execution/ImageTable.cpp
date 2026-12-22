@@ -3258,7 +3258,8 @@ void RunPointerHopTests(AgcDriver::VulkanDevice& device) {
         Keys[2] = arm;
         const auto faulted = run();
         Keys[2] = 0u;
-        Require(Faulted(faulted) && faulted.log.find("outside the snapshot") != std::string::npos, name + ": " + what + " did not fault as outside the snapshot:\n" + faulted.log);
+        if (BindlessHeap()) Require(HeapFaultReported(faulted.lazyFirstLog + faulted.log), name + ": " + what + ": the heap did not refuse and report the pointer it reached:\n" + faulted.log);
+        else Require(Faulted(faulted) && faulted.log.find("outside the snapshot") != std::string::npos, name + ": " + what + " did not fault as outside the snapshot:\n" + faulted.log);
         Require(untouched(faulted), name + ": " + what + " published copied output");
         Require(faulted.artifactId == taken.artifactId, name + ": " + what + " recompiled the shader");
     };
@@ -3361,8 +3362,18 @@ void RunPointerChaseTests(AgcDriver::VulkanDevice& device) {
     chase(0u, 1u, links[0].data());
     chase(1u, 3u, unsnapshotted.data());
     const auto outside = run(PointerChaseCode);
-    Require(Faulted(outside) && outside.log.find("outside the snapshot") != std::string::npos, name + ": a link outside the snapshot did not fault as outside the snapshot:\n" + outside.log);
-    Require(untouched(outside), name + ": a link outside the snapshot published copied output");
+    if (BindlessHeap()) {
+        Require(!Faulted(outside) && !HeapFaultReported(outside.lazyFirstLog + outside.log), name + ": the heap refused a link outside the snapshot in registered memory:\n" + outside.log);
+        for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(outside, group, Lanes, sampled(group), name + ": the T# the heap reached through a link outside the snapshot in registered memory in group " + std::to_string(group));
+        chase(1u, 1u, unsnapshotted.data());
+        const auto edited = run(PointerChaseCode);
+        Require(!Faulted(edited) && !HeapFaultReported(edited.lazyFirstLog + edited.log), name + ": the heap refused a link outside the snapshot in registered memory after it moved:\n" + edited.log);
+        Require(edited.artifactId == taken.artifactId, name + ": moving a link outside the snapshot recompiled the shader");
+        for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(edited, group, Lanes, sampled(group), name + ": the T# after the link outside the snapshot moved from node 3 to node 1 in group " + std::to_string(group));
+    } else {
+        Require(Faulted(outside) && outside.log.find("outside the snapshot") != std::string::npos, name + ": a link outside the snapshot did not fault as outside the snapshot:\n" + outside.log);
+        Require(untouched(outside), name + ": a link outside the snapshot published copied output");
+    }
     Require(outside.artifactId == taken.artifactId, name + ": a link outside the snapshot recompiled the shader");
     chase(1u, 2u, links[1].data());
     const std::array<std::array<std::uint32_t, 2>, 4> speculativeKeys{{{1u, 2u}, {2u, 1u}, {1u, 1u}, {1u, 1u}}};
@@ -3478,7 +3489,8 @@ void RunPointerChaseDirectTests(AgcDriver::VulkanDevice& device) {
     chase(0u, 1u);
     link(1u, unsnapshotted.data());
     const auto outside = run(PointerChaseDirectCode);
-    Require(Faulted(outside), name + ": a link to a node outside the snapshot did not fault:\n" + outside.log);
+    if (BindlessHeap()) Require(HeapFaultReported(outside.lazyFirstLog + outside.log), name + ": the heap did not refuse and report a link to a node outside the snapshot:\n" + outside.log);
+    else Require(Faulted(outside), name + ": a link to a node outside the snapshot did not fault:\n" + outside.log);
     Require(untouched(outside), name + ": a link to a node outside the snapshot published copied output");
     Require(outside.artifactId == taken.artifactId, name + ": a link to a node outside the snapshot recompiled the shader");
     std::puts("pointer table with a conditional direct pointer chase: a T# at a record pointer chased up to twice through the pointer whose low and high words are loaded at the pointer plus 0x60 and 0x68 checked for every taken and skipped step, a moved link and a link to a node outside the snapshot");
@@ -3712,8 +3724,18 @@ void RunPointerChaseSplitTests(AgcDriver::VulkanDevice& device) {
     linkFar(0u, 4u, farLinks[0].data());
     linkFar(1u, 7u, unsnapshotted.data());
     const auto outside = run(PointerChaseSplitCode);
-    Require(Faulted(outside) && outside.log.find("outside the snapshot") != std::string::npos, name + ": a split-word link outside the snapshot did not fault as outside the snapshot:\n" + outside.log);
-    Require(untouched(outside), name + ": a split-word link outside the snapshot published copied output");
+    if (BindlessHeap()) {
+        Require(!Faulted(outside) && !HeapFaultReported(outside.lazyFirstLog + outside.log), name + ": the heap refused a split-word link outside the snapshot in registered memory:\n" + outside.log);
+        for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(outside, group, Lanes, sampled(group), name + ": the T# the heap reached through a split-word link outside the snapshot in registered memory in group " + std::to_string(group));
+        linkFar(1u, 6u, unsnapshotted.data());
+        const auto edited = run(PointerChaseSplitCode);
+        Require(!Faulted(edited) && !HeapFaultReported(edited.lazyFirstLog + edited.log), name + ": the heap refused a split-word link outside the snapshot in registered memory after it moved:\n" + edited.log);
+        Require(edited.artifactId == taken.artifactId, name + ": moving a split-word link outside the snapshot recompiled the shader");
+        for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(edited, group, Lanes, sampled(group), name + ": the T# after the split-word link outside the snapshot moved from node 7 to node 6 in group " + std::to_string(group));
+    } else {
+        Require(Faulted(outside) && outside.log.find("outside the snapshot") != std::string::npos, name + ": a split-word link outside the snapshot did not fault as outside the snapshot:\n" + outside.log);
+        Require(untouched(outside), name + ": a split-word link outside the snapshot published copied output");
+    }
     Require(outside.artifactId == taken.artifactId, name + ": a split-word link outside the snapshot recompiled the shader");
     std::puts("pointer table with a split-word V# chase: a T# at a record pointer chased twice through a V# at the pointer plus 0x60 and once through a V# at the pointer plus 0x110 whose next pointer is dwords 5 and 11 of one 16-dword load from 0x40, checked for every taken and skipped step with a node only the third chase step reaches, a moved link and a link outside the snapshot");
 }
