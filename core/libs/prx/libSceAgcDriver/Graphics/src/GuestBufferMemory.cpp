@@ -2632,7 +2632,7 @@ bool releaseMadeRoom(const Context& context, HostImports& state, const GuestAllo
     const auto fits = [&](std::uint64_t base, std::uint64_t bytes) {
         const auto replaced = replacedWithin(state, base, bytes);
         const bool immediate = freed || (allowance != 0 && retired + replaced <= allowance);
-        return pinned - (immediate ? std::min(pinned, replaced) : 0) + bytes <= budget;
+        return pinned + state.preparedBytes - (immediate ? std::min(pinned, replaced) : 0) + bytes <= budget;
     };
     const auto alignment = context.hostImportAlignment;
     const auto limit = importMaxBytes.load(std::memory_order_relaxed);
@@ -3171,7 +3171,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     const auto allowance = !freed && importRetireCredit.load(std::memory_order_relaxed) ? budget / 4 : 0;
     const bool immediate = freed || (allowance != 0 && retired + replaced <= allowance);
     const auto reserved = state.heapOwedBytes != 0 && requester != ImportRequester::Build && (base + bytes <= state.heapOwedBase || base >= state.heapOwedBase + state.heapOwedBytes) ? state.heapOwedBytes : 0;
-    const auto live = pinned - (immediate ? replaced : 0) + reserved;
+    const auto live = pinned + state.preparedBytes - (immediate ? replaced : 0) + reserved;
     auto ready = std::numeric_limits<std::uint64_t>::max();
     auto readyHeld = std::numeric_limits<std::uint64_t>::max();
     const bool label = requester == ImportRequester::Label;

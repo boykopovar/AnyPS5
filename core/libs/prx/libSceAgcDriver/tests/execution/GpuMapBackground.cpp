@@ -558,6 +558,36 @@ void PreparedBudget(AgcDriver::VulkanDevice& device) {
     Require(joined == laterUse && after.inPlace == declined.inPlace + (joined ? 1 : 0), "join over the import budget: the join tried after the decline does not serve the use");
 }
 
+void PreparedReserved(AgcDriver::VulkanDevice& device) {
+    Seam seam(device, "import beside a prepared join");
+    Memory other(MappingBytes);
+    Register(other.At(0), MappingBytes);
+    Dispatch();
+    AgcDriver::Graphics::Context probe{};
+    probe.device = device.Device();
+    probe.hostImportAlignment = 1;
+    constexpr std::uint64_t Large = 1ull << 40u;
+    AgcDriver::Graphics::SetHostImportBudget(Large);
+    const auto pinned = Large - AgcDriver::Graphics::HostImportBudgetRemaining(probe);
+    AgcDriver::Graphics::SetHostImportBudget(pinned + 2 * MappingBytes);
+    const auto before = PreparedJoinCounters();
+    bool firstUse = true;
+    bool prepared = false;
+    std::uint64_t room = 0;
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        firstUse = FillHeld(device, seam.Across(), 2 * BlockBytes);
+        prepared = WaitFor([&] { return PreparedJoinCounters().prepared == before.prepared + 1; });
+        static_cast<void>(FillHeld(device, other.At(0), BlockBytes));
+        room = AgcDriver::Graphics::HostImportBudgetRemaining(probe);
+    }
+    Driver::DrainMapImports();
+    AgcDriver::Graphics::SetHostImportBudget(0);
+    Unmap(other.At(0));
+    Require(!firstUse && prepared, "import beside a prepared join: the join was not prepared on the map import thread");
+    Require(room >= 2 * MappingBytes, "import beside a prepared join: an import made while the join waited for the GPU lock used the budget the prepared join holds");
+}
+
 void JoinedInPlace(AgcDriver::VulkanDevice& device, const std::string& name) {
     Seam seam(device, name.c_str());
     const auto before = PreparedJoinCounters();
@@ -627,6 +657,7 @@ int main(int argc, char** argv) {
         else if (mode == "--prepared_unmap") PreparedDropped(*device, false);
         else if (mode == "--prepared_protect") PreparedDropped(*device, true);
         else if (mode == "--prepared_budget") PreparedBudget(*device);
+        else if (mode == "--prepared_reserved") PreparedReserved(*device);
         else if (mode == "--shutdown") Shutdown();
         else throw std::invalid_argument("unknown mode " + std::string(mode));
         Unmap(adopt.At(0));
