@@ -2212,7 +2212,6 @@ static std::int64_t TransferIovecs(int d, const KernelIovec* guestIov, int iovcn
         if (iov[i].base == nullptr && iov[i].length != 0) return SceErrorFromErrno(GUEST_EFAULT);
         total += iov[i].length;
     }
-    if (offset != nullptr && *offset >= 0 && total > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max() - *offset)) return SceErrorFromErrno(GUEST_EINVAL);
     if (offset != nullptr) {
         if (const auto error = PositionedGuestSocketError(d); error != 0) return error;
     }
@@ -2257,7 +2256,7 @@ static std::int64_t TransferIovecs(int d, const KernelIovec* guestIov, int iovcn
         auto* base = static_cast<char*>(iov[i].base);
         for (std::size_t position = 0; position < iov[i].length;) {
             const auto chunk = std::min<std::size_t>(iov[i].length - position, std::numeric_limits<int>::max());
-            const auto result = offset != nullptr ? NativePositionedTransfer(d, base + position, chunk, *offset + done, write) : NativeTransferBuffer(d, base + position, chunk, write);
+            const auto result = offset != nullptr ? NativePositionedTransfer(d, base + position, chunk, static_cast<std::int64_t>(static_cast<std::uint64_t>(*offset) + static_cast<std::uint64_t>(done)), write) : NativeTransferBuffer(d, base + position, chunk, write);
             if (result < 0) return done != 0 && !(write && errno == EPIPE) ? done : SceErrorFromErrno(errno);
             done += result;
             position += static_cast<std::size_t>(result);
