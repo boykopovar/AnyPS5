@@ -248,37 +248,41 @@ bool EncodeNumericObject(std::string_view text, std::vector<unsigned char>& cont
     return !content.empty();
 }
 
-const LibreSslAsn1Object* ObjectByName(std::string_view text) {
-    if (text.empty()) return nullptr;
+const LibreSslAsn1Object* BuiltInObjectByName(std::string_view text, bool longName) {
     for (int nid = 0; nid < LibreSslObjectCount; ++nid) {
         const LibreSslAsn1Object& object = LibreSslObjects_nid_no_patch[nid];
         if (object.nid == 0) continue;
-        if (object.shortName && text == object.shortName) return &object;
-        if (object.longName && text == object.longName) return &object;
+        const char* candidate = longName ? object.longName : object.shortName;
+        if (candidate && text == candidate) return &object;
     }
     for (int nid = LibreSslObjectCount; nid < LibreSsl3::ObjectCount; ++nid) {
-        const LibreSslAsn1Object* object = LibreSsl3::ObjectByNid(nid);
-        if (!object) continue;
-        if (object->shortName && text == object->shortName) return object;
-        if (object->longName && text == object->longName) return object;
+        const LibreSslAsn1Object& object = LibreSsl3::ObjectAt(nid);
+        if (object.nid == 0) continue;
+        const char* candidate = longName ? object.longName : object.shortName;
+        if (candidate && text == candidate) return &object;
     }
-    const std::string name(text);
-    const int nid = LibreSsl3::ShortNameNid(name.c_str());
-    if (nid == 0) return nullptr;
-    return LibreSsl3::ObjectByNid(nid);
+    return nullptr;
+}
+
+bool CopyBuiltInObjectEncoding(const LibreSslAsn1Object* object, std::vector<unsigned char>& content) {
+    if (object->length < 0) return false;
+    if (object->length > 0 && !object->data) return false;
+    if (object->length == 0) {
+        content.clear();
+        return true;
+    }
+    content.assign(object->data, object->data + object->length);
+    return true;
 }
 
 bool EncodeObject(std::string_view text, std::vector<unsigned char>& content) {
-    if (const LibreSslAsn1Object* object = ObjectByName(text)) {
-        if (object->length < 0) return false;
-        if (object->length > 0 && !object->data) return false;
-        if (object->length == 0) {
-            content.clear();
-            return true;
-        }
-        content.assign(object->data, object->data + object->length);
-        return true;
-    }
+    if (text.empty()) return false;
+    if (LibreSsl3::CopyRegisteredObjectEncoding(text, false, content)) return true;
+    if (const LibreSslAsn1Object* object = BuiltInObjectByName(text, false))
+        return CopyBuiltInObjectEncoding(object, content);
+    if (LibreSsl3::CopyRegisteredObjectEncoding(text, true, content)) return true;
+    if (const LibreSslAsn1Object* object = BuiltInObjectByName(text, true))
+        return CopyBuiltInObjectEncoding(object, content);
     return EncodeNumericObject(text, content);
 }
 
@@ -937,14 +941,27 @@ const LibreSslAsn1Object* NidObject(int nid) {
 }
 
 LibreSsl3X509Extension* BuildExtension(int nid, bool critical, const std::vector<unsigned char>& der) {
-    const LibreSslAsn1Object* object = NidObject(nid);
-    if (!object) return nullptr;
+    if (nid <= 0) return nullptr;
     if (der.size() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) return nullptr;
+    const LibreSslAsn1Object* object = nullptr;
+    Asn1Object_nid_no_patch* ownedObject = nullptr;
+    if (nid >= LibreSsl3::ObjectCount) {
+        ownedObject = LibreSsl3::DuplicateRegisteredObject(nid);
+        if (!ownedObject) return nullptr;
+        object = reinterpret_cast<const LibreSslAsn1Object*>(ownedObject);
+    } else {
+        object = NidObject(nid);
+        if (!object) return nullptr;
+    }
     auto* value = static_cast<Asn1String*>(malloc_nid_postfix(sizeof(Asn1String)));
-    if (!value) return nullptr;
+    if (!value) {
+        ASN1_OBJECT_free_nid_postfix(ownedObject);
+        return nullptr;
+    }
     auto* data = static_cast<unsigned char*>(calloc_nid_postfix(der.size() + 1, 1));
     if (!data) {
         free_nid_postfix(value);
+        ASN1_OBJECT_free_nid_postfix(ownedObject);
         return nullptr;
     }
     if (!der.empty()) std::memcpy(data, der.data(), der.size());
@@ -953,6 +970,7 @@ LibreSsl3X509Extension* BuildExtension(int nid, bool critical, const std::vector
         static_cast<LibreSsl3X509Extension*>(calloc_nid_postfix(1, sizeof(LibreSsl3X509Extension)));
     if (!extension) {
         ASN1_OCTET_STRING_free_nid_postfix(value);
+        ASN1_OBJECT_free_nid_postfix(ownedObject);
         return nullptr;
     }
     extension->object = object;

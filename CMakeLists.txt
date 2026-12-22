@@ -61,16 +61,6 @@ function(add_test_executable target)
         set_property(GLOBAL APPEND PROPERTY ANYPS5_TEST_EXECUTABLES ${target})
         target_link_options(${target} PRIVATE LINKER:--wrap=main)
         target_link_options(${target} PRIVATE LINKER:--disable-high-entropy-va)
-        if(ATE_NO_RUNTIME_DLL_STAGING)
-            get_filename_component(_nostage_compiler_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
-            foreach(runtime libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll)
-                if(EXISTS "${_nostage_compiler_dir}/${runtime}")
-                    add_custom_command(TARGET ${target} POST_BUILD
-                        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_nostage_compiler_dir}/${runtime}" "$<TARGET_FILE_DIR:${target}>/"
-                        VERBATIM)
-                endif()
-            endforeach()
-        endif()
     endif()
     if(WIN32 AND NOT CMAKE_VERSION VERSION_LESS 3.21 AND NOT ATE_NO_RUNTIME_DLL_STAGING)
         add_custom_command(TARGET ${target} POST_BUILD
@@ -128,6 +118,7 @@ if(BUILD_TESTING)
             endif()
             foreach(directory IN LISTS testRuntimeDirectories)
                 file(COPY "${testCompilerDirectory}/${runtimeName}" DESTINATION "${directory}")
+                file(COPY "${testCompilerDirectory}/${runtimeName}" DESTINATION "${directory}/nostage")
             endforeach()
         endforeach()
         if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.28)
@@ -996,6 +987,9 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_names.py NamesReportTests LibraryStatusScanTests)
         add_test(NAME nid_database_cache COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_nid_names.py)
+        add_test(NAME sce_error COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_sce_error.py)
+        set_tests_properties(sce_error PROPERTIES TIMEOUT 20)
         add_test(NAME release_package COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_package_release.py)
         add_test(NAME package_headers COMMAND ${Python3_EXECUTABLE}
