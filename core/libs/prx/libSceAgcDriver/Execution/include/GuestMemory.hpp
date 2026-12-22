@@ -58,6 +58,12 @@ bool EqualsCommittedUnsynced(std::uint64_t address, std::span<const std::byte> b
 void PageDigests(std::uint64_t address, std::span<const std::byte> bytes, std::vector<std::uint64_t>& digests);
 bool EqualsCommittedDigests(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests);
 bool EqualsCommittedDigestsUnsynced(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests);
+struct DigestAliases {
+    std::uint64_t serial = 0;
+    std::size_t count = 0;
+    std::array<std::uintptr_t, 8> ranges{};
+    bool operator==(const DigestAliases&) const = default;
+};
 class DigestMemo {
 public:
     struct Stamp {
@@ -69,6 +75,7 @@ public:
         std::uint64_t unwatched = 0;
         std::uint64_t mapping = 0;
         std::uint64_t signals = 0;
+        DigestAliases aliases{};
         bool operator==(const Stamp&) const = default;
     };
 
@@ -77,18 +84,19 @@ public:
     bool HasMatch() const { return stamp.epoch != 0 && !digests.empty(); }
 
 private:
-    friend bool EqualsCommittedDigestsOnce(std::uint64_t, std::size_t, DigestMemo&, bool, bool (*)(std::uint64_t, std::size_t));
+    friend bool EqualsCommittedDigestsOnce(std::uint64_t, std::size_t, DigestMemo&, bool, bool (*)(std::uint64_t, std::size_t), bool);
     std::vector<std::uint64_t> digests;
     Stamp stamp;
 };
 enum class DigestMemoMode : std::uint8_t { Off, On, Verify };
 DigestMemoMode DigestEpochMemo();
-bool EqualsCommittedDigestsOnce(std::uint64_t address, std::size_t bytes, DigestMemo& memo, bool gpuWritePending, bool (*writePendingOver)(std::uint64_t address, std::size_t bytes) = nullptr);
+bool EqualsCommittedDigestsOnce(std::uint64_t address, std::size_t bytes, DigestMemo& memo, bool gpuWritePending, bool (*writePendingOver)(std::uint64_t address, std::size_t bytes) = nullptr, bool reuseAliases = true);
 void NoteGuestSignal();
 struct DigestMemoCounts {
     std::uint64_t hits = 0, verified = 0, mismatches = 0, unequal = 0;
     std::uint64_t first = 0, epoch = 0, storesOver = 0, storesAnywhere = 0, unwatched = 0, mapping = 0, hostWritesOver = 0, hostWritesAnywhere = 0, signals = 0, pending = 0, noEpoch = 0, openWrites = 0, unlisted = 0;
     std::uint64_t writeBumps = 0, hostWriteNotes = 0, hostWriteNotesAnywhere = 0, aliasedNotes = 0, signalBumps = 0;
+    std::uint64_t aliasesReused = 0, aliasesListed = 0, aliasesVerified = 0, aliasesWrong = 0, aliasesKeptListed = 0;
 };
 DigestMemoCounts DigestMemoCounted();
 std::string DigestMemoReport();
