@@ -69,6 +69,8 @@ int main() {
     Require(first != nullptr && second != nullptr);
     Require(SSL_CTX_set0_chain_nid_postfix(&context, first) == 1);
     Require(context.extraCerts == first);
+    Require(SSL_CTX_set0_chain_nid_postfix(&context, first) == 0);
+    Require(context.extraCerts == first);
     const auto beforeReplacement = liveAllocations;
     Require(SSL_CTX_set0_chain_nid_postfix(&context, second) == 1);
     Require(context.extraCerts == second);
