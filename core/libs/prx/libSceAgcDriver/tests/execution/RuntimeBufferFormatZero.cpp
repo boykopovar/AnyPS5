@@ -102,6 +102,8 @@ alignas(256) constexpr std::array<std::uint32_t, 15> UserStore{
     0xe01c0000u, 0x80020a00u, 0x7e1c02ffu, 0x600d600du, 0xe0700010u, 0x80010e00u, 0xbf810000u,
 };
 
+constexpr std::uint32_t LoadFormatXyzw = 0xe00c3000u;
+constexpr std::uint32_t StoreFormatXyzw = 0xe01c0000u;
 constexpr std::size_t Word3Read = 8;
 constexpr std::uint32_t MoveWord3 = 0xbe8b03ffu;
 
@@ -118,6 +120,37 @@ constexpr std::array<LoadRow, 6> LoadRows{{
     {"buffer-load-format-xyzw-formats-8/32-32-32-32float-a", {0x00000000u, 0x00000100u, 0x3104dfacu, 0x00000000u}, {0x80ff7f00u, 0x81017f80u, 0x7e00fc00u, 0x80010001u}},
     {"buffer-load-format-xyzw-formats-8/32-32-32-32float-b", {0x00000000u, 0x00000100u, 0x3104dfacu, 0x00000010u}, {0x7fff8000u, 0xffff0000u, 0x7f800001u, 0x00000001u}},
     {"buffer-load-format-xyzw-formats-8/32-32-32-32float-c", {0x00000000u, 0x00000100u, 0x3104dfacu, 0x00000020u}, {0xffffffffu, 0x00000000u, 0x55555555u, 0xaaaaaaaau}},
+}};
+
+struct LoadForm {
+    const char* name;
+    std::uint32_t opcode;
+    std::uint32_t components;
+    std::array<std::uint32_t, 4> zero;
+    std::array<std::uint32_t, 4> float32;
+};
+
+constexpr std::array<LoadForm, 5> D16Loads{{
+    {"buffer_load_format_d16_xyzw", 0xe20c3000u, 4u, {0x00000000u, 0x00000000u, Fill, Fill}, {0x80008000u, 0x80007bffu, Fill, Fill}},
+    {"buffer_load_format_d16_xyz", 0xe2083000u, 3u, {0x00000000u, 0xdead0000u, Fill, Fill}, {0x80008000u, 0xdead7bffu, Fill, Fill}},
+    {"buffer_load_format_d16_xy", 0xe2043000u, 2u, {0x00000000u, Fill, Fill, Fill}, {0x80008000u, Fill, Fill, Fill}},
+    {"buffer_load_format_d16_x", 0xe2003000u, 1u, {0xdead0000u, Fill, Fill, Fill}, {0xdead8000u, Fill, Fill, Fill}},
+    {"buffer_load_format_d16_hi_x", 0xe0983000u, 1u, {0x0000beefu, Fill, Fill, Fill}, {0x8000beefu, Fill, Fill, Fill}},
+}};
+
+struct StoreForm {
+    const char* name;
+    std::uint32_t opcode;
+    std::uint32_t components;
+    std::uint32_t unorm8;
+};
+
+constexpr std::array<StoreForm, 5> D16Stores{{
+    {"buffer_store_format_d16_xyzw", 0xe21c0000u, 4u, 0x0000ff80u},
+    {"buffer_store_format_d16_xyz", 0xe2180000u, 3u, 0x0000ff80u},
+    {"buffer_store_format_d16_xy", 0xe2140000u, 2u, 0x0000ff80u},
+    {"buffer_store_format_d16_x", 0xe2100000u, 1u, 0x00000080u},
+    {"buffer_store_format_d16_hi_x", 0xe09c0000u, 1u, 0x000000ffu},
 }};
 
 struct StoreRow {
@@ -191,8 +224,8 @@ void Dispatch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::Recompile
     device.WaitIdle();
 }
 
-void Loads(AgcDriver::VulkanDevice& device, GuestBlock& guest, Path path) {
-    for (const auto& row : LoadRows) {
+void Loads(AgcDriver::VulkanDevice& device, GuestBlock& guest, Path path, std::span<const LoadRow> rows, std::uint32_t opcode = LoadFormatXyzw, std::uint32_t components = 4u) {
+    for (const auto& row : rows) {
         const auto descriptor = Descriptor(guest.Data().data(), row.input[0], row.input[1], row.input[2]);
         std::copy(descriptor.begin(), descriptor.end(), guest.Control().begin());
         guest.Control()[4] = (row.input[3] >> 12u) & 0xfffu;
@@ -204,12 +237,13 @@ void Loads(AgcDriver::VulkanDevice& device, GuestBlock& guest, Path path) {
             words.insert(words.begin() + Word3Read, {MoveWord3, row.input[2]});
         }
         if (path == Path::Specialized || path == Path::Registration) words.assign(UserLoad.begin(), UserLoad.end());
+        std::replace(words.begin(), words.end(), LoadFormatXyzw, opcode);
         alignas(256) std::array<std::uint32_t, 32> code{};
         std::copy(words.begin(), words.end(), code.begin());
         const std::span<const std::uint32_t> program(code.data(), words.size());
         const std::string context = std::string("runtime buffer format zero, ") + Name(path) + ", " + row.name;
         const auto shader = Compile(device, guest, program, path, descriptor);
-        Require(Named(shader, "load_formatted_gpu_buffer_x4") == (path == Path::Runtime), context + ": the load did not take the expected recompiler path");
+        Require(Named(shader, "load_formatted_gpu_buffer_x" + std::to_string(components)) == (path == Path::Runtime), context + ": the load did not take the expected recompiler path");
         std::fill(guest.Output().begin(), guest.Output().end(), Fill);
         Dispatch(device, shader, program);
         Require(guest.Output()[4] == Marker, context + ": the invocation stopped at the load");
@@ -220,14 +254,36 @@ void Loads(AgcDriver::VulkanDevice& device, GuestBlock& guest, Path path) {
     }
 }
 
-void Stores(AgcDriver::VulkanDevice& device, GuestBlock& guest, Path path) {
-    for (const auto& row : StoreRows) {
+void D16LoadForms(AgcDriver::VulkanDevice& device, GuestBlock& guest, Path path) {
+    for (const auto& form : D16Loads) {
+        const std::string name = form.name;
+        const auto zero = name + ", FORMAT 0";
+        const auto strided = name + ", FORMAT 0, stride 16, OOB_SELECT 0";
+        const auto control = name + ", 32_32_32_32_FLOAT";
+        const std::array<LoadRow, 3> rows{{
+            {zero.c_str(), {0x00000000u, 0x00000100u, 0x31000facu, 0x00000000u}, form.zero},
+            {strided.c_str(), {0x00100000u, 0x00000040u, 0x01000facu, 0x00000000u}, form.zero},
+            {control.c_str(), {0x00000000u, 0x00000100u, 0x3104dfacu, 0x00000000u}, form.float32},
+        }};
+        Loads(device, guest, path, rows, form.opcode, form.components);
+    }
+}
+
+void Stores(AgcDriver::VulkanDevice& device, GuestBlock& guest, Path path, std::span<const StoreRow> rows, std::uint32_t opcode = StoreFormatXyzw, std::uint32_t components = 4u) {
+    for (const auto& row : rows) {
         const auto descriptor = Descriptor(guest.Slot().data(), 0u, static_cast<std::uint32_t>(guest.Slot().size_bytes()), row.word3);
         std::copy(descriptor.begin(), descriptor.end(), guest.Control().begin());
-        const std::span<const std::uint32_t> program = path == Path::Runtime ? std::span<const std::uint32_t>(RuntimeStore) : std::span<const std::uint32_t>(UserStore);
+        const auto source = path == Path::Runtime ? std::span<const std::uint32_t>(RuntimeStore) : std::span<const std::uint32_t>(UserStore);
+        alignas(256) std::array<std::uint32_t, 32> code{};
+        std::replace_copy(source.begin(), source.end(), code.begin(), StoreFormatXyzw, opcode);
+        if (opcode != StoreFormatXyzw) {
+            std::replace(code.begin(), code.end(), 0x3f000000u, 0x3c003800u);
+            std::replace(code.begin(), code.end(), 0xbf000000u, 0xbc00b800u);
+        }
+        const std::span<const std::uint32_t> program(code.data(), source.size());
         const std::string context = std::string("runtime buffer format zero, ") + Name(path) + ", " + row.name;
         const auto shader = Compile(device, guest, program, path, descriptor);
-        Require(Named(shader, "store_formatted_gpu_buffer_x4") == (path == Path::Runtime), context + ": the store did not take the expected recompiler path");
+        Require(Named(shader, "store_formatted_gpu_buffer_x" + std::to_string(components)) == (path == Path::Runtime), context + ": the store did not take the expected recompiler path");
         std::fill(guest.Output().begin(), guest.Output().end(), Fill);
         std::fill(guest.Slot().begin(), guest.Slot().end(), Prefill);
         Dispatch(device, shader, program);
@@ -239,6 +295,18 @@ void Stores(AgcDriver::VulkanDevice& device, GuestBlock& guest, Path path) {
     }
 }
 
+void D16StoreForms(AgcDriver::VulkanDevice& device, GuestBlock& guest, Path path) {
+    for (const auto& form : D16Stores) {
+        const auto zero = std::string(form.name) + ", FORMAT 0";
+        const auto control = std::string(form.name) + ", 8_8_8_8_UNORM";
+        const std::array<StoreRow, 2> rows{{
+            {zero.c_str(), 0x31000facu, StoreRows[0].expected},
+            {control.c_str(), 0x31038facu, {form.unorm8, Prefill, Prefill, Prefill, Prefill, Prefill, Prefill, Prefill}},
+        }};
+        Stores(device, guest, path, rows, form.opcode, form.components);
+    }
+}
+
 }
 
 int main() {
@@ -246,8 +314,14 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         GuestBlock guest;
-        for (const auto path : {Path::Runtime, Path::ConstantWord3, Path::Specialized, Path::Registration}) Loads(*device, guest, path);
-        for (const auto path : {Path::Runtime, Path::Specialized, Path::Registration}) Stores(*device, guest, path);
+        for (const auto path : {Path::Runtime, Path::ConstantWord3, Path::Specialized, Path::Registration}) {
+            Loads(*device, guest, path, LoadRows);
+            D16LoadForms(*device, guest, path);
+        }
+        for (const auto path : {Path::Runtime, Path::Specialized, Path::Registration}) {
+            Stores(*device, guest, path, StoreRows);
+            D16StoreForms(*device, guest, path);
+        }
         std::puts("runtime buffer format zero tests passed");
         return 0;
     } catch (const std::exception& error) {
