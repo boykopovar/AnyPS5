@@ -2,6 +2,7 @@
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +14,7 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -74,6 +76,49 @@ void UnmapPage(unsigned char* page) {
     Require(munmap(page, 4096) == 0, "read-only page release");
 #endif
 }
+
+class TailUnmappedPages {
+public:
+    TailUnmappedPages(const void* data, std::size_t bytes, std::size_t readable) : readableSize(readable) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        memory = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(memory != nullptr, "partial page allocation");
+        std::memcpy(memory + pageSize - readable, data, bytes);
+        DWORD previous = 0;
+        Require(VirtualProtect(memory + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0, "tail page protection");
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        Require(size > 0, "host page size is available");
+        pageSize = static_cast<std::size_t>(size);
+        void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED, "partial page allocation");
+        memory = static_cast<unsigned char*>(mapped);
+        std::memcpy(memory + pageSize - readable, data, bytes);
+        Require(mprotect(memory + pageSize, pageSize, PROT_NONE) == 0, "tail page protection");
+#endif
+    }
+
+    ~TailUnmappedPages() {
+#ifdef _WIN32
+        VirtualFree(memory, 0, MEM_RELEASE);
+#else
+        munmap(memory, pageSize * 2);
+#endif
+    }
+
+    TailUnmappedPages(const TailUnmappedPages&) = delete;
+    TailUnmappedPages& operator=(const TailUnmappedPages&) = delete;
+
+    unsigned char* At() { return memory + pageSize - readableSize; }
+
+private:
+    unsigned char* memory = nullptr;
+    std::size_t pageSize = 0;
+    std::size_t readableSize = 0;
+};
 
 template<typename TChar>
 struct FakeStreambuf {
@@ -236,6 +281,25 @@ void CheckEqual(EqualFunction equal, const std::basic_string<TChar>& text) {
         leftStream.rightIterator = &right;
         Require(equal(&left, &right), "a left callback that clears the right iterator is observed");
         Require(right.words[0] == 0 && right.words[1] == 0, "the right iterator keeps the state the left callback wrote");
+    }
+    {
+        GuestLocale::Streambuf buffer{};
+        TailUnmappedPages pages(&buffer, sizeof(buffer), offsetof(GuestLocale::Streambuf, putEnd));
+        auto* straddling = reinterpret_cast<GuestLocale::Streambuf*>(pages.At());
+        GuestLocale::InputIterator iterator{};
+        iterator.words[0] = reinterpret_cast<std::uint64_t>(straddling);
+        GuestLocale::InputIterator endIterator{};
+        Require(equal(&iterator, &endIterator), "a streambuf whose put area is unreadable is still peeked through its get area");
+    }
+    {
+        FakeStreambuf<TChar> stream;
+        stream.Setup(text, false);
+        stream.buffer.reserved[6] = nullptr;
+        stream.buffer.reservedCounts[2] = reinterpret_cast<void*>(std::uintptr_t{0x10});
+        GuestLocale::InputIterator iterator = stream.Begin();
+        GuestLocale::InputIterator endIterator{};
+        Require(!equal(&iterator, &endIterator), "an unreadable get-end pointer is not read when there is no get-next position");
+        Require(stream.underflows == 1, "the peek goes to underflow when there is no get-next position");
     }
     {
         FakeStreambuf<TChar> stream;

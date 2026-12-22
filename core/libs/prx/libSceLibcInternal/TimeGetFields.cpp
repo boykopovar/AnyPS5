@@ -186,28 +186,34 @@ TChar Peek(GuestLocale::InputIterator& it) {
         SetIteratorEof(it);
         return TChar{};
     }
-    GuestLocale::Streambuf local{};
-    if (!GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local)))
+    const auto* raw = reinterpret_cast<const std::uint8_t*>(buffer);
+    char** getNext = nullptr;
+    char** getEnd = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&getNext, raw + offsetof(GuestLocale::Streambuf, reserved) + 6 * sizeof(void*), sizeof(getNext)) ||
+        !GuestCopyIn_nid_no_patch(&getEnd, raw + offsetof(GuestLocale::Streambuf, reservedCounts) + 2 * sizeof(void*), sizeof(getEnd)))
         throw std::invalid_argument("std::istreambuf_iterator: unreadable streambuf");
-    char** getNext = reinterpret_cast<char**>(const_cast<void*>(local.reserved[6]));
-    char** getEnd = reinterpret_cast<char**>(const_cast<void*>(local.reservedCounts[2]));
     char* next = nullptr;
-    char* end = nullptr;
-    if ((getNext != nullptr && !GuestCopyIn_nid_no_patch(&next, getNext, sizeof(next))) ||
-        (getEnd != nullptr && !GuestCopyIn_nid_no_patch(&end, getEnd, sizeof(end))))
+    if (getNext != nullptr && !GuestCopyIn_nid_no_patch(&next, getNext, sizeof(next)))
         throw std::invalid_argument("std::istreambuf_iterator: unreadable get area");
-    if (getNext != nullptr && next != nullptr && getEnd != nullptr && end != nullptr &&
-        (end - next) >= static_cast<std::ptrdiff_t>(sizeof(TChar))) {
-        TChar value{};
-        if (!GuestCopyIn_nid_no_patch(&value, next, sizeof(TChar)))
-            throw std::invalid_argument("std::istreambuf_iterator: unreadable buffer");
-        SetIteratorCached<TChar>(it, value);
-        return value;
+    if (getNext != nullptr && next != nullptr && getEnd != nullptr) {
+        char* end = nullptr;
+        if (!GuestCopyIn_nid_no_patch(&end, getEnd, sizeof(end)))
+            throw std::invalid_argument("std::istreambuf_iterator: unreadable get area");
+        if (end != nullptr && (end - next) >= static_cast<std::ptrdiff_t>(sizeof(TChar))) {
+            TChar value{};
+            if (!GuestCopyIn_nid_no_patch(&value, next, sizeof(TChar)))
+                throw std::invalid_argument("std::istreambuf_iterator: unreadable buffer");
+            SetIteratorCached<TChar>(it, value);
+            return value;
+        }
     }
     int ch = -1;
-    if (local.vtable != nullptr) {
+    std::uintptr_t vtable = 0;
+    if (!GuestCopyIn_nid_no_patch(&vtable, raw + offsetof(GuestLocale::Streambuf, vtable), sizeof(vtable)))
+        throw std::invalid_argument("std::istreambuf_iterator: unreadable streambuf vtable");
+    if (vtable != 0) {
         std::uintptr_t function = 0;
-        if (!GuestCopyIn_nid_no_patch(&function, reinterpret_cast<const std::uint8_t*>(local.vtable) + StreambufUnderflowSlot * sizeof(std::uintptr_t),
+        if (!GuestCopyIn_nid_no_patch(&function, reinterpret_cast<const std::uint8_t*>(vtable) + StreambufUnderflowSlot * sizeof(std::uintptr_t),
                                       sizeof(function)))
             throw std::invalid_argument("std::istreambuf_iterator: unreadable streambuf vtable");
         if (function != 0) {
