@@ -691,7 +691,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
             if (recordsUnqueued()) {
                 GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
                 std::unique_lock settledLock(GuestMemory::GpuMutex(), std::try_to_lock);
-                if (settledLock.owns_lock() && !Graphics::LeaseWritesMayBePending() && localDevice->CpuReadSettled(indirect.arguments, static_cast<std::size_t>(indirect.RangeBytes())) && (!indirect.countIndirect || localDevice->CpuReadSettled(indirect.countAddress, 4))) {
+                if (settledLock.owns_lock() && !Graphics::LeaseWritesPending() && localDevice->CpuReadSettled(indirect.arguments, static_cast<std::size_t>(indirect.RangeBytes())) && (!indirect.countIndirect || localDevice->CpuReadSettled(indirect.countAddress, 4))) {
                     constexpr std::uint32_t SettledScanRecords = 1024;
                     const auto count = std::min(indirect.countIndirect ? Pm4::ReadDrawCount(indirect) : indirect.count, indirect.count);
                     bool any = count > SettledScanRecords;
@@ -796,12 +796,10 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     }
     auto& shaderMemory = tail.shaderMemory;
     shaderMemory = std::make_unique<ShaderMemory>(memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan);
-    auto& results = tail.results;
     auto& compiledStages = tail.compiledStages;
     compiledStages.reserve(programs.size());
     auto& stages = tail.stages;
     stages.reserve(programs.size());
-    auto& pushCursorBytes = tail.pushCursorBytes;
 
     auto& programResults = tail.programResults;
     programResults.assign(programs.size(), nullptr);
@@ -864,10 +862,8 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     }
     tail.patchedStages = std::any_of(stageData.begin(), stageData.end(), [](const StageDataHit& hit) { return hit.compiled != nullptr; });
     tail.relocatedDecode = relocatedDecode;
-    std::uint64_t stageDataVerified = 0;
     const auto target = graphics.hasColorTarget ? graphics.color.address : 0;
     const VulkanDevice::DrawTraceContext trace{traceToken, submission.serial, submission.queue, packetOffset, target};
-    const auto* tracePtr = trace.token != 0 ? &trace : nullptr;
     tail.traceToken = traceToken;
     tail.trace = trace;
     if (trace.token != 0) {

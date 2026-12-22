@@ -1,3 +1,4 @@
+#include "BdaAbi.hpp"
 #include "ShaderDiskCache.hpp"
 #include "ImageTableAbi.hpp"
 #include "CacheKey.hpp"
@@ -156,7 +157,7 @@ void removeCacheDirectory(const std::filesystem::path& directory) {
 }
 
 bool sameBinding(const DescriptorBinding& left, const DescriptorBinding& right) {
-    return left.kind == right.kind && left.role == right.role && left.descriptorSet == right.descriptorSet && left.binding == right.binding && left.count == right.count && left.guestDescriptor == right.guestDescriptor && left.readOnly == right.readOnly && left.imageShape == right.imageShape && left.samplerDepthCompare == right.samplerDepthCompare && left.imageWritten == right.imageWritten && left.imageUintStorage == right.imageUintStorage && left.imageDepthCompare == right.imageDepthCompare && left.imageAtomic == right.imageAtomic && left.imageShapes == right.imageShapes && left.bufferAtomic == right.bufferAtomic && left.bufferWritten == right.bufferWritten && left.bufferRead == right.bufferRead && left.bufferExtent == right.bufferExtent && left.bufferReadBound == right.bufferReadBound && left.bufferReadExtent == right.bufferReadExtent && left.imageOverwrites == right.imageOverwrites && left.samplerUnnormalized == right.samplerUnnormalized && left.samplerIntegerBorder == right.samplerIntegerBorder && left.samplerCoordinatesIgnored == right.samplerCoordinatesIgnored && left.imageUnnormalized == right.imageUnnormalized && left.imageUnnormalizedBaseLevel == right.imageUnnormalizedBaseLevel && left.imageSamplers == right.imageSamplers;
+    return left.kind == right.kind && left.role == right.role && left.descriptorSet == right.descriptorSet && left.binding == right.binding && left.count == right.count && left.guestDescriptor == right.guestDescriptor && left.readOnly == right.readOnly && left.imageShape == right.imageShape && left.samplerDepthCompare == right.samplerDepthCompare && left.imageWritten == right.imageWritten && left.imageUintStorage == right.imageUintStorage && left.imageDepthCompare == right.imageDepthCompare && left.imageAtomic == right.imageAtomic && left.imageShapes == right.imageShapes && left.bufferAtomic == right.bufferAtomic && left.bufferWritten == right.bufferWritten && left.bufferRead == right.bufferRead && left.bufferExtent == right.bufferExtent && left.bufferReadBound == right.bufferReadBound && left.bufferReadExtent == right.bufferReadExtent && left.imageOverwrites == right.imageOverwrites && left.samplerUnnormalized == right.samplerUnnormalized && left.samplerIntegerBorder == right.samplerIntegerBorder && left.samplerCoordinatesIgnored == right.samplerCoordinatesIgnored && left.imageUnnormalized == right.imageUnnormalized && left.imageUnnormalizedBaseLevel == right.imageUnnormalizedBaseLevel && left.imageMips == right.imageMips && left.imageSamplers == right.imageSamplers;
 }
 
 bool sameBindings(const std::vector<DescriptorBinding>& left, const std::vector<DescriptorBinding>& right) {
@@ -253,6 +254,7 @@ DescriptorBinding sampleBinding(std::uint32_t seed) {
     binding.samplerDepthCompare = {true, false, true};
     binding.imageDepthCompare = {false, true, false};
     binding.imageWritten = {false, true, true};
+    binding.imageMips = {0u, 0u, 1u};
     binding.imageUintStorage = {true, false, seed % 2 == 0};
     binding.imageAtomic = {false, true, false};
     binding.imageShapes = {DescriptorImageShape::Image2D, DescriptorImageShape::Image3D};
@@ -454,7 +456,7 @@ struct SampleRequest {
         request.target.vulkanVersion = 0x00403000u;
         request.target.spirvVersion = 0x00010600u;
         request.target.subgroupSize = 32;
-        request.target.bdaAbiVersion = 1;
+        request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
         request.target.supportedCapabilities = capabilities;
         request.target.supportedExtensions = extensions;
         request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
@@ -1486,7 +1488,7 @@ struct ComputeRequest {
         request.target.subgroupSize = 32;
         request.target.supportedCapabilities = capabilities;
         request.target.supportedExtensions = extensions;
-        request.target.bdaAbiVersion = 1u;
+        request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
         request.layout.pushConstantSizeBytes = 128;
         request.useCache = useCache;
     }
@@ -1547,7 +1549,7 @@ struct ClockRequest {
         request.target.subgroupSize = 32;
         request.target.supportedCapabilities = capabilities;
         request.target.supportedExtensions = extensions;
-        request.target.bdaAbiVersion = 1u;
+        request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
         request.layout.pushConstantSizeBytes = 128;
     }
 };
@@ -2079,7 +2081,7 @@ struct PlanFixture {
         request.target.subgroupSize = 32;
         request.target.supportedCapabilities = capabilities;
         request.target.supportedExtensions = extensions;
-        request.target.bdaAbiVersion = 1u;
+        request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
         request.layout.pushConstantSizeBytes = 128;
         request.useCache = useCache;
         return request;

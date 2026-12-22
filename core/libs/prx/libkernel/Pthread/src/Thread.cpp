@@ -1401,6 +1401,7 @@ public:
         }
         return false;
     }
+    PthreadPrivate* Detach() { return std::exchange(thread, nullptr); }
     void Reset() {
         if (!thread) return;
         auto* retained = thread;
@@ -1414,6 +1415,17 @@ public:
 private:
     PthreadPrivate* thread = nullptr;
 };
+
+#ifdef _WIN32
+std::shared_ptr<PthreadPrivate> RetainLiveGuestThread(PthreadPrivate* thread) {
+    auto live = LockLiveGuestThread(thread);
+    if (!live.owns_lock()) return nullptr;
+    GuestThreadReference reference;
+    if (!reference.Retain(thread)) return nullptr;
+    live.unlock();
+    return std::shared_ptr<PthreadPrivate>(reference.Detach(), ReleaseThread);
+}
+#endif
 
 extern "C" void APS5_Test_SetFinalThreadReleaseHook(Pthread thread, FinalThreadReleaseTestHook hook) {
     finalThreadReleaseTestHook.store(hook, std::memory_order_relaxed);
@@ -1867,6 +1879,9 @@ void APS5_VABI scePthreadExit(void* retval) {
         throw std::runtime_error("scePthreadExit: current thread is not registered");
     auto* self = CurrentGuestState().current;
     CurrentGuestState().exiting = true;
+#ifdef _WIN32
+    TimedWait::ReleaseAbandonedWaits();
+#endif
     while (CurrentGuestState().cleanupHandlers) __pthread_cleanup_pop_imp_nid_postfix(1);
     finishThread(self, retval);
     CurrentGuestState().current = nullptr;

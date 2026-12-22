@@ -192,6 +192,10 @@ constexpr int NET_IPPROTO_TCP = 6;
 constexpr int NET_IPPROTO_IPV6 = 41;
 constexpr int NET_TCP_NODELAY = 1;
 constexpr int NET_TCP_MAXSEG = 2;
+constexpr int NET_TCP_NOPUSH = 4;
+constexpr int NET_TCP_NOOPT = 8;
+constexpr int NET_TCP_OPTION_80 = 0x80;
+constexpr int NET_TF_NOPUSH = 0x1000;
 constexpr int NET_TCP_KEEPIDLE = 0x100;
 constexpr int NET_TCP_KEEPINTVL = 0x200;
 constexpr int NET_TCP_KEEPCNT = 0x400;
@@ -208,6 +212,7 @@ constexpr int NET_SO_RCVTIMEO = 0x1006;
 constexpr int NET_SO_ERROR = 0x1007;
 constexpr int NET_SO_PROTOCOL = 0x1016;
 constexpr int NET_SO_NBIO = 0x1200;
+constexpr int NET_SS_NBIO = 0x100;
 constexpr int NET_SO_REUSEADDR = 0x4;
 constexpr int NET_SO_REUSEPORT = 0x200;
 constexpr int NET_SO_KEEPALIVE = 0x8;
@@ -1052,6 +1057,37 @@ auto native_transfer(const NativeSocketHandle& socket, int flags, bool send, TOp
 #endif
 }
 
+template <typename TOperation>
+auto receive_remainder(const NativeSocketHandle& socket, int flags, TOperation operation) {
+    if ((flags & NET_MSG_DONTWAIT) == 0 && !socket.nonblock.load()) return native_transfer(socket, flags, false, operation);
+    const int timeout = socket.receiveTimeout.load();
+    const auto deadline = timeout > 0 ? std::chrono::steady_clock::now() + std::chrono::microseconds(timeout)
+        : std::chrono::steady_clock::time_point::max();
+    for (;;) {
+        const auto result = operation(0);
+#ifdef _WIN32
+        if (result != -1 || WSAGetLastError() != WSAEWOULDBLOCK) return result;
+        WSAPOLLFD descriptor{socket.value, POLLRDNORM, 0};
+#else
+        if (result != -1 || (errno != EAGAIN && errno != EWOULDBLOCK)) return result;
+        pollfd descriptor{socket.value, POLLIN, 0};
+#endif
+        int milliseconds = -1;
+        if (timeout > 0) {
+            const auto remaining = deadline - std::chrono::steady_clock::now();
+            if (remaining <= std::chrono::steady_clock::duration::zero()) return result;
+            milliseconds = static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(remaining).count());
+        }
+#ifdef _WIN32
+        const int ready = WSAPoll(&descriptor, 1, milliseconds < 0 ? 10 : std::min(milliseconds, 10));
+        if (ready == 0) KernelReapRaisedDeliveries_nid_no_patch();
+        else if (ready < 0) return result;
+#else
+        if (::poll(&descriptor, 1, milliseconds) <= 0) return result;
+#endif
+    }
+}
+
 #ifdef __APPLE__
 template <typename TSend>
 std::int64_t send_stream_in_chunks(const NativeSocketHandle& socket, int flags, const char* data, std::size_t length, TSend sendChunk) {
@@ -1456,13 +1492,7 @@ std::int64_t ReceiveForKernel(int descriptor, void* buffer, std::uint64_t length
         if (PollSockets(&entry, 1, 0) == 0) return 0;
     }
     if (netFlags == flags || (flags & NET_MSG_PEEK) != 0 || !IsStreamSocket(descriptor)) return sceNetRecvfrom(descriptor, buffer, size, netFlags, address, addressLength);
-    size_t received = 0;
-    for (;;) {
-        const auto result = sceNetRecvfrom(descriptor, buffer == nullptr ? nullptr : static_cast<char*>(buffer) + received, size - received, netFlags, address, addressLength);
-        if (result < 0) return received > 0 ? static_cast<std::int64_t>(received) : result;
-        received += static_cast<size_t>(result);
-        if (result == 0 || received == size) return static_cast<std::int64_t>(received);
-    }
+    return sceNetRecvfrom(descriptor, buffer, size, flags, address, addressLength);
 }
 
 const KernelSocketPoll::Forwards g_socketForwards{
@@ -1896,6 +1926,7 @@ int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
     {
         std::lock_guard statusLock(listener.native->statusMutex);
         inheritNonblock = listener.native->nonblock;
+        connection.native->ipOptions.tcpFlags = listener.native->ipOptions.tcpFlags & NET_TF_NOPUSH;
         connection.native->status = listener.native->status;
         connection.native->ipOptions.ipTimeToLive = listener.native->ipOptions.ipTimeToLive;
         connection.native->ipOptions.ipTypeOfService = listener.native->ipOptions.ipTypeOfService;
@@ -2302,7 +2333,7 @@ int64_t APS5_VABI GuestNetRecv_nid_no_patch(int s, void* buf, size_t len, int fl
     return sceNetRecv(s, buf, len, flags);
 }
 
-static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, uint32_t* fromlen) {
+static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, uint32_t* fromlen, bool waitForRemainder = false) {
     if (!message_flags_supported(flags, NET_MSG_PEEK | NET_MSG_DONTWAIT)) return fail(NET_EOPNOTSUPP);
     if (!buf && len) return fail(NET_EINVAL);
     if (len > INT_MAX) return fail(NET_EMSGSIZE);
@@ -2338,11 +2369,13 @@ static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, 
     sockaddr_storage peer{};
     NativeLength peer_length = sizeof(peer);
     const int native_flags = native_message_flags(flags);
-    int result = native_transfer(*socket.native, flags, false, [&](int) {
+    const auto receive = [&](int) {
         peer_length = sizeof(peer);
         return ::recvfrom(socket.native->value, static_cast<char*>(buf), static_cast<int>(len),
             native_flags, returnAddress ? reinterpret_cast<sockaddr*>(&peer) : nullptr, returnAddress ? &peer_length : nullptr);
-    });
+    };
+    int result = waitForRemainder ? receive_remainder(*socket.native, flags, receive)
+                                 : native_transfer(*socket.native, flags, false, receive);
 #ifdef _WIN32
     if (result < 0 && socket.type == NET_SOCK_DGRAM && WSAGetLastError() == WSAEMSGSIZE) result = static_cast<int>(len);
     if (result < 0 && receive_shut_down(socket)) {
@@ -2367,7 +2400,7 @@ static int64_t ReceiveAll(int s, void* buf, size_t len, int flags, void* from, u
     if ((flags & NET_MSG_PEEK) != 0 || !IsStreamSocket(s)) return ReceiveFrom(s, buf, len, single, from, fromlen);
     size_t received = 0;
     for (;;) {
-        const auto result = ReceiveFrom(s, buf == nullptr ? nullptr : static_cast<char*>(buf) + received, len - received, single, from, fromlen);
+        const auto result = ReceiveFrom(s, buf == nullptr ? nullptr : static_cast<char*>(buf) + received, len - received, single, from, fromlen, received != 0);
         if (result < 0) return received > 0 ? static_cast<int64_t>(received) : result;
         received += static_cast<size_t>(result);
         if (result == 0 || received == len) return static_cast<int64_t>(received);
@@ -2386,7 +2419,7 @@ static int send_error(const Sock& socket) {
     if (socket.type == NET_SOCK_DGRAM && error == WSAENOTCONN) return NET_EDESTADDRREQ;
     if (socket.type == NET_SOCK_STREAM && (error == WSAECONNABORTED || error == WSAECONNRESET)) return NET_EPIPE;
 #else
-    static_cast<void>(socket);
+    if (socket.type == NET_SOCK_STREAM && (errno == ECONNABORTED || errno == ECONNRESET)) return NET_EPIPE;
 #endif
     return native_error();
 }
@@ -2651,7 +2684,7 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
             native_message_flags(flags), reinterpret_cast<sockaddr*>(&peer), &peer_length);
     });
     while (waitAll && !datagram && received > 0 && received < total) {
-        const std::int64_t more = native_transfer(*socket.native, flags, false, [&](int) {
+        const std::int64_t more = receive_remainder(*socket.native, flags, [&](int) {
             return ::recv(socket.native->value, buffer.data() + received, static_cast<int>(total - received), native_message_flags(flags));
         });
         if (more <= 0) break;
@@ -2813,6 +2846,13 @@ int APS5_VABI sceNetSetsockopt(int s, int level, int optname, const void* optval
         (optname == NET_TCP_KEEPIDLE ? it->second.tcpKeepIdle : it->second.tcpKeepInterval) = unsignedValue;
         return 0;
     }
+    if (level == NET_IPPROTO_TCP && (optname == NET_TCP_NOPUSH || optname == NET_TCP_NOOPT || optname == NET_TCP_OPTION_80)) {
+        if (!optval) return fail(NET_EINVAL);
+        std::lock_guard statusLock(socket.native->statusMutex);
+        const int error = GuestSocketSetTcpLevelOption_nid_no_patch(static_cast<std::uintptr_t>(socket.native->value), &socket.native->ipOptions,
+            true, optname, optval, optlen);
+        return error == 0 ? 0 : fail(error);
+    }
     if (level == NET_IPPROTO_TCP) return fail(NET_ENOPROTOOPT);
     if (level != NET_SOL_SOCKET) return fail(NET_EOPNOTSUPP);
     if (optname == NET_SO_RCVTIMEO || optname == NET_SO_SNDTIMEO) {
@@ -2890,7 +2930,7 @@ int APS5_VABI sceNetSetsockopt(int s, int level, int optname, const void* optval
         if (optname == NET_SO_SCE_CONNECTTIMEO) it->second.native->connectTimeout = value;
         if (optname == NET_SO_SNDBUF) it->second.snd_buffer = std::min(value, NET_SOCKET_BUFFER_LIMIT);
         if (optname == NET_SO_RCVBUF) it->second.rcv_buffer = std::min(value, NET_SOCKET_BUFFER_LIMIT);
-        if (optname == NET_SO_ONESBCAST) it->second.onesbcast = value;
+        if (optname == NET_SO_ONESBCAST) it->second.onesbcast = value != 0 ? NET_SO_ONESBCAST : 0;
         if (optname == NET_SO_USECRYPTO) it->second.useCrypto = value != 0;
         if (optname == NET_SO_USESIGNATURE) it->second.useSignature = value != 0;
         if (optname == NET_SO_KEEPALIVE) it->second.keepalive = value != 0 ? NET_SO_KEEPALIVE : 0;
@@ -3033,6 +3073,19 @@ int APS5_VABI sceNetGetsockopt(int s, int level, int optname, void* optval, uint
             !GuestCopyOut_nid_no_patch(optlen, &length, sizeof(length))) return fail(NET_EFAULT);
         return 0;
     }
+    if (level == NET_IPPROTO_TCP && (optname == NET_TCP_NOPUSH || optname == NET_TCP_NOOPT || optname == NET_TCP_OPTION_80)) {
+        std::uint32_t length = 0;
+        if (!GuestCopyIn_nid_no_patch(&length, optlen, sizeof(length)) ||
+            !GuestCopyOut_nid_no_patch(optlen, &length, sizeof(length))) return fail(NET_EFAULT);
+        int error = 0;
+        {
+            std::lock_guard statusLock(socket.native->statusMutex);
+            error = GuestSocketGetTcpLevelOption_nid_no_patch(static_cast<std::uintptr_t>(socket.native->value), &socket.native->ipOptions,
+                true, optname, optval, &length);
+        }
+        if (error != 0) return fail(error);
+        return GuestCopyOut_nid_no_patch(optlen, &length, sizeof(length)) ? 0 : fail(NET_EFAULT);
+    }
     if (level == NET_IPPROTO_TCP &&
         (optname == NET_TCP_MAXSEG || optname == NET_TCP_KEEPIDLE || optname == NET_TCP_KEEPINTVL || optname == NET_TCP_KEEPCNT)) {
         const std::uint32_t value = optname == NET_TCP_MAXSEG ? static_cast<std::uint32_t>(socket.tcpMaximumSegment)
@@ -3064,7 +3117,7 @@ int APS5_VABI sceNetGetsockopt(int s, int level, int optname, void* optval, uint
             value = enabled != 0 ? optname : 0;
             break;
         }
-        case NET_SO_NBIO: value = socket.native->nonblock ? 1 : 0; break;
+        case NET_SO_NBIO: value = socket.native->nonblock ? NET_SS_NBIO : 0; break;
         case NET_SO_RCVTIMEO: value = socket.native->receiveTimeout; break;
         case NET_SO_SNDTIMEO: value = socket.native->sendTimeout; break;
         case NET_SO_SCE_CONNECTTIMEO: value = socket.native->connectTimeout; break;
@@ -3273,7 +3326,17 @@ static int fill_sock_info(int s, NetSockInfo& record) {
     if (::ioctlsocket(socket.native, FIONREAD, &pending) == 0) record.recv_queue_length = static_cast<std::int32_t>(pending);
 #else
     int pending = 0;
-    if (::ioctl(socket.native, FIONREAD, &pending) == 0) record.recv_queue_length = pending;
+    if (::ioctl(socket.native, FIONREAD, &pending) == 0) {
+        record.recv_queue_length = pending;
+#ifdef __linux__
+        if (socket.type == NET_SOCK_DGRAM) {
+            pollfd descriptor{socket.native, POLLIN | POLLRDHUP, 0};
+            const bool datagramQueued = pending > 0 ||
+                (::poll(&descriptor, 1, 0) == 1 && (descriptor.revents & (POLLIN | POLLRDHUP | POLLHUP)) == POLLIN);
+            if (datagramQueued) record.recv_queue_length += static_cast<std::int32_t>(sizeof(sockaddr_in));
+        }
+#endif
+    }
 #endif
     return 0;
 }
@@ -3549,7 +3612,7 @@ int APS5_VABI sceNetEpollControl(int eid, int op, int id, const NetEpollEvent* e
     if (op != NET_EPOLL_CTL_DEL) {
         if (!event) return fail(NET_EINVAL);
         std::uint32_t mask = 0;
-        if (!GuestCopyIn_nid_no_patch(&mask, event, sizeof(mask))) return fail(NET_EFAULT);
+        if (!GuestCopyIn_nid_no_patch(&mask, event, sizeof(mask))) GuestFault_nid_no_patch(__func__);
         if (mask == 0) return fail(NET_EINVAL);
     }
     bool kernel = false;
@@ -3574,7 +3637,7 @@ int APS5_VABI sceNetEpollControl(int eid, int op, int id, const NetEpollEvent* e
         if (adding && exists) return fail(NET_EADDRINUSE);
         if (!adding && !exists) return fail(NET_ENOENT);
         NetEpollEvent snapshot{};
-        if (!GuestCopyIn_nid_no_patch(&snapshot, event, sizeof(snapshot))) return fail(NET_EFAULT);
+        if (!GuestCopyIn_nid_no_patch(&snapshot, event, sizeof(snapshot))) GuestFault_nid_no_patch(__func__);
         registrations.insert_or_assign(id, std::make_shared<const NetEpollEvent>(snapshot));
         if (adding && resolver) g_epoll_resolvers_reported[eid][id] = 0;
     }
@@ -3751,9 +3814,6 @@ int APS5_VABI sceNetInetPton(int af, const char* src, void* dst) {
     if (af != NET_AF_INET && af != NET_AF_INET6) {
         return fail(NET_EAFNOSUPPORT);
     }
-    if (dst == nullptr && af == NET_AF_INET6) {
-        return fail(NET_EINVAL);
-    }
     const auto convert = [](int family, const std::string& text, unsigned char* address) {
 #ifdef __APPLE__
         if (family == AF_INET) {
@@ -3792,6 +3852,7 @@ int APS5_VABI sceNetInetPton(int af, const char* src, void* dst) {
     }
     if (af == NET_AF_INET6 && !dottedTail && whitespace) return 0;
     const int converted = af == NET_AF_INET6 ? __inet_pton_nid_postfix(af, head.c_str(), address.data()) : convert(AF_INET, head, address.data());
+    if (converted == 1 && dst == nullptr && af == NET_AF_INET6) GuestFault_nid_no_patch(__func__);
     if (converted == 1 && dst != nullptr &&
         !GuestCopyOut_nid_no_patch(dst, address.data(), af == NET_AF_INET ? 4 : 16)) return fail(NET_EFAULT);
     return converted;

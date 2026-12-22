@@ -314,7 +314,7 @@ int main() {
     void* const validEcPkey = createEcPublicKey();
     auto* const validTestPkey = static_cast<TestPkey*>(validEcPkey);
     Require(validTestPkey->type == 408 && validTestPkey->saveType == 408, "decoded EC pkey has EC type");
-    Require(validTestPkey->ameth != nullptr && validTestPkey->key != nullptr, "decoded EC pkey binds method and object");
+    Require(validTestPkey->ameth == nullptr && validTestPkey->key != nullptr, "decoded EC pkey stores object without algorithm method");
     auto* const createdEc = static_cast<EcKey*>(validTestPkey->key);
     Require(EcReferences(createdEc) == 1, "decoded EC key has one reference");
 
@@ -354,45 +354,33 @@ int main() {
     }
 
     {
-        EcKey* const unattachedEc = EC_KEY_new_by_curve_name_nid_postfix(415);
-        Require(unattachedEc != nullptr, "allocates unattached EC key");
+        EcKey* const attachedEc = EC_KEY_new_by_curve_name_nid_postfix(415);
+        Require(attachedEc != nullptr, "allocates type-only EC key");
         void* const typeOnlyEcPkey = EVP_PKEY_new_nid_postfix();
         Require(typeOnlyEcPkey != nullptr, "allocates type-only EC pkey");
         auto* const typeOnlyEcFields = static_cast<TestPkey*>(typeOnlyEcPkey);
         typeOnlyEcFields->type = 408;
         typeOnlyEcFields->saveType = 408;
-        typeOnlyEcFields->key = unattachedEc;
-        try {
-            EVP_PKEY_free_nid_postfix(typeOnlyEcPkey);
-            Require(false, "EC pkey without method throws instead of freeing by type");
-        } catch (const std::exception&) {}
-        Require(typeOnlyEcFields->references == 1, "failed EC free restores pkey reference");
-        Require(EcReferences(unattachedEc) == 1, "failed EC free does not release unattached EC key");
-        typeOnlyEcFields->key = nullptr;
+        typeOnlyEcFields->key = attachedEc;
+        Require(EVP_PKEY_get1_EC_KEY_nid_postfix(typeOnlyEcPkey) == attachedEc, "retrieves type-only EC key");
+        Require(EcReferences(attachedEc) == 2, "type-only EC key holds two references");
         EVP_PKEY_free_nid_postfix(typeOnlyEcPkey);
-        EC_KEY_free_nid_postfix(unattachedEc);
-        Require(liveAllocations == 0, "cleanup after type-only EC rejection leaves no live allocations");
+        Require(EcReferences(attachedEc) == 1, "freeing type-only EC pkey drops its EC key reference");
+        EC_KEY_free_nid_postfix(attachedEc);
+        Require(liveAllocations == 0, "freeing type-only EC pkey leaves no live allocations");
     }
 
     {
-        LibreSslRsa* const unattachedRsa = RSA_new_nid_postfix();
-        Require(unattachedRsa != nullptr, "allocates unattached RSA key");
+        LibreSslRsa* const attachedRsa = RSA_new_nid_postfix();
+        Require(attachedRsa != nullptr, "allocates type-only RSA key");
         void* const typeOnlyRsaPkey = EVP_PKEY_new_nid_postfix();
         Require(typeOnlyRsaPkey != nullptr, "allocates type-only RSA pkey");
         auto* const typeOnlyRsaFields = static_cast<TestPkey*>(typeOnlyRsaPkey);
         typeOnlyRsaFields->type = 6;
         typeOnlyRsaFields->saveType = 6;
-        typeOnlyRsaFields->key = unattachedRsa;
-        try {
-            EVP_PKEY_free_nid_postfix(typeOnlyRsaPkey);
-            Require(false, "RSA pkey without method throws instead of freeing by type");
-        } catch (const std::exception&) {}
-        Require(typeOnlyRsaFields->references == 1, "failed RSA free restores pkey reference");
-        Require(unattachedRsa->references == 1, "failed RSA free does not release unattached RSA key");
-        typeOnlyRsaFields->key = nullptr;
+        typeOnlyRsaFields->key = attachedRsa;
         EVP_PKEY_free_nid_postfix(typeOnlyRsaPkey);
-        RSA_free_nid_postfix(unattachedRsa);
-        Require(liveAllocations == 0, "cleanup after type-only RSA rejection leaves no live allocations");
+        Require(liveAllocations == 0, "freeing sole type-only RSA pkey releases RSA and pkey allocations");
     }
 
     {
@@ -416,10 +404,72 @@ int main() {
     {
         void* const emptyTypedPkey = EVP_PKEY_new_nid_postfix();
         Require(emptyTypedPkey != nullptr, "allocates typed pkey without method or key");
-        static_cast<TestPkey*>(emptyTypedPkey)->type = 28;
+        auto* const emptyTypedFields = static_cast<TestPkey*>(emptyTypedPkey);
+        emptyTypedFields->type = 28;
+        try {
+            EVP_PKEY_free_nid_postfix(emptyTypedPkey);
+            Require(false, "empty non-RSA/EC typed pkey without method throws");
+        } catch (const std::exception&) {}
+        Require(emptyTypedFields->references == 1, "failed typed pkey free restores pkey reference");
+        emptyTypedFields->type = 0;
         EVP_PKEY_free_nid_postfix(emptyTypedPkey);
-        Require(liveAllocations == 0, "empty typed pkey without method frees cleanly");
+        Require(liveAllocations == 0, "cleanup after empty typed pkey rejection leaves no live allocations");
     }
+
+    EcKey* const amethEc = EC_KEY_new_by_curve_name_nid_postfix(415);
+    Require(amethEc != nullptr, "allocates curve key for unknown ameth check");
+    void* const amethEcPkey = EVP_PKEY_new_nid_postfix();
+    Require(amethEcPkey != nullptr, "allocates EC pkey for unknown ameth check");
+    auto* const amethTestPkey = static_cast<TestPkey*>(amethEcPkey);
+    int dummyAmeth = 0;
+    amethTestPkey->type = 408;
+    amethTestPkey->saveType = 408;
+    amethTestPkey->ameth = &dummyAmeth;
+    amethTestPkey->key = amethEc;
+    bool unknownAmethThrew = false;
+    try {
+        EVP_PKEY_free_nid_postfix(amethEcPkey);
+    } catch (const std::exception&) {
+        unknownAmethThrew = true;
+    }
+    Require(unknownAmethThrew, "EC key with unknown ameth throws on EVP_PKEY_free");
+    Require(amethTestPkey->references == 1 && EcReferences(amethEc) == 1, "throwing EVP_PKEY_free preserves EC key references");
+    amethTestPkey->ameth = nullptr;
+    EVP_PKEY_free_nid_postfix(amethEcPkey);
+    Require(liveAllocations == 0, "clearing unknown ameth releases EC pkey allocations");
+
+    LibreSslRsa* const nullAmethRsa = RSA_new_nid_postfix();
+    Require(nullAmethRsa != nullptr && nullAmethRsa->references == 1, "allocates RSA key for null ameth check");
+    void* const nullAmethRsaPkey = EVP_PKEY_new_nid_postfix();
+    Require(nullAmethRsaPkey != nullptr, "allocates RSA pkey for null ameth check");
+    auto* const nullAmethRsaTestPkey = static_cast<TestPkey*>(nullAmethRsaPkey);
+    nullAmethRsaTestPkey->type = 6;
+    nullAmethRsaTestPkey->saveType = 6;
+    nullAmethRsaTestPkey->key = nullAmethRsa;
+    Require(EVP_PKEY_get1_RSA_nid_postfix(nullAmethRsaPkey) == nullAmethRsa, "retrieves null-ameth RSA key");
+    Require(nullAmethRsa->references == 2, "EVP_PKEY_get1_RSA increments RSA reference count");
+    EVP_PKEY_free_nid_postfix(nullAmethRsaPkey);
+    Require(nullAmethRsa->references == 1, "EVP_PKEY_free drops RSA reference when ameth is null");
+    RSA_free_nid_postfix(nullAmethRsa);
+    Require(liveAllocations == 0, "freeing null-ameth RSA pkey releases all allocations");
+
+    EcKey* const replacedEc = EC_KEY_new_by_curve_name_nid_postfix(415);
+    Require(replacedEc != nullptr, "allocates replaced curve key");
+    void* const replacedEcPkey = EVP_PKEY_new_nid_postfix();
+    Require(replacedEcPkey != nullptr, "allocates replaced EC pkey");
+    auto* const replacedTestPkey = static_cast<TestPkey*>(replacedEcPkey);
+    replacedTestPkey->type = 408;
+    replacedTestPkey->saveType = 408;
+    replacedTestPkey->key = replacedEc;
+    Require(EVP_PKEY_get1_EC_KEY_nid_postfix(replacedEcPkey) == replacedEc, "retrieves replaced EC key");
+    Require(EcReferences(replacedEc) == 2, "replaced EC key holds two references");
+    Require(EVP_PKEY_set1_RSA_nid_postfix(replacedEcPkey, nullptr) == 0, "assigning a null RSA key returns zero");
+    Require(EcReferences(replacedEc) == 1, "replacing an EC key drops its EVP_PKEY reference");
+    Require(replacedTestPkey->type == 6 && replacedTestPkey->key == nullptr, "replaced key becomes an empty RSA key");
+    Require(replacedTestPkey->ameth != nullptr, "replaced key carries the RSA method");
+    EVP_PKEY_free_nid_postfix(replacedEcPkey);
+    EC_KEY_free_nid_postfix(replacedEc);
+    Require(liveAllocations == 0, "replacing and freeing an EC key releases all allocations");
 
     void* const pkeyA = EVP_PKEY_new_nid_postfix();
     void* const pkeyB = EVP_PKEY_new_nid_postfix();

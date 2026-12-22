@@ -969,6 +969,10 @@ int RwlockLock(UserRwlock* rwlock, bool writer, std::uint64_t operationFlags, co
             }
         }
         if (!woken) {
+            constexpr auto rwlockWaiterState = URWLOCK_WRITE_OWNER | URWLOCK_WRITE_WAITERS | URWLOCK_READ_WAITERS;
+            if (writer && left == 0 && (state.load() & rwlockWaiterState) == URWLOCK_READ_WAITERS) {
+                WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->state), std::numeric_limits<std::int32_t>::max(), false);
+            }
             return GUEST_ETIMEDOUT;
         }
     }
@@ -1325,7 +1329,7 @@ int APS5_VABI _umtx_op_nid_postfix(void* object, int operation, std::uint64_t va
         case UMTX_OP_SET_CEILING: {
             std::optional<std::uint32_t> flags;
             if (object != nullptr) {
-                flags = TryLoadAddressValue(&static_cast<UserMutex*>(object)->flags);
+                flags = TryLoadAddressValue(reinterpret_cast<std::uint32_t*>(static_cast<unsigned char*>(object) + offsetof(UserMutex, flags)));
             }
             if (!flags) {
                 error = GUEST_EFAULT;
