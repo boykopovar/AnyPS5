@@ -6,6 +6,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -49,11 +50,18 @@ static std::map<std::string, std::uint8_t> Types(const char* path) {
     return types;
 }
 
+static std::map<std::string, std::uint8_t> ReadTypes(void* directory) {
+    std::map<std::string, std::uint8_t> types;
+    errno = 0;
+    while (const auto* entry = readdir_nid_postfix(directory)) types[entry->name] = entry->type;
+    Require(errno == 0);
+    return types;
+}
+
 static std::map<std::string, std::uint8_t> StreamTypes(const char* path) {
     void* directory = opendir_nid_postfix(path);
     Require(directory != nullptr);
-    std::map<std::string, std::uint8_t> types;
-    while (const auto* entry = readdir_nid_postfix(directory)) types[entry->name] = entry->type;
+    auto types = ReadTypes(directory);
     Require(closedir_nid_postfix(directory) == 0);
     return types;
 }
@@ -70,8 +78,11 @@ int main(int argc, char** argv) {
     std::filesystem::create_directory_symlink(root / "dump" / "packed", root / "app0" / "packed");
     std::filesystem::create_symlink(root / "dump" / "eboot.bin", root / "app0" / "eboot.bin");
     std::filesystem::create_symlink(root / "dump" / "missing", root / "app0" / "dangling");
+    std::filesystem::create_symlink("/dev/null", root / "app0" / "device");
+    std::filesystem::create_symlink(root / "dump" / "eboot.bin", root / "dump" / "packed" / "nested");
+    std::filesystem::create_symlink(root / "dump" / "eboot.bin", root / "app0" / "real" / "nested");
     std::filesystem::create_directory_symlink(root / "dump" / "packed", root / "data" / "saved");
-    if (archive) AppArchiveFixture::WriteArchive(root / "app0.zar", {{"archived.txt", {'z'}}});
+    if (archive) AppArchiveFixture::WriteArchive(root / "app0.zar", {{"archived.txt", {'z'}}, {"real/archived.txt", {'z'}}});
     std::filesystem::current_path(root);
 
     for (const auto list : {&Types, &StreamTypes}) {
@@ -81,9 +92,24 @@ int main(int argc, char** argv) {
         Require(app0.contains("packed") && app0["packed"] == TypeDirectory);
         Require(app0.contains("eboot.bin") && app0["eboot.bin"] == TypeRegular);
         Require(app0.contains("dangling") && app0["dangling"] == TypeLink);
+        Require(app0.contains("device") && app0["device"] == TypeLink);
+
+        auto packed = list("/app0/packed");
+        Require(packed.contains("nested") && packed["nested"] == TypeLink);
 
         auto data = list("/data");
         Require(data.contains("saved") && data["saved"] == TypeLink);
+    }
+
+    if (archive) {
+        void* directory = opendir_nid_postfix("/app0/real");
+        Require(directory != nullptr);
+        Require(ReadTypes(directory)["nested"] == TypeRegular);
+        std::filesystem::remove_all(root / "app0" / "real");
+        std::filesystem::create_directory_symlink(root / "dump" / "packed", root / "app0" / "real");
+        rewinddir_nid_postfix(directory);
+        Require(ReadTypes(directory)["nested"] == TypeLink);
+        Require(closedir_nid_postfix(directory) == 0);
     }
 
     std::error_code error;

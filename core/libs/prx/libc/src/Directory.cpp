@@ -406,6 +406,7 @@ GuestDirectoryEntry MakeEntry(const std::string& name, std::uint64_t inode, std:
 
 void OpenIndexed(Directory& directory) {
     directory.indexed = true;
+    directory.followLinks.reset();
     std::vector<std::string> names;
     const auto archiveOnly = AppArchiveOnly_nid_no_patch(directory.path);
     if (!archiveOnly) {
