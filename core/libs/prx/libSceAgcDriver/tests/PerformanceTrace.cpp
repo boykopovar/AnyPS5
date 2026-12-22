@@ -304,8 +304,13 @@ void BatchIds() {
     thread.Add("Driver.Packet", nullptr, origin, origin + microseconds(30));
     AgcDriver::TraceBatchTag = 0;
     thread.Add("Driver.Packet", nullptr, origin + milliseconds(1), origin + milliseconds(1) + microseconds(30));
+    thread.AddBatchDetail("Recorder.Batch.open", nullptr, origin, origin, 42);
+    thread.AddBatchDetail("Recorder.Batch.wait", "unlocked", origin, origin + microseconds(1), 42);
+    thread.AddBatchDetail("Recorder.Batch.open", nullptr, origin, origin, 0);
     const auto snapshot = thread.Collect();
-    Check(snapshot.slices.size() == 2 && snapshot.slices[0].batch == 9 && snapshot.slices[1].batch == 0, "a slice did not take its thread's batch id");
+    Check(snapshot.slices.size() == 4 && snapshot.slices[0].batch == 9 && snapshot.slices[1].batch == 0, "a slice did not take its thread's batch id");
+    Check(snapshot.slices[2].batch == 42 && snapshot.slices[2].length == Clock::duration{}, "an explicit zero-duration batch event was lost");
+    Check(snapshot.slices[3].batch == 42 && snapshot.slices[3].length == microseconds(1), "a short batch wait was lost or inherited the thread batch id");
     const AgcDriver::TraceClockSample first{1000.0, origin + microseconds(10)};
     const AgcDriver::TraceClockSample last{41000.0, origin + microseconds(30)};
     const std::vector<AgcDriver::TraceGpuRange> ranges{{"batch", 5000.0, 9000.0, 3}};

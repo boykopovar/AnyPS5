@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -170,13 +171,16 @@ int Ngs2CheckCustomRack(std::uint32_t rackId, const Ngs2CustomRackOption& option
         if (result != SCE_NGS2_OK) return result;
     }
     if (option.num_buffers != 1) {
-        if (rackId != SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) throw std::runtime_error("NGS2: multiple custom buffers outside a custom submixer are not implemented");
+        const bool nativeSampler = !PS4_LIBRARY && rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER;
+        if (rackId != SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER && !nativeSampler) {
+            throw std::runtime_error("NGS2: multiple custom buffers on this rack are not implemented");
+        }
         for (std::uint32_t m = 0; m < option.num_modules; m++) {
             const auto moduleId = option.module[m].module_id;
             if (moduleId != SCE_NGS2_CUSTOM_MODULE_ID_GAIN && moduleId != SCE_NGS2_CUSTOM_MODULE_ID_USER_FX && moduleId != SCE_NGS2_CUSTOM_MODULE_ID_REVERB &&
                 moduleId != SCE_NGS2_CUSTOM_MODULE_ID_CHANNEL_MIXER && moduleId != SCE_NGS2_CUSTOM_MODULE_ID_FILTER &&
                 (moduleId != SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION || option.module[m].extra_buffer_id != 0)) {
-                throw std::runtime_error("NGS2: custom module id " + Ngs2Hex(moduleId) + " in a submixer with multiple custom buffers is not implemented");
+                throw std::runtime_error("NGS2: custom module id " + Ngs2Hex(moduleId) + " with multiple custom buffers is not implemented");
             }
         }
     }
@@ -188,7 +192,8 @@ int Ngs2CheckCustomRack(std::uint32_t rackId, const Ngs2CustomRackOption& option
         if (moduleId == SCE_NGS2_CUSTOM_MODULE_ID_PITCH_SHIFT) continue;
         if (moduleId == SCE_NGS2_CUSTOM_MODULE_ID_GAIN) continue;
         if (moduleId == SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION) {
-            if (rackId != SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) {
+            const bool nativeSampler = !PS4_LIBRARY && rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER && option.num_buffers == 1;
+            if (rackId != SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER && !nativeSampler) {
                 throw std::runtime_error("NGS2: the custom Convolution module on this rack is not implemented");
             }
             if (const auto* moduleOption = option.module[m].option) {
@@ -491,8 +496,9 @@ static void SetCustomFilter(Ngs2Voice& voice, const Ngs2SamplerVoiceFilterParam&
 static void ProcessFilter(Ngs2Voice& voice, std::size_t module, std::uint32_t grain, std::uint32_t sampleRate) {
     const auto& info = voice.rack->customModules[module];
     CopyCustomBuffer(voice, info.source_buffer_id, info.dest_buffer_id);
-    auto& filter = voice.customFilter[module];
-    if (!filter.enabled) return;
+    auto& filters = voice.IsMultiBufferSampler() ? voice.filters : voice.customFilter;
+    if (module >= filters.size() || !filters[module].enabled) return;
+    auto& filter = filters[module];
     if (filter.pending) {
         Ngs2ConfigureFilter(filter, filter.parameter, static_cast<float>(sampleRate));
         filter.pending = false;
@@ -585,6 +591,7 @@ static void EnsureConvolutionPrepared(Ngs2VoiceCustomConvolution& conv, std::uin
     conv.accumReal.swap(accumReal);
     conv.accumImag.swap(accumImag);
     conv.fdlCursor = 0;
+    conv.pendingTail = 0;
 }
 
 static void ProcessDelay(Ngs2Voice& voice, std::size_t module, std::uint32_t grain, std::uint32_t sampleRate) {
@@ -637,6 +644,22 @@ static void ProcessConvolution(Ngs2Voice& voice, std::size_t module, std::uint32
     auto& dest = voice.Samples(info.dest_buffer_id);
     if (source.size() != dest.size()) throw std::runtime_error("NGS2: custom buffers of different sizes are not implemented");
     EnsureConvolutionPrepared(conv, voice.channels, grain);
+    if (voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) {
+        conv.pendingTail = conv.pendingTail > grain ? conv.pendingTail - grain : 0;
+        if (conv.wetLevel != 0.0f && conv.impulseTail != 0) {
+            for (std::uint32_t c = 0; c < voice.channels; ++c) {
+                const auto* begin = source.data() + static_cast<std::size_t>(c) * grain;
+                const auto* end = begin + grain;
+                const auto last = std::find_if(std::make_reverse_iterator(end), std::make_reverse_iterator(begin), [](float value) { return value != 0.0f; });
+                if (last == std::make_reverse_iterator(begin)) continue;
+                const auto silentSamples = static_cast<std::size_t>(last - std::make_reverse_iterator(end));
+                if (conv.impulseTail > silentSamples) conv.pendingTail = std::max(conv.pendingTail, conv.impulseTail - silentSamples);
+            }
+        }
+        if (voice.samplerEnded && voice.state == Ngs2PlayState::Empty && conv.pendingTail != 0) {
+            NotImplemented_nid_no_patch("NGS2: custom sampler Convolution tail after the source ends");
+        }
+    }
     const std::size_t fftSize = conv.fftSize;
     const std::size_t partSize = conv.partitionSize;
     const std::size_t numPartitions = conv.irFreqReal.size();
@@ -705,8 +728,12 @@ static void ProcessChannelMixer(Ngs2Voice& voice, std::size_t module, std::uint3
 }
 
 Ngs2ConvolutionControl Ngs2CaptureConvolutionControl(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
-    const auto index = param.id & 0xffu;
+    auto index = param.id & 0xffu;
     if ((index & 0xe0u) != 0) throw std::runtime_error("NGS2: custom Convolution parameter position bits 5 to 7 are not implemented");
+    if (voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER && !PS4_LIBRARY) {
+        if (index == 0) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
+        --index;
+    }
     if (index >= voice.customConvolution.size() || voice.rack->customModuleIds[index] != SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION) {
         throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
     }
@@ -732,6 +759,8 @@ void Ngs2ApplyConvolutionControl(Ngs2Voice& voice, Ngs2ConvolutionControl contro
     conv.dryLevel = control.dryLevel;
     conv.impulse = std::move(control.impulse);
     conv.configured = !conv.impulse.empty();
+    const auto last = std::find_if(conv.impulse.rbegin(), conv.impulse.rend(), [](float value) { return value != 0.0f; });
+    if (last != conv.impulse.rend()) conv.impulseTail = static_cast<std::size_t>(last.base() - conv.impulse.begin() - 1);
 }
 
 const Ngs2CustomVoiceDelayParam& Ngs2CheckDelayControl(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
@@ -849,7 +878,7 @@ void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
         if (modules[index] != SCE_NGS2_CUSTOM_MODULE_ID_FILTER) throw std::runtime_error("NGS2: a custom filter param naming a module other than a filter is not implemented");
         if (param.size < sizeof(Ngs2CustomVoiceFilterParam)) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE};
         const auto& custom = reinterpret_cast<const Ngs2CustomVoiceFilterParam&>(param);
-        if (custom.type >= 1 && custom.type <= 11 && rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER &&
+        if (custom.type >= 1 && custom.type <= 11 && rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER && voice.customBuffers.empty() &&
             std::any_of(modules.begin(), modules.begin() + index, [](std::uint32_t id) { return id != SCE_NGS2_CUSTOM_MODULE_ID_FILTER; })) {
             throw std::runtime_error("NGS2: a custom filter module after another module is not implemented");
         }
@@ -975,7 +1004,7 @@ void Ngs2ProcessUserFx(Ngs2Voice& voice, std::uint32_t grain, std::uint32_t samp
             continue;
         }
         if (voice.rack->customModuleIds[m] == SCE_NGS2_CUSTOM_MODULE_ID_FILTER &&
-            (voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || (PS4_LIBRARY && voice.customFilter[m].enabled))) {
+            (voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || voice.IsMultiBufferSampler() || (PS4_LIBRARY && voice.customFilter[m].enabled))) {
             ProcessFilter(voice, m, grain, sampleRate);
             continue;
         }
