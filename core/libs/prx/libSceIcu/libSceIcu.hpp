@@ -27,6 +27,7 @@
 #include "RecoveredInventory.hpp"
 #include "ConverterCallbacks.hpp"
 #include "CString.hpp"
+#include "Normalizer2ImplNorm16.hpp"
 #include "prx/libSceIcu/include/Availability.hpp"
 #include "prx/libSceIcu/include/CollatorAvailability.hpp"
 #include "prx/libSceIcu/include/DataSwap.hpp"
