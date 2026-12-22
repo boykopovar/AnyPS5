@@ -441,6 +441,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
             if (now >= due && nextReport.compare_exchange_strong(due, now + 60, std::memory_order_relaxed)) std::fprintf(stderr, "[pipeline-cache] not saving %.1f KiB now: the host has %.0f MiB of memory free, the save would hold %.0f MiB and %.0f MiB are to stay free (APS5_PIPELINE_CACHE_SAVE_FREE_MB); %llu saves put off so far\n", static_cast<double>(size) / 1024.0, static_cast<double>(memory.available) / 1048576.0, static_cast<double>(held) / 1048576.0, static_cast<double>(reserve) / 1048576.0, static_cast<unsigned long long>(postponed));
             return false;
         };
+        std::uint64_t attemptedBytes = 0;
         bool complete = false;
         for (unsigned attempt = 0; attempt < 3; ++attempt) {
             contents = nullptr;
@@ -469,7 +470,8 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
             const auto capacity = size;
             const auto result = getData(context.device, source, &size, contents + sizeof(FileHeader));
             if (result != VK_SUCCESS && result != VK_INCOMPLETE) return;
-            copiedBytes.fetch_add(size, std::memory_order_relaxed);
+            attemptedBytes += size;
+            copiedBytes.store(attemptedBytes, std::memory_order_relaxed);
             if (result == VK_SUCCESS && size <= capacity) {
                 complete = true;
                 break;

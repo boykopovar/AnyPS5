@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -65,6 +66,7 @@ std::atomic<bool> truncateData{false};
 std::size_t initialBytes = 64;
 unsigned incompleteSnapshots = 0;
 std::size_t incompleteGrowth = 0;
+std::function<void()> beforeFill;
 constexpr std::size_t TruncatedHeaderBytes = 20;
 
 std::vector<std::byte> Payload() {
@@ -181,6 +183,7 @@ std::filesystem::path SavedCacheFile(const std::filesystem::path& root) {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL ConcurrentData(VkDevice device, VkPipelineCache cache, std::size_t* size, void* output) {
+    if (output != nullptr && beforeFill) beforeFill();
     if (output != nullptr && pauseSnapshot.exchange(false)) {
         SignalWriter("first-snapshot");
         WaitForWriter("second-attempted");
@@ -506,7 +509,7 @@ int main(int argc, char** argv) {
     const std::string_view writer = concurrentSave ? argv[2] : "";
     if (concurrentSave) Check(writer == "first" || writer == "second", "expected first or second cache writer");
     const std::string_view mode(argv[1]);
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "same-size" || mode == "incomplete" || mode == "incomplete-bytes" || mode == "incomplete-put-off" || mode == "periodic" || mode == "first-save" || mode == "external-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
+    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "same-size" || mode == "incomplete" || mode == "incomplete-bytes" || mode == "overlapping-bytes" || mode == "incomplete-put-off" || mode == "periodic" || mode == "first-save" || mode == "external-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
@@ -652,6 +655,35 @@ int main(int argc, char** argv) {
         }
         Check(caches.empty(), "the incomplete save size test leaked Vulkan objects");
         std::puts("incomplete-bytes: completed and exhausted retries charge all the bytes copied");
+        return 0;
+    }
+    if (mode == "overlapping-bytes") {
+        context.deviceProc = ResolveConcurrent;
+        {
+            PipelineCache cache(context, properties);
+            std::thread second;
+            std::uint64_t firstBytes = 0;
+            beforeFill = [&] {
+                if (fills == 2) firstBytes = PipelineCacheTestAccess::LastSaveBytes(cache);
+                if (fills != 1) return;
+                Check(PipelineCacheTestAccess::LastSaveBytes(cache) == 64, "an incomplete copy was not charged before the retry");
+                second = std::thread([&] { cache.SaveNow(); });
+                const auto deadline = std::chrono::steady_clock::now() + 10s;
+                while (PipelineCacheTestAccess::LastSaveBytes(cache) != 0) {
+                    Check(std::chrono::steady_clock::now() < deadline, "timed out waiting for the overlapping save to start");
+                    std::this_thread::yield();
+                }
+            };
+            incompleteSnapshots = 1;
+            cache.SaveNow();
+            second.join();
+            beforeFill = nullptr;
+            Check(fills == 3, "the overlapping saves did not make three copies");
+            Check(PipelineCacheTestAccess::LastSaveBytes(cache) == 64, "a save added its copy to the bytes of the save it overlapped");
+            Check(firstBytes == 128, "an overlapping save dropped a copy of the save in progress");
+        }
+        Check(caches.empty(), "the overlapping save size test leaked Vulkan objects");
+        std::puts("overlapping-bytes: each of two overlapping saves records only its own copies");
         return 0;
     }
     if (mode == "unloadable-data") {
