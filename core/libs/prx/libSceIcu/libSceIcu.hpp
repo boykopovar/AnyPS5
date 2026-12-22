@@ -23,6 +23,7 @@
 #include "Set.hpp"
 #include "UnicodeSetObject.hpp"
 #include "HashTable.hpp"
+#include "UCharsTrieObject.hpp"
 #include "Version.hpp"
 #include "RecoveredInventory.hpp"
 #include "ConverterCallbacks.hpp"
