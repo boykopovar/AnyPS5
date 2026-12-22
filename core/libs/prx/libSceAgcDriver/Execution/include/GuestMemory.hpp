@@ -154,6 +154,7 @@ void TrimSubscriptionBumps(WriteSubscription& subscription, std::uint64_t genera
 std::uint64_t WriteBlockOf(std::uint64_t address);
 enum class WriterSource : std::uint8_t { Cpu, Gpu };
 void SetWriterHook(void (*hook)(WriterSource source, std::uint64_t address, std::size_t bytes));
+void NoteGpuWrite(std::uint64_t address, std::size_t bytes);
 void NoteGpuPending(std::uint64_t address, std::size_t bytes);
 void NoteTextureReleased(std::uint64_t address);
 enum class WriteBumpSource : std::uint8_t { Cpu, Driver, Pending, Unwatch, Forget, Release, Import, Count };

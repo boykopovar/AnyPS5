@@ -298,8 +298,11 @@ void SetWriterHook(void (*hook)(WriterSource source, std::uint64_t address, std:
     writerHook.store(hook, std::memory_order_release);
 }
 
-void NoteGpuPending(std::uint64_t address, std::size_t bytes) {
+void NoteGpuWrite(std::uint64_t address, std::size_t bytes) {
     noteWriter(WriterSource::Gpu, address, bytes);
+}
+
+void NoteGpuPending(std::uint64_t address, std::size_t bytes) {
     bumpSubscriptions(address, bytes, WriteBumpSource::Pending);
 }
 

@@ -1,12 +1,20 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/MemoryTypes.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -340,6 +348,9 @@ int Hooks() {
     const auto stored = SeenOver(base + Page * 2, Page);
     Require(stored.gpu == LedgerPage && stored.cpu == 0, "a driver store: " + Describe(stored));
     GuestMemory::NoteGpuPending(base + Page * 3, Page);
+    const auto invalidated = SeenOver(base + Page * 3, Page);
+    Require(invalidated.gpu == 0 && invalidated.cpu == 0, "a pending invalidation without a GPU write: " + Describe(invalidated));
+    GuestMemory::NoteGpuWrite(base + Page * 3, Page);
     const auto pending = SeenOver(base + Page * 3, Page);
     Require(pending.gpu == Page && pending.cpu == 0, "a pending GPU result: " + Describe(pending));
     const std::vector<unsigned char> original(Page, 0);
@@ -357,6 +368,70 @@ int Hooks() {
     return 0;
 }
 
+int Slice() {
+    if (!GuestMemory::WriteWatched()) {
+        std::puts("skipped, the guest arena is not write-watched");
+        return Skipped;
+    }
+    const auto device = OpenVulkanTestDevice();
+    if (!device) return VulkanTestSkipped;
+    using namespace AgcDriver::Graphics;
+    constexpr std::size_t LayerBytes = 65536;
+    GuestTextureResource resource{};
+    resource.width = resource.height = 128;
+    resource.depthOrLastArray = 1;
+    resource.mipCount = resource.allocatedMipCount = 1;
+    resource.tileMode = TextureTileMode::kLinear;
+    resource.dimension = TextureDimension::k2DArray;
+    resource.format = 20;
+    resource.dstSelX = 4;
+    resource.dstSelY = 5;
+    resource.dstSelZ = 6;
+    resource.dstSelW = 7;
+    const auto geometry = DescribeSurface(resource);
+    Require(geometry.layers == 2 && geometry.guestBytes == LayerBytes * 2 && geometry.GuestLayerOffset(1) == LayerBytes, "the slice fixture does not have two separate 64 KiB layers");
+    Allocation b(LayerBytes * 2, TypeB);
+    Mapping mapping(b.Physical(), LayerBytes * 2);
+    resource.baseAddress = mapping.Address();
+    Collect(mapping.Address(), LayerBytes * 2);
+    auto context = device->graphicsContext();
+    TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    Recorder recorder(context);
+    recorder.Activate();
+    std::shared_ptr<StorageTexture> texture;
+    struct Cleanup {
+        Recorder& recorder;
+        std::shared_ptr<StorageTexture>& texture;
+        ~Cleanup() {
+            GuestMemory::SetWriterHook(nullptr);
+            MemoryTypes::Forget();
+            std::lock_guard gpu(GuestMemory::GpuMutex());
+            recorder.Sync();
+            if (texture) texture->Flush("memory type slice cleanup");
+            recorder.Sync();
+            texture.reset();
+        }
+    } cleanup{recorder, texture};
+    {
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        texture = StorageTexture::Create(context, detiler, resource, 0);
+        recorder.Sync();
+    }
+    MemoryTypes::Forget();
+    GuestMemory::SetWriterHook(&MemoryTypes::Note);
+    {
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        texture->MarkSliceDirty(0);
+    }
+    const auto written = SeenOver(mapping.Address(), LayerBytes);
+    const auto untouched = SeenOver(mapping.Address() + LayerBytes, LayerBytes);
+    Require(written.gpu == LayerBytes && written.cpu == 0, "the pending layer: " + Describe(written));
+    Require(untouched.gpu == 0 && untouched.cpu == 0, "the layer that is not pending: " + Describe(untouched));
+    std::puts("memory type slice test passed");
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -367,10 +442,11 @@ int main(int argc, char** argv) {
 #endif
         const std::string_view mode = argc > 1 ? argv[1] : "";
         if (mode == "hooks") return Hooks();
+        if (mode == "slice") return Slice();
         if (mode == "query") return Query();
         if (mode == "ledger") return Ledger();
         if (!mode.empty()) {
-            std::cerr << "usage: agc_driver_memory_types_tests [query|ledger|hooks]\n";
+            std::cerr << "usage: agc_driver_memory_types_tests [query|ledger|hooks|slice]\n";
             return 2;
         }
         if (const int result = Query(); result != 0) return result;
