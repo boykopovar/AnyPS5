@@ -1,6 +1,6 @@
 # Çalıştırma raporu
 
-`anyps5-report.json`, tek bir çalıştırmanın yapılandırılmış özetidir. [`run-report.schema.json`](../run-report.schema.json) biçiminin tek doğruluk kaynağıdır; [`run-report-fixtures/`](../run-report-fixtures/) içindeki örnek raporların hepsi ona göre doğrulanır. Bu sürüm 1'dir. Bir alan eklemek sürüm 1'i korur; bir alanı yeniden adlandırmak ya da kaldırmak veya anlamını değiştirmek sürüm 2'dir.
+`anyps5-report.json`, tek bir çalıştırmanın yapılandırılmış özetidir. [`run-report.schema.json`](../../run-report.schema.json) biçiminin tek doğruluk kaynağıdır; [`run-report-fixtures/`](../../run-report-fixtures/) içindeki örnek raporların hepsi ona göre doğrulanır. Bu sürüm 1'dir. Bir alan eklemek sürüm 1'i korur; bir alanı yeniden adlandırmak ya da kaldırmak veya anlamını değiştirmek sürüm 2'dir.
 
 Bir raporun okunabilir özetini şununla yazdırın:
 
@@ -8,9 +8,40 @@ Bir raporun okunabilir özetini şununla yazdırın:
 python3 tools/run_report_summary.py path/to/anyps5-report.json
 ```
 
-Özet; çalıştırma sonucunu, gözlemlenen en ileri aşamayı, işleme sayılarını, sistem ayrıntılarını ve mevcut eksik fonksiyon ile shader tanılamalarını içerir. Bir bölümün toplanmadığını ya da bir listenin kısaltıldığını söyler. Çıktı, yönlendirildiğinde de UTF-8'dir. Yerel raporu okur ve yüklemez.
+Özet çalıştırmanın sonucunu, ulaşılan son aşamayı, çizim sayılarını, sistem bilgilerini ve varsa eksik işlev ve gölgelendirici tanılarını içerir. Toplanmayan bölümleri ve kısaltılan listeleri belirtir. Araç yerel raporu okur ve yüklemeden standart çıktıya UTF-8 yazar.
+
+Raporlanan çalıştırma başarısız olsa bile özet yazıldığında komut 0 ile çıkar. Rapor okunamaz veya yorumlanamazsa çıkış kodu 2’dir. Uygulamanın nasıl sonlandığını öğrenmek için özetteki `Result` satırına veya JSON raporundaki `run.exit` alanına bakın.
+
+Windows PowerShell 5.1, `>` ile yönlendirmede varsayılan olarak UTF-16LE yazar. Özeti UTF-8 kaydetmek için yönlendirmeyi `cmd` ile yapın.
+
+```powershell
+cmd /d /c 'python tools/run_report_summary.py "path to/anyps5-report.json" > summary.txt'
+```
 
 Dosya makinenizde kalır. Paylaşmadıkça hiçbir şey yüklenmez.
+
+Metin özeti her eksik işlev veya desteklenmeyen gölgelendirici listesinin ilk beş satırını gösterir.
+Tam raporda başka satırların bulunduğu iletisi JSON içindeki diğer girdileri belirtir.
+Atlanan gözlem sayısı ise çalışma zamanının JSON’a eklemediği gözlemleri gösterir.
+
+## Birden çok raporu inceleme
+
+Uygulama başlatmadan JSON özeti almak için raporları `--triage` seçeneğine verin.
+
+```sh
+python3 tools/run_report_summary.py --triage run-a/anyps5-report.json run-b/anyps5-report.json
+```
+
+`anyps5-run-triage` sürüm 1 çıktısı girdi sayısını, benzersiz çalıştırmaları ve yinelenen raporları içerir. Raporlar uygulama kimliği, içerik sürümü, derleme commit’i, sürüm ve değişiklik durumuna göre gruplanır. Bilinmeyen değerler `null` kalır. Aynı grupta olmak aynı donanımın veya ayarların kullanıldığını göstermez.
+
+Her grupta çıkış türleri, aşamalar ve durma nedenleri sayılır. Her eksik işlev için onu gözlemleyen çalıştırma sayısı ve kaydedilen toplam çağrı sayısı verilir. Kapsam sayıları tam listeleri, kısmi listeleri ve veri toplanmayan çalıştırmaları ayırır. Veri toplanmışsa kurtarılan, eksik kalan veya eksik işlevlerden bazılarını dışarıda bırakan raporların kapsamı kısmidir. Yalnızca tam ve boş listeler `complete_without_observations` altında sayılır. Olmayan bir rapordan sonuç çıkarılamaz.
+
+`missing_functions` dizisi `library` ve `name` çiftine göre gruplar. Kütüphanesi null olan işlev, aynı adlı ancak kütüphanesi bilinen işlevden ayrı tutulur.
+Aynı çift için bir çalıştırmadaki üç çağrı ve diğerindeki bir çağrı
+`observed_calls: 4` ve `runs: 2` üretir.
+Grupları karşılaştırırken bu toplamlarla birlikte kapsam sayılarını kullanın.
+
+Çalıştırma kimliği ve inceleme verileri aynı olan kopyalar bir kez sayılır. Aynı çalıştırma için çelişen veriler varsa komut 2 ile çıkar ve çelişen girdinin sırasını belirtir. Okunamayan veya yorumlanamayan bir rapor da kısmi özet yazılmadan 2 ile sonuçlanır. Özette çalıştırma kimlikleri, dosya yolları, sistem ayrıntıları ve serbest metin durma iletileri bulunmaz.
 
 ## Kapatma
 
@@ -18,13 +49,19 @@ Rapor varsayılan olarak yazılır. Başlatma bayrağı `--aps5-report=off` ya d
 
 ## Nereye yazılır
 
-`anyps5-report.json`, oyunun çalıştırılabilir dosyasının yanına yazılır. O klasöre yazılamıyorsa, AnyPS5 veri klasöründe `reports/<run id>/` altına gider ve çalışma zamanı nereye gittiğini yazdırır. `run.id` aynı kimliktir: 32 küçük harfli onaltılık karakter, her çalıştırma için rastgele.
+`anyps5-report.json` uygulamanın çalıştırılabilir dosyasının yanına yazılır. Yazılamazsa işletim sisteminizin AnyPS5 veri dizinindeki `reports/<run id>/` klasörüne bakın.
 
-Rapor, çalıştırma guest'in `exit` veya `_exit` çağrısıyla bittiğinde ve Linux ile macOS'ta ayrıca giriş noktası döndüğünde ya da ana bilgisayar `std::exit` çağırdığında bir kez yazılır. Windows'ta yalnızca `exit` ve `_exit` rapor yazar: bir DLL'in çıkış işleyicileri yükleyici kilidi içinde çalıştığı için giriş noktasından dönüş hiçbirini yazmaz. Windows ve macOS kodu ile junction testi çalıştırılmamıştır. Hiçbir yerde yakalanmayan bir istisnada (`std::terminate`) duran bir çalıştırma, örneğin uygulanmamış bir fonksiyona çağrı, raporu terminate işleyicisi çalışmadan önce ya da oyun kendi işleyicisini kurduysa sonra, `abort` çıkışıyla yazar. Öldürülen ya da çöken bir çalıştırma rapor yazmaz.
+- Windows’ta `%LOCALAPPDATA%\AnyPS5` kullanılır.
+- Linux’ta `XDG_DATA_HOME` mutlak bir yolsa `$XDG_DATA_HOME/AnyPS5`, değilse `$HOME/.local/share/AnyPS5` kullanılır.
+- macOS’ta `~/Library/Application Support/AnyPS5` kullanılır.
+
+Normal çıkışta başarı iletisi yalnızca rapor dosyasının adını gösterir. Yedek klasörün adı, küçük harfli 32 onaltılık basamaktan oluşan rastgele `run.id` değeridir.
+
+Rapor, konuk uygulama `exit` veya `_exit` çağırdığında bir kez yazılır. Linux ve macOS’ta giriş işlevinden dönüldüğünde veya ana sistem `std::exit` çağırdığında da yazılır. Windows’ta DLL çıkış işleyicileri yükleyici kilidi altında çalıştığından girişten dönüş rapor yazmaz. Windows ve macOS kodu ile dizin bağlantısı testi çalıştırılmadı. Uygulanmamış bir işlev çağrısı gibi yakalanmayan bir istisna (`std::terminate`) durumunda rapor `abort` sonucuyla sonlandırma işleyicisinden önce veya uygulama kendi işleyicisini kurduysa ondan sonra yazılır. Zorla sonlandırılan veya çöken işlem rapor yazmaz.
 
 ## `anyps5.modified` ne anlama gelir
 
-`false`, derlemenin git ağacında izlenen dosyalarda hiçbir değişiklik, git'in yok saymadığı izlenmeyen dosya ve bir alt modülün içinde değişiklik olmadığı anlamına gelir. `true`, bunlardan herhangi biri olduğu anlamına gelir. `null`, derlemenin bir git checkout'undan gelmediği anlamına gelir. Farklı derlemelerden gelen karışık bir kütüphane kümesi algılanmaz.
+İzlenen dosyalarda değişiklik, yok sayılmayan izlenmemiş dosya veya değiştirilmiş alt modül varsa değer `true` olur. Kaynağı denetlenen kayıtlı bir kütüphane başka bir commit’ten veya değiştirilmiş bir ağaçtan derlenmişse de `true` olur. Derleme ve denetlenen tüm kütüphaneler temiz ve uyumluysa değer `false` olur. Git durumu bilinmiyorsa veya temiz bir derlemede gerekli bir kütüphane doğrulanamıyorsa değer `null` olur.
 
 ## Bilinmeyen null'dur
 
@@ -39,20 +76,25 @@ Rapordaki her metin değeri, kullanıcı adları, ana bilgisayar adları, adresl
 | Alan | Anlamı |
 |---|---|
 | `stage` | Çalışma zamanının gözlemlediği en ileri dönüm noktası. `unknown` başlangıç değeridir. Çalışma zamanı hiçbir zaman `converts` iddia etmez: dönüştürme dönüştürücüde gerçekleşir. |
-| `loads` | Çalışma zamanı oyunun giriş noktasına ulaştı. Import'lar daha sonra yüklenebileceği için bu, her import'un çözüldüğünü kanıtlamaz. |
-| `starts` | Oyun koduna kendi iş parçacığında girildi. |
+| `loads` | Giriş köprüsü başlatma devrine ulaştı. Windows’ta bu, başlangıç kütüphanelerinin yüklenmesinden ve hemen gerekli içe aktarmaların çözümlenmesinden sonradır. Diğerleri daha sonra yüklenebilir. |
+| `starts` | Giriş köprüsü uygulamanın ana giriş noktasını çağırma aşamasına ulaştı. |
 | `first-draw` | GPU'ya gerçek bir oyun çizimi ya da dispatch'i gönderildi. |
 | `presents` | GPU görüntülenmek üzere bir oyun karesini kabul etti. Bu, karenin görünür ya da siyah olmadığını kanıtlamaz. |
 | `milestones` | Başlangıçtan itibaren saniye. Ulaşılmayan dönüm noktaları dışarıda bırakılır. |
 | `exit` | `clean`, `crash`, `abort` veya `killed`. Oyunun sıfırdan farklı bir çıkış kodu otomatik olarak bir çökme değildir. |
 | `exitCode` | Biliniyorsa işlemin çıkış kodu, aksi halde null. |
 | `averageFps`, `fpsWindowSeconds` | İlk sunulan kareden sonuncusuna kadar ölçülen saniyedeki kare sayısı ve o pencerenin uzunluğu. İkisi de ikiden az sunulan karede null'dır. |
-| `frameMs` | Milisaniye cinsinden kare süresi yüzdelikleri: sunulan kareler arasındaki aralıkların, en son 2.048 aralık üzerinden `p50`, `p90` ve `p99`'u. İkiden az sunulan karede ya da dönüm noktaları kapsanmadığında null. Yüzdelik en yakın sıradır (nearest-rank); isteğe bağlı performans izlemesinin kullandığı aynı matematik. |
+| `frameMs` | Sunulan kareler arasındaki son 2048 aralığın milisaniye cinsinden `p50`, `p90` ve `p99` değerleri. İkiden az kare veya dönüm noktası kapsamı yoksa null. Sıralı `n` aralıkta `p` yüzdeliği sıfır tabanlı `floor(p * n)` konumundaki değerdir. Dizi aşılırsa son değer kullanılır. Performans izi de aynı yöntemi kullanır. 10 aralıkta `p50` altıncı, `p90` onuncu değerdir. En yakın sıra yöntemi beşinci ve dokuzuncu değerleri verir. Bu yöntemi kullanan `tools/presentmon_compare.py` aynı karelerde `p99` için bir alt sırayı verebilir. |
+| `longestFrameMs` | Tüm çalıştırma boyunca sunulan iki kare arasındaki en uzun süre, milisaniye cinsinden. Uygulama donduğunda veya ekran yenilenmediğinde `averageFps` ve `frameMs` normal görünse bile uzun bekleme burada görünür. İkiden az kare sunulmuşsa veya dönüm noktaları kapsam dışıysa null. Eski derlemelerde bu alan yoktur. |
 | `recovered`, `incomplete` | Bir gözlemin atılması gerektiğinde `incomplete` true'dur. |
 
 ## Çalıştırma tarifi (Run recipe)
 
-`anyps5-report.json` dosyasının yanına çalışma zamanı `anyps5-recipe.json` yazar; bir raporun yeniden üretilebilmesi için çalıştırmanın nasıl başlatıldığını kaydeden küçük bir JSON dosyasıdır. `run.id`, `anyps5.commit` (derleme commit'i ya da null), `argv` (işlem argümanları), `environment` (yalnızca ayarlı `ANYPS5_*` değişkenleri) ve `configFiles` (çalıştırmaya verilen yapılandırma dosyalarının, örneğin girdi eşlemesinin, klasörleri olmadan dosya adları) içerir.
+Çalışma zamanı `anyps5-report.json` yazdıktan sonra yanına `anyps5-recipe.json` yazmayı dener. Tarif `run.id`, `anyps5.commit` (derleme commit’i veya null), `argv` (işlem argümanları) ve `environment` (ad süzgecini geçen ayarlı `ANYPS5_*` değişkenleri) alanlarını içerir. `configFiles` yalnızca belirtilmişse `ANYPS5_INPUT_CONFIG` dosya adını kaydeder. Varsayılan eşlemeler ve uygulama profilleri otomatik olarak aranmaz.
+
+`input` kumanda girdisinin kaynağını belirtir. Kayıt raporun yanına yazıldıysa `recording` alanı `anyps5-pad.txt`, aksi halde null olur. Boyut sınırına ulaşıldığında `recordingTruncated` true olur. `script`, `replay` ve `record` alanları sırasıyla `APS5_PAD_SCRIPT`, `APS5_PAD_REPLAY` ve `APS5_PAD_RECORD` değişkenlerindeki dizinsiz dosya adları veya null değeridir. Döngüde `scriptLoopMs` değeri `APS5_PAD_SCRIPT_LOOP_MS` olur. `APS5_PAD_INPUT_FILE` veya `APS5_PAD_SCRIPT_LIVE` ayarlandıysa `live` true olur. Bu durumda çalışma sırasında gelen girdiyi yalnızca kayıt saklar. `APS5_NO_PAD_INPUT` ayarlandıysa `keyboardIgnored` true olur.
+
+Rapor açık ve `APS5_PAD_RECORD` ayarlanmamışsa çalışma zamanı 0 numaralı porttan okunan tüm düğme, çubuk ve analog tetik değişikliklerini kaydeder. Girdi kumandadan, klavyeden, betikten veya `APS5_PAD_INPUT_FILE` üzerinden gelebilir. Raporun yanına `APS5_PAD_RECORD` biçiminde `anyps5-pad.txt` yazılır. İlk okumadan itibaren aynı girdiyi aynı zamanlarda uygulamak için `APS5_PAD_REPLAY=anyps5-pad.txt` kullanın. Dosya 4 MiB ile sınırlıdır. Sonraki değişiklikler atlanır ve son kaydedilen durum korunur. Kumanda hiç okunmadıysa dosya yazılmaz ve varsa eski kayıt kaldırılır. Çökme gibi rapor yazılmayan durumlarda girdi dosyası da yazılmaz.
 
 Değerler raporla aynı metin süzgecinden geçer, bu yüzden bir yol ya da kullanıcı adı `[redacted]` olarak görünür. Adı `TOKEN`, `KEY`, `PASSWORD` veya `SECRET` içeren bir değişken, değeri ne olursa olsun hiçbir zaman yazılmaz. Tarif yalnızca rapor yazıldığında yazılır; öldürülen ve çöken çalıştırmalar hakkındaki aynı kurallar geçerlidir.
 
@@ -69,14 +111,14 @@ Değerler raporla aynı metin süzgecinden geçer, bu yüzden bir yol ya da kull
 | Sistem | `loaded`, `started` | `firstDraw`, `firstPresent` | `stage`, `framesPresented`, kare hızı |
 |---|---|---|---|
 | Linux | hiçbir zaman kaydedilmez | kaydedilir | kaydedilir |
-| Windows | hiçbir zaman kaydedilmez | kaydedilir | kaydedilir |
+| Windows | güncel relinker ve rapor kancasını destekleyen çalışma zamanı ile kaydedilir | kaydedilir | kaydedilir |
 | macOS | kaydedilir | kaydedilir | kaydedilir |
 
-`coverage.milestones` her sistemde true'dur; aşamanın, sistemin kaydettiği dönüm noktalarının ve kare sayılarının toplandığı anlamına gelir. Linux ya da Windows'ta eksik bir `loaded` veya `started`'ı "ulaşılmadı" olarak değil, "bu sistem onu kaydetmiyor" olarak okuyun: `stage: first-draw` olup `loaded` olmayan bir rapor, çizim yapmış bir çalıştırmadır. Rapor yalnızca gözlemlenenleri söyler: eksik olan başka herhangi bir dönüm noktası çalıştırmanın ona ulaşmadığı ya da sistemin onu kaydetmediği anlamına gelebilir; bu yüzden bir boşluğu okumadan önce tabloyu okuyun. Özellikle `firstDraw`, tek başına gönderilip beklenen hesaplama işiyle ayarlanmaz.
+`coverage.milestones` her sistemde true olur. Aşama, sistemin desteklediği dönüm noktaları ve kare sayıları toplanmıştır. Eksik bir dönüm noktası çalıştırmanın daha erken bittiğini veya sistemin ya da dönüştürmenin o noktayı desteklemediğini gösterebilir. Linux ve eski Windows dönüştürmeleri `loaded` veya `started` olmadan `first-draw` veya `presents` aşamasına ulaşabilir. Tek başına gönderilip beklenen hesaplama işi `firstDraw` değerini ayarlamaz.
 
 ## Çalışma zamanının saydıkları
 
-- `milestones.firstDraw`, kaydedilmiş bir guest çizimi ya da dispatch'i taşıyan bir batch GPU kuyruğu tarafından kabul edildiğinde ayarlanır. Bir guest çizimi, çalışma zamanının gönderdiği her iki tür batch'te de sayılır; bir guest hesaplama dispatch'i yalnızca çalışma zamanının ana batch'ine kaydedildiğinde sayılır (tek başına gönderilip beklenen bir dispatch dönüm noktasını ayarlamaz). `firstPresent` ve `framesPresented`, swapchain kuyruğunun kabul ettiği guest ekran arabelleklerini sayar (suboptimal olan da dahil); dahili temizlemeler, test pikselleri ve reddedilen sunumlar sayılmaz. `loaded` ve `started`, dönüştürülmüş çalıştırılabilir dosyanın giriş köprüsünden gelir; şimdiye kadar yalnızca macOS köprüsü bunları bildirir, bu yüzden diğer sistemlerde bu ikisi dışarıda bırakılır.
+- `milestones.firstDraw`, kaydedilmiş bir guest çizimi ya da dispatch'i taşıyan bir batch GPU kuyruğu tarafından kabul edildiğinde ayarlanır. Bir guest çizimi, çalışma zamanının gönderdiği her iki tür batch'te de sayılır; bir guest hesaplama dispatch'i yalnızca çalışma zamanının ana batch'ine kaydedildiğinde sayılır (tek başına gönderilip beklenen bir dispatch dönüm noktasını ayarlamaz). `firstPresent` ve `framesPresented`, swapchain kuyruğunun kabul ettiği guest ekran arabelleklerini sayar (suboptimal olan da dahil); dahili temizlemeler, test pikselleri ve reddedilen sunumlar sayılmaz. Windows’ta `loaded`, konuk başlatıcıları çalıştırılmadan veya ana giriş argümanları hazırlanmadan önce kaydedilir. `started` ise denetim ana girişe aktarılmadan hemen önce kaydedilir.
 - `missing.functions`, çalışma zamanının uygulamadığı bir fonksiyona çağrıları sayar. Kütüphane, stub'ın derlendiği klasördür; çağrının nerede yapıldığını söylemeyen eski koddan gelen bir çağrının kütüphanesi null'dır. Ad, çalışma zamanının sonekinden arındırılmış export adıdır; şemaya uymayan bir ad listelenmez ve `truncated.functions` içinde sayılır.
 - `shaders.compiled` ve `failed`, derlemeleri gerçekleştikleri yerde sayar (varyant başına bir kez); bir varyantın bellekte ya da disk önbelleğinden yeniden kullanımı bir önbellek isabeti sayılır.
 - `shaders.compileMs`, başarısız olanlar dahil bu derlemelerde harcanan toplam duvar saati süresidir, milisaniye cinsinden. `shaders.slowCompiles`, 100 ms'den fazla süren derlemeleri sayar. Shader kapsamı kapalıyken ikisi de dışarıda bırakılır. Bunlar oyunu çalıştıran makinede ölçülür, bu yüzden yalnızca aynı makinede karşılaştırın.
@@ -95,7 +137,7 @@ Değerler raporla aynı metin süzgecinden geçer, bu yüzden bir yol ya da kull
 - `coverage`, çalışma zamanının bu çalıştırma için hangi bölümleri topladığını söyler. Bir liste, hiçbir şey olmadığı için ya da bu derleme onu toplamadığı için boş olabilir. Bir bölümün kapsamı kapalıyken, boş listesini "eksik bir şey yok" olarak okumayın.
 - `truncated`, sınırlandırılmış her listeden atılan girdileri sayar; böylece sınırlandırılmış bir liste hiçbir zaman eksiksiz görünmez.
 
-Listeler sayıya göre, en yüksek ilk sırada sıralanır. En fazla 200 (`missing.functions`, `shaders.unsupported`) ya da 100 (`imageFormats`, `descriptors`) girdi tutarlar; dizeler en fazla 300 karakterdir. Dosyanın tamamı en fazla 65.536 bayt UTF-8'dir. Daha büyük olacağı zaman çalışma zamanı önce en düşük sıradaki liste girdilerini, sonra isteğe bağlı açıklamaları atar ve derleme, oyun ya da durma ayrıntılarını hiçbir zaman atmaz.
+Listeler sayıya göre azalan sıradadır. `missing.functions` ve `shaders.unsupported` en fazla 200, `imageFormats` ve `descriptors` en fazla 100 girdi içerir. Dizeler 300 karakterle sınırlıdır. UTF-8 dosyası en fazla 65.536 bayt olabilir. Sınır aşılırsa çalışma zamanı en çok girdisi olan listenin son girdisini kaldırıp o listenin `truncated` sayacını artırır. Bu işlem rapor sığana kadar tekrarlanır. Boş listelerle bile sığmazsa rapor yazılmaz.
 
 ## Gizlilik
 
