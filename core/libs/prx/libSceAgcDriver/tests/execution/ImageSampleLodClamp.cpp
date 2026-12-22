@@ -5,6 +5,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "IntermediateRepresentation/IrMetadata/ShaderInfo.hpp"
+#include "CompiledVariant.hpp"
+#include "Optimization/DescriptorBindingBuilder.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "PipelineSpecialization.hpp"
 #include "Recompiler.hpp"
@@ -371,6 +373,35 @@ std::set<std::uint32_t> MinLodSpecIds(std::span<const std::uint32_t> spirv) {
     return ids;
 }
 
+void CheckMinLodVariantKey(const ShaderRecompiler::SpirvTarget& deviceTarget) {
+    auto target = deviceTarget;
+    target.shaderImageMinLod = false;
+    const auto key = [&](const Case& item) {
+        const auto userData = UserData(item);
+        const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(Code.data()), std::as_bytes(std::span<const std::uint32_t>(Code))}}};
+        const auto handle = ShaderRecompiler::PrepareShader(Request(Code, target, userData, memory, true));
+        ShaderRecompiler::ResourceSnapshot snapshot;
+        const auto value = [&](std::size_t at, std::uint32_t count) {
+            ShaderRecompiler::DescriptorValue descriptor{};
+            for (std::uint32_t index = 0; index < count; ++index) descriptor.dwords[index] = userData[at + index];
+            descriptor.dwordCount = count;
+            return descriptor;
+        };
+        snapshot.buffers = {value(0u, 4u)};
+        snapshot.images = {value(4u, 8u)};
+        snapshot.samplers = {value(12u, 4u)};
+        snapshot.userData = userData;
+        const auto plan = ShaderRecompiler::DescriptorBindingBuilder{}.Prepare(handle->artifact->info.bindings, handle->artifact->info.info, ShaderRecompiler::IrShaderStage::Compute, snapshot);
+        return ShaderRecompiler::SpecializedModuleKey(ShaderRecompiler::GetPreparedArtifact(*handle), std::span<const std::uint32_t>{}, plan.specialization);
+    };
+    const Case linearLow{0x100u, 0u, 0xfffu, 1u, 0, (1u << 20u) | (1u << 22u), 0u};
+    const Case linearHigh{0x200u, 0u, 0xfffu, 1u, 0, (1u << 20u) | (1u << 22u), 0u};
+    Require(key(linearLow) == key(linearHigh), "image sample LOD clamp: two MIN_LOD values with a linear S# gave different module keys");
+    const Case pointLow{0x100u, 0u};
+    const Case pointHigh{0x200u, 0u};
+    Require(key(pointLow) != key(pointHigh), "image sample LOD clamp: two MIN_LOD values with a point-round S# gave the same module key");
+}
+
 void CheckSpirvLanes(const ShaderRecompiler::SpirvTarget& deviceTarget) {
     const Case item{0x200u, 0u};
     const auto userData = UserData(item);
@@ -379,7 +410,7 @@ void CheckSpirvLanes(const ShaderRecompiler::SpirvTarget& deviceTarget) {
     auto target = deviceTarget;
     target.shaderImageMinLod = false;
     const auto view = ShaderRecompiler::PrepareShader(Request(code, target, userData, memory, true));
-    Require(MinLodSpecIds(ShaderRecompiler::GetPreparedArtifact(*view).spirv.Words()).empty(), "a target without the shader clamp declares minimum LOD specialization constants");
+    Require(MinLodSpecIds(ShaderRecompiler::GetPreparedArtifact(*view).spirv.Words()) == std::set<std::uint32_t>{ShaderRecompiler::PipelineSpecialization::MinLodBase}, "a target with the shader clamp off does not prepare the minimum LOD specialization the point rounding reads");
     target.shaderImageMinLod = true;
     const auto shader = ShaderRecompiler::PrepareShader(Request(code, target, userData, memory, true));
     Require(MinLodSpecIds(ShaderRecompiler::GetPreparedArtifact(*shader).spirv.Words()) == std::set<std::uint32_t>{ShaderRecompiler::PipelineSpecialization::MinLodBase}, "a target with the shader clamp does not declare exactly the image's minimum LOD specialization constant");
@@ -428,6 +459,7 @@ int main(int argc, char** argv) {
             return VulkanTestSkipped;
         }
         CheckSpirvLanes(device->Target());
+        CheckMinLodVariantKey(device->Target());
         CheckBaseLevelAllocation(*device, !untrimmed);
         FillTexture();
         for (const auto& item : {Case{0u, 0u}, Case{0x200u, 0u}, Case{0x200u, 1u}, Case{0x200u, 0u, 0x300u}, Case{0u, 2u}, Case{0x300u, 2u}, Case{0u, 3u, 0x100u}, Case{0x400u, 3u}, Case{0u, 4u}, Case{0x200u, 0u, 0xfffu, 1u, 0, 0u, ForceDegamma}, Case{0x300u, 2u, 0xfffu, 1u, 0, 0u, ForceDegamma}}) RunAndCheck(*device, Code, 6u, item, false);
