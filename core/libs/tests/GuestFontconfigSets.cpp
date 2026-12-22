@@ -78,6 +78,20 @@ void CheckFonts() {
     assert(originalDestroyed == 1025);
     const int invalidAdd = FcFontSetAdd(nullptr, nullptr);
     assert(invalidAdd == 0);
+    {
+        auto* extra = reinterpret_cast<FcPattern*>(new PatternState{42, false});
+        FcFontSet nullFonts{16, 0, nullptr};
+        assert(FcFontSetAdd(&nullFonts, extra) == 0);
+        FcPattern** smallBacking = static_cast<FcPattern**>(std::calloc(16, sizeof(FcPattern*)));
+        assert(smallBacking != nullptr);
+        FcFontSet undersized{16, 0, smallBacking};
+        assert(FcFontSetAdd(&undersized, extra) == 1);
+        assert(undersized.nfont == 17 && undersized.sfont == 256 && undersized.fonts != nullptr);
+        assert(Inspect(undersized.fonts[16])->value == 42 && Inspect(undersized.fonts[16])->isDuplicate);
+        FcPatternDestroy_nid_postfix(undersized.fonts[16]);
+        std::free(undersized.fonts);
+        FcPatternDestroy_nid_postfix(extra);
+    }
 }
 
 void CheckObjects() {
@@ -192,6 +206,49 @@ void CheckGuestPointerSafety() {
     delete reinterpret_cast<PatternState*>(pattern);
 }
 
+void CheckObjectSetNamePointers() {
+    auto* unmapped = reinterpret_cast<const char*>(std::uintptr_t{0x10});
+    EXPECT_REJECTED(FcObjectSetBuild(unmapped, nullptr));
+    EXPECT_REJECTED(FcObjectSetBuild("family", unmapped, nullptr));
+
+    std::size_t pageSize = 0;
+    void* guardedPages = nullptr;
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    pageSize = info.dwPageSize;
+    guardedPages = VirtualAlloc(nullptr, pageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    assert(guardedPages);
+    DWORD previous = 0;
+    assert(VirtualProtect(static_cast<char*>(guardedPages) + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    assert(size > 0);
+    pageSize = static_cast<std::size_t>(size);
+    guardedPages = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(guardedPages != MAP_FAILED);
+    assert(mprotect(static_cast<char*>(guardedPages) + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    auto* noAccessPage = static_cast<char*>(guardedPages) + pageSize;
+    char* validBoundary = noAccessPage - 7;
+    std::memcpy(validBoundary, "family", 7);
+    FcObjectSet* boundary = FcObjectSetBuild(validBoundary, nullptr);
+    assert(boundary && boundary->nobject == 1);
+    assert(std::strcmp(boundary->objects[0], "family") == 0);
+    FcObjectSetDestroy(boundary);
+
+    char* unterminated = noAccessPage - 4;
+    std::memcpy(unterminated, "fami", 4);
+    EXPECT_REJECTED(FcObjectSetBuild(unterminated, nullptr));
+    EXPECT_REJECTED(FcObjectSetBuild("family", unterminated, nullptr));
+    EXPECT_REJECTED(FcObjectSetBuild(noAccessPage, nullptr));
+#ifdef _WIN32
+    VirtualFree(guardedPages, 0, MEM_RELEASE);
+#else
+    munmap(guardedPages, pageSize * 2);
+#endif
+}
+
 void CheckGrowthCommitFailure() {
     const int duplicatesBefore = destroyed;
     const int duplicatesSumBefore = destroyedSum;
@@ -237,7 +294,7 @@ void CheckGrowthCommitFailure() {
     assert(array[0] == existing);
     assert(Inspect(array[0])->value == 7);
 
-    delete existing;
+    delete reinterpret_cast<PatternState*>(existing);
     delete reinterpret_cast<PatternState*>(pattern);
     std::free(array);
     std::free(neighbour);
@@ -272,5 +329,6 @@ int main() {
     CheckFonts();
     CheckObjects();
     CheckGuestPointerSafety();
+    CheckObjectSetNamePointers();
     CheckGrowthCommitFailure();
 }

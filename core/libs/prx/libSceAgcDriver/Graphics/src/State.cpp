@@ -111,7 +111,9 @@ VkPolygonMode decodePolygonMode(const Registers& cx, std::uint32_t raster, const
     const auto type = frontDrawn ? front : back;
     if (type == 2) return VK_POLYGON_MODE_FILL;
     if (state.rectList) throw std::runtime_error("AGC graphics: " + zeroMessage(0x205, raster, "a point or line polygon mode on a rect list"));
-    if ((raster & 0x3800u) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x205, raster, "depth bias with a point or line polygon mode"));
+    if ((raster & 0x3800u) != 0 && (type != 1 || RasterPrimitiveOf(state) != ShaderRecompiler::RasterPrimitive::Triangle)) {
+        throw std::runtime_error("AGC graphics: " + zeroMessage(0x205, raster, "depth bias with a point or line polygon mode"));
+    }
     if (type == 1) {
         const auto line = find(cx, 0x282);
         if (line == cx.end()) throw std::runtime_error("AGC graphics: a line polygon mode needs PA_SU_LINE_CNTL");
@@ -660,7 +662,11 @@ void decodeDepthBias(const Registers& cx, std::uint32_t raster, State& result) {
     const bool frontBias = (raster & 0x800u) != 0;
     const bool backBias = (raster & 0x1000u) != 0;
     if (!(front && frontBias) && !(back && backBias)) return;
-    const bool perFace = front && back && (frontBias != backBias || read(cx, 0x2e0) != read(cx, 0x2e2) || read(cx, 0x2e1) != read(cx, 0x2e3));
+    const auto biasWord = [&](bool enabled, std::uint32_t offset) {
+        const auto word = enabled ? read(cx, offset) : 0u;
+        return word == std::bit_cast<std::uint32_t>(-0.0f) ? 0u : word;
+    };
+    const bool perFace = front && back && (biasWord(frontBias, 0x2e0) != biasWord(backBias, 0x2e2) || biasWord(frontBias, 0x2e1) != biasWord(backBias, 0x2e3));
     const bool d16 = result.depth->format == VK_FORMAT_D16_UNORM || result.depth->format == VK_FORMAT_D16_UNORM_S8_UINT;
     const auto format = find(cx, 0x2de) == cx.end() ? (d16 ? 0xf0u : 0x1e9u) : read(cx, 0x2de);
     const bool bias16 = format == 0xf0u;
@@ -2157,6 +2163,10 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         result.viewport.minDepth = result.depth->clearDepth;
         result.viewport.maxDepth = result.depth->clearDepth;
         result.depthBias = false;
+        result.depthBiasPerFace = false;
+    }
+    if (result.polygonMode == VK_POLYGON_MODE_LINE && result.depthBiasPerFace) {
+        throw std::runtime_error("AGC graphics: " + zeroMessage(0x205, raster, "per-face depth bias in line polygon mode"));
     }
     APS5_LOG_OUT_DEBUG("Viewport x=%f y=%f w=%f h=%f minDepth=%f maxDepth=%f", result.viewport.x, result.viewport.y, result.viewport.width, result.viewport.height, result.viewport.minDepth, result.viewport.maxDepth);
     result.scissor = {{0, 0}, result.renderExtent};
@@ -2221,6 +2231,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             if (((exportedMask >> ((mapping >> (2u * component)) & 3u)) & 1u) != 0) state.colorWriteMask |= 1u << component;
         }
         state.blendEnable = ((blend >> 30u) & 1u) != 0 && (read(cx, 0x31c + slot * 0xfu) & 0x10000u) == 0;
+        if (color.packing == ShaderRecompiler::ColorExportPacking::Sint) state.blendEnable = VK_FALSE;
         Require(!state.blendEnable || !color.uintExport, "blending into an unsigned integer target is unsupported");
         const bool nibbles = color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4;
         const bool opaqueDestination = state.blendEnable && (read(cx, 0x31d + slot * 0xfu) & 0x20000u) != 0;
@@ -2342,6 +2353,10 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             else if (slotExport == 1) color.packing = NarrowUintPacking(color.format, ShaderRecompiler::ColorExportPacking::UintMask8, ShaderRecompiler::ColorExportPacking::UintMask16, ShaderRecompiler::ColorExportPacking::UintMask10_10_10_2);
             else if (slotExport != 3) throw std::runtime_error("AGC graphics: color export format " + std::to_string(slotExport) + " into an unsigned integer target is unsupported");
         }
+        if (color.packing == ShaderRecompiler::ColorExportPacking::Sint) {
+            const auto slotExport = (exportFormat >> (4u * color.exportIndex)) & 0xfu;
+            if (slotExport != 1u && slotExport != 2u && slotExport != 3u && slotExport != 9u) throw std::runtime_error("AGC graphics: color export format " + std::to_string(slotExport) + " into a signed integer target is unsupported");
+        }
         if (state.blendEnable && !reversed && (secondSource(state.srcColorBlendFactor) || secondSource(state.dstColorBlendFactor) || secondSource(state.srcAlphaBlendFactor) || secondSource(state.dstAlphaBlendFactor))) {
             const auto supported = [](VkBlendOp op, VkBlendFactor source, VkBlendFactor destination) {
                 return (op != VK_BLEND_OP_MIN && op != VK_BLEND_OP_MAX) || (source == VK_BLEND_FACTOR_ONE && destination == VK_BLEND_FACTOR_ONE);
@@ -2385,7 +2400,9 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         const auto format = read(cx, 0x1c5) & 0xfu;
         Require(format == 3u || format == 4u || format == 5u || format == 6u || format == 9u, "alpha-to-coverage needs an MRT0 export format with a floating-point alpha");
         Require(!result.ditheredAlphaToCoverage || format == 4u || format == 9u, "dithered alpha-to-coverage needs an FP16_ABGR or 32_ABGR export");
-        Require(mrt0 == result.colors.end() || (mrt0->componentMapping == 0xe4u && mrt0->packing == ShaderRecompiler::ColorExportPacking::None), "alpha-to-coverage into a component-swapped or packed MRT0 target is unsupported");
+        Require(mrt0 == result.colors.end() || !UintPacked(mrt0->packing), "alpha-to-coverage into an unsigned integer MRT0 target is unsupported");
+        Require(mrt0 == result.colors.end() || mrt0->format != VK_FORMAT_R32_SINT, "alpha-to-coverage into a signed integer MRT0 target is unsupported");
+        Require(mrt0 == result.colors.end() || !WordPacked(mrt0->packing) || (mrt0->partialWriteMask == 0 && !mrt0->staged), "alpha-to-coverage with blending into or a partial write of a packed MRT0 target is not implemented");
     }
     APS5_LOG_OUT_DEBUG("DecodeState done colorTarget=%u render=%ux%u topology=%u", result.hasColorTarget ? 1u : 0u, result.renderExtent.width, result.renderExtent.height, static_cast<unsigned>(result.topology));
     return result;
@@ -2647,6 +2664,7 @@ GuestTextureResource SurfaceForTarget(const ColorTarget& color) {
 DecodedColorFormat DecodeColorFormat(std::uint32_t format, std::uint32_t number, std::uint32_t swap) {
     auto decoded = DecodeColorFormatRaw(format, number, swap);
     if (number == 4u && decoded.packing == ShaderRecompiler::ColorExportPacking::None) decoded.packing = ShaderRecompiler::ColorExportPacking::Uint;
+    if (number == 5u && decoded.packing == ShaderRecompiler::ColorExportPacking::None) decoded.packing = ShaderRecompiler::ColorExportPacking::Sint;
     return decoded;
 }
 
@@ -2667,10 +2685,13 @@ ColorTarget DecodeGcnColorBuffer(const Registers& cx, std::uint32_t slot) {
     Require(fragments <= color.coverageSamples, "GCN color targets with more fragments than samples are not implemented");
     color.samples = fragments == 1u ? 1u : color.coverageSamples;
     if (fragments > 1u && fragments < color.coverageSamples) color.eqaaFragments = fragments;
-    Require((info & 0x3u) == 0 && (info & 0x80u) == 0, "endian-swapped or linear-general GCN color targets are not implemented");
+    Require((info & 0x3u) == 0, "endian-swapped GCN color targets are not implemented");
+    const bool linearGeneral = (info & 0x80u) != 0;
+    Require(!linearGeneral || color.coverageSamples == 1u, "multisampled linear-general GCN color targets are not implemented");
     Require((info & 0x8000u) != 0 || number == 7 || number == 4 || number == 5, "unclamped normalized color is unsupported");
     const auto view = read(cx, 0x31b + stride);
-    const auto slice = view & 0x7ffu;
+    Require(!linearGeneral || (view & 0x700u) == 0, "a linear-general GCN color view with SLICE_START bits above its low address byte is not implemented");
+    const auto slice = linearGeneral ? 0u : view & 0x7ffu;
     const auto lastSlice = (view >> 13u) & 0x7ffu;
     Require(lastSlice >= slice, "the color view ends before its first slice");
     const auto exports = find(cx, 0x207);
@@ -2681,7 +2702,8 @@ ColorTarget DecodeGcnColorBuffer(const Registers& cx, std::uint32_t slot) {
     color.extent = {pitch, sliceElements / pitch};
     color.surfaceExtent = color.extent;
     color.elementBytes = decoded.elementBytes;
-    switch (attrib & 0x1fu) {
+    if (linearGeneral) color.tileMode = ColorTileMode::GcnLinearGeneral;
+    else switch (attrib & 0x1fu) {
         case 8u: color.tileMode = ColorTileMode::GcnLinear; break;
         case 5u: case 13u: color.tileMode = ColorTileMode::GcnThin1D; break;
         case 9u: color.tileMode = ColorTileMode::GcnDisplay1D; break;
@@ -2704,7 +2726,7 @@ ColorTarget DecodeGcnColorBuffer(const Registers& cx, std::uint32_t slot) {
     color.mipCount = 1;
     const ColorTargetLayout layout(color.extent.width, color.extent.height, color.tileMode, color.elementBytes, color.pipeBankXor);
     Require(layout.Bytes() == static_cast<std::size_t>(pitch) * color.extent.height * color.elementBytes, "PS4 color target pitch or slice is not padded the way its tile mode pads them");
-    color.surfaceAddress = (static_cast<std::uint64_t>(read(cx, 0x318 + stride)) << 8u) + static_cast<std::uint64_t>(slice) * layout.Bytes() * fragments;
+    color.surfaceAddress = (static_cast<std::uint64_t>(read(cx, 0x318 + stride)) << 8u) + (linearGeneral ? view & 0xffu : static_cast<std::uint64_t>(slice) * layout.Bytes() * fragments);
     color.address = color.surfaceAddress;
     color.bytes = layout.Bytes();
     if (layered && !thick) {
@@ -2892,11 +2914,17 @@ ColorTarget DecodeColorBuffer(const Registers& cx, std::uint32_t slot, bool allo
         color.clearWords[word] = clear == cx.end() ? 0u : clear->second;
     }
     if (((info & 0x2000u) != 0 || (color.samples > 1 && (info & 0x4000u) != 0)) && (color.samples > 1 || viewMip == 0)) {
-        Require(color.samples > 1 || (!volume && (maxMip == 0 || (slice == 0 && color.arrayLastSlice == 0))), "CMASK fast clears of a 3D color target, or of a slice or array of a mipmapped one, are unsupported");
+        Require(color.samples > 1 || !volume, "CMASK fast clears of a 3D color target are unsupported");
         Require(((attrib3 >> 19u) & 0x1fu) == 0x18u && (attrib3 & 0x4000000u) != 0, "CMASK fast clears need pipe-aligned SW_64KB_Z_X metadata (CB_COLOR_ATTRIB3 FMASK_SW_MODE 24, CMASK_PIPE_ALIGNED)");
         if (color.samples == 1) {
             Require(color.elementBytes <= 8, "CMASK fast clears of texels over 64 bits are unsupported");
             if (maxMip != 0) Require(color.elementBytes > 2, "CMASK fast clears of mipmapped color targets with 8 or 16 bpp are unsupported");
+            if (maxMip != 0 && (slice != 0 || color.arrayLastSlice != 0)) {
+                Require((info & 0x10000000u) == 0, "CMASK fast clears of a slice or array of a mipmapped DCC color target are unsupported");
+                Require(((attrib3 >> 24u) & 3u) == 1u, "CMASK fast clears of a slice or array of a mipmapped 1D color target are unsupported");
+                Require(!color.mipTail, "CMASK fast clears of a slice or array of a mipmapped color target whose mip 0 is in the packed mip tail are unsupported");
+                Require(color.layers == 1, "CMASK fast clears of a layered view of a mipmapped color target are unsupported");
+            }
         }
         const auto cmaskHigh = find(cx, 0x398 + slot);
         const auto cmask = ((cmaskHigh == cx.end() ? 0ull : static_cast<std::uint64_t>(cmaskHigh->second & 0xffu)) << 40u) | (static_cast<std::uint64_t>(read(cx, 0x31f + stride)) << 8u);

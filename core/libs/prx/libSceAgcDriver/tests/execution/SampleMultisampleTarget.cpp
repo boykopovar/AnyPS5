@@ -88,6 +88,7 @@ constexpr std::uint32_t Format8Uint = 5;
 constexpr std::uint32_t Float10_11_11Info = 0x0718u;
 constexpr std::uint32_t Format11_11_10Float = 36;
 constexpr std::uint32_t Format32Float = 22;
+constexpr std::uint32_t Format16Unorm = 7;
 constexpr std::uint32_t Type2DMsaa = 14;
 constexpr std::uint32_t TileRenderTarget = 0x1b;
 constexpr std::uint32_t TileZ64KBX = 0x18;
@@ -623,8 +624,8 @@ void CheckFirstSampleReads(AgcDriver::VulkanDevice& device, const std::array<std
     Require(!distinct || differs, "no pixel's sample 0 differs from its other samples " + what);
 }
 
-std::array<std::uint32_t, 8> CompressedDescriptor(const Block& block, std::uint32_t tileMode, std::uint64_t htile) {
-    auto texture = TargetDescriptor(block, SampleShift, Format16161616Float, tileMode);
+std::array<std::uint32_t, 8> CompressedDescriptor(const Block& block, std::uint32_t tileMode, std::uint64_t htile, std::uint32_t format = Format16161616Float) {
+    auto texture = TargetDescriptor(block, SampleShift, format, tileMode);
     const auto meta = htile >> 8u;
     texture[6] = (1u << 20u) | (1u << 21u) | (static_cast<std::uint32_t>(meta & 0xffu) << 24u);
     texture[7] = static_cast<std::uint32_t>(meta >> 8u);
@@ -1044,6 +1045,47 @@ void RequireRefused(AgcDriver::VulkanDevice& device, const std::array<std::uint3
         refusal = error.what();
     }
     Require(refusal.find(expected) != std::string::npos, what + " was not refused: " + refusal);
+}
+
+void CheckHtileClears(AgcDriver::VulkanDevice& device) {
+    const auto bytes = static_cast<std::size_t>(AgcDriver::Graphics::HtileMetadataBytes({Side, Side}));
+    struct ClearedFormat {
+        std::uint32_t guest;
+        std::array<float, 4> zero;
+        std::array<float, 4> one;
+    };
+    const auto integer = std::bit_cast<float>(255u);
+    const std::array formats{ClearedFormat{Format32Float, {0.0f, 0.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f, 1.0f}}, ClearedFormat{Format16Unorm, {0.0f, 0.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f, 1.0f}}, ClearedFormat{Format16161616Float, {}, Ones}, ClearedFormat{Format8888Uint, {}, {integer, integer, integer, integer}}};
+    const auto words = [&](Block& block, std::uint32_t even, std::uint32_t odd) {
+        for (std::size_t index = 0; index < bytes / sizeof(std::uint32_t); ++index) std::memcpy(block.data + BlockBytes + index * sizeof(std::uint32_t), index % 2u == 0u ? &even : &odd, sizeof(even));
+    };
+    const bool integers = (AgcDriver::VulkanDeviceTestAccess::ContextOf(device).limits.sampledImageIntegerSampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0;
+    for (const auto& format : formats) {
+        if (format.guest == Format8888Uint && !integers) {
+            std::puts("HTILE clears of a 4x 8_8_8_8_UINT texture not tested: sampledImageIntegerSampleCounts lacks VK_SAMPLE_COUNT_4_BIT");
+            continue;
+        }
+        const auto name = " of a Z swizzle surface of guest format " + std::to_string(format.guest);
+        for (const auto& [even, odd, one] : {std::tuple{0xfffffff0u, 0xfffffff0u, true}, std::tuple{0xfffc00f0u, 0xfffc0000u, true}, std::tuple{0xfffc03f0u, 0xfffffff0u, true}, std::tuple{0x000000f0u, 0x00000300u, false}}) {
+            Block block(2u * BlockBytes);
+            StoreWords(block, BlockBytes, 0x3e803e80u);
+            words(block, even, odd);
+            const auto descriptor = CompressedDescriptor(block, TileZ64KBX, block.Address() + BlockBytes, format.guest);
+            char held[64];
+            std::snprintf(held, sizeof(held), "HTILE words 0x%08x and 0x%08x", even, odd);
+            CheckUniform(LoadSamples(device, descriptor), one ? format.one : format.zero, "from " + std::string(held) + name);
+            AgcDriver::Graphics::NoteColorMetadataFill(block.Address() + BlockBytes, bytes, one ? 0u : 0xfffffff0u);
+            CheckUniform(LoadSamples(device, descriptor), one ? format.zero : format.one, "after a fill of the other clear over the whole HTILE" + name);
+            AgcDriver::Graphics::NoteColorMetadataFill(block.Address() + BlockBytes, bytes, even);
+            CheckUniform(LoadSamples(device, descriptor), one ? format.one : format.zero, "after a fill of the first clear over the whole HTILE" + name);
+        }
+    }
+    for (const auto& [even, odd, format] : {std::tuple{0xfffffff0u, 0u, Format32Float}, std::tuple{0xfffffff0u, 0xffffffffu, Format32Float}, std::tuple{0xfffffff1u, 0xfffffff1u, Format32Float}, std::tuple{0xfffffff0u, 0xfffffff0u, Format8Uint}}) {
+        Block block(2u * BlockBytes);
+        words(block, even, odd);
+        RequireRefused(device, CompressedDescriptor(block, TileZ64KBX, block.Address() + BlockBytes, format), "which is neither all cleared to 0.0", "loading a Z swizzle texture whose HTILE proves no one clear");
+    }
+    std::puts("a 4x Z swizzle texture no draw rendered to reads 0.0 or 1.0 from HTILE cleared in either layout, also after fills of its whole HTILE, and mixed or compressed HTILE is refused");
 }
 
 std::vector<std::array<float, 4>> StoreInitial(const Block& block, std::uint32_t fragments, std::uint32_t pipeBankXor, bool uniform) {
@@ -3081,6 +3123,12 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--initial-uniform_hook") { UniformInitialFlushHook(*device); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--initial-uniform_cmask") return UniformInitialCmask(*device);
         if (argc == 2 && std::string_view(argv[1]) == "--initial-uniform_cmask_refusal") { UniformInitialCmaskRefusal(*device); return 0; }
+        if (argc == 2 && std::string_view(argv[1]) == "--htile-clears") {
+            const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+            if ((context.limits.sampledImageColorSampleCounts & Samples) == 0u) return VulkanTestSkipped;
+            CheckHtileClears(*device);
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--htile-hiz-patch") { HtileHiZPatch(*device); return 0; }
         Block block(4u * BlockBytes);
         Block other(BlockBytes);
@@ -3305,7 +3353,7 @@ int main(int argc, char** argv) {
         StoreWords(partial, colorBytes, FillOnes);
         const std::uint32_t expandedTile = 0xfu;
         std::memcpy(partial.data + BlockBytes + htileBytes - sizeof(expandedTile), &expandedTile, sizeof(expandedTile));
-        RequireRefused(*device, CompressedDescriptor(partial, TileZ64KBX, partial.Address() + BlockBytes), "neither all cleared to 0.0 nor all expanded", "loading a Z swizzle texture whose HTILE mixes cleared and expanded tiles");
+        RequireRefused(*device, CompressedDescriptor(partial, TileZ64KBX, partial.Address() + BlockBytes), "which is neither all cleared to 0.0", "loading a Z swizzle texture whose HTILE mixes cleared and expanded tiles");
         Block display(2u * BlockBytes);
         StoreWords(display, colorBytes, FillOnes);
         RequireRefused(*device, CompressedDescriptor(display, TileD64KBX, display.Address() + BlockBytes), "compression metadata", "loading a D swizzle multisampled texture no draw rendered to with compression metadata");
