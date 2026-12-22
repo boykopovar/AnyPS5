@@ -161,6 +161,19 @@ int main() {
     String other{};
     _ZN3sce4Json6StringC1EPKc(&other, "world");
 
+    String binary{};
+    _ZN3sce4Json6StringC1Ev(&binary);
+    const char leadingNul[]{0, 'x'};
+    CHECK(_ZN3sce4Json6String6appendEPKcm(&binary, leadingNul, sizeof(leadingNul)) == &binary);
+    CHECK(_ZNK3sce4Json6String6lengthEv(&binary) == 2);
+    String binaryCopy{};
+    _ZN3sce4Json6StringC1ERKS1_(&binaryCopy, &binary);
+    CHECK(_ZNK3sce4Json6String6lengthEv(&binaryCopy) == 2);
+    CHECK(_ZNK3sce4Json6String2atEm(&binaryCopy, 0) == 0);
+    CHECK(_ZNK3sce4Json6String2atEm(&binaryCopy, 1) == 'x');
+    _ZN3sce4Json6StringD1Ev(&binaryCopy);
+    _ZN3sce4Json6StringD1Ev(&binary);
+
     const auto afterValid = trace.live.size();
 
     CHECK_THROWS(_ZN3sce4Json6StringC1EPKc(badString, "x"));
@@ -314,6 +327,47 @@ int main() {
     CHECK(mprotect(textPage, pageSize, PROT_READ | PROT_WRITE) == 0);
     munmap(charPage, pageSize);
     munmap(textPage, pageSize);
+#endif
+
+#ifdef _WIN32
+    auto* growSpan = static_cast<std::byte*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    CHECK(growSpan != nullptr);
+#else
+    auto* growSpan = static_cast<std::byte*>(mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    CHECK(growSpan != MAP_FAILED);
+#endif
+    String donor{};
+    _ZN3sce4Json6StringC1EPKc(&donor, "hello");
+    auto* straddlingText = reinterpret_cast<Text*>(growSpan + pageSize - offsetof(Text, reserved));
+    const Text snapshot = *donor.text;
+    *straddlingText = snapshot;
+    Text* const ownedText = donor.text;
+    donor.text = nullptr;
+#ifdef _WIN32
+    DWORD growProtect = 0;
+    CHECK(VirtualProtect(growSpan + pageSize, pageSize, PAGE_READONLY, &growProtect) != 0);
+#else
+    CHECK(mprotect(growSpan + pageSize, pageSize, PROT_READ) == 0);
+#endif
+    String growTarget{straddlingText};
+    const auto beforeGrow = trace.live.size();
+    CHECK_THROWS(_ZN3sce4Json6String7reserveEm(&growTarget, 64));
+    CHECK(trace.live.size() == beforeGrow);
+#ifdef _WIN32
+    CHECK(VirtualProtect(growSpan + pageSize, pageSize, PAGE_READWRITE, &growProtect) != 0);
+#else
+    CHECK(mprotect(growSpan + pageSize, pageSize, PROT_READ | PROT_WRITE) == 0);
+#endif
+    CHECK(straddlingText->characters == snapshot.characters);
+    CHECK(straddlingText->length == snapshot.length);
+    CHECK(straddlingText->capacity == snapshot.capacity);
+    CHECK(std::strcmp(straddlingText->characters, "hello") == 0);
+    _ZN3sce4Json6String5clearEv(&growTarget);
+    _ZN3sce4Json4FreeEPv(ownedText);
+#ifdef _WIN32
+    VirtualFree(growSpan, 0, MEM_RELEASE);
+#else
+    munmap(growSpan, pageSize * 2);
 #endif
 
     CHECK(std::strcmp(_ZNK3sce4Json6String5c_strEv(&valid), "hello") == 0);

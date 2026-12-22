@@ -2200,9 +2200,10 @@ bool GrowGuestJsonText(Text* destination, Text text, std::size_t requested, cons
             capacity = static_cast<std::uint32_t>(std::min(grown, std::uint64_t{std::numeric_limits<std::uint32_t>::max()}));
         }
     }
+    if (!GuestWritable_nid_no_patch(destination, sizeof(Text))) FaultGuestJsonString(function);
+    const auto existing = CopyGuestJsonCharacters(text, 0, text.length, function);
     auto* memory = static_cast<char*>(Allocate(capacity));
     if (!memory) return false;
-    const auto existing = CopyGuestJsonCharacters(text, 0, text.length, function);
     if (text.length) std::memcpy(memory, existing.data(), text.length);
     memory[text.length] = 0;
     auto* previous = text.characters;
@@ -2292,8 +2293,22 @@ std::size_t ReverseFindGuestJsonText(const Text& text, const char* needle, std::
 
 struct ScopedString {
     String string{};
-    explicit ScopedString(std::string_view text) { Construct(string, text); }
-    explicit ScopedString(const String& source) { Construct(string, source); }
+    explicit ScopedString(std::string_view text) {
+        try {
+            Construct(string, text);
+        } catch (...) {
+            Destroy(string);
+            throw;
+        }
+    }
+    explicit ScopedString(const String& source) {
+        try {
+            Construct(string, source);
+        } catch (...) {
+            Destroy(string);
+            throw;
+        }
+    }
     ~ScopedString() { Destroy(string); }
 };
 
@@ -3275,8 +3290,9 @@ void APS5_VABI _ZN3sce4Json6StringC1ERKS1_(String* self, const String* other) {
         const auto text = LoadGuestJsonText(source.text, __func__);
         characters = CopyGuestJsonCharacters(text, 0, text.length, __func__);
     }
-    ScopedString local{source.text ? std::string_view{characters} : std::string_view{}};
-    if (!source.text) {
+    ScopedString local{std::string_view{}};
+    if (source.text) AssignText(local.string, characters, true);
+    else {
         Destroy(local.string);
         local.string.text = nullptr;
     }
