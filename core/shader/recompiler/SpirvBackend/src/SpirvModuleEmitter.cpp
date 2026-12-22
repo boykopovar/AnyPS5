@@ -2045,7 +2045,9 @@ void EmitProgram(SpirvEmitterState& state) {
     DefineTranscendentalFunctions(state);
     {
         std::size_t totalInstructions = 0u;
-        bool hasBarrierOrWave = false;
+        bool hasBarrierOrWave = state.spannedWave && std::ranges::any_of(program.Metadata().blockInfo, [](const BlockInfo& info) {
+            return info.terminator.kind == TerminatorKind::ConditionalBranch && IsWaveMaskBranch(info.terminator.condition);
+        });
         for (const IrBlock* block : program.BlockOrder()) {
             totalInstructions += block->Instructions().size();
             if (!state.spannedWave || hasBarrierOrWave) continue;
@@ -2054,14 +2056,6 @@ void EmitProgram(SpirvEmitterState& state) {
                 if (op == IrOpcode::Barrier || op == IrOpcode::ReadFirstLane || op == IrOpcode::ReadLane || op == IrOpcode::Ballot || op == IrOpcode::SwizzleU32 || SharedAccessOf(op) != SharedAccess::None) {
                     hasBarrierOrWave = true;
                     break;
-                }
-            }
-            if (!hasBarrierOrWave) {
-                for (const auto& info : program.Metadata().blockInfo) {
-                    if (info.terminator.kind == TerminatorKind::ConditionalBranch && (info.terminator.condition == BranchCondition::ExecZero || info.terminator.condition == BranchCondition::ExecNonZero || info.terminator.condition == BranchCondition::VccZero || info.terminator.condition == BranchCondition::VccNonZero)) {
-                        hasBarrierOrWave = true;
-                        break;
-                    }
                 }
             }
         }
