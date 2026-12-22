@@ -22,6 +22,7 @@
 #include "ShaderDiskCache.hpp"
 #include "../NarrowConstantStoreFixture.hpp"
 #include "BindlessImageAbi.hpp"
+#include "CacheKey.hpp"
 #include "Recompiler.hpp"
 #include "ShaderDiskCache.hpp"
 #include "Optimization/ResourceProgram.hpp"
@@ -220,7 +221,12 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
         out.close();
         Require(static_cast<bool>(out), "could not seed an incompatible input store");
     }
-    if (recordInputs) vertexResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(vertex, vertexMemory, vertexResult, nullptr);
+    if (recordInputs) {
+        const auto source = vertexResult;
+        vertexResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(vertex, vertexMemory, source, nullptr);
+        Require(AgcDriver::Graphics::RecordGraphicsPipelineStageInput(vertex, vertexMemory, source, nullptr) == vertexResult,
+                "a stage result captured again with the same input did not reuse its captured copy");
+    }
     const auto vertexPush = static_cast<std::uint32_t>(vertexResult->pushConstants.size());
 
     AgcDriver::Graphics::State state{};
@@ -326,6 +332,7 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
         device.Draw(state, draw, shaders);
         const bool kept = RunOnPipelineJournalWriter([](const SetPipelineInputGeneration&) {}, reserve);
         release.set_value();
+        FlushPipelineInputs();
         Require(kept, "a repeated draw queued a duplicate graphics recipe");
     }
     if (probeChangedOutput) {
@@ -477,12 +484,17 @@ void BackgroundCreateFallback(AgcDriver::VulkanDevice& device) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     Require(backgroundCreateEntered.load(std::memory_order_acquire), "the background pipeline did not reach creation");
+    const auto inFlight = device.ComputeBuildsInFlight();
+    Require(inFlight.size() == 1, "the device listed " + std::to_string(inFlight.size()) + " compute pipeline builds in flight instead of the blocked one");
+    Require(inFlight[0].words == shader.spirv.size() && inFlight[0].program == address && inFlight[0].ahead && inFlight[0].started <= std::chrono::steady_clock::now(),
+            "the compute pipeline build in flight does not name the blocked build's SPIR-V size, program and origin");
     device.Dispatch(shader, 1, 1, 1, {}, address);
     device.WaitIdle();
     Require(prebuild.get(), "the background pipeline did not report the injected failure");
     ExpectConstantStore(output, "the dispatch after the background create failed");
     const auto after = VulkanDevice::ComputePipelineCounts();
     Require(after.joined == before.joined + 1 && after.backgroundFallbacks == before.backgroundFallbacks + 1 && after.created == before.created + 1 && after.ahead == before.ahead, "the dispatch did not join the background build and create exactly one foreground pipeline");
+    Require(device.ComputeBuildsInFlight().empty(), "a compute pipeline build was still listed in flight after the dispatch created its pipeline");
 }
 
 void KeepVulkanDriversLoaded() {
@@ -1888,7 +1900,8 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_PIPELINE_JOURNAL_THREADS", "2");
         SetEnvironment("APS5_PIPELINE_JOURNAL_MAX_MIB", "1");
         const bool graphicsAdmission = argc == 2 && std::string_view(argv[1]) == "--graphics-input-admission";
-        if (computeInput || graphicsInput || graphicsAdmission) {
+        const bool graphicsStoreChange = argc == 2 && std::string_view(argv[1]) == "--graphics-input-store-change";
+        if (computeInput || graphicsInput || graphicsAdmission || graphicsStoreChange) {
             SetEnvironment("APS5_PIPELINE_INPUTS", "1");
             SetEnvironment("APS5_PIPELINE_INPUTS_MAX_MIB", "4");
         }
@@ -1967,6 +1980,29 @@ int main(int argc, char** argv) {
                 auto marker = PipelineInputsPath();
                 marker += ".incomplete";
                 Require(std::filesystem::exists(marker), "the refused draw did not produce a shutdown marker");
+                return 0;
+            }
+            if (graphicsStoreChange) {
+                using namespace AgcDriver::Graphics;
+                Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
+                const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
+                const auto code = Program(red);
+                const auto color = DecodeTarget(target);
+                Draw(*device, color, code, false, true);
+                FlushPipelineInputs();
+                const auto first = PipelineInputDrawRecordsForTest();
+                Draw(*device, color, code, true, true);
+                FlushPipelineInputs();
+                const auto both = PipelineInputDrawRecordsForTest();
+                Require(first != 0 && both > first, "the two pipelines did not keep their draw records");
+                Require(std::filesystem::remove(PipelineInputsPath()), "could not remove the input store");
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                Draw(*device, color, code, true, true);
+                FlushPipelineInputs();
+                Require(PipelineInputDrawRecordsForTest() == both - first,
+                        "a pipeline that was not drawn again kept its stale draw records after the input store changed");
+                Require(ReadPipelineInputs(PipelineInputsPath()).graphics.size() == 1, "the redrawn pipeline did not record its inputs in the new store");
+                ExpectTexel(*device, target, 0x801f, "the store change fixture");
                 return 0;
             }
             if (graphicsInput) {
@@ -2236,6 +2272,13 @@ int main(int argc, char** argv) {
                 Require(PipelineInputTargetFields(restored.decoded.request.target) == input.target &&
                         PipelineInputContextFields(restored.decoded.request.context) == input.context && !restored.decoded.request.useCache,
                         "retranslation did not restore the request fields or disable the shader disk cache");
+                auto onDevice = restored.decoded.request;
+                onDevice.target = device->Target();
+                std::vector<std::uint64_t> restoredKey;
+                std::vector<std::uint64_t> deviceKey;
+                ShaderRecompiler::RecompileCacheKey::Build(restored.decoded.request, restoredKey);
+                ShaderRecompiler::RecompileCacheKey::Build(onDevice, deviceKey);
+                Require(restoredKey == deviceKey, "the restored request lost a target field that selects its translation");
                 const auto translated = AgcDriver::Tools::RetranslatePrepared(restored.decoded.request, input.imageViews);
                 Require(DescribedPipelineIdentity(translated) == input.output, "the restored request did not translate to the recorded compute identity");
                 Require(input.switches == CurrentPipelineInputSwitches(), "the recorded translation switches differ from the recording process");

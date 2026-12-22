@@ -121,6 +121,7 @@ struct Case {
     bool masked = false;
     bool fault = false;
     bool wrappedIndex = false;
+    std::uint32_t oob = 0;
 };
 
 constexpr Case Cases[]{
@@ -136,6 +137,9 @@ constexpr Case Cases[]{
     {"wrapped offset", 1024, 16, false, true},
     {"structured", 1024, 37, false, false, 16},
     {"structured partial", 1024, 10, false, false, 6},
+    {"structured index bounds", 1024, 10, false, false, 6, false, false, false, 1},
+    {"structured records bounds", 1024, 10, false, false, 6, false, false, false, 2},
+    {"structured no records", 1024, 0, false, false, 6, false, false, false, 2},
     {"masked EXEC", 1024, 1024, false, false, 0, true},
     {"offset wrap canceled by index", 1024, 0xffffffffu, false, false, 0, false, false, true}};
 
@@ -172,7 +176,7 @@ void Run(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::uint32_t compo
     std::vector<std::uint32_t> expected(TotalBytes / 4u, Guard);
     for (std::size_t index = 0; index < OutputBase / 4u; ++index) expected[index] = 0x52000000u + static_cast<std::uint32_t>(index) * 0x00010203u;
     expected[0] = test.records;
-    expected[1] = test.stride != 0u ? 0x01016facu : 0x31016facu;
+    expected[1] = test.stride != 0u ? 0x01016facu | test.oob << 28u : 0x31016facu;
     std::memcpy(guest.Data(), expected.data(), TotalBytes);
     const auto descriptor = reinterpret_cast<std::uintptr_t>(guest.Data());
     const auto input = descriptor + test.base;
@@ -201,7 +205,8 @@ void Run(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::uint32_t compo
         for (std::uint32_t component = 0; component < components; ++component) {
             const std::uint32_t offset = (test.wrappedIndex ? 0xfffffff8u : test.wrap ? 0xfffffffcu : test.stride != 0u ? 0u : lane * 16u) + component * 4u;
             std::uint32_t value = 0;
-            const bool inBounds = test.stride != 0u ? lane < test.records && offset < test.stride : test.records >= 4u && offset <= test.records - 4u && (!test.swizzle || test.wrappedIndex || offset <= 1020u);
+            const bool structuredInBounds = test.oob == 2u ? test.records != 0u : lane < test.records && (test.oob == 1u || offset < test.stride);
+            const bool inBounds = test.stride != 0u ? structuredInBounds : test.records >= 4u && offset <= test.records - 4u && (!test.swizzle || test.wrappedIndex || offset <= 1020u);
             if (inBounds) {
                 const auto physical = test.base + (test.wrappedIndex ? offset + 8u : test.stride != 0u ? lane * test.stride + offset : offset * (test.swizzle ? 8u : 1u));
                 std::memcpy(&value, reinterpret_cast<const std::byte*>(expected.data()) + physical, 4u);

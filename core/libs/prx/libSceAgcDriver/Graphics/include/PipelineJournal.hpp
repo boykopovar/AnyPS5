@@ -86,6 +86,14 @@ struct PipelineJournalCounters {
 [[nodiscard]] bool PipelineJournalReplaying();
 [[nodiscard]] std::filesystem::path PipelineJournalPath();
 [[nodiscard]] PipelineJournalCounters PipelineJournalTotals();
+
+struct PipelineJournalReplayProgress {
+    std::uint64_t done = 0;
+    std::uint64_t total = 0;
+    std::uint32_t running = 0;
+};
+
+[[nodiscard]] PipelineJournalReplayProgress PipelineJournalReplayed();
 void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<const CompiledShader> shaders);
 void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
 using SetPipelineInputGeneration = std::function<void(std::uint64_t)>;
