@@ -170,18 +170,20 @@ bool readTurboHeader(Handle& handle, std::span<const std::uint8_t> jpeg, const c
 }
 
 std::optional<Image> decodeHalfWidthChroma(std::span<const std::uint8_t> jpeg) {
-    Handle handle(TJINIT_DECOMPRESS);
-    int colorspace = 0;
-    int width = 0;
-    int height = 0;
-    if (!readTurboHeader(handle, jpeg, "Jpeg::Decode", colorspace, width, height) || colorspace != TJCS_YCbCr ||
-        tj3Get(handle, TJPARAM_SUBSAMP) != TJSAMP_422) {
-        return std::nullopt;
-    }
-    if (width <= 0 || height <= 0 || static_cast<std::int64_t>(width) * height > INT_MAX / 3) return std::nullopt;
     try {
+        Handle handle(TJINIT_DECOMPRESS);
+        int colorspace = 0;
+        int width = 0;
+        int height = 0;
+        if (!readTurboHeader(handle, jpeg, "Jpeg::Decode", colorspace, width, height) || colorspace != TJCS_YCbCr ||
+            tj3Get(handle, TJPARAM_SUBSAMP) != TJSAMP_422) {
+            return std::nullopt;
+        }
+        if (width <= 0 || height <= 0 || static_cast<std::int64_t>(width) * height > INT_MAX / 3) return std::nullopt;
         return DecodeScaled(jpeg, 1);
     } catch (const std::bad_alloc&) {
+        return std::nullopt;
+    } catch (const std::runtime_error&) {
         return std::nullopt;
     }
 }
