@@ -775,6 +775,31 @@ class BuildErrorTests(unittest.TestCase):
                 with self.assertRaises(RecursionError):
                     select_tests.main(["explain", str(graph), str(changed)])
 
+    def test_explain_names_the_input_that_failed_to_decode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            graph = root / "bad.json"
+            changed = root / "changed.txt"
+            valid_graph = root / "graph.json"
+            valid_changed = root / "valid-changed.txt"
+            graph.write_text("{x}", encoding="utf-8")
+            changed.write_bytes(b"\xff\xfe\x00")
+            valid_graph.write_text('{"tests": {}, "closures": {}}', encoding="utf-8")
+            valid_changed.write_text("src/unit.cpp\n", encoding="utf-8")
+            cases = (
+                (graph, valid_changed, ("explain", graph, valid_changed),
+                 "Expecting property name enclosed in double quotes"),
+                (changed, valid_graph, ("explain", valid_graph, changed), "can't decode"),
+            )
+            for failed, other, arguments, message in cases:
+                with self.subTest(failed=failed.name):
+                    result = self.run_tool(*arguments)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(str(failed), result.stderr)
+                    self.assertNotIn(str(other), result.stderr)
+                    self.assertIn(message, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+
     def test_missing_build_directory_is_reported_without_a_traceback(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

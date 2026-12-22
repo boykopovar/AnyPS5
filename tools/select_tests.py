@@ -221,9 +221,12 @@ def paths(arguments):
 
 def changed_paths(path):
     data = Path(path).read_bytes()
-    if b"\0" in data:
-        return [name for name in data.decode("utf-8").split("\0") if name]
-    text = data.decode("utf-8-sig")
+    try:
+        if b"\0" in data:
+            return [name for name in data.decode("utf-8").split("\0") if name]
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path}: {error}") from error
     return [line for line in re.split(r"\r\n?|\n", text) if line]
 
 
@@ -271,9 +274,12 @@ def _unique_json_object(pairs):
 
 def load_graph(path):
     try:
-        graph = json.loads(Path(path).read_text(encoding="utf-8-sig"), object_pairs_hook=_unique_json_object)
+        text = Path(path).read_text(encoding="utf-8-sig")
+        graph = json.loads(text, object_pairs_hook=_unique_json_object)
     except RecursionError as error:
         raise ValueError(f"{path}: test graph is nested too deeply") from error
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from error
     if not isinstance(graph, dict) or not isinstance(graph.get("tests"), dict) or not isinstance(graph.get("closures"), dict):
         raise ValueError(f"{path}: invalid test graph (expected tests and closures objects)")
     fields = ("registered", "arguments", "sets", "requires", "depends")
