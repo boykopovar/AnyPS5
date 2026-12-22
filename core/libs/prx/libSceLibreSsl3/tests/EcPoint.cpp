@@ -99,6 +99,24 @@ void RequireGenerated(int nid) {
     EC_GROUP_free_nid_postfix(separate);
 }
 
+void RequireClearFree() {
+    EC_POINT_clear_free_nid_postfix(nullptr);
+    EcGroup* group = EC_GROUP_new_by_curve_name_nid_postfix(415);
+    Require(group != nullptr);
+    EcPoint* point = EC_POINT_new_nid_postfix(group);
+    Require(point != nullptr);
+    constexpr unsigned char infinity = 0;
+    Require(EC_POINT_oct2point_nid_postfix(group, point, &infinity, 1, nullptr) == 1);
+    EcPoint* copy = EC_POINT_dup_nid_postfix(point, group);
+    Require(copy != nullptr && copy != point);
+    EC_POINT_clear_free_nid_postfix(point);
+    EcPoint* second = EC_POINT_dup_nid_postfix(copy, group);
+    Require(second != nullptr && second != copy);
+    EC_POINT_clear_free_nid_postfix(copy);
+    EC_POINT_free_nid_postfix(second);
+    EC_GROUP_free_nid_postfix(group);
+}
+
 } // namespace
 
 int main() {
@@ -111,6 +129,7 @@ int main() {
     Require(EC_POINT_dup_nid_postfix(point, nullptr) == nullptr);
     EC_POINT_free_nid_postfix(point);
     EC_GROUP_free_nid_postfix(group);
+    RequireClearFree();
     RequireGenerator();
     constexpr std::array nids{409, 415, 711, 712, 713, 714, 715, 716, 928, 932, 934};
     for (const int nid : nids) {
