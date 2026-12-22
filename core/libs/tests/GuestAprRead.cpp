@@ -247,12 +247,11 @@ void TestResolve(const std::string& root) {
     std::filesystem::remove_all(directory, ignored);
 }
 
-void TestResolveChanged() {
+void TestResolveChanged(const char* path) {
     const std::filesystem::path directory = "apr_changed";
     std::error_code ignored;
     std::filesystem::remove_all(directory, ignored);
     std::filesystem::create_directories(directory);
-    const char* path = "/apr_changed/save.bin";
     const auto resolves = [&](std::uint64_t bytes) {
         std::uint32_t id = 0;
         std::uint64_t size = 0;
@@ -1584,8 +1583,9 @@ int main(int argc, char** argv) {
             TestResolve("");
             AddPathAlias_nid_no_patch("/app0", std::filesystem::current_path().string().c_str());
             TestResolve("/app0");
+            TestResolveChanged("/app0/..\\apr_changed/save.bin");
             RemovePathAlias_nid_no_patch("/app0");
-            TestResolveChanged();
+            TestResolveChanged("/apr_changed/save.bin");
         } else if (mode == "priorities") {
             TestPriorities();
         } else if (mode == "order") {

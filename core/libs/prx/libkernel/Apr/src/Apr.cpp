@@ -161,7 +161,7 @@ bool _fileSize(const std::filesystem::path& path, std::uint64_t& bytes, bool lis
     std::error_code error;
     if (!std::filesystem::is_regular_file(_hostPath(path), error)) return false;
     FileStat stat{};
-    File::FillFileStat(path, &stat);
+    if (!File::TryFillFileStat(path, &stat)) return false;
     bytes = static_cast<std::uint64_t>(stat.st_size);
     return true;
 }
@@ -219,10 +219,11 @@ bool _listedPathIn(const std::string& directory, const std::string& name, std::f
 void _clearHandleCacheOnAliasChange();
 
 bool _hasDotDotComponent(std::string_view path) {
+    constexpr std::string_view separators = "/\\";
     std::size_t pos = 0;
     while (pos < path.size()) {
-        while (pos < path.size() && path[pos] == '/') ++pos;
-        const std::size_t end = path.find('/', pos);
+        while (pos < path.size() && separators.find(path[pos]) != std::string_view::npos) ++pos;
+        const std::size_t end = path.find_first_of(separators, pos);
         const auto component = end == std::string_view::npos ? path.substr(pos) : path.substr(pos, end - pos);
         if (component == "..") return true;
         if (end == std::string_view::npos) break;
