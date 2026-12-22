@@ -13317,16 +13317,25 @@ void aliasedBufferViewTests() {
     state.stages.path = AgcDriver::Graphics::ShaderPath::Vertex;
     ShaderRecompiler::RecompileResult vertex;
     vertex.spirv = makeModule({});
-    VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
-    subgroup.supportedStages = VK_SHADER_STAGE_FRAGMENT_BIT;
-    subgroup.supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT;
-    for (const auto& [words, views] : cases) {
+    const VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+    const auto requestFor = [&](std::span<const std::uint32_t> words) {
         auto request = orderedPixelRequest(0x20600u, capabilities, words);
         request.target.supportedExtensions = extensions;
         request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
         request.context.userDataBaseRegister = 0;
         request.context.userData = userData;
-        auto pixel = ShaderRecompiler::Recompile(request);
+        return request;
+    };
+    constexpr std::uint32_t idxen = 0x2000u;
+    auto indexed = cases[0].first;
+    indexed[0] |= idxen;
+    indexed[3] |= idxen;
+    const auto indexedPixel = ShaderRecompiler::Recompile(requestFor(indexed));
+    const std::array<AgcDriver::Graphics::CompiledShader, 2> indexedShaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &indexedPixel, 0}}};
+    AgcDriver::Graphics::ValidateShaders(indexedShaders, state, subgroup, false, false, false, false, false, true);
+    std::cout << "A pixel shader with only IDXEN buffer accesses needed no fragment subgroups\n";
+    for (const auto& [words, views] : cases) {
+        auto pixel = ShaderRecompiler::Recompile(requestFor(words));
         const auto declared = bufferViews(pixel.spirv.Words());
         std::string names;
         for (const auto& name : declared) names += " " + name;
