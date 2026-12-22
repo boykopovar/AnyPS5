@@ -9,7 +9,7 @@
 
 namespace ShaderRecompiler::BdaAbi {
 
-inline constexpr std::uint32_t Version = 4;
+inline constexpr std::uint32_t Version = 5;
 inline constexpr std::uint32_t Read = 1;
 inline constexpr std::uint32_t Write = 2;
 inline constexpr std::uint32_t Spill = 4;
@@ -70,23 +70,26 @@ inline constexpr std::uint32_t WrittenDirtyWord = sizeof(Fault) / sizeof(std::ui
 inline constexpr std::uint32_t WrittenPageMapWord = WrittenDirtyWord + 1;
 inline constexpr std::uint32_t WrittenPageMapWords = 4096;
 inline constexpr std::uint64_t WrittenPageMapBits = std::uint64_t{WrittenPageMapWords} * 32u;
-inline constexpr std::uint32_t WrittenPoolWord = WrittenPageMapWord + WrittenPageMapWords;
-inline constexpr std::uint32_t WrittenPoolWords = 8192;
-inline constexpr std::uint32_t SrtGuardWord = WrittenPoolWord + WrittenPoolWords;
+inline constexpr std::uint32_t SrtGuardWord = WrittenPageMapWord + WrittenPageMapWords;
 inline constexpr std::uint32_t SrtGuardStageShift = 24;
 inline constexpr std::uint32_t StorePagesWord = SrtGuardWord + 1;
 inline constexpr std::uint32_t StorePageBaseWord = StorePagesWord + 2;
 inline constexpr std::uint32_t StorePageSlotsWord = StorePageBaseWord + 2;
 inline constexpr std::uint32_t StorePageOverflowWord = StorePageSlotsWord + 1;
-inline constexpr std::size_t FaultBufferBytes = (StorePageOverflowWord + 1) * sizeof(std::uint32_t);
-inline constexpr std::uint32_t WrittenBlockBits = 16;
-inline constexpr std::uint32_t WrittenShiftBits = 6;
-inline constexpr std::uint32_t WrittenOffsetShift = WrittenBlockBits + WrittenShiftBits;
-inline constexpr std::uint32_t WrittenMaxShift = 47;
-inline constexpr std::uint32_t WrittenInvalid = 0xffffffffu;
+inline constexpr std::uint32_t WrittenPoolWord = StorePageOverflowWord + 1;
+inline constexpr std::uint32_t WrittenPoolWords = 8192;
 inline constexpr std::uint64_t WrittenPoolBits = std::uint64_t{WrittenPoolWords} * 32u;
+inline constexpr std::uint32_t WrittenOffsetShift = 27;
+inline constexpr std::uint32_t PermissionMask = (1u << WrittenOffsetShift) - 1u;
+inline constexpr std::uint32_t WrittenInvalid = 0xffffffffu;
 static_assert((WrittenPageMapWords & (WrittenPageMapWords - 1u)) == 0);
-static_assert(SrtGuardWord < (1u << WrittenBlockBits) && WrittenMaxShift < (1u << WrittenShiftBits) && ((31u << WrittenOffsetShift) | (WrittenMaxShift << WrittenBlockBits) | 0xffffu) != WrittenInvalid);
+static_assert(((Read | Write | Spill | Masked) & ~PermissionMask) == 0);
+
+inline constexpr std::size_t WrittenBufferBytes(std::uint32_t words) {
+    return (std::size_t{WrittenPoolWord} + std::max(WrittenPoolWords, words)) * sizeof(std::uint32_t);
+}
+
+inline constexpr std::size_t FaultBufferBytes = WrittenBufferBytes(0);
 
 inline constexpr std::uint32_t StorePageShift = 12;
 inline constexpr std::uint32_t StorePageBytes = 1u << StorePageShift;
@@ -118,91 +121,37 @@ inline constexpr std::size_t StorePagePoolBytes(std::uint32_t slots) {
 
 struct WrittenBlock {
     std::uint32_t word;
-    std::uint32_t shift;
-    std::uint32_t bit = 0;
+    std::uint32_t bit;
 };
 
-inline constexpr std::uint32_t EncodeWrittenBlock(WrittenBlock block) {
-    return block.word | (block.shift << WrittenBlockBits) | (block.bit << WrittenOffsetShift);
+inline constexpr WrittenBlock DecodeWrittenBlock(const Range& range) {
+    return {range.written, range.permissions >> WrittenOffsetShift};
 }
 
-inline constexpr WrittenBlock DecodeWrittenBlock(std::uint32_t written) {
-    return {written & ((1u << WrittenBlockBits) - 1u), (written >> WrittenBlockBits) & ((1u << WrittenShiftBits) - 1u), written >> WrittenOffsetShift};
-}
-
-inline constexpr std::uint64_t WrittenGranules(std::uint64_t begin, std::uint64_t end, std::uint32_t shift) {
-    return ((end - 1u) >> shift) - (begin >> shift) + 1u;
-}
-
-inline constexpr std::uint64_t WrittenBlockWords(std::uint64_t begin, std::uint64_t end, std::uint32_t shift) {
-    return (WrittenGranules(begin, end, shift) + 31u) / 32u;
-}
-
-inline constexpr std::uint64_t WrittenBlockWords(std::uint64_t begin, std::uint64_t end, WrittenBlock block) {
-    return (block.bit + WrittenGranules(begin, end, block.shift) + 31u) / 32u;
+inline constexpr std::uint64_t WrittenPageCount(const Range& range) {
+    return ((range.end - 1u) >> WrittenPageShift) - (range.begin >> WrittenPageShift) + 1u;
 }
 
 struct WrittenAssignment {
     std::uint32_t writable = 0;
     std::uint32_t words = 0;
-    std::uint32_t coarse = 0;
-    std::uint32_t maxShift = 0;
-    std::uint32_t shared = 0;
 };
 
 inline bool AssignWrittenBlocks(Range* ranges, std::size_t count, WrittenAssignment* assignment = nullptr) {
-    const auto writable = [&](const Range& range) { return (range.permissions & Write) != 0 && range.begin < range.end; };
-    const auto shiftWithin = [](const Range& range, std::uint64_t cap) {
-        auto shift = WrittenPageShift;
-        while (shift < WrittenMaxShift && WrittenGranules(range.begin, range.end, shift) > cap) ++shift;
-        return shift;
-    };
-    const auto total = [&](std::uint64_t cap) {
-        std::uint64_t bits = 0;
-        for (std::size_t index = 0; index < count; ++index) {
-            if (writable(ranges[index])) bits += WrittenGranules(ranges[index].begin, ranges[index].end, shiftWithin(ranges[index], cap));
-        }
-        return bits;
-    };
-    std::uint64_t writableCount = 0;
-    for (std::size_t index = 0; index < count; ++index) writableCount += writable(ranges[index]) ? 1u : 0u;
-    std::uint64_t low = 1;
-    std::uint64_t high = WrittenPoolBits;
-    std::uint64_t group = 1;
-    if (total(high) <= WrittenPoolBits) low = high;
-    else if (total(low) > WrittenPoolBits) {
-        constexpr std::uint64_t GroupBits = 2;
-        const auto groups = WrittenPoolBits / GroupBits;
-        group = (writableCount + groups - 1u) / groups;
-        high = low;
-    }
-    while (low < high) {
-        const auto middle = low + (high - low + 1) / 2;
-        if (total(middle) <= WrittenPoolBits) low = middle;
-        else high = middle - 1;
-    }
+    constexpr auto maxWords = std::uint64_t{0xffffffffu} / sizeof(std::uint32_t) - WrittenPoolWord;
     WrittenAssignment used{};
     std::uint64_t cursor = 0;
-    std::uint64_t member = 0;
-    std::uint64_t groupEnd = 0;
     for (std::size_t index = 0; index < count; ++index) {
         auto& range = ranges[index];
         range.written = 0;
-        if (!writable(range)) continue;
-        const auto shift = group > 1u ? WrittenMaxShift : shiftWithin(range, low);
-        const auto granules = WrittenGranules(range.begin, range.end, shift);
-        if (group > 1u && member == 0u) groupEnd = cursor;
-        const auto at = group > 1u ? groupEnd : cursor;
-        if (at + granules > WrittenPoolBits) return false;
-        range.written = EncodeWrittenBlock({static_cast<std::uint32_t>(WrittenPoolWord + at / 32u), shift, static_cast<std::uint32_t>(at % 32u)});
-        cursor = std::max(cursor, at + granules);
-        if (group > 1u) {
-            ++used.shared;
-            if (++member == group) member = 0;
-        }
+        range.permissions &= PermissionMask;
+        if ((range.permissions & Write) == 0 || range.begin >= range.end) continue;
+        const auto pages = WrittenPageCount(range);
+        if (pages > maxWords * 32u - cursor) return false;
+        range.written = WrittenPoolWord + static_cast<std::uint32_t>(cursor / 32u);
+        range.permissions |= static_cast<std::uint32_t>(cursor % 32u) << WrittenOffsetShift;
+        cursor += pages;
         ++used.writable;
-        if (shift > WrittenPageShift) ++used.coarse;
-        used.maxShift = std::max(used.maxShift, shift);
     }
     used.words = static_cast<std::uint32_t>((cursor + 31u) / 32u);
     if (assignment != nullptr) *assignment = used;
@@ -212,19 +161,19 @@ inline bool AssignWrittenBlocks(Range* ranges, std::size_t count, WrittenAssignm
 template<typename TMark>
 bool ForEachWrittenRange(const std::uint32_t* words, std::size_t wordCount, const Range& range, TMark&& mark) {
     if (range.written == 0) return true;
-    const auto block = DecodeWrittenBlock(range.written);
-    if (range.begin >= range.end || block.shift < WrittenPageShift || block.shift > WrittenMaxShift || block.word < WrittenPoolWord) return false;
-    const auto count = WrittenBlockWords(range.begin, range.end, block);
-    if (block.word + count > SrtGuardWord || block.word + count > wordCount) return false;
-    const auto granules = WrittenGranules(range.begin, range.end, block.shift);
-    const auto first = range.begin >> block.shift;
+    const auto block = DecodeWrittenBlock(range);
+    if (range.begin >= range.end || block.word < WrittenPoolWord) return false;
+    const auto granules = WrittenPageCount(range);
+    const auto count = (block.bit + granules + 31u) / 32u;
+    if (block.word + count > wordCount) return false;
+    const auto first = range.begin >> WrittenPageShift;
     std::uint64_t run = 0;
     std::uint64_t length = 0;
     const auto flush = [&] {
         if (length == 0) return;
-        const auto begin = std::max(range.begin, (first + run) << block.shift);
+        const auto begin = std::max(range.begin, (first + run) << WrittenPageShift);
         const auto stop = first + run + length;
-        const auto end = stop > (~std::uint64_t{0} >> block.shift) ? range.end : std::min(range.end, stop << block.shift);
+        const auto end = stop > (~std::uint64_t{0} >> WrittenPageShift) ? range.end : std::min(range.end, stop << WrittenPageShift);
         mark(begin, static_cast<std::size_t>(end - begin));
         length = 0;
     };
@@ -313,15 +262,7 @@ bool ForEachWrittenPage(const std::uint32_t* words, std::size_t wordCount, const
     });
 }
 
-inline void ClearWrittenPageMap(std::uint32_t* words, std::uint64_t begin, std::size_t bytes) {
-    const auto firstPage = begin >> WrittenPageShift;
-    const auto lastPage = (begin + bytes - 1u) >> WrittenPageShift;
-    if (lastPage - firstPage + 1u >= WrittenPageMapBits) {
-        std::fill(words + WrittenPageMapWord, words + WrittenPageMapWord + WrittenPageMapWords, 0u);
-        return;
-    }
-    for (auto page = firstPage; page <= lastPage; ++page) words[WrittenPageMapWordOf(page)] &= ~WrittenPageMapMaskOf(page);
-}
+
 }
 
 #endif
