@@ -564,8 +564,9 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         const auto file = hostLibrary(dependency);
         for (const auto& directory : runDirectories) {
             std::error_code error;
-            const bool exists = std::filesystem::exists(directory / file, error);
-            if (exists || error) return false;
+            const auto status = std::filesystem::status(directory / file, error);
+            if (std::filesystem::is_regular_file(status) || !std::filesystem::status_known(status) ||
+                status.type() == std::filesystem::file_type::unknown) return false;
         }
         if (reportedDependencies.emplace(index, dependency).second) {
             const auto subject = Io::Utf8Path(images[index].SourcePath) + " needs " + dependency + ", which no module or run path library provides and from which it imports nothing";

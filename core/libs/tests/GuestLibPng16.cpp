@@ -524,6 +524,33 @@ void BenignError() {
     Require(writePng == nullptr && GuestPngJumpCount_nid_no_patch() == 0, "benign write destroy releases jump record");
 }
 
+void BuildGrayscalePalette() {
+    const png_color sentinel{0xaa, 0xbb, 0xcc};
+    struct Case {
+        int bitDepth;
+        std::size_t count;
+        int step;
+    };
+    const std::array<Case, 4> cases{{
+        {1, 2, 0xff},
+        {2, 4, 0x55},
+        {4, 16, 0x11},
+        {8, 256, 1},
+    }};
+    for (const auto& item : cases) {
+        std::array<png_color, 257> palette{};
+        palette.fill(sentinel);
+        png_build_grayscale_palette_nid_postfix(item.bitDepth, palette.data());
+        for (std::size_t i = 0; i < item.count; ++i) {
+            const png_byte expected = static_cast<png_byte>(i * item.step);
+            Require(palette[i].red == expected && palette[i].green == expected && palette[i].blue == expected, "grayscale palette entry");
+        }
+        for (std::size_t i = item.count; i < palette.size(); ++i)
+            Require(palette[i].red == sentinel.red && palette[i].green == sentinel.green && palette[i].blue == sentinel.blue, "grayscale palette canary");
+    }
+    png_build_grayscale_palette_nid_postfix(8, nullptr);
+}
+
 }
 
 int main() {
@@ -544,5 +571,6 @@ int main() {
     ChunkWarning();
     ChunkBenignError();
     BenignError();
+    BuildGrayscalePalette();
     return 0;
 }
