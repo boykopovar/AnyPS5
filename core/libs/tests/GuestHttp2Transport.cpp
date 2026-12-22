@@ -1151,14 +1151,14 @@ int APS5_VABI NullSslArgument(int context, unsigned int, void* const* certificat
 void SslCallbacks(int trusted) {
     const int untrusted = sceSslInit_nid_postfix(8 * 1024 * 1024);
     Require(untrusted > 0, "SSL untrusted test context");
-    for (int mode = 0; mode < 12; ++mode) {
+    for (int mode = 0; mode < 13; ++mode) {
         const bool noTrust = mode == 1 || mode == 5 || mode == 10;
         const int context = noTrust ? untrusted : trusted;
         Server server(Mode::Normal);
         Client client(context);
         SslObservation observed, changed;
         observed.context = changed.context = context;
-        observed.decision = mode == 2 ? -1 : mode == 3 ? 7 : 0;
+        observed.decision = mode == 2 ? -1 : mode == 3 ? 7 : mode == 12 ? -2 : 0;
         observed.abort = mode == 6;
         observed.remove = mode == 7;
         observed.fail = mode == 8;
@@ -1170,7 +1170,7 @@ void SslCallbacks(int trusted) {
         observed.request = changed.request = client.request;
         if (mode == 11) Require(sceHttp2SetSslCallback(client.request, SslCallback, &observed) == 0, "request SSL callback override");
         else Require(sceHttp2SetSslCallback(client.tmpl, SslCallback, &changed) == 0, "template mutation after request creation");
-        const bool failure = mode == 2 || mode == 3 || mode == 6 || mode == 7 || mode == 8;
+        const bool failure = mode == 2 || mode == 6 || mode == 7 || mode == 8 || mode == 12;
         if (mode == 5) Require(sceHttp2SendRequest(client.request, nullptr, 0) == static_cast<int>(0x8095f00c), "unverified chain without a callback returns the handshake code");
         else if (mode == 6) Require(sceHttp2SendRequest(client.request, nullptr, 0) == static_cast<int>(0x817b1080), "SSL callback cancellation aborts the request");
         else if (failure) Require(Throws([&] { sceHttp2SendRequest(client.request, nullptr, 0); }), "SSL callback refusal fails request");
