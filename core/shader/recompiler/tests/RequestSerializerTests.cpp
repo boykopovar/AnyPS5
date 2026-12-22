@@ -1442,7 +1442,29 @@ void VerifySplitState() {
     Require(serializer.Deserialize(EncodeBase64(bytes)).request.context.splitState.empty());
 }
 
+void VerifyFragmentSubgroups() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    for (const unsigned graphics : {0u, 1u, 2u}) {
+        for (const bool subgroups : {false, true}) {
+            ShaderRecompiler::RecompileRequest request{};
+            request.target.fragmentSubgroups = subgroups;
+            request.target.splitWaveGroups = !subgroups;
+            if (graphics != 0u) {
+                request.graphics.emplace();
+                request.graphics->emulateBarycentrics = graphics == 2u;
+            }
+            const auto encoded = serializer.Serialize(request);
+            const auto replay = serializer.Deserialize(encoded);
+            if (replay.request.target.fragmentSubgroups != subgroups) throw std::runtime_error("shader request lost fragmentSubgroups");
+            Require(replay.request.target.splitWaveGroups == !subgroups);
+            if (graphics != 0u) Require(replay.request.graphics->emulateBarycentrics == (graphics == 2u));
+            Require(serializer.Serialize(replay.request) == encoded);
+        }
+    }
+}
+
 int main() {
+    VerifyFragmentSubgroups();
     VerifySplitState();
     VerifySampleContexts();
     VerifyReplayOptions();
