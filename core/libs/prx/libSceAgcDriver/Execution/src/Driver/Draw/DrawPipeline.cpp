@@ -288,6 +288,37 @@ void DrawFinisher::NoteDrainedOpcode(std::uint32_t opcode, bool besideCommits) {
     if (besideCommits) drainedBeside[std::min<std::uint32_t>(opcode, 256u)].fetch_add(1, std::memory_order_relaxed);
 }
 
+namespace {
+std::atomic<std::uint64_t> besideStores{0}, unorderedStores{0};
+
+void guardStore(std::uint64_t address, std::size_t bytes) {
+    if (!DrawFinisher::Busy()) return;
+    if (!GuestMemory::GpuMutex().HeldByThisThread()) {
+        besideStores.fetch_add(1, std::memory_order_relaxed);
+        DrawFinisher::Get().Drain();
+        return;
+    }
+    if (unorderedStores.fetch_add(1, std::memory_order_relaxed) == 0) std::fprintf(stderr, "[finisher] a store to 0x%llx+0x%zx under the GPU lock ran while the draw finisher still had draws; they may read it\n", static_cast<unsigned long long>(address), bytes);
+}
+}
+
+void DrawFinisher::GuardStores() {
+    GuestMemory::SetStoreGuard(guardStore);
+}
+
+void DrawFinisher::UnguardStores() {
+    GuestMemory::SetStoreGuard(nullptr);
+}
+
+void DrawFinisher::HoldJobsUntilDrainForTest(bool hold) {
+    drainRequested.store(false, std::memory_order_release);
+    holdJobsUntilDrain.store(hold, std::memory_order_release);
+}
+
+std::uint64_t DrawFinisher::UnorderedStores() {
+    return unorderedStores.load(std::memory_order_relaxed);
+}
+
 std::string DrawFinisher::DrainText() {
     constexpr std::array<const char*, static_cast<std::size_t>(DrainSite::Count)> names{"lookup", "reads", "packet", "kept draw", "commit"};
     std::string text = "; worker drains of the finisher (drained/skipped):";
@@ -308,6 +339,9 @@ std::string DrawFinisher::DrainText() {
         std::snprintf(item, sizeof(item), " 0x%02zx x%llu (%llu)", top, static_cast<unsigned long long>(count), static_cast<unsigned long long>(drainedBeside[top].exchange(0)));
         text += item;
     }
+    char stores[96];
+    std::snprintf(stores, sizeof(stores), "; worker stores beside the finisher: %llu drained, %llu unordered", static_cast<unsigned long long>(besideStores.exchange(0)), static_cast<unsigned long long>(unorderedStores.load()));
+    text += stores;
     return text;
 }
 
@@ -361,6 +395,10 @@ void DrawFinisher::run() {
             failed = failure != nullptr;
         }
         std::exception_ptr error;
+        if (holdJobsUntilDrain.load(std::memory_order_acquire)) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (holdJobsUntilDrain.load(std::memory_order_acquire) && !drainRequested.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
         try {
             if (!failed) (*job)();
         } catch (...) {
@@ -387,6 +425,7 @@ void DrawFinisher::Settle() {
 void DrawFinisher::Drain() {
     if (OnFinisherThread()) return;
     if (Busy() && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw finisher drain under the GPU lock");
+    if (holdJobsUntilDrain.load(std::memory_order_relaxed)) drainRequested.store(true, std::memory_order_release);
     SpinUntil(HandoffSpinWindow() * 2, [&] { return outstanding.load(std::memory_order_acquire) == 0; });
     std::unique_lock lock(mutex);
     if (!jobs.empty()) idle.wait(lock, [&] { return jobs.empty(); });
