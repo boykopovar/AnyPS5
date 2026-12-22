@@ -395,6 +395,16 @@ if(BUILD_TESTING)
         set_tests_properties(guest_system_kill_app guest_system_kill_app_status guest_system_kill_app_parameters guest_lnc_util_kill_app guest_lnc_util_kill_app_with_reason guest_lnc_util_kill_app_status guest_lnc_util_kill_app_with_reason_status PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test_executable(guest_system_service_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestSystemServiceBounds.cpp)
+    target_include_directories(guest_system_service_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_system_service_bounds_tests PRIVATE libSceSystemService libc)
+    configure_windows_unwind(guest_system_service_bounds_tests)
+    add_test(NAME guest_system_service_bounds COMMAND guest_system_service_bounds_tests)
+    set_tests_properties(guest_system_service_bounds PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_system_service_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceSystemService>")
+    endif()
 endif()
 
 target_sources(libSceSystemService PRIVATE InventoryExports.cpp)
