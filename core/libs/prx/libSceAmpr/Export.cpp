@@ -10,6 +10,7 @@
 #include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -18,6 +19,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -245,6 +247,17 @@ static int AppendRead(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, std:
 
 static std::uint64_t NopBytes(std::uint32_t dwords) {
     return std::uint64_t{dwords} * 4u;
+}
+
+static bool UsableObject(Apr::CommandBufferObject* buffer) {
+    Apr::CommandBufferObject local{};
+    return CopyGuestIn(local, buffer) && GuestWritable_nid_no_patch(buffer, sizeof(local));
+}
+
+static void RequireWritableObject(Apr::CommandBufferObject* buffer, std::optional<GuestArena::HostWrite>& guard, const char* function) {
+    if (UsableObject(buffer)) return;
+    guard.emplace(buffer, sizeof(Apr::CommandBufferObject));
+    if (!guard->Open() || !UsableObject(buffer)) GuestFault_nid_no_patch(function);
 }
 
 static int AppendNop(Apr::CommandBufferObject& buffer, std::uint32_t header, const std::uint32_t* data) {
@@ -604,7 +617,8 @@ int APS5_VABI sceAmprCommandBufferConstructMarker(Apr::CommandBufferObject* buff
 }
 
 int APS5_VABI sceAmprCommandBufferConstructNop(Apr::CommandBufferObject* buffer, std::int16_t type, const void* payload, std::uint32_t payloadBytes, const std::uint32_t* word) {
-    if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
+    std::optional<GuestArena::HostWrite> objectGuard;
+    RequireWritableObject(buffer, objectGuard, __func__);
     if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
     if (payloadBytes > (word ? 56u : 60u)) return SCE_KERNEL_ERROR_EINVAL;
     if (payloadBytes != 0u && !payload) throw std::invalid_argument("sceAmprCommandBufferConstructNop: null payload");
@@ -670,14 +684,16 @@ uint32_t APS5_VABI sceAmprCommandBufferGetType(const Apr::CommandBufferObject* b
 }
 
 int APS5_VABI sceAmprCommandBufferNop(Apr::CommandBufferObject* buffer, std::uint32_t dwords) {
-    if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
+    std::optional<GuestArena::HostWrite> objectGuard;
+    RequireWritableObject(buffer, objectGuard, __func__);
     if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
     if (dwords == 0u || dwords > 16u) return SCE_KERNEL_ERROR_EINVAL;
     return AppendNop(*buffer, Apr::NopHeader(dwords - 1u), nullptr);
 }
 
 int APS5_VABI sceAmprCommandBufferNopWithData(Apr::CommandBufferObject* buffer, std::uint32_t dwords, const std::uint32_t* data) {
-    if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
+    std::optional<GuestArena::HostWrite> objectGuard;
+    RequireWritableObject(buffer, objectGuard, __func__);
     if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
     if (dwords > 15u) return SCE_KERNEL_ERROR_EINVAL;
     return AppendNop(*buffer, Apr::NopHeader(dwords), data);

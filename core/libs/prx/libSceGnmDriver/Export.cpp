@@ -67,6 +67,8 @@ constexpr std::uint32_t MarkerPush = 0x68750001u;
 constexpr std::uint32_t MarkerPop = 0x68750002u;
 constexpr std::uint32_t MarkerSet = 0x68750003u;
 constexpr std::uint32_t MarkerColorPush = 0x6875000eu;
+constexpr std::uint32_t MarkerColorSet = 0x6875000fu;
+constexpr std::uint32_t HeaderOnlyNopCount = 0x3fffu;
 constexpr std::uint32_t PrepareFlip = 0x68750777u;
 constexpr std::uint32_t PrepareFlipLabel = 0x68750778u;
 constexpr std::uint32_t WriteDataToMemory = 0x500u;
@@ -141,6 +143,16 @@ std::uint32_t* DefaultState(std::uint32_t* at, std::uint32_t scModeCntl1) {
         {0x2f8, 0}, {0x2de, 0x1e9}});
     at = Emit(at, OpSetContextReg, {0x295, 0x100, 0x100, 4});
     return Emit(at, OpSetUconfigReg, {0x200, 0xe0000000u});
+}
+
+std::uint32_t WriteDrawDefaultHardwareState(std::uint32_t* cmd, std::uint32_t size, std::uint32_t scModeCntl1) {
+    if (size < HwInitPacketWords) return 0;
+    auto* at = Emit(cmd, OpContextControl, {0x80000000u, 0x80000000u});
+    at = Emit(at, OpClearState, {0});
+    at = Emit(at, OpAcquireMem, {0x2ec47fc0u, 0xffffffffu, 0, 0, 0, 10});
+    at = DefaultState(at, scModeCntl1);
+    Nop(at, static_cast<std::uint32_t>(cmd + HwInitPacketWords - at) - 1);
+    return HwInitPacketWords;
 }
 
 constexpr std::array<std::uint32_t, 124> BaseHardwareState350 = [] {
@@ -416,19 +428,39 @@ void PatchFlip(std::uint32_t* reserve, std::uint32_t handle, std::uint32_t index
     Nop(at, static_cast<std::uint32_t>(reserve + FlipReserveWords - at) - 1);
 }
 
-std::uint32_t MarkerWords(const char* marker, std::size_t extra) {
-    const auto length = std::strlen(marker);
-    return static_cast<std::uint32_t>(((length + 8 + extra) >> 2) + ((length + 0xc + extra) >> 3) * 2);
+bool MarkerLength(const char* marker, std::size_t maximum, std::size_t& length) {
+    std::array<char, 256> chunk;
+    for (length = 0; length < maximum;) {
+        const auto offset = reinterpret_cast<std::uintptr_t>(marker + length) % chunk.size();
+        const auto count = std::min(chunk.size() - offset, maximum - length);
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), marker + length, count)) return false;
+        if (const auto* end = static_cast<const char*>(std::memchr(chunk.data(), 0, count))) {
+            length += static_cast<std::size_t>(end - chunk.data());
+            return true;
+        }
+        length += count;
+    }
+    return true;
 }
 
-void WriteMarker(std::uint32_t* at, std::uint32_t kind, const char* marker, std::uint32_t words, const std::uint32_t* color) {
-    const auto length = std::strlen(marker) + 1;
-    *at = Header(OpNop, words + 1);
-    at[1] = kind;
-    auto* text = reinterpret_cast<std::uint8_t*>(at + 2);
-    std::memset(text, 0, words * 4);
-    std::memcpy(text, marker, length);
-    if (color) std::memcpy(text + length + 8, color, sizeof(*color));
+int InsertMarker(std::uint32_t* cmd, std::uint32_t size, std::uint32_t kind, const char* marker, const std::uint32_t* color) {
+    if (!cmd || !marker || size < 2) return -1;
+    const std::size_t words = size - 2;
+    std::size_t length = 0;
+    if (!MarkerLength(marker, words * 4, length)) return -1;
+    const auto bytes = length + (color ? sizeof(*color) : 0);
+    if (((bytes + 8) >> 2) + ((bytes + 0xc) >> 3) * 2 != words) return -1;
+    if (words >= HeaderOnlyNopCount) NotImplemented_nid_no_patch("a marker too long for one NOP packet");
+    std::vector<std::uint32_t> packet(size);
+    packet[0] = Header(OpNop, size - 1);
+    packet[1] = kind;
+    auto* text = reinterpret_cast<std::uint8_t*>(packet.data() + 2);
+    if (!GuestCopyIn_nid_no_patch(text, marker, length)) return -1;
+    if (color) std::memcpy(text + length + 1, color, sizeof(*color));
+    const auto out = packet.size() * sizeof(std::uint32_t);
+    const GuestArena::HostWrite scope(cmd, out);
+    if (!scope.Open() || !GuestWritable_nid_no_patch(cmd, out)) return -1;
+    return GuestCopyOut_nid_no_patch(cmd, packet.data(), out) ? 0 : -1;
 }
 
 }
@@ -533,14 +565,12 @@ int APS5_VABI sceGnmSetLsShader(std::uint32_t* cmd, std::uint32_t size, const st
     });
 }
 
+std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState_nid_disambig1(std::uint32_t* cmd, std::uint32_t size) {
+    return WriteDrawDefaultHardwareState(cmd, size, 0x6000000);
+}
+
 std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState175(std::uint32_t* cmd, std::uint32_t size) {
-    if (size < HwInitPacketWords) return 0;
-    auto* at = Emit(cmd, OpContextControl, {0x80000000u, 0x80000000u});
-    at = Emit(at, OpClearState, {0});
-    at = Emit(at, OpAcquireMem, {0x2ec47fc0u, 0xffffffffu, 0, 0, 0, 10});
-    at = DefaultState(at, 0x6020000);
-    Nop(at, static_cast<std::uint32_t>(cmd + HwInitPacketWords - at) - 1);
-    return HwInitPacketWords;
+    return WriteDrawDefaultHardwareState(cmd, size, 0x6020000);
 }
 
 std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState200_nid_disambig1(std::uint32_t* cmd, std::uint32_t size) {
@@ -569,12 +599,16 @@ std::uint32_t APS5_VABI sceGnmDrawInitToDefaultContextState400_nid_disambig1(std
 
 std::uint32_t APS5_VABI sceGnmDispatchInitDefaultHardwareState(std::uint32_t* cmd, std::uint32_t size) {
     if (size < HwInitPacketWords) return 0;
-    auto* at = Emit(cmd, OpSetShReg, {0x216, 0xffffffffu}, true);
+    std::array<std::uint32_t, HwInitPacketWords> local{};
+    auto* at = Emit(local.data(), OpSetShReg, {0x216, 0xffffffffu}, true);
     at = Emit(at, OpSetShReg, {0x217, 0xffffffffu}, true);
     at = Emit(at, OpSetShReg, {0x215, 0x170}, true);
     at = Emit(at, OpAcquireMem, {0x28000000u, 0, 0, 0, 0, 10});
-    Nop(at, static_cast<std::uint32_t>(cmd + HwInitPacketWords - at) - 1);
-    return HwInitPacketWords;
+    Nop(at, static_cast<std::uint32_t>(local.data() + local.size() - at) - 1);
+    if (cmd == nullptr) return static_cast<std::uint32_t>(-1);
+    const GuestArena::HostWrite scope(cmd, sizeof(local));
+    if (!scope.Open() || !GuestWritable_nid_no_patch(cmd, sizeof(local))) return static_cast<std::uint32_t>(-1);
+    return GuestCopyOut_nid_no_patch(cmd, local.data(), sizeof(local)) ? HwInitPacketWords : static_cast<std::uint32_t>(-1);
 }
 
 int APS5_VABI sceGnmSetVgtControl_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint32_t primGroupSizeMinusOne, std::uint32_t partialVsWaveMode, std::uint32_t switchOnlyOnEop) {
@@ -596,51 +630,37 @@ int APS5_VABI sceGnmResetVgtControl_nid_disambig1(std::uint32_t* cmdbuf, std::ui
 }
 
 int APS5_VABI sceGnmInsertPushMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker) {
-    if (!cmd || !marker) return -1;
-    const auto words = MarkerWords(marker, 0);
-    if (words + 2 != size) return -1;
-    WriteMarker(cmd, MarkerPush, marker, words, nullptr);
-    return 0;
+    return InsertMarker(cmd, size, MarkerPush, marker, nullptr);
 }
 
 int APS5_VABI sceGnmInsertSetMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker) {
-    if (!cmd || !marker) return -1;
-    const auto words = MarkerWords(marker, 0);
-    if (words + 2 != size) return -1;
-    WriteMarker(cmd, MarkerSet, marker, words, nullptr);
-    return 0;
+    return InsertMarker(cmd, size, MarkerSet, marker, nullptr);
 }
 
 int APS5_VABI sceGnmInsertPushColorMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker, std::uint32_t color) {
-    if (!cmd || !marker) return -1;
-    const auto words = MarkerWords(marker, 4);
-    if (words + 2 != size) return -1;
-    WriteMarker(cmd, MarkerColorPush, marker, words, &color);
-    return 0;
+    return InsertMarker(cmd, size, MarkerColorPush, marker, &color);
 }
 
 int APS5_VABI sceGnmInsertPopMarker(std::uint32_t* cmd, std::uint32_t size) {
     if (!cmd || size != 6) return -1;
-    Emit(cmd, OpNop, {MarkerPop, 0, 0, 0, 0});
-    return 0;
+    return WriteShaderPacket<6>(cmd, [](std::uint32_t* at) { Emit(at, OpNop, {MarkerPop, 0, 0, 0, 0}); });
 }
 
 int APS5_VABI sceGnmInsertDingDongMarker_nid_disambig1(std::uint32_t* cmd, std::uint32_t size) {
     if (!cmd || size != 4) return -1;
-    Nop(cmd, 3);
-    return 0;
+    return WriteShaderPacket<4>(cmd, [](std::uint32_t* at) { Nop(at, 3); });
 }
 
-int APS5_VABI sceGnmInsertSetColorMarker() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceGnmInsertSetColorMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker, std::uint32_t color) {
+    return InsertMarker(cmd, size, MarkerColorSet, marker, &color);
 }
 
 int APS5_VABI sceGnmInsertWaitFlipDone(std::uint32_t* cmd, std::uint32_t size, std::uint32_t handle, std::uint32_t index) {
     if (size != 7) return -1;
     const auto label = BufferLabel(handle, index);
-    Emit(cmd, OpWaitRegMem, {WaitMemoryEqual, static_cast<std::uint32_t>(label), static_cast<std::uint32_t>(label >> 32), 0, 0xffffffffu, 10});
-    return 0;
+    return WriteShaderPacket<7>(cmd, [&](std::uint32_t* at) {
+        Emit(at, OpWaitRegMem, {WaitMemoryEqual, static_cast<std::uint32_t>(label), static_cast<std::uint32_t>(label >> 32), 0, 0xffffffffu, 10});
+    });
 }
 
 int APS5_VABI sceGnmSubmitCommandBuffers(std::uint32_t count, std::uint32_t* const* dcbs, const std::uint32_t* dcbBytes, std::uint32_t* const* ccbs, const std::uint32_t* ccbBytes) {
@@ -866,31 +886,33 @@ int APS5_VABI sceGnmSetEmbeddedPsShader_nid_disambig1(std::uint32_t* cmdbuf, std
     if (shaderId > 1) return Failure;
     const bool black = shaderId == 0;
     const auto* code = black ? GnmNeo::BlackPs.data() : GnmNeo::DepthOnlyPs.data();
-    auto* at = Emit(cmdbuf, OpSetShReg, {8, AddressLo(code), AddressHi(code)});
-    at = Emit(at, OpSetShReg, {10, black ? 0xc0000u : 0x2000u, black ? 4u : 0u});
-    at = Emit(at, OpSetContextReg, {0x1c4, 0, black ? 4u : 2u});
-    at = Emit(at, OpSetContextReg, {0x1b3, 2, 2});
-    at = Emit(at, OpSetContextReg, {0x1b6, 0});
-    at = Emit(at, OpSetContextReg, {0x1b8, 0});
-    at = Emit(at, OpSetContextReg, {0x203, 0x10});
-    at = Emit(at, OpSetContextReg, {0x8f, black ? 0xfu : 3u});
-    at[0] = 0xc00a1000u;
-    at[1] = 0;
-    return 0;
+    return WriteShaderPacket<30>(cmdbuf, [&](std::uint32_t* words) {
+        auto* at = Emit(words, OpSetShReg, {8, AddressLo(code), AddressHi(code)});
+        at = Emit(at, OpSetShReg, {10, black ? 0xc0000u : 0x2000u, black ? 4u : 0u});
+        at = Emit(at, OpSetContextReg, {0x1c4, 0, black ? 4u : 2u});
+        at = Emit(at, OpSetContextReg, {0x1b3, 2, 2});
+        at = Emit(at, OpSetContextReg, {0x1b6, 0});
+        at = Emit(at, OpSetContextReg, {0x1b8, 0});
+        at = Emit(at, OpSetContextReg, {0x203, 0x10});
+        at = Emit(at, OpSetContextReg, {0x8f, black ? 0xfu : 3u});
+        at[0] = 0xc00a1000u;
+        at[1] = 0;
+    });
 }
 
 int APS5_VABI sceGnmSetEmbeddedVsShader_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t, std::uint32_t shaderId, std::uint32_t) {
     if (!cmdbuf) return -1;
     if (shaderId != 0) return Failure;
     const auto* code = GnmNeo::FullscreenVs.data();
-    auto* at = Emit(cmdbuf, OpSetShReg, {0x48, AddressLo(code), AddressHi(code)});
-    at = Emit(at, OpSetShReg, {0x4a, 0xc0000, 4});
-    at = Emit(at, OpSetContextReg, {0x207, 0});
-    at = Emit(at, OpSetContextReg, {0x1b1, 0});
-    at = Emit(at, OpSetContextReg, {0x1c3, 4});
-    at[0] = 0xc00a1000u;
-    at[1] = 0;
-    return 0;
+    return WriteShaderPacket<19>(cmdbuf, [&](std::uint32_t* words) {
+        auto* at = Emit(words, OpSetShReg, {0x48, AddressLo(code), AddressHi(code)});
+        at = Emit(at, OpSetShReg, {0x4a, 0xc0000, 4});
+        at = Emit(at, OpSetContextReg, {0x207, 0});
+        at = Emit(at, OpSetContextReg, {0x1b1, 0});
+        at = Emit(at, OpSetContextReg, {0x1c3, 4});
+        at[0] = 0xc00a1000u;
+        at[1] = 0;
+    });
 }
 
 int APS5_VABI sceGnmDestroyWorkloadStream_nid_disambig1(std::uint32_t stream) {
@@ -900,16 +922,6 @@ int APS5_VABI sceGnmDestroyWorkloadStream_nid_disambig1(std::uint32_t stream) {
 int APS5_VABI sceGnmDingDongForWorkload_nid_disambig1(std::uint32_t vqueueId, std::uint32_t nextOffsetDw, std::uint64_t) {
     if (vqueueId == 0) return 0;
     return sceGnmDingDong(vqueueId, nextOffsetDw);
-}
-
-int APS5_VABI sceGnmDrawIndexMultiInstanced_nid_disambig1(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceGnmDrawOpaqueAuto_nid_disambig1(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 int APS5_VABI sceGnmGetGpuBlockStatus_nid_disambig1(void) {

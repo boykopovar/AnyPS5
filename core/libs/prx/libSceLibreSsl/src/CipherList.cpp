@@ -297,6 +297,7 @@
 
 #include "prx/libSceLibreSsl/include/CipherList.hpp"
 #include "prx/libc/include/Api.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -745,12 +746,13 @@ DisabledMasks GetDisabled() {
     return disabled;
 }
 
-void CollectCiphers(int numberOfCiphers, const DisabledMasks& disabled, std::vector<CipherOrder>& coList,
-    CipherOrder** headOut, CipherOrder** tailOut) {
+void CollectCiphers(int numberOfCiphers, const DisabledMasks& disabled, const std::uint64_t* removed, std::size_t removedCount,
+    std::vector<CipherOrder>& coList, CipherOrder** headOut, CipherOrder** tailOut) {
     int coListNum = 0;
     for (int index = 0; index < numberOfCiphers; ++index) {
         const Cipher* const cipher = static_cast<const Cipher*>(LibreSslCipherAt_nid_no_patch(static_cast<unsigned int>(index)));
         if (cipher != nullptr && cipher->valid &&
+            std::find(removed, removed + removedCount, cipher->id) == removed + removedCount &&
             !(cipher->keyExchange & disabled.keyExchange) &&
             !(cipher->authentication & disabled.authentication) &&
             !(cipher->encryption & disabled.encryption) &&
@@ -1166,7 +1168,7 @@ const void* LibreSslCipherById_nid_no_patch(std::uint64_t id) {
 }
 
 LibreSslStack* LibreSslCreateCipherList_nid_no_patch(LibreSslStack** cipherList, LibreSslStack** cipherListById,
-    const char* rules) {
+    const char* rules, const std::uint64_t* removed, std::size_t removedCount) {
     int ok, numberOfCiphers, numberOfAliasMax, numberOfGroupAliases;
     LibreSslStack* cipherStack;
     LibreSslStack* tmpCipherList;
@@ -1187,7 +1189,7 @@ LibreSslStack* LibreSslCreateCipherList_nid_no_patch(LibreSslStack** cipherList,
         return nullptr;
     }
 
-    CollectCiphers(numberOfCiphers, disabled, coList, &head, &tail);
+    CollectCiphers(numberOfCiphers, disabled, removed, removedCount, coList, &head, &tail);
 
     ApplyRule(KeyEcdhe, 0, 0, 0, 0, 0, RuleAdd, -1, &head, &tail);
     ApplyRule(KeyEcdhe, 0, 0, 0, 0, 0, RuleDel, -1, &head, &tail);
@@ -1253,23 +1255,28 @@ LibreSslStack* LibreSslCreateCipherList_nid_no_patch(LibreSslStack** cipherList,
     return cipherStack;
 }
 
-int APS5_VABI SSL_CTX_set_cipher_list_nid_postfix(LibreSslCtx* ctx, const char* rules) {
-    if (!ctx) GuestFault_nid_no_patch(__func__);
-    auto* const internal = LoadGuestField<LibreSslCtxInternal*>(ctx, offsetof(LibreSslCtx, internal), __func__);
-    if (!internal) throw std::invalid_argument(std::string(__func__) + ": null internal state");
-    auto* cipherList = LoadGuestField<LibreSslStack*>(ctx, offsetof(LibreSslCtx, cipherList), __func__);
-    auto* cipherListById = LoadGuestField<LibreSslStack*>(internal, offsetof(LibreSslCtxInternal, cipherListById), __func__);
-    RequireGuestWritable(ctx, offsetof(LibreSslCtx, cipherList), sizeof(cipherList), __func__);
-    RequireGuestWritable(internal, offsetof(LibreSslCtxInternal, cipherListById), sizeof(cipherListById), __func__);
-    LibreSslStack* const stack = LibreSslCreateCipherList_nid_no_patch(&cipherList, &cipherListById, rules);
-    StoreGuestField(ctx, offsetof(LibreSslCtx, cipherList), cipherList, __func__);
-    StoreGuestField(internal, offsetof(LibreSslCtxInternal, cipherListById), cipherListById, __func__);
+int LibreSslSetCipherList_nid_no_patch(LibreSslCtx* ctx, const char* rules, const std::uint64_t* removed, std::size_t removedCount,
+    const char* function) {
+    if (!ctx) GuestFault_nid_no_patch(function);
+    auto* const internal = LoadGuestField<LibreSslCtxInternal*>(ctx, offsetof(LibreSslCtx, internal), function);
+    if (!internal) throw std::invalid_argument(std::string(function) + ": null internal state");
+    auto* cipherList = LoadGuestField<LibreSslStack*>(ctx, offsetof(LibreSslCtx, cipherList), function);
+    auto* cipherListById = LoadGuestField<LibreSslStack*>(internal, offsetof(LibreSslCtxInternal, cipherListById), function);
+    RequireGuestWritable(ctx, offsetof(LibreSslCtx, cipherList), sizeof(cipherList), function);
+    RequireGuestWritable(internal, offsetof(LibreSslCtxInternal, cipherListById), sizeof(cipherListById), function);
+    LibreSslStack* const stack = LibreSslCreateCipherList_nid_no_patch(&cipherList, &cipherListById, rules, removed, removedCount);
+    StoreGuestField(ctx, offsetof(LibreSslCtx, cipherList), cipherList, function);
+    StoreGuestField(internal, offsetof(LibreSslCtxInternal, cipherListById), cipherListById, function);
     if (stack == nullptr) return 0;
     if (stack->num == 0) {
         LibreSslPutError_nid_no_patch(ErrLibSsl, ErrFunctionNone, NoCipherMatch, __FILE__, __LINE__);
         return 0;
     }
     return 1;
+}
+
+int APS5_VABI SSL_CTX_set_cipher_list_nid_postfix(LibreSslCtx* ctx, const char* rules) {
+    return LibreSslSetCipherList_nid_no_patch(ctx, rules, nullptr, 0, __func__);
 }
 
 }
