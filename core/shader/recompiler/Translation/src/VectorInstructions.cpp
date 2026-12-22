@@ -87,11 +87,23 @@ std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& ins
         }
         flush = 3u;
         break;
+    case RdnaOpcode::VMadF32:
     case RdnaOpcode::VMacF32:
     case RdnaOpcode::VMadmkF32:
     case RdnaOpcode::VMadakF32:
     case RdnaOpcode::VFmaF32:
-        if (roundsProductSeparately(inst)) break;
+        if (roundsProductSeparately(inst)) {
+            const auto isMode1Or2 = [](const std::optional<ShaderFloatMode>& mode) {
+                if (!mode.has_value()) return false;
+                const std::uint32_t denormals = (mode->floatMode >> 4u) & 3u;
+                return denormals == 1u || denormals == 2u;
+            };
+            if (!isMode1Or2(declaredFloatMode) && !isMode1Or2(floatMode)) return 0u;
+            if (directedF32Rounding()) {
+                throw std::runtime_error("f32 multiply-add at pc " + std::to_string(inst.programCounter) + " in f32 denormal mode 1 or 2 with FLOAT_MODE rounding " + std::to_string(floatMode->floatMode & 3u) + " needs f32 directed rounding, which is not implemented");
+            }
+            return 3u;
+        }
         if (floatMode.has_value() && (floatMode->floatMode & 3u) == 0u) {
             const std::uint32_t denormals = (floatMode->floatMode >> 4u) & 3u;
             if (denormals == 1u || denormals == 2u) {

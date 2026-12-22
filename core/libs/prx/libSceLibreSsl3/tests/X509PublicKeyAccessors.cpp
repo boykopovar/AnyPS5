@@ -186,6 +186,14 @@ int main() {
     Require(decoded->type == 6);
     Require(EVP_PKEY_bits_nid_postfix(decoded) == 512);
     Require(publicKey.pkey == decoded);
+    Require(decoded->references == 1);
+    errno = EINVAL;
+    auto* shared = static_cast<LibreSsl3EvpPkey*>(X509_get_pubkey_nid_disambig1_nid_postfix(&certificate));
+    Require(shared == decoded);
+    Require(decoded->references == 2);
+    Require(errno == EINVAL);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(shared);
+    Require(decoded->references == 1);
     EVP_PKEY_free_nid_disambig1_nid_postfix(decoded);
     publicKey.pkey = nullptr;
 
@@ -321,6 +329,8 @@ int main() {
     info.key = nullptr;
     Require(X509_get0_pubkey_nid_postfix(&certificate) == nullptr);
     Require(X509_get0_pubkey_nid_postfix(nullptr) == nullptr);
+    Require(X509_get_pubkey_nid_disambig1_nid_postfix(&certificate) == nullptr);
+    Require(X509_get_pubkey_nid_disambig1_nid_postfix(nullptr) == nullptr);
 
     {
         ReadOnlyPage keyPage;
@@ -343,6 +353,7 @@ int main() {
     }
 
     Rejects([] { X509_get0_pubkey_nid_postfix(reinterpret_cast<const LibreSsl3Certificate*>(0x10)); });
+    Rejects([] { X509_get_pubkey_nid_disambig1_nid_postfix(reinterpret_cast<const LibreSsl3Certificate*>(0x10)); });
 
     LibreSsl3Certificate badInfoCert{};
     badInfoCert.certInfo = reinterpret_cast<LibreSsl3CertificateInfo*>(0x10);

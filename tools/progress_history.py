@@ -60,7 +60,12 @@ def daily_commits(ref):
     return sorted(seen.items())
 
 
-def measure(sha):
+def ref_has_shader_tree(ref):
+    tip = git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode("utf-8").strip()
+    return bool(git("ls-tree", "--name-only", tip, "--", "core/shader").decode("utf-8").strip())
+
+
+def measure(sha, require_shaders=True):
     candidate_paths = [
         progress.PRX.relative_to(progress.ROOT).as_posix(),
         progress.OPCODES.relative_to(progress.ROOT).as_posix(),
@@ -69,11 +74,11 @@ def measure(sha):
     ]
     tree = git("ls-tree", "-r", "--name-only", sha, "--", *candidate_paths).decode("utf-8").splitlines()
     tree = set(tree)
-    required_paths = candidate_paths[:2]
+    required_paths = candidate_paths[:2] if require_shaders else candidate_paths[:1]
     if any(not any(name == path or name.startswith(path + "/") for name in tree) for path in required_paths):
         return None
     paths = required_paths + [
-        path for path in candidate_paths[2:]
+        path for path in candidate_paths[len(required_paths):]
         if any(name == path or name.startswith(path + "/") for name in tree)
     ]
     with tempfile.TemporaryDirectory() as directory:
@@ -84,14 +89,15 @@ def measure(sha):
         else:
             archive.extractall(root)
         saved = progress.PRX, progress.OPCODES
-        progress.PRX, progress.OPCODES = root / paths[0], root / paths[1]
+        progress.PRX, progress.OPCODES = root / paths[0], root / candidate_paths[1]
+        legacy = None
         try:
             libraries = progress.collect_libraries()
             try:
                 shader_source = progress.collect_shader_source(root)
             except (OSError, AttributeError, progress.shader_scan.ScanError):
                 shader_source = None
-            if not shader_source:
+            if not shader_source and (require_shaders or progress.OPCODES.exists()):
                 legacy = progress.collect_shaders()
         except (OSError, AttributeError):
             return None
@@ -104,12 +110,17 @@ def measure(sha):
             "total": instructions["total"],
             "percent": progress.shader_source_percent(shader_source),
         }
-    else:
+        metric = "decoded"
+    elif legacy is not None:
         shaders = {key: legacy[key] for key in ("done", "total", "percent")}
+        metric = "legacy"
+    else:
+        shaders = None
+        metric = None
     result = {
         "libraries": {key: libraries[key] for key in ("done", "total", "percent")},
         "shaders": shaders,
-        "shader_metric": "decoded" if shader_source else "legacy",
+        "shader_metric": metric,
     }
     profile = shader_source.get("profiles", {}).get("gfx1013") if shader_source else None
     if profile:
@@ -121,7 +132,7 @@ def measure(sha):
     return result
 
 
-def cache_signature():
+def cache_signature(require_shaders=True):
     digest = hashlib.sha256(repr(sys.version_info[:3]).encode("ascii"))
     for path in (
         Path(__file__),
@@ -142,6 +153,8 @@ def cache_signature():
         progress.shader_scan.RECOMPILER,
         progress.shader_scan.AGC_DRIVER,
     )).encode("utf-8"))
+    if not require_shaders:
+        digest.update(b"optional-shaders")
     return digest.hexdigest()
 
 
@@ -166,11 +179,16 @@ def load_cache(path, signature):
         required = {"libraries", "shaders", "shader_metric"}
         if not isinstance(counts, dict) or not required <= counts.keys() <= required | {"gfx1013"}:
             raise ValueError(f"{path}: invalid cached counts for {sha}")
-        if not isinstance(counts["shader_metric"], str) or counts["shader_metric"] not in SHADER_METRICS:
-            raise ValueError(f"{path}: invalid cached shader metric for {sha}")
-        metrics = [counts["libraries"], counts["shaders"]]
-        if "gfx1013" in counts:
-            metrics.append(counts["gfx1013"])
+        if counts["shader_metric"] is None:
+            if counts["shaders"] is not None or "gfx1013" in counts:
+                raise ValueError(f"{path}: invalid cached counts for {sha}")
+            metrics = [counts["libraries"]]
+        else:
+            if not isinstance(counts["shader_metric"], str) or counts["shader_metric"] not in SHADER_METRICS:
+                raise ValueError(f"{path}: invalid cached shader metric for {sha}")
+            metrics = [counts["libraries"], counts["shaders"]]
+            if "gfx1013" in counts:
+                metrics.append(counts["gfx1013"])
         for metric in metrics:
             if not isinstance(metric, dict) or metric.keys() != {"done", "total", "percent"}:
                 raise ValueError(f"{path}: invalid cached metric for {sha}")
@@ -210,14 +228,16 @@ def utc_day(value):
 
 
 def collect(ref, cache=None, since=None, until=None):
-    signature = cache_signature() if cache is not None else None
+    commits = daily_commits(ref)
+    require_shaders = ref_has_shader_tree(ref) if commits else True
+    signature = cache_signature(require_shaders) if cache is not None else None
     records = load_cache(cache, signature) if cache is not None else {}
     points, changed = [], False
-    for day, sha in daily_commits(ref):
+    for day, sha in commits:
         if (since is not None and day < since) or (until is not None and day > until):
             continue
         if sha not in records:
-            records[sha] = measure(sha)
+            records[sha] = measure(sha) if require_shaders else measure(sha, require_shaders=False)
             changed = True
         counts = records[sha]
         if counts:
@@ -352,9 +372,9 @@ def daily(points):
         return ""
     step, peak = scale(max(max(change for _, _, change, _ in bars), 1))
     lowest = min(min(change for _, _, change, _ in bars), 0)
-    height, top = 214, 34
-    base = top + 150 * peak / (peak - lowest)
-    py = lambda v: base - v / (peak - lowest) * 150
+    height, top, plot_height = 214, 34, 150
+    base = top + plot_height * peak / (peak - lowest)
+    py = lambda v: base - v / (peak - lowest) * plot_height
     slot = (WIDTH - LEFT - RIGHT) / len(bars)
     period = "per day" if all(days == 1 for _, _, _, days in bars) else "between measurements"
     heading = f"System library functions implemented {period}"
@@ -370,7 +390,9 @@ def daily(points):
         span = day if days == 1 else f"{start} to {day}"
         x, y = LEFT + index * slot, py(max(change, 0))
         out.append(f'<rect x="{x + slot * 0.15:.1f}" y="{y:.1f}" width="{slot * 0.7:.1f}" height="{abs(py(change) - base):.1f}" '
-                   f'fill="{LIBRARY_SERIES[2]}"><title>{span}: {change:+,} implemented</title></rect>')
+                   f'fill="{LIBRARY_SERIES[2]}"/>')
+        out.append(f'<rect x="{x}" y="{top}" width="{slot}" height="{plot_height}" fill="transparent">'
+                   f'<title>{span}: {change:+,} implemented</title></rect>')
         label = labelled(date.fromisoformat(day), len(bars))
         if label:
             out.append(f'<text x="{x + slot / 2:.1f}" y="{top + 168}" text-anchor="middle" font-size="11" fill="{MUTED}">{label}</text>')
@@ -403,6 +425,7 @@ def page(points, ref="HEAD"):
         'body{font-family:sans-serif;max-width:1000px;margin:auto;padding:16px;'
         'background:var(--history-background);color:var(--history-text)}svg{max-width:100%;height:auto}'
         'a{color:var(--history-link)}a:visited{color:var(--history-visited)}'
+        '.history-table{overflow-x:auto}'
         'table{border-collapse:collapse}th,td{border:1px solid var(--history-grid);padding:2px 8px}'
         'td+td,th+th{text-align:right}</style>',
         '</head><body class="history-theme">',
@@ -425,10 +448,12 @@ def page(points, ref="HEAD"):
         'so points within each series are comparable across days. The bars and the Functions implemented column show the net change '
         'in implemented library functions from one point to the next; the first point is n/a. Hover a day for the exact numbers. <a href="history.json">history.json</a> records the '
         'shader metric for each point. <a href="progress.html">Back to the current progress</a>.</p>',
+        '<div class="history-table" role="region" aria-label="Daily progress" tabindex="0">',
         '<table><tr><th>Date</th><th>System library functions</th><th>%</th><th>Functions implemented</th>'
         + "".join(f'<th>{escape(labels[metric])}</th><th>%</th>' for metric in metrics) + '</tr>',
         rows,
         '</table>',
+        '</div>',
         '</body></html>',
     ]) + "\n"
 
@@ -438,6 +463,9 @@ def same_location(first, second):
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser()
     parser.add_argument("--since", type=utc_day, help="first UTC day to measure, inclusive (YYYY-MM-DD)")
     parser.add_argument("--until", type=utc_day, help="last UTC day to measure, inclusive (YYYY-MM-DD)")
@@ -481,9 +509,11 @@ def main(argv=None):
                                                       for key in fields] + ["shader_metric"] +
                                 [f"gfx1013_{key}" for key in fields])
                 for point in points:
-                    gfx1013 = point.get("gfx1013", {})
+                    shaders = point.get("shaders") or {}
+                    gfx1013 = point.get("gfx1013") or {}
                     writer.writerow([point["date"], point["commit"]] +
-                                    [point[name][key] for name in ("libraries", "shaders") for key in fields] +
+                                    [point["libraries"][key] for key in fields] +
+                                    [shaders.get(key) for key in fields] +
                                     [shader_metric(point)] + [gfx1013.get(key) for key in fields])
     except OSError as error:
         parser.error(f"{error.filename or args.output}: {error.strerror or error}")
