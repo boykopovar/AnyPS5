@@ -21,6 +21,7 @@
 #include "ShaderDiskCache.hpp"
 #include "../NarrowConstantStoreFixture.hpp"
 #include "BindlessImageAbi.hpp"
+#include "CacheKey.hpp"
 #include "Recompiler.hpp"
 #include "ShaderDiskCache.hpp"
 #include "Optimization/ResourceProgram.hpp"
@@ -1450,6 +1451,13 @@ int main(int argc, char** argv) {
                 Require(PipelineInputTargetFields(restored.decoded.request.target) == input.target &&
                         PipelineInputContextFields(restored.decoded.request.context) == input.context && !restored.decoded.request.useCache,
                         "retranslation did not restore the request fields or disable the shader disk cache");
+                auto onDevice = restored.decoded.request;
+                onDevice.target = device->Target();
+                std::vector<std::uint64_t> restoredKey;
+                std::vector<std::uint64_t> deviceKey;
+                ShaderRecompiler::RecompileCacheKey::Build(restored.decoded.request, restoredKey);
+                ShaderRecompiler::RecompileCacheKey::Build(onDevice, deviceKey);
+                Require(restoredKey == deviceKey, "the restored request lost a target field that selects its translation");
                 const auto translated = AgcDriver::Tools::RetranslatePrepared(restored.decoded.request, input.imageViews);
                 Require(DescribedPipelineIdentity(translated) == input.output, "the restored request did not translate to the recorded compute identity");
                 Require(input.switches == CurrentPipelineInputSwitches(), "the recorded translation switches differ from the recording process");
