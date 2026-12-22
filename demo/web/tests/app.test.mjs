@@ -1234,6 +1234,22 @@ test("selected batch details follow a language switch", async t => {
   assert.deepEqual(rows(), names.map(name => [name, "1 Dateien · 1.0 KiB entpackt · 0 Module"]));
 });
 
+test("batch rows mark only pending module counts as provisional", async t => {
+  const { get, workers } = await setup(t, "pending-module-counts");
+  get("file").files = [{ name: "first.zip" }, { name: "second.zip" }];
+  get("file").onchange();
+  const worker = workers[0];
+  for (const index of [0, 1]) {
+    const summary = { files: 1, totalBytes: 1024, modules: 0, selectedBytes: 1024, windowsSelectedBytes: 1024,
+      pendingSelf: true, pendingModules: index === 0, warnings: [] };
+    await worker.onmessage({ data: { type: "inspected", index, summary } });
+  }
+  await worker.onmessage({ data: { type: "inspection-complete" } });
+  const rows = get("app-list").children;
+  assert.match(rows[0].children[1].textContent, /≥ 0 modules$/u);
+  assert.match(rows[1].children[1].textContent, /· 0 modules$/u);
+});
+
 test("a visible error follows a language switch", async t => {
   const { get } = await setup(t, "locale-error", { fetch: async () => ({ ok: false, status: 404 }) });
   assert.equal(get("error").hidden, false);

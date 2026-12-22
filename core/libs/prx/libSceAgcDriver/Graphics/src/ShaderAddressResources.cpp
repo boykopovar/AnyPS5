@@ -327,7 +327,7 @@ bool SpirvFaultReportOnly(std::span<const std::uint32_t> words, std::uint32_t se
     return reportOnly;
 }
 
-void ShaderResources::prepareAddressBindings(std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots) {
+bool ShaderResources::prepareAddressBindings(std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, bool cachedOnly) {
     static const bool loopGuarded = std::getenv("APS5_LOOP_GUARD") != nullptr;
     for (const auto& shader : shaders) {
         Require(shader.program != nullptr, "missing compiled shader");
@@ -356,7 +356,18 @@ void ShaderResources::prepareAddressBindings(std::span<const CompiledShader> sha
     if (usesBda) {
         Require(context.bufferDeviceAddress, "buffer device address is not enabled");
         static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
-        guestMemory.AcquireRegistered();
+        if (cachedOnly) {
+            if (!guestMemory.AcquireRegisteredCached()) {
+                usesBda = false;
+                bdaReadOnly = true;
+                usesFaultBuffer = false;
+                faultChecks = false;
+                faultReportOnly = true;
+                return false;
+            }
+        } else {
+            guestMemory.AcquireRegistered();
+        }
         if (!bdaReadOnly) guestMemory.AllowAddressStores();
         static const bool noShadowOverlay = std::getenv("APS5_NO_BDA_SHADOW_OVERLAY") != nullptr;
         if (!noShadowOverlay && context.bufferDeviceAddress) guestMemory.AllowShadowOverlay();
@@ -364,6 +375,7 @@ void ShaderResources::prepareAddressBindings(std::span<const CompiledShader> sha
         for (const auto& snapshot : snapshots) guestMemory.AddSnapshot(snapshot);
         if (profile) GuestBufferMemory::CountAddressBuild(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - snapshotsStart).count());
     }
+    return true;
 }
 
 VkDescriptorBufferInfo ShaderResources::descriptor(Allocation& allocation) {
