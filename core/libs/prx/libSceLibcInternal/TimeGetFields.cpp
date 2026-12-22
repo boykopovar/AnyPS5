@@ -231,6 +231,38 @@ bool Equal(GuestLocale::InputIterator& first, GuestLocale::InputIterator& last) 
     return (IteratorBuffer(first) == nullptr) == (IteratorBuffer(last) == nullptr);
 }
 
+void RequireWritableIterator(GuestLocale::InputIterator* iterator, const char* caller) {
+    if (!GuestWritable_nid_no_patch(iterator, sizeof(GuestLocale::InputIterator)))
+        throw std::invalid_argument(std::string(caller) + ": unwritable iterator");
+}
+
+template<typename TChar>
+bool CompareIterators(GuestLocale::InputIterator* first, GuestLocale::InputIterator* last, const char* caller) {
+    GuestLocale::InputIterator left = Load<GuestLocale::InputIterator>(first, caller, "iterator");
+    if (first == last) {
+        if (!IteratorGot(left)) {
+            RequireWritableIterator(first, caller);
+            Peek<TChar>(left);
+            Store(first, left, caller, "iterator");
+        }
+        return true;
+    }
+    GuestLocale::InputIterator right = Load<GuestLocale::InputIterator>(last, caller, "iterator");
+    const bool peekLeft = !IteratorGot(left);
+    const bool peekRight = !IteratorGot(right);
+    if (peekLeft) RequireWritableIterator(first, caller);
+    if (peekRight) RequireWritableIterator(last, caller);
+    if (peekLeft) {
+        Peek<TChar>(left);
+        Store(first, left, caller, "iterator");
+    }
+    if (peekRight) {
+        Peek<TChar>(right);
+        Store(last, right, caller, "iterator");
+    }
+    return (IteratorBuffer(left) == nullptr) == (IteratorBuffer(right) == nullptr);
+}
+
 std::uint64_t EnsureFacetId(std::uint64_t& id) {
     std::atomic_ref<std::uint64_t> slot(id);
     if (slot.load() == 0) {
@@ -1094,32 +1126,12 @@ std::int32_t APS5_VABI _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traits
 
 bool APS5_VABI _ZNKSt19istreambuf_iteratorIcSt11char_traitsIcEE5equalERKS2__nid_postfix(GuestLocale::InputIterator* self, GuestLocale::InputIterator* right) {
     if (self == nullptr || right == nullptr) throw std::invalid_argument(std::string(__func__) + ": null iterator");
-    GuestLocale::InputIterator first = Load<GuestLocale::InputIterator>(self, __func__, "iterator");
-    if (self == right) {
-        const bool result = Equal<char>(first, first);
-        Store(self, first, __func__, "iterator");
-        return result;
-    }
-    GuestLocale::InputIterator last = Load<GuestLocale::InputIterator>(right, __func__, "iterator");
-    const bool result = Equal<char>(first, last);
-    Store(self, first, __func__, "iterator");
-    Store(right, last, __func__, "iterator");
-    return result;
+    return CompareIterators<char>(self, right, __func__);
 }
 
 bool APS5_VABI _ZNKSt19istreambuf_iteratorIwSt11char_traitsIwEE5equalERKS2__nid_postfix(GuestLocale::InputIterator* self, GuestLocale::InputIterator* right) {
     if (self == nullptr || right == nullptr) throw std::invalid_argument(std::string(__func__) + ": null iterator");
-    GuestLocale::InputIterator first = Load<GuestLocale::InputIterator>(self, __func__, "iterator");
-    if (self == right) {
-        const bool result = Equal<std::uint16_t>(first, first);
-        Store(self, first, __func__, "iterator");
-        return result;
-    }
-    GuestLocale::InputIterator last = Load<GuestLocale::InputIterator>(right, __func__, "iterator");
-    const bool result = Equal<std::uint16_t>(first, last);
-    Store(self, first, __func__, "iterator");
-    Store(right, last, __func__, "iterator");
-    return result;
+    return CompareIterators<std::uint16_t>(self, right, __func__);
 }
 
 GuestLocale::InputIterator APS5_VABI _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE11do_get_timeES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(const GuestLocale::Facet* self, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, GuestTm* time) {

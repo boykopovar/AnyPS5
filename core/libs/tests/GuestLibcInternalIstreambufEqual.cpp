@@ -50,6 +50,23 @@ unsigned char* ReadOnlyPage() {
     return page;
 }
 
+unsigned char* ReadOnlyPageWith(const void* data, std::size_t bytes) {
+#ifdef _WIN32
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr, "read-only page allocation");
+    std::memcpy(page, data, bytes);
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0, "read-only page protection");
+#else
+    void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(mapped != MAP_FAILED, "read-only page mapping");
+    auto* page = static_cast<unsigned char*>(mapped);
+    std::memcpy(page, data, bytes);
+    Require(mprotect(page, 4096, PROT_READ) == 0, "read-only page protection");
+#endif
+    return page;
+}
+
 void UnmapPage(unsigned char* page) {
 #ifdef _WIN32
     Require(VirtualFree(page, 0, MEM_RELEASE) != 0, "read-only page release");
@@ -67,6 +84,7 @@ struct FakeStreambuf {
     std::size_t index = 0;
     int underflows = 0;
     int uflows = 0;
+    GuestLocale::InputIterator* leftToObserve = nullptr;
 
     void Setup(std::basic_string<TChar> text, bool buffered);
     GuestLocale::InputIterator Begin() {
@@ -87,6 +105,7 @@ template<typename TChar>
 int APS5_VABI FakeUnderflow(GuestLocale::Streambuf* self) {
     auto* stream = reinterpret_cast<FakeStreambuf<TChar>*>(self);
     ++stream->underflows;
+    if (stream->leftToObserve != nullptr && stream->leftToObserve->words[0] == 0) return -1;
     return stream->index < stream->storage.size() ? ElementValue(stream->storage[stream->index]) : -1;
 }
 
@@ -154,6 +173,32 @@ void CheckEqual(EqualFunction equal, const std::basic_string<TChar>& text) {
         Require(stream.underflows == 1 && stream.uflows == 0, "equal(&it, &it) peeks an unbuffered iterator once");
         Require(Got(iterator) && iterator.words[0] == reinterpret_cast<std::uint64_t>(&stream.buffer),
             "the iterator compared with itself keeps its peeked element");
+    }
+    {
+        FakeStreambuf<TChar> leftStream;
+        leftStream.Setup({}, false);
+        FakeStreambuf<TChar> rightStream;
+        rightStream.Setup(text, false);
+        GuestLocale::InputIterator left = leftStream.Begin();
+        rightStream.leftToObserve = &left;
+        GuestLocale::InputIterator right = rightStream.Begin();
+        Require(equal(&left, &right), "a right underflow callback sees the left iterator's cleared buffer");
+        Require(rightStream.underflows == 1 && left.words[0] == 0,
+            "the left peek clears the live iterator before the right callback");
+    }
+    {
+        FakeStreambuf<TChar> leftStream;
+        leftStream.Setup(text, true);
+        FakeStreambuf<TChar> rightStream;
+        rightStream.Setup(text, true);
+        GuestLocale::InputIterator left = leftStream.Begin();
+        GuestLocale::InputIterator right = rightStream.Begin();
+        Require(equal(&left, &left) && equal(&right, &right), "peek both iterators for the read-only case");
+        unsigned char* page = ReadOnlyPageWith(&right, sizeof(right));
+        auto* frozenRight = reinterpret_cast<GuestLocale::InputIterator*>(page);
+        Require(equal(&left, frozenRight), "a readable, cached iterator in a read-only page compares without writing it");
+        Require(std::memcmp(page, &right, sizeof(right)) == 0, "the cached read-only iterator is not written");
+        UnmapPage(page);
     }
     {
         FakeStreambuf<TChar> stream;
