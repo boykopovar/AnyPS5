@@ -27,16 +27,6 @@ bool Returns(const std::string& what, const std::function<int()>& call, int expe
     return false;
 }
 
-bool Throws(const std::string& what, const std::function<int()>& call) {
-    try {
-        call();
-    } catch (const std::runtime_error&) {
-        return true;
-    }
-    std::fprintf(stderr, "%s returned instead of throwing\n", what.c_str());
-    return false;
-}
-
 bool CheckEventOfAnotherFilter(const std::string& what, const KernelEvent& event) {
     std::int64_t data = Unwritten;
     bool passed = Returns("sceVideoOutGetEventId of " + what, [&] { return sceVideoOutGetEventId(&event); }, InvalidEvent);
@@ -110,6 +100,9 @@ int main() {
 
     data = Unwritten;
     passed = Returns("sceVideoOutGetEventId of a null event", [] { return sceVideoOutGetEventId(nullptr); }, InvalidAddress) && passed;
+    errno = 71;
+    passed = Returns("sceVideoOutGetEventId with an unreadable event pointer", [&] { return sceVideoOutGetEventId(reinterpret_cast<const KernelEvent*>(0x10)); }, InvalidAddress) && passed;
+    passed = (errno == 71) && passed;
     passed = Returns("sceVideoOutGetEventData of a null event", [&] { return sceVideoOutGetEventData(nullptr, &data); }, InvalidAddress) && passed;
     passed = Returns("sceVideoOutGetEventData with a null data pointer", [&] { return sceVideoOutGetEventData(&flip, nullptr); }, InvalidAddress) && passed;
     errno = 71;
@@ -122,7 +115,7 @@ int main() {
         std::fprintf(stderr, "sceVideoOutGetEventData of a null event wrote 0x%llx\n", static_cast<unsigned long long>(data));
         passed = false;
     }
-    passed = Throws("sceVideoOutGetEventCount of a null event", [] { return sceVideoOutGetEventCount(nullptr); }) && passed;
+    passed = Returns("sceVideoOutGetEventCount of a null event", [] { return sceVideoOutGetEventCount(nullptr); }, InvalidAddress) && passed;
     if (!passed) return 1;
     std::printf("guest VideoOut event getter tests passed\n");
     return 0;

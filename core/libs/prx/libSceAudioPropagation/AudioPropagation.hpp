@@ -13,6 +13,7 @@ namespace AudioPropagation {
 inline constexpr std::int32_t ErrorInvalidArgument = static_cast<std::int32_t>(0x8A700001);
 inline constexpr std::int32_t ErrorInvalidHandle = static_cast<std::int32_t>(0x8A700002);
 inline constexpr std::int32_t ErrorNullPointer = static_cast<std::int32_t>(0x8A700003);
+inline constexpr std::int32_t ErrorInvalidDescriptor = static_cast<std::int32_t>(0x8A700007);
 
 inline constexpr std::uint32_t MaterialId = 0x010107d1;
 inline constexpr std::size_t MaterialSize = 0x40;
@@ -27,6 +28,16 @@ inline constexpr std::uint32_t PortalParamsId = 0x010107d8;
 inline constexpr std::size_t PortalParamsSize = 0x60;
 inline constexpr std::uint32_t PathEntryId = 0x010107d9;
 inline constexpr std::size_t PathEntrySize = 0x28;
+
+inline constexpr std::uint32_t SystemRayCount = 0x40;
+inline constexpr std::uint32_t SourceRayCount = 6;
+
+struct Ray {
+    AudioPropagationStructDescriptor desc;
+    std::byte opaque[RaySize - sizeof(AudioPropagationStructDescriptor)];
+};
+
+static_assert(sizeof(Ray) == RaySize);
 
 inline constexpr std::uint32_t SystemOptionsId = 0x010107d5;
 inline constexpr std::size_t SystemOptionsSize = 56;
@@ -153,7 +164,7 @@ struct Attribute {
 
 struct PathPoint {
     AudioPropagationStructDescriptor desc;
-    AudioPropagationHandle room;
+    AudioPropagationHandle material;
     float gain;
     float position[3];
     std::byte opaque[8];
@@ -168,13 +179,26 @@ struct AudioPath {
 };
 
 static_assert(sizeof(PathPoint) == 48);
-static_assert(offsetof(PathPoint, room) == 16);
+static_assert(offsetof(PathPoint, material) == 16);
 static_assert(offsetof(PathPoint, gain) == 24);
 static_assert(offsetof(PathPoint, position) == 28);
 static_assert(sizeof(AudioPath) == 224);
 static_assert(offsetof(AudioPath, points) == 16);
 static_assert(offsetof(AudioPath, pointCount) == 208);
 static_assert(offsetof(AudioPath, flags) == 212);
+
+struct PathEntry {
+    AudioPropagationStructDescriptor desc;
+    AudioPropagationHandle path;
+    const AudioPath* data;
+    float gain;
+    std::uint32_t reserved;
+};
+
+static_assert(sizeof(PathEntry) == PathEntrySize);
+static_assert(offsetof(PathEntry, path) == 16);
+static_assert(offsetof(PathEntry, data) == 24);
+static_assert(offsetof(PathEntry, gain) == 32);
 
 struct RenderInfo {
     AudioPropagationStructDescriptor desc;
@@ -229,7 +253,10 @@ std::int32_t APS5_VABI sceAudioPropagationSourceCalculateAudioPaths(AudioPropaga
 std::int32_t APS5_VABI sceAudioPropagationSourceSetAudioPaths(AudioPropagationHandle source, const void* entries, std::uint32_t count);
 std::int32_t APS5_VABI sceAudioPropagationSourceSetAudioPath(AudioPropagationHandle path, const AudioPropagation::AudioPath* data, float gain);
 std::int32_t APS5_VABI sceAudioPropagationSourceRender(AudioPropagationHandle system, AudioPropagation::RenderInfo* infos, std::uint32_t count);
-int APS5_VABI sceAudioPropagationSourceQueryAudioPaths();
+std::int32_t APS5_VABI sceAudioPropagationSourceQueryAudioPaths(AudioPropagationHandle source, std::uint64_t* paths, std::size_t size);
+int APS5_VABI sceAudioPropagationMaterialQueryInfo();
+int APS5_VABI sceAudioPropagationAudioPathQueryInfo();
+int APS5_VABI sceAudioPropagationPortalQueryInfo();
 
 }
 

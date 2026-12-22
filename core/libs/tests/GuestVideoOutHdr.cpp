@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libSceVideoOut/include/Buffer.hpp"
 #include "prx/libSceVideoOut/include/Output.hpp"
 #include "prx/libSceVideoOut/include/Event.hpp"
 #include "prx/libSceVideoOut/include/VideoOut.hpp"
@@ -20,6 +21,7 @@
 #include <limits>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -204,8 +206,8 @@ void ValidateHdrModeEnumerationAndNegativePointers(int handle) {
     expectRuntimeError([&] { sceVideoOutColorSettingsSetGamma(&colorSettings, std::numeric_limits<float>::quiet_NaN()); }, "NaN gamma was accepted");
     expectRuntimeError([&] { sceVideoOutColorSettingsSetGamma(&colorSettings, std::numeric_limits<float>::infinity()); }, "inf gamma was accepted");
 
-    expectRuntimeError([] { sceVideoOutSetGlobalBlendSpace(0, 0, 0); }, "handle 0 was accepted in set global blend space");
-    expectRuntimeError([] { sceVideoOutSetGlobalBlendSpace(-1, 0, 0); }, "handle -1 was accepted in set global blend space");
+    Require(sceVideoOutSetGlobalBlendSpace(0, 0, 0) == static_cast<int>(0x8029000Bu), "handle 0 was accepted in set global blend space");
+    Require(sceVideoOutSetGlobalBlendSpace(-1, 0, 0) == static_cast<int>(0x8029000Bu), "handle -1 was accepted in set global blend space");
 }
 
 }
@@ -221,9 +223,24 @@ int main() {
         return 77;
     }
     Require(handle > 0, "sceVideoOutOpen failed");
+    std::array<std::byte, 80> fresh{};
+    Require(sceVideoOutGetOutputStatusWithVrr(handle, fresh.data()) == static_cast<int>(0x8029001Cu), "the output status with VRR of a handle without buffers is not refused");
+    std::vector<std::byte> allocation(16u * 1024u * 1024u);
+    const auto aligned = (reinterpret_cast<std::uintptr_t>(allocation.data()) + 65535u) & ~static_cast<std::uintptr_t>(65535u);
+    VideoOutBuffers buffers{reinterpret_cast<void*>(aligned), nullptr, {nullptr, nullptr}};
+    VideoOutBufferAttribute2 attribute{};
+    attribute.width = 1920;
+    attribute.height = 1080;
+    attribute.pixel_format = 0x8000000022000000ull;
+    Require(sceVideoOutRegisterBuffers2(handle, 0, 0, &buffers, 1, &attribute, 0, nullptr) == 0, "the buffer registration failed");
     AgcDriverSetHostDisplayHdr_nid_postfix({});
     AgcDriverSetSurfaceHdr10_nid_postfix(false);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    VideoOutOutputStatus outputStatus{};
+    Require(sceVideoOutGetOutputStatus(handle, &outputStatus) == 0, "sceVideoOutGetOutputStatus failed");
+    const std::uint32_t expectedWidth = outputStatus.resolution == 2 ? 3840 : 1920;
+    const std::uint32_t expectedHeight = outputStatus.resolution == 2 ? 2160 : 1080;
 
     auto status = Status(handle);
     Require(status.dynamicRange == 1 && status.flags == 0, "an SDR host reports HDR output");
@@ -283,7 +300,7 @@ int main() {
     Require(ToneMap().max_tone_map_luminance == 1000.0f && Status(handle).dynamicRange == 2, "the undescribed display luminance is not reported");
     VideoOutResolutionStatus hdrResolution{};
     Require(sceVideoOutGetResolutionStatus(handle, &hdrResolution) == 0, "sceVideoOutGetResolutionStatus failed in HDR mode");
-    Require(hdrResolution.fullWidth == 1920 && hdrResolution.fullHeight == 1080, "resolution dimensions changed in HDR mode");
+    Require(hdrResolution.fullWidth == expectedWidth && hdrResolution.fullHeight == expectedHeight, "resolution dimensions changed in HDR mode");
     Require(hdrResolution.refreshRate == 3, "resolution refresh rate changed in HDR mode");
 
     ValidateHdrModeEnumerationAndNegativePointers(handle);
