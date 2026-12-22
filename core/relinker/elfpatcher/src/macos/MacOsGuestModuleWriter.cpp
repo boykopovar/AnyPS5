@@ -40,7 +40,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteMacOs(const Relinker::GuestIma
             const auto type = static_cast<std::uint32_t>(info);
             const auto symbolIndex = info >> 32;
             const auto& symbol = guest.Symbols.at(symbolIndex);
-            const bool ownTls = symbolIndex == 0 || (symbol.Section == 0 && symbol.Name.empty() && symbol.Info == 6);
+            const bool ownTls = symbolIndex == 0 || Relinker::OwnTlsSymbol(symbol);
             const bool imported = symbolIndex != 0 && symbol.Section == 0 && !ownTls;
             const bool tlsSymbol = (symbol.Info & 15) == 6;
             const auto rva = image.GetRva(target, 8);
@@ -74,7 +74,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteMacOs(const Relinker::GuestIma
                     input.Rebases.push_back(rva);
                 } else {
                     image.WritePointer(target, 0);
-                    const auto name = guest.UsePlatformTlsResolver && symbol.Name == "vNe1w4diLCs" ? std::string("Aps5GuestTlsGetAddr_nid_no_patch") : DynamicName(guest, symbolIndex);
+                    const auto name = guest.PlatformTlsResolverImports.contains(symbolIndex) ? std::string("Aps5GuestTlsGetAddr_nid_no_patch") : DynamicName(guest, symbolIndex);
                     input.Binds.push_back({"_" + name, rva, static_cast<std::int64_t>(addend), (symbol.Info >> 4) == 2});
                 }
             } else throw Domain::RelinkerException("Unsupported macOS guest relocation " + std::to_string(type), target);

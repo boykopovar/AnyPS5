@@ -55,7 +55,7 @@ ShaderRecompiler::ShaderVertexStageInfo DecodeOrderedVertexStageInfo(std::span<c
     for (const auto& read : reads) ranges.emplace_back(read.address, read.address + read.size);
     if (!queue.WrittenSince(watch, ranges)) return info;
     queue.NoteDecodeDrain();
-    queue.Drain(DrawPipeline::DrainReason::Capture);
+    queue.Drain(DrawPipeline::DrainReason::Capture, 0x100, "decode_reads");
     return decode();
 }
 
@@ -97,7 +97,7 @@ std::vector<std::pair<std::size_t, std::size_t>> UserDataWords(const std::vector
     if (location == 0x280u) return words;
     for (std::size_t i = 0; i < programs.size(); ++i) {
         if (roles[i] == Role::Fragment || roles[i] == Role::GeometryBack || location < programs[i].userDataBase) continue;
-        const auto word = location - programs[i].userDataBase + (8u - programs[i].firstUserSgpr);
+        const auto word = location - programs[i].userDataBase + programs[i].hiddenUserWords;
         if (word < programs[i].userData.size()) words.emplace_back(i, static_cast<std::size_t>(word));
     }
     return words;
@@ -219,6 +219,7 @@ std::shared_ptr<DrawDecode> Driver::decodeDraw(const QueueState& queue, const Su
         return value != nullptr && std::string_view(value) == "1";
     }();
     Graphics::ApplyReadOnlyDepthBoundsComparison(product->state, product->pixel, readOnlyDepthBoundsCompare);
+    Graphics::ApplyNativeRasterDepthClamp(context, queue.context, product->state, product->pixel);
     product->pixel.targetExportPacking = Graphics::ExportPackings(product->state);
     product->pixel.dualSourceBlend = product->state.dualSourceBlend;
     product->pixel.reversedBlend = product->state.reversedBlend;

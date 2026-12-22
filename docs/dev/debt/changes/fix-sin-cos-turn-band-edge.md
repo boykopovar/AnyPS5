@@ -1,0 +1,5 @@
+# shader
+
+## change [v_rcp, v_rsq, v_sqrt, v_log, v_exp, v_sin and v_cos]
+
+- [v_rcp, v_rsq, v_sqrt, v_log, v_exp, v_sin and v_cos](../../../core/shader/recompiler/Translation/src/FloatInstructions.cpp) (f32 and f16) use the host driver for finite results, not the console's, so low bits differ; PS5 (`gfx1013`) is unmeasured. On RADV (`gfx1036`, all f16 and 32,832 f32 inputs) only `v_exp_f16` (`0x11c5`, 1 ULP) misses hardware outside sin/cos; NVIDIA (`615.71.09`) stays within 2 ULP except `v_log_f32` near 1.0 (separate entry). [v_sin and v_cos](../../../core/shader/recompiler/SpirvBackend/src/SpirvAlu/SpirvAluEmitterMath.cpp) stay within 13 ULP of hardware (`gfx1035`, 243,092 inputs) via a Taylor fallback, up to 14 ULP near non-zero integers, 15 ULP beyond ±256 cycles and 6 ULP in the `2^-12` half- and quarter-turn bands (PS4 and RDNA2 are within 7 ULP of linear there); below `1.5 × 2^-12` (`0x39c00000`), `v_sin_f32` matches `x × 0x40c90fd5` on `gfx1010`, `gfx1036` and PS4 Pro (GCN). Without `DenormPreserve 32`, denormal f32 inputs flush.

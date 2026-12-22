@@ -1,4 +1,4 @@
-[English](../../README.md) | [Português (Brasil)](README.pt-BR.md) | [Español](README.es.md) | [Català](README.ca.md) | [Italiano](README.it.md) | [简体中文](README.zh-CN.md) | [Русский](README.ru.md) | [Bahasa Indonesia](README.id.md) | [Polski](README.pl.md) | [日本語](README.ja.md) | **العربية** | [Ελληνικά](README.el.md) | [Türkçe](README.tr.md) | [עברית](README.he.md) | [Deutsch](README.de.md)
+[English](../../README.md) | [Português (Brasil)](README.pt-BR.md) | [Español](README.es.md) | [Català](README.ca.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [简体中文](README.zh-CN.md) | [Русский](README.ru.md) | [Bahasa Indonesia](README.id.md) | [Polski](README.pl.md) | [日本語](README.ja.md) | [தமிழ்](README.ta.md) | **العربية** | [Ελληνικά](README.el.md) | [Türkçe](README.tr.md) | [עברית](README.he.md) | [Deutsch](README.de.md) | [Română](README.ro.md)
 
 # نبذة
 
@@ -7,8 +7,6 @@
 بناء relinker فقط يعمل على macOS، بما في ذلك Apple silicon.
 
 [**محوّل الويب**](https://boykopovar.github.io/AnyPS5/) - تبقى الملفات على جهازك.
-
-![anyps5_collage1](https://github.com/user-attachments/assets/ed2f0b2d-33d3-46d7-ab88-767ca872fc99)
 
 يتضمن [relinker](../../core/relinker) يحوّل الملف التنفيذي إلى الصيغة الأصلية للنظام الهدف، وتطبيقات لمكتبات [system prx](../../core/libs/prx) المناسبة للربط الديناميكي. لا محاكاة ولا عملية runtime منفصلة.
 

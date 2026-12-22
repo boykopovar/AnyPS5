@@ -1,4 +1,4 @@
-[English](../../README.md) | [Português (Brasil)](README.pt-BR.md) | [Español](README.es.md) | [Català](README.ca.md) | [Italiano](README.it.md) | [简体中文](README.zh-CN.md) | [Русский](README.ru.md) | [Bahasa Indonesia](README.id.md) | [Polski](README.pl.md) | [日本語](README.ja.md) | [العربية](README.ar.md) | [Ελληνικά](README.el.md) | **Türkçe** | [עברית](README.he.md) | [Deutsch](README.de.md)
+[English](../../README.md) | [Português (Brasil)](README.pt-BR.md) | [Español](README.es.md) | [Català](README.ca.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [简体中文](README.zh-CN.md) | [Русский](README.ru.md) | [Bahasa Indonesia](README.id.md) | [Polski](README.pl.md) | [日本語](README.ja.md) | [தமிழ்](README.ta.md) | [العربية](README.ar.md) | [Ελληνικά](README.el.md) | **Türkçe** | [עברית](README.he.md) | [Deutsch](README.de.md) | [Română](README.ro.md)
 
 # Hakkında
 
@@ -8,11 +8,9 @@ Yalnızca relinker'dan oluşan derleme macOS'ta da çalışır, Apple silicon da
 
 [**Web dönüştürücü**](https://boykopovar.github.io/AnyPS5/) - dosyalar cihazınızda kalır.
 
-![anyps5_collage1](https://github.com/user-attachments/assets/ed2f0b2d-33d3-46d7-ab88-767ca872fc99)
-
 Projede, çalıştırılabilir dosyayı hedef sistemin kendi formatına dönüştüren bir [relinker](../../core/relinker) ve [sistem prx kütüphanelerinin](../../core/libs/prx) dinamik bağlamaya uygun implementasyonları bulunur. Emülasyon ya da ayrı bir çalışma zamanı süreci kullanılmaz.
 
-[**Discord**](https://discord.gg/x9naWVzC6A), [Kullanım](USAGE.md), [Derleme talimatları](../dev/BUILD.md), [Mimari](../dev/ARCHITECTURE.md), [Projenin teknik borcu](../dev/TechnicalDebt.md), [kod stili kuralları](../dev/CONVENTIONS.md), [katkıda bulunma](../../CONTRIBUTING.md)
+[**Discord**](https://discord.gg/x9naWVzC6A), [Kullanım](USAGE.tr.md), [Derleme talimatları](../dev/BUILD.md), [Mimari](../dev/ARCHITECTURE.md), [Projenin teknik borcu](../dev/TechnicalDebt.md), [kod stili kuralları](../dev/CONVENTIONS.md), [katkıda bulunma](../../CONTRIBUTING.md)
 
 ## Durum
 
@@ -34,7 +32,7 @@ Oyunların tek tek durumu ve test raporları [Game bring-up](https://github.com/
 
 ## Kontrol eşleme
 
-SDL eşlemesi bulunan oyun kontrolcüleri, analog çubuklar ve tetik tuşları dahil, desteklenir. Klavye ve fare kontrolleri `anyps5-input.ini` dosyasıyla yapılandırılabilir. Desteklenen cihazlar ve yapılandırma formatı için [kontrol eşleme](INPUT_MAPPING.md) sayfasına bakın.
+SDL eşlemesi bulunan oyun kontrolcüleri, analog çubuklar ve tetik tuşları dahil, desteklenir. Klavye ve fare kontrolleri `anyps5-input.ini` dosyasıyla yapılandırılabilir. Desteklenen cihazlar ve yapılandırma formatı için [kontrol eşleme](INPUT_MAPPING.tr.md) sayfasına bakın.
 
 ## Yasal Uyarı
 

@@ -1,4 +1,14 @@
 #include "prx/libc/include/Api.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -146,8 +156,8 @@ void CheckTypeInfo() {
     const void* objectVtable[] {nullptr, &guestType, nullptr};
     struct GuestObject { const void* const* vtable; std::int64_t sharedOwners; } object {objectVtable + 2, 0};
 
-    const auto upcastCodecvt = reinterpret_cast<Upcast>(codecvtRecord.vtable[5]);
-    const auto upcastGuest = reinterpret_cast<Upcast>(guestType.vtable[5]);
+    const auto upcastCodecvt = reinterpret_cast<Upcast>(const_cast<void*>(codecvtRecord.vtable[5]));
+    const auto upcastGuest = reinterpret_cast<Upcast>(const_cast<void*>(guestType.vtable[5]));
     for (const auto* target : {static_cast<const ClassTypeInfo*>(facetType), codecvtBase.__base_type, facet->__base_type}) {
         void* adjusted = &object;
         Require(upcastCodecvt(codecvtType, target, &adjusted) && adjusted == &object);
@@ -162,6 +172,101 @@ void CheckTypeInfo() {
     Require(__dynamic_cast_nid_postfix(&object, facetClass, static_cast<const ClassTypeInfo*>(guest), -1) == &object);
     Require(__dynamic_cast_nid_postfix(&object, facetClass, codecvtBase.__base_type, -1) == &object);
     Require(__dynamic_cast_nid_postfix(&object, facetClass, unrelated, -1) == nullptr);
+}
+
+struct GuardedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 4096;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+        void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+#endif
+        const GuestLocale::LibcxxLocaleId unsetId{0, 0};
+        const GuestLocale::LibcxxLocaleId completeId{~std::uint64_t{0}, 42};
+        const GuestLocale::LibcxxLocaleId corruptId{5, 7};
+        const GuestLocale::LibcxxFacet readOnlyFacet{&countingVtable, -1};
+        std::memcpy(base + pageSize, &unsetId, sizeof(unsetId));
+        std::memcpy(base + pageSize + 64, &completeId, sizeof(completeId));
+        std::memcpy(base + pageSize + 128, &corruptId, sizeof(corruptId));
+        std::memcpy(base + pageSize + 192, &readOnlyFacet, sizeof(readOnlyFacet));
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(base + pageSize, pageSize, PAGE_READONLY, &oldProtect) != 0);
+        Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+        Require(mprotect(base + pageSize, pageSize, PROT_READ) == 0);
+        Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 3);
+#endif
+    }
+
+    unsigned char* ReadOnly() const { return base + pageSize; }
+    unsigned char* Guard() const { return base + pageSize * 2; }
+};
+
+void CheckGuardedPointers() {
+    GuardedPages pages;
+    const int savedDeleteCalls = deleteCalls;
+    auto* guardFacet = reinterpret_cast<GuestLocale::LibcxxFacet*>(pages.Guard());
+    auto* readOnlyFacet = reinterpret_cast<GuestLocale::LibcxxFacet*>(pages.ReadOnly() + 192);
+    auto* guardId = reinterpret_cast<GuestLocale::LibcxxLocaleId*>(pages.Guard());
+    auto* readOnlyUnsetId = reinterpret_cast<GuestLocale::LibcxxLocaleId*>(pages.ReadOnly());
+    auto* readOnlyCompleteId = reinterpret_cast<GuestLocale::LibcxxLocaleId*>(pages.ReadOnly() + 64);
+    auto* readOnlyCorruptId = reinterpret_cast<GuestLocale::LibcxxLocaleId*>(pages.ReadOnly() + 128);
+
+    errno = EAGAIN;
+    RequireInvalid([&] { _ZNSt3__16locale5facet16__on_zero_sharedEv_nid_postfix(guardFacet); });
+    Require(errno == EAGAIN);
+    RequireInvalid([&] { _ZNSt3__16locale5facet16__on_zero_sharedEv_nid_postfix(readOnlyFacet); });
+    Require(errno == EAGAIN);
+
+    RequireInvalid([&] { _ZNSt3__16locale5facetD2Ev_nid_postfix(guardFacet); });
+    Require(errno == EAGAIN);
+    _ZNSt3__16locale5facetD2Ev_nid_postfix(readOnlyFacet);
+    Require(errno == EAGAIN);
+
+    GuestLocale::LibcxxFacet badVtableFacet{reinterpret_cast<const GuestLocale::LibcxxFacetVtable*>(pages.Guard()), -1};
+    RequireInvalid([&] { _ZNSt3__16locale5facet16__on_zero_sharedEv_nid_postfix(&badVtableFacet); });
+    Require(errno == EAGAIN);
+
+    const GuestLocale::LibcxxFacetVtable nonExecVtable{
+        FailFacetCall,
+        reinterpret_cast<void (APS5_VABI*)(GuestLocale::LibcxxFacet*)>(pages.ReadOnly()),
+        FailFacetCall,
+    };
+    GuestLocale::LibcxxFacet nonExecFacet{&nonExecVtable, -1};
+    RequireInvalid([&] { _ZNSt3__16locale5facet16__on_zero_sharedEv_nid_postfix(&nonExecFacet); });
+    Require(errno == EAGAIN && deleteCalls == savedDeleteCalls);
+
+    RequireInvalid([&] { _ZNSt3__16locale2id5__getEv_nid_postfix(guardId); });
+    Require(errno == EAGAIN);
+    RequireInvalid([&] { _ZNSt3__16locale2id5__getEv_nid_postfix(readOnlyUnsetId); });
+    Require(errno == EAGAIN);
+    RequireInvalid([&] { _ZNSt3__16locale2id5__getEv_nid_postfix(readOnlyCorruptId); });
+    Require(errno == EAGAIN);
+    Require(_ZNSt3__16locale2id5__getEv_nid_postfix(readOnlyCompleteId) == 41 && errno == EAGAIN);
+
+    GuestLocale::LibcxxLocaleId fresh{};
+    Require(_ZNSt3__16locale2id5__getEv_nid_postfix(&fresh) == 11 && errno == EAGAIN);
 }
 
 }
@@ -212,5 +317,6 @@ int main() {
 
     CheckLocaleIds();
     CheckFacetLifetime();
+    CheckGuardedPointers();
     CheckTypeInfo();
 }
