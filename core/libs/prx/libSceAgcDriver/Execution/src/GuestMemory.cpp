@@ -319,6 +319,7 @@ constexpr std::size_t ForgetSlotCount = 65536;
 constexpr std::uint64_t ForgetBlockBytes = 65536;
 std::array<std::atomic<std::uint64_t>, ForgetSlotCount> forgetSlots{};
 std::atomic<std::uint64_t> wideForget{0};
+std::atomic<bool> forgetTracked{false};
 
 void raiseForgetSlot(std::atomic<std::uint64_t>& slot, std::uint64_t serial) {
     auto current = slot.load(std::memory_order_relaxed);
@@ -979,7 +980,10 @@ void PageStates::initialize() {
         const auto overlaps = [&](const PageSpan& other) { return other.size != 0 && window.base < other.base + other.size && other.base < window.base + window.size; };
         if (overlaps(arena) || overlaps(image)) window = {};
         const bool windowCached = window.allocate(true);
-        if (arenaCached || imageCached || windowCached || WriteIndexEnabled()) GuestAllocations::GuestAllocationsSetInvalidator_nid_postfix(&ForgetPages);
+        if (arenaCached || imageCached || windowCached || WriteIndexEnabled()) {
+            GuestAllocations::GuestAllocationsSetInvalidator_nid_postfix(&ForgetPages);
+            forgetTracked.store(true, std::memory_order_release);
+        }
         if (arenaCached || imageCached || windowCached) GuestArena::GuestArenaSetAccessObserver_nid_postfix(&ForgetInaccessiblePages);
     });
     ready.store(true, std::memory_order_release);
@@ -1365,6 +1369,11 @@ bool PageStateCachedForTest(std::uintptr_t address, std::size_t bytes) {
 
 std::uint64_t ForgetSerial() {
     return forgetSerial.load(std::memory_order_acquire);
+}
+
+bool ForgetTracked() {
+    Pages().initialize();
+    return forgetTracked.load(std::memory_order_acquire);
 }
 
 std::uint64_t ForgetStamp(std::uint64_t address, std::size_t bytes) {
