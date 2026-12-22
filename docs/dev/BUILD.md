@@ -308,9 +308,31 @@ The AGC driver's hot paths (the queue worker, the draw finisher and the draw com
 
 `-DCMAKE_CXX_FLAGS="-march=x86-64-v3"` adds a further small gain on CPUs that have AVX2; such a build does not run on older CPUs. libc keeps `-ffp-contract=off` either way.
 
+## Save transaction restart check
+
+When changing save preparation, commit or unmount, run this check from the repository root with a full Linux build configured with `BUILD_TESTING=ON`:
+
+```sh
+cmake --build build --target guest_savedata_backup_recovery_tests
+build/tests/guest_savedata_backup_recovery_tests transactions
+```
+
+Each case writes two temporary saves and reopens them in a fresh process. The output shows which version survived in each slot. For example, `commit-a: first-0 old-1` means that committing A left B unchanged and invalidating both mounts discarded later writes. The check also covers a shared resource, committing B, and skipping commit with both ordinary and invalidating unmounts. It checks the current mode-zero transaction rules. CTest runs it as `guest_savedata_backup_recovery_transactions`.
+
 ## HTTP locale tests
 
 The Linux HTTP URI locale regression needs an ISO-8859-1 locale. With tests enabled, CMake uses host `localedef` and installed locale sources (`locales` on Debian/Ubuntu; `glibc-locale-source` on Fedora) to generate a private `en_US.ISO8859-1` under the HTTP build directory. This runs from the checked-out PR tree, including when CI dispatches the workflow from `main`, and changes no system locales. `-DANYPS5_HTTP_TEST_LOCALE_DIR=<directory>` overrides generation. Only `guest_http_uri_locale` receives the private directory through `LOCPATH`. If `localedef` or its source data is unavailable, configuration reports it and leaves the test to probe installed locales. Without an effective Latin-1 locale the test explicitly skips; the CI skip audit rejects that loss of coverage. Windows requires `.1252`.
+
+## FIOS overlay reads
+
+When changing overlay selection, run this optional check from the repository root with a full Linux build configured with `BUILD_TESTING=ON`:
+
+```sh
+cmake --build build --target guest_fios2_tests
+build/tests/guest_fios2_tests --overlay-reads
+```
+
+The check registers two conditional overlays in both orders. Adding and removing a file in the higher-priority source should change the resolved path and the bytes read through FIOS. A direct kernel read should keep returning the original file. The check prints `guest_fios2 overlay reads ok` on success and removes its temporary directory. It runs outside the default CTest suite.
 
 ## ThreadSanitizer
 
@@ -523,6 +545,8 @@ On Windows and Linux, set `APS5_FRAME_CAPTURE` to a directory to record a few fr
 
 `agc_frame_replay` refuses a capture whose `calls.bin` is calls format 1 before it restores any memory: that format does not record whether GPU writes had landed before each memory delta was read, so record such a capture again. A delta first flushes the driver's writes to the pages it restores.
 
+Run the replay with `ANYPS5_SHADER_CACHE_DIR` set to the title's shader cache directory, written by a build with the same shader cache key, so it loads the title's `vk-pipelines-*.bin`. Driver caches can still differ: NVIDIA keeps its own pipeline cache per executable, so a pipeline the title took from that cache can be compiled from scratch by the first replay, which takes minutes for shaders of millions of SPIR-V words (327 s for 1.8 million words on one capture). While a memory delta waits for the driver to settle, or a call waits for the captured in-flight depth, the replay prints every 10 s what the driver is busy with: the queues still running, the compute pipelines being built with their SPIR-V size, program address, origin and elapsed time (a pipeline rebuilt from the pipeline journal is named without them), the other conditions that keep it from settling, and the waits its queues are parked on.
+
 ```sh
 cmake --build build --target agc_frame_replay
 build/core/libs/prx/libSceAgcDriver/agc_frame_replay capture
@@ -608,7 +632,8 @@ Every drain of queue 0's pipelined draws that has to wait for queued items is a 
   - `split_table_call`: a dispatch that calls through a table reads the table and runs after the queued items.
   - `item_refused`: the capture of a dispatch that missed the dispatch cache was refused while items were queued; the dispatch is captured again after them.
   - `writes_unbounded` and `no_recipe`.
-  - `not_plain`, `item_not_plain`, `item_reads_queued` and `item_writes_unbounded`: a dispatch that `APS5_PIPELINE_DISPATCH_MISSES` would have queued.
+  - `not_plain`: a cache hit that is an HTILE clear or mask, a key fill or a depth plane clear, whose fix-up the commit item does not run.
+  - `item_not_plain`, `item_reads_queued` and `item_writes_unbounded`: a dispatch that `APS5_PIPELINE_DISPATCH_MISSES` would have queued.
 - `packet`, elsewhere: `group_ahead` (group capture ahead of the packet), `metadata_pass`, `depth_render_control`, `indirect_buffer_written` and `indirect_buffer_changed`.
 - `flush`: `record`, `capped` or `submit`. `labels`: `draw_capture`.
 - `capture`: `variant_runs`, `decode_reads`, `fill_inputs`, `known_value_verify`, `unknown_write` and `shader_code`.
