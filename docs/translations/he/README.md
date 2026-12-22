@@ -4,13 +4,13 @@
 
 כלי להמרה אוטומטית של קובצי הרצה ל-Linux ול-Windows.
 
-בניית ה-relinker בלבד רצה על macOS, כולל Apple silicon.
-
 [**ממיר הרשת**](https://boykopovar.github.io/AnyPS5/) - הקבצים נשארים במכשיר שלך.
 
 כולל [relinker](../../../core/relinker) שממיר את קובץ ההרצה לפורמט המקורי של מערכת היעד, ומימושים של [ספריות ה-prx של המערכת](../../../core/libs/prx) המתאימים לקישור דינמי. אין אמולציה ואין תהליך runtime נפרד.
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [שימוש](../../user/USAGE.md), [הוראות בנייה](../../dev/BUILD.md), [ארכיטקטורה](../../dev/ARCHITECTURE.md), [החוב הטכני של הפרויקט](../../dev/TechnicalDebt.md), [מוסכמות סגנון הקוד](../../dev/CONVENTIONS.md), [תרומה לפרויקט](../../../CONTRIBUTING.md)
+
+[**כיווני פיתוח**](../../dev/ProjectDirection.md) - [שילוב AnyKyty](https://github.com/boykopovar/AnyPS5/discussions/32077), בדיקות
 
 ## מצב
 
@@ -26,9 +26,23 @@
 
 [מהדר ה-shaders מחדש](../../../core/shader/recompiler/Recompiler.cpp) מפיק SPIR-V בהצלחה (מאומת באמצעות [Spirv-Tools](../../../3rdparty/SPIRV-Tools) בבנייה עם `ANYPS5_ENABLE_SPIRV_TOOLS`).
 
+בניית ה-relinker בלבד רצה על macOS, כולל Apple silicon.
+
 ## תאימות
 
-מצב כל משחק ודוחות הבדיקה נמצאים בדיונים של [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), שרשור אחד לכל כותר.
+מצב כל משחק ודוחות הבדיקה נמצאים בדיונים של [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), שרשור אחד לכל כותר. ראו גם [anyps5.gg](https://anyps5.gg).
+
+## AnyPS5 Diagnostics
+
+אפשר לנתח דוחות הרצה ונתוני ביצועים מקומית באמצעות Python 3.10 ומעלה. הריצו את הפקודה מתיקיית השורש של המאגר כדי לבדוק את הדוח המצורף בלי לבנות את AnyPS5 או להפעיל משחק.
+
+```sh
+python tools/diagnostics.py summary docs/run-report-fixtures/stop-missing-function.json --json
+```
+
+בדוגמה התהליך הופסק באופן חריג לפני הפריים הראשון. לתצוגה גרפית הריצו `python tools/diagnostics.py gui` ובחרו **Open file**. רק הממשק הגרפי דורש Tkinter ומסך.
+
+[מדריך אבחון, דוגמאות לאוטומציה והוראות להקלטת נתוני ביצועים](../../dev/TRACING.md#anyps5-diagnostics)
 
 ## מיפוי קלט
 

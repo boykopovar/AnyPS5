@@ -4,13 +4,13 @@
 
 Çalıştırılabilir dosyaları Linux ve Windows'a otomatik olarak taşıyan bir araç.
 
-Yalnızca relinker'dan oluşan derleme macOS'ta da çalışır, Apple silicon dahil.
-
 [**Web dönüştürücü**](https://boykopovar.github.io/AnyPS5/) - dosyalar cihazınızda kalır.
 
 Projede, çalıştırılabilir dosyayı hedef sistemin kendi formatına dönüştüren bir [relinker](../../../core/relinker) ve [sistem prx kütüphanelerinin](../../../core/libs/prx) dinamik bağlamaya uygun implementasyonları bulunur. Emülasyon ya da ayrı bir çalışma zamanı süreci kullanılmaz.
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Kullanım](USAGE.md), [Derleme talimatları](../../dev/BUILD.md), [Mimari](../../dev/ARCHITECTURE.md), [Projenin teknik borcu](../../dev/TechnicalDebt.md), [kod stili kuralları](../../dev/CONVENTIONS.md), [katkıda bulunma](../../../CONTRIBUTING.md)
+
+[**Projenin öncelikleri**](../../dev/ProjectDirection.md) - [AnyKyty entegrasyonu](https://github.com/boykopovar/AnyPS5/discussions/32077), testler
 
 ## Durum
 
@@ -26,9 +26,23 @@ Desteklenmeyen ya da beklenmeyen bir durumda C++ istisnası (genellikle `std::ru
 
 [Shader recompiler](../../../core/shader/recompiler/Recompiler.cpp) başarıyla SPIR-V üretir (`ANYPS5_ENABLE_SPIRV_TOOLS` ile derlendiğinde [Spirv-Tools](../../../3rdparty/SPIRV-Tools) ile doğrulanır).
 
+Yalnızca relinker'dan oluşan derleme macOS'ta da çalışır, Apple silicon dahil.
+
 ## Uyumluluk
 
-Oyunların tek tek durumu ve test raporları [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up) tartışmalarında yer alır; her oyun için ayrı bir konu açılır.
+Oyunların tek tek durumu ve test raporları [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up) tartışmalarında yer alır; her oyun için ayrı bir konu açılır. Ayrıca bkz. [anyps5.gg](https://anyps5.gg).
+
+## AnyPS5 Diagnostics
+
+Çalıştırma raporlarını ve performans izlerini yerel olarak incelemek için Python 3.10 veya üstünü kullanın. AnyPS5’i derlemeden veya oyun başlatmadan örnek raporu depo kökünde inceleyebilirsiniz.
+
+```sh
+python tools/diagnostics.py summary docs/run-report-fixtures/stop-missing-function.json --json
+```
+
+Örnekte işlem ilk kareden önce sonlanır. Görsel inceleme için `python tools/diagnostics.py gui` komutunu çalıştırıp **Open file** seçeneğini seçin. Yalnızca grafik arayüzü Tkinter ve ekran gerektirir.
+
+[Örnek inceleme, otomasyon ve iz kaydı](../../dev/TRACING.md#anyps5-diagnostics)
 
 ## Kontrol eşleme
 

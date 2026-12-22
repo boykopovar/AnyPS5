@@ -4,13 +4,13 @@
 
 Инструмент для автоматического портирования исполняемых файлов на Linux и Windows.
 
-Сборка только relinker работает на macOS, включая Apple silicon.
-
 [**Веб-конвертер**](https://boykopovar.github.io/AnyPS5/) - файлы остаются на вашем устройстве.
 
 Включает [relinker](../../../core/relinker), который преобразует исполняемый файл в нативный формат целевой системы, и реализации [системных prx-библиотек](../../../core/libs/prx), подходящие для динамической линковки. Без эмуляции и отдельного процесса среды выполнения.
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Использование](../../user/USAGE.md), [Инструкции по сборке](../../dev/BUILD.md), [Архитектура](../../dev/ARCHITECTURE.md), [Технический долг проекта](../../dev/TechnicalDebt.md), [соглашения о стиле кода](../../dev/CONVENTIONS.md), [участие в разработке](../../../CONTRIBUTING.md)
+
+[**Направления развития**](../../dev/ProjectDirection.md) - [Интеграция AnyKyty](https://github.com/boykopovar/AnyPS5/discussions/32077), тестирование
 
 ## Статус
 
@@ -26,9 +26,23 @@
 
 [Рекомпилятор шейдеров](../../../core/shader/recompiler/Recompiler.cpp) успешно генерирует SPIR-V (проверяется через [Spirv-Tools](../../../3rdparty/SPIRV-Tools) при сборке с `ANYPS5_ENABLE_SPIRV_TOOLS`).
 
+Сборка только relinker работает на macOS, включая Apple silicon.
+
 ## Совместимость
 
-Статус каждой игры и отчёты о тестировании находятся в обсуждениях [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), по одной теме на игру.
+Статус каждой игры и отчёты о тестировании находятся в обсуждениях [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), по одной теме на игру. См. также [anyps5.gg](https://anyps5.gg).
+
+## AnyPS5 Diagnostics
+
+Для локального анализа отчётов о запуске и трассировок производительности нужен Python 3.10 или новее. Выполните команду в корне репозитория. Собирать AnyPS5 и запускать игру не нужно.
+
+```sh
+python tools/diagnostics.py summary docs/run-report-fixtures/stop-missing-function.json --json
+```
+
+В примере процесс аварийно завершился до первого кадра. Для просмотра запустите `python tools/diagnostics.py gui` и выберите **Open file**. Только графическому интерфейсу нужны Tkinter и дисплей.
+
+[Запись трассировок, разбор примера и автоматизация](../../dev/TRACING.md#anyps5-diagnostics)
 
 ## Назначение управления
 

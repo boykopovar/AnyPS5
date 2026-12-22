@@ -4,13 +4,13 @@
 
 将可执行文件自动移植到 Linux 和 Windows 的工具。
 
-仅 relinker 的构建可在 macOS 上运行，包括 Apple silicon。
-
 [**网页转换器**](https://boykopovar.github.io/AnyPS5/) - 文件保留在你的设备上。
 
 包含一个 [relinker](../../../core/relinker)，可将可执行文件转换为目标系统的原生格式，以及适用于动态链接的[系统 prx 库](../../../core/libs/prx)实现。无需模拟，也没有独立的运行时进程。
 
 [**Discord**](https://discord.gg/x9naWVzC6A)、[使用说明](../../user/USAGE.md)、[构建说明](../../dev/BUILD.md)、[架构](../../dev/ARCHITECTURE.md)、[项目技术债务](../../dev/TechnicalDebt.md)、[代码风格约定](../../dev/CONVENTIONS.md)、[贡献指南](../../../CONTRIBUTING.md)
+
+[**项目发展方向**](../../dev/ProjectDirection.md) - [集成 AnyKyty](https://github.com/boykopovar/AnyPS5/discussions/32077), 测试
 
 ## 状态
 
@@ -26,9 +26,23 @@
 
 [着色器重编译器](../../../core/shader/recompiler/Recompiler.cpp)可成功生成 SPIR-V（使用 `ANYPS5_ENABLE_SPIRV_TOOLS` 构建时通过 [Spirv-Tools](../../../3rdparty/SPIRV-Tools) 验证）。
 
+仅 relinker 的构建可在 macOS 上运行，包括 Apple silicon。
+
 ## 兼容性
 
-每个游戏的状态和测试报告都在 [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up) 讨论区，每个游戏一个帖子。
+每个游戏的状态和测试报告都在 [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up) 讨论区，每个游戏一个帖子。 另见 [anyps5.gg](https://anyps5.gg).
+
+## AnyPS5 Diagnostics
+
+使用 Python 3.10 或更高版本在本地分析运行报告和性能跟踪数据。在仓库根目录执行以下命令即可查看示例报告，无需构建 AnyPS5 或启动游戏。
+
+```sh
+python tools/diagnostics.py summary docs/run-report-fixtures/stop-missing-function.json --json
+```
+
+示例记录了程序在第一帧之前异常终止的情况。运行 `python tools/diagnostics.py gui` 并选择 **Open file** 即可在图形界面中查看。只有图形界面需要 Tkinter 和显示器。
+
+[诊断指南、自动化示例和跟踪数据采集说明](../../dev/TRACING.md#anyps5-diagnostics)
 
 ## 输入映射
 

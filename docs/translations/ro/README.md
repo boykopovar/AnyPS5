@@ -4,13 +4,13 @@
 
 Instrument pentru portarea automată a executabilelor în Linux și Windows.
 
-Versiunea care conține exclusiv relinker-ul rulează pe macOS, inclusiv pe Apple silicon.
-
 [**Convertor web**](https://boykopovar.github.io/AnyPS5/) - fișierele rămân pe dispozitivul dvs.
 
 Include un [relinker](../../../core/relinker) care convertește executabilul în formatul nativ al sistemului țintă și implementări ale [bibliotecilor PRX de sistem](../../../core/libs/prx) adecvate pentru legarea dinamică. Fără emulare și fără un proces separat de rulare.
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Utilizare](../../user/USAGE.md), [Instrucțiuni de compilare](../../dev/BUILD.md), [Arhitectură](../../dev/ARCHITECTURE.md), [Datoria tehnică a proiectului](../../dev/TechnicalDebt.md), [convenții de stil pentru cod](../../dev/CONVENTIONS.md), [cum să contribuiți](../../../CONTRIBUTING.md)
+
+[**Direcții de dezvoltare**](../../dev/ProjectDirection.md) - [Integrarea AnyKyty](https://github.com/boykopovar/AnyPS5/discussions/32077), testare
 
 ## Stare
 
@@ -26,9 +26,23 @@ Stările neacceptate sau neașteptate generează o excepție C++, în mod obișn
 
 [Recompilatorul de shadere](../../../core/shader/recompiler/Recompiler.cpp) generează cu succes SPIR-V (validat prin [Spirv-Tools](../../../3rdparty/SPIRV-Tools) atunci când este compilat cu `ANYPS5_ENABLE_SPIRV_TOOLS`).
 
+Versiunea care conține exclusiv relinker-ul rulează pe macOS, inclusiv pe Apple silicon.
+
 ## Compatibilitate
 
-Starea fiecărui joc și rapoartele de testare sunt disponibile în discuțiile [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), câte un fir pentru fiecare titlu.
+Starea fiecărui joc și rapoartele de testare sunt disponibile în discuțiile [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), câte un fir pentru fiecare titlu. Vezi și [anyps5.gg](https://anyps5.gg).
+
+## AnyPS5 Diagnostics
+
+Analizați local rapoartele de execuție și urmele de performanță cu Python 3.10 sau o versiune mai recentă. Din rădăcina depozitului, examinați exemplul fără a compila AnyPS5 sau a porni un joc.
+
+```sh
+python tools/diagnostics.py summary docs/run-report-fixtures/stop-missing-function.json --json
+```
+
+Exemplul arată o oprire anormală înainte de primul cadru. Pentru vizualizare, rulați `python tools/diagnostics.py gui` și alegeți **Open file**. Doar interfața grafică necesită Tkinter și un ecran.
+
+[Ghid de diagnosticare, exemple de automatizare și înregistrarea urmelor](../../dev/TRACING.md#anyps5-diagnostics)
 
 ## Maparea comenzilor
 

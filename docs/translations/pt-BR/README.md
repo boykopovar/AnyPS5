@@ -4,13 +4,13 @@
 
 Ferramenta para portar executáveis automaticamente para Linux e Windows.
 
-O build somente do relinker roda no macOS, incluindo Apple silicon.
-
 [**Conversor web**](https://boykopovar.github.io/AnyPS5/) - os arquivos ficam no seu dispositivo.
 
 Inclui um [relinker](../../../core/relinker) que converte o executável para o formato nativo do sistema de destino e implementações das [bibliotecas prx do sistema](../../../core/libs/prx) adequadas para linkagem dinâmica. Sem emulação nem processo de runtime separado.
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Uso](../../user/USAGE.md), [Instruções de build](../../dev/BUILD.md), [Arquitetura](../../dev/ARCHITECTURE.md), [Dívida técnica do projeto](../../dev/TechnicalDebt.md), [convenções de estilo de código](../../dev/CONVENTIONS.md), [como contribuir](../../../CONTRIBUTING.md)
+
+[**Rumos do projeto**](../../dev/ProjectDirection.md) - [Integração do AnyKyty](https://github.com/boykopovar/AnyPS5/discussions/32077), testes
 
 ## Status
 
@@ -26,9 +26,23 @@ Estados não suportados ou inesperados lançam uma exceção C++, normalmente `s
 
 O [recompilador de shaders](../../../core/shader/recompiler/Recompiler.cpp) produz SPIR-V com sucesso (validado via [Spirv-Tools](../../../3rdparty/SPIRV-Tools) quando compilado com `ANYPS5_ENABLE_SPIRV_TOOLS`).
 
+O build somente do relinker roda no macOS, incluindo Apple silicon.
+
 ## Compatibilidade
 
-O status de cada jogo e os relatórios de teste ficam nas discussões de [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), uma thread por título.
+O status de cada jogo e os relatórios de teste ficam nas discussões de [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), uma thread por título. Veja também [anyps5.gg](https://anyps5.gg).
+
+## AnyPS5 Diagnostics
+
+Analise relatórios de execução e rastros de desempenho localmente com Python 3.10 ou superior. Na raiz do repositório, examine o relatório de exemplo sem compilar o AnyPS5 nem iniciar um jogo.
+
+```sh
+python tools/diagnostics.py summary docs/run-report-fixtures/stop-missing-function.json --json
+```
+
+O exemplo mostra uma interrupção antes do primeiro quadro. Para visualizá-lo, execute `python tools/diagnostics.py gui` e selecione **Open file**. Apenas a interface gráfica requer Tkinter e uma tela.
+
+[Guia de diagnóstico, exemplos de automação e captura de rastros](../../dev/TRACING.md#anyps5-diagnostics)
 
 ## Mapeamento de entrada
 

@@ -4,13 +4,13 @@
 
 Strumento per il porting automatico di eseguibili su Linux e Windows.
 
-La compilazione del solo relinker funziona su macOS, inclusi i chip Apple Silicon.
-
 [**Convertitore web**](https://boykopovar.github.io/AnyPS5/) - i file rimangono sul tuo dispositivo.
 
 Include un [relinker](../../../core/relinker) che converte l'eseguibile nel formato nativo del sistema di destinazione e implementazioni delle [librerie prx di sistema](../../../core/libs/prx) adatte al linking dinamico. Nessuna emulazione o processo di runtime separato.
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Utilizzo](../../user/USAGE.md), [Istruzioni di compilazione](../../dev/BUILD.md), [Architettura](../../dev/ARCHITECTURE.md), [Debito tecnico del progetto](../../dev/TechnicalDebt.md), [convenzioni sullo stile del codice](../../dev/CONVENTIONS.md), [come contribuire](../../../CONTRIBUTING.md)
+
+[**Direzioni di sviluppo**](../../dev/ProjectDirection.md) - [Integrazione di AnyKyty](https://github.com/boykopovar/AnyPS5/discussions/32077), test
 
 ## Stato
 
@@ -26,9 +26,23 @@ Gli stati non supportati o imprevisti lanciano un'eccezione C++, di solito `std:
 
 Il [recompilatore di shader](../../../core/shader/recompiler/Recompiler.cpp) genera con successo codice SPIR-V (validato tramite [Spirv-Tools](../../../3rdparty/SPIRV-Tools) se compilato con `ANYPS5_ENABLE_SPIRV_TOOLS`).
 
+La compilazione del solo relinker funziona su macOS, inclusi i chip Apple Silicon.
+
 ## Compatibilità
 
-Lo stato di ciascun gioco e i report dei test si trovano nelle discussioni di [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), un thread per ciascun titolo.
+Lo stato di ciascun gioco e i report dei test si trovano nelle discussioni di [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), un thread per ciascun titolo. Vedi anche [anyps5.gg](https://anyps5.gg).
+
+## AnyPS5 Diagnostics
+
+Analizza in locale i rapporti di esecuzione e le tracce delle prestazioni con Python 3.10 o successivo. Esegui il comando dalla radice del repository per esaminare l’esempio senza compilare AnyPS5 o avviare un gioco.
+
+```sh
+python tools/diagnostics.py summary docs/run-report-fixtures/stop-missing-function.json --json
+```
+
+L’esempio mostra un arresto anomalo prima del primo fotogramma. Per visualizzarlo, esegui `python tools/diagnostics.py gui` e seleziona **Open file**. Solo l’interfaccia grafica richiede Tkinter e uno schermo.
+
+[Guida alla diagnostica, esempi di automazione e acquisizione delle tracce](../../dev/TRACING.md#anyps5-diagnostics)
 
 ## Mappatura dei comandi
 

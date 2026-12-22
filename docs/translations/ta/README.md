@@ -4,8 +4,6 @@
 
 Linux மற்றும் Windows இயங்குதளங்களுக்கான Executable கோப்புகளைத் தானாகவே மாற்றும் கருவி.
 
-relinker-only build, Apple Silicon உட்பட macOS-லும் இயங்கும்.
-
 [**Web Converter**](https://boykopovar.github.io/AnyPS5/) - உங்கள் கோப்புகள் உங்கள் சாதனத்தை விட்டு வெளியே செல்லாது.
 
 இந்தத் திட்டத்தில், Executable கோப்புகளை இலக்கு கணினியின் Native வடிவத்திற்கு மாற்றும் [relinker](../../../core/relinker) மற்றும் Dynamic Linking-க்குத் தேவையான [System PRX Libraries](../../../core/libs/prx)-இன் செயலாக்கங்கள் ஆகியவை இடம்பெற்றுள்ளன.
@@ -13,6 +11,8 @@ relinker-only build, Apple Silicon உட்பட macOS-லும் இயங�
 இது Emulation அல்லது தனியான Runtime Process இல்லாமல் நேரடியாகச் செயல்படுகிறது.
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [பயன்பாட்டு வழிகாட்டி](../../user/USAGE.md), [Build செய்வதற்கான வழிமுறைகள்](../../dev/BUILD.md), [Architecture](../../dev/ARCHITECTURE.md), [திட்டத்தின் Technical Debt](../../dev/TechnicalDebt.md), [Code Style விதிமுறைகள்](../../dev/CONVENTIONS.md), [பங்களிப்பு வழிகாட்டி](../../../CONTRIBUTING.md)
+
+[**திட்டத்தின் வளர்ச்சித் திசைகள்**](../../dev/ProjectDirection.md) - [AnyKyty ஒருங்கிணைப்பு](https://github.com/boykopovar/AnyPS5/discussions/32077), சோதனைகள்
 
 ## திட்டத்தின் தற்போதைய நிலை
 
@@ -28,11 +28,25 @@ relinker-only build, Apple Silicon உட்பட macOS-லும் இயங�
 
 [Shader Recompiler](../../../core/shader/recompiler/Recompiler.cpp), SPIR-V-ஐ வெற்றிகரமாக உருவாக்குகிறது. `ANYPS5_ENABLE_SPIRV_TOOLS` உடன் Build செய்யும்போது, [SPIRV-Tools](../../../3rdparty/SPIRV-Tools) பயன்படுத்தி உருவாக்கப்பட்ட SPIR-V சரிபார்க்கப்படுகிறது.
 
+relinker-only build, Apple Silicon உட்பட macOS-லும் இயங்கும்.
+
 ## Compatibility (இணக்கத்தன்மை)
 
 ஒவ்வொரு Game-இன் தற்போதைய நிலை மற்றும் Testing Reports ஆகியவற்றை [Game Bring-up Discussions](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up) பகுதியில் காணலாம்.
 
-ஒவ்வொரு Game-க்கும் தனித்தனி Discussion Thread உள்ளது.
+ஒவ்வொரு Game-க்கும் தனித்தனி Discussion Thread உள்ளது. மேலும் பார்க்க [anyps5.gg](https://anyps5.gg).
+
+## AnyPS5 Diagnostics
+
+Python 3.10 அல்லது அதற்குப் பிந்தைய பதிப்பைப் பயன்படுத்தி இயக்க அறிக்கைகளையும் செயல்திறன் பதிவுகளையும் உங்கள் கணினியில் ஆய்வு செய்யலாம். AnyPS5 ஐக் கட்டமைக்காமலும் விளையாட்டைத் தொடங்காமலும் மாதிரி அறிக்கையைப் பார்க்கக் களஞ்சியத்தின் முதன்மைக் கோப்பகத்தில் இந்தக் கட்டளையை இயக்கவும்.
+
+```sh
+python tools/diagnostics.py summary docs/run-report-fixtures/stop-missing-function.json --json
+```
+
+முதல் சட்டகம் தோன்றும் முன் செயல்முறை திடீரென நின்றதை இந்த எடுத்துக்காட்டு காட்டுகிறது. வரைபட இடைமுகத்தில் பார்க்க `python tools/diagnostics.py gui` என்பதை இயக்கி **Open file** என்பதைத் தேர்ந்தெடுக்கவும். வரைபட இடைமுகத்திற்கு மட்டுமே Tkinter மற்றும் திரை தேவை.
+
+[கண்டறியும் வழிகாட்டி, தானியக்க எடுத்துக்காட்டுகள் மற்றும் செயல்திறன் பதிவுக்கான வழிமுறைகள்](../../dev/TRACING.md#anyps5-diagnostics)
 
 ## Input Mapping (கட்டுப்பாடுகள் அமைப்பு)
 

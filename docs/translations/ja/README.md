@@ -4,13 +4,13 @@
 
 実行ファイルを Linux と Windows に自動的に移植するためのツールです。
 
-relinker のみのビルドは、Apple シリコンを含む macOS で動作します。
-
 [**Web コンバーター**](https://boykopovar.github.io/AnyPS5/) - ファイルはお使いのデバイスの中にとどまります。
 
 実行ファイルを対象システムのネイティブな形式に変換する [relinker](../../../core/relinker) と、動的リンクに適した[システムの prx ライブラリ](../../../core/libs/prx)の実装が含まれています。エミュレーションや、別の runtime のプロセスはありません。
 
 [**Discord**](https://discord.gg/x9naWVzC6A)、[使い方](../../user/USAGE.md)、[ビルド手順](../../dev/BUILD.md)、[アーキテクチャ](../../dev/ARCHITECTURE.md)、[プロジェクトの技術的負債](../../dev/TechnicalDebt.md)、[コードスタイルの規約](../../dev/CONVENTIONS.md)、[コントリビュートの方法](../../../CONTRIBUTING.md)
+
+[**開発方針**](../../dev/ProjectDirection.md) - [AnyKyty の統合](https://github.com/boykopovar/AnyPS5/discussions/32077), テスト
 
 ## 状況
 
@@ -26,9 +26,23 @@ relinker のみのビルドは、Apple シリコンを含む macOS で動作し�
 
 [シェーダーの再コンパイラー](../../../core/shader/recompiler/Recompiler.cpp)は、SPIR-V を正しく生成します（`ANYPS5_ENABLE_SPIRV_TOOLS` を指定してビルドした場合は、[Spirv-Tools](../../../3rdparty/SPIRV-Tools) で検証されます）。
 
+relinker のみのビルドは、Apple シリコンを含む macOS で動作します。
+
 ## 互換性
 
-ゲームごとの状況とテストの報告は、[Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up) のディスカッションに、タイトルごとに 1 つのスレッドとしてまとめられています。
+ゲームごとの状況とテストの報告は、[Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up) のディスカッションに、タイトルごとに 1 つのスレッドとしてまとめられています。 関連サイト [anyps5.gg](https://anyps5.gg).
+
+## AnyPS5 Diagnostics
+
+Python 3.10 以降を使って、実行レポートとパフォーマンストレースをローカルで解析できます。リポジトリのルートで次のコマンドを実行すると、AnyPS5 のビルドやゲームの起動をせずにサンプルを確認できます。
+
+```sh
+python tools/diagnostics.py summary docs/run-report-fixtures/stop-missing-function.json --json
+```
+
+この例では最初のフレームの前に処理が異常終了しています。画面で確認するには `python tools/diagnostics.py gui` を実行し、**Open file** を選択します。Tkinter とディスプレイが必要なのは GUI のみです。
+
+[診断ガイド、自動化の例、トレースの取得方法](../../dev/TRACING.md#anyps5-diagnostics)
 
 ## 入力のマッピング
 

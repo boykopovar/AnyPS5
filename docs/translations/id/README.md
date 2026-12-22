@@ -4,13 +4,13 @@
 
 Alat untuk memindahkan file executable secara otomatis ke Linux dan Windows.
 
-Build khusus relinker berjalan di macOS, termasuk Apple silicon.
-
 [**Konverter web**](https://boykopovar.github.io/AnyPS5/) - file tetap berada di perangkat Anda.
 
 Berisi [relinker](../../../core/relinker) yang mengubah executable ke format asli sistem tujuan, serta implementasi [library prx sistem](../../../core/libs/prx) yang dapat ditautkan secara dinamis. Tanpa emulasi dan tanpa proses runtime terpisah.
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Penggunaan](../../user/USAGE.md), [Petunjuk build](../../dev/BUILD.md), [Arsitektur](../../dev/ARCHITECTURE.md), [Technical debt proyek](../../dev/TechnicalDebt.md), [konvensi gaya kode](../../dev/CONVENTIONS.md), [cara berkontribusi](../../../CONTRIBUTING.md)
+
+[**Arah pengembangan**](../../dev/ProjectDirection.md) - [Integrasi AnyKyty](https://github.com/boykopovar/AnyPS5/discussions/32077), pengujian
 
 ## Status
 
@@ -26,9 +26,23 @@ Keadaan yang tidak didukung atau tidak terduga melempar exception C++, biasanya 
 
 [Shader recompiler](../../../core/shader/recompiler/Recompiler.cpp) berhasil menghasilkan SPIR-V (divalidasi dengan [Spirv-Tools](../../../3rdparty/SPIRV-Tools) bila di-build dengan `ANYPS5_ENABLE_SPIRV_TOOLS`).
 
+Build khusus relinker berjalan di macOS, termasuk Apple silicon.
+
 ## Kompatibilitas
 
-Status per game dan laporan pengujian ada di diskusi [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), satu thread per judul.
+Status per game dan laporan pengujian ada di diskusi [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), satu thread per judul. Lihat juga [anyps5.gg](https://anyps5.gg).
+
+## AnyPS5 Diagnostics
+
+Gunakan Python 3.10 atau lebih baru untuk memeriksa laporan eksekusi dan rekaman kinerja secara lokal. Jalankan perintah ini dari direktori utama repositori untuk melihat contoh tanpa mengompilasi AnyPS5 atau menjalankan gim.
+
+```sh
+python tools/diagnostics.py summary docs/run-report-fixtures/stop-missing-function.json --json
+```
+
+Contoh ini menunjukkan proses yang berhenti secara tidak normal sebelum bingkai pertama. Jalankan `python tools/diagnostics.py gui` lalu pilih **Open file**. Hanya antarmuka grafis yang memerlukan Tkinter dan layar.
+
+[Panduan diagnostik, contoh otomatisasi, dan perekaman kinerja](../../dev/TRACING.md#anyps5-diagnostics)
 
 ## Pemetaan input
 

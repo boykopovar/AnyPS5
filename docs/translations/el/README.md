@@ -4,13 +4,13 @@
 
 Εργαλείο για την αυτόματη μεταφορά (porting) εκτελέσιμων αρχείων σε Linux και Windows.
 
-Το build που περιλαμβάνει μόνο τον relinker εκτελείται και σε macOS, συμπεριλαμβανομένων των επεξεργαστών Apple silicon.
-
 [**Μετατροπέας Web**](https://boykopovar.github.io/AnyPS5/) – τα αρχεία παραμένουν στη συσκευή σας.
 
 Περιλαμβάνει έναν [relinker](../../../core/relinker) που μετατρέπει το εκτελέσιμο αρχείο στη εγγενή (native) μορφή του συστήματος-στόχου, καθώς και υλοποιήσεις των [βιβλιοθηκών συστήματος prx](../../../core/libs/prx) κατάλληλες για δυναμική σύνδεση (dynamic linking). Χωρίς εξομοίωση (emulation) ή ξεχωριστή διεργασία κατά τον χρόνο εκτέλεσης.
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Χρήση](../../user/USAGE.md), [Οδηγίες μεταγλώττισης (Build)](../../dev/BUILD.md), [Αρχιτεκτονική](../../dev/ARCHITECTURE.md), [Τεχνικό χρέος του έργου](../../dev/TechnicalDebt.md), [Κανόνες στυλ κώδικα](../../dev/CONVENTIONS.md), [Πώς να συνεισφέρετε](../../../CONTRIBUTING.md)
+
+[**Κατευθύνσεις ανάπτυξης**](../../dev/ProjectDirection.md) - [Ενσωμάτωση του AnyKyty](https://github.com/boykopovar/AnyPS5/discussions/32077), δοκιμές
 
 ## Κατάσταση
 
@@ -26,9 +26,23 @@
 
 Ο [αναμεταγλωττιστής shaders (shader recompiler)](../../../core/shader/recompiler/Recompiler.cpp) παράγει επιτυχώς SPIR-V (επικυρωμένο μέσω [Spirv-Tools](../../../3rdparty/SPIRV-Tools)) όταν χτίζεται με το ANYPS5_ENABLE_SPIRV_TOOLS.
 
+Το build που περιλαμβάνει μόνο τον relinker εκτελείται και σε macOS, συμπεριλαμβανομένων των επεξεργαστών Apple silicon.
+
 ## Συμβατότητα
 
-Η κατάσταση κάθε παιχνιδιού και οι αναφορές δοκιμών βρίσκονται στις συζητήσεις του [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), ένα νήμα ανά τίτλο.
+Η κατάσταση κάθε παιχνιδιού και οι αναφορές δοκιμών βρίσκονται στις συζητήσεις του [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), ένα νήμα ανά τίτλο. Δείτε επίσης [anyps5.gg](https://anyps5.gg).
+
+## AnyPS5 Diagnostics
+
+Αναλύστε τοπικά αναφορές εκτέλεσης και ίχνη επιδόσεων με Python 3.10 ή νεότερη έκδοση. Εκτελέστε την εντολή από τη ρίζα του αποθετηρίου για να δείτε το παράδειγμα χωρίς να μεταγλωττίσετε το AnyPS5 ή να ξεκινήσετε παιχνίδι.
+
+```sh
+python tools/diagnostics.py summary docs/run-report-fixtures/stop-missing-function.json --json
+```
+
+Το παράδειγμα δείχνει μη φυσιολογικό τερματισμό πριν από το πρώτο καρέ. Εκτελέστε `python tools/diagnostics.py gui` και επιλέξτε **Open file**. Μόνο η γραφική διεπαφή απαιτεί Tkinter και οθόνη.
+
+[Οδηγός διάγνωσης, παραδείγματα αυτοματοποίησης και καταγραφή ιχνών](../../dev/TRACING.md#anyps5-diagnostics)
 
 ## Αντιστοίχιση εισόδου (Input mapping)
 

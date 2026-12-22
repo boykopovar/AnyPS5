@@ -4,13 +4,13 @@
 
 Werkzeug zur automatischen Portierung ausführbarer Dateien auf Linux und Windows.
 
-Der Build, der nur den Relinker enthält, läuft auch unter macOS, einschließlich Apple Silicon.
-
 [**Web-Konverter**](https://boykopovar.github.io/AnyPS5/) - die Dateien bleiben auf deinem Gerät.
 
 Enthält einen [Relinker](../../../core/relinker), der die ausführbare Datei in das native Format des Zielsystems umwandelt, sowie Implementierungen der [System-prx-Bibliotheken](../../../core/libs/prx), die sich für dynamisches Linken eignen. Keine Emulation und kein separater Laufzeitprozess.
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Verwendung](../../user/USAGE.md), [Build-Anleitung](../../dev/BUILD.md), [Architektur](../../dev/ARCHITECTURE.md), [Technische Schulden des Projekts](../../dev/TechnicalDebt.md), [Code-Stil-Konventionen](../../dev/CONVENTIONS.md), [Mitwirken](../../../CONTRIBUTING.md)
+
+[**Entwicklungsschwerpunkte**](../../dev/ProjectDirection.md) - [Integration von AnyKyty](https://github.com/boykopovar/AnyPS5/discussions/32077), Tests
 
 ## Stand
 
@@ -26,9 +26,23 @@ Nicht unterstützte oder unerwartete Zustände lösen eine C++-Ausnahme aus, mei
 
 Der [Shader-Recompiler](../../../core/shader/recompiler/Recompiler.cpp) erzeugt erfolgreich SPIR-V (validiert mit [Spirv-Tools](../../../3rdparty/SPIRV-Tools), wenn mit `ANYPS5_ENABLE_SPIRV_TOOLS` gebaut wird).
 
+Der Build, der nur den Relinker enthält, läuft auch unter macOS, einschließlich Apple Silicon.
+
 ## Kompatibilität
 
-Status und Testberichte einzelner Spiele finden sich in den Diskussionen unter [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), ein Thread pro Titel.
+Status und Testberichte einzelner Spiele finden sich in den Diskussionen unter [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), ein Thread pro Titel. Siehe auch [anyps5.gg](https://anyps5.gg).
+
+## AnyPS5 Diagnostics
+
+Mit Python ab 3.10 lassen sich Laufberichte und Leistungsdaten lokal auswerten. Führe diesen Befehl im Stammverzeichnis des Repositorys aus. Dafür musst du weder AnyPS5 bauen noch ein Spiel starten.
+
+```sh
+python tools/diagnostics.py summary docs/run-report-fixtures/stop-missing-function.json --json
+```
+
+Das Beispiel zeigt einen Abbruch vor dem ersten Bild. Starte `python tools/diagnostics.py gui` und wähle **Open file**. Nur die grafische Oberfläche benötigt Tkinter und einen Bildschirm.
+
+[Anleitung, Automatisierungsbeispiele und Aufzeichnung](../../dev/TRACING.md#anyps5-diagnostics)
 
 ## Eingabezuordnung
 
