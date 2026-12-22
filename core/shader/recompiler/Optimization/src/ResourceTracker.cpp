@@ -2665,7 +2665,8 @@ private:
                 if (std::ranges::none_of(directImages, [&](const IrValue* handle) { return SameHandle(*handle, image); })) {
                     static_cast<void>(PlanTableColumn(image, false, memory.imageR128, dynamic));
                 }
-                if (imageInfo.needsSampler && inst->ArgumentCount() > 1u && !DirectSampler(*inst->Argument(1)->Resolve())) {
+                const bool sampleAdjust = (memory.imageSampleFlags & RdnaImageSampleFlagAdjust) != 0u;
+                if (imageInfo.needsSampler && inst->ArgumentCount() > 1u && !DirectSampler(*inst->Argument(1)->Resolve(), sampleAdjust)) {
                     static_cast<void>(PlanTableColumn(*inst->Argument(1)->Resolve(), true, false, dynamic));
                 }
             }
@@ -2733,12 +2734,12 @@ private:
         });
     }
 
-    bool DirectSampler(const IrValue& handle) {
+    bool DirectSampler(const IrValue& handle, bool sampleAdjust) {
         if (handle.Opcode() != IrOpcode::GetSamplerResource || handle.ArgumentCount() != 4u || FindTableColumn(handle) != nullptr) {
             return false;
         }
         DescriptorSource descriptor;
-        MakeSource(handle, 4u, true, false, descriptor);
+        MakeSource(handle, 4u, true, sampleAdjust, descriptor);
         std::uint32_t badDword = 0;
         return ValidateSource(descriptor, badDword);
     }

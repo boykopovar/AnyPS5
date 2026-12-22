@@ -8125,6 +8125,111 @@ void verifyAdjustedTableSamplerDword3() {
     expectFailure([&] { static_cast<void>(GetResourcePlan(TableRequest(mixed, userData))); }, "GetSamplerResource dword 0 is not a valid runtime value", "adjusted table sampler: an image_sample sharing an image_sample_a's table S# whose dword 3 holds a ballot was accepted");
 }
 
+void verifyAdjustedSamplerWaterfall() {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    static TableTexture texture;
+    alignas(4096) static TableGuest guest;
+    alignas(256) static std::array<std::array<std::uint32_t, 4>, 4> samplers{};
+    alignas(256) static std::array<std::uint32_t, 8> indices{0u, 0u, 3u, 1u, 2u, 0u, 0u, 0u};
+    for (std::uint32_t record = 0; record < samplers.size(); record++) samplers[record] = {0x00000092u, 0x00fff000u, 0x05500000u + record, 0u};
+    const auto indexV = TableV(indices.data(), 0u, static_cast<std::uint32_t>(sizeof(indices)));
+    const auto samplerV = TableV(samplers.data(), 0u, static_cast<std::uint32_t>(sizeof(samplers)));
+    const auto image = TableT(texture.bytes.data(), TableFormat8888UNorm, TableType2D);
+    std::copy(indexV.begin(), indexV.end(), guest.srt.begin());
+    std::copy(samplerV.begin(), samplerV.end(), guest.srt.begin() + 4);
+    std::copy(image.begin(), image.end(), guest.srt.begin() + 8);
+    guest.srt[16] = 8u;
+    guest.srt[17] = 1u;
+    const auto userData = TableUserData(guest);
+    ShaderPixelStageInfo pixel{};
+    pixel.inputAddr = PixelInputBit(PixelInput::PositionX) | PixelInputBit(PixelInput::PositionY);
+    pixel.posX = true;
+    pixel.posY = true;
+    pixel.targetOutputMode[0] = 9u;
+    pixel.targetExportMapping.fill(0xe4u);
+    const auto program = [](std::initializer_list<std::uint32_t> samples) {
+        std::vector<std::uint32_t> code{0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf40c0300u, 0xfa000020u, 0xf4040500u, 0xfa000040u, 0x7e040f00u, 0xbf068015u, 0xbf850002u, 0x36040481u, 0xbf820001u, 0x36040483u, 0xbe96047eu,
+            0xbe981416u, 0xd7600019u, 0x00003102u, 0x7d840419u, 0xbe9a246au, 0x8f1c8219u, 0x811c141cu, 0xf4200702u, 0x38000000u, 0x8f1c841cu, 0xf4280704u, 0x38000000u, 0x8721ff6au, 0x000000ffu, 0x8f218c21u, 0x881f211fu};
+        std::uint32_t operands = 0x00e30400u;
+        for (const auto sample : samples) {
+            code.insert(code.end(), {sample, operands});
+            operands = 0x00e30404u;
+        }
+        const auto back = 19u + 2u * static_cast<std::uint32_t>(samples.size());
+        code.insert(code.end(), {0xbefe041au, 0x8a966a16u, 0xbf850000u | (0x10000u - back), 0xf800180fu, 0x07060504u, 0xbf810000u});
+        return code;
+    };
+    const auto pixelRequest = [&](const std::vector<std::uint32_t>& code, bool bindless) {
+        auto request = TableRequest(code, userData, 64u);
+        request.shader.stage = ShaderStage::Fragment;
+        request.context.compute.reset();
+        request.context.pixel = pixel;
+        request.target.bindlessImages = bindless;
+        return request;
+    };
+    for (const bool bindless : {false, true}) {
+        for (const std::uint32_t sample : {0xf0800f09u, 0xf0940f09u}) {
+            const auto code = program({sample});
+            const auto request = pixelRequest(code, bindless);
+            const auto plan = GetResourcePlan(request);
+            require(plan->info.samplers.size() == 1u && plan->info.samplers[0].table != NoTable, "adjusted sampler waterfall: the S# was not planned through a sampler table");
+            const auto& column = *plan->descriptorSources.at(plan->info.samplers[0].source).tableColumn;
+            require(column.sampler && column.stride == 16u && column.addend == 0u && column.offset == 0u && column.dwordCount == 4u, "adjusted sampler waterfall: the column is wrong");
+            const auto compiled = CompileTable(request);
+            require(!compiled.result->spirv.empty() && !compiled.result->bindlessHeap, "adjusted sampler waterfall: a direct T# with a sampler table was not built on the table path");
+            const auto& snapshot = compiled.capture->snapshot.tables.tables.at(plan->info.samplers[0].table);
+            for (std::uint32_t record = 0; record < samplers.size(); record++) {
+                require((snapshot.codes.at(record) & Abi::PoisonFlag) == 0u && std::equal(samplers[record].begin(), samplers[record].end(), snapshot.words.at(snapshot.codes[record]).dwords.begin()), "adjusted sampler waterfall: a record does not hold its S#");
+            }
+        }
+        for (const auto& samples : {std::initializer_list<std::uint32_t>{0xf0800f08u}, std::initializer_list<std::uint32_t>{0xf0800f08u, 0xf0800f09u}, std::initializer_list<std::uint32_t>{0xf0800f09u, 0xf0800f08u}}) {
+            const auto code = program(samples);
+            expectFailure([&] { static_cast<void>(GetResourcePlan(pixelRequest(code, bindless))); }, "GetSamplerResource dword 0 is not a valid runtime value", "adjusted sampler waterfall: a plain sample dropped a ballot from the reserved bits of dword 3");
+        }
+    }
+}
+
+void verifyEvaluableAdjustedSamplerDirect() {
+    using namespace ShaderRecompiler;
+    static TableTexture texture;
+    alignas(4096) static TableGuest guest;
+    std::fill(guest.heap.begin(), guest.heap.end(), std::array<std::uint32_t, 8>{});
+    guest.heap[1] = {0x00000092u, 0x00fff000u, 0x05500000u, 0u, 0u, 0u, 0u, 0u};
+    FillTableSrt(guest, guest.heap.data(), 0u, static_cast<std::uint32_t>(sizeof(guest.heap)));
+    const auto image = TableT(texture.bytes.data(), TableFormat8888UNorm, TableType2D);
+    std::copy(image.begin(), image.end(), guest.srt.begin() + 4);
+    guest.srt[16] = 2u;
+    const auto userData = TableUserData(guest);
+    const auto program = [](std::initializer_list<std::uint32_t> samples) {
+        std::vector<std::uint32_t> code{0xf4080100u, 0xfa000000u, 0xf40c0500u, 0xfa000010u, 0xf4080700u, 0xfa000030u, 0xf4000400u, 0xfa000040u, 0x8f108410u, 0xf4280202u, 0x20000000u, 0x7d840080u, 0x8720ff6au, 0x000000ffu, 0x8f208c20u, 0x880b200bu};
+        for (const auto sample : samples) code.insert(code.end(), {sample, 0x00450000u});
+        code.insert(code.end(), {0xe0700000u, 0x80070000u, 0xbf810000u});
+        return code;
+    };
+    constexpr std::uint32_t Plain = 0xf0800f08u;
+    constexpr std::uint32_t Adjusted = Plain | 1u;
+    constexpr std::uint32_t AdjustedCompare = 0xf0a00109u;
+    for (const bool bindless : {false, true}) {
+        for (const auto sample : {Adjusted, AdjustedCompare}) {
+            const auto code = program({sample});
+            auto request = TableRequest(code, userData);
+            request.target.bindlessImages = bindless;
+            const auto plan = GetResourcePlan(request);
+            require(plan->info.samplers.size() == 1u && plan->info.samplers[0].table == NoTable && !plan->descriptorSources.at(plan->info.samplers[0].source).tableColumn.has_value(), "evaluable adjusted sampler: an S# the SRT walker evaluates, with a ballot in the reserved bits of dword 3, was planned through a sampler table");
+            const auto compiled = CompileTable(request);
+            const auto& words = compiled.capture->snapshot.samplers.at(0).dwords;
+            require(std::equal(words.begin(), words.begin() + 4, guest.heap[1].begin()) && !compiled.result->spirv.empty(), "evaluable adjusted sampler: the direct sampler does not hold its record");
+        }
+        for (const auto& samples : {std::initializer_list<std::uint32_t>{Plain}, std::initializer_list<std::uint32_t>{Plain, Adjusted}, std::initializer_list<std::uint32_t>{Adjusted, Plain}}) {
+            const auto code = program(samples);
+            auto request = TableRequest(code, userData);
+            request.target.bindlessImages = bindless;
+            expectFailure([&] { static_cast<void>(GetResourcePlan(request)); }, "GetSamplerResource dword 3 is not a valid runtime value", "evaluable adjusted sampler: a plain sample dropped a ballot from the reserved bits of dword 3");
+        }
+    }
+}
+
 void verifySelectedRecordUniformIndex() {
     using namespace ShaderRecompiler;
     static TableTexture textures[2];
@@ -16816,6 +16921,16 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--selected-records-direct-pair-limit") {
             verifySelectedRecordsWithinLimits(true, true);
             std::cout << "Direct samplers count toward the sampled pair limit beside selected image-table records\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--adjusted-sampler-waterfall") {
+            verifyAdjustedSamplerWaterfall();
+            std::cout << "Adjusted sampler waterfall passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--evaluable-adjusted-sampler") {
+            verifyEvaluableAdjustedSamplerDirect();
+            std::cout << "Evaluable adjusted sampler passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--sampler-limits") {
