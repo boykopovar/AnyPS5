@@ -19,11 +19,12 @@ void Require(bool condition, const char* message) {
 }
 
 long allocations = 0;
+long allocationAttempts = 0;
 
-void* APS5_VABI Allocate(std::size_t size) { void* p = std::malloc(size ? size : 1); if (p) ++allocations; return p; }
+void* APS5_VABI Allocate(std::size_t size) { ++allocationAttempts; void* p = std::malloc(size ? size : 1); if (p) ++allocations; return p; }
 void APS5_VABI Release(void* pointer) { if (pointer) --allocations; std::free(pointer); }
-void* APS5_VABI Callocate(std::size_t count, std::size_t size) { void* p = std::calloc(count ? count : 1, size ? size : 1); if (p) ++allocations; return p; }
-void* APS5_VABI Reallocate(void* pointer, std::size_t size) { if (!pointer) return Allocate(size); return std::realloc(pointer, size); }
+void* APS5_VABI Callocate(std::size_t count, std::size_t size) { ++allocationAttempts; void* p = std::calloc(count ? count : 1, size ? size : 1); if (p) ++allocations; return p; }
+void* APS5_VABI Reallocate(void* pointer, std::size_t size) { if (!pointer) return Allocate(size); ++allocationAttempts; return std::realloc(pointer, size); }
 void* APS5_VABI Align(std::size_t, std::size_t) { throw std::runtime_error("unexpected aligned allocation"); }
 void* APS5_VABI Realign(void*, std::size_t) { throw std::runtime_error("unexpected aligned reallocation"); }
 int APS5_VABI PosixAlign(void**, std::size_t, std::size_t) { throw std::runtime_error("unexpected posix_memalign"); }
@@ -37,6 +38,7 @@ void RegisterHeap() {
 
 void Run() {
     const long baseline = allocations;
+    const long attemptsBaseline = allocationAttempts;
 
     {
         std::array<unsigned char, 64> first{};
@@ -83,6 +85,7 @@ void Run() {
 
     Require(CRYPTO_memcmp_nid_postfix(nullptr, nullptr, 0) == 0, "a zero length with null buffers compares equal");
     Require(allocations == baseline, "the comparison checks allocate nothing");
+    Require(allocationAttempts == attemptsBaseline, "the comparison checks make no allocation calls");
 }
 
 }
