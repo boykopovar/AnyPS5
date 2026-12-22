@@ -51,81 +51,6 @@ int APS5_VABI libSceLibcInternalInventory_002_nid_no_patch() {
 }
 APS5_EXPORT("HpAlvhNKb2Y", libSceLibcInternalInventory_002_nid_no_patch);
 
-int APS5_VABI libSceLibcInternalInventory_003_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("5bQqdR3hTZw", libSceLibcInternalInventory_003_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_004_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("1kvQkOSaaVo", libSceLibcInternalInventory_004_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_005_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("bBGvmspg3Xs", libSceLibcInternalInventory_005_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_006_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("95MaQlRbfC8", libSceLibcInternalInventory_006_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_007_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("ki5SQPsB4m4", libSceLibcInternalInventory_007_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_008_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("6F1JfiING18", libSceLibcInternalInventory_008_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_009_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("HmcMLz3cPkM", libSceLibcInternalInventory_009_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_010_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("pyBabUesXN4", libSceLibcInternalInventory_010_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_011_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("uROsAczW6OU", libSceLibcInternalInventory_011_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_012_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("X69UlAXF-Oc", libSceLibcInternalInventory_012_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_013_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("GS1AvxBwVgY", libSceLibcInternalInventory_013_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_014_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("sTaUDDnGOpE", libSceLibcInternalInventory_014_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_015_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("OM0FnA7Tldk", libSceLibcInternalInventory_015_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_016_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("uVOxy7dQTFc", libSceLibcInternalInventory_016_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_017_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("rNYLEsL7M0k", libSceLibcInternalInventory_017_nid_no_patch);
-
 void APS5_VABI libSceLibcInternalInventory_019_nid_no_patch(LibcException::SystemErrorObject* self, LibcException::ErrorCode code, const char* message) {
     LibcExceptionConstructSystemError_nid_no_patch(self, code, message);
 }
@@ -296,36 +221,6 @@ int APS5_VABI libSceLibcInternalInventory_083_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("pMWnITHysPc", libSceLibcInternalInventory_083_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_084_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("m7qAgircaZY", libSceLibcInternalInventory_084_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_085_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("0il9qdo6fhs", libSceLibcInternalInventory_085_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_086_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("0AeC+qCELEA", libSceLibcInternalInventory_086_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_087_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("iCoD0EOIbTM", libSceLibcInternalInventory_087_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_088_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("TDhjx3nyaoU", libSceLibcInternalInventory_088_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_089_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("0TADyPWrobI", libSceLibcInternalInventory_089_nid_no_patch);
 
 void APS5_VABI libSceLibcInternalInventory_090_nid_no_patch(void* self) {
     CodecvtUtf32Delete_nid_no_patch(self);
@@ -601,6 +496,7 @@ void APS5_VABI libSceLibcInternalInventory_162_nid_no_patch(void* self) {
 APS5_EXPORT("fFnht9SPed8", libSceLibcInternalInventory_162_nid_no_patch);
 
 void APS5_VABI libSceLibcInternalInventory_167_nid_no_patch(GuestLocale::NumpunctFacet* self) {
+    if (self == nullptr) GuestFault_nid_no_patch(__func__);
     NumpunctDestroy_nid_no_patch(self);
 }
 APS5_EXPORT("qEob3o53s2M", libSceLibcInternalInventory_167_nid_no_patch);
@@ -918,12 +814,12 @@ APS5_EXPORT("pDFe-IgbTPg", libSceLibcInternalInventory_245_nid_no_patch);
 std::size_t APS5_VABI libSceLibcInternalInventory_252_nid_no_patch(char* first1, char* last1, const char* first2, const char* last2, const void* collvec) {
     (void)collvec;
     if ((first1 == nullptr) != (last1 == nullptr) || last1 < first1 || (first2 == nullptr) != (last2 == nullptr) || last2 < first2)
-        throw std::invalid_argument("_LStrxfrm<char>: invalid character range");
+        GuestFault_nid_no_patch(__func__);
     const auto length = static_cast<std::size_t>(last2 - first2);
     if (length == 0 || length > static_cast<std::size_t>(last1 - first1)) return length;
     std::vector<char> copy(length);
-    if (!GuestCopyIn_nid_no_patch(copy.data(), first2, length)) throw std::invalid_argument("_LStrxfrm<char>: unreadable source");
-    if (!GuestCopyOut_nid_no_patch(first1, copy.data(), length)) throw std::invalid_argument("_LStrxfrm<char>: unwritable buffer");
+    if (!GuestCopyIn_nid_no_patch(copy.data(), first2, length)) GuestFault_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(first1, copy.data(), length)) GuestFault_nid_no_patch(__func__);
     return length;
 }
 APS5_EXPORT("V62E2Q8bJVY", libSceLibcInternalInventory_252_nid_no_patch);
@@ -931,12 +827,12 @@ APS5_EXPORT("V62E2Q8bJVY", libSceLibcInternalInventory_252_nid_no_patch);
 std::size_t APS5_VABI libSceLibcInternalInventory_253_nid_no_patch(char16_t* first1, char16_t* last1, const char16_t* first2, const char16_t* last2, const void* collvec) {
     (void)collvec;
     if ((first1 == nullptr) != (last1 == nullptr) || last1 < first1 || (first2 == nullptr) != (last2 == nullptr) || last2 < first2)
-        throw std::invalid_argument("_LStrxfrm<wchar_t>: invalid character range");
+        GuestFault_nid_no_patch(__func__);
     const auto length = static_cast<std::size_t>(last2 - first2);
     if (length == 0 || length > static_cast<std::size_t>(last1 - first1)) return length;
     std::vector<char16_t> copy(length);
-    if (!GuestCopyIn_nid_no_patch(copy.data(), first2, length * sizeof(char16_t))) throw std::invalid_argument("_LStrxfrm<wchar_t>: unreadable source");
-    if (!GuestCopyOut_nid_no_patch(first1, copy.data(), length * sizeof(char16_t))) throw std::invalid_argument("_LStrxfrm<wchar_t>: unwritable buffer");
+    if (!GuestCopyIn_nid_no_patch(copy.data(), first2, length * sizeof(char16_t))) GuestFault_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(first1, copy.data(), length * sizeof(char16_t))) GuestFault_nid_no_patch(__func__);
     return length;
 }
 APS5_EXPORT("BloPUt1HCH0", libSceLibcInternalInventory_253_nid_no_patch);
