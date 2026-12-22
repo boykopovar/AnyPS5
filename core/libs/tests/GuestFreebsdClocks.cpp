@@ -466,6 +466,16 @@ static void RequireTimezone(const char* zone, std::int32_t minutesEast, std::int
     Require(tz.tz_minuteswest == minutesEast && tz.tz_dsttime == RuntimeDaylight(daylightMinutes * 60) / 60);
 }
 
+#ifndef _WIN32
+static bool HostZonesUseNegativeDaylight() {
+    SetTimeZone("Europe/Dublin");
+    const std::time_t winter = 1768478400;
+    std::tm local{};
+    Require(localtime_r(&winter, &local) != nullptr);
+    return local.tm_isdst > 0;
+}
+#endif
+
 static void TimezoneReportsTheStandardOffsetAndDaylightAmount() {
     RequireTimezone("UTC0", 0, 0);
     RequireTimezone("IST-5:30", 330, 0);
@@ -473,7 +483,9 @@ static void TimezoneReportsTheStandardOffsetAndDaylightAmount() {
     RequireTimezone("EST5EDT", -300, 60);
     RequireTimezone("CET-1CEST", 60, 60);
 #ifndef _WIN32
-    RequireTimezone("Europe/Dublin", 60, -60);
+    RequireTimezone("IST-1GMT0,M10.5.0,M3.5.0/1", 60, -60);
+    if (HostZonesUseNegativeDaylight()) RequireTimezone("Europe/Dublin", 60, -60);
+    else RequireTimezone("Europe/Dublin", 0, 60);
 #endif
     Require(sceKernelGettimezone(nullptr) == SCE_OK);
     SetTimeZone("UTC0");
@@ -488,12 +500,20 @@ static void CalendarConversionsFollowTheHostZone() {
     RequireZone("EST5EDT", winter, -18000, 3600, 0);
     RequireZone("EST5EDT", summer, -18000, 3600, 3600);
 #ifndef _WIN32
-    RequireZone("Europe/Dublin", winter, 3600, -3600, -3600);
-    RequireZone("Europe/Dublin", summer, 3600, -3600, 0);
     constexpr std::int64_t dublinSummer1940 = -931003200;
     constexpr std::int64_t casablancaRamadan2025 = 1742040000;
+    RequireZone("IST-1GMT0,M10.5.0,M3.5.0/1", winter, 3600, -3600, -3600);
+    RequireZone("IST-1GMT0,M10.5.0,M3.5.0/1", summer, 3600, -3600, 0);
+    if (HostZonesUseNegativeDaylight()) {
+        RequireZone("Europe/Dublin", winter, 3600, -3600, -3600);
+        RequireZone("Europe/Dublin", summer, 3600, -3600, 0);
+        RequireZone("Africa/Casablanca", casablancaRamadan2025, 3600, -3600, -3600);
+    } else {
+        RequireZone("Europe/Dublin", winter, 0, 3600, 0);
+        RequireZone("Europe/Dublin", summer, 0, 3600, 3600);
+        RequireZone("Africa/Casablanca", casablancaRamadan2025, 0, 3600, 0);
+    }
     RequireZone("Europe/Dublin", dublinSummer1940, 0, 3600, 3600);
-    RequireZone("Africa/Casablanca", casablancaRamadan2025, 3600, -3600, -3600);
     RequireZone("Australia/Lord_Howe", winter, 37800, 1800, 1800);
     RequireZone("Australia/Lord_Howe", summer, 37800, 1800, 0);
 #endif
