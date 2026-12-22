@@ -13327,10 +13327,12 @@ void aliasedBufferViewTests() {
         request.target.fragmentSubgroups = false;
         return request;
     };
-    constexpr std::uint32_t idxen = 0x2000u;
-    auto indexed = cases[0].first;
-    indexed[0] |= idxen;
-    indexed[3] |= idxen;
+    std::vector<std::uint32_t> indexed{0x7e100280u};
+    indexed.insert(indexed.end(), cases[0].first.begin(), cases[0].first.end());
+    for (const auto at : {1u, 4u}) {
+        indexed[at] |= 0x2000u;
+        indexed[at + 1u] |= 8u;
+    }
     const auto indexedPixel = ShaderRecompiler::Recompile(requestFor(indexed));
     const std::array<AgcDriver::Graphics::CompiledShader, 2> indexedShaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &indexedPixel, 0}}};
     AgcDriver::Graphics::ValidateShaders(indexedShaders, state, subgroup, false, false, false, false, false, true);
