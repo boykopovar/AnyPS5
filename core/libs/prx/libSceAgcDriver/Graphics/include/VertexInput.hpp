@@ -451,6 +451,15 @@ inline std::optional<std::uint32_t> ZeroFetchVertex(std::span<const ShaderRecomp
     return zeroFrom;
 }
 
+inline bool ZeroFetchAllZeroPadded(std::span<const ShaderRecompiler::VertexAttribute> attributes) {
+    for (const auto& attribute : attributes) {
+        const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
+        if (NullVertexDescriptor(attribute) || attribute.fetchIndex != 0 || stride == 0) continue;
+        if (VertexBufferOutOfBoundsSelect(attribute) != 0u) return false;
+    }
+    return true;
+}
+
 struct ZeroFetchClamp {
     std::uint32_t limit;
     std::uint32_t vertexOffset;

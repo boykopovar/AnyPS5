@@ -15120,6 +15120,13 @@ void validationTests() {
             clamped.resource.fields[3] |= 2u << 28u;
             const std::array selective{attribute, clamped};
             Require(!AgcDriver::Graphics::ZeroFetchVertex(selective).has_value(), "an attribute with out-of-bounds select 2 was taken to read zeros past its records");
+            using AgcDriver::Graphics::ZeroFetchAllZeroPadded;
+            auto zeroPadded = attribute;
+            zeroPadded.resource.fields[3] &= ~(3u << 28u);
+            auto livePastRecords = zeroPadded;
+            livePastRecords.resource.fields[3] |= 1u << 28u;
+            Require(ZeroFetchAllZeroPadded(std::array{zeroPadded, zeroPadded}), "OOB_SELECT 0 attributes were not treated as zero-padded");
+            Require(!ZeroFetchAllZeroPadded(std::array{zeroPadded, livePastRecords}), "an OOB_SELECT 1 attribute was taken as zero-padded");
             using AgcDriver::Graphics::ZeroFetchClampFor;
             const auto beyondZero = ZeroFetchClampFor(6776u, 0u, 456u, 137585888u);
             Require(beyondZero && beyondZero->limit == 0u && beyondZero->vertexOffset == 6776u, "a base vertex past every record did not clamp to the zero record");
