@@ -5,6 +5,7 @@
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameDumpIo.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineSpecialization.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
@@ -561,6 +562,7 @@ void CreateComputePipeline(VkDevice device, PFN_vkCreateComputePipelines create,
     info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     info.stage.module = module;
     info.stage.pName = "main";
+    const PerformanceCounters::PipelineBuild building;
     info.stage.pSpecializationInfo = specialization;
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT subgroup{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT};
     subgroup.requiredSubgroupSize = subgroupSize;
@@ -1005,6 +1007,9 @@ struct VulkanDevice::State {
     struct PendingComputeBuild {
         std::shared_future<std::shared_ptr<ComputePipelineObjects>> result;
         bool background;
+        std::uint64_t program = 0;
+        std::uint64_t words = 0;
+        std::chrono::steady_clock::time_point started{};
     };
     std::map<ComputePipelineKey, PendingComputeBuild> computePipelinesBuilding;
     std::set<ComputePipelineKey> computePipelinesQueued;
@@ -3176,7 +3181,9 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
         if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
         const auto probeStart = std::chrono::steady_clock::now();
-        const auto probe = Graphics::TextureDetiler::ProbeWordGroups(graphicsContext());
+        auto probeContext = graphicsContext();
+        if (state->presentQueue != VK_NULL_HANDLE) probeContext.queue = state->presentQueue;
+        const auto probe = Graphics::TextureDetiler::ProbeWordGroups(probeContext);
         state->detileWordGroupsFaulty = probe.mismatches != 0u;
         std::fprintf(stderr, "[detile] word groups: %s (%u of %u probe bytes came out wrong through workgroup shared memory, %.0f ms)\n", state->detileWordGroupsFaulty ? "off, 1- and 2-byte elements move one at a time" : "on", probe.mismatches, probe.compared, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
     }
@@ -3771,11 +3778,11 @@ bool VulkanDevice::CpuReadSettled(std::uint64_t address, std::size_t bytes) cons
     return recorder.PendingWriteSettled(address, bytes) && !recorder.PendingLabelIn(address, bytes) && !recorder.QueuedStoreOverlaps(address, bytes);
 }
 
-int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool reapFirst) {
+int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool reapFirst, LabelWriteKind kind) {
     static const bool storeAtLabel = Graphics::StorageTexture::StoreAtLabelRequested(std::getenv("APS5_STORE_AT_LABEL"));
     if (storeAtLabel) Graphics::StorageTexture::FlushAllPending("label", state->device);
     if (queue == 0) static_cast<void>(Graphics::StorageTexture::StoreDrawnLinear("label"));
-    Graphics::StorageTexture::StoreReadbackBeforeLabel("readback before label", state->device);
+    Graphics::StorageTexture::StoreReadbackBeforeLabel("readback before label", state->device, kind == LabelWriteKind::Completion);
     if (!state->recorder || bytes.empty() || bytes.size() > 65536 || address % 4 != 0 || bytes.size() % 4 != 0) return 4;
     auto& recorder = *state->recorder;
     // Batches that already finished are retired before the checks: their completions ran, so they
@@ -4278,6 +4285,17 @@ std::uint64_t VulkanDevice::SplitWaveDispatches() {
 
 VulkanDevice::ComputePipelineCreation VulkanDevice::ComputePipelineCounts() {
     return {computePipelinesCreated.load(std::memory_order_relaxed), computePipelinesCreatedLocked.load(std::memory_order_relaxed), computePipelinesCreatedAhead.load(std::memory_order_relaxed), computePipelinesBackgroundFallbacks.load(std::memory_order_relaxed), computePipelinesJoined.load(std::memory_order_relaxed)};
+}
+
+std::vector<VulkanDevice::ComputeBuildInFlight> VulkanDevice::ComputeBuildsInFlight() const {
+    std::vector<ComputeBuildInFlight> builds;
+    {
+        std::lock_guard pipelines(state->computePipelinesMutex);
+        builds.reserve(state->computePipelinesBuilding.size());
+        for (const auto& [key, build] : state->computePipelinesBuilding) builds.push_back({build.program, build.words, build.started, build.background});
+    }
+    std::ranges::sort(builds, {}, &ComputeBuildInFlight::started);
+    return builds;
 }
 
 void VulkanDevice::SetComputeCreateHookForTest(void (*hook)(bool)) {
@@ -6091,6 +6109,24 @@ bool DispatchMove() {
     return enabled;
 }
 
+namespace {
+
+void FlushBufferDepthPlanes(const ShaderRecompiler::RecompileResult& shader) {
+    for (const auto& binding : shader.bindings) {
+        if (binding.role != ShaderRecompiler::DescriptorRole::GuestBuffers) continue;
+        for (std::size_t at = 0; at + 4u <= binding.guestDescriptor.size(); at += 4u) {
+            const auto* words = binding.guestDescriptor.data() + at;
+            const auto base = static_cast<std::uint64_t>(words[0]) | (static_cast<std::uint64_t>(words[1] & 0xffffu) << 32u);
+            const auto stride = (words[1] >> 16u) & 0x3fffu;
+            const auto records = static_cast<std::uint64_t>(words[2]);
+            const auto bytes = stride != 0 ? records * stride : records;
+            if (base != 0 && bytes != 0) static_cast<void>(Graphics::FlushDepthPlanes(base, static_cast<std::size_t>(bytes)));
+        }
+    }
+}
+
+}
+
 std::size_t DispatchMoveBytes() {
     static const std::size_t bytes = [] {
         const char* text = std::getenv("APS5_DISPMOVE_MAX_KIB");
@@ -6339,6 +6375,7 @@ constexpr std::size_t MoveRefusals = static_cast<std::size_t>(Graphics::ShaderRe
 struct DispatchMoveCounters {
     std::atomic<std::uint64_t> checked{0}, exact{0}, moved{0}, buffers{0}, bytes{0};
     std::atomic<std::uint64_t> rebuilt{0}, kept{0}, served{0}, inPlace{0};
+    std::atomic<std::uint64_t> recipeChecked{0}, recipeMoved{0}, recipeBuffers{0}, recipeInPlace{0}, recipeBytes{0}, recipeRefused{0};
     std::array<std::atomic<std::uint64_t>, 5> sizes{};
     std::array<std::atomic<std::uint64_t>, MoveRefusals> refused{};
     std::array<std::atomic<std::uint64_t>, MoveRefusals> filtered{};
@@ -6379,11 +6416,17 @@ void reportDispatchMove() {
     const auto rebuilt = take(moves.rebuilt);
     const auto kept = take(moves.kept);
     const auto served = take(moves.served);
+    const auto recipeChecked = take(moves.recipeChecked);
+    const auto recipeMoved = take(moves.recipeMoved);
+    const auto recipeBuffers = take(moves.recipeBuffers);
+    const auto recipeInPlace = take(moves.recipeInPlace);
+    const auto recipeBytes = take(moves.recipeBytes);
+    const auto recipeRefused = take(moves.recipeRefused);
     unsigned long long sizes[5];
     for (std::size_t i = 0; i < 5; ++i) sizes[i] = take(moves.sizes[i]);
     const auto refused = list(moves.refused);
     const auto filtered = list(moves.filtered);
-    AgcDriver::ProfilePrint_nid_no_patch("[dispmove] (10 s) %llu template hits checked: %llu with every read-only buffer where it was built, %llu with %llu moved ones (%llu bound in place, %.2f MiB snapshotted; per dispatch up to 1 KiB %llu, 16 KiB %llu, 256 KiB %llu, 4 MiB %llu, more %llu); refused %s at stage A (the hit was dropped before the record), %s at record; after a refusal: %llu rebuilt, %llu inserted beside the movable template (kept), %llu served by an exact entry\n", checked, exact, moved, buffers, inPlace, static_cast<double>(bytes) / 1048576.0, sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], filtered.c_str(), refused.c_str(), rebuilt, kept, served);
+    AgcDriver::ProfilePrint_nid_no_patch("[dispmove] (10 s) %llu template hits checked: %llu with every read-only buffer where it was built, %llu with %llu moved ones (%llu bound in place, %.2f MiB snapshotted; per dispatch up to 1 KiB %llu, 16 KiB %llu, 256 KiB %llu, 4 MiB %llu, more %llu); refused %s at stage A (the hit was dropped before the record), %s at record; after a refusal: %llu rebuilt, %llu inserted beside the movable template (kept), %llu served by an exact entry; moved-buffer recipe hits %llu: %llu with %llu moved ones (%llu bound in place, %.2f MiB snapshotted), %llu rebuilt\n", checked, exact, moved, buffers, inPlace, static_cast<double>(bytes) / 1048576.0, sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], filtered.c_str(), refused.c_str(), rebuilt, kept, served, recipeChecked, recipeMoved, recipeBuffers, recipeInPlace, static_cast<double>(recipeBytes) / 1048576.0, recipeRefused);
 }
 
 void noteDispatchMoveSize(std::size_t bytes) {
@@ -6780,12 +6823,21 @@ std::shared_ptr<PreparedDispatch> VulkanDevice::PrepareDispatch(const ShaderReco
         prepared->describedLayoutKey = described.mainKey;
         prepared->objects = computePipeline(context, shader, described.layouts.main, described.mainKey, pushStages, programAddress);
     }
+    if (prepared->objects != nullptr && prepared->objects->storePages) static_cast<void>(specializedComputePipeline(context, shader, *prepared->objects, {0u, 0u, 0u}, true, programAddress));
     return prepared;
 }
 
 std::span<const double, 5> VulkanDevice::PreparePhaseMs(const PreparedDispatch& prepared) {
     static_assert(PreparedDispatch::PreparePhaseCount == 5);
     return std::span<const double, 5>(prepared.phaseMs);
+}
+
+bool VulkanDevice::PreparedUnlockedAddress(const PreparedDispatch& prepared) {
+    return prepared.resources != nullptr && prepared.resources->UnlockedAddressPrepare();
+}
+
+bool VulkanDevice::PreparedStaleUnlockedAddress(const PreparedDispatch& prepared) {
+    return prepared.resources != nullptr && prepared.resources->StaleUnlockedAddress();
 }
 
 std::shared_ptr<RecipeHit> VulkanDevice::PrepareRecipe(const std::shared_ptr<const Recipe>& recipe, bool indirect) {
@@ -6985,6 +7037,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     auto& timer = *record.timer;
     const auto& context = *record.context;
     auto& resources = *record.resources;
+    resources.RequireStorageDccKeysWritable();
     const auto arguments = record.arguments;
     const auto* argumentImport = record.argumentImport;
     const auto* limit = state->properties.limits.maxComputeWorkGroupCount;
@@ -7047,6 +7100,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     const bool overlapCapable = !split && !record.shader->program->bindlessHeap && overlapQueue != 0 && Graphics::Recorder::DispatchOverlapEnabled() && arguments == 0 && argumentImport == nullptr && record.threadGroup == std::array<std::uint32_t, 3>{} && record.shader->program->workgroupMemoryDwords == 0 && state->checkpointMarker == nullptr && state->bufferMarker == nullptr && record.x <= groupLimit[0] && record.y <= groupLimit[1] && record.z <= groupLimit[2] && !resources.HasHostGpuCopies();
     std::vector<Graphics::Recorder::RunAccess> runAccesses;
     if (overlapCapable) resources.RunAccesses(runAccesses, record.dataRefresh != RecordedDispatch::DataRefresh::None);
+    if (overlapCapable && record.bindings != nullptr) resources.MovedRunAccesses(*record.bindings, runAccesses);
     VkAccessFlags covered = 0;
     bool overlapped = false;
     const std::array<const void*, 2> runOwners{record.resources.get(), resources.MemoryOwner()};
@@ -7536,7 +7590,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
             }
             const auto pending = state->computePipelinesBuilding.find(pipelineKey);
             if (pending == state->computePipelinesBuilding.end()) {
-                state->computePipelinesBuilding.emplace(pipelineKey, State::PendingComputeBuild{building.get_future().share(), buildingAhead});
+                state->computePipelinesBuilding.emplace(pipelineKey, State::PendingComputeBuild{building.get_future().share(), buildingAhead, programAddress, shader.spirv.size(), std::chrono::steady_clock::now()});
                 break;
             }
             if (prebuild != nullptr) {
@@ -7594,17 +7648,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
 
 VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::RecompileResult& shader, std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint64_t arguments, std::span<const Graphics::GuestMemorySnapshot> snapshots, std::uint64_t programAddress, std::shared_ptr<PreparedDispatch> prepared, std::shared_ptr<const Recipe>* recipeOut, const std::array<std::uint32_t, 3>& threadGroup, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear, const std::vector<ShaderRecompiler::RegisteredImageView>* registeredImageViews, std::optional<std::uint64_t> borderColorTable) {
     startJournalReplay();
-    for (const auto& binding : shader.bindings) {
-        if (binding.role != ShaderRecompiler::DescriptorRole::GuestBuffers) continue;
-        for (std::size_t at = 0; at + 4u <= binding.guestDescriptor.size(); at += 4u) {
-            const auto* words = binding.guestDescriptor.data() + at;
-            const auto base = static_cast<std::uint64_t>(words[0]) | (static_cast<std::uint64_t>(words[1] & 0xffffu) << 32u);
-            const auto stride = (words[1] >> 16u) & 0x3fffu;
-            const auto records = static_cast<std::uint64_t>(words[2]);
-            const auto bytes = stride != 0 ? records * stride : records;
-            if (base != 0 && bytes != 0) static_cast<void>(Graphics::FlushDepthPlanes(base, static_cast<std::size_t>(bytes)));
-        }
-    }
+    FlushBufferDepthPlanes(shader);
     state->recorder->BoundKeptBytes();
     ShaderRecompiler::RuntimeAbi::RequireVersion(shader.runtimeAbiVersion);
     PerformanceTimer timing("Vulkan.Dispatch");
@@ -7690,6 +7734,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
             if (arguments != 0) d.indirectHold.phaseCounts[PhaseResourcesInsert] += evicted.size();
         }
     };
+    if (prepared != nullptr && prepared->resources != nullptr && prepared->resources->StaleUnlockedAddress()) prepared->resources.reset();
     if (prepared != nullptr && prepared->resources != nullptr) {
         // Stage A ran without the mutex (PrepareDispatch); stage B completes the build here.
         resources = std::move(prepared->resources);
@@ -7929,7 +7974,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::recordCompletedDispatch(const Shader
     // object the resource cache serves under this content key (reusable: no lease, no copied
     // writes, every direct region import- or mirror-served), so a hit's proof is the template's
     // Revalidate and nothing needs completion work.
-    if (recipeOut != nullptr && DispatchRecipes() && cacheable && overlay == nullptr && resources->Reusable() && !resources->NeedsCompletion() && objects != nullptr && !contentKey.empty()) {
+    if (recipeOut != nullptr && DispatchRecipes() && cacheable && (overlay == nullptr || (DispatchMove() && !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoMovedRecipes))) && resources->Reusable() && !resources->NeedsCompletion() && objects != nullptr && !contentKey.empty()) {
         auto recipe = std::make_shared<Recipe>();
         recipe->device = state->device;
         recipe->templateRef = resources;
@@ -7944,6 +7989,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::recordCompletedDispatch(const Shader
         }
         recipe->needsCompletion = resources->NeedsCompletion();
         recipe->holdsLease = resources->HoldsLease();
+        recipe->movesBuffers = overlay != nullptr;
         *recipeOut = std::move(recipe);
     }
     timer.finish(lookupsBefore, groupsText, indirect);
@@ -8036,6 +8082,34 @@ RecipeOutcome VulkanDevice::DispatchRecipe(const ShaderRecompiler::RecompileResu
         counters.rebuilds[static_cast<std::size_t>(report.failure)].fetch_add(1, std::memory_order_relaxed);
         return RecipeOutcome::Rebuild;
     }
+    std::shared_ptr<Graphics::ShaderResources::DrawBindings> movedBindings;
+    if (recipe.movesBuffers) {
+        if (!DispatchMove() || Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoMovedRecipes)) return RecipeOutcome::Rebuild;
+        FlushBufferDepthPlanes(shader);
+        Graphics::ShaderResources::MoveProof moveProof;
+        auto moved = hit->resources->MovedDispatchBuffers(shaders[0], state->recorder.get(), DispatchMoveBytes(), moveProof);
+        if (moved.has_value() && threadGroup != std::array<std::uint32_t, 3>{}) {
+            const auto data = hit->resources->shaderDataAllocation(shaders[0]);
+            if (data.has_value() && std::ranges::any_of(*moved, [&](const Graphics::ShaderResources::MovedBuffer& entry) { return entry.allocation == *data; })) moved.reset();
+        }
+        auto& moves = DispatchMoves();
+        moves.recipeChecked.fetch_add(1, std::memory_order_relaxed);
+        if (!moved.has_value()) {
+            moves.recipeRefused.fetch_add(1, std::memory_order_relaxed);
+            return RecipeOutcome::Rebuild;
+        }
+        if (!moved->empty()) {
+            movedBindings = hit->resources->PrepareDrawBindings(*state->recorder, *moved, true);
+            if (movedBindings == nullptr || movedBindings->allocation.set == VK_NULL_HANDLE) {
+                moves.recipeRefused.fetch_add(1, std::memory_order_relaxed);
+                return RecipeOutcome::Rebuild;
+            }
+            moves.recipeMoved.fetch_add(1, std::memory_order_relaxed);
+            moves.recipeBuffers.fetch_add(moveProof.buffers, std::memory_order_relaxed);
+            moves.recipeInPlace.fetch_add(moveProof.inPlace, std::memory_order_relaxed);
+            moves.recipeBytes.fetch_add(moveProof.bytes, std::memory_order_relaxed);
+        }
+    }
     counters.proofPaths[static_cast<std::size_t>(report.path)].fetch_add(1, std::memory_order_relaxed);
     ++d.cacheHits;
     state->resourceCache.Touch(recipe.key);
@@ -8045,7 +8119,8 @@ RecipeOutcome VulkanDevice::DispatchRecipe(const ShaderRecompiler::RecompileResu
     const auto dataRefresh = !TemplateDataRefresh() ? RecordedDispatch::DataRefresh::None : refreshByWords ? RecordedDispatch::DataRefresh::Words : RecordedDispatch::DataRefresh::Hash;
     if (dataRefresh == RecordedDispatch::DataRefresh::Words) counters.refreshByWords.fetch_add(1, std::memory_order_relaxed);
     RecordedDispatch record{&context, &shaders[0], hit->resources, hit->objects, recipe.pushes ? VkShaderStageFlags{VK_SHADER_STAGE_COMPUTE_BIT} : VkShaderStageFlags{0}, &recipe.pushBytes, x, y, z, arguments, nullptr, programAddress, dataRefresh, recipe.dataWordsHash, 0, &timer};
-    record.resourceKeyMatched = verify != nullptr;
+    record.resourceKeyMatched = verify != nullptr || recipe.movesBuffers;
+    record.bindings = movedBindings;
     record.indirect = arguments != 0;
     record.threadGroup = threadGroup;
     if (arguments != 0) decideIndirect(record, outcome, groupsText);
@@ -8066,7 +8141,10 @@ RecipeOutcome VulkanDevice::DispatchRecipe(const ShaderRecompiler::RecompileResu
     if (TraceDispatchIo()) std::fprintf(stderr, "[dispatch-io] %s:%s\n", groupsText, hit->resources->Describe().c_str());
     WatchMemory(programAddress);
     timer.finish(lookupsBefore, groupsText, indirect);
-    if (profile) reportRecipes();
+    if (profile) {
+        reportRecipes();
+        reportDispatchMove();
+    }
     return RecipeOutcome::Recorded;
 }
 
