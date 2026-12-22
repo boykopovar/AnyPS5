@@ -89,7 +89,7 @@ struct ListedFile {
 };
 
 std::mutex& g_directoriesLock = *new std::mutex();
-std::unordered_map<std::string, std::unordered_map<std::string, ListedFile>>& g_directories = *new std::unordered_map<std::string, std::unordered_map<std::string, ListedFile>>();
+std::unordered_map<std::filesystem::path, std::unordered_map<std::string, ListedFile>>& g_directories = *new std::unordered_map<std::filesystem::path, std::unordered_map<std::string, ListedFile>>();
 
 std::string _foldCase(std::string text) {
     for (auto& character : text) {
@@ -116,7 +116,7 @@ std::uint64_t g_hostDirectoriesGeneration = 0;
 bool _listedSize(const std::filesystem::path& path, std::uint64_t& bytes, std::filesystem::path* listedName = nullptr) {
     {
         std::lock_guard lock(g_directoriesLock);
-        const auto directory = _foldCase(path.parent_path().string());
+        const auto directory = path.parent_path();
         auto listed = g_directories.find(directory);
         if (listed == g_directories.end()) {
             std::unordered_map<std::string, ListedFile> sizes;
