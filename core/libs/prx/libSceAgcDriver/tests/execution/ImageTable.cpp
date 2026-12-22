@@ -653,6 +653,16 @@ alignas(256) constexpr std::array<std::uint32_t, 60> PointerSharedVsharpCode{
     0xbf8c3f70u, 0x7e0a030bu, 0x8afe3032u, 0xbf89ffe4u, 0xbefe042eu, 0x7e120202u, 0x34101286u, 0x4a101100u,
     0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
+alignas(256) constexpr std::array<std::uint32_t, 60> PointerSharedVsharpRawCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
+    0x8f108402u, 0xf4280404u, 0x20000000u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u,
+    0x060202f2u, 0x7e0402ffu, 0x3e000000u, 0xbf8cc07fu, 0x7d8800a0u, 0x7e140210u, 0x02061411u, 0xbeae047eu,
+    0x7e280503u, 0xd4c20030u, 0x00020614u, 0xbeb22430u, 0x8f158414u, 0xf4240b02u, 0x2a000008u, 0xbf8cc07fu,
+    0xbf068012u, 0xbf850002u, 0xbeac03ffu, 0x000000eau, 0xf4080d16u, 0xfa000000u, 0xbf8cc07fu, 0xf42c091au,
+    0xfa000000u, 0xf42c0e1au, 0x26000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x01090401u, 0xf09c0f08u, 0x010e0b01u,
+    0xbf8c3f70u, 0x7e0a030bu, 0x8afe3032u, 0xbf89ffe4u, 0xbefe042eu, 0x7e120202u, 0x34101286u, 0x4a101100u,
+    0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
+};
 alignas(256) constexpr std::array<std::uint32_t, 68> PointerSharedVsharpReuseCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
     0x8f108402u, 0xf4280404u, 0x20000000u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u,
@@ -3881,7 +3891,7 @@ void RunPointerFixedVsharpTests(AgcDriver::VulkanDevice& device, std::uint32_t d
     std::puts((name + ": a T# read at a fixed offset of a V# loaded through a record pointer checked, by the records' values").c_str());
 }
 
-void RunPointerSharedVsharpTests(AgcDriver::VulkanDevice& device, bool reuse) {
+void RunPointerSharedVsharpTests(AgcDriver::VulkanDevice& device, bool reuse, bool raw = false) {
     Fill();
     alignas(256) std::array<std::array<std::uint32_t, 64>, 2> records{};
     alignas(256) std::array<std::array<std::uint32_t, 320>, 2> palettes{};
@@ -3916,8 +3926,8 @@ void RunPointerSharedVsharpTests(AgcDriver::VulkanDevice& device, bool reuse) {
         {behindAddress(0u), std::as_bytes(std::span(behind[0]))},
         {behindAddress(1u), std::as_bytes(std::span(behind[1]))},
     }};
-    const std::string name = reuse ? "pointer V# table with two T#s whose second T#'s words also reach the record pointer's registers" : "pointer V# table with two T#s read through one V#";
-    const std::span<const std::uint32_t> shader = reuse ? std::span<const std::uint32_t>(PointerSharedVsharpReuseCode) : std::span<const std::uint32_t>(PointerSharedVsharpCode);
+    const std::string name = reuse ? "pointer V# table with two T#s whose second T#'s words also reach the record pointer's registers" : raw ? "pointer V# table with two T#s read through one V#, the second at a byte offset read from memory" : "pointer V# table with two T#s read through one V#";
+    const std::span<const std::uint32_t> shader = reuse ? std::span<const std::uint32_t>(PointerSharedVsharpReuseCode) : raw ? std::span<const std::uint32_t>(PointerSharedVsharpRawCode) : std::span<const std::uint32_t>(PointerSharedVsharpCode);
     const auto run = [&](std::span<const std::uint32_t> code) {
         const auto table = Buffer(Table.data(), 64u);
         const auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
@@ -3950,6 +3960,7 @@ void RunPointerSharedVsharpTests(AgcDriver::VulkanDevice& device, bool reuse) {
         Keys[group * 4u] = keys[group][0];
         Keys[group * 4u + 1u] = keys[group][1];
         if (reuse) Keys[group * 4u + 3u] = group % 2u;
+        if (raw) Keys[group * 4u + 3u] = 0x4c0u;
     }
     std::array<std::uint32_t, 3> paletteOf{0u, 1u, 0u};
     std::array<std::uint32_t, 3> targetOf{0u, 1u, 0u};
@@ -3984,6 +3995,10 @@ void RunPointerSharedVsharpTests(AgcDriver::VulkanDevice& device, bool reuse) {
     check(repointed, "the T#s after the V# behind records 0 and 1 moved to the other palette");
     if (reuse) {
         std::puts((name + ": both T#s sampled at their own offsets, and T#2's dwords 0 and 1 re-read through the guest's V# as the later pointer, checked by the records' values").c_str());
+        return;
+    }
+    if (raw) {
+        std::puts((name + ": the T# at offset 0 and the T# at the byte offset 0x4c0 read from the keys buffer checked, by the records' values").c_str());
         return;
     }
     std::puts((name + ": both T#s read at their own offsets of one V# loaded through a record pointer checked, by the records' values").c_str());
@@ -4950,6 +4965,10 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::strcmp(argv[1], "--pointer-vsharp-shared-reuse") == 0) {
             RunPointerSharedVsharpTests(*device, true);
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--pointer-vsharp-shared-raw") == 0) {
+            RunPointerSharedVsharpTests(*device, false, true);
             return 0;
         }
         for (const auto& [option, group] : {std::pair{"--conversion-uint", 0u}, std::pair{"--conversion-unorm", 1u}, std::pair{"--conversion-float", 2u}}) {
