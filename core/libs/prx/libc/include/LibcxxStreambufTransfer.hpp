@@ -51,6 +51,7 @@ static_assert(offsetof(LibcxxStreambufVtable, overflow) == 0x68);
 
 extern "C" {
 
+void APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEEC2Ev_nid_postfix(LibcxxStreambuf* self);
 void APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev_nid_postfix(LibcxxStreambuf* self);
 int APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5uflowEv_nid_postfix(LibcxxStreambuf* self);
 std::int64_t APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsgetnEPcl_nid_postfix(LibcxxStreambuf* self, char* destination, std::int64_t count);

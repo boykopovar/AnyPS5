@@ -499,10 +499,15 @@ void Errors() {
     cairo_scaled_font_glyph_extents(failed.get(), reinterpret_cast<const CairoGlyph*>(1), 1, &empty);
     Check(std::bit_cast<std::array<double, 6>>(empty) == std::array<double, 6>{},
         "failed font gives empty extents without reading glyphs");
-#ifdef _WIN32
-    CairoGlyph wide{std::uint64_t{1} << 32, 0, 0};
-    Rejects([&] { cairo_scaled_font_glyph_extents(font.get(), &wide, 1, &empty); });
-#endif
+    const std::vector<CairoGlyph> wide{{(std::uint64_t{1} << 32) + 'A', 0, 0}, {~std::uint64_t{0}, 7.5, 2}, {0x80000000f0000067ULL, 15, -1}};
+    std::vector<CairoGlyph> lowBits = wide;
+    for (auto& glyph : lowBits) glyph.index &= 0x0fffffff;
+    CairoTextExtents wideExtents{}, lowBitExtents{};
+    cairo_scaled_font_glyph_extents(font.get(), wide.data(), static_cast<int>(wide.size()), &wideExtents);
+    cairo_scaled_font_glyph_extents(font.get(), lowBits.data(), static_cast<int>(lowBits.size()), &lowBitExtents);
+    Check(std::bit_cast<std::array<double, 6>>(wideExtents) == std::bit_cast<std::array<double, 6>>(lowBitExtents) &&
+        std::bit_cast<std::array<double, 6>>(lowBitExtents) == std::bit_cast<std::array<double, 6>>(Reference::Extents(matrix, ctm, values, lowBits)),
+        "a glyph index is measured by its low 28 bits on every host");
     HostWriteGuards(font.get());
 }
 
