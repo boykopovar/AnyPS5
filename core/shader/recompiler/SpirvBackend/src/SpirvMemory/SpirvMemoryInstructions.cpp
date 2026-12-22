@@ -2248,7 +2248,7 @@ bool OrderedLdsLanesActive(const SpirvEmitterState& state) {
     const std::uint32_t waveSize = state.program.WaveSize();
     const std::uint32_t hostSubgroup = state.hostSubgroupSize == 0u ? waveSize : state.hostSubgroupSize;
     const std::uint32_t hostPerWave = std::max(1u, waveSize / state.laneCount);
-    return hostSubgroup >= hostPerWave && hostSubgroup % hostPerWave == 0u;
+    return state.laneCount == 1u && hostSubgroup >= hostPerWave && hostSubgroup % hostPerWave == 0u;
 }
 
 bool IsOrderedConditionalExchange(const SpirvEmitterState& state, const IrValue& inst) {

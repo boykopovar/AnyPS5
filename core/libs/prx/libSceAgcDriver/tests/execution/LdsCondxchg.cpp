@@ -50,7 +50,7 @@ bool OrderedExact(const ShaderRecompiler::SpirvTarget& target, std::uint32_t wav
     const bool spannedWave = halfHost && target.spannedWaves && threads == 64u;
     const std::uint32_t laneCount = halfHost && !spannedWave ? 2u : 1u;
     const std::uint32_t hostPerWave = std::max(1u, waveSize / laneCount);
-    return hostSubgroup >= hostPerWave && hostSubgroup % hostPerWave == 0u;
+    return laneCount == 1u && hostSubgroup >= hostPerWave && hostSubgroup % hostPerWave == 0u;
 }
 
 template<typename TUse>
@@ -393,6 +393,90 @@ void CheckWaveContended(std::uint32_t threads, std::uint32_t waveSize, bool orde
     }
 }
 
+void RunPackedWaves(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target) {
+    if (target.subgroupSize != 32u) return;
+    constexpr std::uint32_t waveSize = 64u;
+    constexpr std::uint32_t threads = 128u;
+    constexpr std::uint32_t offset = 0x120u;
+    for (std::uint32_t tid = 0u; tid < threads; ++tid) {
+        auto* in = &Input[tid * Words];
+        const std::uint32_t wave = tid / waveSize;
+        const std::uint32_t lane = tid % waveSize;
+        const std::uint32_t base = wave * 0x400u;
+        const bool enabled = wave == 0u || lane == 63u;
+        const std::uint32_t value = (wave == 0u ? 0x1000u : 0x2000u) + lane;
+        in[0] = 0xffffffffu;
+        in[1] = 0xfffffffeu;
+        in[2] = enabled ? Sign | value : 0u;
+        in[3] = enabled ? Sign | value : 0u;
+        in[4] = base;
+        in[5] = base - offset;
+        in[6] = 0xa5a5a5a5u;
+        in[7] = 0x5a5a5a5au;
+    }
+    Output.fill(Sentinel);
+    alignas(256) const auto code = Code(waveSize, offset, 12u, false, true, true);
+    Translate(code, waveSize, target, [&](const auto& result) {
+        device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device.WaitIdle();
+    }, threads);
+    for (std::uint32_t wave = 0u; wave < 2u; ++wave) {
+        for (std::uint32_t word = 0u; word < 2u; ++word) {
+            const std::uint32_t initial = word == 0u ? 0xffffffffu : 0xfffffffeu;
+            const std::uint32_t base = wave == 0u ? 0x1000u : 0x2000u;
+            const auto legalOld = [&](std::uint32_t value) {
+                if (value == initial) return true;
+                if (wave == 1u) return value == base + 63u;
+                return value >= base && value <= base + 63u;
+            };
+            const auto legalFinal = [&](std::uint32_t value) {
+                if (wave == 1u) return value == base + 63u;
+                return value >= base && value <= base + 63u;
+            };
+            std::array<bool, 65> seen{};
+            for (std::uint32_t lane = 0u; lane < waveSize; ++lane) {
+                const std::uint32_t tid = wave * waveSize + lane;
+                const auto old = Output[tid * Words + word];
+                Require(legalOld(old), "lds condxchg: packed wave returned another wave's data");
+                const auto readback = Output[tid * Words + 2u + word];
+                Require(legalFinal(readback), "lds condxchg: packed wave final value left its wave");
+                if (wave == 0u) {
+                    const std::uint32_t index = old == initial ? 0u : old - base + 1u;
+                    Require(index <= waveSize && !seen[index], "lds condxchg: packed wave lost or duplicated a dword");
+                    seen[index] = true;
+                }
+            }
+            if (wave == 0u) {
+                Require(seen[0], "lds condxchg: packed wave returned no initial dword");
+                std::uint32_t missing = 0u;
+                std::uint32_t missingCount = 0u;
+                for (std::uint32_t index = 1u; index <= waveSize; ++index) {
+                    if (!seen[index]) {
+                        missing = base + index - 1u;
+                        ++missingCount;
+                    }
+                }
+                Require(missingCount == 1u, "lds condxchg: packed wave lost an exchanged dword");
+                for (std::uint32_t lane = 0u; lane < waveSize; ++lane) {
+                    const std::uint32_t tid = wave * waveSize + lane;
+                    Require(Output[tid * Words + 2u + word] == missing, "lds condxchg: packed wave final dword is not the lost value");
+                }
+            } else {
+                const std::uint32_t writer = wave * waveSize + 63u;
+                Require(Output[writer * Words + word] == initial, "lds condxchg: packed wave writer lost the initial dword");
+                for (std::uint32_t lane = 0u; lane < waveSize; ++lane) {
+                    const std::uint32_t tid = wave * waveSize + lane;
+                    Require(Output[tid * Words + 2u + word] == base + 63u, "lds condxchg: packed wave lost the written dword");
+                }
+            }
+        }
+    }
+    for (std::uint32_t tid = 0u; tid < threads; ++tid) {
+        const auto* in = &Input[tid * Words];
+        for (std::uint32_t index = 4u; index < Words; ++index) Expect(tid, index, in[6u + index % 2u]);
+    }
+}
+
 void RunWaveContention(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::uint32_t threads, const ShaderRecompiler::SpirvTarget& target) {
     constexpr std::uint32_t offset = 0x120u;
     FillWaveContended(threads, waveSize, offset);
@@ -483,6 +567,7 @@ int main() {
         if (!device) return VulkanTestSkipped;
         CheckRejections(*device);
         RunBranch(*device, device->Target());
+        RunPackedWaves(*device, device->ComputeTarget(32u));
         CheckExecution(*device, 32u, device->Target());
         CheckExecution(*device, 64u, device->Target());
         CheckExecution(*device, 64u, device->ComputeTarget(32u));
