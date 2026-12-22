@@ -250,6 +250,9 @@ void TestTickAndFormatBounds() {
     CHECK(sceRtcCompareTick(&validTick, &validTick) == 0);
     CHECK(sceRtcCompareTick(&zeroTick, &overMax) == -1);
     CHECK(sceRtcCompareTick(&overMax, &zeroTick) == 1);
+    const RtcTick highBit{1ull << 63};
+    const RtcTick hundred{100};
+    CHECK(sceRtcCompareTick(&highBit, &hundred) == 1);
     CHECK(sceRtcCompareTick(nullptr, &validTick) == kErrInvalidPointer);
     CHECK(sceRtcCompareTick(&validTick, nullptr) == kErrInvalidPointer);
 
