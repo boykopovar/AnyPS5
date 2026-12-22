@@ -312,6 +312,7 @@ public:
     void RecordAttachmentProxyLoad(VkCommandBuffer commands, VkImageLayout attachmentLayout) const;
     void RecordAttachmentProxyStore(VkCommandBuffer commands, VkImageLayout attachmentLayout) const;
     void WriteBack();
+    void NoteWholeFillInGuest();
     // Deferred write-back (APS5_EAGER_WRITEBACK=1 stores at once instead).
     void MarkDirty();
     void MarkWholeWritten();
@@ -484,6 +485,8 @@ public:
         std::uint64_t regions;
     };
     static DrawnStoreCounts TakeDrawnStoreCounts();
+    bool SetReadTrappedForTest(bool value);
+    bool ReadTrappedForTest() const;
     // A consumer found the image current and used it (Refresh, the fast revalidation).
     void NoteProved() const;
     std::uint64_t ProvedPresent() const { return provedPresent.load(std::memory_order_relaxed); }
@@ -707,7 +710,7 @@ private:
     void writeBackLayers(const std::vector<bool>& layers);
     void noteGpuWrite(std::uint32_t first, std::uint32_t count);
     void keepGuestNewer(const std::vector<bool>& layers, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer);
-    void releaseReadTraps(bool sharingPages);
+    void releaseReadTraps(bool sharingPages, bool unlessPending = false);
     void storeTrappedOverlaps(const char* reason);
     void storeLayers(const std::vector<bool>& layers);
     bool unchangedSinceBaseline(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
