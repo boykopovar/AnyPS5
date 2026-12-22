@@ -5230,6 +5230,36 @@ void resourceReadTests(const Device& device, Recorder& recorder) {
         Require(!recorder.PendingReadOverlaps(element, 16), "the build's read refuses after its batch ran");
         recorder.Sync();
     }
+    for (const std::size_t oddBytes : {std::size_t{1}, std::size_t{5}, ShaderResources::DrawUploadLimit() + 6}) {
+        const auto odd = address + 16384;
+        const auto whole = (oddBytes + 3) & ~std::size_t{3};
+        if (whole > bytes - 16384) {
+            std::cout << "draw upload limit too large for the test block: kept draw snapshot word tail not tested\n";
+            continue;
+        }
+        auto* guest = reinterpret_cast<std::uint8_t*>(odd);
+        for (std::size_t index = 0; index < whole; ++index) guest[index] = static_cast<std::uint8_t>(0x41 + index % 59);
+        AgcDriver::GuestMemory::MarkWritten(odd, whole);
+        ShaderRecompiler::RecompileResult oddProgram;
+        auto oddBinding = binding;
+        oddBinding.guestDescriptor = {static_cast<std::uint32_t>(odd), static_cast<std::uint32_t>(odd >> 32u) & 0xffffu, static_cast<std::uint32_t>(oddBytes), 0x31000000u};
+        oddProgram.bindings.push_back(oddBinding);
+        const CompiledShader oddCompute{ShaderRecompiler::ShaderStage::Compute, &oddProgram, 0};
+        auto snapshotContext = context;
+        DescriptorCache cache(snapshotContext);
+        snapshotContext.descriptorCache = &cache;
+        Recorder snapshotRecorder(snapshotContext);
+        snapshotRecorder.Activate();
+        ShaderResources resources(snapshotContext, oddCompute);
+        const auto bindings = resources.PrepareDrawBindings(snapshotRecorder);
+        Require(bindings != nullptr && bindings->snapshots.size() == 1 && bindings->snapshots[0].buffer != nullptr && bindings->snapshots[0].bytes == oddBytes, "a read-only input whose size is not a multiple of four was not snapshotted");
+        const auto& snapshot = bindings->snapshots[0];
+        Require(snapshot.buffer->Bytes().size() >= snapshot.offset + whole, "a draw snapshot ends inside the last DWORD of its buffer");
+        Require(std::memcmp(snapshot.buffer->Bytes().data() + snapshot.offset, guest, whole) == 0, "a draw snapshot left the rest of its last DWORD without the guest's bytes");
+        snapshotRecorder.Sync();
+        std::memset(guest, 0x11, whole);
+        AgcDriver::GuestMemory::MarkWritten(odd, whole);
+    }
     std::weak_ptr<ShaderResources::DrawBindings> snapshotLifetime;
     {
         auto snapshotContext = context;
@@ -20720,7 +20750,9 @@ std::filesystem::path pipelineCacheFileIn(const std::filesystem::path& directory
     Require(cache != files.end(), "the shader cache directory is missing the pipeline cache file");
     auto lock = *cache;
     lock += ".lock";
-    Require(std::ranges::all_of(files, [&](const auto& file) { return file == *cache || file == lock; }),
+    auto marker = *cache;
+    marker += ".seeded";
+    Require(std::ranges::all_of(files, [&](const auto& file) { return file == *cache || file == lock || file == marker; }),
         "the shader cache directory contains unexpected files alongside the pipeline cache");
     return *cache;
 }
@@ -20946,6 +20978,50 @@ int pipelineCacheFileTests(const Device& device) {
     {
         PipelineCache reloaded(context, properties);
         Require(holds(reloaded.Handle(), 0) && holds(reloaded.Handle(), 1), "an unseeded cache dropped pipelines from the cache file when it saved");
+    }
+    {
+        char version[17];
+        std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion));
+        const auto setSeeding = [](const char* value) {
+#ifdef _WIN32
+            _putenv_s("APS5_NO_PIPELINE_CACHE_SEED", value);
+#else
+            if (*value != '\0') setenv("APS5_NO_PIPELINE_CACHE_SEED", value, 1);
+            else unsetenv("APS5_NO_PIPELINE_CACHE_SEED");
+#endif
+        };
+        const char* inherited = std::getenv("APS5_NO_PIPELINE_CACHE_SEED");
+        struct RestoreSeeding {
+            std::optional<std::string> value;
+            ~RestoreSeeding() {
+#ifdef _WIN32
+                _putenv_s("APS5_NO_PIPELINE_CACHE_SEED", value.has_value() ? value->c_str() : "");
+#else
+                if (value.has_value()) setenv("APS5_NO_PIPELINE_CACHE_SEED", value->c_str(), 1);
+                else unsetenv("APS5_NO_PIPELINE_CACHE_SEED");
+#endif
+            }
+        } restoreSeeding{inherited != nullptr ? std::optional<std::string>(inherited) : std::nullopt};
+        setSeeding("");
+        std::filesystem::remove_all(directory);
+        {
+            PipelineCache writer(context, properties);
+            build(writer.Handle(), 0);
+            build(writer.Handle(), 1);
+        }
+        std::filesystem::rename(directory / version, directory / "0000000000000001");
+        {
+            PipelineCache seeded(context, properties);
+            Require(holds(seeded.Handle(), 0) && holds(seeded.Handle(), 1), "a new shader cache version did not inherit the pipelines of the newest older one");
+        }
+        std::filesystem::remove_all(directory / version);
+        setSeeding("1");
+        {
+            PipelineCache optedOut(context, properties);
+            Require(!holds(optedOut.Handle(), 0), "the opt-out switch did not stop a new shader cache version from inheriting pipelines");
+        }
+        setSeeding("");
+        std::filesystem::remove_all(directory);
     }
     std::filesystem::remove_all(directory);
     {

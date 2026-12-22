@@ -382,7 +382,26 @@ bool TranslationContext::float16Ternary(const RdnaInstruction& inst, IrOpcode op
             IrValue& tiny = ir.LogicalOr(ir.ULessThan(resultMagnitude, ir.Constant(0x38800000u)), boundary);
             result = IrF32(ir.BitCastF32(ir.Select(tiny, ir.BitwiseAnd(bits, ir.Constant(0x80000000u)), bits)));
         }
-        writeF16(inst.destination, result, {args[0], args[1], args[2]});
+        IrU32 bits = f16ResultBits(result, {args[0], args[1], args[2]});
+        const auto nan = [&](IrValue& value) -> IrValue& { return ir.UGreaterThan(ir.BitwiseAnd(ir.BitCastU32(value), ir.Constant(0x7fffffffu)), ir.Constant(0x7f800000u)); };
+        if (nanFast) {
+            noteNan(ir.UGreaterThan(ir.BitwiseAnd(bits.Value(), ir.Constant(0x7fffu)), ir.Constant(0x7c00u)), bits.Value(), NanCheckLowHalf);
+        } else {
+            IrValue* nanBits = nullptr;
+            IrValue* nanSource = &ir.ConstantBool(false);
+            for (std::uint32_t index = args.size(); index-- > 0u;) {
+                IrValue& source = mixNanSourceF32(sourceAt(inst, index), IrF32(*args[index])).Value();
+                IrValue& sourceBits = ir.BitCastU32(source);
+                IrValue& sign = ir.BitwiseAnd(ir.ShiftRightLogical(sourceBits, ir.Constant(16u)), ir.Constant(0x8000u));
+                IrValue& narrowed = ir.BitwiseOr(sign, ir.BitwiseOr(ir.Constant(0x7e00u), ir.BitwiseAnd(ir.ShiftRightLogical(sourceBits, ir.Constant(13u)), ir.Constant(0x3ffu))));
+                nanBits = nanBits == nullptr ? &narrowed : &ir.Select(nan(source), narrowed, *nanBits);
+                nanSource = &ir.LogicalOr(*nanSource, nan(source));
+            }
+            IrValue& chosen = ir.LogicalAnd(*nanSource, ir.LogicalNot(invalidProductF32(args[0], args[1])));
+            IrValue& nanResult = ir.UGreaterThan(ir.BitwiseAnd(bits.Value(), ir.Constant(0x7fffu)), ir.Constant(0x7c00u));
+            bits = IrU32(ir.Select(chosen, *nanBits, ir.Select(nanResult, ir.Constant(0xfe00u), bits.Value())));
+        }
+        write16Bits(inst.destination, clampF16Bits(inst.destination, bits));
         return true;
     }
     writeF16(inst.destination, IrF32(ir.Emit(opcode, IrType::F32, {args[0], args[1], args[2]})), {args[0], args[1], args[2]});
