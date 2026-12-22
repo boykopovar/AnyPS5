@@ -77,6 +77,7 @@ enum class Encoder {
     OcspNonce,
     BasicConstraints,
     ExtendedKeyUsage,
+    PrivateKeyUsagePeriod,
 };
 
 struct Method {
@@ -95,7 +96,7 @@ constexpr Method Methods[] = {
     {78, Encoder::Ia5String},
     {82, Encoder::OctetString},
     {83, Encoder::BitString},
-    {84, Encoder::Unsupported},
+    {84, Encoder::PrivateKeyUsagePeriod},
     {85, Encoder::Unsupported},
     {86, Encoder::Unsupported},
     {87, Encoder::BasicConstraints},
@@ -299,6 +300,20 @@ std::vector<unsigned char> ExtendedKeyUsageValue(const LibreSslStack* usages) {
     return Element(SequenceTag, content);
 }
 
+std::vector<unsigned char> PrivateKeyUsagePeriodValue(const LibreSslPrivateKeyUsagePeriod* period) {
+    if (!period) throw std::invalid_argument("X509_add1_ext_i2d: null private key usage period value");
+    std::vector<unsigned char> content;
+    if (period->notBefore) {
+        const auto notBefore = Element(0x80, StringContent(period->notBefore));
+        content.insert(content.end(), notBefore.begin(), notBefore.end());
+    }
+    if (period->notAfter) {
+        const auto notAfter = Element(0x81, StringContent(period->notAfter));
+        content.insert(content.end(), notAfter.begin(), notAfter.end());
+    }
+    return Element(SequenceTag, content);
+}
+
 std::vector<unsigned char> EncodeValue(Encoder encoder, void* value) {
     switch (encoder) {
     case Encoder::BitString:
@@ -321,6 +336,8 @@ std::vector<unsigned char> EncodeValue(Encoder encoder, void* value) {
         return BasicConstraintsValue(static_cast<const LibreSslBasicConstraints*>(value));
     case Encoder::ExtendedKeyUsage:
         return ExtendedKeyUsageValue(static_cast<const LibreSslStack*>(value));
+    case Encoder::PrivateKeyUsagePeriod:
+        return PrivateKeyUsagePeriodValue(static_cast<const LibreSslPrivateKeyUsagePeriod*>(value));
     case Encoder::Unsupported:
         break;
     }

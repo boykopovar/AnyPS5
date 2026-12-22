@@ -100,6 +100,7 @@ constexpr int OcspArchiveCutoffNid = 370;
 constexpr int HoldInstructionCodeNid = 430;
 constexpr int InhibitAnyPolicyNid = 748;
 constexpr int SubjectAltNameNid = 85;
+constexpr int PrivateKeyUsagePeriodNid = 84;
 constexpr int BasicConstraintsNid = 87;
 constexpr int ExtendedKeyUsageNid = 126;
 constexpr int UndefinedNid = 0;
@@ -302,6 +303,35 @@ void CheckBasicConstraints() {
 
     ClearErrors();
     Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, BasicConstraintsNid, nullptr, 0, AppendFlag) == 0);
+    Require(ERR_get_error_nid_postfix() == ErrorCode(144));
+    Require(ERR_get_error_nid_postfix() == 0);
+}
+
+void CheckPrivateKeyUsagePeriod() {
+    Certificate certificate;
+    const char before[] = "20260101000000Z";
+    const char after[] = "20270101000000Z";
+    Asn1String notBefore = StringValue(24, reinterpret_cast<const unsigned char*>(before), sizeof(before) - 1);
+    Asn1String notAfter = StringValue(24, reinterpret_cast<const unsigned char*>(after), sizeof(after) - 1);
+    LibreSslPrivateKeyUsagePeriod period{&notBefore, &notAfter};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, PrivateKeyUsagePeriodNid, &period, 0, DefaultFlag) == 1);
+    std::vector<unsigned char> expected{0x30, 0x22, 0x80, 0x0f};
+    expected.insert(expected.end(), before, before + sizeof(before) - 1);
+    expected.push_back(0x81);
+    expected.push_back(0x0f);
+    expected.insert(expected.end(), after, after + sizeof(after) - 1);
+    Require(ValueBytes(ExtensionAt(certificate, 0)) == expected);
+
+    LibreSslPrivateKeyUsagePeriod empty{nullptr, nullptr};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, PrivateKeyUsagePeriodNid, &empty, 0, AppendFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 1)) == Expected({0x30, 0x00}));
+
+    LibreSslPrivateKeyUsagePeriod afterOnly{nullptr, &notAfter};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, PrivateKeyUsagePeriodNid, &afterOnly, 0, AppendFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 2)) == Expected({0x30, 0x11, 0x81, 0x0f, '2', '0', '2', '7', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z'}));
+
+    ClearErrors();
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, PrivateKeyUsagePeriodNid, nullptr, 0, AppendFlag) == 0);
     Require(ERR_get_error_nid_postfix() == ErrorCode(144));
     Require(ERR_get_error_nid_postfix() == 0);
 }
@@ -545,6 +575,7 @@ int main() {
     CheckStrings();
     CheckIntegers();
     CheckObject();
+    CheckPrivateKeyUsagePeriod();
     CheckBasicConstraints();
     CheckExtendedKeyUsage();
     CheckNonce();
