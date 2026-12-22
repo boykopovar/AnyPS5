@@ -63,17 +63,25 @@ void TestStringValue() {
     Require(data[0] == 'a' && data[1] == 'b' && data[2] == 0x2c);
     data[2] = 'c';
     Require(value->data[2] == 'c');
+    errno = 71;
+    const unsigned char* const constantData = ASN1_STRING_get0_data_nid_postfix(value);
+    Require(constantData == value->data);
+    Require(errno == 71);
+    Require(constantData[0] == 'a' && constantData[1] == 'b' && constantData[2] == 'c');
     ASN1_OCTET_STRING_free_nid_postfix(value);
 
     Asn1String empty{};
     empty.length = 9;
     Require(ASN1_STRING_data_nid_disambig1_nid_postfix(&empty) == nullptr);
+    Require(ASN1_STRING_get0_data_nid_postfix(&empty) == nullptr);
 }
 
 void TestGuestPointers() {
     auto* bad = reinterpret_cast<const Asn1String*>(std::uintptr_t{0x10});
     RequireFault([&] { ASN1_STRING_data_nid_disambig1_nid_postfix(nullptr); });
     RequireFault([&] { ASN1_STRING_data_nid_disambig1_nid_postfix(bad); });
+    RequireFault([&] { ASN1_STRING_get0_data_nid_postfix(nullptr); });
+    RequireFault([&] { ASN1_STRING_get0_data_nid_postfix(bad); });
 }
 
 }
