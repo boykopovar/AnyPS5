@@ -70,8 +70,10 @@ int main() {
     Require(TooLong(native + longName + "\\x"), "a 256-byte component of a native Windows path must fail with ENAMETOOLONG (63)");
     Require(TooLong(native + undecodable), "a 256-byte component of a native Windows path containing a byte that is not UTF-8 must fail with ENAMETOOLONG (63)");
     Require(!TooLong(native + std::string(200, 'n') + "\\" + undecodable.substr(0, 101)), "a backslash separates components of a native Windows path containing a byte that is not UTF-8, so 200 + 101 bytes around it must not be too long");
-    Require(!TooLong("\\\\anyps5.invalid\\share\\" + std::string(200, 'n') + "\\" + undecodable.substr(0, 101)), "a backslash separates components of a UNC path containing a byte that is not UTF-8, so 200 + 101 bytes around it must not be too long");
-    Require(!TooLong("//anyps5.invalid/share/" + std::string(200, 'n') + "\\" + undecodable.substr(0, 101)), "a backslash separates components of a UNC path written with slashes containing a byte that is not UTF-8, so 200 + 101 bytes around it must not be too long");
+    const std::string slashed = std::filesystem::current_path().generic_string() + "/anyps5_name_length/";
+    Require(!TooLong(slashed + std::string(200, 'n') + "\\" + undecodable.substr(0, 101)), "a backslash separates components of a native Windows path written with slashes containing a byte that is not UTF-8, so 200 + 101 bytes around it must not be too long");
+    Require(TooLong("//" + below + std::string(200, 'n') + "\\" + std::string(101, 'n')), "two leading slashes do not make a path native, so a 302-byte name containing a backslash must fail with ENAMETOOLONG (63)");
+    Require(TooLong("//" + below + std::string(200, 'n') + "\\" + undecodable.substr(0, 101)), "two leading slashes do not make a path that is not UTF-8 native either, so a 302-byte name containing a backslash must fail with ENAMETOOLONG (63)");
     Require(TooLong(std::string("\xff:\\") + std::string(200, 'n') + "\\" + std::string(200, 'n')), "only an ASCII letter before a colon makes a path that is not UTF-8 a native drive path, so the backslashes of this one are name characters and its 404-byte name must fail with ENAMETOOLONG (63)");
 #endif
     const std::string block = name255 + "/";
