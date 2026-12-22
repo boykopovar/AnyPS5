@@ -261,7 +261,7 @@ if(BUILD_TESTING)
     endforeach()
 
     set_target_properties(video_out_flip_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
-    foreach(flipMode IN ITEMS lifetime reopen decode controls overlay padstatus unopened ps4 ps4_initial_status resolution resolution_override fresh
+    foreach(flipMode IN ITEMS lifetime reopen decode controls overlay padstatus unopened ps4 ps4_initial_status resolution resolution_override fresh flipmaster
             present backtoback dcc pacing aftergpu onedevice deferred unregistered)
         if(flipMode STREQUAL "lifetime")
             add_test(NAME video_out_flip_${flipMode} COMMAND video_out_flip_tests)
@@ -474,6 +474,16 @@ if(BUILD_TESTING)
     set_tests_properties(guest_video_out_pointer_faults PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_video_out_pointer_faults PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_test_executable(guest_video_out_content_record_tests ${LIBS_INCLUDE_DIR}/tests/GuestVideoOutContentRecord.cpp)
+    target_include_directories(guest_video_out_content_record_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_video_out_content_record_tests PRIVATE libSceVideoOut libkernel libc)
+    configure_windows_unwind(guest_video_out_content_record_tests)
+    add_test(NAME guest_video_out_content_record COMMAND guest_video_out_content_record_tests)
+    set_tests_properties(guest_video_out_content_record PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_video_out_content_record PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test_executable(guest_video_out_resolution_status_tests ${LIBS_INCLUDE_DIR}/tests/GuestVideoOutResolutionStatus.cpp)
