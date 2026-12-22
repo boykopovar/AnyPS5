@@ -2516,7 +2516,8 @@ static void CheckSendErrors() {
         const std::array<std::int32_t, 2> resetOnClose{1, 0};
         Require(peer >= 0 && setsockopt_nid_postfix(peer, 0xffff, 0x80, resetOnClose.data(), sizeof(resetOnClose)) == 0);
         Require(close_nid_postfix(peer) == 0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        GuestPollDescriptor readable{sender, 1, 0};
+        Require(poll_nid_postfix(&readable, 1, 1000) == 1);
         sent = call == 0 ? sceNetSend(sender, &byte, 1, NoSignal)
             : call == 1 ? sceNetSendto(sender, &byte, 1, NoSignal, nullptr, 0)
                         : sceNetSendmsg(sender, &message, NoSignal);
