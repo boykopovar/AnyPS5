@@ -38,6 +38,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 #ifdef _WIN32
@@ -801,6 +802,22 @@ void Synthesis() {
     Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release synthesis libraries");
 }
 
+bool SameSlot(const FreeType::GuestGlyphSlotRec& left, const FreeType::GuestGlyphSlotRec& right) {
+    const auto fields = [](const FreeType::GuestGlyphSlotRec& slot) {
+        return std::tuple_cat(
+            std::tie(slot.library, slot.face, slot.next, slot.glyph_index, slot.generic.data, slot.generic.finalizer, slot.linearHoriAdvance,
+                     slot.linearVertAdvance, slot.advance.x, slot.advance.y, slot.format, slot.bitmap_left, slot.bitmap_top, slot.num_subglyphs,
+                     slot.subglyphs, slot.control_data, slot.control_len, slot.lsb_delta, slot.rsb_delta, slot.other, slot.internal),
+            std::tie(slot.metrics.width, slot.metrics.height, slot.metrics.horiBearingX, slot.metrics.horiBearingY, slot.metrics.horiAdvance,
+                     slot.metrics.vertBearingX, slot.metrics.vertBearingY, slot.metrics.vertAdvance),
+            std::tie(slot.bitmap.rows, slot.bitmap.width, slot.bitmap.pitch, slot.bitmap.buffer, slot.bitmap.num_grays, slot.bitmap.pixel_mode,
+                     slot.bitmap.palette_mode, slot.bitmap.palette),
+            std::tie(slot.outline.n_contours, slot.outline.n_points, slot.outline.points, slot.outline.tags, slot.outline.contours,
+                     slot.outline.flags));
+    };
+    return fields(left) == fields(right);
+}
+
 void Emboldening() {
     const std::vector<unsigned char> bytes = SquareGlyphFont('A', 700);
     FreeType::GuestLibrary* library = nullptr;
@@ -876,7 +893,7 @@ void Emboldening() {
         const FreeType::GuestGlyphSlotRec rendered = *slot;
         const std::vector<unsigned char> pixels(slot->bitmap.buffer, slot->bitmap.buffer + std::size_t{slot->bitmap.rows} * static_cast<std::size_t>(slot->bitmap.pitch));
         forwarded.embolden(slot);
-        Require(std::memcmp(&rendered, slot, sizeof(rendered)) == 0 && std::equal(pixels.begin(), pixels.end(), slot->bitmap.buffer),
+        Require(SameSlot(rendered, *slot) && std::equal(pixels.begin(), pixels.end(), slot->bitmap.buffer),
                 "a bitmap strength past FT_INT_MAX pixels leaves the slot and its buffer");
     }
     Require(forwarded.doneFace(face) == 0 && forwarded.finish(library) == 0, "release emboldening face and library");
