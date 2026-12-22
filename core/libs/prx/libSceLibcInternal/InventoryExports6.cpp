@@ -36,16 +36,6 @@ int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEED1Ev_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI _ZNSt13basic_filebufIcSt11char_traitsIcEE9underflowEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt13basic_filebufIcSt11char_traitsIcEE9_EndwriteEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 void APS5_VABI _ZNSt7codecvtIwc9_MbstatetED0Ev_nid_postfix(void* self) {
     _ZdlPv_nid_postfix(self);
 }
@@ -112,22 +102,10 @@ void APS5_VABI _ZNSt7codecvtIcc9_MbstatetED2Ev_nid_postfix(void* self) {
     (void)self;
 }
 
-int APS5_VABI sceLibcInternalUnknown6_043_iHILAmwYRGY_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("iHILAmwYRGY", sceLibcInternalUnknown6_043_iHILAmwYRGY_nid_no_patch);
-
 int APS5_VABI sceLibcMspaceGetAddressRanges_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
-
-int APS5_VABI sceLibcInternalUnknown6_045_y1dYQsc67ys_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("y1dYQsc67ys", sceLibcInternalUnknown6_045_y1dYQsc67ys_nid_no_patch);
 
 int APS5_VABI sceLibcInternalUnknown6_046_6b3KIjPD33k_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -151,10 +129,6 @@ int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE9_EndwriteEv_nid_postfix(
     return 0;
 }
 
-void APS5_VABI _ZNSt10moneypunctIwLb1EED0Ev_nid_postfix(void* self) {
-    _ZdlPv_nid_postfix(self);
-}
-
 int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE9underflowEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -175,22 +149,12 @@ void APS5_VABI _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEED2Ev
     (void)self;
 }
 
-int APS5_VABI _ZNSt7_MpunctIcEC2Emb_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 
 void APS5_VABI _thread_init_stub_nid_postfix(void) {
 }
 
 void APS5_VABI _ZNSt24_Iostream_error_categoryD0Ev_nid_postfix(void* self) {
     _ZdlPv_nid_postfix(self);
-}
-
-int APS5_VABI _ZNSt7_MpunctIwEC2Emb_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 int APS5_VABI sceLibcInternalUnknown6_070_1gYJIrfHxkQ_nid_no_patch() {
@@ -203,11 +167,6 @@ void APS5_VABI _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEED1Ev
     (void)self;
 }
 
-int APS5_VABI _ZNSt13basic_filebufIcSt11char_traitsIcEE5imbueERKSt6locale_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceLibcPafMspaceGetFooterValue_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -216,10 +175,6 @@ int APS5_VABI sceLibcPafMspaceGetFooterValue_nid_postfix() {
 int APS5_VABI sceLibcInternalMemoryGetWakeAddr_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
-}
-
-void APS5_VABI _ZNSt7_MpunctIcED0Ev_nid_postfix(void* self) {
-    _ZdlPv_nid_postfix(self);
 }
 
 int APS5_VABI __atomic_load_n_nid_postfix() {
@@ -262,11 +217,6 @@ void APS5_VABI _rtld_atfork_post_nid_postfix(int* locks) {
     (void)locks;
 }
 
-int APS5_VABI _ZNSt10moneypunctIwLb0EEC1EPKcm_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceLibcInternalUnknown6_097_bleKr8lOLr8_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -288,17 +238,7 @@ void APS5_VABI _ZNSt8messagesIcED0Ev_nid_postfix(void* self) {
     _ZdlPv_nid_postfix(self);
 }
 
-int APS5_VABI _ZNSt10moneypunctIwLb1EEC2ERKSt8_Locinfomb_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE5uflowEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI __kernel_sin_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -328,11 +268,8 @@ int APS5_VABI sceLibcInternalUnknown6_117_13xzrgS8N4o_nid_no_patch() {
 APS5_EXPORT("13xzrgS8N4o", sceLibcInternalUnknown6_117_13xzrgS8N4o_nid_no_patch);
 
 void APS5_VABI _ZNSt8numpunctIcED2Ev_nid_postfix(GuestLocale::NumpunctFacet* self) {
+    if (self == nullptr) GuestFault_nid_no_patch(__func__);
     NumpunctDestroy_nid_no_patch(self);
-}
-
-void APS5_VABI _ZNSt7_MpunctIwED0Ev_nid_postfix(void* self) {
-    _ZdlPv_nid_postfix(self);
 }
 
 int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE5imbueERKSt6locale_nid_postfix() {
@@ -342,16 +279,6 @@ int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE5imbueERKSt6locale_nid_po
 
 void APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEED0Ev_nid_postfix(void* self) {
     _ZdlPv_nid_postfix(self);
-}
-
-int APS5_VABI _ZNSt10moneypunctIwLb0EEC1Em_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt10moneypunctIwLb0EEC1ERKSt8_Locinfomb_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 void APS5_VABI _ZNSt7codecvtIcc9_MbstatetE5_InitERKSt8_Locinfo_nid_postfix(void* self, const void* locinfo) {
