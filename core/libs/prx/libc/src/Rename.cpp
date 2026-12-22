@@ -254,16 +254,13 @@ extern "C" int RenameGuestPath_nid_no_patch(const char* from, const char* to) {
         RecordWrittenPath_nid_no_patch(destination);
         return 0;
     } catch (const std::bad_alloc&) { errno = 12; return -1; }
+      catch (const GuestPathAmbiguityError&) { errno = 2; return -1; }
       catch (const std::filesystem::filesystem_error& error) {
         errno = FilesystemError(error.code());
         return -1;
     }
 }
 
-extern "C" int APS5_VABI rename_nid_no_patch(const char* from, const char* to) {
+extern "C" int APS5_VABI rename_nid_postfix(const char* from, const char* to) {
     return RenameGuestPath_nid_no_patch(from, to);
 }
-extern "C" int APS5_VABI rename_nid_postfix(const char* from, const char* to) {
-    return rename_nid_no_patch(from, to);
-}
-

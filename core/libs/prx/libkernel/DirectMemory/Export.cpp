@@ -128,6 +128,13 @@ void EraseRangeNames(uintptr_t start, uintptr_t end) {
  }
 }
 
+constexpr uintptr_t RangeNameLowest = 0x4000;
+constexpr uint64_t RangeNameEnd = 1ULL << 47;
+
+bool RangeNameBoundsValid(uintptr_t start, uint64_t len) {
+ return start >= RangeNameLowest && start < RangeNameEnd && len <= RangeNameEnd - start;
+}
+
 int CopyRangeName(const char* name, std::size_t maximum, std::string& copy) {
  const int savedErrno = errno;
  const int error = CopyGuestString_nid_no_patch(name, maximum, copy);
@@ -748,13 +755,15 @@ int APS5_VABI sceKernelSetVirtualRangeName(const void* addr, uint64_t len, const
  if (!name) return SCE_KERNEL_ERROR_EFAULT;
  std::string copy;
  if (const int error = CopyRangeName(name, 32, copy)) return error == 63 ? SCE_KERNEL_ERROR_ENAMETOOLONG : SCE_KERNEL_ERROR_EFAULT;
- if (addr && len == 0) return 0;
+ if (!RangeNameBoundsValid(reinterpret_cast<uintptr_t>(addr), len)) return SCE_KERNEL_ERROR_EINVAL;
+ if (len == 0) return 0;
  return NameVirtualRange(addr, len, std::move(copy));
 }
 
 int APS5_VABI sceKernelClearVirtualRangeName(const void* addr, uint64_t len) {
  const auto start = reinterpret_cast<uintptr_t>(addr);
- if (!addr || len == 0 || len > UINTPTR_MAX - start) return SCE_KERNEL_ERROR_EINVAL;
+ if (!RangeNameBoundsValid(start, len)) return SCE_KERNEL_ERROR_EINVAL;
+ if (len == 0) return 0;
  GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
  std::lock_guard lock(g_rangeNameLock);
  EraseRangeNames(start, start + len);
@@ -1124,7 +1133,7 @@ bool APS5_VABI DirectMemoryUse_nid_no_patch(const std::uintptr_t* bounds, std::s
     return DirectMemoryUse(bounds, count, direct, mapped);
 }
 
-int APS5_VABI sceKernelMlock_nid_no_patch(void* address, std::uint64_t length) {
+int APS5_VABI sceKernelMlock_nid_postfix(void* address, std::uint64_t length) {
     std::uintptr_t start = 0;
     std::uintptr_t end = 0;
     if (!PageRange(address, length, start, end)) return SCE_KERNEL_ERROR_EINVAL;
@@ -1132,12 +1141,8 @@ int APS5_VABI sceKernelMlock_nid_no_patch(void* address, std::uint64_t length) {
     GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(reinterpret_cast<void*>(start), end - start);
     return LockHostPages(start, end);
 }
-int APS5_VABI sceKernelMlock_nid_postfix(void* address, std::uint64_t length) {
-    return sceKernelMlock_nid_no_patch(address, length);
-}
 
-
-int APS5_VABI sceKernelMunlock_nid_no_patch(void* address, std::uint64_t length) {
+int APS5_VABI sceKernelMunlock_nid_postfix(void* address, std::uint64_t length) {
     std::uintptr_t start = 0;
     std::uintptr_t end = 0;
     if (!PageRange(address, length, start, end)) return SCE_KERNEL_ERROR_EINVAL;
@@ -1145,12 +1150,8 @@ int APS5_VABI sceKernelMunlock_nid_no_patch(void* address, std::uint64_t length)
     GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(reinterpret_cast<void*>(start), end - start);
     return UnlockHostPages(start, end);
 }
-int APS5_VABI sceKernelMunlock_nid_postfix(void* address, std::uint64_t length) {
-    return sceKernelMunlock_nid_no_patch(address, length);
-}
 
-
-int APS5_VABI sceKernelMunlockall_nid_no_patch() {
+int APS5_VABI sceKernelMunlockall_nid_postfix() {
 #if !defined(_WIN32) && !defined(__APPLE__)
     ::munlockall();
 #endif
@@ -1185,9 +1186,5 @@ int APS5_VABI sceKernelMunlockall_nid_no_patch() {
 #endif
     return 0;
 }
-int APS5_VABI sceKernelMunlockall_nid_postfix(void) {
-    return sceKernelMunlockall_nid_no_patch();
-}
-
 
 }

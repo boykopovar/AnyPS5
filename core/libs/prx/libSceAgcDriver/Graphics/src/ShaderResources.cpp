@@ -8865,17 +8865,23 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
         }
         if (buffer == nullptr) {
             const bool uploaded = bytes != 0 && bytes <= uploadLimit;
+            const auto whole = (bytes + 3) & ~std::size_t{3};
+            const auto readable = whole == bytes || GuestMemory::Accessible(reinterpret_cast<const void*>(begin), whole) ? whole : bytes;
+            const auto fill = [&](std::byte* target) {
+                std::memcpy(target, reinterpret_cast<const void*>(begin), readable);
+                std::memset(target + readable, 0, whole - readable);
+            };
             if (uploaded) {
-                auto slice = recorder.DrawUpload(bytes);
-                std::memcpy(slice.bytes, reinterpret_cast<const void*>(begin), bytes);
+                auto slice = recorder.DrawUpload(whole);
+                fill(slice.bytes);
                 buffer = std::move(slice.buffer);
                 offset = slice.offset;
             } else {
                 const auto generation = GuestMemory::CollectWrites(begin, bytes);
                 buffer = recorder.ReusableDrawSnapshot(begin, bytes, Recorder::SnapshotUse::Storage, nullptr, generation, &offset);
                 if (buffer == nullptr) {
-                    buffer = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-                    std::memcpy(buffer->Bytes().data(), reinterpret_cast<const void*>(begin), bytes);
+                    buffer = std::make_shared<Buffer>(context, whole, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+                    fill(buffer->Bytes().data());
                     recorder.KeepDrawSnapshot(begin, bytes, generation, registryGeneration, buffer);
                 }
             }
@@ -9109,6 +9115,12 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> ShaderResources::readsLeftI
     return reads;
 }
 
+void ShaderResources::RequireStorageDccKeysWritable() const {
+    for (std::size_t index = 0; index < storageTextures.size(); ++index) {
+        if (index < storageWritten.size() && storageWritten[index] && storageTextures[index] != nullptr) storageTextures[index]->RequireDccKeysWritableForFirstWrite();
+    }
+}
+
 void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* drawBindings, const CompiledShader* compute) {
     if (bda != nullptr && recorder.Device() == context.device) bda->NoteUse(recorder.OpenSerial());
     // The ranges this use reads in place through their host imports (read-only and written elements
@@ -9257,6 +9269,30 @@ void ShaderResources::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out
         if (allocation.guest || allocation.buffer == nullptr) continue;
         const auto handle = reinterpret_cast<std::uint64_t>(allocation.buffer->Handle());
         out.push_back({handle, handle + 1, Recorder::RunAccessBuffer | (dataWritten ? Recorder::RunAccessWritten : 0u)});
+    }
+}
+
+void ShaderResources::MovedRunAccesses(const DrawBindings& bindings, std::vector<std::array<std::uint64_t, 3>>& out) const {
+    const auto guestRange = [&](const Allocation& item) {
+        const auto begin = item.address - item.adjustment;
+        return std::pair<std::uint64_t, std::uint64_t>{begin, begin + GuestBufferMemory::ViewBytes(item.size, item.adjustment)};
+    };
+    const auto moved = [&](std::size_t index) { return std::ranges::find(bindings.snapshots, index, &DrawBindings::Snapshot::allocation) != bindings.snapshots.end(); };
+    for (const auto& snapshot : bindings.snapshots) {
+        if (snapshot.allocation >= allocations.size() || !allocations[snapshot.allocation].guest) continue;
+        const auto [begin, end] = guestRange(allocations[snapshot.allocation]);
+        std::erase_if(out, [&](const std::array<std::uint64_t, 3>& access) {
+            if (access[2] != 0 || access[0] < begin || access[1] > end) return false;
+            for (std::size_t index = 0; index < allocations.size(); ++index) {
+                if (!allocations[index].guest || moved(index)) continue;
+                const auto [otherBegin, otherEnd] = guestRange(allocations[index]);
+                if (otherBegin < access[1] && access[0] < otherEnd) return false;
+            }
+            return true;
+        });
+    }
+    for (const auto& snapshot : bindings.snapshots) {
+        if (snapshot.buffer == nullptr && snapshot.address != 0 && snapshot.bytes != 0) out.push_back({snapshot.address, snapshot.address + snapshot.bytes, 0});
     }
 }
 

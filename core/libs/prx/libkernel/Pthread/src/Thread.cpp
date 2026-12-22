@@ -1879,6 +1879,9 @@ void APS5_VABI scePthreadExit(void* retval) {
         throw std::runtime_error("scePthreadExit: current thread is not registered");
     auto* self = CurrentGuestState().current;
     CurrentGuestState().exiting = true;
+#ifdef _WIN32
+    TimedWait::ReleaseAbandonedWaits();
+#endif
     while (CurrentGuestState().cleanupHandlers) __pthread_cleanup_pop_imp_nid_postfix(1);
     finishThread(self, retval);
     CurrentGuestState().current = nullptr;
@@ -1990,7 +1993,7 @@ int APS5_VABI scePthreadCancel(Pthread thread) {
     }
 }
 
-void APS5_VABI __pthread_cleanup_push_imp_nid_no_patch(void (APS5_VABI* routine)(void*), void* argument, void* info) {
+void APS5_VABI __pthread_cleanup_push_imp_nid_postfix(void (APS5_VABI* routine)(void*), void* argument, void* info) {
     auto* handler = static_cast<CleanupHandler*>(info);
     handler->routine = routine;
     handler->argument = argument;
@@ -1998,38 +2001,24 @@ void APS5_VABI __pthread_cleanup_push_imp_nid_no_patch(void (APS5_VABI* routine)
     handler->previous = CurrentGuestState().cleanupHandlers;
     CurrentGuestState().cleanupHandlers = handler;
 }
-void APS5_VABI __pthread_cleanup_push_imp_nid_postfix(void (APS5_VABI* routine)(void*), void* argument, void* info) {
-    __pthread_cleanup_push_imp_nid_no_patch(routine, argument, info);
-}
 
-void APS5_VABI __pthread_cleanup_pop_imp_nid_no_patch(int execute) {
+void APS5_VABI __pthread_cleanup_pop_imp_nid_postfix(int execute) {
     auto* handler = CurrentGuestState().cleanupHandlers;
     if (!handler) return;
     CurrentGuestState().cleanupHandlers = handler->previous;
     if (execute) handler->routine(handler->argument);
     if (handler->onHeap) delete handler;
 }
-void APS5_VABI __pthread_cleanup_pop_imp_nid_postfix(int execute) {
-    __pthread_cleanup_pop_imp_nid_no_patch(execute);
-}
 
-
-void APS5_VABI pthread_cleanup_push_nid_no_patch(void (APS5_VABI* routine)(void*), void* argument) {
+void APS5_VABI pthread_cleanup_push_nid_postfix(void (APS5_VABI* routine)(void*), void* argument) {
     auto* handler = new CleanupHandler{CurrentGuestState().cleanupHandlers, routine, argument, 1};
     CurrentGuestState().cleanupHandlers = handler;
 }
-void APS5_VABI pthread_cleanup_push_nid_postfix(void (APS5_VABI* routine)(void*), void* argument) {
-    pthread_cleanup_push_nid_no_patch(routine, argument);
-}
 
-void APS5_VABI pthread_cleanup_pop_nid_no_patch(int execute) {
+void APS5_VABI pthread_cleanup_pop_nid_postfix(int execute) {
     __pthread_cleanup_pop_imp_nid_postfix(execute);
 
 }
-void APS5_VABI pthread_cleanup_pop_nid_postfix(int execute) {
-    pthread_cleanup_pop_nid_no_patch(execute);
-}
-
 
 int APS5_VABI scePthreadEqual(Pthread thread1, Pthread thread2) {
     return thread1 == thread2 ? 1 : 0;
@@ -2260,12 +2249,8 @@ void ApplyHostThreadPriority(PthreadPrivate* thread, int priority) {
 
 extern "C" {
 
-void APS5_VABI __pthread_cxa_finalize_nid_no_patch(void* argument) {
+void APS5_VABI __pthread_cxa_finalize_nid_postfix(void* argument) {
     CxaFinalize_nid_no_patch(argument);
 }
-void APS5_VABI __pthread_cxa_finalize_nid_postfix(void* argument) {
-    __pthread_cxa_finalize_nid_no_patch(argument);
-}
-
 
 }

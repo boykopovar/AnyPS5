@@ -639,6 +639,7 @@ int APS5_VABI sigdelset_nid_no_patch(GuestSignalSet* set, int signal);
 int APS5_VABI sigemptyset_nid_no_patch(GuestSignalSet* set);
 int APS5_VABI sigfillset_nid_no_patch(GuestSignalSet* set);
 int APS5_VABI sigismember_nid_no_patch(const GuestSignalSet* set, int signal);
+void APS5_VABI siglongjmp_nid_no_patch(std::uint64_t* buffer, int value);
 GuestHandler APS5_VABI signal_nid_no_patch(int guest, GuestHandler handler);
 int APS5_VABI sigpending_nid_no_patch(GuestSignalSet* set);
 int APS5_VABI sigprocmask_nid_no_patch(int how, const void* set, void* previousSet);
@@ -720,5 +721,6 @@ int APS5_VABI sceCoredumpSetUserDataType_nid_no_patch(std::int32_t type);
 int64_t APS5_VABI pwrite_nid_no_patch(int d, const void* buf, size_t nbytes, int64_t offset);
 int APS5_VABI sceKernelGetModuleInfo2_nid_no_patch(KernelModule handle, ModuleInfo* info);
 int APS5_VABI sceKernelGetModuleList2_nid_no_patch(KernelModule* handles, std::size_t count, std::size_t* actual);
+int64_t APS5_VABI fstat_nid_no_patch(int d, FileStat* sb);
 
 }
