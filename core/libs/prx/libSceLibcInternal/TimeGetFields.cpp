@@ -1095,6 +1095,11 @@ std::int32_t APS5_VABI _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traits
 bool APS5_VABI _ZNKSt19istreambuf_iteratorIcSt11char_traitsIcEE5equalERKS2__nid_postfix(GuestLocale::InputIterator* self, GuestLocale::InputIterator* right) {
     if (self == nullptr || right == nullptr) throw std::invalid_argument(std::string(__func__) + ": null iterator");
     GuestLocale::InputIterator first = Load<GuestLocale::InputIterator>(self, __func__, "iterator");
+    if (self == right) {
+        const bool result = Equal<char>(first, first);
+        Store(self, first, __func__, "iterator");
+        return result;
+    }
     GuestLocale::InputIterator last = Load<GuestLocale::InputIterator>(right, __func__, "iterator");
     const bool result = Equal<char>(first, last);
     Store(self, first, __func__, "iterator");
@@ -1105,6 +1110,11 @@ bool APS5_VABI _ZNKSt19istreambuf_iteratorIcSt11char_traitsIcEE5equalERKS2__nid_
 bool APS5_VABI _ZNKSt19istreambuf_iteratorIwSt11char_traitsIwEE5equalERKS2__nid_postfix(GuestLocale::InputIterator* self, GuestLocale::InputIterator* right) {
     if (self == nullptr || right == nullptr) throw std::invalid_argument(std::string(__func__) + ": null iterator");
     GuestLocale::InputIterator first = Load<GuestLocale::InputIterator>(self, __func__, "iterator");
+    if (self == right) {
+        const bool result = Equal<std::uint16_t>(first, first);
+        Store(self, first, __func__, "iterator");
+        return result;
+    }
     GuestLocale::InputIterator last = Load<GuestLocale::InputIterator>(right, __func__, "iterator");
     const bool result = Equal<std::uint16_t>(first, last);
     Store(self, first, __func__, "iterator");

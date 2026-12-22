@@ -148,6 +148,15 @@ void CheckEqual(EqualFunction equal, const std::basic_string<TChar>& text) {
     }
     {
         FakeStreambuf<TChar> stream;
+        stream.Setup(text, false);
+        GuestLocale::InputIterator iterator = stream.Begin();
+        Require(equal(&iterator, &iterator), "an iterator equals itself");
+        Require(stream.underflows == 1 && stream.uflows == 0, "equal(&it, &it) peeks an unbuffered iterator once");
+        Require(Got(iterator) && iterator.words[0] == reinterpret_cast<std::uint64_t>(&stream.buffer),
+            "the iterator compared with itself keeps its peeked element");
+    }
+    {
+        FakeStreambuf<TChar> stream;
         stream.Setup({}, false);
         GuestLocale::InputIterator first = stream.Begin();
         GuestLocale::InputIterator last{};
