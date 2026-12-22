@@ -3887,7 +3887,7 @@ struct UnclaimedAddresses {
     }
 };
 
-void retire(DepthSurface& surface);
+void retire(DepthSurface& surface, bool advanceSerial = true);
 
 void releaseRetired(const Context& context) {
     auto* recorder = Recorder::Active();
@@ -3900,7 +3900,7 @@ void releaseRetired(const Context& context) {
             ++it;
             continue;
         }
-        if (!surface.retired) retire(surface);
+        if (!surface.retired) retire(surface, false);
         if (drawnDepth == &surface) drawnDepth = nullptr;
         std::shared_ptr<DepthSurface> released = std::move(*it);
         it = list.erase(it);
@@ -4608,9 +4608,9 @@ void storeStaleStencil(DepthSurface& surface) {
     surface.NoteStencilStored(GuestMemory::TrackerGeneration());
 }
 
-void retire(DepthSurface& surface) {
+void retire(DepthSurface& surface, bool advanceSerial) {
     surface.retired = true;
-    surfacesSerial.fetch_add(1, std::memory_order_release);
+    if (advanceSerial) surfacesSerial.fetch_add(1, std::memory_order_release);
     for (auto* owners : {&depthOwners(), &stencilOwners()}) {
         std::erase_if(*owners, [&](const auto& entry) { return entry.second.surface == &surface; });
     }
