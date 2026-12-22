@@ -985,6 +985,65 @@ void OversizedRecordKeepsTheJournal() {
     }
 }
 
+std::vector<std::byte> ReadJournalBytes(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    const std::vector<char> bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    std::vector<std::byte> file(bytes.size());
+    std::memcpy(file.data(), bytes.data(), bytes.size());
+    return file;
+}
+
+void ReplacedJournalAtTheCapStartsOver() {
+    using namespace NarrowConstantStoreFixture;
+    constexpr std::size_t SourceVersionOffset = 16;
+    const auto path = AgcDriver::Graphics::PipelineJournalPath();
+    Block compute(BlockBytes);
+    const auto words = AddressWords(compute);
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the device for the replaced journal test could not be opened");
+    device->WaitForPipelineJournalReplay();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    auto file = ReadJournalBytes(path);
+    Require(file.size() >= JournalHeaderBytes, "the journal has no header before it is replaced");
+    const std::vector<std::byte> ownHeader(file.begin(), file.begin() + JournalHeaderBytes);
+    for (std::size_t index = 0; index < 24u; ++index) {
+        std::vector<std::byte> module(20u + 64u * 1024u, std::byte{0x3c});
+        const std::uint64_t low = 1000u + index;
+        const std::uint64_t high = 0u;
+        std::memcpy(module.data(), &low, sizeof(low));
+        std::memcpy(module.data() + 8, &high, sizeof(high));
+        AppendJournalRecord(file, JournalModuleRecord, module);
+        std::vector<std::byte> record(17u, std::byte{0});
+        std::memcpy(record.data(), &low, sizeof(low));
+        std::memcpy(record.data() + 8, &high, sizeof(high));
+        AppendJournalRecord(file, JournalComputeRecord, record);
+    }
+    std::uint64_t sourceVersion = 0;
+    std::memcpy(&sourceVersion, file.data() + SourceVersionOffset, sizeof(sourceVersion));
+    sourceVersion ^= 1u;
+    std::memcpy(file.data() + SourceVersionOffset, &sourceVersion, sizeof(sourceVersion));
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+        out.flush();
+        Require(!out.fail(), "the journal of another build could not be written");
+    }
+    Require(std::filesystem::file_size(path) > 1024u * 1024u, "the journal of another build is smaller than the cap");
+    const auto before = Snapshot();
+    const auto code = ComputeCode(40);
+    const auto result = CompileCompute(*device, code, words, 32);
+    device->Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    device->WaitIdle();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    const auto after = Snapshot();
+    Require(after.journal.writeFailures == before.journal.writeFailures, "a journal replaced by another build at the cap dropped a record: " + std::to_string(after.journal.writeFailures - before.journal.writeFailures) + " write failures");
+    const auto rewritten = ReadJournalBytes(path);
+    Require(rewritten.size() >= JournalHeaderBytes && std::equal(ownHeader.begin(), ownHeader.end(), rewritten.begin()) && rewritten.size() < 1024u * 1024u, "a journal replaced by another build was not started over under this build's header");
+    const auto identities = ReadJournalComputeIdentities(path);
+    Require(std::ranges::find(identities, AgcDriver::Graphics::DescribedPipelineIdentity(result)) != identities.end(), "the journal started over does not hold the new pipeline");
+    for (const auto& identity : identities) Require(identity.low < 1000u || identity.low >= 1024u, "a record of the replaced journal survived the start over");
+}
+
 void ComputeInputIdentityTests() {
     using namespace NarrowConstantStoreFixture;
     namespace Inputs = AgcDriver::Graphics;
@@ -1448,6 +1507,12 @@ int main(int argc, char** argv) {
                 Require(recovered.headerValid && recovered.bytes == contents.bytes && recovered.bytes == recovered.validBytes &&
                         recovered.requests.size() == 1 && recovered.compute.size() == 1,
                         "an identical compute input did not repair the incomplete tail");
+                device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+                device->WaitIdle();
+                FlushPipelineJournal();
+                FlushPipelineInputs();
+                const auto matched = AgcDriver::Tools::CheckPipelineInputs({path, PipelineJournalPath()});
+                Require(matched.readable && matched.compute == 1 && matched.matched == 1, "the recorded compute input does not match the journal this build wrote");
                 return 0;
             }
         }
@@ -1479,6 +1544,7 @@ int main(int argc, char** argv) {
         EvictionKeepsPendingModules();
         OversizedRecordKeepsTheJournal();
         HeldModuleTests();
+        ReplacedJournalAtTheCapStartsOver();
         std::puts("pipeline journal record and replay passed");
         return 0;
     } catch (const std::exception& error) {

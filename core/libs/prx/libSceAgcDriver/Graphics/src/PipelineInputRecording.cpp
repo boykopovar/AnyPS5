@@ -232,8 +232,8 @@ bool RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& transl
         }
         input.request = ShaderRecompiler::RequestSerializer{}.Serialize(request);
         input.output = identity;
-        input.buildSourceVersion = ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion;
-        input.sourceVersion = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+        input.buildSourceVersion = ShaderRecompiler::ShaderDiskCache::Generated::FinalStepVersion ^ ShaderRecompiler::ShaderDiskCache::Generated::FrontVersion;
+        input.sourceVersion = ShaderRecompiler::ShaderDiskCache::BuildVersion();
         input.id = PipelineRequestInputId(input);
         const std::array<CompiledShader, 1> stages{{{ShaderRecompiler::ShaderStage::Compute, &result, 0}}};
         const PipelineInputCompute compute{ComputePipelineInputId(input.id), input.id, PushConstantStages(stages) != 0, identity};
