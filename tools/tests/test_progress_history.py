@@ -769,14 +769,24 @@ class ProgressHistoryTests(unittest.TestCase):
                     "shaders": {"done": 1, "total": 1, "percent": 100.0}}
         points = [point("2026-01-01", 100), point("2026-01-02", 1505), point("2026-01-03", 1490)]
         svg = progress_history.daily(points)
-        ET.fromstring(svg)
+        root = ET.fromstring(svg)
         self.assertIn("2026-01-02: +1,405 implemented", svg)
         self.assertIn("2026-01-03: -15 implemented", svg)
         self.assertIn("Last 2 days +1,390", svg)
         self.assertIn("Last day -15", svg)
-        self.assertEqual(svg.count("<rect x="), 2)
+        bars = [rect for rect in root.findall("{*}rect") if rect.get("fill") == progress_history.LIBRARY_SERIES[2]]
+        self.assertEqual(len(bars), 2)
+        self.assertTrue(all(float(bar.get("height")) > 0 for bar in bars))
         self.assertEqual(progress_history.daily(points[:1]), "")
         self.assertIn("implemented per day", progress_history.page(points))
+
+    def test_daily_zero_has_a_tooltip_target(self):
+        libraries = {"done": 10, "total": 100, "percent": 10}
+        points = [{"date": day, "libraries": libraries} for day in ("2026-01-01", "2026-01-02")]
+        chart = ET.fromstring(progress_history.daily(points))
+        target = next(rect for rect in chart.findall("{*}rect") if rect.find("{*}title") is not None)
+        self.assertEqual(target.findtext("{*}title"), "2026-01-02: +0 implemented")
+        self.assertGreater(float(target.get("height")), 0)
 
     def test_axis_labels_fall_on_calendar_days_without_commits(self):
         start = date(2026, 8, 3).toordinal()
@@ -1000,6 +1010,105 @@ class ShaderCountsTests(unittest.TestCase):
         self.assertEqual(progress_history.shader_counts(point, "decoded"), 3)
         self.assertIsNone(progress_history.shader_counts(point, "other"))
         self.assertEqual(progress_history.shader_counts(point, "gfx1013"), 7)
+
+    def test_measure_and_render_without_shader_tree(self):
+        import csv
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", directory], check=True)
+            library = root / "core/libs/prx/libSceExample"
+            library.mkdir(parents=True, exist_ok=True)
+            (library / "Export.cpp").write_text("int APS5_VABI A() { return 0; }\n", encoding="utf-8")
+            env = {**os.environ, "GIT_AUTHOR_DATE": "2026-12-01T12:00:00Z", "GIT_COMMITTER_DATE": "2026-12-01T12:00:00Z"}
+            subprocess.run(["git", "-C", directory, "add", "-A"], check=True)
+            subprocess.run(["git", "-C", directory, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "prx only"],
+                           check=True, env=env)
+            output = root / "reports"
+            cache = root / "cache.json"
+            with patch.multiple(progress, ROOT=root, PRX=root / "core/libs/prx", OPCODES=root / OPCODES):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    progress_history.main([str(output), "--csv", "--cache", str(cache)])
+                with contextlib.redirect_stdout(io.StringIO()), \
+                        patch.object(progress_history, "measure", side_effect=AssertionError("cache missed")):
+                    progress_history.main([str(output), "--csv", "--cache", str(cache)])
+            points = json.loads((output / "history.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(points), 1)
+            self.assertEqual(points[0]["libraries"], {"done": 1, "total": 1, "percent": 100.0})
+            self.assertIsNone(points[0]["shaders"])
+            self.assertIsNone(points[0]["shader_metric"])
+            self.assertIn("System library functions", (output / "history.svg").read_text(encoding="utf-8"))
+            self.assertNotIn("RDNA2 reference shader forms", (output / "history.svg").read_text(encoding="utf-8"))
+            with (output / "history.csv").open(newline="", encoding="utf-8") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(rows[0]["shaders_done"], "")
+            self.assertEqual(rows[0]["shader_metric"], "")
+
+    def test_skips_commits_without_opcodes_when_ref_has_shader_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", directory], check=True)
+            empty_lib = root / "core/libs/prx/libSceEmpty"
+            empty_lib.mkdir(parents=True, exist_ok=True)
+            (empty_lib / "CMakeLists.txt").write_text("# empty\n", encoding="utf-8")
+            env_1 = {**os.environ, "GIT_AUTHOR_DATE": "2026-08-20T12:00:00Z", "GIT_COMMITTER_DATE": "2026-08-20T12:00:00Z"}
+            subprocess.run(["git", "-C", directory, "add", "-A"], check=True)
+            subprocess.run(["git", "-C", directory, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "empty prx"],
+                           check=True, env=env_1)
+            lib = root / "core/libs/prx/libSceExample"
+            lib.mkdir(parents=True, exist_ok=True)
+            (lib / "Export.cpp").write_text("int APS5_VABI A() { return 0; }\n", encoding="utf-8")
+            env_2 = {**os.environ, "GIT_AUTHOR_DATE": "2026-08-25T12:00:00Z", "GIT_COMMITTER_DATE": "2026-08-25T12:00:00Z"}
+            subprocess.run(["git", "-C", directory, "add", "-A"], check=True)
+            subprocess.run(["git", "-C", directory, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "prx before shader"],
+                           check=True, env=env_2)
+            commit(root, "2026-09-15", "with shader", "int APS5_VABI A() { return 0; }\nint APS5_VABI B() { return 0; }\n")
+            subprocess.run(["git", "-C", directory, "branch", "with-shader"], check=True)
+            subprocess.run(["git", "-C", directory, "rm", "-rq", "core/shader"], check=True)
+            env_4 = {**os.environ, "GIT_AUTHOR_DATE": "2026-09-16T12:00:00Z", "GIT_COMMITTER_DATE": "2026-09-16T12:00:00Z"}
+            subprocess.run(["git", "-C", directory, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "drop shader"],
+                           check=True, env=env_4)
+            cache = root / "cache.json"
+            with patch.multiple(progress, ROOT=root, PRX=root / "core/libs/prx", OPCODES=root / OPCODES):
+                with_shader = progress_history.collect("with-shader", cache)
+                self.assertEqual([point["date"] for point in with_shader], ["2026-09-15"])
+                self.assertEqual(with_shader[0]["shader_metric"], "legacy")
+                without_shader = progress_history.collect("HEAD", cache)
+                self.assertEqual([point["date"] for point in without_shader],
+                                 ["2026-08-20", "2026-08-25", "2026-09-15", "2026-09-16"])
+                self.assertIsNone(without_shader[0]["shaders"])
+                self.assertEqual(without_shader[2]["shader_metric"], "legacy")
+                self.assertIsNone(without_shader[3]["shaders"])
+                self.assertIsNone(without_shader[3]["shader_metric"])
+                again_with_shader = progress_history.collect("with-shader", cache)
+                self.assertEqual([point["date"] for point in again_with_shader], ["2026-09-15"])
+
+
+    def test_main_reconfigures_streams(self):
+        class Stream:
+            def __init__(self):
+                self.encoding = None
+                self.errors = None
+
+            def reconfigure(self, encoding=None, errors=None):
+                self.encoding = encoding
+                self.errors = errors
+
+            def write(self, text):
+                pass
+
+            def flush(self):
+                pass
+
+        out, err = Stream(), Stream()
+        with patch.object(progress_history.sys, "stdout", out), patch.object(progress_history.sys, "stderr", err):
+            try:
+                progress_history.main([])
+            except SystemExit:
+                pass
+        self.assertEqual(out.encoding, "utf-8")
+        self.assertEqual(out.errors, "backslashreplace")
+        self.assertEqual(err.encoding, "utf-8")
+        self.assertEqual(err.errors, "backslashreplace")
 
 
 if __name__ == "__main__":

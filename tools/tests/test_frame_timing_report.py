@@ -1,7 +1,9 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -46,6 +48,24 @@ class FrameTimingReportTest(unittest.TestCase):
         self.assertEqual(frames, 0)
         self.assertEqual(rows, [])
 
+    def test_closed_output_preserves_frame_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            path.write_text(''.join(LOG), encoding='utf-8')
+            for options in ([], ['--json']):
+                for window, expected in (([], 0), (['--from', '10'], 1)):
+                    with self.subTest(options=options, window=window):
+                        reader, writer = os.pipe()
+                        os.close(reader)
+                        try:
+                            result = subprocess.run(
+                                [sys.executable, frame_timing_report.__file__, str(path), *options, *window],
+                                stdout=writer, stderr=subprocess.PIPE, timeout=10)
+                        finally:
+                            os.close(writer)
+                        self.assertEqual(result.returncode, expected, result.stderr)
+                        self.assertEqual(result.stderr, b'')
+
     def test_cli_window_boundaries(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'frame-timing.log'
@@ -77,6 +97,31 @@ class FrameTimingReportTest(unittest.TestCase):
                     self.assertIn(str(path), error.getvalue())
                     self.assertEqual(output.getvalue(), '')
 
+    def test_cli_rejects_invalid_filters(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            path.write_text(''.join(LOG), encoding='utf-8')
+            for options, message in (
+                (['--top', '-1'], '--top must be non-negative'),
+                (['--from', '1', '--to', '0'], '--to must be greater than or equal to --from'),
+            ):
+                with self.subTest(options=options):
+                    with contextlib.redirect_stderr(io.StringIO()) as error, \
+                            contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as status:
+                        frame_timing_report.main([str(path), '--json', *options])
+                    self.assertEqual(status.exception.code, 2)
+                    self.assertIn(message, error.getvalue())
+                    self.assertEqual(output.getvalue(), '')
+
+    def test_cli_zero_top_keeps_frame_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            path.write_text(''.join(LOG), encoding='utf-8')
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                status = frame_timing_report.main([str(path), '--top', '0', '--json'])
+            self.assertEqual(status, 0)
+            self.assertEqual(json.loads(output.getvalue()), {'frames': 3, 'stages': []})
+
     def test_cli_json_and_match(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'frame-timing.log'
@@ -93,6 +138,44 @@ class FrameTimingReportTest(unittest.TestCase):
                 status = frame_timing_report.main([str(path), '--from', '10'])
             self.assertEqual(status, 1)
             self.assertIn('0 frames', output.getvalue())
+
+    def test_cli_rejects_malformed_terminated_metric(self):
+        broken = frame(1016.0, [('Driver.Draw.total', '(10,7.000,2.000)'),
+                                ('Async.Graphics.Draw.total', '(20,12.')])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            path.write_text(''.join(LOG[:2]) + broken, encoding='utf-8')
+            with contextlib.redirect_stderr(io.StringIO()) as error, \
+                    contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as status:
+                frame_timing_report.main([str(path), '--json'])
+            self.assertEqual(status.exception.code, 2)
+            self.assertIn('line 3: malformed frame timing metric', error.getvalue())
+            self.assertEqual(output.getvalue(), '')
+
+    def test_cli_skips_unterminated_last_record(self):
+        complete = frame(1016.0, [('Driver.Draw.total', '(10,7.000,2.000)')])
+        tails = (
+            complete.rstrip('\n'),
+            frame(1016.0, [('Driver.Draw.total', '(10,7.')]).rstrip('\n'),
+            '[FrameTiming] frame=2 submissions=3:',
+            '[FrameTiming] flip_complete_at_ms=1016.',
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            path.write_text(''.join(LOG[:2]), encoding='utf-8')
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                frame_timing_report.main([str(path), '--json'])
+            expected = json.loads(output.getvalue())
+            for tail in tails:
+                with self.subTest(tail=tail):
+                    path.write_text(''.join(LOG[:2]) + tail, encoding='utf-8')
+                    with contextlib.redirect_stderr(io.StringIO()) as error, \
+                            contextlib.redirect_stdout(io.StringIO()) as output:
+                        status = frame_timing_report.main([str(path), '--json'])
+                    self.assertEqual(status, 0)
+                    self.assertEqual(json.loads(output.getvalue()), expected)
+                    self.assertEqual(error.getvalue(),
+                                     'warning: line 3: skipped unterminated frame timing record\n')
 
 
 if __name__ == '__main__':

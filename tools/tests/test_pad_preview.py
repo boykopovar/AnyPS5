@@ -67,6 +67,24 @@ class FeatureTests(unittest.TestCase):
                 self.assertEqual(list(self.root.iterdir()), [non_directory])
                 self.assertEqual(non_directory.read_bytes(), b"keep")
 
+    def test_preview_rejects_dangling_command_link_with_missing_target_parent(self):
+        link = self.root / "command"
+        target = self.root / "missing" / "command"
+        import contextlib
+        import io
+        from unittest.mock import patch
+        import preview_pad_input
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(Path, "is_symlink", lambda p: p == link), \
+                patch.object(Path, "resolve", return_value=target), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), \
+                self.assertRaises(SystemExit) as error:
+            preview_pad_input.main([str(link), "cross"])
+        self.assertEqual((error.exception.code, stdout.getvalue()), (2, ""))
+        self.assertIn(f"directory does not exist: {target.parent}", stderr.getvalue())
+        self.assertFalse(target.parent.exists())
+
     def test_preview_accepts_the_full_touch_height_that_pad_input_queues(self):
         from pad_input import previous_sequence
         path = self.root / "command"
