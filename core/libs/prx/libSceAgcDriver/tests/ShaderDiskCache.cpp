@@ -2505,7 +2505,7 @@ void verifyResolutionMemoReadRanges(const IrResourcePlan& plan, const ResourceSn
         return Resolved{first == second, after.resolutions - before.resolutions, after.resolutionsShared - before.resolutionsShared};
     };
     const auto plain = resolveTwice(snapshot, PlainKey);
-    require(plain.same && plain.shared >= 1u && plain.resolutions + plain.shared == 2u, "resolution memo read ranges: the snapshot without read ranges was not memoized");
+    require(plain.same && plain.shared >= 1u && plain.resolutions + plain.shared == 2u, "resolution memo read ranges: the fixture snapshot, without the oversized read ranges, was not memoized");
     for (const bool nested : {false, true}) {
         auto ranged = snapshot;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges(BudgetRanges);
