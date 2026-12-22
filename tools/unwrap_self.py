@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""unwrap_self -- turn a decrypted SELF or fSELF container into a clean ELF.
+"""unwrap_self -- extract a standalone ELF from an fSELF file.
 
-The relinker reads a plain ELF executable and skips SELF containers with a warning,
-so an eboot.bin or a *.prx taken from a title has to be unwrapped first. Two things
-differ inside a container:
+The relinker accepts ELF and fSELF executables and PRX modules directly.
+Use this script for tools that require a standalone ELF, such as readelf.
 
-  - The inner ELF program headers carry stale offsets. A SELF inserts its own
+  - The inner ELF program headers carry stale offsets. An fSELF container inserts its own
     metadata blocks between the segments, so the segment data sits at the offsets
-    listed in the SELF segment-record table at file offset 0x40, records of 0x20
+    listed in the fSELF segment-record table at file offset 0x40, records of 0x20
     bytes holding flags, data offset, size and the size again. A record with flag
     0x800 holds the data of the program header whose index is in flags bits 20
     and up. Segments the table does not cover are placed by the vaddr to file
