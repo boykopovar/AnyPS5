@@ -187,6 +187,7 @@ std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std:
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std::function<void(std::span<std::byte>)>& store);
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::span<const std::byte> source);
 void SetOwnStoreCompare(bool compare);
+void SetStoreGuard(void (*guard)(std::uint64_t address, std::size_t bytes));
 void SetLeftWatchCompare(bool compare);
 void SeedComparedPages(std::uint64_t address, std::span<const std::byte> bytes);
 void UpdateComparedPages(std::uint64_t address, std::span<const std::byte> bytes);
@@ -386,6 +387,7 @@ std::string HostWriteReport();
 // the states it consulted were current and no page it read changed its mapping meanwhile.
 std::uint64_t ForgetSerial();
 std::uint64_t ForgetStamp(std::uint64_t address, std::size_t bytes);
+bool ForgetTracked();
 
 // Attribution of guest memory accesses (the [hooksync] line in Recorder.cpp and the read-site
 // counts of the [guestmem] line, APS5_PROFILE_DRAW): a sync the flush hook makes for an access has

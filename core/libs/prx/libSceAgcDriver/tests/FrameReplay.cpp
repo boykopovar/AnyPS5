@@ -1276,8 +1276,8 @@ void releaseMem(CommandBuffer& buffer, const std::uint32_t* label) {
     buffer.cursor_up += words.size();
 }
 
-void waitUntil(const std::function<bool()>& done, const char* message) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+void waitUntil(const std::function<bool()>& done, const char* message, std::chrono::seconds timeout = std::chrono::seconds(30)) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (!done()) {
         check(std::chrono::steady_clock::now() < deadline, message);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1825,8 +1825,14 @@ void testSettledBesideReleasedTail() {
     auto output = std::make_shared<Output>();
     AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
     AgcDriverTrackRewindTails_nid_postfix();
+    AgcDriver::UnsettledState idle;
+    AgcDriverUnsettledState_nid_postfix(&idle);
+    check(idle.runningCount == 0 && idle.buildCount == 0 && idle.runningWorkers == 0 && !idle.drawPipelineBusy && !idle.drawFinisherBusy, "the idle driver reported running work or pipeline builds");
     auto* const control = submitRewound(layout.firstCommands, [](CommandBuffer&) {}, [&](CommandBuffer& buffer) { writeDone(buffer, layout.label); });
     waitUntil([&] { return parkedOn(control); }, "the queue did not park at the unreleased REWIND");
+    AgcDriver::UnsettledState parked;
+    AgcDriverUnsettledState_nid_postfix(&parked);
+    check(parked.runningCount == 0 && parked.buildCount == 0, "a queue parked at an unreleased REWIND was reported as running");
     check(AgcDriverHoldSettled_nid_postfix(10000), "the driver did not settle with its queue parked at an unreleased REWIND");
     release(control);
     const bool settledUnread = AgcDriverSettled_nid_postfix();
@@ -1839,6 +1845,30 @@ void testSettledBesideReleasedTail() {
     check(!unread, "a settled hold was taken while a released REWIND tail was unread");
     AgcDriverWaitIdle_nid_postfix();
     check(std::atomic_ref<std::uint32_t>(*layout.label).load() == Done, "the driver did not run the released REWIND tail");
+    const auto noneRunning = [] {
+        AgcDriver::UnsettledState finished;
+        AgcDriverUnsettledState_nid_postfix(&finished);
+        return finished.runningCount == 0;
+    };
+    waitUntil(noneRunning, "a queue that finished its submission was still reported as running", std::chrono::seconds(10));
+
+    constexpr std::uint32_t ComputeQueue = 0x20;
+    auto compute = commands(layout.secondCommands);
+    sceAgcAcbDmaData(&compute, DmaMemory, 0, at(layout.secondTarget), DmaMemory, 0, at(layout.source), DataBytes, 0, 1);
+    Packet copy{layout.secondCommands, static_cast<std::uint32_t>(compute.cursor_up - layout.secondCommands), 0, {}};
+    AgcDriver::UnsettledState blocked;
+    {
+        std::lock_guard held(AgcDriver::GuestMemory::GpuMutex());
+        check(sceAgcDriverSubmitAcb(ComputeQueue, &copy) == 0, "compute submission failed");
+        waitUntil([&] {
+            blocked = {};
+            AgcDriverUnsettledState_nid_postfix(&blocked);
+            return blocked.running[0].executing;
+        }, "a queue blocked inside its submission was not reported as executing", std::chrono::seconds(10));
+    }
+    check(blocked.runningCount == 1 && blocked.running[0].queue == ComputeQueue && blocked.running[0].dword == 0 && blocked.running[0].opcode == 0x50, "the driver did not name only the blocked compute queue and its DMA_DATA packet");
+    AgcDriverWaitIdle_nid_postfix();
+    waitUntil(noneRunning, "the compute queue was still reported as running after its submission finished", std::chrono::seconds(10));
 }
 }
 

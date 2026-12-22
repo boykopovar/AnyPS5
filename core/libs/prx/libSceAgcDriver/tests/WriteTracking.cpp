@@ -1303,6 +1303,22 @@ struct ComparedSharing {
 void CheckComparedSharingGenerations() {
     {
         ComparedSharing fixture;
+        fixture.Share();
+        const auto neighbour = fixture.base + Block;
+        Require(Watched(fixture.base, ComparedSharing::bytes), "the compared block and its neighbour are not both covered");
+        Require(fixture.Collect(fixture.base) == 0 && fixture.Collect(neighbour) != 0, "only the neighbour of shared compared memory should be collected");
+        const auto since = TrackerGeneration();
+        fixture.memory[Block + 8] = 0x5a;
+        Require(fixture.memory[ComparedSharing::bytes + Block + 8] == 0x5a, "the second mapping does not see the store beside compared memory");
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+        const std::vector<std::pair<std::uint64_t, std::uint64_t>> stored{{neighbour, neighbour + 4096}};
+        const auto next = CollectWrittenBlocks(fixture.base, ComparedSharing::bytes, since, written);
+        Require(written == stored, "a query over shared compared memory and its neighbour did not list exactly the neighbour's store");
+        CollectWrittenBlocks(fixture.base, ComparedSharing::bytes, next, written);
+        Require(written.empty(), "a query over shared compared memory and its neighbour listed a store already collected");
+    }
+    {
+        ComparedSharing fixture;
         const auto g0 = TrackerGeneration();
         Require(UnchangedSince(fixture.base, Block, g0) && !WrittenSince(fixture.base, Block, g0), "rewatched resident direct memory reads as written before any store");
         fixture.memory[16] = 0x21;
