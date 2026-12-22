@@ -545,7 +545,7 @@ void ExpectUnwritableKeysRefused(const std::function<void()>& run, const Block& 
     try {
         run();
     } catch (const std::exception& error) {
-        Require(std::string(error.what()).find("whose key range is not writable") != std::string::npos, what + " was refused for another reason: " + error.what());
+        Require(std::string(error.what()).find("so a fast clear cannot be materialized into the surface texels") != std::string::npos, what + " was refused for another reason: " + error.what());
         Require(std::memcmp(block.data, before.data(), block.bytes) == 0, what + " changed the surface's texels before it was refused");
         Require(std::all_of(keys.data, keys.data + BlockBytes, [&](std::uint8_t stored) { return stored == key; }), what + " changed the read-only DCC keys");
         return;

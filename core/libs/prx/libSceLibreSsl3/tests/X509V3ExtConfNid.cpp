@@ -500,6 +500,109 @@ void TestAllocationFailures() {
     CheckValue(Conf(83, "DER:0102"), 83, 0, {0x01, 0x02});
 }
 
+void TestAddedObjectNames() {
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    ERR_clear_error_nid_postfix();
+    const int added = OBJ_create_nid_disambig1_nid_postfix("1.2.3.4", "aps5-conf-sn", "AnyPS5 Conf Name");
+    Require(added >= 1056);
+    CheckValue(Conf(83, "ASN1:OID:aps5-conf-sn"), 83, 0, {0x06, 0x03, 0x2a, 0x03, 0x04});
+    CheckValue(Conf(83, "ASN1:OBJECT:AnyPS5 Conf Name"), 83, 0, {0x06, 0x03, 0x2a, 0x03, 0x04});
+    CheckValue(Conf(126, "aps5-conf-sn,AnyPS5 Conf Name"), 126, 0, {
+        0x30, 0x0a, 0x06, 0x03, 0x2a, 0x03, 0x04, 0x06, 0x03, 0x2a, 0x03, 0x04,
+    });
+    const int cnLongCollision = OBJ_create_nid_disambig1_nid_postfix("1.2.3.6", nullptr, "CN");
+    Require(cnLongCollision == added + 1);
+    CheckValue(Conf(83, "ASN1:OID:CN"), 83, 0, {0x06, 0x03, 0x55, 0x04, 0x03});
+    CheckValue(Conf(126, "CN"), 126, 0, {0x30, 0x05, 0x06, 0x03, 0x55, 0x04, 0x03});
+    const int cnShortShadow = OBJ_create_nid_disambig1_nid_postfix("1.2.3.7", "CN", nullptr);
+    Require(cnShortShadow == cnLongCollision + 1);
+    CheckValue(Conf(83, "ASN1:OID:CN"), 83, 0, {0x06, 0x03, 0x2a, 0x03, 0x07});
+    const int shadowed = OBJ_create_nid_disambig1_nid_postfix("1.2.3.5", nullptr, "commonName");
+    Require(shadowed == cnShortShadow + 1);
+    CheckValue(Conf(83, "ASN1:OID:commonName"), 83, 0, {0x06, 0x03, 0x2a, 0x03, 0x05});
+    LibreSsl3X509Extension* persisted = Conf(126, "aps5-conf-sn,AnyPS5 Conf Name,1.2.3.8");
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    CheckValue(persisted, 126, 0, {
+        0x30, 0x0f,
+        0x06, 0x03, 0x2a, 0x03, 0x04,
+        0x06, 0x03, 0x2a, 0x03, 0x04,
+        0x06, 0x03, 0x2a, 0x03, 0x08,
+    });
+    CheckValue(Conf(83, "ASN1:OID:commonName"), 83, 0, {0x06, 0x03, 0x55, 0x04, 0x03});
+    CheckValue(Conf(83, "ASN1:OID:CN"), 83, 0, {0x06, 0x03, 0x55, 0x04, 0x03});
+    Require(Conf(83, "ASN1:OID:aps5-conf-sn") == nullptr);
+    Require(Conf(83, "ASN1:OBJECT:AnyPS5 Conf Name") == nullptr);
+    ERR_clear_error_nid_postfix();
+}
+
+void TestDynamicExtensionOwnership() {
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    ERR_clear_error_nid_postfix();
+
+    const int dynamicNid = OBJ_create_nid_disambig1_nid_postfix(
+        "1.3.6.1.4.1.99999.21", "aps5-ext-sn", "AnyPS5 Ext Long");
+    Require(dynamicNid >= 1056);
+    const auto* registryObj = reinterpret_cast<const LibreSslAsn1Object*>(OBJ_txt2obj_nid_postfix("aps5-ext-sn", 0));
+    Require(registryObj != nullptr && registryObj->nid == dynamicNid && registryObj->flags == 0);
+
+    LibreSsl3X509Extension* ext = Conf(dynamicNid, "critical,DER:01:02:03");
+    Require(ext != nullptr && ext->object != nullptr);
+    Require(ext->object != registryObj);
+    Require(ext->object->data != nullptr && ext->object->data != registryObj->data);
+    Require(ext->object->shortName != nullptr && ext->object->shortName != registryObj->shortName);
+    Require(ext->object->longName != nullptr && ext->object->longName != registryObj->longName);
+    Require(ext->object->nid == dynamicNid);
+    Require(ext->object->length == registryObj->length);
+    Require(std::memcmp(ext->object->data, registryObj->data, static_cast<std::size_t>(registryObj->length)) == 0);
+    Require(std::strcmp(ext->object->shortName, "aps5-ext-sn") == 0);
+    Require(std::strcmp(ext->object->longName, "AnyPS5 Ext Long") == 0);
+    Require(ext->object->flags == (0x01 | 0x04 | 0x08));
+    Require(ext->critical == 1);
+    auto* extValue = static_cast<Asn1String*>(ext->value);
+    Require(extValue != nullptr && extValue->type == 4 && extValue->length == 3);
+    constexpr std::array<unsigned char, 3> expectedPayload{0x01, 0x02, 0x03};
+    Require(std::memcmp(extValue->data, expectedPayload.data(), expectedPayload.size()) == 0);
+    Require(!allocations.empty());
+
+    X509_EXTENSION_free_nid_postfix(ext);
+    Require(allocations.empty());
+    Require(OBJ_sn2nid_nid_disambig1_nid_postfix("aps5-ext-sn") == dynamicNid);
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+
+    const int namelessNid = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.22", nullptr, nullptr);
+    Require(namelessNid == dynamicNid + 1);
+    LibreSsl3X509Extension* namelessExt = Conf(namelessNid, "DER:0405");
+    Require(namelessExt != nullptr && namelessExt->object != nullptr);
+    Require(namelessExt->object->nid == namelessNid);
+    Require(namelessExt->object->shortName == nullptr && namelessExt->object->longName == nullptr);
+    Require(namelessExt->object->length == 9 && namelessExt->object->data != nullptr);
+    Require(namelessExt->object->flags == (0x01 | 0x04 | 0x08));
+    constexpr std::array<unsigned char, 9> expectedNamelessOid{
+        0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x16};
+    Require(std::memcmp(namelessExt->object->data, expectedNamelessOid.data(), expectedNamelessOid.size()) == 0);
+    X509_EXTENSION_free_nid_postfix(namelessExt);
+    Require(allocations.empty());
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+
+    const auto* staticObj = reinterpret_cast<const LibreSslAsn1Object*>(OBJ_txt2obj_nid_postfix("keyUsage", 0));
+    LibreSsl3X509Extension* staticExt = Conf(83, "DER:0102");
+    Require(staticExt != nullptr && staticExt->object == staticObj && staticExt->object->flags == 0);
+    X509_EXTENSION_free_nid_postfix(staticExt);
+    Require(allocations.empty());
+
+    const int failNid = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.23", "aps5-fail", "AnyPS5 Fail");
+    Require(failNid == namelessNid + 1);
+    for (int step = 0; step < 7; ++step) {
+        allocationsUntilFailure = step;
+        Require(Conf(failNid, "DER:0102") == nullptr);
+        Require(allocations.empty());
+    }
+    allocationsUntilFailure = -1;
+    CheckValue(Conf(failNid, "DER:0102"), failNid, 0, {0x01, 0x02});
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    ERR_clear_error_nid_postfix();
+}
+
 }
 
 int main() {
@@ -522,6 +625,8 @@ int main() {
     TestPlainFailures();
     TestMethodTable();
     TestAllocationFailures();
+    TestAddedObjectNames();
+    TestDynamicExtensionOwnership();
     Require(allocations.empty());
     std::puts("libSceLibreSsl3 X509V3_EXT_conf_nid tests passed");
 }

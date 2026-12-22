@@ -633,7 +633,7 @@ int main(int argc, char** argv) {
         }
         const bool aliased = argc == 2 && std::string_view(argv[1]) == "--aliased-target-locations";
         if (aliased && (!SampleRateShading || !Placed(0xa66au, 2u))) {
-            std::puts("skipped, the aliased target case needs sampleRateShading and VK_EXT_sample_locations for two samples");
+            std::puts("the aliased target case is skipped, the device lacks sampleRateShading or VK_EXT_sample_locations for two samples");
             return VulkanTestSkipped;
         }
         Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
