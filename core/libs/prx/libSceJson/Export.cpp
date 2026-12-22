@@ -705,13 +705,19 @@ void SetValue(Value& value, const Value& source) {
     }
 }
 
-void ConstructRootParam(RootParam& root) {
-    root.callback = nullptr;
-    root.context = nullptr;
+void ConstructRootParam(RootParam* root) {
+    if (!GuestWritable_nid_no_patch(root, sizeof(RootParam))) GuestFault_nid_no_patch(__func__);
+    const RootParam prefix {};
+    if (!GuestCopyOut_nid_no_patch(root, &prefix, offsetof(RootParam, nullValue))) GuestFault_nid_no_patch(__func__);
     auto* value = static_cast<Value*>(AllocateRequired(sizeof(Value)));
     InitValue(*value);
     SetType(*value, TypeNull);
-    root.nullValue = value;
+    if (!GuestCopyOut_nid_no_patch(&root->nullValue, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
+}
+
+void ConstructInitializer(Initializer* self) {
+    const bool initialized = false;
+    if (!GuestCopyOut_nid_no_patch(self, &initialized, sizeof(initialized))) GuestFault_nid_no_patch(__func__);
 }
 
 void DestroyRootParam(RootParam& root) {
@@ -735,7 +741,7 @@ void SetParent(Value& value, const Value* parent) {
         if (value.root == nullptr) {
             auto* root = static_cast<RootParam*>(AllocateRequired(sizeof(RootParam)));
             try {
-                ConstructRootParam(*root);
+                ConstructRootParam(root);
             } catch (...) {
                 Release(root);
                 throw;
@@ -1445,12 +1451,12 @@ void APS5_VABI _ZN3sce4Json4FreeEPv_nid_no_patch(void* pointer) {
 APS5_EXPORT("bnk+edDbqMk", _ZN3sce4Json4FreeEPv_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json9RootParamC1Ev_nid_no_patch(RootParam* self) {
-    ConstructRootParam(*self);
+    ConstructRootParam(self);
 }
 APS5_EXPORT("Xkq8nvo4tKg", _ZN3sce4Json9RootParamC1Ev_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json9RootParamC2Ev_nid_no_patch(RootParam* self) {
-    ConstructRootParam(*self);
+    ConstructRootParam(self);
 }
 APS5_EXPORT("qDu+t28zExY", _ZN3sce4Json9RootParamC2Ev_nid_no_patch);
 
@@ -1465,12 +1471,12 @@ void APS5_VABI _ZN3sce4Json9RootParamD2Ev_nid_no_patch(RootParam* self) {
 APS5_EXPORT("gyz287utQ6c", _ZN3sce4Json9RootParamD2Ev_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json11InitializerC1Ev_nid_no_patch(Initializer* self) {
-    self->initialized = false;
+    ConstructInitializer(self);
 }
 APS5_EXPORT("cK6bYHf-Q5E", _ZN3sce4Json11InitializerC1Ev_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json11InitializerC2Ev_nid_no_patch(Initializer* self) {
-    self->initialized = false;
+    ConstructInitializer(self);
 }
 APS5_EXPORT("6qFqND4iwPA", _ZN3sce4Json11InitializerC2Ev_nid_no_patch);
 
