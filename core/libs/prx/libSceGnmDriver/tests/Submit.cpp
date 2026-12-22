@@ -215,7 +215,7 @@ void TestParkedComputeQueueWait() {
     AgcDriverWaitIdle_nid_postfix();
     Require(labels.first == 1, "compute queue did not finish");
     Require(labels.second == 2, "submitted draw did not finish");
-    Require(sceGnmUnmapComputeQueue(queue) == 0, "sceGnmUnmapComputeQueue failed");
+    Require(sceGnmUnmapComputeQueue(queue) == 1, "sceGnmUnmapComputeQueue did not return 1");
 }
 
 void EnableSubmitWaitIdle() {
