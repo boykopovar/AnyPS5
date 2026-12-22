@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <numbers>
 
 namespace {
 
@@ -26,7 +27,7 @@ bool Near(__complex__ float value, float real, float imaginary) {
 }
 
 int main() {
-    const float pi = std::acos(-1.0f);
+    const float pi = std::numbers::pi_v<float>;
     const __complex__ float zero = Make(0.0f, 0.0f);
     const __complex__ float one = Make(1.0f, 0.0f);
     const __complex__ float i = Make(0.0f, 1.0f);

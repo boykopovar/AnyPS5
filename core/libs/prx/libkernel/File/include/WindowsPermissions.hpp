@@ -133,7 +133,14 @@ public:
         return static_cast<std::uint16_t>(mode & 07777);
     }
 
+    static bool HoldsExtendedAttributes(HANDLE handle) {
+        DWORD flags = 0;
+        if (!GetVolumeInformationByHandleW(handle, nullptr, 0, nullptr, nullptr, &flags, nullptr, 0)) return true;
+        return (flags & FILE_SUPPORTS_EXTENDED_ATTRIBUTES) != 0;
+    }
+
     static DWORD Store(HANDLE handle, std::uint16_t permissions) {
+        if (!HoldsExtendedAttributes(handle)) return ERROR_SUCCESS;
         FILE_BASIC_INFO basic{};
         if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic))) return GetLastError();
         const std::uint32_t type = (basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ? directoryType : regularType;
@@ -150,7 +157,7 @@ public:
     }
 
     static DWORD Store(const std::filesystem::path& path, std::uint16_t permissions) {
-        const HANDLE handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_EA, shareAll, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        const HANDLE handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, shareAll, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         if (handle == INVALID_HANDLE_VALUE) return GetLastError();
         const DWORD error = Store(handle, permissions);
         CloseHandle(handle);

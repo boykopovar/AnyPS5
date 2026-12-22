@@ -12,7 +12,7 @@ The tool needs an extracted game package, a working AnyPS5 build recipe, and a m
 
 ## Prepare a recipe
 
-Create a JSON recipe outside the checkout so it stays available while the bisector checks out older revisions. Build commands are argument arrays and run without a shell. They may use `{worktree}`, `{build_dir}`, `{result_dir}`, and `{commit}` placeholders. Use the same compiler, build type, and meaningful build options for every revision. The bisector leaves submodule setup to these commands. Build the patched runtime libraries with the relinker so the title runner can stage them.
+Create a JSON recipe outside the checkout so it stays available while the bisector checks out older revisions. Build commands are argument arrays and run without a shell, from the temporary worktree for the selected revision. Relative file arguments are interpreted by the child process from that worktree. Executable lookup follows platform rules. Use an absolute executable path, such as `{worktree}/tools/helper.exe` for a helper in the selected worktree. The commands may use `{worktree}`, `{build_dir}`, `{result_dir}`, and `{commit}` placeholders. Use the same compiler, build type, and meaningful build options for every revision. The bisector leaves submodule setup to these commands. Build the patched runtime libraries with the relinker so the title runner can stage them.
 
 ```json
 {
@@ -57,6 +57,8 @@ Each tested revision runs `title_run.py` repeatedly with one measured run per in
 
 The command prints the first measured regression and its previous good commit. The optional JSON report records those commits, the supplied endpoints, the percentage threshold, the sample spread limit, the first-parent method, its monotonicity assumption, and every commit actually measured. `tested_commits` can be much smaller than `commits_between` because the search is logarithmic; it is not a claim that every commit was benchmarked.
 
+`previous_good` and `first_bad` are adjacent on the searched first-parent chain. A slowdown equal to `regression_pct` meets the threshold. Each measurement records its samples, median FPS, and `spread_pct`, calculated as 100 times the difference between the highest and lowest sample divided by the median. Read the starting endpoint under `good`. The `measurements` array starts after that endpoint, while `tested_commits` includes it.
+
 The output path must not already exist. Reports are written atomically so a failed write does not leave a partial JSON file. Keep the report with the recipe and the machine setup details when sharing or comparing results.
 
 ## Resume an interrupted search
@@ -65,4 +67,8 @@ Add `--checkpoint /path/to/bisect-checkpoint.json` to the search command to save
 
 Repeat the same command with `--resume` to reuse the checkpoint. The tool checks the endpoint commits, first-parent history, normalized recipe, title catalog and the contents of `performance_bisect.py` and `title_run.py`. It also builds the good endpoint and takes one fresh sample. The sample must match the saved machine, title and game content identity and keep the combined good-endpoint samples within `max_spread_pct`. The reported bracket uses the original good endpoint measurements. Keep the same game files, compiler, build settings and run conditions.
 
-The checkpoint is a local file holding measured samples and configuration hashes. Use a separate path for `--output`, which is written after the search completes. The neighboring `.lock` file prevents concurrent searches from writing the same checkpoint. The lock is released when the process exits.
+The checkpoint is a local file holding measured samples and configuration hashes. Use a separate path for `--output`, which is written after the search completes. Keep the
+checkpoint on a writable local filesystem. If report publication to a shared folder fails after
+the search has finished, rerun with `--resume` and set `--output` to a new local filename. The
+good-endpoint validation still runs, but completed measurements can be reused. Copy the completed
+report to the shared folder afterward. The neighboring `.lock` file prevents concurrent searches from writing the same checkpoint. The file can remain after the process exits and releases the lock. Leave it in place while a search is active, since removing it can let a second process lock a different file for the same checkpoint.

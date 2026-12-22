@@ -18,7 +18,7 @@ CairoPattern* Guest(cairo_pattern_t* pattern) {
 CairoMatrix ReadGuestMatrix(const CairoMatrix* source, const char* function) {
     CairoMatrix value{};
     if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
-        NotImplemented_nid_no_patch(function);
+        GuestFault_nid_no_patch(function);
     return value;
 }
 
@@ -49,8 +49,16 @@ void APS5_VABI cairo_pattern_set_filter(CairoPattern* pattern, int filter) {
 }
 
 void APS5_VABI cairo_pattern_set_matrix(CairoPattern* pattern, const CairoMatrix* matrix) {
+    if (!pattern)
+        GuestFault_nid_no_patch(__func__);
+    if (aps5_cairo_pattern_status(Backend(pattern)) != CAIRO_STATUS_SUCCESS)
+        return;
     const cairo_matrix_t backend = std::bit_cast<cairo_matrix_t>(ReadGuestMatrix(matrix, __func__));
     aps5_cairo_pattern_set_matrix(Backend(pattern), &backend);
+}
+
+CairoPattern* APS5_VABI cairo_pattern_reference(CairoPattern* pattern) {
+    return Guest(aps5_cairo_pattern_reference(Backend(pattern)));
 }
 
 void APS5_VABI cairo_pattern_destroy(CairoPattern* pattern) {

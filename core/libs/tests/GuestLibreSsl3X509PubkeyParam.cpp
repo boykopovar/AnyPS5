@@ -13,6 +13,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -94,7 +95,7 @@ template <typename TAction>
 static void Rejects(TAction action, std::source_location location = std::source_location::current()) {
     errno = EINVAL;
     bool threw = false;
-    try { action(); } catch (const std::runtime_error&) { threw = true; }
+    try { action(); } catch (const std::runtime_error& error) { threw = std::string_view(error.what()).find("faults on") != std::string_view::npos; }
     Require(threw, location);
     Require(errno == EINVAL, location);
 }
