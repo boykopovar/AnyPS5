@@ -19,6 +19,7 @@
 #include "LocaleSyntax.hpp"
 #include "prx/libSceIcu/include/InventoryDispatch.hpp"
 #include "Utf8.hpp"
+#include "EditsObject.hpp"
 #include "Numeric.hpp"
 #include "Set.hpp"
 #include "UnicodeSetObject.hpp"
