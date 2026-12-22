@@ -643,14 +643,12 @@ int APS5_VABI sceGnmInsertPushColorMarker(std::uint32_t* cmd, std::uint32_t size
 
 int APS5_VABI sceGnmInsertPopMarker(std::uint32_t* cmd, std::uint32_t size) {
     if (!cmd || size != 6) return -1;
-    Emit(cmd, OpNop, {MarkerPop, 0, 0, 0, 0});
-    return 0;
+    return WriteShaderPacket<6>(cmd, [](std::uint32_t* at) { Emit(at, OpNop, {MarkerPop, 0, 0, 0, 0}); });
 }
 
 int APS5_VABI sceGnmInsertDingDongMarker_nid_disambig1(std::uint32_t* cmd, std::uint32_t size) {
     if (!cmd || size != 4) return -1;
-    Nop(cmd, 3);
-    return 0;
+    return WriteShaderPacket<4>(cmd, [](std::uint32_t* at) { Nop(at, 3); });
 }
 
 int APS5_VABI sceGnmInsertSetColorMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker, std::uint32_t color) {
@@ -660,8 +658,9 @@ int APS5_VABI sceGnmInsertSetColorMarker(std::uint32_t* cmd, std::uint32_t size,
 int APS5_VABI sceGnmInsertWaitFlipDone(std::uint32_t* cmd, std::uint32_t size, std::uint32_t handle, std::uint32_t index) {
     if (size != 7) return -1;
     const auto label = BufferLabel(handle, index);
-    Emit(cmd, OpWaitRegMem, {WaitMemoryEqual, static_cast<std::uint32_t>(label), static_cast<std::uint32_t>(label >> 32), 0, 0xffffffffu, 10});
-    return 0;
+    return WriteShaderPacket<7>(cmd, [&](std::uint32_t* at) {
+        Emit(at, OpWaitRegMem, {WaitMemoryEqual, static_cast<std::uint32_t>(label), static_cast<std::uint32_t>(label >> 32), 0, 0xffffffffu, 10});
+    });
 }
 
 int APS5_VABI sceGnmSubmitCommandBuffers(std::uint32_t count, std::uint32_t* const* dcbs, const std::uint32_t* dcbBytes, std::uint32_t* const* ccbs, const std::uint32_t* ccbBytes) {
@@ -887,31 +886,33 @@ int APS5_VABI sceGnmSetEmbeddedPsShader_nid_disambig1(std::uint32_t* cmdbuf, std
     if (shaderId > 1) return Failure;
     const bool black = shaderId == 0;
     const auto* code = black ? GnmNeo::BlackPs.data() : GnmNeo::DepthOnlyPs.data();
-    auto* at = Emit(cmdbuf, OpSetShReg, {8, AddressLo(code), AddressHi(code)});
-    at = Emit(at, OpSetShReg, {10, black ? 0xc0000u : 0x2000u, black ? 4u : 0u});
-    at = Emit(at, OpSetContextReg, {0x1c4, 0, black ? 4u : 2u});
-    at = Emit(at, OpSetContextReg, {0x1b3, 2, 2});
-    at = Emit(at, OpSetContextReg, {0x1b6, 0});
-    at = Emit(at, OpSetContextReg, {0x1b8, 0});
-    at = Emit(at, OpSetContextReg, {0x203, 0x10});
-    at = Emit(at, OpSetContextReg, {0x8f, black ? 0xfu : 3u});
-    at[0] = 0xc00a1000u;
-    at[1] = 0;
-    return 0;
+    return WriteShaderPacket<30>(cmdbuf, [&](std::uint32_t* words) {
+        auto* at = Emit(words, OpSetShReg, {8, AddressLo(code), AddressHi(code)});
+        at = Emit(at, OpSetShReg, {10, black ? 0xc0000u : 0x2000u, black ? 4u : 0u});
+        at = Emit(at, OpSetContextReg, {0x1c4, 0, black ? 4u : 2u});
+        at = Emit(at, OpSetContextReg, {0x1b3, 2, 2});
+        at = Emit(at, OpSetContextReg, {0x1b6, 0});
+        at = Emit(at, OpSetContextReg, {0x1b8, 0});
+        at = Emit(at, OpSetContextReg, {0x203, 0x10});
+        at = Emit(at, OpSetContextReg, {0x8f, black ? 0xfu : 3u});
+        at[0] = 0xc00a1000u;
+        at[1] = 0;
+    });
 }
 
 int APS5_VABI sceGnmSetEmbeddedVsShader_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t, std::uint32_t shaderId, std::uint32_t) {
     if (!cmdbuf) return -1;
     if (shaderId != 0) return Failure;
     const auto* code = GnmNeo::FullscreenVs.data();
-    auto* at = Emit(cmdbuf, OpSetShReg, {0x48, AddressLo(code), AddressHi(code)});
-    at = Emit(at, OpSetShReg, {0x4a, 0xc0000, 4});
-    at = Emit(at, OpSetContextReg, {0x207, 0});
-    at = Emit(at, OpSetContextReg, {0x1b1, 0});
-    at = Emit(at, OpSetContextReg, {0x1c3, 4});
-    at[0] = 0xc00a1000u;
-    at[1] = 0;
-    return 0;
+    return WriteShaderPacket<19>(cmdbuf, [&](std::uint32_t* words) {
+        auto* at = Emit(words, OpSetShReg, {0x48, AddressLo(code), AddressHi(code)});
+        at = Emit(at, OpSetShReg, {0x4a, 0xc0000, 4});
+        at = Emit(at, OpSetContextReg, {0x207, 0});
+        at = Emit(at, OpSetContextReg, {0x1b1, 0});
+        at = Emit(at, OpSetContextReg, {0x1c3, 4});
+        at[0] = 0xc00a1000u;
+        at[1] = 0;
+    });
 }
 
 int APS5_VABI sceGnmDestroyWorkloadStream_nid_disambig1(std::uint32_t stream) {

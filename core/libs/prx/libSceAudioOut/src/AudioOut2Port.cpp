@@ -250,15 +250,19 @@ void AudioOut2ReleasePorts(const AudioOut2Context& context) {
     }
 }
 
-static void MarkBufferReused(const AudioOut2Port& setter) {
-    if (setter.data == nullptr) return;
+static bool MarkBufferReused(const AudioOut2Port& setter) {
+    if (setter.data == nullptr) return false;
+    bool shared = false;
     for (auto& port : g_ports) {
         if (!port.used || &port == &setter || port.context != setter.context) continue;
         for (auto& queued : port.queuedData) {
-            if (queued.data == setter.data) queued.reused = true;
+            if (queued.data != setter.data) continue;
+            queued.reused = true;
+            shared = true;
         }
         if (port.repeatedData == setter.data) port.repeatedReused = true;
     }
+    return shared;
 }
 
 static void TraceAttribute(AudioOut2PortHandle handle, const AudioOut2Port& port, const AudioOut2Attribute& attribute, const char* verdict) {
@@ -399,7 +403,7 @@ int APS5_VABI sceAudioOut2PortSetAttributes(AudioOut2PortHandle port, const Audi
                 return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
             }
             entry->data = nextData;
-            MarkBufferReused(*entry);
+            queued.reused = MarkBufferReused(*entry);
             entry->repeatedData = entry->data != nullptr && entry->lastBuffer == nullptr ? entry->data : nullptr;
             entry->repeatedPcm = queued.pcm;
             entry->repeatedReused = false;
