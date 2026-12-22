@@ -129,21 +129,34 @@ bool HasGuestWideScan(const char* format) {
 }
 
 
-bool HasNarrowScan(const char* format, const char* conversions) {
+#ifndef _WIN32
+bool RequiresGuestStreamScan(const char* format) {
     if (format == nullptr) return false;
+    bool assignment = false;
+    bool leadingSuppression = false;
+    bool supported = true;
     while ((format = std::strchr(format, '%')) != nullptr) {
         ++format;
         if (*format == '%') { ++format; continue; }
         const char* digits = format;
         while (std::isdigit(static_cast<unsigned char>(*format))) ++format;
-        if (*format == '$') ++format;
-        else format = digits;
-        if (*format == '*') ++format;
+        if (*format == '$') {
+            supported = false;
+            ++format;
+        } else {
+            format = digits;
+        }
+        const bool suppressed = *format == '*';
+        if (suppressed) ++format;
         while (std::isdigit(static_cast<unsigned char>(*format))) ++format;
         const char* length = format;
         while (*format && std::strchr("hljztL", *format)) ++format;
-        if (*format != '\0' && std::strchr(conversions, *format) != nullptr &&
-                (*format != 'c' || !(format - length == 1 && *length == 'l'))) return true;
+        if (*format == 'c' && !(format - length == 1 && *length == 'l')) return true;
+        if (*format != 'n') {
+            leadingSuppression |= !assignment && suppressed;
+            assignment |= !suppressed;
+        }
+        supported &= *format && std::strchr("diouxXaAeEfFgGcspn[", *format);
         if (*format == '[') {
             ++format;
             if (*format == '^') ++format;
@@ -152,12 +165,13 @@ bool HasNarrowScan(const char* format, const char* conversions) {
         }
         if (*format) ++format;
     }
+#if defined(__GLIBC__)
+    return supported && leadingSuppression;
+#else
+    (void)leadingSuppression;
+    (void)supported;
     return false;
-}
-
-#ifndef _WIN32
-bool HasNarrowCharacterScan(const char* format) {
-    return HasNarrowScan(format, "c");
+#endif
 }
 #endif
 
@@ -823,7 +837,7 @@ static int WriteFormatted(const std::string& text, int count, std::FILE* native)
 int APS5_VABI vfprintf_nid_postfix(FileStream* stream, const char* format, VaList* args) {
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) { errno = 9; return -1; }
-    auto* native = GetNativeStream(stream);
+    auto* native = GetStreamHandle(stream);
     stream->Orientation(-1);
     if (!stream->SwitchToWriting()) return -1;
 #ifdef _WIN32
@@ -885,7 +899,7 @@ int APS5_VABI fscanf_nid_postfix(FileStream* stream, const char* format, ...) {
     std::string quadHead;
     format = CutAtQuadScanDirective(format, quadHead);
 #ifndef _WIN32
-    if (HasNarrowCharacterScan(format)) {
+    if (RequiresGuestStreamScan(format)) {
         std::va_list args;
         va_start(args, format);
         const int result = ScanGuestStream(stream, format, [&] { return va_arg(args, void*); }, [] { return 0u; }, false);
@@ -1149,7 +1163,7 @@ static int WriteSecure(FileStream* stream, const char* format, const void* args)
     if (stream == nullptr || format == nullptr || args == nullptr) return -1;
     const FileStreamOperation_nid_no_patch operation(stream);
     if (!operation.Open()) { errno = 9; return -1; }
-    auto* native = GetNativeStream(stream);
+    auto* native = GetStreamHandle(stream);
     stream->Orientation(-1);
     if (!stream->SwitchToWriting()) return -1;
     std::string text;
@@ -1264,7 +1278,7 @@ int APS5_VABI printf_s_nid_postfix(const char* format, ...) {
 int APS5_VABI puts_nid_postfix(const char* s) {
     const FileStreamOperation_nid_no_patch operation(&_Stdout_nid_postfix);
     if (!operation.Open()) { errno = 9; return -1; }
-    auto* native = GetNativeStream(&_Stdout_nid_postfix);
+    auto* native = GetStreamHandle(&_Stdout_nid_postfix);
     _Stdout_nid_postfix.Orientation(-1);
     if (!_Stdout_nid_postfix.SwitchToWriting()) return EOF;
     if (std::fputs(s, native) < 0 || std::fputc('\n', native) == EOF) return EOF;
@@ -1277,7 +1291,7 @@ int APS5_VABI vfscanf_nid_postfix(FileStream* stream, const char* format, VaList
     std::string quadHead;
     format = CutAtQuadScanDirective(format, quadHead);
 #ifndef _WIN32
-    if (HasNarrowCharacterScan(format)) {
+    if (RequiresGuestStreamScan(format)) {
         LibcDetail::FormatArguments arguments(args);
         return ScanGuestStream(stream, format, [&] { return arguments.Next<void*>(); }, [] { return 0u; }, false);
     }

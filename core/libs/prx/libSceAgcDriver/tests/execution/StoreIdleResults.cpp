@@ -163,17 +163,22 @@ int main(int argc, char** argv) {
             Require(AgcDriver::Graphics::StorageTexture::AnyPending(), "wake during idle store fixture did not leave pending storage results on the secondary device");
             const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> primaryRange{{{AddressOf(texels), AddressOf(texels) + bytes}}};
             auto& pipeline = AgcDriver::DriverDetail::DrawPipeline::Queue0();
-            Store(texels);
-            Require(within([&] { return AgcDriver::Graphics::StorageTexture::AnyPendingOverlaps(primaryRange) && dormant() && pipeline.Outstanding() == 0; }, std::chrono::seconds(10)), "queue 0 did not enter the idle quiet period over pending storage results");
-            gpuMutex.lock();
-            const bool blockedInStore = within([&] { return gpuMutex.Waiters() == 1; }, std::chrono::seconds(2));
-            bool pipelineDrained = false;
-            if (blockedInStore) {
-                pipeline.Enqueue(AgcDriver::DriverDetail::DrawPipeline::CommitKind::Draw, [] {}, {}, 0, {}, {}, true);
-                pipelineDrained = within([&] { return pipeline.Outstanding() == 0; }, std::chrono::seconds(2));
+            const auto primaryPending = [&] { return AgcDriver::Graphics::StorageTexture::AnyPendingOverlaps(primaryRange); };
+            bool blockedInStore = false;
+            for (int round = 0; round < 20 && !blockedInStore; ++round) {
+                if (!primaryPending()) {
+                    std::fill(texels, texels + BlockBytes / 4u, Untouched);
+                    Store(texels);
+                }
+                if (!within([&] { return primaryPending() && dormant() && pipeline.Outstanding() == 0; }, std::chrono::seconds(2))) continue;
+                gpuMutex.lock();
+                blockedInStore = primaryPending() && within([&] { return gpuMutex.Waiters() == 1; }, std::chrono::seconds(2));
+                if (!blockedInStore) gpuMutex.unlock();
             }
+            Require(blockedInStore, "queue 0 never entered StoreIdleResults over pending storage results after the quiet period");
+            pipeline.Enqueue(AgcDriver::DriverDetail::DrawPipeline::CommitKind::Draw, [] {}, {}, 0, {}, {}, true);
+            const bool pipelineDrained = within([&] { return pipeline.Outstanding() == 0; }, std::chrono::seconds(2));
             gpuMutex.unlock();
-            Require(blockedInStore, "queue 0 did not enter StoreIdleResults after the quiet period");
             Require(pipelineDrained, "DrawPipeline::Queue0 did not drain while queue 0 was in StoreIdleResults");
             Require(within(stored, std::chrono::seconds(10)), "StoreIdleResults did not bring the first texture to guest memory");
             Require(within(dormant, std::chrono::seconds(2)), "queue 0 did not return to idle wait after StoreIdleResults");

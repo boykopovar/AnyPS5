@@ -357,6 +357,12 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
             const std::size_t targetWords = GuestMemory::LoadGuestWord(guest[cursor + 3]) & 0xfffffu;
             const bool chain = (GuestMemory::LoadGuestWord(guest[cursor + 3]) & (1u << 20u)) != 0;
             require(!chain || guarded.empty(), "a chained INDIRECT_BUFFER inside a conditional execution range is not implemented");
+            if (chain && target == nullptr) {
+                require(!Pm4::Predicated(header), "predicated command buffer chains are not implemented");
+                chained = nullptr;
+                chainedWords = 0;
+                return false;
+            }
             GuestMemory::CheckRange(target, targetWords * sizeof(std::uint32_t), alignof(std::uint32_t));
             if (Pm4::Predicated(header)) {
                 require(!chain, "predicated command buffer chains are not implemented");
@@ -801,6 +807,7 @@ void Driver::endFlipReady(std::uint32_t handle) {
 }
 
 void Driver::finishFlipWork(const std::shared_ptr<FlipWork>& work, std::uint64_t workSerial) {
+    GuestMemory::NoteGuestSignal();
     std::lock_guard lock(mutex);
     if (work != nullptr) {
         work->serial = std::max(work->serial, workSerial);
@@ -1287,6 +1294,19 @@ void Driver::noteWaitBlocked(std::uint32_t queue, std::uint64_t awaited, bool bl
 void Driver::enqueue(Submission submission) {
     const auto queue = submission.queue;
     submission.waitFree = waitFree(submission);
+    const std::span<const std::uint32_t> packet = submission.commands;
+    if (!submission.suspend && submission.rewindTail == nullptr && submission.indirectSegments.empty() && !packet.empty()) {
+        const auto header = packet.front();
+        const auto opcode = (header >> 8u) & 0xffu;
+        if (header == FlipPacketHeader && packet.size() == FlipPacketWords && packet[1] != 0 && std::bit_cast<std::int32_t>(packet[2]) < 0) {
+            reopenExemptions.emplace(submission.serial, ReopenExemption{packet[1]});
+        } else if ((header >> 30u) == 3u && header != RenderingWaitPacketHeader && !Pm4::Predicated(header) &&
+                   ((opcode == 0x3cu && packet.size() == 7) || (opcode == 0x93u && packet.size() == 9)) &&
+                   Pm4::PacketWords(header) == packet.size() && ((packet[1] >> 4u) & 3u) == 1u) {
+            const auto wait = Pm4::DecodeWait(packet);
+            reopenExemptions.emplace(submission.serial, ReopenExemption{0u, wait.address, wait.bytes});
+        }
+    }
     auto& worker = workers[queue];
     for (const auto dword : submission.labelWrites) ++worker.unfinishedWrites[dword];
     worker.pending.push_back(std::move(submission));

@@ -34,6 +34,17 @@ IrU64 TranslationContext::readU64(const RdnaOperand& operand) {
     return IrU64(ir.ConstructU64(pair[0].Value(), pair[1].Value()));
 }
 
+IrU64 TranslationContext::readSignModifiedU64(const RdnaOperand& operand) {
+    std::array<IrU32, 2> pair = readU32Pair(plainOperand(operand));
+    if (operand.absolute) {
+        pair[1] = IrU32(ir.BitwiseAnd(pair[1].Value(), ir.Constant(0x7fffffffu)));
+    }
+    if (operand.negate) {
+        pair[1] = IrU32(ir.BitwiseXor(pair[1].Value(), ir.Constant(0x80000000u)));
+    }
+    return IrU64(ir.ConstructU64(pair[0].Value(), pair[1].Value()));
+}
+
 std::array<IrU32, 2> TranslationContext::readF64Bits(const RdnaOperand& operand) {
     std::array<IrU32, 2> bits{IrU32(ir.Constant(0u)), IrU32(ir.Constant(operand.value))};
     if (operand.kind != RdnaOperandKind::LiteralConstant) {
@@ -106,17 +117,13 @@ IrU32 TranslationContext::readF16SourceBits(const RdnaOperand& operand) {
 
 IrF32 TranslationContext::readF16AsF32(const RdnaOperand& operand, bool nanPayloadUnused) {
     const IrU32 source = readF16SourceBits(operand);
-    const IrU32 raw = operand.opSel ? IrU32(ir.Emit(IrOpcode::BitFieldUExtract, IrType::U32, {&source.Value(), &ir.Constant(16u), &ir.Constant(16u)})) : source;
+    IrU32 raw = operand.opSel ? IrU32(ir.Emit(IrOpcode::BitFieldUExtract, IrType::U32, {&source.Value(), &ir.Constant(16u), &ir.Constant(16u)})) : source;
+    if (operand.absolute) raw = IrU32(ir.BitwiseAnd(raw.Value(), ir.Constant(0x7fffu)));
+    if (operand.negate) raw = IrU32(ir.BitwiseXor(raw.Value(), ir.Constant(0x8000u)));
     const IrU16 bits(ir.Emit(IrOpcode::ConvertU16U32, IrType::U16, {&raw.Value()}));
     const IrF16 half(ir.Emit(IrOpcode::BitCastF16U16, IrType::F16, {&bits.Value()}));
     IrF32 value(ir.Emit(IrOpcode::ConvertF32F16, IrType::F32, {&half.Value()}));
     if (nanPayloadUnused) value.Value().SetFlags(FloatConvertFlags{true});
-    if (operand.absolute) {
-        value = IrF32(ir.Emit(IrOpcode::FPAbs32, IrType::F32, {&value.Value()}));
-    }
-    if (operand.negate) {
-        value = IrF32(ir.Emit(IrOpcode::FPNeg32, IrType::F32, {&value.Value()}));
-    }
     return value;
 }
 
@@ -167,7 +174,13 @@ IrU32 TranslationContext::readU16LaneAsU32(const RdnaOperand& operand, bool high
 }
 
 IrU32 TranslationContext::readU16AsU32(const RdnaOperand& operand, bool signExtend) {
-    const IrU32 raw = readU16LaneRaw(operand, operand.opSel);
+    IrU32 raw = readU16LaneRaw(operand, operand.opSel);
+    if (operand.absolute) {
+        raw = IrU32(ir.BitwiseAnd(raw.Value(), ir.Constant(0x7fffu)));
+    }
+    if (operand.negate) {
+        raw = IrU32(ir.BitwiseXor(raw.Value(), ir.Constant(0x8000u)));
+    }
     if (!signExtend) {
         return raw;
     }

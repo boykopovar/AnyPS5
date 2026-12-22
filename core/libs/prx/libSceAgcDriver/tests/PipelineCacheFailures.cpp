@@ -286,19 +286,29 @@ int RunWorkingSet(const std::filesystem::path& root) {
 int RunStress(const std::filesystem::path& root) {
     const std::size_t bytes = std::size_t{8} << 20u;
     const std::size_t pages = bytes / PageBytes;
+    const std::size_t window = std::size_t{512} << 10u;
     std::uint64_t opened = 0;
     std::uint64_t churned = 0;
+    std::uint64_t committed = 0;
     for (int round = 0; round < 4; ++round) {
-        auto shared = MappedCacheFile::Create(root / "shared", bytes, std::size_t{64} << 10u, {});
+        auto shared = MappedCacheFile::Create(root / "shared", bytes, window, {});
         Check(shared != nullptr, "the shared mapped file could not be created");
         std::atomic<bool> done{false};
         std::thread churn([&] {
-            while (!done.load()) {
+            bool roundCommitted = false;
+            while (!done.load() || !roundCommitted) {
                 auto small = MappedCacheFile::Create(root / "churn", 2 * PageBytes, PageBytes, {});
                 Check(small != nullptr, "a mapped file could not be created while others were being written");
+                ++churned;
+                if (roundCommitted || shared->WindowsOpened() == 0) {
+                    std::memset(small->Data(), 0x11, PageBytes);
+                    Check(small->WindowsOpened() == 0, "a write inside a mapped file's first window opened another window");
+                    continue;
+                }
                 std::memset(small->Data(), 0x11, 2 * PageBytes);
                 Check(small->WindowsOpened() == 1 && small->Commit(2 * PageBytes), "a mapped file could not be committed while others were being written");
-                ++churned;
+                roundCommitted = true;
+                ++committed;
             }
         });
         std::vector<std::thread> writers;
@@ -310,7 +320,7 @@ int RunStress(const std::filesystem::path& root) {
         for (auto& writer : writers) writer.join();
         done = true;
         churn.join();
-        Check(shared->WindowsOpened() >= 1 && shared->WindowsOpened() <= 127, "the shared file was not opened a window at a time");
+        Check(shared->WindowsOpened() >= 1 && shared->WindowsOpened() <= bytes / window - 1, "the shared file was not opened a window at a time");
         opened += shared->WindowsOpened();
         Check(shared->Commit(bytes), "the shared file was not committed");
         std::vector<std::byte> saved;
@@ -319,7 +329,7 @@ int RunStress(const std::filesystem::path& root) {
         for (std::size_t page = 0; same && page < pages; ++page) same = saved[page * PageBytes] == static_cast<std::byte>((page * 7u + 1u) & 0xffu) && saved[page * PageBytes + PageBytes - 1] == saved[page * PageBytes];
         Check(same, "the shared file does not hold what its four writers wrote");
     }
-    std::printf("mapped-stress: four writers opened %llu windows of one file while %llu other mapped files were created and committed\n", static_cast<unsigned long long>(opened), static_cast<unsigned long long>(churned));
+    std::printf("mapped-stress: four writers opened %llu windows of one file while %llu other mapped files were created, %llu of them committed\n", static_cast<unsigned long long>(opened), static_cast<unsigned long long>(churned), static_cast<unsigned long long>(committed));
     return 0;
 }
 
@@ -483,7 +493,7 @@ int main(int argc, char** argv) {
     const std::string_view writer = concurrentSave ? argv[2] : "";
     if (concurrentSave) Check(writer == "first" || writer == "second", "expected first or second cache writer");
     const std::string_view mode(argv[1]);
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
+    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
@@ -570,7 +580,8 @@ int main(int argc, char** argv) {
     if (mode == "read-retry") initialBytes = 32768;
     if (mode == "interval-on" || mode == "interval-off") {
         const bool intervalOn = mode == "interval-on";
-        Check(PipelineCacheTestAccess::SaveInterval() == (intervalOn ? 1s : 0s), "the saver did not select the configured interval");
+        for (const std::uint64_t lastSaveBytes : {std::uint64_t{0}, std::uint64_t{1} << 30u})
+            Check(PipelineCacheTestAccess::SaveInterval(lastSaveBytes) == (intervalOn ? 1s : 0s), "the saver did not select the configured interval");
         {
             PipelineCache cache(context, properties);
             if (intervalOn) {
@@ -584,6 +595,33 @@ int main(int argc, char** argv) {
         Check(caches.empty(), "the interval test leaked Vulkan objects");
         PipelineCache reloaded(context, properties);
         Check(PipelineCacheTestAccess::HasHeader(reloaded), "device teardown did not save the cache");
+        return 0;
+    }
+    if (mode == "interval-size") {
+        constexpr std::uint64_t mebibyte = std::uint64_t{1} << 20u;
+        Check(PipelineCacheTestAccess::SaveInterval(0) == 10s && PipelineCacheTestAccess::SaveInterval(160 * mebibyte) == 10s, "a small save lengthened the default interval");
+        Check(PipelineCacheTestAccess::SaveInterval(320 * mebibyte) == 20s && PipelineCacheTestAccess::SaveInterval(1600 * mebibyte) == 100s, "the default interval did not grow with the last save");
+        Check(PipelineCacheTestAccess::SaveInterval(std::uint64_t{1} << 40u) == 300s, "the default interval after a large save is not bounded");
+        std::puts("interval-size: the default interval follows the size of the last save within its bounds");
+        return 0;
+    }
+    if (mode == "interval-bytes") {
+        constexpr std::size_t large = std::size_t{192} << 20u;
+        {
+            PipelineCache cache(context, properties);
+            Check(PipelineCacheTestAccess::LastSaveBytes(cache) == 0, "a cache that was not saved yet recorded a save");
+            Grow(cache.Handle(), large);
+            cache.SaveNow();
+            Check(PipelineCacheTestAccess::LastSaveBytes(cache) == large, "a save did not record the bytes it copied");
+            cache.SaveNow();
+            Check(PipelineCacheTestAccess::LastSaveBytes(cache) == 0, "a save with nothing to write kept the size of the one before");
+            Grow(cache.Handle(), large + 32);
+            const auto filled = fills.load();
+            cache.SaveNow();
+            Check(fills == filled + 1, "an explicit save did not write the grown cache at once");
+        }
+        Check(caches.empty(), "the save size test leaked Vulkan objects");
+        std::puts("interval-bytes: each save records the bytes it copied");
         return 0;
     }
     if (mode == "unloadable-data") {

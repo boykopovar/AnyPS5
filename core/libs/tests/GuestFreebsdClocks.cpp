@@ -98,6 +98,27 @@ static void OmittedTimeIsFaultAfterClockValidation() {
     Require(sceKernelClockGettime(21, nullptr) == fault);
 }
 
+static void BadTimePointersFault() {
+    constexpr std::size_t page = 0x4000;
+    void* memory = nullptr;
+    Require(sceKernelMapFlexibleMemory(&memory, page, 3, 0) == 0 && memory != nullptr);
+    Require(sceKernelMprotect(memory, page, 1) == 0);
+    auto* readOnly = static_cast<KernelTimespec*>(memory);
+    auto* unmapped = reinterpret_cast<KernelTimespec*>(std::uintptr_t{0x10});
+    constexpr int fault = static_cast<int>(0x8002000eu);
+    for (const int clockId : {GUEST_CLOCK_REALTIME, GUEST_CLOCK_MONOTONIC, GUEST_CLOCK_SECOND, GUEST_CLOCK_THREAD_CPUTIME_ID}) {
+        for (auto* bad : {unmapped, readOnly}) {
+            *__error_nid_postfix() = 0;
+            Require(clock_gettime_nid_postfix(clockId, bad) == -1 && *__error_nid_postfix() == 14);
+            *__error_nid_postfix() = 0;
+            Require(clock_getres_nid_postfix(clockId, bad) == -1 && *__error_nid_postfix() == 14);
+            Require(sceKernelClockGettime(clockId, bad) == fault);
+            Require(sceKernelClockGetres(clockId, bad) == fault);
+        }
+    }
+    Require(readOnly->tv_sec == 0 && readOnly->tv_nsec == 0);
+}
+
 static void InvalidClockIdFailsGettime() {
     KernelTimespec time{-1, -1};
     for (const int clockId : {-1, 999, 3, 6, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}) {
@@ -451,6 +472,9 @@ static void TimezoneReportsTheStandardOffsetAndDaylightAmount() {
     RequireTimezone("BRT+3", -180, 0);
     RequireTimezone("EST5EDT", -300, 60);
     RequireTimezone("CET-1CEST", 60, 60);
+#ifndef _WIN32
+    RequireTimezone("Europe/Dublin", 60, -60);
+#endif
     Require(sceKernelGettimezone(nullptr) == SCE_OK);
     SetTimeZone("UTC0");
 }
@@ -463,6 +487,16 @@ static void CalendarConversionsFollowTheHostZone() {
     RequireZone("BRT+3", summer, -10800, 0, 0);
     RequireZone("EST5EDT", winter, -18000, 3600, 0);
     RequireZone("EST5EDT", summer, -18000, 3600, 3600);
+#ifndef _WIN32
+    RequireZone("Europe/Dublin", winter, 3600, -3600, -3600);
+    RequireZone("Europe/Dublin", summer, 3600, -3600, 0);
+    constexpr std::int64_t dublinSummer1940 = -931003200;
+    constexpr std::int64_t casablancaRamadan2025 = 1742040000;
+    RequireZone("Europe/Dublin", dublinSummer1940, 0, 3600, 3600);
+    RequireZone("Africa/Casablanca", casablancaRamadan2025, 3600, -3600, -3600);
+    RequireZone("Australia/Lord_Howe", winter, 37800, 1800, 1800);
+    RequireZone("Australia/Lord_Howe", summer, 37800, 1800, 0);
+#endif
     constexpr std::int64_t cycle = 146097LL * 86400LL;
     for (const std::int64_t cycles : {700000000LL, -700000000LL}) {
         RequireZone("IST-5:30", winter + cycles * cycle, 19800, 0, 0);
@@ -517,6 +551,7 @@ int main() {
     KernelTimezoneIsUtc();
     OutOfRangeResolutionIsInvalid();
     OmittedTimeIsFaultAfterClockValidation();
+    BadTimePointersFault();
     InvalidClockIdFailsGettime();
     ClockIoErrorIds();
     Clock20UsesScaledMonotonicTime();

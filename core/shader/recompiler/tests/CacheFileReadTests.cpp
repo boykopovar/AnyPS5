@@ -123,7 +123,10 @@ int main() {
         const auto read = ShaderRecompiler::ReadWholeFile(path, failed);
         FailLargeAllocation = false;
         Require(!read && failed.empty());
-        std::cout << "5 cache file read cases passed\n";
+        std::vector<std::byte> bounded;
+        Require(!ShaderRecompiler::ReadWholeFile(path, bounded, payload.size() - 1) && bounded.capacity() == 0, "a cache file of another size than expected was read");
+        Require(ShaderRecompiler::ReadWholeFile(path, bounded, payload.size()) && bounded.size() == payload.size(), "a cache file of the expected size was not read");
+        std::cout << "7 cache file read cases passed\n";
 #ifdef _WIN32
         VerifyCachePaths(directory);
         std::cout << "Windows cache path and retained-reader replacement cases passed\n";

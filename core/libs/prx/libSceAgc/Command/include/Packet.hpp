@@ -15,6 +15,7 @@ void CheckBits(std::uint64_t value, std::uint64_t mask, const char* function);
 void CheckAddress(std::uint64_t address, std::uint32_t alignment, const char* function);
 std::uint32_t Header(std::uint32_t opcode, std::uint32_t count, std::uint32_t flags = 0);
 void Reserve(CommandBuffer* buffer, std::uint32_t count, const char* function);
+std::uint32_t* TryAllocateQueuePacket(CommandBuffer* buffer, std::uint32_t required, std::uint32_t count, const char* function);
 std::uint32_t* Allocate(CommandBuffer* buffer, std::uint32_t count, const char* function);
 inline void StoreWords(std::uint32_t* destination, const std::uint32_t* source, std::size_t count) {
 #ifdef ANYPS5_ENABLE_TSAN
