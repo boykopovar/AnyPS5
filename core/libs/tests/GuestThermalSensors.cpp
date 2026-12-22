@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <stdexcept>
 #include <string>
 
 #ifndef _WIN32
@@ -31,6 +32,18 @@ static void Require(bool value) {
         std::fprintf(stderr, "thermal sensors check failed\n");
         std::abort();
     }
+}
+
+template <typename Callable>
+bool Faults(const char* function, Callable&& callable) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t length = std::strlen(function);
+        return std::strncmp(message, function, length) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 static void WriteU16(unsigned char* buffer, std::size_t offset, std::uint16_t value) {
@@ -179,7 +192,7 @@ int main() {
         Require(sceKernelGetCpuTemperature(reinterpret_cast<int*>(0x10)) == SCE_KERNEL_ERROR_EFAULT && *__error_nid_postfix() == 14);
     }
 
-    Require(sceKernelGetSocPowerConsumption(nullptr) == SCE_KERNEL_ERROR_EFAULT);
+    Require(Faults("sceKernelGetSocPowerConsumption", [] { sceKernelGetSocPowerConsumption(nullptr); }));
     std::uint32_t consumption[32];
     std::fill(std::begin(consumption), std::end(consumption), 0xa5a5a5a5u);
     Require(sceKernelGetSocPowerConsumption(consumption) == SCE_KERNEL_ERROR_EINVAL);

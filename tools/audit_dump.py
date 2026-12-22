@@ -13,9 +13,12 @@ import unwrap_self
 DESCRIPTION = """Audit the imports of an extracted title before it is launched. Unwraps the dump's eboot.bin and the modules
 it ships (sce_module/, sce_modules/ and prx/, Unity's Media/Modules/ and Media/Plugins/, and module files beside
 eboot.bin) into a work directory, converts them with relinker --registry, and runs tools/import_audit.py on the
-registries with the unwrapped modules as --modules. A file found by its header rather than a module suffix that is
-not a shared module after unwrapping, such as a dumper's eboot.bin.esbak backup, is skipped with a message. So is
-one the relinker refuses for a ps5-payload-dev SDK syscall stub, such as a payload for the console's ELF loader: the
+registries with the unwrapped modules. The audit uses the converted modules for Linux dependencies
+and Windows exports. A file found by
+its header rather than a module suffix that is not a shared module after unwrapping, such as a dumper's
+eboot.bin.esbak backup, is skipped with a message. So is
+one the relinker refuses for a ps5-payload-dev SDK syscall stub, or because it finds no code entry point in it (no
+entry, initializer, export or relocated code pointer), such as a payload for the console's ELF loader: the
 conversion then runs again without it. The dump
 is only read; the source/ and output/ directories of a reused --work directory are emptied first. Exit code: that of import_audit.py, or 2
 when unwrapping or conversion fails."""
@@ -27,7 +30,7 @@ ELF_MAGIC = b"\x7fELF"
 MODULE_MAGICS = (ELF_MAGIC, unwrap_self.SELF_MAGIC.to_bytes(4, "little"),
                  unwrap_self.SELF_MAGIC_KERNEL.to_bytes(4, "little"))
 SHARED_MODULE_TYPES = (3, 0xFE18)
-PAYLOAD_REFUSAL = "it is a ps5-payload-dev SDK syscall stub"
+PAYLOAD_REFUSALS = ("it is a ps5-payload-dev SDK syscall stub", "Code analysis: no code entry points")
 INPUT_PREFIX = "Input: "
 
 
@@ -116,25 +119,33 @@ def prepare(dump, source, log=print):
     return module_directories, extra
 
 
-def audit_directories(directories, source):
+def audit_directories(directories, source, converted=None):
     audited = []
     for directory in directories:
-        if directory == source:
-            directory = Path(tempfile.mkdtemp(prefix="modules-", dir=source))
-            for module in sorted(source.iterdir()):
-                if module.is_file() and module.name != "eboot.elf":
-                    try:
-                        os.link(module, directory / module.name)
-                    except OSError:
-                        shutil.copyfile(module, directory / module.name)
-        audited.append(directory)
+        if converted is None and directory != source:
+            audited.append(directory)
+            continue
+        modules = [path for path in sorted(directory.iterdir()) if path.is_file() and path != source / "eboot.elf"]
+        if converted is not None:
+            output = converted / directory.relative_to(source)
+            modules = [path for path in modules if (output / (path.name + ".guest.prx")).is_file()]
+            if not modules:
+                continue
+            audited.append(output)
+        staged = Path(tempfile.mkdtemp(prefix="modules-", dir=source))
+        for module in modules:
+            try:
+                os.link(module, staged / module.name)
+            except OSError:
+                shutil.copyfile(module, staged / module.name)
+        audited.append(staged)
     return audited
 
 
 def refused_payload(diagnostic, source):
     lines = diagnostic.splitlines()
     for index, line in enumerate(lines):
-        if index == 0 or not line.startswith(INPUT_PREFIX) or PAYLOAD_REFUSAL not in lines[index - 1]:
+        if index == 0 or not line.startswith(INPUT_PREFIX) or not any(refusal in lines[index - 1] for refusal in PAYLOAD_REFUSALS):
             continue
         refused = Path(line[len(INPUT_PREFIX):].strip())
         if refused.suffix.lower() in MODULE_SUFFIXES:
@@ -324,14 +335,14 @@ def main(argv=None):
         registries = sorted(str(path) for path in output.rglob("*.registry.json"))
         audit = registries + [option for library in args.libs for option in ("--libs", library)]
         try:
-            audited = audit_directories(module_directories, source)
+            audited = audit_directories(module_directories, source, output / "app0" if args.windows else None)
         except OSError as error:
             print(f"FAIL: cannot gather the modules beside eboot.bin: {error}", file=sys.stderr)
             return 2
         audit += [option for directory in audited for option in ("--modules", str(directory))]
         if args.json:
             audit += ["--json", args.json]
-        return import_audit.main(audit)
+        return import_audit.main(audit, linux_output=None if args.windows else output / "app0")
 
 
 if __name__ == "__main__":

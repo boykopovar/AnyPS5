@@ -347,17 +347,18 @@ int APS5_VABI sceVoiceQoSSetRemoteEndpointAttribute(int32_t remoteId, int32_t at
 
 int APS5_VABI sceVoiceQoSReadPacket(int32_t connectionId, void* buffer, uint32_t* size) {
     return Locked([&](QoS& qos) {
-        qos.packetTraffic = true;
         if (!buffer || !size || !HasSlot(qos.connectionMask, connectionId, qos.endpointLimit)) return SCE_VOICE_ERROR_LIBVOICEQOS_ARGUMENT_INVALID;
         const std::uint32_t zero = 0;
-        return CopyOut(size, &zero, sizeof(zero)) ? 0 : SCE_VOICE_ERROR_LIBVOICEQOS_ARGUMENT_INVALID;
+        if (!CopyOut(size, &zero, sizeof(zero))) return SCE_VOICE_ERROR_LIBVOICEQOS_ARGUMENT_INVALID;
+        qos.packetTraffic = true;
+        return 0;
     });
 }
 
 int APS5_VABI sceVoiceQoSWritePacket(int32_t connectionId, const void* buffer, uint32_t* size) {
     return Locked([&](QoS& qos) {
-        qos.packetTraffic = true;
         if (!buffer || !size || !HasSlot(qos.connectionMask, connectionId, qos.endpointLimit)) return SCE_VOICE_ERROR_LIBVOICEQOS_ARGUMENT_INVALID;
+        qos.packetTraffic = true;
         return 0;
     });
 }
