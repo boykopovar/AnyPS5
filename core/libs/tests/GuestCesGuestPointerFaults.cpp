@@ -323,6 +323,11 @@ int main() {
     Require(sceCesSJisUcsProfileSetSbcs(UNMAPPED, sceCesRefersUcsProfileAscii()) == static_cast<int>(0x805C0004) && errno == savedErrno);
     errno = savedErrno;
     Require(sceCesGbUcsProfileSetSbcs(UNMAPPED, sceCesRefersUcsProfileAscii()) == static_cast<int>(0x805C0004) && errno == savedErrno);
+    uint32_t jiscsOut = 0;
+    errno = savedErrno;
+    Require(invalidParameter(sceCesJiscsToUcs(UNMAPPED, 0x41, &jiscsOut)));
+    errno = savedErrno;
+    Require(invalidParameter(sceCesUcsToJiscs(0x41, UNMAPPED, &jiscsOut)));
 #ifdef _WIN32
     SYSTEM_INFO system{};
     GetSystemInfo(&system);

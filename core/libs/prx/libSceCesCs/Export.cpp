@@ -2282,9 +2282,8 @@ constexpr uint32_t JISCS_PLANE1 = 0x03010000;
 constexpr uint32_t JISCS_X0213_PLANE2 = 0x03020000;
 constexpr uint32_t JISCS_X0212 = 0x04000000;
 
-bool isJiscsProfile(const void* profile) {
-    uint8_t bytes[8]{};
-    return copyProfileTag(profile, bytes) && (isSjisBytes(bytes) || isEucJpBytes(bytes) || matchesTag(bytes, EUC_JIS2004_TAG) || matchesTag(bytes, SJIS2004_TAG));
+bool isJiscsProfileBytes(const uint8_t* bytes) {
+    return isSjisBytes(bytes) || isEucJpBytes(bytes) || matchesTag(bytes, EUC_JIS2004_TAG) || matchesTag(bytes, SJIS2004_TAG);
 }
 
 bool isJisGraphic(uint32_t byte) {
@@ -3645,7 +3644,9 @@ int APS5_VABI sceCesJiscsToUcs(const void* profile, uint32_t jiscs, uint32_t* uc
         if (jiscs == 0x8FA2AF) GuestFault_nid_no_patch(__func__);
         return CES_ERROR_INVALID_PROFILE;
     }
-    if (!isJiscsProfile(profile)) throw std::runtime_error("sceCesJiscsToUcs: a profile other than the eight JIS profiles is not implemented");
+    uint8_t profileBytes[8]{};
+    if (!copyProfileTag(profile, profileBytes)) return CES_ERROR_INVALID_PARAMETER;
+    if (!isJiscsProfileBytes(profileBytes)) throw std::runtime_error("sceCesJiscsToUcs: a profile other than the eight JIS profiles is not implemented");
     uint32_t code = 0;
     const int result = jiscsToUnicode(profile, jiscs, code);
     if (result != 0) return result;
@@ -3670,7 +3671,9 @@ int APS5_VABI sceCesUcsToJiscs(uint32_t ucs, const void* profile, uint32_t* jisc
     if (!isScalar(ucs)) return CES_ERROR_ILLEGAL_CODE;
     if (ucs > 0xFFFF && ucs >> 16 != 2) throw std::runtime_error("sceCesUcsToJiscs: code point " + hexCode(ucs) + " outside the BMP and plane 2 is not implemented");
     if (!profile) return CES_ERROR_INVALID_PROFILE;
-    if (!isJiscsProfile(profile)) throw std::runtime_error("sceCesUcsToJiscs: a profile other than the eight JIS profiles is not implemented");
+    uint8_t profileBytes[8]{};
+    if (!copyProfileTag(profile, profileBytes)) return CES_ERROR_INVALID_PARAMETER;
+    if (!isJiscsProfileBytes(profileBytes)) throw std::runtime_error("sceCesUcsToJiscs: a profile other than the eight JIS profiles is not implemented");
     if (ucs > 0xFFFF && !isJis2004(profile)) return CES_ERROR_UNASSIGNED_CODE;
     uint32_t code = 0;
     const int result = unicodeToJiscs(profile, ucs, code);
