@@ -268,14 +268,15 @@ bool CompareIterators(GuestLocale::InputIterator* first, GuestLocale::InputItera
     }
     GuestLocale::InputIterator right = Load<GuestLocale::InputIterator>(last, caller, "iterator");
     const bool peekLeft = !IteratorGot(left);
-    const bool peekRight = !IteratorGot(right);
     if (peekLeft) RequireWritableIterator(first, caller);
-    if (peekRight) RequireWritableIterator(last, caller);
+    if (!IteratorGot(right)) RequireWritableIterator(last, caller);
     if (peekLeft) {
         Peek<TChar>(left);
         Store(first, left, caller, "iterator");
     }
-    if (peekRight) {
+    right = Load<GuestLocale::InputIterator>(last, caller, "iterator");
+    if (!IteratorGot(right)) {
+        RequireWritableIterator(last, caller);
         Peek<TChar>(right);
         Store(last, right, caller, "iterator");
     }

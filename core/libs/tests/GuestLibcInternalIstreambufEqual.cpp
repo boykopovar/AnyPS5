@@ -85,6 +85,7 @@ struct FakeStreambuf {
     int underflows = 0;
     int uflows = 0;
     GuestLocale::InputIterator* leftToObserve = nullptr;
+    GuestLocale::InputIterator* rightIterator = nullptr;
 
     void Setup(std::basic_string<TChar> text, bool buffered);
     GuestLocale::InputIterator Begin() {
@@ -105,6 +106,10 @@ template<typename TChar>
 int APS5_VABI FakeUnderflow(GuestLocale::Streambuf* self) {
     auto* stream = reinterpret_cast<FakeStreambuf<TChar>*>(self);
     ++stream->underflows;
+    if (stream->rightIterator != nullptr) {
+        stream->rightIterator->words[0] = 0;
+        stream->rightIterator->words[1] = 0;
+    }
     if (stream->leftToObserve != nullptr && stream->leftToObserve->words[0] == 0) return -1;
     return stream->index < stream->storage.size() ? ElementValue(stream->storage[stream->index]) : -1;
 }
@@ -220,6 +225,17 @@ void CheckEqual(EqualFunction equal, const std::basic_string<TChar>& text) {
         GuestLocale::InputIterator endIterator{};
         Require(ThrowsInvalidArgument([&] { equal(&iterator, &endIterator); }),
             "an unreadable get-area pointer throws std::invalid_argument");
+    }
+    {
+        FakeStreambuf<TChar> leftStream;
+        leftStream.Setup({}, false);
+        FakeStreambuf<TChar> rightStream;
+        rightStream.Setup(text, false);
+        GuestLocale::InputIterator left = leftStream.Begin();
+        GuestLocale::InputIterator right = rightStream.Begin();
+        leftStream.rightIterator = &right;
+        Require(equal(&left, &right), "a left callback that clears the right iterator is observed");
+        Require(right.words[0] == 0 && right.words[1] == 0, "the right iterator keeps the state the left callback wrote");
     }
     {
         FakeStreambuf<TChar> stream;
