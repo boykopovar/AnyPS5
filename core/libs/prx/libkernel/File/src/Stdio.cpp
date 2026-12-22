@@ -380,6 +380,17 @@ bool File::LimitSharedMemoryWrite_nid_no_patch(int descriptor, std::size_t& size
     return true;
 }
 
+static int NativeWriteErrno(DWORD error) {
+    switch (error) {
+        case ERROR_ACCESS_DENIED: return EBADF;
+        case ERROR_DISK_FULL:
+        case ERROR_HANDLE_DISK_FULL: return ENOSPC;
+        case ERROR_FILE_TOO_LARGE:
+        case ERROR_INVALID_PARAMETER: return EFBIG;
+        default: return EIO;
+    }
+}
+
 static std::int64_t NativePositionedTransfer(int descriptor, void* buf, std::size_t nbytes, std::int64_t offset, bool write) {
     if (write) {
         if (File::HasFixedSizeWrites(descriptor)) {
@@ -430,7 +441,7 @@ static std::int64_t NativePositionedTransfer(int descriptor, void* buf, std::siz
     }
     if (error != ERROR_SUCCESS && done == 0) {
         if (!write && error == ERROR_HANDLE_EOF) return 0;
-        errno = error == ERROR_ACCESS_DENIED ? EBADF : EIO;
+        errno = write ? NativeWriteErrno(error) : error == ERROR_ACCESS_DENIED ? EBADF : EIO;
         return -1;
     }
     return static_cast<std::int64_t>(done);
@@ -463,7 +474,7 @@ std::int64_t File::WriteAtEnd(int descriptor, const void* buf, std::size_t nbyte
         });
         if (error != ERROR_SUCCESS) {
             if (done != 0) break;
-            errno = error == ERROR_ACCESS_DENIED ? EBADF : error == ERROR_DISK_FULL || error == ERROR_HANDLE_DISK_FULL ? ENOSPC : EIO;
+            errno = NativeWriteErrno(error);
             return -1;
         }
         done += moved;
