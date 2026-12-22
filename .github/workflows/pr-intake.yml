@@ -182,10 +182,10 @@ jobs:
             }
             await removeOpenLimitLabel();
             await api('add the WIP limit label', () => github.rest.issues.addLabels({ owner, repo, issue_number: pull_number, labels: [wipLabel] }));
-            const body = `Thank you for your contribution! Authors with 20+ merged PRs can have up to 10 active non-draft PRs without a \`review queue\` label at a time. This PR has been labeled "WIP limit" because the limit was reached (${activeCount} active). Convert excess PRs to draft, close stale ones, or wait until one enters the review queue. You may reopen or mark ready again once a slot is available.`;
+            const body = `<!-- wip-limit-notice -->Thank you for your contribution! Authors with 20+ merged PRs can have up to 10 active non-draft PRs without a \`review queue\` label at a time. This PR has been labeled "WIP limit" because the limit was reached (${activeCount} active). Convert excess PRs to draft, close stale ones, or wait until one enters the review queue. You may reopen or mark ready again once a slot is available.`;
             const comments = await api('list pull request comments', () => github.paginate(github.rest.issues.listComments, {
               owner, repo, issue_number: pull_number, per_page: 100
             }));
-            if (!comments.some((comment) => comment.user.login === 'github-actions[bot]' && comment.body === body)) {
+            if (!comments.some((comment) => comment.user.login === 'github-actions[bot]' && comment.body.startsWith('<!-- wip-limit-notice -->'))) {
               await api('comment on the pull request', () => github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body }));
             }

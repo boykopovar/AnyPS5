@@ -193,6 +193,10 @@ def built(pr):
 
 
 def ranked(prs):
+    return ready_all(prs)[1]
+
+
+def ready_all(prs):
     ready = [pr for pr in prs if not blockers(pr)]
     sorted_ready = sorted(ready, key=lambda pr: (UNBLOCKS_LABEL not in pr["labels"], pr["created"], pr["number"]))
     author_counts = {}
@@ -203,7 +207,7 @@ def ranked(prs):
         if count < MAX_PER_AUTHOR:
             fair_share.append(pr)
             author_counts[author] = count + 1
-    return fair_share
+    return len(ready), fair_share
 
 
 def clean(text):
@@ -384,18 +388,18 @@ def main(argv=None):
         if not mine:
             print(f"{args.author} has no open pull request to main")
         return 0
-    ready = ranked(prs)
+    ready_count, ready = ready_all(prs)
     queue = ready[:QUEUE_SIZE]
     try:
         apply(repo, prs, queue, args.dry_run, closed)
         if args.issue is not None and not args.dry_run:
-            body = queue_body(queue, len(prs), len(ready))
+            body = queue_body(queue, len(prs), ready_count)
             current = pr_labels.gh("issue", "view", str(args.issue), "-R", repo, "--json", "body", "--jq", ".body")
             if current.strip() != body.strip():
                 pr_labels.gh("issue", "edit", str(args.issue), "-R", repo, "--body", body)
     except subprocess.CalledProcessError as error:
         sys.exit(f"cannot update the queue: {(error.stderr or '').strip()}")
-    print(f"{len(ready)} of {len(prs)} open pull requests have no blocker; {len(queue)} queued")
+    print(f"{ready_count} of {len(prs)} open pull requests have no blocker; {len(queue)} queued")
     return 0
 
 

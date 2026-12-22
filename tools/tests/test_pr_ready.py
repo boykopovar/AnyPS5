@@ -265,6 +265,9 @@ class QueueTests(unittest.TestCase):
         ]
         with patch.object(pr_ready, "MAX_PER_AUTHOR", 2):
             self.assertEqual([pr["number"] for pr in pr_ready.ranked(prs)], [1, 2, 4, 5, 6])
+            ready_count, queue = pr_ready.ready_all(prs)
+            self.assertEqual(ready_count, 6)
+            self.assertEqual([pr["number"] for pr in queue], [1, 2, 4, 5, 6])
 
     def test_fair_share_unblocks_first_then_oldest(self):
         prs = [
