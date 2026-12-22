@@ -56,7 +56,7 @@ void testSetThreadAtexitReport() {
     RequireThrowsRuntimeError([] { sceKernelSetThreadAtexitReport(nullptr); }, "Thread atexit report callback is null");
     RequireThrowsRuntimeError([] { _sceKernelSetThreadAtexitReport_nid_postfix(nullptr); }, "Thread atexit report callback is null");
 
-    sceKernelSetThreadAtexitReport(&primaryThreadAtexitReport);
+    _sceKernelSetThreadAtexitReport_nid_postfix(&primaryThreadAtexitReport);
 
     RequireThrowsRuntimeError([] { sceKernelSetThreadAtexitReport(&primaryThreadAtexitReport); }, "Thread atexit report callback is already registered");
     RequireThrowsRuntimeError([] { sceKernelSetThreadAtexitReport(&secondaryThreadAtexitReport); }, "Thread atexit report callback is already registered");
@@ -68,7 +68,7 @@ void testSetThreadDtors() {
     RequireThrowsRuntimeError([] { sceKernelSetThreadDtors(nullptr); }, "Thread destructor callback is null");
     RequireThrowsRuntimeError([] { _sceKernelSetThreadDtors_nid_postfix(nullptr); }, "Thread destructor callback is null");
 
-    sceKernelSetThreadDtors(&primaryThreadDtors);
+    _sceKernelSetThreadDtors_nid_postfix(&primaryThreadDtors);
 
     RequireThrowsRuntimeError([] { sceKernelSetThreadDtors(&primaryThreadDtors); }, "Thread destructor callback is already registered");
     RequireThrowsRuntimeError([] { sceKernelSetThreadDtors(&secondaryThreadDtors); }, "Thread destructor callback is already registered");
