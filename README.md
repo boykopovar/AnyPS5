@@ -4,13 +4,13 @@
 
 Tool for automatic executables porting to Linux and Windows.
 
-The relinker-only build runs on macOS, including Apple silicon.
-
 [**Web converter**](https://boykopovar.github.io/AnyPS5/) - files stay on your device.
 
 Includes a [relinker](core/relinker) that converts executable to the target system's native format and implementations of [system prx libraries](core/libs/prx) suitable for dynamic linking. No emulation or separate runtime process.
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Usage](docs/user/USAGE.md), [Build instructions](docs/dev/BUILD.md), [Architecture](docs/dev/ARCHITECTURE.md), [Technical debt of the project](docs/dev/TechnicalDebt.md), [code style conventions](docs/dev/CONVENTIONS.md), [contributing](CONTRIBUTING.md)
+
+[**Project's directions**](docs/dev/ProjectDirection.md): AnyKyty integration, testing...
 
 ## Status
 
@@ -20,15 +20,17 @@ Includes a [relinker](core/relinker) that converts executable to the target syst
 
 [Progress history](https://boykopovar.github.io/AnyPS5/history.html)
 
-<sub>* System libraries: percentage of the functions known to the project so far (declared in [core/libs/prx](core/libs/prx)), not of every PS5 system function. The total grows as more functions are declared.</sub>
+<sub>\* System libraries: percentage of the functions known to the project so far (declared in [core/libs/prx](core/libs/prx)), not of every PS5 system function. The total grows as more functions are declared.</sub>
 
 Unsupported or unexpected states throw a C++ exception, usually `std::runtime_error`. An exception that nothing catches prints its `what()` to stderr and ends the process.
 
 The [shader recompiler](core/shader/recompiler/Recompiler.cpp) successfully produces SPIR-V (validated via [Spirv-Tools](3rdparty/SPIRV-Tools) when built with `ANYPS5_ENABLE_SPIRV_TOOLS`).
 
+The relinker-only build runs also on macOS, including Apple silicon.
+
 ## Compatibility
 
-Per-game status and test reports live in the [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up) discussions, one thread per title.
+Per-game status and test reports live in the [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up) discussions (one thread per title) and on the website [anyps5.gg](https://anyps5.gg).
 
 ## AnyPS5 Diagnostics
 
