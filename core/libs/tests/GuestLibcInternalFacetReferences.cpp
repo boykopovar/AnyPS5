@@ -1,11 +1,13 @@
 #include "prx/libSceLibcInternal/include/FacetReferences.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
+#include "prx/libc/include/General.hpp"
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 #ifdef _WIN32
@@ -49,12 +51,12 @@ void UnmapPage(unsigned char* page) {
 }
 
 template<typename TCall>
-bool ThrowsInvalidArgument(TCall&& call) {
+bool ThrowsGuestFault(TCall&& call, const char* name) {
     try {
         call();
         return false;
-    } catch (const std::invalid_argument&) {
-        return true;
+    } catch (const GuestFaultError& error) {
+        return std::string(error.what()).starts_with(std::string(name) + " called with an input the console module faults on");
     }
 }
 
@@ -85,17 +87,18 @@ int main() {
     for (auto& worker : workers) worker.join();
     Require(facet.references == 0 && released.load() == 1, "exactly one concurrent _Decref sees the last reference go");
 
-    Require(ThrowsInvalidArgument([] { _ZNSt6locale5facet7_IncrefEv_nid_postfix(nullptr); }) &&
-        ThrowsInvalidArgument([] { _ZNSt6locale5facet7_DecrefEv_nid_postfix(nullptr); }), "a null facet throws std::invalid_argument");
-    Require(ThrowsInvalidArgument([] { _ZNSt6locale5facet7_IncrefEv_nid_postfix(reinterpret_cast<GuestLocale::Facet*>(std::uintptr_t{0x10})); }) &&
-        ThrowsInvalidArgument([] { _ZNSt6locale5facet7_DecrefEv_nid_postfix(reinterpret_cast<GuestLocale::Facet*>(std::uintptr_t{0x10})); }),
-        "an unreadable facet throws std::invalid_argument");
+    Require(ThrowsGuestFault([] { _ZNSt6locale5facet7_IncrefEv_nid_postfix(nullptr); }, "_ZNSt6locale5facet7_IncrefEv_nid_postfix") &&
+        ThrowsGuestFault([] { _ZNSt6locale5facet7_DecrefEv_nid_postfix(nullptr); }, "_ZNSt6locale5facet7_DecrefEv_nid_postfix"),
+        "a null facet faults the guest");
+    Require(ThrowsGuestFault([] { _ZNSt6locale5facet7_IncrefEv_nid_postfix(reinterpret_cast<GuestLocale::Facet*>(std::uintptr_t{0x10})); }, "_ZNSt6locale5facet7_IncrefEv_nid_postfix") &&
+        ThrowsGuestFault([] { _ZNSt6locale5facet7_DecrefEv_nid_postfix(reinterpret_cast<GuestLocale::Facet*>(std::uintptr_t{0x10})); }, "_ZNSt6locale5facet7_DecrefEv_nid_postfix"),
+        "an unreadable facet faults the guest");
 
     unsigned char* page = ReadOnlyPage();
     auto* readOnly = reinterpret_cast<GuestLocale::Facet*>(page);
-    Require(ThrowsInvalidArgument([&] { _ZNSt6locale5facet7_IncrefEv_nid_postfix(readOnly); }) &&
-        ThrowsInvalidArgument([&] { _ZNSt6locale5facet7_DecrefEv_nid_postfix(readOnly); }) && page[8] == 0,
-        "a read-only facet throws std::invalid_argument without writing the count");
+    Require(ThrowsGuestFault([&] { _ZNSt6locale5facet7_IncrefEv_nid_postfix(readOnly); }, "_ZNSt6locale5facet7_IncrefEv_nid_postfix") &&
+        ThrowsGuestFault([&] { _ZNSt6locale5facet7_DecrefEv_nid_postfix(readOnly); }, "_ZNSt6locale5facet7_DecrefEv_nid_postfix") && page[8] == 0,
+        "a read-only facet faults the guest without writing the count");
     UnmapPage(page);
     return 0;
 }
