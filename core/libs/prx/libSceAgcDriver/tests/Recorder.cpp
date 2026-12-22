@@ -22929,25 +22929,26 @@ int main(int argc, char** argv) {
             }
             device.UsePushDescriptors();
         }
-        Recorder recorder(device.GetContext());
-        recorder.Activate();
         if (argc == 1) {
+            Recorder accounting(device.GetContext());
             BdaResources first(device.GetContext());
             BdaResources second(device.GetContext());
-            const auto before = recorder.OpenKeptBytes();
-            first.KeepBytes(recorder);
-            const auto held = recorder.OpenKeptBytes();
-            Require(held >= before + ShaderRecompiler::BdaAbi::FaultBufferBytes, "the recorder did not account for a BDA fault allocation");
-            first.KeepBytes(recorder);
-            Require(recorder.OpenKeptBytes() == held, "the recorder counted a retained BDA allocation twice");
-            second.KeepBytes(recorder);
+            const auto before = accounting.OpenKeptBytes();
+            first.KeepBytes(accounting);
+            const auto held = accounting.OpenKeptBytes();
+            Require(held >= before + ShaderRecompiler::BdaAbi::FaultBufferBytes, "the accounting did not account for a BDA fault allocation");
+            first.KeepBytes(accounting);
+            Require(accounting.OpenKeptBytes() == held, "the accounting counted a retained BDA allocation twice");
+            second.KeepBytes(accounting);
             if (first.Fault().buffer == second.Fault().buffer) {
-                Require(recorder.OpenKeptBytes() == held, "the recorder counted shared BDA fault memory twice");
+                Require(accounting.OpenKeptBytes() == held, "the accounting counted shared BDA fault memory twice");
             } else {
-                Require(recorder.OpenKeptBytes() >= held + ShaderRecompiler::BdaAbi::FaultBufferBytes, "the recorder did not account for a second BDA fault allocation");
+                Require(accounting.OpenKeptBytes() >= held + ShaderRecompiler::BdaAbi::FaultBufferBytes, "the accounting did not account for a second BDA fault allocation");
             }
-            recorder.Submit();
+            accounting.Submit();
         }
+        Recorder recorder(device.GetContext());
+        recorder.Activate();
         if (argc == 2 && std::string_view(argv[1]) == "--unfinished-guest-touch-only") {
             unfinishedGuestTouchTests(device, recorder);
             return 0;
