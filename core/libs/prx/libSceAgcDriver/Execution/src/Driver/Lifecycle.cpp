@@ -219,6 +219,7 @@ void prepareJoin(MapImportWorker& worker, const MapImport& entry) {
     const auto begin = std::chrono::steady_clock::now();
     auto prepared = begin;
     std::uint64_t base = 0;
+    bool published = false;
     try {
         const auto current = worker.device();
         if (current == nullptr) return;
@@ -226,14 +227,14 @@ void prepareJoin(MapImportWorker& worker, const MapImport& entry) {
         prepared = std::chrono::steady_clock::now();
         if (base != 0) {
             std::lock_guard gpuLock(GuestMemory::GpuMutex());
-            if (worker.device() == current) current->PublishJoinedImport(base);
+            if (worker.device() == current) published = current->PublishJoinedImport(base);
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "[gpu] join of host imports on the map import thread failed: %s\n", error.what());
     }
     if (auto* trace = PerformanceTrace::Recording() ? PerformanceTrace::Thread() : nullptr) {
         trace->Add("MapImport", base != 0 ? "join prepared" : "join declined", begin, prepared);
-        if (base != 0) trace->Add("MapImport", "join published", prepared, std::chrono::steady_clock::now());
+        if (base != 0) trace->Add("MapImport", published ? "join published" : "join dropped", prepared, std::chrono::steady_clock::now());
     }
 }
 
