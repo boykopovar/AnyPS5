@@ -21,6 +21,24 @@ void RequireElfRange(const std::vector<std::uint8_t>& elf, std::uint64_t offset,
         throw std::runtime_error(std::string("invalid ELF ") + table + " range");
 }
 
+void RequireSeparateStringTable(
+    const std::vector<std::uint8_t>& elf,
+    const Elf64_Ehdr& ehdr,
+    std::uint32_t stringSection,
+    std::uint64_t offset,
+    std::uint64_t size
+) {
+    using namespace Internal;
+    for (std::uint16_t index = 0u; index < ehdr.e_shnum; ++index) {
+        const auto section = Read<Elf64_Shdr>(elf, static_cast<std::size_t>(ehdr.e_shoff) + index * sizeof(Elf64_Shdr));
+        if (index == stringSection || section.sh_type == kShtNobits || !(section.sh_flags & kShfAlloc) || !section.sh_size)
+            continue;
+        if (section.sh_offset < offset + size &&
+            (section.sh_offset >= offset || section.sh_size > offset - section.sh_offset))
+            throw std::runtime_error("ELF dynstr overlaps another loaded section");
+    }
+}
+
 std::uint32_t GnuHash(const std::string& name) {
     std::uint32_t h = 5381u;
     for (const unsigned char c : name)
@@ -897,6 +915,7 @@ void ElfNidPatcher::PatchNids(std::vector<std::uint8_t>& elf, const std::string&
     if (newDynStr.size() > dynStrSize) {
         throw std::runtime_error("rebuilt .dynstr exceeds original section size; relinking with a larger section is required");
     }
+    RequireSeparateStringTable(elf, ehdr, dynSymSectionLink, dynStrOffset, dynStrSize);
     for (const auto offset : versymOffsetsToReset) Write(elf, offset, std::uint16_t{1});
     newDynStr.resize(dynStrSize, 0u);
 

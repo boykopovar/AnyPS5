@@ -3,7 +3,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from test_symbol_versions import build_image, symbols, patch, SHOFF, PATCHER
+from test_symbol_versions import build_image, symbols, patch, DYNSTR_OFFSET, HASH_OFFSET, SHOFF, PATCHER
 
 
 @unittest.skipUnless(PATCHER is not None and PATCHER.is_file(), "nid_patcher executable required")
@@ -60,6 +60,31 @@ class ElfLayoutTests(unittest.TestCase):
         result, after = patch(PATCHER, bytes(image), "valid-layout.so")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotEqual(after, image)
+
+    def image_with_section_after_dynstr(self, string_size, section_type, flags):
+        image = build_image(symbols(False), False)
+        struct.pack_into("<Q", image, SHOFF + 2 * 64 + 32, string_size)
+        image[0x480:0x490] = bytes(range(1, 17))
+        struct.pack_into("<H", image, 0x3c, 5)
+        struct.pack_into("<IIQQQQIIQQ", image, SHOFF + 4 * 64,
+                         0, section_type, flags, 0, 0x480, 16, 0, 0, 1, 0)
+        return image
+
+    def test_string_table_overlapping_gnu_hash_is_rejected(self):
+        image = build_image(symbols(False), False)
+        struct.pack_into("<Q", image, SHOFF + 2 * 64 + 32, HASH_OFFSET - DYNSTR_OFFSET + 1)
+        self.reject(image)
+
+    def test_string_table_overlapping_loaded_section_is_rejected(self):
+        self.reject(self.image_with_section_after_dynstr(0x188, 1, 2))
+
+    def test_string_table_beside_other_sections_still_patches(self):
+        for string_size, section_type, flags in ((0x180, 1, 2), (0x188, 8, 2)):
+            with self.subTest(string_size=string_size, section_type=section_type):
+                image = self.image_with_section_after_dynstr(string_size, section_type, flags)
+                result, after = patch(PATCHER, bytes(image), "adjacent-layout.so")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotEqual(after, image)
 
     def test_relocation_layout_linked_to_dynsym_is_checked(self):
         for size, entry_size in ((25, 24), (24, 0), (24, 8), (24, 16)):

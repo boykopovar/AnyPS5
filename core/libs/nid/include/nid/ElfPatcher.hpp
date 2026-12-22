@@ -118,6 +118,8 @@ inline bool IsDynamicNameTag(std::int64_t tag) {
         tag == kDtSceFilename || IsPackedDynamicNameTag(tag);
 }
 constexpr std::uint32_t kShtDynamic = 6u;
+constexpr std::uint32_t kShtNobits = 8u;
+constexpr std::uint64_t kShfAlloc = 2u;
 constexpr std::uint32_t kShtHash = 5u;
 constexpr std::uint32_t kShtGnuVerdef = 0x6ffffffdu;
 constexpr std::uint32_t kShtGnuVerneed = 0x6ffffffeu;
