@@ -589,11 +589,11 @@ int APS5_VABI sceUserServiceTerminate(void) {
 }
 
 int APS5_VABI sceUserServiceGetPlatformPrivacyWs1(int32_t user_id, int32_t* value) {
-    if (!IsUserLoggedIn(user_id)) {
-        return USER_SERVICE_ERROR_NOT_LOGGED_IN;
-    }
     if (value == nullptr) {
         return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+    }
+    if (!IsUserLoggedIn(user_id)) {
+        return USER_SERVICE_ERROR_NOT_LOGGED_IN;
     }
     const int32_t zero = 0;
     const int savedErrno = errno;
