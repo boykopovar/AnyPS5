@@ -5399,13 +5399,25 @@ bool StorageTexture::overlaps(std::uint64_t address, std::size_t bytes) const {
 }
 
 bool StorageTexture::pendingUnitsOverlap(std::uint64_t address, std::size_t bytes) const {
-    if (!overlaps(address, bytes)) return false;
-    for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
-        if (!layerPending[unit]) continue;
-        const auto unitBegin = layerBegin(unit);
-        if (unitBegin < address + bytes && address < unitBegin + layerBytes(unit)) return true;
-    }
-    return false;
+    if (bytes == 0 || guestBytes == 0 || !overlaps(address, bytes)) return false;
+    if (trackedLayers <= 1 || trackedLayerBytes == 0) return layerPending.Any();
+    const auto base = descriptor.baseAddress;
+    const auto tail = base + guestBytes - 1;
+    const auto first = address <= base ? std::size_t{0} : static_cast<std::size_t>((address - base) / trackedLayerBytes);
+    if (first >= trackedLayers) return false;
+    const auto lastAddress = (bytes - 1) <= (tail - address) ? address + (bytes - 1) : tail;
+    const auto last = std::min<std::size_t>(static_cast<std::size_t>((lastAddress - base) / trackedLayerBytes), trackedLayers - 1);
+    return layerPending.AnyIn(first, last - first + 1);
+}
+
+bool StorageTexture::pendingOverlapsRange(std::uint64_t address, std::size_t bytes) const {
+    if (bytes == 0 || !overlaps(address, bytes)) return false;
+    if (storesWhole()) return layerPending.Any();
+    return pendingUnitsOverlap(address, bytes);
+}
+
+bool StorageTexture::PendingOverlapsRange(std::uint64_t address, std::size_t bytes) const {
+    return pendingOverlapsRange(address, bytes);
 }
 
 bool StorageTexture::overlapsLive(std::uint64_t address, std::size_t bytes) const {
@@ -6113,14 +6125,7 @@ bool StorageTexture::storesWhole() const {
 bool StorageTexture::pendingUnitInside(std::uint64_t address, std::size_t bytes) const {
     static const bool pretest = std::getenv("APS5_NO_FLUSH_PRETEST") == nullptr;
     if (!pretest) return true;
-    const bool whole = storesWhole();
-    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
-        if (!layerPending[layer]) continue;
-        if (whole) return true;
-        const auto begin = layerBegin(layer);
-        if (address < begin + layerBytes(layer) && begin < address + bytes) return true;
-    }
-    return false;
+    return pendingOverlapsRange(address, bytes);
 }
 
 bool LabelTrapBypassed() {
@@ -7196,10 +7201,9 @@ std::shared_ptr<StorageTexture> StorageTexture::FindPending(std::uint64_t addres
     auto& pending = Pending();
     std::lock_guard lock(pending.mutex);
     StorageTexture* containing = nullptr;
-    const bool units = RuntimeSwitches::Set(RuntimeSwitch::ProvenOverwrite);
     for (auto* texture : pending.textures) {
         if (texture->descriptor.baseAddress != address || texture->guestBytes < bytes) continue;
-        if (units && !texture->pendingUnitsOverlap(address, static_cast<std::size_t>(bytes))) continue;
+        if (!texture->pendingOverlapsRange(address, static_cast<std::size_t>(bytes))) continue;
         if (texture->guestBytes == bytes) return texture->weak_from_this().lock();
         // Containment, not equality: a descriptor of a chain's first mips (its own guestBytes are
         // shorter) is served by the chain's image; CanCopyFrom then checks the geometry.
@@ -7241,10 +7245,7 @@ bool PendingStorageOverlaps(std::uint64_t address, std::size_t bytes, const Stor
     std::lock_guard lock(pending.mutex);
     if (!pending.textures.MayOverlap(address, bytes)) return false;
     for (const auto* texture : pending.textures) {
-        // A free function (declared in ShaderResources.hpp): the overlap is computed from the public
-        // surface description rather than the private helper.
-        const auto begin = texture->Descriptor().baseAddress;
-        if (texture != except && address < begin + texture->GuestBytes() && begin < address + bytes) return true;
+        if (texture != except && texture->PendingOverlapsRange(address, bytes)) return true;
     }
     return false;
 }
@@ -7905,11 +7906,10 @@ bool StorageTexture::ScanPending(std::span<PendingQuery> queries) {
         if (query.end <= query.begin) continue;
         const auto bytes = static_cast<std::size_t>(query.end - query.begin);
         if (pending.textures.MayOverlap(query.begin, bytes)) {
-            const bool units = RuntimeSwitches::Set(RuntimeSwitch::ProvenOverwrite);
             for (const auto* texture : pending.textures) {
-                const bool holds = !units || texture->pendingUnitsOverlap(query.begin, bytes);
-                if (query.found == nullptr && holds && texture->descriptor.baseAddress == query.begin && texture->guestBytes >= bytes) query.found = texture;
-                if (texture != query.except && holds && texture->overlaps(query.begin, bytes)) query.overlaps = true;
+                if (!texture->pendingOverlapsRange(query.begin, bytes)) continue;
+                if (query.found == nullptr && texture->descriptor.baseAddress == query.begin && texture->guestBytes >= bytes) query.found = texture;
+                if (texture != query.except) query.overlaps = true;
             }
         }
         for (const auto* texture : pending.flushing) {

@@ -13134,6 +13134,131 @@ void dccMipWriteBackTests(const Device& device, Recorder& recorder) {
     std::cout << "DCC mip chain write-back: ok\n";
 }
 
+void unitPendingScanTests(const Device& device, Recorder& recorder) {
+    const auto& base = device.GetContext();
+    const auto settle = [&] {
+        recorder.Submit();
+        device.WaitQueue();
+        recorder.Sync();
+    };
+    const auto clearAllMips = [&](const Context& context, const std::shared_ptr<StorageTexture>& image, std::uint32_t mips) {
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, 1};
+        const auto commands = recorder.Commands();
+        recorder.Keep(image);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        const VkClearColorValue red{{1.0f, 0.0f, 0.0f, 1.0f}};
+        context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image->Image(), VK_IMAGE_LAYOUT_GENERAL, &red, 1, &range);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        image->MarkDirty();
+        settle();
+    };
+    struct Case {
+        const char* name;
+        std::uint32_t side;
+        std::uint32_t mips;
+        bool dcc;
+    };
+    const std::array<Case, 2> cases{{
+        {"uncompressed", 256, 1, false},
+        {"dcc-whole", 512, 3, true},
+    }};
+    for (const auto& test : cases) {
+        GuestTextureResource resource{};
+        resource.width = test.side;
+        resource.height = test.side;
+        resource.mipCount = test.mips;
+        resource.tileMode = TextureTileMode::kR64KBX;
+        resource.dimension = TextureDimension::k2D;
+        resource.format = 56;
+        resource.dstSelX = 4;
+        resource.dstSelY = 5;
+        resource.dstSelZ = 6;
+        resource.dstSelW = 7;
+        const auto geometry = DescribeSurface(resource);
+        const auto surfaceBytes = static_cast<std::size_t>(geometry.guestBytes);
+        Require(surfaceBytes > 65536, std::string(test.name) + ": the surface fits one unit");
+        const auto keysOffset = (surfaceBytes + 65535) / 65536 * 65536;
+        const auto keyBytes = test.dcc ? DccKeyBytes(surfaceBytes) : 0;
+        const auto bytes = (keysOffset + keyBytes + 65535) / 65536 * 65536;
+#ifdef _WIN32
+        void* block = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+        void* block = std::aligned_alloc(65536, bytes);
+#endif
+        Require(block != nullptr, "cannot allocate the unit pending scan block");
+        auto* memory = static_cast<std::uint8_t*>(block);
+        std::memset(memory, 0x11, bytes);
+        if (test.dcc) std::memset(memory + keysOffset, 0xff, keyBytes);
+        const auto address = reinterpret_cast<std::uint64_t>(block);
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(block, bytes, true, true, true);
+        }
+        struct Unregister {
+            const Context& context;
+            void* block;
+            std::size_t bytes;
+            ~Unregister() {
+                {
+                    GuestAllocations::Mutation mutation;
+                    mutation.Remove(block);
+                }
+                HostImportFor(context, reinterpret_cast<std::uint64_t>(block), bytes);
+#ifdef _WIN32
+                VirtualFree(block, 0, MEM_RELEASE);
+#else
+                std::free(block);
+#endif
+            }
+        } unregister{base, block, bytes};
+        TextureDetiler detiler(base);
+        auto context = base;
+        context.detiler = &detiler;
+        resource.baseAddress = address;
+        resource.dccAddress = test.dcc ? address + keysOffset : 0;
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> reused{{{address, address + bytes}}};
+        recorder.FlushDeferredReleases();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (StorageTexture::AnyLiveOverlaps(reused)) {
+            Require(std::chrono::steady_clock::now() < deadline, std::string(test.name) + ": prior live image still overlaps");
+            recorder.Reap();
+            std::this_thread::yield();
+        }
+        {
+            auto image = StorageTexture::Create(context, detiler, resource, 0);
+            clearAllMips(context, image, resource.mipCount);
+            Require(StorageTexture::FlushPending(address, 65536, nullptr, "unit pending scan test"), std::string(test.name) + ": lower unit did not flush");
+            settle();
+            Require(StorageTexture::FindPending(address, 65536) == nullptr, std::string(test.name) + ": FindPending matched non-pending lower unit");
+            Require(!AgcDriver::Graphics::PendingStorageOverlaps(address, 65536, nullptr), std::string(test.name) + ": PendingStorageOverlaps matched non-pending lower unit");
+            StorageTexture::PendingQuery lower{address, address + 65536, nullptr, nullptr};
+            Require(StorageTexture::ScanPending(std::span(&lower, 1)) && !lower.overlaps && lower.found == nullptr, std::string(test.name) + ": ScanPending matched non-pending lower unit");
+            StorageTexture::PendingQuery upper{address + 65536, address + surfaceBytes, nullptr, nullptr};
+            Require(StorageTexture::ScanPending(std::span(&upper, 1)) && upper.overlaps && upper.found == nullptr, std::string(test.name) + ": ScanPending missed pending upper units");
+            Require(StorageTexture::FindPending(address, surfaceBytes) == image, std::string(test.name) + ": FindPending missed whole surface with pending upper units");
+            StorageTexture::PendingQuery whole{address, address + surfaceBytes, nullptr, image.get()};
+            Require(StorageTexture::ScanPending(std::span(&whole, 1)) && whole.overlaps && whole.found == image.get(), std::string(test.name) + ": ScanPending missed whole surface identity");
+            if (test.dcc) {
+                auto single = resource;
+                single.mipCount = 1;
+                single.dccAddress = 0;
+                auto alias = StorageTexture::Create(context, detiler, single, 0);
+                recorder.Keep(alias);
+                Require(AgcDriver::Graphics::PendingStorageOverlaps(address, 65536, nullptr), std::string(test.name) + ": whole-stored aliased DCC missed PendingStorageOverlaps");
+                Require(StorageTexture::FindPending(address, 65536) == image, std::string(test.name) + ": whole-stored aliased DCC missed FindPending");
+                StorageTexture::PendingQuery lowerWhole{address, address + 65536, nullptr, image.get()};
+                Require(StorageTexture::ScanPending(std::span(&lowerWhole, 1)) && lowerWhole.overlaps && lowerWhole.found == image.get(), std::string(test.name) + ": whole-stored aliased DCC missed ScanPending");
+                alias.reset();
+            }
+            StorageTexture::FlushPending(address, surfaceBytes, nullptr, "unit pending scan test");
+            settle();
+            Require(StorageTexture::FindPending(address, surfaceBytes) == nullptr, std::string(test.name) + ": surface stayed pending after final flush");
+        }
+        recorder.Sync();
+    }
+    std::cout << "Unit pending scan tests: ok\n";
+}
+
 void writeBackBlockTests(const Device& device, Recorder& recorder) {
     const auto& base = device.GetContext();
     if (base.hostImportAlignment == 0 || 65536 % base.hostImportAlignment != 0) {
@@ -22735,6 +22860,10 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--completion-store-shadow-only") {
             return completionStoreShadowTests(device, recorder) ? 0 : 77;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--unit-pending-scan-only") {
+            unitPendingScanTests(device, recorder);
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--split-writeback-only") {
             if (device.GetContext().hostImportAlignment == 0) {
                 std::cout << "skipped, host imports are unavailable\n";
@@ -23088,6 +23217,7 @@ int main(int argc, char** argv) {
         splitWriteBackTests(device, recorder);
         writeBackBlockTests(device, recorder);
         dccMipWriteBackTests(device, recorder);
+        unitPendingScanTests(device, recorder);
         importSegmentMemoTests(device, recorder);
         flushWaitMipChainTests(device, recorder);
         uploadBlockTests(device, recorder);
