@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -89,8 +90,8 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
     const auto filterMode = (words[0] >> 29u) & 0x3u;
     const auto disableDegamma = ((words[0] >> 31u) & 0x1u) != 0;
 
-    const auto minLodRaw = (words[1] >> 0u) & 0xfffu;
-    const auto maxLodRaw = (words[1] >> 12u) & 0xfffu;
+    const auto minLodRaw = ShaderRecompiler::SamplerMinLod(words[1]);
+    const auto maxLodRaw = ShaderRecompiler::SamplerMaxLod(words[1]);
     const auto perfMip = (words[1] >> 24u) & 0xfu;
     const auto perfZ = (words[1] >> 28u) & 0xfu;
 
@@ -108,8 +109,6 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
     Require(!forceUnormCoords || unnormalizedProven, "guest sampler descriptor uses unnormalized coordinates which are not implemented");
     if (forceUnormCoords) {
         Require(!isAnisoFilter(xyMagFilter) && !isAnisoFilter(xyMinFilter), "guest sampler descriptor uses unnormalized coordinates with anisotropic filtering, which is not implemented");
-        Require(clampX <= 3u || clampX >= 6u, "guest sampler descriptor uses unnormalized coordinates with clamp mode " + std::to_string(clampX) + " on X; only wrap, mirror, clamp-to-last-texel, mirror-once, clamp-to-border and mirror-once-border are implemented");
-        Require(clampY <= 3u || clampY >= 6u, "guest sampler descriptor uses unnormalized coordinates with clamp mode " + std::to_string(clampY) + " on Y; only wrap, mirror, clamp-to-last-texel, mirror-once, clamp-to-border and mirror-once-border are implemented");
         Require(!mcCoordTrunc, "guest sampler descriptor uses unnormalized coordinates with MC_COORD_TRUNC, which is not implemented");
     } else {
         Require(!unnormalizedProven, "guest sampler descriptor is bound as unnormalized without FORCE_UNNORMALIZED");
@@ -117,6 +116,8 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
     Require(!forceSrgb || forceDegammaPaired, "guest sampler descriptor forces sRGB decoding which is not implemented");
     // The perf fields trade mip/depth precision for speed and are accepted as is. ANISO_THRESHOLD and
     // ANISO_BIAS only tune how many anisotropic taps the hardware takes; the host filter picks its own.
+    static_cast<void>(perfMip);
+    static_cast<void>(perfZ);
     static_cast<void>(truncCoord);
     static_cast<void>(anisoThreshold);
     static_cast<void>(anisoBias);
@@ -131,18 +132,17 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
     const auto aniso = isAnisoFilter(xyMagFilter) || isAnisoFilter(xyMinFilter);
     auto anisoRatio = 1.0f;
     if (aniso) {
-        if (maxAnisoRatio > 4u) Require(false, "guest sampler descriptor uses an unknown anisotropy ratio " + std::to_string(maxAnisoRatio));
-        const std::array ratios{1.0f, 2.0f, 4.0f, 8.0f, 16.0f};
+        const std::array ratios{1.0f, 2.0f, 4.0f, 8.0f, 16.0f, 1.0f, 1.0f, 1.0f};
         anisoRatio = ratios[maxAnisoRatio];
     }
 
     auto minLod = 0.0f;
     auto maxLod = 0.0f;
     if (mipFilter != 0u) {
-        Require(minLodRaw <= maxLodRaw, "guest sampler descriptor has a minimum LOD past its maximum LOD");
+        Require(!forceUnormCoords || minLodRaw <= ((words[1] >> 12u) & 0xfffu), "guest sampler descriptor uses unnormalized coordinates with a minimum LOD past its maximum LOD, which is not implemented");
         minLod = static_cast<float>(minLodRaw) / 256.0f;
         maxLod = static_cast<float>(maxLodRaw) / 256.0f;
-    } else if (minLodRaw <= maxLodRaw) {
+    } else {
         minLod = static_cast<float>(std::min(minLodRaw, 1u)) / 256.0f;
         maxLod = static_cast<float>(std::min(maxLodRaw, 1u)) / 256.0f;
     }
@@ -157,7 +157,7 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
                 border = integerBorder ? VK_BORDER_COLOR_INT_TRANSPARENT_BLACK : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
                 break;
             }
-            Require(tableColor != nullptr, "guest sampler descriptor reads border color table entry " + std::to_string(words[3] & 0xfffu) + ", which was not read from the table");
+            if (tableColor == nullptr) Require(false, "guest sampler descriptor reads border color table entry " + std::to_string(words[3] & 0xfffu) + ", which was not read from the table");
             Require(!integerBorder, "guest sampler descriptor reads an integer border color from the border color table, which is not implemented");
             border = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
             break;
@@ -185,10 +185,15 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
     result.nonSeamlessCube = disableCubeWrap;
     if (forceUnormCoords) {
         result.unnormalizedCoordinates = true;
-        result.minFilter = result.magFilter;
+        if (minLodRaw != 0u) result.magFilter = result.minFilter;
+        else result.minFilter = result.magFilter;
         result.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-        result.addressModeU = clampX >= 6u ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        result.addressModeV = clampY >= 6u ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        const auto unnormalizedAddressMode = [&](std::uint32_t clamp) {
+            const bool border = clamp >= 6u || (clamp >= 4u && result.magFilter == VK_FILTER_LINEAR);
+            return border ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        };
+        result.addressModeU = unnormalizedAddressMode(clampX);
+        result.addressModeV = unnormalizedAddressMode(clampY);
         result.minLod = 0.0f;
         result.maxLod = 0.0f;
         result.lodBias = 0.0f;
@@ -212,7 +217,7 @@ GuestSamplerResource DecodeSamplerResource(std::span<const std::uint32_t> words,
 }
 
 bool HoldsLodAtZero(std::span<const std::uint32_t, 4> words) {
-    return (words[0] & (1u << 15u)) == 0u && (((words[2] >> 26u) & 3u) == 0u || ((words[1] >> 12u) & 0xfffu) == 0u);
+    return (words[0] & (1u << 15u)) == 0u && (((words[2] >> 26u) & 3u) == 0u || ShaderRecompiler::SamplerMaxLod(words[1]) == 0u);
 }
 
 std::array<std::uint32_t, 4> PinnedLodSamplerWords(std::span<const std::uint32_t, 4> words, std::uint32_t lod) {

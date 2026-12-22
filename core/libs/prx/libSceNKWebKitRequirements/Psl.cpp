@@ -44,15 +44,37 @@ namespace {
 
 constexpr int GuestInet = 2;
 constexpr int GuestInet6 = 28;
+constexpr std::size_t kHostPageSize = 4096;
 
 void SyncFileStream(FileStream* stream) {
     stream->SyncStatus();
 }
 
-bool IsIpAddress(const char* hostname) {
+bool ReadGuestDomainString(const char* src, std::array<char, 256>& stackBuf, std::string& fallback, const char*& outPtr, std::size_t& outLen) {
+    const auto addr = reinterpret_cast<std::uintptr_t>(src);
+    const std::size_t pageRemain = kHostPageSize - static_cast<std::size_t>(addr & (kHostPageSize - 1));
+    const std::size_t chunk = std::min(stackBuf.size(), pageRemain);
+    if (!GuestCopyIn_nid_no_patch(stackBuf.data(), src, chunk)) return false;
+    if (const auto* end = static_cast<const char*>(std::memchr(stackBuf.data(), '\0', chunk))) {
+        outPtr = stackBuf.data();
+        outLen = static_cast<std::size_t>(end - stackBuf.data());
+        return true;
+    }
+    if (CopyGuestString_nid_no_patch(src, 1024, fallback) != 0) return false;
+    outPtr = fallback.c_str();
+    outLen = fallback.size();
+    return true;
+}
+
+bool IsIpAddress(const char* hostname, std::size_t hostLength) {
+    if (hostLength == 0 || hostLength > 45) return false;
+    const bool maybeV6 = std::memchr(hostname, ':', hostLength) != nullptr;
+    const bool maybeV4 = !maybeV6 && hostLength <= 15 && hostname[0] >= '0' && hostname[0] <= '9';
+    if (!maybeV4 && !maybeV6) return false;
     std::array<unsigned char, 16> address{};
-    return __inet_pton_nid_postfix(GuestInet, hostname, address.data()) == 1
-        || __inet_pton_nid_postfix(GuestInet6, hostname, address.data()) == 1;
+    return maybeV4
+        ? __inet_pton_nid_postfix(GuestInet, hostname, address.data()) == 1
+        : __inet_pton_nid_postfix(GuestInet6, hostname, address.data()) == 1;
 }
 
 } // namespace
@@ -107,22 +129,29 @@ int APS5_VABI psl_is_cookie_domain_acceptable_nid_postfix(const NKWebKit::GuestP
     const auto* psl = reinterpret_cast<const psl_ctx_t*>(guest);
     if (!psl || !hostname || !cookieDomain) return 0;
     const int savedErrno = errno;
-    std::string host;
-    std::string cookie;
-    const bool copied = CopyGuestString_nid_no_patch(hostname, 1024, host) == 0
-        && CopyGuestString_nid_no_patch(cookieDomain, 1024, cookie) == 0;
+    std::array<char, 256> hostStack{};
+    std::array<char, 256> cookieStack{};
+    std::string hostFallback;
+    std::string cookieFallback;
+    const char* hostPtr = nullptr;
+    const char* cookiePtr = nullptr;
+    std::size_t hostLength = 0;
+    std::size_t cookieLength = 0;
+    const bool copied = ReadGuestDomainString(hostname, hostStack, hostFallback, hostPtr, hostLength)
+        && ReadGuestDomainString(cookieDomain, cookieStack, cookieFallback, cookiePtr, cookieLength);
     errno = savedErrno;
     if (!copied) return 0;
-    const char* domain = cookie.c_str();
-    while (*domain == '.') ++domain;
-    if (host == domain) return 1;
-    if (IsIpAddress(host.c_str())) return 0;
-    const std::size_t cookieLength = std::strlen(domain);
-    const std::size_t hostLength = host.size();
+    const char* domain = cookiePtr;
+    while (cookieLength > 0 && *domain == '.') {
+        ++domain;
+        --cookieLength;
+    }
+    if (hostLength == cookieLength && std::memcmp(hostPtr, domain, hostLength) == 0) return 1;
     if (cookieLength >= hostLength) return 0;
-    const char* tail = host.c_str() + hostLength - cookieLength;
-    if (std::strcmp(tail, domain) || tail[-1] != '.') return 0;
-    const char* unregistrable = psl_unregistrable_domain(psl, host.c_str());
+    const char* tail = hostPtr + hostLength - cookieLength;
+    if (tail[-1] != '.' || std::memcmp(tail, domain, cookieLength) != 0) return 0;
+    if (IsIpAddress(hostPtr, hostLength)) return 0;
+    const char* unregistrable = psl_unregistrable_domain(psl, hostPtr);
     return !unregistrable || cookieLength > std::strlen(unregistrable) ? 1 : 0;
 }
 

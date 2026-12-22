@@ -252,11 +252,18 @@ void runLongPaths(const std::filesystem::path& root, const std::ios::openmode mo
     }
 }
 
+BOOL WINAPI changeDirectoryOnFlush(HANDLE handle) {
+    std::filesystem::current_path("other");
+    return FlushFileBuffers(handle);
+}
+
 void runCurrentDirectory(const std::filesystem::path& root, const std::ios::openmode mode, const std::string& data, const std::string& expected) {
     const auto directory = root / "current-directory";
     std::filesystem::create_directory(directory);
-    const CurrentDirectory working(directory);
-    for (const bool existing : {false, true}) {
+    const auto other = directory / "other";
+    std::filesystem::create_directory(other);
+    for (const bool existing : {true, false}) {
+        const CurrentDirectory working(directory);
         const auto target = std::filesystem::path(existing ? "old.bin" : "new.bin");
         if (existing) std::ofstream(target, std::ios::binary) << previous;
         require(Io::Detail::ReplaceWindowsFile(target, Io::Utf8Path(target), mode, data.data(), data.size()), "A bare relative output could not be written");
@@ -270,6 +277,19 @@ void runCurrentDirectory(const std::filesystem::path& root, const std::ios::open
             require(readFile(driveRelative) == expected, "A drive-relative output has incorrect bytes");
             require(stages(directory).empty(), "A drive-relative output leaked temporary files");
         }
+        const auto relative = std::filesystem::path(existing ? "replace.bin" : "create.bin");
+        if (existing) {
+            std::ofstream(relative, std::ios::binary) << previous;
+            std::ofstream(other / relative, std::ios::binary) << previous;
+        }
+        Io::Detail::WindowsFileOperations operations;
+        operations.Flush = changeDirectoryOnFlush;
+        require(Io::Detail::ReplaceWindowsFile(relative, Io::Utf8Path(relative), mode, data.data(), data.size(), operations),
+                "Changing the current directory interrupted a relative write");
+        require(existing ? readFile(other / relative) == previous : !std::filesystem::exists(other / relative),
+                "Changing the current directory redirected a relative write");
+        require(readFile(directory / relative) == expected, "The original destination has incorrect bytes");
+        require(stages(directory).empty(), "Changing the current directory leaked temporary files");
     }
 }
 
