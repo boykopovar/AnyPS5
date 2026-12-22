@@ -1844,6 +1844,32 @@ std::uint32_t EmitMinMaxI32Value(SpirvEmitterState& state, std::uint32_t lhs, st
     return Select(state, TypeU32(state), condition, lhs, rhs);
 }
 
+F32NanSource& EmitF32NanSource(SpirvEmitterState& state, std::uint32_t value, bool fromFloat) {
+    if (state.f32NanSourceLabel != state.currentLabel) {
+        state.f32NanSources.clear();
+        state.f32NanSourceLabel = state.currentLabel;
+    }
+    const auto [entry, inserted] = state.f32NanSources.try_emplace(value);
+    auto& source = entry->second;
+    if (inserted) {
+        source.bits = fromFloat ? Unary(state, spv::OpBitcast, TypeU32(state), value) : value;
+        source.magnitude = EmitAndConstant(state, source.bits, 0x7fffffffu);
+    }
+    return source;
+}
+
+std::uint32_t EmitF32NanPredicate(SpirvEmitterState& state, F32NanSource& source) {
+    if (source.nan == 0u) source.nan = EmitCompareU32Constant(state, spv::OpUGreaterThan, source.magnitude, 0x7f800000u);
+    return source.nan;
+}
+
+std::uint32_t EmitF32NanDefaultPayload(SpirvEmitterState& state, F32NanSource& source) {
+    if (source.defaultPayload == 0u) {
+        source.defaultPayload = Select(state, TypeU32(state), EmitF32NanPredicate(state, source), source.bits, ConstantU32(state, 0xffc00000u));
+    }
+    return source.defaultPayload;
+}
+
 F32Class EmitClassifyF32Bits(SpirvEmitterState& state, std::uint32_t bits) {
     F32Class cls;
     cls.bits = bits;
@@ -2505,9 +2531,9 @@ void EmitSetAttribute(SpirvValueEmitContext& ctx, const IrValue& inst) {
             value = state.registrationModules ? EmitValueIfElse(state, EmitCompareU32Constant(state, spv::OpIEqual, EmitAndConstant(state, mapping, 0xffu), identityMapping), vectorType, [&] { return exported; }, mapped) : mapped();
             if (exp.index == 0u && !uintOutput && AlphaToCoverage(state)) {
                 if (preserveInactive) {
-                    EmitIfCondition(state, exec, [&]() { StoreAlphaCoverage(state, value); });
+                    EmitIfCondition(state, exec, [&]() { StoreAlphaCoverage(state, exported); });
                 } else {
-                    StoreAlphaCoverage(state, value);
+                    StoreAlphaCoverage(state, exported);
                 }
             }
             const auto mode = MrtOutputMode(state, exp);

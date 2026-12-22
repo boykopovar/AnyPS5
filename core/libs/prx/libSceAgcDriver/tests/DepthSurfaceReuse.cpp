@@ -83,12 +83,17 @@ std::uint32_t pushConstantsRecorded = 0;
 bool failNextComputePipeline = false;
 bool failNextCommandBegin = false;
 bool failDepthConvertValidation = false;
+bool failNextImageCreation = false;
 std::array<std::uint8_t, 1u << 20u> mappedMemory{};
 std::vector<std::pair<VkImage, VkImageAspectFlags>> imageReads;
 std::vector<std::pair<VkImage, VkImageAspectFlags>> imageWrites;
 std::vector<VkImage> destroyedImages;
 
 VKAPI_ATTR VkResult VKAPI_CALL createImage(VkDevice, const VkImageCreateInfo* info, const VkAllocationCallbacks*, VkImage* image) {
+    if (failNextImageCreation) {
+        failNextImageCreation = false;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     lastImageFormat = info->format;
     lastImageUsage = info->usage;
     *image = newHandle<VkImage>();
@@ -425,6 +430,26 @@ std::array<std::uint32_t, 8> tsharp(const View& view) {
 std::shared_ptr<Texture> lookup(const Context& context, const View& view) {
     const auto words = tsharp(view);
     return DepthSurfaceTexture(context, words, DecodeTextureResource(words), VkComponentMapping{});
+}
+
+void TestFailedPlaneCopyConstruction(Context context) {
+    constexpr std::uint64_t depth = 0x7a000000;
+    constexpr std::uint64_t other = 0x7a800000;
+    TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    DepthSurfaceView(context, {depth, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0});
+    DepthSurfaceView(context, {other, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0});
+    failNextImageCreation = true;
+    bool failed = false;
+    try {
+        static_cast<void>(lookup(context, {depth, FormatR32Float, 256, 256, TileDepth64KB, Type2DArray, 1}));
+    } catch (const std::runtime_error& error) {
+        failed = std::string_view(error.what()).find("vkCreateImage depth plane copy") != std::string_view::npos;
+    }
+    Require(failed, "the injected depth plane allocation failure was not reported");
+    Require(context.detiler != nullptr, "the depth plane allocation test lost its detiler");
+    Require(lookup(context, {other, FormatR32Float, 256, 256, TileDepth64KB, Type2DArray, 1}) != nullptr, "a depth plane copy was not rebuilt safely after its allocation failed");
+    ClearDepthSurfaces(context.device);
 }
 
 void TestStencilUnormView(const Context& context) {
@@ -1704,6 +1729,7 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
         return;
     }
     Require(mode.empty(), "unknown depth surface test mode");
+    TestFailedPlaneCopyConstruction(context);
     TestD16StencilFallback(context);
     TestUnwatchedStencilRefresh(context, false);
     TestUnwatchedStencilRefresh(context, true);

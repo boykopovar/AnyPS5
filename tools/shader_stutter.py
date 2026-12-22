@@ -16,7 +16,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 import run_report_summary
-from trace_digest import load_trace
+from trace_digest import frame_duration_ms, load_trace
 
 
 def union_ms(spans):
@@ -46,7 +46,7 @@ def analyze_stutter(trace, budget, jobs=(), report=None):
     frames = trace.frames(None)
     starts = [row[1] for row in frames]
     activity = defaultdict(lambda: defaultdict(list))
-    budget_us = budget * 1000
+    durations = [frame_duration_ms(left, right) for _, left, right, _ in frames]
     identities = defaultdict(list)
 
     def record(start, end, kind, shader=None):
@@ -57,7 +57,7 @@ def analyze_stutter(trace, budget, jobs=(), report=None):
             begin, finish = max(start, left), min(end, right)
             if begin < finish:
                 spans = activity[i]
-                if right - left <= budget_us:
+                if durations[i] <= budget:
                     continue
                 spans[kind].append((begin, finish))
                 if shader is not None:
@@ -96,11 +96,11 @@ def analyze_stutter(trace, budget, jobs=(), report=None):
         depth += delta
         peak = max(peak, depth)
     slow = []
-    for i, left, right, present in frames:
-        if right - left <= budget_us:
+    for i, _, _, present in frames:
+        if durations[i] <= budget:
             continue
         spans = activity.get(i, {})
-        slow.append(dict(present=present, frame_ms=(right - left) / 1000,
+        slow.append(dict(present=present, frame_ms=durations[i],
                          overlap_ms=union_ms([pair for values in spans.values() for pair in values]),
                          by_phase_ms={k: union_ms(v) for k, v in spans.items()},
                          shader_misses=Counter(identities[i])))
