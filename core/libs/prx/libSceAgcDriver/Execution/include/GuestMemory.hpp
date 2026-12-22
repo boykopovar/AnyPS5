@@ -48,6 +48,7 @@ std::uint64_t ReadLabel(std::uint64_t address, std::size_t bytes);
 // scratch heaps): uncommitted pages read as zeros, are not compared, and are never stored.
 void ReadCommitted(std::uint64_t address, std::span<std::byte> destination);
 void ReadCommittedUnsynced(std::uint64_t address, std::span<std::byte> destination);
+void ReadCommittedCheckedUnsynced(std::uint64_t address, std::span<std::byte> destination);
 bool EqualsCommitted(std::uint64_t address, std::span<const std::byte> bytes);
 bool RepeatsCommitted(std::uint64_t address, std::uint64_t stride, std::size_t count, std::span<const std::byte> element);
 // EqualsCommitted without the flush hook: the caller has decided that the recorded GPU work
@@ -56,6 +57,40 @@ bool EqualsCommittedUnsynced(std::uint64_t address, std::span<const std::byte> b
 void PageDigests(std::uint64_t address, std::span<const std::byte> bytes, std::vector<std::uint64_t>& digests);
 bool EqualsCommittedDigests(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests);
 bool EqualsCommittedDigestsUnsynced(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests);
+class DigestMemo {
+public:
+    struct Stamp {
+        std::uint64_t thread = 0;
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t epoch = 0;
+        std::uint64_t writes = 0;
+        std::uint64_t unwatched = 0;
+        std::uint64_t mapping = 0;
+        std::uint64_t signals = 0;
+        bool operator==(const Stamp&) const = default;
+    };
+
+    void Reset(std::uint64_t address, std::span<const std::byte> bytes);
+    const std::vector<std::uint64_t>& Digests() const { return digests; }
+    bool HasMatch() const { return stamp.epoch != 0 && !digests.empty(); }
+
+private:
+    friend bool EqualsCommittedDigestsOnce(std::uint64_t, std::size_t, DigestMemo&, bool, bool (*)(std::uint64_t, std::size_t));
+    std::vector<std::uint64_t> digests;
+    Stamp stamp;
+};
+enum class DigestMemoMode : std::uint8_t { Off, On, Verify };
+DigestMemoMode DigestEpochMemo();
+bool EqualsCommittedDigestsOnce(std::uint64_t address, std::size_t bytes, DigestMemo& memo, bool gpuWritePending, bool (*writePendingOver)(std::uint64_t address, std::size_t bytes) = nullptr);
+void NoteGuestSignal();
+struct DigestMemoCounts {
+    std::uint64_t hits = 0, verified = 0, mismatches = 0, unequal = 0;
+    std::uint64_t first = 0, epoch = 0, storesOver = 0, storesAnywhere = 0, unwatched = 0, mapping = 0, hostWritesOver = 0, hostWritesAnywhere = 0, signals = 0, pending = 0, noEpoch = 0, openWrites = 0, unlisted = 0;
+    std::uint64_t writeBumps = 0, hostWriteNotes = 0, hostWriteNotesAnywhere = 0, aliasedNotes = 0, signalBumps = 0;
+};
+DigestMemoCounts DigestMemoCounted();
+std::string DigestMemoReport();
 // EqualsCommittedUnsynced for a caller that treats an unmapped page as a miss (the dispatch-cache
 // validation's per-run compare): one walk of the page states, one memcmp per mapped run, no profile
 // counter and no reason string. Unmapped: some page of the range is not readable (or the address
@@ -152,6 +187,7 @@ std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std:
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std::function<void(std::span<std::byte>)>& store);
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::span<const std::byte> source);
 void SetOwnStoreCompare(bool compare);
+void SetStoreGuard(void (*guard)(std::uint64_t address, std::size_t bytes));
 void SetLeftWatchCompare(bool compare);
 void SeedComparedPages(std::uint64_t address, std::span<const std::byte> bytes);
 void UpdateComparedPages(std::uint64_t address, std::span<const std::byte> bytes);
@@ -194,7 +230,9 @@ std::uint64_t SteadyNanoseconds();
 void AdoptLatestCollectEpoch();
 std::uint64_t ProofSerial();
 std::uint64_t OwnProofBreaks();
-void BreakProofs();
+enum class StoreSite : std::uint8_t { Driver, NonDraw, CopiedWriters, CompletionLabel, WriteBack, Count };
+void BreakProofs(StoreSite site = StoreSite::Driver);
+void BreakProofs(std::uint64_t address, std::size_t bytes, StoreSite site = StoreSite::Driver);
 void MarkProofThread();
 std::uint64_t CollectEpoch();
 std::uint64_t CollectEpochBumps();
@@ -325,7 +363,9 @@ bool RecordQueuedWrites(std::uint64_t address, std::size_t bytes);
 void SetQueuedWriteSubmitter(void (*submitter)());
 void SubmitQueuedWrites();
 auto CurrentFlushHook() -> void (*)(std::uint64_t address, std::size_t bytes);
-void SetReadGuard(void (*guard)(std::uint64_t address, std::size_t bytes));
+using ReadGuard = void (*)(std::uint64_t address, std::size_t bytes);
+void SetReadGuard(ReadGuard guard);
+void SetReadGuards(ReadGuard access, ReadGuard observation);
 void GuardRead(std::uint64_t address, std::size_t bytes);
 void FlushGpuWrites(std::uint64_t address, std::size_t bytes);
 void RetireFlushHook();
@@ -347,6 +387,7 @@ std::string HostWriteReport();
 // the states it consulted were current and no page it read changed its mapping meanwhile.
 std::uint64_t ForgetSerial();
 std::uint64_t ForgetStamp(std::uint64_t address, std::size_t bytes);
+bool ForgetTracked();
 
 // Attribution of guest memory accesses (the [hooksync] line in Recorder.cpp and the read-site
 // counts of the [guestmem] line, APS5_PROFILE_DRAW): a sync the flush hook makes for an access has
