@@ -164,6 +164,7 @@ void DisplayWindow::Destroy() noexcept {
     SDL_DestroyWindow(window);
     window = nullptr;
     shownTitle = {};
+    compilingShaders = false;
     borderless = false;
 }
 
@@ -346,6 +347,12 @@ void DisplayWindow::RefreshTitle() {
     if (window != nullptr && titleUpdate.Refresh(WindowTitleUpdate::Clock::now())) pushTitle();
 }
 
+void DisplayWindow::SetCompilingShaders(bool active) {
+    if (compilingShaders == active) return;
+    compilingShaders = active;
+    if (window != nullptr) pushTitle();
+}
+
 void DisplayWindow::pushTitle() {
     static const AppTitle title = GetAppTitle_nid_postfix();
     WindowTitleUpdate::Pipelines pipelines;
@@ -353,7 +360,7 @@ void DisplayWindow::pushTitle() {
     char suffix[96];
     WindowTitleUpdate::FormatPipelineSuffix(pipelines, suffix, sizeof(suffix));
     std::array<char, 256> text{};
-    std::snprintf(text.data(), text.size(), "%s | FPS: %.2f (%llu)%s", title.value, titleUpdate.Fps(), static_cast<unsigned long long>(frameNum), suffix);
+    std::snprintf(text.data(), text.size(), "%s | FPS: %.2f (%llu)%s%s", title.value, titleUpdate.Fps(), static_cast<unsigned long long>(frameNum), suffix, compilingShaders ? " | Compiling shaders" : "");
     if (text == shownTitle) return;
     shownTitle = text;
     SDL_SetWindowTitle(window, text.data());

@@ -43,6 +43,7 @@ public:
     void DrawableSize(std::uint32_t& width, std::uint32_t& height) const;
     void UpdateTitle();
     void RefreshTitle();
+    void SetCompilingShaders(bool active);
     std::uint64_t FrameNumber() const { return frameNum; }
     void ToggleFullscreen();
     void ToggleBorderless();
@@ -64,6 +65,7 @@ private:
     std::unique_ptr<HostFullscreenState> fullscreen;
     std::uint32_t aspectWidth = 0;
     std::uint32_t aspectHeight = 0;
+    bool compilingShaders = false;
     std::uint64_t frameNum = 0;
     WindowTitleUpdate titleUpdate{WindowTitleUpdate::Clock::now()};
     std::array<char, 256> shownTitle{};
