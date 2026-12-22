@@ -779,6 +779,10 @@ std::uint64_t pinnedTotal(const HostImports& state) {
     return budgetedLive(state) + retiredPinnedBytes.load(std::memory_order_acquire) - retiredLabelBytes.load(std::memory_order_acquire);
 }
 
+std::uint64_t committedTotal(const HostImports& state) {
+    return pinnedTotal(state) + state.preparedBytes;
+}
+
 constexpr std::size_t TrapRefusalLimit = 16;
 constexpr std::uint64_t TrapRefusalFrames = 8;
 
@@ -2012,7 +2016,7 @@ const Remembered* rememberedRun(const std::map<std::pair<std::uint64_t, std::uin
 }
 
 bool stillRefused(const HostImports& state, const ImportRefusal* refusal, std::uint64_t budget) {
-    return refusal != nullptr && budget != 0 && budget <= refusal->budget && pinnedTotal(state) >= refusal->pinnedBytes;
+    return refusal != nullptr && budget != 0 && budget <= refusal->budget && committedTotal(state) >= refusal->pinnedBytes;
 }
 
 struct RunBounds {
@@ -2256,7 +2260,7 @@ std::atomic<std::uint64_t> lastResortImports{0};
 std::atomic<std::uint64_t> addressCopyOverflows{0};
 
 bool evictingRefusalCurrent(const HostImports& state, const EvictingRefusal& refusal, std::uint64_t budget) {
-    return !state.lastResort && refusal.epoch == state.epoch && refusal.frames == state.framesEnded && refusal.pinnedBytes == pinnedTotal(state) && refusal.immediate == retireFreesAtOnce(true) && budget <= refusal.budget && refusal.window == importWindow.load(std::memory_order_relaxed) && state.useCounter < refusal.ready && (state.buildFloor <= refusal.floor || state.useCounter < refusal.readyHeld);
+    return !state.lastResort && refusal.epoch == state.epoch && refusal.frames == state.framesEnded && refusal.pinnedBytes == committedTotal(state) && refusal.immediate == retireFreesAtOnce(true) && budget <= refusal.budget && refusal.window == importWindow.load(std::memory_order_relaxed) && state.useCounter < refusal.ready && (state.buildFloor <= refusal.floor || state.useCounter < refusal.readyHeld);
 }
 
 void noteRetiredUnwatched(std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, const HostImport& entry, const GuestAllocations::Lease& lease) {
@@ -2600,7 +2604,7 @@ void oweGrowth(const Context& context, HostImports& state, const GuestAllocation
     auto& run = growthAt(state, base, base + bytes)->second;
     run.blocked = blocked;
     run.budget = budget;
-    run.pinnedBytes = pinnedTotal(state);
+    run.pinnedBytes = committedTotal(state);
     if (blocked == GrowthBlock::Budget) state.growthFloor = std::min(state.growthFloor, budget);
 }
 
@@ -2663,7 +2667,7 @@ bool releaseMadeRoom(const Context& context, HostImports& state, const GuestAllo
         return run.base <= cursor && importable(run);
     };
     for (const auto& [begin, run] : state.growth) {
-        if (run.blocked == GrowthBlock::Failed || (run.blocked == GrowthBlock::Budget && budget <= run.budget && pinned >= run.pinnedBytes)) continue;
+        if (run.blocked == GrowthBlock::Failed || (run.blocked == GrowthBlock::Budget && budget <= run.budget && pinned + state.preparedBytes >= run.pinnedBytes)) continue;
         if (fits(begin, run.end - begin)) return true;
         for (auto index = leasedIndexContaining(lease, begin); index < lease.size() && lease[index]->address < run.end; ++index) {
             if (whole(index) || piece(index)) return true;
@@ -2898,6 +2902,7 @@ ImportRun widenedJoinRun(const HostImports& state, const GuestAllocations::Lease
 void forgetPrepared(HostImports& state, std::map<std::uint64_t, std::shared_ptr<PreparedImport>>::iterator it) {
     state.preparedBytes -= std::min(state.preparedBytes, it->second->owner->entry.bytes);
     state.prepared.erase(it);
+    retiredPinnedReleased.store(true, std::memory_order_release);
 }
 
 void dropPrepared(HostImports& state, std::map<std::uint64_t, std::shared_ptr<PreparedImport>>::iterator it, const GuestAllocations::Lease& lease) {
@@ -3198,7 +3203,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         ++counts.refused;
         counts.refusedBytes += bytes;
         const auto remember = [&](std::uint64_t at, std::uint64_t size, GuestAllocations::Mapped ranges) {
-            if (!evict && !joined) state.refusals.insert_or_assign(std::pair{at, size}, ImportRefusal{at, size, std::move(ranges), pinned, budget});
+            if (!evict && !joined) state.refusals.insert_or_assign(std::pair{at, size}, ImportRefusal{at, size, std::move(ranges), pinned + state.preparedBytes, budget});
         };
         remember(base, bytes, GuestAllocations::Mapped(run.ranges.begin(), run.ranges.end()));
         if (!joined) oweGrowth(context, state, lease, base, bytes, GrowthBlock::Budget, budget);
@@ -3215,7 +3220,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
             std::fprintf(stderr, "[gpu] host import budget: %llu MiB pinned of %llu MiB (%s); %llu imports (%llu MiB) refused so far, %llu of them remembered, last 0x%llx+0x%llx by %s\n", static_cast<unsigned long long>(pinned >> 20u), static_cast<unsigned long long>(budget >> 20u), budgetSource(context, state, budget).c_str(), static_cast<unsigned long long>(refused), static_cast<unsigned long long>(refusedBytes >> 20u), static_cast<unsigned long long>(remembered), static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), ImportRequesterName(requester));
         }
         const auto room = budget + evictable > live ? budget + evictable - live : 0;
-        if (evict) state.evictingRefusals.insert_or_assign(std::pair{base, bytes}, EvictingRefusal{base, bytes, GuestAllocations::Mapped(run.ranges.begin(), run.ranges.end()), state.epoch, state.framesEnded, pinned, budget, room, importWindow.load(std::memory_order_relaxed), state.buildFloor, ready, readyHeld, joined, freed});
+        if (evict) state.evictingRefusals.insert_or_assign(std::pair{base, bytes}, EvictingRefusal{base, bytes, GuestAllocations::Mapped(run.ranges.begin(), run.ranges.end()), state.epoch, state.framesEnded, pinned + state.preparedBytes, budget, room, importWindow.load(std::memory_order_relaxed), state.buildFloor, ready, readyHeld, joined, freed});
         if (stepDown && containing != run.ranges.end() && room >= (*containing)->bytes) return importAllocation(context, state, address, lease, requester, end, evict, std::min(bytes / 2, room));
         if (containing != run.ranges.end() && run.ranges.size() > 1) remember((*containing)->address, (*containing)->bytes, GuestAllocations::Mapped{*containing});
         ++state.budgetRefusals;
@@ -3642,7 +3647,7 @@ void promoteGrowth(const Context& context, HostImports& state, const GuestAlloca
     const auto budget = effectiveBudget(context, state);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> due;
     for (const auto& [begin, run] : state.growth) {
-        if (run.blocked == GrowthBlock::Untried || run.blocked == GrowthBlock::Held || (run.blocked == GrowthBlock::Budget && (budget > run.budget || pinnedTotal(state) < run.pinnedBytes))) due.emplace_back(begin, run.end);
+        if (run.blocked == GrowthBlock::Untried || run.blocked == GrowthBlock::Held || (run.blocked == GrowthBlock::Budget && (budget > run.budget || committedTotal(state) < run.pinnedBytes))) due.emplace_back(begin, run.end);
     }
     const auto owed = [&](std::uint64_t begin, std::uint64_t end) {
         const auto found = state.growth.find(begin);

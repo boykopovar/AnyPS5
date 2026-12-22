@@ -820,6 +820,59 @@ void ParkedImportsStayPinned() {
     Expect(HostImportCounters().retiredPinnedBytes == 0, "a parked import destroyed by ClearHostImports left its bytes counted");
 }
 
+#ifdef _WIN32
+struct RestorePreparer {
+    ~RestorePreparer() {
+        SetJoinPreparer(nullptr);
+        ForgetJoinRequests();
+        SetHostImportWindow(0);
+    }
+};
+
+std::uint64_t requestedJoin[3] = {};
+
+bool RecordJoin(std::uint64_t key, std::uint64_t begin, std::uint64_t end, bool) {
+    requestedJoin[0] = key;
+    requestedJoin[1] = begin;
+    requestedJoin[2] = end;
+    return true;
+}
+
+void RefusalEndsWithThePreparedJoin() {
+    const RestoreBudget restore;
+    const RestorePreparer restorePreparer;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heap;
+    SetHostImportWindow(Alignment);
+    SetHostImportBudget(4 * RangeBytes);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Expect(HostImportFor(context, heap.Address(), RangeBytes) != nullptr, "the first range was not imported");
+        heap.Grow();
+        Expect(HostImportFor(context, heap.Address(RangeBytes), RangeBytes) != nullptr, "the second range was not imported");
+        SetJoinPreparer(RecordJoin);
+        Expect(HostImportJoinedFor(context, heap.Address(RangeBytes - 4096), 8192) == nullptr && requestedJoin[0] != 0, "the access across the two imports was not handed to the join preparer");
+        SetJoinPreparer(nullptr);
+    }
+    const auto base = PrepareJoinedImport(context, requestedJoin[0], requestedJoin[1], requestedJoin[2], true);
+    Expect(base == heap.Address(), "the requested join was not prepared");
+    if (!HeapsWatched("prepared join refusal")) return;
+    const WatchHeaps watching;
+    Heap other;
+    const auto imported = [&] { return ExistingHostImportFor(context, other.Address(), RangeBytes) != nullptr; };
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        PromoteThroughBuild(context);
+        Expect(!imported(), "a range was imported into the budget the prepared join holds");
+        Expect(PublishPreparedJoin(context, base), "the prepared join was not published");
+        PromoteThroughBuild(context);
+        Expect(imported(), "a range refused while the prepared join held the budget was not imported by the next build after the publish");
+    }
+    ClearHostImports(context.device);
+}
+#endif
+
 }
 
 int main() {
@@ -848,6 +901,9 @@ int main() {
         RepeatedPromotionsStayInTheBudget();
         RetiredBytesReleaseOnce();
         ParkedImportsStayPinned();
+#ifdef _WIN32
+        RefusalEndsWithThePreparedJoin();
+#endif
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
