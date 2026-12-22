@@ -216,7 +216,7 @@ int main(int argc, char** argv) {
         Require(std::all_of(reinterpret_cast<const unsigned char*>(&invalid), reinterpret_cast<const unsigned char*>(&invalid + 1), [](unsigned char value) { return value == 0; }));
     }
     for (const int flags : {-1, 0, 3, 4, 8})
-        Require(Faults("sceKernelGetModuleInfoFromAddr", [&] { sceKernelGetModuleInfoFromAddr(reinterpret_cast<std::uintptr_t>(add), flags, nullptr); }));
+        Require(Faults("sceKernelGetModuleInfoFromAddr_nid_no_patch", [&] { sceKernelGetModuleInfoFromAddr(reinterpret_cast<std::uintptr_t>(add), flags, nullptr); }));
     std::vector<KernelModule> everyModule(64);
     std::vector<KernelModule> titleOnlyModules(64);
     std::size_t everyCount = 0;
