@@ -27,17 +27,99 @@
  */
 
 #include "prx/libSceNKWebKit/include/YarrRegularExpressionExports.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 
 using Jsc::YarrAbi::RegularExpression;
 using Jsc::YarrAbi::RegularExpressionPrivate;
 
+namespace {
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+bool ValidSpan(const void* pointer, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!pointer) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    return bytes - 1 <= std::numeric_limits<std::uintptr_t>::max() - address;
+}
+
+bool CopyInBytes(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(source, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    return GuestReadable_nid_no_patch(source, bytes) && GuestCopyIn_nid_no_patch(destination, source, bytes);
+}
+
+template <typename T>
+bool CopyIn(const void* source, T& out) {
+    return CopyInBytes(&out, source, sizeof(T));
+}
+
+bool CopyOutBytes(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(destination, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    const GuestArena::HostWrite write(destination, bytes);
+    return write.Open() && GuestWritable_nid_no_patch(destination, bytes) && GuestCopyOut_nid_no_patch(destination, source, bytes);
+}
+
+template <typename T>
+bool CopyOut(void* destination, const T& value) {
+    return CopyOutBytes(destination, &value, sizeof(T));
+}
+
+bool CopyOutAtOffset(void* base, std::size_t offset, const void* source, std::size_t bytes) {
+    if (!base) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(base);
+    if (offset > std::numeric_limits<std::uintptr_t>::max() - address) return false;
+    return CopyOutBytes(reinterpret_cast<void*>(address + offset), source, bytes);
+}
+
+bool IncrementReference(RegularExpressionPrivate* state, std::uint32_t& previous) {
+    if (!CopyInBytes(&previous, reinterpret_cast<const std::byte*>(state) + offsetof(RegularExpressionPrivate, refCount), sizeof(previous)))
+        return false;
+    const std::uint32_t next = previous + 1;
+    return CopyOutAtOffset(state, offsetof(RegularExpressionPrivate, refCount), &next, sizeof(next));
+}
+
+bool RestoreReference(RegularExpressionPrivate* state, std::uint32_t previous) {
+    return CopyOutAtOffset(state, offsetof(RegularExpressionPrivate, refCount), &previous, sizeof(previous));
+}
+
+struct ReferenceGuard {
+    RegularExpressionPrivate* state = nullptr;
+    std::uint32_t previous = 0;
+    ~ReferenceGuard() noexcept {
+        if (!state) return;
+        try {
+            (void)RestoreReference(state, previous);
+        } catch (...) {
+        }
+    }
+    void Disarm() noexcept { state = nullptr; }
+};
+
+}
+
 extern "C" {
 
 void APS5_VABI _ZN3JSC4Yarr17RegularExpressionD1Ev(RegularExpression* self) {
     if (!self) throw std::invalid_argument("JSC::Yarr::RegularExpression::~RegularExpression: null this");
-    JscRegularExpressionRelease_nid_no_patch(self->d);
+    RegularExpression expression{};
+    if (!CopyIn(self, expression))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression::~RegularExpression: unreadable this");
+    JscRegularExpressionRelease_nid_no_patch(expression.d);
 }
 
 void APS5_VABI _ZN3JSC4Yarr17RegularExpressionD2Ev(RegularExpression* self) {
@@ -47,18 +129,36 @@ void APS5_VABI _ZN3JSC4Yarr17RegularExpressionD2Ev(RegularExpression* self) {
 RegularExpression* APS5_VABI _ZN3JSC4Yarr17RegularExpressionaSERKS1_(RegularExpression* self, const RegularExpression* other) {
     if (!self) throw std::invalid_argument("JSC::Yarr::RegularExpression::operator=: null this");
     if (!other) throw std::invalid_argument("JSC::Yarr::RegularExpression::operator=: null source");
-    RegularExpressionPrivate* const incoming = other->d;
-    if (incoming) ++incoming->refCount;
-    RegularExpressionPrivate* const previous = self->d;
-    self->d = incoming;
-    JscRegularExpressionRelease_nid_no_patch(previous);
+    RegularExpression source{};
+    if (!CopyIn(other, source))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression::operator=: unreadable source");
+    RegularExpression target{};
+    if (!CopyIn(self, target))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression::operator=: unreadable this");
+    if (target.d && !JscRegularExpressionValidate_nid_no_patch(target.d))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression::operator=: invalid target state");
+    std::uint32_t previousRefCount = 0;
+    if (source.d && !IncrementReference(source.d, previousRefCount))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression::operator=: invalid source state");
+    const RegularExpression assigned{source.d};
+    ReferenceGuard guard{source.d, previousRefCount};
+    if (!CopyOut(self, assigned))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression::operator=: unwritable this");
+    guard.Disarm();
+    JscRegularExpressionRelease_nid_no_patch(target.d);
     return self;
 }
 
 int APS5_VABI _ZNK3JSC4Yarr17RegularExpression13matchedLengthEv(const RegularExpression* self) {
     if (!self) throw std::invalid_argument("JSC::Yarr::RegularExpression::matchedLength: null this");
-    if (!self->d) throw std::invalid_argument("JSC::Yarr::RegularExpression::matchedLength: null regular expression");
-    return self->d->lastMatchLength;
+    RegularExpression expression{};
+    if (!CopyIn(self, expression))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression::matchedLength: unreadable this");
+    if (!expression.d) throw std::invalid_argument("JSC::Yarr::RegularExpression::matchedLength: null regular expression");
+    std::int32_t lastMatchLength = 0;
+    if (!CopyInBytes(&lastMatchLength, reinterpret_cast<const std::byte*>(expression.d) + offsetof(RegularExpressionPrivate, lastMatchLength), sizeof(lastMatchLength)))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression::matchedLength: unreadable regular expression state");
+    return lastMatchLength;
 }
 
 }
