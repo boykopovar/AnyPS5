@@ -314,6 +314,8 @@ void AuditWritesPastHostFileLimit(int descriptor, const std::filesystem::path& f
             "pwrite past the largest file size must fail with EFBIG (27)");
         Require(sceKernelPwrite(descriptor, &byte, 1, offset) == SCE_KERNEL_ERROR_EFBIG,
             "sceKernelPwrite past the largest file size must return SCE_KERNEL_ERROR_EFBIG");
+        Require(sceKernelPreadv(descriptor, &vector, 1, offset) == 0,
+            "sceKernelPreadv past the largest file size must return 0");
         Require(sceKernelPwritev(descriptor, &vector, 1, offset) == SCE_KERNEL_ERROR_EFBIG,
             "sceKernelPwritev past the largest file size must return SCE_KERNEL_ERROR_EFBIG");
         Require(sceKernelPread(descriptor, &byte, 1, offset) == 0,
