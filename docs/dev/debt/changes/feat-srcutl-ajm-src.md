@@ -8,6 +8,4 @@
 
 - [sceSrcUtilityGetDelaySamples](../../../core/libs/prx/libSceSrcUtl/Export.cpp) (libSceSrcUtl) - throws through `NotImplemented_nid_no_patch` after validating the initialized handle and output pointer; left unimplemented to avoid overlapping with open PR #22326.
 
-## change [sceSrcUtilityCreateEx, sceSrcUtilityDeleteEx and sceSrcUtilityTerminateEx]
-
-- [sceSrcUtilityTerminateEx](../../../core/libs/prx/libSceSrcUtl/Export.cpp) throws through `NotImplemented_nid_no_patch` for every input (its null path returns without setting a result). Name and NID are bound by the [13.60 firmware inventory](https://github.com/xdCloudy/PS5-13.60-Function-Stub-Library/blob/bfec40deb4c47a17d7603ee2bc79aa6862c0c56b/data/firmware-13.60/libscesrcutl-970010b531.jsonl); the parameterless `int` declaration is an import-resolution placeholder, not a confirmed ABI signature.
+## remove [sceSrcUtilityCreateEx, sceSrcUtilityDeleteEx and sceSrcUtilityTerminateEx]
