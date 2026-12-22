@@ -997,10 +997,19 @@ static int PictureArguments(const OutputInfo* output, void* first, void* second,
     if (!CopyInGuestBytes(&thisSize, output, sizeof(thisSize))) GuestFault_nid_no_patch(function);
     if (thisSize != 0x30 && thisSize != 0x38) return Videodec2ErrorStructureSize;
     localOutput = {};
-    if (!CopyInGuestBytes(&localOutput, output, static_cast<std::size_t>(thisSize))) GuestFault_nid_no_patch(function);
+    localOutput.thisSize = thisSize;
+    if (!CopyInGuestBytes(&localOutput.frameBuffer, reinterpret_cast<const std::uint8_t*>(output) + offsetof(OutputInfo, frameBuffer), sizeof(localOutput.frameBuffer))) {
+        GuestFault_nid_no_patch(function);
+    }
     if ((reinterpret_cast<std::uintptr_t>(localOutput.frameBuffer) & 0xffu) != 0) return Videodec2ErrorFrameBufferAlignment;
     if (!localOutput.frameBuffer) return Videodec2ErrorFrameBufferPointer;
+    if (!CopyInGuestBytes(&localOutput.pictureCount, reinterpret_cast<const std::uint8_t*>(output) + offsetof(OutputInfo, pictureCount), sizeof(localOutput.pictureCount))) {
+        GuestFault_nid_no_patch(function);
+    }
     if (localOutput.pictureCount != 1 && localOutput.pictureCount != 2) return Videodec2ErrorPictureCount;
+    if (!CopyInGuestBytes(&localOutput.frameBufferSize, reinterpret_cast<const std::uint8_t*>(output) + offsetof(OutputInfo, frameBufferSize), sizeof(localOutput.frameBufferSize))) {
+        GuestFault_nid_no_patch(function);
+    }
     if (localOutput.frameBufferSize <= std::uint64_t{localOutput.pictureCount} * 0x400u) return Videodec2ErrorFrameBufferSize;
     if (!PictureInfoSizeSupported(PictureInfoSize(first, function)) || (localOutput.pictureCount == 2 && second && !PictureInfoSizeSupported(PictureInfoSize(second, function)))) return Videodec2ErrorStructureSize;
     return 0;

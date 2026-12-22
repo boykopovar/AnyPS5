@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -25,11 +26,14 @@
 using namespace SceVideodec2;
 
 static_assert(offsetof(AvcPictureInfo, isValid) == 8);
+static_assert(offsetof(OutputInfo, frameBuffer) == 0x20 && offsetof(OutputInfo, frameBufferSize) == 0x28);
 
 namespace {
 
 constexpr int PointerError = static_cast<int>(0x811D0102u);
 constexpr int SizeError = static_cast<int>(0x811D0101u);
+constexpr int BufferError = static_cast<int>(0x811D0107u);
+constexpr int AlignmentError = static_cast<int>(0x811D0108u);
 constexpr int CountError = static_cast<int>(0x811D010Fu);
 
 void Require(bool condition, const char* message) {
@@ -184,6 +188,54 @@ void CheckPartialPictureWrite() {
     Require(sceVideodec2DeleteDecoder_nid_postfix(handle) == 0, "delete decoder");
 }
 
+void CheckPartialOutputInfo() {
+    AvcPictureInfo avc{sizeof(AvcPictureInfo)};
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const auto page = static_cast<std::size_t>(info.dwPageSize);
+    void* memoryPages = VirtualAlloc(nullptr, 2 * page, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(memoryPages != nullptr, "allocate straddling OutputInfo pages");
+    auto* raw = static_cast<std::uint8_t*>(memoryPages) + page - offsetof(OutputInfo, frameBufferSize);
+    const std::uint64_t thisSize = sizeof(OutputInfo);
+    std::memcpy(raw, &thisSize, sizeof(thisSize));
+    void* misaligned = reinterpret_cast<void*>(0x100001);
+    std::memcpy(raw + offsetof(OutputInfo, frameBuffer), &misaligned, sizeof(misaligned));
+    DWORD previous = 0;
+    Require(VirtualProtect(static_cast<std::uint8_t*>(memoryPages) + page, page, PAGE_NOACCESS, &previous), "protect straddling OutputInfo tail");
+    avc.isValid = true;
+    Require(sceVideodec2GetAvcPictureInfo_nid_postfix(reinterpret_cast<OutputInfo*>(raw), &avc, nullptr) == AlignmentError && !avc.isValid, "partly readable OutputInfo lost the alignment error");
+    void* empty = nullptr;
+    Require(VirtualProtect(static_cast<std::uint8_t*>(memoryPages) + page, page, PAGE_READWRITE, &previous), "restore straddling OutputInfo tail");
+    std::memcpy(raw + offsetof(OutputInfo, frameBuffer), &empty, sizeof(empty));
+    Require(VirtualProtect(static_cast<std::uint8_t*>(memoryPages) + page, page, PAGE_NOACCESS, &previous), "reprotect straddling OutputInfo tail");
+    avc.isValid = true;
+    Require(sceVideodec2GetAvcPictureInfo_nid_postfix(reinterpret_cast<OutputInfo*>(raw), &avc, nullptr) == BufferError && !avc.isValid, "partly readable OutputInfo lost the null buffer error");
+    Require(VirtualProtect(static_cast<std::uint8_t*>(memoryPages) + page, page, PAGE_READWRITE, &previous), "restore straddling OutputInfo pages");
+    Require(VirtualFree(memoryPages, 0, MEM_RELEASE), "release straddling OutputInfo pages");
+#else
+    const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* memoryPages = mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(memoryPages != MAP_FAILED, "allocate straddling OutputInfo pages");
+    auto* raw = static_cast<std::uint8_t*>(memoryPages) + page - offsetof(OutputInfo, frameBufferSize);
+    const std::uint64_t thisSize = sizeof(OutputInfo);
+    std::memcpy(raw, &thisSize, sizeof(thisSize));
+    void* misaligned = reinterpret_cast<void*>(0x100001);
+    std::memcpy(raw + offsetof(OutputInfo, frameBuffer), &misaligned, sizeof(misaligned));
+    Require(mprotect(static_cast<std::uint8_t*>(memoryPages) + page, page, PROT_NONE) == 0, "protect straddling OutputInfo tail");
+    avc.isValid = true;
+    Require(sceVideodec2GetAvcPictureInfo_nid_postfix(reinterpret_cast<OutputInfo*>(raw), &avc, nullptr) == AlignmentError && !avc.isValid, "partly readable OutputInfo lost the alignment error");
+    void* empty = nullptr;
+    Require(mprotect(static_cast<std::uint8_t*>(memoryPages) + page, page, PROT_READ | PROT_WRITE) == 0, "restore straddling OutputInfo tail");
+    std::memcpy(raw + offsetof(OutputInfo, frameBuffer), &empty, sizeof(empty));
+    Require(mprotect(static_cast<std::uint8_t*>(memoryPages) + page, page, PROT_NONE) == 0, "reprotect straddling OutputInfo tail");
+    avc.isValid = true;
+    Require(sceVideodec2GetAvcPictureInfo_nid_postfix(reinterpret_cast<OutputInfo*>(raw), &avc, nullptr) == BufferError && !avc.isValid, "partly readable OutputInfo lost the null buffer error");
+    Require(mprotect(static_cast<std::uint8_t*>(memoryPages) + page, page, PROT_READ | PROT_WRITE) == 0, "restore straddling OutputInfo pages");
+    Require(munmap(memoryPages, 2 * page) == 0, "release straddling OutputInfo pages");
+#endif
+}
+
 }
 
 int main() {
@@ -192,6 +244,7 @@ int main() {
         CheckUnmappedPointers();
         CheckReadOnlyDestination();
         CheckPartialPictureWrite();
+        CheckPartialOutputInfo();
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
