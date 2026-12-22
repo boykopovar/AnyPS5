@@ -568,7 +568,7 @@ extern "C" {
 
 int APS5_VABI sceKernelGetModuleInfoFromAddr(std::uint64_t address, int flags, ModuleInfoEx* info) {
     if (flags != 1 && flags != 2) {
-        if (!info) throw std::invalid_argument("sceKernelGetModuleInfoFromAddr: null info with flags " + std::to_string(flags));
+        if (!info) GuestFault_nid_no_patch(__func__);
         ModuleInfoEx empty{};
         if (!GuestCopyOut_nid_no_patch(info, &empty, sizeof(empty))) return SCE_KERNEL_ERROR_EFAULT;
         return SCE_KERNEL_ERROR_EINVAL;
@@ -657,7 +657,7 @@ std::int32_t APS5_VABI sceKernelGetLibkernelTextLocation_nid_postfix(void** addr
 }
 
 std::int32_t APS5_VABI sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix(InternalSegmentInfo* result) {
-    if (!result) throw std::invalid_argument("sceKernelInternalMemoryGetModuleSegmentInfo: result is null");
+    if (!result) GuestFault_nid_no_patch(__func__);
     void* address = nullptr;
     std::size_t size = 0;
     const auto status = sceKernelGetLibkernelTextLocation_nid_postfix(&address, &size);
