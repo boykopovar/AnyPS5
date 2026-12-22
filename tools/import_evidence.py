@@ -119,23 +119,40 @@ def candidate(base, head, pr):
     return selected, "Review changes to the build or test definition" if paths & WIRING else None
 
 
-def superseded(head, number, build, conclusion):
+def reported(head, number):
     pages = api(f"commits/{head}/check-runs?check_name={quote(CHECK)}&filter=all&per_page=100", pages=True)
-    reported = []
     for check in (check for page in pages for check in page["check_runs"]):
         match = re.fullmatch(rf"{number}:(\d+):(\d+)", check["external_id"] or "")
-        if (not match or check["head_sha"] != head or check["name"] != CHECK
-                or (check["app"] or {}).get("slug") != "github-actions" or check["status"] != "completed"):
-            continue
-        previous = tuple(map(int, match.groups()))
-        if check["conclusion"] == conclusion and previous == build:
+        if (match and check["head_sha"] == head and check["name"] == CHECK
+                and (check["app"] or {}).get("slug") == "github-actions" and check["status"] == "completed"):
+            yield tuple(map(int, match.groups())), check
+
+
+def outranks(previous, check, build, conclusion):
+    return check["conclusion"] in ("success", "failure") and (previous > build or conclusion == "action_required")
+
+
+def superseded(head, number, build, conclusion):
+    checks = list(reported(head, number))
+    for previous, check in checks:
+        if (check["conclusion"] == conclusion and previous == build or outranks(previous, check, build, conclusion)
+                or check["conclusion"] == "neutral" and previous > build):
             return True
-        if check["conclusion"] in ("success", "failure") and (previous > build or conclusion == "action_required"):
-            return True
-        if check["conclusion"] == "neutral" and previous > build:
-            return True
-        reported.append((check["id"], check["conclusion"]))
-    return conclusion == "neutral" and bool(reported) and max(reported)[1] == "neutral"
+    latest = max(((check["id"], check["conclusion"]) for _, check in checks), default=(0, None))
+    return conclusion == "neutral" and latest[1] == "neutral"
+
+
+def publish_check(head, number, build, conclusion, link, title, body):
+    api("check-runs", data={"name": CHECK, "head_sha": head, "external_id": f"{number}:{build[0]}:{build[1]}",
+                            "details_url": link, "status": "completed", "conclusion": conclusion,
+                            "output": {"title": title, "summary": body}})
+    newer = [(previous, check["id"], check) for previous, check in reported(head, number)
+             if outranks(previous, check, build, conclusion)]
+    if newer:
+        check = max(newer, key=lambda item: item[:2])[2]
+        api("check-runs", data={key: check[key] for key in ("name", "head_sha", "external_id", "details_url", "status",
+                                                          "conclusion")}
+            | {"output": {key: check["output"][key] for key in ("title", "summary")}})
 
 
 def platform_result(records):
@@ -248,7 +265,6 @@ def report_imports(run, publish):
     reports += [(number, head, "neutral", "Not applicable", ["No import resolution file changed."])
                 for number, head in unrelated]
     for number, head, conclusion, title, summary in reports:
-        external_id = f"{number}:{run_id}:{attempt}"
         try:
             if publish and superseded(head, number, (run_id, attempt), conclusion):
                 continue
@@ -257,9 +273,7 @@ def report_imports(run, publish):
             body = f"PR #{number} · {head}\n\n" + "\n".join(summary)
             print(title, body, sep="\n")
             if publish:
-                api("check-runs", data={"name": CHECK, "head_sha": head, "external_id": external_id,
-                                        "details_url": link, "status": "completed", "conclusion": conclusion,
-                                        "output": {"title": title, "summary": body}})
+                publish_check(head, number, (run_id, attempt), conclusion, link, title, body)
         except API_ERRORS:
             failed.append(number)
     if failed:

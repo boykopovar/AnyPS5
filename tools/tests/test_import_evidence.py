@@ -34,6 +34,7 @@ class ImportEvidenceTests(unittest.TestCase):
         self.delivered = []
         self.fail_head = None
         self.lost_log = None
+        self.arrives = None
         self.gate = [f"PR #4 at {HEAD} merged into main at {BASE}"]
         self.jobs = []
         self.logs = {1: self.gate}
@@ -56,6 +57,9 @@ class ImportEvidenceTests(unittest.TestCase):
                 if data["head_sha"] == self.fail_head:
                     raise subprocess.CalledProcessError(1, "gh")
                 writes.append(data)
+                if self.arrives:
+                    self.delivered.append(self.arrives)
+                    self.arrives = None
             elif path == "actions/workflows/build.yml":
                 return {"id": 7}
             elif path == f"actions/runs/14/attempts/{self.run['run_attempt']}/jobs?per_page=100":
@@ -175,6 +179,33 @@ class ImportEvidenceTests(unittest.TestCase):
         self.assert_verdict("neutral", "Not applicable")
         self.delivered.append(existing("neutral", "4:13:2", 3))
         self.assertEqual(self.render(), [])
+
+    def test_a_newer_report_that_lands_first_stays_last(self):
+        for line, conclusion, external_id, restored in (
+                (END, "failure", "4:15:1", True), (FAILED, "success", "4:15:1", True), (None, "failure", "4:13:1", True),
+                (END, "failure", "4:13:1", False), (END, "action_required", "4:15:1", False), (END, "failure", "8:15:1", False)):
+            with self.subTest(line=line, conclusion=conclusion, external_id=external_id):
+                self.logs[2][5:] = [line] if line else []
+                self.delivered = []
+                other = dict(id=2, name=evidence.CHECK, head_sha=HEAD, external_id=external_id, details_url="link",
+                             status="completed", conclusion=conclusion, app={"slug": "github-actions"},
+                             output=dict(title="other", summary="text", annotations_count=0))
+                self.arrives = dict(other)
+                self.render()
+                self.assertEqual(len(self.writes), 1 + restored)
+                if restored:
+                    self.assertEqual(self.writes[1], {key: other[key] for key in other if key not in ("id", "app", "output")}
+                                     | {"output": dict(title="other", summary="text")})
+
+    def test_a_partial_rerun_keeps_the_jobs_that_passed(self):
+        self.run["run_attempt"] = 2
+        for job in self.jobs:
+            job["run_attempt"] = 2
+        self.logs[2][5:] = [FAILED]
+        self.delivered = [dict(id=1, head_sha=HEAD, external_id="4:14:1", name=evidence.CHECK, status="completed",
+                               conclusion="success", app={"slug": "github-actions"})]
+        self.render()
+        self.assert_verdict("failure", "Failed on Linux")
 
     def test_retried_test(self):
         self.logs[2][5:] = [FAILED, START, RETRY]
