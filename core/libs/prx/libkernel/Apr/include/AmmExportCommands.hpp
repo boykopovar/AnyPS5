@@ -5,21 +5,26 @@
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libc/include/General.hpp"
 #include <cstdint>
-#include <cstring>
 #include <initializer_list>
 #include <optional>
 
 namespace {
 
 template<class TCommand>
-int WriteAmmCommand(std::initializer_list<std::uint64_t> protections, const std::optional<TCommand>& command, void* dst, std::uint64_t* outSize) {
+int WriteCommand(const char* function, void* dst, const TCommand& command, std::uint64_t* outSize) {
+    constexpr std::uint64_t size = sizeof(TCommand);
+    if (dst && !GuestCopyOut_nid_no_patch(dst, &command, sizeof(TCommand))) GuestFault_nid_no_patch(function);
+    if (outSize && !GuestCopyOut_nid_no_patch(outSize, &size, sizeof(size))) GuestFault_nid_no_patch(function);
+    return 0;
+}
+
+template<class TCommand>
+int WriteAmmCommand(const char* function, std::initializer_list<std::uint64_t> protections, const std::optional<TCommand>& command, void* dst, std::uint64_t* outSize) {
     for (const auto protection : protections) {
         if (protection > 0xFFFFFFFFu) return SCE_KERNEL_ERROR_EINVAL;
     }
     if (!command) return SCE_KERNEL_ERROR_EINVAL;
-    if (dst) std::memcpy(dst, &*command, sizeof(TCommand));
-    if (outSize) *outSize = sizeof(TCommand);
-    return 0;
+    return WriteCommand(function, dst, *command, outSize);
 }
 
 constexpr std::uint64_t GuestAddressMask = 0xFFFFFFFFFFFFull;
@@ -31,13 +36,6 @@ bool InsideAmmMapRange(std::uint64_t address, std::uint64_t size) {
     std::uint64_t start = 0, end = 0, multimapStart = 0, multimapEnd = 0;
     AmmVirtualAddressRanges_nid_no_patch(&start, &end, &multimapStart, &multimapEnd);
     return size != 0u && ((address | size) & AmmPageMask) == 0u && address >= start && address + size <= end;
-}
-
-template<class TCommand>
-int WriteCommand(void* dst, const TCommand& command, std::uint64_t* outSize) {
-    if (dst) std::memcpy(dst, &command, sizeof(command));
-    if (outSize) *outSize = sizeof(command);
-    return 0;
 }
 
 constexpr std::uint32_t AmmPriorities = 3;
