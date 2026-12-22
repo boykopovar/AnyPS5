@@ -63,6 +63,7 @@
 #include "prx/libkernel/Socket/include/SubmittedRecords.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bitset>
 #include <chrono>
 #include <climits>
@@ -95,6 +96,9 @@ constexpr auto Invalid = -1;
 #endif
 int Fail(int error) { *__error_nid_postfix() = error; return -1; }
 constexpr int GuestSocketDescriptorLimit = 1024;
+#ifdef _WIN32
+constexpr auto UnreadArrivalLimit = std::chrono::seconds(1);
+#endif
 constexpr int GuestPeek = 0x2;
 constexpr int GuestWaitAll = 0x40;
 constexpr int GuestDontWait = 0x80;
@@ -166,7 +170,8 @@ struct Socket : KernelSocketPoll::NativeOwner {
     std::mutex sendOrder;
     std::mutex passageMutex;
     std::deque<Passage> passages;
-    std::uint64_t sentUnits = 0;
+    std::atomic<std::uint64_t> sentUnits{0};
+    std::atomic<bool> sending{false};
     std::uint64_t receivedUnits = 0;
 #endif
 #ifdef __linux__
@@ -184,11 +189,32 @@ struct Socket : KernelSocketPoll::NativeOwner {
     ~Socket() {
         if (value == Invalid) return;
 #ifdef _WIN32
+        if (pairCreated && type == 1) DiscardUnread();
         closesocket(value);
 #else
         ::close(value);
 #endif
     }
+#ifdef _WIN32
+    void DiscardUnread() {
+        const auto sender = peer.lock();
+        if (!sender) return;
+        std::array<char, 4096> discarded;
+        auto deadline = std::chrono::steady_clock::now() + UnreadArrivalLimit;
+        while (sender->sending || receivedUnits != sender->sentUnits) {
+            WSAPOLLFD unread{};
+            unread.fd = value;
+            unread.events = POLLRDNORM;
+            const int ready = WSAPoll(&unread, 1, 1);
+            if (ready < 0 || (ready == 0 && std::chrono::steady_clock::now() >= deadline)) return;
+            if (ready == 0) continue;
+            const int received = ::recv(value, discarded.data(), static_cast<int>(discarded.size()), 0);
+            if (received <= 0) return;
+            receivedUnits += static_cast<std::uint64_t>(received);
+            deadline = std::chrono::steady_clock::now() + UnreadArrivalLimit;
+        }
+    }
+#endif
 };
 int ReceiveError(const Socket& socket) {
 #ifdef _WIN32
@@ -1465,11 +1491,13 @@ int LedgerSend(Socket& socket, const char* data, int length, int hostFlags, int 
         peer->passages.push_back(Passage{socket.sentUnits, std::move(*rights)});
         rights->clear();
     }
-    const int result = ::send(socket.value, data, length, hostFlags);
-    if (result >= 0) {
-        socket.sentUnits += socket.type == 1 ? static_cast<std::uint64_t>(result) : 1u;
-        return result;
-    }
+    socket.sending = true;
+    int result = -1;
+    if (socket.type == 1 && socket.peer.expired()) WSASetLastError(WSAESHUTDOWN);
+    else result = ::send(socket.value, data, length, hostFlags);
+    if (result >= 0) socket.sentUnits += socket.type == 1 ? static_cast<std::uint64_t>(result) : 1u;
+    socket.sending = false;
+    if (result >= 0) return result;
     if (passing) {
         const int error = WSAGetLastError();
         {
