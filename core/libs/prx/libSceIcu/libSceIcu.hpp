@@ -20,6 +20,7 @@
 #include "prx/libSceIcu/include/InventoryDispatch.hpp"
 #include "Utf8.hpp"
 #include "Numeric.hpp"
+#include "UVectorObject.hpp"
 #include "Set.hpp"
 #include "UnicodeSetObject.hpp"
 #include "HashTable.hpp"
