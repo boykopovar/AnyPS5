@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
@@ -135,7 +136,19 @@ public:
     [[nodiscard]] std::uint64_t U64() { return Raw<std::uint64_t>(); }
 
     template<typename TValue>
+    [[nodiscard]] TValue Enum(TValue last) {
+        const auto value = U32();
+        if (value > static_cast<std::uint32_t>(last)) ok = false;
+        return ok ? static_cast<TValue>(value) : TValue{};
+    }
+
+    template<typename TValue>
     void Raws(std::vector<TValue>& values, std::size_t limit) requires std::is_trivially_copyable_v<TValue> {
+        List(values, limit, [](Reader& reader) { return reader.Raw<TValue>(); });
+    }
+
+    template<typename TValue, typename TDecode>
+    void List(std::vector<TValue>& values, std::size_t limit, TDecode decode) {
         const auto count = U64();
         if (!ok || count > limit || count > (bytes.size() - position) / sizeof(TValue)) {
             ok = false;
@@ -143,7 +156,7 @@ public:
             return;
         }
         values.resize(static_cast<std::size_t>(count));
-        for (auto& value : values) value = Raw<TValue>();
+        for (auto& value : values) value = decode(*this);
     }
 
 private:
@@ -252,9 +265,30 @@ void encodeState(Writer& writer, const State& state) {
     writer.U32(static_cast<std::uint32_t>(state.extraViewports.size()));
 }
 
+VkStencilOpState decodeStencil(Reader& reader) {
+    static_assert(sizeof(VkStencilOpState) == 7 * sizeof(std::uint32_t));
+    return {reader.Enum(VK_STENCIL_OP_DECREMENT_AND_WRAP), reader.Enum(VK_STENCIL_OP_DECREMENT_AND_WRAP),
+        reader.Enum(VK_STENCIL_OP_DECREMENT_AND_WRAP), reader.Enum(VK_COMPARE_OP_ALWAYS), reader.U32(), reader.U32(), reader.U32()};
+}
+
+VkPipelineColorBlendAttachmentState decodeBlend(Reader& reader) {
+    static_assert(sizeof(VkPipelineColorBlendAttachmentState) == 8 * sizeof(std::uint32_t));
+    VkPipelineColorBlendAttachmentState blend{};
+    blend.blendEnable = reader.U32();
+    blend.srcColorBlendFactor = reader.Enum(VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA);
+    blend.dstColorBlendFactor = reader.Enum(VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA);
+    blend.colorBlendOp = reader.Enum(VK_BLEND_OP_MAX);
+    blend.srcAlphaBlendFactor = reader.Enum(VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA);
+    blend.dstAlphaBlendFactor = reader.Enum(VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA);
+    blend.alphaBlendOp = reader.Enum(VK_BLEND_OP_MAX);
+    blend.colorWriteMask = reader.U32();
+    if (blend.blendEnable > VK_TRUE || blend.colorWriteMask > (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT)) reader.Fail();
+    return blend;
+}
+
 void decodeState(Reader& reader, State& state) {
     state = State{};
-    state.stages.path = static_cast<ShaderPath>(reader.U32());
+    state.stages.path = reader.Enum(ShaderPath::TessellationGeometry);
     state.stages.vertexWaveSize = reader.U32();
     state.stages.fragmentWaveSize = reader.U32();
     state.meshLayerBase = reader.U32();
@@ -265,19 +299,19 @@ void decodeState(Reader& reader, State& state) {
     if (reader.Bool()) decodeMesh(reader, state.stages.tessellationGeometry.emplace());
     if (reader.Bool()) {
         auto& depth = state.depth.emplace();
-        depth.format = static_cast<VkFormat>(reader.U32());
+        depth.format = reader.Enum(VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
         depth.samples = reader.U32();
     }
     state.depthTest = reader.Bool();
     state.depthWrite = reader.Bool();
-    state.depthCompare = static_cast<VkCompareOp>(reader.U32());
+    state.depthCompare = reader.Enum(VK_COMPARE_OP_ALWAYS);
     state.depthBoundsTest = reader.Bool();
     state.depthBias = reader.Bool();
     state.depthBiasClamp = reader.Raw<float>();
     state.depthBiasPerFace = reader.Bool();
     state.stencilTest = reader.Bool();
-    state.stencilFront = reader.Raw<VkStencilOpState>();
-    state.stencilBack = reader.Raw<VkStencilOpState>();
+    state.stencilFront = decodeStencil(reader);
+    state.stencilBack = decodeStencil(reader);
     if (reader.Bool()) state.stencilReplayReference = 0u;
     const auto colors = reader.U64();
     if (!reader.Ok() || colors > 8u) {
@@ -287,31 +321,31 @@ void decodeState(Reader& reader, State& state) {
     }
     for (std::uint64_t index = 0; index < colors; ++index) {
         ColorTarget color{};
-        color.format = static_cast<VkFormat>(reader.U32());
+        color.format = reader.Enum(VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
         color.exportIndex = reader.U32();
         color.componentMapping = reader.Raw<std::uint8_t>();
         color.partialWriteMask = reader.Raw<std::uint32_t>();
         color.mergeBlend = reader.Raw<std::uint32_t>();
         state.colors.push_back(color);
     }
-    reader.Raws(state.blends, 8u);
+    reader.List(state.blends, 8u, decodeBlend);
     for (auto& value : state.blendConstants) value = reader.Raw<float>();
     state.hasColorTarget = reader.Bool();
     state.rectList = reader.Bool();
     state.dualSourceBlend = reader.Bool();
     state.reversedBlend = reader.U32();
     state.colorRop = static_cast<std::uint8_t>(reader.U32());
-    state.topology = static_cast<VkPrimitiveTopology>(reader.U32());
+    state.topology = reader.Enum(VK_PRIMITIVE_TOPOLOGY_PATCH_LIST);
     state.primitiveRestart = reader.Bool();
     state.negativeOneToOne = reader.Bool();
     state.depthClamp = reader.Raw<RasterDepthClamp>();
     if (state.depthClamp > RasterDepthClamp::WithClip) reader.Fail();
-    state.conservativeRasterization = static_cast<VkConservativeRasterizationModeEXT>(reader.U32());
+    state.conservativeRasterization = reader.Enum(VK_CONSERVATIVE_RASTERIZATION_MODE_UNDERESTIMATE_EXT);
     state.cullMode = reader.U32();
-    state.polygonMode = static_cast<VkPolygonMode>(reader.U32());
+    state.polygonMode = reader.Enum(VK_POLYGON_MODE_POINT);
     state.lineWidth = std::bit_cast<float>(reader.U32());
-    state.frontFace = static_cast<VkFrontFace>(reader.U32());
-    state.provokingVertexMode = static_cast<VkProvokingVertexModeEXT>(reader.U32());
+    state.frontFace = reader.Enum(VK_FRONT_FACE_CLOCKWISE);
+    state.provokingVertexMode = reader.Enum(VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
     state.samples = reader.U32();
     for (auto& value : state.sampleLocations) value = reader.Raw<std::uint8_t>();
     state.customSampleLocations = reader.Bool();
@@ -357,20 +391,28 @@ void encodeRecipe(Writer& writer, const GraphicsPipelineRecipe& recipe) {
 
 bool decodeRecipe(Reader& reader, GraphicsPipelineRecipe& recipe) {
     recipe = GraphicsPipelineRecipe{};
-    recipe.attachmentLayout = static_cast<VkImageLayout>(reader.U32());
+    const auto layout = reader.U32();
+    if (layout != VK_IMAGE_LAYOUT_GENERAL && layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) return false;
+    recipe.attachmentLayout = static_cast<VkImageLayout>(layout);
     const auto stages = reader.U64();
     if (!reader.Ok() || stages > 8u) return false;
     for (std::uint64_t index = 0; index < stages; ++index) {
         GraphicsPipelineRecipe::Stage stage{};
-        stage.stage = static_cast<ShaderRecompiler::ShaderStage>(reader.U32());
+        stage.stage = reader.Enum(ShaderRecompiler::ShaderStage::Mesh);
         stage.identity.low = reader.U64();
         stage.identity.high = reader.U64();
         stage.pushConstantOffset = reader.U32();
         stage.generated = reader.Bool();
         recipe.stages.push_back(stage);
     }
-    reader.Raws(recipe.vertexInput.bindings, 64u);
-    reader.Raws(recipe.vertexInput.attributes, 64u);
+    reader.List(recipe.vertexInput.bindings, 64u, [](Reader& in) {
+        static_assert(sizeof(VkVertexInputBindingDescription) == 3 * sizeof(std::uint32_t));
+        return VkVertexInputBindingDescription{in.U32(), in.U32(), in.Enum(VK_VERTEX_INPUT_RATE_INSTANCE)};
+    });
+    reader.List(recipe.vertexInput.attributes, 64u, [](Reader& in) {
+        static_assert(sizeof(VkVertexInputAttributeDescription) == 4 * sizeof(std::uint32_t));
+        return VkVertexInputAttributeDescription{in.U32(), in.U32(), in.Enum(VK_FORMAT_ASTC_12x12_SRGB_BLOCK), in.U32()};
+    });
     reader.Raws(recipe.mainLayoutKey, 4096u);
     reader.Raws(recipe.fragmentLayoutKey, 4096u);
     recipe.splitSets = reader.Bool();
@@ -932,11 +974,12 @@ private:
                     std::memcpy(&identity.high, payload.data() + 8, sizeof(identity.high));
                     std::uint32_t stage = 0;
                     std::memcpy(&stage, payload.data() + 16, sizeof(stage));
-                    bool decoded = !decode;
+                    const bool validStage = stage <= static_cast<std::uint32_t>(ShaderRecompiler::ShaderStage::Mesh);
+                    bool decoded = !decode && validStage;
                     if (decode && !loaded.indexModules.contains(identity)) {
                         ShaderRecompiler::RecompileResult result;
                         std::vector<std::byte> module;
-                        decoded = expandModule(payload, module) && ShaderRecompiler::ShaderDiskCache::DecodeResult(module, result) && (static_cast<ShaderRecompiler::ShaderStage>(stage) == ShaderRecompiler::ShaderStage::Compute ? DescribedPipelineIdentity(result) : result.Identity()) == identity;
+                        decoded = validStage && expandModule(payload, module) && ShaderRecompiler::ShaderDiskCache::DecodeResult(module, result) && (static_cast<ShaderRecompiler::ShaderStage>(stage) == ShaderRecompiler::ShaderStage::Compute ? DescribedPipelineIdentity(result) : result.Identity()) == identity;
                         if (decoded) loaded.modules.emplace(identity, LoadedModule{static_cast<ShaderRecompiler::ShaderStage>(stage), payloadOffset, record.payloadBytes, record.payloadHash, static_cast<std::uint32_t>(module.size())});
                         else ++dropped;
                     }
@@ -1347,7 +1390,7 @@ std::uint64_t validTail(const std::filesystem::path& path, std::uint64_t from, s
 }
 
 struct ReplayCounters {
-    std::atomic<std::uint64_t> graphics{0}, compute{0}, present{0}, skipped{0}, rejected{0}, failed{0};
+    std::atomic<std::uint64_t> graphics{0}, compute{0}, present{0}, skipped{0}, memoryRefused{0}, rejected{0}, failed{0};
     std::atomic<std::uint64_t> held{0}, heldPeak{0};
     std::atomic<std::uint64_t> total{0}, done{0};
     std::atomic<std::uint32_t> threads{0}, running{0};
@@ -1499,7 +1542,11 @@ private:
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
-            (hooks.compute(*result, entry.pushConstants) ? counters.compute : counters.present).fetch_add(1, std::memory_order_relaxed);
+            switch (hooks.compute(*result, entry.pushConstants)) {
+            case ComputePipelineReplayStatus::Built: counters.compute.fetch_add(1, std::memory_order_relaxed); break;
+            case ComputePipelineReplayStatus::Present: counters.present.fetch_add(1, std::memory_order_relaxed); break;
+            case ComputePipelineReplayStatus::MemoryRefused: counters.memoryRefused.fetch_add(1, std::memory_order_relaxed); break;
+            }
             return;
         }
         std::vector<const std::pair<const ShaderRecompiler::PipelineIdentity, LoadedModule>*> modules;
@@ -1533,6 +1580,13 @@ private:
             }
             shaders.push_back({entry.graphics.stages[index].stage, result.get(), entry.graphics.stages[index].pushConstantOffset});
             results.push_back(std::move(result));
+        }
+        std::uint64_t spirvBytes = 0;
+        for (const auto& result : results) spirvBytes += result->spirv.size() * sizeof(std::uint32_t);
+        const CompileMemory::Background admission(PipelineCompileMemory(), spirvBytes);
+        if (!admission.Admitted()) {
+            counters.memoryRefused.fetch_add(1, std::memory_order_relaxed);
+            return;
         }
         const auto layouts = DescribeSetLayouts(context, shaders);
         if (!std::ranges::equal(layouts.mainKey, entry.graphics.mainLayoutKey) || !std::ranges::equal(layouts.fragmentKey, entry.graphics.fragmentLayoutKey) || layouts.layouts.split != entry.graphics.splitSets) {
@@ -1694,6 +1748,7 @@ PipelineJournalCounters PipelineJournalTotals() {
     totals.replayedCompute = replay.compute.load(std::memory_order_relaxed);
     totals.replayPresent = replay.present.load(std::memory_order_relaxed);
     totals.replaySkipped = replay.skipped.load(std::memory_order_relaxed);
+    totals.replayMemoryRefused = replay.memoryRefused.load(std::memory_order_relaxed);
     totals.replayRejected = replay.rejected.load(std::memory_order_relaxed);
     totals.replayFailed = replay.failed.load(std::memory_order_relaxed);
     totals.replayMs = replay.ms.load(std::memory_order_relaxed);
@@ -1846,9 +1901,9 @@ void FlushPipelineJournal() {
 void ReportPipelineJournal() {
     if (!profiling() || !Journal::Instance().Enabled()) return;
     const auto totals = PipelineJournalTotals();
-    AgcDriver::ProfilePrint_nid_no_patch("[pipeline-journal] loaded %llu pipelines, %llu modules (%.1f MiB, %.0f ms); replay on %u threads: %llu graphics and %llu compute built, %llu present, %llu skipped (store full), %llu rejected, %llu failed in %.0f ms, holding at most %.1f MiB of modules; recorded this run: %llu graphics, %llu compute, %llu modules (%.1f MiB), %llu write failures, %llu records evicted (%.1f MiB)\n",
+    AgcDriver::ProfilePrint_nid_no_patch("[pipeline-journal] loaded %llu pipelines, %llu modules (%.1f MiB, %.0f ms); replay on %u threads: %llu graphics and %llu compute built, %llu present, %llu skipped (store full), %llu refused (host memory), %llu rejected, %llu failed in %.0f ms, holding at most %.1f MiB of modules; recorded this run: %llu graphics, %llu compute, %llu modules (%.1f MiB), %llu write failures, %llu records evicted (%.1f MiB)\n",
                                          static_cast<unsigned long long>(totals.loadedRecipes), static_cast<unsigned long long>(totals.loadedModules), static_cast<double>(totals.loadedBytes) / (1024.0 * 1024.0), totals.loadMs, totals.replayThreads,
-                                         static_cast<unsigned long long>(totals.replayedGraphics), static_cast<unsigned long long>(totals.replayedCompute), static_cast<unsigned long long>(totals.replayPresent), static_cast<unsigned long long>(totals.replaySkipped), static_cast<unsigned long long>(totals.replayRejected), static_cast<unsigned long long>(totals.replayFailed), totals.replayMs, static_cast<double>(totals.replayHeldPeakBytes) / (1024.0 * 1024.0),
+                                         static_cast<unsigned long long>(totals.replayedGraphics), static_cast<unsigned long long>(totals.replayedCompute), static_cast<unsigned long long>(totals.replayPresent), static_cast<unsigned long long>(totals.replaySkipped), static_cast<unsigned long long>(totals.replayMemoryRefused), static_cast<unsigned long long>(totals.replayRejected), static_cast<unsigned long long>(totals.replayFailed), totals.replayMs, static_cast<double>(totals.replayHeldPeakBytes) / (1024.0 * 1024.0),
                                          static_cast<unsigned long long>(totals.recordedGraphics), static_cast<unsigned long long>(totals.recordedCompute), static_cast<unsigned long long>(totals.recordedModules), static_cast<double>(totals.writtenBytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(totals.writeFailures), static_cast<unsigned long long>(totals.evictedRecords), static_cast<double>(totals.evictedBytes) / (1024.0 * 1024.0));
 }
 

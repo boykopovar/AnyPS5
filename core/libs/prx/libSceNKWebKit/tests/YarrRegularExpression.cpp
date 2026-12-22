@@ -1,8 +1,10 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +12,12 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 using Jsc::WtfAbi::StringImpl;
 using Jsc::YarrAbi::RegularExpression;
@@ -88,6 +96,38 @@ bool ThrowsInvalid(TCall call) {
     return false;
 }
 
+unsigned char* MapReadOnlyPage(const RegularExpression& value) {
+#ifdef _WIN32
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr);
+    std::memcpy(page, &value, sizeof(value));
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+    void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* page = static_cast<unsigned char*>(mapped);
+    std::memcpy(page, &value, sizeof(value));
+    Require(mprotect(page, 4096, PROT_READ) == 0);
+#endif
+    return page;
+}
+
+void UnmapPage(unsigned char* page) {
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(page, 4096) == 0);
+#endif
+}
+
+std::uintptr_t g_throwingWriteAddress = 0;
+
+void ThrowingWriteHook(std::uintptr_t address, std::size_t) {
+    if (address == g_throwingWriteAddress)
+        throw std::runtime_error("host write hook failure");
+}
+
 void TestDestructors() {
     RegularExpression first = Make("a+");
     RegularExpressionPrivate* const d = first.d;
@@ -156,6 +196,63 @@ void TestMatchedLength() {
     Require(ThrowsInvalid([&] { MatchedLength(&empty); }));
 }
 
+void TestGuestPointers() {
+    RegularExpression expression = Make("a+");
+    RegularExpressionPrivate* const d = expression.d;
+    Require(ThrowsInvalid([] { Destroy(reinterpret_cast<RegularExpression*>(std::uintptr_t{0x10})); }));
+    Require(ThrowsInvalid([] { MatchedLength(reinterpret_cast<const RegularExpression*>(std::uintptr_t{0x10})); }));
+    Require(ThrowsInvalid([&] { Assign(reinterpret_cast<RegularExpression*>(std::uintptr_t{0x10}), &expression); }));
+    Require(ThrowsInvalid([&] { Assign(&expression, reinterpret_cast<const RegularExpression*>(std::uintptr_t{0x10})); }));
+    RegularExpression broken{reinterpret_cast<RegularExpressionPrivate*>(std::uintptr_t{0x10})};
+    Require(ThrowsInvalid([&] { MatchedLength(&broken); }));
+    Require(ThrowsInvalid([&] { Destroy(&broken); }));
+    Require(ThrowsInvalid([&] { Assign(&expression, &broken); }));
+    Require(expression.d == d && d->refCount == 1 && live.size() == 1);
+
+    unsigned char* page = MapReadOnlyPage(expression);
+    auto* readOnly = reinterpret_cast<RegularExpression*>(page);
+    Require(ThrowsInvalid([&] { Assign(readOnly, &expression); }));
+    Require(expression.d == d && d->refCount == 1 && live.size() == 1);
+    UnmapPage(page);
+
+    RegularExpression source = Make("b+");
+    RegularExpressionPrivate* const sourceState = source.d;
+    g_throwingWriteAddress = reinterpret_cast<std::uintptr_t>(&expression);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ThrowingWriteHook);
+    bool threw = false;
+    try {
+        Assign(&expression, &source);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    g_throwingWriteAddress = 0;
+    Require(threw);
+    Require(expression.d == d && d->refCount == 1 && sourceState->refCount == 1 && live.size() == 2);
+    Destroy(&source);
+    Require(live.size() == 1);
+
+    RegularExpression invalidTarget{};
+    invalidTarget.d = reinterpret_cast<RegularExpressionPrivate*>(std::uintptr_t{0x10});
+    Require(ThrowsInvalid([&] { Assign(&invalidTarget, &expression); }));
+    Require(invalidTarget.d == reinterpret_cast<RegularExpressionPrivate*>(std::uintptr_t{0x10}));
+    Require(expression.d == d && d->refCount == 1 && live.size() == 1);
+    RegularExpressionPrivate zeroState{};
+    RegularExpression zeroTarget{&zeroState};
+    Require(ThrowsInvalid([&] { Assign(&zeroTarget, &expression); }));
+    Require(zeroTarget.d == &zeroState && zeroState.refCount == 0);
+    Require(expression.d == d && d->refCount == 1 && live.size() == 1);
+    RegularExpressionPrivate unownedState{};
+    unownedState.refCount = 1;
+    RegularExpression unownedTarget{&unownedState};
+    Require(ThrowsInvalid([&] { Assign(&unownedTarget, &expression); }));
+    Require(unownedTarget.d == &unownedState && unownedState.refCount == 1);
+    Require(expression.d == d && d->refCount == 1 && live.size() == 1);
+
+    Destroy(&expression);
+    Require(live.empty());
+}
+
 }
 
 int main() {
@@ -167,6 +264,7 @@ int main() {
     ApplicationHeapRegister_nid_no_patch(api.data());
     TestDestructors();
     TestAssignment();
+    TestGuestPointers();
     TestMatchedLength();
     Require(live.empty());
     return 0;
