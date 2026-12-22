@@ -6,7 +6,7 @@ How a PS5 executable becomes a native Linux or Windows program. Nothing is emula
 
 ```mermaid
 flowchart LR
-    subgraph input["PS5 game"]
+    subgraph input["PS5 app"]
         elf["input.elf"]
         mods["sce_module/*"]
     end
@@ -72,7 +72,7 @@ While initialization runs, the count is `UINT32_MAX` and the entry word holds th
 
 ## Windows allocator
 
-On Windows, a relinked game run with `APS5_MIMALLOC` set (to any value) allocates through [mimalloc](../../3rdparty/mimalloc) instead of the C runtime's heap: its libraries and the C and C++ runtime they use. Without the variable the game keeps the C runtime's heap.
+On Windows, a relinked app run with `APS5_MIMALLOC` set (to any value) allocates through [mimalloc](../../3rdparty/mimalloc) instead of the C runtime's heap: its libraries and the C and C++ runtime they use. Without the variable the app keeps the C runtime's heap.
 
 - The build copies `mimalloc.dll` and `mimalloc-redirect.dll` beside the libraries ([`core/libs/CMakeLists.txt`](../../core/libs/CMakeLists.txt)). [`pe_import_first`](../../core/libs/allocator/PeImportFirst.cpp) moves `mimalloc-redirect.dll` to the front of the copied `mimalloc.dll`'s import directory. The redirection module has to load before mimalloc, and MinGW's linker does not keep that order.
 - When `APS5_MIMALLOC` is set, the relinker's Windows entry stub ([`WindowsEntryStubBuilder.cpp`](../../core/relinker/elfpatcher/src/windows/WindowsEntryStubBuilder.cpp)) loads `mimalloc.dll` from the run path with `LoadLibraryExW` before the first library. `mimalloc-redirect.dll` then sends the C runtime's allocation functions in `ucrtbase.dll` (`malloc`, `calloc`, `realloc`, `free` and their relatives) to mimalloc for the whole process. The libraries loaded after it, and the MinGW runtime DLLs they use (`libstdc++`, `libgcc_s`, `libwinpthread`), allocate and free through mimalloc.
@@ -85,7 +85,7 @@ On Windows, a relinked game run with `APS5_MIMALLOC` set (to any value) allocate
 
 ## macOS and Linux allocator
 
-On macOS and Linux, a relinked game run with `APS5_MIMALLOC` set (to any value) allocates through [mimalloc](../../3rdparty/mimalloc) instead of the system allocator: its libraries, the C and C++ runtime and the system libraries and frameworks they call, the Vulkan driver among them. Without the variable the game keeps the system allocator.
+On macOS and Linux, a relinked app run with `APS5_MIMALLOC` set (to any value) allocates through [mimalloc](../../3rdparty/mimalloc) instead of the system allocator: its libraries, the C and C++ runtime and the system libraries and frameworks they call, the Vulkan driver among them. Without the variable the app keeps the system allocator.
 
 - The build copies `libmimalloc.dylib` (macOS) or `libmimalloc.so` (Linux) beside the libraries ([`core/libs/CMakeLists.txt`](../../core/libs/CMakeLists.txt)). It keeps mimalloc's defaults: it interposes the C allocation functions and `operator new` and `operator delete`, on macOS also the default malloc zone and on Linux also glibc's `__libc_malloc` family. As on Windows, `mi_free` checks the pointers it gets.
   - On Linux, glibc's `malloc_trim`, which the shader registry calls, then has nothing to trim; mimalloc returns freed memory to the system itself.
@@ -123,7 +123,7 @@ APR and AMM each have their own queue and worker thread. Order is kept inside a 
 
 ```mermaid
 flowchart LR
-    game["Game:<br/>command buffers"] --> submit["libSceAgcDriver/Submit<br/>DCB / ACB"]
+    app["App:<br/>command buffers"] --> submit["libSceAgcDriver/Submit<br/>DCB / ACB"]
     submit --> pm4["Execution/Pm4:<br/>state, draws,<br/>dispatches"]
     pm4 -- "shader + state" --> cache{"Compiled variant<br/>in memory or<br/>on disk?"}
     cache -- yes --> vk

@@ -1939,6 +1939,42 @@ class ReleasePackageTests(unittest.TestCase):
 
 
 class DocumentationAssetsTests(unittest.TestCase):
+    def test_release_guides_and_translation_archives(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "docs/user"
+            source.mkdir(parents=True)
+            output = root / "dist"
+            english = ["README.md", "USAGE.md", "guide.md", "run-report.md"]
+            for name in english:
+                ((root if name == "README.md" else source) / name).write_bytes(name.encode())
+            archives = {
+                "README.translations.zip": ["pt-BR/README.md", "tr/README.md"],
+                "USAGE.translations.zip": ["tr/USAGE.md", "tr/run-report.md"],
+                "guide.translations.zip": ["ru/guide.md", "tr/guide.md"],
+            }
+            for members in archives.values():
+                for member in members:
+                    document = root / "docs/translations" / member
+                    document.parent.mkdir(parents=True, exist_ok=True)
+                    document.write_bytes(member.encode())
+            with patch.object(package_release, "ROOT", root):
+                package_release.collect_docs(source, output)
+                self.assertEqual({p.name for p in output.iterdir()}, set(english) | set(archives))
+                for name in english:
+                    self.assertEqual((output / name).read_bytes(), name.encode())
+                for name, members in archives.items():
+                    with zipfile.ZipFile(output / name) as archive:
+                        self.assertEqual(archive.namelist(), members)
+                        for member in members:
+                            self.assertEqual(archive.read(member), member.encode())
+                conflict = root / "conflict"
+                conflict.mkdir()
+                (conflict / "usage.translations.zip").write_bytes(b"existing")
+                with self.assertRaisesRegex(RuntimeError, "Duplicate release asset name"):
+                    package_release.collect_docs(source, conflict)
+                self.assertEqual([p.read_bytes() for p in conflict.iterdir()], [b"existing"])
+
     def test_source_copy_failure_does_not_publish_partial_documents(self):
         for existing, failing in ((False, "A.md"), (False, "B.md"), (True, "A.md"), (True, "B.md")):
             with self.subTest(existing=existing, failing=failing), tempfile.TemporaryDirectory() as directory:
@@ -2643,6 +2679,9 @@ class ReleaseMainTests(unittest.TestCase):
             docs.mkdir(parents=True)
             (root / "core").mkdir()
             (root / "README.md").write_text("# Project", encoding="utf-8")
+            translation = root / "docs/translations/tr/README.md"
+            translation.parent.mkdir(parents=True)
+            translation.write_text("[English](../../../README.md)", encoding="utf-8")
             (root / ".gitmodules").write_text(
                 '[submodule "vendor.example"]\n'
                 'path = "3rdparty/example" # release submodule path\n'
@@ -2672,11 +2711,13 @@ class ReleaseMainTests(unittest.TestCase):
             subprocess.run([*git, "update-index", "--add", "--cacheinfo", f"160000,{pinned},3rdparty/example"], check=True)
             subprocess.run([*git, "commit", "--quiet", "-m", "release"], check=True)
             revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
-            subprocess.run([*git, "sparse-checkout", "set", "--cone", "docs/user"], check=True)
+            subprocess.run([*git, "sparse-checkout", "set", "--cone", "docs/user", "docs/translations"], check=True)
             self.assertFalse((root / "core").exists())
             with patch.object(package_release, "ROOT", root.resolve()), patch.dict(os.environ, {"GITHUB_REPOSITORY": "owner/fork"}):
                 self.assertEqual(package_release.main(["--docs", str(docs), "--output", str(output), "--revision", revision]), 0)
             github = f"https://github.com/owner/fork"
+            with zipfile.ZipFile(output / "README.translations.zip") as archive:
+                self.assertEqual(archive.read("tr/README.md").decode(), f"[English]({github}/blob/{revision}/README.md)")
             expected = [
                 f"[English]({github}/blob/{revision}/README.md) "
                 f"[Usage]({github}/blob/{revision}/docs/user/usage.md#run) "
