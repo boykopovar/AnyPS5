@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -75,6 +76,19 @@ int main() {
     Require(fopen_nid_postfix("anyps5-mode-name.txt", unterminated) == nullptr);
     Require(errno == 14);
 
+    char* const atBoundary = reinterpret_cast<char*>(pages + page - 2);
+    atBoundary[0] = 'r';
+    atBoundary[1] = '\0';
+    FileStream* boundaryStream = fopen_nid_postfix("anyps5-mode-name.txt", atBoundary);
+    Require(boundaryStream != nullptr);
+    fclose_nid_postfix(boundaryStream);
+
+    char* const sixtyFour = reinterpret_cast<char*>(pages + page - 64);
+    std::memset(sixtyFour, 'r', 64);
+    errno = 777;
+    Require(fopen_nid_postfix("anyps5-mode-name.txt", sixtyFour) == nullptr);
+    Require(errno == 63);
+
     FileStream* stream = fopen_nid_postfix("anyps5-mode-name.txt", "r");
     Require(stream != nullptr);
     errno = 777;
@@ -85,7 +99,11 @@ int main() {
     Require(errno == 14);
     fclose_nid_postfix(stream);
 
-    const int descriptor = _open("anyps5-mode-name.txt", 0);
+#ifdef _WIN32
+    const int descriptor = _open("anyps5-mode-name.txt", _O_RDONLY | _O_BINARY);
+#else
+    const int descriptor = ::open("anyps5-mode-name.txt", O_RDONLY);
+#endif
     Require(descriptor >= 0);
     errno = 777;
     Require(fdopen_nid_postfix(descriptor, unreadable) == nullptr);
@@ -93,7 +111,11 @@ int main() {
     errno = 777;
     Require(fdopen_nid_postfix(descriptor, unterminated) == nullptr);
     Require(errno == 14);
+#ifdef _WIN32
     _close(descriptor);
+#else
+    ::close(descriptor);
+#endif
 
     ReleasePages(pages);
     return 0;
