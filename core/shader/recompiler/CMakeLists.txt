@@ -142,6 +142,7 @@ function(add_shader_recompiler target runtimeTarget)
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvAlu/SpirvAluEmitterMath.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvAlu/SpirvAluEmitterFloat64.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvAlu/SpirvAluEmitterReciprocal.cpp
+            ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvAlu/SpirvAluEmitterTranscendental.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvAlu/SpirvAluEmitterRegisters.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvFlowEmitter.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvImageEmitter.cpp
@@ -276,8 +277,13 @@ function(add_shader_recompiler target runtimeTarget)
         string(APPEND shaderCacheExtra " config=$<CONFIG> config-flags-sha256=${shaderCacheConfigFlagsHash}")
     endif()
     set(shaderCacheReviewedNames
+            BdaAbi::AssignWrittenBlocks
+            BdaAbi::DecodeWrittenBlock
+            BdaAbi::EncodeWrittenBlock
             BdaAbi::OtherFaults
             BdaAbi::RangesOrdered
+            BdaAbi::WrittenBlockWords
+            BdaAbi::WrittenGranules
             BuildBarycentricGeometryShader
             BuildBarycentricTessellationShaders
             BuildPreparedShaderKey
@@ -320,6 +326,8 @@ function(add_shader_recompiler target runtimeTarget)
             ReadWholeFile
             RelocateVertexLayerOutput
             RetargetTableCallPointer
+            SamplerMaxLod
+            SamplerMinLod
             SetDiagnosticSink
             Recompile
             RecompileCacheKey::ContextHash

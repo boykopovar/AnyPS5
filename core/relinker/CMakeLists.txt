@@ -71,6 +71,10 @@ add_library(relinker_core STATIC
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/WidenBroadcastLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/F16cLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/ElfReader.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/Self/SelfParser.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/Self/SelfElfBuilder.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/Self/SelfReader.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/Self/SelfSegmentLayout.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/RelrRelocations.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/SyscallScanner.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/CallSiteResolver.cpp
@@ -252,6 +256,17 @@ if(ANYPS5_BUILD_FUZZERS)
         add_test(NAME relinker_conversion_fuzzer COMMAND relinker_conversion_fuzzer -runs=20000 -seed=1)
         set_tests_properties(relinker_conversion_fuzzer PROPERTIES TIMEOUT 120)
     endif()
+    add_test_executable(relinker_elf_reader_fuzzer ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/ElfReaderFuzzer.cpp)
+    target_link_libraries(relinker_elf_reader_fuzzer PRIVATE relinker_core)
+    target_link_options(relinker_elf_reader_fuzzer PRIVATE -fsanitize=fuzzer)
+    add_test_executable(relinker_fuzz_seeds ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/ElfSeedWriter.cpp)
+    target_link_libraries(relinker_fuzz_seeds PRIVATE relinker_core)
+    if(BUILD_TESTING)
+        add_test(NAME relinker_fuzz_seeds COMMAND relinker_fuzz_seeds "${CMAKE_CURRENT_BINARY_DIR}/fuzz-seeds")
+        set_tests_properties(relinker_fuzz_seeds PROPERTIES TIMEOUT 60 FIXTURES_SETUP relinker_fuzz_seeds)
+        add_test(NAME relinker_elf_reader_fuzzer COMMAND relinker_elf_reader_fuzzer -runs=20000 -seed=1 "${CMAKE_CURRENT_BINARY_DIR}/fuzz-seeds")
+        set_tests_properties(relinker_elf_reader_fuzzer PROPERTIES TIMEOUT 120 FIXTURES_REQUIRED relinker_fuzz_seeds)
+    endif()
 endif()
 
 if(ANYPS5_BUILD_WASM)
@@ -397,6 +412,9 @@ endif()
 
 
 if(BUILD_TESTING)
+    add_test_executable(self_reader_tests ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/SelfReaderTests.cpp)
+    target_link_libraries(self_reader_tests PRIVATE relinker_core)
+
     add_test_executable(elf_reader_bounds_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/ElfReaderBoundsTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/ElfReader.cpp)
@@ -805,6 +823,9 @@ if(BUILD_TESTING)
         add_test(NAME windows_fixed_base COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_windows_fixed_base.py $<TARGET_FILE:relinker>)
         set_tests_properties(windows_fixed_base PROPERTIES TIMEOUT 20)
+        add_test(NAME relinker_large_input COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_large_input.py $<TARGET_FILE:relinker>)
+        set_tests_properties(relinker_large_input PROPERTIES TIMEOUT 30)
         add_test(NAME linux_gnu_segments COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_linux_gnu_segments.py $<TARGET_FILE:relinker>)
         set_tests_properties(linux_gnu_segments PROPERTIES TIMEOUT 20)
@@ -911,6 +932,8 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_executable_segments.py $<TARGET_FILE:relinker>)
         add_test(NAME linux_executable_exports COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_linux_executable_exports.py $<TARGET_FILE:relinker>)
+        add_test(NAME linux_executable_preinit COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_linux_executable_preinit.py $<TARGET_FILE:relinker>)
         add_test(NAME executable_tls_relocations COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_executable_tls_relocations.py $<TARGET_FILE:relinker>)
         add_test(NAME executable_export_bounds COMMAND ${Python3_EXECUTABLE}
@@ -1067,11 +1090,19 @@ if(BUILD_TESTING)
             $<TARGET_FILE:relinker> $<TARGET_FILE:guest_module_args_host>)
         add_test(NAME guest_deferred_dependencies COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_guest_deferred_dependencies.py
-            $<TARGET_FILE:relinker> $<TARGET_FILE:guest_module_args_host>)
+            $<TARGET_FILE:relinker> $<TARGET_FILE:guest_module_args_host>
+            $<$<TARGET_EXISTS:guest_linux_deferred_loader_tests>:$<TARGET_FILE:guest_linux_deferred_loader_tests>>
+            $<$<TARGET_EXISTS:guest_linux_deferred_loader_tests>:$<TARGET_FILE_DIR:libkernel>>)
         add_test(NAME guest_absolute_symbols COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_guest_absolute_symbols.py $<TARGET_FILE:relinker>)
         add_test(NAME guest_module_identity COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_guest_module_identity.py $<TARGET_FILE:relinker>)
+        if((WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND NOT CMAKE_CROSSCOMPILING
+                AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+            add_test(NAME guest_import_audit COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_guest_import_audit.py $<TARGET_FILE:relinker>)
+            set_tests_properties(guest_import_audit PROPERTIES LABELS relinker TIMEOUT 30)
+        endif()
         add_test(NAME guest_symbolic_modules COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_guest_symbolic_modules.py $<TARGET_FILE:relinker>)
         add_test(NAME linux_guest_qualified_imports COMMAND ${Python3_EXECUTABLE}
@@ -1189,6 +1220,8 @@ if(BUILD_TESTING)
         add_test(NAME input_magic COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_input_magic.py $<TARGET_FILE:relinker>)
         add_asan_test_options(input_magic max_allocation_size_mb=512)
+        add_test(NAME self_input COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_self_input.py $<TARGET_FILE:relinker> $<TARGET_FILE:self_reader_tests>)
         add_test(NAME input_preservation COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_input_preservation.py $<TARGET_FILE:relinker>)
         foreach(mode linux windows controls)

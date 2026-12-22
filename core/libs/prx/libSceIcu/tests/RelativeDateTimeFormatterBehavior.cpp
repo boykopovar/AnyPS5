@@ -14,6 +14,14 @@
 #include <utility>
 #include <variant>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 namespace {
 
@@ -22,6 +30,9 @@ constexpr std::int32_t CapitalizationNone = 256;
 constexpr std::int32_t IllegalArgument = 1;
 constexpr std::int32_t BufferOverflow = 15;
 constexpr std::int32_t DayUnit = 4;
+constexpr std::int32_t MissingResource = 2;
+constexpr std::int32_t CapitalizationBeginningOfSentence = 258;
+constexpr std::int32_t PatternDecimalStyle = 0;
 
 struct TableNode;
 struct ArrayNode;
@@ -434,8 +445,8 @@ void TestEnglishAndFrenchFormatting() {
     char16_t smallBuf[2]{0x5a5a, 0x5a5a};
     status = 0;
     len = ureldatefmt_format_nid_postfix(en, -1.0, DayUnit, smallBuf, 2, &status);
-    Require(len == 9 && status == BufferOverflow && smallBuf[0] == 0 && smallBuf[1] == 0,
-            "small-buffer overflow does not copy uninitialized stack bytes");
+    Require(len == 9 && status == BufferOverflow && smallBuf[0] == 0x5a5a && smallBuf[1] == 0x5a5a,
+            "small-buffer overflow leaves the buffer untouched");
 
     status = 0;
     Require(ureldatefmt_format_nid_postfix(en, 2.0, 99, buf, 64, &status) == 0 && status == IllegalArgument,
@@ -467,10 +478,19 @@ void TestEnglishAndFrenchFormatting() {
     bool staleCloseThrew = false;
     try {
         ureldatefmt_close_nid_postfix(en);
-    } catch (const std::runtime_error&) {
+    } catch (const std::invalid_argument&) {
         staleCloseThrew = true;
     }
     Require(staleCloseThrew, "stale handle cannot close replacement formatter");
+
+    bool staleFormatThrew = false;
+    status = 0;
+    try {
+        ureldatefmt_format_nid_postfix(en, -1.0, DayUnit, buf, 64, &status);
+    } catch (const std::invalid_argument&) {
+        staleFormatThrew = true;
+    }
+    Require(staleFormatThrew && status == 0, "stale handle cannot format");
 
     status = 0;
     len = ureldatefmt_format_nid_postfix(replacement, -1.0, DayUnit, buf, 64, &status);
@@ -478,11 +498,141 @@ void TestEnglishAndFrenchFormatting() {
     ureldatefmt_close_nid_postfix(replacement);
 }
 
+template<typename TAction>
+void RequireFault(TAction action, const char* message) {
+    bool faulted = false;
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    }
+    Require(faulted, message);
+}
+
+void TestAdoptedNumberFormat() {
+    std::int32_t status = 0;
+    auto* number = unum_open_nid_postfix(PatternDecimalStyle, u"0.00", -1, "en", nullptr, &status);
+    Require(number != nullptr && status <= 0, "unum_open builds a format with two fraction digits");
+
+    status = 0;
+    Require(ureldatefmt_open_nid_postfix("en", number, 0, 0, &status) == nullptr && status == IllegalArgument,
+            "a context that is not a capitalization fails before ICU adopts the format");
+    status = 0;
+    Require(ureldatefmt_open_nid_postfix("en", number, 3, CapitalizationNone, &status) == nullptr &&
+                status == IllegalArgument,
+            "a width out of range fails before ICU adopts the format");
+    status = 0;
+    Require(ureldatefmt_open_nid_postfix("en", number, 0, CapitalizationBeginningOfSentence, &status) == nullptr &&
+                status == MissingResource,
+            "a sentence break iterator without data fails before ICU adopts the format");
+
+    char16_t buf[64]{};
+    status = 0;
+    std::int32_t len = unum_formatDouble_nid_postfix(number, 2.5, buf, 64, nullptr, &status);
+    Require(status <= 0 && TextEquals(buf, len, u"2.50"), "the format ICU did not adopt still belongs to the guest");
+
+    status = -128;
+    auto* relative = ureldatefmt_open_nid_postfix("en", number, 0, CapitalizationNone, &status);
+    Require(relative != nullptr && status == -128, "ureldatefmt_open adopts the format and keeps the warning");
+
+    status = 0;
+    len = ureldatefmt_formatNumeric_nid_postfix(relative, 2.0, DayUnit, buf, 64, &status);
+    Require(status <= 0 && TextEquals(buf, len, u"in 2.00 days"), "formatNumeric uses the adopted format");
+
+    status = 0;
+    len = ureldatefmt_formatNumeric_nid_postfix(relative, -1.0, DayUnit, buf, 64, &status);
+    Require(status <= 0 && TextEquals(buf, len, u"1.00 days ago"), "the adopted format's fraction digits choose the plural");
+
+    status = 0;
+    len = ureldatefmt_format_nid_postfix(relative, -1.0, DayUnit, buf, 64, &status);
+    Require(status <= 0 && TextEquals(buf, len, u"yesterday"), "format still uses the relative day names");
+
+    status = 0;
+    Require(unum_clone_nid_postfix(number, &status) == nullptr && status == IllegalArgument,
+            "an adopted format is no longer a guest number format");
+    status = 0;
+    RequireFault([&] { ureldatefmt_open_nid_postfix("en", number, 0, CapitalizationNone, &status); },
+                 "adopting the same format twice faults");
+    Require(status == 0, "the second adoption leaves the status untouched");
+
+    status = 0;
+    auto* closed = unum_open_nid_postfix(PatternDecimalStyle, u"0", -1, "en", nullptr, &status);
+    Require(closed != nullptr && status <= 0, "unum_open builds a second format");
+    unum_close_nid_postfix(closed);
+    status = 0;
+    RequireFault([&] { ureldatefmt_open_nid_postfix("en", closed, 0, CapitalizationNone, &status); },
+                 "a closed format faults");
+    alignas(8) std::array<std::uint8_t, 64> foreign{};
+    RequireFault([&] {
+        ureldatefmt_open_nid_postfix("en", reinterpret_cast<UNumberFormat*>(foreign.data()), 0, CapitalizationNone,
+                                     &status);
+    }, "memory that unum_open did not return faults");
+    Require(status == 0, "the faulting opens leave the status untouched");
+
+    ureldatefmt_close_nid_postfix(relative);
+}
+
+void TestReadOnlyResult() {
+    constexpr std::size_t PageBytes = 0x10000;
+#ifdef _WIN32
+    void* page = VirtualAlloc(nullptr, PageBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
+    void* page = mmap(nullptr, PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) page = nullptr;
+#endif
+    Require(page != nullptr, "allocates a result page");
+    auto* result = static_cast<char16_t*>(page);
+    std::fill_n(result, 64, char16_t{0x5a5a});
+    auto* notTerminated = reinterpret_cast<std::int32_t*>(static_cast<char*>(page) + 512);
+    *notTerminated = -124;
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(page, PageBytes, PAGE_READONLY, &previous) != 0, "protects the result page");
+#else
+    Require(mprotect(page, PageBytes, PROT_READ) == 0, "protects the result page");
+#endif
+
+    std::int32_t status = 0;
+    auto* en = ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, &status);
+    Require(en != nullptr && status <= 0, "ureldatefmt_open succeeds for en");
+
+    status = 0;
+    Require(ureldatefmt_format_nid_postfix(en, -1.0, DayUnit, result, 2, &status) == 9 && status == BufferOverflow,
+            "overflow into a read-only result writes nothing");
+
+    bool faulted = false;
+    status = 0;
+    try {
+        ureldatefmt_formatNumeric_nid_postfix(en, -1.0, DayUnit, result, 64, &status);
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    }
+    Require(faulted && status == 0 && result[0] == 0x5a5a, "a read-only result that receives text faults");
+
+    std::array<char16_t, 9> exact{};
+    faulted = false;
+    try {
+        ureldatefmt_format_nid_postfix(en, -1.0, DayUnit, exact.data(), 9, notTerminated);
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    }
+    Require(faulted && exact[0] == u'y' && exact[8] == u'y', "a read-only status that ICU rewrites to not terminated faults");
+    ureldatefmt_close_nid_postfix(en);
+
+#ifdef _WIN32
+    VirtualFree(page, 0, MEM_RELEASE);
+#else
+    munmap(page, PageBytes);
+#endif
+}
+
 }
 
 int main() {
     InstallTestLocaleData();
     TestEnglishAndFrenchFormatting();
+    TestAdoptedNumberFormat();
+    TestReadOnlyResult();
     std::printf("ICU RelativeDateTimeFormatter behavior tests passed\n");
     return 0;
 }
