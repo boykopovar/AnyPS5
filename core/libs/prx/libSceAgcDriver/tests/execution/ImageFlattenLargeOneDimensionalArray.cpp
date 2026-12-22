@@ -40,6 +40,11 @@ alignas(256) constexpr std::array<std::uint32_t, 13> LoadCode{
     0xbf8c3f70, 0xe0781000, 0x80010601, 0xe0781010, 0x80010a01, 0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 11> SampleLevelZero{
+    0x34020084, 0xe0381000, 0x80000201, 0xbf8c3f70, 0xf09c0f20, 0x00820602, 0x34020085, 0xbf8c3f70,
+    0xe0781000, 0x80010601, 0xbf810000,
+};
+
 std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t bytes) {
     const auto address = reinterpret_cast<std::uintptr_t>(data);
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
@@ -108,6 +113,32 @@ void Expect(std::uint32_t tid, const float* actual, const std::array<std::uint8_
         const float scaled = actual[component] * 255.0f;
         Require(std::fabs(scaled - std::round(scaled)) < 1e-3f && std::lround(scaled) == expected[component], "image_load on a 1D array: thread " + std::to_string(tid) + " component " + std::to_string(component) + " is " + std::to_string(scaled) + "/255, expected " + std::to_string(expected[component]) + "/255");
     }
+}
+
+void RunSampledLayerRows(AgcDriver::VulkanDevice& device, std::uint32_t layers) {
+    Output.fill(-1.0f);
+    std::vector<std::uint32_t> userData(20, 0u);
+    const auto input = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(sizeof(Input)));
+    const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
+    const auto texture = TextureDescriptor(layers, LinearTile);
+    const std::array<std::uint32_t, 4> sampler{2u | (2u << 3u) | (2u << 6u), 0u, 0u, 0u};
+    std::copy(input.begin(), input.end(), userData.begin());
+    std::copy(output.begin(), output.end(), userData.begin() + 4);
+    std::copy(texture.begin(), texture.end(), userData.begin() + 8);
+    std::copy(sampler.begin(), sampler.end(), userData.begin() + 16);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(SampleLevelZero.data()), std::as_bytes(std::span(SampleLevelZero))}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(SampleLevelZero.data()), SampleLevelZero, 0, {}},
+        {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    const auto result = ShaderRecompiler::Recompile(request);
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(SampleLevelZero.data()));
+    device.WaitIdle();
+    Require(std::any_of(Output.begin(), Output.end(), [](float value) { return value != -1.0f; }), "sampling the oversized 1D array as layer rows did not run");
 }
 
 void Run(AgcDriver::VulkanDevice& device, std::uint32_t layers, std::uint32_t tile, bool useCache, std::uint32_t mips = 1u) {
@@ -196,6 +227,7 @@ int main() {
         FillTexels(oversized, LinearTile);
         FillInput(oversized, true);
         try {
+            RunSampledLayerRows(*device, oversized);
             Run(*device, oversized, LinearTile, true);
             Run(*device, oversized, LinearTile, true);
         } catch (const std::exception& error) {

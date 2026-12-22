@@ -414,6 +414,10 @@ void APS5_VABI FreeCertificate_nid_no_patch(LibreSsl3X509* certificate) {
     FreeCertificate(reinterpret_cast<CertificateObject*>(certificate));
 }
 
+void X509_PUBKEY_free_nid_no_patch(LibreSsl3X509Pubkey* pubkey) {
+    FreePubkey(pubkey);
+}
+
 namespace {
 
 LibreSsl3Stack* NewStack() {

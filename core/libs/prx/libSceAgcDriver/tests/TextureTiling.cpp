@@ -1157,6 +1157,30 @@ void RunTextureTilingTests() {
         fromZero.baseArray = 0;
         Require(ViewedArrayWindow(fromZero, false).baseAddress == array.baseAddress && ViewedArrayWindow(fromZero, false).depthOrLastArray == 1536, "a view from slice 0 keeps its descriptor");
 
+        GuestTextureResource levels{};
+        levels.baseAddress = 0x40000000ull;
+        levels.width = 16u;
+        levels.height = 16u;
+        levels.depthOrLastArray = 2u;
+        levels.baseArray = 1u;
+        levels.mipCount = 3u;
+        levels.lastLevel = 2u;
+        levels.tileMode = TextureTileMode::kGcnThin1D;
+        levels.dimension = TextureDimension::k2DArray;
+        levels.format = 20u;
+        levels.gcnPitch = 16u;
+        Require(DescribeSurface(levels).levelMajor && ViewedArrayWindow(levels, false).baseAddress == levels.baseAddress && ViewedArrayWindow(levels, false).baseArray == 1u && ViewedArrayWindow(levels, false).depthOrLastArray == 2u, "a view past slice 0 of a PS4 array stored level by level keeps its descriptor");
+        levels.mipCount = 1u;
+        levels.lastLevel = 0u;
+        Require(!DescribeSurface(levels).levelMajor && ViewedArrayWindow(levels, false).baseAddress == levels.baseAddress + DescribeSurface(levels).layerBytes && ViewedArrayWindow(levels, false).depthOrLastArray == 1u, "a view past slice 0 of a single-level PS4 array starts at its slice");
+        auto banked = levels;
+        banked.tileMode = TextureTileMode::kGcnThin2D;
+        banked.width = GcnTiling(banked.tileMode, 4u).blockWidth * 4u;
+        banked.height = GcnTiling(banked.tileMode, 4u).blockHeight * 4u;
+        banked.gcnPitch = banked.width;
+        banked.depthOrLastArray = 5u;
+        Require(!DescribeSurface(banked).levelMajor && GcnLayerBankXor(GcnTiling(banked.tileMode, 4u), 1u) != 0u && ViewedArrayWindow(banked, false).baseAddress == banked.baseAddress && ViewedArrayWindow(banked, false).baseArray == 1u && ViewedArrayWindow(banked, false).depthOrLastArray == 5u, "a view past slice 0 of a PS4 macro-tiled array, whose slices take their bank XOR from their index, keeps its descriptor");
+
         auto compressed = array;
         compressed.dccAddress = 0x20000000ull;
         Require(ViewedArrayWindow(compressed, false).baseAddress == array.baseAddress, "a view with DCC metadata keeps its descriptor");
