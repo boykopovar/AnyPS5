@@ -451,10 +451,13 @@ int APS5_VABI sceVideoOutSetWindowModeMargins(int handle, int top, int bottom) t
     LibcAwaitExit_nid_postfix();
 }
 
-int APS5_VABI sceVideoOutLatencyControlWaitBeforeInput(int handle) try {
+int APS5_VABI sceVideoOutLatencyControlWaitBeforeInput(int handle, const void* input) try {
     if (!VideoOutDriver::Get().IsOpen(handle)) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
     }
+    if (input == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    std::uint8_t probe = 0;
+    if (!GuestCopyIn_nid_no_patch(&probe, input, sizeof(probe))) GuestFault_nid_no_patch(__func__);
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
