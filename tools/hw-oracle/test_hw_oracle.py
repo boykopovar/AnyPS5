@@ -135,6 +135,31 @@ class InputRowsTests(unittest.TestCase):
                     assemble.assert_not_called()
                     oracle.assert_not_called()
 
+    def test_cli_decode_errors_name_the_body_or_rows_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            body, rows = Path(directory) / "body.s", Path(directory) / "rows.txt"
+            argv = ["hw_oracle.py", str(body), str(rows)]
+            argv += [part for name, value in MODES.items()
+                     for part in ["--" + name.replace("_", "-"), str(value)]]
+            cases = (("body", body, {body.name: b"\xff", rows.name: b"1 2 3 4\n"}),
+                     ("rows", rows, {body.name: b"s_nop 0\n", rows.name: b"\xff"}))
+            for label, path, files in cases:
+                with self.subTest(label=label):
+                    for name, contents in files.items():
+                        (Path(directory) / name).write_bytes(contents)
+                    with patch("sys.argv", argv), patch.object(hw_oracle, "assemble") as assemble, \
+                            patch.object(hw_oracle, "oracle") as oracle, \
+                            contextlib.redirect_stdout(io.StringIO()), \
+                            contextlib.redirect_stderr(io.StringIO()) as errors, \
+                            self.assertRaises(SystemExit) as exited:
+                        hw_oracle.main()
+                    self.assertEqual(exited.exception.code, 2)
+                    self.assertIn(str(path), errors.getvalue())
+                    self.assertIn(f"{label} file", errors.getvalue())
+                    self.assertIn("can't decode", errors.getvalue())
+                    assemble.assert_not_called()
+                    oracle.assert_not_called()
+
     def test_cli_accepts_utf8_bom_in_body_and_rows(self):
         with tempfile.TemporaryDirectory() as directory:
             body, rows = (Path(directory) / name for name in ("body.s", "rows.txt"))

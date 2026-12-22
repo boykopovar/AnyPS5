@@ -288,12 +288,19 @@ def main():
     if args.lds not in range(MAX_LDS + 1):
         parser.error(f"lds must be an integer from 0 to {MAX_LDS}")
     try:
+        try:
+            rows_text = args.rows.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError as error:
+            raise ValueError(f"{args.rows}: rows file: {error}") from error
         rows = validated_rows(tuple(parse_word(v) for v in line.split())
-                              for line in args.rows.read_text(encoding="utf-8-sig").splitlines() if line.strip())
+                              for line in rows_text.splitlines() if line.strip())
         if not rows:
             parser.error("rows file must contain at least one input row")
         extra = args.extra.read_bytes() if args.extra else b""
-        body = args.body.read_text(encoding="utf-8-sig")
+        try:
+            body = args.body.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError as error:
+            raise ValueError(f"{args.body}: body file: {error}") from error
     except (OSError, ValueError) as error:
         parser.error(str(error))
     modes = {name: getattr(args, name) for name in ("ieee", "denorm32", "denorm16", "dx10_clamp", "round32", "round16", "fp16_overflow")}
