@@ -254,6 +254,23 @@ void AliasNames() {
     Require(liveAllocations == 0);
 }
 
+void ParentContextSuites() {
+    LibreSslCtx* context = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+    Require(context != nullptr);
+    auto* const parent = reinterpret_cast<LibreSsl3SslCtx*>(context);
+    const std::size_t before = liveAllocations;
+    for (const auto& [name, id] : Suites) {
+        static_cast<void>(id);
+        Require(SSL_CTX_set_ciphersuites_nid_postfix(parent, name) == 1);
+    }
+    Require(SSL_CTX_set_ciphersuites_nid_postfix(parent, "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384") == 1);
+    Require(SSL_CTX_set_ciphersuites_nid_postfix(parent, "junk") == 0);
+    Require(ERR_get_error_nid_postfix() == 0x14fff0b9u);
+    RequireNoError();
+    Require(liveAllocations == before);
+    SSL_CTX_free_nid_postfix(context);
+}
+
 void NullArguments() {
     MappedContext context;
     Require(SSL_CTX_set_ciphersuites_nid_postfix(nullptr, "TLS_AES_128_GCM_SHA256") == 0);
@@ -450,6 +467,7 @@ int main() {
     UnmatchedLists();
     EmptyList();
     AliasNames();
+    ParentContextSuites();
     NullArguments();
     ReallocationFailure();
     LongList();

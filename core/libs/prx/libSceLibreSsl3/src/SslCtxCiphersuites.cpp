@@ -103,7 +103,6 @@ extern "C" int APS5_VABI SSL_CTX_set_ciphersuites_nid_postfix(LibreSsl3SslCtx* c
     if (!ReadGuestText(ciphersuites, guestText, __func__)) return NoMatch(nullptr);
     auto* const stack = sk_new_nid_postfix(nullptr);
     if (!stack) return NoMatch(nullptr);
-    bool selected = false;
     if (!guestText.empty()) {
         std::string_view remaining(guestText);
         for (;;) {
@@ -111,7 +110,6 @@ extern "C" int APS5_VABI SSL_CTX_set_ciphersuites_nid_postfix(LibreSsl3SslCtx* c
             const std::uint64_t* const id = FindCipherSuite(remaining.substr(0, separator));
             if (!id) return NoMatch(stack);
             if (*id != Unsupported && !sk_push_nid_postfix(stack, CipherIdPointer(*id))) return NoMatch(stack);
-            selected = selected || *id != Unsupported;
             if (separator == std::string_view::npos) break;
             remaining.remove_prefix(separator + 1);
         }
@@ -127,7 +125,6 @@ extern "C" int APS5_VABI SSL_CTX_set_ciphersuites_nid_postfix(LibreSsl3SslCtx* c
     }
     if (parent) {
         sk_free_nid_postfix(stack);
-        if (selected) NotImplemented_nid_no_patch("SSL_CTX_set_ciphersuites with TLS 1.3 suites on a libSceLibreSsl context");
         return 1;
     }
     WriteCipherList(context, stack, __func__);
