@@ -2579,6 +2579,50 @@ std::vector<ImportPiece> importPieces(const Context& context, HostImports& state
     return pieces;
 }
 
+#ifdef _WIN32
+bool SplitsMixedImports() {
+    static const bool splits = std::getenv("APS5_NO_MIXED_IMPORT_SPLIT") == nullptr;
+    return splits;
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> importKinds(const GuestAllocations::Range& range, std::uint64_t alignment) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> kinds;
+    bool mapped = false;
+    void* view = nullptr;
+    const auto end = range.address + range.bytes;
+    for (auto cursor = range.address; cursor < end;) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0 || info.State != MEM_COMMIT) return {};
+        const auto next = std::min(end, reinterpret_cast<std::uint64_t>(info.BaseAddress) + info.RegionSize);
+        const bool shared = info.Type == MEM_MAPPED;
+        if (!kinds.empty() && shared == mapped && (!shared || info.AllocationBase == view)) {
+            kinds.back().second = next;
+        } else {
+            if (cursor % alignment != 0) return {};
+            kinds.emplace_back(cursor, next);
+        }
+        mapped = shared;
+        view = info.AllocationBase;
+        cursor = next;
+    }
+    return kinds;
+}
+
+std::vector<ImportPiece> mixedImportPieces(const Context& context, HostImports& state, const std::shared_ptr<const GuestAllocations::Range>& range, const GuestAllocations::Lease& lease) {
+    const auto alignment = context.hostImportAlignment;
+    if (!SplitsMixedImports() || alignment == 0 || range->address % alignment != 0 || range->bytes % alignment != 0) return {};
+    const auto kinds = importKinds(*range, alignment);
+    if (kinds.size() < 2) return {};
+    std::vector<ImportPiece> pieces;
+    for (const auto& [begin, end] : kinds) {
+        const auto* entry = importRunAt(context, state, ImportRun{begin, end - begin, {range}}, false, begin, lease, end, false, ImportRequester::Build);
+        if (entry == nullptr || entry->base > begin || entry->base + entry->bytes < end) return {};
+        pieces.push_back({begin, end, entry});
+    }
+    return pieces;
+}
+#endif
+
 std::vector<ImportPiece> budgetedImportPieces(const Context& context, HostImports& state, const GuestAllocations::Range& range, const GuestAllocations::Lease& lease) {
     const auto window = rangeImportWindow.load(std::memory_order_relaxed);
     const auto alignment = context.hostImportAlignment;
@@ -6393,6 +6437,9 @@ void GuestBufferMemory::AcquireRegistered() {
                     coveredBegin = entry->base;
                     coveredEnd = entry->base + entry->bytes;
                 }
+#ifdef _WIN32
+                if (entry == nullptr && !overBudget) pieces = mixedImportPieces(context, state, range, lease);
+#endif
             }
             if (importable && mirrorsEnabled() && entry == nullptr && pieces.empty()) {
                 auto& state = Imports();
