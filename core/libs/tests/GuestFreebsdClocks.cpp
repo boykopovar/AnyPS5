@@ -472,6 +472,9 @@ static void TimezoneReportsTheStandardOffsetAndDaylightAmount() {
     RequireTimezone("BRT+3", -180, 0);
     RequireTimezone("EST5EDT", -300, 60);
     RequireTimezone("CET-1CEST", 60, 60);
+#ifndef _WIN32
+    RequireTimezone("Europe/Dublin", 60, -60);
+#endif
     Require(sceKernelGettimezone(nullptr) == SCE_OK);
     SetTimeZone("UTC0");
 }
@@ -484,6 +487,16 @@ static void CalendarConversionsFollowTheHostZone() {
     RequireZone("BRT+3", summer, -10800, 0, 0);
     RequireZone("EST5EDT", winter, -18000, 3600, 0);
     RequireZone("EST5EDT", summer, -18000, 3600, 3600);
+#ifndef _WIN32
+    RequireZone("Europe/Dublin", winter, 3600, -3600, -3600);
+    RequireZone("Europe/Dublin", summer, 3600, -3600, 0);
+    constexpr std::int64_t dublinSummer1940 = -931003200;
+    constexpr std::int64_t casablancaRamadan2025 = 1742040000;
+    RequireZone("Europe/Dublin", dublinSummer1940, 0, 3600, 3600);
+    RequireZone("Africa/Casablanca", casablancaRamadan2025, 3600, -3600, -3600);
+    RequireZone("Australia/Lord_Howe", winter, 37800, 1800, 1800);
+    RequireZone("Australia/Lord_Howe", summer, 37800, 1800, 0);
+#endif
     constexpr std::int64_t cycle = 146097LL * 86400LL;
     for (const std::int64_t cycles : {700000000LL, -700000000LL}) {
         RequireZone("IST-5:30", winter + cycles * cycle, 19800, 0, 0);
