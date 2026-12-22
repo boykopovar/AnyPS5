@@ -38,6 +38,9 @@ constexpr std::size_t BlockBytes = 65536u;
 constexpr std::size_t Blocks = 8u;
 constexpr std::size_t StoredBlock = 2u;
 constexpr std::size_t GuestBytes = Blocks * BlockBytes;
+constexpr std::size_t PageBytes = 4096u;
+constexpr std::size_t StoredPage = StoredBlock * BlockBytes / PageBytes;
+static_assert(ActiveLanes * RecordDwords * 4u <= PageBytes);
 
 alignas(256) constexpr std::array<std::uint32_t, 13> Code{
     0x8801ff01u, 0x00010000u, 0xbe8203c1u, 0xbe8303ffu, 0x30005004u, 0x7da80004u, 0x160200b4u, 0x380400ffu, Marker, 0xe0701000u, 0x80000201u, 0xbf810000u, 0xbf810000u,
@@ -86,9 +89,6 @@ private:
 
 void Run(AgcDriver::VulkanDevice& device, const Pages& pages, std::uint32_t waveSize) {
     const auto name = "buffer whole window store wave" + std::to_string(waveSize) + ": ";
-    std::memset(pages.Block(0), 0, GuestBytes);
-    const auto before = GuestMemory::CollectWrites(pages.Address(0), GuestBytes);
-    Require(before != 0 && GuestMemory::UnchangedSince(pages.Address(0), GuestBytes, before), name + "the guest pages are not tracked");
     const auto address = pages.Address(StoredBlock);
     const std::vector<std::uint32_t> userData{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u) & 0xffffu, 0u, 0u, ActiveLanes};
     const std::span<const std::uint32_t> code(Code);
@@ -101,11 +101,19 @@ void Run(AgcDriver::VulkanDevice& device, const Pages& pages, std::uint32_t wave
         {0, 0, 0, 128}
     };
     request.useCache = false;
-    device.Dispatch(ShaderRecompiler::Recompile(request), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
-    device.WaitIdle();
-    for (std::size_t block = 0; block < Blocks; ++block) {
-        const bool unchanged = GuestMemory::UnchangedSince(pages.Address(block), BlockBytes, before);
-        Require(unchanged == (block != StoredBlock), name + "block " + std::to_string(block) + (unchanged ? " holds the stores and is not marked written" : " holds no store and is marked written"));
+    const auto result = ShaderRecompiler::Recompile(request);
+    const auto dispatch = [&] {
+        device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device.WaitIdle();
+    };
+    dispatch();
+    std::memset(pages.Block(0), 0, GuestBytes);
+    const auto before = GuestMemory::CollectWrites(pages.Address(0), GuestBytes);
+    Require(before != 0 && GuestMemory::UnchangedSince(pages.Address(0), GuestBytes, before), name + "the guest pages are not tracked");
+    dispatch();
+    for (std::size_t page = 0; page < GuestBytes / PageBytes; ++page) {
+        const bool unchanged = GuestMemory::UnchangedSince(pages.Address(0) + page * PageBytes, PageBytes, before);
+        Require(unchanged == (page != StoredPage), name + "page " + std::to_string(page) + (unchanged ? " holds the stores and is not marked written" : " holds no store and is marked written"));
     }
     const std::span<const std::uint32_t> dwords(reinterpret_cast<const std::uint32_t*>(pages.Block(0)), GuestBytes / 4u);
     constexpr std::size_t first = StoredBlock * BlockBytes / 4u;
