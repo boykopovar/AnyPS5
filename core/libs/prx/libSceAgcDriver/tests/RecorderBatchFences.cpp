@@ -1180,6 +1180,35 @@ void FlushOfRangeAlsoInTheOpenBatchTakesTheMutex(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
+void FlushOfRangeNotedInBulkTakesTheMutex(Mode mode) {
+    for (const int target : {18, 22}) {
+        Begin(mode);
+        auto recorder = MakeActive(mode);
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            Batch(*recorder, 18);
+        }
+        CompleteAll();
+        Flush flush;
+        {
+            std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+            const std::array<std::pair<std::uint64_t, std::uint64_t>, 4> ranges{{
+                {Address(20), Address(20) + Length},
+                {Address(18), Address(18) + Length},
+                {Address(24), Address(24) + Length},
+                {Address(22), Address(22) + Length},
+            }};
+            recorder->NotePendingWrites(ranges);
+            flush = FlushOnThread(target);
+            Expect(mode, !Returns(flush, std::chrono::milliseconds(200)), "a flush over a range noted in bulk in the open batch returned while another thread held the GPU mutex (range " + Count(static_cast<std::uint64_t>(target)) + ")");
+        }
+        Expect(mode, DriveUntilReturned(flush), "the flush did not return after the GPU mutex was released");
+        Expect(mode, recorder->Submissions() == 2, "the flush did not submit the open batch");
+        Retire(recorder);
+        ExpectNoLeaks(mode);
+    }
+}
+
 void FlushWaitsForTheNewestBatchWritingTheRange(Mode mode) {
     Begin(mode);
     auto recorder = MakeActive(mode);
@@ -1362,6 +1391,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
             FlushOfBatchGivenCompletionsAfterSubmitTakesTheMutex(mode);
             FlushOfGpuStoredLabelTakesTheMutex(mode);
             FlushOfRangeAlsoInTheOpenBatchTakesTheMutex(mode);
+            FlushOfRangeNotedInBulkTakesTheMutex(mode);
             FlushWaitsForTheNewestBatchWritingTheRange(mode);
             FlushOfLateLabelOverAnEarlierBatchTakesTheMutex(mode);
             FlushWaitCountsAsAHookWait(mode);

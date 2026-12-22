@@ -1191,11 +1191,12 @@ private:
     void publishSettleState() const;
     void publishSubmitted(const Batch& batch) const;
     void noteOpenWrite(std::uint64_t address, std::uint64_t end) const;
+    void noteOpenWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
     static void markCpuWork(Batch& batch);
     // Appends one range to the open batch; returns whether the snapshot must be rebuilt for it.
     // `ownLabel`: the range is a label's own store (NoteLabel, AfterCompletions), which does not
     // overwrite the table entries it covers; any other range flags them (table mutex, briefly).
-    bool noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel = false, int value = -1, std::int64_t word = -1);
+    bool noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel = false, int value = -1, std::int64_t word = -1, bool openNote = true);
     void notePendingRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, int value);
     std::uint64_t newestNote(std::uint64_t address, std::size_t bytes, bool reach) const;
     // Appends one range to `batch` (open or in flight) and publishes the snapshot if needed.

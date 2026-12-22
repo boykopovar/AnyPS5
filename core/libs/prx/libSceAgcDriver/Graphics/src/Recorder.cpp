@@ -4920,7 +4920,7 @@ void Recorder::OnWriteComplete(std::uint64_t address, std::size_t bytes, std::fu
     writeBackCompletions.fetch_add(1, std::memory_order_acq_rel);
 }
 
-bool Recorder::noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel, int value, std::int64_t word) {
+bool Recorder::noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel, int value, std::int64_t word, bool openNote) {
     CaptureTrace::Log("buffer-write batch=%llu address=%llx bytes=%zu label=%d", static_cast<unsigned long long>(submissions + 1), static_cast<unsigned long long>(address), bytes, ownLabel);
     if (bytes == 0) return false;
     GuestMemory::ForgetKnownZero(address, bytes);
@@ -4935,7 +4935,7 @@ bool Recorder::noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel
     if (!ownLabel) markOverwritten(address, end);
     // A poller waiting on this range learns that the open batch may now hold its producer.
     if (activeRecorder == this) writeGeneration.fetch_add(1, std::memory_order_release);
-    noteOpenWrite(address, end);
+    if (openNote) noteOpenWrite(address, end);
     // Consecutive dispatches write the same output buffers: a range the snapshot already contains
     // leaves the published union unchanged, so the O(N log N) rebuild is skipped.
     if (SnapshotCovers(address, end)) {
@@ -5020,8 +5020,9 @@ void Recorder::NotePendingReach(std::span<const std::pair<std::uint64_t, std::ui
 void Recorder::notePendingRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, int value) {
     bool publish = false;
     for (const auto& [begin, end] : ranges) {
-        if (end > begin && noteWrite(begin, static_cast<std::size_t>(end - begin), false, value)) publish = true;
+        if (end > begin && noteWrite(begin, static_cast<std::size_t>(end - begin), false, value, -1, false)) publish = true;
     }
+    noteOpenWrites(ranges);
     if (!publish) return;
     publishPendingWrites(ranges);
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -5198,6 +5199,22 @@ void Recorder::noteOpenWrite(std::uint64_t address, std::uint64_t end) const {
         merged->insert(merged->end(), last, previous->end());
     }
     openPendingWrites.store(std::move(merged), std::memory_order_release);
+}
+
+void Recorder::noteOpenWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
+    if (activeRecorder != this || !UnlockedSettleEnabled()) return;
+    const auto previous = openPendingWrites.load(std::memory_order_acquire);
+    WriteRanges added;
+    for (const auto& [begin, end] : ranges) {
+        if (end > begin && !SnapshotCovers(previous.get(), begin, end)) added.emplace_back(begin, end);
+    }
+    if (added.empty()) return;
+    if (added.size() == 1) {
+        noteOpenWrite(added.front().first, added.front().second);
+        return;
+    }
+    if (previous != nullptr) added.insert(added.end(), previous->begin(), previous->end());
+    openPendingWrites.store(MergedRanges(std::move(added)), std::memory_order_release);
 }
 
 bool Recorder::overlaps(const Batch& batch, std::uint64_t address, std::uint64_t end) {
