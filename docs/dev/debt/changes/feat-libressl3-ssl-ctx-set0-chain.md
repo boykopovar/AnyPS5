@@ -2,6 +2,6 @@
 
 ## add Functional
 
-- [SSL_CTX_set0_chain](../../../core/libs/prx/libSceLibreSsl3/src/SslCtxSet0Chain.cpp) (libSceLibreSsl3) - stores the chain pointer in the context's `extraCerts` field and returns 1; a null context returns 0. Stack ownership is not implemented: the previous chain is not freed, and nothing frees the stored chain when the context is freed, so a caller-supplied chain stays with the caller. Console behaviour is unverified. Closes when: ownership and the console behaviour are checked.
+- [SSL_CTX_set0_chain](../../../core/libs/prx/libSceLibreSsl3/src/SslCtxSet0Chain.cpp) (libSceLibreSsl3) - replaces the context's `extraCerts` stack through the existing clear-chain path, releasing the previous stack and its certificate references, then stores the caller's chain pointer and returns 1; a null context returns 0. Releasing a stored chain during `SSL_CTX_free` still reports the existing missing-object-teardown path for a non-empty chain, and console behaviour is unverified. Closes when: context-free handling and the console behaviour are checked.
 
 ## remove `UHkYqkyfwOs`
