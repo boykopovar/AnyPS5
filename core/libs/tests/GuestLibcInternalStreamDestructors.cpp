@@ -233,6 +233,19 @@ void CheckStream(const Exports& exports) {
         Require(ThrowsGuestFault([&] { destructor(&broken.stream.ios); }, item.function), "a virtual base without a vtable faults under the thunk's own name");
         Require(ThrowsGuestFault([&] { destructor(&unreadableVtable.stream.ios); }, item.function), "a virtual base whose vtable cannot be read faults under the thunk's own name");
     }
+
+    // A thunk that adjusts a valid virtual base to a stream whose primary vtable is not usable: the
+    // failure is in the inner destructor, so the fault names that destructor, not the thunk.
+    Guarded<TStream> innerNullVtable;
+    Prepare(innerNullVtable.stream, primary, secondary);
+    innerNullVtable.stream.vtable = nullptr;
+    Guarded<TStream> innerUnreadableVtable;
+    Prepare(innerUnreadableVtable.stream, primary, secondary);
+    innerUnreadableVtable.stream.vtable = reinterpret_cast<const void*>(std::uintptr_t{0x28});
+    Require(ThrowsGuestFault([&] { exports.completeThunk(&innerNullVtable.stream.ios); }, exports.completeName), "an inner complete destructor fault after a thunk adjustment reports the complete destructor's name");
+    Require(ThrowsGuestFault([&] { exports.deletingThunk(&innerNullVtable.stream.ios); }, exports.deletingName), "an inner deleting destructor fault after a thunk adjustment reports the deleting destructor's name");
+    Require(ThrowsGuestFault([&] { exports.completeThunk(&innerUnreadableVtable.stream.ios); }, exports.completeName), "an inner complete destructor unreadable-vtable fault reports the complete destructor's name");
+    Require(ThrowsGuestFault([&] { exports.deletingThunk(&innerUnreadableVtable.stream.ios); }, exports.deletingName), "an inner deleting destructor unreadable-vtable fault reports the deleting destructor's name");
     Require(releases == 0, "a rejected stream is not freed");
     Require(broken.stream.ios.base.locale == &_ZSt21_sceLibcClassicLocale_nid_postfix && unreadableVtable.stream.ios.base.locale == &_ZSt21_sceLibcClassicLocale_nid_postfix,
         "a rejected stream is left alone");
