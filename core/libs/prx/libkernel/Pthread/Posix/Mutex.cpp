@@ -55,7 +55,7 @@ struct ErrnoGuard {
 };
 
 void _initializeStatic(PthreadMutex* mutex, const char* funcName) {
-    if (!mutex) throw std::runtime_error(std::string(funcName) + ": null mutex");
+    if (!mutex) GuestFault_nid_no_patch(funcName);
     std::atomic_ref<PthreadMutex> slot(*mutex);
     PthreadMutex current = slot.load(std::memory_order_acquire);
     if (!_isStaticInitializer(current)) return;
@@ -70,7 +70,7 @@ void _initializeStatic(PthreadMutex* mutex, const char* funcName) {
 extern "C" {
 
 int APS5_VABI pthread_mutex_destroy_nid_postfix(PthreadMutex* mutex) {
-    if (!mutex) throw std::runtime_error("pthread_mutex_destroy: null mutex");
+    if (!mutex) GuestFault_nid_no_patch(__func__);
     PthreadMutex current = nullptr;
     if (!GuestCopyIn_nid_no_patch(&current, mutex, sizeof(current))) return PosixThread::GUEST_EFAULT;
     if (_isStaticInitializer(current)) {
@@ -118,7 +118,7 @@ int APS5_VABI pthread_mutex_trylock_nid_postfix(PthreadMutex* mutex) {
 }
 
 int APS5_VABI pthread_mutex_unlock_nid_postfix(PthreadMutex* mutex) {
-    if (!mutex) throw std::runtime_error("pthread_mutex_unlock: null mutex");
+    if (!mutex) GuestFault_nid_no_patch(__func__);
     PthreadMutex probe = nullptr;
     if (!MutexOperations::ProbeSlot(mutex, &probe)) return PosixThread::GUEST_EFAULT;
     if (_isStaticInitializer(probe)) {
