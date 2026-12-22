@@ -33,6 +33,7 @@ class CliPathTests(unittest.TestCase):
 
 
 class ClosedPipeTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform in ("win32", "linux"), "the reference adapter runs only on Windows and Linux")
     def test_closed_output_pipe_keeps_the_real_error_without_a_pipe_error(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
