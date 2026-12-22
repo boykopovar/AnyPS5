@@ -8141,14 +8141,16 @@ void limitDescriptorRunTests() {
         }
         Require(mock.live == 0, "a PS4 title's V# of the range limit whose base is not host readable leaked Vulkan objects");
     }
-    {
+    for (const std::uint32_t type : {0u, 3u}) {
         ShaderRecompiler::SetGcnGuestShaders(true);
         struct Restore {
             ~Restore() { ShaderRecompiler::SetGcnGuestShaders(false); }
         } restore;
         ShaderRecompiler::RecompileResult vertex;
         ShaderRecompiler::RecompileResult fragment;
-        auto readOnlyRun = makeBinding(Role::GuestBuffers, 0, 1, vsharp(base, limit));
+        auto words = vsharp(base, limit);
+        words[3] |= type << 30u;
+        auto readOnlyRun = makeBinding(Role::GuestBuffers, 0, 1, words);
         readOnlyRun.bufferWritten = {false};
         vertex.bindings.push_back(readOnlyRun);
         mock = MockVulkan{};
@@ -8169,7 +8171,7 @@ void limitDescriptorRunTests() {
             } catch (const std::exception&) {
                 accepted = false;
             }
-            Require(accepted, "a cached build's alias check refused a render target past the run its PS4 V# of the range limit is bound to");
+            Require(accepted, std::string("a cached build's alias check refused a render target past the run its ") + (type == 3u ? "indexed " : "") + "PS4 V# of the range limit is bound to");
             auto inRun = color;
             inRun.address = reinterpret_cast<std::uint64_t>(second);
             inRun.bytes = 4096;
