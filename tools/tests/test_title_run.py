@@ -925,6 +925,26 @@ class PreparationTests(unittest.TestCase):
                 self.assertIn(message, errors.getvalue())
                 self.assertFalse((self.root / "out").exists())
 
+    def test_compare_reports_decode_errors_with_the_file_path(self):
+        import contextlib
+        import io
+        cases = (
+            ("bad.json", b"{x}", "Expecting property name enclosed in double quotes"),
+            ("badbytes.json", b"\xff\xfe\x00", "can't decode"),
+        )
+        for name, contents, message in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / name
+                path.write_bytes(contents)
+                errors = io.StringIO()
+                with unittest.mock.patch.object(title_run, "discover", return_value={}) as discover, \
+                        contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+                    title_run.main(["--games", directory, "--compare", str(path)])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn(str(path), errors.getvalue())
+                self.assertIn(message, errors.getvalue())
+                discover.assert_not_called()
+
     def test_smoke_runs_the_marked_titles(self):
         for title_id in ("PPSA00001", "PPSA00002", "PPSA00003"):
             package(self.root / "games" / title_id, title_id)

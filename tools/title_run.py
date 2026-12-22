@@ -1782,7 +1782,10 @@ def run_cli(argv, capture_resources):
     if args.json and not args.compare:
         parser.error("--json needs --compare")
     try:
-        previous = load_json(args.compare.read_text(encoding="utf-8-sig"), args.compare) if args.compare else None
+        try:
+            previous = load_json(args.compare.read_text(encoding="utf-8-sig"), args.compare) if args.compare else None
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ValueError(f"{args.compare}: {error}") from error
         if isinstance(previous, dict) and previous.get("format") == "anyps5-performance-capture/1":
             parser.error(f"--compare requires a smoke-run summary, got a performance capture summary: {args.compare}")
         if args.compare:
