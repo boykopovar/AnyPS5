@@ -20,7 +20,14 @@ Use a separate build directory for the full build.
 
 ## Fuzzing
 
-`ANYPS5_BUILD_FUZZERS` builds `relinker_conversion_fuzzer`, a libFuzzer target that runs the whole conversion on its input, as the web converter does. It requires `ANYPS5_RELINKER_ONLY`, Clang on Linux and the compiler-rt sanitizer runtimes (`libclang-rt-18-dev` on Ubuntu 24.04). Every target is built with AddressSanitizer and UndefinedBehaviorSanitizer, without `-fsanitize=function`: that check reads a signature before the target of every indirect call and faults on the generated code the codegen tests call. The first input byte selects the target system (modulo 3: Linux, Windows, macOS), bit 2 `--to-intel` and the byte shifted right by 3, modulo 3, the `unused-filter` level; the remaining bytes are the executable. A conversion that throws a `std::exception` is a rejected input; a sanitizer report, an abort or a timeout is a finding.
+`ANYPS5_BUILD_FUZZERS` builds the relinker's libFuzzer targets. It requires `ANYPS5_RELINKER_ONLY`, Clang on Linux and the compiler-rt sanitizer runtimes (`libclang-rt-18-dev` on Ubuntu 24.04). Every target is built with AddressSanitizer and UndefinedBehaviorSanitizer, without `-fsanitize=function`: that check reads a signature before the target of every indirect call and faults on the generated code the codegen tests call. A `std::exception` is a rejected input; a sanitizer report, an abort or a timeout is a finding.
+
+| Target | Input | Seeds |
+| --- | --- | --- |
+| `relinker_conversion_fuzzer` | An executable, converted as the web converter does. The first byte selects the target system (modulo 3: Linux, Windows, macOS), bit 2 `--to-intel` and the byte shifted right by 3, modulo 3, the `unused-filter` level. | `--fuzzer conversion`, the default |
+| `relinker_guest_module_fuzzer` | A guest module, converted next to a fixed executable. The first byte selects the target system and `--to-intel` as above, bit 3 `--function-symbol-roots` and bit 4 `--trap-sdk-syscall-stubs`. | `--fuzzer guest-module` |
+| `relinker_self_reader_fuzzer` | A SELF container, without a selector byte. It aborts when the measured and the unwrapped size differ, or when the unwrapped ELF has a loadable segment that cannot be read or is not congruent to its alignment. | `--fuzzer self-reader` |
+| `relinker_elf_reader_fuzzer` | An ELF file, without a selector byte, read through its headers, segments, dynamic tags and address translation. | `relinker_fuzz_seeds <directory>`, built with it |
 
 ```sh
 cmake -S . -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DANYPS5_RELINKER_ONLY=ON -DANYPS5_BUILD_FUZZERS=ON -DBUILD_TESTING=ON -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
@@ -29,7 +36,7 @@ python3 tools/relinker_fuzz_seeds.py build-fuzz/fuzz-corpus
 build-fuzz/tests/relinker_conversion_fuzzer build-fuzz/fuzz-corpus -fork=2 -max_total_time=1200 -timeout=20
 ```
 
-`relinker_fuzz_seeds.py` writes the executables built by the relinker's Python tests as seeds, one per target system. With `BUILD_TESTING=ON`, CTest runs 20000 inputs from an empty corpus as `relinker_conversion_fuzzer`. Findings are written to the working directory as `crash-*`, `timeout-*` or `oom-*`; reproduce one with `build-fuzz/tests/relinker_conversion_fuzzer <file>`.
+`relinker_fuzz_seeds.py` writes the executables and guest modules built by the relinker's Python tests as seeds: one per target system and one with `--to-intel`, or one per selector configuration with `--all-configurations`. SELF seeds wrap each of them in both container formats. With `BUILD_TESTING=ON`, CTest runs each target for 5000 to 20000 inputs, `relinker_conversion_fuzzer` from an empty corpus and the others from their seeds. Findings are written to the working directory as `crash-*`, `timeout-*` or `oom-*`; reproduce one by passing it to its target, such as `build-fuzz/tests/relinker_conversion_fuzzer <file>`.
 
 `tools/relinker_seed_manifest.py <corpus>` describes each file of a flat fuzz corpus as one JSON object: its name, its size, the SHA-256 of its content and its first byte, which selects the target system.
 The JSON has a `seeds` array in filename order. An empty seed has a null `selector`. The corpus must be a flat directory
