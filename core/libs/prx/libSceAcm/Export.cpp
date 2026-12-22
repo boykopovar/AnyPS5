@@ -107,7 +107,7 @@ public:
     const T& operator[](std::size_t index) const { return data_[index]; }
 
 private:
-    std::array<T, InlineCount> inline_;
+    std::array<T, InlineCount> inline_{};
     std::vector<T> heap_;
     T* data_;
 };
@@ -1328,25 +1328,21 @@ int APS5_VABI sceAcmBatchJobNotification(AcmBatchInfo* batch, std::uint32_t valu
     if (value == 0 || !batch || !notification) return SCE_ACM_ERROR_BAD_POINTER;
     if (reinterpret_cast<std::uintptr_t>(notification) & 0x7f) return SCE_ACM_ERROR_ALIGNMENT;
     AcmBatchInfo localBatch{};
-    const bool copiedIn = GuestCopyIn_nid_no_patch(&localBatch, batch, sizeof(localBatch));
-    if (!copiedIn) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!GuestCopyIn_nid_no_patch(&localBatch, batch, sizeof(localBatch))) GuestFault_nid_no_patch(__func__);
     const std::uint64_t offset = localBatch.offset;
     if (offset > localBatch.buffer_size || localBatch.buffer_size - offset < 0x10) return SCE_ACM_ERROR_BATCH_FULL;
-    const bool batchWritable = GuestCopyOut_nid_no_patch(&batch->offset, &localBatch.offset, sizeof(localBatch.offset));
-    if (!batchWritable) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!GuestCopyOut_nid_no_patch(&batch->offset, &localBatch.offset, sizeof(localBatch.offset))) GuestFault_nid_no_patch(__func__);
     std::byte existingWords[0x10]{};
-    const bool bufWritable = GuestCopyIn_nid_no_patch(existingWords, static_cast<const std::byte*>(localBatch.buffer) + offset, sizeof(existingWords)) &&
-        GuestCopyOut_nid_no_patch(static_cast<std::byte*>(localBatch.buffer) + offset, existingWords, sizeof(existingWords));
-    if (!bufWritable) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!GuestCopyIn_nid_no_patch(existingWords, static_cast<const std::byte*>(localBatch.buffer) + offset, sizeof(existingWords)) ||
+        !GuestCopyOut_nid_no_patch(static_cast<std::byte*>(localBatch.buffer) + offset, existingWords, sizeof(existingWords))) {
+        GuestFault_nid_no_patch(__func__);
+    }
     const std::byte zeroNotification[0x80]{};
-    const bool copiedNotif = GuestCopyOut_nid_no_patch(notification, zeroNotification, sizeof(zeroNotification));
-    if (!copiedNotif) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!GuestCopyOut_nid_no_patch(notification, zeroNotification, sizeof(zeroNotification))) GuestFault_nid_no_patch(__func__);
     const std::uint64_t words[2] = {0xeu | (static_cast<std::uint64_t>(static_cast<std::uint8_t>(value)) << 24), reinterpret_cast<std::uintptr_t>(notification)};
-    const bool copiedBuf = GuestCopyOut_nid_no_patch(static_cast<std::byte*>(localBatch.buffer) + offset, words, sizeof(words));
-    if (!copiedBuf) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!GuestCopyOut_nid_no_patch(static_cast<std::byte*>(localBatch.buffer) + offset, words, sizeof(words))) GuestFault_nid_no_patch(__func__);
     const std::uint64_t end = offset + sizeof(words);
-    const bool copiedBack = GuestCopyOut_nid_no_patch(&batch->offset, &end, sizeof(end));
-    if (!copiedBack) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!GuestCopyOut_nid_no_patch(&batch->offset, &end, sizeof(end))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

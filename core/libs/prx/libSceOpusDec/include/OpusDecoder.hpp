@@ -4,6 +4,7 @@
 #include "prx/libc/include/General.hpp"
 #include <type_traits>
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -55,6 +56,7 @@ public:
         for (const auto& [state, decoder] : multistreamDecoders)
             if (decoder->context == id) NotImplemented_nid_no_patch(__func__);
         contexts.erase(id);
+        if (!celtOnly && id == moduleContext) moduleContext = 0;
         return 0;
     }
 
@@ -63,11 +65,29 @@ public:
         return 640;
     }
 
+    static constexpr std::size_t SingleContextOffset = 0x88;
+    static constexpr std::size_t MultistreamContextOffset = 0x90;
+
+    int GetAjmContext(const void* state, std::uint32_t* output, std::size_t offset) const {
+        if (!state) return error(0);
+        if (!output) return 0;
+        const auto* field = reinterpret_cast<const void*>(contextAddress(state, offset));
+        std::uint32_t id = 0;
+        if (!GuestCopyIn_nid_no_patch(&id, field, sizeof(id))) fail("unreadable decoder context");
+        if (!GuestCopyOut_nid_no_patch(output, &id, sizeof(id))) fail("unwritable context output");
+        return 0;
+    }
+
     int CreateEx(const std::uint32_t* context, void* state, int sampleRate, int channels) {
         if (!context || !state) return error(0);
         if (celtOnly && channels != 1 && channels != 2) return error(3);
         if (sampleRate != 8000 && sampleRate != 12000 && sampleRate != 16000 && sampleRate != 24000 && sampleRate != 48000) return error(2);
         if (channels != 1 && channels != 2) return error(3);
+        std::uint32_t contextId = 0;
+        if (!celtOnly) {
+            if (!GuestCopyIn_nid_no_patch(&contextId, context, sizeof(contextId))) fail("unreadable context");
+            context = &contextId;
+        }
         std::lock_guard lock(mutex);
         if (!contexts.contains(*context)) fail("unknown context");
         if (decoders.contains(state)) fail("state already owns a decoder");
@@ -79,7 +99,7 @@ public:
         decoder->codec.reset(opus_decoder_create(sampleRate, channels, &error));
         if (error == OPUS_ALLOC_FAIL) throw std::bad_alloc();
         if (!decoder->codec || error != OPUS_OK) fail("cannot create libopus decoder");
-        decoders.emplace(state, std::move(decoder));
+        registerDecoder(decoders, state, std::move(decoder), SingleContextOffset);
         return 0;
     }
 
@@ -293,7 +313,7 @@ public:
         if (multistreamDecoders.contains(state)) fail("state already owns a decoder");
         if (channels > 2 || streams != 1 || coupledStreams != channels - 1) NotImplemented_nid_no_patch(__func__);
         unsigned char mapping[2]{0u, 1u};
-        auto decoder = std::make_unique<MultistreamDecoder>();
+        auto decoder = std::make_shared<MultistreamDecoder>();
         decoder->context = contextId;
         decoder->channels = channels;
         decoder->sampleRate = sampleRate;
@@ -301,7 +321,7 @@ public:
         decoder->codec.reset(opus_multistream_decoder_create(sampleRate, channels, streams, coupledStreams, mapping, &opusError));
         if (opusError == OPUS_ALLOC_FAIL) throw std::bad_alloc();
         if (!decoder->codec || opusError != OPUS_OK) fail("cannot create libopus multistream decoder");
-        multistreamDecoders.emplace(state, std::move(decoder));
+        registerDecoder(multistreamDecoders, state, std::move(decoder), MultistreamContextOffset);
         return 0;
     }
 
@@ -331,18 +351,18 @@ public:
         if (bytes > 0x1f4bu) return error(7);
         if (!pcm) return error(8);
         if (capacity <= 0) return error(9);
-        std::vector<std::uint8_t> packet;
+        std::array<std::uint8_t, 0x1f4bu> packet;
         if (bytes != 0) {
-            packet.resize(bytes);
             const int savedErrno = errno;
             const bool copied = GuestCopyIn_nid_no_patch(packet.data(), data, bytes);
             errno = savedErrno;
             if (!copied) return error(6);
         }
-        std::lock_guard lock(mutex);
-        const auto found = multistreamDecoders.find(state);
-        if (found == multistreamDecoders.end()) return error(1);
-        auto& decoder = *found->second;
+        const std::shared_ptr<MultistreamDecoder> decoderPtr = AcquireMultistream(state);
+        if (!decoderPtr) return error(1);
+        auto& decoder = *decoderPtr;
+        std::lock_guard decoderLock(decoder.mutex);
+        if (decoder.destroyed) return error(1);
         if (decoder.unknownFlag != 0) NotImplemented_nid_no_patch(__func__);
         const int sampleBytes = asFloat ? static_cast<int>(sizeof(float)) : static_cast<int>(sizeof(std::int16_t));
         const int frameBytes = decoder.channels * sampleBytes;
@@ -362,41 +382,40 @@ public:
             samples = std::min(maxFrameSamples, maxOpusFrameSamples);
         }
         int decodedSamples = 0;
-        std::vector<std::uint8_t> outputBuffer;
+        const auto requiredSamples = static_cast<std::size_t>(samples) * static_cast<std::size_t>(decoder.channels);
+        const void* outputPtr = nullptr;
         if (asFloat) {
-            std::vector<float> decoded(static_cast<std::size_t>(samples) * static_cast<std::size_t>(decoder.channels));
+            if (decoder.floatScratch.size() < requiredSamples) decoder.floatScratch.resize(requiredSamples);
             decodedSamples = opus_multistream_decode_float(
-                decoder.codec.get(), bytes == 0 ? nullptr : packet.data(), static_cast<opus_int32>(bytes), decoded.data(), samples, 0);
+                decoder.codec.get(), bytes == 0 ? nullptr : packet.data(), static_cast<opus_int32>(bytes), decoder.floatScratch.data(), samples, 0);
             if (decodedSamples < 0) fail("libopus rejected the multistream packet");
-            const std::size_t outBytes = static_cast<std::size_t>(decodedSamples) * static_cast<std::size_t>(frameBytes);
-            outputBuffer.resize(outBytes);
-            std::memcpy(outputBuffer.data(), decoded.data(), outBytes);
+            outputPtr = decoder.floatScratch.data();
         } else {
-            std::vector<std::int16_t> decoded(static_cast<std::size_t>(samples) * static_cast<std::size_t>(decoder.channels));
+            if (decoder.int16Scratch.size() < requiredSamples) decoder.int16Scratch.resize(requiredSamples);
             decodedSamples = opus_multistream_decode(
-                decoder.codec.get(), bytes == 0 ? nullptr : packet.data(), static_cast<opus_int32>(bytes), decoded.data(), samples, 0);
+                decoder.codec.get(), bytes == 0 ? nullptr : packet.data(), static_cast<opus_int32>(bytes), decoder.int16Scratch.data(), samples, 0);
             if (decodedSamples < 0) fail("libopus rejected the multistream packet");
-            const std::size_t outBytes = static_cast<std::size_t>(decodedSamples) * static_cast<std::size_t>(frameBytes);
-            outputBuffer.resize(outBytes);
-            std::memcpy(outputBuffer.data(), decoded.data(), outBytes);
+            outputPtr = decoder.int16Scratch.data();
         }
+        const std::size_t outBytes = static_cast<std::size_t>(decodedSamples) * static_cast<std::size_t>(frameBytes);
         opus_uint32 range = 0;
         if (opus_multistream_decoder_ctl(decoder.codec.get(), OPUS_GET_FINAL_RANGE(&range)) != OPUS_OK) fail("libopus did not report the final range");
         decoder.finalRange = range;
         decoder.decoded = true;
         const int savedErrno = errno;
-        const bool copiedOut = GuestCopyOut_nid_no_patch(pcm, outputBuffer.data(), outputBuffer.size());
+        const bool copiedOut = GuestCopyOut_nid_no_patch(pcm, outputPtr, outBytes);
         errno = savedErrno;
         if (!copiedOut) return error(8);
-        return static_cast<int>(outputBuffer.size());
+        return static_cast<int>(outBytes);
     }
 
     int CtlMultistream(void* state, int request, const CtlArguments& arguments) {
         if (!state) return error(0);
-        std::lock_guard lock(mutex);
-        const auto found = multistreamDecoders.find(state);
-        if (found == multistreamDecoders.end()) return error(1);
-        auto& decoder = *found->second;
+        const std::shared_ptr<MultistreamDecoder> decoderPtr = AcquireMultistream(state);
+        if (!decoderPtr) return error(1);
+        auto& decoder = *decoderPtr;
+        std::lock_guard decoderLock(decoder.mutex);
+        if (decoder.destroyed) return error(1);
         const auto value = arguments.value;
         auto* output = arguments.output;
         const auto get = [&](std::int32_t current) {
@@ -456,19 +475,56 @@ public:
 
     int DestroyMultistream(void* state) {
         if (!state) return error(0);
-        std::lock_guard lock(mutex);
-        if (multistreamDecoders.erase(state) == 0) return error(1);
+        std::shared_ptr<MultistreamDecoder> decoder;
+        {
+            std::lock_guard lock(mutex);
+            const auto found = multistreamDecoders.find(state);
+            if (found == multistreamDecoders.end() || found->second->destroying) return error(1);
+            found->second->destroying = true;
+            decoder = found->second;
+        }
+        {
+            std::lock_guard decoderLock(decoder->mutex);
+            decoder->destroyed = true;
+        }
+        {
+            std::lock_guard lock(mutex);
+            const auto found = multistreamDecoders.find(state);
+            if (found != multistreamDecoders.end() && found->second == decoder) multistreamDecoders.erase(found);
+        }
         return 0;
     }
 
     int CancelMultistream(void* state) {
         if (!state) return error(0);
         std::lock_guard lock(mutex);
-        if (!multistreamDecoders.contains(state)) return error(1);
+        const auto found = multistreamDecoders.find(state);
+        if (found == multistreamDecoders.end() || found->second->destroying) return error(1);
         return 0;
     }
 
 private:
+    std::uintptr_t contextAddress(const void* state, std::size_t offset) const {
+        const auto base = reinterpret_cast<std::uintptr_t>(state);
+        if (base > UINTPTR_MAX - offset) fail("invalid context address");
+        return base + offset;
+    }
+
+    template <typename TRegistry>
+    void registerDecoder(TRegistry& registry, void* state, typename TRegistry::mapped_type decoder, std::size_t offset) {
+        const auto entry = registry.emplace(state, std::move(decoder)).first;
+        if (celtOnly) return;
+        try {
+            auto* field = reinterpret_cast<void*>(contextAddress(state, offset));
+            const auto id = entry->second->context;
+            if (!GuestWritable_nid_no_patch(field, sizeof(id)) || !GuestCopyOut_nid_no_patch(field, &id, sizeof(id)))
+                fail("unwritable decoder context");
+        } catch (...) {
+            registry.erase(entry);
+            throw;
+        }
+    }
+
     struct Decoder {
         std::uint32_t context;
         int channels;
@@ -490,14 +546,25 @@ private:
         std::uint32_t context;
         int channels;
         int sampleRate;
+        std::mutex mutex;
         std::unique_ptr<OpusMSDecoder, void (*)(OpusMSDecoder*)> codec{nullptr, opus_multistream_decoder_destroy};
+        std::vector<std::int16_t> int16Scratch;
+        std::vector<float> floatScratch;
         std::uint32_t finalRange = 0;
         bool decoded = false;
+        bool destroying = false;
+        bool destroyed = false;
         std::int32_t inbandFec = 0;
         std::int32_t gain = 0;
         std::int32_t unknownFlag = 0;
         std::int32_t phaseInversionDisabled = 0;
     };
+
+    std::shared_ptr<MultistreamDecoder> AcquireMultistream(void* state) {
+        std::lock_guard lock(mutex);
+        const auto found = multistreamDecoders.find(state);
+        return (found == multistreamDecoders.end() || found->second->destroying) ? nullptr : found->second;
+    }
 
     static constexpr int unknownFlagSet = 4050;
     static constexpr int unknownFlagGet = 4051;
@@ -507,7 +574,7 @@ private:
     std::mutex mutex;
     std::unordered_map<std::uint32_t, std::uint32_t*> contexts;
     std::unordered_map<void*, std::shared_ptr<Decoder>> decoders;
-    std::unordered_map<void*, std::unique_ptr<MultistreamDecoder>> multistreamDecoders;
+    std::unordered_map<void*, std::shared_ptr<MultistreamDecoder>> multistreamDecoders;
     std::uint32_t nextContext = 1;
     std::uint32_t moduleContext = 0;
 
