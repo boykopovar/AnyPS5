@@ -231,6 +231,11 @@ int main(int argc, char** argv) {
 
     Require(sceVideoRecordingGetStatus() == StatusNone, "a recorder that was never opened reported a status");
     Require(sceVideoRecordingGetStatus() == StatusNone, "the status changed between two reads");
+    Require(sceVideoRecordingInit() == StatusNone, "initializing the recorder module failed");
+    Require(sceVideoRecordingInit() == StatusNone, "initializing the recorder module twice failed");
+    Require(sceVideoRecordingTerm() == StatusNone, "terminating the recorder module failed");
+    Require(sceVideoRecordingTerm() == StatusNone, "terminating the recorder module twice failed");
+    Require(sceVideoRecordingGetStatus() == StatusNone, "init or term changed the recorder status");
     Require(sceVideoRecordingStart() == NotOpen, "the encoder started without a recorder");
     Require(sceVideoRecordingStop() == NotOpen, "the encoder stopped without a recorder");
     Require(sceVideoRecordingClose(0) == NotOpen, "a recorder that was never opened closed");
