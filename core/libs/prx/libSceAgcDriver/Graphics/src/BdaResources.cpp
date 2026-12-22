@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -196,8 +197,13 @@ struct WriteStats {
     std::uint32_t maxRanges = 0;
     std::uint32_t maxWritable = 0;
     std::uint32_t maxWords = 0;
+    std::uint64_t maxLargestPages = 0;
     std::uint64_t dispatches = 0;
     std::uint64_t pages = 0;
+    std::uint64_t readNs = 0;
+    std::uint64_t maxReadNs = 0;
+    std::uint32_t maxReadWords = 0;
+    std::uint32_t slowestLines = 0;
 };
 
 WriteStats& writeStats() {
@@ -210,23 +216,37 @@ void noteTableAssignment(std::size_t ranges, const ShaderRecompiler::BdaAbi::Wri
     auto& stats = writeStats();
     std::lock_guard lock(stats.mutex);
     ++stats.tables;
-    const bool larger = ranges > stats.maxRanges || used.writable > stats.maxWritable || used.words > stats.maxWords;
+    const bool larger = ranges > stats.maxRanges || used.writable > stats.maxWritable || used.words > stats.maxWords || used.largestPages > stats.maxLargestPages;
     stats.maxRanges = std::max(stats.maxRanges, static_cast<std::uint32_t>(ranges));
     stats.maxWritable = std::max(stats.maxWritable, used.writable);
     stats.maxWords = std::max(stats.maxWords, used.words);
+    stats.maxLargestPages = std::max(stats.maxLargestPages, used.largestPages);
     if (larger || stats.tables % 1024 == 0) {
-        std::fprintf(stderr, "[bda-written] table #%llu ranges=%zu writable=%u words=%u | max ranges=%u writable=%u words=%u\n",
-            static_cast<unsigned long long>(stats.tables), ranges, used.writable, used.words, stats.maxRanges, stats.maxWritable, stats.maxWords);
+        std::fprintf(stderr, "[bda-written] table #%llu ranges=%zu writable=%u largest=%llu pages words=%u slot=%zu bytes | max ranges=%u writable=%u largest=%llu pages words=%u slot=%zu bytes\n",
+            static_cast<unsigned long long>(stats.tables), ranges, used.writable, static_cast<unsigned long long>(used.largestPages), used.words, ShaderRecompiler::BdaAbi::WrittenBufferBytes(used.words),
+            stats.maxRanges, stats.maxWritable, static_cast<unsigned long long>(stats.maxLargestPages), stats.maxWords, ShaderRecompiler::BdaAbi::WrittenBufferBytes(stats.maxWords));
     }
 }
 
-void noteDispatchWrites(std::uint64_t pages) {
+void noteDispatchWrites(std::uint64_t pages, std::uint32_t words, std::uint64_t readNs) {
     if (!writeStatsEnabled()) return;
     auto& stats = writeStats();
     std::lock_guard lock(stats.mutex);
     stats.pages += pages;
-    if (++stats.dispatches % 4096 == 0) {
-        std::fprintf(stderr, "[bda-written] %llu dispatches stored: pages=%llu\n", static_cast<unsigned long long>(stats.dispatches), static_cast<unsigned long long>(stats.pages));
+    stats.readNs += readNs;
+    ++stats.dispatches;
+    if (readNs > stats.maxReadNs) {
+        stats.maxReadNs = readNs;
+        stats.maxReadWords = words;
+        if (stats.slowestLines < 32) {
+            ++stats.slowestLines;
+            std::fprintf(stderr, "[bda-written] dispatch #%llu slowest record read so far: %.1f us for words=%u slot=%zu bytes, pages=%llu\n",
+                static_cast<unsigned long long>(stats.dispatches), static_cast<double>(readNs) / 1000.0, words, ShaderRecompiler::BdaAbi::WrittenBufferBytes(words), static_cast<unsigned long long>(pages));
+        }
+    }
+    if (stats.dispatches % 4096 == 0) {
+        std::fprintf(stderr, "[bda-written] %llu dispatches stored: pages=%llu, record read and clear avg=%.1f us max=%.1f us (words=%u)\n", static_cast<unsigned long long>(stats.dispatches), static_cast<unsigned long long>(stats.pages),
+            static_cast<double>(stats.readNs) / 1000.0 / static_cast<double>(stats.dispatches), static_cast<double>(stats.maxReadNs) / 1000.0, stats.maxReadWords);
     }
 }
 
@@ -832,6 +852,7 @@ void BdaResources::markWrittenPages(const BdaResources& record, const GuestBuffe
     };
     const auto pagesOf = [](std::uint64_t begin, std::size_t size) { return ((begin + size - 1) >> Abi::WrittenPageShift) - (begin >> Abi::WrittenPageShift) + 1; };
     Require(Abi::WrittenBufferBytes(writtenWords) <= bytes.size(), "BDA written-page record is smaller than its table");
+    const auto started = writeStatsEnabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     for (std::uint32_t index = 0; index < header.count; ++index) {
         Abi::Range range{};
         std::memcpy(&range, tableBytes.data() + sizeof(header) + index * sizeof(range), sizeof(range));
@@ -855,7 +876,7 @@ void BdaResources::markWrittenPages(const BdaResources& record, const GuestBuffe
     std::memset(words + Abi::WrittenPoolWord, 0, static_cast<std::size_t>(writtenWords) * sizeof(std::uint32_t));
     std::memset(words + Abi::WrittenPageMapWord, 0, Abi::WrittenPageMapWords * sizeof(std::uint32_t));
     words[Abi::WrittenDirtyWord] = 0;
-    noteDispatchWrites(markedPages);
+    if (writeStatsEnabled()) noteDispatchWrites(markedPages, writtenWords, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()));
 }
 
 }

@@ -9222,6 +9222,7 @@ bool ShaderResources::RebaseSpace() {
     auto* recorder = Recorder::Active();
     if (!spaceReuse || bda == nullptr || recorder == nullptr || (_set == VK_NULL_HANDLE && fragment.set == VK_NULL_HANDLE) || tableDescriptors.empty()) return false;
     try {
+        Require(bdaReadOnly, "a BDA space rebase needs a shader that does not store through addresses");
         if (!guestMemory.RebaseSpace()) return false;
         spaceRebased = true;
         bda->Retable(context, guestMemory, *recorder);

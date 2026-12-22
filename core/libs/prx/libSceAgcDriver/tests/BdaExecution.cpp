@@ -165,7 +165,7 @@ void RunWrittenRangeDecodeTests() {
     mixed.push_back({0x30000000000ULL, 0x30000001000ULL, 0x1000, Abi::Read, 0});
     Abi::WrittenAssignment used{};
     Require(Abi::AssignWrittenBlocks(mixed.data(), mixed.size(), &used), "64 small ranges and one 1 TiB range did not fit the pool");
-    Require(used.writable == 65 && used.words == (1u << 23) + 128u && mixed.back().written == 0, "the pool assignment counts are wrong");
+    Require(used.writable == 65 && used.words == (1u << 23) + 128u && used.largestPages == (std::uint64_t{1} << 28) && mixed.back().written == 0, "the pool assignment counts are wrong");
     std::uint64_t next = 0;
     for (const auto& range : mixed) {
         if (range.written == 0) continue;

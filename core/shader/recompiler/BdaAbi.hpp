@@ -135,6 +135,7 @@ inline constexpr std::uint64_t WrittenPageCount(const Range& range) {
 struct WrittenAssignment {
     std::uint32_t writable = 0;
     std::uint32_t words = 0;
+    std::uint64_t largestPages = 0;
 };
 
 inline bool AssignWrittenBlocks(Range* ranges, std::size_t count, WrittenAssignment* assignment = nullptr) {
@@ -151,6 +152,7 @@ inline bool AssignWrittenBlocks(Range* ranges, std::size_t count, WrittenAssignm
         range.written = WrittenPoolWord + static_cast<std::uint32_t>(cursor / 32u);
         range.permissions |= static_cast<std::uint32_t>(cursor % 32u) << WrittenOffsetShift;
         cursor += pages;
+        used.largestPages = std::max(used.largestPages, pages);
         ++used.writable;
     }
     used.words = static_cast<std::uint32_t>((cursor + 31u) / 32u);
