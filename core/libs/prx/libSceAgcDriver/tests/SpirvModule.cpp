@@ -1,4 +1,5 @@
 #include "SpirvBackend/SpirvIdTable.hpp"
+#include "SpirvBackend/SpirvSpecializedFinalStep.hpp"
 #include "SpirvBackend/SpirvModule.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include "Recompiler.hpp"
