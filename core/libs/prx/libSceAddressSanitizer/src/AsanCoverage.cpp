@@ -118,7 +118,9 @@ void DumpGuardCoverage() {
 void InitializeCoverage() {
     static std::once_flag once;
     std::call_once(once, [] {
-        if (GetFlags().coverage) std::atexit([] { DumpGuardCoverage(); });
+        if (!GetFlags().coverage) return;
+        Controller();
+        std::atexit([] { DumpGuardCoverage(); });
     });
 }
 

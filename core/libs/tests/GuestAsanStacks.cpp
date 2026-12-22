@@ -22,6 +22,8 @@
 
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
+#elif defined(__linux__)
+#include <sys/prctl.h>
 #endif
 
 extern "C" {
@@ -83,6 +85,12 @@ void Require(bool value, const char* what) {
     std::abort();
 }
 
+void SkipCrashHandler() {
+#ifdef __linux__
+    Require(::prctl(PR_SET_DUMPABLE, 0) == 0, "prctl");
+#endif
+}
+
 struct Outcome {
     std::string output;
     int status = 0;
@@ -98,6 +106,7 @@ Outcome Run(const char* options, const std::function<void()>& body, const char* 
         ::close(channel[0]);
         if (::dup2(channel[1], 2) != 2) ::_exit(70);
         ::close(channel[1]);
+        SkipCrashHandler();
         if (options != nullptr) ::setenv("APS5_GUEST_ASAN_OPTIONS", options, 1);
         else ::unsetenv("APS5_GUEST_ASAN_OPTIONS");
         if (threadName != nullptr) Require(scePthreadRename(scePthreadSelf(), threadName) == 0, "scePthreadRename");
@@ -146,7 +155,7 @@ void ExpectAbort(const Outcome& outcome, const char* what) {
     if (!WIFSIGNALED(outcome.status) || WTERMSIG(outcome.status) != SIGABRT) Fail(outcome, what, "expected an abort");
 }
 
-std::string ProgramName() {
+std::string ProgramPath() {
     char path[4096] = {};
 #if defined(__APPLE__)
     std::uint32_t size = sizeof(path);
@@ -154,7 +163,11 @@ std::string ProgramName() {
 #else
     Require(::readlink("/proc/self/exe", path, sizeof(path) - 1) > 0, "readlink");
 #endif
-    const std::string full = path;
+    return path;
+}
+
+std::string ProgramName() {
+    const std::string full = ProgramPath();
     return full.substr(full.find_last_of('/') + 1);
 }
 
@@ -329,6 +342,14 @@ std::uint64_t Word(const std::string& bytes, std::size_t index) {
 }
 
 std::string coverageDirectory;
+constexpr char CoverageAtExitArgument[] = "coverage-at-exit";
+
+int CoverageAtExit() {
+    __asan_init();
+    __sanitizer_cov_trace_pc_guard_init(AsanStacksGuards, AsanStacksGuards + 3);
+    AsanStacksCovered();
+    return 0;
+}
 
 void Coverage() {
     coverageDirectory = "/tmp/asan-coverage-" + std::to_string(::getpid());
@@ -392,6 +413,12 @@ void Coverage() {
     });
     Expect(onDeath, 1, {"ABORTING\n", ".sancov: 1 PCs written\n"}, "a fatal report dumps coverage");
     ExpectOrder(onDeath, {"ABORTING\n", "SanitizerCoverage: "}, "coverage is written after the report");
+    const auto atExit = Run(options.c_str(), [] {
+        const std::string program = ProgramPath();
+        ::execl(program.c_str(), program.c_str(), CoverageAtExitArgument, static_cast<char*>(nullptr));
+        ::_exit(71);
+    });
+    Expect(atExit, 0, {"SanitizerCoverage: " + coverageDirectory + "/" + ProgramName() + ".", ".sancov: 1 PCs written\n"}, "a normal exit dumps coverage");
     std::error_code removed;
     std::filesystem::remove_all(hostDirectory, removed);
 }
@@ -402,11 +429,12 @@ void ExpectClean(const Outcome& outcome, const char* what) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
 #if defined(ANYPS5_ENABLE_ASAN) || defined(__SANITIZE_ADDRESS__)
     std::fputs("skipped: the host AddressSanitizer shadow covers the PS guest shadow range at 1 << 40\n", stderr);
     return 77;
 #endif
+    if (argc == 2 && std::strcmp(argv[1], CoverageAtExitArgument) == 0) return CoverageAtExit();
     Unwinding();
     CraftedFrames();
     Formatting();

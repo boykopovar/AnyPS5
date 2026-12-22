@@ -20,6 +20,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+
 namespace {
 
 std::string ThreadTag() {
@@ -31,6 +35,12 @@ void Require(bool value, const char* what) {
     std::fprintf(stdout, "failed: %s\n", what);
     std::fflush(stdout);
     std::abort();
+}
+
+void SkipCrashHandler() {
+#ifdef __linux__
+    Require(::prctl(PR_SET_DUMPABLE, 0) == 0, "prctl");
+#endif
 }
 
 struct Outcome {
@@ -48,6 +58,7 @@ Outcome Run(const char* options, const std::function<void()>& body) {
         ::close(channel[0]);
         if (::dup2(channel[1], 2) != 2) ::_exit(70);
         ::close(channel[1]);
+        SkipCrashHandler();
         if (options != nullptr) ::setenv("APS5_GUEST_ASAN_OPTIONS", options, 1);
         else ::unsetenv("APS5_GUEST_ASAN_OPTIONS");
         __asan_init();
@@ -597,6 +608,7 @@ void Reports() {
     static std::string prefix;
     prefix = directory + "/nested/log";
     const auto outcome = Run(nullptr, [] {
+        __sanitizer_set_report_fd(reinterpret_cast<void*>(std::uintptr_t{2}));
         __sanitizer_set_report_path(prefix.c_str());
         const std::string path = __sanitizer_get_report_path();
         Require(path == prefix + "." + std::to_string(::getpid()), "report path names the file by pid");

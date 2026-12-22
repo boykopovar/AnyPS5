@@ -378,6 +378,7 @@ void SetReportPath(const char* path) {
     std::string text;
     if (CopyGuestString_nid_no_patch(path, GuestStringMaximum, text) != 0) throw std::invalid_argument("guest AddressSanitizer: report path is not readable");
     std::lock_guard lock(reportPathMutex);
+    reportFd = -1;
     if (reportFile != nullptr) std::fclose(reportFile);
     reportFile = nullptr;
     reportFullPath.clear();
