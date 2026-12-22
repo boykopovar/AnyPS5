@@ -1906,7 +1906,7 @@ struct GraphicsFieldsRequest {
         request.target.subgroupSize = 32;
         request.target.supportedCapabilities = capabilities;
         request.target.supportedExtensions = extensions;
-        request.target.bdaAbiVersion = 1u;
+        request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
         request.layout.pushConstantSizeBytes = 128;
         request.useCache = false;
     }
