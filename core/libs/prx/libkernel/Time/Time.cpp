@@ -523,10 +523,10 @@ static void CancellableSleep(std::uint64_t nanos) {
     ThreadCancel::Check();
 }
 
-static void SleepUntilComplete(std::uint64_t nanos) {
+static void SleepUntilComplete(std::uint64_t nanos, SleepWake::WakePolicy policy) {
     ThreadCancel::Check();
     const auto deadline = SleepDeadline(TimedWait::NowNanos(), nanos);
-    SleepWake::Sleep(nanos);
+    SleepWake::Sleep(nanos, policy);
     ParkCurrentGuestThread_nid_no_patch();
     HoldForHostStall(nanos, deadline, false);
     ThreadCancel::Check();
@@ -534,7 +534,7 @@ static void SleepUntilComplete(std::uint64_t nanos) {
 
 int APS5_VABI sceKernelUsleep_nid_postfix(KernelUseconds microseconds) {
     TraceSleep(__builtin_return_address(0), microseconds);
-    SleepUntilComplete(static_cast<std::uint64_t>(microseconds) * 1000ULL);
+    SleepUntilComplete(static_cast<std::uint64_t>(microseconds) * 1000ULL, SleepWake::WakePolicy::GpuCompletion);
     return 0;
 }
 
@@ -554,7 +554,7 @@ static int SleepForRequest(const KernelTimespec* rqtp, bool cancellable) {
                                std::min(static_cast<std::int64_t>(rqtp->tv_sec), longestSleepSeconds)) *
                            1000000000ULL + static_cast<std::uint64_t>(rqtp->tv_nsec);
         if (cancellable) CancellableSleep(nanos);
-        else SleepUntilComplete(nanos);
+        else SleepUntilComplete(nanos, SleepWake::WakePolicy::DeadlineOnly);
     }
     return 0;
 }
@@ -1190,7 +1190,7 @@ std::int64_t APS5_VABI sceKernelGetCpuFrequency(void) {
 }
 
 unsigned int APS5_VABI sceKernelSleep(unsigned int seconds) {
-    SleepUntilComplete(static_cast<std::uint64_t>(seconds) * 1000000000ULL);
+    SleepUntilComplete(static_cast<std::uint64_t>(seconds) * 1000000000ULL, SleepWake::WakePolicy::DeadlineOnly);
     return 0;
 }
 

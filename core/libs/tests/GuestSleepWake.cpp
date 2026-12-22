@@ -202,6 +202,20 @@ static void WakeAfterSubmitEndsNextSleep() {
     }
 }
 
+static void NanosleepIgnoresGpuWake() {
+    const KernelTimespec request{0, WAKEABLE_MICROS * 1000};
+    const auto sleep = [&] {
+        const auto start = std::chrono::steady_clock::now();
+        Require(sceKernelNanosleep(&request, nullptr) == 0);
+        Require(std::chrono::steady_clock::now() - start >= std::chrono::microseconds(WAKEABLE_MICROS));
+    };
+    KernelNoteGpuSubmit_nid_no_patch();
+    KernelWakeSleepers_nid_no_patch();
+    sleep();
+    Waker waker;
+    sleep();
+}
+
 static void WakeBeforeSubmitLeavesNextSleep() {
     for (unsigned i = 0; i < 4; ++i) {
         KernelWakeSleepers_nid_no_patch();
@@ -288,6 +302,7 @@ int main(int argc, char** argv) {
     WakeEndsShortSleep();
     WakeBetweenSleepsEndsNextSleep();
     WakeAfterSubmitEndsNextSleep();
+    NanosleepIgnoresGpuWake();
     WakeBeforeSubmitLeavesNextSleep();
     WakeBetweenSleepsKeepsRunLimit();
     WakeLeavesLongSleep();

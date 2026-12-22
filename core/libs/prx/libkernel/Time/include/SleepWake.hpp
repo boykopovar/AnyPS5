@@ -8,7 +8,9 @@ namespace SleepWake {
 constexpr std::uint64_t MAX_WAKEABLE_NANOS = 1000000ULL;
 constexpr unsigned EARLY_WAKES_PER_RUN = 8;
 
-void Sleep(std::uint64_t nanos);
+enum class WakePolicy { DeadlineOnly, GpuCompletion };
+
+void Sleep(std::uint64_t nanos, WakePolicy policy = WakePolicy::GpuCompletion);
 
 }
 

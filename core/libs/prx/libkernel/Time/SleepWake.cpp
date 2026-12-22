@@ -36,10 +36,10 @@ bool Enabled() {
 
 }
 
-void Sleep(std::uint64_t nanos) {
+void Sleep(std::uint64_t nanos, WakePolicy policy) {
     ThreadState& state = State();
     bool woken = false;
-    if (nanos != 0 && nanos <= MAX_WAKEABLE_NANOS && !state.sleeping && Enabled()) {
+    if (policy == WakePolicy::GpuCompletion && nanos != 0 && nanos <= MAX_WAKEABLE_NANOS && !state.sleeping && Enabled()) {
         const bool run = TimedWait::NowNanos() - state.lastSleepEndNanos < nanos;
         if (!run) state.earlyWakes = 0;
         const bool submitted = std::exchange(state.submitted, false);
