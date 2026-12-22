@@ -101,6 +101,26 @@ Version needs section '.gnu.version_r' contains 2 entries:
             make_archive(bundle, {"libs/libpacked.prx": runtime.read_bytes()})
             self.assertEqual(check_linux_release_abi.check_archive(bundle, root / "scratch.elf"), (1, []))
 
+    def test_unicode_archive_path_is_written_to_an_ascii_stream(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "界"
+            root.mkdir()
+            bundle = root / "prx-linux.tar.gz"
+            make_archive(bundle, {"libs/libc.prx": b"guest runtime"})
+            output, errors = io.BytesIO(), io.BytesIO()
+            stdout = io.TextIOWrapper(output, encoding="ascii", errors="strict")
+            stderr = io.TextIOWrapper(errors, encoding="ascii", errors="strict")
+            try:
+                with patch.object(check_linux_release_abi, "read_version_info",
+                                  return_value="No version information found in this file."), \
+                        patch.object(sys, "stdout", stdout), patch.object(sys, "stderr", stderr):
+                    self.assertEqual(check_linux_release_abi.main([str(bundle)]), 0)
+                stdout.flush()
+                self.assertIn("界", output.getvalue().decode("utf-8"))
+            finally:
+                stdout.detach()
+                stderr.detach()
+
     def test_no_runtime_libraries_is_an_error(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -499,7 +499,7 @@ int VideoOutDriver::Open(int busType) {
         }
         if (previous == settled) break;
         lock.unlock();
-        AgcDriverWaitIdle_nid_postfix();
+        AgcDriverWaitForVideoOutReopen_nid_no_patch(static_cast<std::uint32_t>(handle), reinterpret_cast<std::uint64_t>(previous->bufferLabels.data()), sizeof(previous->bufferLabels));
         lock.lock();
     }
     uint64_t generation = 1;
@@ -958,7 +958,11 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
             }
             ModalDialogSetPresenter_nid_postfix(window.Handle() != nullptr);
             pollHostHdr();
-            OnMainThread([&] { mouseInput->UpdateCapture(!padInput->MouseModeEnabled()); });
+            OnMainThread([&] {
+                const auto handle = window.Handle();
+                const bool windowFocused = handle != nullptr && (SDL_GetWindowFlags(handle) & SDL_WINDOW_INPUT_FOCUS) != 0;
+                mouseInput->UpdateCapture(!padInput->MouseModeEnabled(), windowFocused);
+            });
             if (current) {
                 require(current->timing != nullptr, "missing presentation timing");
                 const auto dequeued = AgcDriver::FrameTiming::Clock::now();
