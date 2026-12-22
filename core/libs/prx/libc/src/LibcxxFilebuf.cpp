@@ -51,7 +51,7 @@ struct CodecvtVtable {
                        char*, char*, char**);
     int (APS5_VABI* unshift)(const void*, ConversionState*, char*, char*, char**);
     int (APS5_VABI* encoding)(const void*);
-    std::uintptr_t alwaysNoconv;
+    bool (APS5_VABI* alwaysNoconv)(const void*);
     int (APS5_VABI* length)(const void*, ConversionState*, const char*, const char*, std::size_t);
 };
 
@@ -87,6 +87,7 @@ static_assert(offsetof(CodecvtVtable, out) == 0x18);
 static_assert(offsetof(CodecvtVtable, in) == 0x20);
 static_assert(offsetof(CodecvtVtable, unshift) == 0x28);
 static_assert(offsetof(CodecvtVtable, encoding) == 0x30);
+static_assert(offsetof(CodecvtVtable, alwaysNoconv) == 0x38);
 static_assert(offsetof(CodecvtVtable, length) == 0x40);
 static_assert(offsetof(Filebuf, get) == 0x10);
 static_assert(offsetof(Filebuf, put) == 0x28);
@@ -465,6 +466,26 @@ extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE9underfl
     return Read(reinterpret_cast<const unsigned char*>(next));
 }
 
+extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE9pbackfailEi_nid_postfix(void* self, int character) {
+    auto* const buffer = static_cast<Filebuf*>(self);
+    const auto state = Read(buffer);
+    const auto current = reinterpret_cast<std::uintptr_t>(state.get.current);
+    if (state.file == nullptr || state.get.begin == nullptr ||
+        current <= reinterpret_cast<std::uintptr_t>(state.get.begin))
+        return EOF;
+
+    auto* const previous = reinterpret_cast<unsigned char*>(current - 1);
+    if (character != EOF) {
+        const auto byte = static_cast<unsigned char>(character);
+        if (!(state.openMode & Out) && Read(previous) != byte) return EOF;
+        if (!GuestWritable_nid_no_patch(&buffer->get.current, sizeof(buffer->get.current)))
+            throw std::invalid_argument("libc++ filebuf: unwritable buffer state");
+        Write(previous, byte);
+    }
+    Write(&buffer->get.current, reinterpret_cast<char*>(previous));
+    return character == EOF ? 0 : character;
+}
+
 extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE8overflowEi_nid_postfix(void* self, int character) {
     auto* const buffer = static_cast<Filebuf*>(self);
     auto state = Read(buffer);
@@ -503,6 +524,54 @@ extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE8overflo
     stored.current = put.current - 1;
     Write(&buffer->put, stored);
     return EOF;
+}
+
+extern "C" void APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE5imbueERKNS_6localeE_nid_postfix(
+    void* self, const GuestLocale::LibcxxLocale* locale) {
+    auto* const buffer = static_cast<Filebuf*>(self);
+    const auto sync = Callable(Read(Read(buffer).vtable).sync);
+    static_cast<void>(sync(buffer));
+    const auto* const facet = reinterpret_cast<const Codecvt*>(_ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(
+        locale, &_ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix));
+    const bool noConversion = Callable(Read(Read(&facet->vtable)).alwaysNoconv)(facet);
+    auto next = Read(buffer);
+    const bool changed = noConversion != (next.alwaysNoconv != 0);
+    next.codecvt = facet;
+    next.alwaysNoconv = noConversion;
+    if (!changed) {
+        Write(buffer, next);
+        return;
+    }
+
+    using OwnedBuffer = std::unique_ptr<char[], decltype(&_ZdaPv_nid_postfix)>;
+    OwnedBuffer added(nullptr, &_ZdaPv_nid_postfix);
+    char* discarded = nullptr;
+    auto* const oldExternal = next.external;
+    if (noConversion) {
+        if (next.ownsExternal && next.external != next.internal) discarded = next.external;
+        next.external = next.internal;
+        next.externalSize = next.internalSize;
+        next.ownsExternal = next.ownsInternal;
+        next.internal = nullptr;
+        next.internalSize = 0;
+        next.ownsInternal = false;
+    } else {
+        added.reset(static_cast<char*>(_Znam_nid_postfix(next.externalSize)));
+        next.internalSize = next.externalSize;
+        const bool keepExternal = next.ownsExternal || next.external == reinterpret_cast<char*>(buffer->smallBuffer);
+        next.internal = keepExternal ? added.get() : next.external;
+        next.ownsInternal = keepExternal;
+        if (!keepExternal) {
+            next.external = added.get();
+            next.ownsExternal = true;
+        }
+    }
+    next.get = {};
+    next.put = {};
+    if (next.external != oldExternal) next.externalWindow = {};
+    Write(buffer, next);
+    static_cast<void>(added.release());
+    if (discarded != nullptr) _ZdaPv_nid_postfix(discarded);
 }
 
 extern "C" void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE6setbufEPcl_nid_postfix(

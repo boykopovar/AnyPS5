@@ -106,18 +106,21 @@ struct AudioOut2Context {
     std::mutex deviceLock;
     std::string defaultOutput;
     std::chrono::steady_clock::time_point nextDefaultOutputCheck;
+    std::chrono::steady_clock::time_point nextDeviceRetry;
     HostGainRamp hostGain{AUDIO_OUT2_SAMPLE_RATE / 100};
     // Stereo float mix of the ports for one grain.
     std::vector<float> mix;
     // Mixed stereo frames the device has not played yet; it plays silence until the cushion is mixed.
     std::deque<float> output;
     bool priming = true;
+    std::chrono::steady_clock::time_point lastPush{};
     bool advancedMode = false;
     std::condition_variable_any grainReady;
     std::deque<AudioOut2Grain> advancedGrains;
     std::deque<AudioOut2Grain> pendingGrains;
     std::deque<std::chrono::steady_clock::time_point> pendingSince;
     SDL_AudioDeviceID padDevice = 0;
+    std::atomic<bool> hasPadDevice{false};
     float padSpeakerFallbackGain = 1.0f;
     std::chrono::steady_clock::time_point nextPadProbe;
     AudioOut2PadLayout padLayout;
