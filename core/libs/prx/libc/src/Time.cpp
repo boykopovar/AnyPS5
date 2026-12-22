@@ -542,7 +542,10 @@ void formatTime(FormatBuffer<TChar>& buffer, const TFormatChar* format, const Gu
         }
         ++format;
         if (*format == 'E' || *format == 'O') {
-            if (format[1] == '\0') throw std::invalid_argument("strftime: the format ends after an E or O modifier");
+            if (format[1] == '\0') {
+                if constexpr (std::is_same_v<TFormatChar, char>) GuestFault_nid_no_patch("strftime");
+                throw std::invalid_argument("strftime: the format ends after an E or O modifier");
+            }
             ++format;
         }
         if constexpr (std::is_same_v<TChar, char>) {
