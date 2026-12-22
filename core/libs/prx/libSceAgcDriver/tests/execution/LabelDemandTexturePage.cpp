@@ -18,6 +18,8 @@
 #include <windows.h>
 #endif
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -28,6 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 
 // A pending linear image that covers exactly the page of a label armed for a demand read must not
 // share that page's read trap: a read of the page resolves as a label read, which submits the batch
@@ -123,7 +126,7 @@ bool Run(AgcDriver::VulkanDevice& device) {
             image.reset();
         }
     } cleanup{recorder, image};
-    std::lock_guard gpu(Memory::GpuMutex());
+    std::unique_lock gpu(Memory::GpuMutex());
     image = StorageTexture::Create(context, detiler, resource, 0);
     image->Refresh();
     recorder.Sync();
@@ -205,6 +208,41 @@ bool Run(AgcDriver::VulkanDevice& device) {
     read();
     LabelDemand::SetResolveHookForTest(nullptr);
     Require(holds(0x8B), Text("a demand read missed the write-back of an image stored while it resolved"));
+    LabelDemand::ReleaseAll();
+
+    static std::atomic<bool> resolving{false};
+    std::atomic<bool> holding{false};
+    std::atomic<bool> released{false};
+    std::atomic<bool> stalled{false};
+    Require(LabelDemand::Arm(context, resource.baseAddress + 16, 4), Text("the label page was not armed before a busy GPU mutex"));
+    write(0x8D);
+    label();
+    Require(!pending(), Text("a label shared the read trap of a demand label page with a pending image before a busy GPU mutex"));
+    gpu.unlock();
+    std::thread holder([&] {
+        std::lock_guard busy(Memory::GpuMutex());
+        holding.store(true, std::memory_order_release);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!resolving.load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                stalled.store(true, std::memory_order_release);
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        released.store(true, std::memory_order_release);
+    });
+    while (!holding.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    LabelDemand::SetResolveHookForTest([] { resolving.store(true, std::memory_order_release); });
+    read();
+    const bool returnedAfterRelease = released.load(std::memory_order_acquire);
+    LabelDemand::SetResolveHookForTest(nullptr);
+    holder.join();
+    gpu.lock();
+    Require(!stalled.load(std::memory_order_acquire), Text("a demand read did not reach the resolver while another thread held the GPU mutex"));
+    Require(returnedAfterRelease, Text("a demand read returned while another thread held the GPU mutex over a pending image write-back"));
+    Require(holds(0x8D), Text("a demand read over a busy GPU mutex returned before the image write-back reached the page"));
     LabelDemand::ReleaseAll();
 
     auto wide = resource;
