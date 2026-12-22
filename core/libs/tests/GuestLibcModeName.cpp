@@ -76,19 +76,6 @@ int main() {
     Require(fopen_nid_postfix("anyps5-mode-name.txt", unterminated) == nullptr);
     Require(errno == 14);
 
-    char* const atBoundary = reinterpret_cast<char*>(pages + page - 2);
-    atBoundary[0] = 'r';
-    atBoundary[1] = '\0';
-    FileStream* boundaryStream = fopen_nid_postfix("anyps5-mode-name.txt", atBoundary);
-    Require(boundaryStream != nullptr);
-    fclose_nid_postfix(boundaryStream);
-
-    char* const sixtyFour = reinterpret_cast<char*>(pages + page - 64);
-    std::memset(sixtyFour, 'r', 64);
-    errno = 777;
-    Require(fopen_nid_postfix("anyps5-mode-name.txt", sixtyFour) == nullptr);
-    Require(errno == 63);
-
     FileStream* stream = fopen_nid_postfix("anyps5-mode-name.txt", "r");
     Require(stream != nullptr);
     errno = 777;
@@ -116,6 +103,18 @@ int main() {
 #else
     ::close(descriptor);
 #endif
+
+    char* const atBoundary = reinterpret_cast<char*>(pages + page - 2);
+    atBoundary[0] = 'r';
+    atBoundary[1] = '\0';
+    FileStream* boundaryStream = fopen_nid_postfix("anyps5-mode-name.txt", atBoundary);
+    Require(boundaryStream != nullptr);
+    fclose_nid_postfix(boundaryStream);
+
+    std::memset(pages + page - 64, 'r', 64);
+    errno = 777;
+    Require(fopen_nid_postfix("anyps5-mode-name.txt", reinterpret_cast<const char*>(pages + page - 64)) == nullptr);
+    Require(errno == 63);
 
     ReleasePages(pages);
     return 0;
