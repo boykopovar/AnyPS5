@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <iostream>
 #include <stdexcept>
@@ -212,10 +213,62 @@ void RunComputeWait(StoreProgram& program, const GuestBlock& memory) {
     std::printf("%s: correct\n", name.c_str());
 }
 
+void RunLaterWait(StoreProgram& program, const GuestBlock& memory, bool submittedLater) {
+    const std::string name = submittedLater ? "a wait submitted while the rewritten commands still had to store its label" : "a wait submitted before a dispatch wrote a store to its label";
+    const std::atomic_ref<std::uint32_t> passed(*memory.Dwords(LabelOffset));
+    const std::atomic_ref<std::uint32_t> started(*memory.Dwords(LabelOffset + 32));
+    const std::atomic_ref<std::uint32_t> awaited(*memory.Dwords(AwaitedOffset));
+    const std::atomic_ref<std::uint32_t> proceed(*memory.Dwords(AwaitedOffset + 16));
+    passed.store(0);
+    started.store(0);
+    awaited.store(1);
+    proceed.store(submittedLater ? 0u : 1u);
+    Words gate;
+    Append(gate, 0x59, {0u});
+    memory.Put(GateOffset, gate);
+    auto root = WriteWord(memory.At(LabelOffset + 32), 1u);
+    Append(root, 0x3c, {0x13u, Low(memory.At(AwaitedOffset + 16)), High(memory.At(AwaitedOffset + 16)), 1u, 0xffffffffu, 10u});
+    const auto storeAt = root.size();
+    auto store = WriteWord(memory.At(AwaitedOffset), 0u);
+    const auto storeHeader = store[0];
+    store[0] = 0xc0031000u;
+    root.insert(root.end(), store.begin(), store.end());
+    memory.Put(RootOffset, root);
+    Words later;
+    Append(later, 0x3c, {0x13u, Low(memory.At(AwaitedOffset)), High(memory.At(AwaitedOffset)), 1u, 0xffffffffu, 10u});
+    const auto after = WriteWord(memory.At(LabelOffset), After);
+    later.insert(later.end(), after.begin(), after.end());
+    memory.Put(GraphicsOffset, later);
+    BuildStore(program, {storeHeader, store[1], store[2], store[3]});
+
+    SubmitGraphics(memory.Dwords(GateOffset), gate.size());
+    SubmitGraphics(memory.Dwords(RootOffset), root.size());
+    if (!submittedLater) SubmitGraphics(memory.Dwords(GraphicsOffset), later.size());
+    SubmitStoreThenRelease(program, memory.At(RootOffset) + storeAt * sizeof(std::uint32_t), memory.At(GateOffset) + sizeof(std::uint32_t));
+    if (submittedLater) {
+        const bool running = AwaitLabel(memory.Dwords(LabelOffset + 32)) != 0;
+        SubmitGraphics(memory.Dwords(GraphicsOffset), later.size());
+        proceed.store(1u);
+        if (!running) throw std::runtime_error(name + ": the rewritten commands did not start");
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (awaited.load() != 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool stored = awaited.load() == 0;
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const bool early = passed.load() != 0;
+    awaited.store(1u);
+    const auto seen = AwaitLabel(memory.Dwords(LabelOffset));
+    AgcDriverWaitIdle_nid_postfix();
+    if (!stored) throw std::runtime_error(name + ": the store the dispatch wrote did not run");
+    if (early) throw std::runtime_error(name + ": the wait passed on the value from before the store");
+    if (seen != After) throw std::runtime_error(name + ": the wait never passed");
+    std::printf("%s: correct\n", name.c_str());
+}
+
 int RunAll() {
     if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
     const GuestBlock memory;
-    static std::array<StoreProgram, 4> programs;
+    static std::array<StoreProgram, 6> programs;
     const auto label = memory.At(LabelOffset);
     const auto before = WriteWord(label, Before);
     const auto after = WriteWord(label, After);
@@ -242,11 +295,18 @@ int RunAll() {
             AgcDriverWaitIdle_nid_postfix();
         }
     }
-    try {
-        RunComputeWait(programs[cases.size()], memory);
-    } catch (const std::exception& error) {
-        std::cerr << error.what() << '\n';
-        ++failed;
+    const std::array<std::function<void()>, 3> waits{
+        [&] { RunComputeWait(programs[cases.size()], memory); },
+        [&] { RunLaterWait(programs[cases.size() + 1], memory, false); },
+        [&] { RunLaterWait(programs[cases.size() + 2], memory, true); },
+    };
+    for (const auto& run : waits) {
+        try {
+            run();
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            ++failed;
+        }
     }
     if (failed == 0) std::puts("commands written after submit tests passed");
     return failed == 0 ? 0 : 1;

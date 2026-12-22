@@ -964,22 +964,17 @@ bool Driver::executeRewrittenRoot(Submission& submission) {
     }
     PerformanceTimer timing("Driver.RewrittenCommands");
     if (submission.rewindTail != nullptr) noteTailRead(submission.rewindTail, submission.queue, nullptr);
-    {
-        std::lock_guard lock(mutex);
-        forgetUnfinishedWrites(workers.at(submission.queue), submission.labelWrites);
-        submission.labelWrites.clear();
-    }
     Submission source{};
     source.queue = submission.queue;
     source.serial = submission.serial;
     source.rewindTail = submission.root;
     source.rewindWords = submission.rootWords;
     GuestMemory::FlushGpuWrites(reinterpret_cast<std::uint64_t>(submission.root), submission.rootWords * sizeof(std::uint32_t));
-    executeCommandsAt(source, timing);
+    executeCommandsAt(source, timing, &submission);
     return true;
 }
 
-void Driver::executeCommandsAt(const Submission& stalled, PerformanceTimer& timing) {
+void Driver::executeCommandsAt(const Submission& stalled, PerformanceTimer& timing, Submission* rewritten) {
     static const bool ring = ReadSubmissionRingSettings();
     Submission tail{};
     tail.queue = stalled.queue;
@@ -1019,7 +1014,15 @@ void Driver::executeCommandsAt(const Submission& stalled, PerformanceTimer& timi
         std::lock_guard lock(mutex);
         rethrowFailure();
         checkStopping();
+        if (rewritten != nullptr) forgetUnfinishedWrites(workers.at(tail.queue), std::exchange(rewritten->labelWrites, {}));
         reserveOutputs(tail);
+        if (rewritten != nullptr) {
+            auto& worker = workers.at(tail.queue);
+            rewritten->labelWrites = tail.labelWrites;
+            for (const auto dword : tail.labelWrites) ++worker.unfinishedWrites[dword];
+            const std::set<std::uint64_t> written(tail.labelWrites.begin(), tail.labelWrites.end());
+            for (auto& later : worker.pending) std::erase_if(later.heldAtSubmit, [&](std::size_t cursor) { return awaitsAny(later.commands, cursor, written); });
+        }
         if (auto& worker = workers.at(tail.queue); worker.executingWaitFree != 0 && !waitFree(tail)) {
             worker.executingWaitFree = 0;
             worker.executingWaits = true;
