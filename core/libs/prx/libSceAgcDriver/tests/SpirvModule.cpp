@@ -1,3 +1,4 @@
+#include "SpirvBackend/SpirvIdTable.hpp"
 #include "SpirvBackend/SpirvModule.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include "Recompiler.hpp"
@@ -50,6 +51,48 @@ std::size_t declared(const SpirvModule& module, std::uint32_t opcode) {
     const auto counts = opcodeCounts(module.Finalize());
     const auto found = counts.find(opcode);
     return found == counts.end() ? 0 : found->second;
+}
+
+void testIdTableForgetsClearedIds() {
+    SpirvIdTable<std::uint32_t> table;
+    const auto holds = [&](std::uint32_t id, std::uint32_t value) {
+        const auto* found = table.Find(id);
+        return found != nullptr && *found == value;
+    };
+    check(table.Empty() && !table.Contains(7u), "a new id table holds an id");
+    check(table.Emplace(7u, 70u), "an id table refused a new id");
+    check(!table.Emplace(7u, 71u) && holds(7u, 70u), "an id table replaced a value it already holds");
+    table.Set(7u, 72u);
+    check(holds(7u, 72u) && !table.Contains(6u) && !table.Contains(8u), "an id table mixed up its ids");
+    table.Clear();
+    check(table.Empty() && !table.Contains(7u), "a cleared id table still holds an id");
+    check(table.Emplace(7u, 73u) && holds(7u, 73u) && !table.Empty(), "a cleared id table refused an id");
+}
+
+void testDecorationLookupFollowsItsTarget() {
+    SpirvModule module;
+    const auto decorationKey = [&](std::uint32_t id) {
+        std::vector<std::uint32_t> key;
+        module.AppendDecorationKey(id, key);
+        return key;
+    };
+    const auto first = module.AllocateId();
+    const auto second = module.AllocateId();
+    const auto plain = module.AllocateId();
+    module.AddAnnotation(spv::OpDecorate, first, spv::DecorationNonUniform);
+    check(module.Decorated(first, spv::DecorationNonUniform), "a decoration was not found on its target");
+    check(!module.Decorated(second, spv::DecorationNonUniform), "a decoration was found on another target");
+    module.AddAnnotation(spv::OpDecorate, second, spv::DecorationNoContraction);
+    module.AddAnnotation(spv::OpDecorate, first, spv::DecorationNoContraction);
+    module.AddAnnotation(spv::OpDecorate, second, spv::DecorationNonUniform);
+    module.AddAnnotation(spv::OpDecorate, second, spv::DecorationNonUniform);
+    check(module.Decorated(first, spv::DecorationNoContraction) && module.Decorated(first, spv::DecorationNonUniform), "a second decoration hid the first one");
+    check(decorationKey(first) == decorationKey(second), "the order or a repeat of decorations changed the key");
+    check(decorationKey(first) != decorationKey(plain), "a decorated and a plain id share a key");
+    const std::array removed{first};
+    module.RemoveDecorationsAndNames(removed);
+    check(!module.Decorated(first, spv::DecorationNonUniform) && decorationKey(first) == decorationKey(plain), "a removed target kept its decorations");
+    check(module.Decorated(second, spv::DecorationNonUniform), "removing one target dropped the decorations of another");
 }
 
 void testRepeatedTypesShareOneId() {
@@ -1414,6 +1457,8 @@ int main() {
     testPrivateCompositeTableLoadFolding();
     testSelectTreeOverSpecializedFormatFolds();
     testSpecializedIdentitiesFold();
+    testIdTableForgetsClearedIds();
+    testDecorationLookupFollowsItsTarget();
     testRepeatedTypesShareOneId();
     testOperandShapesDoNotCollide();
     testOperandKindsAgree();

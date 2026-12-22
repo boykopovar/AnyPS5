@@ -87,6 +87,7 @@ void PopulateInitialLoginEvents() {
    eventQueue.push_back({EventTypeLogin, USER_SERVICE_INITIAL_USER_ID + i});
   }
  }
+ initialized.store(true);
 }
 
 
@@ -389,13 +390,13 @@ int APS5_VABI sceUserServiceGetAgeLevel(int user_id, uint32_t* age_level) {
 
 // The initial user is reported as logging in once per initialization; afterwards there are no user events.
 int APS5_VABI sceUserServiceGetEvent(SceUserServiceEvent* event) {
+ std::lock_guard lock(userMutex);
  if (!initialized.load()) {
   return USER_SERVICE_ERROR_NOT_INITIALIZED;
  }
  if (event == nullptr) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
  }
- std::lock_guard lock(userMutex);
  if (eventQueue.empty()) {
   return USER_SERVICE_ERROR_NO_EVENT;
  }
@@ -539,7 +540,7 @@ static bool ValidThreadPriority(int priority) {
 
 static int MarkInitialized() {
  std::unique_lock lock(eventCallbacksMutex);
- if (terminating || initialized.exchange(true)) {
+ if (terminating || initialized.load()) {
   return USER_SERVICE_ERROR_ALREADY_INITIALIZED;
  }
  PopulateInitialLoginEvents();
