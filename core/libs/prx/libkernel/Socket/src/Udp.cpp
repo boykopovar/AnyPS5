@@ -2069,6 +2069,15 @@ extern "C" bool KernelLookupSocketNative_nid_no_patch(int descriptor, std::share
     return KernelFindSocketNative_nid_no_patch(descriptor, owner, native);
 }
 
+#ifdef __linux__
+extern "C" bool KernelSocketNeverConnected_nid_no_patch(int descriptor) {
+    const auto socket = Find(descriptor);
+    if (!socket || !NeverConnectedStream(*socket)) return false;
+    std::lock_guard lock(socket->modeMutex);
+    return !socket->receiveShut;
+}
+#endif
+
 int APS5_VABI sockatmark_nid_postfix(int descriptor) {
     std::shared_ptr<void> owner;
     std::uintptr_t native = 0;
