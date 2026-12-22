@@ -161,7 +161,8 @@ void CheckConcurrentAtomics(AgcDriver::VulkanDevice& device, std::uint32_t threa
 void CheckScratchStoreRejected(AgcDriver::VulkanDevice& device) {
     try {
         (void)Compile(device, ScratchStoreCode);
-    } catch (const std::exception&) {
+    } catch (const std::runtime_error& error) {
+        Require(std::string_view(error.what()).find("s_scratch_store is unsupported") != std::string_view::npos, error.what());
         return;
     }
     Require(false, "smem store/atomic: s_scratch_store_dword was accepted");
