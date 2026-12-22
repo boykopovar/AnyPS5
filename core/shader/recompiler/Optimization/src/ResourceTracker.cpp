@@ -2685,12 +2685,18 @@ private:
                 }
             }
         }
+        // A dynamic plan keeps its heap words for the bindless heap, so a read among them still has to be emitted.
+        const auto dynamicHeap = [&](const IrValue* read) {
+            return std::ranges::any_of(m_tableColumns, [&](const TableColumnPlan& plan) {
+                return plan.dynamic && std::ranges::find(plan.heap, read) != plan.heap.end();
+            });
+        };
         for (bool marked = true; marked;) {
             marked = false;
             for (const auto& plan : m_tableColumns) {
                 for (std::size_t index = 0; index < plan.reads.size(); index++) {
                     const IrValue* read = plan.reads[index];
-                    const bool planned = std::ranges::all_of(read->Uses(), [&](const IrValue* user) {
+                    const bool planned = !dynamicHeap(read) && std::ranges::all_of(read->Uses(), [&](const IrValue* user) {
                         return FindTableColumn(*user) != nullptr && std::ranges::all_of(user->Uses(), [&](const IrValue* use) {
                             return BufferAccessOf(use->Opcode()) == BufferAccess::None || std::ranges::find(m_tablePlanningReads, use) != m_tablePlanningReads.end();
                         });

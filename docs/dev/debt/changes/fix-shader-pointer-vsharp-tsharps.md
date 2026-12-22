@@ -7,3 +7,4 @@
 ## add Functional
 
 - [Nested image table children](../../../core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp): a T# reached through a nested child is materialized from its raw words, without registered `resourceViews`, so a 1D array past `maxImageArrayLayers` sampled through one keeps its raw descriptor.
+- [Scalar loads through a 64-bit base off a DWORD boundary](../../../core/shader/recompiler/ImageTableAbi.hpp) (`s_load_*` and the BDA anchor reads, shader recompiler) drop the base's two low bits and the offset's two low bits separately, `(base & ~3) + (offset & ~3)`, the convention `s_buffer_load` is measured to use on the console. This path is not measured: no console run has loaded through a pointer with low bits 1 to 3.
