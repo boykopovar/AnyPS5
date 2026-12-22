@@ -43,6 +43,7 @@ struct ResourceCapture {
     // key over the code, the plan) before the walk.
     std::uint64_t sourceNanoseconds = 0;
     std::optional<std::shared_ptr<SourceEntry>> bindlessBorderSource;
+    bool runtimeBufferDescriptors = false;
 };
 [[nodiscard]] std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& request, const SrtRuntime& runtime);
 
