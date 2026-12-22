@@ -439,6 +439,29 @@ int main() {
     Require(close_nid_postfix(slashDescriptor) == 0, "close the backslash descriptor");
     Require(std::filesystem::remove_all(slashRoot) != 0, "remove the backslash fixture");
 
+    const auto parentRoot = std::filesystem::path("anyps5-futimesat-linkparent-" + stamp);
+    const auto parentSub = parentRoot / "sub";
+    const auto parentActual = parentRoot / "actual";
+    const auto parentBackslash = parentActual / std::string("a\\b");
+    Require(std::filesystem::create_directories(parentSub), "create link-parent descriptor directory");
+    Require(std::filesystem::create_directories(parentBackslash), "create link-parent backslash target directory");
+    { std::ofstream file(parentActual / "target.txt"); file << "link target parent"; }
+    { std::ofstream file(parentSub / "target.txt"); file << "descriptor target"; }
+    const auto parentSubTime = std::filesystem::last_write_time(parentSub / "target.txt");
+    std::error_code parentError;
+    std::filesystem::create_directory_symlink(std::filesystem::absolute(parentBackslash), parentSub / "link", parentError);
+    Require(!parentError, "link the backslash target directory");
+    const int parentDescriptor = sceKernelOpen(parentSub.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(parentDescriptor >= 0, "open the link-parent descriptor");
+    const KernelTimeval parentTimes[2]{{2400000000, 0}, {2400000001, 0}};
+    Require(futimesat_nid_postfix(parentDescriptor, "link/../target.txt", parentTimes) == 0, "dirfd-relative .. after a backslash link resolves");
+    FileStat parentStatus{};
+    Require(stat_nid_postfix((parentActual / "target.txt").string().c_str(), &parentStatus) == 0 && Same(parentStatus.st_mtim, parentTimes[1]),
+        "a backslash link resolves .. to the link target's parent");
+    Require(std::filesystem::last_write_time(parentSub / "target.txt") == parentSubTime, "a backslash link leaves the descriptor target alone");
+    Require(close_nid_postfix(parentDescriptor) == 0, "close the link-parent descriptor");
+    Require(std::filesystem::remove_all(parentRoot) != 0, "remove the link-parent fixture");
+
     const auto longRoot = std::filesystem::path("anyps5-futimesat-long-" + stamp);
     const auto longDirectory = longRoot / std::string(70, 'a') / std::string(70, 'b');
     std::string longArgument(250, 'c');

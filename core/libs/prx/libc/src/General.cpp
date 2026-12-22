@@ -652,11 +652,11 @@ std::optional<SymlinkParentTarget> SymlinkParent(WorkingDirectory& state, const 
     if (!std::filesystem::is_symlink(host, error)) return std::nullopt;
     const auto physical = std::filesystem::weakly_canonical(host, error);
     if (error) return std::nullopt;
-    const auto guest = GuestPathOfHost(state, physical, aliases);
-    if (!guest) return std::nullopt;
     std::vector<std::string> parent;
-    for (const auto& part : SplitNames(guest->path)) if (!part.empty()) parent.push_back(part);
-    if (!parent.empty()) parent.pop_back();
+    auto guest = GuestPathOfHost(state, physical, aliases);
+    if (guest) { for (const auto& part : SplitNames(guest->path)) if (!part.empty()) parent.push_back(part); if (!parent.empty()) parent.pop_back(); }
+    else if (const auto directory = GuestPathOfHost(state, physical.parent_path(), aliases)) { guest = directory; for (const auto& part : SplitNames(directory->path)) if (!part.empty()) parent.push_back(part); }
+    else return std::nullopt;
     return SymlinkParentTarget{std::move(parent), guest->anchoredRoot};
 }
 std::optional<std::vector<std::string>> PhysicalParent(WorkingDirectory& state, const std::vector<std::string>& names) {
