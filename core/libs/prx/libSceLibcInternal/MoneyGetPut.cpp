@@ -4,15 +4,46 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
 
 namespace {
+
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() { errno = saved; }
+};
+
+struct GuestWriteScope {
+    ErrnoGuard savedErrno;
+    GuestArena::HostWrite write;
+    bool ok = false;
+
+    GuestWriteScope(void* address, std::size_t size) : write(address, size) {
+        ok = address != nullptr && write.Open() && GuestWritable_nid_no_patch(address, size);
+    }
+};
+
+template<typename T>
+bool CopyIn(const void* source, T& out) {
+    if (source == nullptr) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, sizeof(T));
+    return GuestReadable_nid_no_patch(source, sizeof(T)) && GuestCopyIn_nid_no_patch(&out, source, sizeof(T));
+}
+
+template<typename T>
+bool CopyOut(void* destination, const T& value) {
+    const GuestWriteScope scope(destination, sizeof(T));
+    return scope.ok && GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
+}
 
 const GuestLocale::CharMoneyGetVtable& CharMoneyGet(const GuestLocale::Facet* self) {
     return *reinterpret_cast<const GuestLocale::CharMoneyGetVtable*>(self->vtable);
@@ -146,10 +177,29 @@ void APS5_VABI _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2E
 }
 
 std::size_t APS5_VABI _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const*) {
-    if (facet != nullptr && *facet == nullptr) {
-        auto* object = static_cast<GuestLocale::Facet*>(_Znwm_nid_postfix(sizeof(GuestLocale::Facet)));
-        _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_postfix(object, 0);
-        *facet = object;
+    if (facet != nullptr) {
+        GuestLocale::Facet* existing = nullptr;
+        if (!CopyIn(facet, existing)) throw std::invalid_argument("money_get<wchar_t>::_Getcat: unreadable facet pointer");
+        if (existing == nullptr) {
+            const GuestWriteScope facetWrite(facet, sizeof(*facet));
+            if (!facetWrite.ok) throw std::invalid_argument("money_get<wchar_t>::_Getcat: unwritable facet pointer");
+            struct FacetGuard {
+                void* ptr;
+                ~FacetGuard() noexcept {
+                    if (ptr != nullptr) {
+                        try {
+                            _ZdlPv_nid_postfix(ptr);
+                        } catch (...) {
+                        }
+                    }
+                }
+            } guard{_Znwm_nid_postfix(sizeof(GuestLocale::Facet))};
+            const GuestLocale::Facet value{&g_wideMoneyGetVtable.facet, 0, 0};
+            if (!CopyOut(guard.ptr, value)) throw std::invalid_argument("money_get<wchar_t>::_Getcat: unwritable facet object");
+            auto* object = static_cast<GuestLocale::Facet*>(guard.ptr);
+            if (!CopyOut(facet, object)) throw std::invalid_argument("money_get<wchar_t>::_Getcat: unwritable facet pointer");
+            guard.ptr = nullptr;
+        }
     }
     return MonetaryCategory;
 }

@@ -186,6 +186,7 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, co
                                   const PipelineSetLayouts& layouts, std::span<const CompiledShader> shaders,
                                   VkImageLayout attachmentLayout, const std::shared_ptr<Pipeline>& pipeline);
 [[nodiscard]] std::uint64_t PipelineInputLostDraws();
+[[nodiscard]] std::size_t PipelineInputDrawRecordsForTest();
 void FlushPipelineInputs();
 
 }
