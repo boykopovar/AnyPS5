@@ -366,8 +366,7 @@ void Shutdown() {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (!stopped && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     const bool done = stopped;
-    if (done) stopping.join();
-    else stopping.detach();
+    stopping.join();
     Require(done, "shutdown with queued map imports: the shutdown did not finish after the held import was released");
     Require(!hookTimedOut, "shutdown with queued map imports: the held import was held past its limit");
     Require(!early, "shutdown with queued map imports: the shutdown finished while the map import thread was still importing");
