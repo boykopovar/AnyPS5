@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/InlineList.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
@@ -1086,8 +1087,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         for (const auto& shader : shaders) Require(shader.program->pushConstants.empty() || (shader.pushConstantOffset >= PipelinePushSlotBytes) == (shader.stage == ShaderRecompiler::ShaderStage::Fragment), "a stage's push constants lie outside its push constant slot");
     }
     try {
-        auto stageInfos = GraphicsStageInfos(context, state, shaders);
-        auto& stages = stageInfos.stages;
+        PipelineLibraryShaderBytes shaderBytes;
         const bool quantizeDepth16 = QuantizesDepth16(context, state);
         const bool maskAfterEarlyTests = SampleMaskAfterEarlyTests(context, state, shaders);
         Require(!quantizeDepth16 || !maskAfterEarlyTests, "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is not implemented on a 16-bit depth target with stencil that the device stores in another depth format");
@@ -1096,8 +1096,11 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             const bool fragment = shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment;
             const auto patched = forwardsLayer && shaders[i].stage == ShaderRecompiler::ShaderStage::Vertex ? ShaderRecompiler::RelocateVertexLayerOutput(shader.spirv.Words()) : quantizeDepth16 && fragment ? QuantizeFragmentDepth16(shaders[i]) : maskAfterEarlyTests && fragment && !DeclaresEarlyFragmentTests(shader) ? WithEarlyFragmentTests(shader.spirv.Words()) : std::vector<std::uint32_t>{};
             const auto words = patched.empty() ? shader.spirv.Words() : std::span<const std::uint32_t>(patched);
-            _modules[i] = CreateShaderModule(context, words.data(), words.size() * sizeof(std::uint32_t), "vkCreateShaderModule graphics");
+            _modules[i] = CreateShaderModule(context, words.data(), words.size_bytes(), "vkCreateShaderModule graphics");
+            (fragment ? shaderBytes.fragment : shaderBytes.preRasterization) += words.size_bytes();
         }
+        auto stageInfos = GraphicsStageInfos(context, state, shaders);
+        auto& stages = stageInfos.stages;
         for (std::size_t index = 0; index < stages.size(); ++index) stages[index].module = _modules[stageInfos.shaders[index]];
         if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && !shader.program->stencilReferences.empty(); })) {
             for (std::size_t index = 0; index < stages.size(); ++index) {
@@ -1363,7 +1366,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         const PerformanceCounters::PipelineBuild building;
         if (prebuilding) {
             if (PipelineBuildStartLogging()) LogPipelineBuildStart("graphics prebuild libraries", shaders);
-            static_cast<void>(LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, &optimized, true, _modules));
+            static_cast<void>(LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, shaderBytes, &optimized, true, _modules));
             for (const auto module : _modules) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, module, nullptr);
             _modules.clear();
             prebuilt = true;
@@ -1371,20 +1374,22 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         }
         const VkPipelineCache pipelineCache = (state.stages.tessellation || barycentricPatches || state.rectList) && !context.tessellationPipelineCache ? VK_NULL_HANDLE : context.pipelineCache;
         if (PipelineBuildStartLogging()) LogPipelineBuildStart(libraries ? std::string("graphics libraries") : "graphics, libraries refused: " + std::string(PipelineLibraryPathName(libraryPath)), shaders);
-        if (libraries) pipeline = LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, &optimized, false, _modules);
-        else {
-            auto pipelineCacheLock = context.LockPipelineCacheForUse();
-            Check(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, &pipeline), "vkCreateGraphicsPipelines");
-        }
+        const auto spirvBytes = shaderBytes.preRasterization + (staticDiscard ? 0u : shaderBytes.fragment);
+        const auto create = [&](VkPipeline* created) {
+            Check(PipelineCompileMemory(context.compileMemory).Compile(spirvBytes, "vkCreateGraphicsPipelines", [&] {
+                auto pipelineCacheLock = context.LockPipelineCacheForUse();
+                return context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, created);
+            }), "vkCreateGraphicsPipelines");
+        };
+        if (libraries) pipeline = LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, shaderBytes, &optimized, false, _modules);
+        else create(&pipeline);
         if (alternateAlpha) {
             blend.pAttachments = secondChannels.data();
-            auto pipelineCacheLock = context.LockPipelineCacheForUse();
-            Check(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, &secondChannel), "vkCreateGraphicsPipelines");
+            create(&secondChannel);
         }
         if (state.depthBiasPerFace) {
             raster.cullMode = VK_CULL_MODE_FRONT_BIT;
-            auto pipelineCacheLock = context.LockPipelineCacheForUse();
-            Check(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, &backFaces), "vkCreateGraphicsPipelines");
+            create(&backFaces);
         }
         for (const auto module : _modules) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, module, nullptr);
         _modules.clear();
@@ -2083,23 +2088,23 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     auto& store = Pipelines();
     struct PipelineKeyStorage {};
     auto& storage = HostThreadLocal<std::vector<std::byte>, PipelineKeyStorage>();
+    const auto buildPrivate = [&](const char* how) {
+        if (traced) traceUse("create", nullptr, 0.0);
+        const auto started = std::chrono::steady_clock::now();
+        auto pipeline = std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
+        if (traced) traceUse(nullptr, how, since(started));
+        return pipeline;
+    };
     const bool narrowLibraryKeys = narrowLibraryKeysNow();
     const auto length = pipelineKey(storage, context, state, vertexInput, resources, shaders, attachmentLayout, narrowLibraryKeys);
     const std::span<const std::byte> key(storage.data(), length);
     if (key.empty()) {
-        std::shared_ptr<Pipeline> uncached;
-        double milliseconds = 0.0;
         {
             std::lock_guard lock(store.mutex);
             ++store.uncached;
             ++store.totals.uncached;
-            if (traced) traceUse("create", nullptr, 0.0);
-            const auto started = std::chrono::steady_clock::now();
-            uncached = std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
-            milliseconds = since(started);
         }
-        if (traced) traceUse(nullptr, "uncached", milliseconds);
-        return uncached;
+        return buildPrivate("uncached");
     }
     const auto hash = hashKey(key);
     // The store's entry of the key, or nullptr with `found` telling a miss (the key is new) from a
@@ -2128,16 +2133,14 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         return nullptr;
     };
     std::shared_ptr<Pipeline> resident;
-    std::shared_ptr<Pipeline> privateBuild;
-    double privateMilliseconds = 0.0;
     std::vector<std::byte> buildKey;
     std::shared_ptr<PipelineStore::BuildClaim> buildClaim;
     PipelineIdText joinedId{};
     bool joined = false;
+    bool collision = false;
     {
         std::lock_guard lock(store.mutex);
         reportPipelines(store);
-        bool collision = false;
         if (auto pipeline = lookup(collision)) {
             ++store.hits;
             ++store.totals.hits;
@@ -2147,10 +2150,6 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             // A different configuration with the same hash keeps the resident entry; this one stays private.
             ++store.uncached;
             ++store.totals.uncached;
-            if (traced) traceUse("create", nullptr, 0.0);
-            const auto started = std::chrono::steady_clock::now();
-            privateBuild = std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
-            privateMilliseconds = since(started);
         } else {
             buildKey.assign(key.begin(), key.end());
             if (const auto found = store.builds.find(buildKey); found != store.builds.end()) buildClaim = found->second.lock();
@@ -2164,10 +2163,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             }
         }
     }
-    if (privateBuild != nullptr) {
-        if (traced) traceUse(nullptr, "private", privateMilliseconds);
-        return privateBuild;
-    }
+    if (collision) return buildPrivate("private");
     const auto serveResident = [&] {
         report(PipelineStoreDisposition::Resident);
         if (residentId[0] != '\0') traceFirstGraphicsUse(residentId, "hit");
@@ -2191,7 +2187,6 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     build.lock = std::unique_lock(build.claim->mutex);
     {
         std::lock_guard lock(store.mutex);
-        bool collision = false;
         if (auto pipeline = lookup(collision)) {
             ++store.hits;
             ++store.totals.hits;
@@ -2220,7 +2215,6 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             ++store.totals.uncached;
             return pipeline;
         }
-        bool collision = false;
         if (auto raced = lookup(collision)) {
             if (storeHash != nullptr) *storeHash = hash;
             report(PipelineStoreDisposition::Resident);
@@ -2372,8 +2366,14 @@ void runDeferredBuilds() {
         bool failed = false;
         const auto started = std::chrono::steady_clock::now();
         try {
-            const PipelineSetLayouts layouts{job->mainLayout, job->fragmentLayout, job->split, job->mainKey, job->fragmentKey};
-            static_cast<void>(CachedPipeline(job->context, job->state, job->vertexInput, layouts, job->shaders, job->attachmentLayout));
+            std::uint64_t spirvBytes = 0;
+            for (const auto& program : job->programs) spirvBytes += program.spirv.size() * sizeof(std::uint32_t);
+            const CompileMemory::Background admission(PipelineCompileMemory(), spirvBytes);
+            failed = !admission.Admitted();
+            if (!failed) {
+                const PipelineSetLayouts layouts{job->mainLayout, job->fragmentLayout, job->split, job->mainKey, job->fragmentKey};
+                static_cast<void>(CachedPipeline(job->context, job->state, job->vertexInput, layouts, job->shaders, job->attachmentLayout));
+            }
         } catch (const std::exception& error) {
             failed = true;
             if (profileDeferredBuilds()) AgcDriver::ProfilePrint_nid_no_patch("[pipecache] deferred build 0x%016llx failed: %s\n", static_cast<unsigned long long>(job->hash), error.what());

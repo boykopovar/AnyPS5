@@ -64,6 +64,17 @@ std::string Quote(std::string_view text) {
     return result.str();
 }
 
+const char* ReplayStatusName(AgcDriver::Graphics::ComputePipelineReplayStatus status) {
+    switch (status) {
+    case AgcDriver::Graphics::ComputePipelineReplayStatus::Built: return "built";
+    case AgcDriver::Graphics::ComputePipelineReplayStatus::Present: return "present";
+    case AgcDriver::Graphics::ComputePipelineReplayStatus::Building: return "building";
+    case AgcDriver::Graphics::ComputePipelineReplayStatus::Empty: return "empty";
+    case AgcDriver::Graphics::ComputePipelineReplayStatus::MemoryRefused: return "memory_refused";
+    }
+    return "unknown";
+}
+
 void Environment(const char* name, const char* value) {
 #ifdef _WIN32
     if (_putenv_s(name, value) != 0) throw std::runtime_error("could not set environment");
@@ -149,19 +160,9 @@ int run(int argc, TChar** argv) {
                     const auto started = std::chrono::steady_clock::now();
                     write("compute_begin", 0, "started");
                     try {
-                        const auto outcome = device->ReplayComputePipeline(shader, push);
-                        const auto status = [&] {
-                            switch (outcome) {
-                                case AgcDriver::Graphics::PipelineReplayOutcome::Built: return "built";
-                                case AgcDriver::Graphics::PipelineReplayOutcome::Present: return "present";
-                                case AgcDriver::Graphics::PipelineReplayOutcome::Building: return "building";
-                                case AgcDriver::Graphics::PipelineReplayOutcome::Empty: return "empty";
-                                case AgcDriver::Graphics::PipelineReplayOutcome::Refused: return "refused";
-                            }
-                            return "unknown";
-                        }();
-                        write("compute_end", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), status);
-                        return outcome;
+                        const auto status = device->ReplayComputePipeline(shader, push);
+                        write("compute_end", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), ReplayStatusName(status));
+                        return status;
                     } catch (...) {
                         write("compute_end", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), "failed");
                         throw;
