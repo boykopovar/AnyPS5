@@ -3129,7 +3129,7 @@ constexpr std::size_t bindlessFieldCount() {
     else return Count;
 }
 
-static_assert(bindlessFieldCount<ImageResource>() == 57, "ImageResource changed: update mixBindlessInterface");
+static_assert(bindlessFieldCount<ImageResource>() == 58, "ImageResource changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwrite>() == 4, "ImageOverwrite changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteAxis>() == 6, "ImageOverwriteAxis changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteRange>() == 5, "ImageOverwriteRange changed: update mixBindlessInterface");
