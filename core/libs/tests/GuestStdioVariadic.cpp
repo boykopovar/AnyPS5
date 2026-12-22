@@ -113,6 +113,39 @@ static int NextByte(FileStream* stream) {
     return std::fgetc(stream->GetHandle());
 }
 
+static void CheckSkippedStreamFields() {
+#if defined(__GLIBC__)
+    for (const auto scan : {fscanf_nid_postfix, ScanStream}) {
+        const struct {
+            const char* text;
+            const char* format;
+            int assignments;
+            int value;
+            int count;
+        } cases[]{
+            {"12", "%*d%d%n", 0, -7, -7},
+            {"12 ", "%*2d %d%n", 0, -7, -7},
+            {"abc", "%*[a-z]%d%n", 0, -7, -7},
+            {"", "%*d%d%n", EOF, -7, -7},
+            {"12 34", "%*d%d%n", 1, 34, 5},
+            {"%* 34", "%%*%d%n", 1, 34, 5},
+            {"12 34", "%*d%1$d%2$n", 1, 34, 5},
+        };
+        for (const auto& test : cases) {
+            FileStream stream(TemporaryFile::Open());
+            Require(std::fputs(test.text, stream.GetHandle()) >= 0, "seed skipped fields");
+            std::rewind(stream.GetHandle());
+            int value = -7;
+            int count = -7;
+            Require(scan(&stream, test.format, &value, &count) == test.assignments, "skipped fields and EOF assignment count");
+            Require(value == test.value && count == test.count, "skipped fields leave the destination untouched or count consumed characters");
+            Require(NextByte(&stream) == EOF, "scan consumes the record");
+            stream.Close();
+        }
+    }
+#endif
+}
+
 static int APS5_VABI PrintWide(FileStream* stream, const char16_t* format, ...) {
     APS5_VA_BEGIN(format);
     const int result = vfwprintf_nid_postfix(stream, format, reinterpret_cast<VaList*>(args));
@@ -345,6 +378,7 @@ static void CheckVwprintf() {
 }
 
 int main() {
+    CheckSkippedStreamFields();
     FileStream scanned(TemporaryFile::Open());
     Require(std::fputs("42 answer 7", scanned.GetHandle()) >= 0, "seed the scanned stream");
     std::rewind(scanned.GetHandle());
