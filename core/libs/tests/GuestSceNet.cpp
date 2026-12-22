@@ -1760,6 +1760,8 @@ static void CheckOverlappingReceiveVectors(int receiver, int sender, const std::
 static void CheckEmptyReceiveVectors(int receiver, int sender, const std::array<std::uint8_t, 16>& address) {
     std::array<std::uint8_t, 16> destination = address;
     Require(sceNetSendto(sender, "x", 1, 0, destination.data(), destination.size()) == 1);
+    GuestPollDescriptor readable{receiver, 1, 0};
+    Require(poll_nid_postfix(&readable, 1, 1000) == 1 && readable.revents == 1);
     std::array<std::uint8_t, 16> source{};
     NetMsghdr message{source.data(), static_cast<std::uint32_t>(source.size()), nullptr, 0, nullptr, 0, -1};
     Require(sceNetRecvmsg(receiver, &message, 0) == 0);
