@@ -700,6 +700,14 @@ std::uint64_t PipelineInputLostDraws() {
     return lostDraws.load(std::memory_order_relaxed);
 }
 
+std::size_t PipelineInputDrawRecordsForTest() {
+    auto& registered = registeredInputs();
+    std::lock_guard lock(registered.mutex);
+    std::size_t records = 0;
+    for (const auto& [owner, inputs] : registered.graphics) records += inputs.publications.size();
+    return records;
+}
+
 void FlushPipelineInputs() {
     FlushPipelineJournal();
 }

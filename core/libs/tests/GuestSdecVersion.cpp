@@ -53,9 +53,11 @@ int main() {
     Require(Faults(sceSdecGetVersionSw, reinterpret_cast<std::uint32_t*>(0x10), "sceSdecGetVersionSw"),
         "sceSdecGetVersionSw did not fault on an unwritable version pointer");
     CheckVersion(sceSdecGetVersionSw2, 0x13590001u, "sceSdecGetVersionSw2");
-    sceSdecGetVersionSw2(reinterpret_cast<std::uint32_t*>(0x10));
+    Require(Faults(sceSdecGetVersionSw2, reinterpret_cast<std::uint32_t*>(0x10), "sceSdecGetVersionSw2"),
+        "sceSdecGetVersionSw2 did not fault on an unwritable version pointer");
     CheckVersion(sceSdecGetVersionSwHevc, 0x13590001u, "sceSdecGetVersionSwHevc");
-    sceSdecGetVersionSwHevc(reinterpret_cast<std::uint32_t*>(0x10));
+    Require(Faults(sceSdecGetVersionSwHevc, reinterpret_cast<std::uint32_t*>(0x10), "sceSdecGetVersionSwHevc"),
+        "sceSdecGetVersionSwHevc did not fault on an unwritable version pointer");
     std::puts("sdec version tests passed");
     return 0;
 }
