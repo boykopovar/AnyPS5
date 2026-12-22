@@ -128,7 +128,7 @@ std::vector<std::uint32_t> BranchCode(std::uint32_t waveSize, std::uint32_t offs
 }
 
 void RunBranch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target) {
-    if (OrderedExact(target, 32u, 128u)) return;
+    const bool ordered = OrderedExact(target, 32u, 128u);
     constexpr std::uint32_t waveSize = 32u;
     constexpr std::uint32_t threads = 128u;
     constexpr std::uint32_t offset = 0x120u;
@@ -139,8 +139,9 @@ void RunBranch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTar
         const std::uint32_t base = wave * 0x400u;
         in[0] = 0xffffffffu;
         in[1] = 0xfffffffeu;
-        in[2] = Sign | (lane + 1u);
-        in[3] = Sign | (lane + 1u);
+        const bool signedData = lane < 16u || lane >= 24u;
+        in[2] = signedData ? Sign | (lane + 1u) : lane + 1u;
+        in[3] = signedData ? Sign | (lane + 1u) : lane + 1u;
         in[4] = base;
         in[5] = base - offset;
         in[6] = 0xa5a5a5a5u;
@@ -155,7 +156,20 @@ void RunBranch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTar
     for (std::uint32_t tid = 0u; tid < threads; ++tid) {
         const std::uint32_t lane = tid % waveSize;
         const auto* in = &Input[tid * Words];
-        if (lane < 8u || (lane >= 16u && lane < 24u)) {
+        if (ordered) {
+            if (lane < 8u) {
+                Expect(tid, 0u, lane == 0u ? in[0] : lane);
+                Expect(tid, 1u, lane == 0u ? in[1] : lane);
+            } else if (lane < 16u || lane >= 24u) {
+                Expect(tid, 0u, in[3]);
+                Expect(tid, 1u, Sentinel);
+            } else {
+                Expect(tid, 0u, 8u);
+                Expect(tid, 1u, 8u);
+            }
+            Expect(tid, 2u, 8u);
+            Expect(tid, 3u, 8u);
+        } else if (lane < 8u || (lane >= 16u && lane < 24u)) {
             Require(Output[tid * Words + 1u] != Sentinel, "lds condxchg: branching lane did not exchange");
         } else {
             Expect(tid, 0u, in[3]);

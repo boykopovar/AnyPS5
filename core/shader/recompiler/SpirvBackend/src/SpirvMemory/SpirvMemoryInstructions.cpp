@@ -2244,13 +2244,6 @@ std::uint32_t EmitSharedAtomicCmpstF32(SpirvValueEmitContext& ctx, const IrValue
     });
 }
 
-bool OrderedLdsLanesActive(const SpirvEmitterState& state) {
-    const std::uint32_t waveSize = state.program.WaveSize();
-    const std::uint32_t hostSubgroup = state.hostSubgroupSize == 0u ? waveSize : state.hostSubgroupSize;
-    const std::uint32_t hostPerWave = std::max(1u, waveSize / state.laneCount);
-    return state.laneCount == 1u && hostSubgroup >= hostPerWave && hostSubgroup % hostPerWave == 0u;
-}
-
 bool IsOrderedConditionalExchange(const SpirvEmitterState& state, const IrValue& inst) {
     if (!OrderedLdsLanesActive(state)) return false;
     if (state.program.Resources().stage != IrShaderStage::Compute || inst.Opcode() != IrOpcode::SharedAtomicMskor32) return false;
