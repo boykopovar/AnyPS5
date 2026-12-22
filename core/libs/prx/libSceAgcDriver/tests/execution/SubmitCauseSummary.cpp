@@ -1,6 +1,7 @@
 #include "VulkanTestDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
@@ -55,6 +56,22 @@ struct DriverTestAccess {
         std::lock_guard lock(driver.mutex);
         const auto& pending = driver.workers.at(0).pending;
         return pending.empty() ? nullptr : pending.back().progress;
+    }
+    static std::shared_ptr<PreparedShaders> RegisterPendingShader(std::span<const std::uint32_t> code) {
+        const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(code.data()));
+        const auto shader = std::make_shared<ShaderSnapshot>(ShaderSnapshot{address, 0, 0, {code.begin(), code.end()}, {}});
+        const auto prepared = shader->prepared;
+        prepared->pending = true;
+        auto& driver = Driver::Get();
+        {
+            std::lock_guard lock(driver.mutex);
+            PublishRegisteredShader(driver.shaders, shader);
+        }
+        SubmitRegistrationPreparation([prepared] {
+            std::unique_lock lock(prepared->mutex);
+            prepared->settled.wait_for(lock, std::chrono::seconds(15), [&] { return !prepared->pending; });
+        }, prepared.get());
+        return prepared;
     }
     static bool HasUnfinishedWrite(const volatile std::uint32_t* label) {
         auto& driver = Driver::Get();
@@ -462,8 +479,8 @@ void SetShaderRegister(std::vector<std::uint32_t>& words, std::uint32_t offset, 
     words.insert(words.end(), {0xc0017600u, offset, value});
 }
 
-void StoreDispatch(std::vector<std::uint32_t>& words, volatile std::uint32_t* target) {
-    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(StoreOne.data()));
+void StoreDispatch(std::vector<std::uint32_t>& words, volatile std::uint32_t* target, const std::uint32_t* code = StoreOne.data()) {
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(code));
     SetShaderRegister(words, 0x20c, static_cast<std::uint32_t>(address >> 8u));
     SetShaderRegister(words, 0x20d, static_cast<std::uint32_t>(address >> 40u) & 0xffu);
     for (const std::uint32_t offset : {0x207u, 0x208u, 0x209u}) SetShaderRegister(words, offset, 1);
@@ -606,6 +623,8 @@ void Flip(std::vector<std::uint32_t>& words) {
 int RunRewindProgress(const std::string& mode) {
     const bool parked = mode == "rewind_parked";
     const bool flip = mode == "rewind_flip";
+    const bool preparing = mode == "rewind_preparing";
+    const bool unrelated = mode == "rewind_unrelated";
     return WithGuestDriver("rewind progress", true, [&](const GuestBlock& block) {
         const auto device = DriverTestAccess::GetDevice();
         const auto epoch = device->SubmittedEpoch();
@@ -620,7 +639,8 @@ int RunRewindProgress(const std::string& mode) {
         words.insert(words.end(), {0xc0064900u, 0x514u, 2u << 29u, Low(tailLabel), High(tailLabel), 9, 0, 0});
         words.insert(words.end(), {0xc0005900u, parked ? 0u : AgcDriver::Pm4::RewindValid});
         const auto control = words.size() - 1;
-        StoreDispatch(words, Slot(block, 4));
+        alignas(256) static auto tailCode = StoreOne;
+        StoreDispatch(words, Slot(block, 4), preparing ? tailCode.data() : StoreOne.data());
         const auto output = std::make_shared<Output>();
         if (flip) {
             AgcDriverRegisterVideoOutput_nid_postfix(OutputHandle, output);
@@ -631,6 +651,7 @@ int RunRewindProgress(const std::string& mode) {
         AgcDriver::Submit(&barrier, 0);
         AgcDriver::Submit(&packet, 0);
         const auto progress = DriverTestAccess::PendingProgress();
+        const auto prepared = preparing || unrelated ? DriverTestAccess::RegisterPendingShader(tailCode) : nullptr;
         if (flip) output->progress = progress;
         const auto release = [](std::uint32_t& word) {
             std::atomic_ref<std::uint32_t>(word).store(AgcDriver::Pm4::RewindValid, std::memory_order_release);
@@ -639,6 +660,21 @@ int RunRewindProgress(const std::string& mode) {
         release(gate[1]);
         const auto result = progress ? progress->WaitUntil(std::chrono::steady_clock::now() + std::chrono::seconds(10))
                                      : AgcDriver::DriverDetail::SubmissionProgress::Ready{};
+        if (prepared) {
+            bool visible = false;
+            if (preparing && result.first && result.first->WaitRecordedFor(result.second, 2'000'000'000)) {
+                AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(tailLabel), 4);
+                visible = *tailLabel == 9;
+            }
+            const bool demanded = prepared->demanded.load();
+            {
+                std::lock_guard lock(prepared->mutex);
+                prepared->pending = false;
+            }
+            prepared->settled.notify_all();
+            Require(demanded == preparing, "submit causes: incorrect shader demand in a REWIND tail");
+            Require(!preparing || visible, "submit causes: prefix label was not visible before shader preparation finished");
+        }
         const bool tracked = parked && DriverTestAccess::HasUnfinishedWrite(label) && DriverTestAccess::HasUnfinishedWrite(tailLabel);
         if (parked) release(words[control]);
         AgcDriverWaitIdle_nid_postfix();
@@ -646,7 +682,7 @@ int RunRewindProgress(const std::string& mode) {
         if (flip) Require(output->ready.load() == 1 && output->prefix.load() == epoch + 1, "submit causes: waited for flip room with an open prefix");
         if (parked) Require(tracked, "submit causes: lost a pending label while parked on a REWIND");
         Require(!DriverTestAccess::HasUnfinishedWrite(label) && !DriverTestAccess::HasUnfinishedWrite(tailLabel), "submit causes: a REWIND label stayed unfinished after completion");
-        Require(device->SubmittedEpoch() == epoch + (parked || flip ? 2 : 1), "submit causes: unexpected REWIND prefix or tail submit");
+        Require(device->SubmittedEpoch() == epoch + (parked || flip || preparing ? 2 : 1), "submit causes: unexpected REWIND prefix or tail submit");
         AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(tailLabel), 4);
         Require(*tailLabel == 9, "submit causes: missing label in the first REWIND tail");
         for (const auto i : {1u, 2u, 3u, 4u}) {
@@ -706,7 +742,7 @@ int main(int argc, char** argv) {
         if (mode == "guest") return RunGuest();
         if (mode == "graphics") return RunGraphics();
         if (mode == "rewind" || mode == "rewind_forced") return RunRewind(mode == "rewind_forced");
-        if (mode == "rewind_progress" || mode == "rewind_parked" || mode == "rewind_flip") return RunRewindProgress(mode);
+        if (mode == "rewind_progress" || mode == "rewind_parked" || mode == "rewind_flip" || mode == "rewind_preparing" || mode == "rewind_unrelated") return RunRewindProgress(mode);
         if (mode == "flip" || mode == "flip_rewind" || mode == "flip_end_skipped") return RunFlip(mode);
         if (mode == "window") return RunSummaryLine(false);
         if (mode == "closing") return RunClosingWindow();
