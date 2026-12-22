@@ -33,9 +33,12 @@
 #include <fstream>
 #include <cstring>
 #include <exception>
+#include <initializer_list>
+#include <map>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -1218,6 +1221,7 @@ struct LoadedBitmapExports {
     decltype(&FT_Load_Glyph_nid_postfix) loadGlyph;
     decltype(&FT_Load_Char_nid_postfix) loadChar;
     decltype(&FT_Render_Glyph_nid_postfix) render;
+    decltype(&FT_Set_Transform_nid_postfix) transform;
 } loadedBitmaps;
 
 bool ClearedBitmap(const FreeType::GuestGlyphSlotRec& slot, std::uint16_t grays) {
@@ -1271,6 +1275,255 @@ void LoadedBitmaps() {
 
     Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "release loaded bitmap faces");
     Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release loaded bitmap libraries");
+}
+
+std::vector<unsigned char> RoundedComponentFont(bool vertical, std::map<std::string, std::vector<unsigned char>> extra = {}, bool instructed = false) {
+    std::map<std::string, std::vector<unsigned char>> tables = std::move(extra);
+    std::vector<unsigned char> glyf = FontFixture::Words({1, 100, 0, 400, 700, 3, 0, 0x0101, 0x0101, 100, 0, 300, 0, 0, 700, 0, -700,
+                                                          -1, 117, -20, 530, 970, 0x27, 1, 17, -20, instructed ? 0x107 : 0x07, 1, 130, 270});
+    if (instructed) {
+        const std::vector<unsigned char> instructions = FontFixture::Words({1, 0});
+        glyf.insert(glyf.end(), instructions.begin(), instructions.end());
+    }
+    tables["glyf"] = std::move(glyf);
+    tables["loca"] = FontFixture::Words({0, 0, 17, instructed ? 32 : 30});
+    tables["maxp"] = FontFixture::Words({1, 0, 3, 4, 1, 8, 2, 2, 0, 0, 0, 0, 0, 0, 2, 1});
+    if (vertical) {
+        tables["vhea"] = FontFixture::Words({1, 0, 880, -120, 0, 1000, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1});
+        tables["vmtx"] = FontFixture::Words({1000, 50, 60, 70});
+    } else {
+        tables["cmap"] = FontFixture::Words({0, 1, 3, 1, 0, 12, 4, 32, 0, 4, 4, 1, 0, 'A', 0xFFFF, 0, 'A', 0xFFFF, 2 - 'A', 1, 0, 0});
+    }
+    return FontFixture::BuildFont(3, std::move(tables));
+}
+
+std::vector<unsigned char> TrickyName() {
+    return FontFixture::Words({0, 1, 18, 3, 1, 0x409, 1, 14, 0, 'M', 'i', 'n', 'g', 'L', 'i', 'U'});
+}
+
+std::vector<unsigned char> WideComponentFont() {
+    std::vector<unsigned char> glyf = FontFixture::Words({1, 100, 0, 400, 700, 3, 0, 0x0101, 0x0101, 100, 0, 300, 0, 0, 700, 0, -700, -1, 0, 0, 0, 0});
+    for (int component = 0; component < 10000; ++component) {
+        FontFixture::Put16(glyf, component + 1 < 10000 ? 0x22 : 0x02);
+        FontFixture::Put16(glyf, component ? 1 : 2);
+        FontFixture::Put16(glyf, 0x0101);
+    }
+    std::vector<unsigned char> loca = FontFixture::Words({0, 0, 17, static_cast<int>(glyf.size() / 2)});
+    return FontFixture::BuildFont(3, {{"glyf", glyf}, {"loca", loca}, {"maxp", FontFixture::Words({1, 0, 3, 4, 1, 0xFFFF, 0xFFFF, 2, 0, 0, 0, 0, 0, 0, 0xFFFF, 1})}});
+}
+
+std::vector<unsigned char> DeepComponentFont() {
+    std::vector<unsigned char> glyf = FontFixture::Words({1, 100, 0, 400, 700, 3, 0, 0x0101, 0x0101, 100, 0, 300, 0, 0, 700, 0, -700});
+    std::vector<unsigned char> loca = FontFixture::Words({0, 0, 17});
+    const auto composite = [&](int first, int second, int round) {
+        const std::vector<unsigned char> words = FontFixture::Words({-1, 0, 0, 0, 0, 0x23 | round, first, 17, -20, 0x03 | round, second, 130, 270});
+        glyf.insert(glyf.end(), words.begin(), words.end());
+        FontFixture::Put16(loca, static_cast<int>(glyf.size() / 2));
+    };
+    for (int glyph = 2; glyph < 32; ++glyph) composite(glyph - 1, glyph - 1, 4);
+    composite(0, 0, 0);
+    for (int glyph = 33; glyph < 49; ++glyph) composite(glyph - 1, glyph - 1, 0);
+    composite(1, 48, 4);
+    return FontFixture::BuildFont(50, {{"glyf", glyf}, {"loca", loca}, {"maxp", FontFixture::Words({1, 0, 50, 4, 1, 0xFFFF, 0xFFFF, 2, 0, 0, 0, 0, 0, 0, 2, 30})}});
+}
+
+bool HasPoints(const FreeType::GuestGlyphSlotRec& slot, const std::array<GuestVector, 8>& points) {
+    if (slot.format != FT_GLYPH_FORMAT_OUTLINE || slot.outline.n_points != points.size() || !slot.outline.points) return false;
+    const GuestVector* point = slot.outline.points;
+    for (const GuestVector& expected : points) {
+        if (point->x != expected.x || point->y != expected.y) return false;
+        ++point;
+    }
+    return true;
+}
+
+bool SamePoints(const FreeType::GuestGlyphSlotRec& slot, const FT_Outline& expected) {
+    if (slot.format != FT_GLYPH_FORMAT_OUTLINE || slot.outline.n_points != expected.n_points || !slot.outline.points) return false;
+    for (std::size_t index = 0; index < expected.n_points; ++index) {
+        if (slot.outline.points[index].x != expected.points[index].x || slot.outline.points[index].y != expected.points[index].y) return false;
+    }
+    return true;
+}
+
+bool HasRoundedMetrics(const FreeType::GuestGlyphSlotRec& slot, std::int64_t vertBearingY) {
+    const auto& metrics = slot.metrics;
+    return metrics.width == 474 && metrics.height == 1126 && metrics.horiBearingX == -20 && metrics.horiBearingY == 1126 && metrics.horiAdvance == 576 &&
+           metrics.vertBearingX == -308 && metrics.vertBearingY == vertBearingY && metrics.vertAdvance == 1152 && slot.advance.x == 576 && slot.advance.y == 0;
+}
+
+constexpr std::array<GuestVector, 8> RoundedComponentPoints = {{{-20, 0}, {-20, 806}, {326, 806}, {326, 0}, {108, 320}, {108, 1126}, {454, 1126}, {454, 320}}};
+
+void ComponentOffsets() {
+    constexpr std::array<GuestVector, 8> transformed = {{{172, -64}, {374, 742}, {720, 742}, {518, -64}, {380, 256}, {582, 1062}, {928, 1062}, {726, 256}}};
+    for (const bool vertical : {false, true}) {
+        const std::vector<unsigned char> bytes = RoundedComponentFont(vertical);
+        const std::int64_t vertBearingY = vertical ? 73 : 13;
+        const std::uint64_t code = vertical ? 2 : 'A';
+        FreeType::GuestLibrary* library = nullptr;
+        FT_Library native = nullptr;
+        FreeType::GuestFaceRec* face = nullptr;
+        FT_Face oracle = nullptr;
+        Require(forwarded.init(&library) == 0 && FT_Init_FreeType(&native) == 0, "initialize component offset libraries");
+        Require(forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 && face && face->glyph &&
+                    FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0,
+                "open component offset faces");
+        Require(loadedBitmaps.pixelSizes(face, 0, 18) == 0 && FT_Set_Pixel_Sizes(oracle, 0, 18) == 0, "size component offset faces");
+        Require(FT_Load_Glyph(oracle, 2, FT_LOAD_NO_HINTING) == 0 && oracle->glyph->outline.n_points == 8 && oracle->glyph->outline.points[4].x == 130 &&
+                    oracle->glyph->outline.points[4].y == 311 && oracle->glyph->metrics.vertBearingY != vertBearingY,
+                "bundled FreeType leaves unhinted component offsets unrounded");
+        const FreeType::GuestGlyphSlotRec& slot = *face->glyph;
+        Require(loadedBitmaps.loadGlyph(face, 2, FT_LOAD_NO_HINTING) == 0 && HasPoints(slot, RoundedComponentPoints) && HasRoundedMetrics(slot, vertBearingY),
+                "FT_Load_Glyph rounds unhinted component offsets as FreeType 2.4.11 does");
+        Require(loadedBitmaps.loadChar(face, code, FT_LOAD_NO_HINTING | FT_LOAD_RENDER) == 0 && slot.format == FT_GLYPH_FORMAT_BITMAP &&
+                    slot.bitmap.width == 9 && slot.bitmap.rows == 18 && slot.bitmap_left == -1 && slot.bitmap_top == 18 && HasRoundedMetrics(slot, vertBearingY),
+                "FT_Load_Char renders the rounded component outline");
+        const FreeType::GuestMatrix matrix{0x10000, 0x4000, 0, 0x10000};
+        const GuestVector delta{192, -64};
+        loadedBitmaps.transform(face, &matrix, &delta);
+        Require(loadedBitmaps.loadGlyph(face, 2, FT_LOAD_NO_HINTING) == 0 && HasPoints(slot, transformed) && HasRoundedMetrics(slot, vertBearingY) &&
+                    ClearedBitmap(slot, 256),
+                "the transform applies to the rounded component outline");
+        Require(loadedBitmaps.loadGlyph(face, 2, FT_LOAD_NO_HINTING | FT_LOAD_IGNORE_TRANSFORM) == 0 && HasPoints(slot, RoundedComponentPoints),
+                "FT_LOAD_IGNORE_TRANSFORM keeps the rounded component outline untransformed");
+        loadedBitmaps.transform(face, nullptr, nullptr);
+        Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "release component offset faces");
+        Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release component offset libraries");
+    }
+}
+
+void TrickyComponentOffsets() {
+    const std::vector<unsigned char> bytes = RoundedComponentFont(false, {{"name", TrickyName()}});
+    FreeType::GuestLibrary* library = nullptr;
+    FT_Library native = nullptr;
+    FreeType::GuestFaceRec* face = nullptr;
+    FT_Face oracle = nullptr;
+    Require(forwarded.init(&library) == 0 && FT_Init_FreeType(&native) == 0, "initialize tricky component libraries");
+    Require(forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 && face && face->glyph &&
+                FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0 && FT_IS_TRICKY(oracle),
+            "open tricky component faces");
+    Require(loadedBitmaps.pixelSizes(face, 0, 18) == 0 && FT_Set_Pixel_Sizes(oracle, 0, 18) == 0, "size tricky component faces");
+    Require(FT_Load_Glyph(oracle, 2, FT_LOAD_NO_HINTING | FT_LOAD_NO_AUTOHINT) == 0 && oracle->glyph->outline.n_points == 8 &&
+                oracle->glyph->outline.points[4].x == 130 && oracle->glyph->outline.points[4].y == 311,
+            "bundled FreeType leaves the component offsets of an unhinted tricky face unrounded");
+    const FreeType::GuestGlyphSlotRec& slot = *face->glyph;
+    Require(loadedBitmaps.loadGlyph(face, 2, FT_LOAD_NO_HINTING | FT_LOAD_NO_AUTOHINT) == 0 && HasPoints(slot, RoundedComponentPoints) &&
+                HasRoundedMetrics(slot, 13),
+            "FT_LOAD_NO_AUTOHINT rounds the component offsets of an unhinted tricky face as FreeType 2.4.11 does");
+    Require(loadedBitmaps.loadGlyph(face, 2, FT_LOAD_NO_HINTING) == 0 && HasPoints(slot, RoundedComponentPoints) && HasRoundedMetrics(slot, 13),
+            "a tricky face hinted despite FT_LOAD_NO_HINTING keeps its rounded components in place");
+    Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "release tricky component faces");
+    Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release tricky component libraries");
+}
+
+void TrickyVerticalComponentOffsets() {
+    const std::vector<unsigned char> bytes = RoundedComponentFont(true, {{"name", TrickyName()}}, true);
+    FreeType::GuestLibrary* library = nullptr;
+    FT_Library native = nullptr;
+    FreeType::GuestFaceRec* face = nullptr;
+    FT_Face oracle = nullptr;
+    Require(forwarded.init(&library) == 0 && FT_Init_FreeType(&native) == 0, "initialize tricky vertical component libraries");
+    Require(forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 && face && face->glyph &&
+                FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0 && FT_IS_TRICKY(oracle),
+            "open tricky vertical component faces");
+    Require(loadedBitmaps.pixelSizes(face, 0, 18) == 0 && FT_Set_Pixel_Sizes(oracle, 0, 18) == 0, "size tricky vertical component faces");
+    Require(FT_Load_Glyph(oracle, 2, FT_LOAD_NO_SCALE) == 0 && oracle->glyph->metrics.vertBearingY + oracle->glyph->metrics.horiBearingY == 1024 &&
+                FT_Load_Glyph(oracle, 2, FT_LOAD_NO_SCALE | FT_LOAD_NO_AUTOHINT) == 0 &&
+                oracle->glyph->metrics.vertBearingY + oracle->glyph->metrics.horiBearingY == 1040,
+            "bundled FreeType rounds the top phantom point of an instructed tricky composite only when it hints the unscaled load");
+    Require(loadedBitmaps.loadGlyph(face, 2, FT_LOAD_NO_HINTING | FT_LOAD_NO_AUTOHINT) == 0 && HasPoints(*face->glyph, RoundedComponentPoints) &&
+                HasRoundedMetrics(*face->glyph, 73),
+            "an unhinted tricky face takes its vertical bearing from the unrounded top phantom point as FreeType 2.4.11 does");
+    Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "release tricky vertical component faces");
+    Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release tricky vertical component libraries");
+}
+
+void TrickyBytecodeComponentOffsets() {
+    const std::vector<unsigned char> bytes = RoundedComponentFont(false, {{"name", TrickyName()}, {"fpgm", FontFixture::Words({0x2800})}});
+    FreeType::GuestLibrary* library = nullptr;
+    FT_Library native = nullptr;
+    FreeType::GuestFaceRec* face = nullptr;
+    FT_Face oracle = nullptr;
+    Require(forwarded.init(&library) == 0 && FT_Init_FreeType(&native) == 0, "initialize tricky bytecode component libraries");
+    Require(forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 && face && face->glyph &&
+                FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0 && FT_IS_TRICKY(oracle),
+            "open tricky bytecode component faces");
+    Require(loadedBitmaps.pixelSizes(face, 0, 18) == 0 && FT_Set_Pixel_Sizes(oracle, 0, 18) == 0, "size tricky bytecode component faces");
+    Require(FT_Load_Glyph(oracle, 1, FT_LOAD_NO_RECURSE) == FT_Err_Invalid_Opcode && FT_Load_Glyph(oracle, 2, FT_LOAD_NO_HINTING | FT_LOAD_NO_AUTOHINT) == 0 &&
+                oracle->glyph->outline.n_points == 8 && oracle->glyph->outline.points[4].x == 130 && oracle->glyph->outline.points[4].y == 311,
+            "bundled FreeType fails hinted loads of a tricky face whose font program fails and loads it unhinted");
+    Require(loadedBitmaps.loadGlyph(face, 2, FT_LOAD_NO_HINTING | FT_LOAD_NO_AUTOHINT) == 0 && HasPoints(*face->glyph, RoundedComponentPoints) &&
+                HasRoundedMetrics(*face->glyph, 13),
+            "the component walk of an unhinted tricky face does not run its font program");
+    Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "release tricky bytecode component faces");
+    Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release tricky bytecode component libraries");
+}
+
+void ColorLayerComponents() {
+    const std::vector<unsigned char> bytes = RoundedComponentFont(false, {{"COLR", FontFixture::Words({0, 1, 0, 14, 0, 20, 1, 2, 0, 1, 1, 0})},
+                                                                         {"CPAL", FontFixture::Words({0, 1, 1, 1, 0, 14, 0, 0x0000, 0xFFFF})}});
+    FreeType::GuestLibrary* library = nullptr;
+    FT_Library native = nullptr;
+    FreeType::GuestFaceRec* face = nullptr;
+    FT_Face oracle = nullptr;
+    Require(forwarded.init(&library) == 0 && FT_Init_FreeType(&native) == 0, "initialize color layer libraries");
+    Require(forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 && face && face->glyph &&
+                FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0,
+            "open color layer faces");
+    Require(loadedBitmaps.pixelSizes(face, 0, 18) == 0 && FT_Set_Pixel_Sizes(oracle, 0, 18) == 0, "size color layer faces");
+    const FreeType::GuestMatrix matrix{0x10000, 0x4000, 0, 0x10000};
+    const GuestVector delta{192, -64};
+    FT_Matrix nativeMatrix{0x10000, 0x4000, 0, 0x10000};
+    FT_Vector nativeDelta{192, -64};
+    loadedBitmaps.transform(face, &matrix, &delta);
+    FT_Set_Transform(oracle, &nativeMatrix, &nativeDelta);
+    constexpr std::int32_t flags = FT_LOAD_NO_HINTING | FT_LOAD_COLOR | FT_LOAD_RENDER;
+    Require(FT_Load_Glyph(oracle, 2, flags) == 0 && oracle->glyph->bitmap.pixel_mode == FT_PIXEL_MODE_BGRA, "bundled FreeType renders the color layers of a COLR glyph");
+    Require(loadedBitmaps.loadGlyph(face, 2, flags) == 0 && SameBitmap(*face->glyph, oracle->glyph),
+            "the color layers of a COLR glyph keep the bundled load and the face transform");
+    loadedBitmaps.transform(face, nullptr, nullptr);
+    Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "release color layer faces");
+    Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release color layer libraries");
+}
+
+void ComponentBudget() {
+    const std::vector<unsigned char> bytes = DeepComponentFont();
+    FreeType::GuestLibrary* library = nullptr;
+    FT_Library native = nullptr;
+    FreeType::GuestFaceRec* face = nullptr;
+    FT_Face oracle = nullptr;
+    Require(forwarded.init(&library) == 0 && FT_Init_FreeType(&native) == 0, "initialize component budget libraries");
+    Require(forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 && face && face->glyph &&
+                FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0,
+            "open component budget faces");
+    Require(loadedBitmaps.pixelSizes(face, 0, 18) == 0 && FT_Set_Pixel_Sizes(oracle, 0, 18) == 0, "size component budget faces");
+    Require(FT_Load_Glyph(oracle, 31, FT_LOAD_NO_HINTING) == FT_Err_Array_Too_Large, "bundled FreeType rejects a component tree beyond the outline point limit");
+    Require(loadedBitmaps.loadGlyph(face, 31, FT_LOAD_NO_HINTING) == FT_Err_Array_Too_Large,
+            "a component tree beyond the outline point limit stops the walk and keeps the bundled error");
+    Require(FT_Load_Glyph(oracle, 49, FT_LOAD_NO_HINTING) == 0 && loadedBitmaps.loadGlyph(face, 49, FT_LOAD_NO_HINTING) == 0 &&
+                SameLoadedGlyph(*face->glyph, oracle->glyph) && SamePoints(*face->glyph, oracle->glyph->outline),
+            "a component tree beyond the record budget keeps the bundled outline");
+    Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "release component budget faces");
+    Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release component budget libraries");
+}
+
+void ComponentRecordBudget() {
+    const std::vector<unsigned char> bytes = WideComponentFont();
+    FreeType::GuestLibrary* library = nullptr;
+    FT_Library native = nullptr;
+    FreeType::GuestFaceRec* face = nullptr;
+    FT_Face oracle = nullptr;
+    Require(forwarded.init(&library) == 0 && FT_Init_FreeType(&native) == 0, "initialize component record libraries");
+    Require(forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 && face && face->glyph &&
+                FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0,
+            "open component record faces");
+    Require(loadedBitmaps.pixelSizes(face, 0, 18) == 0 && FT_Set_Pixel_Sizes(oracle, 0, 18) == 0, "size component record faces");
+    Require(FT_Load_Glyph(oracle, 2, FT_LOAD_NO_RECURSE) == 0 && oracle->glyph->num_subglyphs == 10000 &&
+                FT_Load_Glyph(oracle, 2, FT_LOAD_NO_HINTING) == FT_Err_Invalid_Composite,
+            "bundled FreeType rejects a composite of 10000 components that lists itself first");
+    Require(loadedBitmaps.loadGlyph(face, 2, FT_LOAD_NO_HINTING) == FT_Err_Invalid_Composite,
+            "a component list beyond the record budget stops the walk and keeps the bundled error");
+    Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "release component record faces");
+    Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release component record libraries");
 }
 
 void CharVariantIsDefault(decltype(&FT_Face_GetCharVariantIsDefault_nid_postfix) query) {
@@ -1649,7 +1902,15 @@ int main(int argc, char** argv) {
     Resolve(loadedBitmaps.loadGlyph, library, patched, "M156RuYoUbU", "sceFreeTypeOtLoadGlyph_nid_no_patch");
     Resolve(loadedBitmaps.loadChar, library, patched, "wPQ0rMK4-JU", "sceFreeTypeOtLoadChar_nid_no_patch");
     Resolve(loadedBitmaps.render, faceProvider, patched, "TCRmigbq7lc", "FT_Render_Glyph_nid_postfix");
+    Resolve(loadedBitmaps.transform, faceProvider, patched, "bcM5xfX2SeA", "FT_Set_Transform_nid_postfix");
     LoadedBitmaps();
+    ComponentOffsets();
+    TrickyComponentOffsets();
+    TrickyVerticalComponentOffsets();
+    TrickyBytecodeComponentOffsets();
+    ColorLayerComponents();
+    ComponentBudget();
+    ComponentRecordBudget();
     if (forwards) {
         Resolve(strokers.init, library, patched, "GNsiLzm4SH8", "FT_Init_FreeType_nid_postfix");
         Resolve(strokers.finish, library, patched, "dH02CpEEcYk", "FT_Done_FreeType_nid_postfix");
