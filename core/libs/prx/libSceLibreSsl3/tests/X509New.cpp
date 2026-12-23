@@ -31,8 +31,18 @@ int main() {
     ApplicationHeapRegister_nid_no_patch(api.data());
     auto* certificate = X509_new_nid_postfix();
     Require(certificate != nullptr && certificate->certInfo != nullptr);
-    Require(reinterpret_cast<LibreSsl3X509*>(certificate)->references == 1);
-    free_nid_postfix(const_cast<LibreSsl3CertificateInfo*>(certificate->certInfo));
-    free_nid_postfix(certificate);
+    auto* x509 = reinterpret_cast<LibreSsl3X509*>(certificate);
+    Require(x509->references == 1);
+    Require(x509->signature != nullptr && certificate->sigAlg != nullptr);
+    const auto* info = certificate->certInfo;
+    Require(info->version == nullptr && info->serialNumber != nullptr && info->signature != nullptr);
+    Require(info->issuer != nullptr && info->validity != nullptr && info->subject != nullptr && info->key != nullptr);
+    Require(info->issuerUid == nullptr && info->subjectUid == nullptr && info->extensions == nullptr);
+    const auto* validity = static_cast<const LibreSsl3X509Validity*>(info->validity);
+    Require(validity->notBefore != nullptr && validity->notAfter != nullptr);
+    const auto* name = static_cast<const LibreSslX509Name*>(info->issuer);
+    Require(name->entries != nullptr && name->bytes == nullptr && name->modified == 0);
+    Require(info->key->algor != nullptr && info->key->publicKey != nullptr && info->key->pkey == nullptr);
+    FreeCertificate_nid_no_patch(x509);
     std::puts("libSceLibreSsl3 X509_new tests passed");
 }
