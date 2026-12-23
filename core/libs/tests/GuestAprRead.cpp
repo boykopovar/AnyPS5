@@ -166,7 +166,7 @@ void CheckResolved(std::uint32_t id, std::uint64_t bytes) {
     Require(std::string(data.data(), bytes) == std::string(bytes, 'x'), "APR read wrong bytes from a resolved file");
 }
 
-void TestResolve() {
+void TestResolve(const std::string& root) {
     const std::filesystem::path directory = "apr_resolve";
     std::error_code ignored;
     std::filesystem::remove_all(directory, ignored);
@@ -174,7 +174,8 @@ void TestResolve() {
     WriteBytes(directory / "a.bin", 3);
     WriteBytes(directory / "B.bin", 5);
     WriteBytes(directory / "sub" / "c.bin", 7);
-    std::array<const char*, 3> paths{"/apr_resolve/a.bin", "/apr_resolve/b.BIN", "/apr_resolve/sub/c.bin"};
+    const std::array<std::string, 3> names{root + "/apr_resolve/a.bin", root + "/apr_resolve/b.BIN", root + "/apr_resolve/sub/c.bin"};
+    std::array<const char*, 3> paths{names[0].c_str(), names[1].c_str(), names[2].c_str()};
     std::array<std::uint32_t, 3> ids{};
     std::array<std::uint64_t, 3> sizes{};
     std::uint32_t failed = 0;
@@ -184,15 +185,17 @@ void TestResolve() {
     Require(sizes == std::array<std::uint64_t, 3>{3, 5, 7}, "APR resolved wrong file sizes");
     Require(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2], "APR gave two files the same id");
     for (std::size_t index = 0; index < ids.size(); ++index) CheckResolved(ids[index], sizes[index]);
-    const std::string longName = "/apr_resolve/" + std::string(256, 'n');
+    const std::string longName = root + "/apr_resolve/" + std::string(256, 'n');
     const char* tooLong = longName.c_str();
     failed = 7;
     Require(sceKernelAprResolveFilepathsToIdsAndFileSizes(&tooLong, 1, &again, &size, &failed) == -1 && failed == 0 && size == 0, "APR resolved a name longer than the guest limit");
     Require(sceKernelAprResolveFilepathsToIdsAndFileSizes(paths.data(), 1, &again, &size, &failed) == 0 && again == ids[0] && size == 3, "APR resolved a path again to another id");
     WriteBytes(directory / "d.bin", 11);
-    const char* created = "/apr_resolve/d.bin";
+    const std::string createdName = root + "/apr_resolve/d.bin";
+    const char* created = createdName.c_str();
     Require(sceKernelAprResolveFilepathsToIdsAndFileSizes(&created, 1, &again, &size, &failed) == 0 && size == 11, "APR did not resolve a file created after its directory was listed");
-    std::array<const char*, 2> missing{"/apr_resolve/a.bin", "/apr_resolve/none.bin"};
+    const std::string missingName = root + "/apr_resolve/none.bin";
+    std::array<const char*, 2> missing{paths[0], missingName.c_str()};
     std::array<std::uint32_t, 2> missingIds{};
     std::array<std::uint64_t, 2> missingSizes{};
     failed = 0;
@@ -201,7 +204,8 @@ void TestResolve() {
     WriteBytes(directory / "case" / "E.bin", 13);
     WriteBytes(directory / "case" / "e.bin", 17);
     if (std::distance(std::filesystem::directory_iterator(directory / "case"), std::filesystem::directory_iterator()) == 2) {
-        std::array<const char*, 2> cased{"/apr_resolve/case/E.bin", "/apr_resolve/case/e.bin"};
+        const std::array<std::string, 2> casedNames{root + "/apr_resolve/case/E.bin", root + "/apr_resolve/case/e.bin"};
+        std::array<const char*, 2> cased{casedNames[0].c_str(), casedNames[1].c_str()};
         std::array<std::uint32_t, 2> casedIds{};
         std::array<std::uint64_t, 2> casedSizes{};
         Require(sceKernelAprResolveFilepathsToIdsAndFileSizes(cased.data(), 2, casedIds.data(), casedSizes.data(), &failed) == 0 && casedSizes == std::array<std::uint64_t, 2>{13, 17}, "APR mixed up two names that differ only in case");
@@ -215,7 +219,8 @@ void TestResolve() {
     if (!std::filesystem::equivalent(upperDirectory, lowerDirectory)) {
         WriteBytes(upperDirectory / "data.bin", 19);
         WriteBytes(lowerDirectory / "data.bin", 23);
-        std::array<const char*, 2> cased{"/apr_resolve/Assets/data.bin", "/apr_resolve/assets/data.bin"};
+        const std::array<std::string, 2> casedNames{root + "/apr_resolve/Assets/data.bin", root + "/apr_resolve/assets/data.bin"};
+        std::array<const char*, 2> cased{casedNames[0].c_str(), casedNames[1].c_str()};
         std::array<std::uint32_t, 2> casedIds{};
         std::array<std::uint64_t, 2> casedSizes{};
         Require(sceKernelAprResolveFilepathsToIdsAndFileSizes(cased.data(), 2, casedIds.data(), casedSizes.data(), &failed) == 0,
@@ -239,6 +244,39 @@ void TestResolve() {
     std::uint32_t secondId = 0;
     Require(sceKernelAprResolveFilepathsToIdsAndFileSizes(&aliased, 1, &secondId, &size, &failed) == 0 && size == 9 && secondId != firstId, "APR kept resolving an alias to its previous directory");
     RemovePathAlias_nid_no_patch("/apr_alias");
+    std::filesystem::remove_all(directory, ignored);
+}
+
+void TestResolveChanged(const char* path) {
+    const std::filesystem::path directory = "apr_changed";
+    std::error_code ignored;
+    std::filesystem::remove_all(directory, ignored);
+    std::filesystem::create_directories(directory);
+    const auto resolves = [&](std::uint64_t bytes) {
+        std::uint32_t id = 0;
+        std::uint64_t size = 0;
+        std::uint64_t stored = 0;
+        std::uint32_t failed = 0;
+        Require(sceKernelAprResolveFilepathsToIdsAndFileSizes(&path, 1, &id, &size, &failed) == 0 && size == bytes, "APR resolved a changed file to its earlier size");
+        Require(sceKernelAprGetFileSize(id, &stored) == 0 && stored == bytes, "APR stored the earlier size of a changed file");
+        CheckResolved(id, bytes);
+    };
+    WriteBytes(directory / "save.bin", 100);
+    resolves(100);
+    WriteBytes(directory / "save.bin", 250);
+    resolves(250);
+    WriteBytes(directory / "save.tmp", 400);
+    std::filesystem::rename(directory / "save.tmp", directory / "save.bin");
+    resolves(400);
+    WriteBytes(directory / "save.bin", 40);
+    resolves(40);
+    std::filesystem::remove(directory / "save.bin");
+    std::uint32_t id = 0;
+    std::uint64_t size = 1;
+    std::uint32_t failed = 7;
+    Require(sceKernelAprResolveFilepathsToIdsAndFileSizes(&path, 1, &id, &size, &failed) == -1 && failed == 0 && size == 0, "APR resolved a deleted file");
+    WriteBytes(directory / "save.bin", 60);
+    resolves(60);
     std::filesystem::remove_all(directory, ignored);
 }
 
@@ -528,8 +566,8 @@ void TestCompletionStore() {
     const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 1, bytes, commands.data()};
     std::jthread consumer([&](std::stop_token stop) {
         for (unsigned round = 1; !stop.stop_requested(); ++round) {
-            while (started.load(std::memory_order_acquire) != round && !stop.stop_requested()) {}
-            while (completion.load(std::memory_order_acquire) == 0 && !stop.stop_requested()) {}
+            while (started.load(std::memory_order_acquire) != round && !stop.stop_requested()) std::this_thread::yield();
+            while (completion.load(std::memory_order_acquire) == 0 && !stop.stop_requested()) std::this_thread::yield();
             if (stop.stop_requested()) return;
             completion.store(0, std::memory_order_release);
             consumed.store(round, std::memory_order_release);
@@ -1542,7 +1580,12 @@ int main(int argc, char** argv) {
         } else if (mode == "streams") {
             TestStreams(fixture);
         } else if (mode == "resolve") {
-            TestResolve();
+            TestResolve("");
+            AddPathAlias_nid_no_patch("/app0", std::filesystem::current_path().string().c_str());
+            TestResolve("/app0");
+            TestResolveChanged("/app0/..\\apr_changed/save.bin");
+            RemovePathAlias_nid_no_patch("/app0");
+            TestResolveChanged("/apr_changed/save.bin");
         } else if (mode == "priorities") {
             TestPriorities();
         } else if (mode == "order") {
