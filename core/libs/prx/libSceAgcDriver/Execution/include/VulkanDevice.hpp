@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace AgcDriver {
 
@@ -29,11 +30,13 @@ namespace Graphics {
 class StorageTexture;
 class TextureService;
 struct HtileMaskClear;
+enum class ComputePipelineReplayStatus;
 }
 
 // Stage A of a dispatch's resource build (see VulkanDevice::PrepareDispatch); opaque to callers.
 struct PreparedDispatch;
 struct ComputePipelineObjects;
+enum class LabelWriteKind { Store, Completion };
 // The unlocked pre-checks of a recipe hit (see VulkanDevice::PrepareRecipe); opaque to callers.
 struct RecipeHit;
 // The record tail shared by an ordinary dispatch and a recipe hit (VulkanDevice::recordDispatch).
@@ -87,9 +90,7 @@ public:
     ComputePipelineReplayResult ReplayComputePipeline(const ComputePipelineCapture& capture, std::span<const std::byte> initialCache = {}, bool validateSpirv = true, bool exportCache = true);
     ComputePipelineCapture DescribeComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
     std::uint64_t JournalDeviceFingerprint() const;
-    // Builds the pipeline of a journaled compute result ahead of its first dispatch (the journal
-    // replay's hook, on its threads): false when the device already holds a pipeline for the module.
-    bool ReplayComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
+    Graphics::ComputePipelineReplayStatus ReplayComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
     bool HasComputePipeline(const ShaderRecompiler::RecompileResult& shader) const;
     bool HasReadyComputePipeline(const ShaderRecompiler::RecompileResult& shader) const;
     enum class ColdIndirectResult : std::uint8_t { Empty, NonEmpty, Unreadable };
@@ -177,7 +178,7 @@ public:
     // APS5_DRAIN_COMPLETION_LABELS=1) and 3 memory not imported, 4 unsuitable size or alignment.
     // `reapFirst` retires finished batches before the checks; a caller recording a group of labels
     // under one lock passes it for the first label only.
-    int WriteLabelOnGpu(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool reapFirst = true);
+    int WriteLabelOnGpu(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool reapFirst = true, LabelWriteKind kind = LabelWriteKind::Store);
     void ReapAfterEarlyLabel(std::uint32_t queue);
     void DropEarlyLabelReap();
     bool AfterRecordedWork(std::function<void()> action, bool reapFirst);
@@ -272,6 +273,13 @@ public:
         std::uint64_t created, underGpuMutex, ahead, backgroundFallbacks, joined;
     };
     static ComputePipelineCreation ComputePipelineCounts();
+    struct ComputeBuildInFlight {
+        std::uint64_t program;
+        std::uint64_t words;
+        std::chrono::steady_clock::time_point started;
+        bool ahead;
+    };
+    std::vector<ComputeBuildInFlight> ComputeBuildsInFlight() const;
     static void SetComputeCreateHookForTest(void (*hook)(bool background));
     struct ColdIndirectCheck {
         std::uint64_t checked, emptySkipped, nonEmpty, unreadable;

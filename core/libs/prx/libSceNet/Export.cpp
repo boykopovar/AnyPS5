@@ -62,6 +62,7 @@
 #include "prx/libkernel/Pthread/include/Cond.hpp"
 #include "src/ResolverTestHooks.hpp"
 #include "common/DnsOverride.hpp"
+#include "src/RecvmsgTestHooks.hpp"
 #include <unordered_map>
 
 // Guest socket descriptors retain PS5 semantics while their transport is backed by host sockets.
@@ -655,6 +656,7 @@ std::atomic<GuestSceNetTest::ConnectStart> g_sendPolledForTests{nullptr};
 std::atomic<GuestSceNetTest::ConnectStart> g_sendStartForTests{nullptr};
 std::atomic<GuestSceNetTest::ConnectStart> g_shutdownStartForTests{nullptr};
 std::atomic<GuestSceNetTest::ResolverReverseLookup> g_resolverReverseLookupForTests{nullptr};
+std::atomic<GuestSceNetTest::ReceivePeerOverride> g_receivePeerOverrideForTests{nullptr};
 std::atomic<std::uint32_t> g_lo0_flags{NET_IFF_LO0_DEFAULT};
 
 int* errno_slot() {
@@ -1057,6 +1059,37 @@ auto native_transfer(const NativeSocketHandle& socket, int flags, bool send, TOp
 #endif
 }
 
+template <typename TOperation>
+auto receive_remainder(const NativeSocketHandle& socket, int flags, TOperation operation) {
+    if ((flags & NET_MSG_DONTWAIT) == 0 && !socket.nonblock.load()) return native_transfer(socket, flags, false, operation);
+    const int timeout = socket.receiveTimeout.load();
+    const auto deadline = timeout > 0 ? std::chrono::steady_clock::now() + std::chrono::microseconds(timeout)
+        : std::chrono::steady_clock::time_point::max();
+    for (;;) {
+        const auto result = operation(0);
+#ifdef _WIN32
+        if (result != -1 || WSAGetLastError() != WSAEWOULDBLOCK) return result;
+        WSAPOLLFD descriptor{socket.value, POLLRDNORM, 0};
+#else
+        if (result != -1 || (errno != EAGAIN && errno != EWOULDBLOCK)) return result;
+        pollfd descriptor{socket.value, POLLIN, 0};
+#endif
+        int milliseconds = -1;
+        if (timeout > 0) {
+            const auto remaining = deadline - std::chrono::steady_clock::now();
+            if (remaining <= std::chrono::steady_clock::duration::zero()) return result;
+            milliseconds = static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(remaining).count());
+        }
+#ifdef _WIN32
+        const int ready = WSAPoll(&descriptor, 1, milliseconds < 0 ? 10 : std::min(milliseconds, 10));
+        if (ready == 0) KernelReapRaisedDeliveries_nid_no_patch();
+        else if (ready < 0) return result;
+#else
+        if (::poll(&descriptor, 1, milliseconds) <= 0) return result;
+#endif
+    }
+}
+
 #ifdef __APPLE__
 template <typename TSend>
 std::int64_t send_stream_in_chunks(const NativeSocketHandle& socket, int flags, const char* data, std::size_t length, TSend sendChunk) {
@@ -1285,6 +1318,10 @@ void GuestSceNetTest::SetResolverReverseLookupForTests_nid_no_patch(ResolverReve
     g_resolverReverseLookupForTests.store(lookup);
 }
 
+void GuestSceNetTest::SetReceivePeerOverrideForTests_nid_no_patch(ReceivePeerOverride override) noexcept {
+    g_receivePeerOverrideForTests.store(override);
+}
+
 extern "C" {
 
 extern const std::uint32_t sce_net_in6addr_any[4] = {};
@@ -1461,13 +1498,7 @@ std::int64_t ReceiveForKernel(int descriptor, void* buffer, std::uint64_t length
         if (PollSockets(&entry, 1, 0) == 0) return 0;
     }
     if (netFlags == flags || (flags & NET_MSG_PEEK) != 0 || !IsStreamSocket(descriptor)) return sceNetRecvfrom(descriptor, buffer, size, netFlags, address, addressLength);
-    size_t received = 0;
-    for (;;) {
-        const auto result = sceNetRecvfrom(descriptor, buffer == nullptr ? nullptr : static_cast<char*>(buffer) + received, size - received, netFlags, address, addressLength);
-        if (result < 0) return received > 0 ? static_cast<std::int64_t>(received) : result;
-        received += static_cast<size_t>(result);
-        if (result == 0 || received == size) return static_cast<std::int64_t>(received);
-    }
+    return sceNetRecvfrom(descriptor, buffer, size, flags, address, addressLength);
 }
 
 const KernelSocketPoll::Forwards g_socketForwards{
@@ -2308,7 +2339,7 @@ int64_t APS5_VABI GuestNetRecv_nid_no_patch(int s, void* buf, size_t len, int fl
     return sceNetRecv(s, buf, len, flags);
 }
 
-static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, uint32_t* fromlen) {
+static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, uint32_t* fromlen, bool waitForRemainder = false) {
     if (!message_flags_supported(flags, NET_MSG_PEEK | NET_MSG_DONTWAIT)) return fail(NET_EOPNOTSUPP);
     if (!buf && len) return fail(NET_EINVAL);
     if (len > INT_MAX) return fail(NET_EMSGSIZE);
@@ -2344,11 +2375,13 @@ static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, 
     sockaddr_storage peer{};
     NativeLength peer_length = sizeof(peer);
     const int native_flags = native_message_flags(flags);
-    int result = native_transfer(*socket.native, flags, false, [&](int) {
+    const auto receive = [&](int) {
         peer_length = sizeof(peer);
         return ::recvfrom(socket.native->value, static_cast<char*>(buf), static_cast<int>(len),
             native_flags, returnAddress ? reinterpret_cast<sockaddr*>(&peer) : nullptr, returnAddress ? &peer_length : nullptr);
-    });
+    };
+    int result = waitForRemainder ? receive_remainder(*socket.native, flags, receive)
+                                 : native_transfer(*socket.native, flags, false, receive);
 #ifdef _WIN32
     if (result < 0 && socket.type == NET_SOCK_DGRAM && WSAGetLastError() == WSAEMSGSIZE) result = static_cast<int>(len);
     if (result < 0 && receive_shut_down(socket)) {
@@ -2373,7 +2406,7 @@ static int64_t ReceiveAll(int s, void* buf, size_t len, int flags, void* from, u
     if ((flags & NET_MSG_PEEK) != 0 || !IsStreamSocket(s)) return ReceiveFrom(s, buf, len, single, from, fromlen);
     size_t received = 0;
     for (;;) {
-        const auto result = ReceiveFrom(s, buf == nullptr ? nullptr : static_cast<char*>(buf) + received, len - received, single, from, fromlen);
+        const auto result = ReceiveFrom(s, buf == nullptr ? nullptr : static_cast<char*>(buf) + received, len - received, single, from, fromlen, received != 0);
         if (result < 0) return received > 0 ? static_cast<int64_t>(received) : result;
         received += static_cast<size_t>(result);
         if (result == 0 || received == len) return static_cast<int64_t>(received);
@@ -2392,7 +2425,7 @@ static int send_error(const Sock& socket) {
     if (socket.type == NET_SOCK_DGRAM && error == WSAENOTCONN) return NET_EDESTADDRREQ;
     if (socket.type == NET_SOCK_STREAM && (error == WSAECONNABORTED || error == WSAECONNRESET)) return NET_EPIPE;
 #else
-    static_cast<void>(socket);
+    if (socket.type == NET_SOCK_STREAM && (errno == ECONNABORTED || errno == ECONNRESET)) return NET_EPIPE;
 #endif
     return native_error();
 }
@@ -2633,9 +2666,12 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
         header.flags = 0;
         if (header.name) header.name_length = 0;
         header.control_length = 0;
-        *msg = header;
+        if (!GuestCopyOut_nid_no_patch(msg, &header, sizeof(header))) return fail(NET_EFAULT);
         return 0;
     }
+    const std::uint32_t nameCapacity = socket.family == NET_AF_INET ? 16u : 28u;
+    const std::uint32_t nameBytes = datagram && header.name ?
+        std::min<std::uint32_t>(header.name_length, nameCapacity) : 0u;
     std::vector<char> buffer;
     try {
         buffer.resize(static_cast<std::size_t>(total) + (datagram ? 1u : 0u));
@@ -2646,8 +2682,25 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
         header.flags = 0;
         if (header.name) header.name_length = 0;
         header.control_length = 0;
-        *msg = header;
+        if (!GuestCopyOut_nid_no_patch(msg, &header, sizeof(header))) return fail(NET_EFAULT);
         return 0;
+    }
+    if (nameBytes != 0) {
+        const GuestArena::HostWrite nameOutput(header.name, nameBytes);
+        const int savedErrno = errno;
+        if (!nameOutput.Open() || !GuestWritable_nid_no_patch(header.name, nameBytes)) {
+            char probe{};
+            const auto probed = native_transfer(*socket.native, flags, false, [&](int) {
+                return ::recvfrom(socket.native->value, &probe, sizeof(probe), MSG_PEEK | native_message_flags(flags), nullptr, nullptr);
+            });
+#ifdef _WIN32
+            if (probed < 0 && WSAGetLastError() != WSAEMSGSIZE) return fail(native_error());
+#else
+            if (probed < 0) return fail(native_error());
+#endif
+            return fail(NET_EFAULT);
+        }
+        errno = savedErrno;
     }
     sockaddr_storage peer{};
     NativeLength peer_length = sizeof(peer);
@@ -2657,7 +2710,7 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
             native_message_flags(flags), reinterpret_cast<sockaddr*>(&peer), &peer_length);
     });
     while (waitAll && !datagram && received > 0 && received < total) {
-        const std::int64_t more = native_transfer(*socket.native, flags, false, [&](int) {
+        const std::int64_t more = receive_remainder(*socket.native, flags, [&](int) {
             return ::recv(socket.native->value, buffer.data() + received, static_cast<int>(total - received), native_message_flags(flags));
         });
         if (more <= 0) break;
@@ -2678,6 +2731,7 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
         return fail(native_error());
 #endif
     }
+    if (const auto peerOverride = g_receivePeerOverrideForTests.load(std::memory_order_acquire)) peerOverride(peer);
     header.flags = 0;
     if (received > total) {
         received = total;
@@ -2687,12 +2741,24 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
     for (const auto& entry : vectors) {
         if (offset >= static_cast<std::size_t>(received)) break;
         const auto count = std::min<std::size_t>(entry.length, static_cast<std::size_t>(received) - offset);
-        std::memcpy(entry.base, buffer.data() + offset, count);
+        if (!GuestCopyOut_nid_no_patch(entry.base, buffer.data() + offset, count)) return fail(NET_EFAULT);
         offset += count;
     }
-    if (header.name && !native_to_guest_address(peer, header.name, &header.name_length)) header.name_length = 0;
+    if (header.name) {
+        if (!datagram) {
+            header.name_length = 0;
+        } else {
+            std::array<std::uint8_t, 28> bytes{};
+            std::uint32_t nameLength = std::min<std::uint32_t>(header.name_length, nameCapacity);
+            if (!native_to_guest_address(peer, bytes.data(), &nameLength)) header.name_length = 0;
+            else {
+                header.name_length = nameLength;
+                if (!GuestCopyOut_nid_no_patch(header.name, bytes.data(), nameLength)) return fail(NET_EFAULT);
+            }
+        }
+    }
     header.control_length = 0;
-    *msg = header;
+    if (!GuestCopyOut_nid_no_patch(msg, &header, sizeof(header))) return fail(NET_EFAULT);
     return received;
 }
 

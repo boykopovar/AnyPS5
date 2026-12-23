@@ -221,6 +221,7 @@ public:
     bool Recording() const { return open != nullptr; }
     bool Idle() const { return open == nullptr && inFlight.empty(); }
     std::uint64_t OpenSerial() const { return submissions + 1; }
+    const StalledBatches& FaultBatchProgress() const { return faultBatchProgress; }
     std::uint64_t CompletedThrough() const { return inFlight.empty() ? submissions : inFlight.front()->serial - 1; }
     // Whether recorded work still has completion actions (write-backs the CPU must see) to run.
     bool HasCompletions() const;
@@ -247,7 +248,7 @@ public:
     }
 
     void KeepBytes(const void* owner, std::size_t bytes);
-    enum class UploadScratch : std::uint8_t { Tiled = 0, Linear, Count };
+    enum class UploadScratch : std::uint8_t { Tiled = 0, Linear, Repack, Count };
     std::shared_ptr<DeviceBuffer> UploadScratchBuffer(UploadScratch kind, std::size_t bytes);
     static constexpr VkPipelineStageFlags UploadScratchReuseStages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     std::size_t OpenKeptBytes() const { return open != nullptr ? open->keptBytes : 0; }
@@ -263,7 +264,22 @@ public:
     static constexpr std::size_t DrawInputBudget = std::size_t{1024} << 20u;
     static constexpr std::size_t DrawInputEntries = 16384;
     static constexpr std::size_t DrawInputMirrorBudget = std::size_t{512} << 20u;
+    static constexpr std::chrono::milliseconds RefusedMirrorPause{100};
     static bool DrawInputMirrors();
+    static bool KeepInputMirrors();
+    enum class MirrorDrop : std::uint8_t { Registry = 0, Remap, Changed, Replaced, GrownWindow, Budget, Owned, NotSole, Failed, Count };
+    struct InputMirrorCounts {
+        std::uint64_t made = 0;
+        std::uint64_t madeBytes = 0;
+        std::uint64_t refreshed = 0;
+        std::uint64_t refreshedSpans = 0;
+        std::uint64_t refreshedBytes = 0;
+        std::uint64_t unchangedRefreshes = 0;
+        std::uint64_t refused = 0;
+        std::array<std::uint64_t, static_cast<std::size_t>(MirrorDrop::Count)> drops{};
+    };
+    static InputMirrorCounts InputMirrorTotals();
+    static const char* MirrorDropName(MirrorDrop reason);
     std::pair<std::size_t, std::size_t> DrawInputBytes() const;
     std::shared_ptr<Buffer> UnwrittenDrawSnapshot(std::uint64_t address, std::size_t bytes, const std::array<std::uint64_t, 3>& stamp, VkDeviceSize* offset = nullptr);
     void NoteUnwrittenDrawSnapshot(std::uint64_t address, std::size_t bytes, const std::array<std::uint64_t, 3>& stamp, std::shared_ptr<Buffer> buffer, VkDeviceSize offset = 0);
@@ -282,7 +298,7 @@ public:
     std::shared_ptr<Buffer> ReusableOwnedDrawInput(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint32_t* derived, std::size_t from = 0, std::uint32_t* lowest = nullptr);
     void KeepOwnedDrawInput(std::uint64_t address, std::size_t bytes, const OwnedDrawInputProof& proof, std::shared_ptr<Buffer> buffer, SnapshotUse use, std::uint32_t derived, std::size_t from = 0, std::uint32_t lowest = 0);
     static constexpr std::size_t ContainingSnapshotProbes = 16;
-    void KeepDrawSnapshot(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::uint64_t registryGeneration, std::shared_ptr<Buffer> buffer, SnapshotUse use = SnapshotUse::Storage, std::uint32_t derived = 0, std::size_t from = 0, std::uint32_t lowest = 0, bool ownedInsertion = false);
+    void KeepDrawSnapshot(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::uint64_t registryGeneration, std::shared_ptr<Buffer> buffer, SnapshotUse use = SnapshotUse::Storage, std::uint32_t derived = 0, std::size_t from = 0, std::uint32_t lowest = 0, bool ownedInsertion = false, std::optional<std::uint64_t> forgetStamp = std::nullopt);
     static constexpr std::size_t DrawUploadChunk = std::size_t{1} << 20u;
     struct UploadSlice {
         std::shared_ptr<Buffer> buffer;
@@ -1190,6 +1206,7 @@ private:
     // Identity for a thread that released the mutex around a wait (syncThroughUnlocked): the
     // recorder may have been torn down meanwhile, so it is looked up by this id, not by pointer.
     std::uint64_t id = 0;
+    mutable StalledBatches faultBatchProgress;
     // Every access holds the table mutex (Recorder.cpp): the recorded entries are mutated under
     // GuestMemory::GpuMutex as well, the queued ones (NoteQueuedLabel) under the table mutex alone.
     // Ordered, so a range (a noted write, PendingLabelIn) finds its dwords by lower_bound.
@@ -1252,6 +1269,7 @@ private:
         std::uint32_t lowest;
         std::shared_ptr<Buffer> mirror;
         OwnedDrawInputProof owned;
+        std::optional<std::uint64_t> forgetStamp;
     };
     struct DrawSnapshotPool {
         std::list<DrawSnapshotKey> recency;
@@ -1269,10 +1287,15 @@ private:
     void retireUnwrittenSnapshots(const std::array<std::uint64_t, 3>& stamp);
     std::array<DrawSnapshotPool, 2> drawSnapshotPools;
     std::size_t ownedDrawInputs = 0;
-    void eraseDrawSnapshot(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry);
+    void eraseDrawSnapshot(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry, MirrorDrop reason);
     std::size_t drawInputMirrorBytes = 0;
-    void dropDrawInputMirror(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry);
+    std::chrono::steady_clock::time_point mirrorsRefusedUntil{};
+    std::size_t mirrorsRefusedFrom = 0;
+    void dropDrawInputMirror(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry, MirrorDrop reason);
     std::shared_ptr<Buffer> mirrorDrawInput(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry);
+    bool drawSnapshotMapped(const DrawSnapshot& entry, std::uint64_t address, std::size_t bytes, SnapshotUse use, MirrorDrop* reason) const;
+    bool refreshDrawInput(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry, std::uint64_t address, std::size_t held, std::size_t guestBytes, MirrorDrop* reason);
+    void patchDrawInputMirror(std::map<DrawSnapshotKey, DrawSnapshot>::iterator found, std::span<const std::pair<std::size_t, std::size_t>> spans);
     struct IndexRange {
         std::uint64_t generation;
         std::uint64_t registryGeneration;
