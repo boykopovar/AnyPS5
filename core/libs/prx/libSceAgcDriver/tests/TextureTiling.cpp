@@ -1,4 +1,5 @@
 #include "GraphicsTests.hpp"
+#include "AllocationCounter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -220,7 +221,7 @@ void gcnThickTilingTests() {
             for (std::uint32_t y = 0; y < 8u; ++y) {
                 for (std::uint32_t x = 0; x < 8u; ++x) {
                     const auto offset = address(x, y, z);
-                    Require(offset % bytes == 0 && offset / bytes < 256u && seen[offset / bytes]++ == 0, what + ": two elements share an address or one leaves the micro tile");
+                    if (offset % bytes != 0 || offset / bytes >= 256u || seen[offset / bytes]++ != 0) Require(false, what + ": two elements share an address or one leaves the micro tile");
                 }
             }
         }
@@ -313,8 +314,8 @@ void gcnThickMacroTilingTests() {
                     std::uint32_t offset = 0;
                     for (std::uint32_t index = 0; index < 16u; ++index) offset |= static_cast<std::uint32_t>(std::popcount((x & geometry.equation[index] & 0xfffu) ^ ((y << 12u) & geometry.equation[index] & 0xfff000u) ^ ((z << 24u) & geometry.equation[index] & 0xff000000u)) & 1) << index;
                     const std::uint64_t address = static_cast<std::uint64_t>(z / 4u) * slabBytes + (static_cast<std::uint64_t>(y / macroHeight) * (pitch / macroPitch) + x / macroPitch) * geometry.blockBytes + (offset ^ GcnLayerBankXor(geometry, z));
-                    Require(address == expected, what + ": element (" + std::to_string(x) + ", " + std::to_string(y) + ", " + std::to_string(z) + ") is at " + std::to_string(address) + " instead of addrlib's " + std::to_string(expected));
-                    Require(address % bytes == 0 && address / bytes < seen.size() && seen[address / bytes]++ == 0, what + ": two elements share an address or one leaves the surface");
+                    if (address != expected) Require(false, what + ": element (" + std::to_string(x) + ", " + std::to_string(y) + ", " + std::to_string(z) + ") is at " + std::to_string(address) + " instead of addrlib's " + std::to_string(expected));
+                    if (address % bytes != 0 || address / bytes >= seen.size() || seen[address / bytes]++ != 0) Require(false, what + ": two elements share an address or one leaves the surface");
                 }
             }
         }
@@ -372,7 +373,7 @@ void gcnTilingTests() {
                     for (std::uint32_t bit = 0; bit < 4u; ++bit) split |= static_cast<std::uint32_t>(std::popcount((x & geometry.splitMasks[bit] & 0xfffu) ^ ((y << 12u) & geometry.splitMasks[bit] & 0xfff000u)) & 1) << bit;
                     const auto address = block * geometry.blockBytes + inBlock + static_cast<std::uint64_t>(split) * splitStride;
                     if (address != referenceGcnAddress(mode, bytes, pitch, height, x, y)) Require(false, what + ": element " + std::to_string(x) + "," + std::to_string(y) + " is at " + std::to_string(address) + ", addrlib places it at " + std::to_string(referenceGcnAddress(mode, bytes, pitch, height, x, y)));
-                    Require(address % bytes == 0 && address / bytes < seen.size() && seen[address / bytes]++ == 0, what + ": two elements share an address or one leaves the surface");
+                    if (address % bytes != 0 || address / bytes >= seen.size() || seen[address / bytes]++ != 0) Require(false, what + ": two elements share an address or one leaves the surface");
                 }
             }
         }
@@ -721,7 +722,7 @@ void gcnMultisampleTilingTests() {
                             const auto address = block * geometry.blockBytes + inBlock + static_cast<std::uint64_t>(slice) * splitStride;
                             const auto expected = referenceGcnAddress(mode, bytes, pitch, height, x, y, 0u, samples, sample);
                             if (address != expected) Require(false, what + ": sample " + std::to_string(sample) + " of element " + std::to_string(x) + "," + std::to_string(y) + " is at " + std::to_string(address) + ", addrlib places it at " + std::to_string(expected));
-                            Require(address % bytes == 0 && address / bytes < seen.size() && seen[address / bytes]++ == 0, what + ": two samples share an address or one leaves the surface");
+                            if (address % bytes != 0 || address / bytes >= seen.size() || seen[address / bytes]++ != 0) Require(false, what + ": two samples share an address or one leaves the surface");
                         }
                     }
                 }
@@ -847,6 +848,7 @@ void gcnMultisampleLayoutTests() {
 }
 
 void RunTextureTilingTests() {
+    RunTextureTilingMessageTests();
     gcnTilingTests();
     gcnThickTilingTests();
     gcnMultisampleTilingTests();
@@ -1069,23 +1071,23 @@ void RunTextureTilingTests() {
                         for (std::uint32_t y = 0; y < mip.height; ++y) {
                             for (std::uint32_t x = 0; x < mip.width; ++x) {
                                 const auto offset = (static_cast<std::uint64_t>(y / block[2]) * mip.blocksPerRow + x / block[1]) * block[0] + equationOffset(*equation, x, y, 0);
-                                Require(offset % bytesPerElement == 0 && offset < mip.tiledSize, what + ": an element lies outside the mip");
+                                if (offset % bytesPerElement != 0 || offset >= mip.tiledSize) Require(false, what + ": an element lies outside the mip");
                                 held[static_cast<std::size_t>(offset / bytesPerElement)] += 1;
                             }
                         }
                         std::vector<bool> inCovered(static_cast<std::size_t>(mip.tiledSize / block[0]), false);
                         std::uint64_t previous = 0;
                         for (const auto& [begin, end] : covered) {
-                            Require(begin >= previous && begin < end && end <= mip.tiledSize && begin % block[0] == 0 && end % block[0] == 0, what + ": covered ranges are not ascending whole blocks");
+                            if (begin < previous || begin >= end || end > mip.tiledSize || begin % block[0] != 0 || end % block[0] != 0) Require(false, what + ": covered ranges are not ascending whole blocks");
                             previous = end;
-                            for (auto slot = begin / bytesPerElement; slot < end / bytesPerElement; ++slot) Require(held[static_cast<std::size_t>(slot)] == 1, what + ": a covered byte holds no element or several");
+                            for (auto slot = begin / bytesPerElement; slot < end / bytesPerElement; ++slot) if (held[static_cast<std::size_t>(slot)] != 1) Require(false, what + ": a covered byte holds no element or several");
                             for (auto at = begin; at < end; at += block[0]) inCovered[static_cast<std::size_t>(at / block[0])] = true;
                         }
                         for (std::size_t index = 0; index < inCovered.size(); ++index) {
                             if (inCovered[index]) continue;
                             const auto first = index * block[0] / bytesPerElement;
                             const auto last = (index + 1) * block[0] / bytesPerElement;
-                            Require(std::any_of(held.begin() + static_cast<std::ptrdiff_t>(first), held.begin() + static_cast<std::ptrdiff_t>(last), [](std::uint8_t count) { return count == 0; }), what + ": a block every byte of which holds an element is left out");
+                            if (std::none_of(held.begin() + static_cast<std::ptrdiff_t>(first), held.begin() + static_cast<std::ptrdiff_t>(last), [](std::uint8_t count) { return count == 0; })) Require(false, what + ": a block every byte of which holds an element is left out");
                         }
                     }
                 }
@@ -1156,6 +1158,30 @@ void RunTextureTilingTests() {
         auto fromZero = array;
         fromZero.baseArray = 0;
         Require(ViewedArrayWindow(fromZero, false).baseAddress == array.baseAddress && ViewedArrayWindow(fromZero, false).depthOrLastArray == 1536, "a view from slice 0 keeps its descriptor");
+
+        GuestTextureResource levels{};
+        levels.baseAddress = 0x40000000ull;
+        levels.width = 16u;
+        levels.height = 16u;
+        levels.depthOrLastArray = 2u;
+        levels.baseArray = 1u;
+        levels.mipCount = 3u;
+        levels.lastLevel = 2u;
+        levels.tileMode = TextureTileMode::kGcnThin1D;
+        levels.dimension = TextureDimension::k2DArray;
+        levels.format = 20u;
+        levels.gcnPitch = 16u;
+        Require(DescribeSurface(levels).levelMajor && ViewedArrayWindow(levels, false).baseAddress == levels.baseAddress && ViewedArrayWindow(levels, false).baseArray == 1u && ViewedArrayWindow(levels, false).depthOrLastArray == 2u, "a view past slice 0 of a PS4 array stored level by level keeps its descriptor");
+        levels.mipCount = 1u;
+        levels.lastLevel = 0u;
+        Require(!DescribeSurface(levels).levelMajor && ViewedArrayWindow(levels, false).baseAddress == levels.baseAddress + DescribeSurface(levels).layerBytes && ViewedArrayWindow(levels, false).depthOrLastArray == 1u, "a view past slice 0 of a single-level PS4 array starts at its slice");
+        auto banked = levels;
+        banked.tileMode = TextureTileMode::kGcnThin2D;
+        banked.width = GcnTiling(banked.tileMode, 4u).blockWidth * 4u;
+        banked.height = GcnTiling(banked.tileMode, 4u).blockHeight * 4u;
+        banked.gcnPitch = banked.width;
+        banked.depthOrLastArray = 5u;
+        Require(!DescribeSurface(banked).levelMajor && GcnLayerBankXor(GcnTiling(banked.tileMode, 4u), 1u) != 0u && ViewedArrayWindow(banked, false).baseAddress == banked.baseAddress && ViewedArrayWindow(banked, false).baseArray == 1u && ViewedArrayWindow(banked, false).depthOrLastArray == 5u, "a view past slice 0 of a PS4 macro-tiled array, whose slices take their bank XOR from their index, keeps its descriptor");
 
         auto compressed = array;
         compressed.dccAddress = 0x20000000ull;
@@ -1259,4 +1285,39 @@ void RunTextureTilingTests() {
         cube.dimension = TextureDimension::kCube;
         reject([&] { static_cast<void>(ArrayLayerWindow(cube, 2048)); }, "not a 1D or 2D array");
     }
+}
+
+void RunTextureTilingMessageTests() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    const auto count = [](auto&& action) {
+        BeginAllocationCount_nid_no_patch();
+        action();
+        return EndAllocationCount_nid_no_patch();
+    };
+    const auto mipLayout = count([] { static_cast<void>(ComputeGcnMipLayout(TextureTileMode::kGcnThin1D, 14u, 212u, 35u, 224u, false, 1u)); });
+    Require(mipLayout == 1, "a valid PS4 texture mip layout built failure messages: " + std::to_string(mipLayout) + " allocations");
+    GuestTextureResource volume{};
+    volume.width = 160u;
+    volume.height = 90u;
+    volume.depthOrLastArray = 127u;
+    volume.mipCount = 1u;
+    volume.tileMode = TextureTileMode::kGcnThick2D;
+    volume.dimension = TextureDimension::k3D;
+    volume.format = 20u;
+    volume.gcnPitch = 192u;
+    const auto thick = count([&] { static_cast<void>(DescribeSurface(volume)); });
+    Require(thick == 1, "a valid PS4 thick volume layout built failure messages: " + std::to_string(thick) + " allocations");
+    GuestTextureResource multisampled{};
+    multisampled.width = 1600u;
+    multisampled.height = 1800u;
+    multisampled.gcnPitch = 1792u;
+    multisampled.mipCount = 1u;
+    multisampled.allocatedMipCount = 1u;
+    multisampled.samples = 2u;
+    multisampled.tileMode = TextureTileMode::kGcnDepth2D64;
+    multisampled.dimension = TextureDimension::k2DMsaa;
+    multisampled.format = 20u;
+    const auto msaa = count([&] { static_cast<void>(DescribeSurface(multisampled)); });
+    Require(msaa == 1, "a valid PS4 multisampled layout built failure messages: " + std::to_string(msaa) + " allocations");
+#endif
 }

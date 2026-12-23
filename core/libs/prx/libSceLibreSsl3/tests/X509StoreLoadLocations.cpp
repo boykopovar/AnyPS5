@@ -15,6 +15,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -141,6 +142,17 @@ int APS5_VABI UnexpectedPosixAlign_nid_no_patch(void**, std::size_t, std::size_t
 }
 
 template <typename Function>
+bool Faults(Function function, std::string_view name) {
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        const std::string_view message = error.what();
+        return message.starts_with(name) && message.find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
+template <typename Function>
 bool Throws(Function function) {
     try {
         function();
@@ -244,7 +256,8 @@ void TestNullArguments() {
     Require(X509_STORE_load_locations_nid_postfix(store, nullptr, nullptr) == 0);
     Require(LookupCount(store) == 0);
     X509_STORE_free_nid_postfix(store);
-    Require(Throws([] { X509_STORE_load_locations_nid_postfix(nullptr, "missing.pem", nullptr); }));
+    Require(Faults([] { X509_STORE_load_locations_nid_postfix(nullptr, "missing.pem", nullptr); }, "X509_STORE_load_locations_nid_postfix"));
+    Require(Faults([] { X509_STORE_load_locations_nid_postfix(nullptr, nullptr, "missing"); }, "X509_STORE_load_locations_nid_postfix"));
 }
 
 void TestMissingFile() {

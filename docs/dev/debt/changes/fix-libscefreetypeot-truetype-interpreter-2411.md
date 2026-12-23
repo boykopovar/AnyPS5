@@ -1,0 +1,5 @@
+# libSceFreeTypeOt
+
+## add Functional
+
+- [FT_Init_FreeType and FT_Add_Default_Modules](../../../core/libs/prx/libSceFreeTypeOt/src/Library.cpp) (libSceFreeTypeOt, NIDs `GNsiLzm4SH8`, `pSgOzwkzx4Y`) - console prototypes, the provider's build options and its results are unverified. They call the libSceFreeType wrappers, then select TrueType interpreter version 35, the only bytecode interpreter of a default 2.4.11 build ([ftoption.h](https://github.com/freetype/freetype/blob/c6a66b49e64e9a21c013f23c867d238cf1aa98cb/include/freetype/config/ftoption.h#L558-L580)); the bundled 2.15.0 default, version 40, ignores x moves in glyph programs. Fonts without `fpgm` and with at most 7 bytes of `prep` are still autohinted as in 2.15.0, where [2.4.11](https://github.com/freetype/freetype/blob/c6a66b49e64e9a21c013f23c867d238cf1aa98cb/src/base/ftobjs.c#L642-L649) tests `maxSizeOfInstructions`; CFF hinting and rasterization stay 2.15.0's, and `FT_Property_Get` reports 35 for `interpreter-version`, which 2.4.11 lacks.

@@ -267,6 +267,8 @@ void Substrings() {
         const char16_t nul[]{0};
         Require(find(text, -1, nul, 1) == text + 5);
         Require(find(text, 5, nul, 1) == nullptr);
+        Require(find(nul, -1, nul, 1) == nul);
+        Require(find(nul, 0, nul, 1) == nullptr);
         const std::array<char16_t, 5> embedded{'a', 0, 'a', 0, 'b'};
         const char16_t needle[]{'a', 0};
         Require(find(embedded.data(), 5, needle, 2) == embedded.data() + (last ? 2 : 0));
