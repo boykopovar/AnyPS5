@@ -351,6 +351,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.splitWaves = halfHost && target.spannedWaves && target.splitWaveGroups && !state.requirements.computeDerivatives ? SplitWaveCount(state, *workgroup) : 1u;
     state.spannedWave = halfHost && target.spannedWaves && program.Resources().stage == IrShaderStage::Compute && !state.requirements.computeDerivatives && (std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u) == 64u || state.splitWaves > 1u);
     state.laneCount = halfHost && !state.spannedWave ? 2u : 1u;
+    state.wholeWaveWorkgroup = program.Metadata().wholeWaveWorkgroup && state.laneCount == 1u && !state.spannedWave;
     state.spannedAnySubgroup = state.spannedWave && target.spannedAnySubgroup;
     state.spannedShuffleThroughMemory = state.spannedWave && target.spannedShuffleThroughMemory;
     const auto workgroupThreads = workgroup != nullptr ? [&] {

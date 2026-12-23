@@ -187,21 +187,23 @@ std::uint32_t DeviceMemoryLdsBytes(const RecompileRequest& request, std::uint32_
     return bytes + 4u + reservedWorkgroupBytes > request.target.maxWorkgroupSharedMemoryBytes ? static_cast<std::uint32_t>(bytes) : 0u;
 }
 
-std::uint32_t NarrowReadFirstLaneExchangeBytes(const RecompileRequest& request, const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives) {
+std::uint64_t WorkgroupInvocations(const IrProgram& program, const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives) {
+    auto size = WorkgroupLocalSize(workgroup, computeDerivatives, false, 1u);
+    if (program.Metadata().wholeWaveWorkgroup) size = WholeWaveLocalSize(size, program.WaveSize());
+    return static_cast<std::uint64_t>(size[0]) * size[1] * size[2];
+}
+
+std::uint32_t NarrowReadFirstLaneExchangeBytes(const RecompileRequest& request, std::uint64_t threads) {
     if (request.context.waveSize != 32u || request.target.subgroupSize == 0u || request.target.subgroupSize >= 32u) return 0u;
-    const auto size = WorkgroupLocalSize(workgroup, computeDerivatives, false, 1u);
-    const std::uint64_t threads = static_cast<std::uint64_t>(size[0]) * size[1] * size[2];
     if (threads <= request.target.subgroupSize) return 0u;
     const auto waves = (threads + 31u) / 32u;
     return static_cast<std::uint32_t>((threads + waves) * 4u);
 }
 
-std::uint32_t NarrowWaveExchangeBytes(const RecompileRequest& request, const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives) {
+std::uint32_t NarrowWaveExchangeBytes(const RecompileRequest& request, std::uint64_t threads, bool computeDerivatives) {
     const auto waveSize = request.context.waveSize;
     const auto subgroupSize = request.target.subgroupSize;
     if (computeDerivatives || (waveSize != 32u && waveSize != 64u) || subgroupSize <= 1u || subgroupSize >= 32u) return 0u;
-    const auto size = WorkgroupLocalSize(workgroup, false, false, 1u);
-    const std::uint64_t threads = static_cast<std::uint64_t>(size[0]) * size[1] * size[2];
     return threads > subgroupSize && threads <= waveSize ? 64u * 4u : 0u;
 }
 
@@ -434,7 +436,8 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
             computeDerivatives = computeDerivatives || value->Opcode() == IrOpcode::ImageQueryLod;
         }
     }
-    const auto exchangeBytes = inputInfo.compute == nullptr ? 0u : (liveReadFirstLane ? NarrowReadFirstLaneExchangeBytes(request, *inputInfo.compute, computeDerivatives) : 0u) + NarrowWaveExchangeBytes(request, *inputInfo.compute, computeDerivatives);
+    const auto invocations = inputInfo.compute == nullptr ? 0u : WorkgroupInvocations(program, *inputInfo.compute, computeDerivatives);
+    const auto exchangeBytes = (liveReadFirstLane ? NarrowReadFirstLaneExchangeBytes(request, invocations) : 0u) + NarrowWaveExchangeBytes(request, invocations, computeDerivatives);
     if (translateOptions.sharedMemoryBytes == 0u && exchangeBytes != 0u && DeviceMemoryLdsBytes(request, exchangeBytes) != 0u) {
         translateOptions.sharedMemoryBytes = DeviceMemoryLdsBytes(request, exchangeBytes);
         program = translator.Translate(decoded, cfg, translateOptions);
