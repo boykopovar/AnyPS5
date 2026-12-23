@@ -1,5 +1,4 @@
 #include "DecoderLlvmReference.hpp"
-#include "RdnaDecoder/RdnaImageOpDecoder.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <array>
@@ -11,8 +10,12 @@
 #include <exception>
 #include <iterator>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 using namespace ShaderRecompiler;
@@ -20,27 +23,90 @@ using namespace DecoderLlvmReference;
 
 namespace {
 
+using Family = RdnaInstructionFamily;
+using Kind = RdnaOperandKind;
+
 constexpr std::uint32_t EndProgram = 0xbf810000u;
+constexpr std::uint32_t WordIndex = 1u;
+constexpr std::uint32_t ProgramCounter = WordIndex * 4u;
+
+struct Encoding {
+    Family family;
+    std::uint32_t low;
+    std::uint32_t value;
+    std::uint32_t opcodeHigh;
+    std::uint32_t opcodeLow;
+};
+
+constexpr std::array<Encoding, 18> Encodings{{
+    {Family::VOP1, 25u, 0x3fu, 16u, 9u},
+    {Family::VOPC, 25u, 0x3eu, 24u, 17u},
+    {Family::VOP2, 31u, 0u, 30u, 25u},
+    {Family::SOP1, 23u, 0x17du, 15u, 8u},
+    {Family::SOPC, 23u, 0x17eu, 22u, 16u},
+    {Family::SOPP, 23u, 0x17fu, 22u, 16u},
+    {Family::SOPK, 28u, 0xbu, 27u, 23u},
+    {Family::SOP2, 30u, 2u, 29u, 23u},
+    {Family::VINTRP, 26u, 0x32u, 17u, 16u},
+    {Family::VOP3P, 26u, 0x33u, 22u, 16u},
+    {Family::VOP3, 26u, 0x35u, 25u, 16u},
+    {Family::DS, 26u, 0x36u, 25u, 18u},
+    {Family::FLAT, 26u, 0x37u, 24u, 18u},
+    {Family::MUBUF, 26u, 0x38u, 25u, 18u},
+    {Family::MTBUF, 26u, 0x3au, 18u, 16u},
+    {Family::MIMG, 26u, 0x3cu, 24u, 18u},
+    {Family::SMEM, 26u, 0x3du, 25u, 18u},
+    {Family::EXP, 26u, 0x3eu, 9u, 4u},
+}};
+
+constexpr std::array<std::pair<std::string_view, Kind>, 16> NamedRegisters{{
+    {"vcc", Kind::VccLo},
+    {"vcc_lo", Kind::VccLo},
+    {"vcc_hi", Kind::VccHi},
+    {"exec", Kind::ExecLo},
+    {"exec_lo", Kind::ExecLo},
+    {"exec_hi", Kind::ExecHi},
+    {"src_scc", Kind::Scc},
+    {"null", Kind::Null},
+    {"src_vccz", Kind::VccZ},
+    {"src_execz", Kind::ExecZ},
+    {"m0", Kind::M0},
+    {"src_pops_exiting_wave_id", Kind::PopsExitingWaveId},
+    {"src_shared_base", Kind::SrcSharedBase},
+    {"src_shared_limit", Kind::SrcSharedLimit},
+    {"src_private_base", Kind::SrcPrivateBase},
+    {"src_private_limit", Kind::SrcPrivateLimit},
+}};
+
 constexpr std::array<std::string_view, 7> SdwaSelects{"BYTE_0", "BYTE_1", "BYTE_2", "BYTE_3", "WORD_0", "WORD_1", "DWORD"};
 constexpr std::array<std::string_view, 3> SdwaUnused{"UNUSED_PAD", "UNUSED_SEXT", "UNUSED_PRESERVE"};
+constexpr std::uint32_t LowHalf = 4u;
+constexpr std::uint32_t HighHalf = 5u;
+constexpr std::uint32_t WholeRegister = 6u;
+constexpr std::uint32_t PadUnused = 0u;
+
 constexpr std::array<std::string_view, 4> OutputModifiers{"", "mul:2", "mul:4", "div:2"};
 constexpr std::array<std::string_view, 5> ScalarMemoryNames{"s_load", "s_store", "s_buffer", "s_scratch", "s_atomic"};
 constexpr std::array<std::string_view, 7> ReturningDataShare{"_rtn", "_read", "_ordered_count", "_append", "_consume", "_swizzle", "permute"};
-constexpr std::array<std::string_view, 3> WaitCounters{"vmcnt", "expcnt", "lgkmcnt"};
 constexpr std::array<std::string_view, 3> InterpolationParameters{"p10", "p20", "p0"};
 constexpr std::array<std::string_view, 8> ImageDimensions{"", "1D", "1D_ARRAY", "2D", "3D", "2D_ARRAY", "2D_MSAA", "2D_MSAA_ARRAY"};
+constexpr std::array<std::uint32_t, 8> CoordinateCounts{0u, 1u, 2u, 2u, 3u, 3u, 3u, 4u};
+constexpr std::array<std::uint32_t, 8> GradientCounts{0u, 1u, 1u, 2u, 3u, 2u, 2u, 2u};
+constexpr std::uint32_t BvhAddressComponents = 11u;
+constexpr std::uint32_t BvhShortAddressComponents = 8u;
+constexpr std::uint32_t DefaultTypedFormat = 1u;
 
 constexpr std::array<Op, 5> ShufflesSecondSource{Op::VSubrevNcU32, Op::VSubrevCoCiU32, Op::VLshlrevB32, Op::VLshrrevB32, Op::VAshrrevI32};
-constexpr std::array<Op, 3> MixedPrecision{Op::VFmaF32, Op::VMadMixloF16, Op::VMadMixhiF16};
-constexpr std::array<Op, 4> SelectsThirdSource{Op::VAlignbitB32, Op::VAlignbyteB32, Op::VMadU32U16, Op::VMadI32I16};
-constexpr std::size_t SampleNameStart = 6u;
-constexpr std::array<std::uint32_t, 8> GradientCounts{0u, 1u, 1u, 2u, 3u, 2u, 2u, 2u};
+constexpr std::array<std::string_view, 4> WithoutDestination{"s_setpc", "s_rfe", "s_version", "s_waitcnt"};
+constexpr std::array<std::string_view, 10> UncountedImmediates{"s_branch", "s_cbranch_exec", "s_cbranch_scc", "s_cbranch_vcc", "s_endpgm", "s_setkill", "s_code_end", "s_barrier", "s_wakeup", "s_version"};
+constexpr std::array<std::string_view, 3> CountedAsOneRegister{"s_mem", "s_dcache", "s_atc_probe"};
 
 struct SampleSuffix {
     std::string_view name;
     std::uint32_t flags;
 };
 
+constexpr std::size_t SampleNameStart = 6u;
 constexpr std::array<SampleSuffix, 10> SampleSuffixes{{
     {"c", RdnaImageSampleFlagCompare},
     {"l", RdnaImageSampleFlagLod},
@@ -54,12 +120,59 @@ constexpr std::array<SampleSuffix, 10> SampleSuffixes{{
     {"a", RdnaImageSampleFlagAdjust},
 }};
 
+#define EVERY_FIELD(Type, ...)                                                     \
+    auto Fields(const Type& compared) {                                            \
+        const auto& [__VA_ARGS__] = compared;                                      \
+        return std::tie(__VA_ARGS__);                                              \
+    }                                                                              \
+    constexpr std::string_view FieldNames(const Type&) { return #__VA_ARGS__ ", "; }
+
+EVERY_FIELD(RdnaOperand, kind, value, signedVal, reg, sdwaSel, sdwaDstUnused, omod, dppCtrl, dppRowMask, dppBankMask, explicitSdwaDst, sdwaSext, dppFetchInactive, dppBoundCtrl, opSel, opSelHi, negate, negateHi, absolute, clamp, dpp, dpp8)
+EVERY_FIELD(RdnaInstruction, op, programCounter, destination, source0, source1, source2, source3, branchOffset, memoryOffset, dataDwordCount, clampResult, is64Bit, exportTarget, exportEnableMask, exportIsCompressed, exportIsLast, imageOpcodeId, imageDmask, imageDimension, imageR128, imageSampler, imageGlc, imageSlc, imageA16, imageD16, imageNsaDwordCount, imageNsaVectorRegisters, wordCount, rawWords, family, opcodeId, destination2, sourceCount, secondaryOffset, offsetFromAddress, dataComponents, dataBits, dataFormat, numberFormat, imageSampleFlags, imageAddressComponents, memorySegment, dataSigned, typed, formatted, gds, glc, dlc, slc, idxen, offen, lds, branchTarget, exportValidMask, unsupportedReason)
+
+template <typename T>
+std::string Difference(const T& expected, const T& decoded) {
+    if constexpr (std::is_same_v<T, RdnaOperand> || std::is_same_v<T, RdnaInstruction>) {
+        std::string difference;
+        std::string_view names = FieldNames(expected);
+        const auto compare = [&](const auto& expectedField, const auto& decodedField) {
+            const auto name = names.substr(0u, names.find(", "));
+            names.remove_prefix(name.size() + 2u);
+            if (!difference.empty()) return;
+            const auto found = Difference(expectedField, decodedField);
+            if (!found.empty()) difference = std::string(name) + (found.front() == ' ' ? "" : ".") + found;
+        };
+        std::apply([&](const auto&... expectedFields) { std::apply([&](const auto&... decodedFields) { (compare(expectedFields, decodedFields), ...); }, Fields(decoded)); }, Fields(expected));
+        return difference;
+    } else if constexpr (std::is_integral_v<T> || std::is_enum_v<T>) {
+        return expected == decoded ? std::string() : " is " + std::to_string(static_cast<std::int64_t>(decoded)) + ", not " + std::to_string(static_cast<std::int64_t>(expected));
+    } else {
+        return expected == decoded ? std::string() : std::string(" differs");
+    }
+}
+
 std::uint32_t Number(std::string_view text) {
     return static_cast<std::uint32_t>(std::strtoll(std::string(text).c_str(), nullptr, 0));
 }
 
+std::uint32_t SignExtended(std::uint32_t immediate) {
+    return static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(immediate)));
+}
+
 bool IsNumber(std::string_view text) {
     return !text.empty() && std::isdigit(static_cast<unsigned char>(text.front() == '-' && text.size() > 1u ? text[1] : text.front())) != 0;
+}
+
+template <std::size_t Count>
+bool StartsWithAny(std::string_view text, const std::array<std::string_view, Count>& starts) {
+    return std::ranges::any_of(starts, [&](std::string_view start) { return text.starts_with(start); });
+}
+
+template <std::size_t Count>
+std::uint32_t IndexIn(const std::array<std::string_view, Count>& names, std::string_view text) {
+    const auto found = std::ranges::find(names, text);
+    if (found == names.end()) throw std::runtime_error("unknown name: " + std::string(text));
+    return static_cast<std::uint32_t>(found - names.begin());
 }
 
 std::uint32_t RegisterCount(std::string_view text) {
@@ -158,157 +271,206 @@ Reading Read(std::string_view text) {
     return reading;
 }
 
-std::string RegisterName(std::string_view text) {
-    if (text == "vcc") return "vcc_lo";
-    if (text == "exec") return "exec_lo";
-    const auto bracket = text.find('[');
-    if (bracket == std::string_view::npos) return std::string(text);
-    return std::string(text.substr(0u, bracket)) + std::string(text.substr(bracket + 1u, text.find(':') - bracket - 1u));
-}
+struct Expectation {
+    const LlvmReading& llvm;
+    Reading reading;
+    RdnaInstruction instruction{};
+    std::uint32_t statusRegisters = 0;
 
-std::string Name(const RdnaOperand& operand) {
-    switch (operand.kind) {
-        case RdnaOperandKind::ScalarRegister: return "s" + std::to_string(operand.reg);
-        case RdnaOperandKind::VectorRegister: return "v" + std::to_string(operand.reg);
-        case RdnaOperandKind::VccLo: return "vcc_lo";
-        case RdnaOperandKind::VccHi: return "vcc_hi";
-        case RdnaOperandKind::ExecLo: return "exec_lo";
-        case RdnaOperandKind::ExecHi: return "exec_hi";
-        case RdnaOperandKind::Scc: return "src_scc";
-        case RdnaOperandKind::Null: return "null";
-        case RdnaOperandKind::VccZ: return "src_vccz";
-        case RdnaOperandKind::ExecZ: return "src_execz";
-        case RdnaOperandKind::M0: return "m0";
-        case RdnaOperandKind::PopsExitingWaveId: return "src_pops_exiting_wave_id";
-        case RdnaOperandKind::SrcSharedBase: return "src_shared_base";
-        case RdnaOperandKind::SrcSharedLimit: return "src_shared_limit";
-        case RdnaOperandKind::SrcPrivateBase: return "src_private_base";
-        case RdnaOperandKind::SrcPrivateLimit: return "src_private_limit";
-        default: return "";
+    std::uint32_t bits(std::uint32_t high, std::uint32_t low) const {
+        return (llvm.words.at(low / 32u) >> (low % 32u)) & (0xffffffffu >> (31u - high + low));
     }
+
+    bool named(std::string_view part) const { return reading.mnemonic.find(part) != std::string_view::npos; }
+    bool starts(std::string_view part) const { return reading.mnemonic.starts_with(part); }
+};
+
+RdnaOperand Register(Kind kind, std::uint32_t reg = 0u) {
+    RdnaOperand operand;
+    operand.kind = kind;
+    operand.reg = reg;
+    return operand;
 }
 
-bool IsConstant(const RdnaOperand& operand) {
-    return operand.kind == RdnaOperandKind::LiteralConstant || operand.kind == RdnaOperandKind::IntegerInlineConstant || operand.kind == RdnaOperandKind::FloatInlineConstant;
+RdnaOperand Constant(Kind kind, std::uint32_t value) {
+    RdnaOperand operand;
+    operand.kind = kind;
+    operand.value = value;
+    if (kind != Kind::FloatInlineConstant) operand.signedVal = static_cast<std::int32_t>(value);
+    return operand;
 }
 
-std::uint32_t HalfBits(float value) {
-    const auto bits = std::bit_cast<std::uint32_t>(value) + 0x1000u;
-    return ((bits >> 16u) & 0x8000u) | ((((bits >> 23u) & 0xffu) - 112u) << 10u) | ((bits >> 13u) & 0x3ffu);
+bool Unwrap(std::string_view& text, std::string_view before, std::string_view after) {
+    if (!text.starts_with(before)) return false;
+    text = text.substr(before.size(), text.size() - before.size() - after.size());
+    return true;
 }
 
-bool SameConstant(const RdnaInstruction& instruction, const RdnaOperand& operand, std::string_view text) {
-    if (text.find('.') != std::string_view::npos) {
-        const float value = std::strtof(std::string(text).c_str(), nullptr);
-        return operand.kind == RdnaOperandKind::FloatInlineConstant && operand.value == std::bit_cast<std::uint32_t>(value);
+RdnaOperand HardwareRegister(const Expectation& expected, std::string_view text) {
+    std::array<std::uint32_t, 3> fields{0u, 0u, 32u};
+    for (std::size_t field = 0; field < fields.size() && !text.empty(); ++field) {
+        const auto end = std::min(text.find(','), text.size());
+        fields[field] = Number(text.substr(0u, end));
+        text.remove_prefix(std::min(end + 1u, text.size()));
     }
-    if (!IsNumber(text)) return false;
-    const auto value = Number(text);
-    if (operand.kind == RdnaOperandKind::FloatInlineConstant) return HalfBits(std::bit_cast<float>(operand.value)) == value;
-    if (instruction.family == RdnaInstructionFamily::SOPK && operand.value != value) return (operand.value & 0xffffu) == value && ((static_cast<std::uint32_t>(operand.signedVal) ^ value) & 0xffffu) == 0u;
-    if (static_cast<std::uint32_t>(operand.signedVal) != operand.value) return false;
-    const bool halfLiteral = operand.kind == RdnaOperandKind::LiteralConstant && operand.value == instruction.rawWords.at(instruction.wordCount - 1u);
-    return operand.value == value || (halfLiteral && (operand.value & 0xffffu) == value);
+    return Constant(expected.reading.mnemonic == "s_setreg_b32" ? Kind::LiteralConstant : Kind::IntegerInlineConstant, SignExtended(fields[0] | fields[1] << 6u | (fields[2] - 1u) << 11u));
 }
 
-bool SameHardwareRegisterField(const RdnaOperand& operand, std::string_view text) {
-    text = text.substr(6u, text.size() - 7u);
-    const auto offsetAt = text.find(',');
-    const std::uint32_t offset = (operand.value >> 6u) & 31u;
-    const std::uint32_t width = ((operand.value >> 11u) & 31u) + 1u;
-    if (!IsNumber(text) || (operand.value & 63u) != Number(text.substr(0u, offsetAt))) return false;
-    if (offsetAt == std::string_view::npos) return offset == 0u && width == 32u;
-    const auto widthAt = text.find(',', offsetAt + 1u);
-    return offset == Number(text.substr(offsetAt + 1u, widthAt - offsetAt - 1u)) && width == Number(text.substr(widthAt + 1u));
+RdnaOperand PlainOperand(const Expectation& expected, std::string_view text) {
+    if (Unwrap(text, "hwreg(", ")")) return HardwareRegister(expected, text);
+    if (text == "off") return expected.starts("scratch") ? Constant(Kind::IntegerInlineConstant, 0u) : Register(Kind::VectorRegister, expected.bits(39u, 32u));
+    if (const auto named = std::ranges::find(NamedRegisters, text, &std::pair<std::string_view, Kind>::first); named != NamedRegisters.end()) return Register(named->second);
+    if (const auto parameter = std::ranges::find(InterpolationParameters, text); parameter != InterpolationParameters.end()) return Constant(Kind::IntegerInlineConstant, static_cast<std::uint32_t>(parameter - InterpolationParameters.begin()));
+    if (text.starts_with('v') || text.starts_with('s')) return Register(text.front() == 'v' ? Kind::VectorRegister : Kind::ScalarRegister, Number(text.substr(text[1] == '[' ? 2u : 1u)));
+    if (!IsNumber(text)) throw std::runtime_error("unknown operand: " + std::string(text));
+    if (text.find('.') != std::string_view::npos) return Constant(Kind::FloatInlineConstant, std::bit_cast<std::uint32_t>(std::strtof(std::string(text).c_str(), nullptr)));
+    if (expected.instruction.family == Family::SOPK && expected.llvm.wordCount == 1u) return Constant(Kind::IntegerInlineConstant, expected.reading.mnemonic.ends_with("_u32") ? Number(text) : SignExtended(Number(text)));
+    if (text.starts_with("0x")) return Constant(Kind::LiteralConstant, expected.llvm.words.at(expected.llvm.wordCount - 1u));
+    return Constant(Kind::IntegerInlineConstant, Number(text));
 }
 
-bool SameOperand(const RdnaInstruction& instruction, const RdnaOperand& operand, std::string_view text) {
-    if (text.starts_with("hwreg(")) return IsConstant(operand) && SameHardwareRegisterField(operand, text);
-    bool sext = false;
-    bool negate = false;
-    bool absolute = false;
-    if (text.starts_with("sext(")) {
-        sext = true;
-        text = text.substr(5u, text.size() - 6u);
+RdnaOperand Operand(const Expectation& expected, std::string_view text) {
+    const bool sext = Unwrap(text, "sext(", ")");
+    const bool negate = Unwrap(text, "neg(", ")") || (!IsNumber(text) && Unwrap(text, "-", ""));
+    const bool absolute = Unwrap(text, "|", "|");
+    auto operand = PlainOperand(expected, text);
+    operand.sdwaSext = sext;
+    operand.negate = negate;
+    operand.absolute = absolute;
+    return operand;
+}
+
+std::vector<RdnaOperand> PrintedOperands(Expectation& expected) {
+    std::vector<RdnaOperand> operands;
+    for (auto text : expected.reading.operands) {
+        if (Unwrap(text, "attr", "")) {
+            const auto dot = text.find('.');
+            operands.push_back(Constant(Kind::IntegerInlineConstant, Number(text.substr(0u, dot))));
+            operands.push_back(Constant(Kind::IntegerInlineConstant, static_cast<std::uint32_t>(std::string_view("xyzw").find(text[dot + 1u]))));
+        } else if (Unwrap(text, "[", "]")) {
+            operands.push_back(PlainOperand(expected, text.substr(0u, text.find(','))));
+            for (std::size_t component = 0; text.find(',') != std::string_view::npos; ++component) {
+                text.remove_prefix(text.find(',') + 2u);
+                expected.instruction.imageNsaVectorRegisters.at(component) = PlainOperand(expected, text.substr(0u, text.find(','))).reg;
+            }
+        } else {
+            operands.push_back(Operand(expected, text));
+        }
     }
-    if (text.starts_with("neg(")) {
-        negate = true;
-        text = text.substr(4u, text.size() - 5u);
-    } else if (text.size() > 1u && text[0] == '-' && std::isdigit(static_cast<unsigned char>(text[1])) == 0) {
-        negate = true;
-        text.remove_prefix(1u);
+    return operands;
+}
+
+void ExpectMemoryFlags(Expectation& expected) {
+    auto& i = expected.instruction;
+    auto& reading = expected.reading;
+    i.glc = reading.has("glc");
+    i.dlc = reading.has("dlc");
+    i.slc = reading.has("slc");
+    i.gds = reading.has("gds");
+    i.idxen = reading.has("idxen");
+    i.offen = reading.has("offen");
+    i.lds = reading.has("lds");
+}
+
+std::vector<RdnaOperand*> MemorySlots(Expectation& expected) {
+    auto& i = expected.instruction;
+    if (i.family == Family::SMEM) return {&i.destination, &i.source0, &i.source1};
+    if (i.family == Family::MIMG) {
+        i.source2 = Register(Kind::ScalarRegister, expected.bits(57u, 53u) * 4u);
+        return {&i.destination, &i.source0, &i.source1, &i.source2};
     }
-    if (text.starts_with('|')) {
-        absolute = true;
-        text = text.substr(1u, text.size() - 2u);
+    if (i.family == Family::DS) {
+        i.source0 = Register(Kind::VectorRegister, expected.bits(39u, 32u));
+        i.source1 = Register(Kind::VectorRegister, expected.bits(47u, 40u));
+        i.source2 = Register(Kind::VectorRegister, expected.bits(55u, 48u));
+        i.destination = expected.starts("ds_gws") ? Register(Kind::None) : Register(Kind::VectorRegister, expected.bits(63u, 56u));
+        if (expected.starts("ds_write_addtid")) return {&i.source1};
+        if (std::ranges::any_of(ReturningDataShare, [&](std::string_view part) { return expected.named(part); })) return {&i.destination, &i.source0, &i.source1, &i.source2};
+        return {&i.source0, &i.source1, &i.source2};
     }
-    const bool packed = instruction.family == RdnaInstructionFamily::VOP3P && std::ranges::find(MixedPrecision, instruction.op) == MixedPrecision.end();
-    if (!packed && (operand.sdwaSext != sext || operand.negate != negate || operand.absolute != absolute)) return false;
-    if (IsConstant(operand)) return SameConstant(instruction, operand, text);
-    return Name(operand) == RegisterName(text);
-}
-
-std::vector<const RdnaOperand*> OperandsInTextOrder(const RdnaInstruction& instruction, std::string_view mnemonic) {
-    const auto& i = instruction;
-    if (i.family == RdnaInstructionFamily::FLAT && mnemonic.find("atomic") != std::string_view::npos) return {&i.destination, &i.source0, &i.source2, &i.source1};
-    if (i.family == RdnaInstructionFamily::FLAT && mnemonic.find("store") != std::string_view::npos) return {&i.source0, &i.destination, &i.source1};
-    if (mnemonic.starts_with("s_setreg")) return {&i.source1, &i.source0};
-    if (mnemonic == "ds_write_addtid_b32") return {&i.source1};
-    if (i.family == RdnaInstructionFamily::DS && std::ranges::none_of(ReturningDataShare, [&](std::string_view part) { return mnemonic.find(part) != std::string_view::npos; })) return {&i.source0, &i.source1, &i.source2};
-    return {&i.destination, &i.destination2, &i.source0, &i.source1, &i.source2, &i.source3};
-}
-
-std::size_t SourceIndex(const RdnaInstruction& instruction, const RdnaOperand& operand) {
-    const std::array<const RdnaOperand*, 4> sources{&instruction.source0, &instruction.source1, &instruction.source2, &instruction.source3};
-    return static_cast<std::size_t>(std::ranges::find(sources, &operand) - sources.begin());
-}
-
-bool IsUnprintedMemoryOperand(const RdnaInstruction& i, const RdnaOperand& operand, std::string_view mnemonic) {
-    const bool scratch = i.family == RdnaInstructionFamily::FLAT && mnemonic.starts_with("scratch");
-    if (&operand == &i.destination) return i.family == RdnaInstructionFamily::DS || (i.family == RdnaInstructionFamily::FLAT && mnemonic.find("atomic") != std::string_view::npos && !i.glc);
-    if (scratch) return operand.kind == RdnaOperandKind::IntegerInlineConstant && operand.value == 0u;
-    if (i.family == RdnaInstructionFamily::FLAT) return &operand == &i.source1 && operand.kind == RdnaOperandKind::VectorRegister && operand.reg == i.source0.reg + 1u;
-    if (i.family == RdnaInstructionFamily::MIMG) return &operand == &i.source2 && !i.imageSampler;
-    return (i.family == RdnaInstructionFamily::MUBUF || i.family == RdnaInstructionFamily::MTBUF) && &operand == &i.source0 && !i.idxen && !i.offen;
-}
-
-bool MayBeUnprinted(const RdnaInstruction& instruction, const RdnaOperand& operand, std::string_view mnemonic) {
-    const auto name = Name(operand);
-    const auto source = SourceIndex(instruction, operand);
-    if (source < 4u && source >= instruction.sourceCount) return true;
-    if (name.empty() && !IsConstant(operand)) return source == 4u;
-    if (instruction.family >= RdnaInstructionFamily::VINTRP) return IsUnprintedMemoryOperand(instruction, operand, mnemonic);
-    if (&operand == &instruction.destination) return name == (mnemonic.starts_with("v_cmpx") ? "exec_lo" : mnemonic.starts_with("s_cmp") || mnemonic.starts_with("s_bitcmp") ? "src_scc" : "null");
-    if (instruction.op == RdnaOpcode::VMbcntLoU32B32 || instruction.op == RdnaOpcode::VMbcntHiU32B32) return &operand == &instruction.source2;
-    return name == "src_scc" || name == "vcc_lo" || name == "exec_lo" || name == Name(instruction.destination);
-}
-
-const char* CompareOperandFields(const RdnaInstruction& instruction, std::string_view mnemonic) {
-    using O = RdnaOperand;
-    const auto family = instruction.family;
-    const bool packed = family == RdnaInstructionFamily::VOP3P;
-    const bool selects = packed || family == RdnaInstructionFamily::VOP3;
-    const bool vector = selects || family == RdnaInstructionFamily::VOP1 || family == RdnaInstructionFamily::VOP2 || family == RdnaInstructionFamily::VOPC;
-    const auto half = mnemonic.find("_d16_hi") != std::string_view::npos ? 5u : mnemonic.find("_d16") != std::string_view::npos && mnemonic.find("store") == std::string_view::npos ? 4u : 6u;
-    const auto* shuffled = std::ranges::find(ShufflesSecondSource, instruction.op) == ShufflesSecondSource.end() ? &instruction.source0 : &instruction.source1;
-    for (const auto* operand : {&instruction.destination, &instruction.destination2, &instruction.source0, &instruction.source1, &instruction.source2, &instruction.source3}) {
-        const auto unset = [&](auto... fields) { return ((operand->*fields == RdnaOperand{}.*fields) && ...); };
-        const bool destination = operand == &instruction.destination;
-        if (!Name(*operand).empty() && !unset(&O::value, &O::signedVal)) return "a register with a value";
-        if (operand->dpp || operand->dpp8 ? operand != shuffled || !vector : !unset(&O::dppCtrl, &O::dppRowMask, &O::dppBankMask, &O::dppBoundCtrl, &O::dppFetchInactive)) return "a DPP field";
-        if (operand->dpp8 && (!operand->dpp || !unset(&O::dppRowMask, &O::dppBankMask, &O::dppBoundCtrl))) return "a DPP field";
-        if (packed && !unset(&O::sdwaSext)) return "sext";
-        if (packed && std::ranges::find(MixedPrecision, instruction.op) == MixedPrecision.end() && !unset(&O::absolute)) return "abs";
-        if (vector && (operand->sdwaSel > 6u || (operand == &instruction.source2 && operand->sdwaSel != 6u && std::ranges::find(SelectsThirdSource, instruction.op) == SelectsThirdSource.end()))) return "data half";
-        if (destination ? !unset(&O::negate, &O::negateHi, &O::absolute, &O::sdwaSext) : !unset(&O::clamp, &O::omod, &O::sdwaDstUnused, &O::explicitSdwaDst)) return "a field of another operand";
-        if (!selects && instruction.op != RdnaOpcode::VPkFmacF16 && !unset(&O::opSel, &O::opSelHi)) return "op_sel";
-        if (!packed && instruction.op != RdnaOpcode::VPkFmacF16 && !unset(&O::negateHi)) return "neg_hi";
-        if (vector) continue;
-        if (!unset(&O::negate, &O::absolute, &O::sdwaSext, &O::clamp, &O::omod, &O::sdwaDstUnused, &O::explicitSdwaDst)) return "a vector modifier";
-        const bool data = destination || (family == RdnaInstructionFamily::DS && operand == &instruction.source1 && mnemonic.find("write") != std::string_view::npos);
-        if (operand->sdwaSel != (data && family != RdnaInstructionFamily::MIMG && operand->kind == RdnaOperandKind::VectorRegister && mnemonic.find("format_d16_xy") == std::string_view::npos && mnemonic != "buffer_store_format_d16_hi_x" ? half : 6u) && !(destination && family == RdnaInstructionFamily::DS)) return "data half";
+    if (i.family != Family::FLAT) {
+        if (i.lds) return {&i.source0, &i.source1, &i.source2};
+        return {&i.destination, &i.source0, &i.source1, &i.source2};
     }
-    return nullptr;
+    if (expected.starts("flat")) i.source1 = Register(Kind::VectorRegister, expected.bits(39u, 32u) + 1u);
+    if (expected.named("store")) return {&i.source0, &i.destination, &i.source1};
+    if (!expected.named("atomic")) return {&i.destination, &i.source0, &i.source1};
+    if (i.glc) return {&i.destination, &i.source0, &i.source2, &i.source1};
+    i.destination = Register(Kind::None);
+    return {&i.source0, &i.source2, &i.source1};
+}
+
+std::vector<RdnaOperand*> AluSlots(Expectation& expected) {
+    auto& i = expected.instruction;
+    std::vector<RdnaOperand*> slots;
+    if (expected.starts("s_setreg")) {
+        i.destination = Register(Kind::Null);
+        return {&i.source1, &i.source0};
+    }
+    if (expected.starts("s_addk") || expected.starts("s_mulk")) return {&i.destination, &i.source1};
+    if (expected.starts("v_cmpx")) i.destination = Register(Kind::ExecLo);
+    else if (i.family == Family::SOPC || expected.starts("s_cmpk")) i.destination = Register(Kind::Scc);
+    else if (expected.reading.operands.empty() || StartsWithAny(expected.reading.mnemonic, WithoutDestination)) i.destination = Register(Kind::Null);
+    else slots.push_back(&i.destination);
+    if (expected.named("_co_") || expected.starts("v_mad_u64") || expected.starts("v_mad_i64") || expected.starts("v_div_scale")) slots.push_back(&i.destination2);
+    for (auto* source : {&i.source0, &i.source1, &i.source2, &i.source3}) slots.push_back(source);
+    return slots;
+}
+
+void ExpectOperands(Expectation& expected) {
+    auto& i = expected.instruction;
+    const bool memory = i.family >= Family::SMEM;
+    if (expected.starts("v_cndmask") && !expected.reading.mnemonic.ends_with("_e64")) expected.reading.operands.pop_back();
+    const auto operands = PrintedOperands(expected);
+    if (operands.empty() && memory && i.family != Family::DS) return;
+    const auto slots = memory ? MemorySlots(expected) : AluSlots(expected);
+    if (operands.size() > slots.size()) throw std::runtime_error("more operands than expected");
+    for (std::size_t at = 0; at < operands.size(); ++at) {
+        *slots[at] = operands[at];
+        if (slots[at] != &i.destination && slots[at] != &i.destination2) ++i.sourceCount;
+    }
+    if (i.family <= Family::SOPK && !operands.empty() && slots.front() == &i.destination) i.dataDwordCount = RegisterCount(expected.reading.operands.front());
+    if (i.family == Family::MIMG) i.sourceCount = 3u;
+    if (expected.starts("flat")) ++i.sourceCount;
+    if (expected.starts("s_addk") || expected.starts("s_mulk")) {
+        i.source0 = i.destination;
+        ++i.sourceCount;
+    }
+    if (expected.starts("v_mbcnt")) {
+        i.source2 = Register(Kind::ScalarRegister, expected.bits(58u, 50u));
+        ++i.sourceCount;
+    }
+    if (StartsWithAny(expected.reading.mnemonic, UncountedImmediates)) i.sourceCount = 0u;
+}
+
+void ExpectBranch(Expectation& expected, std::uint32_t distance) {
+    expected.instruction.branchTarget = ProgramCounter + 4u + SignExtended(distance) * 4u;
+}
+
+void ExpectProgramFlow(Expectation& expected) {
+    auto& reading = expected.reading;
+    std::uint32_t immediate = 0;
+    if (reading.mnemonic == "s_waitcnt") {
+        std::array<std::uint32_t, 3> counters{63u, 7u, 63u};
+        const auto read = [&](std::string_view text) {
+            constexpr std::array<std::string_view, 3> names{"vmcnt", "expcnt", "lgkmcnt"};
+            counters[IndexIn(names, text.substr(0u, text.find('(')))] = Number(text.substr(text.find('(') + 1u));
+        };
+        for (const auto text : reading.operands) read(text);
+        for (auto& modifier : reading.modifiers) {
+            read(modifier.text);
+            modifier.read = true;
+        }
+        immediate = (counters[0] & 15u) | (counters[0] >> 4u) << 14u | counters[1] << 4u | counters[2] << 8u;
+    } else if (!reading.operands.empty()) {
+        if (reading.operands.size() != 1u || !IsNumber(reading.operands.front())) throw std::runtime_error("unknown immediate");
+        immediate = Number(reading.operands.front()) & 0xffffu;
+    }
+    auto& instruction = expected.instruction;
+    instruction.source0 = Constant(Kind::LiteralConstant, immediate);
+    instruction.source0.signedVal = static_cast<std::int32_t>(SignExtended(immediate));
+    instruction.sourceCount = StartsWithAny(reading.mnemonic, UncountedImmediates) ? 0u : 1u;
+    ExpectBranch(expected, immediate);
 }
 
 std::optional<std::uint32_t> DppControl(Reading& reading) {
@@ -327,127 +489,98 @@ std::optional<std::uint32_t> DppControl(Reading& reading) {
     return std::nullopt;
 }
 
-bool IsScalarJump(RdnaOpcode op) {
-    return op == RdnaOpcode::SCallB64 || op == RdnaOpcode::SSubvectorLoopBegin || op == RdnaOpcode::SSubvectorLoopEnd;
+void ExpectAluModifiers(Expectation& expected) {
+    auto& i = expected.instruction;
+    auto& reading = expected.reading;
+    i.destination.clamp = reading.has("clamp");
+    for (std::uint32_t modifier = 1u; modifier < OutputModifiers.size(); ++modifier) {
+        if (reading.has(OutputModifiers[modifier])) i.destination.omod = modifier;
+    }
+    if (const auto select = reading.value("dst_sel")) {
+        i.destination.explicitSdwaDst = true;
+        i.destination.sdwaSel = IndexIn(SdwaSelects, *select);
+        i.destination.sdwaDstUnused = IndexIn(SdwaUnused, reading.value("dst_unused").value());
+    }
+    i.source0.sdwaSel = IndexIn(SdwaSelects, reading.value("src0_sel").value_or("DWORD"));
+    i.source1.sdwaSel = IndexIn(SdwaSelects, reading.value("src1_sel").value_or("DWORD"));
+    if (const auto control = DppControl(reading)) {
+        auto& shuffled = std::ranges::find(ShufflesSecondSource, i.op) == ShufflesSecondSource.end() ? i.source0 : i.source1;
+        shuffled.dpp = true;
+        shuffled.dpp8 = reading.value("dpp8").has_value();
+        shuffled.dppCtrl = *control;
+        shuffled.dppRowMask = reading.number("row_mask", 15u);
+        shuffled.dppBankMask = reading.number("bank_mask", 15u);
+        shuffled.dppBoundCtrl = reading.value("bound_ctrl").has_value();
+        shuffled.dppFetchInactive = reading.number("fi", 0u) == 1u;
+    }
 }
 
-bool SameBranch(const RdnaInstruction& instruction, std::string_view distance) {
-    return instruction.branchTarget == 4u + static_cast<std::uint32_t>(static_cast<std::int16_t>(Number(distance))) * 4u;
+bool HasHalfResult(const Expectation& expected) {
+    if (expected.reading.mnemonic.ends_with("_e64") || expected.named("pk") || expected.starts("v_sad")) return false;
+    const auto type = std::min({expected.reading.mnemonic.find("_u16"), expected.reading.mnemonic.find("_i16"), expected.reading.mnemonic.find("_b16"), expected.reading.mnemonic.find("_f16")});
+    return type < expected.reading.mnemonic.find("32");
 }
 
-const char* CompareProgramFlow(const RdnaInstruction& instruction, Reading& reading) {
-    const std::uint32_t value = instruction.source0.value;
-    if (reading.mnemonic == "s_waitcnt") {
-        std::array<std::uint32_t, 3> counters{63u, 7u, 63u};
-        const auto read = [&](std::string_view text) {
-            const auto name = text.substr(0u, text.find('('));
-            const auto counter = std::ranges::find(WaitCounters, name);
-            if (counter == WaitCounters.end()) return false;
-            counters[static_cast<std::size_t>(counter - WaitCounters.begin())] = Number(text.substr(name.size() + 1u));
-            return true;
-        };
-        for (const auto text : reading.operands) {
-            if (!read(text)) return "wait counter";
+void ExpectHalfSelects(Expectation& expected) {
+    auto& i = expected.instruction;
+    auto& reading = expected.reading;
+    const auto selects = reading.list("op_sel");
+    const auto bit = [](const std::vector<std::uint32_t>& bits, std::size_t at, bool missing = false) { return at < bits.size() ? bits[at] != 0u : missing; };
+    const std::array<RdnaOperand*, 3> sources{&i.source0, &i.source1, &i.source2};
+    if (i.family == Family::VOP3P) {
+        const bool mixed = expected.starts("v_fma_mix");
+        const auto high = reading.list("op_sel_hi");
+        const auto negateLow = reading.list("neg_lo");
+        const auto negateHigh = reading.list("neg_hi");
+        for (std::size_t at = 0; at < i.sourceCount; ++at) {
+            sources[at]->opSel = bit(selects, at);
+            sources[at]->opSelHi = bit(high, at, !mixed);
+            sources[at]->negate |= bit(negateLow, at);
+            sources[at]->negateHi = bit(negateHigh, at);
         }
-        for (auto& modifier : reading.modifiers) modifier.read = read(modifier.text);
-        return counters == std::array<std::uint32_t, 3>{(value & 15u) | ((value >> 10u) & 48u), (value >> 4u) & 7u, (value >> 8u) & 63u} ? nullptr : "wait counter";
+        if (i.sourceCount == 2u) i.source2.opSelHi = expected.bits(14u, 14u) != 0u;
+        if (mixed && i.op != Op::VFmaF32) i.destination.sdwaSel = i.op == Op::VMadMixhiF16 ? HighHalf : LowHalf;
+        return;
     }
-    if (reading.operands.size() > 1u) return "operand";
-    const std::string_view text = reading.operands.empty() ? std::string_view("0") : reading.operands.front();
-    if (!IsNumber(text) || value != (reading.mnemonic == "s_trap" ? Number(text) & 0xffu : Number(text))) return "immediate";
-    return reading.mnemonic.find("branch") == std::string_view::npos || SameBranch(instruction, text) ? nullptr : "branch target";
+    if (expected.starts("v_pk_fmac")) {
+        i.destination.opSelHi = i.source0.opSelHi = i.source1.opSelHi = true;
+        i.source0.negateHi = i.source0.negate;
+        i.source1.negateHi = i.source1.negate;
+    }
+    if (i.family != Family::VOP3) return;
+    if (expected.starts("v_interp")) {
+        i.source1.opSel = reading.has("high");
+        i.source3.opSel = i.source1.opSel && expected.starts("v_interp_p1lv");
+        return;
+    }
+    if (expected.starts("v_permlane")) {
+        i.destination.opSel = bit(selects, 0u);
+        i.destination.opSelHi = bit(selects, 1u);
+        return;
+    }
+    const bool highResult = bit(selects, i.sourceCount);
+    if (expected.starts("v_align")) {
+        const std::uint32_t select = (bit(selects, 0u) ? 1u : 0u) | (bit(selects, 1u) ? 2u : 0u);
+        if (select != 0u) i.source2.sdwaSel = select;
+    } else {
+        for (std::size_t at = 0; at < i.sourceCount && at < sources.size(); ++at) sources[at]->opSel = bit(selects, at);
+    }
+    if (HasHalfResult(expected)) {
+        i.destination.sdwaSel = highResult ? HighHalf : LowHalf;
+        if (i.sourceCount == 3u && expected.named("_f16")) i.source0.opSelHi = i.source1.opSelHi = i.source2.opSelHi = true;
+    } else if (expected.starts("v_mad_u32_u16") || expected.starts("v_mad_i32_i16")) {
+        i.destination.opSel = highResult;
+        if (std::exchange(i.source2.opSel, false)) i.source2.sdwaSel = HighHalf;
+    } else if (highResult) {
+        i.destination.sdwaSel = HighHalf;
+        i.destination.sdwaDstUnused = PadUnused;
+    }
 }
 
-const char* CompareOperands(const RdnaInstruction& instruction, const Reading& reading) {
-    std::vector<std::string> texts;
-    for (const auto text : reading.operands) {
-        if (text == "off") continue;
-        if (text.starts_with("attr")) {
-            const auto dot = text.find('.');
-            texts.emplace_back(text.substr(4u, dot - 4u));
-            texts.push_back(std::to_string(std::string_view("xyzw").find(text[dot + 1u])));
-        } else if (const auto parameter = std::ranges::find(InterpolationParameters, text); parameter != InterpolationParameters.end()) {
-            texts.push_back(std::to_string(parameter - InterpolationParameters.begin()));
-        } else if (text.starts_with("[v")) {
-            std::size_t start = 1u;
-            for (std::uint32_t component = 0; start < text.size(); ++component) {
-                const auto end = std::min(text.find_first_of(",]", start), text.size() - 1u);
-                const auto name = text.substr(start, end - start);
-                if (component == 0u) texts.emplace_back(name);
-                else if (name != "v" + std::to_string(instruction.imageNsaVectorRegisters.at(component - 1u))) return "NSA register";
-                start = end + (text[end] == ',' ? 2u : 1u);
-            }
-        } else {
-            texts.emplace_back(text);
-        }
-    }
-    if (!texts.empty() && texts.back() == "vcc_lo" && reading.mnemonic.starts_with("v_cndmask") && !reading.mnemonic.ends_with("_e64")) texts.pop_back();
-    std::size_t next = 0;
-    for (const auto* operand : OperandsInTextOrder(instruction, reading.mnemonic)) {
-        const auto source = SourceIndex(instruction, *operand);
-        if (next < texts.size() && (source == 4u || source < instruction.sourceCount || instruction.op == RdnaOpcode::SVersion || instruction.op == RdnaOpcode::DsWriteAddtidB32) && SameOperand(instruction, *operand, texts[next])) ++next;
-        else if (!MayBeUnprinted(instruction, *operand, reading.mnemonic)) return "operand";
-    }
-    if (next != texts.size()) return "operand";
-    return !IsScalarJump(instruction.op) || SameBranch(instruction, texts.back()) ? nullptr : "branch target";
-}
-
-const char* CompareAluModifiers(const RdnaInstruction& instruction, Reading& reading) {
-    const auto& destination = instruction.destination;
-    std::vector<const RdnaOperand*> sources;
-    for (const auto* source : {&instruction.source0, &instruction.source1, &instruction.source2, &instruction.source3}) {
-        if (!Name(*source).empty() || IsConstant(*source)) sources.push_back(source);
-    }
-    if (destination.clamp != reading.has("clamp")) return "clamp";
-    if (destination.omod >= OutputModifiers.size() || (destination.omod == 0u ? reading.value("mul") || reading.value("div") : !reading.has(OutputModifiers[destination.omod]))) return "output modifier";
-    const bool vop3 = instruction.family == RdnaInstructionFamily::VOP3 || instruction.family == RdnaInstructionFamily::VOP3P;
-    if (const auto text = reading.value("dst_sel"); text ? *text != SdwaSelects.at(destination.sdwaSel) : !vop3 && destination.sdwaSel != 6u) return "dst_sel";
-    if (const auto text = reading.value("dst_unused"); text ? *text != SdwaUnused.at(destination.sdwaDstUnused) : !vop3 && destination.sdwaDstUnused != 2u) return "dst_unused";
-    if (reading.value("src0_sel").value_or("DWORD") != SdwaSelects.at(instruction.source0.sdwaSel)) return "src0_sel";
-    if (reading.value("src1_sel").value_or("DWORD") != SdwaSelects.at(instruction.source1.sdwaSel)) return "src1_sel";
-    const auto control = DppControl(reading);
-    const auto shuffled = std::ranges::find_if(sources, [](const RdnaOperand* source) { return source->dpp || source->dpp8; });
-    if (control.has_value() != (shuffled != sources.end())) return "DPP";
-    if (control) {
-        const RdnaOperand& source = **shuffled;
-        if (source.dppCtrl != *control || source.dpp8 != reading.value("dpp8").has_value()) return "DPP control";
-        if (!source.dpp8 && (source.dppRowMask != reading.number("row_mask", 15u) || source.dppBankMask != reading.number("bank_mask", 15u) || source.dppBoundCtrl != reading.value("bound_ctrl").has_value())) return "DPP masks";
-        if (source.dppFetchInactive != (reading.number("fi", 0u) == 1u)) return "DPP fetch inactive";
-    }
-    const bool packed = instruction.family == RdnaInstructionFamily::VOP3P;
-    if (instruction.family != RdnaInstructionFamily::VOP3 && !packed) return nullptr;
-    if (reading.mnemonic.starts_with("v_interp_")) return instruction.source1.opSel == reading.has("high") ? nullptr : "high";
-    const auto compareBits = [&](std::string_view key, std::uint32_t missing, auto select) {
-        const auto bits = reading.list(key);
-        for (std::size_t source = 0; source < sources.size(); ++source) {
-            if (select(*sources[source]) != ((source < bits.size() ? bits[source] : missing) != 0u)) return false;
-        }
-        return true;
-    };
-    if (reading.mnemonic.starts_with("v_align")) {
-        const auto bits = reading.list("op_sel");
-        const auto bit = [&](std::size_t index) { return index < bits.size() ? bits[index] : 0u; };
-        const std::uint32_t select = bit(0u) | bit(1u) << 1u;
-        return instruction.source2.sdwaSel == (select == 0u ? 6u : select) && destination.sdwaSel == (bit(3u) != 0u ? 5u : 6u) ? nullptr : "op_sel";
-    }
-    if (reading.mnemonic.starts_with("v_permlane")) {
-        const auto bits = reading.list("op_sel");
-        return destination.opSel == (!bits.empty() && bits[0] != 0u) && destination.opSelHi == (bits.size() > 1u && bits[1] != 0u) ? nullptr : "op_sel";
-    }
-    if (!compareBits("op_sel", 0u, [&](const RdnaOperand& source) { return source.opSel || (&source == &instruction.source2 && source.sdwaSel == 5u); })) return "op_sel";
-    if (!packed) {
-        const auto bits = reading.list("op_sel");
-        return (destination.opSel || destination.sdwaSel == 5u) == (bits.size() > sources.size() && bits.back() != 0u) ? nullptr : "destination op_sel";
-    }
-    const bool mixed = reading.mnemonic.starts_with("v_fma_mix");
-    if (!compareBits("op_sel_hi", mixed ? 0u : 1u, [](const RdnaOperand& source) { return source.opSelHi; })) return "op_sel_hi";
-    if (mixed) return nullptr;
-    if (!compareBits("neg_lo", 0u, [](const RdnaOperand& source) { return source.negate; })) return "neg_lo";
-    return compareBits("neg_hi", 0u, [](const RdnaOperand& source) { return source.negateHi; }) ? nullptr : "neg_hi";
-}
-
-std::uint32_t SampleFlags(std::string_view mnemonic, const RdnaInstruction& instruction) {
-    std::uint32_t flags = instruction.imageA16 ? RdnaImageSampleFlagA16 : 0u;
+std::uint32_t SampleFlags(const Expectation& expected) {
+    const auto& i = expected.instruction;
+    const auto mnemonic = expected.reading.mnemonic;
+    std::uint32_t flags = i.imageA16 ? RdnaImageSampleFlagA16 : 0u;
     if (!mnemonic.starts_with("image_gather4") && !mnemonic.starts_with("image_sample")) return flags;
     if (mnemonic.starts_with("image_gather4h")) flags |= RdnaImageSampleFlagGatherHorizontal;
     for (std::size_t at = mnemonic.find('_', SampleNameStart); at != std::string_view::npos;) {
@@ -456,160 +589,194 @@ std::uint32_t SampleFlags(std::string_view mnemonic, const RdnaInstruction& inst
         if (suffix != SampleSuffixes.end()) flags |= suffix->flags;
         at = end;
     }
-    if ((flags & RdnaImageSampleFlagDerivative) != 0u) flags |= GradientCounts.at(static_cast<std::size_t>(instruction.imageDimension)) << RdnaImageSampleGradientCountShift;
+    if ((flags & RdnaImageSampleFlagDerivative) != 0u) flags |= GradientCounts.at(static_cast<std::size_t>(i.imageDimension)) << RdnaImageSampleGradientCountShift;
     return flags;
 }
 
-const char* CompareImage(const RdnaInstruction& instruction, Reading& reading) {
-    const auto address = reading.operands.at(1u);
-    const auto addressRegisters = address.starts_with('[') ? static_cast<std::uint32_t>(std::ranges::count(address, ',')) + 1u : RegisterCount(address);
-    const auto addressDwords = GetRdnaImageAddressDwordCount(instruction.imageSampleFlags, instruction.imageAddressComponents);
-    if (address.starts_with('[') ? addressDwords > addressRegisters || instruction.imageNsaDwordCount != (addressRegisters + 2u) / 4u : addressDwords != addressRegisters) return "address registers";
-    if (instruction.imageSampler != (reading.operands.size() == 4u)) return "sampler";
-    const bool fourTexels = reading.mnemonic.starts_with("image_gather4");
-    if (instruction.dataComponents != (fourTexels || reading.mnemonic == "image_msaa_load" ? 4u : static_cast<std::uint32_t>(std::popcount(instruction.imageDmask)))) return "data components";
-    if (instruction.imageA16 != reading.has("a16")) return "a16";
-    if (reading.mnemonic.starts_with("image_bvh")) return nullptr;
-    if (instruction.imageSampleFlags != SampleFlags(reading.mnemonic, instruction)) return "sample flags";
-    auto dimension = reading.value("dim").value_or("");
-    if (dimension == "SQ_RSRC_IMG_CUBE") dimension = "SQ_RSRC_IMG_2D_ARRAY";
-    if (instruction.imageDmask != reading.number("dmask", 0u)) return "dmask";
-    if (dimension != "SQ_RSRC_IMG_" + std::string(ImageDimensions.at(static_cast<std::size_t>(instruction.imageDimension)))) return "dimension";
-    if (instruction.imageD16 != reading.has("d16")) return "d16";
-    return instruction.imageR128 == reading.has("r128") ? nullptr : "r128";
+void ExpectImageAddress(Expectation& expected, std::string_view printed) {
+    auto& i = expected.instruction;
+    const auto flags = i.imageSampleFlags;
+    const std::uint32_t gradients = (flags & RdnaImageSampleGradientCountMask) >> RdnaImageSampleGradientCountShift;
+    const std::uint32_t whole = std::popcount(flags & (RdnaImageSampleFlagOffset | RdnaImageSampleFlagBias | RdnaImageSampleFlagCompare));
+    const std::uint32_t levels = std::popcount(flags & (RdnaImageSampleFlagLod | RdnaImageSampleFlagLodClamp)) + (expected.named("_mip") ? 1u : 0u);
+    const std::uint32_t coordinates = expected.starts("image_get_resinfo") ? 1u : CoordinateCounts.at(static_cast<std::size_t>(i.imageDimension)) + levels;
+    const auto registers = [](std::uint32_t components, bool halves) { return halves ? (components + 1u) / 2u : components; };
+    std::uint32_t addressRegisters = whole + 2u * registers(gradients, (flags & RdnaImageSampleFlagG16) != 0u) + registers(coordinates, i.imageA16);
+    i.imageAddressComponents = whole + 2u * gradients + coordinates;
+    if (expected.starts("image_bvh")) i.imageAddressComponents = addressRegisters = (i.imageA16 ? BvhShortAddressComponents : BvhAddressComponents) + (expected.starts("image_bvh64") ? 1u : 0u);
+    const auto printedRegisters = printed.starts_with('[') ? static_cast<std::uint32_t>(std::ranges::count(printed, ',')) + 1u : RegisterCount(printed);
+    if (addressRegisters != printedRegisters) throw std::runtime_error("LLVM reads " + std::to_string(printedRegisters) + " address registers, not " + std::to_string(addressRegisters));
 }
 
-std::uint32_t DataDwords(const RdnaInstruction& instruction, const Reading& reading, bool status) {
-    const auto name = reading.mnemonic;
-    const auto contains = [&](std::string_view part) { return name.find(part) != std::string_view::npos; };
-    if (name.starts_with("s_mem") || name.starts_with("s_atc_probe") || name.starts_with("s_dcache")) return 1u;
-    if (name == "image_msaa_load") return instruction.imageD16 ? 2u : 4u;
-    if (instruction.formatted) return static_cast<std::uint32_t>(name.size() - name.find_last_of('_') - 1u);
-    if (instruction.family == RdnaInstructionFamily::DS) return (contains("128") ? 4u : contains("96") ? 3u : contains("64") && !contains("2st64_b32") && !contains("2st64_rtn_b32") ? 2u : 1u) * (contains("read2") || contains("write2") || contains("wrxchg2") ? 2u : 1u);
-    if (reading.operands.empty() || instruction.lds || (reading.operands.front() == "off" && !contains("store"))) return 1u;
-    const bool dataLast = instruction.family == RdnaInstructionFamily::FLAT && (contains("store") || (contains("atomic") && !instruction.glc));
-    const std::uint32_t registers = RegisterCount(reading.operands.at(dataLast ? 1u : 0u)) - (status ? 1u : 0u);
-    const bool pair = contains("cmpswap") && instruction.family != RdnaInstructionFamily::MIMG && (instruction.family != RdnaInstructionFamily::FLAT || dataLast);
+void ExpectImage(Expectation& expected) {
+    auto& i = expected.instruction;
+    auto& reading = expected.reading;
+    const bool intersects = expected.starts("image_bvh");
+    i.imageOpcodeId = i.opcodeId;
+    i.imageGlc = i.glc;
+    i.imageSlc = i.slc;
+    i.imageA16 = reading.has("a16");
+    i.imageD16 = reading.has("d16");
+    i.imageR128 = intersects ? expected.bits(15u, 15u) != 0u : reading.has("r128");
+    i.imageDmask = intersects ? expected.bits(11u, 8u) : reading.number("dmask", 0u);
+    i.imageSampler = reading.operands.size() == 4u;
+    auto dimension = reading.value("dim").value_or("SQ_RSRC_IMG_1D");
+    if (dimension == "SQ_RSRC_IMG_CUBE") dimension = "SQ_RSRC_IMG_2D_ARRAY";
+    i.imageDimension = static_cast<RdnaImageDimension>(IndexIn(ImageDimensions, dimension.substr(std::string_view("SQ_RSRC_IMG_").size())));
+    i.dataComponents = expected.starts("image_gather4") || expected.starts("image_msaa_load") ? 4u : static_cast<std::uint32_t>(std::popcount(i.imageDmask));
+    i.imageSampleFlags = intersects ? 0u : SampleFlags(expected);
+    i.imageNsaDwordCount = expected.bits(2u, 1u);
+    ExpectImageAddress(expected, reading.operands.at(1u));
+}
+
+std::uint32_t DataDwords(const Expectation& expected) {
+    const auto& i = expected.instruction;
+    const auto& operands = expected.reading.operands;
+    const auto name = expected.reading.mnemonic;
+    const auto contains = [&](std::string_view part) { return expected.named(part); };
+    if (operands.empty() || i.lds || StartsWithAny(name, CountedAsOneRegister)) return 1u;
+    if (i.family == Family::SMEM && operands.front() == "null") return name.find('x') == std::string_view::npos ? 1u : Number(name.substr(name.find_last_of('x') + 1u));
+    if (name == "image_msaa_load") return i.imageD16 ? 2u : 4u;
+    if (i.formatted) return static_cast<std::uint32_t>(name.size() - name.find_last_of('_') - 1u);
+    if (i.family == Family::DS) return (contains("128") ? 4u : contains("96") ? 3u : contains("64") && !contains("2st64_b32") && !contains("2st64_rtn_b32") ? 2u : 1u) * (contains("read2") || contains("write2") || contains("wrxchg2") ? 2u : 1u);
+    const bool dataLast = i.family == Family::FLAT && (contains("store") || (contains("atomic") && !i.glc));
+    const std::uint32_t registers = RegisterCount(operands.at(dataLast ? 1u : 0u)) - expected.statusRegisters;
+    const bool pair = contains("cmpswap") && i.family != Family::MIMG && (i.family != Family::FLAT || dataLast);
     return pair ? registers / 2u : registers;
 }
 
-const char* CompareData(const RdnaInstruction& instruction, const Reading& reading, bool status) {
-    const auto name = reading.mnemonic;
-    const auto contains = [&](std::string_view part) { return name.find(part) != std::string_view::npos; };
-    const bool image = instruction.family == RdnaInstructionFamily::MIMG;
+void ExpectData(Expectation& expected) {
+    auto& i = expected.instruction;
+    const auto name = expected.reading.mnemonic;
+    const auto contains = [&](std::string_view part) { return expected.named(part); };
+    const bool image = i.family == Family::MIMG;
     const bool byte = contains("byte") || contains("_u8") || contains("_i8") || contains("_b8");
-    const bool half = image ? instruction.imageD16 : contains("short") || contains("_u16") || contains("_i16") || contains("_b16");
-    const bool wide = image && contains("atomic") && !contains("_f") && !half && instruction.imageDmask == (contains("cmpswap") ? 15u : 3u);
-    if (instruction.dataBits != (byte ? 8u : half ? 16u : wide ? 64u : 32u)) return "data bits";
-    if (instruction.dataSigned != (contains("sbyte") || contains("sshort") || contains("_i8") || contains("_i16"))) return "data sign";
-    if (instruction.typed != name.starts_with("tbuffer") || instruction.formatted != (contains("buffer") && contains("format"))) return "typed or formatted";
-    if (instruction.memorySegment != (name.starts_with("scratch") ? 1u : name.starts_with("global") ? 2u : 0u)) return "segment";
-    if (!reading.operands.empty() && reading.operands.front() == "null") return nullptr;
-    return instruction.dataDwordCount == DataDwords(instruction, reading, status) ? nullptr : "data registers";
+    const bool half = image ? i.imageD16 : contains("short") || contains("_u16") || contains("_i16") || contains("_b16");
+    const bool wide = image && contains("atomic") && !contains("_f") && !half && i.imageDmask == (contains("cmpswap") ? 15u : 3u);
+    i.dataBits = byte ? 8u : half ? 16u : wide ? 64u : 32u;
+    i.dataSigned = contains("sbyte") || contains("sshort") || contains("_i8") || contains("_i16");
+    i.typed = expected.starts("tbuffer");
+    i.formatted = contains("buffer") && contains("format");
+    i.memorySegment = expected.starts("scratch") ? 1u : expected.starts("global") ? 2u : 0u;
+    i.dataDwordCount = DataDwords(expected);
+    if (image || !contains("_d16") || contains("format_d16_xy") || name == "buffer_store_format_d16_hi_x") return;
+    const std::uint32_t select = contains("_d16_hi") ? HighHalf : contains("store") ? WholeRegister : LowHalf;
+    i.destination.sdwaSel = select;
+    if (contains("write")) i.source1.sdwaSel = select;
 }
 
-const char* CompareMemoryModifiers(const RdnaInstruction& instruction, Reading& reading, bool status) {
-    const bool image = instruction.family == RdnaInstructionFamily::MIMG;
-    if (const auto* difference = CompareData(instruction, reading, status)) return difference;
-    if (instruction.glc != reading.has("glc") || (image && instruction.imageGlc != instruction.glc)) return "glc";
-    if (instruction.dlc != reading.has("dlc")) return "dlc";
-    if (instruction.slc != reading.has("slc") || (image && instruction.imageSlc != instruction.slc)) return "slc";
-    if (instruction.gds != reading.has("gds")) return "gds";
-    if (const auto format = reading.value("format"); format && (!IsNumber(*format) || (instruction.dataFormat | instruction.numberFormat << 4u) != Number(*format))) return "format";
-    if (instruction.idxen != reading.has("idxen") || instruction.offen != reading.has("offen")) return "idxen or offen";
-    if (instruction.lds != reading.has("lds")) return "lds";
-    if (image) return CompareImage(instruction, reading);
-    if (reading.mnemonic.find("_src2_") != std::string_view::npos) {
+void ExpectOffsets(Expectation& expected) {
+    auto& i = expected.instruction;
+    auto& reading = expected.reading;
+    if (expected.named("_src2_")) {
         const auto offset = reading.number("offset", 0u);
-        const bool fromAddress = (offset & 0x8000u) != 0u;
-        const auto distance = static_cast<std::uint32_t>(static_cast<std::int32_t>(offset << 17u) >> 17u) * 4u;
-        return instruction.offsetFromAddress == fromAddress && instruction.secondaryOffset == (fromAddress ? 0u : distance) && instruction.memoryOffset == 0u ? nullptr : "offset";
+        i.offsetFromAddress = (offset & 0x8000u) != 0u;
+        if (!i.offsetFromAddress) i.secondaryOffset = static_cast<std::uint32_t>(static_cast<std::int32_t>(offset << 17u) >> 17u) * 4u;
+    } else if (expected.named("read2") || expected.named("write2") || expected.named("wrxchg2")) {
+        const std::uint32_t unit = (reading.mnemonic.ends_with("b64") ? 8u : 4u) * (expected.named("2st64") ? 64u : 1u);
+        i.memoryOffset = reading.number("offset0", 0u) * unit;
+        i.secondaryOffset = reading.number("offset1", 0u) * unit;
+    } else {
+        i.memoryOffset = Number(reading.value("offset").value_or(reading.scalarOffset));
     }
-    if (reading.value("offset0") || reading.value("offset1") || instruction.secondaryOffset != 0u) {
-        const std::uint32_t unit = (reading.mnemonic.ends_with("b64") ? 8u : 4u) * (reading.mnemonic.find("2st64") != std::string_view::npos ? 64u : 1u);
-        return !instruction.offsetFromAddress && instruction.memoryOffset == reading.number("offset0", 0u) * unit && instruction.secondaryOffset == reading.number("offset1", 0u) * unit ? nullptr : "offset pair";
-    }
-    const auto offset = reading.value("offset").value_or(reading.scalarOffset);
-    return IsNumber(offset) && instruction.memoryOffset == Number(offset) && !instruction.offsetFromAddress ? nullptr : "offset";
 }
 
-const char* CompareExport(const RdnaInstruction& instruction, const Reading& reading) {
-    const std::uint32_t target = instruction.exportTarget;
-    const auto name = target < 8u ? "mrt" + std::to_string(target) : target == 8u ? "mrtz" : target == 9u ? "null" : target < 20u ? "pos" + std::to_string(target - 12u) : target == 20u ? "prim" : "param" + std::to_string(target - 32u);
-    if (reading.operands.size() < 5u || reading.operands[0] != name) return "export target";
-    const std::array<const RdnaOperand*, 4> sources{&instruction.source0, &instruction.source1, &instruction.source2, &instruction.source3};
-    for (std::uint32_t source = 0; source < 4u; ++source) {
-        const auto text = reading.operands[source + 1u];
-        if (((instruction.exportEnableMask >> source) & 1u) != (text == "off" ? 0u : 1u)) return "export mask";
-        if (text != "off" && Name(*sources[instruction.exportIsCompressed ? source / 2u : source]) != text) return "export source";
+void ExpectMemory(Expectation& expected) {
+    auto& i = expected.instruction;
+    auto& reading = expected.reading;
+    if (i.family == Family::MTBUF) {
+        const auto format = reading.number("format", DefaultTypedFormat);
+        i.dataFormat = format & 15u;
+        i.numberFormat = format >> 4u;
     }
-    const auto has = [&](std::string_view flag) { return std::ranges::find(reading.operands, flag) != reading.operands.end(); };
-    return instruction.exportIsLast == has("done") && instruction.exportIsCompressed == has("compr") && instruction.exportValidMask == has("vm") ? nullptr : "export flags";
+    if (i.family == Family::MIMG) ExpectImage(expected);
+    ExpectData(expected);
+    ExpectOffsets(expected);
 }
 
-bool SameDestinationWidth(const RdnaInstruction& instruction, const std::vector<std::string_view>& operands) {
-    const bool scalar = instruction.family == RdnaInstructionFamily::SOP1 || instruction.family == RdnaInstructionFamily::SOP2;
-    if (scalar && !operands.empty()) {
-        if (operands.front() == "null") return true;
-        if (Name(instruction.destination) == RegisterName(operands.front())) return instruction.dataDwordCount == RegisterCount(operands.front());
+void ExpectExport(Expectation& expected) {
+    constexpr std::uint32_t PrimitiveTarget = 20u;
+    auto& i = expected.instruction;
+    const auto& operands = expected.reading.operands;
+    const auto has = [&](std::string_view flag) { return std::ranges::find(operands, flag) != operands.end(); };
+    const std::string_view name = operands.at(0u);
+    const auto number = Number(name.substr(std::min(name.find_first_of("0123456789"), name.size())));
+    i.exportTarget = name == "mrtz" ? 8u : name == "null" ? 9u : name == "prim" ? PrimitiveTarget : number + (name.starts_with("pos") ? 12u : name.starts_with("param") ? 32u : 0u);
+    i.exportIsLast = has("done");
+    i.exportIsCompressed = has("compr");
+    i.exportValidMask = has("vm");
+    const std::array<RdnaOperand*, 4> sources{&i.source0, &i.source1, &i.source2, &i.source3};
+    for (std::uint32_t source = 0; source < sources.size(); ++source) {
+        *sources[source] = Register(Kind::VectorRegister, expected.bits(39u + source * 8u, 32u + source * 8u));
+        const auto text = operands.at(source + 1u);
+        if (text == "off") continue;
+        i.exportEnableMask |= 1u << source;
+        *sources[i.exportIsCompressed ? source / 2u : source] = Operand(expected, text);
     }
-    return instruction.dataDwordCount == (instruction.op == RdnaOpcode::SCallB64 ? 2u : 1u);
+    const bool primitive = i.exportTarget == PrimitiveTarget && i.exportIsLast && i.exportEnableMask == 1u;
+    i.sourceCount = i.exportEnableMask == 0u ? 0u : primitive ? 1u : i.exportIsCompressed ? 2u : 4u;
 }
 
-const char* CompareUnset(const RdnaInstruction& instruction, const std::vector<std::string_view>& operands) {
-    using I = RdnaInstruction;
-    const auto unset = [&](auto... fields) { return ((instruction.*fields == RdnaInstruction{}.*fields) && ...); };
-    const auto family = instruction.family;
-    const bool memory = family >= RdnaInstructionFamily::SMEM && family != RdnaInstructionFamily::EXP;
-    const bool jumps = family == RdnaInstructionFamily::SOPP || IsScalarJump(instruction.op);
-    if (!unset(&I::branchOffset, &I::clampResult, &I::is64Bit) || (!jumps && !unset(&I::branchTarget))) return "a field no instruction or no branch sets";
-    if (!memory && !SameDestinationWidth(instruction, operands)) return "destination registers";
-    if (!memory && !unset(&I::memoryOffset, &I::secondaryOffset, &I::offsetFromAddress, &I::memorySegment, &I::dataBits, &I::dataSigned, &I::typed, &I::formatted, &I::gds, &I::glc, &I::dlc, &I::slc, &I::idxen, &I::offen, &I::lds)) return "a memory field";
-    if (family != RdnaInstructionFamily::MTBUF && !unset(&I::dataFormat, &I::numberFormat)) return "a format field";
-    if (family != RdnaInstructionFamily::EXP && !unset(&I::exportTarget, &I::exportEnableMask, &I::exportIsCompressed, &I::exportIsLast, &I::exportValidMask)) return "an export field";
-    if (family != RdnaInstructionFamily::MIMG && !unset(&I::dataComponents, &I::imageOpcodeId, &I::imageDmask, &I::imageDimension, &I::imageR128, &I::imageSampler, &I::imageGlc, &I::imageSlc, &I::imageA16, &I::imageD16, &I::imageNsaDwordCount, &I::imageNsaVectorRegisters, &I::imageSampleFlags, &I::imageAddressComponents)) return "an image field";
-    return family != RdnaInstructionFamily::MIMG || (unset(&I::memoryOffset, &I::secondaryOffset, &I::offsetFromAddress) && instruction.imageOpcodeId == instruction.opcodeId) ? nullptr : "a buffer field";
-}
-
-std::string Compare(const LlvmReading& expected, const RdnaInstruction& instruction) {
-    auto reading = Read(expected.text);
-    if (instruction.op != expected.op) return "opcode";
-    if (instruction.wordCount != expected.wordCount) return "length";
-    if (!instruction.unsupportedReason.empty()) return "unsupported";
-    bool status = false;
-    for (std::string_view rest = expected.ignored; !rest.empty();) {
+RdnaInstruction Expect(const LlvmReading& llvm) {
+    Expectation expected{llvm, Read(llvm.text)};
+    auto& i = expected.instruction;
+    for (std::string_view rest = llvm.ignored; !rest.empty();) {
         const auto word = rest.substr(0u, rest.find(' '));
         rest.remove_prefix(std::min(rest.size(), word.size() + 1u));
-        if (!reading.ignore(word)) return "not in the text: " + std::string(word);
-        status |= word == "tfe";
+        if (!expected.reading.ignore(word)) throw std::runtime_error("not in the text: " + std::string(word));
+        if (word == "tfe") expected.statusRegisters = 1u;
     }
-    const auto family = instruction.family;
-    const char* difference = family == RdnaInstructionFamily::EXP ? CompareExport(instruction, reading) : family == RdnaInstructionFamily::SOPP ? CompareProgramFlow(instruction, reading) : CompareOperands(instruction, reading);
-    if (difference == nullptr && family >= RdnaInstructionFamily::SMEM && family != RdnaInstructionFamily::EXP) difference = CompareMemoryModifiers(instruction, reading, status);
-    if (difference == nullptr && family < RdnaInstructionFamily::VINTRP && family != RdnaInstructionFamily::SOPP) difference = CompareAluModifiers(instruction, reading);
-    if (difference == nullptr) difference = CompareUnset(instruction, reading.operands);
-    if (difference == nullptr) difference = CompareOperandFields(instruction, reading.mnemonic);
-    if (difference != nullptr) return difference;
-    const auto unread = std::ranges::find(reading.modifiers, false, &Modifier::read);
-    return unread == reading.modifiers.end() ? std::string() : "not compared: " + std::string(unread->text);
+    const auto encoding = std::ranges::find_if(Encodings, [&](const Encoding& candidate) { return llvm.words[0] >> candidate.low == candidate.value; });
+    if (encoding == Encodings.end()) throw std::runtime_error("unknown encoding");
+    i.op = llvm.op;
+    i.programCounter = ProgramCounter;
+    i.wordCount = llvm.wordCount;
+    i.rawWords = llvm.words;
+    i.family = encoding->family;
+    i.opcodeId = expected.bits(encoding->opcodeHigh, encoding->opcodeLow);
+    if (i.family == Family::MTBUF) i.opcodeId |= expected.bits(53u, 53u) << 3u;
+    if (i.family == Family::MIMG) i.opcodeId |= expected.bits(0u, 0u) << 7u;
+    if (i.family == Family::EXP) {
+        ExpectExport(expected);
+    } else if (i.family == Family::SOPP) {
+        ExpectProgramFlow(expected);
+    } else {
+        if (i.family >= Family::SMEM) {
+            ExpectMemoryFlags(expected);
+            ExpectOperands(expected);
+            ExpectMemory(expected);
+        } else {
+            ExpectOperands(expected);
+            ExpectAluModifiers(expected);
+            ExpectHalfSelects(expected);
+            if (expected.starts("s_call") || expected.starts("s_subvector")) ExpectBranch(expected, i.source0.value);
+        }
+    }
+    const auto unread = std::ranges::find(expected.reading.modifiers, false, &Modifier::read);
+    if (unread != expected.reading.modifiers.end()) throw std::runtime_error("not compared: " + std::string(unread->text));
+    return i;
+}
+
+RdnaInstruction Decode(const LlvmReading& llvm) {
+    std::vector<std::uint32_t> code(WordIndex, EndProgram);
+    code.insert(code.end(), llvm.words.begin(), llvm.words.begin() + llvm.wordCount);
+    code.push_back(EndProgram);
+    return DecodeRdnaInstruction(ProgramCounter, code, WordIndex);
 }
 
 }
 
 int main() {
     std::size_t failures = 0;
-    for (const auto& expected : LlvmReadings) {
-        std::vector<std::uint32_t> code(expected.words.begin(), expected.words.end());
-        code.resize(expected.wordCount);
-        code.push_back(EndProgram);
+    for (const auto& llvm : LlvmReadings) {
         std::string difference;
         try {
-            difference = Compare(expected, DecodeRdnaInstruction(0u, code, 0u));
+            difference = Difference(Expect(llvm), Decode(llvm));
         } catch (const std::exception& error) {
             difference = error.what();
         }
         if (difference.empty()) continue;
-        std::fprintf(stderr, "%08x %s: %s\n", expected.words[0], std::string(expected.text).c_str(), difference.c_str());
+        std::fprintf(stderr, "%08x %s: %s\n", llvm.words[0], std::string(llvm.text).c_str(), difference.c_str());
         ++failures;
     }
     std::fprintf(stderr, "%zu of %zu instructions decode as %s reads them\n", std::size(LlvmReadings) - failures, std::size(LlvmReadings), Source.data());
