@@ -20,6 +20,7 @@
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -413,6 +414,78 @@ void TestCloseWithPendingWrite(Server& server) {
     Check(close_nid_postfix(sock) == 0);
 }
 
+void TestResumedWriteLength(Server& server, std::size_t retryLength) {
+    constexpr std::size_t queuedLength = 4096;
+    auto thread = server.Spawn(ServerMode::PendingWrite);
+    const int sock = OpenGuestSocket(server.port);
+    const int nonBlocking = 1;
+    Check(setsockopt_nid_postfix(sock, GuestSocketLevel, GuestNonBlocking,
+        &nonBlocking, sizeof(nonBlocking)) == 0);
+
+    TlsConfig* config = MakeConfig(RootPem, sizeof(RootPem) - 1);
+    TlsContext* client = tls_client_nid_postfix();
+    Check(client != nullptr);
+    Check(tls_configure_nid_postfix(client, config) == 0);
+    Check(tls_connect_socket_nid_postfix(client, sock, "localhost") == 0);
+
+    for (;;) {
+        const int result = tls_handshake_nid_postfix(client);
+        if (result == 0) break;
+        Check(result == WantPollIn || result == WantPollOut);
+        WaitSocket(sock, result);
+    }
+
+    std::array<char, 16384> payload{};
+    std::size_t accepted = 0;
+    int stalls = 0;
+    for (int attempt = 0; attempt < 20000 && stalls < 200; ++attempt) {
+        const auto result = tls_write_nid_postfix(client, payload.data(), queuedLength);
+        if (result == WantPollOut) {
+            ++stalls;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } else {
+            Check(result == static_cast<std::int64_t>(queuedLength));
+            accepted += queuedLength;
+            stalls = 0;
+        }
+    }
+    Check(stalls >= 200);
+
+    if (retryLength < queuedLength) {
+        Check(tls_write_nid_postfix(client, payload.data(), retryLength) == -1);
+        Check(tls_error_nid_postfix(client) != nullptr);
+    }
+    server.clientStalled = true;
+    server.clientWriteRejected = true;
+
+    const std::size_t total = std::max(retryLength, queuedLength);
+    std::size_t sent = 0;
+    while (sent < total) {
+        const auto result = tls_write_nid_postfix(client, payload.data() + sent, total - sent);
+        if (result == WantPollOut) {
+            WaitSocket(sock, result);
+            continue;
+        }
+        Check(result > 0);
+        if (sent == 0) Check(result == static_cast<std::int64_t>(queuedLength));
+        sent += static_cast<std::size_t>(result);
+    }
+
+    for (;;) {
+        const int result = tls_close_nid_postfix(client);
+        if (result == 0) break;
+        Check(result == WantPollIn || result == WantPollOut);
+        WaitSocket(sock, result);
+    }
+
+    tls_free_nid_postfix(client);
+    tls_config_free_nid_postfix(config);
+    thread.join();
+    Check(server.sawCloseNotify);
+    Check(server.receivedBytes == accepted + total);
+    Check(close_nid_postfix(sock) == 0);
+}
+
 void TestErrors(Server& server) {
     {
         auto thread = server.Spawn(ServerMode::HandshakeOnly);
@@ -724,6 +797,8 @@ int main() {
     TestImplicitHandshakeAndNoVerifyName(server, nullptr);
     TestNonBlockingPoll(server);
     TestCloseWithPendingWrite(server);
+    TestResumedWriteLength(server, 16384);
+    TestResumedWriteLength(server, 1024);
     TestErrors(server);
     TestSystemCaFallback(server);
     TestReset(server);
