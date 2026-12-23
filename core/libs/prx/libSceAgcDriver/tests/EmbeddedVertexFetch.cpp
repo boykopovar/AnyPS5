@@ -88,7 +88,7 @@ int NoCarryOffsets() {
         expect("an earlier carry-out to s15", {0xd70f0f02u, 0x00020100u}, wave == 64u ? 0u : 1u, wave == 64u ? -1 : 16, wave == 64u ? -1 : 17);
         expect("an earlier v_readfirstlane_b32 s15", {0x7e1e0500u}, 1, 16, 17);
         expect("a second vertex add of a register written in between", {0x4a0a0a10u, 0xbe920381u, 0x4a0a0a12u}, 0, -1, -1);
-        expect("a second vertex add of another untouched user register", {0x4a0a0a12u}, 1, -1, 17, true);
+        expect("a second vertex add of another untouched user register", {0x4a0a0a12u}, 0, -1, -1);
         expect("an earlier write to another user register", {0xbe920380u}, 1, 16, 17);
         for (const auto timer : {0xf4900400u, 0xf4940400u}) {
             std::vector<std::uint32_t> words{timer, 0x00000000u, 0x4a0a0a11u};
