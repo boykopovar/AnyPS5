@@ -315,6 +315,16 @@ class ResolveTests(unittest.TestCase):
             before_resolve()
         return self.tool("resolve")
 
+    def test_non_utf8_registration_file_is_reported_without_traceback(self):
+        (self.root / LISTS).write_bytes(b"\xff\xfe")
+        for command in ("split", "refactor"):
+            with self.subTest(command=command):
+                result = self.tool(command)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(LISTS, result.stderr)
+                self.assertIn("utf-8", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
     @unittest.skipIf(os.name == "nt", "Windows paths cannot end in a space")
     def test_split_runs_in_a_checkout_whose_path_ends_in_a_space(self):
         parent = self.root

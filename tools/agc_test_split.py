@@ -827,7 +827,10 @@ def fragment_path(name):
 
 
 def command_refactor(root):
-    text = (root / LISTS).read_text(encoding="utf-8")
+    try:
+        text = (root / LISTS).read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        raise SplitError(str(error)) from error
     changed = refactor(text)
     if changed == text:
         sys.exit(f"{LISTS} already registers its default tests through agc_add_default_test")
@@ -836,7 +839,10 @@ def command_refactor(root):
 
 
 def command_split(root):
-    text = (root / LISTS).read_text(encoding="utf-8")
+    try:
+        text = (root / LISTS).read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        raise SplitError(str(error)) from error
     if is_split(text):
         sys.exit(f"{LISTS} already includes {FRAGMENTS}")
     lists, fragments = migrated(text, execution_targets(root))
@@ -906,7 +912,10 @@ def command_resolve(root):
     def read(path):
         file = root / path
         if file.exists():
-            return file.read_text(encoding="utf-8")
+            try:
+                return file.read_text(encoding="utf-8")
+            except UnicodeDecodeError as error:
+                raise SplitError(f"{path}: {error}") from error
         return "" if path in deleted_fragments else None
 
     try:
@@ -976,6 +985,8 @@ def main(argv=None):
     except SplitError as error:
         sys.exit(f"{LISTS}: {error}")
     except OSError as error:
+        sys.exit(f"{LISTS}: {error}")
+    except UnicodeDecodeError as error:
         sys.exit(f"{LISTS}: {error}")
 
 

@@ -1,5 +1,6 @@
 import os
 import subprocess
+import tempfile
 import sys
 import unittest
 from pathlib import Path
@@ -10,6 +11,16 @@ import check_test_registration
 
 
 class CheckTestRegistrationTests(unittest.TestCase):
+    def test_cache_decode_errors_name_the_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "CMakeCache.txt"
+            cache.write_bytes(b"\xff\xfe")
+            for function in (check_test_registration.ninja, check_test_registration.skipped_libraries,
+                             check_test_registration.source_directory):
+                with self.subTest(function=function.__name__), self.assertRaises(ValueError) as caught:
+                    function(directory)
+                self.assertIn(str(cache), str(caught.exception))
+
     def test_cpp_source_blanks_comments_and_keeps_line_breaks(self):
         text = "int a; // note\n/* block */ int b;\n"
         masked = check_test_registration.cpp_source(text)
