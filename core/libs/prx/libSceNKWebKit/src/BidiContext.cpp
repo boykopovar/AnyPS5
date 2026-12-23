@@ -118,7 +118,9 @@ BidiContextRef* APS5_VABI _ZN7WebCore11BidiContext6createEh14UCharDirectionbNS_1
     const bool writable = guard.Open() && GuestWritable_nid_no_patch(result, sizeof(*result));
     errno = savedErrno;
     if (!writable) throw std::invalid_argument("WebCore::BidiContext::create: unwritable result");
-    result->ptr = Create(level, direction, override, source, parent);
+    const BidiContextRef value{Create(level, direction, override, source, parent)};
+    if (!GuestCopyOut_nid_no_patch(result, &value, sizeof(value)))
+        throw std::invalid_argument("WebCore::BidiContext::create: unwritable result");
     return result;
 }
 
@@ -140,7 +142,9 @@ BidiContextRef* APS5_VABI _ZN7WebCore11BidiContext41copyStackRemovingUnicodeEmbe
         std::atomic_ref<unsigned>(top->refCount).fetch_sub(1);
         top = next;
     }
-    result->ptr = top;
+    const BidiContextRef value{top};
+    if (!GuestCopyOut_nid_no_patch(result, &value, sizeof(value)))
+        throw std::invalid_argument("WebCore::BidiContext::copyStackRemovingUnicodeEmbeddingContexts: unwritable result");
     return result;
 }
 

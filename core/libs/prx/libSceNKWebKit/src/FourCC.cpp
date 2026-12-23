@@ -80,7 +80,9 @@ extern "C" OptionalFourCC* APS5_VABI _ZN7WebCore6FourCC10fromStringERKN3WTF6Stri
     if (guestImpl) RequireCopied(GuestCopyIn_nid_no_patch(&impl, guestImpl, sizeof(impl)), savedErrno, "string implementation");
     if (guestImpl && impl.length && !impl.data) throw std::invalid_argument("null WTF::StringImpl characters");
     if (!guestImpl || impl.length != 4) {
-        result->engaged = false;
+        const bool engaged = false;
+        if (!GuestCopyOut_nid_no_patch(result, &engaged, sizeof(engaged)))
+            throw std::invalid_argument("FourCC::fromString: unwritable FourCC result");
         return result;
     }
     const bool is8Bit = impl.hashAndFlags & 4;
@@ -93,7 +95,8 @@ extern "C" OptionalFourCC* APS5_VABI _ZN7WebCore6FourCC10fromStringERKN3WTF6Stri
         const auto byte = ch && (ch < 0x20 || ch > 0x7f) ? '?' : ch;
         value = (value << 8) | byte;
     }
-    result->engaged = true;
-    result->value = value;
+    const OptionalFourCC optional{true, value};
+    if (!GuestCopyOut_nid_no_patch(result, &optional, sizeof(optional)))
+        throw std::invalid_argument("FourCC::fromString: unwritable FourCC result");
     return result;
 }
