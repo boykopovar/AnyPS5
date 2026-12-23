@@ -234,13 +234,13 @@ void UnwatchedHandoff(Fixture& fixture, std::string_view mode) {
         AgcDriver::GuestMemory::BumpCollectEpoch();
     }
     const auto destination = fixture.Surface(reused ? 0u : 2u);
-    Require(fixture.Draw(destination, Fixture::Options(203u, false)) == Texels, "a read-only handoff lost the latest GPU stencil");
+    Require(fixture.Draw(destination, Fixture::Options(reused || after ? 203u : 5u, false)) == Texels, "a read-only handoff lost the latest stencil write");
     if (after) {
         std::memset(reinterpret_cast<void*>(fixture.Stencil()), 5, Block);
         AgcDriver::GuestMemory::BumpCollectEpoch();
     }
     if (gpuAfter) fixture.Write(2u, 91u);
-    CheckHandoffBytes(fixture, reused ? 203u : gpuAfter ? 91u : 5u, reused || gpuAfter);
+    CheckHandoffBytes(fixture, reused ? 203u : gpuAfter ? 91u : 5u, !after);
     fixture.CheckDepth(0u);
     fixture.CheckDepth(1u);
     if (gpuAfter) fixture.CheckDepth(2u);
