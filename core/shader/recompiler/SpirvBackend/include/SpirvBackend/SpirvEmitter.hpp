@@ -58,8 +58,10 @@ struct SpirvTargetOptions {
     bool spannedUnreachableStays = false;
     bool spannedUnreachableVerify = false;
     bool narrowReadFirstLaneExchange = true;
+    bool narrowWaveExchange = true;
     bool bindlessImages = false;
     bool twoLaneSpanReadInline = false;
+    bool allowBdaLookupUnroll = false;
 };
 
 struct SpirvEmitInfo {
@@ -79,6 +81,10 @@ struct SpannedWaveUnsupported : std::runtime_error {
 };
 
 struct NarrowReadFirstLaneUnsupported : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct NarrowWaveExchangeUnsupported : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 

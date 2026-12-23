@@ -15,11 +15,14 @@
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ReferenceStorage.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubmissionSnapshots.hpp"
@@ -1169,7 +1172,7 @@ private:
 // GuestMemory flush hook: a CPU access to memory that recorded GPU work will write waits for that
 // work first; then storage image results pending for the range are stored. The recorder is only
 // dereferenced under the GpuMutex (it is destroyed with its device under that lock).
-void FlushForAccess(std::uint64_t address, std::size_t bytes) {
+bool flushForAccess(std::uint64_t address, std::size_t bytes, const Recorder* drawRecorder, const std::function<bool()>& deviceCurrent) {
     if (DrawProfiled()) hookCalls.fetch_add(1, std::memory_order_relaxed);
     // A label this worker queued but has not recorded writes the range: in queue order the label
     // precedes this access, so the group is recorded first (it then notes the range as a pending
@@ -1181,18 +1184,27 @@ void FlushForAccess(std::uint64_t address, std::size_t bytes) {
     static_cast<void>(Recorder::RecordQueuedLabelsOver(address, bytes));
     if (HookClearAccess() && HookSnapshotEnabled() && !HookFlushCpuBlocks() && ClearAccess(address, bytes) && !(GuestMemory::CurrentReadSite() == GuestMemory::ReadSite::HostWrite && AnyPublishInProgress())) {
         ClearAccesses::Set(ClearAccesses::Get() + 1);
-        return;
+        return true;
     }
     if (!HookSnapshotEnabled() || SnapshotOverlaps(address, bytes)) {
         hookLocks.fetch_add(1, std::memory_order_relaxed);
-        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Hook);
-        std::lock_guard gpu(GuestMemory::GpuMutex());
+        std::unique_lock gpu(GuestMemory::GpuMutex(), std::defer_lock);
+        if (drawRecorder == nullptr) {
+            GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Hook);
+            gpu.lock();
+        }
         if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(address, bytes)) {
-            const HookSyncScope attribution(*recorder, address, bytes);
-            Recorder::CountSync(1);
-            // The wait runs without the mutex when this acquisition is the outermost one (a stage-A
-            // read, a game thread); the recorder is not dereferenced after the call.
-            recorder->SyncThrough(address, bytes, true);
+            if (drawRecorder != nullptr && recorder != drawRecorder) return false;
+            const auto recorderId = drawRecorder != nullptr ? recorder->Id() : 0;
+            {
+                const HookSyncScope attribution(*recorder, address, bytes);
+                Recorder::CountSync(1);
+                recorder->SyncThrough(address, bytes, true);
+            }
+            if (drawRecorder != nullptr) {
+                if (!Recorder::Alive(recorderId) || Recorder::Active() != drawRecorder || (deviceCurrent && !deviceCurrent())) return false;
+                return flushForAccess(address, bytes, nullptr, {});
+            }
         }
     }
     const auto site = GuestMemory::CurrentReadSite();
@@ -1235,8 +1247,23 @@ void FlushForAccess(std::uint64_t address, std::size_t bytes) {
             else recorder->SyncThrough(address, bytes, true);
         }
     }
+    return true;
 }
 
+void FlushForAccess(std::uint64_t address, std::size_t bytes) {
+    flushForAccess(address, bytes, nullptr, {});
+}
+
+}
+
+bool Recorder::FlushDrawIndices(Recorder* recorder, std::uint64_t address, std::size_t bytes, const std::function<bool()>& deviceCurrent) {
+    if (recorder == nullptr || bytes == 0 || GuestMemory::GpuMutex().DepthOnThisThread() != 1 || InCompletion() || Active() != recorder) return true;
+    if (recorder->timeline == VK_NULL_HANDLE || HookLockedWait() || GuestMemory::CurrentFlushHook() != &FlushForAccess || !recorder->PendingWriteOverlaps(address, bytes)) return true;
+    PerformanceTimer timing("Graphics.Draw.index_wait");
+    const auto hold = GuestMemory::GpuHoldSerial();
+    if (!flushForAccess(address, bytes, recorder, deviceCurrent)) return false;
+    if (GuestMemory::GpuHoldSerial() != hold) RequireNoMultisampleTarget(address, bytes, "an index buffer read", DepthReadCause::Reuse);
+    return true;
 }
 
 static bool CheckpointMarkersEnabled() {
@@ -1428,6 +1455,11 @@ void TeardownCheckpointMarkers() noexcept {
     state = CheckpointMarkerDevice{};
 }
 
+void SetDeviceLostHook(std::function<void()> hook) {
+    const std::lock_guard lock(DeviceLostMutex());
+    DeviceLostHook() = std::move(hook);
+}
+
 struct Recorder::ProgressWatcher {
     std::atomic<std::uint64_t> submitted{0};
     std::atomic<std::uint64_t> reached{0};
@@ -1457,6 +1489,7 @@ struct Recorder::ProgressWatcher {
                 if (result != VK_SUCCESS) {
                     std::fprintf(stderr, "[gpu] progress watcher: vkWaitSemaphoresKHR failed (%d), watcher stops\n", static_cast<int>(result));
                     watching.store(false, std::memory_order_release);
+                    if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
                     return;
                 }
                 std::uint64_t value = target;
@@ -2449,6 +2482,11 @@ VkFence Recorder::takeFence() {
     return fence;
 }
 
+static bool BatchDetailEnabled() {
+    static const bool enabled = std::getenv("APS5_TRACE_GPU_BATCH_DETAIL") != nullptr;
+    return enabled && PerformanceTrace::CapturingEvents();
+}
+
 void Recorder::ensureOpen() {
     GuestMemory::AssertGpuLockHeld("Recorder::Commands");
     if (open == nullptr) {
@@ -2486,7 +2524,7 @@ void Recorder::ensureOpen() {
             if (open->queue == 0) {
                 WriteCheckpointSerial(context, open->commands, open->predictedSerial, open->queue);
                 if (BatchBeginTokensEnabled()) {
-                    const AgcDriver::FaultToken beginToken = AgcDriver::ClaimBatchBeginToken(AgcDriver::FaultTokenRing::Instance(), open->predictedSerial);
+                    const AgcDriver::FaultToken beginToken = AgcDriver::ClaimBatchBeginToken(AgcDriver::FaultTokenRing::Instance(), open->predictedSerial, id);
                     NoteFaultToken(beginToken);
                     WriteCheckpointMarker(context, open->commands, beginToken, open->queue);
                     WriteNvCheckpointToken(context, open->commands, beginToken, open->queue);
@@ -2495,9 +2533,15 @@ void Recorder::ensureOpen() {
         } catch (...) {
         }
         if (PerformanceTrace::Recording()) {
-            std::lock_guard lock(presentMarkMutex);
-            open->traceId = traceBatchIds.fetch_add(1, std::memory_order_relaxed) + 1;
-            open->classTimed = ClassTimingSampled();
+            {
+                std::lock_guard lock(presentMarkMutex);
+                open->traceId = traceBatchIds.fetch_add(1, std::memory_order_relaxed) + 1;
+                open->classTimed = ClassTimingSampled();
+            }
+            if (auto* trace = BatchDetailEnabled() ? PerformanceTrace::Thread() : nullptr) {
+                const auto now = std::chrono::steady_clock::now();
+                trace->AddBatchDetail("Recorder.Batch.open", nullptr, now, now, open->traceId);
+            }
         } else {
             open->classTimed = ClassTimingSampled();
         }
@@ -3216,12 +3260,14 @@ void Recorder::RecordStorePageGather(VkCommandBuffer commands, const StorePageGa
         std::uint64_t base;
         std::uint32_t count;
         std::uint32_t slots;
-        std::uint32_t writtenCountWord;
-        std::uint32_t writtenSlotsWord;
-        std::uint32_t writtenListWord;
+        std::uint32_t writtenDirtyWord;
+        std::uint32_t writtenPageMapWord;
+        std::uint32_t writtenPageMapWords;
         std::uint32_t overflowWord;
+        std::uint32_t reserved;
+        std::uint32_t padding;
     };
-    static_assert(sizeof(Parameters) == 56);
+    static_assert(sizeof(Parameters) == 64);
     if (storePageGatherPipeline == VK_NULL_HANDLE) {
         VkShaderModule module = VK_NULL_HANDLE;
         try {
@@ -3246,7 +3292,7 @@ void Recorder::RecordStorePageGather(VkCommandBuffer commands, const StorePageGa
     }
     recordBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     context.BindComputePipeline(commands, storePageGatherPipeline);
-    const Parameters parameters{gather.fault, gather.pages, gather.targets, gather.base, gather.count, gather.slots, Abi::WrittenCountWord, Abi::WrittenSlotsWord, Abi::WrittenListWord, Abi::StorePageOverflowWord};
+    const Parameters parameters{gather.fault, gather.pages, gather.targets, gather.base, gather.count, gather.slots, Abi::WrittenDirtyWord, Abi::WrittenPageMapWord, Abi::WrittenPageMapWords, Abi::StorePageOverflowWord, 0, 0};
     function(cmdPushConstants, "vkCmdPushConstants")(commands, storePageGatherLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(parameters), &parameters);
     function(cmdDispatch, "vkCmdDispatch")(commands, 64, 1, 1);
     recordBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -3294,7 +3340,7 @@ std::uint64_t Recorder::SamplesTotal() {
 void Recorder::NoteSampledDraw(VkCommandBuffer commands) {
     if (open == nullptr) return;
     if (segmentMode()) {
-        if (countingSamples && commands == open->commands && !open->segmentActive) beginSegment(*open);
+        if (countingSamples && !sampledDrawsHeld && commands == open->commands && !open->segmentActive) beginSegment(*open);
         return;
     }
     if (open->sampleActive) open->samplesDrawn = true;
@@ -3474,6 +3520,19 @@ void Recorder::PrepareSampleSlot() {
 
 void Recorder::EndPassSamples() {
     if (open != nullptr && open->segmentActive) endSegment(*open);
+}
+
+bool Recorder::CanHoldSampledDraws(std::uint32_t resumes) const {
+    return countingSamples && segmentMode() && open != nullptr && open->segments != VK_NULL_HANDLE && resumes <= SegmentSlots && open->segmentNext <= SegmentSlots - resumes;
+}
+
+void Recorder::HoldSampledDraws() {
+    if (open != nullptr && open->segmentActive) endSegment(*open);
+    sampledDrawsHeld = true;
+}
+
+void Recorder::ResumeSampledDraws() {
+    sampledDrawsHeld = false;
 }
 
 void Recorder::RecordUncounted(const std::function<void(CommandState&)>& record) {
@@ -3977,7 +4036,13 @@ void Recorder::readGpuTiming(Batch& batch) {
             continue;
         }
         const auto key = batch.timedKeys[i];
-        if (key >= ClassKey(CommandClass::DispatchLeading) && key < ClassKey(CommandClass::Count)) PerformanceTrace::GpuRange(CommandClassNames[key - ClassKey(CommandClass::DispatchLeading)], static_cast<double>(stamps[i * 2]) * period, static_cast<double>(stamps[i * 2 + 1]) * period, batch.traceId);
+        const auto beginNs = static_cast<double>(stamps[i * 2]) * period;
+        const auto endNs = static_cast<double>(stamps[i * 2 + 1]) * period;
+        if (key >= ClassKey(CommandClass::DispatchLeading) && key < ClassKey(CommandClass::Count)) {
+            PerformanceTrace::GpuRange(CommandClassNames[key - ClassKey(CommandClass::DispatchLeading)], beginNs, endNs, batch.traceId);
+        } else if (BatchDetailEnabled() && batch.traceId != 0) {
+            PerformanceTrace::GpuRange("program " + TimingKeyLabel(key), beginNs, endNs, batch.traceId);
+        }
         auto& totals = timingByKey[key];
         ++totals.count;
         totals.ms += ns / 1e6;
@@ -4153,20 +4218,112 @@ std::size_t SnapshotPool(Recorder::SnapshotUse use) {
     return use == Recorder::SnapshotUse::Storage ? 0 : 1;
 }
 
+struct InputMirrorCounters {
+    std::atomic<std::uint64_t> made{0};
+    std::atomic<std::uint64_t> madeBytes{0};
+    std::atomic<std::uint64_t> refreshed{0};
+    std::atomic<std::uint64_t> refreshedSpans{0};
+    std::atomic<std::uint64_t> refreshedBytes{0};
+    std::atomic<std::uint64_t> unchangedRefreshes{0};
+    std::atomic<std::uint64_t> refused{0};
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Recorder::MirrorDrop::Count)> drops{};
+};
+
+InputMirrorCounters& InputMirrorTally() {
+    static InputMirrorCounters counters;
+    return counters;
+}
+
 bool MappingUnchanged(std::uint64_t forgetSerial, std::uint64_t address, std::size_t bytes) {
     return (forgetSerial & 1u) == 0 && (GuestMemory::ForgetSerial() & 1u) == 0 && GuestMemory::ForgetStamp(address, bytes) <= forgetSerial;
 }
+
+constexpr std::array<const char*, static_cast<std::size_t>(Recorder::MirrorDrop::Count)> MirrorDropNames{"registry", "remap", "changed", "replaced", "grown window", "budget", "owned", "not sole", "failed"};
+
+struct SnapshotRefreshScratch {
+    std::vector<std::uint64_t> generations;
+    std::vector<std::uint8_t> changed;
+    std::vector<std::pair<std::size_t, std::size_t>> differing;
+    std::vector<CompareSpan> spans;
+    std::vector<std::uint8_t> equal;
+};
+
+std::vector<std::pair<std::size_t, std::size_t>>& DifferingSnapshotSpans(std::span<const std::byte> held, std::uint64_t address, std::uint64_t generation) {
+    auto& scratch = HostThreadLocal<SnapshotRefreshScratch, SnapshotRefreshScratch>();
+    auto& differing = scratch.differing;
+    differing.clear();
+    const auto bytes = held.size();
+    if (bytes == 0) return differing;
+    constexpr std::uint64_t block = 65536;
+    const auto aligned = address / block * block;
+    const auto end = address + bytes;
+    const auto count = static_cast<std::size_t>((end - 1) / block - address / block + 1);
+    auto& generations = scratch.generations;
+    auto& changed = scratch.changed;
+    auto& spans = scratch.spans;
+    auto& equal = scratch.equal;
+    generations.assign(count, generation);
+    changed.assign(count, GuestMemory::BlockWritten);
+    spans.clear();
+    GuestMemory::ChangedBlocks(address, bytes, generations, changed);
+    for (std::size_t k = 0; k < count; ++k) {
+        if (changed[k] == GuestMemory::BlockUnchanged) continue;
+        const auto from = std::max(address, aligned + k * block);
+        const auto to = std::min(end, aligned + (k + 1) * block);
+        const auto offset = static_cast<std::size_t>(from - address);
+        spans.push_back({held.data() + offset, reinterpret_cast<const void*>(from), static_cast<std::size_t>(to - from)});
+    }
+    equal.assign(spans.size(), 0);
+    CompareSpans(spans, equal);
+    for (std::size_t k = 0; k < spans.size(); ++k) {
+        if (equal[k] != 0) continue;
+        const auto offset = static_cast<std::size_t>(static_cast<const std::byte*>(spans[k].first) - held.data());
+        const auto length = spans[k].bytes;
+        if (!differing.empty() && differing.back().first + differing.back().second == offset) differing.back().second += length;
+        else differing.emplace_back(offset, length);
+    }
+    return differing;
+}
 }
 
-void Recorder::dropDrawInputMirror(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry) {
+bool Recorder::KeepInputMirrors() {
+#ifdef _WIN32
+    return RuntimeSwitches::Set(RuntimeSwitch::KeepInputMirrors);
+#else
+    return false;
+#endif
+}
+
+Recorder::InputMirrorCounts Recorder::InputMirrorTotals() {
+    const auto& counters = InputMirrorTally();
+    InputMirrorCounts counts;
+    counts.made = counters.made.load(std::memory_order_relaxed);
+    counts.madeBytes = counters.madeBytes.load(std::memory_order_relaxed);
+    counts.refreshed = counters.refreshed.load(std::memory_order_relaxed);
+    counts.refreshedSpans = counters.refreshedSpans.load(std::memory_order_relaxed);
+    counts.refreshedBytes = counters.refreshedBytes.load(std::memory_order_relaxed);
+    counts.unchangedRefreshes = counters.unchangedRefreshes.load(std::memory_order_relaxed);
+    counts.refused = counters.refused.load(std::memory_order_relaxed);
+    for (std::size_t i = 0; i < counts.drops.size(); ++i) counts.drops[i] = counters.drops[i].load(std::memory_order_relaxed);
+    return counts;
+}
+
+const char* Recorder::MirrorDropName(MirrorDrop reason) {
+    const auto index = static_cast<std::size_t>(reason);
+    return index < MirrorDropNames.size() ? MirrorDropNames[index] : "unknown";
+}
+
+void Recorder::dropDrawInputMirror(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry, MirrorDrop reason) {
     if (entry->second.mirror == nullptr) return;
     drawSnapshotPools[SnapshotPool(std::get<1>(entry->first))].bytes -= std::get<2>(entry->first);
     drawInputMirrorBytes -= std::get<2>(entry->first);
     entry->second.mirror.reset();
+    InputMirrorTally().drops[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
+    PerformanceTrace::Amount("Graphics.InputMirror.Dropped", 1);
 }
 
-void Recorder::eraseDrawSnapshot(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry) {
-    dropDrawInputMirror(entry);
+void Recorder::eraseDrawSnapshot(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry, MirrorDrop reason) {
+    dropDrawInputMirror(entry, reason);
     auto& pool = drawSnapshotPools[SnapshotPool(std::get<1>(entry->first))];
     pool.bytes -= std::get<2>(entry->first);
     pool.recency.erase(entry->second.recent);
@@ -4189,12 +4346,21 @@ std::shared_ptr<Buffer> Recorder::mirrorDrawInput(std::map<DrawSnapshotKey, Draw
     if (bytes > DrawInputMirrorBudget || 2 * bytes > DrawInputBudget || !context.HostMemoryType(~0u)) return {};
     const auto host = entry->second.buffer;
     const auto copied = host->Bytes().size();
-    auto mirror = Buffer::WithinDeviceLocalHeadroom(context, copied, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    if (mirror == nullptr) return {};
-    for (auto oldest = pool.recency.begin(); drawInputMirrorBytes + bytes > DrawInputMirrorBudget && oldest != pool.recency.end(); ++oldest) {
-        if (*oldest != entry->first) dropDrawInputMirror(drawSnapshots.find(*oldest));
+    if (std::chrono::steady_clock::now() < mirrorsRefusedUntil && copied >= mirrorsRefusedFrom) {
+        InputMirrorTally().refused.fetch_add(1, std::memory_order_relaxed);
+        return {};
     }
-    while (pool.bytes + bytes > DrawInputBudget && pool.recency.front() != entry->first) eraseDrawSnapshot(drawSnapshots.find(pool.recency.front()));
+    auto mirror = Buffer::WithinDeviceLocalHeadroom(context, copied, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    if (mirror == nullptr) {
+        InputMirrorTally().refused.fetch_add(1, std::memory_order_relaxed);
+        mirrorsRefusedFrom = copied;
+        mirrorsRefusedUntil = std::chrono::steady_clock::now() + RefusedMirrorPause;
+        return {};
+    }
+    for (auto oldest = pool.recency.begin(); drawInputMirrorBytes + bytes > DrawInputMirrorBudget && oldest != pool.recency.end(); ++oldest) {
+        if (*oldest != entry->first) dropDrawInputMirror(drawSnapshots.find(*oldest), MirrorDrop::Budget);
+    }
+    while (pool.bytes + bytes > DrawInputBudget && pool.recency.front() != entry->first) eraseDrawSnapshot(drawSnapshots.find(pool.recency.front()), MirrorDrop::Budget);
     const auto commands = Commands(PassBreak::Upload);
     const auto timing = BeginGpuTiming(CommandClass::InputMirror);
     CopyBuffer(context, commands, host->Handle(), 0, mirror->Handle(), 0, copied);
@@ -4205,7 +4371,84 @@ std::shared_ptr<Buffer> Recorder::mirrorDrawInput(std::map<DrawSnapshotKey, Draw
     Keep(mirror);
     pool.bytes += bytes;
     drawInputMirrorBytes += bytes;
+    InputMirrorTally().made.fetch_add(1, std::memory_order_relaxed);
+    InputMirrorTally().madeBytes.fetch_add(copied, std::memory_order_relaxed);
+    PerformanceTrace::Amount("Graphics.InputMirror.Made", copied);
     return mirror;
+}
+
+void Recorder::patchDrawInputMirror(std::map<DrawSnapshotKey, DrawSnapshot>::iterator found, std::span<const std::pair<std::size_t, std::size_t>> spans) {
+    auto& entry = found->second;
+    std::size_t total = 0;
+    for (const auto& [offset, length] : spans) total += length;
+    if (entry.mirror == nullptr || total == 0) return;
+    const auto host = entry.buffer->Bytes();
+    auto slice = DrawUpload(total);
+    std::vector<VkBufferCopy> regions;
+    regions.reserve(spans.size());
+    std::size_t at = 0;
+    for (const auto& [offset, length] : spans) {
+        Require(offset + length <= host.size() && offset + length <= entry.mirror->Size(), "a draw input mirror patch runs past its snapshot");
+        std::memcpy(slice.bytes + at, host.data() + offset, length);
+        regions.push_back({slice.offset + at, offset, length});
+        at += length;
+    }
+    const auto commands = Commands(PassBreak::Upload);
+    Keep(slice.buffer);
+    Keep(entry.mirror);
+    OnDiscard([this, key = found->first, patched = entry.mirror.get()] {
+        if (const auto kept = drawSnapshots.find(key); kept != drawSnapshots.end() && kept->second.mirror.get() == patched) dropDrawInputMirror(kept, MirrorDrop::Failed);
+    });
+    const auto timing = BeginGpuTiming(CommandClass::InputMirror);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    CopyBuffer(context, commands, slice.buffer->Handle(), entry.mirror->Handle(), regions);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT);
+    CountBarriers(CommandClass::InputMirror, 2);
+    EndGpuTiming(timing, total);
+    auto& counters = InputMirrorTally();
+    counters.refreshedSpans.fetch_add(spans.size(), std::memory_order_relaxed);
+    counters.refreshedBytes.fetch_add(total, std::memory_order_relaxed);
+    PerformanceTrace::Amount("Graphics.InputMirror.Refreshed", total);
+}
+
+bool Recorder::refreshDrawInput(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry, std::uint64_t address, std::size_t held, std::size_t guestBytes, MirrorDrop* reason) {
+    const auto use = std::get<1>(entry->first);
+    if (!KeepInputMirrors() || use == SnapshotUse::Storage || use == SnapshotUse::PaddedVertex) return false;
+    auto& snapshot = entry->second;
+    const auto host = snapshot.buffer->Bytes();
+    if (held >= guestBytes || host.size() < guestBytes) return false;
+    GuestMemory::GuardRead(address + held, guestBytes - held);
+    GuestMemory::FlushGpuWrites(address + held, guestBytes - held);
+    const auto& found = DifferingSnapshotSpans(host.subspan(held, guestBytes - held), address + held, snapshot.generation);
+    std::vector<std::pair<std::size_t, std::size_t>> differing(found.begin(), found.end());
+    auto& counters = InputMirrorTally();
+    if (differing.empty()) {
+        counters.unchangedRefreshes.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    if (snapshot.buffer.use_count() != 1) {
+        *reason = MirrorDrop::NotSole;
+        return false;
+    }
+    try {
+        for (auto& [offset, length] : differing) {
+            offset += held;
+            GuestMemory::CopyGuestBytes(host.data() + offset, reinterpret_cast<const void*>(address + offset), length);
+        }
+        patchDrawInputMirror(entry, differing);
+    } catch (...) {
+        eraseDrawSnapshot(entry, MirrorDrop::Failed);
+        throw;
+    }
+    if (use != SnapshotUse::Vertex) {
+        const bool restart = use == SnapshotUse::Index16Restart || use == SnapshotUse::Index32Restart;
+        const std::uint32_t indexSize = use == SnapshotUse::Index16 || use == SnapshotUse::Index16Restart ? 2u : 4u;
+        const auto bounds = DrawIndexRange(host.first(std::get<2>(entry->first)), indexSize, restart);
+        snapshot.derived = bounds.has_value() ? (restart ? bounds->highest + 1u : bounds->highest) : 0u;
+        snapshot.lowest = bounds.has_value() ? bounds->lowest : 0u;
+    }
+    counters.refreshed.fetch_add(1, std::memory_order_relaxed);
+    return true;
 }
 
 Recorder::UploadSlice Recorder::DrawUpload(std::size_t bytes) {
@@ -4249,7 +4492,7 @@ bool Recorder::ShorterDrawSnapshotKept(std::uint64_t address, std::size_t bytes,
     for (auto entry = drawSnapshots.lower_bound({address, use, 0}); entry != drawSnapshots.end() && std::get<0>(entry->first) == address && std::get<1>(entry->first) == use && std::get<2>(entry->first) < bytes; ++entry) {
         const auto kept = std::get<2>(entry->first);
         const auto from = entry->second.from;
-        if (entry->second.owned.words.empty() && MappingUnchanged(entry->second.forgetSerial, address + from, kept - from) && GuestMemory::UnchangedSince(address + from, kept - from, entry->second.generation)) return true;
+        if (entry->second.owned.words.empty() && MappingUnchanged(entry->second.forgetSerial, address, kept) && GuestMemory::UnchangedSince(address + from, kept - from, entry->second.generation)) return true;
     }
     return false;
 }
@@ -4267,15 +4510,19 @@ std::shared_ptr<Buffer> Recorder::ReusableDrawSnapshot(std::uint64_t address, st
     }
     if (offset != nullptr) *offset = 0;
     if (!found->second.owned.words.empty()) {
-        eraseDrawSnapshot(found);
+        eraseDrawSnapshot(found, MirrorDrop::Owned);
         return {};
     }
+    auto reason = MirrorDrop::Remap;
+    const bool mapped = MappingUnchanged(found->second.forgetSerial, address, use == SnapshotUse::PaddedVertex ? static_cast<std::size_t>(found->second.derived) : std::get<2>(found->first));
     const auto guestBytes = use == SnapshotUse::PaddedVertex ? static_cast<std::size_t>(found->second.derived) : bytes;
-    const bool sameMapping = MappingUnchanged(found->second.forgetSerial, address, guestBytes);
     const auto held = std::max(from, found->second.from);
-    if (!sameMapping || (held < guestBytes && !GuestMemory::UnchangedSince(address + held, guestBytes - held, found->second.generation))) {
-        if (!sameMapping || generation == 0 || use != SnapshotUse::Storage || !refreshDrawSnapshot(found->second, address, bytes)) {
-            eraseDrawSnapshot(found);
+    if (!mapped || (held < guestBytes && !GuestMemory::UnchangedSince(address + held, guestBytes - held, found->second.generation))) {
+        if (mapped) reason = MirrorDrop::Changed;
+        const bool refreshable = mapped && generation != 0;
+        const bool refreshed = refreshable && (use == SnapshotUse::Storage ? refreshDrawSnapshot(found->second, address, bytes) : refreshDrawInput(found, address, found->second.from, std::get<2>(found->first), &reason));
+        if (!refreshed) {
+            eraseDrawSnapshot(found, reason);
             return {};
         }
         found->second.generation = generation;
@@ -4283,8 +4530,18 @@ std::shared_ptr<Buffer> Recorder::ReusableDrawSnapshot(std::uint64_t address, st
     if (found->second.from > from) {
         const auto start = from - std::min(from, std::get<2>(found->first) - found->second.from);
         GuestMemory::Read(address + start, found->second.buffer->Bytes().subspan(start, found->second.from - start), 1);
+        const std::array<std::pair<std::size_t, std::size_t>, 1> filled{{{start, found->second.from - start}}};
         found->second.from = start;
-        dropDrawInputMirror(found);
+        if (generation != 0 && KeepInputMirrors() && found->second.mirror != nullptr) {
+            try {
+                patchDrawInputMirror(found, filled);
+            } catch (...) {
+                dropDrawInputMirror(found, MirrorDrop::Failed);
+                throw;
+            }
+        } else {
+            dropDrawInputMirror(found, MirrorDrop::GrownWindow);
+        }
     }
     auto& recency = drawSnapshotPools[SnapshotPool(use)].recency;
     recency.splice(recency.end(), recency, found->second.recent);
@@ -4314,46 +4571,9 @@ std::shared_ptr<Buffer> Recorder::containingDrawSnapshot(std::uint64_t address, 
 bool Recorder::refreshDrawSnapshot(DrawSnapshot& entry, std::uint64_t address, std::size_t bytes) {
     const auto held = entry.buffer->Bytes();
     if (held.size() != bytes || bytes == 0) return false;
-    constexpr std::uint64_t block = 65536;
-    const auto aligned = address / block * block;
-    const auto end = address + bytes;
-    const auto count = static_cast<std::size_t>((end - 1) / block - address / block + 1);
-    struct Scratch {
-        std::vector<std::uint64_t> generations;
-        std::vector<std::uint8_t> changed;
-        std::vector<std::pair<std::size_t, std::size_t>> differing;
-        std::vector<CompareSpan> spans;
-        std::vector<std::uint8_t> equal;
-    };
-    auto& scratch = HostThreadLocal<Scratch, Scratch>();
-    auto& generations = scratch.generations;
-    auto& changed = scratch.changed;
-    auto& differing = scratch.differing;
-    auto& spans = scratch.spans;
-    auto& equal = scratch.equal;
-    generations.assign(count, entry.generation);
-    changed.assign(count, GuestMemory::BlockWritten);
-    differing.clear();
-    spans.clear();
     const bool sole = entry.buffer.use_count() == 1;
-    GuestMemory::ChangedBlocks(address, bytes, generations, changed);
-    for (std::size_t k = 0; k < count; ++k) {
-        if (changed[k] == GuestMemory::BlockUnchanged) continue;
-        const auto from = std::max(address, aligned + k * block);
-        const auto to = std::min(end, aligned + (k + 1) * block);
-        const auto offset = static_cast<std::size_t>(from - address);
-        spans.push_back({held.data() + offset, reinterpret_cast<const void*>(from), static_cast<std::size_t>(to - from)});
-    }
-    equal.assign(spans.size(), 0);
-    CompareSpans(spans, equal);
-    for (std::size_t k = 0; k < spans.size(); ++k) {
-        if (equal[k] != 0) continue;
-        const auto offset = static_cast<std::size_t>(static_cast<const std::byte*>(spans[k].first) - held.data());
-        const auto length = spans[k].bytes;
-        if (!sole) return false;
-        if (!differing.empty() && differing.back().first + differing.back().second == offset) differing.back().second += length;
-        else differing.emplace_back(offset, length);
-    }
+    const auto& differing = DifferingSnapshotSpans(held, address, entry.generation);
+    if (!differing.empty() && !sole) return false;
     for (const auto& [offset, length] : differing) std::memcpy(held.data() + offset, reinterpret_cast<const void*>(address + offset), length);
     return true;
 }
@@ -4370,9 +4590,9 @@ void Recorder::KeepDrawSnapshot(std::uint64_t address, std::size_t bytes, std::u
     auto& pool = drawSnapshotPools[SnapshotPool(use)];
     if (generation == 0 || bytes > budget) return;
     if (use == SnapshotUse::Vertex) {
-        for (auto it = drawSnapshots.lower_bound({address, use, 0}); it != drawSnapshots.end() && std::get<0>(it->first) == address && std::get<1>(it->first) == use && std::get<2>(it->first) <= bytes;) eraseDrawSnapshot(it++);
+        for (auto it = drawSnapshots.lower_bound({address, use, 0}); it != drawSnapshots.end() && std::get<0>(it->first) == address && std::get<1>(it->first) == use && std::get<2>(it->first) <= bytes;) eraseDrawSnapshot(it++, MirrorDrop::Replaced);
     } else if (const auto found = drawSnapshots.find({address, use, bytes}); found != drawSnapshots.end()) {
-        eraseDrawSnapshot(found);
+        eraseDrawSnapshot(found, MirrorDrop::Replaced);
     }
     while (!pool.recency.empty() && (pool.bytes + bytes > budget || pool.recency.size() >= maxEntries)) {
         const auto victim = drawSnapshots.find(pool.recency.front());
@@ -4381,7 +4601,7 @@ void Recorder::KeepDrawSnapshot(std::uint64_t address, std::size_t bytes, std::u
             OwnedDrawTraceCount(ownedVictim ? "OwnedDraw.evicted_owned" : "OwnedDraw.evicted_other");
             if (ownedInsertion) OwnedDrawTraceCount(ownedVictim ? "OwnedDraw.evicted_owned_by_owned" : "OwnedDraw.evicted_other_by_owned");
         }
-        eraseDrawSnapshot(victim);
+        eraseDrawSnapshot(victim, MirrorDrop::Budget);
     }
     const DrawSnapshotKey key{address, use, bytes};
     pool.recency.push_back(key);
@@ -4438,19 +4658,19 @@ std::shared_ptr<Buffer> Recorder::ReusableOwnedDrawInput(std::uint64_t address, 
     if (found == drawSnapshots.end() || found->second.owned.words.empty() || found->second.from > from) return {};
     if (!ownedDrawInputHolds(address, bytes, found->second.owned)) {
         OwnedDrawTraceCount("OwnedDraw.invalidated");
-        eraseDrawSnapshot(found);
+        eraseDrawSnapshot(found, MirrorDrop::Owned);
         return {};
     }
     static const bool verify = std::getenv("APS5_VERIFY_OWNED_DRAW_INPUTS") != nullptr;
     if (verify) {
         const auto held = found->second.from;
         if (held > bytes || found->second.buffer == nullptr || found->second.buffer->Bytes().size() < bytes) {
-            eraseDrawSnapshot(found);
+            eraseDrawSnapshot(found, MirrorDrop::Owned);
             return {};
         }
         const bool equal = GuestMemory::EqualsCommittedUnsynced(address + held, found->second.buffer->Bytes().subspan(held, bytes - held));
         if (!ownedDrawInputHolds(address, bytes, found->second.owned)) {
-            eraseDrawSnapshot(found);
+            eraseDrawSnapshot(found, MirrorDrop::Owned);
             return {};
         }
         Require(equal, "an owned draw input differs while its proof holds");
@@ -4807,7 +5027,10 @@ bool Recorder::signaled(const Batch& batch) const {
 
 std::uint64_t Recorder::readTimeline() const {
     std::uint64_t value = 0;
-    if (function(getSemaphoreCounterValue, "vkGetSemaphoreCounterValueKHR")(context.device, timeline, &value) == VK_SUCCESS && value > reachedSerial) reachedSerial = value;
+    if (function(getSemaphoreCounterValue, "vkGetSemaphoreCounterValueKHR")(context.device, timeline, &value) == VK_SUCCESS && value > reachedSerial) {
+        reachedSerial = value;
+        faultBatchProgress.NoteReached(value);
+    }
     return reachedSerial;
 }
 
@@ -4816,13 +5039,18 @@ bool Recorder::SubmittedWorkRunning() const {
     const auto newest = inFlight.back()->serial;
     if (fenceless && progressWatcher && progressWatcher->watching.load(std::memory_order_acquire) && newest > reachedSerial) {
         reachedSerial = std::max(reachedSerial, progressWatcher->reached.load(std::memory_order_acquire));
+        if (reachedSerial != 0) faultBatchProgress.NoteReached(reachedSerial);
         return newest > reachedSerial;
     }
     return !gpuDone(*inFlight.back());
 }
 
 bool Recorder::gpuDone(const Batch& batch) const {
-    if (!fenceless) return fenceStatus(batch.fence) == VK_SUCCESS;
+    if (!fenceless) {
+        if (fenceStatus(batch.fence) != VK_SUCCESS) return false;
+        if (batch.serial != 0) faultBatchProgress.NoteReached(batch.serial);
+        return true;
+    }
     const bool reached = batch.serial != 0 && (batch.serial <= reachedSerial || batch.serial <= readTimeline());
     return reached && (batch.fence == VK_NULL_HANDLE || fenceStatus(batch.fence) == VK_SUCCESS);
 }
@@ -5298,7 +5526,7 @@ void Recorder::AfterCompletions(std::uint64_t address, std::span<const std::byte
         completionLabels.fetch_add(1, std::memory_order_acq_rel);
         ++batch.completionStoreCount;
         completionStores.fetch_add(1, std::memory_order_acq_rel);
-        GuestMemory::BreakProofs();
+        GuestMemory::BreakProofs(address, bytes.size(), GuestMemory::StoreSite::CompletionLabel);
     }
     // The table entry before the write note: the note bumps the generation a poller watches, and a
     // poller that sees the bump then finds the label without the GPU mutex.
@@ -5342,7 +5570,7 @@ void Recorder::NoteWrittenBack(std::uint64_t address, std::size_t bytes) {
             label.counted = true;
             ++batch.completionLabelCount;
             completionLabels.fetch_add(1, std::memory_order_acq_rel);
-        GuestMemory::BreakProofs();
+        GuestMemory::BreakProofs(GuestMemory::StoreSite::CompletionLabel);
             completionLabelsCountedLate.fetch_add(1, std::memory_order_relaxed);
             ++batch.completionStoreCount;
             completionStores.fetch_add(1, std::memory_order_acq_rel);
@@ -5404,6 +5632,8 @@ void Recorder::Submit() {
     dropStaleHoldKept();
     if (open == nullptr) return;
     GuestMemory::AssertGpuLockHeld("Recorder::Submit");
+    auto* batchTrace = BatchDetailEnabled() ? PerformanceTrace::Thread() : nullptr;
+    const auto sealStart = batchTrace != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     flushDeferredDispatch();
     if (!open->keyStores.empty()) recordKeyStores(false);
     if (open->renderPass.open) endOpenRenderPass(PassBreak::NewBatch);
@@ -5454,13 +5684,17 @@ void Recorder::Submit() {
         } catch (...) {
         }
     }
-    std::string tokensStr = "[";
-    for (std::size_t i = 0; i < batch->drawTraceTokens.size(); ++i) {
-        if (i > 0) tokensStr += ",";
-        tokensStr += std::to_string(batch->drawTraceTokens[i]);
+    const bool tracing = CaptureTrace::Enabled();
+    std::string tokensStr;
+    if (tracing) {
+        tokensStr = "[";
+        for (std::size_t i = 0; i < batch->drawTraceTokens.size(); ++i) {
+            if (i > 0) tokensStr += ",";
+            tokensStr += std::to_string(batch->drawTraceTokens[i]);
+        }
+        tokensStr += "]";
+        CaptureTrace::Log("submit batch=%llu tokens=%s", static_cast<unsigned long long>(serial), tokensStr.c_str());
     }
-    tokensStr += "]";
-    CaptureTrace::Log("submit batch=%llu tokens=%s", static_cast<unsigned long long>(serial), tokensStr.c_str());
     VkTimelineSemaphoreSubmitInfoKHR timelineInfo{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO_KHR};
     const VkSemaphore hold = std::exchange(submitHold, VK_NULL_HANDLE);
     const std::uint64_t holdValue = submitHoldValue;
@@ -5484,19 +5718,31 @@ void Recorder::Submit() {
     DestroyDeferredAtIdle(context);
     const auto submitStart = std::chrono::steady_clock::now();
     batch->submitStarted.store(true, std::memory_order_release);
+    faultBatchProgress.NoteAttempted(serial);
     const auto result = function(queueSubmit, "vkQueueSubmit")(context.queue, 1, &submission, batch->fence);
+    const auto submitEnd = batchTrace != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (result == VK_ERROR_DEVICE_LOST) {
         const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
         if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
     }
-    Check(result, "vkQueueSubmit recorder");
+    try {
+        Check(result, "vkQueueSubmit recorder");
+    } catch (...) {
+        faultBatchProgress.NoteAttempted(0);
+        throw;
+    }
     if (batch->guestWork) LibcRunReportMilestone_nid_no_patch(2);
     batch->submitted = true;
     batch->serial = ++submissions;
+    faultBatchProgress.NoteSubmitted(batch->serial);
     AgcDriver::PerformanceTrace::Submitted();
     if (hold != VK_NULL_HANDLE) heldSerial = batch->serial;
     batch->submittedAt = std::chrono::steady_clock::now();
-    CaptureTrace::Log("submit-confirmed batch=%llu tokens=%s", static_cast<unsigned long long>(batch->serial), tokensStr.c_str());
+    if (batchTrace != nullptr) {
+        batchTrace->AddBatchDetail("Recorder.Batch.seal", nullptr, sealStart, submitStart, batch->traceId);
+        batchTrace->AddBatchDetail("Recorder.Batch.submit", hold == VK_NULL_HANDLE ? "queue_order" : "semaphore_wait", submitStart, submitEnd, batch->traceId);
+    }
+    if (tracing) CaptureTrace::Log("submit-confirmed batch=%llu tokens=%s", static_cast<unsigned long long>(batch->serial), tokensStr.c_str());
     if (DrawProfiled()) {
         const auto us = std::chrono::duration<double, std::micro>(batch->submittedAt - submitStart).count();
         ++submitCount;
@@ -5555,7 +5801,7 @@ struct RestoreSyncSite {
 // The timeline wait itself, on handles copied out of the recorder: the caller holds no mutex, and
 // the recorder may be torn down meanwhile (its destructor waits for the registered waiters to
 // leave after completing every batch, so the handles stay valid until this returns).
-VkResult WaitTimeline(VkDevice device, VkSemaphore timeline, PFN_vkWaitSemaphoresKHR waitSemaphores, std::uint64_t serial) {
+VkResult WaitTimeline(VkDevice device, VkSemaphore timeline, PFN_vkWaitSemaphoresKHR waitSemaphores, PFN_vkGetSemaphoreCounterValueKHR counterValue, StalledBatches& faultBatchProgress, std::uint64_t serial) {
     VkSemaphoreWaitInfoKHR wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO_KHR};
     wait.semaphoreCount = 1;
     wait.pSemaphores = &timeline;
@@ -5563,9 +5809,13 @@ VkResult WaitTimeline(VkDevice device, VkSemaphore timeline, PFN_vkWaitSemaphore
     auto result = waitSemaphores(device, &wait, 5'000'000'000ull);
     for (int waited = 5; result == VK_TIMEOUT; waited += 5) {
         // As for the fence wait in finish(): a hung batch is reported every 5 s.
+        std::uint64_t completed = 0;
+        const bool counted = counterValue != nullptr && counterValue(device, timeline, &completed) == VK_SUCCESS;
+        faultBatchProgress.NoteTimeout(serial, counted ? completed + 1 : 0);
         std::fprintf(stderr, "[gpu] recorded batch %llu still running on the GPU after %d s (timeline wait)\n", static_cast<unsigned long long>(serial), waited);
         result = waitSemaphores(device, &wait, 5'000'000'000ull);
     }
+    if (result == VK_SUCCESS) faultBatchProgress.NoteReached(serial);
     return result;
 }
 
@@ -5577,7 +5827,7 @@ void Recorder::WaitSerial(std::uint64_t serial) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const UnlockedWaiter waiter{id};
-    const auto result = WaitTimeline(context.device, timeline, context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR"), serial);
+    const auto result = WaitTimeline(context.device, timeline, context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR"), function(getSemaphoreCounterValue, "vkGetSemaphoreCounterValueKHR"), faultBatchProgress, serial);
     if (profile) {
         unlockedWaits.fetch_add(1, std::memory_order_relaxed);
         unlockedWaitedUs.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
@@ -5596,6 +5846,7 @@ bool Recorder::WaitSerialFor(std::uint64_t serial, std::uint64_t timeoutNanos) {
     const auto result = context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR")(context.device, &wait, timeoutNanos);
     if (result == VK_TIMEOUT) return false;
     Check(result, "vkWaitSemaphoresKHR submission progress");
+    faultBatchProgress.NoteReached(serial);
     return true;
 }
 
@@ -5654,6 +5905,10 @@ void Recorder::Sync() {
 void Recorder::FlushDeferredReleases() {
     holdKept.clear();
     ReleaseDeferredKeeps();
+}
+
+void Recorder::ReleaseFinishedKeeps() {
+    DestroyDeferred(TakeDeferred(), false);
 }
 
 void Recorder::SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUnlocked) {
@@ -5828,6 +6083,8 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
     const auto device = context.device;
     const auto semaphore = timeline;
     const auto waitSemaphores = context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR");
+    const auto counterValue = function(getSemaphoreCounterValue, "vkGetSemaphoreCounterValueKHR");
+    auto& progress = faultBatchProgress;
     // The site entry is taken under the mutex (the table is only touched under it; entries are
     // appended, never removed, so the index stays valid across the release).
     const RestoreSyncSite restoreSite{BeginSyncSite(source, site)};
@@ -5857,7 +6114,17 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         }
     }
     const bool counted = AgcDriver::PerformanceTrace::CountsSubmitWaits();
-    const auto start = profile || trace || counted ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    auto* batchTrace = BatchDetailEnabled() ? PerformanceTrace::Thread() : nullptr;
+    std::uint64_t traceId = 0;
+    if (batchTrace != nullptr) {
+        for (const auto& batch : inFlight) {
+            if (batch->serial != targetSerial) continue;
+            traceId = batch->traceId;
+            break;
+        }
+    }
+    const bool measureWait = profile || trace || counted || batchTrace != nullptr;
+    const auto start = measureWait ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto waited = start;
     auto& mutex = GuestMemory::GpuMutex();
     VkResult result = VK_SUCCESS;
@@ -5865,13 +6132,18 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         // Registered before the release: a teardown can only start once the mutex is free.
         const UnlockedWaiter waiter{myId};
         mutex.unlock();
-        result = WaitTimeline(device, semaphore, waitSemaphores, targetSerial);
+        result = WaitTimeline(device, semaphore, waitSemaphores, counterValue, progress, targetSerial);
         // Read before the relock: the GPU wait, not the wait for the mutex behind it.
-        if (profile || trace || counted) waited = std::chrono::steady_clock::now();
+        if (measureWait) waited = std::chrono::steady_clock::now();
     }
     if (counted) AgcDriver::PerformanceTrace::WaitedForGpuWrite(waited - start);
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Hook);
+    const auto relockStart = batchTrace != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     mutex.lock();
+    if (batchTrace != nullptr) {
+        batchTrace->AddBatchDetail("Recorder.Batch.wait", "unlocked", start, waited, traceId);
+        batchTrace->AddBatchDetail("Recorder.Batch.relock", nullptr, relockStart, std::chrono::steady_clock::now(), traceId);
+    }
     const auto ms = std::chrono::duration<double, std::milli>(waited - start).count();
     if (profile) {
         // The GPU wait is charged like a locked wait, so the per-source, per-thread and per-site
@@ -5997,6 +6269,17 @@ bool Recorder::Reap() {
     return inFlight.empty();
 }
 
+std::exception_ptr Recorder::ReapForSubmission() {
+    Reap();
+    if (!GuestMemory::GpuMutex().HeldByThisThread() || Active() != this || !storageReclaimRequested) return nullptr;
+    try {
+        storageReclaimRequested = ReclaimCompletedStorageImage(context, *this);
+    } catch (...) {
+        return std::current_exception();
+    }
+    return nullptr;
+}
+
 void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow, bool publishActions) {
     inFlightKeptBytes -= batch->keptBytes;
     // The batch's writes stay published until its completions ran, on every exit path.
@@ -6065,11 +6348,13 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
         } report{profile, source, waitStart, *this, signaledAtStart};
         const auto waitTimeline = [&] {
             VkResult reached = VK_SUCCESS;
-            if (batch->serial > reachedSerial && batch->serial > readTimeline()) reached = WaitTimeline(context.device, timeline, context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR"), batch->serial);
+            if (batch->serial > reachedSerial && batch->serial > readTimeline()) reached = WaitTimeline(context.device, timeline, context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR"), function(getSemaphoreCounterValue, "vkGetSemaphoreCounterValueKHR"), faultBatchProgress, batch->serial);
             if (reached == VK_SUCCESS) reachedSerial = std::max(reachedSerial, batch->serial);
             return reached;
         };
         const auto waitFences = function(waitForFences, "vkWaitForFences");
+        auto* batchTrace = BatchDetailEnabled() ? PerformanceTrace::Thread() : nullptr;
+        const auto batchWaitStart = batchTrace != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         auto result = fenceless ? waitTimeline() : waitFences(context.device, 1, &batch->fence, VK_TRUE, 5'000'000'000ull);
         const char* failedWait = fenceless ? "vkWaitSemaphoresKHR recorder" : "vkWaitForFences recorder";
         if (result == VK_SUCCESS && fenceless && batch->fence != VK_NULL_HANDLE) {
@@ -6079,8 +6364,11 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
         for (int waited = 5; result == VK_TIMEOUT; waited += 5) {
             // A batch still running after 5 s is reported (every 5 s) so a GPU-side hang is visible.
             std::fprintf(stderr, "[gpu] recorded batch still running on the GPU after %d s\n", waited);
+            faultBatchProgress.NoteTimeout(batch->serial, 0);
             result = waitFences(context.device, 1, &batch->fence, VK_TRUE, 5'000'000'000ull);
         }
+        if (batchTrace != nullptr) batchTrace->AddBatchDetail("Recorder.Batch.wait", "locked", batchWaitStart, std::chrono::steady_clock::now(), batch->traceId);
+        if (result == VK_SUCCESS && !fenceless) faultBatchProgress.NoteReached(batch->serial);
         if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
             const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
             Check(idle, "vkDeviceWaitIdle after recorder fence failure");
@@ -6196,6 +6484,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
 }
 
 void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
+    AgcDriver::FaultTokenRing::Instance().Discard(batch->firstToken, batch->lastToken, id);
     std::erase_if(pendingSamples, [&](const SampleSegment& sample) { return sample.batch == batch->sampleBatch; });
     std::erase_if(batch->foldedSamples, [&](const SampleSegment& sample) { return sample.batch == batch->sampleBatch; });
     if (pendingSamples.size() + batch->foldedSamples.size() <= pendingSamples.capacity()) {

@@ -34,14 +34,11 @@ void DirectMemoryAbandonRelease(int64_t start, size_t len) noexcept;
 void DirectMemoryWakeReleaseClaims();
 void CreateDirectMemoryBacking(int64_t start, size_t len);
 bool QueryDirectMapping(std::uintptr_t address, std::uintptr_t* start, std::uintptr_t* end, std::uint64_t* offset, int* memoryType);
+bool QueryNextDirectMapping(std::uintptr_t address, std::uintptr_t limit, std::uintptr_t* start, std::uintptr_t* end, std::uint64_t* offset);
+bool QuerySharedMapping(std::uintptr_t start, std::uintptr_t end);
 bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes);
 bool DirectMemoryUse(const std::uintptr_t* bounds, std::size_t count, std::uint64_t* direct, std::uint64_t* mapped);
 void ForgetDirectMemory(int64_t start, size_t len);
-
-struct DirectMemoryView {
-    std::uintptr_t address;
-    std::size_t bytes;
-};
 
 void UnmapDirectMemoryRange(int64_t start, size_t len);
 bool DirectMemoryReleaseClaimed(std::uint64_t first, std::uint64_t last, std::uint64_t* claimEnd);
