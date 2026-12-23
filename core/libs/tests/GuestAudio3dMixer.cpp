@@ -107,6 +107,19 @@ int main() {
     Require(surround8_out.size() == 2 && surround8_out[0] == 10192 && surround8_out[1] == 12606,
             "8 channel downmix folds rear surrounds into stereo");
 
+    std::int16_t surround24[48];
+    for (int frame = 0; frame < 2; ++frame) {
+        for (int channel = 0; channel < 24; ++channel) {
+            surround24[frame * 24 + channel] = channel < 8 ? surround8[channel] : 20000;
+        }
+    }
+    Audio3dInternal::Source surround24_source{surround24, 2, 24, false, 1.0f, 0.0f};
+    std::vector<std::int16_t> surround24_out;
+    Audio3dInternal::MixFrame(&surround24_source, 1, 2, surround24_out);
+    Require(surround24_out.size() == 4 && surround24_out[0] == 10192 && surround24_out[1] == 12606
+            && surround24_out[2] == 10192 && surround24_out[3] == 12606,
+            "24 channel downmix reads only the first eight channels of each frame");
+
     std::int16_t surround5[5] = {1000, 2000, 3000, 0, 4000};
     Audio3dInternal::Source surround5_source{surround5, 1, 5, false, 1.0f, 0.0f};
     std::vector<std::int16_t> surround5_out;
