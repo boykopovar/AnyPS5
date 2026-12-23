@@ -1755,6 +1755,14 @@ Recorder::~Recorder() {
     }
     if (auto* submitter = QueueSubmitter::Existing(context.queue)) submitter->Drain();
     setWriteOnlyHazards(false);
+    if (!strandedKept.empty()) {
+        {
+            const QueueAccess access(context.queue);
+            std::lock_guard headsetLock(HeadsetQueueMutex());
+            static_cast<void>(context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device));
+        }
+        strandedKept.clear();
+    }
     if (context.bufferPool) context.bufferPool->DetachRecorder(id);
     ForgetHtileMasks_nid_no_patch(id);
     progressWatcher.reset();
@@ -6345,6 +6353,8 @@ VkResult Recorder::waitCopyBack(const Batch& batch) const noexcept {
 
 bool Recorder::transferIdle(VkResult waited) const noexcept {
     if (waited == VK_SUCCESS || waited == VK_ERROR_DEVICE_LOST) return true;
+    const QueueAccess access(context.queue);
+    std::lock_guard headsetLock(HeadsetQueueMutex());
     const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
     return idle == VK_SUCCESS || idle == VK_ERROR_DEVICE_LOST;
 }
@@ -7830,6 +7840,9 @@ void Recorder::finish(bool wait, int source, bool releaseNow, bool publishAction
     batch->nextFinishing = finishing;
     finishing = batch.get();
     if (result != VK_SUCCESS) {
+        const bool uploadPending = batch->transferSignal != 0 && !transferIdle(waitTransfer(batch->transferSignal, "upload"));
+        const bool copyBackPending = batch->copyBackSignal != 0 && !transferIdle(waitCopyBack(*batch));
+        if (uploadPending || copyBackPending) strandedKept.push_back(std::move(batch->kept));
         skipCompletions(*batch, !batch->completions.empty());
         Check(result, failedWait);
     }
