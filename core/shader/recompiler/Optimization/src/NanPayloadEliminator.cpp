@@ -758,16 +758,17 @@ private:
     [[nodiscard]] TieSet ties(NanCause start) {
         nextGeneration();
         const StampTieMembers member{&stamps, generation};
-        TieSet result;
-        std::vector<NanCause> pending;
-        std::vector<const IrValue*> selects;
+        for (MemberList& list : tieMembers) list.clear();
+        std::vector<NanCause>& pending = tiePending;
+        std::vector<const IrValue*>& selects = tieSelects;
+        pending.clear();
         std::size_t total = 0;
         const auto add = [&](const IrValue* value, NanKind kind) {
             value = value->Resolve();
             const std::size_t slot = stampSlot(value, kind);
             if (stamps.at(slot) == generation || total >= TieLimit) return;
             stamps.at(slot) = generation;
-            result[static_cast<std::size_t>(kind)].push_back(value);
+            tieMembers[static_cast<std::size_t>(kind)].push_back(value);
             pending.push_back({value, kind});
             ++total;
         };
@@ -851,8 +852,8 @@ private:
                 }
             }
         }
-        for (MemberList& list : result) std::sort(list.begin(), list.end(), std::less<const IrValue*>{});
-        return result;
+        for (MemberList& list : tieMembers) std::sort(list.begin(), list.end(), std::less<const IrValue*>{});
+        return tieMembers;
     }
 
     template<typename Member>
@@ -1342,6 +1343,9 @@ private:
     std::uint32_t generation = 0;
     std::vector<std::uint32_t> tieIndex;
     std::deque<TieSet> tieSets;
+    TieSet tieMembers;
+    std::vector<NanCause> tiePending;
+    std::vector<const IrValue*> tieSelects;
     std::vector<std::uint32_t> conditionIndex;
     std::deque<MemberList> conditionLists;
     std::vector<Difference> states;
