@@ -144,7 +144,8 @@ enum class ColorExportPacking : std::uint8_t {
     UintMask8,
     UintMask16,
     UintClamp10_10_10_2,
-    UintMask10_10_10_2
+    UintMask10_10_10_2,
+    Sint
 };
 
 enum class RasterPrimitive : std::uint8_t {
@@ -543,6 +544,7 @@ struct RecompileRequest {
     BindingLayout layout;
     std::optional<GraphicsCompileContext> graphics;
     bool useCache = true;
+    std::optional<bool> gcnGuestShaders;
 };
 
 inline std::uint32_t TessellationInstancePatches(const RecompileRequest& request) {
