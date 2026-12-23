@@ -640,7 +640,7 @@ const std::vector<std::uint32_t>& resultMemoPixelCode() {
     return code;
 }
 
-bool compileResultMemoPixel(std::uint32_t value) {
+bool compileResultMemoPixel(std::uint32_t value, std::uint64_t* resultSize = nullptr) {
     using namespace ShaderRecompiler;
     std::array<std::uint32_t, 1> color{value};
     auto request = FrontendRequest(resultMemoPixelCode(), color);
@@ -656,7 +656,8 @@ bool compileResultMemoPixel(std::uint32_t value) {
     const auto regions = memory.Regions();
     request.context.memory = regions;
     bool hit = false;
-    static_cast<void>(Recompile(request, *capture, &hit));
+    const auto result = Recompile(request, *capture, &hit);
+    if (resultSize != nullptr) *resultSize = MetadataBytes(*result);
     return hit;
 }
 
@@ -686,8 +687,10 @@ void verifyResultMemoBudgetThreads() {
 void verifyResultMemoBudgetMasked() {
     using namespace ShaderRecompiler;
     require(ResultMemoBytes() == 0u, "result memo budget masked: the memo held results before the first compile");
-    require(!compileResultMemoPixel(1u), "result memo budget masked: the first compile hit the memo");
+    std::uint64_t metadataBytes = 0;
+    require(!compileResultMemoPixel(1u, &metadataBytes), "result memo budget masked: the first compile hit the memo");
     const auto first = ResultMemoBytes();
+    require(first > metadataBytes && first < 2u * metadataBytes, std::string("result memo budget masked: a result held in both tables counted " + std::to_string(first) + " bytes for a " + std::to_string(metadataBytes) + "-byte result").c_str());
     require(!compileResultMemoPixel(2u), "result memo budget masked: a new snapshot hit the memo");
     const auto second = ResultMemoBytes() - first;
     require(second == 0u, std::string("result memo budget masked: a patched result was inserted into the memo (" + std::to_string(second) + " bytes)").c_str());
@@ -790,6 +793,34 @@ void verifyResultMemoMaskedWays() {
         expectPatched(0x10000200u, colliding[i], true, "result memo masked ways: inserting a 17th masked donor evicted a newer entry than the LRU one");
     }
     expectPatched(0x10000200u, colliding[0], false, "result memo masked ways: the 17th masked donor in one set did not evict the least recently used entry");
+    SetResultMemoBudget(1u);
+    SetResultMemoBudget(0u);
+    for (std::size_t i = 0; i < 16u; ++i) {
+        require(!compileResultMemoBuffer(0x10000000u, colliding[i]), "result memo trim order: an unseen masked snapshot hit the memo");
+    }
+    const auto bytes16 = ResultMemoBytes();
+    require(!compileResultMemoBuffer(0x10000000u, colliding[16]), "result memo trim order: the 17th masked snapshot hit the memo");
+    const auto bytes17 = ResultMemoBytes();
+    require(bytes17 > bytes16, "result memo trim order: the 17th masked snapshot did not grow held bytes");
+    require(compileResultMemoBuffer(0x10000000u, colliding[0]), "result memo trim order: the evicted masked donor did not remain in the unmasked memo");
+    SetResultMemoBudget(bytes16);
+    require(ResultMemoBytes() <= bytes16, "result memo trim order: trimming did not bring held bytes within budget");
+    for (std::size_t i = 1; i < 17u; ++i) {
+        require(compileResultMemoBuffer(0x10000000u, colliding[i]), "result memo trim order: trimming dropped an unmasked entry whose result a masked donor still holds");
+    }
+    for (std::size_t i = 1; i < 17u; ++i) {
+        expectPatched(0x10000300u, colliding[i], true, "result memo trim order: trimming dropped a live masked donor before unmasked entries");
+    }
+    const auto halfBudget = bytes16 / 2u;
+    SetResultMemoBudget(halfBudget);
+    require(ResultMemoBytes() <= halfBudget, "result memo trim order: partial masked trim did not bring held bytes within budget");
+    for (std::size_t i = 11u; i < 17u; ++i) {
+        require(compileResultMemoBuffer(0x10000000u, colliding[i]), "result memo trim order: partial masked trim dropped a recent unmasked entry");
+    }
+    for (std::size_t i = 11u; i < 17u; ++i) {
+        expectPatched(0x10000400u, colliding[i], true, "result memo trim order: partial masked trim evicted a recent masked donor");
+    }
+    SetResultMemoBudget(0u);
 }
 
 std::uint64_t resultMemoRoundMisses(std::uint32_t first, std::uint32_t count) {
@@ -10830,7 +10861,7 @@ void verifyPixelRequestSerialization() {
     for (std::size_t bytes = 0; bytes < 45u; ++bytes) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(requestPrefix(encoded, mappingOffset + bytes))); }, "truncated data", "a truncated pixel mapping, packing, dual-source, alpha-to-coverage, stencil reference export flag, primitive class, layer export, dither or front-face flag, quad pixel mask or quad sample mask was accepted");
     }
-    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUUAAAA="}) {
+    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUYAAAA="}) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(unsupported)); }, "serialization version", "an unsupported request version was accepted");
     }
     static constexpr std::string_view version18Request{
@@ -12658,7 +12689,7 @@ void verifyUnnormalizedSamplers() {
     };
     const std::array<std::uint32_t, 3> capabilities{1u, static_cast<std::uint32_t>(spv::CapabilityImageGatherExtended), static_cast<std::uint32_t>(spv::CapabilityMinLod)};
     std::uint64_t nextAddress = 0x40000u;
-    const auto recompile = [&](std::span<const std::uint32_t> code, const std::array<std::uint32_t, 16>& data, std::uint64_t address = 0u, bool offsets = false) {
+    const auto recompile = [&](std::span<const std::uint32_t> code, const std::array<std::uint32_t, 16>& data, std::uint64_t address = 0u, bool offsets = false, bool nullDescriptor = false) {
         RecompileRequest request{};
         request.shader = {ShaderStage::Compute, address != 0u ? address : (nextAddress += 0x1000u), code, 0, {}};
         request.context.waveSize = 32;
@@ -12671,6 +12702,7 @@ void verifyUnnormalizedSamplers() {
         request.target.supportedCapabilities = capabilities;
         request.target.fragmentShaderBarycentricEnabled = false;
         request.target.nonConstantImageOffsets = offsets;
+        request.target.nullDescriptor = nullDescriptor;
         request.layout.pushConstantSizeBytes = 128;
         AgcDriver::ShaderMemory memory({});
         static_cast<void>(memory.Capture(request));
@@ -12831,6 +12863,11 @@ void verifyUnnormalizedSamplers() {
     const auto cube = recompile(cubeSample, imageData(normalized, TypeCube, Format8888UNorm, 5u));
     const auto [cubeAccesses, cubeOffsets] = offsetOperands(cube.spirv.Words());
     require(cubeAccesses != 0u && cubeOffsets == 0u, "cube texel offsets: a computed offset through a cube T# was not dropped without maintenance8");
+    auto nullCube = imageData(normalized, TypeCube, Format8888UNorm, 5u);
+    nullCube[0] = 0u;
+    nullCube[1] &= ~0xffu;
+    const auto [nullAccesses, nullOffsets] = offsetOperands(recompile(cubeSample, nullCube, 0u, false, true).spirv.Words());
+    require(nullAccesses != 0u && nullOffsets == 0u, "cube texel offsets: a computed offset through a null cube T# decoded as bound was not dropped without maintenance8");
     expectFailure([&] { static_cast<void>(recompile(cubeSample, imageData(normalized, Type2DArray, Format8888UNorm, 5u))); }, "takes only images an unnormalized S# can sample or cube images", "cube texel offsets: a computed offset through a normalized S# and a 2D-array T# was accepted without maintenance8");
     auto lineSampleGather = offsetProgram(0xf0dc0f00u, 0x100u, 0u);
     lineSampleGather.insert(lineSampleGather.begin() + 8, {0xf15c0100u, 0x00400c01u, 0xe0700010u, 0x80030c00u});
@@ -13261,8 +13298,8 @@ void verifyBdaReadFallbackFunctions() {
             const auto adjacent = compile(5u, barrier, coherent, 4u);
             std::map<std::uint32_t, std::string> names;
             std::map<std::string, std::uint32_t> definitions;
-            const auto reader = std::string("read_bda_dword_bytes") + (barrier ? "" : "_stop") + (coherent ? "_coherent" : "");
-            const auto span = std::string("read_bda_span") + (barrier ? "" : "_stop") + (coherent ? "_coherent" : "");
+            const auto reader = std::string("read_bda_dword_bytes_stop") + (coherent ? "_coherent" : "");
+            const auto span = std::string("read_bda_span_stop") + (coherent ? "_coherent" : "");
             const auto loader = std::string("load_bda_span") + (coherent ? "_coherent" : "");
             std::string function;
             std::size_t faultClaims = 0;
@@ -14475,6 +14512,28 @@ void verifyReadFirstLaneWaveSum() {
     require(wide.shuffle && wide.sums.empty(), "v_readfirstlane of a wave64 program on a 32-lane subgroup does not keep the shuffle");
     const auto withoutArithmetic = crossLane(compile(32u, 32u, shuffleOnly));
     require(withoutArithmetic.shuffle && withoutArithmetic.sums.empty(), "v_readfirstlane without subgroup arithmetic does not keep the shuffle");
+    static constexpr std::array<std::uint32_t, 6> computeExec{0xbefe04c1u, 0x7e0c0500u, 0x7e020206u, 0xe0700000u, 0x80000100u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 4> userData{0x10000000u, 0x00100000u, 0x40u, 0x00027facu};
+    const auto compileHalves = [&](std::span<const std::uint32_t> supported, std::uint32_t subgroupSize = 32u) {
+        RecompileRequest request{};
+        request.shader = {ShaderStage::Compute, 0x5a000u, computeExec, 0, {}};
+        request.context.waveSize = 64u;
+        request.context.userData = userData;
+        request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+        request.target.vulkanVersion = 0x00401000u;
+        request.target.spirvVersion = 0x00010300u;
+        request.target.subgroupSize = subgroupSize;
+        request.target.supportedCapabilities = supported;
+        request.layout.pushConstantSizeBytes = 128u;
+        request.useCache = false;
+        return Recompile(request);
+    };
+    const auto halves = crossLane(compileHalves(arithmetic));
+    require(!halves.shuffle && !halves.sums.empty() && std::ranges::all_of(halves.sums, [](const auto& sum) { return sum == std::pair{static_cast<std::uint32_t>(spv::GroupOperationReduce), 0u}; }), "v_readfirstlane of a wave64 compute program at two lanes per invocation on a 32-lane subgroup is not a Reduce over the subgroup");
+    const auto halvesWithoutArithmetic = crossLane(compileHalves(shuffleOnly));
+    require(halvesWithoutArithmetic.shuffle && halvesWithoutArithmetic.sums.empty(), "v_readfirstlane at two lanes per invocation without subgroup arithmetic does not keep the shuffle");
+    const auto narrowHost = crossLane(compileHalves(arithmetic, 8u));
+    require(narrowHost.sums.empty(), "v_readfirstlane of a wave64 compute program on an 8-lane subgroup summed within one host subgroup");
 }
 
 void verifyFmaskImageMode() {
@@ -15000,6 +15059,32 @@ void verifyGcnSampleThroughVolume() {
         const std::vector<std::uint32_t> expected{0x3f000000u, 0x3f000000u, 0x3f800000u};
         require(module.Components(sample.coordinate) == expected, "GCN volume sample: a sample through a 3D T# does not take its z from the third address VGPR");
     }
+}
+
+void verifyNullImageAsBoundGuestRoute() {
+    using namespace ShaderRecompiler;
+    const DescriptorValue volume{{0x02466600u, 0x01400000u, 0u, 0xa0500204u, 1u, 0x00700000u, 0u, 0u}, 8u};
+    auto null = volume;
+    null.dwords[0] = 0u;
+    null.dwords[1] &= ~0xffu;
+    ImageResource image{};
+    image.resourceClass = ImageResourceClass::Sampled;
+    image.dimension = RdnaImageDimension::Dim2DArray;
+    require(!ResourceMaterializer::NullImageDescriptor(image, volume) && ResourceMaterializer::NullImageDescriptor(image, null), "null T# as bound: the probe T#s are not one bound and one null");
+    {
+        const auto modes = ResourceMaterializer::RuntimeImageModes(image);
+        const auto bound = ResourceMaterializer::RuntimeImageMode(image, volume, modes);
+        require(modes[bound].dimension == RdnaImageDimension::Dim3D && bound != 0u, "null T# as bound: a PS5 2D-array image on a 3D T# did not select a volume mode other than mode 0");
+        require(ResourceMaterializer::TryRuntimeImageMode(image, null, modes).mode == std::optional<std::uint32_t>(0u), "null T# as bound: a PS5 null 3D T# did not take mode 0 when not decoded as bound");
+        require(ResourceMaterializer::TryRuntimeImageMode(image, null, modes, true).mode == std::optional<std::uint32_t>(bound), "null T# as bound: a PS5 null 3D T# decoded as bound did not take the bound T#'s volume mode");
+    }
+    GcnGuestShaderScope gcn;
+    const auto modes = ResourceMaterializer::RuntimeImageModes(image);
+    const auto bound = ResourceMaterializer::TryRuntimeImageMode(image, volume, modes);
+    require(!bound.mode.has_value() && bound.reason == ImageTableAbi::PoisonReason::Dimension, "null T# as bound: a GCN image with DA accepted a bound 3D T#");
+    require(ResourceMaterializer::TryRuntimeImageMode(image, null, modes).mode == std::optional<std::uint32_t>(0u), "null T# as bound: a GCN null 3D T# did not take mode 0 when not decoded as bound");
+    const auto asBound = ResourceMaterializer::TryRuntimeImageMode(image, null, modes, true);
+    require(!asBound.mode.has_value() && asBound.reason == ImageTableAbi::PoisonReason::Dimension, "null T# as bound: a GCN null 3D T# decoded as bound skipped the GCN dimension check of a bound T#");
 }
 
 void verifyGcnTableImageConversion() {
@@ -16861,6 +16946,7 @@ int main(int argc, char** argv) {
         verifyGcnMultisampleLoadAddress();
         verifyGcnDimensionQueries();
         verifyGcnTableImageConversion();
+        verifyNullImageAsBoundGuestRoute();
         verifySrgbDepthCompareModes();
         verifyRuntimeImageSwitchDeduplication();
         verifyQuadMaskNeighbourReads();
@@ -17004,6 +17090,11 @@ int main(int argc, char** argv) {
         std::vector<std::uint64_t> anySubgroupKey;
         RecompileCacheKey::Build(anySubgroup, anySubgroupKey);
         require(plainKey != anySubgroupKey, "spanned waves of any subgroup size did not change the cache key");
+        auto nullDescriptor = uncached;
+        nullDescriptor.target.nullDescriptor = !uncached.target.nullDescriptor;
+        std::vector<std::uint64_t> nullDescriptorKey;
+        RecompileCacheKey::Build(nullDescriptor, nullDescriptorKey);
+        require(plainKey != nullDescriptorKey, "nullDescriptor did not change the cache key");
         auto changedLayout = request;
         changedLayout.layout.pushConstantSizeBytes = 64;
         require(!Recompile(changedLayout).cacheHit, "binding layout change reused an incompatible variant");
