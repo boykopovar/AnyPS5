@@ -1297,6 +1297,33 @@ static bool GuestRelativePath(const char* path, std::string& text) {
     }
     return true;
 }
+static bool GuestConfinedPath(const std::filesystem::path& directory, const std::string& relative) {
+    std::error_code error;
+    auto base = std::filesystem::weakly_canonical(directory, error);
+    if (error) return true;
+    while (!base.has_filename() && base.has_relative_path()) base = base.parent_path();
+    auto current = base;
+    for (const auto& name : SplitNames(relative)) {
+        if (name.empty() || name == ".") continue;
+        if (name == "..") {
+            const auto parent = current.parent_path();
+            const auto local = parent.lexically_relative(base);
+            if (local.empty() || *local.begin() == "..") return false;
+            current = parent;
+            continue;
+        }
+        auto next = current / std::filesystem::path(reinterpret_cast<const char8_t*>(name.c_str()));
+        std::error_code linkError;
+        if (std::filesystem::is_symlink(next, linkError)) {
+            std::error_code targetError;
+            const auto target = std::filesystem::weakly_canonical(next, targetError);
+            std::error_code directoryError;
+            if (!targetError && std::filesystem::is_directory(target, directoryError)) next = target;
+        }
+        current = std::move(next);
+    }
+    return true;
+}
 extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& directory, const char* path, std::filesystem::path& resolved) {
     const RestoreErrno restore;
     try {
@@ -1314,6 +1341,7 @@ extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& 
         if (!guestDirectory) {
             std::string relative;
             if (!GuestRelativePath(path, relative)) return 2;
+            if (!GuestConfinedPath(directory, relative)) return 2;
             resolved = directory / std::filesystem::path(reinterpret_cast<const char8_t*>(relative.c_str()));
             return 0;
         }

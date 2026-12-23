@@ -432,6 +432,65 @@ int main() {
     Require(unlink_nid_postfix(unmappedLink.string().c_str()) == 0, "remove the unmapped link");
     Require(std::filesystem::remove_all(unmappedDirectory) != 0, "remove the unmapped fixture");
 
+    const auto confinedDirectory = std::filesystem::canonical(std::filesystem::current_path()).parent_path() / ("anyps5-futimesat-confined-" + stamp);
+    Require(std::filesystem::create_directory(confinedDirectory), "create confined fixture");
+    Require(std::filesystem::create_directories(confinedDirectory / "inner"), "create confined inner fixture");
+    { std::ofstream file(confinedDirectory / "hidden.txt"); file << "host target"; }
+    const auto confinedTime = std::filesystem::last_write_time(confinedDirectory / "hidden.txt");
+    const auto confinedSecretName = "anyps5-futimesat-confined-secret-" + stamp + ".txt";
+    const auto confinedSecret = confinedDirectory.parent_path() / confinedSecretName;
+    { std::ofstream file(confinedSecret); file << "host secret"; }
+    const auto confinedSecretTime = std::filesystem::last_write_time(confinedSecret);
+    std::error_code confinedError;
+    std::filesystem::create_directory_symlink(".", confinedDirectory / "self", confinedError);
+    Require(!confinedError, "link the confined descriptor directory to itself");
+    std::filesystem::create_directory_symlink(".", confinedDirectory / "inner" / "self", confinedError);
+    Require(!confinedError, "link the confined inner directory to itself");
+    std::filesystem::create_directory_symlink("inner", confinedDirectory / "childlink", confinedError);
+    Require(!confinedError, "link the confined child directory");
+    const auto confinedLink = std::filesystem::path("anyps5-futimesat-confined-link-" + stamp);
+    std::filesystem::create_directory_symlink(confinedDirectory, confinedLink, confinedError);
+    Require(!confinedError, "link the confined fixture");
+    const int confinedDescriptor = sceKernelOpen(confinedLink.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(confinedDescriptor >= 0, "open the confined descriptor");
+    const KernelTimeval confinedTimes[2]{{2700000000, 0}, {2700000001, 0}};
+    const std::string confinedEscape = "self/../" + confinedSecretName;
+    *__error_nid_postfix() = 0;
+    Require(futimesat_nid_postfix(confinedDescriptor, confinedEscape.c_str(), confinedTimes) == -1 && *__error_nid_postfix() == 2,
+        "a confined descriptor rejects a symlinked parent traversal");
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(confinedDescriptor, confinedEscape.c_str(), SCE_KERNEL_O_RDONLY) == -1 && *__error_nid_postfix() == 2,
+        "a confined descriptor rejects a symlinked parent traversal in openat");
+    FileStat confinedStatus{};
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(confinedDescriptor, confinedEscape.c_str(), &confinedStatus, 0) == -1 && *__error_nid_postfix() == 2,
+        "a confined descriptor rejects a symlinked parent traversal in fstatat");
+    const std::string confinedNested = "inner/self/../../" + confinedSecretName;
+    *__error_nid_postfix() = 0;
+    Require(futimesat_nid_postfix(confinedDescriptor, confinedNested.c_str(), confinedTimes) == -1 && *__error_nid_postfix() == 2,
+        "a confined descriptor rejects a nested symlinked parent traversal");
+    Require(std::filesystem::last_write_time(confinedSecret) == confinedSecretTime, "a confined descriptor leaves the host parent file alone");
+    Require(futimesat_nid_postfix(confinedDescriptor, "hidden.txt", confinedTimes) == 0, "a confined descriptor updates its own file");
+    Require(std::filesystem::last_write_time(confinedDirectory / "hidden.txt") != confinedTime, "a confined descriptor updates the file in its host directory");
+    Require(futimesat_nid_postfix(confinedDescriptor, "self/hidden.txt", confinedTimes) == 0, "a confined descriptor follows a child link");
+    Require(futimesat_nid_postfix(confinedDescriptor, "childlink/../hidden.txt", confinedTimes) == 0, "a confined descriptor allows a parent step inside its directory");
+    Require(futimesat_nid_postfix(confinedDescriptor, "inner/../hidden.txt", confinedTimes) == 0, "a confined descriptor allows a lexical parent step at its directory");
+    const std::filesystem::path confinedSpelling = confinedDirectory.parent_path() / ("anyps5-futimesat-confined-alias-" + stamp);
+    std::filesystem::create_directory_symlink(confinedDirectory, confinedSpelling, confinedError);
+    Require(!confinedError, "link the confined descriptor directory spelling");
+    std::filesystem::path confinedResolved;
+    Require(ResolvePathInDirectory_nid_no_patch(confinedSpelling, confinedEscape.c_str(), confinedResolved) == 2,
+        "a symlinked descriptor spelling rejects a symlinked parent traversal");
+    Require(ResolvePathInDirectory_nid_no_patch(confinedSpelling, "hidden.txt", confinedResolved) == 0,
+        "a symlinked descriptor spelling resolves its child");
+    Require(std::filesystem::remove(confinedSpelling), "remove the confined descriptor directory spelling");
+    Require(std::filesystem::last_write_time(confinedDirectory.parent_path() / confinedSecretName) == confinedSecretTime,
+        "a confined descriptor never updates the host parent file");
+    Require(sceKernelClose(confinedDescriptor) == 0, "close the confined descriptor");
+    Require(unlink_nid_postfix(confinedLink.string().c_str()) == 0, "remove the confined link");
+    Require(std::filesystem::remove(confinedSecret), "remove the confined secret fixture");
+    Require(std::filesystem::remove_all(confinedDirectory) != 0, "remove the confined fixture");
+
     const auto slashRoot = std::filesystem::path("anyps5-futimesat-backslash-" + stamp);
     const auto slashWrongDirectory = slashRoot / "a" / "b";
     const auto slashRealDirectory = slashRoot / std::string("a\\b");
