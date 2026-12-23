@@ -775,7 +775,7 @@ GuestLocale::OutputIterator APS5_VABI _ZNKSt9money_putIwSt19ostreambuf_iteratorI
     std::size_t exponent = 0;
     for (; 1e35 <= value && exponent < 5000; exponent += 10) value /= 1e10;
     char buffer[40];
-    const int count = sprintf_s_nid_postfix(buffer, sizeof(buffer), "%.0Lf", value);
+    const int count = sprintf_s_nid_no_patch(buffer, sizeof(buffer), "%.0Lf", value);
     if (count < 0) return out;
     const std::uint16_t zero = WidenStreamText(streamCopy, MoneyAtoms, 1, true, __func__)[0];
     std::basic_string<std::uint16_t> digits = WidenStreamText(streamCopy, buffer, static_cast<std::size_t>(count), false, __func__);

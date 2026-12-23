@@ -1236,6 +1236,14 @@ int APS5_VABI vsprintf_s_nid_postfix(char* buffer, size_t size, const char* form
     return vsprintf_s_nid_no_patch(buffer, size, format, args);
 }
 
+int APS5_VABI sprintf_s_nid_no_patch(char* buffer, size_t size, const char* format, ...) {
+    __builtin_sysv_va_list args;
+    __builtin_sysv_va_start(args, format);
+    const int result = FormatTerminated("sprintf_s: bad argument", "sprintf_s: bad format argument", "sprintf_s: buffer overflow", buffer, size, format, args);
+    __builtin_sysv_va_end(args);
+    return result;
+}
+
 int APS5_VABI sprintf_s_nid_postfix(char* buffer, size_t size, const char* format, ...) {
     __builtin_sysv_va_list args;
     __builtin_sysv_va_start(args, format);
@@ -1273,6 +1281,14 @@ int APS5_VABI vsprintf_s_nid_no_patch(char* buffer, size_t size, const char* for
 
 int APS5_VABI vsprintf_s_nid_postfix(char* buffer, size_t size, const char* format, VaList* args) {
     return vsprintf_s_nid_no_patch(buffer, size, format, args);
+}
+
+int APS5_VABI sprintf_s_nid_no_patch(char* buffer, size_t size, const char* format, ...) {
+    std::va_list args;
+    va_start(args, format);
+    const int result = FormatTerminated("sprintf_s: bad argument", "sprintf_s: bad format argument", "sprintf_s: buffer overflow", buffer, size, format, args);
+    va_end(args);
+    return result;
 }
 
 int APS5_VABI sprintf_s_nid_postfix(char* buffer, size_t size, const char* format, ...) {

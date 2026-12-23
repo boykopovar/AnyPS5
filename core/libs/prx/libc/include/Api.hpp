@@ -640,6 +640,7 @@ int APS5_VABI printf_s_nid_postfix(const char* format, ...);
 int APS5_VABI vsprintf_s_nid_postfix(char* buffer, size_t size, const char* format, VaList* args);
 int APS5_VABI vsprintf_s_nid_no_patch(char* buffer, size_t size, const char* format, VaList* args);
 int APS5_VABI sprintf_s_nid_postfix(char* buffer, size_t size, const char* format, ...);
+int APS5_VABI sprintf_s_nid_no_patch(char* buffer, size_t size, const char* format, ...);
 int APS5_VABI puts_nid_postfix(const char* s);
 int APS5_VABI puts_nid_no_patch(const char* s);
 int APS5_VABI vfscanf_nid_postfix(FileStream* stream, const char* format, VaList* args);
