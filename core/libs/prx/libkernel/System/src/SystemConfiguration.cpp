@@ -632,7 +632,10 @@ int APS5_VABI sysctl_nid_postfix(const int* name, std::uint32_t nameLength, void
         *__error_nid_postfix() = 2;
         return -1;
     }
-    if (newValue == nullptr) {
+    const bool measuredAbsent = (nameLength == 2 && name[1] == 9999 && (name[0] == 0 || name[0] == 1 || name[0] == 6)) ||
+        (nameLength == 4 && name[0] == 1 && name[1] == 14 && name[2] == 9999) ||
+        (nameLength == 24 && name[0] == 1 && name[1] == 9999);
+    if (newValue == nullptr && measuredAbsent) {
         *__error_nid_postfix() = 2;
         return -1;
     }

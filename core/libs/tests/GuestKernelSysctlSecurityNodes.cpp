@@ -2,6 +2,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include <algorithm>
 #include <array>
+#include <vector>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -185,6 +186,19 @@ void AuditSecurityTopLevelAndMibBounds() {
     *__error_nid_postfix() = 13;
     Require(sysctl_nid_postfix(deepMib.data(), static_cast<std::uint32_t>(deepMib.size()), mibBuf, &length, nullptr, 0) == -1);
     Require(*__error_nid_postfix() == PosixEnoent);
+
+    const std::array<int, 4> measuredPidAbsent{1, 14, 9999, 12345};
+    length = sizeof(mibBuf);
+    *__error_nid_postfix() = 13;
+    Require(sysctl_nid_postfix(measuredPidAbsent.data(), 4, mibBuf, &length, nullptr, 0) == -1);
+    Require(*__error_nid_postfix() == PosixEnoent);
+
+    for (const auto& unmeasured : {std::vector<int>{1, 1234}, std::vector<int>{1, 9998}, std::vector<int>{1, 14, 9998}}) {
+        length = sizeof(mibBuf);
+        Require(Throws([&] {
+            sysctl_nid_postfix(unmeasured.data(), static_cast<std::uint32_t>(unmeasured.size()), mibBuf, &length, nullptr, 0);
+        }));
+    }
 
     length = sizeof(mibBuf);
     *__error_nid_postfix() = 13;
