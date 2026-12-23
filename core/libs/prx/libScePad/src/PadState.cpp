@@ -72,6 +72,7 @@ namespace {
         std::array<bool, 2> pressedTouchLifted{};
         std::array<bool, 2> touchLifted{};
         bool pressedTouchKey = false;
+        std::optional<std::uint64_t> pressedClickAt;
         std::uint64_t lastReadAt = 0;
         std::uint64_t readInterval = 0;
         bool connected = false;
@@ -187,6 +188,7 @@ void Pad::Initialize() {
             slots[i].queue.clear();
             slots[i].queueBase = slots[i].state;
             slots[i].pressedSinceRead = 0;
+            slots[i].pressedClickAt.reset();
             slots[i].lastReadAt = 0;
             slots[i].readInterval = 0;
         }
@@ -524,13 +526,15 @@ void Pad::ReadState(int port, PadData& data) {
             const auto index = std::countr_zero(bits);
             if (now - slot.pressedAt[index] > expiry) slot.pressedSinceRead &= ~(1u << index);
         }
-        if (slot.pressedTouchKey && data.touch_data_touch_num != 0) slot.pressedSinceRead &= ~0x100000u;
+        const bool clicked = slot.pressedClickAt && now - *slot.pressedClickAt <= expiry;
+        if (slot.pressedTouchKey && !clicked && (injected.hasTouch || data.touch_data_touch_num != 0)) slot.pressedSinceRead &= ~0x100000u;
         data.buttons |= slot.pressedSinceRead;
         if (slot.pressedSinceRead & 0x100u) data.analog_buttons_l2 = std::max(data.analog_buttons_l2, slot.pressedAnalogL2);
         if (slot.pressedSinceRead & 0x200u) data.analog_buttons_r2 = std::max(data.analog_buttons_r2, slot.pressedAnalogR2);
         if ((slot.pressedSinceRead & 0x100000u) && !injected.hasTouch && data.touch_data_touch_num == 0) FillPressedTouch(data, slot, touchedBefore);
     }
     slot.pressedSinceRead = 0;
+    slot.pressedClickAt.reset();
     slot.touchLifted = {};
     if (slot.lastReadAt != 0) slot.readInterval = now - slot.lastReadAt;
     slot.lastReadAt = now;
@@ -560,6 +564,7 @@ int Pad::Read(PadData* data, int num, int port) {
     if (!initialized.load(std::memory_order_relaxed)) throw std::runtime_error("Pad: read before initialization");
     auto& slot = slots[port];
     slot.pressedSinceRead = 0;
+    slot.pressedClickAt.reset();
     slot.touchLifted = {};
     const std::uint64_t now = sceKernelGetProcessTime();
     const auto injected = port == 0 ? InjectedTitleInput(now) : Pad::InputCommandFile::Input{};
@@ -826,13 +831,14 @@ extern "C" void PadPublishInputForPort_nid_postfix(int port, const PadInputState
     for (std::size_t i = 0; i < input.touch.size(); ++i) slot.touchLifted[i] = slot.touchLifted[i] || !input.touch[i].active;
     if (input.intercepted) {
         slot.pressedSinceRead = 0;
+        slot.pressedClickAt.reset();
         slot.pressedAnalogL2 = 0;
         slot.pressedAnalogR2 = 0;
         if (!slot.state.intercepted) slot.queue.clear();
     } else {
         std::uint32_t pressed = input.buttons & ~slot.state.buttons;
         const bool touching = input.touch[0].active || input.touch[1].active;
-        if (!touching && ((input.touchLeft && !slot.state.touchLeft) || (input.touchRight && !slot.state.touchRight))) pressed |= 0x100000u;
+        if (!touching && !slot.state.intercepted && ((input.touchLeft && !slot.state.touchLeft) || (input.touchRight && !slot.state.touchRight))) pressed |= 0x100000u;
         if (pressed != 0) {
             for (auto bits = pressed; bits != 0; bits &= bits - 1) slot.pressedAt[std::countr_zero(bits)] = slot.timestamp;
             slot.pressedSinceRead |= pressed;
@@ -843,6 +849,7 @@ extern "C" void PadPublishInputForPort_nid_postfix(int port, const PadInputState
                 slot.pressedTouchLifted = slot.touchLifted;
                 slot.pressedTouchKey = !touching && (input.touchLeft || input.touchRight);
                 if (slot.pressedTouchKey) slot.pressedTouch[0] = TouchKeyContact(input.touchRight);
+                else slot.pressedClickAt = slot.timestamp;
             }
         }
     }

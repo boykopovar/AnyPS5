@@ -1688,6 +1688,12 @@ static void CheckInjectedState(const std::filesystem::path& path) {
     PadPublishInput_nid_postfix(physical);
     const auto clicked = Pad::ReadState();
     Require(clicked.buttons == (0x2000 | 0x100000) && clicked.touch_data_touch_num == 0);
+    physical.touchLeft = true;
+    PadPublishInput_nid_postfix(physical);
+    physical.touchLeft = false;
+    PadPublishInput_nid_postfix(physical);
+    const auto halfKey = Pad::ReadState();
+    Require(halfKey.buttons == 0x2000 && halfKey.touch_data_touch_num == 0);
     touchCommand("9 0 150 touch(960,471,0,1)", 960, 471, 0, true);
     std::this_thread::sleep_for(std::chrono::milliseconds(160));
     Require(Pad::ReadState().touch_data_touch_num == 0);

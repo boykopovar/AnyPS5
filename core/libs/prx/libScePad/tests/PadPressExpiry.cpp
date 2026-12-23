@@ -247,6 +247,20 @@ void CheckTouchpad() {
     PadPublishInputForPort_nid_postfix(0, Touching(true, false, TouchPad, other));
     PadPublishInputForPort_nid_postfix(0, Touching(true, false, 0, other));
     ExpectTouch("click of a finger while a half key is held", TouchPad, 1, 1500, 300);
+
+    for (const bool expired : {false, true}) {
+        tap(Touching(false, false, TouchPad, finger));
+        if (expired) nowUs += 60000;
+        PadPublishInputForPort_nid_postfix(0, Touching(true, false));
+        PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, other));
+        ExpectTouch(expired ? "expired click before a half key" : "click before a half key", expired ? 0 : TouchPad, 1, 1500, 300);
+    }
+
+    Begin();
+    Publish(0, 0, 0, true);
+    PadPublishInputForPort_nid_postfix(0, Touching(true, false));
+    Publish(0);
+    ExpectTouch("half key held through captured input", 0, 0);
 }
 }
 
