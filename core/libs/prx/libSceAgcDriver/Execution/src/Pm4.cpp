@@ -795,6 +795,10 @@ bool PredicationPasses(const QueueState& queue) {
     return (value != 0) == predication.executeWhenSet;
 }
 
+bool SnapshotsPredicate(std::span<const std::uint32_t> packet) {
+    return packet.size() == 4 && ((packet[0] >> 8u) & 0xffu) == 0x20u && ((packet[1] >> 16u) & 7u) == 3;
+}
+
 std::uint32_t ReadCondition(std::span<const std::uint32_t> packet) {
     require(packet.size() == 5 && ((packet[0] >> 8u) & 0xffu) == 0x22u, "expected COND_EXEC packet");
     std::uint32_t value = 0;
@@ -1286,7 +1290,7 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
         case 0x13: queue.indexBufferSize = packet[1]; return;
         case 0x20: {
             const auto operation = (packet[1] >> 16u) & 7u;
-            queue.predication = {operation == 0 ? 0 : address(packet[2], packet[3]), operation, (packet[1] & 0x100u) != 0, (packet[1] & 0x1000u) != 0};
+            queue.predication = {operation == 0 ? 0 : address(packet[2], packet[3]), operation, (packet[1] & 0x100u) != 0, (packet[1] & 0x1000u) != 0, std::nullopt};
             return;
         }
         case 0x3f: throw std::runtime_error(std::string(UnsupportedReason(packet[0])));

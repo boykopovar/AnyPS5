@@ -27,9 +27,12 @@ void Registers(std::vector<std::uint32_t>& words, std::uint32_t first, std::span
     words.insert(words.end(), values.begin(), values.end());
 }
 
-void SetPredication(std::vector<std::uint32_t>& words, const void* address, bool executeWhenSet) {
+constexpr std::uint32_t Bool64 = 3;
+constexpr std::uint32_t Bool32 = 4;
+
+void SetPredication(std::vector<std::uint32_t>& words, std::uint32_t operation, const void* address, bool executeWhenSet) {
     const auto pointer = reinterpret_cast<std::uintptr_t>(address);
-    words.insert(words.end(), {0xc0022000u, (4u << 16u) | (executeWhenSet ? 0x100u : 0u), static_cast<std::uint32_t>(pointer), static_cast<std::uint32_t>(pointer >> 32u)});
+    words.insert(words.end(), {0xc0022000u, (operation << 16u) | (executeWhenSet ? 0x100u : 0u), static_cast<std::uint32_t>(pointer), static_cast<std::uint32_t>(pointer >> 32u)});
 }
 
 void ClearPredication(std::vector<std::uint32_t>& words) {
@@ -62,22 +65,41 @@ void SubmitBehindCommits(std::vector<std::uint32_t>& words) {
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
 }
 
+void CheckOutput(bool expectFill, const std::string& failure) {
+    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Output.data()), sizeof(Output));
+    const auto expected = expectFill ? 0u : Untouched;
+    for (std::size_t i = 0; i < Output.size(); ++i) Require(Output[i] == expected, failure + ", word " + std::to_string(i));
+}
+
 void Run(std::uint32_t before, std::uint32_t written, bool expectFill) {
     Output.fill(Untouched);
     Predicate = {before, 0, 0, 0};
     std::vector<std::uint32_t> words;
-    SetPredication(words, Predicate.data(), true);
+    SetPredication(words, Bool32, Predicate.data(), true);
     WritePredicate(words, written);
     PredicatedFill(words);
     ClearPredication(words);
     SubmitBehindCommits(words);
     AgcDriverWaitIdle_nid_postfix();
-    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Output.data()), sizeof(Output));
     Require(Predicate[0] == written, "the WRITE_DATA to the predicate did not land");
-    for (std::size_t i = 0; i < Output.size(); ++i) {
-        const auto expected = expectFill ? 0u : Untouched;
-        Require(Output[i] == expected, std::string("a predicated dispatch read a predicate that a queued WRITE_DATA had not yet stored (predicate ") + std::to_string(before) + " -> " + std::to_string(written) + ", word " + std::to_string(i) + ")");
-    }
+    CheckOutput(expectFill, "a predicated dispatch read a predicate that a queued WRITE_DATA had not yet stored: " + std::to_string(before) + " -> " + std::to_string(written));
+}
+
+void RunSnapshot(std::uint32_t value) {
+    const std::uint32_t opposite = 1u - value;
+    Output.fill(Untouched);
+    Predicate = {opposite, 0, 0, 0};
+    std::vector<std::uint32_t> words;
+    WritePredicate(words, value);
+    SetPredication(words, Bool64, Predicate.data(), true);
+    WritePredicate(words, opposite);
+    PredicatedFill(words);
+    PredicatedFill(words);
+    ClearPredication(words);
+    SubmitBehindCommits(words);
+    AgcDriverWaitIdle_nid_postfix();
+    Require(Predicate[0] == opposite, "the WRITE_DATA after SET_PREDICATION did not land");
+    CheckOutput(value != 0, "a BOOL64 predicated dispatch did not use the value at SET_PREDICATION: " + std::to_string(value));
 }
 
 }
@@ -95,6 +117,8 @@ int main() {
         }
         Run(0, 1, true);
         Run(1, 0, false);
+        RunSnapshot(1);
+        RunSnapshot(0);
         AgcDriverShutdown_nid_postfix();
         std::puts("pipelined predication read tests passed");
         return 0;
