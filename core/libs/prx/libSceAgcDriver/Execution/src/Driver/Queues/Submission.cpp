@@ -348,6 +348,12 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
             const std::size_t targetWords = guest[cursor + 3] & 0xfffffu;
             const bool chain = (guest[cursor + 3] & (1u << 20u)) != 0;
             require(!chain || guarded.empty(), "a chained INDIRECT_BUFFER inside a conditional execution range is not implemented");
+            if (chain && target == nullptr) {
+                require(!Pm4::Predicated(header), "predicated command buffer chains are not implemented");
+                chained = nullptr;
+                chainedWords = 0;
+                return false;
+            }
             GuestMemory::CheckRange(target, targetWords * sizeof(std::uint32_t), alignof(std::uint32_t));
             if (Pm4::Predicated(header)) {
                 require(!chain, "predicated command buffer chains are not implemented");
@@ -784,6 +790,7 @@ void Driver::endFlipReady(std::uint32_t handle) {
 }
 
 void Driver::finishFlipWork(const std::shared_ptr<FlipWork>& work, std::uint64_t workSerial) {
+    GuestMemory::NoteGuestSignal();
     std::lock_guard lock(mutex);
     if (work != nullptr) {
         work->serial = std::max(work->serial, workSerial);

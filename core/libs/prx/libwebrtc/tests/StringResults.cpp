@@ -1,4 +1,5 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libwebrtc/include/NetworkManager.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -317,6 +318,61 @@ void TestMakeNetworkKey() {
     RequireFault([&] { _ZN3rtc14MakeNetworkKeyENSt8__sce_v217basic_string_viewIcNS0_11char_traitsIcEEEERKNS_9IPAddressEi_nid_postfix(reinterpret_cast<WebRtcGuestString*>(pages.ReadOnly()), "a", 1, &ip, 1); });
 }
 
+WebRtcNetwork MakeNetwork(std::string_view description, const WebRtcIpAddress& prefix, std::int32_t prefixLength, std::int32_t type, std::int32_t underlyingType, std::uint16_t id) {
+    WebRtcNetwork network;
+    std::memset(&network, 0x6B, sizeof(network));
+    SetString(network.description, description);
+    network.prefix = prefix;
+    network.prefixLength = prefixLength;
+    network.type = type;
+    network.underlyingTypeForVpn = underlyingType;
+    network.id = id;
+    return network;
+}
+
+std::string NetworkText(std::string_view description, const WebRtcIpAddress& prefix, std::int32_t prefixLength, std::int32_t type, std::int32_t underlyingType, std::uint16_t id, std::size_t capacity, std::source_location location = std::source_location::current()) {
+    WebRtcNetwork network = MakeNetwork(description, prefix, prefixLength, type, underlyingType, id);
+    WebRtcGuestString result = Blank();
+    Require(_ZNK3rtc7Network8ToStringB8__sce_v2Ev_nid_postfix(&result, &network) == &result, location);
+    std::string text(WebRtcGuestStringData(result), result.size);
+    Require(result.capacity == capacity, location);
+    Release(result);
+    Release(network.description);
+    return text;
+}
+
+void TestNetworkToString() {
+    Require(NetworkText("Intel Ethernet adapter", V4(192, 168, 1, 0), 24, 1, 0, 3, 47) == "Net[Intel:192.168.1.x/24:Ethernet:id=3]");
+    Require(NetworkText("utun2", V6({0xfd, 0x00, 0x12, 0x34, 0x56, 0x78}), 64, 8, 2, 7, 70) == "Net[utun2:fd00:1234:5678:x:x:x:x:x/64:VPN/Wifi:id=7]");
+    Require(NetworkText("", Address(0, {}), 0, 32, 0, 65535, 31) == "Net[:/0:Wildcard:id=65535]");
+    Require(NetworkText("eth0", V4(10, 0, 0, 0), 8, 3, 0, 1, 31) == "Net[eth0:10.0.0.x/8::id=1]");
+    Require(NetworkText("tun0 vpn", V4(10, 8, 0, 0), 24, 8, 64 + 1, 2, 31) == "Net[tun0:10.8.0.x/24:VPN/:id=2]");
+    Require(NetworkText(" lo", V4(127, 0, 0, 0), -1, 16, 8, 0, 47) == "Net[:127.0.0.x/-1:Loopback:id=0]");
+    const std::string name(40, 'x');
+    Require(NetworkText(name + " modem", V4(10, 1, 2, 0), 16, 512, 0, 9, 105) == "Net[" + name + ":10.1.2.x/16:Cellular5G:id=9]");
+    Require(NetworkText("wwan", V4(1, 2, 3, 4), 32, 4, 0, 5, 47) == "Net[wwan:1.2.3.x/32:Cellular:id=5]");
+    Require(NetworkText("wwan", V4(1, 2, 3, 4), 32, 64, 0, 5, 47) == "Net[wwan:1.2.3.x/32:Cellular2G:id=5]");
+    Require(NetworkText("wwan", V4(1, 2, 3, 4), 32, 128, 0, 5, 47) == "Net[wwan:1.2.3.x/32:Cellular3G:id=5]");
+    Require(NetworkText("wwan", V4(1, 2, 3, 4), 32, 256, 0, 5, 47) == "Net[wwan:1.2.3.x/32:Cellular4G:id=5]");
+    Require(NetworkText("wlan", V4(1, 2, 3, 4), 32, 0, 0, 5, 47) == "Net[wlan:1.2.3.x/32:Unknown:id=5]");
+
+    GuardedPages pages;
+    WebRtcGuestString result = Blank();
+    RequireFault([&] { _ZNK3rtc7Network8ToStringB8__sce_v2Ev_nid_postfix(&result, reinterpret_cast<WebRtcNetwork*>(pages.Guard())); });
+    RequireFault([&] { _ZNK3rtc7Network8ToStringB8__sce_v2Ev_nid_postfix(&result, nullptr); });
+    WebRtcNetwork network = MakeNetwork("eth0", V4(1, 2, 3, 4), 8, 1, 0, 1);
+    RequireFault([&] { _ZNK3rtc7Network8ToStringB8__sce_v2Ev_nid_postfix(reinterpret_cast<WebRtcGuestString*>(pages.ReadOnly()), &network); });
+    WebRtcNetwork unreadable = network;
+    unreadable.description.size = 20;
+    unreadable.description.capacity = 31;
+    unreadable.description.pointer = reinterpret_cast<char*>(pages.Guard());
+    RequireFault([&] { _ZNK3rtc7Network8ToStringB8__sce_v2Ev_nid_postfix(&result, &unreadable); });
+    auto* tail = reinterpret_cast<WebRtcNetwork*>(pages.Guard() - offsetof(WebRtcNetwork, id));
+    pages.WriteReadOnly(pages.pageSize - offsetof(WebRtcNetwork, id), &network, offsetof(WebRtcNetwork, id));
+    RequireFault([&] { _ZNK3rtc7Network8ToStringB8__sce_v2Ev_nid_postfix(&result, tail); });
+    Release(network.description);
+}
+
 std::string FullName(std::string_view name, std::size_t capacity, std::source_location location = std::source_location::current()) {
     WebRtcGuestString result = Blank();
     Require(_ZN6webrtc11field_trial12FindFullNameENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEE_nid_postfix(&result, name.data(), name.size()) == &result, location);
@@ -433,6 +489,104 @@ void Unreachable() {
 
 }
 
+WebRtcCandidate MakeCandidate() {
+    WebRtcCandidate candidate;
+    std::memset(&candidate, 0x6B, sizeof(candidate));
+    SetString(candidate.id, "abcdefgh");
+    candidate.component = 1;
+    SetString(candidate.protocol, "udp");
+    SetString(candidate.relayProtocol, "");
+    candidate.address = Socket("", V4(192, 168, 1, 23), 54321, false);
+    candidate.priority = 4294967295u;
+    SetString(candidate.username, "ufrag");
+    SetString(candidate.password, "a-password-longer-than-fifteen");
+    candidate.type = 1;
+    SetString(candidate.networkName, "eth0");
+    candidate.networkType = 1;
+    candidate.underlyingTypeForVpn = 0;
+    candidate.generation = 4000000000u;
+    SetString(candidate.foundation, "1234");
+    candidate.relatedAddress = Socket("", V6({0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7}), 9, false);
+    SetString(candidate.tcptype, "");
+    SetString(candidate.transportName, "audio");
+    candidate.networkId = 65535;
+    candidate.networkCost = 900;
+    SetString(candidate.url, "");
+    return candidate;
+}
+
+std::string CandidateText(const WebRtcCandidate& candidate, bool sensitive, std::size_t capacity, std::source_location location = std::source_location::current()) {
+    WebRtcGuestString result = Blank();
+    Require(_ZNK7cricket9Candidate16ToStringInternalB8__sce_v2Eb_nid_postfix(&result, &candidate, sensitive) == &result, location);
+    std::string text(WebRtcGuestStringData(result), result.size);
+    Require(result.reserved == 0, location);
+    Require(result.capacity == capacity, location);
+    Require(WebRtcGuestStringData(result)[text.size()] == '\0', location);
+    Release(result);
+    return text;
+}
+
+void TestCandidateToStringInternal() {
+    WebRtcCandidate candidate = MakeCandidate();
+    Require(CandidateText(candidate, false, 157) ==
+        "Cand[audio:1234:1:udp:4294967295:192.168.1.23:54321:srflx:[2001:db8::7]:9:ufrag:a-password-longer-than-fifteen:65535:900:4000000000]");
+    Require(CandidateText(candidate, true, 157) ==
+        "Cand[audio:1234:1:udp:4294967295:192.168.1.x:54321:srflx:[2001:db8:0:x:x:x:x:x]:9:ufrag:a-password-longer-than-fifteen:65535:900:4000000000]");
+
+    WebRtcCandidate named = candidate;
+    SetString(named.transportName, "");
+    SetString(named.foundation, "");
+    named.component = 2;
+    SetString(named.protocol, "tcp");
+    named.priority = 0;
+    named.address = Socket("host.local", V4(1, 2, 3, 4), 3478, false);
+    named.type = 3;
+    named.relatedAddress = named.address;
+    SetString(named.username, "");
+    SetString(named.password, "");
+    named.networkId = 0;
+    named.networkCost = 0;
+    named.generation = 0;
+    Require(CandidateText(named, true, 70) == "Cand[::2:tcp:0:host.local:3478:relay:host.local:3478:::0:0:0]");
+    named.type = 0;
+    named.relatedAddress = Socket("", Address(0, {}), 0, false);
+    Require(CandidateText(named, false, 47) == "Cand[::2:tcp:0:host.local:3478:host::0:::0:0:0]");
+    named.type = 2;
+    named.address = Socket("1.2.3.4", V4(1, 2, 3, 4), 1, true);
+    Require(CandidateText(named, true, 47) == "Cand[::2:tcp:0:1.2.3.x:1:prflx::0:::0:0:0]");
+    Require(CandidateText(named, false, 47) == "Cand[::2:tcp:0:1.2.3.4:1:prflx::0:::0:0:0]");
+
+    WebRtcGuestString result = Blank();
+    WebRtcCandidate badType = named;
+    badType.type = 4;
+    try {
+        _ZNK7cricket9Candidate16ToStringInternalB8__sce_v2Eb_nid_postfix(&result, &badType, false);
+        Require(false);
+    } catch (const std::invalid_argument&) {
+    }
+    WebRtcCandidate malformed = named;
+    malformed.username.size = 16;
+    try {
+        _ZNK7cricket9Candidate16ToStringInternalB8__sce_v2Eb_nid_postfix(&result, &malformed, false);
+        Require(false);
+    } catch (const std::invalid_argument&) {
+    }
+
+    GuardedPages pages;
+    WebRtcCandidate unreadable = named;
+    unreadable.password.size = 20;
+    unreadable.password.capacity = 31;
+    unreadable.password.pointer = reinterpret_cast<char*>(pages.Guard());
+    RequireFault([&] { _ZNK7cricket9Candidate16ToStringInternalB8__sce_v2Eb_nid_postfix(&result, &unreadable, false); });
+    RequireFault([&] { _ZNK7cricket9Candidate16ToStringInternalB8__sce_v2Eb_nid_postfix(&result, nullptr, false); });
+    RequireFault([&] { _ZNK7cricket9Candidate16ToStringInternalB8__sce_v2Eb_nid_postfix(&result, reinterpret_cast<WebRtcCandidate*>(pages.Guard()), true); });
+    RequireFault([&] { _ZNK7cricket9Candidate16ToStringInternalB8__sce_v2Eb_nid_postfix(reinterpret_cast<WebRtcGuestString*>(pages.ReadOnly()), &named, false); });
+    auto* tail = reinterpret_cast<WebRtcCandidate*>(pages.Guard() - offsetof(WebRtcCandidate, networkId));
+    pages.WriteReadOnly(pages.pageSize - offsetof(WebRtcCandidate, networkId), &named, offsetof(WebRtcCandidate, networkId));
+    RequireFault([&] { _ZNK7cricket9Candidate16ToStringInternalB8__sce_v2Eb_nid_postfix(&result, tail, false); });
+    Release(candidate.password);
+}
+
 int main(int argc, char** argv) {
     const std::array<void*, 10> api {
         reinterpret_cast<void*>(&TestAllocate), reinterpret_cast<void*>(&TestFree),
@@ -452,8 +606,10 @@ int main(int argc, char** argv) {
     TestIpAddressToString();
     TestSocketAddressToSensitiveString();
     TestMakeNetworkKey();
+    TestNetworkToString();
     TestFindFullName();
     TestH264ProfileLevelIdToString();
+    TestCandidateToStringInternal();
     Require(*__error_nid_postfix() == savedErrno);
     Require(allocations > 0 && allocations == frees);
     return 0;

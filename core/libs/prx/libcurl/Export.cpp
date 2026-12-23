@@ -92,6 +92,59 @@ private:
     std::size_t consumed = 0;
 };
 
+enum class GuestCurlCopy { Ok, Unreadable, NoMemory };
+
+GuestCurlCopy CopyGuestCurlInput(const char* string, int length, std::string& copied) {
+    try {
+        copied.clear();
+        constexpr std::uintptr_t pageSize = 4096;
+        auto address = reinterpret_cast<std::uintptr_t>(string);
+        if (length > 0) {
+            std::size_t remaining = static_cast<std::size_t>(length);
+            while (remaining > 0) {
+                char piece[256];
+                const std::size_t count = (std::min)(remaining, (std::min)(sizeof(piece), static_cast<std::size_t>(pageSize - address % pageSize)));
+                if (!GuestCopyIn_nid_no_patch(piece, reinterpret_cast<const void*>(address), count)) return GuestCurlCopy::Unreadable;
+                copied.append(piece, count);
+                remaining -= count;
+                if (remaining > 0 && address > std::numeric_limits<std::uintptr_t>::max() - count) return GuestCurlCopy::Unreadable;
+                address += count;
+            }
+            return GuestCurlCopy::Ok;
+        }
+        for (;;) {
+            char piece[256];
+            const std::size_t count = (std::min)(sizeof(piece), static_cast<std::size_t>(pageSize - address % pageSize));
+            if (!GuestCopyIn_nid_no_patch(piece, reinterpret_cast<const void*>(address), count)) return GuestCurlCopy::Unreadable;
+            if (const char* end = static_cast<const char*>(std::memchr(piece, 0, count))) {
+                copied.append(piece, static_cast<std::size_t>(end - piece));
+                return GuestCurlCopy::Ok;
+            }
+            copied.append(piece, count);
+            if (address > std::numeric_limits<std::uintptr_t>::max() - count) return GuestCurlCopy::Unreadable;
+            address += count;
+        }
+    } catch (const std::bad_alloc&) {
+        copied.clear();
+        return GuestCurlCopy::NoMemory;
+    }
+}
+
+struct CurlDecodedGuard {
+    char* pointer;
+    explicit CurlDecodedGuard(char* value) : pointer(value) {}
+    ~CurlDecodedGuard() {
+        if (pointer) ::host_curl_free(pointer);
+    }
+    CurlDecodedGuard(const CurlDecodedGuard&) = delete;
+    CurlDecodedGuard& operator=(const CurlDecodedGuard&) = delete;
+    char* Release() {
+        char* const value = pointer;
+        pointer = nullptr;
+        return value;
+    }
+};
+
 extern "C" {
 extern curl_malloc_callback Curl_cmalloc;
 extern curl_free_callback Curl_cfree;
@@ -119,15 +172,17 @@ bool IsParseTimeStringOption(CURLformoption option) {
            option == CURLFORM_FILENAME || option == CURLFORM_BUFFER;
 }
 
-bool GuestStringReadable(const char* text) {
+bool GuestStringReadable(const char* text, std::size_t limit = std::numeric_limits<std::size_t>::max()) {
     constexpr std::uintptr_t Page = 4096;
     auto address = reinterpret_cast<std::uintptr_t>(text);
-    for (;;) {
-        const std::size_t span = Page - address % Page;
+    for (std::size_t remaining = limit; remaining > 0;) {
+        const std::size_t span = std::min(remaining, static_cast<std::size_t>(Page - address % Page));
         if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(address), span)) return false;
         if (std::memchr(reinterpret_cast<const void*>(address), 0, span)) return true;
         address += span;
+        remaining -= span;
     }
+    return true;
 }
 
 bool IsFormPointerOption(CURLformoption option) {
@@ -148,6 +203,177 @@ bool IsFormPointerOption(CURLformoption option) {
     default:
         return false;
     }
+}
+
+struct FormNodeValidation {
+    bool hasName = false;
+    bool hasValue = false;
+    bool hasContentType = false;
+    bool hasBuffer = false;
+    bool hasUserp = false;
+    bool hasContentHeader = false;
+    bool hasShowFilename = false;
+    bool isFilename = false;
+    bool isReadFile = false;
+    bool isPtrContents = false;
+    bool isPtrBuffer = false;
+    bool isCallback = false;
+    const char* name = nullptr;
+    std::size_t nameIndex = 0;
+    std::int64_t nameLength = 0;
+    std::vector<std::size_t> nameLengthIndices;
+    const char* copyContents = nullptr;
+    std::size_t copyContentsIndex = 0;
+    std::int64_t contentsLength = 0;
+    std::vector<std::size_t> contentsLengthIndices;
+    std::int64_t bufferLength = 0;
+};
+
+bool CollectFormNodes(const std::vector<curl_forms>& options, std::vector<FormNodeValidation>& nodes) {
+    nodes.clear();
+    nodes.emplace_back();
+    for (std::size_t index = 0; index < options.size(); ++index) {
+        auto& node = nodes.back();
+        const auto option = options[index].option;
+        const char* const value = options[index].value;
+        switch (option) {
+        case CURLFORM_PTRNAME:
+            if (node.hasName || !value) return false;
+            node.hasName = true;
+            node.name = value;
+            node.nameIndex = index;
+            break;
+        case CURLFORM_COPYNAME:
+            if (node.hasName || !value) return false;
+            node.hasName = true;
+            node.name = value;
+            node.nameIndex = index;
+            break;
+        case CURLFORM_NAMELENGTH:
+            if (node.nameLength != 0) return false;
+            node.nameLength = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(value));
+            node.nameLengthIndices.push_back(index);
+            break;
+        case CURLFORM_PTRCONTENTS:
+            node.isPtrContents = true;
+            if (node.hasValue || !value) return false;
+            node.hasValue = true;
+            break;
+        case CURLFORM_COPYCONTENTS:
+            if (node.hasValue || !value) return false;
+            node.hasValue = true;
+            node.copyContents = value;
+            node.copyContentsIndex = index;
+            break;
+        case CURLFORM_CONTENTSLENGTH:
+        case CURLFORM_CONTENTLEN:
+            node.contentsLength = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(value));
+            node.contentsLengthIndices.push_back(index);
+            break;
+        case CURLFORM_FILECONTENT:
+            if (node.isPtrContents || node.isReadFile || !value) return false;
+            node.hasValue = true;
+            node.isReadFile = true;
+            break;
+        case CURLFORM_FILE:
+            if (node.hasValue) {
+                if (!node.isFilename || !value) return false;
+                nodes.emplace_back();
+                nodes.back().hasValue = true;
+                nodes.back().isFilename = true;
+            } else {
+                if (!value) return false;
+                node.hasValue = true;
+                node.isFilename = true;
+            }
+            break;
+        case CURLFORM_BUFFERPTR:
+            node.isPtrBuffer = true;
+            if (node.hasBuffer || !value) return false;
+            node.hasBuffer = true;
+            node.hasValue = true;
+            break;
+        case CURLFORM_BUFFERLENGTH:
+            if (node.bufferLength != 0) return false;
+            node.bufferLength = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(value));
+            break;
+        case CURLFORM_STREAM:
+            node.isCallback = true;
+            if (node.hasUserp || !value) return false;
+            node.hasUserp = true;
+            node.hasValue = true;
+            break;
+        case CURLFORM_CONTENTTYPE:
+            if (node.hasContentType) {
+                if (!node.isFilename || !value) return false;
+                nodes.emplace_back();
+                nodes.back().hasContentType = true;
+                nodes.back().isFilename = true;
+            } else {
+                if (!value) return false;
+                node.hasContentType = true;
+            }
+            break;
+        case CURLFORM_CONTENTHEADER:
+            if (node.hasContentHeader) return false;
+            node.hasContentHeader = true;
+            break;
+        case CURLFORM_FILENAME:
+        case CURLFORM_BUFFER:
+            if (node.hasShowFilename) return false;
+            node.hasShowFilename = true;
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+bool FormNameReadable(const char* text, std::int64_t length) {
+    return length != 0
+        ? GuestStringReadable(text, static_cast<std::size_t>(length))
+        : GuestStringReadable(text);
+}
+
+bool FormPointerReadable(const char* text, std::int64_t length) {
+    return length != 0
+        ? (length > 0 && GuestReadable_nid_no_patch(text, static_cast<std::size_t>(length)))
+        : GuestStringReadable(text);
+}
+
+CURLFORMcode ProbeFormOptions(const std::vector<curl_forms>& options, std::size_t count,
+    const std::vector<bool>& keepOptions = {}) {
+    static char placeholder[] = "x";
+    static char copyPlaceholder[] = "x";
+    static curl_slist placeholderList{placeholder, nullptr};
+    std::vector<curl_forms> checked(options.begin(), options.begin() + static_cast<std::ptrdiff_t>(count));
+    for (std::size_t index = 0; index < count; ++index) {
+        if (index < keepOptions.size() && keepOptions[index]) continue;
+        curl_forms& entry = checked[index];
+        if (IsFormLengthOption(entry.option) || entry.option == CURLFORM_CONTENTLEN)
+            entry.value = entry.value ? reinterpret_cast<const char*>(std::uintptr_t{1}) : nullptr;
+        else if (entry.value && IsFormPointerOption(entry.option)) {
+            if (entry.option == CURLFORM_CONTENTHEADER)
+                entry.value = reinterpret_cast<const char*>(&placeholderList);
+            else if (entry.option == CURLFORM_COPYCONTENTS)
+                entry.value = copyPlaceholder;
+            else
+                entry.value = placeholder;
+        }
+    }
+    checked.push_back({CURLFORM_END, nullptr});
+    curl_httppost* head = nullptr;
+    curl_httppost* tail = nullptr;
+    const auto result = ::curl_formadd(&head, &tail, CURLFORM_ARRAY, checked.data(), CURLFORM_END);
+    if (head) {
+        for (curl_httppost* sub = head->more; sub; sub = sub->more) {
+            sub->flags |= CURL_HTTPPOST_PTRNAME;
+            if (sub->contents == copyPlaceholder) sub->flags |= CURL_HTTPPOST_PTRCONTENTS;
+        }
+        ::curl_formfree(head);
+    }
+    return result;
 }
 
 void FreeGuestFormNodes(guest_curl_httppost* form) {
@@ -253,6 +479,54 @@ namespace {
 long HostLong(int64_t value) {
     if (value < LONG_MIN || value > LONG_MAX) throw std::out_of_range("libcurl guest long");
     return static_cast<long>(value);
+}
+
+long SaturatedLong(int64_t value) {
+    return static_cast<long>(std::clamp<int64_t>(value, LONG_MIN, LONG_MAX));
+}
+
+long MaskLong(int64_t value) {
+    constexpr long unassignedBit = 1L << 30;
+    const auto mask = static_cast<long>((value & LONG_MAX) | (value < 0 ? LONG_MIN : 0));
+    return mask == 0 && value != 0 ? unassignedBit : mask;
+}
+
+long AuthLong(int64_t value) {
+    const auto mask = static_cast<std::uint32_t>(value);
+    return static_cast<long>(mask == 0 && value != 0 ? CURLAUTH_ONLY : mask);
+}
+
+CURLcode SetEasyLong(CURL* handle, CURLoption option, int64_t value) {
+    if (std::in_range<long>(value)) return ::curl_easy_setopt(handle, option, static_cast<long>(value));
+    const auto large = static_cast<curl_off_t>(value);
+    switch (option) {
+    case CURLOPT_INFILESIZE: return ::curl_easy_setopt(handle, CURLOPT_INFILESIZE_LARGE, large);
+    case CURLOPT_MAXFILESIZE: return ::curl_easy_setopt(handle, CURLOPT_MAXFILESIZE_LARGE, large);
+    case CURLOPT_POSTFIELDSIZE: return ::curl_easy_setopt(handle, CURLOPT_POSTFIELDSIZE_LARGE, large);
+    case CURLOPT_RESUME_FROM: return ::curl_easy_setopt(handle, CURLOPT_RESUME_FROM_LARGE, large);
+    case CURLOPT_TIMEVALUE: return ::curl_easy_setopt(handle, CURLOPT_TIMEVALUE_LARGE, large);
+    case CURLOPT_ADDRESS_SCOPE:
+        if (!std::in_range<std::uint32_t>(value)) return CURLE_BAD_FUNCTION_ARGUMENT;
+        [[fallthrough]];
+    case CURLOPT_PROTOCOLS:
+    case CURLOPT_REDIR_PROTOCOLS:
+    case CURLOPT_SSLVERSION:
+    case CURLOPT_PROXY_SSLVERSION: return ::curl_easy_setopt(handle, option, static_cast<long>(value));
+    case CURLOPT_HTTPAUTH:
+    case CURLOPT_PROXYAUTH: return ::curl_easy_setopt(handle, option, AuthLong(value));
+    case CURLOPT_ALTSVC_CTRL:
+    case CURLOPT_GSSAPI_DELEGATION:
+    case CURLOPT_HEADEROPT:
+    case CURLOPT_HSTS_CTRL:
+    case CURLOPT_MIME_OPTIONS:
+    case CURLOPT_POSTREDIR:
+    case CURLOPT_SSL_OPTIONS:
+    case CURLOPT_PROXY_SSL_OPTIONS:
+    case CURLOPT_SSL_VERIFYHOST:
+    case CURLOPT_DOH_SSL_VERIFYHOST:
+    case CURLOPT_PROXY_SSL_VERIFYHOST: return ::curl_easy_setopt(handle, option, MaskLong(value));
+    default: return ::curl_easy_setopt(handle, option, SaturatedLong(value));
+    }
 }
 
 struct HostForm {
@@ -1164,7 +1438,17 @@ extern "C" {
 char* CurlGuestGetenv_nid_no_patch(const char* variable) {
     thread_local std::string value;
     try {
-        return CopyGuestEnvironment_nid_no_patch(variable, value) ? value.data() : nullptr;
+        if (!CopyGuestEnvironment_nid_no_patch(variable, value)) return nullptr;
+        if (std::strcmp(variable, "HOME") == 0 && !value.empty()) {
+            std::filesystem::path host;
+            bool resolved = false;
+            try {
+                resolved = ResolvePathError_nid_no_patch(value.c_str(), host) == 0;
+            } catch (const std::runtime_error&) {
+            }
+            if (resolved) value = host.string();
+        }
+        return value.data();
     } catch (const std::bad_alloc&) {
         return nullptr;
     }
@@ -1263,34 +1547,55 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
         faultingOption = index;
         break;
     }
-    options.push_back({CURLFORM_END, nullptr});
-    if (unreadableArray || faultingOption + 1 < options.size()) {
-        static char placeholder[] = "x";
-        static curl_slist placeholderList{placeholder, nullptr};
-        std::vector<curl_forms> checked(options.begin(), options.begin() + static_cast<std::ptrdiff_t>(std::min(faultingOption + 1, options.size() - 1)));
-        checked.push_back({CURLFORM_END, nullptr});
-        for (curl_forms& entry : checked) {
-            if (IsFormLengthOption(entry.option) || entry.option == CURLFORM_CONTENTLEN)
-                entry.value = entry.value ? reinterpret_cast<const char*>(std::uintptr_t{1}) : nullptr;
-            else if (entry.value && IsFormPointerOption(entry.option))
-                entry.value = entry.option == CURLFORM_CONTENTHEADER ? reinterpret_cast<const char*>(&placeholderList) : placeholder;
-        }
-        curl_httppost* head = nullptr;
-        curl_httppost* tail = nullptr;
-        const auto earlier = ::curl_formadd(&head, &tail, CURLFORM_ARRAY, checked.data(), CURLFORM_END);
-        ::curl_formfree(head);
+    if (unreadableArray || faultingOption < options.size()) {
+        const auto earlier = ProbeFormOptions(options, std::min(faultingOption + 1, options.size()));
         if (earlier == CURL_FORMADD_OPTION_TWICE || earlier == CURL_FORMADD_NULL || earlier == CURL_FORMADD_UNKNOWN_OPTION || earlier == CURL_FORMADD_ILLEGAL_ARRAY)
             return earlier;
         GuestFault_nid_no_patch(__func__);
     }
+    if (nullArray) {
+        const auto earlier = ProbeFormOptions(options, options.size());
+        if (earlier == CURL_FORMADD_OPTION_TWICE || earlier == CURL_FORMADD_NULL || earlier == CURL_FORMADD_UNKNOWN_OPTION || earlier == CURL_FORMADD_ILLEGAL_ARRAY)
+            return earlier;
+        return CURL_FORMADD_NULL;
+    }
+    std::vector<FormNodeValidation> nodes;
+    if (CollectFormNodes(options, nodes)) {
+        std::vector<bool> keepOptions(options.size(), false);
+        bool readable = true;
+        for (const FormNodeValidation& node : nodes) {
+            if (node.name) {
+                if (!FormNameReadable(node.name, node.nameLength)) {
+                    readable = false;
+                    break;
+                }
+                keepOptions[node.nameIndex] = true;
+                for (const std::size_t lengthIndex : node.nameLengthIndices)
+                    keepOptions[lengthIndex] = true;
+            }
+            const bool copyContentsActive = node.copyContents &&
+                !node.isFilename && !node.isReadFile && !node.isPtrContents && !node.isPtrBuffer && !node.isCallback;
+            if (copyContentsActive) {
+                if (!FormPointerReadable(node.copyContents, node.contentsLength)) {
+                    readable = false;
+                    break;
+                }
+                keepOptions[node.copyContentsIndex] = true;
+                for (const std::size_t lengthIndex : node.contentsLengthIndices)
+                    keepOptions[lengthIndex] = true;
+            }
+        }
+        if (!readable) {
+            const auto earlier = ProbeFormOptions(options, options.size(), keepOptions);
+            if (earlier != CURL_FORMADD_OK) return earlier;
+            GuestFault_nid_no_patch(__func__);
+        }
+    }
+    options.push_back({CURLFORM_END, nullptr});
 
     curl_httppost* hostHead = nullptr;
     curl_httppost* hostTail = nullptr;
     auto result = ::curl_formadd(&hostHead, &hostTail, CURLFORM_ARRAY, options.data(), CURLFORM_END);
-    if (nullArray) {
-        ::curl_formfree(hostHead);
-        return result == CURL_FORMADD_OK ? CURL_FORMADD_NULL : result;
-    }
     if (!hostHead) return result;
     guest_curl_httppost* last = nullptr;
     if (!last_post || !GuestCopyIn_nid_no_patch(&last, last_post, sizeof(last))) {
@@ -1308,7 +1613,9 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
         return CURL_FORMADD_MEMORY;
     }
     FreeHostFormNodes(hostHead);
-    if (!GuestCopyOut_nid_no_patch(link, &guest, sizeof(guest)) || !GuestCopyOut_nid_no_patch(last_post, &guest, sizeof(guest)))
+    auto* guestTail = guest;
+    while (guestTail->next) guestTail = guestTail->next;
+    if (!GuestCopyOut_nid_no_patch(link, &guest, sizeof(guest)) || !GuestCopyOut_nid_no_patch(last_post, &guestTail, sizeof(guestTail)))
         GuestFault_nid_no_patch(__func__);
     return result;
 }
@@ -1528,7 +1835,7 @@ std::int32_t APS5_VABI curl_easy_setopt_nid_postfix(CURL* handle, std::int32_t g
     case 0: {
         auto value = CURL_ARG(int64_t);
         CURL_ARGS_END();
-        return ::curl_easy_setopt(handle, option, HostLong(value));
+        return SetEasyLong(handle, option, value);
     }
     case 3: result = ::curl_easy_setopt(handle, option, CURL_ARG(curl_off_t)); break;
     case 1:
@@ -1588,6 +1895,7 @@ std::int32_t APS5_VABI curl_global_init_nid_postfix(long long flags) {
 }
 
 CURL* APS5_VABI curl_easy_duphandle_nid_postfix(CURL* handle) {
+    if (!handle) return nullptr;
     auto source = FindEasy(handle);
     if (!source) throw std::invalid_argument("curl_easy_duphandle: unknown easy handle");
     auto* easy = ::curl_easy_duphandle(handle);
@@ -1597,15 +1905,16 @@ CURL* APS5_VABI curl_easy_duphandle_nid_postfix(CURL* handle) {
     std::uint64_t epoch = 0;
     try {
         context = std::make_shared<EasyContext>(*source);
+        CopyEasyMime(handle, easy);
         std::lock_guard lock(contextMutex);
         easies.insert_or_assign(easy, context);
         epoch = easyEpoch.load(std::memory_order_relaxed);
     } catch (const std::bad_alloc&) {
+        ForgetEasyMime(easy);
         ::curl_easy_cleanup(easy);
         return nullptr;
     }
     CacheEasy(easy, context.get(), epoch);
-    CopyEasyMime(handle, easy);
     RebindEasy(easy, context.get());
     return easy;
 }
@@ -1830,7 +2139,7 @@ std::int32_t APS5_VABI curl_multi_setopt_nid_postfix(CURLM* multi_handle, std::i
     } else if (static_cast<int>(option) / 10000 == 0) {
         auto value = CURL_ARG(int64_t);
         CURL_ARGS_END();
-        return ::curl_multi_setopt(multi_handle, option, HostLong(value));
+        return ::curl_multi_setopt(multi_handle, option, option == CURLMOPT_PIPELINING ? MaskLong(value) : SaturatedLong(value));
     } else if (static_cast<int>(option) / 10000 == 3) {
         result = ::curl_multi_setopt(multi_handle, option, CURL_ARG(curl_off_t));
     } else if (static_cast<int>(option) / 10000 == 1) {
@@ -1998,7 +2307,11 @@ char* APS5_VABI curl_escape(const char* string, int length) {
 char* APS5_VABI curl_easy_escape(void* handle, const char* string, int length) {
     if (length < 0) return nullptr;
     if (!string) throw std::runtime_error(__func__);
-    return ::host_curl_easy_escape(static_cast<CURL*>(handle), string, length);
+    std::string copied;
+    const auto status = CopyGuestCurlInput(string, length, copied);
+    if (status == GuestCurlCopy::Unreadable) GuestFault_nid_no_patch(__func__);
+    if (status == GuestCurlCopy::NoMemory) return nullptr;
+    return ::host_curl_easy_escape(static_cast<CURL*>(handle), copied.c_str(), length);
 }
 
 void APS5_VABI curl_free(void* pointer) {
@@ -2054,7 +2367,17 @@ void APS5_VABI curl_slist_free_all(CurlSlist* list) {
 char* APS5_VABI curl_easy_unescape(void* handle, const char* string, int length, int* outputLength) {
     if (length < 0) return nullptr;
     if (!string) throw std::runtime_error(__func__);
-    return ::host_curl_easy_unescape(static_cast<CURL*>(handle), string, length, outputLength);
+    if (outputLength && !GuestWritable_nid_no_patch(outputLength, sizeof(*outputLength))) GuestFault_nid_no_patch(__func__);
+    std::string copied;
+    const auto status = CopyGuestCurlInput(string, length, copied);
+    if (status == GuestCurlCopy::Unreadable) GuestFault_nid_no_patch(__func__);
+    if (status == GuestCurlCopy::NoMemory) return nullptr;
+    int hostLength = 0;
+    CurlDecodedGuard decoded(::host_curl_easy_unescape(static_cast<CURL*>(handle), copied.c_str(), length, outputLength ? &hostLength : nullptr));
+    if (decoded.pointer && outputLength && !GuestCopyOut_nid_no_patch(outputLength, &hostLength, sizeof(hostLength))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    return decoded.Release();
 }
 
 }

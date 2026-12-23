@@ -1,10 +1,14 @@
 """Compare saved import tracker rows with the local HEAD and optional gh pr list JSON."""
 
 import argparse
+import errno
 import gzip
+import io
 import json
+import os
 import re
 import subprocess
+import sys
 import zlib
 from collections import Counter
 from pathlib import Path
@@ -26,7 +30,9 @@ def read_input(path):
 def tracker_rows(text):
     rows = {}
     for line, raw in enumerate(text.splitlines(), 1):
-        cells = [cell.strip() for cell in raw.strip().strip("|").split("|")]
+        cells = [cell.strip() for cell in raw.strip().removeprefix("|").removesuffix("|").split("|")]
+        if len(cells) >= 3 and not cells[0] and cells[2] in ("Function", "Data"):
+            raise ValueError(f"invalid import row at line {line}")
         if len(cells) < 2 or cells[1] not in ("Function", "Data"):
             continue
         name = cells[0].removeprefix("`").removesuffix("`")
@@ -103,6 +109,32 @@ def markdown(report):
         yield f"| `{row['symbol']}` | {row['line']} | {row['source']} | {', '.join(links) or 'unlinked'} |"
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tracker", type=Path, help="Markdown table with symbol, Function/Data and PR links")
@@ -117,7 +149,7 @@ def main():
         pulls = pull_snapshot(json.loads(read_input(args.prs), object_pairs_hook=unique_json_object)) if args.prs else {}
         revision = pr_overlap.git("rev-parse", "HEAD").strip()
         result = import_retest(rows, pulls, revision, args.observed)
-        print(json.dumps(result, indent=2) if args.json else "\n".join(markdown(result)))
+        write_stdout((json.dumps(result, indent=2) if args.json else "\n".join(markdown(result))) + "\n")
     except (OSError, zlib.error, EOFError, ValueError, RecursionError, RuntimeError, subprocess.SubprocessError) as error:
         parser.error(str(error))
 
