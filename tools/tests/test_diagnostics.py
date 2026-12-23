@@ -201,13 +201,21 @@ class DiagnosticsTests(unittest.TestCase):
     def test_sanitize_keeps_guest_names_and_masks_private_text(self):
         for value in ("sceUserServiceInitialize", "sceNpAuthGetIdTokenV3", "_sceKernelAddUserEvent", "libSceUserService",
                       "libSceUserService.guest.prx", "libSceHttp2.sprx", "libSceHttp2!sceHttp2SetCookieBox",
-                      "?!sceUserServiceGetEvent", "Called libSceHttp2 sceHttp2SetCookieBox, which is not implemented.",
-                      "missing/?!sceUserServiceGetEvent", "loss/Dropped events"):
+                      "?!sceUserServiceGetEvent", "Called libSceHttp2 sceHttp2SetCookieBox, which is not implemented."):
             self.assertEqual(engine.sanitize([value]), [value])
         for value in ("user_name", "libby_user_token", "libsecret_token.prx", "Zsecret_token", "sce_user_token",
-                      "sceUserServiceInitialize password=private", "missing//home/private/file", "stop/password=private",
-                      "audio//Users/private", "stop/C:\\Users\\private"):
-            self.assertRegex(engine.sanitize(value), r"^(?:(?:missing|stop|audio)/)?\[redacted\]$")
+                      "sceUserServiceInitialize password=private"):
+            self.assertEqual(engine.sanitize(value), "[redacted]")
+        self.assertEqual(engine.sanitize({"additional": {"file": "audio/alice.wav"}}), {"additional": {"file": "audio[redacted]"}})
+
+    def test_sanitize_splits_the_category_of_comparison_findings_only_once(self):
+        def compared(finding):
+            return engine.sanitize({"comparability": "unverified", "new": [finding], "no_longer_observed": []})["new"][0]
+        for value in ("missing/?!sceUserServiceGetEvent", "loss/Dropped events"):
+            self.assertEqual(compared(value), value)
+        for value in ("missing//home/private/file", "stop/password=private", "audio//Users/private", "stop/C:\\Users\\private"):
+            self.assertRegex(compared(value), r"^(?:missing|stop|audio)/\[redacted\]$")
+        self.assertEqual(compared("stop/" * 5000 + "crash"), "stop/stop[redacted]")
 
     def test_timeline_thread_filter_preserves_capture_window(self):
         events = [

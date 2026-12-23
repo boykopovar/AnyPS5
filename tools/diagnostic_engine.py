@@ -506,21 +506,30 @@ PUBLIC = re.compile(
     r"|(?:core|relinker|tools)/(?:[\w-]+/)*[\w-]+\.(?:cpp|hpp|c|h|py)(?::[0-9]+)?", re.ASCII)
 
 
+def sanitize_finding(value):
+    category, separator, subject = value.partition("/")
+    if separator and category in ("stop", "missing", "loss", "budget", "audio"):
+        return category + separator + sanitize(subject)
+    return sanitize(value)
+
+
 def sanitize(value):
     if isinstance(value, dict):
         result = {}
+        finding_lists = ("new", "no_longer_observed") if "comparability" in value else ()
         for key, child in value.items():
             sensitive = SENSITIVE.search(key) or key == "id" and len(str(child)) == 32
             label = key if re.fullmatch(r"[a-zA-Z_]+", key) else sanitize(key)
             if label in result:
                 label = "redacted-" + identifier(key)
-            result[label] = "[redacted]" if sensitive else sanitize(child)
+            if key in finding_lists:
+                result[label] = [sanitize_finding(entry) for entry in child]
+            else:
+                result[label] = "[redacted]" if sensitive else sanitize(child)
         return result
     if isinstance(value, list):
         return [sanitize(v) for v in value]
     if isinstance(value, str):
-        if match := re.match(r"(?:stop|missing|loss|budget|audio)/", value):
-            return match[0] + sanitize(value[match.end():])
         if PUBLIC.fullmatch(value):
             return value
         if SENSITIVE.search(value):
