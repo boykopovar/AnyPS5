@@ -107,7 +107,11 @@ static void CompleteAsync(const std::shared_ptr<Http2AsyncState>& state, const c
     const auto index = static_cast<std::size_t>(event_type);
     if (index < 2 && state->inFlight[index] != 0) --state->inFlight[index];
     if (state->deleted || state->retired) return;
-    PublishAsync(*state, function, req_id, option, event_type, result, std::move(failure));
+    try {
+        PublishAsync(*state, function, req_id, option, event_type, result, std::move(failure));
+    } catch (...) {
+        state->changed.notify_all();
+    }
 }
 
 static void CompleteAsyncRead(const std::shared_ptr<Http2AsyncState>& state, const char* function, int req_id,
@@ -116,7 +120,11 @@ static void CompleteAsyncRead(const std::shared_ptr<Http2AsyncState>& state, con
     if (state->inFlight[1] != 0) --state->inFlight[1];
     if (state->deleted || state->retired) return;
     if (result > 0 && !Http2Guest::CopyOut(data, staged.data(), static_cast<std::size_t>(result))) result = ERROR_INVALID_VALUE;
-    PublishAsync(*state, function, req_id, option, 1, result, std::move(failure));
+    try {
+        PublishAsync(*state, function, req_id, option, 1, result, std::move(failure));
+    } catch (...) {
+        state->changed.notify_all();
+    }
 }
 
 static void RetireAsync(const std::shared_ptr<Http2AsyncState>& state) {
@@ -322,14 +330,13 @@ int APS5_VABI sceHttp2CreateTemplate(int lib_http2_ctx_id, const char* user_agen
     std::lock_guard lock(g_handlesMutex);
     const auto* parent = FindHandle(lib_http2_ctx_id, Http2Kind::Context);
     if (!parent) return ERROR_INVALID_ID;
-    if (!user_agent) NotImplemented_nid_no_patch(__func__);
     if ((is_auto_proxy_conf != 0 && is_auto_proxy_conf != 1) || http_ver < 1 || http_ver > 3) NotImplemented_nid_no_patch(__func__);
     Http2Handle handle{Http2Kind::Template, lib_http2_ctx_id, 0};
     handle.sslContext = parent->sslContext;
     handle.capacity = parent->capacity;
     handle.version = http_ver;
     handle.settings = parent->settings;
-    handle.settings.userAgent = user_agent;
+    handle.settings.userAgent = user_agent != nullptr ? user_agent : "";
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
     g_handles.emplace(id, std::move(handle));
     AttachChild(lib_http2_ctx_id, id);
@@ -416,18 +423,19 @@ int APS5_VABI sceHttp2ReadDataAsync(int req_id, void* data, size_t size, void* k
     std::shared_ptr<Http2AsyncState> state;
     const auto request = Transport(req_id, false, &state);
     if (!request) return ERROR_INVALID_ID;
-    const std::optional<Http2AsyncOption> async = kqueue_option
-        ? std::optional<Http2AsyncOption>(*static_cast<const Http2AsyncOption*>(kqueue_option)) : std::nullopt;
+    std::optional<Http2AsyncOption> async;
+    if (kqueue_option && !Http2Guest::CopyIn(&async.emplace(), kqueue_option, sizeof(Http2AsyncOption))) return ERROR_INVALID_VALUE;
     {
         std::lock_guard lock(state->mutex);
         if (state->deleted || state->retired) return ERROR_INVALID_ID;
         ++state->inFlight[1];
     }
     std::thread([request, state, async, data, size, req_id] {
-        std::vector<std::uint8_t> staged(size);
+        std::vector<std::uint8_t> staged;
         int result = 0;
         std::exception_ptr failure;
         try {
+            staged.resize(size);
             result = request->Read(size ? staged.data() : nullptr, size);
         } catch (...) {
             failure = std::current_exception();
@@ -445,8 +453,8 @@ int APS5_VABI sceHttp2SendRequest(int req_id, const void* post_data, size_t size
 int APS5_VABI sceHttp2SendRequestAsync(int req_id, const void* post_data, size_t size, Http2AsyncOption* kqueue_option, void* option) {
     (void)option;
     if (!post_data && size) return ERROR_NULL_POINTER;
-    const std::optional<Http2AsyncOption> async = kqueue_option
-        ? std::optional<Http2AsyncOption>(*kqueue_option) : std::nullopt;
+    std::optional<Http2AsyncOption> async;
+    if (kqueue_option && !Http2Guest::CopyIn(&async.emplace(), kqueue_option, sizeof(Http2AsyncOption))) return ERROR_INVALID_VALUE;
     std::shared_ptr<Http2AsyncState> state;
     if (std::getenv("APS5_NET_DISCONNECTED") != nullptr) {
         const auto request = Transport(req_id, true, &state, true);
@@ -611,14 +619,18 @@ int APS5_VABI sceHttp2WaitAsync(int req_id, Http2AsyncResult* result, uint32_t* 
     std::unique_lock lock(state->mutex);
     const auto available = [&] { return state->retired || !state->pending.empty(); };
     if (!available() && state->InFlight() == 0) return ERROR_NOT_CONNECTED;
-    if (timeout && *timeout == 0) {
+    std::uint32_t budget = 0;
+    if (timeout && !Http2Guest::CopyIn(&budget, timeout, sizeof(budget))) return ERROR_INVALID_VALUE;
+    if (timeout && budget == 0) {
         if (!available()) return ERROR_TIMEOUT;
     } else if (timeout) {
         if (!state->retired && state->pending.empty()) {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(*timeout);
+            if (!Http2Guest::Store(timeout, budget)) return ERROR_INVALID_VALUE;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(budget);
             const bool ready = state->changed.wait_until(lock, deadline, available);
             const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now());
-            *timeout = remaining.count() > 0 ? static_cast<std::uint32_t>(remaining.count()) : 0;
+            const std::uint32_t left = remaining.count() > 0 ? static_cast<std::uint32_t>(remaining.count()) : 0;
+            if (!Http2Guest::Store(timeout, left)) return ERROR_INVALID_VALUE;
             if (!ready) return ERROR_TIMEOUT;
         }
     } else {
@@ -781,7 +793,7 @@ int APS5_VABI sceHttp2AuthCacheFlush(int lib_http2_ctx_id) {
 
 int APS5_VABI sceHttp2GetAuthEnabled(int id, int* is_enable) {
     return Read(id, [&](const auto& settings) {
-        if (!is_enable) throw std::invalid_argument("sceHttp2GetAuthEnabled: null out-pointer");
+        if (!is_enable) GuestFault_nid_no_patch("sceHttp2GetAuthEnabled");
         if (!Http2Guest::Store(is_enable, settings.auth ? 1 : 0)) return ERROR_NULL_POINTER;
         return 0;
     });

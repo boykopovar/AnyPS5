@@ -285,7 +285,8 @@ void EventsShape() {
         "{\"name\":\"queue worker 0x0 folded\",\"ph\":\"C\",\"ts\":0.000,\"pid\":7,\"tid\":1,\"args\":{\"ms\":2.000}},\n"
         "{\"name\":\"Driver.Packet\",\"ph\":\"X\",\"ts\":10.000,\"pid\":7,\"tid\":1,\"dur\":30.000},\n"
         "{\"name\":\"Driver.Packet.draw\",\"ph\":\"X\",\"ts\":12.000,\"pid\":7,\"tid\":1,\"dur\":25.000},\n"
-        "{\"name\":\"present\",\"ph\":\"i\",\"ts\":0.000,\"pid\":7,\"tid\":1,\"s\":\"g\",\"args\":{\"present\":5}}\n"
+        "{\"name\":\"present\",\"ph\":\"i\",\"ts\":0.000,\"pid\":7,\"tid\":1,\"s\":\"g\",\"args\":{\"present\":5}},\n"
+        "{\"name\":\"present window end\",\"ph\":\"i\",\"ts\":16000.000,\"pid\":7,\"tid\":1,\"s\":\"g\"}\n"
         "]}\n";
     Check(json == expected, "trace events changed shape");
 }
@@ -303,12 +304,29 @@ void BatchIds() {
     thread.Add("Driver.Packet", nullptr, origin, origin + microseconds(30));
     AgcDriver::TraceBatchTag = 0;
     thread.Add("Driver.Packet", nullptr, origin + milliseconds(1), origin + milliseconds(1) + microseconds(30));
+    thread.AddBatchDetail("Recorder.Batch.open", nullptr, origin, origin, 42);
+    thread.AddBatchDetail("Recorder.Batch.wait", "unlocked", origin, origin + microseconds(1), 42);
+    thread.AddBatchDetail("Recorder.Batch.open", nullptr, origin, origin, 0);
     const auto snapshot = thread.Collect();
-    Check(snapshot.slices.size() == 2 && snapshot.slices[0].batch == 9 && snapshot.slices[1].batch == 0, "a slice did not take its thread's batch id");
+    Check(snapshot.slices.size() == 4 && snapshot.slices[0].batch == 9 && snapshot.slices[1].batch == 0, "a slice did not take its thread's batch id");
+    Check(snapshot.slices[2].batch == 42 && snapshot.slices[2].length == Clock::duration{}, "an explicit zero-duration batch event was lost");
+    Check(snapshot.slices[3].batch == 42 && snapshot.slices[3].length == microseconds(1), "a short batch wait was lost or inherited the thread batch id");
     const AgcDriver::TraceClockSample first{1000.0, origin + microseconds(10)};
     const AgcDriver::TraceClockSample last{41000.0, origin + microseconds(30)};
     const std::vector<AgcDriver::TraceGpuRange> ranges{{"batch", 5000.0, 9000.0, 3}};
     Check(TraceFormat::GpuSlices(ranges, first, last, origin)[0].batch == 3, "a GPU range lost its batch id");
+}
+
+void FirstBatchArgs() {
+    const auto origin = Clock::now();
+    const std::vector<TraceThread::Snapshot> threads{{"queue worker 0x0", {}, {}, false}};
+    const std::vector<Clock::time_point> presents{origin, origin + milliseconds(16), origin + milliseconds(32)};
+    const std::vector<std::uint64_t> firstBatches{4, 0, 9};
+    const auto json = TraceFormat::Events(7, origin, threads, 0, presents, 5, firstBatches);
+    Check(json.find("\"args\":{\"present\":5,\"first_batch\":4}}") != std::string::npos, "a present's first batch was not written");
+    Check(json.find("\"args\":{\"present\":6}}") != std::string::npos, "a present with no known first batch got one");
+    Check(json.find("\"present\":7") == std::string::npos, "the window's last present was written");
+    Check(TraceFormat::Events(7, origin, threads, 0, presents, 5).find("first_batch") == std::string::npos, "a trace without first batches wrote one");
 }
 
 void FullBufferEvents() {
@@ -954,6 +972,7 @@ int main() {
         Utf8Strings();
         EventsShape();
         BatchIds();
+        FirstBatchArgs();
         SummaryFields();
         SummarySubmitWaits();
         SummaryCpuTime();

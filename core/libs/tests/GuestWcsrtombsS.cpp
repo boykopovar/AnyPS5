@@ -127,4 +127,14 @@ int main() {
     std::memset(narrow, 'x', sizeof(narrow));
     Require(wcstombs_s_nid_postfix(&result, narrow, sizeof(narrow), wide, 2) == 0 && result == 1);
     Require(std::memcmp(narrow, "a\0x", 3) == 0);
+    violations = 0;
+    run = Convert(wide, 2, 8);
+    Require(run.status == 34 && run.result == Failed && run.source == wide + 1 && std::memcmp(run.out, "\0x", 2) == 0);
+    Require(Reported("wcstombs_s: buffer too small"));
+    run = Convert(wide, 8, 2);
+    Require(run.status == 34 && run.result == Failed && run.source == wide + 1 && std::memcmp(run.out, "\0x", 2) == 0);
+    Require(Reported("wcstombs_s: buffer too small"));
+    std::memset(narrow, 'x', sizeof(narrow));
+    Require(wcstombs_s_nid_postfix(&result, narrow, 2, wide, 2) == 34 && result == Failed && narrow[0] == '\0');
+    Require(Reported("wcstombs_s: buffer overflow"));
 }

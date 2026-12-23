@@ -1,3 +1,4 @@
+import codecs
 import contextlib
 import io
 import json
@@ -212,6 +213,38 @@ class BundleTests(unittest.TestCase):
         with zipfile.ZipFile(out) as bundle:
             self.assertEqual(json.loads(bundle.read("anyps5-report.json")), {"path": "~/title.elf"})
 
+    def test_bundles_and_redacts_a_powershell_log(self):
+        text = "[sce] opened /home/ana/games/title.elf\r\nserverfestivo: 192.168.1.20 connected\r\n"
+        self.log.write_bytes(codecs.BOM_UTF16_LE + text.encode("utf-16-le"))
+        out, _ = self.bundle()
+        with zipfile.ZipFile(out) as bundle:
+            self.assertEqual(bundle.read("anyps5.log"),
+                             b"[sce] opened ~/games/title.elf\n<host>: <ip> connected\n")
+
+    def test_bundles_utf16_log_with_code_units_that_match_the_append_prefix(self):
+        prefix = b"[log] ANYPS5_LOG_FILE: appending to this file, process "
+        title_text = (prefix + b" ").decode("utf-16-le")
+        self.log.write_text(f"{title_text}\n", encoding="utf-16")
+        out, _ = self.bundle()
+        with zipfile.ZipFile(out) as bundle:
+            self.assertEqual(bundle.read("anyps5.log"), f"{title_text}\n".encode("utf-8"))
+
+    def test_refuses_mixed_powershell_and_utf8_logs_without_writing_bundle(self):
+        saved = "[sce] opened /home/ana/title.elf\r\n"
+        append = b"[log] ANYPS5_LOG_FILE: appending to this file, process 123\ncontinued\n"
+        for bom, encoding in (
+            (codecs.BOM_UTF16_LE, "utf-16-le"),
+            (codecs.BOM_UTF16_BE, "utf-16-be"),
+            (codecs.BOM_UTF32_LE, "utf-32-le"),
+            (codecs.BOM_UTF32_BE, "utf-32-be"),
+        ):
+            with self.subTest(encoding=encoding):
+                self.log.write_bytes(bom + saved.encode(encoding) + append)
+                out = self.root / "bundle.zip"
+                with self.assertRaisesRegex(ValueError, "log has ambiguous encoding"):
+                    bug_report.make_bundle(self.report, out, log=self.log, **self.identity)
+                self.assertFalse(out.exists())
+
     def test_missing_log_and_input_are_left_out(self):
         _, names = self.bundle(log=self.root / "absent.log", input_config=None)
         self.assertEqual(names, ["README.txt", "anyps5-report.json", "host.txt"])
@@ -309,6 +342,22 @@ class MainTests(unittest.TestCase):
         self.assertEqual(preview.splitlines(), [f"{name} ({size} bytes)" for name, size in sorted(entries.items())])
         for private in (*self.identity.values(), "192.0.2.1", "Mon titre", "cinéma"):
             self.assertNotIn(private, preview)
+
+    def test_preview_gives_recapture_guidance_for_mixed_log(self):
+        private_log = self.root / "serverfestivo-ana.log"
+        private_log.write_bytes(
+            codecs.BOM_UTF16_LE + "opened /home/ana/title.elf".encode("utf-16-le")
+            + b"[log] ANYPS5_LOG_FILE: appending to this file, process 123\n"
+        )
+        target = self.root / "bundle.zip"
+        code, out, err = self.run_main(
+            ["--report", str(self.report), "--log", str(private_log), "--out", str(target), "--preview"]
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("capture a fresh log using a single encoding", err)
+        self.assertNotIn(private_log.name, err)
+        self.assertFalse(target.exists())
 
     def test_preview_failure_does_not_echo_private_input_names_or_keys(self):
         invalid = self.root / "serverfestivo-ana.json"
@@ -452,6 +501,34 @@ class MainTests(unittest.TestCase):
         self.assertIn("bug_report:", err)
         self.assertFalse((self.root / "b.zip").exists())
 
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        target = self.root / "closed-pipe.zip"
+        command = [sys.executable, bug_report.__file__, "--report", str(self.report), "--log", "",
+                   "--input-config", "", "--out", str(target)]
+        for options in ([], ["--preview"]):
+            with self.subTest(options=options):
+                if target.exists():
+                    target.unlink()
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run([*command, *options], stdout=write_fd, stderr=subprocess.PIPE)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b"")
+
+    def test_report_errors_name_the_rejected_report(self):
+        for document in ("not json", "[]"):
+            with self.subTest(document=document):
+                self.report.write_text(document, encoding="utf-8")
+                code, out, err = self.run_main(["--report", str(self.report), "--log", "", "--input-config", "",
+                                                "--out", str(self.root / "b.zip")])
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertIn(self.report.name, err)
+                self.assertFalse((self.root / "b.zip").exists())
+
     def test_non_ascii_paths_with_cp1252_stdio_are_reported_as_utf8(self):
         env = dict(os.environ, PYTHONIOENCODING="cp1252", PYTHONUTF8="0")
         out = self.root / "bundle-\u2603.zip"
@@ -521,6 +598,54 @@ class HostTextTests(unittest.TestCase):
                 patch.object(bug_report.os, "cpu_count", return_value=8):
             text = bug_report.host_text()
         self.assertEqual(text.splitlines(), ["os: Linux 6.1.0", "machine: x86_64", "processor: unknown", "logical cpus: 8", f"python: {bug_report.platform.python_version()}"])
+
+
+class WriteStdoutTests(unittest.TestCase):
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = bug_report.sys.stdout
+        try:
+            bug_report.sys.stdout = None
+            bug_report.write_stdout("output")
+        finally:
+            bug_report.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = bug_report.sys.stdout
+        try:
+            broken = BrokenPipe()
+            bug_report.sys.stdout = broken
+            with patch.object(bug_report.os, "open", side_effect=OSError(24, "too many open files")):
+                bug_report.write_stdout("output")
+            self.assertIsNot(bug_report.sys.stdout, broken)
+            bug_report.sys.stdout.flush()
+        finally:
+            bug_report.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = bug_report.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            bug_report.sys.stdout = broken
+            with patch.object(bug_report.os, "open", return_value=devnull), \
+                    patch.object(bug_report.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                bug_report.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(bug_report.sys.stdout, broken)
+            bug_report.sys.stdout.flush()
+        finally:
+            bug_report.sys.stdout = original
 
 
 if __name__ == "__main__":

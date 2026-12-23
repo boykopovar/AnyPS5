@@ -168,6 +168,15 @@ template<typename TAction> static void RequireThrows(TAction action, std::source
     Require(false, location);
 }
 
+template<typename TAction> static void RequireFault(TAction action, const char* function, std::source_location location = std::source_location::current()) {
+    try { action(); } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.starts_with(function) && message.find("faults on") != std::string::npos, location);
+        return;
+    }
+    Require(false, location);
+}
+
 template<typename TAction> static void RequireRejected(TAction action, std::source_location location = std::source_location::current()) {
     errno = 71;
     bool rejected = false;
@@ -339,8 +348,8 @@ static void TestKnownCiphers() {
 static void TestArguments() {
     Fixture nullInternal;
     nullInternal.ctx.internal = nullptr;
-    RequireThrows([] { SSL_CTX_set_cipher_list_nid_postfix(nullptr, "AES128-SHA"); });
-    RequireThrows([] { SSL_CTX_set_cipher_list_nid_postfix(nullptr, nullptr); });
+    RequireFault([] { SSL_CTX_set_cipher_list_nid_postfix(nullptr, "AES128-SHA"); }, "SSL_CTX_set_cipher_list_nid_postfix");
+    RequireFault([] { SSL_CTX_set_cipher_list_nid_postfix(nullptr, nullptr); }, "SSL_CTX_set_cipher_list_nid_postfix");
     RequireThrows([&] { SSL_CTX_set_cipher_list_nid_postfix(Context(&nullInternal.ctx), "AES128-SHA"); });
     RequireThrows([&] { SSL_CTX_set_cipher_list_nid_postfix(Context(&nullInternal.ctx), nullptr); });
     Require(nullInternal.ctx.cipherList == nullptr);
