@@ -1347,6 +1347,51 @@ void FlushAfterAFailedValidationTakesTheMutex(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
+void FlushReportsAFailureLatchedWhileItWaits(Mode mode) {
+    Begin(mode);
+    auto recorder = MakeActive(mode);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Batch(*recorder, 30);
+        recorder->OnValidated([] { throw std::runtime_error("failed validation"); });
+        recorder->Submit();
+    }
+    {
+        std::lock_guard lock(mockLock);
+        mock.foreignLinger = std::chrono::milliseconds(500);
+    }
+    const auto before = ForeignWaits();
+    Flush flush = FlushOnThread(30);
+    Expect(mode, WaitForFlusher(before), "the flush of a running batch never waited on the timeline");
+    bool reported = false;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        CompleteAll();
+        try {
+            recorder->Reap();
+        } catch (const std::runtime_error&) {
+            reported = true;
+        }
+    }
+    Expect(mode, reported, "the reap did not report the failed validation");
+    bool failed = false;
+    try {
+        Expect(mode, DriveUntilReturned(flush), "the flush did not return");
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    Expect(mode, failed, "a flush returned although a validation failed while it waited on the timeline");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        try {
+            recorder->Sync();
+        } catch (const std::runtime_error&) {
+        }
+        recorder.reset();
+    }
+    ExpectNoLeaks(mode);
+}
+
 void FlushWaitCountsAsAHookWait(Mode mode) {
     Begin(mode);
     auto recorder = MakeActive(mode);
@@ -1463,6 +1508,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
             FlushWaitCountsAsAHookWait(mode);
             FlushBehindAnEarlierValidationTakesTheMutex(mode);
             FlushAfterAFailedValidationTakesTheMutex(mode);
+            FlushReportsAFailureLatchedWhileItWaits(mode);
             TeardownWhileAFlushWaits(mode);
             FlushUnderTheMutexReapsTheBatch(mode);
         }

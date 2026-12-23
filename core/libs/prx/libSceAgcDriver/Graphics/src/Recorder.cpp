@@ -730,6 +730,7 @@ AtomicSharedPtr<const WriteRanges> openPendingWrites;
 AtomicSharedPtr<const SubmittedWriteTable> submittedPendingWrites;
 std::atomic<std::uint64_t> settleCalls{0}, settleUnlocked{0}, settleWaits{0}, settleLocked{0}, settleWaitedUs{0};
 std::atomic<std::uint64_t> unlockedHookSyncs{0};
+std::atomic<std::uint64_t> validationFaults{0};
 
 bool UnlockedSettleEnabled() {
 #ifdef _WIN32
@@ -6146,6 +6147,7 @@ bool SettledWithoutLock(std::uint64_t address, std::size_t bytes, bool counted) 
         return false;
     };
     if (SnapshotOverlaps(openPendingWrites.load(std::memory_order_acquire).get(), address, bytes)) return locked();
+    const auto faults = validationFaults.load(std::memory_order_acquire);
     const auto table = submittedPendingWrites.load(std::memory_order_acquire);
     if (table == nullptr || table->timeline == VK_NULL_HANDLE || table->wait == nullptr) return locked();
     std::uint64_t target = 0;
@@ -6160,21 +6162,28 @@ bool SettledWithoutLock(std::uint64_t address, std::size_t bytes, bool counted) 
         return true;
     }
     if (table->oldestValidation != 0 && table->oldestValidation <= target) return locked();
-    const UnlockedWaiter waiter{table->recorder};
-    if (!RecorderAlive(table->recorder)) return locked();
-    std::uint64_t reached = 0;
-    if (table->read == nullptr || table->read(table->device, table->timeline, &reached) != VK_SUCCESS || reached < target) {
-        unlockedHookSyncs.fetch_add(1, std::memory_order_relaxed);
-        const auto start = std::chrono::steady_clock::now();
-        const auto result = WaitTimeline(table->device, table->timeline, table->wait, table->read, *table->progress, target);
-        const auto waited = std::chrono::steady_clock::now() - start;
-        AgcDriver::PerformanceTrace::WaitedForGpuWrite(waited);
-        if (profile) {
-            settleWaits.fetch_add(1, std::memory_order_relaxed);
-            settleWaitedUs.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(waited).count()), std::memory_order_relaxed);
+    {
+        const UnlockedWaiter waiter{table->recorder};
+        if (!RecorderAlive(table->recorder)) return locked();
+        std::uint64_t reached = 0;
+        if (table->read == nullptr || table->read(table->device, table->timeline, &reached) != VK_SUCCESS || reached < target) {
+            unlockedHookSyncs.fetch_add(1, std::memory_order_relaxed);
+            const auto start = std::chrono::steady_clock::now();
+            const auto result = WaitTimeline(table->device, table->timeline, table->wait, table->read, *table->progress, target);
+            const auto waited = std::chrono::steady_clock::now() - start;
+            AgcDriver::PerformanceTrace::WaitedForGpuWrite(waited);
+            if (profile) {
+                settleWaits.fetch_add(1, std::memory_order_relaxed);
+                settleWaitedUs.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(waited).count()), std::memory_order_relaxed);
+            }
+            if (result != VK_SUCCESS) return locked();
+            ++hookRealWaits;
         }
-        if (result != VK_SUCCESS) return locked();
-        ++hookRealWaits;
+    }
+    if (validationFaults.load(std::memory_order_acquire) != faults) {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Hook);
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Id() == table->recorder) recorder->SyncThrough(address, bytes);
     }
     if (profile) settleUnlocked.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -6759,6 +6768,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
     batch->validations.clear();
     if (validationFailureHere) {
         if (!validationFailure) validationFailure = validationFailureHere;
+        validationFaults.fetch_add(1, std::memory_order_release);
         removeLabels(*batch);
         batch->completions.clear();
         batch->kept.clear();
