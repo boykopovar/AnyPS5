@@ -427,7 +427,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (meshExecution && !target.mesh.has_value()) {
-            std::puts("skipped, the device has no VK_EXT_mesh_shader");
+            std::puts("skipped, the device has no usable mesh shader support");
             return VulkanTestSkipped;
         }
         if (meshExecution && target.subgroupSize != 32u && target.subgroupSize != 64u) {
