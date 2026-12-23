@@ -17,6 +17,51 @@ void Check(bool condition, const char* message) {
     }
 }
 
+#ifndef _WIN32
+void CheckSysfsDuplicateMounts(const std::filesystem::path& base) {
+    namespace fs = std::filesystem;
+    const auto sys = base / "sys";
+    const auto usb = sys / "devices" / "1-1";
+    const auto interface = usb / "1-1:1.0";
+    const auto partition = interface / "block" / "sdb" / "sdb1";
+    fs::create_directories(partition);
+    fs::create_directories(sys / "dev" / "block");
+    fs::create_directory_symlink(partition, sys / "dev" / "block" / "8:17");
+    std::ofstream(interface / "bInterfaceClass") << "08\n";
+    std::ofstream(usb / "idVendor") << "0781\n";
+    std::ofstream(usb / "idProduct") << "5581\n";
+    std::ofstream(usb / "bcdDevice") << "0100\n";
+
+    const auto firstMount = base / "folder";
+    const auto secondMount = base / "duplicate";
+    fs::create_directory(secondMount);
+    const auto mountInfo = base / "mountinfo";
+    std::ofstream mounts(mountInfo);
+    const auto writeMount = [&](int id, const fs::path& path) {
+        mounts << id << " 25 8:17 / ";
+        for (const char byte : path.native()) {
+            switch (byte) {
+            case ' ': mounts << "\\040"; break;
+            case '\t': mounts << "\\011"; break;
+            case '\n': mounts << "\\012"; break;
+            case '\\': mounts << "\\134"; break;
+            default: mounts << byte; break;
+            }
+        }
+        mounts << " rw - vfat /dev/sdb1 rw\n";
+    };
+    writeMount(36, base / "missing");
+    writeMount(37, firstMount);
+    writeMount(38, secondMount);
+    mounts.close();
+    Check(static_cast<bool>(mounts), "could not write the mountinfo fixture");
+
+    const auto volumes = UsbStorage::ScanSysfsVolumes(mountInfo, sys);
+    Check(volumes.size() == 1 && volumes.front().root == firstMount,
+          "sysfs scan did not select the first accessible mount after a stale entry");
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -36,6 +81,7 @@ int main() {
     Check(!UsbStorage::HostFolderVolume("").has_value(), "an empty path is mounted");
 
 #ifndef _WIN32
+    CheckSysfsDuplicateMounts(base);
     ::unsetenv("ANYPS5_STORAGE_FOLDER");
     Check(UsbStorage::HostFolderVolumes().empty(), "a folder is mounted without ANYPS5_STORAGE_FOLDER");
     ::setenv("ANYPS5_STORAGE_FOLDER", (base / "folder").string().c_str(), 1);
@@ -54,5 +100,6 @@ int main() {
 #endif
 
     fs::remove_all(base);
+    if (correct) std::puts("USB host volume tests passed");
     return correct ? 0 : 1;
 }

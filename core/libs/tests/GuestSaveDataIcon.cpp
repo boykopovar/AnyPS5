@@ -1,11 +1,13 @@
 #include "prx/libSceSaveData/include/Api.hpp"
 #include "prx/libSceSaveData.native/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <limits>
 #include <random>
@@ -98,9 +100,18 @@ static void CheckRoundTrip() {
     Save(second, other.data(), other.size(), other.size());
     Load(first, payload.data(), payload.size() - 3);
     Load(second, other.data(), other.size());
+    Require(std::filesystem::create_directory("app0"));
+    {
+        std::ofstream source("app0/source-icon.png", std::ios::binary);
+        Require(static_cast<bool>(source.write(reinterpret_cast<const char*>(other.data()), other.size())));
+    }
+    Require(sceSaveDataSaveIconByPath(&first, "/app0/source-icon.png") == 0);
+    Load(first, other.data(), other.size());
+    Require(sceSaveDataSaveIconByPath(&first, "/app0/missing.png") == NotFound);
+    Load(first, other.data(), other.size());
     Unmount(first);
     const auto remounted = Mount("first", ReadWrite);
-    Load(remounted, payload.data(), payload.size() - 3);
+    Load(remounted, other.data(), other.size());
     Unmount(remounted);
     Unmount(second);
 }
@@ -120,6 +131,57 @@ static void CheckBounds() {
     Unmount(point);
 }
 
+static void WriteTitleMetadata() {
+    const auto paramJson = ResolvePath_nid_no_patch("/app0/sce_sys/param.json");
+    std::filesystem::create_directories(paramJson.parent_path());
+    std::ofstream stream(paramJson, std::ios::binary | std::ios::trunc);
+    stream << "{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}";
+    Require(static_cast<bool>(stream));
+}
+
+static void CheckBackupIcon() {
+    WriteTitleMetadata();
+    SceSaveDataDirName directory{};
+    std::memcpy(directory.data, "backup", sizeof("backup"));
+    const auto backUp = [](const SaveDataMountPoint& point) {
+        Require(sceSaveDataUmountWithBackup(&point) == 0);
+        SaveDataEvent event{};
+        Require(sceSaveDataGetEventResult(nullptr, &event) == 0);
+        Require(event.error_code == 0);
+    };
+    auto point = Mount(directory.data);
+    backUp(point);
+
+    std::array<unsigned char, 15> bytes{};
+    bytes.fill(0xCD);
+    SaveDataIcon icon{};
+    icon.buf = bytes.data() + 1;
+    icon.buf_size = bytes.size() - 2;
+    icon.data_size = 0x123456;
+    const auto untouched = icon;
+    SaveDataCheckBackupData request{};
+    request.dir_name = &directory;
+    request.icon = &icon;
+    Require(sceSaveDataCheckBackupData(&request) == 0);
+    Require(std::memcmp(&icon, &untouched, sizeof(icon)) == 0);
+    Require(std::all_of(bytes.begin(), bytes.end(), [](auto byte) { return byte == 0xCD; }));
+
+    auto payload = Payload();
+    point = Mount(directory.data, ReadWrite);
+    Save(point, payload.data(), payload.size(), payload.size());
+    backUp(point);
+    point = Mount(directory.data, ReadWrite);
+    auto changed = payload;
+    std::reverse(changed.begin(), changed.end());
+    Save(point, changed.data(), changed.size(), changed.size());
+    Unmount(point);
+
+    Require(sceSaveDataCheckBackupData(&request) == 0);
+    Require(icon.buf == untouched.buf && icon.buf_size == untouched.buf_size && icon.data_size == payload.size());
+    Require(std::equal(bytes.begin() + 1, bytes.end() - 1, payload.begin()));
+    Require(bytes.front() == 0xCD && bytes.back() == 0xCD);
+}
+
 static void CheckReadOnly() {
     auto payload = Payload();
     auto point = Mount("readonly");
@@ -135,6 +197,7 @@ static void CheckReadOnly() {
 }
 
 static void CheckPreparedCreate2() {
+    WriteTitleMetadata();
     const int resource = sceSaveDataCreateTransactionResource(0);
     Require(resource > 0);
     SceSaveDataDirName directory{};
@@ -222,8 +285,8 @@ static void CheckArguments() {
     Require(sceSaveDataSaveIcon(&unterminated, &icon) == Parameter);
     Require(sceSaveDataSaveIconByPath(nullptr, nullptr) == Parameter);
     Require(sceSaveDataSaveIconByPath(&unterminated, nullptr) == Parameter);
-    Require(sceSaveDataSaveIconByPath(&point, nullptr) == 0);
-    Require(sceSaveDataSaveIconByPath(&point, "icon.png") == 0);
+    Require(sceSaveDataSaveIconByPath(&point, nullptr) == Parameter);
+    Require(sceSaveDataSaveIconByPath(&point, "icon.png") == NotFound);
     Require(sceSaveDataLoadIcon(&point, &icon) == NotFound);
     Require(icon.data_size == 0x123456);
     SaveDataMountPoint absent{};
@@ -269,6 +332,7 @@ int main(int argc, char** argv) {
         Require(sceSaveDataInitialize3(nullptr) == 0);
         if (operation == "roundtrip") CheckRoundTrip();
         else if (operation == "bounds") CheckBounds();
+        else if (operation == "backup") CheckBackupIcon();
         else if (operation == "readonly") CheckReadOnly();
         else if (operation == "prepared_create2") CheckPreparedCreate2();
         else if (operation == "arguments") CheckArguments();

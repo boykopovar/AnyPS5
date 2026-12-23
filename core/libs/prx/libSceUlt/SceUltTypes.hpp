@@ -34,7 +34,8 @@ inline int InitializeOptParam(UltOptParam* optParam) {
     if (optParam == nullptr) {
         return ULT_ERROR_NULL;
     }
-    std::memset(optParam, 0, sizeof(*optParam));
+    const UltOptParam cleared{};
+    if (!GuestCopyOut_nid_no_patch(optParam, &cleared, sizeof(cleared))) return ULT_ERROR_NULL;
     return ULT_OK;
 }
 
@@ -351,6 +352,7 @@ struct UltQueueDataPoolState {
     std::vector<std::uint32_t> _next;
     std::uint32_t _free = UINT32_MAX;
     std::uint32_t _queues = 0;
+    std::uint32_t _waitingPushers = 0;
     std::uint32_t _numData = 0;
     std::uint64_t _dataSize = 0;
     std::uint32_t _numQueueObject = 0;

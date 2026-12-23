@@ -1,4 +1,5 @@
 #include "prx/libSceHttp/include/Http.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -15,24 +16,38 @@ bool isAsciiDigit(char c) {
 
 struct GuestLine {
     const char* line;
+    size_t maxReadable;
+    char cache[128]{};
+    size_t cacheStart = 0;
+    size_t cacheLen = 0;
     bool failed = false;
 
     char At(size_t index) {
-        char value = 0;
-        if (failed) return value;
-        const int savedErrno = errno;
-        failed = !GuestCopyIn_nid_no_patch(&value, line + index, sizeof(value));
-        errno = savedErrno;
-        return value;
+        if (failed) return 0;
+        if (index < cacheStart || index >= cacheStart + cacheLen) {
+            if (!Refill(index)) return 0;
+        }
+        return cache[index - cacheStart];
+    }
+
+    bool Refill(size_t index) {
+        const char* src = line + index;
+        const size_t pageSpace = 0x1000u - (reinterpret_cast<std::uintptr_t>(src) & 0xfffu);
+        const size_t remaining = index < maxReadable ? (maxReadable - index) : 1;
+        const size_t count = std::min<size_t>({sizeof(cache), pageSpace, remaining});
+        if (!GuestCopyIn_nid_no_patch(cache, src, count)) {
+            failed = true;
+            return false;
+        }
+        cacheStart = index;
+        cacheLen = count;
+        return true;
     }
 };
 
 template<class T>
 bool writeGuest(T* destination, const T& value) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
-    errno = savedErrno;
-    return copied;
+    return GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
 }
 
 int parseVersionNumber(GuestLine& line, size_t& index, int32_t* value) {
@@ -60,13 +75,11 @@ int APS5_VABI sceHttpParseStatusLine(const char* statusLine, size_t lineLen, int
     if (lineLen < 8) return ERROR_PARSE_HTTP_INVALID_RESPONSE;
     char prefix[5] = {};
     {
-        const int savedErrno = errno;
         const bool copied = GuestCopyIn_nid_no_patch(prefix, statusLine, sizeof(prefix));
-        errno = savedErrno;
         if (!copied || std::memcmp(prefix, "HTTP/", 5) != 0) return ERROR_PARSE_HTTP_INVALID_RESPONSE;
     }
 
-    GuestLine line{statusLine};
+    GuestLine line{statusLine, lineLen + 1};
     size_t index = 5;
     if (const int error = parseVersionNumber(line, index, httpMajorVer)) return error;
     if (line.At(index) != '.' || line.failed) return ERROR_PARSE_HTTP_INVALID_RESPONSE;

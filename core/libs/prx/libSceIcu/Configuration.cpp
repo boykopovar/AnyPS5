@@ -16,6 +16,8 @@
 #include <mutex>
 #include <string>
 #include <utility>
+#include <cerrno>
+#include <stdexcept>
 
 namespace {
 
@@ -50,16 +52,72 @@ std::mutex DirectoryLock;
 std::string DataDirectory;
 std::string TimeZoneDirectory;
 
+bool CopySource(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return copied;
+}
+
+bool SourceLength(const char* source, std::size_t& length) {
+    char chunk[4096];
+    for (std::size_t offset = 0;;) {
+        const auto address = reinterpret_cast<std::uintptr_t>(source) + offset;
+        const std::size_t count = sizeof(chunk) - address % sizeof(chunk);
+        if (!CopySource(chunk, source + offset, count)) return false;
+        if (const void* end = std::memchr(chunk, 0, count)) {
+            length = offset + static_cast<std::size_t>(static_cast<const char*>(end) - chunk);
+            return true;
+        }
+        offset += count;
+    }
+}
+
+char* DuplicateSource(const char* source, std::size_t length, const char* function) {
+    char* duplicate = static_cast<char*>(Allocate(length + 1));
+    if (!duplicate) return nullptr;
+    if (!CopySource(duplicate, source, length)) {
+        Release(duplicate);
+        throw std::invalid_argument(std::string(function) + ": unreadable source");
+    }
+    duplicate[length] = 0;
+    return duplicate;
+}
+
+std::string ReadSource(const char* source, const char* function) {
+    std::size_t length = 0;
+    std::string text;
+    if (SourceLength(source, length)) {
+        text.resize(length);
+        if (CopySource(text.data(), source, length)) return text;
+    }
+    throw std::invalid_argument(std::string(function) + ": unreadable source");
+}
+
+std::int32_t ReadStatus(const std::int32_t* status, const char* function) {
+    Icu::RequireStatus(status);
+    std::int32_t value = 0;
+    if (!CopySource(&value, status, sizeof(value))) throw std::invalid_argument(std::string(function) + ": unreadable status");
+    return value;
+}
+
+void WriteStatus(std::int32_t* status, std::int32_t value, const char* function) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(status, &value, sizeof(value));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument(std::string(function) + ": unwritable status");
+}
+
 }
 
 extern "C" {
 
 void APS5_VABI u_setMutexFunctions_nid_postfix(const void*, const void*, const void*, const void*, const void*, std::int32_t* status) {
-    if (!Icu::Failure(status)) *status = Icu::UnsupportedError;
+    if (ReadStatus(status, __func__) <= 0) WriteStatus(status, Icu::UnsupportedError, __func__);
 }
 
 void APS5_VABI u_setAtomicIncDecFunctions_nid_postfix(const void*, const void*, const void*, std::int32_t* status) {
-    if (!Icu::Failure(status)) *status = Icu::UnsupportedError;
+    if (ReadStatus(status, __func__) <= 0) WriteStatus(status, Icu::UnsupportedError, __func__);
 }
 
 
@@ -81,27 +139,23 @@ const char* APS5_VABI u_getDataDirectory_nid_postfix() {
 }
 
 void APS5_VABI u_setDataDirectory_nid_postfix(const char* directory) {
-    std::string copy = directory ? directory : "";
+    std::string copy = directory ? ReadSource(directory, __func__) : "";
     const std::lock_guard lock(DirectoryLock);
     DataDirectory = std::move(copy);
 }
 
 
 const char* APS5_VABI u_getTimeZoneFilesDirectory_nid_postfix(std::int32_t* status) {
-    if (Icu::Failure(status)) return "";
+    if (ReadStatus(status, __func__) > 0) return "";
     const std::lock_guard lock(DirectoryLock);
     return TimeZoneDirectory.c_str();
 }
 
 void APS5_VABI u_setTimeZoneFilesDirectory_nid_postfix(const char* path, std::int32_t* status) {
-    if (Icu::Failure(status)) return;
+    if (ReadStatus(status, __func__) > 0) return;
+    std::string copy = path ? ReadSource(path, __func__) : "";
     const std::lock_guard lock(DirectoryLock);
-    TimeZoneDirectory.clear();
-    if (!path) {
-        *status = Icu::IllegalArgument;
-        return;
-    }
-    TimeZoneDirectory = path;
+    TimeZoneDirectory = std::move(copy);
 }
 
 
@@ -142,21 +196,14 @@ void* APS5_VABI uprv_calloc_nid_postfix(std::size_t count, std::size_t size) {
 
 char* APS5_VABI uprv_strdup_nid_postfix(const char* source) {
     if (!source) APS5_INVALID_ARG_EX;
-    const std::size_t length = std::strlen(source) + 1;
-    char* duplicate = static_cast<char*>(Allocate(length));
-    if (duplicate) std::memcpy(duplicate, source, length);
-    return duplicate;
+    std::size_t length = 0;
+    if (!SourceLength(source, length)) throw std::invalid_argument(std::string(__func__) + ": unreadable source");
+    return DuplicateSource(source, length, __func__);
 }
 
 char* APS5_VABI uprv_strndup_nid_postfix(const char* source, std::int32_t count) {
     if (count < 0) return uprv_strdup_nid_postfix(source);
-    const std::size_t length = static_cast<std::size_t>(count);
-    char* duplicate = static_cast<char*>(Allocate(length + 1));
-    if (duplicate) {
-        if (length != 0) std::memcpy(duplicate, source, length);
-        duplicate[length] = 0;
-    }
-    return duplicate;
+    return DuplicateSource(source, static_cast<std::size_t>(count), __func__);
 }
 
 }

@@ -94,10 +94,15 @@ void Run() {
     }
 
     for (const auto incoming : passing) {
-        for (const auto type : usable) {
+        for (const auto type : std::array<std::int32_t, 2>{0, 1}) {
             std::int32_t status = incoming;
-            RequireThrows([&] { uplrules_openForType_nid_postfix("en", type, &status); });
-            Require(status == incoming);
+            UPluralRules* rules = uplrules_openForType_nid_postfix("en", type, &status);
+            if (rules != nullptr) {
+                Require(status <= 0 || status == 2);
+                uplrules_close_nid_postfix(rules);
+            } else {
+                Require(status == 2);
+            }
         }
 
         for (const auto type : beyond) {
@@ -167,8 +172,93 @@ void Run() {
 
 }
 
+namespace UplrulesKeywordsAndSelect {
+
+using IcuRecoveredTest::Filler;
+using IcuRecoveredTest::Require;
+using IcuRecoveredTest::RequireThrows;
+using IcuRecoveredTest::Unchanged;
+
+static_assert(std::is_same_v<decltype(&uplrules_getKeywords_nid_postfix), UEnumeration* (APS5_VABI*)(const UPluralRules*, std::int32_t*)>);
+static_assert(std::is_same_v<decltype(&uplrules_selectWithFormat_nid_postfix),
+                             std::int32_t (APS5_VABI*)(const UPluralRules*, double, const UNumberFormat*, char16_t*, std::int32_t, std::int32_t*)>);
+
+namespace {
+
+constexpr std::int32_t IllegalArgument = 1;
+constexpr std::array<std::int32_t, 7> Failing{1, 2, 7, 15, 16, 27, 0x7fffffff};
+constexpr std::array<std::int32_t, 4> Passing{0, -128, -124, -1};
+
+} // namespace
+
+void Run() {
+    const auto storage = Filler();
+    const auto rules = reinterpret_cast<const UPluralRules*>(storage.data());
+    const auto format = reinterpret_cast<const UNumberFormat*>(storage.data());
+    char16_t buffer[8]{};
+    for (const auto incoming : Failing) {
+        std::int32_t status = incoming;
+        Require(uplrules_getKeywords_nid_postfix(rules, &status) == nullptr);
+        Require(uplrules_getKeywords_nid_postfix(nullptr, &status) == nullptr);
+        Require(uplrules_selectWithFormat_nid_postfix(rules, 1.0, format, buffer, 8, &status) == 0);
+        Require(uplrules_selectWithFormat_nid_postfix(nullptr, 1.0, nullptr, nullptr, -1, &status) == 0);
+        Require(status == incoming);
+    }
+    for (const auto incoming : Passing) {
+        std::int32_t status = incoming;
+        Require(uplrules_getKeywords_nid_postfix(nullptr, &status) == nullptr);
+        Require(status == IllegalArgument);
+        const auto illegal = [&](const UPluralRules* target, const UNumberFormat* number, char16_t* keyword, std::int32_t capacity) {
+            status = incoming;
+            Require(uplrules_selectWithFormat_nid_postfix(target, 1.0, number, keyword, capacity, &status) == 0);
+            Require(status == IllegalArgument);
+        };
+        illegal(nullptr, format, buffer, 8);
+        illegal(rules, nullptr, buffer, 8);
+        illegal(rules, format, nullptr, 1);
+        illegal(rules, format, nullptr, -1);
+        illegal(rules, format, buffer, -1);
+        status = incoming;
+        RequireThrows([&] { uplrules_getKeywords_nid_postfix(rules, &status); });
+        RequireThrows([&] { uplrules_selectWithFormat_nid_postfix(rules, 1.0, format, buffer, 8, &status); });
+        RequireThrows([&] { uplrules_selectWithFormat_nid_postfix(rules, 1.0, format, nullptr, 0, &status); });
+        RequireThrows([&] { uplrules_selectWithFormat_nid_postfix(rules, 1.0, format, buffer, 0, &status); });
+        Require(status == incoming);
+    }
+    RequireThrows([&] { uplrules_getKeywords_nid_postfix(rules, nullptr); });
+    RequireThrows([&] { uplrules_selectWithFormat_nid_postfix(rules, 1.0, format, buffer, 8, nullptr); });
+    for (const auto unit : buffer) Require(unit == 0);
+    Require(Unchanged(storage));
+
+    std::int32_t status = 0;
+    UPluralRules* realRules = uplrules_openForType_nid_postfix("en", 0, &status);
+    if (realRules != nullptr && status <= 0) {
+        UEnumeration* keywords = uplrules_getKeywords_nid_postfix(realRules, &status);
+        Require(keywords != nullptr && status <= 0);
+        const std::int32_t count = uenum_count_nid_postfix(keywords, &status);
+        Require(count == 2 && status <= 0);
+        std::int32_t len = 0;
+        const char* first = uenum_next_nid_postfix(keywords, &len, &status);
+        Require(first != nullptr && std::string_view(first, static_cast<std::size_t>(len)) == "one" && status <= 0);
+        const char* second = uenum_next_nid_postfix(keywords, &len, &status);
+        Require(second != nullptr && std::string_view(second, static_cast<std::size_t>(len)) == "other" && status <= 0);
+        Require(uenum_next_nid_postfix(keywords, &len, &status) == nullptr && status <= 0);
+        uenum_close_nid_postfix(keywords);
+        uplrules_close_nid_postfix(realRules);
+        RequireThrows([&] { uplrules_close_nid_postfix(realRules); });
+    } else if (realRules != nullptr) {
+        Require(status == 2);
+        uplrules_close_nid_postfix(realRules);
+    } else {
+        Require(status == 2);
+    }
+}
+
+} // namespace UplrulesKeywordsAndSelect
+
 void CheckIcuPluralRules() {
     UplrulesClose::Run();
+    UplrulesKeywordsAndSelect::Run();
     UplrulesOpenForType::Run();
     PluralRulesGuestPointers::Run();
 }
