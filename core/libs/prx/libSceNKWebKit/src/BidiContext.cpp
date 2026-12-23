@@ -51,6 +51,15 @@ void Ref(BidiContext* context) {
     std::atomic_ref<unsigned>(context->refCount).fetch_add(1);
 }
 
+void Deref(BidiContext* context) {
+    while (context != nullptr) {
+        if (std::atomic_ref<unsigned>(context->refCount).fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+        BidiContext* parent = context->parent;
+        _ZN3WTF8fastFreeEPv(context);
+        context = parent;
+    }
+}
+
 struct HeldContext {
     BidiContext* context;
 
@@ -58,7 +67,7 @@ struct HeldContext {
     HeldContext(const HeldContext&) = delete;
     HeldContext& operator=(const HeldContext&) = delete;
     ~HeldContext() {
-        if (context != nullptr) std::atomic_ref<unsigned>(context->refCount).fetch_sub(1, std::memory_order_acq_rel);
+        if (context != nullptr) Deref(context);
     }
 
     void Release() { context = nullptr; }
@@ -154,7 +163,7 @@ BidiContextRef* APS5_VABI _ZN7WebCore11BidiContext41copyStackRemovingUnicodeEmbe
     BidiContext* top = CopyAndRebaselineLevel(*contexts.back(), nullptr);
     for (std::size_t index = contexts.size() - 1; index; --index) {
         BidiContext* next = CopyAndRebaselineLevel(*contexts[index - 1], top);
-        std::atomic_ref<unsigned>(top->refCount).fetch_sub(1);
+        Deref(top);
         top = next;
     }
     HeldContext pending(top);

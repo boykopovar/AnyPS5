@@ -50,6 +50,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -95,8 +96,9 @@ extern "C" OptionalFourCC* APS5_VABI _ZN7WebCore6FourCC10fromStringERKN3WTF6Stri
         const auto byte = ch && (ch < 0x20 || ch > 0x7f) ? '?' : ch;
         value = (value << 8) | byte;
     }
-    const OptionalFourCC optional{true, value};
-    if (!GuestCopyOut_nid_no_patch(result, &optional, sizeof(optional)))
+    const bool engaged = true;
+    if (!GuestCopyOut_nid_no_patch(result, &engaged, sizeof(engaged)) ||
+        !GuestCopyOut_nid_no_patch(reinterpret_cast<unsigned char*>(result) + offsetof(OptionalFourCC, value), &value, sizeof(value)))
         throw std::invalid_argument("FourCC::fromString: unwritable FourCC result");
     return result;
 }
