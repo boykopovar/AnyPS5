@@ -334,6 +334,25 @@ static void CheckMapNamedDirectMemoryNames() {
     }
 }
 
+static void CheckReleaseDropsRangeNames() {
+    constexpr std::size_t length = 0x10000;
+    int (APS5_VABI * const releases[])(std::int64_t, std::size_t) = {sceKernelReleaseDirectMemory, sceKernelCheckedReleaseDirectMemory};
+    for (const auto release : releases) {
+        std::int64_t physical = 0;
+        Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, length * 2, 0x10000, 0, &physical) == 0);
+        void* mapping = nullptr;
+        Require(sceKernelMapNamedDirectMemory(&mapping, length * 2, 3, 0, physical, 0x10000, "before release") == 0);
+        auto* const kept = static_cast<unsigned char*>(mapping) + length;
+        Require(release(physical, length) == 0);
+        Require(std::strcmp(NameAt(kept), "before release") == 0);
+        void* again = mapping;
+        Require(sceKernelMapFlexibleMemory(&again, length, 3, 0x90) == 0 && again == mapping);
+        Require(NameAt(again)[0] == '\0');
+        Require(std::strcmp(NameAt(kept), "before release") == 0);
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), length * 2) == 0);
+        Require(sceKernelReleaseDirectMemory(physical + static_cast<std::int64_t>(length), length) == 0);
+    }
+}
 static void CheckAudioCoprocessorProtection() {
     constexpr std::size_t length = 0x4000;
     void* writable = nullptr;
@@ -6525,6 +6544,7 @@ int main(int argc, char** argv) {
     CheckNamedAndHintedMappings();
     CheckVirtualRangeNames();
     CheckMapNamedDirectMemoryNames();
+    CheckReleaseDropsRangeNames();
     CheckVirtualRangeNameBounds();
     CheckInternalNamedFlexibleMapping();
     CheckFlexibleFixedReplacement();
