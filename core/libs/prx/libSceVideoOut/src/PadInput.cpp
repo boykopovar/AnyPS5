@@ -474,11 +474,12 @@ PadInputState PadInput::sampleController(int slot) const {
     SDL_GameController* controller = slots[slot].controller;
     if (controller == nullptr) return result;
     const auto type = SDL_GameControllerGetType(controller);
-    const bool hasPlayStationLayout = type == SDL_CONTROLLER_TYPE_PS4 || type == SDL_CONTROLLER_TYPE_PS5;
+    const bool hasTouchpadButton = (type == SDL_CONTROLLER_TYPE_PS4 || type == SDL_CONTROLLER_TYPE_PS5)
+        && SDL_GameControllerHasButton(controller, SDL_CONTROLLER_BUTTON_TOUCHPAD) == SDL_TRUE;
     bool touchpadButtonPressed = false;
     for (std::size_t index = 0; index < DefaultControllerButtons.size(); ++index) {
         const auto source = static_cast<SDL_GameControllerButton>(index);
-        const auto defaultButton = source == SDL_CONTROLLER_BUTTON_BACK && hasPlayStationLayout
+        const auto defaultButton = source == SDL_CONTROLLER_BUTTON_BACK && hasTouchpadButton
             ? Pad::PadButton::None : DefaultControllerButtons[index];
         const auto button = appliedMapping->controllerButtons[index].value_or(defaultButton);
         if (button == Pad::PadButton::None || SDL_GameControllerGetButton(controller, source) == 0) continue;
