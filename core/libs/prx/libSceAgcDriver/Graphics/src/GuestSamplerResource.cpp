@@ -116,6 +116,8 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
     Require(!forceSrgb || forceDegammaPaired, "guest sampler descriptor forces sRGB decoding which is not implemented");
     // The perf fields trade mip/depth precision for speed and are accepted as is. ANISO_THRESHOLD and
     // ANISO_BIAS only tune how many anisotropic taps the hardware takes; the host filter picks its own.
+    static_cast<void>(perfMip);
+    static_cast<void>(perfZ);
     static_cast<void>(truncCoord);
     static_cast<void>(anisoThreshold);
     static_cast<void>(anisoBias);
@@ -141,8 +143,8 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
         minLod = static_cast<float>(minLodRaw) / 256.0f;
         maxLod = static_cast<float>(maxLodRaw) / 256.0f;
     } else {
-        minLod = static_cast<float>(std::min(minLodRaw, 1u)) / 256.0f;
-        maxLod = static_cast<float>(std::min(maxLodRaw, 1u)) / 256.0f;
+        minLod = minLodRaw != 0u ? 0.25f : 0.0f;
+        maxLod = maxLodRaw != 0u ? 0.25f : 0.0f;
     }
 
     VkBorderColor border;
