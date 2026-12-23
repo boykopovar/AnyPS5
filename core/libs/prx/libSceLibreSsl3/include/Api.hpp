@@ -394,6 +394,7 @@ void APS5_VABI BN_clear_free_nid_postfix(LibreSsl3Bignum* number);
 void APS5_VABI BIO_clear_flags_nid_postfix(LibreSsl::Bio* bio, int flags);
 void APS5_VABI BIO_set_flags_nid_postfix(LibreSsl::Bio* bio, int flags);
 Bignum* APS5_VABI BN_dup_nid_postfix(const Bignum* source);
+int APS5_VABI BN_hex2bn_nid_disambig1_nid_postfix(Bignum** number, const char* text);
 const char* APS5_VABI ERR_func_error_string_nid_postfix(std::uint64_t error);
 const char* APS5_VABI X509_verify_cert_error_string_nid_disambig1_nid_postfix(std::int64_t error);
 int APS5_VABI EVP_CIPHER_block_size_nid_disambig1_nid_postfix(const LibreSsl3EvpCipher* cipher);
