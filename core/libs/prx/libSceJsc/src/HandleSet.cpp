@@ -115,8 +115,8 @@ void APS5_VABI _ZN3JSC9HandleSet12writeBarrierEPNS_7JSValueERKS1_(Jsc::HandleAbi
         StoreWord(headLink, reinterpret_cast<std::uintptr_t>(node));
         StoreWord(newHeadPrev, reinterpret_cast<std::uintptr_t>(node));
     } catch (...) {
-        TryRestoreWord(headLink, head);
         TryRestoreWord(newHeadPrev, oldNewHeadPrev);
+        TryRestoreWord(headLink, head);
         TryRestoreWord(nodeNext, oldNodeNext);
         TryRestoreWord(nodePrev, oldNodePrev);
         TryRestoreWord(nextPrev, oldNextPrev);
