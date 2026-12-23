@@ -24,6 +24,7 @@ void Require(bool condition, const char* what) {
 }
 
 int destroyed = 0;
+int* volatile allocated = nullptr;
 struct Cleanup {
     ~Cleanup() { ++destroyed; }
 };
@@ -130,7 +131,7 @@ void BadAllocReachesCatch() {
     destroyed = 0;
     bool caught = false;
     try {
-        static_cast<void>(AllocateTooMany());
+        allocated = AllocateTooMany();
     } catch (const std::bad_alloc& error) {
         caught = typeid(error) == typeid(std::bad_alloc);
     }

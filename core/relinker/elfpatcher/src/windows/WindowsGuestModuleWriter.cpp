@@ -26,7 +26,8 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteWindows(const Relinker::GuestI
             const auto type = static_cast<std::uint32_t>(info);
             const auto symbolIndex = info >> 32;
             const auto& symbol = guest.Symbols.at(symbolIndex);
-            const bool ownTls = symbolIndex == 0 || (symbol.Section == 0 && symbol.Name.empty() && symbol.Info == 6);
+            const bool legacyQualified = symbol.QualifiedName != symbol.Name;
+            const bool ownTls = symbolIndex == 0 || Relinker::OwnTlsSymbol(symbol);
             const bool imported = symbolIndex != 0 && symbol.Section == 0 && !ownTls;
             const auto rva = image.GetRva(target, 8);
             for (const auto& header : guest.Headers) {
@@ -44,12 +45,12 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteWindows(const Relinker::GuestI
             } else if (type == 16) {
                 if (imported) {
                     image.WritePointer(target, 0);
-                    runtime.Imports.push_back({symbol.Name, rva, 0, 16, symbol.Library});
+                    runtime.Imports.push_back({symbol.Name, rva, 0, 16, symbol.Library, false, false, legacyQualified});
                 } else tlsModules.emplace_back(target, rva);
             } else if (type == 17) {
                 if (imported) {
                     image.WritePointer(target, 0);
-                    runtime.Imports.push_back({symbol.Name, rva, addend, 17, symbol.Library});
+                    runtime.Imports.push_back({symbol.Name, rva, addend, 17, symbol.Library, false, false, legacyQualified});
                 } else image.WritePointer(target, symbol.Value + addend);
             } else if (type == 18) {
                 const auto tls = std::find_if(guest.Headers.begin(), guest.Headers.end(), [](const auto& header) { return header.Type == 7; });
@@ -63,7 +64,9 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteWindows(const Relinker::GuestI
                     relocations.push_back(rva);
                 } else {
                     image.WritePointer(target, 0);
-                    runtime.Imports.push_back({symbol.Name, rva, addend, 1, symbol.Library, type == 7 || (type == 6 && (symbol.Info & 15) == 2), (symbol.Info >> 4) == 2});
+                    runtime.Imports.push_back({symbol.Name, rva, addend, 1, symbol.Library,
+                                               type == 7 || ((type == 6 || type == 1) && (symbol.Info & 15) == 2),
+                                               (symbol.Info >> 4) == 2, legacyQualified});
                 }
             } else throw Domain::RelinkerException("Unsupported Windows guest relocation " + std::to_string(type), target);
         }
@@ -73,20 +76,20 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteWindows(const Relinker::GuestI
     auto sections = image.BuildSections();
     auto nextRva = image.GetEndRva();
     std::array<PeDirectory, 16> directories{};
-    std::uint32_t tlsIndex = 0;
+    WindowsTlsLayout tlsLayout;
     try {
-        directories[9] = WindowsTlsBuilder().Build(guest.Bytes, guest.Headers, image, sections, relocations, nextRva, &tlsIndex, {}, message, guest.FunctionSymbolRoots);
+        directories[9] = WindowsTlsBuilder().Build(guest.Bytes, guest.Headers, image, sections, relocations, nextRva, &tlsLayout, {}, message, guest.FunctionSymbolRoots);
     } catch (Domain::RelinkerException& error) {
         if (error.InputPath.empty()) error.InputPath = Io::Utf8Path(guest.SourcePath);
         throw;
     }
     WindowsTrampolineBuilder().Build(guest.Trampolines, image, sections, nextRva);
     for (const auto& [target, rva] : tlsModules) {
-        if (tlsIndex == 0) throw Domain::RelinkerException("Guest TLS relocation has no TLS block", target);
+        if (tlsLayout.IndexRva == 0) throw Domain::RelinkerException("Guest TLS relocation has no TLS block", target);
         bool written = false;
         for (auto& section : sections) {
             if (!section.Writable(rva, 8)) continue;
-            Io::WriteU64(section.Data, rva - section.Rva, ImageBase + tlsIndex);
+            Io::WriteU64(section.Data, rva - section.Rva, ImageBase + tlsLayout.IndexRva);
             written = true;
             break;
         }
@@ -125,9 +128,9 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteWindows(const Relinker::GuestI
         if (symbol.Section == Relinker::AbsoluteSection) continue;
         std::uint32_t rva = 0;
         if ((symbol.Info & 15) == 6) {
-            if (tlsIndex == 0) throw Domain::RelinkerException("Guest TLS export has no TLS block: " + symbol.Name);
+            if (tlsLayout.IndexRva == 0) throw Domain::RelinkerException("Guest TLS export has no TLS block: " + symbol.Name);
             rva = CheckedRva(tlsExports.Rva + tlsExports.Data.size());
-            Io::AppendU64(tlsExports.Data, ImageBase + tlsIndex);
+            Io::AppendU64(tlsExports.Data, ImageBase + tlsLayout.IndexRva);
             Io::AppendU64(tlsExports.Data, symbol.Value);
             relocations.push_back(rva);
         } else rva = image.GetRva(symbol.Value, guest.FunctionSymbolRoots && (symbol.Info & 15) == 2 ? 1 : std::max<std::uint64_t>(symbol.Size, 1));
@@ -164,7 +167,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteWindows(const Relinker::GuestI
     }
     if (exports.size() > 65535) throw Domain::RelinkerException("Too many guest PE exports");
     directories[0] = WindowsExportBuilder().Build(exports, guest.OutputName, sections, nextRva);
-    if (tlsIndex != 0) {
+    if (tlsLayout.IndexRva != 0) {
         auto imports = WindowsImportBuilder().Build(nextRva);
         directories[1] = imports.Directory;
         directories[12] = imports.AddressTable;

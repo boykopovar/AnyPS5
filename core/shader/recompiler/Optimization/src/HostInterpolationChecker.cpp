@@ -119,18 +119,16 @@ bool sharesSlots(const IrProgram& program, const ShaderPixelInputInfo& pixel, st
     return false;
 }
 
+bool isHostInterpolation(const IrValue& inst) {
+    return inst.Opcode() == IrOpcode::InterpolateHostP1 || inst.Opcode() == IrOpcode::InterpolateHostP2;
 }
 
-bool HostInterpolationChecker::Lower(IrProgram& program, const ShaderPixelInputInfo& pixel, bool barycentricBuiltins, bool firstVertexFlat) const {
-    if ((program.Metadata().pixelLinearInputs & program.Metadata().pixelPerspectiveInputs) != 0u) return false;
-    const auto firstVertex = firstVertexFlat ? firstVertexInputs(program, pixel) : 0u;
-    std::vector<IrValue*> selects;
-    for (const auto& block : program.Blocks()) {
-        for (const IrValue* inst : block->Instructions()) {
-            if (!exact(*inst, program, pixel, firstVertex, selects)) return false;
-        }
-    }
-    if (sharesSlots(program, pixel, firstVertex)) return false;
+std::uint32_t inputBit(const IrValue& inst) {
+    const auto input = inst.Argument(0)->Resolve()->ImmediateU32();
+    return input < 32u ? 1u << input : 0u;
+}
+
+bool removeHostInterpolation(IrProgram& program, const std::vector<IrValue*>& selects) {
     for (auto* select : selects) select->ReplaceAllUsesWith(select->Argument(2));
     for (const auto& block : program.Blocks()) {
         auto& instructions = block->Instructions();
@@ -147,11 +145,31 @@ bool HostInterpolationChecker::Lower(IrProgram& program, const ShaderPixelInputI
     }
     DeadCodeEliminator{}.Eliminate(program);
     if (MaskedSelectEliminator{}.Eliminate(program).removedSelects != 0u) DeadCodeEliminator{}.Eliminate(program);
+    for (const auto& block : program.Blocks()) {
+        for (const IrValue* inst : block->Instructions()) {
+            if (inst->Opcode() == IrOpcode::InterpolateHostP1) return false;
+        }
+    }
+    return true;
+}
+
+}
+
+bool HostInterpolationChecker::Lower(IrProgram& program, const ShaderPixelInputInfo& pixel, bool barycentricBuiltins, bool firstVertexFlat) const {
+    if ((program.Metadata().pixelLinearInputs & program.Metadata().pixelPerspectiveInputs) != 0u) return false;
+    const auto firstVertex = firstVertexFlat ? firstVertexInputs(program, pixel) : 0u;
+    std::vector<IrValue*> selects;
+    for (const auto& block : program.Blocks()) {
+        for (const IrValue* inst : block->Instructions()) {
+            if (!exact(*inst, program, pixel, firstVertex, selects)) return false;
+        }
+    }
+    if (sharesSlots(program, pixel, firstVertex)) return false;
+    if (!removeHostInterpolation(program, selects)) return false;
     bool smooth = false;
     bool noPerspective = false;
     for (const auto& block : program.Blocks()) {
         for (const IrValue* inst : block->Instructions()) {
-            if (inst->Opcode() == IrOpcode::InterpolateHostP1) return false;
             if (!isBarycentric(*inst)) continue;
             const auto kind = static_cast<StageInputKind>(inst->Argument(0)->Resolve()->ImmediateU32());
             if (!barycentricBuiltins || BarycentricInputOf(kind) != kind) return false;
@@ -161,6 +179,35 @@ bool HostInterpolationChecker::Lower(IrProgram& program, const ShaderPixelInputI
     if (smooth && noPerspective) return false;
     program.Metadata().pixelFirstVertexInputs = firstVertex;
     return true;
+}
+
+std::uint32_t HostInterpolationChecker::HostInputs(const IrProgram& program, const ShaderPixelInputInfo& pixel) const {
+    std::uint32_t interpolated = 0;
+    const auto bothPairs = program.Metadata().pixelLinearInputs & program.Metadata().pixelPerspectiveInputs;
+    std::uint32_t perVertex = bothPairs;
+    std::vector<IrValue*> selects;
+    for (const auto& block : program.Blocks()) {
+        for (const IrValue* inst : block->Instructions()) {
+            if (inst->Opcode() == IrOpcode::GetInterpolationParameter || inst->Opcode() == IrOpcode::GetInterpolationParameterF16) perVertex |= inputBit(*inst);
+            if (!isHostInterpolation(*inst)) continue;
+            interpolated |= inputBit(*inst);
+            if ((bothPairs & inputBit(*inst)) == 0u && exact(*inst, program, pixel, 0u, selects)) continue;
+            perVertex |= inputBit(*inst);
+            if (inst->Opcode() != IrOpcode::InterpolateHostP2) continue;
+            if (const auto* partial = partialOf(*inst); partial->Opcode() == IrOpcode::InterpolateHostP1) perVertex |= inputBit(*partial);
+        }
+    }
+    return interpolated & ~perVertex;
+}
+
+bool HostInterpolationChecker::LowerHostInputs(IrProgram& program, const ShaderPixelInputInfo& pixel) const {
+    std::vector<IrValue*> selects;
+    for (const auto& block : program.Blocks()) {
+        for (const IrValue* inst : block->Instructions()) {
+            if (isHostInterpolation(*inst) && !exact(*inst, program, pixel, 0u, selects)) return false;
+        }
+    }
+    return removeHostInterpolation(program, selects);
 }
 
 }
