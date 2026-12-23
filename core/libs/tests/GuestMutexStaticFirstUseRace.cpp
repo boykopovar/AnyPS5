@@ -12,6 +12,7 @@
 namespace {
 
 constexpr int Iterations = 20000;
+constexpr int SpinsBeforeYield = 10000;
 
 struct Round {
     PthreadMutex mutex = nullptr;
@@ -42,7 +43,10 @@ void Hold() {
 template<typename Lock, typename Unlock>
 void Run(std::vector<Round>& rounds, Lock lock, Unlock unlock, int Round::*result, PthreadMutex Round::*locked) {
     for (int index = 0; index < Iterations; ++index) {
-        while (g_start.load(std::memory_order_acquire) != index) {}
+        for (int spins = 0; g_start.load(std::memory_order_acquire) != index; ) {
+            if (spins < SpinsBeforeYield) ++spins;
+            else std::this_thread::yield();
+        }
         auto& round = rounds[index];
         Require(lock(&round.mutex) == 0, "first lock of a statically initialised mutex returns 0");
         round.*locked = std::atomic_ref<PthreadMutex>(round.mutex).load(std::memory_order_acquire);
@@ -64,7 +68,7 @@ int main() {
     });
     for (int index = 0; index < Iterations; ++index) {
         g_start.store(index, std::memory_order_release);
-        while (g_done.load(std::memory_order_acquire) != 2 * (index + 1)) {}
+        while (g_done.load(std::memory_order_acquire) != 2 * (index + 1)) std::this_thread::yield();
     }
     sce.join();
     posix.join();
