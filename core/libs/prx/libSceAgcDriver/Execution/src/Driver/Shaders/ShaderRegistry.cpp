@@ -1501,9 +1501,11 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
     const ShaderRecompiler::SwappcInfo swappc{false, request.context.userDataBaseRegister, static_cast<std::uint32_t>(request.context.userData.size()), request.context.waveSize};
     const auto codeHash = HashWords(0xcbf29ce484222325ull, code);
     struct Site {
+        std::vector<std::uint32_t> code;
         ShaderRecompiler::RdnaProgram program;
         std::optional<ShaderRecompiler::TableCall> call;
         std::vector<ShaderRecompiler::TableCall> calls;
+        bool mergeable = false;
     };
     static std::mutex sitesMutex;
     static std::map<std::array<std::uint64_t, 5>, std::shared_ptr<const Site>> sites;
@@ -1515,19 +1517,21 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
     }
     if (site == nullptr) {
         auto decoded = std::make_shared<Site>();
-        decoded->program = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code);
+        decoded->code.assign(code.begin(), code.end());
+        decoded->program = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(decoded->code);
         if (ShaderRecompiler::FindUserDataCalls(decoded->program, swappc).empty()) {
             auto tableCalls = ShaderRecompiler::FindTableCalls(decoded->program, swappc);
             if (tableCalls.size() == 1u) decoded->call = tableCalls[0];
             decoded->calls = std::move(tableCalls);
+            std::string refusal;
+            decoded->mergeable = decoded->calls.size() >= 2u && ShaderRecompiler::TableCallSitesMergeable(decoded->program, decoded->calls, refusal);
         }
         std::lock_guard lock(sitesMutex);
         if (sites.size() >= 1024u) sites.clear();
         site = sites.emplace(siteKey, std::move(decoded)).first->second;
     }
-    const bool multiple = !site->call.has_value() && site->calls.size() >= 2u;
+    const bool multiple = site->mergeable;
     if (!site->call.has_value() && !multiple) return nullptr;
-    if (std::string siteRefusal; multiple && !ShaderRecompiler::TableCallSitesMergeable(site->program, site->calls, siteRefusal)) return nullptr;
     const auto& readCall = multiple ? site->calls.front() : *site->call;
 #ifdef __APPLE__
     if (readCall.constantPointer && DriverDetail::RetargetPs5DriverMemory(*readCall.constantPointer) != *readCall.constantPointer) return nullptr;
