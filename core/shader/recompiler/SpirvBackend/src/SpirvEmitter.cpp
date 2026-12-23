@@ -358,7 +358,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         return size[0] * size[1] * size[2];
     }() : 0u;
     const bool faults = program.Info().usesDma || program.Info().usesFaultBuffer;
-    state.narrowReadFirstLaneExchange = target.narrowReadFirstLaneExchange && state.requirements.readFirstLane &&
+    state.narrowReadFirstLaneExchange = target.narrowReadFirstLaneExchange && state.requirements.readFirstLane && !(faults && state.requirements.computeDerivatives) &&
         program.Resources().stage == IrShaderStage::Compute && (program.WaveSize() == 32u || program.WaveSize() == 64u) &&
         target.subgroupSize > 0u && target.subgroupSize < 32u && workgroupThreads > target.subgroupSize;
     state.narrowWave = program.Resources().stage == IrShaderStage::Compute && workgroup != nullptr && !state.spannedWave && state.laneCount == 1u && !state.requirements.computeDerivatives && !HostSubgroupSingleLane(state) && state.hostSubgroupSize < program.WaveSize() && (!state.requirements.readFirstLane || state.narrowReadFirstLaneExchange);
