@@ -91,7 +91,7 @@ def forms(prefixes=PREFIXES):
         ("addWideString", re.compile(r'\baddWideString\(\s*u"(?P<name>' + name + r')"\s*\)')),
         ("MebibytesFromEnvironment", re.compile(r'\bMebibytesFromEnvironment\(\s*"(?P<name>' + name + r')"'
                                                 r'\s*,\s*(?:(?P<default>[+-]?' + INTEGER + r')[uUlL]*\s*(?=[,)]))?')),
-        ("environ.get", re.compile(r'\benviron\.get\(\s*"(?P<name>' + name + r')"')),
+        ("environ.get", re.compile(r'\benviron\.get\(\s*(?P<quote>["\'])(?P<name>' + name + r')(?P=quote)')),
         ("EnvironmentPath", re.compile(r'\bEnvironmentPath\(\s*L"(?P<name>' + name + r')"\s*,\s*"(?P=name)"\s*\)')),
         ("CapturedEnvironmentEntry", re.compile(r'[A-Za-z_]\w*(?:\s*\[\s*[^\]]*\s*\])?\s*\.first\s*==\s*'
                                                 r'"(?P<name>' + name + r')"')),
@@ -224,13 +224,15 @@ def source_files(root):
     if not root.is_dir():
         return
     paths = []
+    root_name = root.resolve().name
     for current, dirs, files in os.walk(root):
         dirs[:] = [name for name in dirs if name not in SKIP]
         current_path = Path(current)
         for filename in files:
             if "." in filename:
                 path = current_path / filename
-                if path.suffix in EXTENSIONS and not path.as_posix().startswith(FIXTURE_PREFIXES):
+                inside = path.relative_to(root).as_posix()
+                if path.suffix in EXTENSIONS and not (inside.startswith(FIXTURE_PREFIXES) or f"{root_name}/{inside}".startswith(FIXTURE_PREFIXES)):
                     paths.append(path)
     paths.sort()
     yield from paths
@@ -759,7 +761,7 @@ def reads_from_sources(raw_sources, prefixes=PREFIXES):
             uncommented_cache[path] = text
         return text
 
-    quoted_prefixes = (tuple('"' + prefix for prefix in prefixes)
+    quoted_prefixes = (tuple(quote + prefix for prefix in prefixes for quote in "\"'")
                        if prefixes and all(prefix and not prefix[0].isspace() for prefix in prefixes) else None)
     declared = {}
     all_declared_idents = set()
