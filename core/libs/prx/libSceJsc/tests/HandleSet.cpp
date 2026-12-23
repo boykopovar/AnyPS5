@@ -137,6 +137,19 @@ void TestInvalidArguments() {
             _ZN3JSC9HandleSet12writeBarrierEPNS_7JSValueERKS1_(reinterpret_cast<HandleSet*>(std::uintptr_t{0x10}), &pushed.value, &value);
         }));
     }
+    {
+        HandleSet destination{};
+        Init(destination.strongList);
+        Init(destination.immediateList);
+        HandleNode moved{Empty, nullptr, nullptr};
+        Push(destination.immediateList, &moved);
+        destination.strongList.headSentinel.next = reinterpret_cast<HandleNode*>(std::uintptr_t{0x10});
+        Require(Throws([&] { Barrier(destination, moved, Cell); }));
+        Require(destination.immediateList.headSentinel.next == &moved &&
+            moved.prev == &destination.immediateList.headSentinel && moved.next == &destination.immediateList.tailSentinel &&
+            destination.immediateList.tailSentinel.prev == &moved && moved.value == Empty);
+        Require(destination.strongList.headSentinel.next == reinterpret_cast<HandleNode*>(std::uintptr_t{0x10}));
+    }
 }
 
 } // namespace
