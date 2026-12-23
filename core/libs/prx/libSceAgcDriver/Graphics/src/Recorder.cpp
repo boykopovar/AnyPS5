@@ -1713,6 +1713,22 @@ Recorder::Recorder(const Context& context, bool timelineSemaphores) : context(co
     }
 }
 
+namespace {
+
+std::mutex abandonedOwnersMutex;
+
+std::vector<std::vector<std::shared_ptr<void>>>& abandonedOwners() {
+    static auto* const owners = new std::vector<std::vector<std::shared_ptr<void>>>;
+    return *owners;
+}
+
+}
+
+void Recorder::ReleaseAbandonedOwnersForTest() {
+    std::lock_guard lock(abandonedOwnersMutex);
+    abandonedOwners().clear();
+}
+
 Recorder::~Recorder() {
     tearingDown = true;
     if (!deviceLost) {
@@ -1756,10 +1772,15 @@ Recorder::~Recorder() {
     if (auto* submitter = QueueSubmitter::Existing(context.queue)) submitter->Drain();
     setWriteOnlyHazards(false);
     if (!strandedKept.empty()) {
+        VkResult idle;
         {
             const QueueAccess access(context.queue);
             std::lock_guard headsetLock(HeadsetQueueMutex());
-            static_cast<void>(context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device));
+            idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
+        }
+        if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) {
+            std::lock_guard lock(abandonedOwnersMutex);
+            for (auto& owners : strandedKept) abandonedOwners().push_back(std::move(owners));
         }
         strandedKept.clear();
     }

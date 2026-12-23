@@ -280,6 +280,7 @@ struct DeviceFaults {
     static inline PFN_vkGetDeviceProcAddr real = nullptr;
     static inline bool failWaits = false;
     static inline bool oversize = false;
+    static inline bool failIdleAfterDrain = false;
 
     static VKAPI_ATTR void VKAPI_CALL requirements(VkDevice device, VkBuffer buffer, VkMemoryRequirements* result) {
         reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(real(device, "vkGetBufferMemoryRequirements"))(device, buffer, result);
@@ -290,9 +291,15 @@ struct DeviceFaults {
 
     static VKAPI_ATTR VkResult VKAPI_CALL idle(VkDevice) { return VK_ERROR_OUT_OF_HOST_MEMORY; }
 
+    static VKAPI_ATTR VkResult VKAPI_CALL drainThenFail(VkDevice device) {
+        reinterpret_cast<PFN_vkDeviceWaitIdle>(real(device, "vkDeviceWaitIdle"))(device);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+
     static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL resolve(VkDevice device, const char* name) {
         if (failWaits && std::string_view(name) == "vkWaitSemaphoresKHR") return reinterpret_cast<PFN_vkVoidFunction>(&wait);
         if (failWaits && std::string_view(name) == "vkDeviceWaitIdle") return reinterpret_cast<PFN_vkVoidFunction>(&idle);
+        if (failIdleAfterDrain && std::string_view(name) == "vkDeviceWaitIdle") return reinterpret_cast<PFN_vkVoidFunction>(&drainThenFail);
         if (oversize && std::string_view(name) == "vkGetBufferMemoryRequirements") return reinterpret_cast<PFN_vkVoidFunction>(&requirements);
         return real(device, name);
     }
@@ -304,7 +311,7 @@ struct DeviceFaults {
     }
 };
 
-void failedCopyBackWaitKeepsOwners(AgcDriver::VulkanDevice& device) {
+void failedCopyBackWaitKeepsOwners(AgcDriver::VulkanDevice& device, bool teardownIdleFails) {
     const auto context = device.graphicsContext();
     constexpr std::size_t bytes = 1u << 20u;
     auto scene = copyBackScene(context, bytes, 0x66u);
@@ -334,6 +341,12 @@ void failedCopyBackWaitKeepsOwners(AgcDriver::VulkanDevice& device) {
         }
         Require(!source.expired(), "the copy-back source was destroyed while the copy-back may still run");
         Require(gate.Release() == VK_SUCCESS, "cannot release the transfer hold");
+        DeviceFaults::failIdleAfterDrain = teardownIdleFails;
+    }
+    DeviceFaults::failIdleAfterDrain = false;
+    if (teardownIdleFails) {
+        Require(!source.expired(), "the copy-back source was destroyed although the teardown idle failed");
+        Recorder::ReleaseAbandonedOwnersForTest();
     }
     Require(source.expired(), "the copy-back source was still kept after its recorder was destroyed");
 }
@@ -455,7 +468,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
         laterUsersWaitForCopyBack(*device, *recorder);
         landedCopyBackStillImported(*device, *recorder);
         failedCopyBackSubmitKeepsBatch(*device);
-        failedCopyBackWaitKeepsOwners(*device);
+        failedCopyBackWaitKeepsOwners(*device, false);
+        failedCopyBackWaitKeepsOwners(*device, true);
         oversizedAliasRefused(*device);
         RuntimeSwitches::Assign(RuntimeSwitch::TransferQueue, false);
         Require(!recorder->TransferLane(), "turning the switch off left the transfer lane on");
