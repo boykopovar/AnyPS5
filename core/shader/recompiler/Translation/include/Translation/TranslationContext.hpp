@@ -164,7 +164,7 @@ private:
     std::array<IrU32, 2> extractU64(IrU64 value);
     void writeU32Pair(const RdnaOperand& operand, const std::array<IrU32, 2>& value);
     IrU32 conditionBit(const RdnaOperand& operand);
-    IrU1 readMask(const RdnaOperand& operand);
+    IrU1 readMask(const RdnaOperand& operand, bool wide = false);
     IrU1 readMaskValid(const RdnaOperand& operand);
     static bool maskLanesExact(const RdnaOperand& operand);
     std::array<IrU32, 2> writeMask(const RdnaOperand& operand, IrU1 value, bool write64 = false);
@@ -347,7 +347,7 @@ private:
     IrU32 readPackedU16Source(const RdnaOperand& operand);
     bool packedInteger16Native(const RdnaInstruction& inst, IrOpcode opcode, std::uint32_t first, std::uint32_t second);
     bool sU64Mask(const RdnaInstruction& inst, IrOpcode logicalOpcode, IrOpcode bitOpcode, bool negateRhs, bool negateResult, bool unary);
-    IrU1 u64MaskBinary(const RdnaInstruction& inst, IrOpcode opcode, bool negateRhs, bool negateResult);
+    IrU1 maskBinary(const RdnaInstruction& inst, IrOpcode opcode, bool negateRhs, bool negateResult, bool wide);
     template <typename TWord>
     bool sU32Mask(const RdnaInstruction& inst, IrOpcode logicalOpcode, bool binary, bool negateRhs, bool negateResult, TWord&& word);
     bool simpleInteger(const RdnaInstruction& inst, IrOpcode opcode, IrType type, bool reverse, bool maskShiftCount, bool updateScc);

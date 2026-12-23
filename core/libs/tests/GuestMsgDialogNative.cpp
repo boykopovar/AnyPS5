@@ -201,9 +201,9 @@ void ShownDialog() {
     Require(sceMsgDialogUpdateStatus() == kStatusFinished);
     Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == kButtonIdOk);
 
-    UserMessage focusNo{MsgDialog::ButtonTypeYesNoFocusNo, 0, "Delete?"};
+    UserMessage focusNo{7, 0, "Delete?"};
     UserParam focusParam(MsgDialog::ModeUserMsg, &focusNo);
-    Require(sceMsgDialogOpen(&focusParam) == 0);
+    Require(sceMsgDialogOpen(&focusParam) == 0 && sceMsgDialogGetStatus() == kStatusRunning);
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
     Require(sceMsgDialogGetStatus() == kStatusFinished);
     Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == kButtonIdNo);
