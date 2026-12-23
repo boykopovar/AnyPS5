@@ -124,6 +124,27 @@ void MtbufKeepsItsFormat() {
     Check(Throws(invalid), "an MTBUF with DFMT INVALID was accepted");
 }
 
+constexpr std::uint32_t MubufAddr64(std::uint32_t opcode, std::uint32_t flags = 0u) {
+    return (0x38u << 26u) | (opcode << 18u) | (1u << 15u) | flags | 0x10u;
+}
+
+void MubufAddr64Decodes() {
+    const std::array<std::uint32_t, 2> load{MubufAddr64(0x0cu), MtbufOperands};
+    const auto instruction = Decode(load);
+    Check(instruction.op == RdnaOpcode::BufferLoadDword && instruction.addr64 && !instruction.dlc, "an ADDR64 buffer_load_dword did not decode as a 64-bit addressed buffer_load_dword");
+    Check(instruction.wordCount == 2u && instruction.memoryOffset == 0x10u && instruction.source0.reg == 2u, "an ADDR64 buffer_load_dword lost its offset or address register");
+    const std::array<std::uint32_t, 2> store{MubufAddr64(0x1cu), MtbufOperands};
+    Check(Decode(store).op == RdnaOpcode::BufferStoreDword && Decode(store).addr64, "an ADDR64 buffer_store_dword did not decode as a 64-bit addressed buffer_store_dword");
+    const std::array<std::uint32_t, 2> plain{MubufAddr64(0x0cu) & ~(1u << 15u), MtbufOperands};
+    Check(!Decode(plain).addr64, "a buffer_load_dword without ADDR64 decoded as 64-bit addressed");
+    for (const auto flag : {12u, 13u, 16u}) {
+        const std::array<std::uint32_t, 2> mixed{MubufAddr64(0x0cu, 1u << flag), MtbufOperands};
+        Check(RefusedAs(mixed, "MUBUF_ADDR64", 0x0c), "an ADDR64 buffer_load_dword with OFFEN, IDXEN or LDS was not refused as MUBUF_ADDR64");
+    }
+    const std::array<std::uint32_t, 2> tfe{MubufAddr64(0x0cu), MtbufOperands | (1u << 23u)};
+    Check(RefusedAs(tfe, "MUBUF_ADDR64", 0x0c), "an ADDR64 buffer_load_dword with TFE was not refused as MUBUF_ADDR64");
+}
+
 void RsqClampIsTagged() {
     constexpr std::uint32_t source = 256u + 5u;
     const std::array<std::uint32_t, 1> vop1{(0x3fu << 25u) | (1u << 17u) | (0x2cu << 9u) | source};
@@ -172,8 +193,8 @@ void RefusalsKeepAReportName() {
     Check(RefusedAs(logClamp, "VOP3_PROMOTED", 0x1a6), "VOP1 v_log_clamp_f32, which has no VOP3 form to promote to, was not refused as VOP3_PROMOTED");
     const std::array<std::uint32_t, 1> minLegacy{(0x0du << 25u) | (1u << 17u) | (2u << 9u) | (256u + 5u)};
     Check(RefusedAs(minLegacy, "VOP3_PROMOTED", 0x10d), "VOP2 v_min_legacy_f32, which has no VOP3 form to promote to, was not refused as VOP3_PROMOTED");
-    const std::array<std::uint32_t, 2> mubufAddr64{(0x38u << 26u) | (0x0cu << 18u) | (1u << 15u), MtbufOperands};
-    Check(RefusedAs(mubufAddr64, "MUBUF_ADDR64", 0x0c), "an ADDR64 buffer_load_dword was not refused as MUBUF_ADDR64");
+    const std::array<std::uint32_t, 2> mubufAddr64{(0x38u << 26u) | (0x03u << 18u) | (1u << 15u), MtbufOperands};
+    Check(RefusedAs(mubufAddr64, "MUBUF_ADDR64", 0x03), "an ADDR64 buffer_load_format_xyzw was not refused as MUBUF_ADDR64");
     const std::array<std::uint32_t, 2> mtbufAddr64{Mtbuf(7u, 14u, 7u, true), MtbufOperands};
     Check(RefusedAs(mtbufAddr64, "MTBUF_ADDR64", 7), "an ADDR64 tbuffer_store_format_xyzw was not refused as MTBUF_ADDR64");
     const std::array<std::uint32_t, 2> mtbufInvalid{Mtbuf(7u, 0u, 7u, false), MtbufOperands};
@@ -353,6 +374,7 @@ int main() {
         SetregImmKeepsItsLiteral();
         DppIsRefusedByName();
         MtbufKeepsItsFormat();
+        MubufAddr64Decodes();
         RsqClampIsTagged();
         SopkComparesAndAdd();
         SmrdLiteralOffset();

@@ -176,7 +176,7 @@ void includeInstructionVectorRegisters(const RdnaInstruction& instruction, std::
     const bool memoryFamily = instruction.family == RdnaInstructionFamily::MUBUF || instruction.family == RdnaInstructionFamily::MTBUF || instruction.family == RdnaInstructionFamily::FLAT || instruction.family == RdnaInstructionFamily::DS || instruction.family == RdnaInstructionFamily::MIMG;
     includeVector(instruction.destination, memoryFamily ? std::max(instruction.dataDwordCount, 1u) : 1u);
     includeVector(instruction.destination2);
-    includeVector(instruction.source0);
+    includeVector(instruction.source0, instruction.addr64 ? 2u : 1u);
     includeVector(instruction.source1);
     includeVector(instruction.source2);
     includeVector(instruction.source3);
