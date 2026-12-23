@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <string_view>
 #include <cstdlib>
 #include <initializer_list>
 #include <stdexcept>
@@ -56,6 +57,10 @@ static void TestGetRenderer() {
         Require(actual == FT_Get_Renderer(libraries.guest.host, static_cast<FT_Glyph_Format>(format)));
     }
     Require(FT_Get_Renderer_nid_postfix(nullptr, FT_GLYPH_FORMAT_OUTLINE) == FT_Get_Renderer(nullptr, FT_GLYPH_FORMAT_OUTLINE));
+    for (const std::uint32_t format : {0x80000000u, 0xFFFFFFFFu}) {
+        Require(FT_Get_Renderer_nid_postfix(&libraries.guest, format) == nullptr);
+        Require(FT_Get_Renderer_nid_postfix(nullptr, format) == nullptr);
+    }
 }
 
 static void TestRemoveModule() {
@@ -94,12 +99,12 @@ static void TestAddDefaultModules() {
 }
 
 template <class F>
-static bool Rejects(F call) {
+static bool Faults(F call) {
     errno = 71;
     try {
         call();
-    } catch (const std::runtime_error&) {
-        return errno == 71;
+    } catch (const std::runtime_error& error) {
+        return errno == 71 && std::string_view(error.what()).find("faults on") != std::string_view::npos;
     }
     return false;
 }
@@ -108,17 +113,22 @@ static void TestInvalidGuestPointers() {
     auto* badLibrary = reinterpret_cast<GuestLibrary*>(std::uintptr_t{0x10});
     auto* badName = reinterpret_cast<const char*>(std::uintptr_t{0x10});
     Libraries libraries;
-    Require(Rejects([&] { FT_Get_Module_nid_postfix(badLibrary, "truetype"); }));
-    Require(Rejects([&] { FT_Get_Module_nid_postfix(&libraries.guest, badName); }));
-    Require(Rejects([&] { FT_Get_Renderer_nid_postfix(badLibrary, FT_GLYPH_FORMAT_OUTLINE); }));
-    Require(Rejects([&] { FT_Remove_Module_nid_postfix(badLibrary, nullptr); }));
-    Require(Rejects([&] { FT_Add_Default_Modules_nid_postfix(badLibrary); }));
+    auto* const anyModule = reinterpret_cast<void*>(std::uintptr_t{0x20});
+    Require(Faults([&] { FT_Get_Module_nid_postfix(badLibrary, "truetype"); }));
+    Require(Faults([&] { FT_Get_Module_nid_postfix(&libraries.guest, badName); }));
+    Require(Faults([&] { FT_Get_Renderer_nid_postfix(badLibrary, FT_GLYPH_FORMAT_OUTLINE); }));
+    Require(Faults([&] { FT_Remove_Module_nid_postfix(badLibrary, anyModule); }));
+    Require(Faults([&] { FT_Add_Default_Modules_nid_postfix(badLibrary); }));
+    Require(FT_Get_Module_nid_postfix(badLibrary, nullptr) == nullptr);
+    Require(FT_Remove_Module_nid_postfix(badLibrary, nullptr) == FT_Err_Invalid_Driver_Handle);
     alignas(std::max_align_t) std::array<std::byte, 64> misalignedStorage{};
     auto* const misaligned = reinterpret_cast<GuestLibrary*>(misalignedStorage.data() + 1);
-    Require(Rejects([&] { FT_Get_Module_nid_postfix(misaligned, "truetype"); }));
-    Require(Rejects([&] { FT_Get_Renderer_nid_postfix(misaligned, FT_GLYPH_FORMAT_OUTLINE); }));
-    Require(Rejects([&] { FT_Remove_Module_nid_postfix(misaligned, nullptr); }));
-    Require(Rejects([&] { FT_Add_Default_Modules_nid_postfix(misaligned); }));
+    Require(Faults([&] { FT_Get_Module_nid_postfix(misaligned, "truetype"); }));
+    Require(Faults([&] { FT_Get_Renderer_nid_postfix(misaligned, FT_GLYPH_FORMAT_OUTLINE); }));
+    Require(Faults([&] { FT_Remove_Module_nid_postfix(misaligned, anyModule); }));
+    Require(Faults([&] { FT_Add_Default_Modules_nid_postfix(misaligned); }));
+    Require(FT_Get_Module_nid_postfix(misaligned, nullptr) == nullptr);
+    Require(FT_Remove_Module_nid_postfix(misaligned, nullptr) == FT_Err_Invalid_Driver_Handle);
     Require(FT_Get_Module_nid_postfix(&libraries.guest, nullptr) == nullptr);
     Require(FT_Get_Module_nid_postfix(nullptr, badName) == nullptr);
 }

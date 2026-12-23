@@ -79,7 +79,9 @@
 
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/UrlParserExports.hpp"
+#include "prx/libSceNKWebKit/include/UrlHelpers.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <algorithm>
 #include <array>
@@ -87,9 +89,11 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -249,31 +253,180 @@ inline std::int32_t uidna_nameToASCII(const UIDNA* idna, const UChar* name, std:
 
 template<typename T, std::size_t inlineCapacity = 0> class Vector {
 public:
-    Vector() = default;
-    std::size_t size() const { return m_storage.size(); }
-    bool isEmpty() const { return m_storage.empty(); }
-    void clear() { m_storage.clear(); }
-    T* data() { return m_storage.data(); }
-    const T* data() const { return m_storage.data(); }
-    T& operator[](std::size_t index) { return m_storage[index]; }
-    const T& operator[](std::size_t index) const { return m_storage[index]; }
-    T& last() { return m_storage.back(); }
-    const T& last() const { return m_storage.back(); }
-    void append(const T& value) { m_storage.push_back(value); }
-    template<typename U> void append(const U* values, std::size_t count) { m_storage.insert(m_storage.end(), values, values + count); }
-    void uncheckedAppend(const T& value) { m_storage.push_back(value); }
-    void reserveCapacity(std::size_t capacity) { m_storage.reserve(capacity); }
-    void reserveInitialCapacity(std::size_t capacity) { m_storage.reserve(capacity); }
-    void shrink(std::size_t size) { m_storage.resize(std::min(size, m_storage.size())); }
-    void resize(std::size_t size) { m_storage.resize(size); }
-    void remove(std::size_t position, std::size_t count) { m_storage.erase(m_storage.begin() + position, m_storage.begin() + position + count); }
-    const T* begin() const { return m_storage.data(); }
-    const T* end() const { return m_storage.data() + m_storage.size(); }
-    T takeLast() { T value = std::move(m_storage.back()); m_storage.pop_back(); return value; }
-    std::vector<T>& storage() { return m_storage; }
+    static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>);
+
+    Vector() noexcept = default;
+
+    ~Vector() noexcept
+    {
+        deallocateHeap();
+    }
+
+    Vector(const Vector& other)
+    {
+        append(other.data(), other.size());
+    }
+
+    Vector(Vector&& other) noexcept
+    {
+        moveFrom(std::move(other));
+    }
+
+    Vector& operator=(const Vector& other)
+    {
+        if (this == &other)
+            return *this;
+        clear();
+        append(other.data(), other.size());
+        return *this;
+    }
+
+    Vector& operator=(Vector&& other) noexcept
+    {
+        if (this == &other)
+            return *this;
+        deallocateHeap();
+        moveFrom(std::move(other));
+        return *this;
+    }
+
+    std::size_t size() const { return m_size; }
+    bool isEmpty() const { return m_size == 0; }
+    void clear() { m_size = 0; }
+    T* data() { return m_data; }
+    const T* data() const { return m_data; }
+    T& operator[](std::size_t index) { return m_data[index]; }
+    const T& operator[](std::size_t index) const { return m_data[index]; }
+    T& last() { return m_data[m_size - 1]; }
+    const T& last() const { return m_data[m_size - 1]; }
+    void append(const T& value)
+    {
+        if (m_size == m_capacity)
+            growCapacity(m_size + 1);
+        m_data[m_size++] = value;
+    }
+    template<typename U> void append(const U* values, std::size_t count)
+    {
+        if (!count)
+            return;
+        reserveCapacity(m_size + count);
+        if constexpr (std::is_same_v<std::remove_cv_t<U>, T>) {
+            std::memcpy(m_data + m_size, values, count * sizeof(T));
+            m_size += count;
+        } else {
+            for (std::size_t i = 0; i < count; ++i)
+                m_data[m_size++] = static_cast<T>(values[i]);
+        }
+    }
+    void uncheckedAppend(const T& value) { m_data[m_size++] = value; }
+    void reserveCapacity(std::size_t capacity)
+    {
+        if (capacity > m_capacity)
+            growCapacity(capacity);
+    }
+    void reserveInitialCapacity(std::size_t capacity) { reserveCapacity(capacity); }
+    void shrink(std::size_t size)
+    {
+        if (size < m_size)
+            m_size = size;
+    }
+    void resize(std::size_t size)
+    {
+        if constexpr (std::is_default_constructible_v<T>) {
+            if (size > m_capacity)
+                growCapacity(size);
+            for (std::size_t i = m_size; i < size; ++i)
+                m_data[i] = T { };
+            m_size = size;
+        }
+    }
+    void remove(std::size_t position, std::size_t count)
+    {
+        if (!count || position >= m_size)
+            return;
+        const std::size_t actual = std::min(count, m_size - position);
+        const std::size_t tail = m_size - position - actual;
+        if (tail)
+            std::memmove(m_data + position, m_data + position + actual, tail * sizeof(T));
+        m_size -= actual;
+    }
+    const T* begin() const { return m_data; }
+    const T* end() const { return m_data + m_size; }
+    T takeLast() { return std::move(m_data[--m_size]); }
 
 private:
-    std::vector<T> m_storage;
+    struct EmptyInlineStorage { };
+    union InlineStorage {
+        InlineStorage() noexcept { }
+        ~InlineStorage() noexcept = default;
+        T elements[inlineCapacity > 0 ? inlineCapacity : 1];
+    };
+    using StorageType = std::conditional_t<(inlineCapacity > 0), InlineStorage, EmptyInlineStorage>;
+
+    T* inlineData() noexcept
+    {
+        if constexpr (inlineCapacity > 0)
+            return m_inline.elements;
+        else
+            return nullptr;
+    }
+
+    const T* inlineData() const noexcept
+    {
+        if constexpr (inlineCapacity > 0)
+            return m_inline.elements;
+        else
+            return nullptr;
+    }
+
+    bool isHeap() const noexcept
+    {
+        if constexpr (inlineCapacity > 0)
+            return m_data != inlineData();
+        else
+            return m_data != nullptr;
+    }
+
+    void deallocateHeap() noexcept
+    {
+        if (isHeap())
+            ::operator delete(m_data, std::align_val_t { alignof(T) });
+    }
+
+    void growCapacity(std::size_t minCapacity)
+    {
+        const std::size_t grown = std::max(minCapacity, m_capacity ? m_capacity * 2 : std::size_t { 16 });
+        auto* next = static_cast<T*>(::operator new(grown * sizeof(T), std::align_val_t { alignof(T) }));
+        if (m_size)
+            std::memcpy(next, m_data, m_size * sizeof(T));
+        deallocateHeap();
+        m_data = next;
+        m_capacity = grown;
+    }
+
+    void moveFrom(Vector&& other) noexcept
+    {
+        if (other.isHeap()) {
+            m_data = other.m_data;
+            m_size = other.m_size;
+            m_capacity = other.m_capacity;
+            other.m_data = other.inlineData();
+            other.m_size = 0;
+            other.m_capacity = inlineCapacity;
+        } else {
+            m_data = inlineData();
+            m_capacity = inlineCapacity;
+            m_size = other.m_size;
+            if (m_size)
+                std::memcpy(m_data, other.m_data, m_size * sizeof(T));
+            other.m_size = 0;
+        }
+    }
+
+    StorageType m_inline;
+    T* m_data { inlineData() };
+    std::size_t m_size { 0 };
+    std::size_t m_capacity { inlineCapacity };
 };
 
 class StringView;
@@ -298,6 +451,8 @@ public:
         return true;
     }
     String* impl() { return this; }
+    void remove(unsigned start, unsigned length);
+    std::string utf8() const;
     String left(unsigned length) const;
     String substring(unsigned start, unsigned length = 0xFFFFFFFFu) const;
     const WtfAbi::String& abi() const { return m_string; }
@@ -381,6 +536,43 @@ public:
     };
     UpconvertedCharacters upconvertedCharacters() const { return UpconvertedCharacters(*this); }
 
+    std::size_t find(UChar character, unsigned start = 0) const
+    {
+        for (unsigned i = start; i < m_length; ++i) {
+            if ((*this)[i] == character)
+                return i;
+        }
+        return notFound;
+    }
+    std::size_t find(bool (*matches)(UChar)) const
+    {
+        for (unsigned i = 0; i < m_length; ++i) {
+            if (matches((*this)[i]))
+                return i;
+        }
+        return notFound;
+    }
+    std::size_t reverseFind(UChar character) const
+    {
+        for (unsigned i = m_length; i; --i) {
+            if ((*this)[i - 1] == character)
+                return i - 1;
+        }
+        return notFound;
+    }
+    bool contains(UChar character) const { return find(character) != notFound; }
+    bool startsWith(UChar character) const { return m_length && (*this)[0] == character; }
+    StringView left(unsigned length) const { return substring(0, length); }
+    bool isAllASCII() const
+    {
+        for (unsigned i = 0; i < m_length; ++i) {
+            if (!isASCII((*this)[i]))
+                return false;
+        }
+        return true;
+    }
+    String toStringWithoutCopying() const { return toString(); }
+
     String toString() const
     {
         if (!m_characters)
@@ -432,18 +624,73 @@ template<std::size_t length> inline bool startsWithLettersIgnoringASCIICase(Stri
     return true;
 }
 
-inline String makeString(const String& a, const char* b, const String& c)
+class MakeStringPart {
+public:
+    MakeStringPart(StringView view) : m_is8Bit(view.is8Bit()) { for (unsigned i = 0; i < view.length(); ++i) m_characters.push_back(view[i]); }
+    MakeStringPart(const String& string) : MakeStringPart(StringView(string)) { }
+    MakeStringPart(const char* characters) { for (; *characters; ++characters) m_characters.push_back(static_cast<LChar>(*characters)); }
+    MakeStringPart(char character) { m_characters.push_back(static_cast<LChar>(character)); }
+    MakeStringPart(unsigned number) { for (char digit : std::to_string(number)) m_characters.push_back(static_cast<LChar>(digit)); }
+    bool is8Bit() const { return m_is8Bit; }
+    const std::u16string& characters() const { return m_characters; }
+
+private:
+    std::u16string m_characters;
+    bool m_is8Bit { true };
+};
+
+template<typename... Parts> String makeString(const Parts&... parts)
 {
+    const MakeStringPart converted[] = { MakeStringPart(parts)... };
     std::u16string characters;
-    for (unsigned i = 0; i < a.length(); ++i) characters.push_back(a[i]);
-    for (const char* p = b; *p; ++p) characters.push_back(static_cast<UChar>(*p));
-    for (unsigned i = 0; i < c.length(); ++i) characters.push_back(c[i]);
-    bool all8Bit = std::all_of(characters.begin(), characters.end(), [](UChar c) { return c <= 0xFF; });
-    if (all8Bit) {
+    bool is8Bit = true;
+    for (const auto& part : converted) {
+        characters += part.characters();
+        is8Bit &= part.is8Bit();
+    }
+    if (is8Bit) {
         std::string latin1(characters.begin(), characters.end());
         return String::fromLatin1(reinterpret_cast<const LChar*>(latin1.data()), latin1.size());
     }
     return String::fromUTF16(characters.data(), characters.size());
+}
+
+inline void String::remove(unsigned start, unsigned length)
+{
+    StringView view(*this);
+    *this = makeString(view.left(start), view.substring(start + length));
+}
+
+inline std::string String::utf8() const
+{
+    std::string output;
+    auto append = [&output](std::uint32_t c) {
+        if (c < 0x80)
+            output.push_back(static_cast<char>(c));
+        else if (c < 0x800) {
+            output.push_back(static_cast<char>(0xC0 | (c >> 6)));
+            output.push_back(static_cast<char>(0x80 | (c & 0x3F)));
+        } else if (c < 0x10000) {
+            output.push_back(static_cast<char>(0xE0 | (c >> 12)));
+            output.push_back(static_cast<char>(0x80 | ((c >> 6) & 0x3F)));
+            output.push_back(static_cast<char>(0x80 | (c & 0x3F)));
+        } else {
+            output.push_back(static_cast<char>(0xF0 | (c >> 18)));
+            output.push_back(static_cast<char>(0x80 | ((c >> 12) & 0x3F)));
+            output.push_back(static_cast<char>(0x80 | ((c >> 6) & 0x3F)));
+            output.push_back(static_cast<char>(0x80 | (c & 0x3F)));
+        }
+    };
+    for (unsigned i = 0; i < length(); ++i) {
+        std::uint32_t c = (*this)[i];
+        if ((c & 0xFC00) == 0xD800 && i + 1 < length() && ((*this)[i + 1] & 0xFC00) == 0xDC00) {
+            c = (c << 10) + (*this)[i + 1] - ((0xD800u << 10) + 0xDC00u - 0x10000u);
+            ++i;
+        } else if ((c & 0xF800) == 0xD800 && !((c & 0xFC00) == 0xD800 && i + 1 == length()))
+            c = 0xFFFD;
+        append(c);
+    }
+    return output;
 }
 
 class URLTextEncoding {
@@ -458,12 +705,12 @@ struct EncodedBytes {
 };
 static_assert(sizeof(EncodedBytes) == 16);
 
-inline Vector<std::uint8_t> encodeForURLParsing(const URLTextEncoding& encoding, StringView view)
+inline Vector<std::uint8_t, 256> encodeForURLParsing(const URLTextEncoding& encoding, StringView view)
 {
     using Function = void (APS5_VABI*)(EncodedBytes*, const URLTextEncoding*, WtfAbi::StringView);
     EncodedBytes bytes { nullptr, 0, 0 };
     reinterpret_cast<Function>(const_cast<void*>(encoding.vtable[0]))(&bytes, &encoding, { view.is8Bit() ? static_cast<const void*>(view.characters8()) : static_cast<const void*>(view.characters16()), view.length(), view.is8Bit() });
-    Vector<std::uint8_t> result;
+    Vector<std::uint8_t, 256> result;
     result.append(bytes.buffer, bytes.size);
     if (bytes.buffer)
         _ZN3WTF8fastFreeEPv(bytes.buffer);
@@ -532,6 +779,23 @@ public:
         m_pathAfterLastSlash = 0;
         m_queryEnd = 0;
     }
+    bool hasSpecialScheme() const;
+    Optional<std::uint16_t> port() const;
+    bool isLocalFile() const { return protocolIs("file"); }
+    unsigned credentialsEnd() const;
+    void parse(const String&);
+    void remove(unsigned start, unsigned length);
+    bool setProtocol(StringView);
+    void setHost(StringView);
+    void setHostAndPort(StringView);
+    void setUser(StringView);
+    void setPassword(StringView);
+    void removeCredentials();
+    void setFragmentIdentifier(StringView);
+    void setQuery(StringView);
+    void setPath(StringView);
+    URL truncatedForUseAsBase() const;
+    static URL fileURLWithFileSystemPath(StringView);
     void removeFragmentIdentifier()
     {
         if (!m_isValid)
@@ -620,7 +884,7 @@ public:
     URL result() { return m_url; }
 
     URL m_url;
-    Vector<LChar> m_asciiBuffer;
+    Vector<LChar, 256> m_asciiBuffer;
     bool m_urlIsSpecial { false };
     bool m_urlIsFile { false };
     bool m_hostHasPercentOrNonASCII { false };
@@ -628,8 +892,7 @@ public:
     const void* m_inputBegin { nullptr };
 
     bool m_didSeeSyntaxViolation { false };
-    static constexpr size_t defaultInlineBufferSize = 2048;
-    using LCharBuffer = Vector<LChar, defaultInlineBufferSize>;
+    using LCharBuffer = Vector<LChar, 0>;
 
     template<typename CharacterType> void parse(const CharacterType*, const unsigned length, const URL&, const URLTextEncoding*);
     template<typename CharacterType> void parseAuthority(CodePointIterator<CharacterType>);
@@ -667,7 +930,7 @@ public:
     void appendToASCIIBuffer(UChar32);
     void appendToASCIIBuffer(const char*, size_t);
     void appendToASCIIBuffer(const LChar* characters, size_t size) { appendToASCIIBuffer(reinterpret_cast<const char*>(characters), size); }
-    template<typename CharacterType> void encodeNonUTF8Query(const Vector<UChar>& source, const URLTextEncoding&, CodePointIterator<CharacterType>);
+    template<typename CharacterType, std::size_t N> void encodeNonUTF8Query(const Vector<UChar, N>& source, const URLTextEncoding&, CodePointIterator<CharacterType>);
     void copyASCIIStringUntil(const String&, size_t length);
     bool copyBaseWindowsDriveLetter(const URL&);
     StringView parsedDataView(size_t start, size_t length);
@@ -697,7 +960,8 @@ public:
     bool shouldPopPath(unsigned);
 };
 
-ALWAYS_INLINE static void appendCodePoint(Vector<UChar>& destination, UChar32 codePoint)
+template<std::size_t N>
+ALWAYS_INLINE static void appendCodePoint(Vector<UChar, N>& destination, UChar32 codePoint)
 {
     if (U_IS_BMP(codePoint)) {
         destination.append(static_cast<UChar>(codePoint));
@@ -1106,7 +1370,8 @@ bool URLParser::shouldCopyFileURL(CodePointIterator<CharacterType> iterator)
     return !isSlashQuestionOrHash(*iterator);
 }
 
-static void percentEncodeByte(uint8_t byte, Vector<LChar>& buffer)
+template<std::size_t N>
+static void percentEncodeByte(uint8_t byte, Vector<LChar, N>& buffer)
 {
     buffer.append('%');
     buffer.append(upperNibbleToASCIIHexDigit(byte));
@@ -1181,8 +1446,8 @@ ALWAYS_INLINE void URLParser::utf8QueryEncode(const CodePointIterator<CharacterT
     }
 }
 
-template<typename CharacterType>
-void URLParser::encodeNonUTF8Query(const Vector<UChar>& source, const URLTextEncoding& encoding, CodePointIterator<CharacterType> iterator)
+template<typename CharacterType, std::size_t N>
+void URLParser::encodeNonUTF8Query(const Vector<UChar, N>& source, const URLTextEncoding& encoding, CodePointIterator<CharacterType> iterator)
 {
     auto encoded = encodeForURLParsing(encoding, StringView(source.data(), source.size()));
     auto* data = encoded.data();
@@ -1687,7 +1952,7 @@ void URLParser::parse(const CharacterType* input, const unsigned length, const U
     URL_PARSER_LOG("Parsing URL <%s> base <%s>", String(input, length).utf8().data(), base.string().utf8().data());
     m_url = { };
 
-    Vector<UChar> queryBuffer;
+    Vector<UChar, 256> queryBuffer;
 
     unsigned endIndex = length;
     while (UNLIKELY(endIndex && isC0ControlOrSpace(input[endIndex - 1]))) {
@@ -3352,6 +3617,356 @@ const UIDNA& URLParser::internationalDomainNameTranscoder()
     return *encoder;
 }
 
+// Derived from Source/WTF/wtf/text/StringToIntegerConversion.h@e12a212a531aeddc11259e8515671cf5188e038d
+/*
+ * Copyright (C) 2018-2021 Apple Inc. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS ``AS IS''
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR ITS CONTRIBUTORS
+ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+ * THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+inline bool isASCIISpace(UChar c) { return c <= ' ' && (c == ' ' || (c <= 0xD && c >= 0x9)); }
+
+template<typename IntegralType> Optional<IntegralType> parseInteger(StringView string)
+{
+    unsigned length = string.length();
+    unsigned position = 0;
+    if (string.isNull())
+        return std::nullopt;
+    while (position < length && isASCIISpace(string[position]))
+        ++position;
+    if (position < length && string[position] == '+')
+        ++position;
+    if (!(position < length && isASCIIDigit(string[position])))
+        return std::nullopt;
+    Checked<IntegralType, RecordOverflow> value = 0;
+    do {
+        value *= static_cast<IntegralType>(10);
+        value += static_cast<IntegralType>(string[position] - '0');
+    } while (++position < length && isASCIIDigit(string[position]));
+    if (UNLIKELY(value.hasOverflowed()))
+        return std::nullopt;
+    while (position < length && isASCIISpace(string[position]))
+        ++position;
+    if (position < length)
+        return std::nullopt;
+    return value.unsafeGet();
+}
+
+inline Optional<String> maybeCanonicalizeScheme(const String& scheme)
+{
+    auto result = _ZN3WTF9URLParser23maybeCanonicalizeSchemeERKNS_6StringE(scheme.abi());
+    if (!result.hasValue)
+        return std::nullopt;
+    return String(std::move(result.value));
+}
+
+bool URL::hasSpecialScheme() const
+{
+    return protocolIs("ftp")
+        || protocolIs("file")
+        || protocolIs("http")
+        || protocolIs("https")
+        || protocolIs("ws")
+        || protocolIs("wss");
+}
+
+Optional<std::uint16_t> URL::port() const
+{
+    return m_portLength ? parseInteger<std::uint16_t>(StringView(m_string).substring(m_hostEnd + 1, m_portLength - 1)) : std::nullopt;
+}
+
+bool URL::setProtocol(StringView newProtocol)
+{
+    auto newProtocolPrefix = newProtocol.substring(0, newProtocol.find(':'));
+    auto newProtocolCanonicalized = maybeCanonicalizeScheme(newProtocolPrefix.toStringWithoutCopying());
+    if (!newProtocolCanonicalized)
+        return false;
+
+    if (!m_isValid) {
+        parse(makeString(*newProtocolCanonicalized, ':', m_string));
+        return true;
+    }
+
+    if ((m_passwordEnd != m_userStart || port()) && StringView(*newProtocolCanonicalized) == StringView(reinterpret_cast<const LChar*>("file"), 4))
+        return true;
+
+    if (isLocalFile() && host().isEmpty())
+        return true;
+
+    parse(makeString(*newProtocolCanonicalized, StringView(m_string).substring(m_schemeEnd)));
+    return true;
+}
+
+static bool appendEncodedHostname(Vector<UChar, 512>& buffer, StringView string)
+{
+    const unsigned hostnameBufferLength = 2048;
+
+    if (string.length() > hostnameBufferLength || string.isAllASCII()) {
+        for (unsigned i = 0; i < string.length(); ++i)
+            buffer.append(string[i]);
+        return true;
+    }
+
+    UChar hostnameBuffer[hostnameBufferLength];
+    UErrorCode error = U_ZERO_ERROR;
+    UIDNAInfo processingDetails = UIDNA_INFO_INITIALIZER;
+    std::int32_t numCharactersConverted = uidna_nameToASCII(&URLParser::internationalDomainNameTranscoder(),
+        string.upconvertedCharacters(), string.length(), hostnameBuffer, hostnameBufferLength, &processingDetails, &error);
+
+    if (U_SUCCESS(error) && !processingDetails.errors) {
+        buffer.append(hostnameBuffer, numCharactersConverted);
+        return true;
+    }
+    return false;
+}
+
+unsigned URL::credentialsEnd() const
+{
+    unsigned end = m_passwordEnd;
+    if (end != m_hostEnd && m_string[end] == '@')
+        end += 1;
+    return end;
+}
+
+static bool forwardSlashHashOrQuestionMark(UChar c)
+{
+    return c == '/'
+        || c == '#'
+        || c == '?';
+}
+
+static bool slashHashOrQuestionMark(UChar c)
+{
+    return forwardSlashHashOrQuestionMark(c) || c == '\\';
+}
+
+void URL::setHost(StringView newHost)
+{
+    if (!m_isValid)
+        return;
+
+    if (newHost.contains(':') && !newHost.startsWith('['))
+        return;
+
+    if (auto index = newHost.find(hasSpecialScheme() ? slashHashOrQuestionMark : forwardSlashHashOrQuestionMark); index != notFound)
+        newHost = newHost.substring(0, index);
+
+    Vector<UChar, 512> encodedHostName;
+    if (!appendEncodedHostname(encodedHostName, newHost))
+        return;
+
+    bool slashSlashNeeded = m_userStart == m_schemeEnd + 1U;
+    parse(makeString(
+        StringView(m_string).left(hostStart()),
+        slashSlashNeeded ? "//" : "",
+        StringView(encodedHostName.data(), encodedHostName.size()),
+        StringView(m_string).substring(m_hostEnd)
+    ));
+}
+
+void URL::setHostAndPort(StringView hostAndPort)
+{
+    if (!m_isValid)
+        return;
+
+    auto hostName = hostAndPort;
+    StringView portString;
+    auto colonIndex = hostName.reverseFind(':');
+    if (colonIndex != notFound) {
+        portString = hostName.substring(colonIndex + 1);
+        hostName = hostName.substring(0, colonIndex);
+        if (hostName.contains(':') && !hostName.startsWith('['))
+            return;
+        if (!parseInteger<std::uint16_t>(portString))
+            portString = { };
+    }
+    if (hostName.isEmpty()) {
+        remove(hostStart(), pathStart() - hostStart());
+        return;
+    }
+
+    Vector<UChar, 512> encodedHostName;
+    if (!appendEncodedHostname(encodedHostName, hostName))
+        return;
+
+    bool slashSlashNeeded = m_userStart == m_schemeEnd + 1U;
+    parse(makeString(
+        StringView(m_string).left(hostStart()),
+        slashSlashNeeded ? "//" : "",
+        StringView(encodedHostName.data(), encodedHostName.size()),
+        portString.isEmpty() ? "" : ":",
+        portString,
+        StringView(m_string).substring(pathStart())
+    ));
+}
+
+static String percentEncodeCharacters(const String& input, bool(*shouldEncode)(UChar))
+{
+    auto encode = [shouldEncode] (const String& input) {
+        std::string utf8 = input.utf8();
+        auto* data = utf8.data();
+        std::string builder;
+        auto length = utf8.length();
+        for (unsigned j = 0; j < length; j++) {
+            auto c = data[j];
+            if (shouldEncode(c)) {
+                builder.push_back('%');
+                builder.push_back(upperNibbleToASCIIHexDigit(c));
+                builder.push_back(lowerNibbleToASCIIHexDigit(c));
+            } else
+                builder.push_back(c);
+        }
+        return String::fromLatin1(reinterpret_cast<const LChar*>(builder.data()), builder.size());
+    };
+
+    for (std::size_t i = 0; i < input.length(); ++i) {
+        if (UNLIKELY(shouldEncode(input[i])))
+            return encode(input);
+    }
+    return input;
+}
+
+void URL::parse(const String& string)
+{
+    *this = URLParser(string).result();
+}
+
+void URL::remove(unsigned start, unsigned length)
+{
+    if (!length)
+        return;
+
+    auto stringAfterRemoval = WTFMove(m_string);
+    stringAfterRemoval.remove(start, length);
+    parse(stringAfterRemoval);
+}
+
+void URL::setUser(StringView newUser)
+{
+    if (!m_isValid)
+        return;
+
+    unsigned end = m_userEnd;
+    if (!newUser.isEmpty()) {
+        bool slashSlashNeeded = m_userStart == m_schemeEnd + 1U;
+        bool needSeparator = end == m_hostEnd || (end == m_passwordEnd && m_string[end] != '@');
+        parse(makeString(
+            StringView(m_string).left(m_userStart),
+            slashSlashNeeded ? "//" : "",
+            percentEncodeCharacters(newUser.toStringWithoutCopying(), URLParser::isInUserInfoEncodeSet),
+            needSeparator ? "@" : "",
+            StringView(m_string).substring(end)
+        ));
+    } else {
+        if (m_userEnd == m_passwordEnd && end != m_hostEnd && m_string[end] == '@')
+            end += 1;
+        remove(m_userStart, end - m_userStart);
+    }
+}
+
+void URL::setPassword(StringView newPassword)
+{
+    if (!m_isValid)
+        return;
+
+    if (!newPassword.isEmpty()) {
+        bool needLeadingSlashes = m_userEnd == m_schemeEnd + 1U;
+        parse(makeString(
+            StringView(m_string).left(m_userEnd),
+            needLeadingSlashes ? "//:" : ":",
+            percentEncodeCharacters(newPassword.toStringWithoutCopying(), URLParser::isInUserInfoEncodeSet),
+            '@',
+            StringView(m_string).substring(credentialsEnd())
+        ));
+    } else {
+        unsigned end = m_userStart == m_userEnd ? credentialsEnd() : m_passwordEnd;
+        remove(m_userEnd, end - m_userEnd);
+    }
+}
+
+void URL::removeCredentials()
+{
+    if (!m_isValid)
+        return;
+
+    remove(m_userStart, credentialsEnd() - m_userStart);
+}
+
+void URL::setFragmentIdentifier(StringView identifier)
+{
+    if (!m_isValid)
+        return;
+
+    parse(makeString(StringView(m_string).left(m_queryEnd), '#', identifier));
+}
+
+void URL::setQuery(StringView newQuery)
+{
+    if (!m_isValid)
+        return;
+
+    parse(makeString(
+        StringView(m_string).left(m_pathEnd),
+        (!newQuery.startsWith('?') && !newQuery.isNull()) ? "?" : "",
+        newQuery,
+        StringView(m_string).substring(m_queryEnd)
+    ));
+}
+
+static String escapePathWithoutCopying(StringView path)
+{
+    auto questionMarkOrNumberSign = [] (UChar character) {
+        return character == '?' || character == '#';
+    };
+    return percentEncodeCharacters(path.toStringWithoutCopying(), questionMarkOrNumberSign);
+}
+
+void URL::setPath(StringView path)
+{
+    if (!m_isValid)
+        return;
+
+    parse(makeString(
+        StringView(m_string).left(pathStart()),
+        path.startsWith('/') || (path.startsWith('\\') && (hasSpecialScheme() || protocolIs("file"))) ? "" : "/",
+        escapePathWithoutCopying(path),
+        StringView(m_string).substring(m_pathEnd)
+    ));
+}
+
+URL URL::truncatedForUseAsBase() const
+{
+    return URLParser(m_string.left(m_pathAfterLastSlash), URL()).result();
+}
+
+URL URL::fileURLWithFileSystemPath(StringView path)
+{
+    return URLParser(makeString(
+        "file://",
+        path.startsWith('/') ? "" : "/",
+        escapePathWithoutCopying(path)
+    ), URL()).result();
+}
+
 }
 
 namespace {
@@ -3393,6 +4008,133 @@ void ToAbi(const Port::URL& url, NKWebKit::WtfAbi::URL* result)
     result->queryEnd = url.m_queryEnd;
 }
 
+NKWebKit::WtfAbi::URL LoadUrl(const NKWebKit::WtfAbi::URL* url, const char* caller)
+{
+    NKWebKit::WtfAbi::URL result {};
+    if (!GuestCopyIn_nid_no_patch(&result, url, sizeof(result)))
+        throw std::invalid_argument(std::string("URL::") + caller + ": unreadable URL");
+    return result;
+}
+
+void StoreUrl(NKWebKit::WtfAbi::URL* destination, const Port::URL& url, const char* caller)
+{
+    NKWebKit::WtfAbi::URL result {};
+    ToAbi(url, &result);
+    if (!GuestCopyOut_nid_no_patch(destination, &result, sizeof(result))) {
+        NKWebKit::WtfAbi::Release(result.impl);
+        throw std::invalid_argument(std::string("URL::") + caller + ": unwritable URL");
+    }
+}
+
+Port::StringView ViewFromAbi(NKWebKit::WtfAbi::StringView view, const char* caller)
+{
+    if (!view.data && view.length)
+        throw std::invalid_argument(std::string("URL::") + caller + " requires characters for a non-empty view");
+    if (!view.data)
+        return { };
+    if (view.is8Bit)
+        return Port::StringView(static_cast<const Port::LChar*>(view.data), view.length);
+    return Port::StringView(static_cast<const Port::UChar*>(view.data), view.length);
+}
+
+template<typename Function> auto Mutate(NKWebKit::WtfAbi::URL* self, const char* caller, Function function)
+{
+    if (!self)
+        throw std::invalid_argument(std::string("URL::") + caller + " requires an object");
+    const auto current = LoadUrl(self, caller);
+    Port::URL url = FromAbi(current);
+    if constexpr (std::is_void_v<decltype(function(url))>) {
+        function(url);
+        StoreUrl(self, url, caller);
+        NKWebKit::WtfAbi::Release(current.impl);
+    } else {
+        auto result = function(url);
+        StoreUrl(self, url, caller);
+        NKWebKit::WtfAbi::Release(current.impl);
+        return result;
+    }
+}
+
+NKWebKit::WtfAbi::URL ToAbiResult(const Port::URL& url)
+{
+    NKWebKit::WtfAbi::URL result {};
+    ToAbi(url, &result);
+    return result;
+}
+
+}
+
+namespace NKWebKit::WtfAbi {
+
+void SetUrlPassword(URL* self, StringView password)
+{
+    auto view = ViewFromAbi(password, "setPassword");
+    Mutate(self, "setPassword", [&](Port::URL& url) { url.setPassword(view); });
+}
+
+}
+
+extern "C" {
+
+bool APS5_VABI _ZN3WTF3URL11setProtocolENS_10StringViewE(NKWebKit::WtfAbi::URL* self, NKWebKit::WtfAbi::StringView protocol)
+{
+    auto view = ViewFromAbi(protocol, "setProtocol");
+    return Mutate(self, "setProtocol", [&](Port::URL& url) { return url.setProtocol(view); });
+}
+
+void APS5_VABI _ZN3WTF3URL7setHostENS_10StringViewE(NKWebKit::WtfAbi::URL* self, NKWebKit::WtfAbi::StringView host)
+{
+    auto view = ViewFromAbi(host, "setHost");
+    Mutate(self, "setHost", [&](Port::URL& url) { url.setHost(view); });
+}
+
+void APS5_VABI _ZN3WTF3URL14setHostAndPortENS_10StringViewE(NKWebKit::WtfAbi::URL* self, NKWebKit::WtfAbi::StringView hostAndPort)
+{
+    auto view = ViewFromAbi(hostAndPort, "setHostAndPort");
+    Mutate(self, "setHostAndPort", [&](Port::URL& url) { url.setHostAndPort(view); });
+}
+
+void APS5_VABI _ZN3WTF3URL7setUserENS_10StringViewE(NKWebKit::WtfAbi::URL* self, NKWebKit::WtfAbi::StringView user)
+{
+    auto view = ViewFromAbi(user, "setUser");
+    Mutate(self, "setUser", [&](Port::URL& url) { url.setUser(view); });
+}
+
+void APS5_VABI _ZN3WTF3URL17removeCredentialsEv(NKWebKit::WtfAbi::URL* self)
+{
+    Mutate(self, "removeCredentials", [](Port::URL& url) { url.removeCredentials(); });
+}
+
+void APS5_VABI _ZN3WTF3URL21setFragmentIdentifierENS_10StringViewE(NKWebKit::WtfAbi::URL* self, NKWebKit::WtfAbi::StringView identifier)
+{
+    auto view = ViewFromAbi(identifier, "setFragmentIdentifier");
+    Mutate(self, "setFragmentIdentifier", [&](Port::URL& url) { url.setFragmentIdentifier(view); });
+}
+
+void APS5_VABI _ZN3WTF3URL8setQueryENS_10StringViewE(NKWebKit::WtfAbi::URL* self, NKWebKit::WtfAbi::StringView query)
+{
+    auto view = ViewFromAbi(query, "setQuery");
+    Mutate(self, "setQuery", [&](Port::URL& url) { url.setQuery(view); });
+}
+
+void APS5_VABI _ZN3WTF3URL7setPathENS_10StringViewE(NKWebKit::WtfAbi::URL* self, NKWebKit::WtfAbi::StringView path)
+{
+    auto view = ViewFromAbi(path, "setPath");
+    Mutate(self, "setPath", [&](Port::URL& url) { url.setPath(view); });
+}
+
+NKWebKit::WtfAbi::URL APS5_VABI _ZNK3WTF3URL21truncatedForUseAsBaseEv(const NKWebKit::WtfAbi::URL* self)
+{
+    if (!self)
+        throw std::invalid_argument("URL::truncatedForUseAsBase requires an object");
+    return ToAbiResult(FromAbi(LoadUrl(self, "truncatedForUseAsBase")).truncatedForUseAsBase());
+}
+
+NKWebKit::WtfAbi::URL APS5_VABI _ZN3WTF3URL25fileURLWithFileSystemPathENS_10StringViewE(NKWebKit::WtfAbi::StringView path)
+{
+    return ToAbiResult(Port::URL::fileURLWithFileSystemPath(ViewFromAbi(path, "fileURLWithFileSystemPath")));
+}
+
 }
 
 extern "C" {
@@ -3404,8 +4146,11 @@ void APS5_VABI _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(NKWebKit:
     const auto* textEncoding = static_cast<const URLTextEncoding*>(encoding);
     if (textEncoding && !textEncoding->vtable)
         throw std::invalid_argument("URL::URL requires a text encoding with a vtable");
-    Port::String input(*relative);
-    ToAbi(URLParser(input, FromAbi(*base), textEncoding).result(), self);
+    NKWebKit::WtfAbi::StringImpl* relativeImpl = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&relativeImpl, &relative->impl, sizeof(relativeImpl)))
+        throw std::invalid_argument("URL::URL: unreadable relative string");
+    Port::String input(NKWebKit::WtfAbi::String(relativeImpl ? (relativeImpl->refCount += 2, relativeImpl) : nullptr));
+    StoreUrl(self, URLParser(input, FromAbi(LoadUrl(base, "URL")), textEncoding).result(), "URL");
 }
 
 }

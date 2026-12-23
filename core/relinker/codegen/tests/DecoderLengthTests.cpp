@@ -43,6 +43,27 @@ bool truncationRejected(const Codegen::X64InstructionDecoder& decoder, const Byt
     return false;
 }
 
+bool sameDecodedInfo(const Codegen::DecodedInstructionInfo& a, const Codegen::DecodedInstructionInfo& b) {
+    return a.Length == b.Length &&
+           a.OpcodeOffset == b.OpcodeOffset &&
+           a.Opcode == b.Opcode &&
+           a.IsTwoByteOpcode == b.IsTwoByteOpcode &&
+           a.RexPrefix == b.RexPrefix &&
+           a.SegmentPrefix == b.SegmentPrefix &&
+           a.AddressSize32 == b.AddressSize32 &&
+           a.HasModRm == b.HasModRm &&
+           a.ModRmByte == b.ModRmByte &&
+           a.ModRmOffset == b.ModRmOffset &&
+           a.ModRmRegField == b.ModRmRegField &&
+           a.HasMemoryOperand == b.HasMemoryOperand &&
+           a.HasRipRelativeDisp == b.HasRipRelativeDisp &&
+           a.RipRelativeDispOffset == b.RipRelativeDispOffset &&
+           a.FlowKind == b.FlowKind &&
+           a.HasBranchTarget == b.HasBranchTarget &&
+           a.BranchDisp == b.BranchDisp &&
+           a.TruncatesBranchTarget == b.TruncatesBranchTarget;
+}
+
 }
 
 int main() {
@@ -53,9 +74,13 @@ int main() {
             auto bytes = parse(testCase.Bytes);
             require(bytes.size() == testCase.Length, "Decoder length case " + name + " does not hold its own length");
             require(decodedLength(decoder, bytes, name) == testCase.Length, "Wrong length for " + name);
+            const auto exactInfo = decoder.DecodeInstruction(bytes.data(), bytes.size());
+            require(exactInfo.Length == testCase.Length, "Wrong metadata length for " + name);
             require(truncationRejected(decoder, bytes, bytes.size() - 1), "A truncated " + name + " was accepted");
             bytes.insert(bytes.end(), 15, 0x90);
             require(decodedLength(decoder, bytes, name + " followed by NOPs") == testCase.Length, "Wrong length for " + name + " followed by NOPs");
+            const auto paddedInfo = decoder.DecodeInstruction(bytes.data(), bytes.size());
+            require(sameDecodedInfo(exactInfo, paddedInfo), "Metadata differed between exact and padded buffers for " + name);
         }
         for (const auto& testCase : std::vector<std::pair<std::size_t, Bytes>>{
             {14, {0x90}},
