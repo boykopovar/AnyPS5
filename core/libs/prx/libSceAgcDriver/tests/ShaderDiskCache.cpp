@@ -526,6 +526,30 @@ void verifyResultRoundTrip() {
     require(!ShaderDiskCache::DecodeResult(bytes, decoded), "an incompatible runtime ABI result decodes");
 }
 
+void verifyElementFlagStorage() {
+    RecompileResult result;
+    auto& flags = result.bindings.emplace_back().bufferWritten;
+    const auto base = MetadataBytes(result);
+    flags.resize(64, true);
+    require(MetadataBytes(result) == base, "inline flags added a heap charge");
+    flags.reserve(4096);
+    const auto reserved = MetadataBytes(result);
+    require(reserved >= base + (4096u - 64u) / 8u, "reserved flag storage was not charged");
+    flags.push_back(true);
+    require(MetadataBytes(result) == reserved, "setting the first spilled flag changed the reserved charge");
+    flags.clear();
+    require(MetadataBytes(result) == reserved, "cleared flags lost the charge for their retained storage");
+    flags.resize(193);
+    for (const auto i : {0u, 63u, 64u, 127u, 128u, 192u}) flags[i] = true;
+    std::vector<std::size_t> set;
+    flags.ForEachSet([&](std::size_t i) { set.push_back(i); });
+    require(set == std::vector<std::size_t>{0, 63, 64, 127, 128, 192}, "wrong set bits across flag words");
+    const auto copy = flags;
+    flags.resize(64);
+    flags.resize(193);
+    require(flags[63] && !flags[64] && !flags[192] && copy[64] && copy[192], "shrinking and regrowing spilled flags kept stale bits or changed the copy");
+}
+
 void verifyElementFlags() {
     ElementFlags flags;
     flags.reserve(256);
@@ -561,6 +585,17 @@ void verifyElementFlags() {
     require(flags == std::vector<bool>{true, true, true}, "assigned element flags kept spilled entries");
     flags.clear();
     require(flags.empty() && flags == ElementFlags{}, "cleared element flags are not empty");
+    static_assert(sizeof(ElementFlags) == 2 * sizeof(std::uint64_t), "element flags grew past one word and a pointer");
+    ElementFlags grown;
+    for (std::size_t index = 0; index < 300; ++index) grown.push_back(index % 7 == 0);
+    auto moved = std::move(grown);
+    require(grown.empty() && grown.SpillBytes() == 0 && grown == ElementFlags{}, "moved-from spilled element flags kept their storage");
+    require(moved.size() == 300 && moved[0] && moved[294] && !moved[295] && moved.SpillBytes() >= 40, "moved spilled element flags lost entries");
+    auto copied = moved;
+    copied[294] = false;
+    require(moved[294] && !copied[294], "a copy of spilled element flags shares storage");
+    grown = std::move(copied);
+    require(!grown[294] && grown[287] && grown.size() == 300, "move-assigned element flags lost entries");
 }
 
 void verifyEntryRoundTrip() {
@@ -3460,6 +3495,7 @@ int main(int argc, char** argv) {
         setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
         setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
         clearEnvironment("APS5_KEEP_SPECIALIZED_MIB");
+        verifyElementFlagStorage();
         verifyNanSpeculationKey();
         verifyAtomicReplacement(directory);
         verifyResultRoundTrip();
