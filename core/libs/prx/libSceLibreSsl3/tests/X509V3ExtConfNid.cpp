@@ -282,6 +282,7 @@ void TestErrorQueue() {
     RequireQueue(Conf(83, "ASN1:OID:bogus"), {0x0dfff0b7, 0x22fff074});
     RequireQueue(Conf(83, "ASN1:OBJECT:undefined"), {0x0dfff0b7, 0x22fff074});
     RequireQueue(Conf(83, "ASN1:  OID:UNDEF"), {0x0dfff0b7, 0x22fff074});
+    RequireQueue(Conf(748, "bogus"), {0x22fff064});
     RequireQueue(Conf(126, "undefined"), {0x22fff06e});
     RequireQueue(Conf(126, "serverAuth,UNDEF"), {0x22fff06e});
     RequireQueue(Conf(126, "serverAuth:undefined"), {0x22fff06e});

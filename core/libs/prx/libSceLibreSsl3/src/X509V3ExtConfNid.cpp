@@ -1038,7 +1038,10 @@ LibreSsl3X509Extension* PlainExtension(void* conf, int nid, bool critical, std::
     case 748: {
         bool negative = false;
         std::vector<unsigned char> magnitude;
-        if (!ParseIntegerLiteral(text, negative, magnitude)) return nullptr;
+        if (!ParseIntegerLiteral(text, negative, magnitude)) {
+            PutError(BnDec2BnError);
+            return nullptr;
+        }
         AppendTlv(der, IntegerTag, IntegerContent(negative, magnitude));
         break;
     }
