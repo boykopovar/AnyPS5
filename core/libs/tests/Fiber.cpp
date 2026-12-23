@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -23,6 +24,15 @@ using Entry = void (APS5_VABI*)(std::uint64_t, std::uint64_t);
 
 static void Require(bool value, const char* what) {
     if (!value) { std::fprintf(stderr, "Fiber check failed: %s\n", what); std::abort(); }
+}
+
+static bool OptParamInitializeFaults(std::uintptr_t address) {
+    try {
+        sceFiberOptParamInitialize(reinterpret_cast<FiberOptParam*>(address));
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
+    }
+    return false;
 }
 
 namespace {
@@ -48,7 +58,7 @@ FiberStorage g_secondStorage;
 auto* const g_first = reinterpret_cast<FiberObject*>(&g_firstStorage);
 auto* const g_second = reinterpret_cast<FiberObject*>(&g_secondStorage);
 
-[[gnu::no_sanitize("address")]] void CheckActiveContext(FiberObject* fiber, std::uint64_t expectedSize) {
+[[gnu::no_sanitize_address]] void CheckActiveContext(FiberObject* fiber, std::uint64_t expectedSize) {
     FiberInfo info{};
     info.size = sizeof(info);
     Require(sceFiberGetInfo(fiber, &info) == 0, "active fiber context info");
@@ -625,9 +635,9 @@ int main(int argc, char** argv) {
     FiberObject* self = nullptr;
     Require(sceFiberGetSelf(&self) == FiberErrorPermission, "no fiber on the thread");
     Require(sceFiberOptParamInitialize(nullptr) == FiberErrorNull, "null opt param");
-    Require(sceFiberOptParamInitialize(reinterpret_cast<FiberOptParam*>(0x10)) == FiberErrorInvalid, "unwritable opt param");
-    Require(sceFiberOptParamInitialize(reinterpret_cast<FiberOptParam*>(0x1000)) == FiberErrorInvalid, "unwritable opt param page");
-    Require(sceFiberOptParamInitialize(reinterpret_cast<FiberOptParam*>(0x7FFFFFFFFFFF0000ULL)) == FiberErrorInvalid, "unwritable opt param boundary");
+    Require(OptParamInitializeFaults(0x10), "unwritable opt param");
+    Require(OptParamInitializeFaults(0x1000), "unwritable opt param page");
+    Require(OptParamInitializeFaults(0x7FFFFFFFFFFF0000ULL), "unwritable opt param boundary");
     Require(sceFiberOptParamInitialize(reinterpret_cast<FiberOptParam*>(0x1)) == FiberErrorAlignment, "misaligned opt param");
     struct alignas(8) AlignedOptParamBuffer {
         std::uint32_t preSentinel = 0xa5a5a5a5;

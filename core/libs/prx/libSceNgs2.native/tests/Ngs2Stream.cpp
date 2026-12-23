@@ -1,7 +1,11 @@
 #include "Ngs2Test.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <cstdint>
+#include <source_location>
+#include <span>
 #include <stdexcept>
 #include <vector>
 #include <cstdlib>
@@ -256,6 +260,12 @@ static void TestNoBlocksForClearedVoice() {
     Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS, Ngs2SamplerVoiceWaveformBlocksParam{{}, &Unused, 0, 0, &unused});
     Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS, Ngs2SamplerVoiceWaveformBlocksParam{{}, &Unused, SCE_NGS2_WAVEFORM_BLOCKS_FLAG_RESET, 0, &unused});
     const float level = 1.0f;
+    Control(voice, SCE_NGS2_VOICE_PARAM_MATRIX_LEVELS, Ngs2VoiceMatrixLevelsParam{{}, 0, 1, &level});
+    const Ngs2VoiceMatrixLevelsParam nullLevels{{sizeof(Ngs2VoiceMatrixLevelsParam), 0, SCE_NGS2_VOICE_PARAM_MATRIX_LEVELS}, 0, 0, nullptr};
+    Require(sceNgs2VoiceControl(voice, &nullLevels.header) == static_cast<int>(0x804A8030));
+    Ngs2VoiceMatrixInfo matrix{};
+    Require(sceNgs2VoiceGetMatrixInfo(voice, 0, &matrix, sizeof(matrix)) == SCE_NGS2_OK);
+    Require(matrix.num_levels == 1 && matrix.levels[0] == level);
     Control(voice, SCE_NGS2_VOICE_PARAM_MATRIX_LEVELS, Ngs2VoiceMatrixLevelsParam{{}, 0, 0, &level});
     Require(Throws([&] { Control(voice, SCE_NGS2_VOICE_PARAM_MATRIX_LEVELS, Ngs2VoiceMatrixLevelsParam{{}, 1, 0, &level}); }));
     Require(Flags(voice) == 0);
@@ -273,6 +283,184 @@ static Ngs2SamplerVoiceState SamplerState(uintptr_t voice) {
     Ngs2SamplerVoiceState state{};
     Require(sceNgs2VoiceGetState(voice, &state.voice_state, sizeof(state)) == SCE_NGS2_OK);
     return state;
+}
+
+static void RequireNamed(bool condition, const char* assertion, const std::source_location location = std::source_location::current()) {
+    if (condition) return;
+    std::fprintf(stderr, "%s:%u: %s\n", location.file_name(), location.line(), assertion);
+    std::abort();
+}
+
+static std::vector<float> RenderF32(uintptr_t system, std::uint32_t channels) {
+    std::vector<float> out(static_cast<std::size_t>(Grain) * channels, -1.0f);
+    const Ngs2RenderBufferInfo info{out.data(), out.size() * sizeof(float), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, channels};
+    Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
+    return out;
+}
+
+static void RequireF32Prefix(const std::vector<float>& output, const float* samples, std::size_t count, const char* assertion) {
+    bool matches = output.size() >= count;
+    for (std::size_t i = 0; matches && i < count; ++i) matches = std::abs(output[i] - samples[i]) < 0.000001f;
+    for (std::size_t i = count; matches && i < output.size(); ++i) matches = std::abs(output[i]) < 0.000001f;
+    RequireNamed(matches, assertion);
+}
+
+static void TestFinitePcmWrap(std::uint32_t frames, std::uint32_t samples, std::uint32_t repeats, std::vector<std::uint32_t> order) {
+    constexpr std::uint32_t frameBytes = 2 * sizeof(std::int16_t);
+    const auto system = CreateSystem();
+    const auto master = Mastering(system, 2);
+    const auto voice = Voice(CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER));
+    Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 2, 48000, 0, 0, 0}});
+    Patch(voice, master);
+
+    std::vector<std::int16_t> pcm(2 * (frames + Grain));
+    for (std::uint32_t i = 0; i < frames + Grain; ++i) {
+        pcm[2 * i] = static_cast<std::int16_t>(1024 + i);
+        pcm[2 * i + 1] = -pcm[2 * i];
+    }
+    const Ngs2WaveformBlock blocks[] = {
+        {0, frames * frameBytes, repeats, 0, samples, 0, 101},
+        {frames * frameBytes, Grain * frameBytes, 0, 0, Grain, 0, 202},
+    };
+    Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS, Ngs2SamplerVoiceWaveformBlocksParam{{}, pcm.data(), 0, 2, blocks});
+    Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+
+    for (std::uint32_t i = 0; i < Grain; ++i) order.push_back(frames + i);
+    for (std::uint32_t start = 0; start < order.size() + 3; start += Grain) {
+        const auto out = RenderF32(system, 2);
+        for (std::uint32_t i = 0; i < Grain; ++i) {
+            const auto left = SamplerReference(start + i, 1.0f, [&](std::uint32_t frame) {
+                return frame < order.size() ? pcm[2 * order[frame]] / 32768.0f : 0.0f;
+            });
+            Require(out[2 * i] == left && out[2 * i + 1] == -left);
+        }
+        const auto decoded = start + Grain;
+        if (decoded < order.size()) {
+            const auto state = SamplerState(voice);
+            Require(state.num_decoded_samples == decoded);
+            if (samples % frames == 0) Require(state.decoded_data_size == decoded * frameBytes);
+            Require(state.user_data == (order[decoded] < frames ? 101u : 202u));
+            Require(state.waveform_data == pcm.data() + 2 * order[decoded]);
+        }
+    }
+    Require(Flags(voice) == 0);
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+
+static void TestFinitePcmWrapReset() {
+    const auto system = CreateSystem();
+    const auto master = Mastering(system, 2);
+    const auto rack = CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER);
+    const auto voice = RackVoice(rack, 0);
+    const Ngs2SamplerVoiceSetupParam setup{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 2, 48000, 0, 0, 0}};
+    Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, setup);
+    Patch(voice, master);
+    std::int16_t pcm[2000];
+    for (std::uint32_t i = 0; i < 2000; ++i) pcm[i] = static_cast<std::int16_t>(1024 + i);
+    AddBlock(voice, pcm, sizeof(pcm), 1000, 0);
+    Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+    RenderF32(system, 2);
+
+    const std::int16_t replacement[400]{};
+    const Ngs2WaveformBlock blocks[] = {{}, {0, 400, 2, 0, 200, 0, 101}, {400, 400, 0, 0, 100, 0, 202}};
+    const auto reset = [&](uintptr_t target, std::uint32_t first) {
+        Control(target, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS,
+            Ngs2SamplerVoiceWaveformBlocksParam{{}, replacement, SCE_NGS2_WAVEFORM_BLOCKS_FLAG_RESET, 3 - first, blocks + first});
+    };
+    const auto fresh = RackVoice(rack, 1);
+    Control(fresh, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, setup);
+    reset(fresh, 1);
+    for (std::uint32_t first : {1u, 0u}) {
+        Require(Throws([&] { reset(voice, first); }));
+        const auto state = SamplerState(voice);
+        Require(state.num_decoded_samples == Grain && state.decoded_data_size == 4 * Grain);
+        Require(state.waveform_data == pcm + 2 * Grain);
+    }
+    const auto out = RenderF32(system, 2);
+    for (std::uint32_t i = 0; i < out.size(); ++i) Require(out[i] == pcm[2 * (Grain - 3) + i] / 32768.0f);
+    const auto state = SamplerState(voice);
+    Require(state.num_decoded_samples == 2 * Grain && state.waveform_data == pcm + 4 * Grain);
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+
+static void TestFinitePcmWrapBounds() {
+    const auto system = CreateSystem();
+    const auto voice = Voice(CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER));
+    Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 2, 48000, 0, 0, 0}});
+    const std::int16_t pcm[10]{};
+    const Ngs2WaveformBlock shortBlock{0, 12, 2, 0, 5, 0, 0};
+    const Ngs2WaveformBlock full{12, 8, 0, 0, 2, 0, 0};
+    const auto reject = [&](Ngs2WaveformBlock first, Ngs2WaveformBlock second, std::uint32_t count = 2) {
+        const Ngs2WaveformBlock blocks[] = {first, second};
+        const Ngs2SamplerVoiceWaveformBlocksParam param{{}, pcm, 0, count, blocks};
+        Require(Throws([&] { Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS, param); }));
+    };
+    reject(shortBlock, {}, 1);
+    reject(shortBlock, {});
+    reject(full, shortBlock);
+    reject({0, 12, 2, 1, 5, 0, 0}, full);
+    reject({0, 10, 2, 0, 4, 0, 0}, full);
+    reject({0, 12, 3, 0, 5, 0, 0}, full);
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+
+static void TestF32LStream(std::uint32_t channels, std::span<const float> first,
+                           std::span<const float> middle, std::span<const float> last) {
+    constexpr std::uint32_t append = SCE_NGS2_WAVEFORM_BLOCKS_FLAG_APPEND;
+    constexpr std::uint32_t continueStream = SCE_NGS2_WAVEFORM_BLOCKS_FLAG_CONTINUE;
+    constexpr std::uint32_t playing = SCE_NGS2_VOICE_STATE_FLAG_INUSE | SCE_NGS2_VOICE_STATE_FLAG_PLAYING;
+    const auto system = CreateSystem();
+    const auto master = Mastering(system, channels);
+    const auto rack = CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER);
+    const auto voice = RackVoice(rack, 0);
+    Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP,
+        Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, channels, 48000, 0, 0, 0}});
+    Patch(voice, master);
+
+    const auto add = [voice](std::span<const float> samples, std::uint32_t declaredFrames, std::uint32_t flags) {
+        const Ngs2WaveformBlock block{0, samples.size_bytes(), 0, 0, declaredFrames, 0, 0};
+        Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS,
+            Ngs2SamplerVoiceWaveformBlocksParam{{}, samples.data(), flags, 1, &block});
+    };
+    bool initialAccepted = true;
+    try {
+        add(first, 8, continueStream);
+    } catch (const std::invalid_argument&) {
+        initialAccepted = false;
+    }
+    RequireNamed(initialAccepted, "F32L partial initial stream block is accepted");
+
+    Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+    std::vector<float> initialOutput(3 * channels, 0.0f);
+    initialOutput.insert(initialOutput.end(), first.begin(), first.end());
+    RequireF32Prefix(RenderF32(system, channels), initialOutput.data(), initialOutput.size(),
+        "F32L initial samples render in interleaved channel order before starvation");
+    RequireNamed(Flags(voice) == (playing | SCE_NGS2_VOICE_STATE_FLAG_EMPTY), "F32L drained stream waits in EMPTY state");
+    auto state = SamplerState(voice);
+    RequireNamed(state.num_decoded_samples == 2 && state.decoded_data_size == first.size_bytes(),
+        "F32L initial stream counts consumed frames and bytes");
+
+    const Ngs2WaveformBlock partialBlock{0, channels * sizeof(float) - 1, 0, 0, 1, 0, 0};
+    const Ngs2SamplerVoiceWaveformBlocksParam partialAppend{{}, first.data(), append | continueStream, 1, &partialBlock};
+    RequireNamed(Throws([&] { Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS, partialAppend); }),
+        "F32L APPEND rejects a partial frame");
+
+    add(middle, 1, append | continueStream);
+    RequireF32Prefix(RenderF32(system, channels), middle.data() + channels, middle.size() - channels,
+        "F32L APPEND resumes after starvation despite num_samples");
+    RequireNamed(Flags(voice) == (playing | SCE_NGS2_VOICE_STATE_FLAG_EMPTY), "F32L continued APPEND returns to EMPTY while drained");
+    state = SamplerState(voice);
+    RequireNamed(state.num_decoded_samples == 4 && state.decoded_data_size == first.size_bytes() + middle.size_bytes(),
+        "F32L APPEND counts interleaved frames and their actual bytes");
+
+    add(last, 1, append);
+    RequireF32Prefix(RenderF32(system, channels), last.data() + channels, last.size() - channels,
+        "F32L closing APPEND renders the resumed stream");
+    RequireNamed(Flags(voice) == 0, "F32L stream closes at final appended data");
+    state = SamplerState(voice);
+    RequireNamed(state.num_decoded_samples == 0 && state.decoded_data_size == 0 && state.waveform_data == nullptr,
+        "F32L closed stream clears published sampler state");
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
 }
 
 struct BlockEnds {
@@ -506,6 +694,20 @@ static void TestDrainedStreamReportsEmpty() {
 }
 
 int main() {
+    const float monoFirst[] = {0.25f, -0.5f};
+    const float monoMiddle[] = {0.125f, 0.5f};
+    const float monoLast[] = {-0.25f, 0.75f};
+    TestF32LStream(1, monoFirst, monoMiddle, monoLast);
+    const float stereoFirst[] = {0.25f, -0.5f, 0.125f, -0.25f};
+    const float stereoMiddle[] = {-0.75f, 0.625f, 0.5f, -0.375f};
+    const float stereoLast[] = {0.875f, -0.125f, -0.25f, 0.75f};
+    TestF32LStream(2, stereoFirst, stereoMiddle, stereoLast);
+    std::vector<std::uint32_t> order;
+    for (std::uint32_t i = 0; i < 200; ++i) order.push_back(i % 100);
+    TestFinitePcmWrap(100, 200, 2, order);
+    TestFinitePcmWrap(3, 5, 4, {0, 1, 2, 0, 1, 0, 1, 2, 0, 1});
+    TestFinitePcmWrapBounds();
+    TestFinitePcmWrapReset();
     TestStreamEndsAtDeclaredSamples();
     TestStreamClosedBeforeDeclaredSamples();
     TestStreamRejections();

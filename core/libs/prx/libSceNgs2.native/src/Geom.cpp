@@ -75,29 +75,26 @@ int Ngs2GeomCalcListener(const Ngs2GeomListenerParam* param, Ngs2GeomListenerWor
 
 int Ngs2GeomResetListenerParam(Ngs2GeomListenerParam* out_listener_param) {
     if (out_listener_param == nullptr) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
-    out_listener_param->position = {};
-    out_listener_param->orient_front = {0.0f, 0.0f, -1.0f};
-    out_listener_param->orient_up = {0.0f, 1.0f, 0.0f};
-    out_listener_param->velocity = {};
-    out_listener_param->sound_speed = DEFAULT_SOUND_SPEED;
+    Ngs2GeomListenerParam param{};
+    param.orient_front = {0.0f, 0.0f, -1.0f};
+    param.orient_up = {0.0f, 1.0f, 0.0f};
+    param.sound_speed = DEFAULT_SOUND_SPEED;
+    if (!GuestCopyOut_nid_no_patch(out_listener_param, &param, offsetof(Ngs2GeomListenerParam, reserved))) GuestFault_nid_no_patch(__func__);
     return SCE_NGS2_OK;
 }
 
 int Ngs2GeomResetSourceParam(Ngs2GeomSourceParam* out_source_param) {
     if (out_source_param == nullptr) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
-    out_source_param->position = {};
-    out_source_param->velocity = {};
-    out_source_param->direction = {};
-    out_source_param->cone = {1.0f, 30.0f, 0.2f, 60.0f};
-    out_source_param->rolloff = {5, 100.0f, 1.0f, 1.0f};
-    out_source_param->doppler_factor = 1.0f;
-    out_source_param->fbw_level = 1.0f;
-    out_source_param->lfe_level = 0.0f;
-    out_source_param->max_level = 1.0f;
-    out_source_param->min_level = 0.0f;
-    out_source_param->radius = 1.0f;
-    out_source_param->num_speakers = 7;
-    out_source_param->matrix_format = 8;
+    Ngs2GeomSourceParam param{};
+    param.cone = {1.0f, 30.0f, 0.2f, 60.0f};
+    param.rolloff = {5, 100.0f, 1.0f, 1.0f};
+    param.doppler_factor = 1.0f;
+    param.fbw_level = 1.0f;
+    param.max_level = 1.0f;
+    param.radius = 1.0f;
+    param.num_speakers = 7;
+    param.matrix_format = 8;
+    if (!GuestCopyOut_nid_no_patch(out_source_param, &param, offsetof(Ngs2GeomSourceParam, reserved))) GuestFault_nid_no_patch(__func__);
     return SCE_NGS2_OK;
 }
 

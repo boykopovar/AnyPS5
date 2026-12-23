@@ -307,6 +307,23 @@ void TestMapCallbacks() {
     Require(sceUsbStorageRegisterCallbackForMapUnavailable(0, "/data", nullptr, nullptr) == UsbStorage::InvalidArgument, "register a null map-unavailable callback");
     Require(sceUsbStorageUnregisterCallbackForMapUnavailable(0, nullptr, Callback()) == UsbStorage::InvalidArgument, "unregister map-unavailable callback with a null directory");
     Require(sceUsbStorageUnregisterCallbackForMapUnavailable(0, "/data", nullptr) == UsbStorage::InvalidArgument, "unregister a null map-unavailable callback");
+    char directory[] = "/dir";
+    Require(ThrowsWith([&] { sceUsbStorageRegisterCallbackForMapAvailable(0, directory, Callback(), nullptr); },
+                       "sceUsbStorageRegisterCallbackForMapAvailable: registering before sceUsbStorageInit is not implemented"),
+            "register a map-available callback with a readable directory before initialize did not throw");
+    auto* const unreadable = reinterpret_cast<const char*>(0x10);
+    Require(ThrowsWith([&] { sceUsbStorageRegisterCallbackForMapAvailable(0, unreadable, Callback(), nullptr); },
+                       "sceUsbStorageRegisterCallbackForMapAvailable: an unreadable directory is not implemented"),
+            "register a map-available callback with an unreadable directory did not throw");
+    Require(ThrowsWith([&] { sceUsbStorageRegisterCallbackForMapUnavailable(0, unreadable, Callback(), nullptr); },
+                       "sceUsbStorageRegisterCallbackForMapUnavailable: an unreadable directory is not implemented"),
+            "register a map-unavailable callback with an unreadable directory did not throw");
+    Require(ThrowsWith([&] { sceUsbStorageUnregisterCallbackForMapAvailable(0, unreadable, Callback()); },
+                       "sceUsbStorageUnregisterCallbackForMapAvailable: an unreadable directory is not implemented"),
+            "unregister a map-available callback with an unreadable directory did not throw");
+    Require(ThrowsWith([&] { sceUsbStorageUnregisterCallbackForMapUnavailable(0, unreadable, Callback()); },
+                       "sceUsbStorageUnregisterCallbackForMapUnavailable: an unreadable directory is not implemented"),
+            "unregister a map-unavailable callback with an unreadable directory did not throw");
 }
 
 void TestNoDevice() {
@@ -326,6 +343,14 @@ void TestNoDevice() {
     Require(sceUsbStorageGetDeviceInfo(1, &info) == UsbStorage::DeviceNotFound, "get device info of device 1");
     Require(info.volumeSize == 0x5a5a5a5a5a5a5a5aull && info.flags == 0x5a5a5a5a5a5a5a5aull, "device info was written");
     Require(sceUsbStorageGetDeviceInfo(0, nullptr) == UsbStorage::InvalidArgument, "get device info without an info buffer");
+
+    char mountPoint[UsbStorage::MountPointSize];
+    std::memset(mountPoint, 0x5a, sizeof(mountPoint));
+    Require(sceUsbStorageGetMountPointOfShellCore(static_cast<std::uint32_t>(UsbStorage::MaxDevices), mountPoint) == UsbStorage::DeviceNotFound,
+            "get the mount point of the first id past the last slot");
+    Require(sceUsbStorageGetMountPointOfShellCore(0xffffffffu, mountPoint) == UsbStorage::DeviceNotFound, "get the mount point of the highest device id");
+    Require(mountPoint[0] == static_cast<char>(0x5a), "the mount point of an absent device was written");
+    Require(sceUsbStorageGetMountPointOfShellCore(0xffffffffu, nullptr) == UsbStorage::InvalidArgument, "get the mount point without a buffer");
 
     std::uint8_t exists = 1;
     Require(sceUsbStorageIsExist(0, "/mnt/usb0", &exists) == true && exists == 0, "device 0 does not exist");
@@ -836,6 +861,34 @@ void TestUnmappedOutputs(const FakeHost& host) {
     Require(sceUsbStorageTerm() == 0, "terminate after unmapped output checks");
 }
 
+void TestUnreadableDirectory(const FakeHost& host) {
+    Inject(host, true, false);
+    Require(sceUsbStorageInit(nullptr) == 0, "initialize for unreadable directory checks");
+    auto* const unreadable = reinterpret_cast<const char*>(0x10);
+    std::uint8_t exists = 1;
+    Require(ThrowsWith([&] { sceUsbStorageIsExist(0, unreadable, &exists); },
+                       "sceUsbStorageIsExist: an unreadable directory is not implemented"),
+            "reject an unreadable directory in sceUsbStorageIsExist");
+    Require(exists == 1, "the unreadable directory wrote the existence output");
+    char mountPoint[UsbStorage::MountPointSize];
+    std::uint64_t mountId = 0;
+    std::int32_t status = 0;
+    Require(ThrowsWith([&] { sceUsbStorageRequestMap(0, unreadable, 0, 0, mountPoint, &mountId); },
+                       "sceUsbStorageRequestMap: an unreadable directory is not implemented"),
+            "reject an unreadable directory in sceUsbStorageRequestMap");
+    Require(ThrowsWith([&] { sceUsbStorageRequestMapWSB(0, unreadable, 0, 0, mountPoint, &status); },
+                       "sceUsbStorageRequestMapWSB: an unreadable directory is not implemented"),
+            "reject an unreadable directory in sceUsbStorageRequestMapWSB");
+    Require(sceUsbStorageRequestMap(0, "Music", 0, 0, mountPoint, nullptr) == 0, "map a directory for the unreadable unmap check");
+    Require(ThrowsWith([&] { sceUsbStorageRequestUnmap(0, unreadable); },
+                       "sceUsbStorageRequestUnmap: an unreadable directory is not implemented"),
+            "reject an unreadable directory in sceUsbStorageRequestUnmap");
+    exists = 1;
+    Require(sceUsbStorageIsExist(0, "Music", &exists) == true && exists == 1, "a readable directory of the device is still resolved");
+    Require(sceUsbStorageIsExist(0, "Missing", &exists) == true && exists == 0, "a missing directory of the device is still refused");
+    Require(sceUsbStorageTerm() == 0, "terminate after unreadable directory checks");
+}
+
 void TestSysfsScan(const FakeHost& host) {
     WriteMounts(host, FirstLine(host) + SecondLine(host) + MountLine("8_1", "/", host.root / "media" / "efi", "rw", "vfat") +
                           MountLine("8_49", "/", host.root / "media", "rw", "ext4") + MountLine("8_17", "/Music", host.root / "media" / "bound", "rw", "vfat"));
@@ -874,6 +927,7 @@ int main() {
     SetPassthrough(true);
     TestDevices(host);
     TestUnmappedOutputs(host);
+    TestUnreadableDirectory(host);
     TestHotplug(host);
     TestRootChange(host);
     TestUnregisterDuringDispatch(host);

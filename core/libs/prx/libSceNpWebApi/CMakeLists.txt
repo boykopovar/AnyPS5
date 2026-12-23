@@ -1,5 +1,6 @@
 add_library(libSceNpWebApi SHARED EXCLUDE_FROM_ALL Export.cpp InventoryExports.cpp ParseNpId.cpp)
 target_include_directories(libSceNpWebApi PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(libSceNpWebApi PRIVATE libSceNpCommon)
 configure_windows_unwind(libSceNpWebApi)
 
 if(BUILD_TESTING)
@@ -24,6 +25,17 @@ if(BUILD_TESTING)
     set_tests_properties(guest_np_web_api_initialize PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_np_web_api_initialize PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpWebApi>")
+    endif()
+
+    add_test_executable(guest_np_web_api_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestNpWebApiBounds.cpp)
+    target_include_directories(guest_np_web_api_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_np_web_api_bounds_tests PRIVATE libSceNpWebApi)
+    configure_windows_unwind(guest_np_web_api_bounds_tests)
+    add_test(NAME guest_np_web_api_bounds COMMAND guest_np_web_api_bounds_tests)
+    set_tests_properties(guest_np_web_api_bounds PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_np_web_api_bounds PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpWebApi>")
     endif()
 endif()
