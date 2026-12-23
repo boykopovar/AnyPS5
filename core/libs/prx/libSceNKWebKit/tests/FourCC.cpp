@@ -68,6 +68,17 @@ static bool Rejected(const String* string) {
     return rejected && errno == 71;
 }
 
+static bool RejectedResult(OptionalFourCC* result, const String& string) {
+    errno = 71;
+    bool rejected = false;
+    try {
+        _ZN7WebCore6FourCC10fromStringERKN3WTF6StringE(result, &string);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    return rejected && errno == 71;
+}
+
 static unsigned char* MapGuardedPage() {
 #ifdef _WIN32
     auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -115,6 +126,7 @@ static void TestGuestPointers() {
     std::memcpy(pages + 4096 - 8, wide, 8);
     impl.data = pages + 4096 - 8;
     Check(string, true, 0x6d703461);
+    Require(RejectedResult(reinterpret_cast<OptionalFourCC*>(pages + 4096), string));
     UnmapGuardedPage(pages);
     string.impl = nullptr;
     std::puts("FourCC::fromString: unreadable strings throw and keep errno, reads stay within the four characters");

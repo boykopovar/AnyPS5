@@ -1,6 +1,7 @@
 import csv
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -11,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ab_split
 import ab_split_csv
-from test_ab_split import log
+from test_ab_split import log, plan_log
 
 
 class AbCsvTests(unittest.TestCase):
@@ -31,6 +32,17 @@ class AbCsvTests(unittest.TestCase):
         self.assertEqual(busy["noise_n"], "1")
         self.assertEqual(busy["noise_se"], "")
         self.assertEqual(busy["noise_sd"], "")
+
+    def test_rotated_csv_keeps_each_arms_noise(self):
+        lines = plan_log(["A", "X", "Y"], True, 3, {"X": 10.0, "Y": -5.0})
+        text = ab_split_csv.render(ab_split.split(lines))
+        rows = [row for row in csv.DictReader(io.StringIO(text, newline=""))
+                if row["metric"].startswith("GPU busy ms/frame")]
+        self.assertCountEqual([(row["metric"], float(row["change"]), float(row["noise_mean"]), int(row["noise_n"]))
+                               for row in rows], [
+            ("GPU busy ms/frame [X]", 10.0, 10.0, 3),
+            ("GPU busy ms/frame [Y]", -5.0, -5.0, 3),
+        ])
 
     def test_csv_round_trip_preserves_text_and_missing_noise(self):
         result = ab_split.split(log())
@@ -121,6 +133,19 @@ class AbCsvTests(unittest.TestCase):
                         self.assertEqual(result.stdout, "")
                         self.assertIn(f"{name} ms/present", result.stderr)
 
+    def test_utf32_logs_report_the_encoding_in_both_tools(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "capture.txt"
+            for encoding, bom in (("utf-32-le", b"\xff\xfe\x00\x00"), ("utf-32-be", b"\x00\x00\xfe\xff")):
+                path.write_bytes(bom + "".join(log()).encode(encoding))
+                for tool in (ab_split, ab_split_csv):
+                    with self.subTest(tool=tool.__name__, encoding=encoding):
+                        completed = subprocess.run([sys.executable, tool.__file__, str(path)], capture_output=True)
+                        self.assertEqual(completed.returncode, 2)
+                        self.assertEqual(completed.stdout, b"")
+                        self.assertIn(b"capture.txt is UTF-32", completed.stderr)
+                        self.assertIn(b"cmd /d /c", completed.stderr)
+
     def test_invalid_inputs_emit_no_csv(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "log.txt"
@@ -131,6 +156,8 @@ class AbCsvTests(unittest.TestCase):
                 self.assertEqual(completed.returncode, 2, completed.stderr)
                 self.assertEqual(completed.stdout, b"")
                 self.assertNotIn(b"Traceback", completed.stderr)
+                if not arguments:
+                    self.assertIn(path.name.encode(), completed.stderr)
 
     def test_spreadsheet_safe_prefixes_formula_cells_only_when_requested(self):
         for trigger in ("=1+1", "+cmd", "-1", "@SUM(A1)", "\t=1+1"):
@@ -155,6 +182,20 @@ class AbCsvTests(unittest.TestCase):
             expected = ab_split_csv.render(ab_split.split(log()), spreadsheet_safe=True)
             self.assertEqual(completed.stdout.decode("utf-8"), expected)
             self.assertIn('"[ab] in-run A/B:', expected)
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "capture.txt"
+            path.write_text("".join(log()), encoding="utf-8")
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                completed = subprocess.run([sys.executable, str(Path(ab_split_csv.__file__)), str(path)],
+                                           stdout=write_fd, stderr=subprocess.PIPE)
+            finally:
+                os.close(write_fd)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(completed.stderr, b"")
 
 
 if __name__ == "__main__":

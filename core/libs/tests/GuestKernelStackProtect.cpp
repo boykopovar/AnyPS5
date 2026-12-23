@@ -238,6 +238,11 @@ static bool ReleaseStackPin(std::uintptr_t, std::size_t) {
     return true;
 }
 
+static void* APS5_VABI HoldThreadHeap(void* arg) {
+    static_cast<std::atomic<unsigned>*>(arg)->wait(0);
+    return nullptr;
+}
+
 static void CheckPinnedLaterPart(std::uintptr_t low) {
     auto stack = GuestAllocations::GuestAllocationsLookup_nid_postfix(low, false);
     Require(stack != nullptr && stack->allocationAddress % Page == 0 && stack->allocationAddress > Page);
@@ -614,6 +619,11 @@ int main(int argc, char** argv) {
     ProtectStack(0);
 #endif
 #ifdef __linux__
+    // The first thread object maps a guest heap span. A thread that lives until the end keeps that
+    // span and its own stack below this page, so the worker's stack follows the page directly.
+    std::atomic<unsigned> workerDone{0};
+    Pthread heapThread = nullptr;
+    Require(scePthreadCreate(&heapThread, nullptr, HoldThreadHeap, &workerDone, nullptr) == SCE_OK);
     pageBelowWorkerStack = mmap_nid_postfix(nullptr, Page, 3, 0x1002, -1, 0);
     Require(pageBelowWorkerStack != nullptr && pageBelowWorkerStack != reinterpret_cast<void*>(-1));
 #endif
@@ -622,6 +632,11 @@ int main(int argc, char** argv) {
     Require(scePthreadCreate(&thread, nullptr, Worker, &passed, nullptr) == SCE_OK);
     Require(scePthreadJoin(thread, nullptr) == SCE_OK);
     Require(passed.load());
+#ifdef __linux__
+    workerDone.store(1);
+    workerDone.notify_one();
+    Require(scePthreadJoin(heapThread, nullptr) == SCE_OK);
+#endif
     CheckGuardCleanup(GuardMode::Protect);
 #ifdef _WIN32
     CheckPeerStackRemap();

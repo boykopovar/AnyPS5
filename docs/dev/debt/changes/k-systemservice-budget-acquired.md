@@ -1,0 +1,5 @@
+# libSceSystemService
+
+## change [sceShellCoreUtilAcquireRemotePlayCpuBudget,
+
+- [sceShellCoreUtilAcquireRemotePlayCpuBudget, sceShellCoreUtilReleaseRemotePlayCpuBudget, sceShellCoreUtilIsRemotePlayCpuBudgetAcquired, sceShellCoreUtilAcquireSharePlayCpuBudget, sceShellCoreUtilReleaseSharePlayCpuBudget, sceShellCoreUtilIsSharePlayCpuBudgetAcquired](../../../core/libs/prx/libSceSystemService/PendingExports.cpp) (libSceSystemService) - the contract is unresolved: AnyPS5 has no Remote Play or Share Play CPU budget service, and the console's acquire and release results, a repeated acquire and a release without an acquire are unmeasured. The two `Is...CpuBudgetAcquired` queries return 0x80020000, the register value the console returned in all four calls (payload process, no session, firmware 11.60); its low byte is 0. Whether the functions return a bool or a status code is not established, nor what they return after an acquire. The acquire and release calls throw `NotImplemented_nid_no_patch`.
