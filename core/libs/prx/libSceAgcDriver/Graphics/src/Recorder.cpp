@@ -721,6 +721,7 @@ struct SubmittedWriteTable {
     VkSemaphore timeline = VK_NULL_HANDLE;
     PFN_vkWaitSemaphoresKHR wait = nullptr;
     PFN_vkGetSemaphoreCounterValueKHR read = nullptr;
+    std::uint64_t oldestValidation = 0;
     std::vector<std::shared_ptr<const SubmittedWrites>> batches;
 };
 
@@ -5126,7 +5127,7 @@ void Recorder::markCpuWork(Batch& batch) {
 void Recorder::publishSettleState() const {
     if (activeRecorder != this || !UnlockedSettleEnabled()) return;
     openPendingWrites.store(open != nullptr ? MergedRanges(open->writes) : nullptr, std::memory_order_release);
-    if (timeline == VK_NULL_HANDLE) {
+    if (timeline == VK_NULL_HANDLE || validationFailure != nullptr) {
         submittedPendingWrites.store(nullptr, std::memory_order_release);
         return;
     }
@@ -5140,7 +5141,9 @@ void Recorder::publishSettleState() const {
     table->read = same ? previous->read : context.Function<PFN_vkGetSemaphoreCounterValueKHR>("vkGetSemaphoreCounterValueKHR");
     std::size_t reuse = 0;
     const auto add = [&](const Batch& batch) {
-        if (batch.serial == 0 || batch.writes.empty()) return;
+        if (batch.serial == 0) return;
+        if (batch.validationCount != 0 && table->oldestValidation == 0) table->oldestValidation = batch.serial;
+        if (batch.writes.empty()) return;
         if (same) {
             while (reuse < previous->batches.size() && previous->batches[reuse]->serial < batch.serial) ++reuse;
             if (reuse < previous->batches.size() && previous->batches[reuse]->serial == batch.serial && previous->batches[reuse]->notes == batch.writes.size()) {
@@ -5166,12 +5169,13 @@ void Recorder::publishSubmitted(const Batch& batch) const {
         publishSettleState();
         return;
     }
-    if (batch.writes.empty()) {
+    if (batch.writes.empty() && batch.validationCount == 0) {
         openPendingWrites.store(nullptr, std::memory_order_release);
         return;
     }
     auto table = std::make_shared<SubmittedWriteTable>(*previous);
-    table->batches.push_back(SubmittedRecord(batch.serial, batch.writes, batch.cpuWork));
+    if (batch.validationCount != 0 && table->oldestValidation == 0) table->oldestValidation = batch.serial;
+    if (!batch.writes.empty()) table->batches.push_back(SubmittedRecord(batch.serial, batch.writes, batch.cpuWork));
     submittedPendingWrites.store(std::move(table), std::memory_order_release);
     openPendingWrites.store(nullptr, std::memory_order_release);
 }
@@ -6152,6 +6156,7 @@ bool SettledWithoutLock(std::uint64_t address, std::size_t bytes, bool counted) 
         if (profile) settleUnlocked.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
+    if (table->oldestValidation != 0 && table->oldestValidation <= target) return locked();
     const UnlockedWaiter waiter{table->recorder};
     if (!RecorderAlive(table->recorder)) return locked();
     std::uint64_t reached = 0;

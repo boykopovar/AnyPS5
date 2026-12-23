@@ -1283,6 +1283,70 @@ void FlushOfLateLabelOverAnEarlierBatchTakesTheMutex(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
+void FlushBehindAnEarlierValidationTakesTheMutex(Mode mode) {
+    for (const bool writes : {true, false}) {
+        Begin(mode);
+        auto recorder = MakeActive(mode);
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            if (writes) recorder->NotePendingWrite(Address(27), Length);
+            recorder->OnValidated([] {});
+            recorder->Submit();
+            Batch(*recorder, 28);
+        }
+        CompleteAll();
+        Expect(mode, FlushBlockedByTheMutex(mode, 28, "an earlier validation"), std::string("a flush returned while another thread held the GPU mutex although an earlier batch ") + (writes ? "with" : "without") + " noted writes still owed a validation");
+        Retire(recorder);
+        ExpectNoLeaks(mode);
+    }
+}
+
+void FlushAfterAFailedValidationTakesTheMutex(Mode mode) {
+    Begin(mode);
+    auto recorder = MakeActive(mode);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder->OnValidated([] { throw std::runtime_error("failed validation"); });
+        recorder->Submit();
+        Batch(*recorder, 29, true);
+    }
+    Complete(1);
+    bool reported = false;
+    Flush flush;
+    bool blocked = false;
+    {
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        try {
+            recorder->Reap();
+        } catch (const std::runtime_error&) {
+            reported = true;
+        }
+        flush = FlushOnThread(29);
+        blocked = !Returns(flush, std::chrono::milliseconds(200));
+        ReleaseHeld();
+        CompleteAll();
+        blocked = blocked && !Returns(flush, std::chrono::milliseconds(200));
+    }
+    Expect(mode, reported, "the reap did not report the failed validation");
+    Expect(mode, blocked, "a flush settled without the GPU mutex after an earlier batch's validation failed");
+    bool failed = false;
+    try {
+        flush.get();
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    Expect(mode, failed, "a flush after a failed validation reported no failure");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        try {
+            recorder->Sync();
+        } catch (const std::runtime_error&) {
+        }
+        recorder.reset();
+    }
+    ExpectNoLeaks(mode);
+}
+
 void FlushWaitCountsAsAHookWait(Mode mode) {
     Begin(mode);
     auto recorder = MakeActive(mode);
@@ -1395,6 +1459,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
             FlushWaitsForTheNewestBatchWritingTheRange(mode);
             FlushOfLateLabelOverAnEarlierBatchTakesTheMutex(mode);
             FlushWaitCountsAsAHookWait(mode);
+            FlushBehindAnEarlierValidationTakesTheMutex(mode);
+            FlushAfterAFailedValidationTakesTheMutex(mode);
             TeardownWhileAFlushWaits(mode);
             FlushUnderTheMutexReapsTheBatch(mode);
         }
