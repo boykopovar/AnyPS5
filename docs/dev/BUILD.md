@@ -26,7 +26,7 @@ Use a separate build directory for the full build.
 | --- | --- | --- |
 | `relinker_conversion_fuzzer` | An executable, converted as the web converter does. The first byte selects the target system (modulo 3: Linux, Windows, macOS), bit 2 `--to-intel` and the byte shifted right by 3, modulo 3, the `unused-filter` level. | `--fuzzer conversion`, the default |
 | `relinker_guest_module_fuzzer` | A guest module, converted next to a fixed executable. The first byte selects the target system and `--to-intel` as above, bit 3 `--function-symbol-roots` and bit 4 `--trap-sdk-syscall-stubs`. | `--fuzzer guest-module` |
-| `relinker_self_reader_fuzzer` | A SELF container, without a selector byte. It aborts when the measured and the unwrapped size differ, or when the unwrapped ELF has a loadable segment that cannot be read or is not congruent to its alignment. | `--fuzzer self-reader` |
+| `relinker_self_reader_fuzzer` | A SELF container, without a selector byte. It aborts when the measured and the unwrapped size differ, or when the unwrapped ELF has a loadable segment that is not congruent to its alignment. | `--fuzzer self-reader` |
 | `relinker_elf_reader_fuzzer` | An ELF file, without a selector byte, read through its headers, segments, dynamic tags and address translation. | `relinker_fuzz_seeds <directory>`, built with it |
 
 ```sh
