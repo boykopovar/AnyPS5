@@ -703,6 +703,8 @@ PadInputState PadInput::handOff(int slot, PadInputState state) {
     state.buttons &= ~held;
     if ((held & static_cast<std::uint32_t>(Pad::PadButton::L2)) != 0) state.analogButtonsL2 = 0;
     if ((held & static_cast<std::uint32_t>(Pad::PadButton::R2)) != 0) state.analogButtonsR2 = 0;
+    if ((held & static_cast<std::uint32_t>(Pad::PadButton::TouchPad)) != 0 && slots[slot].controller != nullptr &&
+        SDL_GameControllerGetNumTouchpads(slots[slot].controller) <= 0) state.touch = {};
     return state;
 }
 

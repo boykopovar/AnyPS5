@@ -488,6 +488,23 @@ void CreatePressesMissingTouchpadButton(PadInput& padInput, DisplayWindow& windo
     if (bindings == nullptr) {
         Require(create.buttons == TouchPad && create.touch_data_touch_num == 1);
         Require(create.touch_data_touch0_x == kTouchPadWidth / 2 && create.touch_data_touch0_y == kTouchPadHeight / 2);
+        ModalDialogSetPresenter_nid_postfix(true);
+        ModalDialogRequest request;
+        request.message = u"Continue?";
+        request.buttons = {u"Yes", u"No"};
+        Require(ModalDialogOpen_nid_postfix(request));
+        Require(SDL_JoystickSetVirtualButton(SDL_GameControllerGetJoystick(controller), 4, 1) == 0);
+        padInput.Update(window);
+        ModalDialogClose_nid_postfix();
+        ModalDialogReset_nid_postfix();
+        ModalDialogSetPresenter_nid_postfix(false);
+        padInput.Update(window);
+        const PadData afterDialog = Pad::ReadState(0);
+        Require(afterDialog.buttons == 0 && afterDialog.touch_data_touch_num == 0);
+        Require(SDL_JoystickSetVirtualButton(SDL_GameControllerGetJoystick(controller), 4, 0) == 0);
+        padInput.Update(window);
+        const PadData pressedAgain = press(4);
+        Require(pressedAgain.buttons == TouchPad && pressedAgain.touch_data_touch_num == 1);
     } else {
         Require(create.buttons == 0 && create.touch_data_touch_num == 0);
         Require(press(5).buttons == TouchPad);
