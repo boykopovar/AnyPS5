@@ -248,6 +248,8 @@ extern "C" char* APS5_VABI realpath_nid_postfix(const char* path, char* resolved
         bool found = false;
         try {
             found = ResolveGuest(copy.c_str(), result, error);
+        } catch (const GuestPathAmbiguityError&) {
+            error = NoEntry;
         } catch (const std::filesystem::filesystem_error& failure) {
             error = StatusError(failure.code());
         }

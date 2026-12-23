@@ -1,6 +1,9 @@
 import argparse
+import errno
+import io
 import json
 import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -310,6 +313,32 @@ def add_summary_selectors(parser):
                            help=f"one-based file line in the {side} JSONL, counting blank lines")
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -338,7 +367,7 @@ def main(argv=None):
             output = markdown(report)
     except (OSError, ValueError, OverflowError, RecursionError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
-    sys.stdout.write(output)
+    write_stdout(output)
 
 
 if __name__ == "__main__":

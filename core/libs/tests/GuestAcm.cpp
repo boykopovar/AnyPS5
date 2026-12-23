@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cerrno>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -23,6 +24,18 @@
 
 static void Require(bool value) {
     if (!value) std::abort();
+}
+
+template <typename Callable>
+bool Faults(const char* function, Callable&& callable) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t length = std::strlen(function);
+        return std::strncmp(message, function, length) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 static void TestForwardTransformExecution() {
@@ -64,7 +77,48 @@ static void TestForwardTransformExecution() {
     Require(sceAcmContextDestroy(context) == 0);
 }
 
-static void TestInverseTransformExecution() {
+static void TestHalfOutputRounding() {
+    std::uint32_t context = 0;
+    Require(sceAcmContextCreate(&context) == 0);
+    alignas(128) std::byte commands[512]{};
+    alignas(128) float impulse[512]{};
+    alignas(128) float dc[512]{};
+    alignas(128) std::uint16_t spectrum[512]{};
+    alignas(128) std::uint16_t pcm[512]{};
+    const void* sources[] = {impulse, dc};
+    void* outputs[] = {spectrum, pcm};
+    AcmBatchInfo info{commands, 0, sizeof(commands)};
+    Require(sceAcm_FFT(&info, 512, 1, 0, sources, 1, outputs, 1) == 0);
+    Require(sceAcm_IFFT(&info, 512, 1, 0, sources + 1, 1, outputs + 1, 0) == 0);
+    struct Case {
+        float value;
+        std::uint16_t expected;
+    };
+    constexpr Case cases[] = {
+        {-0x1p-26f, 0x8000}, {0x1p-25f, 0x0000}, {-0x1p-25f, 0x8000},
+        {0x1.8p-25f, 0x0001}, {0x1.8p-24f, 0x0002}, {-0x1.8p-24f, 0x8002},
+        {0x1.ff8p-15f, 0x03FF}, {0x1.ffcp-15f, 0x0400}, {-0x1.ffcp-15f, 0x8400},
+    };
+    const int saved = std::fegetround();
+    Require(saved >= 0);
+    for (int mode : {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO}) {
+        Require(std::fesetround(mode) == 0);
+        for (const auto& [value, expected] : cases) {
+            impulse[0] = value;
+            dc[0] = value * 512.0f;
+            spectrum[0] = pcm[0] = 0x7E00;
+            std::uint32_t id = 0;
+            Require(sceAcmBatchStartBuffer(context, commands, info.offset, nullptr, &id) == 0);
+            Require(sceAcmBatchWait(context, id, 0) == 0);
+            Require(std::fegetround() == mode);
+            Require(spectrum[0] == expected && pcm[0] == expected);
+        }
+    }
+    Require(std::fesetround(saved) == 0);
+    Require(sceAcmContextDestroy(context) == 0);
+}
+
+static void TestInverseTransformExecution(bool useBufferList = false, bool useMultiple = false) {
     std::uint32_t context = 0;
     Require(sceAcmContextCreate(&context) == 0);
     alignas(128) std::byte commands[512]{};
@@ -81,9 +135,19 @@ static void TestInverseTransformExecution() {
     void* inverseOutputs[] = {pcm};
     AcmBatchInfo info{commands, 0, sizeof(commands)};
     Require(sceAcm_FFT(&info, 512, 1, 0, sources, 0, forwardOutputs, 1) == 0);
-    Require(sceAcm_IFFT(&info, 512, 1, 0, inverseInputs, 0, inverseOutputs, 0) == 0);
+    alignas(128) std::byte inverseCommands[512]{};
+    AcmBatchInfo inverseInfo{inverseCommands, 0, sizeof(inverseCommands)};
+    Require(sceAcm_IFFT(useBufferList ? &inverseInfo : &info, 512, 1, 0, inverseInputs, 0, inverseOutputs, 0) == 0);
     std::uint32_t id = 0;
-    Require(sceAcmBatchStartBuffer(context, commands, info.offset, nullptr, &id) == 0 && id != 0);
+    if (useBufferList) {
+        const AcmBatchInfo* const invalid[]{&info, nullptr};
+        Require(sceAcmBatchStartBuffers(context, 2, invalid, nullptr, &id) != 0 && id == 0 && spectrum[0] == 0.0f);
+        const AcmBatchInfo* const batch[]{&info, &inverseInfo};
+        const auto submit = useMultiple ? sceAcmBatchStartMultiple : sceAcmBatchStartBuffers;
+        Require(submit(context, 2, batch, nullptr, &id) == 0 && id == 1);
+    } else {
+        Require(sceAcmBatchStartBuffer(context, commands, info.offset, nullptr, &id) == 0 && id != 0);
+    }
     Require(sceAcmBatchWait(context, id, 0) == 0);
     for (std::size_t sample = 0; sample < 512; ++sample) {
         Require(std::abs(pcm[sample] - (sample < 256 ? input[sample] : 0.0f)) <= 1e-6f);
@@ -515,7 +579,10 @@ static void TestAudio3dChainEncoders() {
 
 int main() {
     TestForwardTransformExecution();
+    TestHalfOutputRounding();
     TestInverseTransformExecution();
+    TestInverseTransformExecution(true);
+    TestInverseTransformExecution(true, true);
     TestIndependentContexts(false);
     TestIndependentContexts(true);
     auto* badContext = reinterpret_cast<AcmContextId*>(static_cast<std::uintptr_t>(0x10));
@@ -534,6 +601,20 @@ int main() {
 
     std::uint32_t context2 = 0;
     Require(sceAcmContextCreate(&context2) == 0 && context2 != 0 && context2 != context1);
+
+    constexpr std::uint32_t noBatch = 0xFFFFFFFFu;
+    Require(sceAcmBatchWait(0, noBatch, noBatch) == BadContext);
+    Require(sceAcmBatchWait(999999, noBatch, noBatch) == BadContext);
+    Require(sceAcmBatchWait(context2, noBatch, noBatch) == 0);
+    for (const std::uint32_t unknown : {0u, 1u, noBatch - 1}) {
+        bool refused = false;
+        try {
+            static_cast<void>(sceAcmBatchWait(context2, unknown, noBatch));
+        } catch (const std::exception&) {
+            refused = true;
+        }
+        Require(refused);
+    }
 
     std::uint32_t batch1 = 0;
     AcmBatchError validError{};
@@ -575,6 +656,7 @@ int main() {
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, reinterpret_cast<AcmBatchError*>(0x10), &batch2) == BadPointer);
     Require(errno == 0);
     Require(sceAcmBatchWait(context2, batch2, 0) == 0);
+    Require(sceAcmBatchWait(context2, noBatch, noBatch) == 0);
     std::uint32_t nextBatch = 0;
     Require(sceAcmBatchStartBuffer(context1, nullptr, 8, nullptr, &nextBatch) == BadPointer && nextBatch == 0);
     Require(sceAcmBatchStartBuffer(context1, nullptr, 0, nullptr, &nextBatch) == 0 && nextBatch == batch1 + 1);
@@ -1070,17 +1152,14 @@ int main() {
     std::memset(commands, 0xCC, sizeof(commands));
     commandBatch = {commands, 0, sizeof(commands)};
     Require(sceAcmBatchJobNotification(nullptr, 1, notification) == BadPointer);
-    errno = 71;
-    Require(sceAcmBatchJobNotification(reinterpret_cast<AcmBatchInfo*>(0x10), 1, notification) == BadPointer);
-    Require(errno == 71 && notification[0] == std::byte{0xAB});
+    Require(Faults("sceAcmBatchJobNotification", [&] { sceAcmBatchJobNotification(reinterpret_cast<AcmBatchInfo*>(0x10), 1, notification); }));
+    Require(notification[0] == std::byte{0xAB});
     commandBatch = {reinterpret_cast<void*>(0x10), 0, sizeof(commands)};
-    errno = 71;
-    Require(sceAcmBatchJobNotification(&commandBatch, 1, notification) == BadPointer);
-    Require(errno == 71 && commandBatch.offset == 0 && notification[0] == std::byte{0xAB});
+    Require(Faults("sceAcmBatchJobNotification", [&] { sceAcmBatchJobNotification(&commandBatch, 1, notification); }));
+    Require(commandBatch.offset == 0 && notification[0] == std::byte{0xAB});
     commandBatch = {commands, 0, sizeof(commands)};
-    errno = 71;
-    Require(sceAcmBatchJobNotification(&commandBatch, 1, reinterpret_cast<void*>(0x80)) == BadPointer);
-    Require(errno == 71 && commandBatch.offset == 0 && commands[0] == std::byte{0xCC});
+    Require(Faults("sceAcmBatchJobNotification", [&] { sceAcmBatchJobNotification(&commandBatch, 1, reinterpret_cast<void*>(0x80)); }));
+    Require(commandBatch.offset == 0 && commands[0] == std::byte{0xCC});
     Require(sceAcmBatchJobNotification(&commandBatch, 0, notification) == BadPointer && commandBatch.offset == 0);
     Require(sceAcmBatchJobNotification(&commandBatch, 1, nullptr) == BadPointer && commandBatch.offset == 0);
     Require(sceAcmBatchJobNotification(&commandBatch, 1, notification + 0x40) == static_cast<int>(0x8194000A) && commandBatch.offset == 0);

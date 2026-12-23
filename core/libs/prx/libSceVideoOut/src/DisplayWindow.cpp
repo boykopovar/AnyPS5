@@ -8,6 +8,7 @@
 #include "Decoder/Png.hpp"
 #include "SDL_vulkan.h"
 #include "prx/libc/include/general/LogMacros.hpp"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -109,7 +110,16 @@ void DisplayWindow::create(std::uint32_t sourceWidth, std::uint32_t sourceHeight
     require(usable.w > 0 && usable.h > 0, "usable display extent must be positive");
     const auto boundsWidth = static_cast<std::uint32_t>(static_cast<std::uint64_t>(usable.w) * DisplayWindowInitialSizePercent / 100);
     const auto boundsHeight = static_cast<std::uint32_t>(static_cast<std::uint64_t>(usable.h) * DisplayWindowInitialSizePercent / 100);
-    const auto initialSize = AgcDriver::ComputeContainSize_nid_postfix(sourceWidth, sourceHeight, boundsWidth, boundsHeight, true);
+    auto initialSize = AgcDriver::ComputeContainSize_nid_postfix(sourceWidth, sourceHeight, boundsWidth, boundsHeight, true);
+    const char* sizeSetting = std::getenv("ANYPS5_WINDOW_SIZE");
+    if (sizeSetting != nullptr && *sizeSetting != '\0') {
+        if (const auto size = ParseHostWindowSize(sizeSetting)) {
+            initialSize.width = std::max(static_cast<std::uint32_t>(size->width), DisplayWindowMinimumWidth);
+            initialSize.height = std::max(static_cast<std::uint32_t>(size->height), DisplayWindowMinimumHeight);
+        } else {
+            std::fprintf(stderr, "DisplayWindow: ANYPS5_WINDOW_SIZE is not <width>x<height> with each side from 1 to %d; the window keeps its default size\n", HostWindowSizeMaximum);
+        }
+    }
     require(initialSize.width >= DisplayWindowMinimumWidth && initialSize.height >= DisplayWindowMinimumHeight, "initial window extent is smaller than the minimum");
     const char* fullscreenSetting = std::getenv("ANYPS5_FULLSCREEN");
     bool unrecognizedFullscreen = false;
@@ -148,6 +158,7 @@ void DisplayWindow::Destroy() noexcept {
     removeSubclass();
     SDL_DestroyWindow(window);
     window = nullptr;
+    shownTitle = {};
     borderless = false;
 }
 
@@ -319,29 +330,28 @@ void Beat() noexcept {
 
 void DisplayWindow::UpdateTitle() {
     require(window != nullptr, "window must exist before updating title");
-    static const AppTitle title = GetAppTitle_nid_postfix();
-    static auto fpsStart = std::chrono::steady_clock::now();
-    static std::uint64_t fpsFrames = 0;
-    static double currentFps = 0.0;
-    const auto now = std::chrono::steady_clock::now();
     frame_watchdog::Beat();
     frameNum++;
-    fpsFrames++;
-    const double elapsed = std::chrono::duration<double>(now - fpsStart).count();
-    bool fpsWindowClosed = false;
-    if (elapsed >= 2.0) {
-        currentFps = static_cast<double>(fpsFrames) / elapsed;
-        fpsStart = now;
-        fpsFrames = 0;
-        fpsWindowClosed = true;
-    }
-    if (WindowTitleUpdate::ShouldPush(frameNum, fpsWindowClosed)) {
-        char text[160];
-        std::snprintf(text, sizeof(text), "%s | FPS: %.2f (%llu)", title.value, currentFps, static_cast<unsigned long long>(frameNum));
-        SDL_SetWindowTitle(window, text);
-    }
+    if (titleUpdate.Flip(frameNum, WindowTitleUpdate::Clock::now())) pushTitle();
     if (fullscreen) fullscreen->Refresh(MouseIsOpen_nid_no_patch());
-    if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr && VideoOutTelemetry::SamplePresent(frameNum)) telemetry->EmitPresent(frameNum, currentFps);
+    if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr && VideoOutTelemetry::SamplePresent(frameNum)) telemetry->EmitPresent(frameNum, titleUpdate.Fps());
+}
+
+void DisplayWindow::RefreshTitle() {
+    if (window != nullptr && titleUpdate.Refresh(WindowTitleUpdate::Clock::now())) pushTitle();
+}
+
+void DisplayWindow::pushTitle() {
+    static const AppTitle title = GetAppTitle_nid_postfix();
+    WindowTitleUpdate::Pipelines pipelines;
+    AgcDriverPipelineBuildProgress_nid_no_patch(&pipelines.building, &pipelines.built, &pipelines.replayDone, &pipelines.replayTotal);
+    char suffix[96];
+    WindowTitleUpdate::FormatPipelineSuffix(pipelines, suffix, sizeof(suffix));
+    std::array<char, 256> text{};
+    std::snprintf(text.data(), text.size(), "%s | FPS: %.2f (%llu)%s", title.value, titleUpdate.Fps(), static_cast<unsigned long long>(frameNum), suffix);
+    if (text == shownTitle) return;
+    shownTitle = text;
+    SDL_SetWindowTitle(window, text.data());
 }
 
 void DisplayWindow::installSubclass() {

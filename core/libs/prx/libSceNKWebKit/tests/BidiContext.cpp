@@ -6,6 +6,12 @@
 #include <cstring>
 #include <stdexcept>
 #include <vector>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 using NKWebKit::WebCoreAbi::BidiContext;
 using NKWebKit::WebCoreAbi::BidiContextRef;
@@ -211,6 +217,30 @@ static void TestHandBuiltRoots() {
     --copy->refCount;
 }
 
+static void TestUnwritableResult() {
+#ifdef _WIN32
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr);
+    std::memset(page, 0xa5, 4096);
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+    void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* page = static_cast<unsigned char*>(mapped);
+    std::memset(page, 0xa5, 4096);
+    Require(mprotect(page, 4096, PROT_READ) == 0);
+#endif
+    auto* readOnly = reinterpret_cast<BidiContextRef*>(page);
+    Require(ThrowsInvalidArgument([&] { create(readOnly, 0, kLTR, false, kStyle, nullptr); }));
+    Require(ThrowsInvalidArgument([&] { copyStack(readOnly, shared.ltr); }));
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(page, 4096) == 0);
+#endif
+}
+
 static void TestInvalidArguments() {
     BidiContextRef reference{};
     Require(ThrowsInvalidArgument([&] { create(nullptr, 0, kLTR, false, kStyle, nullptr); }));
@@ -227,6 +257,7 @@ int main() {
     TestCopies();
     TestHandBuiltRoots();
     TestInvalidArguments();
+    TestUnwritableResult();
     Require(shared.ltr->refCount == counts[0] && shared.ltrOverride->refCount == counts[1]);
     Require(shared.rtl->refCount == counts[2] && shared.rtlOverride->refCount == counts[3]);
     std::puts("libSceNKWebKit bidi context tests passed");
