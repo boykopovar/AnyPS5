@@ -26,6 +26,13 @@ class TrackerTests(unittest.TestCase):
         self.assertIn("CONFLICTING depends on #4", text)
         self.assertNotIn("instructions", text)
 
+    def test_compact_empty_link_cells_survive_the_table_border(self):
+        rows = tracker.tracker_rows("|a|Function||\n|b|Data||")
+        self.assertEqual(rows, tracker.tracker_rows("| a | Function | |\n| b | Data | |"))
+        for malformed in ("|a|Function|||", "||a|Function||", "||b|Data||"):
+            with self.subTest(row=malformed), self.assertRaisesRegex(ValueError, "invalid import row at line 2"):
+                tracker.tracker_rows("|valid|Data| |\n" + malformed)
+
     def test_repository_links(self):
         rows = tracker.tracker_rows("| a | Function | [x](https://www.github.com/boykopovar/AnyPS5/pull/8) "
                                     "[y](https://github.com/boykopovar/anyps5/pull/7/files) "
@@ -67,6 +74,76 @@ class TrackerTests(unittest.TestCase):
             path.write_bytes(gzip.compress(b"x" * 4194305))
             with self.assertRaises(ValueError):
                 tracker.read_input(path)
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        import os
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as directory:
+            tracker_file = Path(directory) / "tracker.md"
+            tracker_file.write_text("| `a` | Data | |\n", encoding="utf-8")
+            repository = Path(tracker.__file__).resolve().parents[1]
+            for options in ([], ["--json"]):
+                with self.subTest(options=options):
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        result = subprocess.run([sys.executable, tracker.__file__, str(tracker_file), *options],
+                                                cwd=repository, stdout=write_fd, stderr=subprocess.PIPE)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = tracker.sys.stdout
+        try:
+            tracker.sys.stdout = None
+            tracker.write_stdout("output")
+        finally:
+            tracker.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = tracker.sys.stdout
+        try:
+            broken = BrokenPipe()
+            tracker.sys.stdout = broken
+            with patch.object(tracker.os, "open", side_effect=OSError(24, "too many open files")):
+                tracker.write_stdout("output")
+            self.assertIsNot(tracker.sys.stdout, broken)
+            tracker.sys.stdout.flush()
+        finally:
+            tracker.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        import os
+
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = tracker.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            tracker.sys.stdout = broken
+            with patch.object(tracker.os, "open", return_value=devnull), \
+                    patch.object(tracker.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                tracker.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(tracker.sys.stdout, broken)
+            tracker.sys.stdout.flush()
+        finally:
+            tracker.sys.stdout = original
 
 
 if __name__ == "__main__":
