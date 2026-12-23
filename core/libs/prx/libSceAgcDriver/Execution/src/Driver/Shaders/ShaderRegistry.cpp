@@ -1479,6 +1479,7 @@ struct SplitTableCallParts {
     std::mutex mutex;
     std::vector<std::shared_ptr<const ShaderRecompiler::SourceHandle>> handles;
     std::vector<std::pair<bool, bool>> samples;
+    std::vector<char> unsignedPacked32Modes;
 };
 
 namespace {
@@ -1607,6 +1608,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
     }
     parts->handles.resize(parts->programs.size());
     parts->samples.resize(parts->programs.size());
+    parts->unsignedPacked32Modes.resize(parts->programs.size());
     std::lock_guard lock(mutex);
     if (known.size() >= 256u) known.clear();
     return known.emplace(std::move(key), std::move(parts)).first->second;
@@ -1659,12 +1661,13 @@ ShaderRecompiler::PreparedShaderInvocation SplitTableCallPartInvocation(SplitTab
         std::lock_guard lock(parts.mutex);
         source.context.convertedSamples = parts.samples[part].first;
         source.context.layerRowSamples = parts.samples[part].second;
+        source.context.unsignedPacked32Modes = parts.unsignedPacked32Modes[part] != 0;
         handle = parts.handles[part];
     }
     if (handle == nullptr) {
         handle = PrepareShaderWithDiagnostics(source);
         std::lock_guard lock(parts.mutex);
-        parts.handles[part] = handle;
+        if (parts.samples[part] == std::pair(source.context.convertedSamples, source.context.layerRowSamples) && (parts.unsignedPacked32Modes[part] != 0) == source.context.unsignedPacked32Modes) parts.handles[part] = handle;
     }
     auto invocationRequest = source;
     invocationRequest.shader.code = ShaderRecompiler::GetPreparedCode(*handle);
@@ -1736,6 +1739,12 @@ SplitTableCallPart CompileSplitTableCallPart(ShaderMemory& memory, SplitTableCal
             if (parts.samples[part].first) throw;
             parts.samples[part].first = true;
             parts.handles[part] = nullptr;
+        } catch (const ShaderRecompiler::UnsignedPacked32ModesRequired&) {
+            if (ShaderRecompiler::UnsignedPacked32ModesWanted(invocation.Request().context)) throw;
+            ShaderRecompiler::NoteUnsignedPacked32ModeRetry();
+            std::lock_guard lock(parts.mutex);
+            parts.unsignedPacked32Modes[part] = 1;
+            parts.handles[part] = nullptr;
         } catch (const ShaderRecompiler::LayerRowSamplesRequired&) {
             std::lock_guard lock(parts.mutex);
             if (parts.samples[part].second) throw;
@@ -1761,6 +1770,9 @@ std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemor
         } catch (const ShaderRecompiler::ConvertedSampleRequired&) {
             retry[part] = 1;
             return;
+        } catch (const ShaderRecompiler::UnsignedPacked32ModesRequired&) {
+            retry[part] = 1;
+            return;
         } catch (const ShaderRecompiler::LayerRowSamplesRequired&) {
             retry[part] = 1;
             return;
@@ -1771,6 +1783,8 @@ std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemor
         try {
             compiled[part].result = invocations[part]->Materialize(*compiled[part].capture);
         } catch (const ShaderRecompiler::ConvertedSampleRequired&) {
+            sampled[part] = 1;
+        } catch (const ShaderRecompiler::UnsignedPacked32ModesRequired&) {
             sampled[part] = 1;
         } catch (const ShaderRecompiler::LayerRowSamplesRequired&) {
             sampled[part] = 1;

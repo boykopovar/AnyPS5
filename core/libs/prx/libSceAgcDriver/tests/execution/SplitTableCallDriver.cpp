@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -54,8 +55,14 @@ constexpr std::uint32_t SplitTargets = 2048;
 constexpr std::size_t ShiftedCalleeOffset = 0x1f800;
 constexpr std::uint32_t FirstTargets = 40;
 constexpr std::uint32_t DisjointTargets = 60;
+constexpr std::size_t ImageOffset = 0x9000;
+constexpr std::size_t TexelOffset = 0xa000;
+constexpr std::uint32_t Images = 2;
+constexpr std::uint32_t TexelWidth = 64;
+constexpr std::uint32_t TexelHeight = 4;
+constexpr std::uint32_t Format10_11_11UInt = 41;
 
-enum class Mode { Loop, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TableSequence, TargetsAt, TargetsOver, WrittenBefore };
+enum class Mode { Loop, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TableSequence, TargetsAt, TargetsOver, WrittenBefore, ImageTable };
 
 struct Callee {
     std::vector<std::uint32_t> code;
@@ -81,6 +88,19 @@ std::vector<std::uint32_t> LoopCaller(bool loops) {
     return code;
 }
 
+std::vector<std::uint32_t> ImageCaller() {
+    auto code = LoopCaller(true);
+    code.insert(code.end() - 3, {
+        0xf4080606u, 0xfa000000u, 0x7e380503u, 0x901c861cu, 0x871c811cu, 0x8f1c851cu, 0xbf8cc07fu,
+        0xf42c080cu, 0x38000000u, 0xbf8cc07fu, 0x7e080280u, 0x7e0a0280u, 0xf0000108u, 0x00080604u, 0xbf8c3f70u, 0x4a020306u,
+    });
+    return code;
+}
+
+std::uint32_t PackedTexel(std::uint32_t image) {
+    return 0xa5a5a400u | (0x111u * (image + 1u));
+}
+
 std::uint32_t Served(std::uint32_t value, std::uint32_t callee) {
     switch (callee % 3u) {
         case 0: return value + 5u;
@@ -89,10 +109,11 @@ std::uint32_t Served(std::uint32_t value, std::uint32_t callee) {
     }
 }
 
-std::uint32_t Expected(std::uint32_t input, std::uint32_t index, bool loops) {
+std::uint32_t Expected(std::uint32_t input, std::uint32_t index, bool loops, bool images) {
     auto value = input;
     const auto calls = loops ? (index % Lanes & (MaxCalls - 1u)) + 1u : 1u;
     for (std::uint32_t call = 0; call < calls; ++call) value = Served(value, call);
+    if (images) value += PackedTexel(index / Lanes % Images) & 0x3ffu;
     return value;
 }
 
@@ -120,6 +141,21 @@ std::uint64_t LongCode() {
 
 std::array<std::uint32_t, 4> BufferDescriptor(std::uint64_t address, std::uint32_t bytes) {
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
+}
+
+void WriteImages(std::uint8_t* block) {
+    for (std::uint32_t image = 0; image < Images; ++image) {
+        const std::vector<std::uint32_t> texels(TexelWidth * TexelHeight, PackedTexel(image));
+        const auto bytes = texels.size() * sizeof(std::uint32_t);
+        auto* target = block + TexelOffset + image * bytes;
+        std::memcpy(target, texels.data(), bytes);
+        const auto address = Address(target);
+        const std::array<std::uint32_t, 8> words{static_cast<std::uint32_t>(address >> 8u), (static_cast<std::uint32_t>(address >> 40u) & 0xffu) | (Format10_11_11UInt << 20u) | (((TexelWidth - 1u) & 3u) << 30u),
+            ((TexelWidth - 1u) >> 2u) | ((TexelHeight - 1u) << 14u), 0xfacu | (9u << 28u), 0u, 0u, 0u, 0u};
+        std::memcpy(block + ImageOffset + image * sizeof(words), words.data(), sizeof(words));
+    }
+    const auto images = BufferDescriptor(Address(block + ImageOffset), Images * 32u);
+    std::memcpy(block + UserBlockOffset, images.data(), sizeof(images));
 }
 
 void SetRegister(std::vector<std::uint32_t>& words, std::uint32_t offset, std::uint32_t value) {
@@ -171,6 +207,7 @@ std::vector<std::vector<std::uint64_t>> TableStages(Mode mode, const std::array<
     };
     switch (mode) {
         case Mode::Loop:
+        case Mode::ImageTable:
             for (std::uint32_t entry = 0; entry < Lanes; ++entry) entries.push_back(targets[entry % 3u]);
             break;
         case Mode::Wide:
@@ -248,14 +285,18 @@ int main(int argc, char** argv) {
             else if (argument == "--targets-at") mode = Mode::TargetsAt;
             else if (argument == "--targets-over") mode = Mode::TargetsOver;
             else if (argument == "--written-before") mode = Mode::WrittenBefore;
-            else throw std::runtime_error("usage: [--cpu-rounds] [--wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --targets-at | --targets-over | --written-before]");
+            else if (argument == "--image-table") mode = Mode::ImageTable;
+            else throw std::runtime_error("usage: [--cpu-rounds] [--wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --targets-at | --targets-over | --written-before | --image-table]");
         }
         const bool loops = mode != Mode::StraightOver && mode != Mode::StraightAt;
         setenv("APS5_SPLIT_TABLE_CALLS", "1", 1);
         if (cpuRounds) setenv("APS5_SPLIT_CPU_ROUNDS", "1", 1);
         if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
         auto* block = NewBlock();
-        const auto caller = LoopCaller(loops);
+        const bool images = mode == Mode::ImageTable;
+        const auto caller = images ? ImageCaller() : LoopCaller(loops);
+        if (images) WriteImages(block);
+        const auto retries = ShaderRecompiler::UnsignedPacked32ModeRetries();
         std::memcpy(block + CallerOffset, caller.data(), caller.size() * sizeof(std::uint32_t));
         std::array<std::uint64_t, 3> targets{};
         for (std::size_t index = 0; index < Callees().size(); ++index) {
@@ -331,13 +372,14 @@ int main(int argc, char** argv) {
                 }
             }
             for (std::uint32_t index = 0; index < Lanes * Groups; ++index) {
-                if (output[index] != Expected(input[index], index, loops)) {
+                if (output[index] != Expected(input[index], index, loops, images)) {
                     char text[192];
-                    std::snprintf(text, sizeof(text), "split table call driver: table %zu of %zu: invocation %u holds 0x%08x, expected 0x%08x", stage + 1u, stages.size(), index, output[index], Expected(input[index], index, loops));
+                    std::snprintf(text, sizeof(text), "split table call driver: table %zu of %zu: invocation %u holds 0x%08x, expected 0x%08x", stage + 1u, stages.size(), index, output[index], Expected(input[index], index, loops, images));
                     throw std::runtime_error(text);
                 }
             }
         }
+        Require(!images || ShaderRecompiler::UnsignedPacked32ModeRetries() > retries, "split table call driver: the image table was read without the packed-mode retry");
         AgcDriverShutdown_nid_postfix();
         std::puts("split table call driver test passed");
         return 0;

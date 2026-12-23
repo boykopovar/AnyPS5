@@ -3008,6 +3008,8 @@ auto withNanSpeculationFallback(const RecompileRequest& request, Impl&& impl, Re
         return impl();
     } catch (const ConvertedSampleRequired&) {
         throw;
+    } catch (const UnsignedPacked32ModesRequired&) {
+        throw;
     } catch (const LayerRowSamplesRequired&) {
         throw;
     } catch (const std::bad_alloc&) {
@@ -3038,6 +3040,8 @@ auto retryWithoutNanSpeculation(const RecompileRequest& request, Impl&& impl) ->
     try {
         return impl();
     } catch (const ConvertedSampleRequired&) {
+        throw;
+    } catch (const UnsignedPacked32ModesRequired&) {
         throw;
     } catch (const LayerRowSamplesRequired&) {
         throw;
