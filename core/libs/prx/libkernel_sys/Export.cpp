@@ -1129,7 +1129,7 @@ int APS5_VABI fchmodat_nid_postfix(int fd, const char* path, int mode, int flag)
 #endif
         if (symbolic) {
 #ifdef __APPLE__
-            if (::fchmodat(AT_FDCWD, native.c_str(), static_cast<mode_t>(mode & 07777), AT_SYMLINK_NOFOLLOW) != 0)
+            if (::fchmodat(AT_FDCWD, native.c_str(), static_cast<mode_t>(mode & 0777), AT_SYMLINK_NOFOLLOW) != 0)
                 return static_cast<int>(Fail(GuestFileError(errno)));
 #else
             NotImplemented_nid_no_patch("fchmodat: the mode of a symbolic link on a host that cannot change it");
@@ -1138,7 +1138,7 @@ int APS5_VABI fchmodat_nid_postfix(int fd, const char* path, int mode, int flag)
             return 0;
         }
     }
-    if (ChmodNative_nid_no_patch(native, mode & 07777) != 0) return static_cast<int>(Fail(errno == ENOENT && HasNonDirectoryPrefix(native) ? GuestEnotdir : GuestFileError(errno)));
+    if (ChmodNative_nid_no_patch(native, mode & 0777) != 0) return static_cast<int>(Fail(errno == ENOENT && HasNonDirectoryPrefix(native) ? GuestEnotdir : GuestFileError(errno)));
     RecordWrittenPath_nid_no_patch(native);
     return 0;
 }
