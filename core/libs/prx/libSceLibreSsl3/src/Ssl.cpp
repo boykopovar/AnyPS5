@@ -306,10 +306,6 @@ int APS5_VABI SSL_SESSION_up_ref_nid_postfix(LibreSsl3SslSession* session) {
     return RetainGuest(session, __func__);
 }
 
-void APS5_VABI SSL_SESSION_free_nid_disambig1_nid_postfix(LibreSsl3SslSession* session) {
-    if (session) NotImplemented_nid_no_patch("SSL_SESSION_free of a libSceLibreSsl3 session");
-}
-
 int APS5_VABI SSL_set_session_nid_disambig1_nid_postfix(LibreSslSsl* ssl, LibreSsl3SslSession* session) {
     if (session) NotImplemented_nid_no_patch("SSL_set_session with a libSceLibreSsl3 session");
     if (!ssl) APS5_INVALID_ARG_EX;
