@@ -91,8 +91,11 @@ T* Allocate() {
 
 void ReleaseReference(LegacyDeviceMotionVector* reference) {
     if (reference == nullptr) return;
-    if (!GuestWritable_nid_no_patch(reference, sizeof(LegacyDeviceMotionVector))) return;
-    reference->deref();
+    try {
+        if (!GuestWritable_nid_no_patch(reference, sizeof(LegacyDeviceMotionVector))) return;
+        reference->deref();
+    } catch (...) {
+    }
 }
 
 struct ConsumedReference {
