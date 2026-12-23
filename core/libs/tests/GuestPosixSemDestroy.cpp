@@ -81,8 +81,8 @@ bool TimedWait() {
     const bool destroyedInTime = std::chrono::steady_clock::now() - start < waitLength - waitTolerance;
     Require(result.wait_for(returnLimit) == std::future_status::ready, "the timed wait did not return after its semaphore was destroyed");
     const int error = result.get();
+    Require(error == guestEtimedout || error == guestEinval, "the timed wait reported neither ETIMEDOUT nor EINVAL after its semaphore was destroyed");
     if (!destroyedInTime || error == guestEinval) return false;
-    Require(error == guestEtimedout, "the timed wait did not report ETIMEDOUT after its semaphore was destroyed");
     Require(std::chrono::steady_clock::now() - start >= waitLength - waitTolerance, "the timed wait ended before its deadline");
     return true;
 }
