@@ -277,8 +277,16 @@ void Driver::stop() {
     Graphics::StopPipelineLibraryWorker();
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
     Graphics::ReportHostImports();
-    device.Reset();
-    replacedDevices.clear();
+    std::shared_ptr<VulkanDevice> retiring;
+    std::vector<std::shared_ptr<VulkanDevice>> retired;
+    {
+        std::lock_guard retirement(deviceRetirement);
+        retiring = device.Load();
+        device.Reset();
+        retired.swap(replacedDevices);
+    }
+    retiring.reset();
+    retired.clear();
     Graphics::FlushPipelineJournalAtShutdown();
     Graphics::ShutdownShaderRequestJournal();
     Graphics::ShutdownGuestBufferWorkers();
