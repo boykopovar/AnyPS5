@@ -105,6 +105,9 @@ static void ResetSourceParam(void* pointer) {
     sceNgs2GeomResetSourceParam(static_cast<Ngs2GeomSourceParam*>(pointer));
 }
 
+template<typename TParam>
+constexpr std::size_t AlignedHalf = sizeof(TParam) / 2 / alignof(TParam) * alignof(TParam);
+
 static void TestResetGuestPointers() {
     const auto page = GuestPageSize();
     RequireGeomResetFault(ResetListenerParam, reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x10)));
@@ -133,7 +136,7 @@ static void TestResetGuestPointers() {
     UnmapGuestPages(sourcePages, 2);
 
     auto* writableListenerPages = MapGuestPages(2);
-    auto* writableListener = reinterpret_cast<Ngs2GeomListenerParam*>(writableListenerPages + page - sizeof(Ngs2GeomListenerParam) / 2);
+    auto* writableListener = reinterpret_cast<Ngs2GeomListenerParam*>(writableListenerPages + page - AlignedHalf<Ngs2GeomListenerParam>);
     std::memset(writableListener, 0x5a, sizeof(*writableListener));
     Require(sceNgs2GeomResetListenerParam(writableListener) == SCE_NGS2_OK);
     Require(writableListener->position.x == 0.0f && writableListener->orient_front.z == -1.0f && writableListener->sound_speed == 340.29f);
@@ -141,7 +144,7 @@ static void TestResetGuestPointers() {
     UnmapGuestPages(writableListenerPages, 2);
 
     auto* writableSourcePages = MapGuestPages(2);
-    auto* writableSource = reinterpret_cast<Ngs2GeomSourceParam*>(writableSourcePages + page - sizeof(Ngs2GeomSourceParam) / 2);
+    auto* writableSource = reinterpret_cast<Ngs2GeomSourceParam*>(writableSourcePages + page - AlignedHalf<Ngs2GeomSourceParam>);
     std::memset(writableSource, 0x5a, sizeof(*writableSource));
     Require(sceNgs2GeomResetSourceParam(writableSource) == SCE_NGS2_OK);
     Require(writableSource->position.x == 0.0f && writableSource->cone.inner_angle == 30.0f && writableSource->matrix_format == 8u);
