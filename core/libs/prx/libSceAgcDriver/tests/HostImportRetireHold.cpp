@@ -937,6 +937,41 @@ void PreparedJoinOverALoweredBudgetIsDropped() {
     ClearHostImports(context.device);
 }
 
+void ReplacedPreparedJoinStaysUnwatched() {
+    const RestoreBudget restore;
+    const RestorePreparer restorePreparer;
+    if (!HeapsWatched("replaced prepared join")) return;
+    const WatchHeaps watching;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heap;
+    heap.Grow();
+    SetHostImportWindow(Alignment);
+    SetHostImportBudget(8 * RangeBytes);
+    Expect(PrepareJoinAcross(context, heap) == heap.Address(), "the requested join was not prepared");
+    if (AgcDriver::GuestMemory::Watched(heap.Address(), RangeBytes)) {
+        std::printf("skipped the replaced prepared join case: the prepared import stays watched\n");
+        ClearHostImports(context.device);
+        return;
+    }
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(heap.base + 2 * RangeBytes, RangeBytes, true, true, true);
+    }
+    requestedJoin[0] = 0;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        SetJoinPreparer(RecordJoin);
+        Expect(HostImportJoinedFor(context, heap.Address(RangeBytes - 4096), RangeBytes + 8192) == nullptr && requestedJoin[0] != 0, "the access across three ranges was not handed to the join preparer");
+        SetJoinPreparer(nullptr);
+    }
+    Expect(PrepareJoinedImport(context, requestedJoin[0], requestedJoin[1], requestedJoin[2], true) == heap.Address(), "the wider join was not prepared");
+    Expect(!AgcDriver::GuestMemory::Watched(heap.Address(), RangeBytes) && !AgcDriver::GuestMemory::Watched(heap.Address(RangeBytes), RangeBytes), "replacing a prepared join rewatched memory the new one holds unwatched");
+    ClearHostImports(context.device);
+    GuestAllocations::Mutation mutation;
+    mutation.Remove(heap.base + 2 * RangeBytes);
+}
+
 void SwitchedPendingJoinMadeInPlace() {
     const RestoreBudget restore;
     const RestorePreparer restorePreparer;
@@ -994,6 +1029,7 @@ int main() {
         DroppedPreparedJoinRewatches(false);
         DroppedPreparedJoinRewatches(true);
         PreparedJoinOverALoweredBudgetIsDropped();
+        ReplacedPreparedJoinStaysUnwatched();
         SwitchedPendingJoinMadeInPlace();
 #endif
     } catch (const std::exception& error) {

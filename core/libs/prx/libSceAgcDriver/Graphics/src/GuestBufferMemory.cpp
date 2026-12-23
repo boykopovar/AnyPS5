@@ -2273,6 +2273,8 @@ void noteRetiredUnwatched(std::vector<std::pair<std::uint64_t, std::uint64_t>>& 
     }
 }
 
+bool preparedUnwatchedOver(const HostImports& state, std::uint64_t begin, std::uint64_t end);
+
 void rewatchRetired(const HostImports& state, std::vector<std::pair<std::uint64_t, std::uint64_t>> spans) {
     std::erase_if(spans, [&](const auto& span) {
         auto it = state.imports.upper_bound(span.first);
@@ -2280,6 +2282,7 @@ void rewatchRetired(const HostImports& state, std::vector<std::pair<std::uint64_
         for (; it != state.imports.end() && it->first < span.second; ++it) {
             if (it->second.unwatched && span.first < it->first + it->second.bytes) return true;
         }
+        if (preparedUnwatchedOver(state, span.first, span.second)) return true;
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> one{{span}};
         if (StorageTexture::AnyLiveOverlaps(one)) return true;
         const auto first = span.first & ~(writeWatchBlockBytes - 1);
@@ -2897,6 +2900,13 @@ ImportRun widenedJoinRun(const HostImports& state, const GuestAllocations::Lease
     if (const auto* low = peekImport(state, begin, begin + 1); low != nullptr && low->joined) begin = low->base;
     if (const auto* high = peekImport(state, end - 1, end); high != nullptr && high->joined) end = high->base + high->bytes;
     return joinedRun(lease, begin, end, straddling);
+}
+
+bool preparedUnwatchedOver(const HostImports& state, std::uint64_t begin, std::uint64_t end) {
+    return std::any_of(state.prepared.begin(), state.prepared.end(), [&](const auto& join) {
+        const auto& entry = join.second->owner->entry;
+        return entry.unwatched && begin < entry.base + entry.bytes && entry.base < end;
+    });
 }
 
 void forgetPrepared(HostImports& state, std::map<std::uint64_t, std::shared_ptr<PreparedImport>>::iterator it) {
@@ -6557,10 +6567,16 @@ std::uint64_t PrepareJoinedImport(const Context& context, std::uint64_t key, std
     auto prepared = std::make_shared<PreparedImport>();
     const auto* entry = importRunAt(context, state, std::move(run), true, begin, lease, end, false, ImportRequester::Join, prepared.get());
     if (entry == nullptr || prepared->owner == nullptr || entry->base != base) return decline("the import was not made");
-    if (const auto stale = state.prepared.find(base); stale != state.prepared.end()) dropPrepared(state, stale, lease);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
+    if (const auto stale = state.prepared.find(base); stale != state.prepared.end()) {
+        noteRetiredUnwatched(unwatched, stale->second->owner->entry, lease);
+        forgetPrepared(state, stale);
+        ++state.joinCounts.dropped;
+    }
     state.preparedBytes += entry->bytes;
     state.prepared.emplace(base, std::move(prepared));
     ++state.joinCounts.prepared;
+    rewatchRetired(state, std::move(unwatched));
     return base;
 #else
     static_cast<void>(context);
