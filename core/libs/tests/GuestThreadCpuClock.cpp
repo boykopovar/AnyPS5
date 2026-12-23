@@ -190,6 +190,20 @@ static void ThreadClocksAdvanceInSmallSteps() {
     Require(ownReadings >= fewestReadings);
 }
 
+static bool ReadsBetweenMicroseconds(int clockId) {
+    for (int i = 0; i < 100000; ++i)
+        if (Nanos(clockId) % 1000 != 0)
+            return true;
+    return false;
+}
+
+static void ThreadClocksResolveBelowAMicrosecond() {
+    if (!HostHasInvariantTsc())
+        return;
+    Require(ReadsBetweenMicroseconds(GUEST_CLOCK_THREAD_CPUTIME_ID));
+    Require(ReadsBetweenMicroseconds(CpuClock(pthread_self_nid_postfix())));
+}
+
 int main() {
     int clockId = 0;
     Require(pthread_getcpuclockid_nid_postfix(nullptr, &clockId) == GUEST_EINVAL);
@@ -199,4 +213,5 @@ int main() {
     OtherThreadClockReadsThatThread();
     ProcessClocksNameOnlyTheGuest();
     ThreadClocksAdvanceInSmallSteps();
+    ThreadClocksResolveBelowAMicrosecond();
 }

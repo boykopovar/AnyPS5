@@ -49,7 +49,7 @@ std::uint64_t ReadQuad(const void* source, std::size_t offset, const char* funct
 }
 
 bool HasNoDecoder(const void* handle, const char* function) {
-    return handle == nullptr || ReadQuad(handle, 0, function) == 0;
+    return handle == nullptr || ReadQuad(handle, 0, function) == 0 || ReadQuad(handle, 0x10, function) == 0;
 }
 
 LevelLimits LevelLimitsFor(std::uint8_t levelIdc) {
@@ -280,7 +280,7 @@ int APS5_VABI sceSdecGetFrameSwHevc(void* handle) {
 void APS5_VABI sceSdecGetVersionSwHevc(std::uint32_t* version) {
     if (version == nullptr) return;
     const std::uint32_t value = 0x13590001u;
-    GuestCopyOut_nid_no_patch(version, &value, sizeof(value));
+    if (!GuestCopyOut_nid_no_patch(version, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceSdecQueryMemorySwHevc(const SdecHevcConfig* config, const SdecRecord* record, std::int32_t mode, SdecMemory* memory, std::uint32_t* dpbFrames, std::uint8_t* tooBig) {
