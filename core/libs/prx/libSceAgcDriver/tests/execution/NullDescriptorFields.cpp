@@ -167,7 +167,7 @@ void Buffers(AgcDriver::VulkanDevice& device, const Setting& setting, std::size_
     const std::array<std::pair<std::array<std::uint32_t, 4>, std::string>, 3> rejected{{
         {Buffer(std::uintptr_t{0u}, InputBytes, 0x7fu), "V# with address 0 and format 127, which the host refuses"},
         {Buffer(reinterpret_cast<std::uintptr_t>(Input.data()) + 2u, 0u, Format32UInt), "32_UINT V# with 0 records and a base 2 bytes past a dword"},
-        {Buffer(std::uintptr_t{0u}, InputBytes, Format32UInt, 0xfaau), "32_UINT V# with address 0 and the reserved DST_SEL 2 for x"},
+        {Buffer(std::uintptr_t{0u}, InputBytes, Format32UInt, 0xfabu), "32_UINT V# with address 0 and the reserved DST_SEL 3 for x"},
     }};
     for (const auto& [slot, name] : rejected) {
         const auto fallback = RunBuffer(device, boundFirst, target, slot, prefix + name);
@@ -314,7 +314,7 @@ void RegistrationBuffers(const AgcDriver::VulkanDevice& device, bool nullDescrip
     Require(buffer(Buffer(Input.data(), 0u, Format32UInt), "32_UINT V# with 0 records") == bound, prefix + "a 32_UINT V# with 0 records did not share the bound V#'s registration module");
     Require(buffer(Buffer(std::uintptr_t{0u}, InputBytes, 0x7fu), "V# with address 0 and format 127") == zero, prefix + "a V# with address 0 and format 127 did not fall back to the zero V#'s registration module");
     Require(buffer(Buffer(reinterpret_cast<std::uintptr_t>(Input.data()) + 2u, 0u, Format32UInt), "misaligned 32_UINT V# with 0 records") == zero, prefix + "a 32_UINT V# with 0 records and a base 2 bytes past a dword did not fall back to the zero V#'s registration module");
-    Require(buffer(Buffer(std::uintptr_t{0u}, InputBytes, Format32UInt, 0xfaau), "32_UINT V# with address 0 and DST_SEL 2 for x") == zero, prefix + "a 32_UINT V# with address 0 and the reserved DST_SEL 2 did not fall back to the zero V#'s registration module");
+    Require(buffer(Buffer(std::uintptr_t{0u}, InputBytes, Format32UInt, 0xfabu), "32_UINT V# with address 0 and DST_SEL 3 for x") == zero, prefix + "a 32_UINT V# with address 0 and the reserved DST_SEL 3 did not fall back to the zero V#'s registration module");
 }
 
 void RegistrationImages(const AgcDriver::VulkanDevice& device, bool nullDescriptor, std::size_t index) {
