@@ -30,9 +30,7 @@ using Byte = std::uint8_t;
 using Bytes = std::span<const Byte>;
 using JpegParser::GuestString;
 
-constexpr int kParserError = static_cast<int>(0x809D4014u);
-constexpr int kMissingPath = static_cast<int>(0x809D401Eu);
-constexpr int kInvalidJpeg = static_cast<int>(0x809D4052u);
+constexpr int kInvalidFile = static_cast<int>(0x809D4038u);
 constexpr std::uint16_t kFileTypeMask = 0170000;
 constexpr std::uint16_t kRegularFile = 0100000;
 constexpr std::size_t kMaxApp1Length = 65535;
@@ -232,10 +230,10 @@ private:
 int ParseJpeg(const OpenFile& file, SourceLayout& layout) {
     std::array<Byte, 2> pair{};
     if (!file.ReadAt(0, layout.stat.st_size, pair) || pair[0] != 0xff || pair[1] != 0xd8)
-        return kInvalidJpeg;
+        return kInvalidFile;
     for (std::int64_t pos = 2; pos < layout.stat.st_size;) {
         if (!file.ReadAt(pos, layout.stat.st_size, pair) || pair[0] != 0xff)
-            return kInvalidJpeg;
+            return kInvalidFile;
         const auto marker = pair[1];
         if (marker == 0xff) {
             ++pos;
@@ -245,13 +243,13 @@ int ParseJpeg(const OpenFile& file, SourceLayout& layout) {
         pos += 2;
         if (marker == 0xda || marker == 0xd9) break;
         if (marker == 1 || (marker >= 0xd0 && marker <= 0xd7)) continue;
-        if (!file.ReadAt(pos, layout.stat.st_size, pair)) return kInvalidJpeg;
+        if (!file.ReadAt(pos, layout.stat.st_size, pair)) return kInvalidFile;
         const auto length = ReadUint(pair, false);
         if (length < 2 || length > static_cast<std::uint64_t>(layout.stat.st_size - pos))
-            return kInvalidJpeg;
+            return kInvalidFile;
         if (marker == 0xe1 && length >= 8) {
             std::array<Byte, 6> signature{};
-            if (!file.ReadAt(pos + 2, layout.stat.st_size, signature)) return kInvalidJpeg;
+            if (!file.ReadAt(pos + 2, layout.stat.st_size, signature)) return kInvalidFile;
             if (std::memcmp(signature.data(), kExifSignature.data(), kExifSignature.size()) == 0) {
                 if (layout.hasExif) {
                     layout.multipleExif = true;
@@ -261,32 +259,31 @@ int ParseJpeg(const OpenFile& file, SourceLayout& layout) {
                     layout.exifSegmentEnd = pos + static_cast<std::int64_t>(length);
                     layout.exif.resize(length - 8);
                     if (!layout.exif.empty() && !file.ReadAt(pos + 8, layout.stat.st_size, layout.exif))
-                        return kInvalidJpeg;
+                        return kInvalidFile;
                 }
             }
         }
         if (marker == 0xe2 && length >= 6) {
             std::array<Byte, 4> id{};
-            if (!file.ReadAt(pos + 2, layout.stat.st_size, id)) return kInvalidJpeg;
+            if (!file.ReadAt(pos + 2, layout.stat.st_size, id)) return kInvalidFile;
             if (std::memcmp(id.data(), "MPF\0", 4) == 0) layout.multiPicture = true;
         }
         if (marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc) {
             std::array<Byte, 6> fields{};
             if (length < 8 || !file.ReadAt(pos + 2, layout.stat.st_size, fields) || !fields[5] ||
                 length != 8u + 3u * fields[5])
-                return kInvalidJpeg;
+                return kInvalidFile;
             if (!ReadUintAt(fields, 1, 2, false) || !ReadUintAt(fields, 3, 2, false))
-                return kInvalidJpeg;
+                return kInvalidFile;
             layout.hasSof = true;
         }
         pos += static_cast<std::int64_t>(length);
     }
-    return layout.hasSof ? 0 : kInvalidJpeg;
+    return layout.hasSof ? 0 : kInvalidFile;
 }
 
 bool IsMissingPath(int error) {
-    return error == SCE_KERNEL_ERROR_ENOENT || error == SCE_KERNEL_ERROR_ENOTDIR ||
-           error == SCE_KERNEL_ERROR_EINVAL;
+    return error == SCE_KERNEL_ERROR_ENOENT || error == SCE_KERNEL_ERROR_ENOTDIR;
 }
 
 bool IsRegularFile(const FileStat& stat) {
@@ -305,14 +302,15 @@ void ValidateLayout(const SourceLayout& layout) {
 int OpenAndParse(const char* path, OpenFile& file, SourceLayout& layout) {
     FileStat preStat{};
     const int statError = sceKernelStat(path, &preStat);
-    if (IsMissingPath(statError)) return kMissingPath;
-    if (statError != 0 || !IsRegularFile(preStat)) return kParserError;
+    if (IsMissingPath(statError)) return kInvalidFile;
+    if (statError != 0 || !IsRegularFile(preStat))
+        throw std::runtime_error("JPEG metadata writer: cannot stat a regular source file");
     const int fd = sceKernelOpen(path, SCE_KERNEL_O_RDONLY, 0);
-    if (IsMissingPath(fd)) return kMissingPath;
-    if (fd < 0) return kParserError;
+    if (IsMissingPath(fd)) return kInvalidFile;
+    if (fd < 0) throw std::runtime_error("JPEG metadata writer: cannot open source");
     file.fd = fd;
     if (sceKernelFstat(file.fd, &layout.stat) != 0 || !IsRegularFile(layout.stat))
-        return kParserError;
+        throw std::runtime_error("JPEG metadata writer: cannot stat the open source");
     return ParseJpeg(file, layout);
 }
 

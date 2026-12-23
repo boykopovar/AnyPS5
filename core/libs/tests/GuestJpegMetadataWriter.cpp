@@ -447,6 +447,13 @@ int main() {
             expectThrow(checkGuest, meta, "no-Exif throws");
             Require(ReadFile(checkHost) == noExif && !std::filesystem::exists(tempPath), "no-Exif preserves source");
         }
+        const Bytes notJpeg{'t', 'e', 'x', 't', '\n'};
+        SaveFile(checkHost, notJpeg);
+        WriterMeta unread{slots.data(), {{"title", "Unread"}}, {0, 1, 1, 1, 1}};
+        Require(callWriter(checkGuest, unread) == static_cast<int>(0x809D4038u), "text file result");
+        Require(ReadFile(checkHost) == notJpeg && !std::filesystem::exists(tempPath), "text file untouched");
+        Require(callWriter("/missing.jpg", unread) == static_cast<int>(0x809D4038u), "missing file result");
+        Require(!std::filesystem::exists("missing.jpg") && !std::filesystem::exists(tempPath), "missing file not created");
         Bytes dupSuffix;
         Bytes dupPayload(kExifSig.begin(), kExifSig.end());
         dupPayload.insert(dupPayload.end(), origTiff.begin(), origTiff.end());
