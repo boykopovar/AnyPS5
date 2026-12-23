@@ -103,6 +103,7 @@ void LastRecordIndices(std::span<const void* const> logged, std::span<const void
 // The cached storage image of a surface (render targets use it as their resident image); brought up
 // to date with guest memory before it is returned.
 std::shared_ptr<StorageTexture> CachedStorageSurface(const Context& context, const GuestTextureResource& resource);
+GuestTextureResource UnmappedArrayViewSlice(const GuestTextureResource& resource);
 const ShaderRecompiler::ImageOverwriteDispatch*& OverwriteDispatch();
 class OverwriteDispatchScope {
 public:
