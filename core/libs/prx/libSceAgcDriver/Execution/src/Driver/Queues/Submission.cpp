@@ -209,6 +209,19 @@ void ScanPackets(const Submission& submission, TAction&& action) {
 
 }
 
+namespace {
+
+bool flippedLater(const std::deque<Submission>& pending, const std::pair<std::uint32_t, std::uint32_t>& target) {
+    return std::ranges::any_of(pending, [&](const Submission& later) {
+        return std::ranges::any_of(later.flipHandles, [&](const auto& flip) {
+            const auto* words = later.commands.data() + flip.first;
+            return flip.second == target.first && (words[0] != FlipPacketHeader || words[2] == target.second);
+        });
+    });
+}
+
+}
+
 std::uint64_t Driver::FlipSubmissions() const {
     return flipSubmissionsOfThread();
 }
@@ -806,20 +819,28 @@ void Driver::finishFlipWork(const std::shared_ptr<FlipWork>& work, std::uint64_t
     if (flipHolders.load(std::memory_order_acquire) != 0) changed.notify_all();
 }
 
-void Driver::reserveOutputs(Submission& submission) {
+void Driver::reserveOutputs(Submission& submission, const Submission::PreparedWaits* atSubmit) {
     std::set<std::uint32_t> eopTokens;
-    const auto prepare = [&](Submission::IndirectSegment& segment) {
-        auto waits = std::make_shared<Submission::PreparedWaits>();
+    const auto capture = [&](IVideoOutput& output, const std::pair<std::uint32_t, std::uint32_t>& target) {
+        if (atSubmit != nullptr) {
+            if (const auto prepared = atSubmit->find(target); prepared != atSubmit->end()) return prepared->second;
+            require(!flippedLater(workers.at(submission.queue).pending, target), "a rendering wait first read after its submission names a buffer a later submission flips");
+        }
+        return output.CaptureRenderingWait(target.second);
+    };
+    const auto prepareWaits = [&] {
+        Submission::PreparedWaits waits;
         for (const auto& target : renderingWaitTargets) {
             const auto output = outputs.find(target.first);
             if (output == outputs.end()) continue;
             try {
-                if (auto wait = output->second->CaptureRenderingWait(target.second)) waits->emplace(target, std::move(wait));
+                if (auto wait = capture(*output->second, target)) waits.emplace(target, std::move(wait));
             } catch (const std::exception&) {
             }
         }
-        segment.waits = std::move(waits);
+        return waits;
     };
+    const auto prepare = [&](Submission::IndirectSegment& segment) { segment.waits = std::make_shared<const Submission::PreparedWaits>(prepareWaits()); };
     std::size_t nextSegment = 0;
     ScanPackets(submission, [&](std::size_t cursor) {
         while (nextSegment < submission.indirectSegments.size() && submission.indirectSegments[nextSegment].start <= cursor) prepare(submission.indirectSegments[nextSegment++]);
@@ -827,7 +848,7 @@ void Driver::reserveOutputs(Submission& submission) {
         if (words[0] == RenderingWaitPacketHeader) {
             const auto output = outputs.find(words[1]);
             require(output != outputs.end(), "rendering wait references an unregistered video output");
-            auto wait = output->second->CaptureRenderingWait(words[2]);
+            auto wait = capture(*output->second, {words[1], words[2]});
             require(wait != nullptr, "video output returned a null rendering wait");
             submission.renderingWaits.emplace(cursor, std::move(wait));
             renderingWaitTargets.emplace(words[1], words[2]);
@@ -855,6 +876,7 @@ void Driver::reserveOutputs(Submission& submission) {
         return true;
     });
     while (nextSegment < submission.indirectSegments.size() && submission.indirectSegments[nextSegment].start < submission.commands.size()) prepare(submission.indirectSegments[nextSegment++]);
+    if (submission.root != nullptr && submission.flips.empty()) submission.rootWaits = prepareWaits();
     for (const auto token : eopTokens) eopFlips.erase(token);
 }
 
@@ -938,7 +960,27 @@ bool Driver::queueBusy(std::uint32_t queue) {
     return worker != workers.end() && (worker->second.executing || !worker->second.pending.empty());
 }
 
-bool Driver::rootRewritten(const Submission& submission) {
+bool Driver::prepareRootWaits(Submission& submission, const Submission& current) {
+    bool ordered = true;
+    std::lock_guard lock(mutex);
+    ScanPackets(current, [&](std::size_t cursor) {
+        const auto* words = current.commands.data() + cursor;
+        if (words[0] != RenderingWaitPacketHeader) return true;
+        const std::pair<std::uint32_t, std::uint32_t> target{words[1], words[2]};
+        const auto output = outputs.find(target.first);
+        if (output == outputs.end() || submission.rootWaits.contains(target)) return true;
+        ordered = !flippedLater(workers.at(submission.queue).pending, target);
+        if (ordered) submission.rootWaits.emplace(target, output->second->CaptureRenderingWait(target.second));
+        else renderingWaitTargets.insert(target);
+        return ordered;
+    });
+    if (ordered) return true;
+    static std::atomic<int> reported{0};
+    if (reported.fetch_add(1, std::memory_order_relaxed) < 8) std::fprintf(stderr, "[gpu] command buffer %p (%zu dwords) changed since its submission but runs as copied: its new rendering wait names a buffer a later submission flips\n", static_cast<const void*>(submission.root), submission.rootWords);
+    return false;
+}
+
+bool Driver::rootRewritten(Submission& submission) {
     const auto address = reinterpret_cast<std::uint64_t>(submission.root);
     const auto bytes = submission.rootWords * sizeof(std::uint32_t);
     if (!GuestMemory::Accessible(submission.root, bytes) || !settleStoresOver(address, bytes, submission.rootCopiedAt, submission.rootCopiedUnderWrite)) return false;
@@ -950,9 +992,9 @@ bool Driver::rootRewritten(const Submission& submission) {
     } catch (const std::exception&) {
         return true;
     }
-    if (current.rewindTail != submission.rewindTail || current.commands.size() != submission.commands.size()) return true;
     const auto compared = static_cast<std::ptrdiff_t>(current.commands.size() - (current.rewindTail != nullptr ? 1u : 0u));
-    return !std::equal(current.commands.begin(), current.commands.begin() + compared, submission.commands.begin());
+    if (current.rewindTail == submission.rewindTail && current.commands.size() == submission.commands.size() && std::equal(current.commands.begin(), current.commands.begin() + compared, submission.commands.begin())) return false;
+    return prepareRootWaits(submission, current);
 }
 
 bool Driver::executeRewrittenRoot(Submission& submission) {
@@ -978,6 +1020,7 @@ bool Driver::executeRewrittenRoot(Submission& submission) {
     source.rewindWords = submission.rootWords;
     GuestMemory::FlushGpuWrites(reinterpret_cast<std::uint64_t>(submission.root), submission.rootWords * sizeof(std::uint32_t));
     source.labelWrites = std::move(submission.labelWrites);
+    source.rootWaits = std::move(submission.rootWaits);
     source.progress = submission.progress;
     executeCommandsAt(source, timing, true);
     submission.labelWrites = std::move(source.labelWrites);
@@ -1030,7 +1073,7 @@ void Driver::executeCommandsAt(Submission& stalled, PerformanceTimer& timing, bo
             forgetUnfinishedWrites(worker, std::exchange(stalled.labelWrites, {}));
             tail.progress = stalled.progress;
         }
-        reserveOutputs(tail);
+        reserveOutputs(tail, rewritten ? &stalled.rootWaits : nullptr);
         for (const auto dword : tail.labelWrites) ++worker.unfinishedWrites[dword];
         const std::set<std::uint64_t> written(tail.labelWrites.begin(), tail.labelWrites.end());
         if (!written.empty()) {

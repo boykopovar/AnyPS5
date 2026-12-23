@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -14,16 +15,21 @@
 #else
 #include <sys/mman.h>
 #endif
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <exception>
 #include <initializer_list>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -44,6 +50,7 @@ constexpr std::uint32_t RewrittenQueue = 0x21;
 constexpr std::uint32_t RewindValid = 0x80000000u;
 constexpr std::uint32_t Before = 1;
 constexpr std::uint32_t After = 2;
+constexpr std::uint32_t OutputHandle = 7;
 
 using Words = std::vector<std::uint32_t>;
 
@@ -142,7 +149,7 @@ void SubmitCompute(std::uint32_t queue, const std::uint32_t* words, std::size_t 
     if (sceAgcDriverSubmitAcb(queue, &packet) != 0) throw std::runtime_error("a compute submission failed");
 }
 
-void SubmitStoreThenRelease(const StoreProgram& program, std::uint64_t target, std::uint64_t control) {
+Words StoreFrom(const StoreProgram& program, std::uint64_t target) {
     const auto code = reinterpret_cast<std::uintptr_t>(program.code.data());
     Words compute;
     Append(compute, 0x76, {0x20c, Low(code >> 8u), High(code >> 8u)});
@@ -150,6 +157,11 @@ void SubmitStoreThenRelease(const StoreProgram& program, std::uint64_t target, s
     Append(compute, 0x76, {0x213, 4u << 1u});
     Append(compute, 0x76, {0x240, 0u, 0u, Low(target), High(target)});
     Append(compute, 0x15, {1u, 1u, 1u, 0x8041u});
+    return compute;
+}
+
+void SubmitStoreThenRelease(const StoreProgram& program, std::uint64_t target, std::uint64_t control) {
+    auto compute = StoreFrom(program, target);
     Append(compute, 0x49, {0x528u, 0x20010000u, Low(control), High(control), RewindValid, 0u, 0u});
     SubmitCompute(ComputeQueue, compute.data(), compute.size());
 }
@@ -166,6 +178,7 @@ struct Case {
     Words before;
     std::array<std::uint32_t, 4> stored;
     std::size_t storeOffset;
+    bool ownQueue = false;
 };
 
 void Run(StoreProgram& program, const GuestBlock& memory, const Case& test) {
@@ -176,16 +189,18 @@ void Run(StoreProgram& program, const GuestBlock& memory, const Case& test) {
     std::atomic_ref<std::uint32_t>(*label).store(0);
     Words gated;
     Append(gated, 0x59, {0u});
-    const auto passed = WriteWord(memory.At(LabelOffset + 16), Before);
+    const auto target = memory.At(RootOffset) + test.storeOffset * sizeof(std::uint32_t);
+    BuildStore(program, test.stored);
+    const auto passed = test.ownQueue ? StoreFrom(program, target) : WriteWord(memory.At(LabelOffset + 16), Before);
     gated.insert(gated.end(), passed.begin(), passed.end());
     memory.Put(GateOffset, gated);
     memory.Put(RootOffset, test.before);
-    BuildStore(program, test.stored);
 
     SubmitGraphics(gate, gated.size());
     SubmitGraphics(root, test.before.size());
 
-    SubmitStoreThenRelease(program, memory.At(RootOffset) + test.storeOffset * sizeof(std::uint32_t), memory.At(GateOffset) + sizeof(std::uint32_t));
+    if (test.ownQueue) std::atomic_ref<std::uint32_t>(gate[1]).store(RewindValid);
+    else SubmitStoreThenRelease(program, target, memory.At(GateOffset) + sizeof(std::uint32_t));
 
     const auto seen = AwaitLabel(label);
     if (seen == 0) std::atomic_ref<std::uint32_t>(root[1]).store(RewindValid);
@@ -350,6 +365,115 @@ void RunWaitAfterFinished(StoreProgram* program, const GuestBlock& memory, Finis
     std::printf("%s: correct\n", name.c_str());
 }
 
+struct Tickets {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::array<std::uint64_t, 16> issued{};
+    std::array<std::uint64_t, 16> completed{};
+    std::vector<std::uint64_t> waited;
+    int timedOut = 0;
+};
+
+class TicketWait final : public AgcDriver::IRenderingWait {
+public:
+    TicketWait(std::shared_ptr<Tickets> tickets, std::uint32_t index, std::uint64_t ticket) : tickets(std::move(tickets)), index(index), ticket(ticket) {}
+    void Wait() override {
+        std::unique_lock lock(tickets->mutex);
+        tickets->waited.push_back(ticket);
+        if (!tickets->changed.wait_for(lock, std::chrono::seconds(3), [&] { return tickets->completed[index] >= ticket; })) ++tickets->timedOut;
+    }
+
+private:
+    std::shared_ptr<Tickets> tickets;
+    std::uint32_t index;
+    std::uint64_t ticket;
+};
+
+class TicketFlip final : public AgcDriver::IFlipRequest {
+public:
+    TicketFlip(std::shared_ptr<Tickets> tickets, std::uint32_t index, std::uint64_t ticket) : tickets(std::move(tickets)), index(index), ticket(ticket) {}
+    void GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>&) override {
+        {
+            std::lock_guard lock(tickets->mutex);
+            tickets->completed[index] = std::max(tickets->completed[index], ticket);
+        }
+        tickets->changed.notify_all();
+    }
+    void Fail(std::exception_ptr) noexcept override {}
+
+private:
+    std::shared_ptr<Tickets> tickets;
+    std::uint32_t index;
+    std::uint64_t ticket;
+};
+
+class TicketOutput final : public AgcDriver::IVideoOutput {
+public:
+    std::shared_ptr<Tickets> tickets = std::make_shared<Tickets>();
+    std::shared_ptr<AgcDriver::IRenderingWait> CaptureRenderingWait(std::uint32_t index) override {
+        std::lock_guard lock(tickets->mutex);
+        return std::make_shared<TicketWait>(tickets, index, tickets->issued.at(index));
+    }
+    std::shared_ptr<AgcDriver::IFlipRequest> Reserve(const AgcDriver::FlipInfo& info) override {
+        std::lock_guard lock(tickets->mutex);
+        return std::make_shared<TicketFlip>(tickets, info.index, ++tickets->issued.at(info.index));
+    }
+    void Fail(std::exception_ptr) noexcept override {}
+};
+
+struct WaitCase {
+    const char* name;
+    std::uint32_t buffer;
+    bool waitInCopy;
+    bool parses;
+    bool flippedLater;
+    std::vector<std::uint64_t> expected;
+};
+
+void SubmitRenderingWait(StoreProgram& program, const GuestBlock& memory, const WaitCase& test) {
+    const std::array<std::uint32_t, 4> wait{AgcDriver::RenderingWaitPacketHeader, OutputHandle, test.buffer, 0u};
+    const Words flip{AgcDriver::FlipPacketHeader, OutputHandle, test.buffer, 1u, 0u, 0u};
+    std::atomic_ref<std::uint32_t>(*memory.Dwords(LabelOffset)).store(0);
+    Words gate;
+    Append(gate, 0x59, {0u});
+    memory.Put(GateOffset, gate);
+    const auto after = WriteWord(memory.At(LabelOffset), After);
+    Words root(4, 0x80000000u);
+    if (test.waitInCopy) root.assign(wait.begin(), wait.end());
+    if (!test.parses) root[0] = 0x0304a4d8u;
+    const std::size_t storeAt = test.waitInCopy ? root.size() : 0;
+    root.insert(root.end(), after.begin(), after.end());
+    if (test.waitInCopy) {
+        root[storeAt] = 0xc0031000u;
+        BuildStore(program, {after[0], after[1], after[2], after[3]});
+    } else {
+        BuildStore(program, wait);
+    }
+    memory.Put(RootOffset, root);
+    memory.Put(GraphicsOffset, flip);
+    SubmitGraphics(memory.Dwords(GateOffset), gate.size());
+    SubmitGraphics(memory.Dwords(RootOffset), root.size());
+    if (test.flippedLater) SubmitGraphics(memory.Dwords(GraphicsOffset), flip.size());
+    SubmitStoreThenRelease(program, memory.At(RootOffset) + storeAt * sizeof(std::uint32_t), memory.At(GateOffset) + sizeof(std::uint32_t));
+}
+
+void RunRenderingWait(StoreProgram& program, const GuestBlock& memory, const std::shared_ptr<TicketOutput>& output, const WaitCase& test) {
+    const auto name = std::string(test.name);
+    {
+        std::lock_guard lock(output->tickets->mutex);
+        output->tickets->waited.clear();
+        output->tickets->timedOut = 0;
+    }
+    SubmitRenderingWait(program, memory, test);
+    const auto seen = AwaitLabel(memory.Dwords(LabelOffset));
+    AgcDriverWaitIdle_nid_postfix();
+    std::lock_guard lock(output->tickets->mutex);
+    if (output->tickets->timedOut != 0) throw std::runtime_error(name + ": queue 0 waited for a flip submitted after the wait");
+    if (seen != After) throw std::runtime_error(name + ": the commands behind the wait did not run");
+    if (output->tickets->waited != test.expected) throw std::runtime_error(name + ": " + std::to_string(output->tickets->waited.size()) + " waits ran, the last for flip " + (output->tickets->waited.empty() ? "none" : std::to_string(output->tickets->waited.back())));
+    std::printf("%s: correct\n", name.c_str());
+}
+
 std::string FailureOf(void (*call)()) {
     try {
         call();
@@ -376,10 +500,23 @@ void RunUnmappedRoot(const GuestBlock& memory, std::string& failure) {
     std::printf("%s: correct\n", name.c_str());
 }
 
+int RunUnorderedWait(std::string& failure) {
+    if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+    const GuestBlock memory;
+    static StoreProgram program;
+    const std::string name = "an unread wait for a buffer a later submission flips";
+    AgcDriverRegisterVideoOutput_nid_postfix(OutputHandle, std::make_shared<TicketOutput>());
+    SubmitRenderingWait(program, memory, {name.c_str(), 0, false, false, true, {}});
+    failure = FailureOf([] { AgcDriverWaitIdle_nid_postfix(); });
+    if (failure.find("a rendering wait first read after its submission") == std::string::npos) throw std::runtime_error(name + ": the driver reported '" + failure + "'");
+    std::printf("%s: correct\n", name.c_str());
+    return 0;
+}
+
 int RunAll(std::string& failure) {
     if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
     const GuestBlock memory;
-    static std::array<StoreProgram, 8> programs;
+    static std::array<StoreProgram, 16> programs;
     const auto label = memory.At(LabelOffset);
     const auto before = WriteWord(label, Before);
     const auto after = WriteWord(label, After);
@@ -390,10 +527,11 @@ int RunAll(std::string& failure) {
     };
     auto unreadable = join(filler, after);
     unreadable[0] = 0x0304a4d8u;
-    const std::array<Case, 3> cases{{
+    const std::array<Case, 4> cases{{
         {"commands a dispatch rewrote after the submission", join(before, filler), {after[2], after[3], after[4], filler[0]}, 2},
         {"a stale REWIND a dispatch replaced after the submission", join({0xc0005900u, 0u, 0x80000000u, 0x80000000u}, after), {0xc0021000u, 0u, 0x80000000u, 0x80000000u}, 0},
         {"commands no packet starts before the dispatch wrote them", unreadable, {filler[0], filler[1], filler[2], filler[3]}, 0},
+        {"commands no packet starts before a dispatch of their own queue wrote them", unreadable, {filler[0], filler[1], filler[2], filler[3]}, 0, true},
     }};
     int failed = 0;
     for (std::size_t index = 0; index < cases.size(); ++index) {
@@ -406,7 +544,17 @@ int RunAll(std::string& failure) {
             AgcDriverWaitIdle_nid_postfix();
         }
     }
-    const std::array<std::function<void()>, 9> waits{
+    const auto output = std::make_shared<TicketOutput>();
+    AgcDriverRegisterVideoOutput_nid_postfix(OutputHandle, output);
+    const std::array<WaitCase, 6> renderingWaits{{
+        {"a rendering wait rewritten commands kept", 0, true, true, true, {0}},
+        {"a rendering wait a dispatch wrote", 0, false, true, true, {1}},
+        {"a rendering wait a dispatch wrote into unread commands", 0, false, false, true, {2}},
+        {"a first rendering wait a dispatch wrote", 1, false, true, false, {0}},
+        {"a first rendering wait a dispatch wrote for a buffer a later submission flips", 2, false, true, true, {}},
+        {"the next rendering wait a dispatch wrote for that buffer", 2, false, true, true, {1}},
+    }};
+    const std::array<std::function<void()>, 15> waits{
         [&] { RunComputeWait(programs[cases.size()], memory); },
         [&] { RunLaterWait(&programs[cases.size() + 1], memory, false); },
         [&] { RunLaterWait(&programs[cases.size() + 2], memory, true); },
@@ -415,6 +563,12 @@ int RunAll(std::string& failure) {
         [&] { RunWaitAfterFinished(nullptr, memory, FinishedStore::BeforeRewind); },
         [&] { RunWaitAfterFinished(&programs[cases.size() + 3], memory, FinishedStore::RewrittenBeforeRewind); },
         [&] { RunWaitAfterFinished(&programs[cases.size() + 4], memory, FinishedStore::RewrittenNested); },
+        [&] { RunRenderingWait(programs[cases.size() + 5], memory, output, renderingWaits[0]); },
+        [&] { RunRenderingWait(programs[cases.size() + 6], memory, output, renderingWaits[1]); },
+        [&] { RunRenderingWait(programs[cases.size() + 7], memory, output, renderingWaits[2]); },
+        [&] { RunRenderingWait(programs[cases.size() + 8], memory, output, renderingWaits[3]); },
+        [&] { RunRenderingWait(programs[cases.size() + 9], memory, output, renderingWaits[4]); },
+        [&] { RunRenderingWait(programs[cases.size() + 10], memory, output, renderingWaits[5]); },
         [&] { RunUnmappedRoot(memory, failure); },
     };
     for (const auto& run : waits) {
@@ -431,10 +585,10 @@ int RunAll(std::string& failure) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
         std::string failure;
-        const auto result = RunAll(failure);
+        const auto result = argc > 1 && std::string(argv[1]) == "unordered-wait" ? RunUnorderedWait(failure) : RunAll(failure);
         const auto shutdown = FailureOf([] { AgcDriverShutdown_nid_postfix(); });
         if (shutdown != failure) throw std::runtime_error("the shutdown reported '" + shutdown + "', not '" + failure + "'");
         return result;

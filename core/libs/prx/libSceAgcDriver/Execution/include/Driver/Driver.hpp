@@ -214,11 +214,12 @@ private:
     void runQueueCensus();
     void stopQueueCensus();
     void reportQueueCensus(const char* reason, bool failing);
-    void reserveOutputs(Submission& submission);
+    void reserveOutputs(Submission& submission, const Submission::PreparedWaits* atSubmit = nullptr);
     void executeRewindTail(Submission& stalled);
     void executeCommandsAt(Submission& source, PerformanceTimer& timing, bool rewritten = false);
     bool executeRewrittenRoot(Submission& submission);
-    bool rootRewritten(const Submission& submission);
+    bool rootRewritten(Submission& submission);
+    bool prepareRootWaits(Submission& submission, const Submission& current);
     bool queueBusy(std::uint32_t queue);
     void enqueue(Submission submission);
     void noteHeldAtSubmit(Submission& submission, std::size_t cursor);

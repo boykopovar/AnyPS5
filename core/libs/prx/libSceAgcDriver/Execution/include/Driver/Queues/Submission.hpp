@@ -117,6 +117,7 @@ struct Submission {
     std::uint64_t rootCopiedAt = 0;
     bool rootCopiedUnderWrite = false;
     bool rootUnread = false;
+    PreparedWaits rootWaits;
     std::size_t loweredPackets = 0;
 };
 
