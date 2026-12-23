@@ -43,6 +43,7 @@ struct Case {
     Wide wide;
     std::array<std::uint32_t, 4> literals;
     std::uint32_t swizzleStride = 0;
+    bool reversedSelectors = false;
 };
 
 constexpr std::array<std::uint32_t, 4> Small{0x20, 0x31, 0x42, 0x53};
@@ -72,6 +73,11 @@ const Case Cases[] = {
     {"format 32_32_32_32_UINT xyzw, stride 20", true, 4, Format32_32_32_32UInt, 20, 0, 0, 20 * Lanes, true, Wide::Quad, Large},
     {"format 32_32_32_32_UINT xyzw, last lane past records", true, 4, Format32_32_32_32UInt, 16, 0, 0, 16 * (Lanes - 1) + 8, true, Wide::Quad, Large},
     {"format 32_32_32_32_UINT xyzw, base +8", true, 4, Format32_32_32_32UInt, 16, 0, 8, 512, true, Wide::Quad, Large},
+    {"format 16_16_16_16_UINT xyzw, reversed selectors", true, 4, Format16_16_16_16UInt, 8, 0, 0, 256, false, Wide::Pair, Large, 0, true},
+    {"format 16_16_16_16_UINT xy, reversed selectors", true, 2, Format16_16_16_16UInt, 8, 0, 0, 256, false, Wide::Pair, Large, 0, true},
+    {"format 32_32_UINT xy, reversed selectors", true, 2, Format32_32UInt, 8, 0, 0, 256, false, Wide::Pair, Large, 0, true},
+    {"format 32_32_32_32_UINT xyzw, reversed selectors", true, 4, Format32_32_32_32UInt, 16, 0, 0, 512, false, Wide::Quad, Large, 0, true},
+    {"format 32_32_32_32_UINT xy, reversed selectors", true, 2, Format32_32_32_32UInt, 16, 0, 0, 512, false, Wide::Quad, Large, 0, true},
     {"format 8_8_8_8_UINT xyzw", true, 4, Format8_8_8_8UInt, 4, 0, 0, 128, true, Wide::None, Small},
     {"format 8_8_8_8_UINT xyzw, offset 2", true, 4, Format8_8_8_8UInt, 4, 2, 0, 132, true, Wide::None, Small},
     {"format 16_16_UINT xy", true, 2, Format16_16UInt, 4, 0, 0, 128, true, Wide::None, Large},
@@ -147,7 +153,9 @@ std::vector<std::uint32_t> Code(const Case& test) {
 
 std::array<std::uint32_t, 4> Descriptor(const Case& test) {
     const auto address = reinterpret_cast<std::uintptr_t>(Output.data() + test.base);
-    const std::uint32_t word3 = 0x31000facu | ((test.formatted ? test.format : 22u) << 12u);
+    constexpr std::uint32_t xyzw = 0xfacu, wzyx = 0x977u, xy01 = 0x22cu;
+    const auto selectors = test.reversedSelectors ? wzyx : test.formatted && FormatComponents(test.format) == 2u ? xy01 : xyzw;
+    const std::uint32_t word3 = 0x31000000u | selectors | ((test.formatted ? test.format : 22u) << 12u);
     const std::uint32_t swizzle = test.swizzleStride != 0u ? (1u << 31u) | (test.swizzleStride << 16u) : 0u;
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | swizzle, test.records, word3};
 }

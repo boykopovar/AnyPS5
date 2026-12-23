@@ -7,6 +7,8 @@
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "Translation/EmbeddedVertexFetch.hpp"
+#include "SplitStateAbi.hpp"
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 
@@ -35,6 +37,7 @@ struct TranslateOptions {
     std::uint32_t sharedMemoryBytes = 0;
     std::uint64_t shaderHash = 0;
     bool fragmentShaderBarycentricEnabled = false;
+    std::uint32_t hostInterpolatedInputs = 0;
     bool interpolationFunctions = false;
     bool nativeFloat16 = false;
     bool float32FlushToZero = false;
@@ -48,7 +51,11 @@ struct TranslateOptions {
     std::optional<ShaderFloatMode> floatMode;
     ShaderStageInputInfo inputInfo;
     const EmbeddedFetchPlan* embeddedFetch = nullptr;
+    const SplitStateAbi::Plan* splitState = nullptr;
 };
+
+[[nodiscard]] bool NanSpeculationRestorable(const IrBlock& block, std::size_t firstInstruction);
+[[nodiscard]] bool NanSpeculationLaneLocal(const IrBlock& block, std::size_t firstInstruction);
 
 class InstructionTranslator {
 public:

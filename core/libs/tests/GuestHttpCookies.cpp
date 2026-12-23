@@ -78,6 +78,7 @@ void CheckErrors() {
     Require(sceHttpSetCookieMaxNumPerDomain(context + 1000, 1) == InvalidId, "a limit on an unknown context");
     Require(sceHttpAddCookie(context, nullptr, "a=1", 3) == InvalidValue, "a null url");
     Require(sceHttpAddCookie(context, "http://a.test/", nullptr, 0) == InvalidValue, "a null cookie");
+    Require(sceHttpAddCookie(context, "http://a.test/", reinterpret_cast<const char*>(0x10), 3) == InvalidValue, "an unmapped cookie");
     Require(AddResult(context, "http://a.test/", "") == InvalidValue, "an empty cookie");
     Require(AddResult(context, "http://[a.test/", "a=1") == InvalidUrl, "a broken host");
     Require(AddResult(context, "http:///x", "a=1") == InvalidDomain, "a url without a host");
@@ -143,6 +144,8 @@ void CheckMatching(int context) {
     Require(Get(context, "http://e.test/") == "late=1; bad=1; huge=1; huger=1; far=1; keep=1", "expiries beyond the clock range saturate");
     Require(sceHttpAddCookie(context, "http://c.test/", "cut=1234; Path=/x", 8) == 0, "the length bounds the cookie");
     Require(Get(context, "http://c.test/") == "cut=1234", "only the given length is parsed");
+    Require(sceHttpAddCookie(context, "http://terminator.test/", "short=1", 4096) == 0, "a length past the terminator");
+    Require(Get(context, "http://terminator.test/") == "short=1", "the cookie ends at its terminator");
     Require(sceHttpCookieFlush(context) == 0 && Stats(context).cookieCount == 0, "flush empties the store");
 }
 
@@ -330,7 +333,27 @@ void CheckExportImport() {
     Require(sceHttpCookieImport(perDomain, sameBlob.data(), sameBlob.size()) == OutOfSize, "an import above the per-domain limit");
     Require(Stats(perDomain).cookieCount == 0, "a rejected domain import leaves the store alone");
 
-    for (const int id : {source, target, empty, limited, same, perDomain}) Require(sceHttpTerm_nid_postfix(id) == 0, "term export/import context");
+    const int full = Init();
+    const int fullTarget = Init();
+    for (const int id : {full, fullTarget}) {
+        Require(sceHttpSetCookieMaxNum(id, 1) == 0, "a one-cookie limit");
+        Require(sceHttpSetCookieTotalMaxSize(id, 26) == 0, "a one-cookie total size limit");
+    }
+    Add(full, "http://export.example.com/", "a=1; Domain=.export.example.com; Path=/");
+    Require(Stats(full).cookieCount == 1 && Stats(full).usedBytes == 26, "a store filled to its limits");
+    std::size_t fullSize = 0;
+    Require(sceHttpCookieExport(full, nullptr, 0, &fullSize) == 0, "the full export size");
+    std::vector<std::uint8_t> fullBlob(fullSize);
+    std::size_t fullWritten = 0;
+    Require(sceHttpCookieExport(full, fullBlob.data(), fullBlob.size(), &fullWritten) == 0, "the full export");
+    Require(sceHttpCookieImport(fullTarget, fullBlob.data(), fullBlob.size()) == 0, "an import of a store filled to its limits");
+    Require(Get(fullTarget, "http://export.example.com/") == "a=1", "a cookie imported from a full store");
+
+    const int none = Init();
+    Require(sceHttpSetCookieMaxNum(none, 0) == 0 && sceHttpSetCookieTotalMaxSize(none, 0) == 0, "zero store limits");
+    Require(sceHttpCookieImport(none, emptyBlob.data(), emptyBlob.size()) == 0, "an empty import under zero limits");
+
+    for (const int id : {source, target, empty, limited, same, perDomain, full, fullTarget, none}) Require(sceHttpTerm_nid_postfix(id) == 0, "term export/import context");
 }
 
 }
