@@ -1654,6 +1654,7 @@ std::shared_ptr<const ShaderRecompiler::SplitTableCallProgram> CanonicalizeSplit
     const auto canonicalHigh = static_cast<std::uint32_t>(CanonicalSplitTarget >> 32u);
     auto& code = copy->code;
     const auto decoded = ShaderRecompiler::SplitStateAbi::Decode(plan);
+    if (decoded.targetLiterals.empty()) return nullptr;
     std::uint32_t offset = 0;
     for (const auto literal : decoded.targetLiterals) {
         const auto word = (literal & ~ShaderRecompiler::SplitStateAbi::TargetLiteralKindMask) / 4u + 1u;

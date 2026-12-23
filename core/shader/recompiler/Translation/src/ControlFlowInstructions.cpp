@@ -573,7 +573,8 @@ void TranslationContext::TranslateSplitState(const SplitStateAbi::Plan& plan, co
         return;
     }
     case Action::SaveSelected: {
-        static const bool runtimeTarget = std::getenv("APS5_NO_SPLIT_RUNTIME_TARGET") == nullptr;
+        static const bool enabled = std::getenv("APS5_NO_SPLIT_RUNTIME_TARGET") == nullptr;
+        const bool runtimeTarget = enabled && !plan.targetLiterals.empty();
         IrValue& low = ir.IEqual(load(target), runtimeTarget ? load(HeaderSlotFlag | SelectedTargetDword) : ir.Constant(static_cast<std::uint32_t>(plan.selectedTarget)));
         IrValue& high = ir.IEqual(load(target + 1u), runtimeTarget ? load(HeaderSlotFlag | (SelectedTargetDword + 1u)) : ir.Constant(static_cast<std::uint32_t>(plan.selectedTarget >> 32u)));
         saveVectors(ir.LogicalAnd(low, high));

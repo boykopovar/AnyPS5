@@ -1,4 +1,5 @@
 #include "ControlFlow/RequestSerializer.hpp"
+#include "SplitStateAbi.hpp"
 #include <bit>
 #include <stdexcept>
 
@@ -922,13 +923,21 @@ GraphicsCompileContext readGraphicsCompileContext(Reader& reader, DeserializedGr
     return graphics;
 }
 
+void addTargetLiteralCount(std::vector<std::uint32_t>& plan) {
+    if (plan.size() <= SplitStateAbi::HeaderWords || plan.size() - SplitStateAbi::HeaderWords <= plan[0]) return;
+    const std::size_t assumedAt = SplitStateAbi::HeaderWords + plan[0];
+    if (plan.size() - assumedAt <= plan[assumedAt]) return;
+    plan.insert(plan.begin() + static_cast<std::ptrdiff_t>(assumedAt + 1u + plan[assumedAt]), 0u);
+}
+
 }
 
 std::string RequestSerializer::Serialize(const RecompileRequest& request) const {
+    const std::uint32_t version = !request.context.splitState.empty() ? 70u : request.gcnGuestShaders.has_value() ? 69u : 68u;
     std::string buffer;
     Writer writer(buffer);
     writer.WriteU32(0x41505335u);
-    writer.WriteU32(request.gcnGuestShaders.has_value() ? 69u : 68u);
+    writer.WriteU32(version);
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -996,7 +1005,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.float16HostNans);
     writer.WriteBool(request.target.meshInlineFunctions);
     writer.WriteBool(request.target.splitWaveGroups);
-    if (request.gcnGuestShaders.has_value()) writer.WriteU8(*request.gcnGuestShaders ? 2u : 1u);
+    if (version >= 69u) writer.WriteU8(!request.gcnGuestShaders.has_value() ? 0u : *request.gcnGuestShaders ? 2u : 1u);
     if (request.graphics.has_value() && request.graphics->emulateBarycentrics) writer.WriteBool(true);
     return base64Encode(buffer);
 }
@@ -1006,7 +1015,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || version > 69u || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || version > 70u || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
@@ -1084,6 +1093,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     if (version >= 62u) result.request.target.spannedAnySubgroup = reader.ReadBool();
     if (version >= 64u) {
         result.splitState = reader.ReadU32Vector();
+        if (version <= 69u) addTargetLiteralCount(result.splitState);
         result.request.context.splitState = result.splitState;
     }
     if (version >= 65u) result.request.target.windowSelects = reader.ReadBool();
