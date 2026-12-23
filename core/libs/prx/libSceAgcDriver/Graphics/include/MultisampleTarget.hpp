@@ -129,6 +129,8 @@ bool MultisampleDccUnwatchLocksGpu(std::span<const std::pair<std::uint64_t, std:
 void SaveMultisampleDccBeforeUnwatch(std::uint64_t address, std::size_t bytes);
 void SetMultisampleDccPublishHookForTest(void (*hook)());
 void SetMultisampleDccCopyHookForTest(void (*hook)());
+void SetMultisampleDccMaterializeHookForTest(void (*hook)());
+void SetMultisampleDccRecreateHookForTest(void (*hook)());
 std::uint64_t MultisampleTargetRangeGeneration();
 std::uint64_t MultisampleClaimSerial();
 std::optional<std::vector<ShaderRecompiler::BdaAbi::Range>> ExcludeMultisampleTargetRanges(

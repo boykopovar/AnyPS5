@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include <algorithm>
@@ -50,10 +51,12 @@ int main(int argc, char** argv) {
         }
         if (failure != nullptr) throw std::runtime_error(failure);
         if (!checked) throw std::runtime_error("draw worker did not run the trace check");
+        AgcDriverShutdown_nid_postfix();
         std::cout << worker << " tracing checked\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
+        try { AgcDriverShutdown_nid_postfix(); } catch (...) {}
         return 1;
     }
 }

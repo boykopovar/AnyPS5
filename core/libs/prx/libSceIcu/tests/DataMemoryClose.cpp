@@ -47,6 +47,20 @@ void RequireGuards(const GuardedData& guarded) {
     for (auto value : guarded.after) Require(value == 0x5a);
 }
 
+#if !defined(_WIN32)
+bool Mapped(void* mapping, std::size_t bytes) {
+    errno = 0;
+#if defined(__APPLE__)
+    if (msync(mapping, bytes, MS_ASYNC) == 0) return true;
+#else
+    unsigned char residency = 0;
+    if (mincore(mapping, bytes, &residency) == 0) return true;
+#endif
+    Require(errno == ENOMEM);
+    return false;
+}
+#endif
+
 void RequireInitialized(const UDataMemory& data) {
     UDataMemory expected{};
     expected.length = -1;
@@ -135,9 +149,7 @@ void Mapping() {
     guarded.data.length = static_cast<std::int32_t>(pageSize);
     udata_close_nid_postfix(&guarded.data);
 
-    errno = 0;
-    unsigned char residency = 0;
-    Require(mincore(mapping, pageSize, &residency) == 0);
+    Require(Mapped(mapping, pageSize));
     RequireInitialized(guarded.data);
     RequireGuards(guarded);
     Require(munmap(mapping, pageSize) == 0);
@@ -206,10 +218,7 @@ void TrustedClosePreservesErrno() {
     Require(VirtualQuery(view, &information, sizeof(information)) == sizeof(information));
     Require(information.State == MEM_FREE);
 #else
-    errno = 0;
-    unsigned char residency = 0;
-    Require(mincore(mapping, pageSize, &residency) == -1);
-    Require(errno == ENOMEM);
+    Require(!Mapped(mapping, pageSize));
 #endif
 }
 
@@ -249,10 +258,7 @@ void ReusedAddressLifecycle() {
     Require(mapping != MAP_FAILED);
     IcuDataMemoryOwnership::Register(reregistered, mapping, mapping, static_cast<char*>(mapping) + pageSize);
     udata_close_nid_postfix(reregistered);
-    errno = 0;
-    unsigned char residency = 0;
-    Require(mincore(mapping, pageSize, &residency) == -1);
-    Require(errno == ENOMEM);
+    Require(!Mapped(mapping, pageSize));
 #endif
 }
 
@@ -295,10 +301,7 @@ void Heap() {
     data->length = 12345;
     udata_close_nid_postfix(data);
 
-    errno = 0;
-    unsigned char residency = 0;
-    Require(mincore(mapping, pageSize, &residency) == -1);
-    Require(errno == ENOMEM);
+    Require(!Mapped(mapping, pageSize));
 #endif
 }
 
@@ -343,9 +346,7 @@ void ForgedMapping() {
 
     udata_close_nid_postfix(&guarded.data);
 
-    errno = 0;
-    unsigned char residency = 0;
-    Require(mincore(mapping, pageSize, &residency) == 0);
+    Require(Mapped(mapping, pageSize));
     RequireInitialized(guarded.data);
     RequireGuards(guarded);
     Require(munmap(mapping, pageSize) == 0);
