@@ -25,7 +25,7 @@ NID_DISAMBIG = re.compile(r"_nid_disambig[0-9]+$")
 NAME_NOISE = re.compile(r"[\s\x00-\x1f\x7f]")
 DEPENDS = re.compile(r'Depends on:[ \t]*((?:#\d+\b(?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)#\d+\b)*|none\b)?(?:\r?\n[ \t]*[-*][ \t]*#\d+\b[^\r\n]*)*)', re.IGNORECASE)
 PLAIN_DEPENDS = re.compile(r'Depends on[ \t]+(#\d+\b(?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)#\d+\b)*)', re.IGNORECASE)
-NEGATION = re.compile(r"\b(?:no longer|not|never|no more|isn't|doesn't|does not|won't)\b[^.;\n]*$", re.IGNORECASE)
+NEGATION = re.compile(r"\b(?:no longer|not|never|no more|(?:doesn|won)['’]t)\s+$", re.IGNORECASE)
 CLOSING = r"(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)"
 CLOSES = re.compile(rf"(?<![\w-]){CLOSING}:?[ \t]+#(\d+)\b", re.IGNORECASE)
 FIXES = re.compile(rf"(?<![\w-])Fixes:[ \t]*((?:{CLOSING}[ \t]+)?#\d+\b(?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)(?:{CLOSING}[ \t]+)?#\d+\b)*)", re.IGNORECASE)
@@ -165,8 +165,7 @@ def upstream():
 
 
 def negated(body, start):
-    line = body[body.rfind("\n", 0, start) + 1:start]
-    return NEGATION.search(line) is not None
+    return NEGATION.search(body[max(0, start - 16):start]) is not None
 
 
 def depends_on(body):
@@ -177,7 +176,7 @@ def depends_on(body):
     body = re.sub(rf"\[([^\]]*)\]\(https?://(?:www\.)?github\.com/(?!{repo_pattern}/)[^/\s]+/[^/\s]+/pull/\d+[^)\s]*\)", "", body, flags=re.IGNORECASE)
     body = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", body)
     body = re.sub(rf"https?://(?:www\.)?github\.com/{repo_pattern}/pull/(\d+)\b(?:/[^\s]*)?", r"#\1", body, flags=re.IGNORECASE)
-    match = next((match for match in DEPENDS.finditer(body) if match.group(1).strip()), None) or next((match for match in PLAIN_DEPENDS.finditer(body) if not negated(body, match.start())), None)
+    match = next((match for match in DEPENDS.finditer(body) if match.group(1).strip() and not negated(body, match.start())), None) or next((match for match in PLAIN_DEPENDS.finditer(body) if not negated(body, match.start())), None)
     return {int(n) for n in re.findall(r"#(\d+)", match.group(1))} if match else set()
 
 

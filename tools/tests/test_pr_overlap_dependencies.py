@@ -101,7 +101,9 @@ class DependencyTests(unittest.TestCase):
     def test_negated_phrase_is_not_a_dependency(self):
         for body, expected in (("No longer depends on #2.", set()), ("This PR does not depends on #2.", set()),
                                ("not depends on #2", set()), ("Not sure. Depends on #2.", {2}),
-                               ("No longer depends on #2. Depends on #3.", {3})):
+                               ("No longer depends on #2. Depends on #3.", {3}),
+                               ("No longer depends on: #2\n- [x] Depends on: #3", {3}),
+                               ("Do not merge yet, Depends on #2.", {2})):
             with self.subTest(body=body):
                 self.assertEqual(pull_requests(body)[1]["depends"], expected)
 
