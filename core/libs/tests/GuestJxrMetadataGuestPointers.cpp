@@ -2,8 +2,13 @@
 #include "prx/libSceJxr/src/EncoderMetadata.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -117,6 +122,7 @@ struct GuardedMemory {
     std::size_t pageSize = 0;
     void* unmapped = nullptr;
     void* readOnly = nullptr;
+    void* writable = nullptr;
     void* boundary = nullptr;
 
     GuardedMemory() {
@@ -129,6 +135,9 @@ struct GuardedMemory {
         readOnly = VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         CHECK(readOnly != nullptr);
         std::memset(readOnly, 0, pageSize);
+        writable = VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(writable != nullptr);
+        std::memset(writable, 0, pageSize);
         boundary = VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         CHECK(boundary != nullptr);
         std::memset(boundary, 0, pageSize * 2);
@@ -140,6 +149,9 @@ struct GuardedMemory {
         readOnly = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         CHECK(readOnly != MAP_FAILED);
         std::memset(readOnly, 0, pageSize);
+        writable = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(writable != MAP_FAILED);
+        std::memset(writable, 0, pageSize);
         boundary = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         CHECK(boundary != MAP_FAILED);
         std::memset(boundary, 0, pageSize * 2);
@@ -151,14 +163,25 @@ struct GuardedMemory {
 #ifdef _WIN32
         VirtualFree(unmapped, 0, MEM_RELEASE);
         VirtualFree(readOnly, 0, MEM_RELEASE);
+        VirtualFree(writable, 0, MEM_RELEASE);
         VirtualFree(boundary, 0, MEM_RELEASE);
 #else
         munmap(unmapped, pageSize);
         munmap(readOnly, pageSize);
+        munmap(writable, pageSize);
         munmap(boundary, pageSize * 2);
 #endif
     }
 };
+
+std::uintptr_t g_jxrHostWriteAddr = 0;
+std::size_t g_jxrHostWriteBytes = 0;
+std::size_t g_jxrHostWriteHits = 0;
+
+void JxrHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_jxrHostWriteAddr && bytes == g_jxrHostWriteBytes) ++g_jxrHostWriteHits;
+    errno = EIO;
+}
 
 using MetadataSetter = std::int64_t (APS5_VABI*)(tagPKImageEncode*, const std::uint8_t*, std::uint32_t);
 
@@ -203,7 +226,15 @@ int main() {
         roPrefix->*(entry.sizeField) = 4;
         SetPageProtection(mem.readOnly, mem.pageSize, true, false);
 
+        g_jxrHostWriteAddr = reinterpret_cast<std::uintptr_t>(&(roPrefix->*(entry.dataField)));
+        g_jxrHostWriteBytes = sizeof(std::uint8_t*);
+        g_jxrHostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&JxrHostWriteHook);
+        errno = 71;
         CHECK_THROWS(entry.setter(roEncoder, sample.data(), static_cast<std::uint32_t>(sample.size())));
+        CHECK(errno == 71);
+        CHECK(g_jxrHostWriteHits == 1);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
         CHECK(roPrefix->*(entry.dataField) == existing && roPrefix->*(entry.sizeField) == 4);
         CHECK(liveAllocations.size() == 1);
 
@@ -224,48 +255,76 @@ int main() {
         roPrefix->*(entry.sizeField) = 0;
         CHECK(liveAllocations.empty());
 
-        Jxr::ImageEncodeMetadataPrefix writable{};
-        auto* writableEncoder = reinterpret_cast<tagPKImageEncode*>(&writable);
+        auto* writablePrefix = static_cast<Jxr::ImageEncodeMetadataPrefix*>(mem.writable);
+        std::memset(writablePrefix, 0, sizeof(*writablePrefix));
+        auto* writableEncoder = reinterpret_cast<tagPKImageEncode*>(writablePrefix);
         CHECK_THROWS(entry.setter(writableEncoder, badBytes, 16));
-        CHECK(writable.*(entry.dataField) == nullptr && writable.*(entry.sizeField) == 0);
+        CHECK(writablePrefix->*(entry.dataField) == nullptr && writablePrefix->*(entry.sizeField) == 0);
         CHECK(liveAllocations.empty());
 
         CHECK_THROWS(entry.setter(writableEncoder, partialBytes, 16));
-        CHECK(writable.*(entry.dataField) == nullptr && writable.*(entry.sizeField) == 0);
+        CHECK(writablePrefix->*(entry.dataField) == nullptr && writablePrefix->*(entry.sizeField) == 0);
         CHECK(liveAllocations.empty());
 
+        g_jxrHostWriteAddr = reinterpret_cast<std::uintptr_t>(&(writablePrefix->*(entry.dataField)));
+        g_jxrHostWriteBytes = sizeof(std::uint8_t*);
+        g_jxrHostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&JxrHostWriteHook);
+        errno = 71;
         CHECK(entry.setter(writableEncoder, sample.data(), static_cast<std::uint32_t>(sample.size())) == 0);
-        CHECK(writable.*(entry.dataField) != nullptr && writable.*(entry.sizeField) == sample.size());
-        CHECK(std::memcmp(writable.*(entry.dataField), sample.data(), sample.size()) == 0);
-        void* stored = writable.*(entry.dataField);
+        CHECK(errno == 71);
+        CHECK(g_jxrHostWriteHits == 3);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        CHECK(writablePrefix->*(entry.dataField) != nullptr && writablePrefix->*(entry.sizeField) == sample.size());
+        CHECK(std::memcmp(writablePrefix->*(entry.dataField), sample.data(), sample.size()) == 0);
+        void* stored = writablePrefix->*(entry.dataField);
         CHECK(PKFree_nid_postfix(&stored) == 0);
         CHECK(liveAllocations.empty());
+
+#ifndef _WIN32
+        if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+            std::memset(writablePrefix, 0, sizeof(*writablePrefix));
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(mem.writable, mem.pageSize);
+            if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(mem.writable), mem.pageSize)) {
+                const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(mem.writable), mem.pageSize, ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(mem.writable), mem.pageSize, ignore, nullptr);
+                CHECK(entry.setter(writableEncoder, sample.data(), static_cast<std::uint32_t>(sample.size())) == 0);
+                CHECK(writablePrefix->*(entry.dataField) != nullptr && writablePrefix->*(entry.sizeField) == sample.size());
+                void* trackedStored = writablePrefix->*(entry.dataField);
+                CHECK(PKFree_nid_postfix(&trackedStored) == 0);
+                CHECK(liveAllocations.empty());
+            }
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(mem.writable, mem.pageSize);
+        }
+#endif
     }
 
-    Jxr::ImageEncodeMetadataPrefix xmpEncoder{};
+    auto* xmpEncoder = static_cast<Jxr::ImageEncodeMetadataPrefix*>(mem.writable);
+    std::memset(xmpEncoder, 0, sizeof(*xmpEncoder));
     const char xmpInput[] = "a<dc:format>old</dc:format>z";
     const char xmpExpected[] = "a<dc:format>image/vnd.ms-photo</dc:format>z";
     CHECK(PKImageEncode_SetXMPMetadata_WMP_nid_postfix(
-              reinterpret_cast<tagPKImageEncode*>(&xmpEncoder),
+              reinterpret_cast<tagPKImageEncode*>(xmpEncoder),
               reinterpret_cast<const std::uint8_t*>(xmpInput),
               static_cast<std::uint32_t>(sizeof(xmpInput) - 1)) == 0);
-    CHECK(xmpEncoder.xmpMetadata != nullptr && xmpEncoder.xmpMetadataByteCount == sizeof(xmpExpected) - 1);
-    CHECK(std::memcmp(xmpEncoder.xmpMetadata, xmpExpected, sizeof(xmpExpected) - 1) == 0);
-    void* xmpStored = xmpEncoder.xmpMetadata;
+    CHECK(xmpEncoder->xmpMetadata != nullptr && xmpEncoder->xmpMetadataByteCount == sizeof(xmpExpected) - 1);
+    CHECK(std::memcmp(xmpEncoder->xmpMetadata, xmpExpected, sizeof(xmpExpected) - 1) == 0);
+    void* xmpStored = xmpEncoder->xmpMetadata;
     CHECK(PKFree_nid_postfix(&xmpStored) == 0);
-    xmpEncoder.xmpMetadata = nullptr;
-    xmpEncoder.xmpMetadataByteCount = 0;
+    xmpEncoder->xmpMetadata = nullptr;
+    xmpEncoder->xmpMetadataByteCount = 0;
     CHECK(liveAllocations.empty());
 
     const char xmpEmptyTail[] = "a<dc:format>old</dc:format>";
     const char xmpEmptyTailExpected[] = "a<dc:format>image/vnd.ms-photo</dc:format>";
     CHECK(PKImageEncode_SetXMPMetadata_WMP_nid_postfix(
-              reinterpret_cast<tagPKImageEncode*>(&xmpEncoder),
+              reinterpret_cast<tagPKImageEncode*>(xmpEncoder),
               reinterpret_cast<const std::uint8_t*>(xmpEmptyTail),
               static_cast<std::uint32_t>(sizeof(xmpEmptyTail) - 1)) == 0);
-    CHECK(xmpEncoder.xmpMetadata != nullptr && xmpEncoder.xmpMetadataByteCount == sizeof(xmpEmptyTailExpected) - 1);
-    CHECK(std::memcmp(xmpEncoder.xmpMetadata, xmpEmptyTailExpected, sizeof(xmpEmptyTailExpected)) == 0);
-    xmpStored = xmpEncoder.xmpMetadata;
+    CHECK(xmpEncoder->xmpMetadata != nullptr && xmpEncoder->xmpMetadataByteCount == sizeof(xmpEmptyTailExpected) - 1);
+    CHECK(std::memcmp(xmpEncoder->xmpMetadata, xmpEmptyTailExpected, sizeof(xmpEmptyTailExpected)) == 0);
+    xmpStored = xmpEncoder->xmpMetadata;
     CHECK(PKFree_nid_postfix(&xmpStored) == 0);
     CHECK(liveAllocations.empty());
 

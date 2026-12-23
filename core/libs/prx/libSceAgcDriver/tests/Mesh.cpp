@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "Recompiler.hpp"
 #include "MeshGeometryFixture.hpp"
 #include "execution/VulkanTestDevice.hpp"
@@ -150,6 +151,7 @@ struct MeshDraw {
     std::span<const std::uint32_t> code = {};
     std::uint32_t stagesRegister = 0x20u;
     ShaderRecompiler::ShaderVertexStageInfo vertex{};
+    const AgcDriver::Graphics::State* decoded = nullptr;
 };
 
 bool ReadsNumWorkgroups(std::span<const std::uint32_t> words) {
@@ -223,6 +225,12 @@ void DrawMesh(AgcDriver::VulkanDevice& device, const MeshDraw& setup) {
     state.renderExtent = {Width, Height};
     state.topology = setup.mesh.inputPrimitive == 6u ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : setup.mesh.inputPrimitive == 5u ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     state.primitiveRestart = setup.restart;
+    if (setup.decoded != nullptr) {
+        state.stages = setup.decoded->stages;
+        state.topology = setup.decoded->topology;
+        state.primitiveRestart = setup.decoded->primitiveRestart;
+        state.rectList = setup.decoded->rectList;
+    }
     state.viewport = {0, static_cast<float>(Height), static_cast<float>(Width), -static_cast<float>(Height), 0, 1};
     state.negativeOneToOne = false;
     state.scissor = {{0, 0}, {Width, Height}};
@@ -238,6 +246,38 @@ void DrawMesh(AgcDriver::VulkanDevice& device, const MeshDraw& setup) {
 constexpr ShaderRecompiler::MeshConfiguration SmallSubgroup{4u, 4u, 12u, 12u, 4u, 64u, 1024u, 0u, 4u};
 constexpr ShaderRecompiler::MeshConfiguration WideSubgroup{4u, 32u, 96u, 96u, 32u, 128u, 2048u, 0u, 4u};
 constexpr ShaderRecompiler::MeshConfiguration FastLaunchSubgroup{1u, 1u, 1u, 3u, 1u, 32u, 128u, 0u, 4u};
+AgcDriver::Graphics::State DecodeRectListState(std::uint32_t primitivesPerGroup, std::uint32_t verticesPerGroup) {
+    AgcDriver::QueueState queue;
+    queue.userConfig[0x242] = 17;
+    queue.userConfig[0x25b] = (verticesPerGroup << 9u) | primitivesPerGroup;
+    queue.context = {
+        {0x2d5, 0x2030}, {0x1ff, verticesPerGroup}, {0x2ce, 3}, {0x29b, 2}, {0x2ab, 4},
+        {0x1b3, 2}, {0x1b4, 2}, {0x1b6, 0}, {0x1b8, 0}, {0x207, 0}, {0x200, 0}, {0x203, 0x800},
+        {0x2dc, 0xaa00}, {0x2f8, 0}, {0x292, 2}, {0x293, 0},
+        {0x80, 0}, {0x8d, 0}, {0x83, 0xffff}, {0x8c, 0xa},
+        {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
+        {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240},
+        {0x8e, 0xf}, {0x8f, 0xf}, {0x202, 0xcc0010},
+        {0x1c4, 0}, {0x1c5, 9}, {0x1c3, 4}, {0x31c, 0x28028},
+        {0x31b, 0}, {0x31d, 0}, {0x3b0, (63u << 14u) | 3u},
+        {0x3b8, 0x9000000}, {0x1e0, 0},
+        {0xc, 0}, {0xd, 0x40040},
+        {0x81, 0x80000000}, {0x82, 0x40040},
+        {0x90, 0x80000000}, {0x91, 0x40040},
+        {0x94, 0x80000000}, {0x95, 0x40040},
+        {0x3, 0}, {0xb4, 0}, {0xb5, std::bit_cast<std::uint32_t>(1.0f)},
+        {0x10f, std::bit_cast<std::uint32_t>(32.0f)}, {0x110, std::bit_cast<std::uint32_t>(32.0f)},
+        {0x111, std::bit_cast<std::uint32_t>(-2.0f)}, {0x112, std::bit_cast<std::uint32_t>(2.0f)},
+        {0x113, std::bit_cast<std::uint32_t>(1.0f)}, {0x114, 0}
+    };
+    const auto address = reinterpret_cast<std::uintptr_t>(Pixels.data());
+    queue.context[0x318] = static_cast<std::uint32_t>(address >> 8u);
+    queue.context[0x390] = static_cast<std::uint32_t>(address >> 40u);
+    queue.shader[0x008] = 0x100;
+    queue.shader[0x009] = 0;
+    queue.shader[0x8b] = (8u << 19u) | (3u << 16u);
+    return AgcDriver::Graphics::DecodeState(queue);
+}
 
 std::size_t FanPixel(float angle, float radius) {
     const auto x = static_cast<std::uint32_t>((radius * std::cos(angle) + 1.0f) * 0.5f * Width);
@@ -383,6 +423,17 @@ int main() {
             ClearPixels();
             DrawMesh(device, {subgroup, {0, static_cast<std::uint32_t>(Ordered.size()), 0, 1, 0, false}, VertexBufferDescriptor(Ordered.data(), static_cast<std::uint32_t>(Ordered.size())), ShaderRecompiler::MeshDrawPushOffsetBytes, false, 32u});
             CheckTriangles("non-indexed wave32 triangle list");
+        }
+
+        for (const auto& [name, primitivesPerGroup, verticesPerGroup] : {std::tuple{"one subgroup", 4u, 12u}, std::tuple{"one rectangle per subgroup", 1u, 3u}}) {
+            const auto decoded = DecodeRectListState(primitivesPerGroup, verticesPerGroup);
+            Require(decoded.stages.mesh.has_value() && decoded.stages.mesh->primitivesPerGroup == primitivesPerGroup, std::string("rect list geometry draw, ") + name + ": the decoded subgroup changed");
+            ClearPixels();
+            DrawMesh(device, {*decoded.stages.mesh, {reinterpret_cast<std::uintptr_t>(Indices.data()), 6u, 2, 1, 0, true}, VertexBufferDescriptor(Scrambled.data(), static_cast<std::uint32_t>(Scrambled.size())), ShaderRecompiler::MeshDrawPushOffsetBytes, false, 64u, VK_CULL_MODE_NONE, {}, decoded.stages.registerValue, {}, &decoded});
+            for (std::uint32_t triangle = 0; triangle < Triangles; ++triangle) {
+                const auto offset = CellPixel(triangle);
+                Require(PixelIs(offset, triangle < 2u ? TriangleColor(triangle) : Background), std::string("indexed rect list of two rectangles, ") + name + ": triangle " + std::to_string(triangle) + " pixel " + PixelText(offset));
+            }
         }
 
         ClearPixels();
@@ -550,6 +601,13 @@ int main() {
             drawIndirectAuto(count, instances, 0, 0);
             for (std::uint32_t triangle = 0; triangle < Triangles; ++triangle) Require(PixelIs(CellPixel(triangle), Background), "an empty non-indexed indirect record drew triangle " + std::to_string(triangle));
         }
+        const std::array<std::uint32_t, 4> wideFastLaunchWords{WideFastLaunchSkipped + Triangles, 1u, 0u, 0u};
+        std::copy(wideFastLaunchWords.begin(), wideFastLaunchWords.end(), record);
+        AgcDriver::Pm4::DrawParameters wideFastLaunchDraw{0, 0, 0, 1, 0, false};
+        wideFastLaunchDraw.indirect = AgcDriver::Pm4::DrawParameters::IndirectDraw{reinterpret_cast<std::uintptr_t>(record), 0x24u, 16u, 16u, 1u, false, 0u, 0x280u, 0x280u, 0x280u, false, 0u};
+        ClearPixels();
+        DrawMesh(device, {FastLaunchSubgroup, wideFastLaunchDraw, VertexBufferDescriptor(WideFastLaunch.data(), static_cast<std::uint32_t>(WideFastLaunch.size())), ShaderRecompiler::MeshDrawPushOffsetBytes, false, 32u, VK_CULL_MODE_NONE, FastLaunchCode, 0x482030u});
+        CheckTriangles("indirect fast-launch draw of 65,575 one-primitive groups");
 
         ClearPixels();
         DrawMesh(device, {SmallSubgroup, {0, static_cast<std::uint32_t>(Ordered.size()), 0, 1, 0, false}, VertexBufferDescriptor(Ordered.data(), static_cast<std::uint32_t>(Ordered.size())), 0});

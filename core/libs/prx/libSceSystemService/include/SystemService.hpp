@@ -6,10 +6,19 @@
 
 struct SystemServiceTournamentOccurrenceParam {
     std::uint64_t size;
-    const char* occurrenceId;
+    const char* tournamentId;
     std::int32_t userId;
     std::uint32_t padding;
-    const char* context;
+    const char* occurrenceId;
+};
+
+struct SystemServiceChallengeActivityParam {
+    std::uint64_t size;
+    const char* activityId;
+    std::int32_t userId;
+    std::uint32_t screen;
+    std::int32_t cohort;
+    std::uint32_t padding;
 };
 
 struct ShellCoreErrorDialogParam {
@@ -169,7 +178,7 @@ int APS5_VABI sceSystemServiceLaunchPlayerDialog(const void* param);
 int APS5_VABI sceSystemServiceLaunchWebBrowser(const char* uri);
 int APS5_VABI sceSystemServiceLaunchApp(const char* titleId, const char* const* arguments, const void* param);
 int APS5_VABI sceSystemServiceDisableMusicPlayer(void);
-int APS5_VABI sceSystemServiceOpenChallengeActivity(void);
+int APS5_VABI sceSystemServiceOpenChallengeActivity(const SystemServiceChallengeActivityParam* param);
 int APS5_VABI sceSystemServiceOpenTournamentOccurrence(const SystemServiceTournamentOccurrenceParam* param);
 int APS5_VABI sceSystemServiceAddLocalProcessForPsmKit(const char*, const char* const*, const void*);
 int APS5_VABI sceSystemServiceKillLocalProcessForPsmKit(int);
@@ -701,7 +710,7 @@ int APS5_VABI sceSystemServiceUsbStorageRegisterCallback(std::int32_t eventType,
 int APS5_VABI sceSystemServiceUsbStorageRegisterCallbackForMapAvailable(std::uint32_t device, const char* directory, UsbStorageCallback callback, void* arg);
 int APS5_VABI sceSystemServiceUsbStorageRegisterCallbackForMapUnavailable(std::uint32_t device, const char* directory, UsbStorageCallback callback, void* arg);
 int APS5_VABI sceSystemServiceUsbStorageRequestMap(std::uint32_t device, const char* directory, std::int32_t flags, std::uint64_t volumeSize, char* mountPoint, std::uint64_t* mountId);
-int APS5_VABI sceSystemServiceUsbStorageRequestMapWSB(std::uint32_t device, const char* directory, std::int32_t flags, std::uint64_t volumeSize, char* mountPoint, std::uint64_t* mountId);
+int APS5_VABI sceSystemServiceUsbStorageRequestMapWSB(std::uint32_t device, const char* directory, std::int32_t flags, std::int32_t unknown, char* mountPoint, std::int32_t* status);
 int APS5_VABI sceSystemServiceUsbStorageRequestUnmap(std::uint32_t device, const char* directory);
 int APS5_VABI sceSystemServiceUsbStorageTerm();
 int APS5_VABI sceSystemServiceUsbStorageUnregisterCallback(std::int32_t eventType, UsbStorageCallback callback);

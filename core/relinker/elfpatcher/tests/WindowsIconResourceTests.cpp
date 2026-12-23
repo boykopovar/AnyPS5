@@ -150,6 +150,7 @@ void run() {
     require(group.size() == 20 && group[6] == 1 && group[7] == 1 && readU32(group, 14) == Png.size(), "Unexpected RT_GROUP_ICON entry");
     const std::string manifest(resources.at(24).begin(), resources.at(24).end());
     require(manifest.find("<heapType xmlns=\"http://schemas.microsoft.com/SMI/2020/WindowsSettings\">SegmentHeap</heapType>") != std::string::npos, "Manifest does not select the segment heap");
+    require(manifest.find("<longPathAware xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">true</longPathAware>") != std::string::npos, "Manifest does not opt into long paths");
 
     std::vector<Elfpatcher::Windows::PeSection> manifestOnly;
     const auto manifestDirectory = builder.Build(std::nullopt, {}, manifestOnly, nextRva);
