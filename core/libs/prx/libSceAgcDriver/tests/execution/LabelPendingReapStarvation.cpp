@@ -111,7 +111,6 @@ bool WaitUntil(const std::function<bool()>& predicate, std::chrono::seconds limi
 
 int main() {
     try {
-        const bool deliveryReap = std::getenv("APS5_WAIT_DELIVERY_REAP") != nullptr;
         std::shared_ptr<AgcDriver::VulkanDevice> device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         AgcDriver::DriverDetail::DriverTestAccess::UseDevice(device);
@@ -134,7 +133,7 @@ int main() {
                 std::vector<std::uint32_t> words;
                 WaitEqual(words, &slot.parkedLabel, 0x63);
                 Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
-                Require(sceAgcDriverSubmitAcb(0x20, &packet) == 0, "the parking submission failed");
+                Require(sceAgcDriverSubmitAcb(0, &packet) == 0, "the parking submission failed");
             }
             const std::array<std::uint32_t, 4> zero{};
             {
@@ -144,13 +143,6 @@ int main() {
                 Require(device->AfterRecordedWork([stored] { *reinterpret_cast<volatile std::uint32_t*>(&stored->label) = LabelValue; }, false), "the completion was not held behind the open batch");
                 Require(AgcDriver::Graphics::Recorder::PendingCompletionLabels() >= 1, "the pending completion was not counted");
                 device->SubmitRecorded(false);
-            }
-            if (!deliveryReap) {
-                Require(!WaitUntil([&slot] { return slot.done != 0; }, std::chrono::seconds(2)), "the starved waiter delivered its label without a reap escape");
-                {
-                    std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
-                    device->ReapRecorded();
-                }
             }
             delivered = WaitUntil([&slot] { return slot.done != 0; }, std::chrono::seconds(20));
         } catch (...) {
@@ -170,10 +162,10 @@ int main() {
         AgcDriverShutdown_nid_postfix();
         Require(delivered, "the waiter never woke after the pending completion became reapable");
         Require(slot.label == LabelValue, "the label did not reach memory");
-        std::cout << (deliveryReap ? "pending reap starvation delivered with the escape on\n" : "pending reap starvation reproduced; a manual reap delivered it\n");
+        std::cout << "pending reap starvation delivered after the label flush deadline\n";
         return 0;
-    } catch (...) {
-        std::cerr << "pending reap starvation test failed\n";
+    } catch (const std::exception& error) {
+        std::cerr << "pending reap starvation test failed: " << error.what() << "\n";
         try {
             AgcDriverWaitIdle_nid_postfix();
         } catch (...) {
