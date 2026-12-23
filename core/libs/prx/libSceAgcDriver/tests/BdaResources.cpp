@@ -242,9 +242,9 @@ void readTrappableImportTests(const Context& context) {
         Require(import != nullptr, "the registered range was not imported");
         Require(!import->dmaBuf, "plain host memory was imported as a dma-buf");
         auto hostPointerTraps = importing;
-        hostPointerTraps.readTrapsOverHostPointerImports = true;
+        hostPointerTraps.memoryPolicy.readTrapsOverHostPointerImports = true;
         auto noHostPointerTraps = importing;
-        noHostPointerTraps.readTrapsOverHostPointerImports = false;
+        noHostPointerTraps.memoryPolicy.readTrapsOverHostPointerImports = false;
         Require(ReadTrappableHostImportCovers(hostPointerTraps, first + 3 * page, page, page), "an imported range was not trappable where host pointer imports keep read traps");
         Require(!ReadTrappableHostImportCovers(noHostPointerTraps, first + 3 * page, page, page), "a host pointer import was trappable on a driver whose host pointer imports cannot keep read traps");
         Require(!ReadTrappableHostImportCovers(hostPointerTraps, first + 3 * page, page, 3 * page), "a page size that is not a power of two was accepted");
@@ -252,7 +252,7 @@ void readTrappableImportTests(const Context& context) {
     }
     registry(false);
     auto afterImport = importing;
-    afterImport.readTrapsOverHostPointerImports = true;
+    afterImport.memoryPolicy.readTrapsOverHostPointerImports = true;
     Require(!ReadTrappableHostImportCovers(afterImport, first, page, page), "a range was trappable after its import was gone");
     ::operator delete(block, std::align_val_t{half});
 }
