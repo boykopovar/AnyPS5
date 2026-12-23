@@ -2,12 +2,21 @@
 #include "prx/libc/include/Api.hpp"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -17,6 +26,17 @@ static void Check(bool value, int line) {
 }
 
 #define Require(value) Check((value), __LINE__)
+
+static std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
 
 struct TestStream {
     void* const* vtable;
@@ -325,13 +345,69 @@ int main() {
     }
 
     {
+        const std::size_t pageSize = HostPageSize();
+#ifdef _WIN32
+        auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        Require(pages != nullptr);
+#else
+        void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        auto* pages = static_cast<unsigned char*>(mapped);
+#endif
+        std::memcpy(pages + pageSize - 6, "abcde", 6);
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+        Require(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+        Streams streams;
+        NKWebKit::HttpAbi::ASCIILiteral literal{reinterpret_cast<const char*>(pages + pageSize - 6)};
+        _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(&literal, streams.Out());
+        Require(streams.log == "<A[B:abcde]A>");
+#ifdef _WIN32
+        Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(pages, pageSize * 2) == 0);
+#endif
+    }
+
+    {
+        const std::size_t pageSize = HostPageSize();
+#ifdef _WIN32
+        auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        Require(pages != nullptr);
+#else
+        void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        auto* pages = static_cast<unsigned char*>(mapped);
+#endif
+        std::memcpy(pages + pageSize - 4, "abcdefgh", 9);
+        Streams streams;
+        NKWebKit::HttpAbi::ASCIILiteral literal{reinterpret_cast<const char*>(pages + pageSize - 4)};
+        _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(&literal, streams.Out());
+        Require(streams.log == "<A[B:abcdefgh]A>");
+#ifdef _WIN32
+        Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(pages, pageSize * 2) == 0);
+#endif
+    }
+
+    {
         std::string log;
         TestStream inner{testVtable, &log, 'B', nullptr};
         inner.target = &inner;
         TestStream outer{throwingEndVtable, &log, 'A', &inner};
         WTF::Seconds seconds{1.0};
         auto* const stream = reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(&outer);
-        Require(Throws([&] { _ZNK3WTF7Seconds4dumpERNS_11PrintStreamE(&seconds, stream); }));
+        std::string message;
+        try {
+            _ZNK3WTF7Seconds4dumpERNS_11PrintStreamE(&seconds, stream);
+        } catch (const std::invalid_argument& error) {
+            message = error.what();
+        }
+        Require(message == "end failed");
         Require(log == "<A[B:1.000000][B: sec]A!");
     }
 
@@ -342,7 +418,13 @@ int main() {
         TestStream outer{throwingEndVtable, &log, 'A', &badInner};
         WTF::Seconds seconds{1.0};
         auto* const stream = reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(&outer);
-        Require(Throws([&] { _ZNK3WTF7Seconds4dumpERNS_11PrintStreamE(&seconds, stream); }));
+        std::string message;
+        try {
+            _ZNK3WTF7Seconds4dumpERNS_11PrintStreamE(&seconds, stream);
+        } catch (const std::invalid_argument& error) {
+            message = error.what();
+        }
+        Require(message == "WTF::PrintStream::vprintf: WTF::PrintStream vtable slot is not executable");
         Require(log == "<AA!");
     }
 
