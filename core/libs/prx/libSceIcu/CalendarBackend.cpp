@@ -8,6 +8,7 @@
 #include "unicode/ures.h"
 #include "uresimp.h"
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -59,7 +60,8 @@ std::string ZoneFromPath(const std::string& path) {
 
 std::string ResolveZone(const std::string& id) {
 #ifndef _WIN32
-    if (id == UnknownZone) return "Etc/UTC";
+    const char* host = std::getenv("TZ");
+    if (id == UnknownZone && host && (std::strcmp(host, "") == 0 || std::strcmp(host, ":") == 0)) return "Etc/UTC";
 #endif
     return id.starts_with('/') ? ZoneFromPath(id) : "";
 }

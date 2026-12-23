@@ -163,6 +163,20 @@ void LateDataThrows(const std::string& directory) {
     Require(status == 0);
 }
 
+#ifndef _WIN32
+void HostZoneText(const std::string& directory) {
+    RegisterData(directory);
+    std::array<char16_t, 32> buffer{};
+    std::int32_t status = 0;
+    Require(setenv("TZ", "Etc/Unknown", 1) == 0);
+    RequireThrows([&] { ucal_getDefaultTimeZone_nid_postfix(buffer.data(), 32, &status); });
+    RequireThrows([&] { ucal_open_nid_postfix(nullptr, 0, "en_US", DefaultType, &status); });
+    Require(status == 0 && setenv("TZ", "", 1) == 0);
+    Require(ucal_getDefaultTimeZone_nid_postfix(buffer.data(), 32, &status) == 7 && status == 0);
+    Require(std::u16string_view(buffer.data()) == u"Etc/UTC");
+}
+#endif
+
 UCalendar* Open(const char16_t* zone, const char* locale, std::int32_t type = DefaultType) {
     std::int32_t status = 0;
     auto* calendar = ucal_open_nid_postfix(zone, -1, locale, type, &status);
@@ -560,15 +574,21 @@ void InaccessibleMemoryThrows() {
 }
 
 int main(int argc, char** argv) {
-    const bool late = argc == 3 && std::string_view(argv[2]) == "late";
-    if (argc != 2 && !late) {
-        std::fprintf(stderr, "usage: %s ICU4J_ICUDATA_DIRECTORY [late]\n", argv[0]);
+    const std::string_view mode = argc == 3 ? argv[2] : "";
+    if (argc != 2 && mode != "late" && mode != "host-zone") {
+        std::fprintf(stderr, "usage: %s ICU4J_ICUDATA_DIRECTORY [late|host-zone]\n", argv[0]);
         return 1;
     }
     try {
         RegisterHeap();
-        if (late) {
+        if (mode == "late") {
             LateDataThrows(argv[1]);
+            return 0;
+        }
+        if (mode == "host-zone") {
+#ifndef _WIN32
+            HostZoneText(argv[1]);
+#endif
             return 0;
         }
         SelectHostZone();
