@@ -1,7 +1,10 @@
 import argparse
 from collections import Counter, defaultdict
+import errno
+import io
 import json
 import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -392,6 +395,32 @@ def triage(paths):
     }
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -409,10 +438,10 @@ def main():
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(encoding="utf-8")
         if args.triage:
-            print(json.dumps(triage(args.report), indent=2))
+            write_stdout(json.dumps(triage(args.report), indent=2) + "\n")
         else:
             recipe = read_report(args.recipe) if args.recipe is not None else None
-            print(render(read_report(args.report[0]), recipe=recipe))
+            write_stdout(render(read_report(args.report[0]), recipe=recipe) + "\n")
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError, AttributeError, KeyError, RecursionError) as error:
         print(f"run_report_summary: {error}", file=sys.stderr)
         return 2
