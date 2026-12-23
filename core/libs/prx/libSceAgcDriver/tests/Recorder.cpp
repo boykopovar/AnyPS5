@@ -4,7 +4,6 @@
 #include "prx/libSceAgc/Command/include/Packet.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PipelineLinkOptimization.hpp"
-#include "prx/libSceAgcDriver/Execution/include/ReadTrapsOverHostPointerImports.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "Triangle_frag_spv.h"
 #include "Triangle_vert_spv.h"
@@ -555,7 +554,12 @@ public:
                 VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &hostProperties};
                 function<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")(context.physical, &properties);
                 context.hostImportAlignment = hostProperties.minImportedHostPointerAlignment;
-                context.discreteGpu = properties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+                const auto chosen = AgcDriver::Graphics::ChooseMemoryPolicy({.driver = driverProperties.driverID, .type = properties.properties.deviceType});
+                context.memoryPolicy.deviceClass = chosen.deviceClass;
+                context.memoryPolicy.writtenShadowMax = chosen.writtenShadowMax;
+                context.memoryPolicy.sweptShadowMax = chosen.sweptShadowMax;
+                context.memoryPolicy.stridedWritesSwept = chosen.stridedWritesSwept;
+                context.memoryPolicy.residentOnlyStaging = chosen.residentOnlyStaging;
                 if (const char* forced = std::getenv("ANYPS5_TEST_HOST_IMPORT_ALIGNMENT"); forced != nullptr) {
                     VkDeviceSize alignment = 0;
                     const auto [end, error] = std::from_chars(forced, forced + std::strlen(forced), alignment);
@@ -569,7 +573,7 @@ public:
                 extensionsEnabled.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
                 context.dmaBufImport = true;
             }
-            context.readTrapsOverHostPointerImports = AgcDriver::ReadTrapsOverHostPointerImportsUsable(driverProperties.driverID);
+            context.memoryPolicy.readTrapsOverHostPointerImports = AgcDriver::Graphics::ChooseMemoryPolicy({.driver = driverProperties.driverID, .hostPointerImport = true}).readTrapsOverHostPointerImports;
             VkPhysicalDeviceImageViewMinLodFeaturesEXT minLod{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT};
             if (hasExtension(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME)) {
                 VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &minLod};
@@ -6270,10 +6274,16 @@ bool residentOnlyStagingTests(const Device& device, Recorder& recorder, Resident
         std::cout << "host import of the test block refused: resident-only staging not tested\n";
         return false;
     }
-    auto discrete = context;
-    discrete.discreteGpu = true;
-    auto integrated = context;
-    integrated.discreteGpu = false;
+    const auto withStagingOf = [&](VkPhysicalDeviceType type) {
+        auto gpu = context;
+        const auto chosen = ChooseMemoryPolicy({.type = type});
+        gpu.memoryPolicy.writtenShadowMax = chosen.writtenShadowMax;
+        gpu.memoryPolicy.sweptShadowMax = chosen.sweptShadowMax;
+        gpu.memoryPolicy.residentOnlyStaging = chosen.residentOnlyStaging;
+        return gpu;
+    };
+    const auto discrete = withStagingOf(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    const auto integrated = withStagingOf(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
     const auto element = address + 65536;
     const std::size_t elementBytes = small ? 32u << 10u : 12u << 20u;
     constexpr std::uint32_t promoteAfter = 8;
@@ -6462,6 +6472,7 @@ bool residentOnlyStagingTests(const Device& device, Recorder& recorder, Resident
 
 bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
     const auto& context = device.GetContext();
+    const bool discrete = AgcDriver::Graphics::Discrete(context.memoryPolicy.deviceClass);
     if (context.hostImportAlignment == 0) {
         std::cout << "host imports unavailable: read and written staging not tested\n";
         return false;
@@ -6497,7 +6508,7 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
         return direct;
     };
     Require(!boundInPlace(address + 4096, 1u << 20u, false), "a written 1 MiB element was not staged");
-    Require(boundInPlace(address + 4096, 4u << 20u, false) != context.discreteGpu, context.discreteGpu ? "a written-only 4 MiB element was bound in place on a discrete GPU" : "a written-only 4 MiB element was staged past the written window");
+    Require(boundInPlace(address + 4096, 4u << 20u, false) != discrete, discrete ? "a written-only 4 MiB element was bound in place on a discrete GPU" : "a written-only 4 MiB element was staged past the written window");
     Require(boundInPlace(address + 4096, 12u << 20u, false), "a written-only 12 MiB element was staged past the discrete written window");
     Require(!boundInPlace(address + 4096, 4u << 20u, true), "a read and written 4 MiB element was bound in place");
     const auto buildInPlace = [&](std::uint64_t dispatchThreads, bool read, std::uint32_t stride, std::uint32_t extent, std::uint32_t elementBytes = 12u << 20u) {
@@ -6577,13 +6588,13 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
     Require(!buildInPlace((12u << 20u) / 16u, true, 16, 0), "a dispatch sweeping a read and written 12 MiB element bound it in place");
     Require(buildInPlace(1024, true, 16, 0), "a dispatch touching 16 KiB of a read and written 12 MiB element staged all of it");
     Require(buildInPlace(0, true, 16, 0), "a dispatch of unknown size staged a read and written 12 MiB element");
-    Require(buildInPlace((12u << 20u) / 32u, false, 32, 0) != context.discreteGpu, context.discreteGpu ? "a dispatch sweeping a written-only 12 MiB element of 32-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 12 MiB element of 32-byte records staged it on a GPU without separate VRAM");
-    Require(buildInPlace((12u << 20u) / 16u, false, 16, 0) != context.discreteGpu, context.discreteGpu ? "a dispatch sweeping a written-only 12 MiB element of 16-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 12 MiB element of 16-byte records staged it on an integrated GPU");
-    Require(buildInPlace((12u << 20u) / 12u, false, 12, 0) != context.discreteGpu, context.discreteGpu ? "a dispatch sweeping a written-only 12 MiB element of 12-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 12 MiB element of 12-byte records staged it on an integrated GPU");
+    Require(buildInPlace((12u << 20u) / 32u, false, 32, 0) != discrete, discrete ? "a dispatch sweeping a written-only 12 MiB element of 32-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 12 MiB element of 32-byte records staged it on a GPU without separate VRAM");
+    Require(buildInPlace((12u << 20u) / 16u, false, 16, 0) != discrete, discrete ? "a dispatch sweeping a written-only 12 MiB element of 16-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 12 MiB element of 16-byte records staged it on an integrated GPU");
+    Require(buildInPlace((12u << 20u) / 12u, false, 12, 0) != discrete, discrete ? "a dispatch sweeping a written-only 12 MiB element of 12-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 12 MiB element of 12-byte records staged it on an integrated GPU");
     Require(buildInPlace(1024, false, 32, 0), "a dispatch touching 32 KiB of a written-only 12 MiB element staged all of it");
     Require(buildInPlace((12u << 20u) / 32u, false, 0, 32), "a dispatch writing a written-only 12 MiB raw element staged it");
-    Require(buildInPlace(204800, false, 160, 0, 204800u * 160u) != context.discreteGpu, context.discreteGpu ? "a dispatch sweeping a written-only 31.25 MiB element of 160-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 31.25 MiB element of 160-byte records staged it on a GPU without separate VRAM");
-    Require(buildInPlace(204800, true, 160, 0, 204800u * 160u) != context.discreteGpu, context.discreteGpu ? "a dispatch sweeping a read and written 31.25 MiB element bound it in place on a discrete GPU" : "a dispatch sweeping a read and written 31.25 MiB element staged it past the 16 MiB cap on a GPU without separate VRAM");
+    Require(buildInPlace(204800, false, 160, 0, 204800u * 160u) != discrete, discrete ? "a dispatch sweeping a written-only 31.25 MiB element of 160-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 31.25 MiB element of 160-byte records staged it on a GPU without separate VRAM");
+    Require(buildInPlace(204800, true, 160, 0, 204800u * 160u) != discrete, discrete ? "a dispatch sweeping a read and written 31.25 MiB element bound it in place on a discrete GPU" : "a dispatch sweeping a read and written 31.25 MiB element staged it past the 16 MiB cap on a GPU without separate VRAM");
     Require(!buildInPlace((12u << 20u) / 32u, true, 0, 32), "a dispatch sweeping a read and written 12 MiB raw element bound it in place");
     Require(buildInPlace(1024, true, 0, 32), "a dispatch touching 32 KiB of a read and written 12 MiB raw element staged all of it");
     Require(buildInPlace((12u << 20u) / 32u, true, 0, 0), "a raw element without an access extent was staged");
@@ -8249,7 +8260,7 @@ void ownedDrawInputTests(const Device& device, Recorder& recorder) {
         }
     } release{block};
     auto context = device.GetContext();
-    context.drawInputsInPlace = false;
+    context.memoryPolicy.drawInputsInPlace = false;
     const auto address = reinterpret_cast<std::uint64_t>(block);
     auto* words = static_cast<std::uint32_t*>(block);
     for (std::uint32_t i = 0; i < bytes / sizeof(std::uint32_t); ++i) words[i] = i * 3;
@@ -9081,11 +9092,11 @@ void drawInputInPlaceTests(const Device& device, Recorder& recorder, bool copied
     context.recorder = &recorder;
     recorder.Sync();
     const auto vertices = address + 4096;
-    context.drawInputsInPlace = !copied;
+    context.memoryPolicy.drawInputsInPlace = !copied;
     if (copied) {
         Require(InPlaceDrawInput(context, vertices, 256, 4) == nullptr, "an imported draw input was bound in place where draw inputs are copied");
         Require(!recorder.PendingReadOverlaps(vertices, 256), "a copied draw input's read was noted as an in-place read");
-        context.drawInputsInPlaceBelow = 64;
+        context.memoryPolicy.drawInputsInPlaceBelow = 64;
         Require(InPlaceDrawInput(context, vertices, 256, 4) == nullptr, "a draw input fetching its whole range above the in-place size was bound in place");
         Require(InPlaceDrawInput(context, vertices, 256, 4, nullptr, 128) == nullptr, "a draw input fetching more than the in-place size was bound in place");
         Require(InPlaceDrawInput(context, vertices, 256, 4, nullptr, 64) == nullptr, "a small draw input whose draw reads it an unknown number of times was bound in place");
@@ -9255,7 +9266,7 @@ bool indexBehindWriterTests(const Device& device, Recorder& recorder) {
         return false;
     }
     context.recorder = &recorder;
-    context.drawInputsInPlace = false;
+    context.memoryPolicy.drawInputsInPlace = false;
     context.limits.maxDrawIndexedIndexValue = 0xffffffffu;
     recorder.Sync();
     const bool configured = RuntimeSwitches::Set(RuntimeSwitch::IndexInPlaceBehindWriter);
@@ -10510,8 +10521,8 @@ bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
     Require(held == 32u * 32u * 4u, "the label readback did not publish the small tiled image");
 #if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
 #ifdef _WIN32
-    if (!base.readTrapsOverHostPointerImports) std::cout << "small tiled label read traps skipped, this driver keeps label read traps off host pointer imports\n";
-    if (std::getenv("APS5_NO_LABEL_READ_TRAP") == nullptr && base.readTrapsOverHostPointerImports) {
+    if (!base.memoryPolicy.readTrapsOverHostPointerImports) std::cout << "small tiled label read traps skipped, this driver keeps label read traps off host pointer imports\n";
+    if (std::getenv("APS5_NO_LABEL_READ_TRAP") == nullptr && base.memoryPolicy.readTrapsOverHostPointerImports) {
 #else
     if (std::getenv("APS5_NO_LABEL_READ_TRAP") == nullptr) {
 #endif
