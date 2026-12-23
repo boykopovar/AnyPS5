@@ -2018,7 +2018,33 @@ static int FindImagesOverlapping(dl_phdr_info* image, std::size_t, void* data) {
 }
 #endif
 
-int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart) {
+static bool HoldsFlexiblePage(const GuestAllocations::Mutation& mutation, std::uintptr_t first, std::uintptr_t end) {
+    bool found = false;
+    mutation.ForRegistered(reinterpret_cast<const void*>(first), end - first, [&](const void* piece, std::size_t pieceBytes) {
+        auto cursor = reinterpret_cast<std::uintptr_t>(piece);
+        const auto pieceEnd = cursor + pieceBytes;
+        while (!found && cursor < pieceEnd) {
+            if (const auto reservation = FindReservation(cursor)) {
+                cursor = reservation->second.end;
+                continue;
+            }
+            {
+                std::lock_guard lock(g_directLock);
+                const auto next = g_directMappings.upper_bound(cursor);
+                if (next != g_directMappings.begin() && std::prev(next)->second.end > cursor) {
+                    cursor = std::prev(next)->second.end;
+                    continue;
+                }
+            }
+            const auto range = mutation.Lookup(cursor);
+            found = range->releasable;
+            cursor = range->address + range->bytes;
+        }
+    });
+    return found;
+}
+
+int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart, bool refuseFlexible) {
     Trace("protect %p+0x%zx prot=0x%x", addr, len, prot);
     const auto address = reinterpret_cast<std::uintptr_t>(addr);
     constexpr auto pageMask = static_cast<std::uintptr_t>(PS5_PAGE_SIZE - 1);
@@ -2032,6 +2058,10 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart) 
     auto bytes = static_cast<std::size_t>(end - first);
     const void* pointer = reinterpret_cast<const void*>(first);
     const auto nativeProtection = LinuxProtFromSce(prot);
+    if (refuseFlexible) {
+        const GuestAllocations::Mutation mutation;
+        if (HoldsFlexiblePage(mutation, first, address + len)) return SCE_KERNEL_ERROR_ENOTSUP;
+    }
     RequireProtectTarget(addr, len, prot);
     if (GuestThreadStackHostRangeOverlaps(address, address + len))
         throw std::system_error(EACCES, std::generic_category(), "mprotect overlaps host-only guest thread stack pages");
@@ -2097,6 +2127,7 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart) 
         pointer = reinterpret_cast<const void*>(first);
         bytes = static_cast<std::size_t>(end - first);
         spans.clear();
+        if (refuseFlexible && HoldsFlexiblePage(mutation, first, address + len)) return SCE_KERNEL_ERROR_ENOTSUP;
 #ifdef _WIN32
         for (auto cursor = first; cursor < end;) {
             MEMORY_BASIC_INFORMATION view{};
@@ -2143,8 +2174,8 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart) 
 
 std::atomic<void (*)()> g_retypePause{nullptr};
 
-int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart) {
-    const int result = DoMprotect(addr, len, prot, requireMappedStart);
+int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart, bool refuseFlexible) {
+    const int result = DoMprotect(addr, len, prot, requireMappedStart, refuseFlexible);
     if (result != 0) return result;
     const auto address = reinterpret_cast<std::uintptr_t>(addr);
     constexpr auto pageMask = static_cast<std::uintptr_t>(PS5_PAGE_SIZE - 1);

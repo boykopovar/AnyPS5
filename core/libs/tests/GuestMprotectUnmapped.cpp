@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "SceTypes.hpp"
@@ -50,6 +51,39 @@ unsigned char* Map(std::size_t pages) {
     void* raw = mmap_nid_postfix(nullptr, Page * pages, ProtectReadWrite, 0x1002, -1, 0);
     Require(raw != reinterpret_cast<void*>(static_cast<std::uintptr_t>(-1)), "mmap failed");
     return static_cast<unsigned char*>(raw);
+}
+
+GuestAllocations::Lease directLease;
+unsigned char* replacedPage = nullptr;
+
+bool ReplaceADirectPageDuringTheWait(std::uintptr_t, std::size_t) {
+    directLease.clear();
+    void* flexible = replacedPage;
+    Require(sceKernelMapFlexibleMemory(&flexible, Page, ProtectReadWrite, MapFixed) == 0 && flexible == replacedPage, "the flexible page was not mapped during the wait");
+    return true;
+}
+
+void RefusesAFlexiblePageMappedDuringTheWait() {
+    constexpr int allocatedType = 3;
+    constexpr int requestedType = 0;
+    std::int64_t physical = 0;
+    Require(sceKernelAllocateDirectMemory(0, std::numeric_limits<std::int64_t>::max(), Page * 2, Page, allocatedType, &physical) == 0, "direct memory allocation failed");
+    void* mapped = nullptr;
+    Require(sceKernelMapDirectMemory(&mapped, Page * 2, ProtectReadWrite, 0, physical, Page) == 0, "direct memory mapping failed");
+    auto* const pages = static_cast<unsigned char*>(mapped);
+    replacedPage = pages + Page;
+    directLease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&ReplaceADirectPageDuringTheWait);
+    const int result = sceKernelMtypeprotect(pages, Page * 2, requestedType, ProtectRead);
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+    Require(result == SCE_KERNEL_ERROR_ENOTSUP, "sceKernelMtypeprotect must refuse a flexible page that was mapped while it waited");
+    Require(ProtectionAt(pages) == ProtectReadWrite && ProtectionAt(replacedPage) == ProtectReadWrite, "the refused sceKernelMtypeprotect must not change a protection");
+    int type = -1;
+    std::int64_t start = 0;
+    std::int64_t end = 0;
+    Require(sceKernelGetDirectMemoryType(physical, &type, &start, &end) == 0 && type == allocatedType, "the refused sceKernelMtypeprotect must not change the memory type");
+    Require(munmap_nid_postfix(pages, Page * 2) == 0, "munmap of the replaced pages failed");
+    Require(sceKernelReleaseDirectMemory(physical, Page * 2) == 0, "direct memory release failed");
 }
 
 #ifdef __linux__
@@ -231,5 +265,6 @@ int main(int argc, char** argv) {
     Require(sceKernelMtypeprotect(directPages + Page, Page, 0, ProtectReadWrite) == 0 && ProtectionAt(directPages + Page) == ProtectReadWrite, "sceKernelMtypeprotect of the direct page before a flexible page must succeed");
     Require(munmap_nid_postfix(directPages + Page, Page * 2) == 0, "munmap of the direct pages failed");
     Require(sceKernelReleaseDirectMemory(physical, Page * 3) == 0, "direct memory release failed");
+    RefusesAFlexiblePageMappedDuringTheWait();
     return 0;
 }

@@ -680,28 +680,14 @@ int APS5_VABI sceKernelCheckedReleaseDirectMemory(int64_t start, size_t len) {
  return 0;
 }
 
-static bool HoldsFlexiblePage(std::uintptr_t first, std::uintptr_t end) {
- for (auto cursor = first; cursor < end;) {
-  const auto next = GuestAllocations::GuestAllocationsLookup_nid_postfix(cursor, true);
-  if (next == nullptr || next->address >= end) return false;
-  cursor = std::max<std::uintptr_t>(cursor, next->address);
-  VirtualQueryInfo info{};
-  if (QueryVirtualRange(reinterpret_cast<const void*>(cursor), 0, &info) != 0 || info.end <= cursor) return false;
-  if (info.is_flexible != 0) return true;
-  cursor = info.end;
- }
- return false;
-}
-
 int APS5_VABI sceKernelMtypeprotect(const void* addr, size_t len, int type, int prot) {
  if (len == 0) return 0;
  if (type == 10) return SCE_KERNEL_ERROR_EACCES;
  if (type < 0 || type == 127) return SCE_KERNEL_ERROR_EINVAL;
  if (UndefinedProtection(prot) && prot != std::numeric_limits<int>::min()) return SCE_KERNEL_ERROR_EINVAL;
- constexpr auto pageMask = static_cast<std::uintptr_t>(PS5_PAGE_SIZE - 1);
- const auto address = reinterpret_cast<std::uintptr_t>(addr);
- if (HoldsFlexiblePage(address & ~pageMask, address + len)) return SCE_KERNEL_ERROR_ENOTSUP;
- return DoMtypeprotect(addr, len, type, prot, false);
+ constexpr bool requireMappedStart = false;
+ constexpr bool refuseFlexible = true;
+ return DoMtypeprotect(addr, len, type, prot, requireMappedStart, refuseFlexible);
 }
 
 int APS5_VABI sceKernelQueryMemoryProtection(void* addr, void** start, void** end, int* prot) {
