@@ -298,6 +298,7 @@ bool DepthStencilTests(const State& state);
 std::uint32_t LateTestMergeSplitTargets(const Registers& context, const State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel, std::span<const std::uint32_t> capabilities);
 std::vector<ShaderRecompiler::TargetMerge> ExportTargetMerges(const State& state);
 ShaderRecompiler::RasterPrimitive RasterPrimitiveOf(const State& state);
+bool DrawsLinePrimitives(const State& state);
 bool PartialSampleMask(const State& state);
 bool UniformSampleMask(const State& state);
 VkSampleMask HostSampleMask(const State& state);
