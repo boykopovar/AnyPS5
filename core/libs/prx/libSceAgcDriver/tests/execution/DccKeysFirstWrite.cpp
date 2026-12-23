@@ -16,6 +16,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -1112,6 +1113,126 @@ void RunGpuSingleKeysBehindWriter(AgcDriver::VulkanDevice& device, std::uint8_t*
     Require(wrong == 0, message);
 }
 
+enum class SingleKeyPending {
+    Writer,
+    UnitShadow,
+};
+
+struct SingleKeyShape {
+    std::uint32_t format;
+    std::uint32_t elementBytes;
+    std::uint32_t levels;
+    SingleKeyPending pending;
+};
+
+constexpr std::size_t ShapeBlockBytes = 8 * 65536;
+constexpr std::size_t ShapeKeysOffset = 5 * 65536;
+constexpr std::size_t ShapeSourceOffset = 6 * 65536;
+
+std::vector<std::uint8_t> RunSingleKeyShape(AgcDriver::VulkanDevice& device, std::uint8_t* block, const SingleKeyShape& shape, bool gpu) {
+    using AgcDriver::Graphics::RuntimeSwitch;
+    namespace RuntimeSwitches = AgcDriver::Graphics::RuntimeSwitches;
+    constexpr std::size_t CopyBytes = 256;
+    constexpr std::size_t UnitBytes = 65536;
+    constexpr std::array<std::size_t, 2> WrittenBlocks{5, 200};
+    const bool shadowed = shape.pending == SingleKeyPending::UnitShadow;
+    char name[160];
+    std::snprintf(name, sizeof(name), "comp-to-single keys, %u-byte elements, %u mips, %s, switch %s", shape.elementBytes, shape.levels, shadowed ? "unit shadow pending" : "GPU writer pending", gpu ? "on" : "off");
+    const std::string what = name;
+    auto* texels = block;
+    auto* keys = block + ShapeKeysOffset;
+    auto* source = block + ShapeSourceOffset;
+    const auto surface = AddressOf(texels);
+    auto texture = TextureDescriptor(texels, keys, shape.format);
+    texture[3] |= (shape.levels - 1u) << 16u;
+    texture[5] |= (shape.levels - 1u) << 4u;
+    const auto geometry = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(texture));
+    const auto bytes = static_cast<std::size_t>(geometry.layerBytes);
+    Require(geometry.mips.size() == shape.levels && bytes >= UnitBytes && bytes <= ShapeKeysOffset, what + ": the surface does not fit the test block");
+    std::vector<std::uint8_t> truth(bytes);
+    for (std::size_t index = 0; index < bytes; ++index) truth[index] = static_cast<std::uint8_t>(index * 131u + (index >> 8u) * 29u + 7u);
+    std::memcpy(texels, truth.data(), bytes);
+    if (shadowed) std::memset(texels, 0x33, UnitBytes);
+    std::memset(keys, 0x10, bytes / 256);
+    for (std::size_t index = 0; index < CopyBytes; ++index) source[index] = static_cast<std::uint8_t>(0xc1u + index * 7u);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    std::vector<std::uint32_t> writeData(16, 0u);
+    std::copy(texture.begin(), texture.end(), writeData.begin() + 4);
+    struct Restore {
+        bool set;
+        ~Restore() { RuntimeSwitches::Assign(RuntimeSwitch::NoGpuSingleKeys, set); }
+    } restore{RuntimeSwitches::Set(RuntimeSwitch::NoGpuSingleKeys)};
+    RuntimeSwitches::Assign(RuntimeSwitch::NoGpuSingleKeys, !gpu);
+    std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto* import = AgcDriver::Graphics::HostImportFor(context, surface, bytes);
+    Require(import != nullptr && AgcDriver::GuestMemory::Watched(surface, bytes), what + ": the surface is not imported and watched");
+    device.WaitIdle();
+    if (shadowed) {
+        using namespace AgcDriver::Graphics;
+        auto* recorder = Recorder::Active();
+        Require(recorder != nullptr, what + ": no active recorder");
+        AgcDriver::GuestMemory::CollectWritesUncached(surface, UnitBytes);
+        const auto destination = ShadowDestinationFor(context, *import, surface, surface + UnitBytes);
+        Require(destination.has_value(), what + ": no unit shadow for the surface");
+        const auto commands = recorder->Commands();
+        recorder->Keep(destination->slab);
+        context.Function<PFN_vkCmdUpdateBuffer>("vkCmdUpdateBuffer")(commands, destination->buffer, destination->offset, UnitBytes, truth.data());
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        recorder->MarkCovered(VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        const ShadowedRange range{surface, surface + UnitBytes, destination->slab};
+        MarkShadowed(*import, std::span(&range, 1), AgcDriver::GuestMemory::TrackerGeneration());
+        recorder->Sync();
+        Require(AnyShadowedOverlaps(surface, bytes) && !recorder->PendingWriteOverlaps(surface, bytes), what + ": the unit shadow is not the only pending result");
+    } else {
+        for (const auto written : WrittenBlocks) {
+            std::vector<std::uint32_t> copyData(16, 0u);
+            const auto from = BufferDescriptor(source, CopyBytes);
+            const auto to = BufferDescriptor(texels + written * CopyBytes, CopyBytes);
+            std::copy(from.begin(), from.end(), copyData.begin());
+            std::copy(to.begin(), to.end(), copyData.begin() + 4);
+            Dispatch(device, CopyKeysCode, copyData, false);
+            std::memcpy(truth.data() + written * CopyBytes, source, CopyBytes);
+        }
+        auto* recorder = AgcDriver::Graphics::Recorder::Active();
+        Require(recorder != nullptr && recorder->PendingWriteOverlaps(surface, bytes), what + ": the writer is not pending before the upload");
+    }
+    const auto waits = AgcDriver::Graphics::Recorder::ThreadHookWaits();
+    const auto uploads = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+    Dispatch(device, WriteCode, writeData, false);
+    const auto waited = AgcDriver::Graphics::Recorder::ThreadHookWaits() - waits;
+    const auto& uploaded = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+    const auto added = [&](LookupOutcomes::Kind kind) { return uploaded[kind] - uploads[kind]; };
+    char outcome[320];
+    std::snprintf(outcome, sizeof(outcome), "%s: %llu hook waits, %llu direct, %llu cleared and %llu CPU uploads", name, static_cast<unsigned long long>(waited), static_cast<unsigned long long>(added(LookupOutcomes::UploadDirect)), static_cast<unsigned long long>(added(LookupOutcomes::UploadClear)), static_cast<unsigned long long>(added(LookupOutcomes::UploadCpu)));
+    std::puts(outcome);
+    if (gpu) Require(waited == 0 && added(LookupOutcomes::UploadDirect) == 1 && added(LookupOutcomes::UploadClear) == 0 && added(LookupOutcomes::UploadCpu) == 0, outcome);
+    else Require(added(LookupOutcomes::UploadDirect) == 0 && added(LookupOutcomes::UploadClear) == 0 && added(LookupOutcomes::UploadCpu) == 1, outcome);
+    StorageTexture::FlushPending(surface, bytes, nullptr, "test comp-to-single keys element sizes");
+    device.WaitIdle();
+    const std::vector<std::uint8_t> result(texels, texels + bytes);
+    const AgcDriver::Graphics::ColorTargetLayout layout(Side, Side, AgcDriver::Graphics::ColorTileMode::RenderTarget, shape.elementBytes);
+    const auto mipOffset = static_cast<std::size_t>(geometry.mips[0].tiledOffset);
+    std::size_t wrong = 0;
+    for (std::uint32_t y = 0; y < Side; ++y) {
+        for (std::uint32_t x = 0; x < Side; ++x) {
+            if (y == 0 && x < Threads) continue;
+            const auto offset = mipOffset + layout.Offset(x, y);
+            if (std::memcmp(result.data() + offset, truth.data() + offset / 256 * 256, shape.elementBytes) != 0) ++wrong;
+        }
+    }
+    char message[320];
+    std::snprintf(message, sizeof(message), "%s: %zu texels of mip 0 are not the first element of their 256-byte block", name, wrong);
+    Require(wrong == 0, message);
+    if (shape.levels > 1) {
+        const auto mipEnd = mipOffset + static_cast<std::size_t>(geometry.mips[0].tiledSize);
+        std::size_t changed = 0;
+        for (std::size_t index = 0; index < bytes; ++index) changed += (index < mipOffset || index >= mipEnd) && result[index] != truth[index];
+        Require(changed != 0, what + ": no byte of the smaller mips was expanded");
+    }
+    return result;
+}
+
 void RunSingleKeysSampled(AgcDriver::VulkanDevice& device, std::uint8_t* block, std::uint8_t* outputBlock, const char* memory) {
     auto* texels = block;
     auto* keys = block + KeysOffset;
@@ -2002,6 +2123,31 @@ int main(int argc, char** argv) {
                 behindWriter.emplace(true);
 #endif
                 RunGpuSingleKeysBehindWriter(*device, behindWriter->Data(), submitted);
+            }
+            constexpr std::array singleKeyShapes{
+                SingleKeyShape{1, 1, 1, SingleKeyPending::Writer},
+                SingleKeyShape{Format16Unorm, 2, 1, SingleKeyPending::Writer},
+                SingleKeyShape{71, 8, 1, SingleKeyPending::Writer},
+                SingleKeyShape{77, 16, 1, SingleKeyPending::Writer},
+                SingleKeyShape{Format8888Unorm, 4, 8, SingleKeyPending::Writer},
+                SingleKeyShape{Format8888Unorm, 4, 1, SingleKeyPending::UnitShadow},
+            };
+            for (const auto& shape : singleKeyShapes) {
+                if (shape.pending == SingleKeyPending::UnitShadow && !AgcDriver::Graphics::UnitShadowEnabled()) {
+                    std::puts("unit shadows are off: the comp-to-single unit shadow case is skipped");
+                    continue;
+                }
+                std::array<std::vector<std::uint8_t>, 2> results;
+                for (const bool gpu : {false, true}) {
+                    std::optional<GuestBlock> shaped;
+#ifdef _WIN32
+                    shaped.emplace(true, true, ShapeBlockBytes);
+#else
+                    shaped.emplace(true, false, ShapeBlockBytes);
+#endif
+                    results[gpu] = RunSingleKeyShape(*device, shaped->Data(), shape, gpu);
+                }
+                Require(results[0] == results[1], "comp-to-single keys: the GPU expansion of a " + std::to_string(shape.elementBytes) + "-byte surface differs from the CPU expansion");
             }
 #ifndef _WIN32
             window.emplace(true);
