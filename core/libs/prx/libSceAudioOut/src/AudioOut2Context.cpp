@@ -445,7 +445,8 @@ int APS5_VABI sceAudioOut2ContextCreate(const AudioOut2ContextParam* params, voi
         g_contexts.emplace(handle, context);
     }
     if (!GuestCopyOut_nid_no_patch(ctx, &handle, sizeof(handle))) {
-        sceAudioOut2ContextDestroy(handle);
+        std::lock_guard lock(g_contextsLock);
+        g_contexts.erase(handle);
         return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
     }
     return 0;
