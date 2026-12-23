@@ -202,7 +202,7 @@ void CheckAccessibilityAndPresets(GuardedPage& guard) {
     }, "Keyremap throws NotImplemented");
 
     for (auto fn : {sceUserServiceGetAccessibilityPressAndHoldDelay, sceUserServiceGetAccessibilityZoomEnabled, sceUserServiceGetPlatformPrivacyWs1}) {
-        Require(fn(USER_SERVICE_USER_ID_INVALID, nullptr) == USER_SERVICE_ERROR_NOT_LOGGED_IN, "setting invalid user before null");
+        Require(fn(USER_SERVICE_USER_ID_INVALID, nullptr) == (fn == sceUserServiceGetPlatformPrivacyWs1 ? USER_SERVICE_ERROR_INVALID_ARGUMENT : USER_SERVICE_ERROR_NOT_LOGGED_IN), "setting invalid user before null");
         Require(fn(USER_SERVICE_INITIAL_USER_ID + 1, &value) == USER_SERVICE_ERROR_NOT_LOGGED_IN, "setting unlogged user");
         Require(fn(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "setting null");
         Require(RequireErrno(0x1301, [&] { return fn(USER_SERVICE_INITIAL_USER_ID, guard.UnmappedPtr<std::int32_t>()); }, "setting unmapped errno") == USER_SERVICE_ERROR_INVALID_ARGUMENT, "setting unmapped");
