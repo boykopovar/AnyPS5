@@ -98,6 +98,13 @@ class DependencyTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertEqual(pull_requests(body)[1]["depends"], {2})
 
+    def test_negated_phrase_is_not_a_dependency(self):
+        for body, expected in (("No longer depends on #2.", set()), ("This PR does not depends on #2.", set()),
+                               ("not depends on #2", set()), ("Not sure. Depends on #2.", {2}),
+                               ("No longer depends on #2. Depends on #3.", {3})):
+            with self.subTest(body=body):
+                self.assertEqual(pull_requests(body)[1]["depends"], expected)
+
     def test_colon_declaration_stops_before_unrelated_prose(self):
         for body in ("Depends on: #2. Related #3 covers something else.",
                      "Depends on: #2; related #3 covers something else.",
