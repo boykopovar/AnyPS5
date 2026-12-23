@@ -300,13 +300,13 @@ int APS5_VABI scePthreadSetschedparam(Pthread thread, int policy, const KernelSc
 }
 
 int APS5_VABI pthread_getschedparam_nid_postfix(Pthread thread, int* policy, KernelSchedParam* param) {
-    if (!policy || !param) return PosixThread::GUEST_EINVAL;
+    if (!thread || !policy || !param) return PosixThread::GUEST_EINVAL;
     int currentPolicy = 0;
     KernelSchedParam currentParam{};
     if (const int error = PosixThread::ToErrno(scePthreadGetschedparam(thread, &currentPolicy, &currentParam))) return error;
     if (!GuestCopyOut_nid_no_patch(policy, &currentPolicy, sizeof(currentPolicy)) ||
         !GuestCopyOut_nid_no_patch(param, &currentParam, sizeof(currentParam)))
-        return PosixThread::GUEST_EFAULT;
+        GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -473,6 +473,10 @@ struct RegisterPthreadOnLoad {
             reinterpret_cast<decltype(sync.detach)>(scePthreadDetach),
             reinterpret_cast<decltype(sync.join)>(scePthreadJoin),
             scePthreadYield,
+            reinterpret_cast<decltype(sync.mutexTimedlock)>(scePthreadMutexTimedlock),
+            reinterpret_cast<decltype(sync.condTimedwait)>(scePthreadCondTimedwait),
+            __pthread_cleanup_push_imp_nid_postfix,
+            __pthread_cleanup_pop_imp_nid_postfix,
         };
         RegisterPthreadSyncForwards_nid_no_patch(&sync);
     }
@@ -547,9 +551,12 @@ int APS5_VABI pthread_setprio_nid_postfix(Pthread thread, int prio) {
 }
 
 int APS5_VABI pthread_setschedparam_nid_postfix(Pthread thread, int policy, const KernelSchedParam* param) {
-    if (!param) return PosixThread::GUEST_EINVAL;
+    if (!thread) return PosixThread::GUEST_EINVAL;
     KernelSchedParam requested{};
-    if (!GuestCopyIn_nid_no_patch(&requested, param, sizeof(requested))) return PosixThread::GUEST_EFAULT;
+    if (!GuestCopyIn_nid_no_patch(&requested, param, sizeof(requested))) {
+        if (!LockLiveGuestThread(thread)) return PosixThread::GUEST_ESRCH;
+        GuestFault_nid_no_patch(__func__);
+    }
     return PosixThread::ToErrno(scePthreadSetschedparam(thread, policy, &requested));
 }
 

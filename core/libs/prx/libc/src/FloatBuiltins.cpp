@@ -783,7 +783,7 @@ static std::pair<double, double> ComplexTangentSinCos(float value) {
         quadrant = static_cast<int>(turns) & 3;
     }
     double sine, cosine;
-    sincos_nid_postfix(angle, &sine, &cosine);
+    SincosHost_nid_no_patch(angle, &sine, &cosine);
     switch (quadrant) {
         case 1: return {cosine, -sine};
         case 2: return {-sine, -cosine};

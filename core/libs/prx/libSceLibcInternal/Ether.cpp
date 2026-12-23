@@ -158,7 +158,7 @@ bool ParseHexOctet(GuestEtherReader& reader, bool requireColon, std::uint8_t& oc
 
 extern "C" EtherAddress* APS5_VABI ether_aton_nid_postfix(const char* text) {
     static EtherAddress address;
-    if (text == nullptr) return nullptr;
+    if (text == nullptr) GuestFault_nid_no_patch(__func__);
     EtherAddress parsed{};
     bool faulted = false;
     {
@@ -190,7 +190,7 @@ extern "C" EtherAddress* APS5_VABI ether_aton_nid_postfix(const char* text) {
 
 extern "C" char* APS5_VABI ether_ntoa_nid_postfix(const EtherAddress* address) {
     static char text[EtherTextBytes];
-    if (address == nullptr) return nullptr;
+    if (address == nullptr) GuestFault_nid_no_patch(__func__);
     EtherAddress local{};
     bool copied = false;
     {
