@@ -84,6 +84,7 @@ struct Session {
     bool closeNotifyQueued = false;
     bool failed = false;
     int hostError = 0;
+    std::size_t queuedWrite = 0;
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context random;
     mbedtls_ssl_config config;
@@ -565,7 +566,11 @@ std::int64_t TlsTransportWrite_nid_no_patch(TlsContext* context, const void* buf
         if (result != 0) return result;
     }
     if (length == 0) return 0;
-    const std::size_t chunk = std::min(length, TransferChunkSize);
+    if (length < session->queuedWrite) {
+        TlsTransportSetError_nid_no_patch(context, "write failed: bad write retry");
+        return -1;
+    }
+    const std::size_t chunk = session->queuedWrite ? session->queuedWrite : std::min(length, TransferChunkSize);
     std::vector<unsigned char> input(chunk);
     if (!GuestCopyIn_nid_no_patch(input.data(), buffer, chunk)) {
         TlsTransportSetError_nid_no_patch(context, "invalid write buffer");
@@ -573,8 +578,13 @@ std::int64_t TlsTransportWrite_nid_no_patch(TlsContext* context, const void* buf
     }
     session->hostError = 0;
     const int result = mbedtls_ssl_write(&session->ssl, input.data(), chunk);
-    if (result >= 0) return result;
+    if (result >= 0) {
+        session->queuedWrite = 0;
+        return result;
+    }
     const auto mapped = session->Map(result);
+    if (mapped == WantPollOut)
+        session->queuedWrite = std::min(chunk, static_cast<std::size_t>(mbedtls_ssl_get_max_out_record_payload(&session->ssl)));
     if (mapped == WantPollIn || mapped == WantPollOut) return mapped;
     session->failed = true;
     SetError(context, *session, result, "write");
