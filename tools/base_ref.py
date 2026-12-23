@@ -14,4 +14,4 @@ def resolve(repo, name=None):
         if found.returncode != 1:
             detail = found.stderr.strip() or f"exit status {found.returncode}"
             raise ValueError(f"{repo}: Git could not resolve the base branch: {detail}")
-    raise ValueError(f"no base branch found ({', '.join(CANDIDATES)}); fetch the upstream remote or pass --base")
+    raise ValueError(f"{repo}: no base branch found ({', '.join(CANDIDATES)}); fetch the upstream remote or pass --base")

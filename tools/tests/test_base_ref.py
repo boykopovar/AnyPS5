@@ -90,6 +90,7 @@ class BaseRefTests(unittest.TestCase):
         self.commit("first")
         with self.assertRaises(ValueError) as caught:
             base_ref.resolve(self.repo)
+        self.assertIn(str(self.repo), str(caught.exception))
         for candidate in base_ref.CANDIDATES:
             self.assertIn(candidate, str(caught.exception))
 
