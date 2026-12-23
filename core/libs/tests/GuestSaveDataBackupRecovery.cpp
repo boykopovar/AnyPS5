@@ -3,6 +3,7 @@
 #include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
 #include "tests/CommandLineArgument.hpp"
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -298,7 +299,7 @@ void CheckTransactionRestart(const std::filesystem::path& executable) {
 }
 
 void Clean() {
-    for (const char* root : {"_sd", "_sd_backup", "_sd_backup_old", "_sd_backup_tmp", "_sd_restore_tmp", "_sd_restore_old"}) {
+    for (const char* root : {"_sd", "_sd_backup", "_sd_backup_old", "_sd_backup_tmp", "_sd_transaction"}) {
         std::filesystem::remove_all(root);
     }
 }
@@ -311,6 +312,11 @@ Snapshot Start(const std::filesystem::path& executable) {
 
 void NoCopies() {
     Require(!std::filesystem::exists(Old) && !std::filesystem::exists(Staged));
+}
+
+void NoRestoreCopies() {
+    if (!std::filesystem::exists("_sd_transaction")) return;
+    for (const auto& entry : std::filesystem::directory_iterator("_sd_transaction")) Require(!entry.is_directory());
 }
 
 void NoLiveSave() {
@@ -617,19 +623,22 @@ void ObstructedBackup(const std::filesystem::path& executable) {
 }
 
 void ObstructedRestore(const std::filesystem::path& executable) {
-    const std::pair<const char*, const char*> restoreSteps[] = {
-        {"restore.copy", "1"}, {"restore.copy", "2"}, {"restore.copy", "3"}, {"restore.copy", "4"},
-        {"restore.copy", "5"}, {"restore.copy", "6"}, {"restore.aside", "1"}};
-    for (const auto& [step, call] : restoreSteps) {
+    const std::array<const char*, 3> restoreSteps[] = {
+        {"transaction.copy", "obstruct", "1"}, {"transaction.copy", "obstruct", "2"}, {"transaction.copy", "obstruct", "3"},
+        {"transaction.copy", "obstruct", "4"}, {"transaction.copy", "obstruct", "5"}, {"transaction.copy", "obstruct", "6"},
+        {"transaction.begin", "fail", "1"}, {"transaction.aside", "fail", "1"}, {"transaction.aside", "fail", "2"},
+        {"transaction.aside", "fail", "3"}, {"transaction.place", "fail", "1"}, {"transaction.place", "fail", "2"},
+        {"transaction.place", "fail", "3"}, {"transaction.complete", "fail", "1"}};
+    for (const auto& [step, mode, call] : restoreSteps) {
         const auto original = Start(executable);
         Write("_sd/kept/live-only", "not in the backup");
         const auto live = Tree("_sd/kept");
         const auto param = Read("_sd/kept.param");
         const auto blocks = Read("_sd/kept.blocks");
-        Require(Run(executable, {"restore-failed", "old", step, "obstruct", call}) == 0);
+        Require(Run(executable, {"restore-failed", "old", step, mode, call}) == 0);
         Require(Tree("_sd/kept") == live && Read("_sd/kept.param") == param && Read("_sd/kept.blocks") == blocks);
         Require(Tree(Backup) == original);
-        Require(!std::filesystem::exists("_sd_restore_tmp/kept") && !std::filesystem::exists("_sd_restore_old/kept"));
+        NoRestoreCopies();
         Require(Run(executable, {"restore", "old"}) == 0);
         Require(Tree("_sd/kept") == Tree(Backup / "save"));
         Require(Read("_sd/kept.param") == Read(Backup / "save.param") && Read("_sd/kept.blocks") == Read(Backup / "save.blocks"));
@@ -647,7 +656,7 @@ void Looped(const std::filesystem::path& executable) {
     Require(Run(executable, {"delete", "invalid"}) == 0);
     Require(std::filesystem::is_symlink("_sd/kept"));
     Require(Read("_sd/kept.param") == param && Read("_sd/kept.blocks") == blocks);
-    Require(!std::filesystem::exists("_sd_restore_tmp/kept") && !std::filesystem::exists("_sd_restore_old/kept"));
+    NoRestoreCopies();
     Require(Tree(Backup) == original);
     NoCopies();
 }
