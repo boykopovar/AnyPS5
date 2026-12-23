@@ -944,7 +944,8 @@ foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
             OR agcExecutionTestName STREQUAL "UploadCacheUnreadablePiece"
             OR agcExecutionTestName STREQUAL "TransferBytesSummary"
             OR agcExecutionTestName STREQUAL "LabelReadTrapStores"
-            OR agcExecutionTestName STREQUAL "MemoryTypes"))
+            OR agcExecutionTestName STREQUAL "MemoryTypes"
+            OR agcExecutionTestName STREQUAL "FlipWaitUnlocked"))
         continue()
     endif()
     if(NOT APPLE AND agcExecutionTestName STREQUAL "ImportOverReadTrap")

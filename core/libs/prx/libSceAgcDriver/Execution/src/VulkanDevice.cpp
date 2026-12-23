@@ -4566,8 +4566,7 @@ void VulkanDevice::ReapRecorded(std::uint64_t serial) {
 
 bool VulkanDevice::SettleRecorded(std::uint64_t serial) {
     if (!state->recorder) return false;
-    Graphics::Recorder::AnnounceSyncSite(__builtin_return_address(0));
-    return state->recorder->SettleSubmitted(serial);
+    return state->recorder->SettleSubmitted(serial, __builtin_return_address(0));
 }
 
 void VulkanDevice::ReapRecorded() {
