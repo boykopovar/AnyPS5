@@ -3324,6 +3324,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
             const auto firstBlock = static_cast<std::size_t>(scopeBegin / 65536 - descriptor.baseAddress / 65536);
             const auto blocks = static_cast<std::size_t>((scopeBegin + scopeBytes - 1) / 65536 - scopeBegin / 65536 + 1);
             if (!tracked && current == 0 && compareUnknown(firstBlock, blocks)) {
+                if (!keysChanged) confirmRewatched(descriptor.baseAddress & ~std::uint64_t{0xffff}, stampedBlocks, cpuBlocks, &rewatchCompared);
                 tracked = true;
                 compared = false;
                 return;
@@ -5687,6 +5688,7 @@ void StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
         return !blockUnits && pendingSnapshotHeld[layer] && pendingSnapshot.size() == guestBytes;
     };
     ForEachWriteQuerySpan({base, trackedLayerBytes, guestBytes}, layers, gpuWrittenAt, heldAt, [&](const WriteQuerySpan& span) {
+        if (span.held) unproven.clear();
         GuestMemory::CollectWrittenBlocks(span.begin, static_cast<std::size_t>(span.end - span.begin), span.since, written, !span.held, span.held ? nullptr : &unproven);
         // Blocks only a failed walk stamped stay with the results while their bytes equal the saved ones.
         for (const auto& [begin, end] : unproven) {
@@ -9527,8 +9529,8 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         return true;
     };
     bool tracked = walked && GuestMemory::ChangedBlocks(firstStored, static_cast<std::size_t>(lastStored - firstStored), generations, changedBlocks, cpuBlocks);
-    if (tracked) confirmRewatched(spanBegin, changedBlocks, cpuBlocks, nullptr);
     if (!tracked && !walked) tracked = compareUnknown();
+    if (tracked) confirmRewatched(spanBegin, changedBlocks, cpuBlocks, nullptr);
     if (!tracked) {
         unknownBlocks.clear();
         compared.assign(trackedLayers, false);

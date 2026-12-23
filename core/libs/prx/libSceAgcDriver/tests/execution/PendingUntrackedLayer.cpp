@@ -29,6 +29,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -259,7 +260,7 @@ private:
 
 enum class Outcome { Kept, Lost, Missed, NotRun };
 
-enum class Kind { Results, CpuWhilePending, CpuWhilePendingWriteBack, CpuBeforeMark, SameValueRefresh, SameValueWriteBack, CpuBesideUnknownWriteBack };
+enum class Kind { Results, CpuWhilePending, CpuWhilePendingWriteBack, CpuBeforeMark, SameValueRefresh, SameValueWriteBack, CpuBesideUnknownWriteBack, RewatchedRefresh, RewatchedWriteBack };
 
 struct Case {
     const char* name;
@@ -363,6 +364,29 @@ Outcome Run(const Case& test) {
         std::fprintf(stderr, "[pending untracked layer] %s: the CPU's block holds %zu CPU words, %zu stored words and %zu results, the other blocks %zu of %u results\n", test.name, cpuKept, cpuBlockStored, cpuBlockResults, otherResults, StoreThreads);
         return Outcome::Lost;
     }
+    if (test.kind == Kind::RewatchedRefresh || test.kind == Kind::RewatchedWriteBack) {
+        Store(surface.Texels(), StoreAgainCode);
+        if (!heldPending(StoredAgain)) return Outcome::Missed;
+        AgcDriver::GuestMemory::Unwatch(address, Block);
+        Require(!AgcDriver::GuestMemory::Watched(address, Block), "pending untracked layer: the results' block did not leave the watch");
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, address + Block}}};
+        AgcDriver::GuestMemory::Rewatch(span);
+        Require(AgcDriver::GuestMemory::Watched(address, SurfaceBytes), "pending untracked layer: the results' block did not return to the watch");
+        if (test.kind == Kind::RewatchedRefresh) StorageTexture::FindLive(address, SurfaceBytes)->Refresh();
+        else StorageTexture::FlushAllPending("pending untracked layer fixture");
+        hold.unlock();
+        Output output;
+        readOutput(output);
+        const auto imageHolds = Count(output.Data(), ReadThreads, StoredAgain);
+        hold.lock();
+        StorageTexture::FlushAllPending("pending untracked layer fixture");
+        hold.unlock();
+        readGuest();
+        const auto guestHolds = Count(surface.Texels(), SurfaceBytes / 4u, StoredAgain);
+        if (imageHolds == StoreThreads && guestHolds == StoreThreads) return Outcome::Kept;
+        std::fprintf(stderr, "[pending untracked layer] %s: the image holds %zu of %u results, guest memory %zu\n", test.name, imageHolds, StoreThreads, guestHolds);
+        return Outcome::Lost;
+    }
     if (test.kind == Kind::CpuBeforeMark) {
         const auto* first = std::find(surface.Texels(), surface.Texels() + SurfaceBytes / 4u, Stored);
         auto* result = static_cast<volatile std::uint32_t*>(surface.Texels()) + (first - surface.Texels());
@@ -447,7 +471,7 @@ int main() {
             Surface probe;
             Require(AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(probe.Texels()))).guestBytes == SurfaceBytes, "pending untracked layer: unexpected surface size");
         }
-        constexpr std::array<Case, 8> cases{{
+        constexpr std::array<Case, 10> cases{{
             {"results over a surface whose walk fails", Kind::Results, true},
             {"results and a CPU store over a surface whose walk fails", Kind::CpuWhilePending, true},
             {"results and a CPU store over a surface whose walk fails, then a direct write-back", Kind::CpuWhilePendingWriteBack, true},
@@ -456,6 +480,8 @@ int main() {
             {"a same-value CPU store in a block the walk reached before it failed, then a refresh", Kind::SameValueRefresh, true},
             {"a same-value CPU store in a block the walk reached before it failed, then a direct write-back", Kind::SameValueWriteBack, true},
             {"results in two blocks and a CPU store in the one the walk reached before it failed, then a direct write-back", Kind::CpuBesideUnknownWriteBack, true},
+            {"results in a block that left and returned to the watch without a CPU store, then a refresh", Kind::RewatchedRefresh, true},
+            {"results in a block that left and returned to the watch without a CPU store, then a direct write-back", Kind::RewatchedWriteBack, true},
         }};
         bool kept = true;
         bool notRun = false;
@@ -465,6 +491,11 @@ int main() {
 #ifdef _WIN32
             if (test.kind == Kind::SameValueWriteBack) {
                 std::fprintf(stderr, "[pending untracked layer] %s: not run on Windows, where the store is lost to the results when the walk over the compared shared page is refused (the debt entry on refused walks over a compared shared page)\n", test.name);
+                continue;
+            }
+#else
+            if (test.kind == Kind::RewatchedRefresh || test.kind == Kind::RewatchedWriteBack) {
+                std::fprintf(stderr, "[pending untracked layer] %s: not run, only Windows returns pages to the watch\n", test.name);
                 continue;
             }
 #endif
