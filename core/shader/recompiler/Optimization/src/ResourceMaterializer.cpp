@@ -288,15 +288,16 @@ bool viewsPastLayerLimit(const DescriptorValue& descriptor, std::uint32_t limit)
     return limit != 0u && baseArray <= lastArray && lastArray - baseArray >= limit;
 }
 
-bool unsupportedSampledMipUse(const ImageResource& image, const DescriptorValue& descriptor, const ViewLevelsPastChain& past) {
+bool unsupportedSampledMipUse(const ImageResource& image, const DescriptorValue& descriptor, const ViewLevelsPastChain& past, bool gcn) {
     if (image.resourceClass == ImageResourceClass::Storage || (past.levels == 0u && !past.base)) return false;
-    if ((image.levelUses & (ImageLevelUseMipLoad | ImageLevelUseLodQuery)) != 0u) return true;
-    if (past.base && (image.levelUses & ImageLevelUseLoad) != 0u) {
+    if (!gcn && past.base && past.levels == 0u) {
         const auto first = (descriptor.dwords[3] >> 12u) & 0xfu;
-        const auto last = (descriptor.dwords[3] >> 16u) & 0xfu;
         const auto maxMip = (descriptor.dwords[5] >> 4u) & 0xfu;
-        return first != last || first <= maxMip;
+        const auto tileMode = (descriptor.dwords[3] >> 20u) & 0x1fu;
+        if (first > maxMip && (maxMip == 0u || tileMode <= 2u)) return false;
     }
+    if ((image.levelUses & (ImageLevelUseMipLoad | ImageLevelUseLodQuery)) != 0u) return true;
+    if (past.base && (image.levelUses & ImageLevelUseLoad) != 0u) return true;
     return past.levels != 0u && image.table != NoTable && (image.levelUses & ImageLevelUseQuery) != 0u;
 }
 
@@ -357,7 +358,7 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     const bool storage = base.resourceClass == ImageResourceClass::Storage;
     const bool table = base.table != NoTable;
     const auto past = ResourceMaterializer::LevelsPastChain(descriptor);
-    if (unsupportedSampledMipUse(base, descriptor, past)) {
+    if (unsupportedSampledMipUse(base, descriptor, past, gcn)) {
         return rejectImage(PoisonReason::UnsupportedOperation, "image_load_mip, image_get_lod, an image_load at a base level past the chain or an image_get_resinfo through an image table of a T# whose levels reach " + std::to_string(past.levels) + " past its extent's full mip chain is not implemented");
     }
     if (decoded.cube && (storage || !base.sampledOnly) && descriptorIsShortCube(descriptor) && (storage || table || !base.shortCubeCompatible)) {
