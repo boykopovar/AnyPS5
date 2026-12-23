@@ -89,6 +89,7 @@ void Check(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ShaderPath path
     ShaderRegistry registry;
     for (const auto* fixture : {&front, &back, &domain, &fragment}) registry.emplace(fixture->snapshot->codeAddress, std::vector<std::shared_ptr<const ShaderSnapshot>>{fixture->snapshot});
     AgcDriver::QueueState queue{};
+    queue.context[0x31c] = 10u << 2u;
     queue.context[0x8e] = 0xfu;
     queue.context[0x8f] = 0xfu;
     front.Bind(queue, tessellation ? 0x148u : 0xc8u, tessellation ? 0x10bu : 0x8bu);
@@ -224,6 +225,25 @@ void Check(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ShaderPath path
         const auto drawRectangle = DrawRectangle(*front.snapshot, unlinked, drawVertexId, drawPixelId, target);
         Require(!drawRectangle.control.spirv.empty() && !drawRectangle.evaluation.spirv.empty(), "a rect-list draw did not prepare the rectangle of a fragment variant prepared at draw");
         static_cast<void>(PreparedRectangle(*front.snapshot, drawVertexId, drawPixelId));
+        ShaderSnapshot overridden{};
+        overridden.type = 2;
+        auto geometryState = std::make_shared<RegisteredShaderState>();
+        geometryState->context.emplace(0x2d5u, 0x2030u);
+        overridden.registeredState = geometryState;
+        overridden.prepared->entries.push_back(stages.front().entry);
+        ResolvePreparedGraphics(overridden, unlinked, 17, target);
+        Require(!overridden.prepared->rectangleRequested && overridden.prepared->rectangles.empty(), "default rect-list resolution requested vertex rectangles for a geometry-registered stage");
+        const auto overriddenDraw = DrawRectangle(overridden, unlinked, drawVertexId, drawPixelId, target);
+        Require(!overriddenDraw.control.spirv.empty() && !overriddenDraw.evaluation.spirv.empty(), "a rect-list draw did not prepare rectangles for a geometry-registered stage overridden to vertex routing");
+        static_cast<void>(PreparedRectangle(overridden, drawVertexId, drawPixelId));
+        ShaderSnapshot overriddenAbi{};
+        overriddenAbi.type = 2;
+        overriddenAbi.registeredState = geometryState;
+        overriddenAbi.prepared->entries.push_back(stages.front().entry);
+        ResolvePreparedGraphics(overriddenAbi, unlinked, 0, target);
+        ResolvePreparedGraphics(overriddenAbi, {}, 17, target, true, true);
+        const auto abiRectangle = PreparedRectangle(overriddenAbi, drawVertexId, drawPixelId);
+        Require(overriddenAbi.prepared->rectangleRequested && !abiRectangle.control.spirv.empty() && !abiRectangle.evaluation.spirv.empty(), "overridden vertex rect-list ABI resolution did not prepare rectangle shaders");
     }
     if (!dump.empty()) {
         for (std::size_t index = 0; index < stages.size(); ++index) {
@@ -539,6 +559,7 @@ void RetainedPixelMatchesNullProgram(AgcDriver::VulkanDevice& device) {
     queue.shader[0x00cu] = 0x12345678u;
     for (const auto trigger : {0u, 1u, 2u}) {
         auto active = queue;
+        if (trigger == 0) active.context[0x31c] = 10u << 2u;
         if (trigger == 0) active.context[0x8e] = active.context[0x8f] = 0xf;
         if (trigger == 1) active.context[0x203] = 0x400;
         if (trigger == 2) active.context[0x2dc] = 0xaa01;
@@ -561,6 +582,7 @@ void CheckMergedHull(AgcDriver::VulkanDevice& device) {
     ShaderRegistry registry;
     for (const auto* fixture : {&merged, &domain, &fragment}) registry.emplace(fixture->snapshot->codeAddress, std::vector<std::shared_ptr<const ShaderSnapshot>>{fixture->snapshot});
     AgcDriver::QueueState queue{};
+    queue.context[0x31c] = 10u << 2u;
     queue.context[0x8e] = 0xfu;
     queue.context[0x8f] = 0xfu;
     merged.Bind(queue, 0x148u, 0x10bu);
@@ -704,6 +726,7 @@ void CheckMergedHullVertexTables(AgcDriver::VulkanDevice& device) {
     registry.emplace(merged->codeAddress, std::vector<std::shared_ptr<const ShaderSnapshot>>{merged});
     for (const auto* fixture : {&domain, &fragment}) registry.emplace(fixture->snapshot->codeAddress, std::vector<std::shared_ptr<const ShaderSnapshot>>{fixture->snapshot});
     AgcDriver::QueueState queue{};
+    queue.context[0x31c] = 10u << 2u;
     queue.context[0x8e] = 0xfu;
     queue.context[0x8f] = 0xfu;
     const auto entry = merged->codeAddress + 256u;
@@ -787,10 +810,10 @@ int main(int argc, char** argv) {
         Require(argc <= 2, "invalid test arguments");
         if (argc == 2 && std::string_view(argv[1]).starts_with("--prebuild-")) {
             const auto mode = std::string_view(argv[1]).substr(11u);
-            const auto* value = std::getenv("APS5_NO_LIBRARY_PREBUILD");
+            const auto* value = std::getenv("APS5_LIBRARY_PREBUILD");
             Require(mode == "unset" ? value == nullptr : (mode == "0" || mode == "1") && value != nullptr && mode == value, "prebuild policy test has the wrong startup environment");
             if (!device->Target().registrationModules) return VulkanTestSkipped;
-            PrebuildPolicyReadback(*device, mode == "1");
+            PrebuildPolicyReadback(*device, mode != "1");
             std::cout << "prebuild policy native readback passed\n";
             return 0;
         }

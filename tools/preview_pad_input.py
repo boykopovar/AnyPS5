@@ -1,4 +1,5 @@
 import argparse
+import stat
 import sys
 from pathlib import Path
 
@@ -30,8 +31,20 @@ def main(argv=None):
             parser.error("invalid touch coordinates, ID or active flag")
         touch = " touch(" + ",".join(map(str, args.touch)) + ")"
     try:
-        sequence = next_sequence(args.path)
-    except (OSError, ValueError) as error:
+        path = args.path.resolve() if args.path.is_symlink() else args.path
+        if path.is_symlink():
+            parser.error(f"symbolic link loop: {args.path}")
+        parent = path.parent
+        if not parent.is_dir():
+            parser.error(f"directory does not exist: {parent}")
+        try:
+            mode = path.stat().st_mode
+        except FileNotFoundError:
+            mode = None
+        if mode is not None and not stat.S_ISREG(mode):
+            parser.error(f"{args.path}: controller command must be a regular file")
+        sequence = next_sequence(path)
+    except (OSError, RuntimeError, ValueError) as error:
         parser.error(str(error))
     print(" ".join(map(str, [sequence, args.button, args.hold_ms, *sticks])) + touch)
     return 0
