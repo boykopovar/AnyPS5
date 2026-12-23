@@ -103,6 +103,7 @@ void LastRecordIndices(std::span<const void* const> logged, std::span<const void
 // The cached storage image of a surface (render targets use it as their resident image); brought up
 // to date with guest memory before it is returned.
 std::shared_ptr<StorageTexture> CachedStorageSurface(const Context& context, const GuestTextureResource& resource);
+GuestTextureResource UnmappedArrayViewSlice(const GuestTextureResource& resource);
 const ShaderRecompiler::ImageOverwriteDispatch*& OverwriteDispatch();
 class OverwriteDispatchScope {
 public:
@@ -368,6 +369,7 @@ public:
     // (storage images stay there; buffer ranges are noted so CPU reads wait); WriteBackBuffers runs
     // once the work completed.
     void MarkGpuWrites(Recorder& recorder, const DrawBindings* bindings = nullptr, const CompiledShader* compute = nullptr);
+    void RequireStorageDccKeysWritable() const;
     void WriteBackBuffers();
     // Whether WriteBackBuffers has anything the CPU must see (copied written buffers, BDA faults).
     bool NeedsCompletion() const { return (bda != nullptr && faultChecks) || guestMemory.HasCopiedWrites(); }
@@ -379,6 +381,7 @@ public:
     const void* MemoryOwner() const { return &guestMemory; }
     void CopyBacksAfterRun(std::shared_ptr<ShaderResources> self) { afterRunSelf = std::move(self); }
     void RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out, bool dataWritten = true) const;
+    void MovedRunAccesses(const DrawBindings& bindings, std::vector<std::array<std::uint64_t, 3>>& out) const;
     bool HoldsLease() const { return guestMemory.HoldsLease(); }
     bool StorePages() const;
     bool SpaceReuse() const { return spaceReuse; }

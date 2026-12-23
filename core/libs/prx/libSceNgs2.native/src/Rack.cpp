@@ -145,8 +145,8 @@ static int CheckedRackOption(std::uint32_t rackId, const Ngs2RackOption* option,
     if (rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) result = Ngs2CheckCustomRack(rackId, options.customSampler.custom_rack_option, 0);
     if (rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING) result = Ngs2CheckCustomRack(rackId, options.customSubmixer.custom_rack_option, options.customSubmixer.max_inputs);
     if (result != SCE_NGS2_OK) return result;
-    if (!PS4_LIBRARY && rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER && operation == RackOperation::Create) {
-        const auto& custom = options.customSubmixer.custom_rack_option;
+    if (!PS4_LIBRARY && (rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) && operation == RackOperation::Create) {
+        const auto& custom = rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER ? options.customSampler.custom_rack_option : options.customSubmixer.custom_rack_option;
         for (std::uint32_t m = 0; m < custom.num_modules; m++) {
             const auto& module = custom.module[m];
             if (module.module_id == SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION && module.state_size != 0 && module.state_offset == 0) {
