@@ -843,12 +843,16 @@ std::uint32_t APS5_VABI sceGnmLogicalCuMaskToPhysicalCuMask(std::uint32_t, std::
 }
 
 int APS5_VABI sceGnmMapComputeQueue(std::uint32_t pipe, std::uint32_t queue, void* ring, std::uint32_t ringSizeInDwords, void* readOffset) {
-    if (pipe >= ComputePipes || queue >= QueuesPerPipe || !ring || reinterpret_cast<std::uintptr_t>(ring) % 256 != 0 || !std::has_single_bit(ringSizeInDwords)
-        || !readOffset || reinterpret_cast<std::uintptr_t>(readOffset) % 4 != 0)
-        NotImplemented_nid_no_patch("sceGnmMapComputeQueue for a pipe above 6, a queue above 7, a ring that is missing, not 256-byte aligned or not a power of two in dwords, or a read offset that is missing or not 4-byte aligned");
+    if (pipe >= ComputePipes) return ComputeQueueInvalidPipe;
+    if (queue >= QueuesPerPipe) return ComputeQueueInvalidPipe + 1;
+    if ((ringSizeInDwords & (ringSizeInDwords - 1u)) != 0) return ComputeQueueInvalidPipe + 2;
+    if (reinterpret_cast<std::uintptr_t>(ring) % 256 != 0) return ComputeQueueInvalidPipe + 3;
+    if (reinterpret_cast<std::uintptr_t>(readOffset) % 4 != 0) return ComputeQueueInvalidPipe + 4;
+    if (!ring || ringSizeInDwords == 0 || !readOffset)
+        NotImplemented_nid_no_patch("sceGnmMapComputeQueue for a missing or zero-size ring or a missing read offset");
     std::lock_guard lock(g_ringMutex);
     const auto slot = pipe * QueuesPerPipe + queue;
-    if (g_rings[slot].mapped) NotImplemented_nid_no_patch("sceGnmMapComputeQueue for a pipe and queue that are already mapped");
+    if (g_rings[slot].mapped) return ComputeQueueInvalidPipe + 0xff;
     UseGcnShaders();
     g_rings[slot] = {static_cast<const std::uint32_t*>(ring), ringSizeInDwords, static_cast<volatile std::uint32_t*>(readOffset), 0, true};
     return static_cast<int>(slot) + 1;
@@ -903,7 +907,7 @@ int APS5_VABI sceGnmUnmapComputeQueue(std::uint32_t id) {
     std::lock_guard lock(g_ringMutex);
     auto& ring = MappedRing(id, "sceGnmUnmapComputeQueue for a queue id that is not mapped");
     ring = {};
-    return 0;
+    return 1;
 }
 
 int APS5_VABI sceGnmSetEmbeddedPsShader_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t, std::uint32_t shaderId, std::uint32_t) {
