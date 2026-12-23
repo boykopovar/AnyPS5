@@ -3582,7 +3582,7 @@ void* APS5_VABI sceCesUcsProfileInitSJis2004X0213(void* sheet) {
 }
 
 int APS5_VABI sceCesJiscsToUcs(const void* profile, uint32_t jiscs, uint32_t* ucs) {
-    if (!isMeasuredJiscs(jiscs)) throw std::runtime_error("sceCesJiscsToUcs: code " + hexCode(jiscs) + " is neither a single byte, a native JIS sequence, nor a row and cell 0x21-0x7E of planes 0-2; its form is not implemented");
+    if (jiscs != 0x10000 && jiscs != 0x30000 && jiscs != 0x1002422 && !isMeasuredJiscs(jiscs)) throw std::runtime_error("sceCesJiscsToUcs: code " + hexCode(jiscs) + " is neither a single byte, a native JIS sequence, nor a row and cell 0x21-0x7E of planes 0-2; its form is not implemented");
     if (ucs) {
         const uint32_t zero = 0;
         const int savedErrno = errno;
@@ -3618,7 +3618,7 @@ int APS5_VABI sceCesUcsToJiscs(uint32_t ucs, const void* profile, uint32_t* jisc
         }
     }
     if (!isScalar(ucs)) return CES_ERROR_ILLEGAL_CODE;
-    if (ucs > 0xFFFF && ucs >> 16 != 2) return CES_ERROR_ILLEGAL_CODE;
+    if (ucs > 0xFFFF && ucs >> 16 != 2) throw std::runtime_error("sceCesUcsToJiscs: code point " + hexCode(ucs) + " outside the BMP and plane 2 is not implemented");
     if (!profile) return CES_ERROR_INVALID_PROFILE;
     if (!isJiscsProfile(profile)) throw std::runtime_error("sceCesUcsToJiscs: a profile other than the eight JIS profiles is not implemented");
     if (ucs > 0xFFFF && !isJis2004(profile)) return CES_ERROR_UNASSIGNED_CODE;

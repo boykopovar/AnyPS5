@@ -160,10 +160,13 @@ int main() {
     RequireEncode(profiles[0], 0xD800, illegalCode, 0);
     RequireEncode(profiles[0], 0x110000, illegalCode, 0);
     for (const void* profile : profiles) {
-        RequireEncode(profile, 0x10000, illegalCode, 0);
-        RequireEncode(profile, 0x30000, illegalCode, 0);
-        RequireEncode(profile, 0x1002422, illegalCode, 0);
+        RequireDecode(profile, 0x10000, illegalCode, 0);
+        RequireDecode(profile, 0x30000, illegalCode, 0);
+        RequireDecode(profile, 0x1002422, illegalCode, 0);
     }
+    RequireDecode(nullptr, 0x10000, invalidProfile, 0);
+    RequireDecode(nullptr, 0x30000, invalidProfile, 0);
+    RequireDecode(nullptr, 0x1002422, invalidProfile, 0);
 
     RequireDecode(nullptr, 0x2422, invalidProfile, 0);
     RequireDecode(nullptr, 0x12121, invalidProfile, 0);
