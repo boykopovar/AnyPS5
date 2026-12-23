@@ -15307,6 +15307,32 @@ void validationTests() {
         expectFailure([&] { AgcDriver::Graphics::BuildVertexInputLayout(context, std::span(&attribute, 1)); }, "device does not support vertex format 106");
         expectFailure([&] { AgcDriver::Graphics::VertexReadBytes(attribute, VK_FORMAT_R32G32B32A32_SFLOAT); }, "is not a form of");
     }
+    {
+        // Position export reads v0..v3; the second shader first copies the vertex index from v5 into v0.
+        alignas(256) static constexpr std::array<std::uint32_t, 3> indexUnusedCode{0xf80008cfu, 0x03020100u, 0xbf810000u};
+        alignas(256) static constexpr std::array<std::uint32_t, 4> indexUsedCode{0x7e000305u, 0xf80008cfu, 0x03020100u, 0xbf810000u};
+        static constexpr std::array<std::uint32_t, 7> capabilities{spv::CapabilityShader, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityFloat16, spv::CapabilityInt16, spv::CapabilityClipDistance};
+        const auto compile = [&](const std::span<const std::uint32_t> code) {
+            ShaderRecompiler::RecompileRequest request{};
+            request.shader = {ShaderRecompiler::ShaderStage::Vertex, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}};
+            request.context.waveSize = 64u;
+            request.context.vertex = ShaderRecompiler::ShaderVertexStageInfo{};
+            request.target.vulkanVersion = 0x00401000u;
+            request.target.spirvVersion = 0x00010300u;
+            request.target.subgroupSize = 64;
+            request.target.supportedCapabilities = capabilities;
+            request.target.supportedExtensions = {};
+            request.useCache = false;
+            return ShaderRecompiler::Recompile(request);
+        };
+        const auto indexUnused = compile(indexUnusedCode);
+        const auto indexUsed = compile(indexUsedCode);
+        const std::array<AgcDriver::Graphics::CompiledShader, 1> unobservedShaders{{{ShaderRecompiler::ShaderStage::Vertex, &indexUnused, 0}}};
+        const std::array<AgcDriver::Graphics::CompiledShader, 1> observedShaders{{{ShaderRecompiler::ShaderStage::Vertex, &indexUsed, 0}}};
+        Require(!indexUnused.observesVertexIndex, "a vertex shader not reading its index was taken to observe it");
+        Require(indexUsed.observesVertexIndex, "a vertex shader reading its vertex index was not detected");
+        Require(!AgcDriver::Graphics::ShadersObserveVertexIndex(unobservedShaders) && AgcDriver::Graphics::ShadersObserveVertexIndex(observedShaders), "the all-base clamp eligibility did not follow the shader's vertex-index observation");
+    }
     for (const auto capability : {spv::CapabilityInt64Atomics, spv::CapabilityInt64ImageEXT}) {
         ShaderRecompiler::RecompileResult vertex;
         vertex.spirv = makeModule({});
