@@ -1,5 +1,4 @@
 #include <relinker/analysis/SyscallScanner.hpp>
-#include <relinker/analysis/CodeInstructionCollector.hpp>
 #include <codegen/IInstructionScanner.hpp>
 #include <codegen/x86/DecodedInstruction.hpp>
 #include <codegen/x86/X64InstructionDecoder.hpp>
@@ -27,12 +26,40 @@ static constexpr std::uint8_t SYSENTER_BYTE0 = 0x0F;
 static constexpr std::uint8_t SYSENTER_BYTE1 = 0x34;
 static constexpr std::uint8_t SYSRET_BYTE0 = 0x0F;
 static constexpr std::uint8_t SYSRET_BYTE1 = 0x07;
-static constexpr std::size_t SYSCALL_NUMBER_LOOKBACK = 8;
 
 static constexpr std::array<std::uint8_t, 23> SDK_GENERIC_SYSCALL_STUB{
     0x48, 0x89, 0xF8, 0x48, 0x89, 0xF7, 0x48, 0x89, 0xD6, 0x48, 0x89, 0xCA,
     0x4D, 0x89, 0xC2, 0x4D, 0x89, 0xC8, 0x4C, 0x8B, 0x4C, 0x24, 0x08,
 };
+
+static std::optional<std::uint32_t> SdkSyscallStubNumber(const std::vector<std::uint8_t>& code, const std::size_t syscallOffset, const std::size_t limit) {
+    constexpr std::array<std::uint8_t, 3> numberLoad{0x48, 0xC7, 0xC0};
+    constexpr std::array<std::uint8_t, 3> argumentShuffle{0x49, 0x89, 0xCA};
+    if (limit > code.size() || syscallOffset > limit || limit - syscallOffset < 3u)
+        return std::nullopt;
+    if (syscallOffset < 10u)
+        return std::nullopt;
+    const auto begin = code.begin() + static_cast<std::ptrdiff_t>(syscallOffset - 10u);
+    if (!std::equal(numberLoad.begin(), numberLoad.end(), begin)
+        || !std::equal(argumentShuffle.begin(), argumentShuffle.end(), begin + 7)
+        || code[syscallOffset] != 0x0F || code[syscallOffset + 1] != 0x05 || code[syscallOffset + 2] != 0xC3)
+        return std::nullopt;
+    std::uint32_t number = 0;
+    std::memcpy(&number, code.data() + syscallOffset - 7u, sizeof(number));
+    return number;
+}
+
+static bool IsSdkSyscallStub(const std::vector<std::uint8_t>& code, const std::size_t syscallOffset, const std::size_t limit) {
+    if (limit > code.size() || syscallOffset > limit || limit - syscallOffset < 3u)
+        return false;
+    if (syscallOffset >= SDK_GENERIC_SYSCALL_STUB.size()) {
+        const auto begin = code.begin() + static_cast<std::ptrdiff_t>(syscallOffset - SDK_GENERIC_SYSCALL_STUB.size());
+        if (std::equal(SDK_GENERIC_SYSCALL_STUB.begin(), SDK_GENERIC_SYSCALL_STUB.end(), begin)
+            && code[syscallOffset] == 0x0F && code[syscallOffset + 1] == 0x05 && code[syscallOffset + 2] == 0xC3)
+            return true;
+    }
+    return SdkSyscallStubNumber(code, syscallOffset, limit).has_value();
+}
 
 enum class ForbiddenInstruction {
     None,
@@ -95,48 +122,12 @@ struct RecentInstructions {
         return matches[(count - 1 - step) % Capacity];
     }
 
-    [[nodiscard]] bool ContainsSequence(FileByteOffset begin, FileByteOffset end) const {
-        if (count == 0 || Before(0).Offset != end || Before(0).Length != 2) return false;
-        for (std::size_t step = 1; step < std::min(count, Capacity); ++step) {
-            const auto& match = Before(step);
-            if (match.Offset < begin || match.Offset >= end || match.Length != end - match.Offset) return false;
-            if (match.Offset == begin) return true;
-            end = match.Offset;
-        }
-        return false;
-    }
-
     [[nodiscard]] bool Contains(FileByteOffset offset) const {
         for (std::size_t step = 0; step < std::min(count, Capacity); ++step)
             if (Before(step).Offset == offset) return true;
         return false;
     }
 };
-
-static std::optional<std::uint32_t> SdkSyscallStubNumber(const std::vector<std::uint8_t>& code, const std::size_t syscallOffset, const std::size_t limit, const RecentInstructions& recent, const FileByteOffset codeOffset) {
-    constexpr std::array<std::uint8_t, 3> numberLoad{0x48, 0xC7, 0xC0};
-    constexpr std::array<std::uint8_t, 3> argumentShuffle{0x49, 0x89, 0xCA};
-    if (syscallOffset > limit || syscallOffset < 10u || limit - syscallOffset < 3u || !recent.ContainsSequence(codeOffset + syscallOffset - 10u, codeOffset + syscallOffset))
-        return std::nullopt;
-    const auto begin = code.begin() + static_cast<std::ptrdiff_t>(syscallOffset - 10u);
-    if (!std::equal(numberLoad.begin(), numberLoad.end(), begin)
-        || !std::equal(argumentShuffle.begin(), argumentShuffle.end(), begin + 7)
-        || code[syscallOffset] != 0x0F || code[syscallOffset + 1] != 0x05 || code[syscallOffset + 2] != 0xC3)
-        return std::nullopt;
-    std::uint32_t number = 0;
-    std::memcpy(&number, code.data() + syscallOffset - 7u, sizeof(number));
-    return number;
-}
-
-static bool IsSdkSyscallStub(const std::vector<std::uint8_t>& code, const std::size_t syscallOffset, const std::size_t limit, const RecentInstructions& recent, const FileByteOffset codeOffset) {
-    if (syscallOffset <= limit && syscallOffset >= SDK_GENERIC_SYSCALL_STUB.size() && limit - syscallOffset >= 3u && recent.ContainsSequence(codeOffset + syscallOffset - SDK_GENERIC_SYSCALL_STUB.size(), codeOffset + syscallOffset)) {
-        const auto begin = code.begin() + static_cast<std::ptrdiff_t>(syscallOffset - SDK_GENERIC_SYSCALL_STUB.size());
-        if (std::equal(SDK_GENERIC_SYSCALL_STUB.begin(), SDK_GENERIC_SYSCALL_STUB.end(), begin)
-            && code[syscallOffset] == 0x0F && code[syscallOffset + 1] == 0x05 && code[syscallOffset + 2] == 0xC3)
-            return true;
-    }
-    return SdkSyscallStubNumber(code, syscallOffset, limit, recent, codeOffset).has_value();
-}
 
 template<std::size_t TSize>
 static bool MatchesSdkInlineStub(const std::vector<std::uint8_t>& code, std::size_t syscallOffset, std::size_t limit, const std::array<std::uint8_t, TSize>& pattern, std::size_t beforeSyscall, const RecentInstructions& recent, FileByteOffset codeOffset) {
@@ -188,13 +179,13 @@ static std::optional<std::uint64_t> ConstantRaxLoad(const std::uint8_t* bytes, c
     const bool hasRex = opcode > 0 && (bytes[opcode - 1] & 0xF0) == 0x40;
     const std::uint8_t rex = hasRex ? bytes[opcode - 1] : 0;
 
-    if (hasRex && rex == 0x48 && length - opcode == 6 && bytes[opcode] == 0xC7 && bytes[opcode + 1] == 0xC0) {
+    if (hasRex && (rex & 0x09) == 0x08 && length - opcode == 6 && bytes[opcode] == 0xC7 && bytes[opcode + 1] == 0xC0) {
         std::int32_t immediate = 0;
         std::memcpy(&immediate, bytes + opcode + 2, sizeof(immediate));
         return static_cast<std::uint64_t>(static_cast<std::int64_t>(immediate));
     }
 
-    if (hasRex && rex == 0x48 && length - opcode == 9 && bytes[opcode] == 0xB8) {
+    if (hasRex && (rex & 0x09) == 0x08 && length - opcode == 9 && bytes[opcode] == 0xB8) {
         std::uint64_t value = 0;
         std::memcpy(&value, bytes + opcode + 1, sizeof(value));
         return value;
@@ -210,6 +201,25 @@ static std::optional<std::uint64_t> ConstantRaxLoad(const std::uint8_t* bytes, c
         && std::find(bytes, bytes + opcode, 0x66) == bytes + opcode)
         return 0;
 
+    return std::nullopt;
+}
+
+struct LowRaxWrite {
+    std::size_t Length;
+    std::uint64_t Mask;
+    std::uint64_t Value;
+};
+
+static std::optional<LowRaxWrite> ImmediateLowRaxWrite(const std::uint8_t* bytes, const std::size_t length) {
+    const std::size_t opcode = Codegen::DecodedInstruction{bytes, length}.OpcodeOffset();
+    const bool hasRex = opcode > 0 && (bytes[opcode - 1] & 0xF0) == 0x40;
+    const std::uint8_t rex = hasRex ? bytes[opcode - 1] : 0;
+    if ((rex & 0x01) == 0 && length - opcode == 2 && bytes[opcode] == 0xB0)
+        return LowRaxWrite{length, 0xFF, bytes[opcode + 1]};
+    const std::size_t prefixEnd = hasRex ? opcode - 1 : opcode;
+    if ((rex & 0x09) == 0 && length - opcode == 3 && bytes[opcode] == 0xB8
+        && std::find(bytes, bytes + prefixEnd, 0x66) != bytes + prefixEnd)
+        return LowRaxWrite{length, 0xFFFF, static_cast<std::uint64_t>(bytes[opcode + 1]) | static_cast<std::uint64_t>(bytes[opcode + 2]) << 8};
     return std::nullopt;
 }
 
@@ -231,7 +241,9 @@ static bool MovesOtherRegisterThanRax(const std::uint8_t* bytes, const std::size
 
 static std::optional<std::uint64_t> ConstantSyscallNumber(const std::vector<std::uint8_t>& codeSection, const FileByteOffset codeSectionOffset, const RecentInstructions& recent) {
     FileByteOffset next = recent.Before(0).Offset;
-    for (std::size_t step = 1; step <= SYSCALL_NUMBER_LOOKBACK && step < recent.count; ++step) {
+    std::uint64_t mask = 0;
+    std::uint64_t low = 0;
+    for (std::size_t step = 1; step < std::min(recent.count, RecentInstructions::Capacity); ++step) {
         const auto& match = recent.Before(step);
         if (match.Offset + match.Length != next)
             return std::nullopt;
@@ -244,7 +256,13 @@ static std::optional<std::uint64_t> ConstantSyscallNumber(const std::vector<std:
         const std::uint8_t* bytes = codeSection.data() + start;
 
         if (const auto value = ConstantRaxLoad(bytes, match.Length))
-            return value;
+            return (*value & ~mask) | low;
+
+        if (const auto write = ImmediateLowRaxWrite(bytes, match.Length)) {
+            low |= write->Value & ~mask;
+            mask |= write->Mask;
+            continue;
+        }
 
         const std::size_t opcode = Codegen::DecodedInstruction{bytes, match.Length}.OpcodeOffset();
         const std::size_t begin = opcode > 0 && (bytes[opcode - 1] & 0xF0) == 0x40 ? opcode - 1 : opcode;
@@ -286,13 +304,13 @@ static ActivePrefixes ActivePrefixesBefore(const std::vector<std::uint8_t>& code
 static std::optional<std::uint64_t> ConstantRaxSetEndingAt(const std::vector<std::uint8_t>& code, const std::size_t end) {
     if (end > code.size())
         return std::nullopt;
-    if (end >= 10 && code[end - 10] == 0x48 && code[end - 9] == 0xB8) {
+    if (end >= 10 && (code[end - 10] & 0xF9) == 0x48 && code[end - 9] == 0xB8) {
         std::uint64_t value = 0;
         std::memcpy(&value, code.data() + end - 8, sizeof(value));
         return value;
     }
     std::uint32_t immediate = 0;
-    if (end >= 7 && code[end - 7] == 0x48 && code[end - 6] == 0xC7 && code[end - 5] == 0xC0) {
+    if (end >= 7 && (code[end - 7] & 0xF9) == 0x48 && code[end - 6] == 0xC7 && code[end - 5] == 0xC0) {
         std::memcpy(&immediate, code.data() + end - 4, sizeof(immediate));
         return static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(immediate)));
     }
@@ -312,68 +330,65 @@ static std::optional<std::uint64_t> ConstantRaxSetEndingAt(const std::vector<std
     return std::nullopt;
 }
 
-struct LowRaxWrite {
-    std::size_t Length;
-    std::uint64_t Mask;
-    std::uint64_t Value;
-};
-
-static std::optional<LowRaxWrite> ImmediateLowRaxWriteEndingAt(const std::vector<std::uint8_t>& code, const std::size_t end) {
+static void VisitImmediateLowRaxWritesEndingAt(const std::vector<std::uint8_t>& code, const std::size_t end, const std::uint64_t mask, const std::uint64_t low, const auto& visit) {
     if (end > code.size())
-        return std::nullopt;
+        return;
     if (end >= 2 && code[end - 2] == 0xB0) {
         const ActivePrefixes prefixes = ActivePrefixesBefore(code, end - 2);
-        if ((prefixes.Rex & 0x01) == 0)
-            return LowRaxWrite{prefixes.Count + 2, 0xFF, code[end - 1]};
-        return LowRaxWrite{prefixes.Count + 2, 0, 0};
+        const std::uint64_t writeMask = (prefixes.Rex & 0x01) == 0 ? 0xFF : 0;
+        const std::uint64_t writeValue = (prefixes.Rex & 0x01) == 0 ? code[end - 1] : 0;
+        for (std::size_t prefix = prefixes.Count; prefix > 0; --prefix)
+            visit({end - 2 - prefix, mask | writeMask, low | (writeValue & ~mask)});
+        visit({end - 2, mask | 0xFF, low | (static_cast<std::uint64_t>(code[end - 1]) & ~mask)});
     }
-    if (end >= 4 && code[end - 4] == 0x66 && code[end - 3] == 0xB8) {
-        const std::size_t length = end >= 5 && (code[end - 5] & 0xF0) == 0x40 ? 5 : 4;
-        return LowRaxWrite{length, 0xFFFF, static_cast<std::uint64_t>(code[end - 2]) | static_cast<std::uint64_t>(code[end - 1]) << 8};
+    if (end >= 3 && code[end - 3] == 0xB8) {
+        const ActivePrefixes prefixes = ActivePrefixesBefore(code, end - 3);
+        if (prefixes.OperandSize && (prefixes.Rex & 0x08) == 0) {
+            const std::size_t deadRex = end - 3 > prefixes.Count && (code[end - 4 - prefixes.Count] & 0xF0) == 0x40 ? 1 : 0;
+            const std::uint64_t word = static_cast<std::uint64_t>(code[end - 2]) | static_cast<std::uint64_t>(code[end - 1]) << 8;
+            const std::uint64_t writeMask = (prefixes.Rex & 0x01) == 0 ? 0xFFFF : 0;
+            const std::uint64_t writeValue = (prefixes.Rex & 0x01) == 0 ? word : 0;
+            std::size_t minPrefix = 1;
+            while (minPrefix < prefixes.Count && code[end - 3 - minPrefix] != 0x66)
+                ++minPrefix;
+            for (std::size_t prefix = prefixes.Count + deadRex; prefix >= minPrefix; --prefix)
+                visit({end - 3 - prefix, mask | writeMask, low | (writeValue & ~mask)});
+        }
     }
-    return std::nullopt;
 }
 
 static std::optional<std::uint64_t> ConstantSyscallNumberInBytes(const std::vector<std::uint8_t>& code, const std::size_t syscall) {
     if (syscall > code.size())
         return std::nullopt;
     using Step = std::tuple<std::size_t, std::uint64_t, std::uint64_t>;
-    std::vector<Step> pending{{syscall, 0, 0}};
-    std::set<Step> seen(pending.begin(), pending.end());
+    std::vector<Step> pending;
+    std::set<Step> seen;
     const auto visit = [&](const Step& step) {
         if (seen.insert(step).second)
             pending.push_back(step);
     };
+    const ActivePrefixes syscallPrefixes = ActivePrefixesBefore(code, syscall);
+    for (std::size_t prefix = syscallPrefixes.Count; prefix > 0; --prefix)
+        visit({syscall - prefix, 0, 0});
+    visit({syscall, 0, 0});
     while (!pending.empty()) {
         const auto [end, mask, low] = pending.back();
         pending.pop_back();
         if (const auto value = ConstantRaxSetEndingAt(code, end))
             return (*value & ~mask) | low;
-        if (const auto write = ImmediateLowRaxWriteEndingAt(code, end))
-            visit({end - write->Length, mask | write->Mask, low | (write->Value & ~mask)});
-        for (const std::size_t length : {std::size_t{2}, std::size_t{3}})
-            if (end >= length && MovesOtherRegisterThanRax(code.data() + end - length, length))
+        VisitImmediateLowRaxWritesEndingAt(code, end, mask, low, visit);
+        for (const std::size_t length : {std::size_t{2}, std::size_t{3}}) {
+            if (end >= length && MovesOtherRegisterThanRax(code.data() + end - length, length)) {
+                const ActivePrefixes prefixes = ActivePrefixesBefore(code, end - 2);
+                if ((length == 3) == (prefixes.Rex != 0)) {
+                    for (std::size_t total = prefixes.Count + 2; total > length; --total)
+                        visit({end - total, mask, low});
+                }
                 visit({end - length, mask, low});
-    }
-    return std::nullopt;
-}
-
-void ValidateSyscallRoutes(const std::vector<std::uint8_t>& bytes, const std::vector<ProgramHeader>& headers, const std::vector<RoutedSyscallStub>& routes, Domain::IProgress& progress, std::string_view input) {
-    if (routes.empty()) return;
-    const auto anchors = CodeInstructionCollector().CollectRewriteAnchors(bytes, headers, [&](auto completed, auto total) { progress.Report({Domain::ProgressStage::Decode, std::string(input), completed, total}); });
-    for (const auto& route : routes) {
-        const auto header = std::find_if(headers.begin(), headers.end(), [&](const auto& candidate) {
-            return candidate.Type == 1 && (candidate.Flags & 1) != 0 && route.StubOffset >= candidate.Offset && route.StubOffset - candidate.Offset < candidate.FileSize && route.StubLength <= candidate.FileSize - (route.StubOffset - candidate.Offset);
-        });
-        if (header == headers.end()) throw RelinkerException("Syscall route exceeds executable segment", route.StubOffset);
-        const auto address = header->MappedAddress + (route.StubOffset - header->Offset);
-        const auto anchor = anchors.upper_bound(address);
-        if (anchor != anchors.end() && *anchor - address < route.StubLength) {
-            RelinkerException error("Syscall route would overwrite an interior reference", *anchor);
-            error.InputPath = std::string(input);
-            throw error;
+            }
         }
     }
+    return std::nullopt;
 }
 
 static bool EndsControlFlow(const Codegen::ControlFlowKind kind) {
@@ -484,7 +499,6 @@ public:
     std::vector<std::size_t> ScanCodeSectionForSyscalls(const std::vector<std::uint8_t>& codeSection, FileByteOffset codeSectionOffset, FileByteOffset codeSectionSize, std::string_view input, const std::vector<CodeRange>& unwindRanges, std::vector<RoutedSyscallStub>* routedStubs = nullptr) override;
 
     bool TrapsSdkStubs() const override { return trapSdkStubs; }
-    std::vector<RelinkPatch> ScanReferencedTailForSyscalls(const std::vector<std::uint8_t>& bytes, const std::vector<ProgramHeader>& headers, const std::vector<std::uint8_t>& scanBytes, std::string_view input, std::vector<RoutedSyscallStub>* routedStubs) override;
 
 private:
     Domain::IProgress& progress;
@@ -519,17 +533,14 @@ std::vector<std::size_t> SyscallScanner::ScanCodeSectionForSyscalls(const std::v
             return;
 
         if (routedStubs != nullptr && kind == ForbiddenInstruction::Invocation) {
-            if (const auto number = SdkSyscallStubNumber(codeSection, opcode, limit, recent, codeSectionOffset); number && *number == 191) {
+            if (const auto number = SdkSyscallStubNumber(codeSection, opcode, limit); number && *number == 191) {
                 routedStubs->push_back({opcode - 10u, 13u, 191});
-                std::ostringstream message;
-                message << "Routing SDK syscall stub 191 at code offset 0x" << std::hex << (match.Offset - 10u) << '\n';
-                progress.Message(message.str());
                 return;
             }
         }
 
         const bool sdkStub = kind == ForbiddenInstruction::Invocation &&
-            (IsSdkSyscallStub(codeSection, opcode, limit, recent, codeSectionOffset) || IsSdkMmanSyscallStub(codeSection, opcode, limit, recent, codeSectionOffset));
+            (IsSdkSyscallStub(codeSection, opcode, limit) || IsSdkMmanSyscallStub(codeSection, opcode, limit, recent, codeSectionOffset));
         if (trapSdkStubs && sdkStub) {
             trapped.push_back(opcode);
             std::ostringstream message;
@@ -583,37 +594,10 @@ std::unique_ptr<ISyscallScanner> MakeSyscallScanner(Domain::IProgress& progress,
     return std::make_unique<SyscallScanner>(progress, trapSdkStubs);
 }
 
-std::vector<RelinkPatch> SyscallScanner::ScanReferencedTailForSyscalls(const std::vector<std::uint8_t>& bytes, const std::vector<ProgramHeader>& headers, const std::vector<std::uint8_t>& scanBytes, std::string_view input, std::vector<RoutedSyscallStub>* routedStubs) {
-    if (scanBytes.size() != bytes.size()) throw RelinkerException("Syscall scan image size differs from input");
-    if (std::none_of(headers.begin(), headers.end(), [](const auto& header) { return header.Type == 0x61000000; })) return {};
-    const auto ranges = CodeInstructionCollector().CollectTailReachableRanges(bytes, headers, [&](auto completed, auto total) { progress.Report({Domain::ProgressStage::Decode, std::string(input), completed, total}); });
-    std::vector<RelinkPatch> patches;
-    for (const auto& range : ranges) {
-        const auto header = std::find_if(headers.begin(), headers.end(), [&](const auto& candidate) {
-            return candidate.Type == 1 && (candidate.Flags & 1) != 0 && range.Begin >= candidate.MappedAddress && range.Begin - candidate.MappedAddress < candidate.FileSize && range.End - range.Begin <= candidate.FileSize - (range.Begin - candidate.MappedAddress);
-        });
-        if (header == headers.end()) throw RelinkerException("Referenced code range exceeds executable segment", range.Begin);
-        const auto offset = header->Offset + (range.Begin - header->MappedAddress);
-        if (offset > bytes.size() || range.End - range.Begin > bytes.size() - offset) throw RelinkerException("Referenced code range exceeds image", range.Begin);
-        const std::vector<std::uint8_t> code(scanBytes.begin() + offset, scanBytes.begin() + offset + (range.End - range.Begin));
-        std::vector<RoutedSyscallStub> rangeRoutedStubs;
-        for (const auto trapped : ScanCodeSectionForSyscalls(code, range.Begin, code.size(), input, {}, routedStubs ? &rangeRoutedStubs : nullptr)) {
-            if (trapped > code.size() || code.size() - trapped < 2) throw RelinkerException("Syscall trap patch exceeds referenced code range", range.Begin + trapped);
-            patches.push_back({offset + trapped, {0x0f, 0x0b}});
-        }
-        for (auto routed : rangeRoutedStubs) {
-            if (routed.StubOffset > code.size() || routed.StubLength > code.size() - routed.StubOffset) throw RelinkerException("Syscall route exceeds referenced code range", range.Begin + routed.StubOffset);
-            routed.StubOffset += offset;
-            routedStubs->push_back(routed);
-        }
-    }
-    return patches;
-}
-
 class NullSyscallScanner : public ISyscallScanner {
 public:
+    bool Scans() const override { return false; }
     std::vector<std::size_t> ScanCodeSectionForSyscalls(const std::vector<std::uint8_t>&, FileByteOffset, FileByteOffset, std::string_view, const std::vector<CodeRange>&, std::vector<RoutedSyscallStub>* = nullptr) override { return {}; }
-    std::vector<RelinkPatch> ScanReferencedTailForSyscalls(const std::vector<std::uint8_t>&, const std::vector<ProgramHeader>&, const std::vector<std::uint8_t>&, std::string_view, std::vector<RoutedSyscallStub>*) override { return {}; }
 };
 
 std::unique_ptr<ISyscallScanner> MakeNullSyscallScanner() {

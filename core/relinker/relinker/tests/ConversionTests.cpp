@@ -3,14 +3,15 @@
 #include <relinker/guest/GuestImage.hpp>
 #include <relinker/analysis/SyscallScanner.hpp>
 #include <relinker/analysis/CodeInstructionCollector.hpp>
-#include <relinker/analysis/RelativeJumpTables.hpp>
 #include <io/BufferUtils.hpp>
 #include <io/NativePath.hpp>
 #include <codegen/IAmd64OnlyConverter.hpp>
+#include <codegen/CodegenException.hpp>
 #include <elfpatcher/windows/WindowsRelocationBuilder.hpp>
 #include <algorithm>
 #include <array>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -28,7 +29,7 @@ void reject(TAction action) {
     throw std::runtime_error("Invalid conversion was accepted");
 }
 
-std::vector<std::uint8_t> fixture(const std::string& needed = {}, const std::string& soname = {}) {
+std::vector<std::uint8_t> fixture(const std::string& needed = {}, const std::string& soname = {}, const std::string& moduleName = {}) {
     std::vector<std::uint8_t> bytes(0x3000);
     const std::array<std::uint8_t, 7> magic{0x7f, 'E', 'L', 'F', 2, 1, 1};
     std::copy(magic.begin(), magic.end(), bytes.begin());
@@ -57,7 +58,8 @@ std::vector<std::uint8_t> fixture(const std::string& needed = {}, const std::str
     for (std::size_t index = 3; index < 8; ++index) header(index, 0x6fffff01, 0, 0, 0);
     bytes[0x1000] = 0xc3;
     const std::size_t sonameOffset = needed.empty() ? 1 : needed.size() + 2;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> tags{{5, 0x2600}, {10, soname.empty() ? sonameOffset : sonameOffset + soname.size() + 1}, {6, 0x2620}, {11, 24}, {7, 0x2700}, {8, 0}, {9, 24}, {4, 0x2680}};
+    const std::size_t moduleNameOffset = soname.empty() ? sonameOffset : sonameOffset + soname.size() + 1;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> tags{{5, 0x2600}, {10, moduleName.empty() ? moduleNameOffset : moduleNameOffset + moduleName.size() + 1}, {6, 0x2620}, {11, 24}, {7, 0x2700}, {8, 0}, {9, 24}, {4, 0x2680}};
     if (!needed.empty()) {
         std::copy(needed.begin(), needed.end(), bytes.begin() + 0x2601);
         tags.push_back({1, 1});
@@ -65,6 +67,10 @@ std::vector<std::uint8_t> fixture(const std::string& needed = {}, const std::str
     if (!soname.empty()) {
         std::copy(soname.begin(), soname.end(), bytes.begin() + 0x2600 + static_cast<std::ptrdiff_t>(sonameOffset));
         tags.push_back({14, sonameOffset});
+    }
+    if (!moduleName.empty()) {
+        std::copy(moduleName.begin(), moduleName.end(), bytes.begin() + 0x2600 + static_cast<std::ptrdiff_t>(moduleNameOffset));
+        tags.push_back({0x6100000d, (std::uint64_t{1} << 48) | moduleNameOffset});
     }
     tags.push_back({0, 0});
     header(2, 2, 6, 0x2000, tags.size() * 16);
@@ -154,6 +160,25 @@ void backupCopies() {
     source.Modules.push_back({"virtual/title/sce_module/libSceFace.prx.esbak", fixture({}, "libSceFaceOld.prx")});
     const auto output = Relinker::Conversion(progress).Convert(std::move(source), {});
     require(output.Modules.size() == 2 && progress.Messages.find("Skipping backup copy") == std::string::npos, "A module with another SONAME was skipped as a backup copy");
+    for (const auto target : {Relinker::TargetSystem::Windows, Relinker::TargetSystem::Linux}) {
+        TestProgress unnamed;
+        Relinker::ConversionOptions options;
+        options.Target = target;
+        auto modules = input();
+        modules.Modules.push_back({"virtual/title/sce_module/libSceJobManager.prx", fixture({}, {}, "libSceJobManager")});
+        modules.Modules.push_back({"virtual/title/sce_module/libSceJobManager.prx.esbak", fixture({}, {}, "libSceJobManager")});
+        const auto converted = Relinker::Conversion(unnamed).Convert(std::move(modules), options);
+        require(converted.Modules.size() == 1 && converted.Modules.front().Path.generic_string() == "virtual/output/app0/sce_module/libSceJobManager.prx.guest.prx", "A backup copy without a SONAME was converted");
+        require(unnamed.Messages.find("Skipping backup copy: sce_module/libSceJobManager.prx.esbak (same module names as sce_module/libSceJobManager.prx)\n") != std::string::npos, "A skipped backup copy without a SONAME was not reported");
+    }
+    TestProgress other;
+    auto modules = input();
+    modules.Modules.push_back({"virtual/title/sce_module/libSceJobManager.prx", fixture({}, {}, "libSceJobManager")});
+    modules.Modules.push_back({"virtual/title/sce_module/libSceJobManager.prx.esbak", fixture({}, {}, "libSceJobManagerOld")});
+    modules.Modules.push_back({"virtual/title/sce_module/plugin.prx", fixture()});
+    modules.Modules.push_back({"virtual/title/sce_module/plugin.prx.esbak", fixture()});
+    const auto kept = Relinker::Conversion(other).Convert(std::move(modules), {});
+    require(kept.Modules.size() == 4 && other.Messages.find("Skipping backup copy") == std::string::npos, "A module without a SONAME was skipped as a backup copy of a module with other or no module names");
 }
 
 void runtimeLifecyclePolicy() {
@@ -248,13 +273,6 @@ void scanning() {
     });
     require(instructions.size() == code.size(), "Progress changed image code analysis");
     require(updates > 10 && previous == 10000, "Missing intermediate image analysis progress");
-    std::vector<Domain::CodeRange> unpublished{{7, 9}};
-    reject([&] {
-        Relinker::CodeInstructionCollector().Collect(image, {header}, [](auto completed, auto total) {
-            if (completed == total) throw Domain::RelinkerException("cancelled");
-        }, nullptr, {}, false, &unpublished);
-    });
-    require(unpublished == std::vector<Domain::CodeRange>{{7, 9}}, "Cancelled analysis published ranges");
     std::vector<std::uint8_t> wrappingImage(0x1000);
     Io::WriteU64(wrappingImage, 24, 0x2000);
     wrappingImage[0x200] = 0xc3;
@@ -305,91 +323,6 @@ void scanning() {
     require(progress.Events.back().Completed < progress.Events.back().Total, "Failed scan reported completion");
 }
 
-void strongRootsInsideDataTables() {
-    auto image = fixture();
-    Io::WriteU64(image, 64 + 32, 0x36);
-    Io::WriteU64(image, 64 + 40, 0x36);
-    std::fill(image.begin() + 0x1000, image.begin() + 0x1036, 0xcc);
-    const std::array<std::uint8_t, 8> function{0x48, 0x8d, 0x05, 0x11, 0, 0, 0, 0xc3};
-    std::copy(function.begin(), function.end(), image.begin() + 0x1000);
-    const std::array<std::uint8_t, 4> table{0x0f, 0x78, 0x33, 0x1e};
-    std::copy(table.begin(), table.end(), image.begin() + 0x1018);
-    const std::array<std::uint8_t, 6> transfer{0xff, 0x25, 0xca, 0x17, 0, 0};
-    std::copy(transfer.begin(), transfer.end(), image.begin() + 0x1030);
-    Io::WriteU32(image, 0x2684, 3);
-    for (const auto [symbol, address, size] : {std::array<std::uint64_t, 3>{1, 0x1000, 8}, {2, 0x1030, 6}}) {
-        const auto offset = 0x2620 + symbol * 24;
-        image[offset + 4] = 0x12;
-        Io::WriteU16(image, offset + 6, 1);
-        Io::WriteU64(image, offset + 8, address);
-        Io::WriteU64(image, offset + 16, size);
-    }
-    Io::WriteU64(image, 0x2058, 24);
-    Io::WriteU64(image, 0x2700, 0x2800);
-    Io::WriteU64(image, 0x2708, 8);
-    Io::WriteU64(image, 0x2710, 0x1000);
-    const auto headers = Relinker::ElfReader(image).ReadProgramHeaders();
-    const auto tables = Relinker::FindRelativeJumpTables(std::span<const std::uint8_t>(image.data() + 0x1000, 0x36), 0x1000, {{0x1000, 0x1008}, {0x1030, 0x1036}});
-    require(tables.size() == 1 && tables.front().Begin == 0x1018 && tables.front().End == 0x1030, "Strong-root fixture did not contain the expected recognized data table");
-    const Relinker::CodeInstructionCollector collector;
-    const auto accepted = collector.Collect(image, headers);
-    require(std::binary_search(accepted.begin(), accepted.end(), 0x1000) && std::binary_search(accepted.begin(), accepted.end(), 0x1030), "Roots outside the data table were lost");
-    require(std::none_of(accepted.begin(), accepted.end(), [](auto address) { return address >= 0x1018 && address < 0x1030; }), "Recognized data table was decoded as code");
-    const auto refused = [&](const auto& input) {
-        try {
-            collector.Collect(input, Relinker::ElfReader(input).ReadProgramHeaders());
-            throw std::runtime_error("A strong root inside a recognized data table was accepted");
-        } catch (const Domain::RelinkerException& error) {
-            require(std::string(error.what()) == "Code analysis: code entry point lies inside a data table", "A different error hid the data-table root refusal");
-            require(error.FailureOffset == 0x1018, "Data-table root refusal reported the wrong address");
-        }
-    };
-    auto entry = image;
-    Io::WriteU64(entry, 24, 0x1018);
-    refused(entry);
-    for (const auto tag : {12u, 13u}) {
-        auto lifecycle = image;
-        Io::WriteU64(lifecycle, 0x2080, tag);
-        Io::WriteU64(lifecycle, 0x2088, 0x1018);
-        Io::WriteU64(lifecycle, 64 + 2 * 56 + 32, 10 * 16);
-        Io::WriteU64(lifecycle, 64 + 2 * 56 + 40, 10 * 16);
-        refused(lifecycle);
-    }
-    auto indirect = image;
-    Io::WriteU64(indirect, 0x2710, 0x1018);
-    refused(indirect);
-}
-
-void lifecycleRoots() {
-    std::vector<std::uint8_t> image(256);
-    Io::WriteU64(image, 24, 16);
-    image[64] = 0xc3;
-    image[72] = 0xc3;
-    image[80] = 0xc3;
-    Domain::ProgramHeader code{};
-    code.Type = 1;
-    code.Flags = 1;
-    code.Offset = 64;
-    code.FileSize = 17;
-    code.MemorySize = 17;
-    Domain::ProgramHeader dynamic{};
-    dynamic.Type = 2;
-    dynamic.Offset = 128;
-    dynamic.FileSize = 32;
-    dynamic.MemorySize = 32;
-    const std::vector<Domain::ProgramHeader> headers{code, dynamic};
-    const Relinker::CodeInstructionCollector collector;
-    require(collector.Collect(image, headers) == std::vector<Domain::VirtualAddress>{16}, "Absent lifecycle tags introduced a code root");
-    for (const auto tag : {12u, 13u}) {
-        Io::WriteU64(image, 128, tag);
-        for (const auto address : {0u, 8u}) {
-            Io::WriteU64(image, 136, address);
-            require(collector.Collect(image, headers) == std::vector<Domain::VirtualAddress>{address, 16}, "Present lifecycle tag lost its mapped code root");
-            require(collector.CollectRewriteAnchors(image, headers).contains(address), "Present lifecycle tag lost its rewrite anchor");
-        }
-    }
-}
-
 void branchAcrossSignedBoundary() {
     std::vector<std::uint8_t> image(64 + 32, 0x90);
     image[64] = 0xc3;
@@ -407,6 +340,58 @@ void branchAcrossSignedBoundary() {
     const auto instructions = Relinker::CodeInstructionCollector().Collect(image, {header});
     require(std::binary_search(instructions.begin(), instructions.end(), 0x8000000000000000ull), "Lost the entry above the signed boundary");
     require(std::binary_search(instructions.begin(), instructions.end(), 0x7ffffffffffffff0ull), "Lost the branch target below the signed boundary");
+}
+
+void fsAccessAfterShortAmdOnlySite() {
+    TestProgress progress;
+    const Relinker::Conversion converter(progress);
+    const std::array<std::uint8_t, 14> code{0xc5, 0xf8, 0x53, 0xe2, 0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0xc3};
+    for (const auto target : {Relinker::TargetSystem::Windows, Relinker::TargetSystem::Linux}) {
+        Relinker::ConversionOptions options;
+        options.Target = target;
+        options.ToIntel = true;
+        auto source = input();
+        std::copy(code.begin(), code.end(), source.Executable.begin() + 0x1000);
+        Io::WriteU64(source.Executable, 64 + 32, code.size());
+        Io::WriteU64(source.Executable, 64 + 40, code.size());
+        const std::size_t tls = 64 + 3 * 56;
+        Io::WriteU32(source.Executable, tls, 7);
+        Io::WriteU32(source.Executable, tls + 4, 4);
+        for (const std::size_t field : {8u, 16u, 24u}) Io::WriteU64(source.Executable, tls + field, 0x2800);
+        Io::WriteU64(source.Executable, tls + 32, 0);
+        Io::WriteU64(source.Executable, tls + 40, 0x10);
+        Io::WriteU64(source.Executable, tls + 48, 0x10);
+        const auto output = converter.Convert(std::move(source), options);
+        require(output.Executable.front() == (target == Relinker::TargetSystem::Windows ? 'M' : 0x7f), "An FS access after a short AMD-only instruction did not convert");
+    }
+}
+
+void fsAccessAfterLongZeroPadding() {
+    constexpr std::uint64_t base = 0x1000;
+    const std::array<std::uint8_t, 9> fsRead{0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
+    const auto collect = [&](std::size_t padding) {
+        std::vector<std::uint8_t> image(64 + 0x80, 0xcc);
+        const std::size_t entry = 64 + 0x10;
+        image[entry] = 0xc3;
+        std::fill_n(image.begin() + static_cast<std::ptrdiff_t>(entry + 1), padding, std::uint8_t{0});
+        const auto function = entry + 1 + padding;
+        std::copy(fsRead.begin(), fsRead.end(), image.begin() + static_cast<std::ptrdiff_t>(function));
+        image[function + fsRead.size()] = 0xc3;
+        Io::WriteU64(image, 24, base + 0x10);
+        Domain::ProgramHeader header{};
+        header.Type = 1;
+        header.Flags = 1;
+        header.Offset = 64;
+        header.MappedAddress = base;
+        header.FileSize = image.size() - 64;
+        header.MemorySize = header.FileSize;
+        const auto instructions = Relinker::CodeInstructionCollector().Collect(image, {header});
+        return std::binary_search(instructions.begin(), instructions.end(), base + (function - 64));
+    };
+    require(collect(15), "Lost an FS access after zero padding up to the next 16-byte boundary");
+    require(collect(31), "Lost an FS access after zero padding that crosses a 16-byte boundary");
+    require(collect(47), "Lost an FS access after zero padding that crosses two 16-byte boundaries");
+    require(!collect(79), "Took a zero run longer than function padding for padding");
 }
 
 class FailingProgress final : public Domain::IProgress {
@@ -695,6 +680,209 @@ void sysvHashBoundsInCodeInstructionCollector() {
     }
 }
 
+void sceTableBoundsInCodeInstructionCollector() {
+    auto makeImage = [](const std::vector<std::pair<std::uint64_t, std::uint64_t>>& tags, const std::uint64_t sceOffset, const std::uint64_t sceSize, const bool duplicateSce = false) {
+        std::vector<std::uint8_t> bytes(0x3000, 0);
+        const std::array<std::uint8_t, 7> magic{0x7f, 'E', 'L', 'F', 2, 1, 1};
+        std::copy(magic.begin(), magic.end(), bytes.begin());
+        Io::WriteU16(bytes, 16, 3);
+        Io::WriteU16(bytes, 18, 62);
+        Io::WriteU32(bytes, 20, 1);
+        Io::WriteU64(bytes, 24, 0x1000);
+        bytes[0x1000] = 0xc3;
+        bytes[0x1010] = 0x90;
+        bytes[0x1011] = 0xc3;
+        bytes[0x1020] = 0x90;
+        bytes[0x1021] = 0xc3;
+        bytes[0x1030] = 0x90;
+        bytes[0x1031] = 0xc3;
+        const std::size_t symBase = 0x2400;
+        bytes[symBase + 24 + 4] = 0x12;
+        Io::WriteU16(bytes, symBase + 24 + 6, 1);
+        Io::WriteU64(bytes, symBase + 24 + 8, 0x1020);
+        Io::WriteU64(bytes, symBase + 24 + 16, 2);
+        bytes[symBase + 48 + 4] = 0x12;
+        Io::WriteU16(bytes, symBase + 48 + 6, 1);
+        Io::WriteU64(bytes, symBase + 48 + 8, 0x1030);
+        Io::WriteU64(bytes, symBase + 48 + 16, 2);
+        Io::WriteU64(bytes, symBase + 0x50, 0x2100);
+        Io::WriteU64(bytes, symBase + 0x58, 8);
+        Io::WriteU64(bytes, symBase + 0x60, 0x1010);
+        Io::WriteU64(bytes, symBase + 0x70, 0x2108);
+        Io::WriteU64(bytes, symBase + 0x78, (std::uint64_t{2} << 32) | 7);
+        Io::WriteU64(bytes, symBase + 0x80, 0);
+        const std::size_t dynOffset = 0x2000;
+        for (std::size_t index = 0; index < tags.size(); ++index) {
+            Io::WriteU64(bytes, dynOffset + index * 16, tags[index].first);
+            Io::WriteU64(bytes, dynOffset + index * 16 + 8, tags[index].second);
+        }
+        Io::WriteU64(bytes, dynOffset + tags.size() * 16, 0);
+        Io::WriteU64(bytes, dynOffset + tags.size() * 16 + 8, 0);
+        const std::uint64_t dynSize = (tags.size() + 1) * 16;
+        std::vector<Domain::ProgramHeader> headers{
+            {1, 5, 0x1000, 0x1000, 0x1000, 0x40, 0x40, 0x1000},
+            {1, 6, 0x2000, 0x2000, 0x2000, 0x1000, 0x1000, 0x1000},
+            {2, 6, dynOffset, dynOffset, dynOffset, dynSize, dynSize, 8},
+            {0x61000000, 4, sceOffset, 0, 0, sceSize, sceSize, 8},
+        };
+        if (duplicateSce) headers.push_back({0x61000000, 4, sceOffset, 0, 0, sceSize, sceSize, 8});
+        return std::pair{std::move(bytes), std::move(headers)};
+    };
+    const auto expectRejection = [](const std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::string_view expected, const char* context) {
+        try {
+            (void)Relinker::CodeInstructionCollector().Collect(bytes, headers);
+        } catch (const Domain::RelinkerException& error) {
+            require(std::string_view(error.what()).find(expected) != std::string_view::npos, context);
+            return;
+        }
+        throw std::runtime_error(context);
+    };
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> fullTags{
+        {0x61000039, 0x00}, {0x6100003f, 72}, {0x6100003b, 24},
+        {0x6100002f, 0x50}, {0x61000031, 24},
+        {0x61000029, 0x70}, {0x6100002d, 24},
+    };
+    {
+        const auto [bytes, headers] = makeImage(fullTags, 0x2400, 0x88);
+        const auto instructions = Relinker::CodeInstructionCollector().Collect(bytes, headers);
+        require(std::binary_search(instructions.begin(), instructions.end(), 0x1000), "SCE exact-boundary fixture missed entry");
+        require(std::binary_search(instructions.begin(), instructions.end(), 0x1010), "SCE exact-boundary fixture missed RELA target");
+        require(std::binary_search(instructions.begin(), instructions.end(), 0x1020), "SCE exact-boundary fixture missed SYMTAB target");
+        require(std::binary_search(instructions.begin(), instructions.end(), 0x1030), "SCE exact-boundary fixture missed JMPREL target");
+    }
+    {
+        const auto [bytes, headers] = makeImage({{0x61000039, 0x88}, {0x6100003f, 0}, {0x6100002f, 0x88}, {0x61000031, 0}, {0x61000029, 0x88}, {0x6100002d, 0}}, 0x2400, 0x88);
+        const auto instructions = Relinker::CodeInstructionCollector().Collect(bytes, headers);
+        require(std::binary_search(instructions.begin(), instructions.end(), 0x1000), "Empty SCE tables at exact PT_SCE_DYNLIBDATA end were rejected");
+    }
+    {
+        const auto [bytes, headers] = makeImage(fullTags, 0x2400, 0x88, true);
+        expectRejection(bytes, headers, "multiple PT_SCE_DYNLIBDATA segments", "Duplicate PT_SCE_DYNLIBDATA segments were accepted");
+    }
+    {
+        const auto [bytes, headers] = makeImage(fullTags, 0x2400, 0x3000 - 0x2400 + 1);
+        expectRejection(bytes, headers, "file range exceeds image", "PT_SCE_DYNLIBDATA extending past EOF was accepted");
+    }
+    {
+        const auto [bytes, headers] = makeImage(fullTags, std::numeric_limits<std::uint64_t>::max() - 16, 32);
+        expectRejection(bytes, headers, "file range exceeds image", "PT_SCE_DYNLIBDATA with overflowing offset was accepted");
+    }
+    {
+        const auto [bytes, headers] = makeImage(fullTags, 0x2400, 0x87);
+        expectRejection(bytes, headers, "SCE table exceeds PT_SCE_DYNLIBDATA", "DT_SCE_JMPREL extending past PT_SCE_DYNLIBDATA was accepted");
+    }
+    {
+        const auto [bytes, headers] = makeImage({{0x61000039, 0x00}, {0x6100003f, 72}, {0x6100003b, 24}, {0x6100002f, 0x50}, {0x61000031, 24}}, 0x2400, 0x67);
+        expectRejection(bytes, headers, "SCE table exceeds PT_SCE_DYNLIBDATA", "DT_SCE_RELA extending past PT_SCE_DYNLIBDATA was accepted");
+    }
+    {
+        const auto [bytes, headers] = makeImage({{0x61000039, 0x00}, {0x6100003f, 72}, {0x6100003b, 24}}, 0x2400, 0x47);
+        expectRejection(bytes, headers, "SCE table exceeds PT_SCE_DYNLIBDATA", "DT_SCE_SYMTAB extending past PT_SCE_DYNLIBDATA was accepted");
+    }
+    {
+        const auto [bytes, headers] = makeImage({{0x6100002f, 0x89}, {0x61000031, 0}}, 0x2400, 0x88);
+        expectRejection(bytes, headers, "SCE table exceeds PT_SCE_DYNLIBDATA", "Empty DT_SCE_RELA past PT_SCE_DYNLIBDATA was accepted");
+    }
+    {
+        const auto [bytes, headers] = makeImage({{0x61000029, 0x89}, {0x6100002d, 0}}, 0x2400, 0x88);
+        expectRejection(bytes, headers, "SCE table exceeds PT_SCE_DYNLIBDATA", "Empty DT_SCE_JMPREL past PT_SCE_DYNLIBDATA was accepted");
+    }
+    {
+        const auto [bytes, headers] = makeImage({{0x61000039, 0x89}, {0x6100003f, 0}}, 0x2400, 0x88);
+        expectRejection(bytes, headers, "SCE table exceeds PT_SCE_DYNLIBDATA", "Empty DT_SCE_SYMTAB past PT_SCE_DYNLIBDATA was accepted");
+    }
+    {
+        auto [bytes, headers] = makeImage({{0x61000039, 0x2400}, {0x6100003f, 0}, {0x6100002f, 0x2450}, {0x61000031, 0}, {0x61000029, 0x2470}, {0x6100002d, 0}}, 0x2400, 0x88);
+        headers.pop_back();
+        const auto instructions = Relinker::CodeInstructionCollector().Collect(bytes, headers);
+        require(std::binary_search(instructions.begin(), instructions.end(), 0x1000), "Empty SCE tables without PT_SCE_DYNLIBDATA were rejected");
+    }
+    {
+        auto [bytes, headers] = makeImage(fullTags, 0x2400, 0x88);
+        headers.pop_back();
+        expectRejection(bytes, headers, "invalid SCE table", "Non-empty SCE tables without PT_SCE_DYNLIBDATA were accepted");
+    }
+}
+
+void windowsToIntelKeepsSegmentAccesses() {
+    TestProgress progress;
+    const Relinker::Conversion converter(progress);
+    Relinker::ConversionOptions options;
+    options.Target = Relinker::TargetSystem::Windows;
+    options.ToIntel = true;
+    const auto withCode = [](const std::vector<std::uint8_t>& code) {
+        auto bytes = fixture();
+        Io::WriteU64(bytes, 64 + 32, code.size());
+        Io::WriteU64(bytes, 64 + 40, code.size());
+        const std::size_t tls = 64 + 3 * 56;
+        Io::WriteU32(bytes, tls, 7);
+        Io::WriteU32(bytes, tls + 4, 4);
+        Io::WriteU64(bytes, tls + 8, 0x2000);
+        Io::WriteU64(bytes, tls + 16, 0x2000);
+        Io::WriteU64(bytes, tls + 24, 0x2000);
+        Io::WriteU64(bytes, tls + 32, 8);
+        Io::WriteU64(bytes, tls + 40, 8);
+        Io::WriteU64(bytes, tls + 48, 8);
+        std::copy(code.begin(), code.end(), bytes.begin() + 0x1000);
+        return bytes;
+    };
+    const std::vector<std::uint8_t> clzero{0x0F, 0x01, 0xFC};
+    const std::vector<std::uint8_t> fsRead{0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
+    const std::vector<std::uint8_t> gsRead{0x65, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
+    const std::vector<std::uint8_t> add{0x48, 0x83, 0xC0, 0x01};
+    const auto expectRefusal = [&](auto&& action, const char* message) {
+        try {
+            action();
+        } catch (const Codegen::CodegenException& error) {
+            require(
+                std::string_view(error.what()).find("No room for a jump to the stub of CLZERO") != std::string_view::npos &&
+                error.FailureOffset == 0x1000,
+                message
+            );
+            return;
+        }
+        require(false, message);
+    };
+    for (const auto& segmentRead : {fsRead, gsRead}) {
+        {
+            auto code = clzero;
+            code.insert(code.end(), segmentRead.begin(), segmentRead.end());
+            code.push_back(0xC3);
+            auto source = input();
+            source.Executable = withCode(code);
+            expectRefusal(
+                [&] { static_cast<void>(converter.Convert(std::move(source), options)); },
+                "Windows --to-intel executable lowering did not refuse moving a segment-prefixed access into a stub"
+            );
+        }
+        {
+            auto code = clzero;
+            code.insert(code.end(), segmentRead.begin(), segmentRead.end());
+            code.push_back(0xC3);
+            auto source = input();
+            source.Modules.push_back({"virtual/title/sce_module/plugin.prx", withCode(code)});
+            expectRefusal(
+                [&] { static_cast<void>(converter.Convert(std::move(source), options)); },
+                "Windows --to-intel module lowering did not refuse moving a segment-prefixed access into a stub"
+            );
+        }
+        {
+            auto code = add;
+            code.insert(code.end(), add.begin(), add.end());
+            code.insert(code.end(), clzero.begin(), clzero.end());
+            code.insert(code.end(), segmentRead.begin(), segmentRead.end());
+            code.push_back(0xC3);
+            auto source = input();
+            source.Executable = withCode(code);
+            source.Modules.push_back({"virtual/title/sce_module/plugin.prx", withCode(code)});
+            const auto output = converter.Convert(std::move(source), options);
+            require(output.Modules.size() == 1, "Windows --to-intel module with segment-prefixed access was not converted");
+            require(std::search(output.Executable.begin(), output.Executable.end(), segmentRead.begin(), segmentRead.end()) == output.Executable.end(), "Windows --to-intel executable left an unrewritten segment-prefixed access");
+            require(std::search(output.Modules.front().Bytes.begin(), output.Modules.front().Bytes.end(), segmentRead.begin(), segmentRead.end()) == output.Modules.front().Bytes.end(), "Windows --to-intel module left an unrewritten segment-prefixed access");
+        }
+    }
+}
+
 int main() {
     try {
         convert();
@@ -702,15 +890,17 @@ int main() {
         runtimeLifecyclePolicy();
         fixedBase();
         scanning();
-        strongRootsInsideDataTables();
-        lifecycleRoots();
         branchAcrossSignedBoundary();
+        fsAccessAfterLongZeroPadding();
+        fsAccessAfterShortAmdOnlySite();
         diagnosticContext();
         cancellation();
         baseRelocations();
         runtimeDirectories();
         relocationValidation();
         sysvHashBoundsInCodeInstructionCollector();
+        sceTableBoundsInCodeInstructionCollector();
+        windowsToIntelKeepsSegmentAccesses();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

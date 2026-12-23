@@ -2,7 +2,6 @@
 #define RELINKER_DOMAIN_ISYSCALLSCANNER_HPP
 
 #include <relinker/domain/Types.hpp>
-#include <relinker/domain/RelinkResult.hpp>
 #include <cstddef>
 #include <vector>
 #include <string_view>
@@ -28,7 +27,8 @@ public:
         std::vector<RoutedSyscallStub>* routedStubs = nullptr) = 0;
 
     virtual bool TrapsSdkStubs() const { return false; }
-    virtual std::vector<RelinkPatch> ScanReferencedTailForSyscalls(const std::vector<std::uint8_t>& bytes, const std::vector<ProgramHeader>& headers, const std::vector<std::uint8_t>& scanBytes, std::string_view input = {}, std::vector<RoutedSyscallStub>* routedStubs = nullptr) = 0;
+
+    virtual bool Scans() const { return true; }
 };
 
 }

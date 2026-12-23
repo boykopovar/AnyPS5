@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <locale>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -159,6 +160,50 @@ void testDamagedRecords() {
     }
 }
 
+class GroupedNumbers : public std::numpunct<char> {
+protected:
+    char do_thousands_sep() const override { return ','; }
+    std::string do_grouping() const override { return "\3"; }
+};
+
+class ScopedNumberLocale {
+public:
+    ScopedNumberLocale() : previous(std::locale::global(std::locale(std::locale::classic(), new GroupedNumbers))) {}
+    ~ScopedNumberLocale() { std::locale::global(previous); }
+
+private:
+    std::locale previous;
+};
+
+void testLocaleIndependentRecords() {
+    {
+        ScopedNumberLocale locale;
+        NpTrophy2::TrophyStore trophies("locale");
+        check(trophies.Unlock(InitialUser, 1000, 1234, UINT64_MAX), "a trophy was not saved under a grouped number locale");
+        check(trophies.Unlock(InitialUser, 1000, 0, 0), "a second trophy was not saved under a grouped number locale");
+        NpTrophy2::StatStore stats("locale");
+        stats.Set(InitialUser, 1000, UINT64_MAX, UINT64_MAX);
+        check(stats.Raise(InitialUser, 1000, 1000, 1234567) == 1234567, "a statistic was not raised under a grouped number locale");
+        check(stats.Raise(InitialUser, 1000, 1000, 7654321) == 7654321, "a statistic was not updated under a grouped number locale");
+        stats.Set(InitialUser, 1000, 0, 0);
+        NpTrophy2::TrophyStore restartedTrophies("locale");
+        NpTrophy2::StatStore restartedStats("locale");
+        check(!throws([&] {
+            check(restartedTrophies.UnlockTick(InitialUser, 1000, 1234) == UINT64_MAX && restartedTrophies.UnlockTick(InitialUser, 1000, 0) == 0,
+                  "trophy values changed after reopening under a grouped number locale");
+            check(restartedStats.Value(InitialUser, 1000, UINT64_MAX) == UINT64_MAX && restartedStats.Value(InitialUser, 1000, 1000) == 7654321 &&
+                      restartedStats.Value(InitialUser, 1000, 0) == 0,
+                  "statistic values changed after reopening under a grouped number locale");
+        }), "a saved record could not be reopened under a grouped number locale");
+    }
+    check(read("locale/268435456_1000.txt") == "0 0\n1234 18446744073709551615\n", "trophy records contain localized numbers");
+    check(read("locale/268435456_1000.stats.txt") == "0 0\n1000 7654321\n18446744073709551615 18446744073709551615\n", "statistic records contain localized numbers");
+    NpTrophy2::TrophyStore restartedTrophies("locale");
+    NpTrophy2::StatStore restartedStats("locale");
+    check(restartedTrophies.UnlockCount(InitialUser, 1000) == 2 && restartedStats.Value(InitialUser, 1000, 1000) == 7654321,
+          "records did not survive a number locale change");
+}
+
 struct Seen {
     std::vector<NpTrophy2Unlock> unlocks;
 };
@@ -278,6 +323,52 @@ void testPostedUnlockRules() {
     std::vector<std::int32_t> seenIds;
     for (const auto& unlock : seen.unlocks) seenIds.push_back(unlock.trophyId);
     check(seenIds == std::vector<std::int32_t>{1, 3, 2, 0}, "the listener did not see the posted, statistic and platinum unlocks once, in order");
+
+    const auto retryUser = InitialUser + 10;
+    NpTrophy2ApplyEvent_nid_no_patch(retryUser, 4, NpTrophy2Event{"STEPS", {{"steps", 5, "5"}}});
+    const auto record = NpTrophy2::TitleStore().RecordPath(retryUser, 4);
+    auto staged = record;
+    staged += ".tmp";
+    const auto obstructPlatinum = NpTrophy2AddUnlockListener_nid_no_patch([](void* context, const NpTrophy2Unlock& unlock) {
+        if (unlock.trophyId == 1) std::filesystem::create_directory(*static_cast<std::filesystem::path*>(context));
+    }, &staged);
+    check(throws([&] { NpTrophy2RecordUnlock_nid_no_patch(retryUser, 4, 1); }), "the platinum write did not hit the obstruction");
+    NpTrophy2RemoveUnlockListener_nid_no_patch(obstructPlatinum);
+    const auto earned = NpTrophy2::TitleStore().UnlockTick(retryUser, 4, 1);
+    check(earned && !NpTrophy2::TitleStore().UnlockTick(retryUser, 4, 0), "failed platinum save changed the existing unlocks");
+    check(std::filesystem::remove(staged), "could not remove the platinum write obstruction");
+    Seen retried;
+    const auto retryListener = NpTrophy2AddUnlockListener_nid_no_patch(remember, &retried);
+    check(!NpTrophy2RecordUnlock_nid_no_patch(retryUser, 4, 1), "reposting earned trophy reported a new ordinary unlock");
+    check(NpTrophy2::TitleStore().UnlockTick(retryUser, 4, 1) == earned, "retry changed the ordinary trophy's unlock time");
+    check(NpTrophy2::TitleStore().UnlockTick(retryUser, 4, 0).has_value(), "retry did not record the eligible platinum");
+    check(!NpTrophy2RecordUnlock_nid_no_patch(retryUser, 4, 1), "a second retry reported a new ordinary unlock");
+    NpTrophy2RemoveUnlockListener_nid_no_patch(retryListener);
+    check(retried.unlocks.size() == 1 && retried.unlocks.front().trophyId == 0, "retry notified listeners more than once or for the wrong trophy");
+}
+
+void testRegisterContextLoadsTrophies() {
+    constexpr const char* package = "app0/sce_sys/trophy2/trophy05.ucp";
+    write(package, ucp({{"tropconf.json", R"({"defaultLanguage":"en-US","trophies":[{"id":"0","grade":"B"},{"id":"1","grade":"G"}]})"},
+                        {"tropmeta_en-US.json", R"({"metadata":{"titleMetadata":{"name":"Registration"},"trophyMetadata":[]}})"}}));
+    int context = 0;
+    int handle = 0;
+    check(sceNpTrophy2CreateContext(&context, InitialUser, 5, 0) == 0, "context creation failed");
+    check(sceNpTrophy2CreateHandle(&handle) == 0, "handle creation failed");
+    check(sceNpTrophy2RegisterContext(context, -1, 0) == 0, "registration rejected an unknown handle");
+    check(sceNpTrophy2RegisterContext(context, handle, 1) == 0, "registration rejected nonzero options");
+    check(sceNpTrophy2RegisterContext(context, handle, 0) == 0, "context registration failed");
+    check(std::filesystem::remove(package), "the trophy package could not be removed");
+
+    NpTrophy2GameData data{};
+    check(sceNpTrophy2GetGameInfo(context, handle, nullptr, &data) == 0 && data.unlocked_trophies == 0,
+          "the registered context failed to read game data");
+    NpTrophy2GameDetails details{};
+    check(sceNpTrophy2GetGameInfo(context, handle, &details, nullptr) == 0 && details.num_trophies == 2,
+          "registration did not cache the title's trophy package before the first query");
+    check(sceNpTrophy2DestroyContext(context) == 0, "context destruction failed");
+    check(sceNpTrophy2RegisterContext(context, handle, 0) == 0, "registration rejected a destroyed context");
+    check(sceNpTrophy2DestroyHandle(handle) == 0, "handle destruction failed");
 }
 
 }
@@ -329,8 +420,10 @@ int main() {
     write("app0/sce_sys/param.json", R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}}})");
     testPersistence();
     testDamagedRecords();
+    testLocaleIndependentRecords();
     testQueries();
     testPostedUnlockRules();
+    testRegisterContextLoadsTrophies();
     testUnwritableOutputs();
     testListenerRemovalWaitsForItsCallback();
     std::filesystem::current_path(previous);

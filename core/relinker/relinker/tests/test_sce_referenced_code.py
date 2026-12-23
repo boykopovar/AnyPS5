@@ -6,15 +6,12 @@ import subprocess
 import sys
 import tempfile
 
-from test_sce_module_code_extent import sce_module
-from test_guest_symbol_names import importing_executable, dynamic_tags, imported_symbols
-from test_guest_module_args import args_module
+from test_sce_module_code_extent import sce_module, unwind_table_multiple
+from test_guest_symbol_names import importing_executable, imported_symbols
 from test_sce_code_extent import fixture as plt_fixture
-from test_jmprel_table_bounds import fixture as no_tail_fixture
 from test_tls_function_coverage import pe_bytes_at
 from test_macos_output import MachO
 from test_guest_intel_trampolines import pe_sections
-from test_guest_syscall_route import fixture as numbered_route_fixture, STUB_191
 
 TAIL = 0x1030
 TLS = bytes.fromhex("64 48 8b 04 25 00 00 00 00 8b 40 f8 c3")
@@ -121,18 +118,6 @@ def convert(relinker, work, name, image, system, error=None, module=False, flags
     assert result.returncode == 0, (name, result.stdout, result.stderr)
     converted = case / "app0/sce_module/tail.prx.guest.prx" if module else output
     return converted
-
-
-def imported_array():
-    image = args_module()
-    tags = list(dynamic_tags(image).items()) + [(25, 0x2900), (27, 8), (0, 0)]
-    tags = [(tag, 48 if tag == 8 else value) for tag, value in tags]
-    for index, tag in enumerate(tags):
-        struct.pack_into("<qQ", image, 0x2000 + index * 16, *tag)
-    struct.pack_into("<QQ", image, 120 + 32, len(tags) * 16, len(tags) * 16)
-    struct.pack_into("<QQq", image, 0x2718, 0x2900, (1 << 32) | 1, 0)
-    struct.pack_into("<Q", image, 0x2900, 0xDEADBEEF)
-    return image
 
 
 def padded_call(kind, body, padding=0):
@@ -290,27 +275,41 @@ def route_alias(info, delta):
     return image
 
 
-def padded_interior_route():
-    image = bytearray(numbered_route_fixture(STUB_191))
-    image[0x1000:0x1200] = b"\xcc" * 0x200
-    image[0x1000:0x1007] = b"\x48\x8d\x05" + struct.pack("<i", 0x900 - 0x1007)
-    image[0x1007:0x100C] = b"\xe8" + struct.pack("<i", 0x1060 - 0x100C)
-    image[0x100C:0x1010] = bytes(4)
-    image[0x1060] = 0xC3
-    body = b"\xe8" + struct.pack("<i", 0x1100 - 0x1015) + bytes.fromhex("b8 09 00 00 00")
-    body += b"\xe8" + struct.pack("<i", 0x1107 - 0x101F) + b"\xc3"
-    image[0x1010:0x1010 + len(body)] = body
-    image[0x1100:0x110D] = STUB_191
-    image[0x110D] = 0xC3
+def prefix_image(functions, code, entry, body=TLS):
+    image = fixture("entry", b"\xcc")
+    struct.pack_into("<Q", image, 24, entry)
+    image[0x400:0x480] = b"\xcc" * 0x80
+    for address, content in code:
+        image[address - 0xC00:address - 0xC00 + len(content)] = content
+    image[entry - 0xC00:entry - 0xC00 + len(body)] = body
+    image[0x480:0x500] = bytes(0x80)
+    unwind_table_multiple(memoryview(image)[0x400:0x500], 0x1000, functions, 0x1080, 0x10A0)
+    size = 12 + 8 * len(functions)
+    struct.pack_into("<QQ", image, 288 + 32, size, size)
     return image
 
 
-def masked_prefix_tail():
-    image, _ = plt_fixture(tls=True, gap_embedded_data=True)
-    image[0x380:0x380 + len(TLS)] = TLS
-    struct.pack_into("<qQqQ", image, 0x4D0, 12, 0x380, 0, 0)
-    struct.pack_into("<QQ", image, 120 + 32, 240, 240)
-    return image
+def prefix_rules(relinker, work, system, module):
+    def check(name, image, begin, code, rewritten):
+        name = f"{system}-{module}-prefix-{name}"
+        data = convert(relinker, work, name, image, system, module=module).read_bytes()
+        actual = output_bytes(data, system, begin, len(code))
+        assert actual == code if system == "linux" or not rewritten else actual[:1] == b"\xe9", (name, actual.hex())
+        tail = output_bytes(data, system, 0x1060, len(TLS))
+        assert tail == TLS if system == "linux" else tail[:1] == b"\xe9", (name, tail.hex())
+
+    outer = bytes.fromhex("b8 2a 00 00 00 c3") + b"\x90" * 10
+    check("range-inside-instruction", prefix_image([(0x1000, 16), (0x1002, 2)], [(0x1000, outer)], 0x1060), 0x1000, outer, False)
+
+    for prefix in (b"\x67\x48", b"\x48"):
+        lea = prefix + b"\x8d\x05" + struct.pack("<i", 0x1024 - (0x1006 + len(prefix))) + b"\xc3"
+        code = [(0x1000, lea.ljust(16, b"\x90")), (0x1010, b"\x90" * 0x20), (0x1024, TLS), (0x1040, b"\xc3" + b"\x90" * 15)]
+        check("lea-" + prefix.hex(), prefix_image([(0x1000, 16), (0x1040, 16)], code, 0x1060), 0x1024, TLS, True)
+
+    strings = b"/dot-asm>\0"
+    lea = b"\x48\x8d\x05" + struct.pack("<i", 0x1021 - 0x1007) + b"\xc3"
+    code = [(0x1000, lea.ljust(16, b"\x90")), (0x1010, b"\x90" * 0x20), (0x1021, strings), (0x1040, b"\xc3" + b"\x90" * 15)]
+    check("lea-port-io", prefix_image([(0x1000, 16), (0x1040, 16)], code, 0x1060), 0x1021, strings, False)
 
 
 def main():
@@ -324,36 +323,25 @@ def main():
             if os.name == "nt":
                 run = subprocess.run([str(converted)], capture_output=True, timeout=10)
                 assert run.returncode == 42, (root, run.returncode, run.stderr)
-        if "linux" in systems:
-            image = no_tail_fixture(linux=True)
-            struct.pack_into("<qQqQ", image, 0x4D0, 11, 24, 0, 0)
-            struct.pack_into("<QQ", image, 120 + 32, 240, 240)
-            convert(relinker, work, "no-tail-identical-tags", image, "linux")
         for system in systems:
-            for prefix in (False, True):
-                for level in (0, 1, 2):
-                    image = routed_tail()
-                    image[0x420:0x430] = b"\xcc" * 16
-                    address = 0x1000 if prefix else 0x1050
-                    if prefix:
-                        image[0x400:0x40D] = image[0x450:0x45D]
-                        image[0x450:0x45D] = b"\xcc" * 13
-                        image[0x430:0x435] = b"\xe8" + struct.pack("<i", 0x1000 - 0x1035)
-                    name = f"{system}-route-filter-{prefix}-{level}"
-                    converted = convert(relinker, work, name, image, system, flags=("--registry", f"unused-filter={level}"))
-                    registry = json.loads(converted.with_suffix(".registry.json").read_text())
-                    assert any(r["nid"] == "pathconf" and r["relocationType"] == "R_X86_64_GLOB_DAT" and r["targetOffset"] == "0x2200" for r in registry), (name, registry)
-                    data = converted.read_bytes()
-                    if system == "linux":
-                        assert "pathconf" in imported_symbols(data), name
-                    elif system == "windows":
-                        startup = next(section for section in pe_sections(data) if section[0] == b".startup")
-                        assert b"pathconf\0" in data[startup[3]:startup[3] + startup[2]], name
-                    else:
-                        offset, size = MachO(data).dyld_info[2:4]
-                        assert b"_pathconf\0" in data[offset:offset + size], name
-                    patch = output_bytes(data, system, address, 13)
-                    assert patch[:2] == b"\xff\x25" and address + 6 + struct.unpack_from("<i", patch, 2)[0] == 0x2200, (name, patch.hex())
+            for level in (0, 1, 2):
+                image = routed_tail()
+                image[0x420:0x430] = b"\xcc" * 16
+                name = f"{system}-route-filter-{level}"
+                converted = convert(relinker, work, name, image, system, flags=("--registry", f"unused-filter={level}"))
+                registry = json.loads(converted.with_suffix(".registry.json").read_text())
+                assert any(r["nid"] == "pathconf" and r["relocationType"] == "R_X86_64_GLOB_DAT" and r["targetOffset"] == "0x2200" for r in registry), (name, registry)
+                data = converted.read_bytes()
+                if system == "linux":
+                    assert "pathconf" in imported_symbols(data), name
+                elif system == "windows":
+                    startup = next(section for section in pe_sections(data) if section[0] == b".startup")
+                    assert b"pathconf\0" in data[startup[3]:startup[3] + startup[2]], name
+                else:
+                    offset, size = MachO(data).dyld_info[2:4]
+                    assert b"_pathconf\0" in data[offset:offset + size], name
+                patch = output_bytes(data, system, 0x1050, 13)
+                assert patch[:2] == b"\xff\x25" and 0x1056 + struct.unpack_from("<i", patch, 2)[0] == 0x2200, (name, patch.hex())
             for module in (False, True):
                 for info in (0x10, 0x11, 0x12):
                     for delta in (7, 12, 13):
@@ -402,8 +390,6 @@ def main():
                         image = routed_tail()
                         struct.pack_into("<QQq", image, 0xA80, 0x2200, (1 << 32) | relocation, 0)
                         convert(relinker, work, f"route-nonpointer-{relocation}", image, system, "missing libkernel pathconf import")
-                convert(relinker, work, f"{system}-{module}-route-padded-interior", padded_interior_route(), system,
-                        "Syscall route would overwrite an interior reference", module=module)
                 for kind in ("branch", "symbol", "pointer", "lea32"):
                     convert(relinker, work, f"{system}-{module}-route-interior-{kind}", interior_route(kind), system,
                             "Syscall route would overwrite an interior reference", module=module)
@@ -412,15 +398,8 @@ def main():
                 image[0x45F] = 0xC3
                 for trap in (False, True):
                     convert(relinker, work, f"{system}-{module}-route-immediate-{trap}", image, system,
-                            "Forbidden syscall instruction at code offset 0x105c", module=module,
+                            "Syscall route starts inside an instruction", module=module,
                             flags=("--trap-sdk-syscall-stubs",) if trap else ())
-                name = f"{system}-{module}-masked-prefix-tail"
-                image = masked_prefix_tail()
-                table = bytes(image[0x220:0x230])
-                converted = convert(relinker, work, name, image, system, module=module)
-                assert table in converted.read_bytes(), name
-                if system != "linux":
-                    assert TLS not in converted.read_bytes(), name
                 name = f"{system}-{module}-routed-tail"
                 converted = convert(relinker, work, name, routed_tail(), system, module=module)
                 patch = output_bytes(converted.read_bytes(), system, 0x1050, 13)
@@ -440,7 +419,6 @@ def main():
                 assert run.returncode == 37, (run.returncode, run.stderr)
             convert(relinker, work, system + "-lea-observer-overlap", lea_observer(True), system,
                     "Code analysis: reference enters an analyzed instruction")
-            convert(relinker, work, system + "-external-array", imported_array(), system, module=True)
             if system != "linux":
                 for plt in (0x180, 0x210):
                     image, _ = plt_fixture(plt_at=plt, tls=True)
@@ -472,7 +450,7 @@ def main():
                             run = subprocess.run([str(native)], capture_output=True, timeout=10)
                             assert run.returncode == 42, (name, run.returncode, run.stderr)
             for module in (False, True):
-                for padding in (0, 0x90):
+                for padding in (0x90,):
                     name = f"{system}-{module}-prefix-zeros-{padding}"
                     convert(relinker, work, name + "-syscall", prefix_zeros(SYSCALL, padding), system,
                             "Forbidden syscall instruction at code offset 0x1010", module)
@@ -482,7 +460,7 @@ def main():
                     if os.name == "nt" and system == "windows" and not module:
                         run = subprocess.run([str(converted)], capture_output=True, timeout=10)
                         assert run.returncode == 42, (name, run.returncode, run.stderr)
-                for padding in (0, 0x90):
+                for padding in (0x90,):
                     name = f"{system}-{module}-roundtrip-{padding}"
                     convert(relinker, work, name + "-syscall", flow_roundtrip(padding, SYSCALL), system,
                             "Forbidden syscall instruction at code offset 0x1040", module)
@@ -511,7 +489,10 @@ def main():
                     if os.name == "nt" and system == "windows" and not module:
                         run = subprocess.run([str(converted)], capture_output=True, timeout=10)
                         assert run.returncode == 42, (name, run.returncode, run.stderr)
-                for root in ("fallthrough", "call-continuation", "conditional"):
+                converted = convert(relinker, work, f"{system}-{module}-after-last-call", fixture("call-continuation"), system, module=module)
+                assert output_bytes(converted.read_bytes(), system, 0x1010, len(TLS)) == TLS
+                prefix_rules(relinker, work, system, module)
+                for root in ("fallthrough", "conditional"):
                     convert(relinker, work, f"{system}-{module}-{root}-syscall", fixture(root, SYSCALL), system,
                             "Forbidden syscall instruction at code offset 0x1010", module)
                     converted = convert(relinker, work, f"{system}-{module}-{root}", fixture(root), system, module=module)

@@ -1,0 +1,5 @@
+# libSceAudioPropagation
+
+## change [sceAudioPropagationSourceQueryInfo]
+
+- [sceAudioPropagationSourceQueryInfo](../../../core/libs/prx/libSceAudioPropagation/Export.cpp) returns the source system handle, the configured path capacity, 6 for first-order reflections or 36 for second-order reflections and the values last stored by `SourceSetAttributes` for attribute ids 0-3; the defaults are the `ResetAttributes` fill values. The first-order capacity follows a [console probe](https://github.com/boykopovar/AnyPS5/discussions/1504#discussioncomment-19889844). The second-order capacity follows the existing system memory sizing. Mapping those ids to position, direction and attributes 2/3 follows the public `SourceInfo` layout and the reset table, not a console measurement. The 16-byte records of ids 0 and 1 carry three floats; their fourth word is ignored, matching the 12-byte `ResetAttributes` fill, and the following reserved words are written as zero. An unwritable non-null output returns `ErrorNullPointer` like the sibling path queries, a host-safety choice not measured on the console.
