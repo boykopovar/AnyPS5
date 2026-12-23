@@ -17,10 +17,10 @@ void Require(bool condition, std::source_location location = std::source_locatio
     std::abort();
 }
 int liveAllocations = 0;
-void* APS5_VABI Allocate_nid_no_patch(std::size_t size) { ++liveAllocations; void* pxz=std::malloc(size); std::fprintf(stderr,"alloc %p %zu live=%d\n",pxz,size,liveAllocations); return pxz; }
-void APS5_VABI Free_nid_no_patch(void* pointer) { if (pointer) --liveAllocations; std::fprintf(stderr,"free %p live=%d\n",pointer,liveAllocations); std::free(pointer); }
-void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) { ++liveAllocations; void* pxy=std::calloc(count,size); std::fprintf(stderr,"calloc %p %zu*%zu live=%d\n",pxy,count,size,liveAllocations); return pxy; }
-void* APS5_VABI Reallocate_nid_no_patch(void* pointer, std::size_t size) { return std::realloc(pointer, size); }
+void* APS5_VABI Allocate_nid_no_patch(std::size_t size) { ++liveAllocations; return std::malloc(size); }
+void APS5_VABI Free_nid_no_patch(void* pointer) { if (pointer) --liveAllocations; std::free(pointer); }
+void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) { ++liveAllocations; return std::calloc(count, size); }
+void* APS5_VABI Reallocate_nid_no_patch(void* pointer, std::size_t size) { if (!pointer) ++liveAllocations; return std::realloc(pointer, size); }
 void* APS5_VABI UnexpectedAlign_nid_no_patch(std::size_t, std::size_t) { throw std::runtime_error("unexpected aligned allocation"); }
 void* APS5_VABI UnexpectedRealign_nid_no_patch(void*, std::size_t, std::size_t) { throw std::runtime_error("unexpected aligned reallocation"); }
 int APS5_VABI UnexpectedPosixAlign_nid_no_patch(void**, std::size_t, std::size_t) { throw std::runtime_error("unexpected posix_memalign"); }
@@ -59,7 +59,6 @@ int main() {
     const auto* cached = reinterpret_cast<const LibreSslX509*>(certificate);
     Require(cached->pathLength == -1 && cached->proxyPathLength == -1);
     FreeCertificate_nid_no_patch(x509);
-    std::fprintf(stderr, "liveAllocations=%d\n", liveAllocations);
     Require(liveAllocations == 0);
     std::puts("libSceLibreSsl3 X509_new tests passed");
 }
