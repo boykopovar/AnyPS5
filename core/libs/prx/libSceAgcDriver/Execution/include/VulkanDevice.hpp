@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace AgcDriver {
 
@@ -272,6 +273,13 @@ public:
         std::uint64_t created, underGpuMutex, ahead, backgroundFallbacks, joined;
     };
     static ComputePipelineCreation ComputePipelineCounts();
+    struct ComputeBuildInFlight {
+        std::uint64_t program;
+        std::uint64_t words;
+        std::chrono::steady_clock::time_point started;
+        bool ahead;
+    };
+    std::vector<ComputeBuildInFlight> ComputeBuildsInFlight() const;
     static void SetComputeCreateHookForTest(void (*hook)(bool background));
     struct ColdIndirectCheck {
         std::uint64_t checked, emptySkipped, nonEmpty, unreadable;
@@ -363,6 +371,8 @@ public:
     // APS5_PROFILE_DRAW: the parts of a PrepareDispatch in milliseconds, in the order key, find,
     // precollect, presync, stage A (the driver's 'prepare:' rows).
     static std::span<const double, 5> PreparePhaseMs(const PreparedDispatch& prepared);
+    static bool PreparedUnlockedAddress(const PreparedDispatch& prepared);
+    static bool PreparedStaleUnlockedAddress(const PreparedDispatch& prepared);
     // `recipe`, when given, receives the Recipe a successful call built for its dispatch-cache
     // variant (design_cpu_final M4): only when the resource cache served or took the object
     // (reusable, cacheable) and recipes are on (APS5_NO_DISPATCH_RECIPE=1 builds none); else null.

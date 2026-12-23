@@ -368,7 +368,7 @@ RuntimeAddress address(SpirvValueEmitContext& context, const IrValue& instructio
     const auto bytesAddress = byteAddress(context, instruction, resource, offset, ConstantU32(state, bytes));
     if (!context.Memory(instruction).gpuDescriptor) return bytesAddress;
     const auto base = AlignsRawDwordAddress(context, instruction) ? Binary(state, spv::OpBitwiseAnd, TypeScalarU64(state), resource.base, BdaConstant(state, ~3ull)) : resource.base;
-    return {AddBdaAddress(context, instruction, base, Unary(state, spv::OpUConvert, TypeScalarU64(state), bytesAddress.guest), false), bytesAddress.inBounds};
+    return {Binary(state, spv::OpIAdd, TypeScalarU64(state), base, Unary(state, spv::OpUConvert, TypeScalarU64(state), bytesAddress.guest)), bytesAddress.inBounds};
 }
 
 MemoryResourceAccess directAccess(SpirvValueEmitContext& context, const IrValue& instruction, bool wide = false, bool plainLoad = false) {
@@ -782,7 +782,7 @@ std::uint32_t genericFormattedStore(SpirvValueEmitContext& context, const IrValu
         addresses[component] = byteAddress(context, instruction, resource, offset, bytes);
         const auto relative = addresses[component].guest;
         addresses[component].guest = EmitValueIfElse(state, active, u64, [&] {
-            return AddBdaAddress(context, instruction, resource.base, Unary(state, spv::OpUConvert, u64, relative), false);
+            return Binary(state, spv::OpIAdd, u64, resource.base, Unary(state, spv::OpUConvert, u64, relative));
         }, [&] { return BdaConstant(state, 0u); });
         inBounds = Select(state, boolean, active, both(state, inBounds, addresses[component].inBounds), inBounds);
     }
@@ -893,11 +893,7 @@ std::uint32_t genericFormattedLoad(SpirvValueEmitContext& context, const IrValue
         addresses[component] = byteAddress(context, instruction, resource, offset, bytes);
         if (memory.gpuDescriptor) {
             const auto u64 = TypeScalarU64(state);
-            const auto guest = Binary(state, spv::OpIAdd, u64, resource.base, Unary(state, spv::OpUConvert, u64, addresses[component].guest));
-            const auto overflow = Select(state, boolean, active[component], Binary(state, spv::OpULessThan, boolean, guest, resource.base), ConstantBool(state, false));
-            EmitIfCondition(state, overflow, [&] { RecordBdaFault(state, resource.base, constant(0u), BdaInstructionPc(state, instruction), BdaAbi::FaultReason::Overflow); });
-            StopBdaInvocationIf(state, overflow);
-            addresses[component].guest = guest;
+            addresses[component].guest = Binary(state, spv::OpIAdd, u64, resource.base, Unary(state, spv::OpUConvert, u64, addresses[component].guest));
         }
         inBounds = Select(state, boolean, required[component], both(state, inBounds, addresses[component].inBounds), inBounds);
     }
@@ -1426,7 +1422,7 @@ std::uint32_t EmitRuntimeScalarBufferLoad(SpirvValueEmitContext& context, const 
 static std::uint32_t RuntimeBufferAtomic(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t bits, bool split, std::uint32_t active, const std::function<std::uint32_t(std::uint32_t, std::uint32_t)>& operation) {
     auto& state = context.state;
     if (bits != 32u && bits != 64u) context.Fail(instruction, "unsupported runtime buffer atomic width");
-    if (context.Memory(instruction).gpuDescriptor && (state.bdaAtomicPointerFunction == 0u || state.bdaNoteWriteFunction == 0u)) context.Fail(instruction, "BDA atomic functions are missing");
+    if (context.Memory(instruction).gpuDescriptor && (state.bdaAtomicPointerFunction == 0u)) context.Fail(instruction, "BDA atomic functions are missing");
     if (!context.Memory(instruction).gpuDescriptor) {
         if (state.program.Resources().stage == IrShaderStage::TessellationControl) context.Fail(instruction, "BDA fault termination requires a barrier-safe tessellation-control execution protocol");
         if (std::ranges::find(state.supportedCapabilities, spv::CapabilityInt64) == state.supportedCapabilities.end()) context.Fail(instruction, "buffer atomic fault addresses require shaderInt64");
@@ -1500,7 +1496,6 @@ static std::uint32_t RuntimeBufferAtomic(SpirvValueEmitContext& context, const I
                         state.module.AddFunction(spv::OpConvertUToPtr, TypePointer(state, spv::StorageClassPhysicalStorageBuffer, scalar), highPointer, high);
                         result = operation(highPointer, 1u);
                     }
-                    state.module.AddFunction(spv::OpFunctionCall, state.module.Type(spv::OpTypeVoid), state.module.AllocateId(), state.bdaNoteWriteFunction, guest);
                     return result;
                 });
             };
@@ -1525,7 +1520,7 @@ void EmitRuntimeBufferAtomicHalves(SpirvValueEmitContext& context, const IrValue
 
 std::uint32_t EmitRuntimeBufferAtomicPair(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t active, const std::function<std::uint32_t(std::uint32_t, std::uint32_t)>& operation) {
     auto& state = context.state;
-    if (context.Memory(instruction).gpuDescriptor && (state.bdaAtomicPointerFunction == 0u || state.bdaNoteWriteFunction == 0u)) context.Fail(instruction, "BDA atomic functions are missing");
+    if (context.Memory(instruction).gpuDescriptor && (state.bdaAtomicPointerFunction == 0u)) context.Fail(instruction, "BDA atomic functions are missing");
     if (!context.Memory(instruction).gpuDescriptor && state.program.Resources().stage == IrShaderStage::TessellationControl) context.Fail(instruction, "BDA fault termination requires a barrier-safe tessellation-control execution protocol");
     const auto type = TypeU64(state);
     const auto zero = ConstantU64(state, 0u);
@@ -1565,7 +1560,6 @@ std::uint32_t EmitRuntimeBufferAtomicPair(SpirvValueEmitContext& context, const 
                     const auto highPointer = state.module.AllocateId();
                     state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), highPointer, Binary(state, spv::OpIAdd, u64, physical, BdaConstant(state, 4u)));
                     const auto result = lockedAtQword(state, access.guest, type, zero, [&] { return operation(lowPointer, highPointer); });
-                    state.module.AddFunction(spv::OpFunctionCall, state.module.Type(spv::OpTypeVoid), state.module.AllocateId(), state.bdaNoteWriteFunction, access.guest);
                     return result;
                 });
             });

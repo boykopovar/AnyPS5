@@ -3408,6 +3408,41 @@ void verifyDescriptorWebSelectOrder() {
     CompileDescriptorWeb(code, 0x25000u, "descriptor web select order: per-lane T# selects in two blocks were not split into arms");
 }
 
+void verifyDescriptorWebStateCap() {
+    std::vector<std::uint32_t> code{
+        0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf40c0200u, 0xfa000000u, 0xf40c0700u, 0xfa000060u, 0xbf8cc07fu};
+    for (std::uint32_t dword = 0; dword < 8u; dword++) {
+        code.push_back(0x7e000000u | ((2u + dword) << 17u) | (1u << 9u) | (8u + dword));
+    }
+    for (std::uint32_t join = 0; join < 24u; join++) {
+        const std::uint32_t dword = join % 5u;
+        code.push_back(0xbf068000u | (16u + join % 12u));
+        code.push_back(0xbf850003u);
+        code.push_back(0x7d880000u | (128u + 1u + join));
+        code.push_back(0x7e000000u | (10u << 17u) | (1u << 9u) | (28u + dword));
+        code.push_back(0x02000000u | ((2u + dword) << 17u) | (10u << 9u) | (0x102u + dword));
+    }
+    for (std::uint32_t dword = 0; dword < 8u; dword++) {
+        code.push_back(0x7e000000u | ((8u + dword) << 17u) | (2u << 9u) | (0x102u + dword));
+    }
+    code.insert(code.end(), {0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u});
+    RefuseDescriptorWeb(code, 0x27000u, "; descriptor web: more than 512 descriptor states", "descriptor web state cap: a web of more than 512 per-lane descriptor states over 32 descriptors was not refused");
+}
+
+void verifyDescriptorWebNestedSelectCap() {
+    std::vector<std::uint32_t> code{
+        0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf40c0200u, 0xfa000000u, 0xf40c0700u, 0xfa000060u, 0xbf8cc07fu, 0x7d880090u,
+        0x7e14021cu, 0x02041408u, 0x7e16021du, 0x02061609u, 0x7e18021eu, 0x0208180au, 0x7e1a021fu, 0x020a1a0bu, 0xbf068010u, 0xbf85000au, 0x7d880088u, 0x7e1c0220u,
+        0x020c1c0cu, 0x7e1e0221u, 0x020e1e0du, 0x7e200222u, 0x0210200eu, 0x7e220223u, 0x0212220fu, 0xbf820004u, 0x7e0c020cu, 0x7e0e020du, 0x7e10020eu, 0x7e12020fu};
+    for (std::uint32_t select = 0; select < 300u; select++) {
+        code.push_back(0x7d880000u | (16u + select % 12u));
+        code.push_back(0x7e000000u | (10u << 17u) | (1u << 9u) | (28u + select % 5u));
+        code.push_back(0x02000000u | (2u << 17u) | (10u << 9u) | 0x102u);
+    }
+    code.insert(code.end(), {0x7e100502u, 0x7e120503u, 0x7e140504u, 0x7e160505u, 0x7e180506u, 0x7e1a0507u, 0x7e1c0508u, 0x7e1e0509u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u});
+    RefuseDescriptorWeb(code, 0x28000u, "; descriptor web: more than 512 descriptor states", "descriptor web nested select cap: a chain of 300 nested per-lane selects in one block, about 600 descriptor states, was not refused");
+}
+
 void verifyOutOfRangeConstantReads() {
     std::vector<std::uint32_t> code{0xf40c0200u, 0xfa000000u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4000400u, 0xfa000050u, 0xf4080a00u, 0xfa000080u, 0xbf8cc07fu, 0xf42c0814u, 0xfa000000u, 0xbf8cc07fu, 0xbf068010u, 0xbf850008u};
     for (std::uint32_t dword = 0; dword < 8u; dword++) {
@@ -6435,6 +6470,35 @@ void verifyImageTableKeyScanScale() {
     require(large.keys == 65536u && large.codes[0] != outside && large.codes[1] != outside && large.codes[2] == outside, "image table key scan scale: a 409-position key buffer did not narrow a 65,536-record column");
     const auto small = capture(1024u);
     require(small.keys == 1024u && small.codes[0] != outside && small.codes[2] != outside, "image table key scan scale: a 409-position key buffer narrowed a 1,024-record column");
+}
+
+void verifyImageTableKeyWrittenAtRunTime() {
+    using namespace ShaderRecompiler;
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+    auto& heap = guest.heap;
+    std::fill(heap.begin(), heap.end(), std::array<std::uint32_t, 8>{});
+    heap[0] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    heap[1] = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+    guest.materials = {{{0u, 1u, 0u, 0u}, {0u, 0u, 0u, 0u}, {0u, 1u, 0u, 0u}}};
+    FillTableSrt(guest, heap.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+    auto keyStore = TableMaterialCode;
+    const auto store = std::find(keyStore.begin(), keyStore.end(), 0xe0700000u);
+    require(store != keyStore.end() && store + 1 != keyStore.end() && store[1] == 0x80070000u, "image table key written at run time: the program has no store through the output V#");
+    store[1] = 0x80030000u;
+    const auto keyDomains = [&](const std::vector<std::uint32_t>& code, bool runtimeBuffers) {
+        auto request = TableRequest(code, userData);
+        request.target.runtimeBufferDescriptors = runtimeBuffers;
+        const auto plan = GetResourcePlan(request);
+        require(plan->info.images.size() == 1u && plan->info.images[0].table == 0u, "image table key written at run time: the T# was not planned as a table");
+        const auto& column = plan->descriptorSources.at(plan->info.images[0].source).tableColumn;
+        require(column.has_value(), "image table key written at run time: the table has no column");
+        return column->keyDomains.size();
+    };
+    require(keyDomains(TableMaterialCode, true) == 1u, "image table key written at run time: run-time buffer descriptors dropped the key domain of a key buffer the program does not write");
+    require(keyDomains(keyStore, false) == 0u, "image table key written at run time: a specialized store to the key buffer kept its key domain");
+    require(keyDomains(keyStore, true) == 0u, "image table key written at run time: a store through a run-time buffer descriptor to the key buffer kept its key domain");
 }
 
 void verifyImageTables() {
@@ -12558,6 +12622,263 @@ void verifyCoherentBufferAccesses() {
     require(only(invalidated.loads, "buffers") && only(invalidated.stores, "buffers"), "coherent buffers: a program that invalidates the vector caches does not use the coherent buffer array");
 }
 
+void verifyScalarCacheAndCoherence() {
+    using namespace ShaderRecompiler;
+    alignas(256) static std::array<std::uint32_t, 64> input{};
+    alignas(256) static std::array<std::uint32_t, 64> output{};
+    const auto inputAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(input.data()));
+    const auto outputAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(output.data()));
+    const std::array<std::uint32_t, 8> descUserData{
+        static_cast<std::uint32_t>(inputAddress), static_cast<std::uint32_t>((inputAddress >> 32u) & 0xffffu), 256u, 0x31016facu,
+        static_cast<std::uint32_t>(outputAddress), static_cast<std::uint32_t>((outputAddress >> 32u) & 0xffffu), 256u, 0x31016facu};
+    const std::array<std::uint32_t, 4> bdaUserData{
+        static_cast<std::uint32_t>(inputAddress), static_cast<std::uint32_t>(inputAddress >> 32u),
+        static_cast<std::uint32_t>(outputAddress), static_cast<std::uint32_t>(outputAddress >> 32u)};
+    const std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
+    const std::array<std::uint32_t, 3> capabilities{spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess};
+
+    struct Module {
+        std::map<std::uint32_t, std::string> names;
+        std::map<std::uint32_t, std::vector<std::uint32_t>> decorations;
+        std::vector<std::string> loads;
+        std::vector<std::string> stores;
+        std::vector<bool> bdaReadCoherent;
+        std::vector<std::string> bdaReadDesc;
+    };
+
+    const auto compile = [&](std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData) {
+        RecompileRequest request{};
+        request.shader = {ShaderStage::Compute, 0x5b000u, code, 0, {}};
+        request.context.waveSize = 32;
+        request.context.userDataBaseRegister = 0;
+        request.context.userData = userData;
+        request.context.compute = ShaderComputeStageInfo{{32u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+        request.target.vulkanVersion = 0x00401000u;
+        request.target.spirvVersion = 0x00010300u;
+        request.target.subgroupSize = 32;
+        request.target.bdaAbiVersion = BdaAbi::Version;
+        request.target.supportedCapabilities = capabilities;
+        request.target.supportedExtensions = extensions;
+        request.target.fragmentShaderBarycentricEnabled = false;
+        request.layout.pushConstantSizeBytes = 128;
+        request.useCache = false;
+        const auto words = Recompile(request).spirv;
+        Module module;
+        std::map<std::uint32_t, std::uint32_t> bases;
+        std::map<std::uint32_t, bool> physicalPtrTypes;
+        std::map<std::uint32_t, std::uint32_t> valueTypes;
+        std::uint32_t entryId = 0;
+        for (std::size_t cursor = 5; cursor < words.size();) {
+            const auto count = words[cursor] >> 16u;
+            const auto opcode = words[cursor] & 0xffffu;
+            require(count != 0 && count <= words.size() - cursor, "scalar cache coherence: truncated SPIR-V instruction");
+            if (opcode == spv::OpEntryPoint && count > 2u) entryId = words[cursor + 2u];
+            if (opcode == spv::OpName && count > 2u) module.names[words[cursor + 1u]] = reinterpret_cast<const char*>(&words[cursor + 2u]);
+            if (opcode == spv::OpDecorate && count > 2u) module.decorations[words[cursor + 1u]].push_back(words[cursor + 2u]);
+            if (opcode == spv::OpTypePointer && count > 3u && words[cursor + 2u] == spv::StorageClassPhysicalStorageBuffer) physicalPtrTypes[words[cursor + 1u]] = true;
+            if (opcode == spv::OpAccessChain || opcode == spv::OpInBoundsAccessChain) {
+                const auto found = bases.find(words[cursor + 3u]);
+                bases[words[cursor + 2u]] = found == bases.end() ? words[cursor + 3u] : found->second;
+            }
+            if ((opcode == spv::OpConvertUToPtr || opcode == spv::OpBitcast || opcode == spv::OpCopyObject) && count > 3u) valueTypes[words[cursor + 2u]] = words[cursor + 1u];
+            cursor += count;
+        }
+        const auto base = [&](std::uint32_t pointer) {
+            const auto found = bases.find(pointer);
+            const auto variable = found == bases.end() ? pointer : found->second;
+            const auto name = module.names.find(variable);
+            return name == module.names.end() ? std::string() : name->second;
+        };
+        bool inEntry = false;
+        const std::uint32_t coherentMask = static_cast<std::uint32_t>(spv::MemoryAccessMakePointerVisibleMask) | static_cast<std::uint32_t>(spv::MemoryAccessNonPrivatePointerMask);
+        for (std::size_t cursor = 5; cursor < words.size();) {
+            const auto count = words[cursor] >> 16u;
+            const auto opcode = words[cursor] & 0xffffu;
+            if (opcode == spv::OpFunction && count > 2u) inEntry = words[cursor + 2u] == entryId;
+            if (opcode == spv::OpFunctionEnd) inEntry = false;
+            if (inEntry && opcode == spv::OpAtomicLoad && count > 3u && base(words[cursor + 3u]).starts_with("buffers")) module.loads.push_back(base(words[cursor + 3u]));
+            if (inEntry && opcode == spv::OpLoad && count > 3u) {
+                const auto name = base(words[cursor + 3u]);
+                if (name.starts_with("buffers")) module.loads.push_back(name);
+                const auto typeIt = valueTypes.find(words[cursor + 3u]);
+                if (typeIt != valueTypes.end() && physicalPtrTypes.contains(typeIt->second)) {
+                    const std::uint32_t mask = count > 4u ? words[cursor + 4u] : 0u;
+                    module.bdaReadCoherent.push_back((mask & coherentMask) == coherentMask);
+                    module.bdaReadDesc.push_back("OpLoad(" + std::to_string(mask) + ")");
+                }
+            }
+            if (inEntry && opcode == spv::OpStore && base(words[cursor + 1u]).starts_with("buffers")) module.stores.push_back(base(words[cursor + 1u]));
+            if (inEntry && opcode == spv::OpFunctionCall && count > 3u) {
+                const auto calleeIt = module.names.find(words[cursor + 3u]);
+                if (calleeIt != module.names.end() && calleeIt->second.starts_with("read_bda_")) {
+                    module.bdaReadCoherent.push_back(calleeIt->second.find("_coherent") != std::string::npos);
+                    module.bdaReadDesc.push_back(calleeIt->second);
+                }
+            }
+            cursor += count;
+        }
+        return module;
+    };
+
+    const auto declared = [](const Module& module, std::string_view name) {
+        return std::ranges::any_of(module.names, [&](const auto& entry) { return entry.second == name; });
+    };
+    const auto decorated = [](const Module& module, std::string_view name, spv::Decoration decoration) {
+        for (const auto& [id, variable] : module.names) {
+            if (variable != name) continue;
+            const auto found = module.decorations.find(id);
+            return found != module.decorations.end() && std::ranges::find(found->second, static_cast<std::uint32_t>(decoration)) != found->second.end();
+        }
+        return false;
+    };
+
+    const auto joinStrings = [](const std::vector<std::string>& items) {
+        std::string out;
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            if (i > 0) out += ",";
+            out += items[i];
+        }
+        return out;
+    };
+    const auto joinBools = [](const std::vector<bool>& items) {
+        std::string out;
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            if (i > 0) out += ",";
+            out += items[i] ? "1" : "0";
+        }
+        return out;
+    };
+
+    const auto dedupStrings = [](const std::vector<std::string>& items) {
+        std::vector<std::string> out;
+        for (const auto& item : items) {
+            if (out.empty() || out.back() != item) out.push_back(item);
+        }
+        return out;
+    };
+
+    const std::array<std::uint32_t, 12> bufPlain{
+        0x7e200500u, 0x8f108210u, 0xf4200300u, 0x20000000u, 0xf4200340u, 0x20000000u,
+        0xbf8cc07fu, 0x800c0d0cu, 0x7e02020cu, 0xe0701000u, 0x80010100u, 0xbf810000u};
+    const auto mPlain = compile(bufPlain, descUserData);
+    require(!declared(mPlain, "buffers_coherent") && !decorated(mPlain, "buffers", spv::DecorationCoherent), "scalar cache coherence: plain s_buffer_load made buffers coherent");
+    require(dedupStrings(mPlain.loads) == std::vector<std::string>{"buffers"} && dedupStrings(mPlain.stores) == std::vector<std::string>{"buffers"}, ("scalar cache coherence: plain s_buffer_load loads=[" + joinStrings(mPlain.loads) + "] stores=[" + joinStrings(mPlain.stores) + "]").c_str());
+
+    const std::array<std::uint32_t, 12> bufGlc{
+        0x7e200500u, 0x8f108210u, 0xf4210300u, 0x20000000u, 0xf4200340u, 0x20000000u,
+        0xbf8cc07fu, 0x800c0d0cu, 0x7e02020cu, 0xe0701000u, 0x80010100u, 0xbf810000u};
+    const auto mGlc = compile(bufGlc, descUserData);
+    require(declared(mGlc, "buffers_coherent") && decorated(mGlc, "buffers_coherent", spv::DecorationCoherent) && !decorated(mGlc, "buffers", spv::DecorationCoherent), "scalar cache coherence: s_buffer_load glc failed coherent aliasing");
+    require(dedupStrings(mGlc.loads) == std::vector<std::string>{"buffers_coherent", "buffers"} && dedupStrings(mGlc.stores) == std::vector<std::string>{"buffers_coherent"}, ("scalar cache coherence: s_buffer_load glc loads=[" + joinStrings(mGlc.loads) + "] stores=[" + joinStrings(mGlc.stores) + "]").c_str());
+
+    const std::array<std::uint32_t, 12> bufDlc{
+        0x7e200500u, 0x8f108210u, 0xf4204300u, 0x20000000u, 0xf4200340u, 0x20000000u,
+        0xbf8cc07fu, 0x800c0d0cu, 0x7e02020cu, 0xe0701000u, 0x80010100u, 0xbf810000u};
+    const auto mDlc = compile(bufDlc, descUserData);
+    require(declared(mDlc, "buffers_coherent") && decorated(mDlc, "buffers_coherent", spv::DecorationCoherent) && !decorated(mDlc, "buffers", spv::DecorationCoherent), "scalar cache coherence: s_buffer_load dlc failed coherent aliasing");
+    require(dedupStrings(mDlc.loads) == std::vector<std::string>{"buffers_coherent", "buffers"} && dedupStrings(mDlc.stores) == std::vector<std::string>{"buffers_coherent"}, ("scalar cache coherence: s_buffer_load dlc loads=[" + joinStrings(mDlc.loads) + "] stores=[" + joinStrings(mDlc.stores) + "]").c_str());
+
+    for (const std::uint32_t invWord0 : {0xf4a00000u, 0xf4a40000u}) {
+        const std::array<std::uint32_t, 14> bufInv{
+            0x7e200500u, 0x8f108210u, 0xf4210300u, 0x20000000u, invWord0, 0xfa000000u, 0xf4200340u, 0x20000000u,
+            0xbf8cc07fu, 0x800c0d0cu, 0x7e02020cu, 0xe0701000u, 0x80010100u, 0xbf810000u};
+        const auto mInv = compile(bufInv, descUserData);
+        require(!declared(mInv, "buffers_coherent") && decorated(mInv, "buffers", spv::DecorationCoherent), "scalar cache coherence: s_dcache_discard(_x2) did not make buffers coherent");
+        require(dedupStrings(mInv.loads) == std::vector<std::string>{"buffers"} && dedupStrings(mInv.stores) == std::vector<std::string>{"buffers"}, ("scalar cache coherence: s_dcache_discard(_x2) loads=[" + joinStrings(mInv.loads) + "]").c_str());
+    }
+
+    const std::array<std::uint32_t, 14> bufWb{
+        0x7e200500u, 0x8f108210u, 0xf4210300u, 0x20000000u, 0xf4840000u, 0x00000000u, 0xf4200340u, 0x20000000u,
+        0xbf8cc07fu, 0x800c0d0cu, 0x7e02020cu, 0xe0701000u, 0x80010100u, 0xbf810000u};
+    const auto mWb = compile(bufWb, descUserData);
+    require(declared(mWb, "buffers_coherent") && decorated(mWb, "buffers_coherent", spv::DecorationCoherent) && !decorated(mWb, "buffers", spv::DecorationCoherent), "scalar cache coherence: s_dcache_wb invalidated caches");
+
+    const auto dedupBools = [](const std::vector<bool>& items) {
+        std::vector<bool> out;
+        for (const bool item : items) {
+            if (out.empty() || out.back() != item) out.push_back(item);
+        }
+        return out;
+    };
+
+    const std::array<std::uint32_t, 12> bdaPlain{
+        0x7e200500u, 0x8f108210u, 0xf4000300u, 0x20000000u, 0xf4000340u, 0x20000000u,
+        0xbf8cc07fu, 0x800c0d0cu, 0x7e02020cu, 0xdc708000u, 0x00020100u, 0xbf810000u};
+    const auto mBdaPlain = compile(bdaPlain, bdaUserData);
+    require(mBdaPlain.bdaReadCoherent.size() >= 2u && dedupBools(mBdaPlain.bdaReadCoherent) == std::vector<bool>{false}, ("scalar cache coherence: plain s_load_dword BDA reads=[" + joinStrings(mBdaPlain.bdaReadDesc) + "] (" + joinBools(mBdaPlain.bdaReadCoherent) + ")").c_str());
+
+    for (const std::uint32_t word0 : {0xf4010300u, 0xf4004300u}) {
+        const std::array<std::uint32_t, 12> bdaCoherent{
+            0x7e200500u, 0x8f108210u, word0, 0x20000000u, 0xf4000340u, 0x20000000u,
+            0xbf8cc07fu, 0x800c0d0cu, 0x7e02020cu, 0xdc708000u, 0x00020100u, 0xbf810000u};
+        const auto mBdaCoh = compile(bdaCoherent, bdaUserData);
+        require(dedupBools(mBdaCoh.bdaReadCoherent) == std::vector<bool>{true, false}, ("scalar cache coherence: glc/dlc s_load_dword BDA reads=[" + joinStrings(mBdaCoh.bdaReadDesc) + "]").c_str());
+    }
+
+    for (const std::uint32_t invWord0 : {0xf4a00000u, 0xf4a40000u}) {
+        const std::array<std::uint32_t, 14> bdaInv{
+            0x7e200500u, 0x8f108210u, 0xf4010300u, 0x20000000u, invWord0, 0xfa000000u, 0xf4000340u, 0x20000000u,
+            0xbf8cc07fu, 0x800c0d0cu, 0x7e02020cu, 0xdc708000u, 0x00020100u, 0xbf810000u};
+        const auto mBdaInv = compile(bdaInv, bdaUserData);
+        require(mBdaInv.bdaReadCoherent.size() >= 2u && dedupBools(mBdaInv.bdaReadCoherent) == std::vector<bool>{true}, ("scalar cache coherence: s_dcache_discard(_x2) BDA reads=[" + joinStrings(mBdaInv.bdaReadDesc) + "]").c_str());
+    }
+
+    const std::array<std::uint32_t, 14> bdaWb{
+        0x7e200500u, 0x8f108210u, 0xf4010300u, 0x20000000u, 0xf4840000u, 0x00000000u, 0xf4000340u, 0x20000000u,
+        0xbf8cc07fu, 0x800c0d0cu, 0x7e02020cu, 0xdc708000u, 0x00020100u, 0xbf810000u};
+    const auto mBdaWb = compile(bdaWb, bdaUserData);
+    require(dedupBools(mBdaWb.bdaReadCoherent) == std::vector<bool>{true, false}, ("scalar cache coherence: s_dcache_wb BDA reads=[" + joinStrings(mBdaWb.bdaReadDesc) + "]").c_str());
+
+    const std::array<std::uint32_t, 14> bdaPlainDiscard{
+        0x7e200500u, 0x8f108210u, 0xf4a00000u, 0xfa000000u, 0xf4000300u, 0x20000000u, 0xf4000340u, 0x20000000u,
+        0xbf8cc07fu, 0x800c0d0cu, 0x7e02020cu, 0xdc708000u, 0x00020100u, 0xbf810000u};
+    const auto mBdaPlainDiscard = compile(bdaPlainDiscard, bdaUserData);
+    require(mBdaPlainDiscard.bdaReadCoherent.size() >= 2u && dedupBools(mBdaPlainDiscard.bdaReadCoherent) == std::vector<bool>{false}, ("scalar cache coherence: s_dcache_discard without coherent ops BDA reads=[" + joinStrings(mBdaPlainDiscard.bdaReadDesc) + "]").c_str());
+
+    IrProgram ir;
+    ir.Resources().stage = IrShaderStage::Compute;
+    ir.Metadata().invalidatesCaches = true;
+    auto& block = ir.CreateBlock();
+    ir.SetEntryBlock(block);
+    ir.BlockOrder().push_back(&block);
+    const auto emitIr = [&](IrOpcode opcode, IrType type, std::initializer_list<IrValue*> arguments, std::uint32_t memory = ~0u) -> IrValue& {
+        std::uint64_t bits = 0;
+        if (memory != ~0u) {
+            MemoryFlags flags{memory, 0u};
+            std::memcpy(&bits, &flags, sizeof(flags));
+        }
+        auto& value = ir.CreateValue(opcode, type, bits);
+        for (auto* argument : arguments) value.AddArgument(argument);
+        block.AppendInstruction(&value);
+        return value;
+    };
+    const auto irConst = [&](std::uint32_t immediate) -> IrValue& {
+        auto& value = ir.CreateValue(IrOpcode::Void, IrType::U32);
+        value.SetImmediateU32(immediate);
+        return value;
+    };
+    auto& res = emitIr(IrOpcode::GetUserData, IrType::U32x4, {&irConst(0u)});
+    auto& addrLo = emitIr(IrOpcode::GetUserData, IrType::U32, {&irConst(4u)});
+    auto& addrHi = emitIr(IrOpcode::GetUserData, IrType::U32, {&irConst(5u)});
+    MemoryInfo bufMem;
+    bufMem.kind = ResourceKind::ScalarBuffer;
+    bufMem.coherent = true;
+    bufMem.planningOnly = true;
+    const auto bufIdx = static_cast<std::uint32_t>(ir.Resources().memoryInfo.size());
+    ir.Resources().memoryInfo.push_back(bufMem);
+    emitIr(IrOpcode::ReadConstBuffer, IrType::U32, {&res, &irConst(0u)}, bufIdx);
+    MemoryInfo addrMem;
+    addrMem.kind = ResourceKind::ScalarAddress;
+    addrMem.coherent = true;
+    addrMem.planningOnly = true;
+    const auto addrIdx = static_cast<std::uint32_t>(ir.Resources().memoryInfo.size());
+    ir.Resources().memoryInfo.push_back(addrMem);
+    emitIr(IrOpcode::LoadAddressU32, IrType::U32, {&addrLo, &addrHi, &irConst(0u), &irConst(0u)}, addrIdx);
+    emitIr(IrOpcode::Return, IrType::Void, {});
+    const auto irReq = AnalyzeProgramRequirements(ir);
+    require(!irReq.coherentBuffers && !irReq.coherentAddresses && !irReq.coherentBufferAlias, "scalar cache coherence: planningOnly coherent memory polluted requirements");
+}
+
 void verifyUnnormalizedSamplers() {
     using namespace ShaderRecompiler;
     constexpr std::uint32_t Format8888UNorm = 56;
@@ -12969,15 +13290,45 @@ void verifyUnusedUnnormalizedSampler() {
     msaaArrayImage.numericClass = IrTextureNumericClass::Float;
     msaaArrayImage.dimension = RdnaImageDimension::Dim2DMsaaArray;
     msaaArrayImage.read = true;
-    ShaderInfo msaaArrayInfo;
-    msaaArrayInfo.images = {msaaArrayImage};
-    msaaArrayInfo.runtimeImageModes = {ResourceMaterializer::RuntimeImageModes(msaaArrayImage)};
-    BindingAllocationResult msaaArrayAllocation;
-    msaaArrayAllocation.layout.descriptors = {{DescriptorBindingForImage(msaaArrayImage), {0u}}};
     auto msaaArraySnapshot = snapshot;
     msaaArraySnapshot.images[0].dwords[3] = 0xf0020facu;
     msaaArraySnapshot.images[0].dwords[5] = 0x00000020u;
-    DescriptorBindingBuilder{}.Populate(msaaArrayAllocation, msaaArrayInfo, IrShaderStage::Compute, 0u, msaaArraySnapshot, {});
+    auto invalidArray = msaaArraySnapshot.images[0];
+    invalidArray.dwords[4] = (2u << 16u) | 1u;
+    const auto invalidRange = ResourceMaterializer::TryRuntimeImageMode(msaaArrayImage, invalidArray, ResourceMaterializer::RuntimeImageModes(msaaArrayImage));
+    require(!invalidRange.mode && invalidRange.reason == ImageTableAbi::PoisonReason::Dimension, "MSAA array accepted a base slice past its last slice");
+    for (auto flag : {&ImageResource::written, &ImageResource::atomic, &ImageResource::depthCompare}) {
+        auto excluded = msaaArrayImage;
+        excluded.*flag = true;
+        require(!ResourceMaterializer::DescriptorOnlyMsaaArray(excluded), "MSAA array write, atomic or depth comparison used the dimension-only path");
+    }
+    auto tableArray = msaaArrayImage;
+    tableArray.table = 0u;
+    require(!ResourceMaterializer::DescriptorOnlyMsaaArray(tableArray), "an image table used the direct MSAA array query path");
+    ShaderInfo queryInfo;
+    queryInfo.images = {msaaArrayImage};
+    queryInfo.runtimeImageModes = {ResourceMaterializer::RuntimeImageModes(msaaArrayImage)};
+    IrBindingLayout queryLayout{};
+    queryLayout.runtimeImageCount = 1u;
+    for (const auto type : {0u, 1u, 15u}) {
+        auto registered = msaaArraySnapshot;
+        registered.images[0].dwords[3] = (type << 28u) | 0x00020facu;
+        const auto plan = DescriptorBindingBuilder{}.Prepare(queryLayout, queryInfo, IrShaderStage::Pixel, registered, std::array<std::uint8_t, 8>{}, true);
+        require(plan.imageMetadata.size() == 1u && (plan.imageMetadata[0].metadata.flags & 1u) == (type <= 1u), "incorrect registration null flag for an MSAA array query");
+    }
+    const auto bindMsaaArray = [&](bool dimensionQueryOnly) {
+        auto image = msaaArrayImage;
+        image.dimensionQueryOnly = dimensionQueryOnly;
+        ShaderInfo arrayInfo;
+        arrayInfo.images = {image};
+        arrayInfo.runtimeImageModes = {ResourceMaterializer::RuntimeImageModes(image)};
+        BindingAllocationResult allocation;
+        allocation.layout.descriptors = {{DescriptorBindingForImage(image), {0u}}};
+        DescriptorBindingBuilder{}.Populate(allocation, arrayInfo, IrShaderStage::Compute, 0u, msaaArraySnapshot, {});
+        return allocation;
+    };
+    require(bindMsaaArray(true).bindings.empty(), "a dimension-only multisampled array query allocated an image binding");
+    const auto msaaArrayAllocation = bindMsaaArray(false);
     require(msaaArrayAllocation.bindings.size() == 1u && msaaArrayAllocation.bindings[0].imageShape == DescriptorImageShape::Image2DMultisampleArray, "multisampled array image resource did not receive Image2DMultisampleArray descriptor shape");
 }
 
@@ -16543,6 +16894,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--bindless") {
             verifyImageTableKeys();
             verifyImageTables();
+            verifyImageTableKeyWrittenAtRunTime();
             verifyImageTableBulkReads();
             verifyImageTableScratchReuse();
             verifyImageTableBulkKeyScan();
@@ -16670,6 +17022,8 @@ int main(int argc, char** argv) {
         verifyDescriptorWebTexelFold();
         verifyDescriptorWebDeepDwordChain();
         verifyDescriptorWebSelectOrder();
+        verifyDescriptorWebStateCap();
+        verifyDescriptorWebNestedSelectCap();
         verifyDescriptorWebLaneInvariantDword();
         verifyDescriptorWebLaneVariantRefusal();
         verifySignedMinimum();
@@ -16689,6 +17043,7 @@ int main(int argc, char** argv) {
         verifyTargetFeatureKey();
         verifyImageTableKeys();
         verifyImageTables();
+        verifyImageTableKeyWrittenAtRunTime();
         verifyImageTableKeyBounds();
         verifySpecializedModuleRelease();
         verifyLayerSpecializationRelease();
@@ -16737,6 +17092,7 @@ int main(int argc, char** argv) {
         verifyInt64AtomicCapabilities();
         verifySpecializedBufferAtomicBindings();
         verifyCoherentBufferAccesses();
+        verifyScalarCacheAndCoherence();
         verifyUnnormalizedSamplers();
         verifyUnusedUnnormalizedSampler();
         verifyNullVolumeUnnormalizedSampler();
