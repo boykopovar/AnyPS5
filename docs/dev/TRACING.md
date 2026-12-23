@@ -303,6 +303,36 @@ details. The Evidence and Raw JSON views show up to 250000 characters. Sanitizat
 path, token, identity and environment patterns. Free text and unknown fields may still contain
 personal data. Keep original logs and captures private.
 
+### Built-in investigation guide
+
+Run `python tools/diagnostics.py guide --compact` for an index of questions. Choose one topic
+to get its checks, or pass an existing input to select topics from recorded evidence.
+The guide works offline and never launches a game or executes the suggested steps.
+
+```sh
+python tools/diagnostics.py guide crash --json
+python tools/diagnostics.py guide missing-function --input docs/run-report-fixtures/stop-missing-function.json
+python tools/diagnostics.py guide --input docs/run-report-fixtures/killed-recovered.json --compact
+python tools/diagnostics.py guide --input docs/run-report-fixtures/stop-none.json --against docs/run-report-fixtures/stop-crash.json
+python tools/diagnostics.py guide performance --budget-ms 16.667 --compact
+```
+
+Read `suggested_topics` as investigation leads. A crash workflow can also cover an abort.
+For example, the missing-function report has a recorded stop and a missing call. Use
+`inspect_finding` for the highest-ranked finding or choose a step from
+`workflows["missing-function"].steps` to inspect recorded calls. Steps are argument arrays.
+Replace the whole `INPUT` or `AFTER` argument with a trusted local path and pass the array
+after `python tools/diagnostics.py` without a shell. Reuse results for identical steps.
+The guide does not include report messages in command arguments.
+
+With `--input`, the guide parses the artifact. Check `status` and `errors` first. Exit 7 carries
+partial evidence, as in the recovered example. `--top` limits finding references and errors
+to five each by default. Check `findings_omitted` and `errors_omitted` before treating a list
+as exhaustive. `--against` checks both inputs using the comparison rules below.
+`unavailable` lists absent sections and optional budget support. The guide only adds a frame
+budget to suggested commands when the installed digest supports it. Use `guide --full` for all
+workflows. The topic index and static workflows need no input files.
+
 ### Choose an investigation
 
 For automation, run `python tools/diagnostics.py capabilities --compact` once per checkout.
@@ -385,6 +415,35 @@ Inspect waits and GPU activity over the same interval before attributing a delay
 Use the same scene and machine for both captures. Check the recorded configuration and loss
 before interpreting deltas. For a speed claim, include the [required evidence](../../CONTRIBUTING.md)
 from `tools/trace_digest.py` on main and the change.
+
+### Compare report collections
+
+Use a dedicated directory of AnyPS5 run reports. Start with one fixture in PowerShell.
+
+```powershell
+$sample = 'docs/run-report-fixtures/stop-missing-function.json'
+$archive = Join-Path $env:TEMP ("diagnostics-" + [guid]::NewGuid() + ".json")
+$result = python tools/diagnostics.py aggregate $sample --full --output $archive | ConvertFrom-Json
+$result.groups | Format-Table
+python tools/diagnostics.py evidence $archive --group $result.groups[0].group
+python tools/diagnostics.py evidence $archive --finding $result.groups[0].sample
+```
+
+Replace the sample with a folder to scan JSON and gzipped JSON reports recursively.
+Use `--group-by function`, `library` or `finding` (includes stops) and `--rank-by titles`, `runs` or `calls`.
+Inspect errors, duplicate counts and missing title IDs. Identical copies count once.
+Conflicting reports for one run ID are excluded. A frequent call alone does not establish a cause.
+
+Save the full archive outside the input folder. It includes evidence and can contain private stop messages.
+Review it before sharing. Evidence reads the saved snapshot without reopening the reports.
+A finding ID can match several reports with the same filename. Check the run key and content hash.
+Use `--top` to increase the default ten matches. Source locations and debt links reflect the checkout
+where the archive was created. Check that revision before relying on a line number.
+
+Run `python tools/diagnostics.py history before.json middle.json after.json` with distinct runs of one title
+in time order. The transitions record first observations, persistent findings and findings seen again.
+A change in stage or content version, missing coverage or a partial report makes disappearances uncertain.
+Check the scene, build and settings before concluding a regression or fix.
 
 ### Input and output limits
 
