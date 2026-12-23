@@ -7,7 +7,7 @@ if(WIN32)
 endif()
 
 if(BUILD_TESTING)
-    add_test_executable(guest_http_dates_tests ${LIBS_INCLUDE_DIR}/tests/GuestHttpDates.cpp)
+    add_test_executable(guest_http_dates_tests ${LIBS_INCLUDE_DIR}/tests/GuestHttpDates.cpp ${LIBS_INCLUDE_DIR}/common/DnsOverride.cpp)
     target_include_directories(guest_http_dates_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_http_dates_tests PRIVATE libc)
     configure_windows_unwind(guest_http_dates_tests)
