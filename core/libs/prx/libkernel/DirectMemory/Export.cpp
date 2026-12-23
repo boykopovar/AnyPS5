@@ -201,7 +201,9 @@ void ApplyRangeName(uintptr_t address, VirtualQueryInfo* info) {
 
 void ReleaseClaimedDirectMemory(int64_t start, size_t len) {
  try {
-  UnmapDirectMemoryRange(start, len);
+  const auto views = UnmapDirectMemoryRange(start, len);
+  std::lock_guard lock(g_rangeNameLock);
+  for (const auto& [address, bytes] : views) EraseRangeNames(address, address + bytes);
  } catch (...) {
   DirectMemoryAbandonRelease(start, len);
   throw;
