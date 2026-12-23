@@ -64,8 +64,7 @@ int main() {
 
     std::array<std::uint8_t, 32> capBuffer{};
     capBuffer.fill(0x3C);
-    const int unopenedHandles[] = {-1, 0, 1, 2, 3, 42, 9999, 0x7FFFFFFF};
-    for (const int unopened : unopenedHandles) {
+    const auto requireUnopened = [&capBuffer](int unopened) {
         Require(sceVideoOutGetDeviceCapabilityInfo_(unopened, capBuffer.data(), 8) == INVALID_HANDLE);
         Require(sceVideoOutGetDeviceCapabilityInfo_(unopened, capBuffer.data(), 0) == INVALID_HANDLE);
         Require(sceVideoOutGetDeviceCapabilityInfo_(unopened, capBuffer.data(), 4) == INVALID_HANDLE);
@@ -75,10 +74,11 @@ int main() {
         for (const auto b : capBuffer) {
             Require(b == 0x3C);
         }
-    }
+    };
 
     int handle = 0;
     try {
+        for (const int unopened : {-1, 0, 1, 2, 3, 42, 9999, 0x7FFFFFFF}) requireUnopened(unopened);
         handle = sceVideoOutOpen(SYSTEM_USER, MAIN_BUS, 0, nullptr);
     } catch (const std::runtime_error& error) {
         if (std::getenv("ANYPS5_REQUIRE_DISPLAY") != nullptr) throw;
