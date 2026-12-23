@@ -25,6 +25,14 @@ struct AwaitedWait {
 };
 
 struct SkippedDispatchPrebuilds {
+    std::uint64_t items = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t overBudget = 0;
+    std::uint64_t itemLimit = 0;
+    std::uint64_t byteLimit = 0;
+};
+
+struct SkippedDispatchCaptures {
     std::uint64_t submitted = 0;
     std::uint64_t preparations = 0;
     std::uint64_t prebuilt = 0;
@@ -152,8 +160,9 @@ extern "C" void AgcDriverWaitForPipelineJournal_nid_postfix();
 extern "C" void AgcDriverPipelineBuildProgress_nid_no_patch(std::uint64_t* building, std::uint64_t* built, std::uint64_t* replayDone, std::uint64_t* replayTotal);
 extern "C" std::uint64_t AgcDriverDispatchesAdoptedAhead_nid_postfix();
 extern "C" void AgcDriverSkippedDispatchPrebuilds_nid_postfix(AgcDriver::SkippedDispatchPrebuilds* counts);
-extern "C" void AgcDriverSetSkippedPrebuildHook_nid_postfix(void (*hook)(std::uint32_t stage));
-extern "C" bool AgcDriverAwaitSkippedPrebuilds_nid_postfix(std::uint32_t milliseconds);
+extern "C" void AgcDriverSkippedDispatchCaptures_nid_postfix(AgcDriver::SkippedDispatchCaptures* counts);
+extern "C" void AgcDriverSetSkippedCaptureHook_nid_postfix(void (*hook)(std::uint32_t stage));
+extern "C" bool AgcDriverAwaitSkippedCaptures_nid_postfix(std::uint32_t milliseconds);
 extern "C" std::uint64_t AgcDriverDispatchesRejectedAhead_nid_postfix();
 extern "C" void AgcDriverWorkCounters_nid_postfix(AgcDriver::WorkCounters* counters);
 extern "C" void AgcDriverRequestBatchStamps_nid_postfix();

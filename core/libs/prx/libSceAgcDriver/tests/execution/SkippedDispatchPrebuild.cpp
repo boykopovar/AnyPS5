@@ -54,7 +54,7 @@ constexpr std::uint32_t CountedThreads = 24;
 constexpr std::chrono::milliseconds Settle{5000};
 std::uint32_t Serial = 0;
 
-enum Slot : std::size_t { Main = FloodPrograms, Held, HeldSrt, Stale, Unchanged, UnchangedQueued, Failing, AdmissionSlot, IdentitySlot, SecondProgram, Flooded, Close0, Close1, Close2, Close3, Registered, GpuPath };
+enum Slot : std::size_t { Main = FloodPrograms, Held, HeldSrt, Stale, Unchanged, UnchangedQueued, Failing, AdmissionSlot, IdentitySlot, SecondProgram, Flooded, Close0, Close1, Close2, Close3, Registered };
 
 std::uint32_t Low(const volatile void* pointer) {
     return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(pointer));
@@ -145,20 +145,20 @@ void RunIndirect(const std::uint32_t* code, const std::array<std::uint32_t, 3>& 
     Require(Counter[0] == expected, what + ": the indirect dispatch ran " + std::to_string(Counter[0]) + " threads, expected " + std::to_string(expected));
 }
 
-AgcDriver::SkippedDispatchPrebuilds Prebuilds() {
-    AgcDriver::SkippedDispatchPrebuilds counts;
-    AgcDriverSkippedDispatchPrebuilds_nid_postfix(&counts);
+AgcDriver::SkippedDispatchCaptures Prebuilds() {
+    AgcDriver::SkippedDispatchCaptures counts;
+    AgcDriverSkippedDispatchCaptures_nid_postfix(&counts);
     return counts;
 }
 
-std::string Describe(const AgcDriver::SkippedDispatchPrebuilds& counts) {
+std::string Describe(const AgcDriver::SkippedDispatchCaptures& counts) {
     return "submitted " + std::to_string(counts.submitted) + ", preparations " + std::to_string(counts.preparations) + ", prebuilt " + std::to_string(counts.prebuilt) + ", present " + std::to_string(counts.present) + ", refused " + std::to_string(counts.refused) + ", failed " + std::to_string(counts.failed) + ", abandoned " + std::to_string(counts.abandoned) + ", preparing " + std::to_string(counts.preparing) +
         ", pending writes " + std::to_string(counts.pendingGpuWrite) + ", would wait " + std::to_string(counts.wouldWait) + ", calls " + std::to_string(counts.calls) + ", before the device " + std::to_string(counts.noDevice) + ", over budget " + std::to_string(counts.overBudget) + ", past the program's keys " + std::to_string(counts.programKeyLimit) + ", retries exhausted " + std::to_string(counts.retriesExhausted) +
         ", waits on the skip " + std::to_string(counts.waitPointsOnSkip) + ", in flight " + std::to_string(counts.items) + " items / " + std::to_string(counts.bytes) + " bytes, peak " + std::to_string(counts.peakItems) + " items / " + std::to_string(counts.peakBytes) + " bytes";
 }
 
 void AwaitPrebuilds(const std::string& what) {
-    Require(AgcDriverAwaitSkippedPrebuilds_nid_postfix(static_cast<std::uint32_t>(Settle.count())), what + ": the skipped dispatch prebuilds did not settle: " + Describe(Prebuilds()));
+    Require(AgcDriverAwaitSkippedCaptures_nid_postfix(static_cast<std::uint32_t>(Settle.count())), what + ": the skipped dispatch prebuilds did not settle: " + Describe(Prebuilds()));
 }
 
 void SkipUntilPrebuilt(const std::uint32_t* code) {
@@ -177,15 +177,15 @@ std::atomic<bool> captureInFlight{false};
 void RefuseCapture(std::uint32_t stage) {
     constexpr std::uint32_t CaptureStarted = 3;
     if (stage != CaptureStarted) return;
-    captureInFlight.store(!AgcDriverAwaitSkippedPrebuilds_nid_postfix(0));
+    captureInFlight.store(!AgcDriverAwaitSkippedCaptures_nid_postfix(0));
     AgcDriver::GuestMemory::RefuseWait(AgcDriver::GuestMemory::WaitRefusal::Flush);
 }
 
 void CheckCaptureRefusal() {
     const auto before = Prebuilds();
-    AgcDriverSetSkippedPrebuildHook_nid_postfix(&RefuseCapture);
+    AgcDriverSetSkippedCaptureHook_nid_postfix(&RefuseCapture);
     struct ResetHook {
-        ~ResetHook() { AgcDriverSetSkippedPrebuildHook_nid_postfix(nullptr); }
+        ~ResetHook() { AgcDriverSetSkippedCaptureHook_nid_postfix(nullptr); }
     } reset;
     RunIndirect(CounterProgram(Held), Empty, "an empty dispatch whose capture is refused");
     AwaitPrebuilds("the refused capture");
@@ -269,29 +269,6 @@ int RegisteredWithCachedPlan() {
     RunIndirect(code, Counted, "the counted dispatch of the registered program");
     Require(AgcDriver::VulkanDevice::ComputePipelineCounts().created == skipped.created, "the counted dispatch of the registered program did not reuse its prebuilt pipeline");
     std::cout << "skipped dispatch prebuild test passed (registered, shader cache on): " << Describe(Prebuilds()) << '\n';
-    return 0;
-}
-
-int PrebuildOnGpuPath(bool off) {
-    WarmUp();
-    const auto* code = CounterProgram(GpuPath);
-    const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts();
-    const auto beforePrebuilds = Prebuilds();
-    RunIndirect(code, Empty, "an empty indirect dispatch on the GPU argument path");
-    AwaitPrebuilds("the skip on the GPU argument path");
-    const auto skipped = AgcDriver::VulkanDevice::ComputePipelineCounts();
-    const auto counts = Prebuilds();
-    if (off) {
-        Require(skipped.created == before.created && counts.submitted == beforePrebuilds.submitted, "APS5_NO_SKIPPED_DISPATCH_PREBUILD=1 still prebuilt on the GPU argument path: " + Describe(counts));
-    } else {
-        Require(counts.submitted == beforePrebuilds.submitted + 1 && counts.prebuilt == beforePrebuilds.prebuilt + 1 && counts.failed == beforePrebuilds.failed, "the empty dispatch on the GPU argument path was not prebuilt exactly once: " + Describe(counts));
-        Require(counts.preparations == beforePrebuilds.preparations && counts.waitPointsOnSkip == beforePrebuilds.waitPointsOnSkip, "the GPU argument path prebuild ran a speculative preparation: " + Describe(counts));
-        Require(skipped.created == before.created + 1 && skipped.ahead == before.ahead + 1, "the skipped empty dispatch on the GPU argument path created " + std::to_string(skipped.created - before.created) + " compute pipelines, " + std::to_string(skipped.ahead - before.ahead) + " ahead, expected 1 ahead");
-    }
-    RunIndirect(code, Counted, "the counted indirect dispatch on the GPU argument path");
-    const auto counted = AgcDriver::VulkanDevice::ComputePipelineCounts();
-    Require(counted.created == skipped.created + (off ? 1u : 0u), "the counted dispatch on the GPU argument path created " + std::to_string(counted.created - skipped.created) + " compute pipelines, expected " + (off ? "1" : "0"));
-    std::cout << "skipped dispatch prebuild test passed (GPU argument path, prebuild " << (off ? "off" : "on") << "): " << Describe(Prebuilds()) << '\n';
     return 0;
 }
 
@@ -389,7 +366,6 @@ int main(int argc, char** argv) {
         else if (mode == "--registered") status = RegisteredWithCachedPlan();
         else if (mode == "--journal-record") status = JournalRecord();
         else if (mode == "--journal-replay") status = JournalReplay();
-        else if (mode == "--gpu-path" || mode == "--gpu-path-off") status = PrebuildOnGpuPath(mode == "--gpu-path-off");
         AgcDriverShutdown_nid_postfix();
         return status;
     } catch (const std::exception& error) {

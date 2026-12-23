@@ -354,6 +354,7 @@ void SubmitUrgentLibraryPrebuild(std::function<void()> task);
 bool LibraryPrebuildsWaiting();
 void PrioritizeLibraryPrebuilds(std::span<const std::uint64_t> programs);
 void SubmitComputePrebuild(std::function<void()> task);
+bool SubmitIdleComputePrebuild(std::function<void()> task);
 bool TrySubmitComputePrebuild(std::function<void()> task);
 bool SkippedDispatchPrebuildEnabled();
 void StartSkippedDispatchPrebuilds();
