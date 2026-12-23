@@ -687,7 +687,7 @@ void TestCommandBufferConstructorGuestPointers() {
     seed.recording = Apr::HostEncoded;
     auto* const readOnly = reinterpret_cast<Apr::CommandBufferObject*>(pages);
     auto* const noAccess = reinterpret_cast<Apr::CommandBufferObject*>(pages + pageSize);
-    auto* const spanning = reinterpret_cast<Apr::CommandBufferObject*>(pages + pageSize * 3 - sizeof(Apr::CommandBufferObject) / 2);
+    auto* const spanning = reinterpret_cast<Apr::CommandBufferObject*>(pages + pageSize * 3 - 16);
     auto* const straddling = spanning;
     std::memcpy(readOnly, &seed, sizeof(seed));
     std::memcpy(noAccess, &seed, sizeof(seed));
@@ -720,7 +720,7 @@ void TestCommandBufferConstructorGuestPointers() {
     Require(faults([&] { sceAmprAprCommandBufferConstructor(straddling, &gatherState, &scatterState); }));
     Require(faults([&] { sceAmprAmmCommandBufferConstructor(straddling); }));
     Require(std::memcmp(readOnly, &seed, sizeof(seed)) == 0);
-    Require(std::memcmp(straddling, &seed, sizeof(seed) / 2) == 0);
+    Require(std::memcmp(straddling, &seed, 16) == 0);
     Require(gatherState == 0x3333 && scatterState == 0x4444);
 #ifdef _WIN32
     VirtualFree(pages, 0, MEM_RELEASE);
