@@ -16610,27 +16610,34 @@ void verifyTableKeep() {
     }
 
     fill();
+    std::vector<std::size_t> charges;
     {
         AgcDriver::ShaderMemory memory({}, pendingSpan, nullptr, nullptr, pendingSpan);
         const auto empty = memory.Bytes();
-        std::size_t reserved = 0;
         memory.LimitPages([&](std::size_t bytes) {
-            reserved += bytes;
+            charges.push_back(bytes);
             return true;
         });
         require(holds(memory.Capture(request), oldT), "page limit: a capture within its limit did not read the table");
-        require(reserved != 0u && memory.Bytes() >= empty + reserved, "page limit: a capture did not reserve the pages it holds");
+        const auto held = memory.Bytes() - empty;
+        require(charges.size() == 1u, ("page limit: a capture of a table on one page reserved " + std::to_string(charges.size()) + " times").c_str());
+        require(held == charges.front() + sizeof(std::pair<std::uint64_t, void*>), ("page limit: a capture reserved " + std::to_string(charges.front()) + " bytes for a page and its list entry of " + std::to_string(held) + " bytes").c_str());
     }
     {
         AgcDriver::ShaderMemory memory({}, pendingSpan, nullptr, nullptr, pendingSpan);
         const auto empty = memory.Bytes();
-        memory.LimitPages([](std::size_t) { return false; });
+        std::vector<std::size_t> refused;
+        memory.LimitPages([&](std::size_t bytes) {
+            refused.push_back(bytes);
+            return false;
+        });
         const AgcDriver::GuestMemory::RefuseWaits refuse;
         try {
             static_cast<void>(memory.Capture(request));
         } catch (const std::exception&) {
         }
         require(refuse.Refused() == AgcDriver::GuestMemory::WaitRefusal::Budget, "page limit: a capture past its limit was not refused");
+        require(!refused.empty() && std::ranges::all_of(refused, [&](std::size_t bytes) { return bytes == charges.front(); }), "page limit: a refused capture asked for another size than a page");
         require(memory.Bytes() == empty, "page limit: a refused page was allocated");
     }
 
