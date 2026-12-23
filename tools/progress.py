@@ -7,6 +7,7 @@ import heapq
 import json
 import os
 import re
+import stat
 import sys
 import xml.etree.ElementTree as ET
 import textwrap
@@ -1898,11 +1899,29 @@ def main(argv=None):
                 parser.error(f"{args.open_pr_estimate}: {error}")
         if args.output:
             try:
-                blocked_output = (args.output.is_symlink() or args.output.exists()) and not args.output.is_dir()
+                output_info = args.output.lstat()
+            except FileNotFoundError:
+                output_info = None
             except OSError as error:
                 parser.error(f"{args.output}: {error.strerror or error}")
-            if blocked_output:
-                parser.error(f"{args.output}: report output must be a directory")
+            if output_info is None:
+                try:
+                    ancestor = args.output.parent
+                    while not ancestor.exists() and ancestor != ancestor.parent:
+                        ancestor = ancestor.parent
+                    ancestor_directory = ancestor.is_dir()
+                except OSError as error:
+                    parser.error(f"{args.output}: {error.strerror or error}")
+                if not ancestor_directory:
+                    parser.error(f"{args.output}: {ancestor} is not a directory")
+            else:
+                if stat.S_ISLNK(output_info.st_mode):
+                    try:
+                        output_info = args.output.stat()
+                    except OSError as error:
+                        parser.error(f"{args.output}: {error.strerror or error}")
+                if not stat.S_ISDIR(output_info.st_mode):
+                    parser.error(f"{args.output}: report output must be a directory")
         try:
             libraries, shaders = collect_libraries(), collect_shaders()
         except FileNotFoundError as error:

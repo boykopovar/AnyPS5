@@ -1059,17 +1059,33 @@ class ProgressTests(unittest.TestCase):
             self.assertEqual(blocked.read_text(encoding="utf-8"), "a file, not a directory")
 
     def test_output_stat_error_is_a_usage_error(self):
-        libraries, shaders = self.library_snapshot()
         with tempfile.TemporaryDirectory() as directory:
             blocked = Path(directory) / "blocked output"
             stderr = io.StringIO()
-            with patch.object(Path, "is_symlink", side_effect=OSError(36, "File name too long")), \
+            with patch.object(Path, "lstat", side_effect=OSError(36, "File name too long")), \
                     patch("sys.stderr", stderr), self.assertRaises(SystemExit) as raised:
                 progress.main([str(blocked)])
             self.assertEqual(raised.exception.code, 2)
             self.assertIn(str(blocked), stderr.getvalue())
             self.assertIn("File name too long", stderr.getvalue())
             self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_output_below_a_file_is_rejected_before_collection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory) / "parent"
+            parent.write_text("a file, not a directory", encoding="utf-8")
+            blocked = parent / "child"
+            stderr = io.StringIO()
+            with patch.object(progress, "collect_libraries", side_effect=AssertionError("libraries collected")) as load_libraries, \
+                    patch.object(progress, "collect_shaders", side_effect=AssertionError("shaders collected")) as load_shaders, \
+                    patch("sys.stderr", stderr), self.assertRaises(SystemExit) as raised:
+                progress.main([str(blocked)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(str(blocked), stderr.getvalue())
+            self.assertIn(str(parent), stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+            self.assertFalse(load_libraries.called)
+            self.assertFalse(load_shaders.called)
 
     def test_non_file_site_destination_preserves_existing_reports(self):
         with tempfile.TemporaryDirectory() as directory:
