@@ -1,3 +1,4 @@
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestFreeType.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
@@ -14,6 +15,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 #ifdef _WIN32
@@ -57,8 +59,17 @@ static void TestAtan2() {
                     {-0x10000, -0x10000, -135 << 16},
                     {0, 0, 0},
                     {0x7fffffff, 0x7fffffff, 45 << 16},
-                    {-0x7fffffff - 1, 0, 180 << 16}};
+                    {-0x7fffffff - 1, 0, 180 << 16},
+                    {0x80000000, 0, 0},
+                    {0, 0x7fffffffffffffff, 90 << 16}};
     for (const auto& value : measured) Require(FT_Atan2_nid_postfix(value.x, value.y) == value.angle);
+    constexpr std::int64_t wideX = -0x100000000LL;
+    constexpr std::int64_t wideY = 0x100000000LL;
+    if (wideX < std::numeric_limits<FT_Fixed>::min() || wideX > std::numeric_limits<FT_Fixed>::max()
+        || wideY < std::numeric_limits<FT_Fixed>::min() || wideY > std::numeric_limits<FT_Fixed>::max()) {
+        Require(FT_Atan2_nid_postfix(wideX, wideY) == (135 << 16));
+        Require(FT_Atan2_nid_postfix(wideY, wideX) == -(45 << 16));
+    }
 }
 
 static void TestLength() {
@@ -88,27 +99,48 @@ static void TestRotate() {
     FT_Vector_Rotate_nid_postfix(nullptr, 90 << 16);
 }
 
+static std::uintptr_t g_expectedHostWriteAddress = 0;
+static std::size_t g_expectedHostWriteSize = 0;
+static std::size_t g_expectedHostWriteHits = 0;
+
+static void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
 static void TestPolarize() {
+    auto lengthPtr = std::make_unique<std::int64_t>(3);
+    auto anglePtr = std::make_unique<std::int64_t>(5);
     for (const std::int64_t x : {0, 1, -1, 64, -64, 0x10000, -0x10000, 12345, -54321, 0x7fffffff, -0x7fffffff}) {
         for (const std::int64_t y : {0, 1, -1, 64, -64, 0x10000, -0x10000, 12345, -54321, 0x7fffffff, -0x7fffffff}) {
             const GuestVector guest{x, y};
             FT_Vector native{static_cast<FT_Pos>(x), static_cast<FT_Pos>(y)};
-            std::int64_t length = 3;
-            std::int64_t angle = 5;
+            *lengthPtr = 3;
+            *anglePtr = 5;
             FT_Fixed nativeLength = 3;
             FT_Angle nativeAngle = 5;
-            FT_Vector_Polarize_nid_postfix(&guest, &length, &angle);
+            FT_Vector_Polarize_nid_postfix(&guest, lengthPtr.get(), anglePtr.get());
             FT_Vector_Polarize(&native, &nativeLength, &nativeAngle);
-            Require(length == nativeLength && angle == nativeAngle);
+            Require(*lengthPtr == nativeLength && *anglePtr == nativeAngle);
         }
     }
-    std::int64_t length = 3;
-    std::int64_t angle = 5;
+    *lengthPtr = 3;
+    *anglePtr = 5;
     const GuestVector vector{64, 64};
-    FT_Vector_Polarize_nid_postfix(nullptr, &length, &angle);
-    FT_Vector_Polarize_nid_postfix(&vector, nullptr, &angle);
-    FT_Vector_Polarize_nid_postfix(&vector, &length, nullptr);
-    Require(length == 3 && angle == 5);
+    FT_Vector_Polarize_nid_postfix(nullptr, lengthPtr.get(), anglePtr.get());
+    FT_Vector_Polarize_nid_postfix(&vector, nullptr, anglePtr.get());
+    FT_Vector_Polarize_nid_postfix(&vector, lengthPtr.get(), nullptr);
+    Require(*lengthPtr == 3 && *anglePtr == 5);
 }
 
 static void TestFromPolar() {
@@ -207,10 +239,19 @@ static void TestGuestPointers() {
     RequireThrows(FT_Vector_From_Polar_nid_postfix(readOnlyVector, 64, 0));
     Require(std::memcmp(readOnlyVector, &input, sizeof(input)) == 0);
 
-    std::int64_t length = 3;
-    std::int64_t angle = 5;
+    auto lengthPtr = std::make_unique<std::int64_t>(3);
+    auto anglePtr = std::make_unique<std::int64_t>(5);
+    auto& length = *lengthPtr;
+    auto& angle = *anglePtr;
     RequireThrows(FT_Vector_Polarize_nid_postfix(unmappedVector, &length, &angle));
-    RequireThrows(FT_Vector_Polarize_nid_postfix(readOnlyVector, readOnlyValue, &angle));
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnlyValue);
+        g_expectedHostWriteSize = sizeof(std::int64_t);
+        g_expectedHostWriteHits = 0;
+        RequireThrows(FT_Vector_Polarize_nid_postfix(readOnlyVector, readOnlyValue, &angle));
+        Require(g_expectedHostWriteHits == 1);
+    }
     RequireThrows(FT_Vector_Polarize_nid_postfix(readOnlyVector, &length, unmappedValue));
     Require(length == 3 && angle == 5 && *readOnlyValue == marker);
     FT_Vector_Polarize_nid_postfix(readOnlyZero, readOnlyValue, unmappedValue);

@@ -1,0 +1,5 @@
+# libSceNgs2.native
+
+## change [NGS2 port volume]
+
+- [NGS2 port volume](../../../core/libs/prx/libSceNgs2.native/src/Voice.cpp) (libSceNgs2.native) - gaps: our PS4 library renders +-1e-40 volumes as volume x input (nonzero subnormal), the PS4 11.00 module renders 0; command 6 is not in the PS4 module, so its use of the param 0x2 range is a host-only choice. A port past the count throws for param 0x2 and in GetPortInfo; RunCommands returns 0x804A8357 for a port volume or port matrix command past the count and applies none of the batch. PS5 firmware 3.20 and 4.03 libSceNgs2.native on a PC, not a console: param 0x2 on a sampler, submixer, reverb, custom submixer or custom sampler voice (also from a submixer user-fx handler mid-render) clamps to [0, 32], NaN and -0 kept, rc 0; command 6 reads its low 32 bits as a float, ignoring numValues and flags; a batch naming port 8 or more on an 8-port rack returns 0x804A8357 and applies none. PS4 11.00 libSceNgs2.sprx on a PC, param 0x2 runs: [-4, 4], a negative volume inverts the signal.

@@ -46,7 +46,7 @@ struct String {
         if (allocation == 0) {
             Require(text.size() <= 22);
             bytes[0] = static_cast<unsigned char>(text.size() << 1);
-            std::memcpy(bytes.data() + 1, text.data(), text.size());
+            std::copy(text.begin(), text.end(), bytes.begin() + 1);
             return;
         }
         Require(text.size() < allocation);
