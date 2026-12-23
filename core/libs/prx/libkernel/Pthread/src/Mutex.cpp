@@ -30,7 +30,6 @@ constexpr int sceNotPermitted = static_cast<int>(0x80020001u);
 constexpr int sceDeadlock = static_cast<int>(0x8002000bu);
 constexpr int sceBusy = static_cast<int>(0x80020010u);
 constexpr int sceTimedOut = static_cast<int>(0x8002003cu);
-constexpr std::int32_t posixFailure = -1;
 constexpr int posixAgain = 35;
 constexpr int posixInvalid = 22;
 constexpr std::size_t MaxObjectNameBytes = 32;
@@ -206,7 +205,7 @@ int APS5_VABI scePthreadMutexattrSetkind(PthreadMutexattr* attr, int kind) {
 }
 
 int APS5_VABI scePthreadMutexattrGetkind(PthreadMutexattr attr) {
-    return sceKernelError(attr ? static_cast<std::int32_t>(attr->type) : posixFailure);
+    return sceKernelError(pthread_mutexattr_getkind_np_nid_postfix(attr));
 }
 
 int APS5_VABI scePthreadMutexattrSettype(PthreadMutexattr* attr, int type) {
@@ -225,7 +224,7 @@ int APS5_VABI scePthreadMutexattrSettype(PthreadMutexattr* attr, int type) {
 
 int APS5_VABI scePthreadMutexInit(PthreadMutex* mutex, const PthreadMutexattr* attr, const char*) {
     if (!mutex)
-        throw std::invalid_argument("Mutex pointer is null");
+        GuestFault_nid_no_patch(__func__);
     PthreadMutexattr handle = nullptr;
     if (attr && !GuestCopyIn_nid_no_patch(&handle, attr, sizeof(handle)))
         return SCE_KERNEL_ERROR_EFAULT;

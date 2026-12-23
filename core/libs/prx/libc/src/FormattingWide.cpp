@@ -594,7 +594,7 @@ int APS5_VABI wprintf_s_nid_postfix(const char16_t* format, ...) {
 }
 
 int APS5_VABI fputwc_nid_postfix(char16_t value, FileStream* stream) {
-    if (stream == nullptr) { errno = 22; return -1; }
+    if (stream == nullptr) GuestFault_nid_no_patch(__func__);
     const FileStreamOperation_nid_no_patch operation(stream);
     if (!operation.Open()) { errno = 9; return -1; }
     stream->Orientation(1);
@@ -618,7 +618,8 @@ int APS5_VABI fputwc_nid_postfix(char16_t value, FileStream* stream) {
 
 int APS5_VABI fputws_nid_postfix(const char16_t* str, FileStream* stream) {
     std::u16string text;
-    if (stream == nullptr || !CopyGuestWideString(str, text)) { errno = 22; return -1; }
+    if (stream == nullptr) GuestFault_nid_no_patch(__func__);
+    if (!CopyGuestWideString(str, text)) { errno = 22; return -1; }
     const FileStreamOperation_nid_no_patch operation(stream);
     if (!operation.Open()) { errno = 9; return -1; }
     stream->Orientation(1);
@@ -650,11 +651,12 @@ int APS5_VABI putwchar_nid_postfix(char16_t value) {
 
 char16_t* APS5_VABI fgetws_nid_postfix(char16_t* buffer, int size, FileStream* stream) {
     if (size < 2) return nullptr;
+    if (stream == nullptr) GuestFault_nid_no_patch(__func__);
     const FileStreamOperation_nid_no_patch operation(stream);
-    if (stream && !operation.Valid()) { errno = 9; return nullptr; }
-    if (stream != nullptr) stream->Orientation(1);
-    if (buffer == nullptr || stream == nullptr) {
-        if (stream != nullptr) stream->SetError();
+    if (!operation.Valid()) { errno = 9; return nullptr; }
+    stream->Orientation(1);
+    if (buffer == nullptr) {
+        stream->SetError();
         errno = 22;
         return nullptr;
     }
