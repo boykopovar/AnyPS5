@@ -2168,10 +2168,19 @@ public:
     void Rearm() {
         if (_openedTraps.load(std::memory_order_acquire) == 0) return;
         const std::lock_guard lock(_lock);
-        for (auto& trap : _traps) {
-            if (!trap.opened || trap.owner != 0) continue;
-            if (closeOpened(trap)) clearOpened(trap);
-            else _dropped.fetch_add(1, std::memory_order_release);
+        for (auto it = _traps.begin(); it != _traps.end();) {
+            if (!it->opened || it->owner != 0) {
+                ++it;
+            } else if (closeOpened(*it)) {
+                clearOpened(*it);
+                ++it;
+            } else {
+                auto released = std::move(*it);
+                it = _traps.erase(it);
+                clearOpened(released);
+                _dropped.fetch_add(1, std::memory_order_release);
+                restore(released);
+            }
         }
     }
 

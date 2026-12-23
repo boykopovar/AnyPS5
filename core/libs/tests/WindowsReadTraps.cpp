@@ -314,6 +314,24 @@ void CheckRearm() {
     Require(resolved.load() == 1, "the trap was not resolved exactly once");
     GuestWriteWatchRearmReadTraps_nid_postfix();
     Require(Protection(region.base) == PAGE_READWRITE && Protection(region.base + 4 * Page) == PAGE_READWRITE, "closing the traps again closed a resolved trap");
+
+    Region failing(Block);
+    Require(GuestWriteWatchTrapReads_nid_postfix(failing.Address(), 2 * Page), "a read-write range was not trapped");
+    std::thread opener([&] {
+        bypassing = true;
+        static_cast<void>(static_cast<volatile std::uint8_t*>(failing.base)[3]);
+    });
+    opener.join();
+    Require(VirtualFree(failing.base, Page, MEM_DECOMMIT) != 0, "cannot decommit the opened page");
+    const auto generation = GuestWriteWatchReadTrapGeneration_nid_postfix();
+    GuestWriteWatchRearmReadTraps_nid_postfix();
+    const bool bumped = GuestWriteWatchReadTrapGeneration_nid_postfix() != generation;
+    const DWORD other = Protection(failing.base + Page);
+    const bool held = GuestWriteWatchTrapReads_nid_postfix(failing.Address(), 2 * Page);
+    Require(VirtualAlloc(failing.base, Page, MEM_COMMIT, PAGE_READWRITE) != nullptr, "cannot commit the page again");
+    Require(bumped, "a failed close kept the generation");
+    Require(other == PAGE_READWRITE, "a trap that could not be closed again kept its other page closed");
+    Require(!held, "a trap that could not be closed again was still held");
 }
 
 std::vector<std::uintptr_t> Written(const Region& region, std::size_t pages) {
