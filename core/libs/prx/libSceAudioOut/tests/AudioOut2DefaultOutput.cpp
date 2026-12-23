@@ -226,7 +226,11 @@ extern "C" void SDLCALL SDL_ClearQueuedAudio(SDL_AudioDeviceID) {}
 
 int main() {
     try {
+#ifdef _WIN32
         SetRequestedOutput("");
+#else
+        unsetenv("ANYPS5_AUDIO_DEVICE");
+#endif
         Require(sceAudioOut2Initialize() == 0, "AudioOut2 did not initialize");
         CheckOutputThatAppearsLater();
         AudioOut2ContextParam params{};
