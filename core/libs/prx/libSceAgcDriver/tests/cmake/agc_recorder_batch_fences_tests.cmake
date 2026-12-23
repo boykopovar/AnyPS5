@@ -30,7 +30,7 @@ if(BUILD_TESTING)
                 PASS_REGULAR_EXPRESSION "\\[lock\\] ASSERT: .*${recorder_lock_violation_${violation}}"
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endforeach()
-        if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+        if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
             add_test(NAME agc_recorder_lock_order_unchecked COMMAND agc_recorder_batch_fences_tests --lock-violation order)
             set_tests_properties(agc_recorder_lock_order_unchecked PROPERTIES TIMEOUT 30
                 PASS_REGULAR_EXPRESSION "lock violation order went unnoticed" FAIL_REGULAR_EXPRESSION "ASSERT"

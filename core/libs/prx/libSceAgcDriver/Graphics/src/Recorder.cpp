@@ -5155,6 +5155,25 @@ bool Recorder::batchOwesCpuWork(const Batch& batch) const {
         || batch.indirectFault != nullptr || FlipReadCheck();
 }
 
+std::uint64_t Recorder::ledgerNextSerial() {
+    std::lock_guard ledger(GuestMemory::RecorderMutex());
+    GuestMemory::AssertRecorderLedgerWritable("Recorder::ledgerNextSerial");
+    return ++submissions;
+}
+
+void Recorder::ledgerPush(std::unique_ptr<Batch> batch) {
+    batch->owesCpuWork = batchOwesCpuWork(*batch);
+    std::lock_guard ledger(GuestMemory::RecorderMutex());
+    GuestMemory::AssertRecorderLedgerWritable("Recorder::ledgerPush");
+    inFlight.push_back(std::move(batch));
+}
+
+void Recorder::ledgerFinished(const Batch* batch) {
+    std::lock_guard ledger(GuestMemory::RecorderMutex());
+    GuestMemory::AssertRecorderLedgerWritable("Recorder::ledgerFinished");
+    finishing.erase(std::remove(finishing.begin(), finishing.end(), batch), finishing.end());
+}
+
 std::unique_ptr<Recorder::Batch> Recorder::takeOldest() {
     std::lock_guard ledger(GuestMemory::RecorderMutex());
     GuestMemory::AssertRecorderLedgerWritable("Recorder::takeOldest");
@@ -5179,16 +5198,15 @@ bool Recorder::OwesCpuWork(std::uint64_t serial) const {
     return std::any_of(finishing.begin(), finishing.end(), [&](const Batch* batch) { return batch->serial <= serial && batch->owesCpuWork; });
 }
 
-bool Recorder::SettleSubmitted(std::uint64_t serial) {
+bool Recorder::SettleSubmitted(std::uint64_t serial, const void* site) {
     if (!UnlockedSettleEnabled() || timeline == VK_NULL_HANDLE || activeRecorderId.load(std::memory_order_acquire) != id || OwesCpuWork(serial)) return false;
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Wait);
     std::unique_lock gpu(GuestMemory::GpuMutex(), std::try_to_lock);
-    if (gpu.owns_lock()) FinishUpTo(serial);
+    if (gpu.owns_lock()) {
+        AnnounceSyncSite(site);
+        FinishUpTo(serial);
+    }
     return true;
-}
-
-bool Recorder::SnapshotExcludesWrite(std::uint64_t address, std::size_t bytes) const {
-    return UnlockedSettleEnabled() && HookSnapshotEnabled() && activeRecorderId.load(std::memory_order_acquire) == id && !SnapshotWriteOverlaps(address, bytes);
 }
 
 void Recorder::markCpuWork(Batch& batch) {
@@ -6133,11 +6151,7 @@ void Recorder::Submit() {
     batch->submitted = true;
     if (batch->graphicsWrites == Batch::GraphicsWrites::Pending) graphicsWritesPending = true;
     else if (batch->graphicsWrites == Batch::GraphicsWrites::Cleared) graphicsWritesPending = false;
-    {
-        std::lock_guard ledger(GuestMemory::RecorderMutex());
-        GuestMemory::AssertRecorderLedgerWritable("Recorder::Submit");
-        batch->serial = ++submissions;
-    }
+    batch->serial = ledgerNextSerial();
     faultBatchProgress.NoteSubmitted(batch->serial);
     AgcDriver::PerformanceTrace::Submitted();
     if (hold != VK_NULL_HANDLE) heldSerial = batch->serial;
@@ -6169,12 +6183,7 @@ void Recorder::Submit() {
         progressWatcher->Submitted(batch->serial);
     }
     batch->cpuWork = std::move(cpuWork);
-    batch->owesCpuWork = batchOwesCpuWork(*batch);
-    {
-        std::lock_guard ledger(GuestMemory::RecorderMutex());
-        GuestMemory::AssertRecorderLedgerWritable("Recorder::Submit");
-        inFlight.push_back(std::move(batch));
-    }
+    ledgerPush(std::move(batch));
     inFlightKeptBytes += inFlight.back()->keptBytes;
     publishSubmitted(*inFlight.back());
     if (activeRecorder == this) pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
@@ -6763,12 +6772,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
         Recorder& recorder;
         const Batch* batch;
         ~Finishing() {
-            {
-                std::lock_guard ledger(GuestMemory::RecorderMutex());
-                GuestMemory::AssertRecorderLedgerWritable("Recorder::finish");
-                auto& list = recorder.finishing;
-                list.erase(std::remove(list.begin(), list.end(), batch), list.end());
-            }
+            recorder.ledgerFinished(batch);
             // The batch's completion labels have landed, or never will (fence failure below).
             if (batch->completionLabelCount != 0) SubtractCount(completionLabels, batch->completionLabelCount);
             if (batch->completionStoreCount != 0) SubtractCount(completionStores, batch->completionStoreCount);

@@ -115,6 +115,7 @@ bool Report(AgcDriver::VulkanDevice& device, std::uint32_t* block, const std::ar
     RequireOutput(0xdeadbeefu, "with two reported dispatches in one batch");
     Run(device, block, over, false);
     device.SubmitRecorded(false);
+    Require(Recorder::Active()->OwesCpuWork(Recorder::Active()->Submissions()), "indirect dispatch limit: a submitted batch with a fault site to read owes no CPU work");
     bool completed = false;
     Recorder::Active()->OnComplete([&completed] { completed = true; });
     Run(device, block, {1u, 1u, 1u}, true, 1);
@@ -155,6 +156,12 @@ int main(int argc, char** argv) {
                 RequireOutput(0xdeadbeefu, "with " + Text(*over) + " groups");
                 Require(Recorder::TakeIndirectFault().empty(), "indirect dispatch limit: " + Text(*over) + " groups were reported without APS5_CHECK_GPU_INDIRECT");
                 Require(Run(*device, block, {1u, 1u, 1u}) == 0, "indirect dispatch limit: valid counts left the GPU path");
+                if (device->CanWaitUnlocked()) {
+                    Require(Run(*device, block, {1u, 1u, 1u}, false) == 0, "indirect dispatch limit: valid counts left the GPU path");
+                    device->SubmitRecorded(false);
+                    Require(!Recorder::Active()->OwesCpuWork(Recorder::Active()->Submissions()), "indirect dispatch limit: a submitted batch without a fault site owes CPU work");
+                    device->WaitIdle();
+                }
                 RequireOutput(7u, "with one group");
             }
         } catch (const std::exception& error) {

@@ -1632,6 +1632,20 @@ void FlipWaitOnAValidationTakesTheMutex(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
+void SampledBatchesOwe(Mode mode) {
+    Begin(mode);
+    auto recorder = MakeActive(mode);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder->CountSamples();
+        Batch(*recorder, 4);
+        Expect(mode, recorder->OwesCpuWork(1), "a batch whose sample counts the CPU reads owes no CPU work");
+    }
+    CompleteAll();
+    Retire(recorder);
+    ExpectNoLeaks(mode);
+}
+
 void WorkAddedAfterSubmitMakesTheBatchOwe(Mode mode) {
     const std::array<std::pair<const char*, std::function<void(Recorder&)>>, 4> works{{
         {"recorded work", [](Recorder& recorder) { static_cast<void>(recorder.AfterRecordedWork([] {})); }},
@@ -1826,6 +1840,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
             FlipWaitWaitsForACompletionAnotherThreadRuns(mode);
             FlipWaitOnAValidationTakesTheMutex(mode);
             WorkAddedAfterSubmitMakesTheBatchOwe(mode);
+            SampledBatchesOwe(mode);
         }
         FlushWithoutTimelineTakesTheMutex();
 #endif

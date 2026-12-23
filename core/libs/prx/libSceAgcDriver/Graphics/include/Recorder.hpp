@@ -527,8 +527,7 @@ public:
     // Completes batches that already finished; returns whether nothing is in flight.
     bool Reap();
     bool OwesCpuWork(std::uint64_t serial) const;
-    bool SettleSubmitted(std::uint64_t serial);
-    bool SnapshotExcludesWrite(std::uint64_t address, std::size_t bytes) const;
+    bool SettleSubmitted(std::uint64_t serial, const void* site = nullptr);
     std::exception_ptr ReapForSubmission();
     void RequestStorageReclaim() { storageReclaimRequested = true; }
     std::uint64_t Submissions() const { return submissions; }
@@ -1207,7 +1206,10 @@ private:
     void noteOpenWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
     static void markCpuWork(Batch& batch);
     bool batchOwesCpuWork(const Batch& batch) const;
+    std::uint64_t ledgerNextSerial();
+    void ledgerPush(std::unique_ptr<Batch> batch);
     std::unique_ptr<Batch> takeOldest();
+    void ledgerFinished(const Batch* batch);
     void latchValidationFailure(const std::exception_ptr& failure);
     // Appends one range to the open batch; returns whether the snapshot must be rebuilt for it.
     // `ownLabel`: the range is a label's own store (NoteLabel, AfterCompletions), which does not
