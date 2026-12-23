@@ -1558,7 +1558,7 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
         }
         const auto* data = packetBytes.data();
         const std::size_t samples = OpusPacketSamples(data, bytes);
-        if (bytes == 0 || samples == 0) {
+        if (bytes == 0 || samples == 0 || samples > 5760) {
             result |= AJM_RESULT_INVALID_DATA;
             break;
         }
