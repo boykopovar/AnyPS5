@@ -72,7 +72,7 @@ def prepare(directory, environ=None, github_output=None):
                     getattr(part.stat(), "st_file_attributes", 0) & 0x400)
                     for part in (output, *output.absolute().parents)) or
                 (output.exists() and (not output.is_file() or output.stat().st_nlink != 1))):
-            raise ValueError("GitHub output must be a separate regular file")
+            raise ValueError(f"{output}: GitHub output must be a separate regular file")
     values = {}
     fields = {
         "ci": {"repository": "GITHUB_REPOSITORY", "workflow": "GITHUB_WORKFLOW",
