@@ -14,7 +14,7 @@ Python must be found during CMake configuration for Python tests to be registere
 
 This mode builds the conversion tool and its tests on Linux, Windows and macOS, including Apple Silicon. macOS uses AppleClang from the Xcode command-line tools (`xcode-select --install`); CMake and Ninja come from Homebrew (`brew install cmake ninja`). Windows uses MinGW-w64 GCC with C++20 support and accepts distributions with static or shared runtimes; the full build also requires the exception support described below. The executable is `build-relinker/core/relinker/relinker` (`relinker.exe` on Windows with Ninja).
 
-The output is x86-64: Linux ELF by default, Windows PE with `--windows` or Mach-O with `--macos` ([usage](../user/USAGE.md#input-and-conversion)). Converted games need system libraries built for the target OS and a compatible x86-64 host. This mode does not build those libraries, and releases ship them for Linux and Windows only. Tests inspect all three output formats; execution checks run only on their compatible hosts. On Apple Silicon a native build compiles out the execution checks of the `*_lowering` tests, which then pass without running the lowered code; add `-DCMAKE_OSX_ARCHITECTURES=x86_64` to the configure command to run them through Rosetta, as the `x86_64` macOS relinker job does.
+The output is x86-64: Linux ELF by default, Windows PE with `--windows` or Mach-O with `--macos` ([usage](../user/USAGE.md#input-and-conversion)). Converted apps need system libraries built for the target OS and a compatible x86-64 host. This mode does not build those libraries, and releases ship them for Linux and Windows only. Tests inspect all three output formats; execution checks run only on their compatible hosts. On Apple Silicon a native build compiles out the execution checks of the `*_lowering` tests, which then pass without running the lowered code; add `-DCMAKE_OSX_ARCHITECTURES=x86_64` to the configure command to run them through Rosetta, as the `x86_64` macOS relinker job does.
 
 Use a separate build directory for the full build.
 
@@ -122,6 +122,8 @@ Use [`tools/ctest_bundle.py`](../../tools/ctest_bundle.py) to collect a CTest in
 
 `tools/package_release.py --output <dir>` writes the release packages. With `--docs <dir>` it collects the documentation into the output folder. Otherwise `--platform` picks the package: `headers` writes the public header package for `--version` (and takes no `--build` or `--revision`); `linux`, `windows` and `web` package the build tree given by `--build` for `--version`, and `web` also needs `--revision`, which the other platforms refuse.
 
+The release workflow runs `python tools/package_release.py --docs docs/user --output dist --revision <commit>`. It publishes the English `README.md`, `USAGE.md`, `INPUT_MAPPING.md` and `run-report.md` as separate files. The archives `README.translations.zip`, `USAGE.translations.zip` and `INPUT_MAPPING.translations.zip` group translations by language, for example `pt-BR/README.md`. Translated run reports accompany their usage guides. Links point to the release commit.
+
 ## Web converter releases
 
 The Release workflow builds the web converter and the Linux and Windows libraries from the same commit. It tests the converter and publishes its frontend and WASM files as `web-<tag>.zip`, with the tag and commit recorded in `web-release.json`.
@@ -225,12 +227,12 @@ Project switches accept `ON` or `OFF`:
 | `-DBUILD_TESTING=ON`             | `OFF`   | Build and register tests.                        |
 | `-DANYPS5_RELINKER_ONLY=ON`      | `OFF`   | Build only the relinker and its tests, without third-party dependencies. |
 | `-DANYPS5_BUILD_WASM=ON`         | `OFF`   | Build only the browser relinker (`relinker_web` target). Requires `emcmake` from Emscripten and `BUILD_TESTING=OFF`. |
-| `-DANYPS5_ENABLE_SPIRV_TOOLS=ON` | `OFF`   | Enable SPIR-V validation and optimization.       |
+| `-DANYPS5_ENABLE_SPIRV_TOOLS=ON` | `OFF`   | Enable SPIR-V optimization and validation of freshly generated modules. Prebuilt shader entries are always validated when loaded. |
 | `-DANYPS5_ENABLE_ASAN=ON`       | `OFF`   | Build with AddressSanitizer on Linux and move the guest arena out of ASan's shadow gap. |
 | `-DANYPS5_ENABLE_TSAN=ON`       | `OFF`   | Build with ThreadSanitizer on Linux and link executables dynamically. Cannot be combined with `-DANYPS5_ENABLE_ASAN=ON` or `-DANYPS5_BUILD_FUZZERS=ON`. |
 | `-DANYPS5_USE_SYSTEM_DEPS=ON`    | `OFF`   | Resolve SDL2, freetype, Vulkan-Headers, SPIRV-Headers, glslang and SPIRV-Tools from the system instead of the submodules. |
 | `-DANYPS5_RELINKER_CLI=OFF`     | `ON`    | Skip the native relinker command line (`ANYPS5_BUILD_WASM` turns it off). |
-| `-DAPS5_ENABLE_TIMING_LOG=ON`    | `OFF`   | Compile frame timing logging: each flip appends a `[FrameTiming]` line to `frame-timing.log` in the game's working directory. `python3 tools/frame_timing_report.py frame-timing.log --from S --to S` ranks its stages by milliseconds per frame, with inclusive bounds in seconds after the first logged flip. |
+| `-DAPS5_ENABLE_TIMING_LOG=ON`    | `OFF`   | Compile frame timing logging: each flip appends a `[FrameTiming]` line to `frame-timing.log` in the app's working directory. `python3 tools/frame_timing_report.py frame-timing.log --from S --to S` ranks its stages by milliseconds per frame, with inclusive bounds in seconds after the first logged flip. |
 | `-DAPS5_ENABLE_TRACY=ON`         | `OFF`   | Build the [Tracy](#tracy) profiler client into the agc driver. |
 | `-DAGC_BUILD_VISUAL_TEST=ON`     | `OFF`   | Build the standalone AGC SPIR-V visual test.     |
 | `-DAPS5_AGC_CREATE_LOG=OFF`      | `ON`    | Stop logging the status of successful `sceAgcCreateShader` calls (`libSceAgcVsh`). |
@@ -310,14 +312,14 @@ The AGC driver's hot paths (the queue worker, the draw finisher and the draw com
 
 ## Save transaction restart check
 
-When changing save preparation, commit or unmount, run this optional check from the repository root with a full Linux build configured with `BUILD_TESTING=ON`:
+When changing save preparation, commit or unmount, run this check from the repository root with a full Linux build configured with `BUILD_TESTING=ON`:
 
 ```sh
 cmake --build build --target guest_savedata_backup_recovery_tests
 build/tests/guest_savedata_backup_recovery_tests transactions
 ```
 
-Each case writes two temporary saves and reopens them in a fresh process. The output shows which version survived in each slot. For example, `commit-a: first-0 old-1` means that committing A left B unchanged and invalidating both mounts discarded later writes. The check also covers a shared resource, committing B, and skipping commit with both ordinary and invalidating unmounts. It checks the current mode-zero transaction rules and runs outside the default CTest suite.
+Each case writes two temporary saves and reopens them in a fresh process. The output shows which version survived in each slot. For example, `commit-a: first-0 old-1` means that committing A left B unchanged and invalidating both mounts discarded later writes. The check also covers a shared resource, committing B, and skipping commit with both ordinary and invalidating unmounts. It checks the current mode-zero transaction rules. CTest runs it as `guest_savedata_backup_recovery_transactions`.
 
 ## HTTP locale tests
 
@@ -325,14 +327,14 @@ The Linux HTTP URI locale regression needs an ISO-8859-1 locale. With tests enab
 
 ## FIOS overlay reads
 
-When changing overlay selection, run this optional check from the repository root with a full Linux build configured with `BUILD_TESTING=ON`:
+When changing overlay selection, run this check from the repository root with a full build configured with `BUILD_TESTING=ON`:
 
 ```sh
 cmake --build build --target guest_fios2_tests
-build/tests/guest_fios2_tests --overlay-reads
+ctest --test-dir build -R '^guest_fios2_overlay_reads$' --no-tests=error --output-on-failure
 ```
 
-The check registers two conditional overlays in both orders. Adding and removing a file in the higher-priority source should change the resolved path and the bytes read through FIOS. A direct kernel read should keep returning the original file. The check prints `guest_fios2 overlay reads ok` on success and removes its temporary directory. It runs outside the default CTest suite.
+The check registers two conditional overlays in both orders. Adding and removing a file in the higher-priority source should change the resolved path and the bytes read through FIOS. A direct kernel read should keep returning the original file. The check removes its temporary directory and is part of the default CTest suite.
 
 ## ThreadSanitizer
 
@@ -545,6 +547,8 @@ On Windows and Linux, set `APS5_FRAME_CAPTURE` to a directory to record a few fr
 
 `agc_frame_replay` refuses a capture whose `calls.bin` is calls format 1 before it restores any memory: that format does not record whether GPU writes had landed before each memory delta was read, so record such a capture again. A delta first flushes the driver's writes to the pages it restores.
 
+Run the replay with `ANYPS5_SHADER_CACHE_DIR` set to the title's shader cache directory, written by a build with the same shader cache key, so it loads the title's `vk-pipelines-*.bin`. Driver caches can still differ: NVIDIA keeps its own pipeline cache per executable, so a pipeline the title took from that cache can be compiled from scratch by the first replay, which takes minutes for shaders of millions of SPIR-V words (327 s for 1.8 million words on one capture). While a memory delta waits for the driver to settle, or a call waits for the captured in-flight depth, the replay prints every 10 s what the driver is busy with: the queues still running, the compute pipelines being built with their SPIR-V size, program address, origin and elapsed time (a pipeline rebuilt from the pipeline journal is named without them), the other conditions that keep it from settling, and the waits its queues are parked on.
+
 ```sh
 cmake --build build --target agc_frame_replay
 build/core/libs/prx/libSceAgcDriver/agc_frame_replay capture
@@ -555,7 +559,7 @@ the target bound again resolves to the captured colour in every sample.
 
 `agc_driver_frame_capture_rewind` makes the six EOP flips from REWIND tails and checks that they start the capture and that it holds the same three frames. `agc_driver_frame_capture_rewind_held` releases each REWIND only after its thread's next call returns and checks that no call waits at a busy frame boundary and that the capture starts at the first idle one.
 
-Six tests with the driver's Vulkan device set a REWIND control word only after the next flip, so the delta before that flip is read while the REWIND waits, and check that the capture holds its frames: `agc_driver_frame_replay_rewind_store` overwrites the result of a copy gated by a `WAIT_REG_MEM` before the REWIND and checks that the replay keeps the CPU store, `agc_driver_frame_replay_rewind_copy` stores into the first page of a 128 MiB copy still running ahead of the REWIND and checks that the replayed delta holds the store and the copied bytes, and skips when the copy finished before the delta was read, `agc_driver_frame_replay_rewind_compute` parks a compute queue's `WAIT_REG_MEM` on a label the REWIND tail writes and checks that the replay runs the compute queue past it, `agc_driver_frame_replay_rewind_release` opens a queue's `WAIT_REG_MEM` gate from another thread 20 ms into a 256 MiB delta and checks that the delta holds the store, not the copy the queue makes after the gate, and `agc_driver_frame_replay_rewind_fill` submits a REWIND whose tail jumps to address 0 in the snapshot, fills the jump and sets the control word together, and checks that the replay runs the filled tail, and `agc_driver_frame_replay_rewind_split` fills the buffer a REWIND tail jumps to 64 MiB past the control word it sets in the same delta and checks that the replay resumes the REWIND only after both are restored. `agc_driver_frame_replay_rewind` parks a queue on a REWIND whose tail the CPU fills while it waits and checks that the strict replay runs the copy the tail chains to, `agc_driver_frame_replay_fence_reuse` releases and re-arms a fence between two recorded calls in each of two frames and checks that the strict replay runs both copies behind it, and `agc_driver_frame_replay_busy_queue` gates 64 MiB of graphics copies and a label on a fence a delta releases, parks a compute queue on that label, and checks that a replay with a 1 ms pacing timeout neither gives up nor releases the compute queue while the copies run. `agc_driver_frame_replay_wait_label` is the game-independent reproducer from #11157: a compute queue waits on a label, the CPU dirties an unrelated byte once the wait is registered, and a later graphics submission writes the label; it checks that the producer's submission does not wait for the capture and that the replay runs the compute queue past the label.
+Six tests with the driver's Vulkan device set a REWIND control word only after the next flip, so the delta before that flip is read while the REWIND waits, and check that the capture holds its frames: `agc_driver_frame_replay_rewind_store` overwrites the result of a copy gated by a `WAIT_REG_MEM` before the REWIND and checks that the replay keeps the CPU store, `agc_driver_frame_replay_rewind_copy` stores into the first page of a 128 MiB copy still running ahead of the REWIND and checks that the replayed delta holds the store and the copied bytes, and skips when the copy finished before the delta was read, `agc_driver_frame_replay_rewind_compute` parks a compute queue's `WAIT_REG_MEM` on a label the REWIND tail writes and checks that the replay runs the compute queue past it, `agc_driver_frame_replay_rewind_release` opens a queue's `WAIT_REG_MEM` gate from another thread 20 ms into a 256 MiB delta and checks that the delta holds the store, not the copy the queue makes after the gate, and `agc_driver_frame_replay_rewind_fill` submits a REWIND whose tail jumps to address 0 in the snapshot, fills the jump and sets the control word together, and checks that the replay runs the filled tail, and `agc_driver_frame_replay_rewind_split` fills the buffer a REWIND tail jumps to 64 MiB past the control word it sets in the same delta and checks that the replay resumes the REWIND only after both are restored. `agc_driver_frame_replay_rewind` parks a queue on a REWIND whose tail the CPU fills while it waits and checks that the strict replay runs the copy the tail chains to, `agc_driver_frame_replay_fence_reuse` releases and re-arms a fence between two recorded calls in each of two frames and checks that the strict replay runs both copies behind it, and `agc_driver_frame_replay_busy_queue` gates 64 MiB of graphics copies and a label on a fence a delta releases, parks a compute queue on that label, and checks that a replay with a 1 ms pacing timeout neither gives up nor releases the compute queue while the copies run. `agc_driver_frame_replay_wait_label` is the standalone reproducer from #11157: a compute queue waits on a label, the CPU dirties an unrelated byte once the wait is registered, and a later graphics submission writes the label; it checks that the producer's submission does not wait for the capture and that the replay runs the compute queue past the label.
 - `tools/frame_capture_minimize.py --capture C --replay R --filter F --output O --match-regex RE --expect-exit-code N` minimizes a frame capture while the replay failure that `--match-regex` identifies stays reproducible. `--max-trials`, `--confirm-runs`, `--replay-timeout` and `--temp-dir` bound the search.
 
 `tools/frame_capture_minimize.py` shrinks a frame capture from `--capture` while a replay failure stays reproducible. It runs `--replay` on the capture first, `--confirm-runs` times (at least 2), to make sure the failure reproduces, then tries removing calls and chunks of the capture with the `--filter` program and keeps a removal only when the replay still matches `--match-regex` in its output and exits with `--expect-exit-code`. It stops after `--max-trials` replays (default 1000); `--replay-arg` passes an extra argument to the replay (`{trial_dir}` expands to a fresh folder per run). The result is written to `--output`, which must not exist yet.
@@ -733,7 +737,7 @@ Set `APS5_THREAD_PRIORITY=high` to raise the AGC driver's queue workers and the 
 
 ## Shader recompiler
 
-The shader recompilation logic in [core/shader/recompiler](../../core/shader/recompiler) is isolated from the rest of the project and is a pure function of its input data, designed for integration into any other project. The current CMake target also includes cache support and links a supplied runtime target, glslang, and optionally SPIRV-Tools.
+The shader recompilation logic in [core/shader/recompiler](../../core/shader/recompiler) is isolated from the rest of the project and is a pure function of its input data, designed for integration into any other project. The CMake target includes cache support and links a supplied runtime target, glslang, and the SPIRV-Tools validator. `ANYPS5_ENABLE_SPIRV_TOOLS=ON` also links the optimizer. Prebuilt cache packs share a 64 MiB budget for their in-memory indexes. Discovery skips packs whose indexes exceed the remaining budget.
 
 ## Register context tests
 
