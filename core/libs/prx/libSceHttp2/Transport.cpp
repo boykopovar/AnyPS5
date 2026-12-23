@@ -812,9 +812,17 @@ struct Request::State {
         return {std::move(name), value};
     }
 
+    static bool IsFold(std::string_view line) {
+        return line.starts_with(' ') || line.starts_with('\t');
+    }
+
+    static void AppendFold(std::string& field, const std::string& line) {
+        field += " " + line.substr(std::min(line.find_first_not_of(" \t"), line.size()));
+    }
+
     static void AppendField(std::vector<std::string>& fields, const std::string& line) {
-        if (fields.empty() || (line.front() != ' ' && line.front() != '\t')) fields.push_back(line);
-        else fields.back() += " " + line.substr(std::min(line.find_first_not_of(" \t"), line.size()));
+        if (fields.empty() || !IsFold(line)) fields.push_back(line);
+        else AppendFold(fields.back(), line);
     }
 
     void Http1Headers(Limit deadline) {
@@ -832,15 +840,20 @@ struct Request::State {
             hasEncoding = false;
             contentLength = 0;
             location.clear();
-            std::vector<std::string> fields;
+            std::string pending;
             for (;;) {
-                const auto line = Line(deadline, ConnectionEnded);
-                Require(rawHeaders.size() + line.size() + 2 <= 65536, "sceHttp2: HTTP1 headers exceed host limit");
-                rawHeaders += line + "\r\n";
-                if (line.empty()) break;
-                AppendField(fields, line);
-            }
-            for (const auto& line : fields) {
+                auto next = Line(deadline, ConnectionEnded);
+                Require(rawHeaders.size() + next.size() + 2 <= 65536, "sceHttp2: HTTP1 headers exceed host limit");
+                rawHeaders += next + "\r\n";
+                if (!pending.empty() && IsFold(next)) {
+                    AppendFold(pending, next);
+                    continue;
+                }
+                const auto line = std::exchange(pending, std::move(next));
+                if (line.empty()) {
+                    if (pending.empty()) break;
+                    continue;
+                }
                 const auto [name, value] = Field(line);
                 if (name == "content-length") {
                     const auto length = Http1ContentLength(value);
@@ -858,12 +871,14 @@ struct Request::State {
                     hasLocation = true;
                     location = value;
                 } else if (name == "set-cookie") {
+                    Check(deadline);
                     ReceiveCookie(value);
                 } else if (name == "www-authenticate") {
                     hasAuthChallenge = true;
                 } else if (name == "proxy-authenticate") {
                     hasProxyAuthChallenge = true;
                 }
+                if (pending.empty()) break;
             }
             if (status >= 100 && status < 200) {
                 Require(status != 101, "sceHttp2: HTTP1 upgrades are not implemented");
