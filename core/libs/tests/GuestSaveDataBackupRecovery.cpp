@@ -39,9 +39,10 @@ const std::filesystem::path Staged = "_sd_backup_tmp/kept";
 const char* stopStep = nullptr;
 int stopCall = 1;
 int calls = 0;
-enum class StepMode { Stop, Fail, Obstruct, Hold };
+enum class StepMode { Stop, Fail, Obstruct, Hold, Stuck, LoseParam, LoseBlocks };
 StepMode stepMode = StepMode::Stop;
 int planted = 0;
+bool stuck = false;
 int rollbackCall = 0;
 int rollbackCalls = 0;
 
@@ -101,12 +102,21 @@ void HoldFiles() {
 #endif
 
 bool Step(const char* step, const char* path) {
+    if (stuck) return false;
     if (rollbackCall != 0 && std::strcmp(step, "backup.rollback") == 0 && ++rollbackCalls == rollbackCall) return false;
     if (stopStep == nullptr || (std::strcmp(stopStep, "any") != 0 && std::strcmp(stopStep, step) != 0) || ++calls != stopCall) return true;
     if (stepMode == StepMode::Fail) return false;
+    if (stepMode == StepMode::Stuck) {
+        stuck = true;
+        return false;
+    }
     if (stepMode == StepMode::Obstruct) {
         Write(path, "obstacle");
         ++planted;
+        return true;
+    }
+    if (stepMode == StepMode::LoseParam || stepMode == StepMode::LoseBlocks) {
+        Require(std::filesystem::remove(Backup / (stepMode == StepMode::LoseParam ? "save.param" : "save.blocks")));
         return true;
     }
 #ifdef _WIN32
@@ -126,6 +136,9 @@ void SetStep(const char* step, const char* mode = nullptr, int call = 1) {
     else if (std::strcmp(mode, "fail") == 0) stepMode = StepMode::Fail;
     else if (std::strcmp(mode, "obstruct") == 0) stepMode = StepMode::Obstruct;
     else if (std::strcmp(mode, "hold") == 0) stepMode = StepMode::Hold;
+    else if (std::strcmp(mode, "stuck") == 0) stepMode = StepMode::Stuck;
+    else if (std::strcmp(mode, "lose-param") == 0) stepMode = StepMode::LoseParam;
+    else if (std::strcmp(mode, "lose-blocks") == 0) stepMode = StepMode::LoseBlocks;
     else throw std::runtime_error("unknown step mode");
     SaveDataSetFileStepHook_nid_no_patch(Step);
 }
@@ -226,6 +239,42 @@ void ReadTransaction(const char* a, const char* b) {
     }
 }
 
+void ReadSaves(const std::string& operation) {
+    if (operation == "search") {
+        SaveDataDirNameSearchCond condition{};
+        condition.user_id = 7;
+        SceSaveDataDirName found{};
+        SaveDataDirNameSearchResult result{};
+        result.dir_names = &found;
+        result.dir_names_num = 1;
+        Require(sceSaveDataDirNameSearch(&condition, &result) == 0);
+        Require(result.hit_num == 1 && std::strcmp(found.data, "kept") == 0);
+    } else if (operation == "count") {
+        std::uint32_t count = 0;
+        Require(sceSaveDataGetSaveDataCount(0, &count) == 0 && count == 1);
+    } else if (operation == "size") {
+        std::uint64_t size = 0;
+        Require(sceSaveDataGetAllSize(0, &size) == 0 && size != 0);
+    } else if (operation == "convert") {
+        auto name = Name();
+        SaveDataConvert request{};
+        request.user_id = 7;
+        request.dir_name = &name;
+        Require(sceSaveDataConvert(&request) == 0);
+    } else if (operation == "backup-live") {
+        auto name = Name();
+        SaveDataBackup request{};
+        request.user_id = 7;
+        request.dir_name = &name;
+        Require(sceSaveDataBackup(&request) == 0);
+        SaveDataEvent event{};
+        Require(sceSaveDataGetEventResult(nullptr, &event) == 0);
+        Require(event.error_code == 0);
+    } else {
+        throw std::runtime_error("unknown read operation");
+    }
+}
+
 int Child(int argc, char** argv) {
     const std::string operation = argv[2];
     if (operation == "write-transaction") Require(std::filesystem::is_empty(std::filesystem::current_path()));
@@ -257,6 +306,14 @@ int Child(int argc, char** argv) {
         SaveDataMountResult mounted{};
         Require(sceSaveDataMount3(&request, &mounted) == 0);
         Require(sceSaveDataUmount2(0, &mounted.mount_point) == 0);
+    } else if (operation == "restore-stuck") {
+        auto name = Name();
+        SaveDataRestoreBackupData request{};
+        request.dir_name = &name;
+        Require(sceSaveDataRestoreBackupData(&request) == Internal);
+        Require(stuck && !std::filesystem::exists("_sd/kept"));
+        stuck = false;
+        ReadSaves(argv[3]);
     } else if (operation == "delete") {
         auto name = Name();
         SaveDataDelete request{};
@@ -457,6 +514,7 @@ void InterruptedRestore(const std::filesystem::path& executable) {
         const auto saved = live();
         Write("_sd/kept/live-only", "not in the backup");
         Write("_sd/kept.param", "live" + saved.second.first.substr(4));
+        Write("_sd/kept.blocks", "97\n");
         const auto newer = live();
         const int status = Run(executable, {"restore", "old", "any", "stop", std::to_string(call).c_str()});
         if (status == 0) break;
@@ -469,6 +527,34 @@ void InterruptedRestore(const std::filesystem::path& executable) {
         Require(live() == saved && Tree(Backup) == backup);
     }
     Require(call > 12);
+}
+
+void RestoreReaders(const std::filesystem::path& executable) {
+    for (const char* reader : {"search", "count", "size", "convert", "backup-live"}) {
+        Start(executable);
+        Write("_sd/kept/live-only", "not in the backup");
+        const auto live = Tree("_sd/kept");
+        std::printf("%s after a restore that could not be undone\n", reader);
+        std::fflush(stdout);
+        Require(Run(executable, {"restore-stuck", reader, "transaction.place", "stuck"}) == 0);
+        Require(Tree("_sd/kept") == live);
+        if (std::strcmp(reader, "backup-live") == 0) Require(Tree(Backup / "save") == live);
+    }
+}
+
+void RestoreSidecars(const std::filesystem::path& executable) {
+    for (const char* mode : {"lose-param", "lose-blocks"}) {
+        Start(executable);
+        Write("_sd/kept/live-only", "not in the backup");
+        const auto live = Tree("_sd/kept");
+        const auto param = Read("_sd/kept.param");
+        const auto blocks = Read("_sd/kept.blocks");
+        std::printf("%s\n", mode);
+        std::fflush(stdout);
+        Require(Run(executable, {"restore-failed", "old", "transaction.copy", mode}) == 0);
+        Require(Tree("_sd/kept") == live && Read("_sd/kept.param") == param && Read("_sd/kept.blocks") == blocks);
+        NoRestoreCopies();
+    }
 }
 
 #ifdef _WIN32
@@ -747,6 +833,8 @@ int main(int argc, char** argv) {
         else if (operation == "retry") Retry(executable);
         else if (operation == "restore") Restore(executable);
         else if (operation == "interrupted_restore") InterruptedRestore(executable);
+        else if (operation == "restore_readers") RestoreReaders(executable);
+        else if (operation == "restore_sidecars") RestoreSidecars(executable);
         else if (operation == "delete") Delete(executable);
 #ifndef _WIN32
         else if (operation == "delete_failure") {
