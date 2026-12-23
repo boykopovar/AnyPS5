@@ -1362,6 +1362,7 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+
 if(BUILD_TESTING)
     add_test_executable(guest_icu_ascii_strings_tests ${LIBS_INCLUDE_DIR}/tests/GuestIcuAsciiStrings.cpp)
     target_include_directories(guest_icu_ascii_strings_tests PRIVATE ${LIBS_INCLUDE_DIR})

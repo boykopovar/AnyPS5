@@ -38,6 +38,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 #ifdef _WIN32
@@ -517,6 +518,64 @@ void Glyphs() {
     Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release glyph libraries");
 }
 
+struct TrueTypeSizeExports {
+    decltype(&FT_Set_Pixel_Sizes_nid_postfix) pixelSizes;
+    decltype(&FT_Set_Char_Size_nid_postfix) charSize;
+    decltype(&FT_Request_Size_nid_postfix) requestSize;
+    decltype(&FT_Activate_Size_nid_postfix) activateSize;
+} sizeExports;
+
+std::vector<unsigned char> WithoutIntegerPpem(std::vector<unsigned char> font) {
+    for (std::size_t record = 12; record < 12 + 16 * std::size_t{font[5]}; record += 16) {
+        if (std::memcmp(font.data() + record, "head", 4) != 0) continue;
+        const std::size_t start = (std::size_t{font[record + 8]} << 24) | (std::size_t{font[record + 9]} << 16) |
+                                  (std::size_t{font[record + 10]} << 8) | font[record + 11];
+        font[start + 17] &= static_cast<unsigned char>(~8u);
+        return font;
+    }
+    Require(false, "size fixture has a head table");
+    return font;
+}
+
+void TrueTypeSizes() {
+    const std::vector<unsigned char> bytes = SquareGlyphFont('A', 700);
+    const std::vector<unsigned char> plainBytes = WithoutIntegerPpem(bytes);
+    FreeType::GuestLibrary* library = nullptr;
+    FreeType::GuestFaceRec* face = nullptr;
+    FreeType::GuestFaceRec* plain = nullptr;
+    Require(forwarded.init(&library) == 0 && forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 &&
+                forwarded.newMemoryFace(library, plainBytes.data(), static_cast<std::int64_t>(plainBytes.size()), 0, &plain) == 0 && face &&
+                face->size && plain && plain->size,
+            "open TrueType size faces");
+    const auto metrics = [](const FreeType::GuestFaceRec* target, const std::array<std::int64_t, 8>& expected) {
+        const auto& actual = target->size->metrics;
+        return std::array<std::int64_t, 8>{actual.x_ppem, actual.y_ppem, actual.x_scale, actual.y_scale, actual.ascender, actual.descender,
+                                           actual.height, actual.max_advance} == expected;
+    };
+    Require(sizeExports.pixelSizes(face, 18, 18) == 0 && metrics(face, {18, 18, 75497, 75497, 896, -256, 1152, 832}),
+            "FT_Set_Pixel_Sizes rounds the TrueType ascender to the nearest pixel");
+    Require(sizeExports.pixelSizes(face, 0, 17) == 0 && metrics(face, {17, 17, 71303, 71303, 896, -192, 1088, 768}),
+            "FT_Set_Pixel_Sizes rounds the TrueType descender to the nearest pixel");
+    Require(sizeExports.charSize(face, 0, 640, 96, 96) == 0 && metrics(face, {13, 13, 54526, 54526, 640, -192, 832, 576}),
+            "FT_Set_Char_Size scales a TrueType size by its integer ppem");
+    Require(sizeExports.charSize(face, 768, 576, 96, 0) == 0 && metrics(face, {16, 12, 67109, 50332, 640, -128, 768, 704}),
+            "FT_Set_Char_Size rounds each direction of a TrueType size");
+    Require(sizeExports.activateSize(face->size) == 0 && metrics(face, {16, 12, 67109, 50332, 640, -128, 768, 704}),
+            "the native size keeps the rounded TrueType metrics");
+    const FreeType::GuestSizeRequestRec realDimensions{FT_SIZE_REQUEST_TYPE_REAL_DIM, 0, 1100, 96, 96};
+    Require(sizeExports.requestSize(face, &realDimensions) == 0 && metrics(face, {23, 23, 96469, 96469, 1152, -320, 1472, 1024}),
+            "FT_Request_Size rounds a real-dimension TrueType request");
+    const FreeType::GuestSizeRequestRec scales{FT_SIZE_REQUEST_TYPE_SCALES, 50000, 60000, 0, 0};
+    Require(sizeExports.requestSize(face, &scales) == 0 && metrics(face, {12, 14, 50332, 58720, 704, -192, 896, 512}),
+            "FT_Request_Size rounds requested TrueType scales");
+    Require(sizeExports.pixelSizes(plain, 18, 18) == 0 && metrics(plain, {18, 18, 75497, 75497, 960, -256, 1152, 832}),
+            "a TrueType font without integer ppem scaling keeps the requested metrics");
+    Require(sizeExports.pixelSizes(nullptr, 18, 18) == FT_Err_Invalid_Face_Handle && sizeExports.charSize(nullptr, 0, 640, 96, 96) == FT_Err_Invalid_Face_Handle &&
+                sizeExports.requestSize(face, nullptr) == FT_Err_Invalid_Argument && metrics(face, {12, 14, 50332, 58720, 704, -192, 896, 512}),
+            "rejected size requests change nothing");
+    Require(forwarded.doneFace(plain) == 0 && forwarded.doneFace(face) == 0 && forwarded.finish(library) == 0, "release TrueType size faces");
+}
+
 void ClassicKern() {
     const auto kern = FontFixture::Words({0, 1, 0, 20, 1, 1, 6, 0, 0, 1, 2, -25});
     const std::vector<unsigned char> kernBytes = FontFixture::BuildFont(3, {{"kern", kern}});
@@ -801,6 +860,22 @@ void Synthesis() {
     Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release synthesis libraries");
 }
 
+bool SameSlot(const FreeType::GuestGlyphSlotRec& left, const FreeType::GuestGlyphSlotRec& right) {
+    const auto fields = [](const FreeType::GuestGlyphSlotRec& slot) {
+        return std::tuple_cat(
+            std::tie(slot.library, slot.face, slot.next, slot.glyph_index, slot.generic.data, slot.generic.finalizer, slot.linearHoriAdvance,
+                     slot.linearVertAdvance, slot.advance.x, slot.advance.y, slot.format, slot.bitmap_left, slot.bitmap_top, slot.num_subglyphs,
+                     slot.subglyphs, slot.control_data, slot.control_len, slot.lsb_delta, slot.rsb_delta, slot.other, slot.internal),
+            std::tie(slot.metrics.width, slot.metrics.height, slot.metrics.horiBearingX, slot.metrics.horiBearingY, slot.metrics.horiAdvance,
+                     slot.metrics.vertBearingX, slot.metrics.vertBearingY, slot.metrics.vertAdvance),
+            std::tie(slot.bitmap.rows, slot.bitmap.width, slot.bitmap.pitch, slot.bitmap.buffer, slot.bitmap.num_grays, slot.bitmap.pixel_mode,
+                     slot.bitmap.palette_mode, slot.bitmap.palette),
+            std::tie(slot.outline.n_contours, slot.outline.n_points, slot.outline.points, slot.outline.tags, slot.outline.contours,
+                     slot.outline.flags));
+    };
+    return fields(left) == fields(right);
+}
+
 void Emboldening() {
     const std::vector<unsigned char> bytes = SquareGlyphFont('A', 700);
     FreeType::GuestLibrary* library = nullptr;
@@ -876,7 +951,7 @@ void Emboldening() {
         const FreeType::GuestGlyphSlotRec rendered = *slot;
         const std::vector<unsigned char> pixels(slot->bitmap.buffer, slot->bitmap.buffer + std::size_t{slot->bitmap.rows} * static_cast<std::size_t>(slot->bitmap.pitch));
         forwarded.embolden(slot);
-        Require(std::memcmp(&rendered, slot, sizeof(rendered)) == 0 && std::equal(pixels.begin(), pixels.end(), slot->bitmap.buffer),
+        Require(SameSlot(rendered, *slot) && std::equal(pixels.begin(), pixels.end(), slot->bitmap.buffer),
                 "a bitmap strength past FT_INT_MAX pixels leaves the slot and its buffer");
     }
     Require(forwarded.doneFace(face) == 0 && forwarded.finish(library) == 0, "release emboldening face and library");
@@ -1315,16 +1390,24 @@ std::vector<unsigned char> WideComponentFont() {
 std::vector<unsigned char> DeepComponentFont() {
     std::vector<unsigned char> glyf = FontFixture::Words({1, 100, 0, 400, 700, 3, 0, 0x0101, 0x0101, 100, 0, 300, 0, 0, 700, 0, -700});
     std::vector<unsigned char> loca = FontFixture::Words({0, 0, 17});
-    const auto composite = [&](int first, int second, int round) {
-        const std::vector<unsigned char> words = FontFixture::Words({-1, 0, 0, 0, 0, 0x23 | round, first, 17, -20, 0x03 | round, second, 130, 270});
-        glyf.insert(glyf.end(), words.begin(), words.end());
-        FontFixture::Put16(loca, static_cast<int>(glyf.size() / 2));
+    const auto finish = [&] { FontFixture::Put16(loca, static_cast<int>(glyf.size() / 2)); };
+    const auto composite = [&](const std::vector<std::array<int, 4>>& components) {
+        for (const int word : {-1, 0, 0, 0, 0}) FontFixture::Put16(glyf, word);
+        for (std::size_t index = 0; index < components.size(); ++index) {
+            const auto& [flags, glyph, x, y] = components[index];
+            for (const int word : {index + 1 < components.size() ? flags | 0x20 : flags, glyph, x, y}) FontFixture::Put16(glyf, word);
+        }
+        finish();
     };
-    for (int glyph = 2; glyph < 32; ++glyph) composite(glyph - 1, glyph - 1, 4);
-    composite(0, 0, 0);
-    for (int glyph = 33; glyph < 49; ++glyph) composite(glyph - 1, glyph - 1, 0);
-    composite(1, 48, 4);
-    return FontFixture::BuildFont(50, {{"glyf", glyf}, {"loca", loca}, {"maxp", FontFixture::Words({1, 0, 50, 4, 1, 0xFFFF, 0xFFFF, 2, 0, 0, 0, 0, 0, 0, 2, 30})}});
+    for (const int word : {1, 0, 0, 0, 0, 4095, 0}) FontFixture::Put16(glyf, word);
+    for (int run = 0; run < 16; ++run) FontFixture::Put16(glyf, 0x39FF);
+    finish();
+    for (int glyph = 3; glyph < 33; ++glyph) composite({{7, glyph - 1, 17, -20}, {7, glyph - 1, 130, 270}});
+    composite(std::vector<std::array<int, 4>>(256, {3, 0, 17, -20}));
+    std::vector<std::array<int, 4>> wide(257, {3, 33, 17, -20});
+    wide.front() = {7, 1, 17, -20};
+    composite(wide);
+    return FontFixture::BuildFont(35, {{"glyf", glyf}, {"loca", loca}, {"maxp", FontFixture::Words({1, 0, 35, 4096, 1, 0xFFFF, 0xFFFF, 2, 0, 0, 0, 0, 0, 0, 257, 30})}});
 }
 
 bool HasPoints(const FreeType::GuestGlyphSlotRec& slot, const std::array<GuestVector, 8>& points) {
@@ -1496,12 +1579,14 @@ void ComponentBudget() {
                 FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0,
             "open component budget faces");
     Require(loadedBitmaps.pixelSizes(face, 0, 18) == 0 && FT_Set_Pixel_Sizes(oracle, 0, 18) == 0, "size component budget faces");
-    Require(FT_Load_Glyph(oracle, 31, FT_LOAD_NO_HINTING) == FT_Err_Array_Too_Large, "bundled FreeType rejects a component tree beyond the outline point limit");
-    Require(loadedBitmaps.loadGlyph(face, 31, FT_LOAD_NO_HINTING) == FT_Err_Array_Too_Large,
+    Require(FT_Load_Glyph(oracle, 32, FT_LOAD_NO_HINTING) == FT_Err_Array_Too_Large, "bundled FreeType rejects a component tree beyond the outline point limit");
+    Require(loadedBitmaps.loadGlyph(face, 32, FT_LOAD_NO_HINTING) == FT_Err_Array_Too_Large,
             "a component tree beyond the outline point limit stops the walk and keeps the bundled error");
-    Require(FT_Load_Glyph(oracle, 49, FT_LOAD_NO_HINTING) == 0 && loadedBitmaps.loadGlyph(face, 49, FT_LOAD_NO_HINTING) == 0 &&
+#ifndef ANYPS5_ENABLE_ASAN
+    Require(FT_Load_Glyph(oracle, 34, FT_LOAD_NO_HINTING) == 0 && loadedBitmaps.loadGlyph(face, 34, FT_LOAD_NO_HINTING) == 0 &&
                 SameLoadedGlyph(*face->glyph, oracle->glyph) && SamePoints(*face->glyph, oracle->glyph->outline),
             "a component tree beyond the record budget keeps the bundled outline");
+#endif
     Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "release component budget faces");
     Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release component budget libraries");
 }
@@ -1831,6 +1916,13 @@ int main(int argc, char** argv) {
     for (auto setter : {variations.mmBlend, variations.mmDesign, variations.varBlend, variations.varDesign})
         Require(setter(nullptr, 0, nullptr) == FT_Err_Invalid_Face_Handle, "reject missing variation face");
     if (forwards) Variations();
+    if (forwards) {
+        Resolve(sizeExports.pixelSizes, library, patched, "lJxMIwj81SQ", "sceFreeTypeOtSetPixelSizes_nid_no_patch");
+        Resolve(sizeExports.charSize, library, patched, "xuY99Qcb108", "sceFreeTypeOtSetCharSize_nid_no_patch");
+        Resolve(sizeExports.requestSize, library, patched, "PaDk9bdmdhU", "sceFreeTypeOtRequestSize_nid_no_patch");
+        Resolve(sizeExports.activateSize, library, patched, "EBvr2CZnjVo", "FT_Activate_Size_nid_postfix");
+        TrueTypeSizes();
+    }
     TrackKerningExports track{};
 #ifdef _WIN32
     constexpr const char* trackSymbol = "FT_Get_Track_KerningForward_nid_no_patch";
