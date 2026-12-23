@@ -3707,18 +3707,18 @@ private:
 using OwnStoreRange = std::pair<std::uint64_t, std::uint64_t>;
 using OwnStoreRanges = std::span<const OwnStoreRange>;
 
-std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, const std::function<OwnStoreRanges(std::span<std::byte>)>& store, bool complete = true) {
+std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, const std::function<OwnStoreRanges(std::span<std::byte>)>& store, bool complete = true, bool noted = true) {
     if (bytes == 0) return 0;
     if (storeGuard != nullptr) storeGuard(address, bytes);
     const auto pinned = pinStoreRanges(address, bytes);
     const OpenStore openStore{address, bytes, StoreSite::OwnStore, true};
-    const auto stampStored = [complete](WriteTracker& tracker, OwnStoreRanges stored) -> std::uint64_t {
+    const auto stampStored = [complete, noted](WriteTracker& tracker, OwnStoreRanges stored) -> std::uint64_t {
         if (std::none_of(stored.begin(), stored.end(), [](const auto& range) { return range.second > range.first; })) return 0;
         ++tracker.generation;
         bool watched = true;
         for (const auto& range : stored) {
             if (range.second <= range.first) continue;
-            noteWriter(WriterSource::Gpu, range.first, static_cast<std::size_t>(range.second - range.first));
+            if (noted) noteWriter(WriterSource::Gpu, range.first, static_cast<std::size_t>(range.second - range.first));
             for (auto block = tracker.blockOf(range.first); block <= tracker.blockOf(range.second - 1); ++block)
                 tracker.noteDriverStore(block, range.first, range.second, tracker.generation, complete);
             if (!tracker.watched || !tracker.covers(range.first, static_cast<std::size_t>(range.second - range.first))) {
@@ -5612,12 +5612,22 @@ std::size_t WriteChangedIfHeld(std::uint64_t address, std::span<const std::byte>
         }
         std::size_t firstChanged = size;
         std::size_t lastChanged = 0;
+        OwnStoreRange written{};
+        const auto noteWritten = [&](std::size_t first, std::size_t end) {
+            if (written.second != 0 && (address + first) / 4096 <= (written.second - 1) / 4096 + 1) {
+                written.second = address + end;
+                return;
+            }
+            noteWriter(WriterSource::Gpu, written.first, static_cast<std::size_t>(written.second - written.first));
+            written = {address + first, address + end};
+        };
         const auto exchange = [&](std::size_t index) {
             if (current[index] == original[index]) return;
             auto expected = std::to_integer<std::uint8_t>(original[index]);
             firstChanged = std::min(firstChanged, index);
             lastChanged = std::max(lastChanged, index + 1);
-            if (!std::atomic_ref<std::uint8_t>(destination[index]).compare_exchange_strong(expected, std::to_integer<std::uint8_t>(current[index]))) ++lost;
+            if (std::atomic_ref<std::uint8_t>(destination[index]).compare_exchange_strong(expected, std::to_integer<std::uint8_t>(current[index]))) noteWritten(index, index + 1);
+            else ++lost;
         };
         std::size_t at = 0;
         for (; at < size && lost == 0 && ((address + at) & 7u) != 0u; ++at) exchange(at);
@@ -5628,15 +5638,19 @@ std::size_t WriteChangedIfHeld(std::uint64_t address, std::span<const std::byte>
             if (wanted == held) continue;
             firstChanged = std::min(firstChanged, at);
             lastChanged = std::max(lastChanged, at + 8);
-            if (std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(destination + at)).compare_exchange_strong(held, wanted)) continue;
+            if (std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(destination + at)).compare_exchange_strong(held, wanted)) {
+                noteWritten(at, at + 8);
+                continue;
+            }
             for (std::size_t index = at; index < at + 8; ++index) exchange(index);
         }
         for (; at < size && lost == 0; ++at) exchange(at);
+        noteWriter(WriterSource::Gpu, written.first, static_cast<std::size_t>(written.second - written.first));
         changed = firstChanged < lastChanged;
         if (firstChanged >= lastChanged) return OwnStoreRanges{};
         stored = {address + firstChanged, address + lastChanged};
         return OwnStoreRanges{&stored, 1};
-    }, false);
+    }, false, false);
     if (!changed && lost == 0 && ProofBreaksCounted()) proofBreakCounters().unchangedWriteBacks.Add();
     return lost;
 }
