@@ -143,6 +143,7 @@ static constexpr std::uint32_t SCE_NGS2_CUSTOM_VOICE_PARAM_OUTPUT = 0x40001a00;
 static constexpr std::uint32_t SCE_NGS2_CUSTOM_VOICE_PARAM_DELAY = 0x40001d00;
 static constexpr std::uint32_t SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX2 = 0x40001f00;
 static constexpr std::uint32_t SCE_NGS2_CUSTOM_VOICE_PARAM_PITCH_SHIFT = 0x40002000;
+static constexpr std::uint32_t SCE_NGS2_CUSTOM_VOICE_PARAM_CONVOLUTION = 0x40002300;
 
 static constexpr std::uint32_t SCE_NGS2_CUSTOM_MAX_MODULES = 24;
 static constexpr std::uint32_t SCE_NGS2_CUSTOM_MAX_PORTS = 16;
@@ -727,6 +728,23 @@ struct Ngs2CustomVoicePitchShiftParam {
     std::uint32_t reserved2;
 };
 static_assert(sizeof(Ngs2CustomVoicePitchShiftParam) == 24);
+
+struct Ngs2CustomVoiceDelayParam {
+    Ngs2VoiceParamHeader header;
+    std::uint32_t tap_index;
+    float delay_ms;
+    float feedback;
+    float wet_level;
+    float dry_level;
+};
+
+struct Ngs2CustomVoiceConvolutionParam {
+    Ngs2VoiceParamHeader header;
+    const float* impulse_response;
+    std::uint32_t ir_length;
+    float wet_level;
+    float dry_level;
+};
 
 struct Ngs2CustomVoiceFilterParam {
     Ngs2VoiceParamHeader header;

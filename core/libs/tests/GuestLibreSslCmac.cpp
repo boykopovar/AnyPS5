@@ -2,6 +2,7 @@
 #include "prx/libSceLibreSsl/include/Cmac.hpp"
 #include "prx/libSceLibreSsl/ErrorQueue.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -45,13 +46,13 @@ decltype(&ERR_clear_error_nid_postfix) clearError;
 decltype(&ERR_get_error_nid_postfix) getError;
 decltype(&ApplicationHeapRegister_nid_no_patch) registerHeap;
 
-void* Load(const std::string& path) {
+void* Load(const std::filesystem::path& path) {
 #ifdef _WIN32
-    auto* library = LoadLibraryExA(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    auto* library = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
 #else
     auto* library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
 #endif
-    if (library == nullptr) throw std::runtime_error("failed to load patched CMAC dependency: " + path);
+    if (library == nullptr) throw std::runtime_error("failed to load patched CMAC dependency: " + path.string());
     return library;
 }
 
@@ -64,10 +65,9 @@ template<typename TFunction> void Resolve(TFunction& destination, void* library,
     if (destination == nullptr) throw std::runtime_error(std::string("missing patched CMAC dependency: ") + name);
 }
 
-void InitializePatched(const char* directory) {
-    const auto root = std::string(directory) + "/";
-    auto* libc = Load(root + "libc.prx");
-    auto* library = Load(root + "libSceLibreSsl.prx");
+void InitializePatched(const std::filesystem::path& directory) {
+    auto* libc = Load(directory / "libc.prx");
+    auto* library = Load(directory / "libSceLibreSsl.prx");
     Resolve(cmacNew, library, "mwJYST4Bb3U");
     Resolve(cmacFree, library, "cBNGAG1DkXc");
     Resolve(cmacInit, library, "LATrF+dIZYI");
@@ -272,6 +272,20 @@ void Lifecycle() {
     RequireThrows([&] { CMAC_Final_nid_postfix(context.get(), output.data(), nullptr); });
     CMAC_CTX_free_nid_postfix(nullptr);
 }
+
+#ifndef ANYPS5_CMAC_DYNAMIC
+void WrapCiphers() {
+    auto context = NewContext();
+    const std::array<unsigned char, 32> key{};
+    for (const auto* wrap : {EVP_aes_128_wrap_nid_postfix(), EVP_aes_192_wrap_nid_postfix(), EVP_aes_256_wrap_nid_postfix()}) {
+        const auto* cipher = reinterpret_cast<const LibreSslCipher*>(wrap);
+        ERR_clear_error_nid_postfix();
+        Require(CMAC_Init_nid_postfix(context.get(), key.data(), static_cast<std::size_t>(cipher->keyLength), cipher, nullptr) == 0, "reject a wrap-mode cipher");
+        Require(ERR_get_error_nid_postfix() == 0x06fff0aa, "wrap mode without WRAP_ALLOW publishes the EVP error");
+        Require(ERR_get_error_nid_postfix() == 0, "wrap mode rejection queues one error");
+    }
+}
+#endif
 
 void AllocationFailures() {
     allocationsUntilFailure = 0;
@@ -542,6 +556,7 @@ void GuestPointerProbes() {
     const auto* unreadable = reinterpret_cast<const void*>(0x10);
     RequireThrows([&] { CMAC_Update_nid_postfix(context.get(), unreadable, 16); });
     RequireThrows([&] { CMAC_Update_nid_postfix(context.get(), unreadable, 1); });
+    RequireThrows([&] { CMAC_Update_nid_postfix(context.get(), unreadable, 48); });
     RequireThrows([&] { CMAC_Final_nid_postfix(context.get(), tag, reinterpret_cast<std::size_t*>(0x10)); });
     RequireThrows([&] { CMAC_Final_nid_postfix(context.get(), reinterpret_cast<unsigned char*>(0x10), nullptr); });
     Require(Final(context.get()) == expectedTag, "rejected probes preserve CMAC state");
@@ -584,7 +599,7 @@ void GuestPointerProbes() {
 int main(int argc, char** argv) {
 #ifdef ANYPS5_CMAC_DYNAMIC
     Require(argc == 2, "patched test needs the library directory");
-    InitializePatched(argv[1]);
+    InitializePatched(ArgumentPath(argv, 1));
 #endif
     InitializeHeap();
     Methods[0] = EVP_aes_128_cbc_nid_postfix();
@@ -593,6 +608,9 @@ int main(int argc, char** argv) {
     RfcVectors();
     Differential();
     Lifecycle();
+#ifndef ANYPS5_CMAC_DYNAMIC
+    WrapCiphers();
+#endif
     Callbacks();
     AllocationFailures();
     CipherCallbacks();
