@@ -4378,7 +4378,7 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = (sockType == NET_SOCK_DGRAM || sockType == NET_SOCK_DGRAM_P2P) ? SOCK_DGRAM : SOCK_STREAM;
         struct addrinfo* list = nullptr;
-        int rc = getaddrinfo(hostStr.c_str(), portStr.c_str(), &hints, &list);
+        int rc = getaddrinfo(DnsOverride::LookupNode(hostStr).c_str(), portStr.c_str(), &hints, &list);
         bool freeNow = false;
         {
             std::lock_guard stateLk(state->mutex);

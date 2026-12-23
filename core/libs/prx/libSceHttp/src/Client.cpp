@@ -10,6 +10,7 @@
 #include <unistd.h>
 #endif
 
+#include "common/DnsOverride.hpp"
 #include "prx/libSceHttp/include/Client.hpp"
 #include "prx/libSceHttp/src/ClientParsing.hpp"
 #include "prx/libc/include/General.hpp"
@@ -237,7 +238,7 @@ public:
         addrinfo hint{};
         hint.ai_socktype = SOCK_STREAM;
         addrinfo* raw = nullptr;
-        if (getaddrinfo(url.host.c_str(), url.port.c_str(), &hint, &raw) != 0) throw HttpFailure("HTTP name resolution failed");
+        if (getaddrinfo(DnsOverride::LookupNode(url.host).c_str(), url.port.c_str(), &hint, &raw) != 0) throw HttpFailure("HTTP name resolution failed");
         const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(raw, freeaddrinfo);
         for (auto* address = raw; address != nullptr; address = address->ai_next) {
             socket = ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);

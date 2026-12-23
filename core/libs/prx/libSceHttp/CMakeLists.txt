@@ -1,4 +1,4 @@
-add_library(libSceHttp SHARED EXCLUDE_FROM_ALL Export.cpp src/Options.cpp src/Parse.cpp src/Uri.cpp src/Client.cpp)
+add_library(libSceHttp SHARED EXCLUDE_FROM_ALL Export.cpp src/Options.cpp src/Parse.cpp src/Uri.cpp src/Client.cpp ${LIBS_INCLUDE_DIR}/common/DnsOverride.cpp)
 target_include_directories(libSceHttp PRIVATE ${LIBS_INCLUDE_DIR})
 target_sources(libSceHttp PRIVATE src/Cookies.cpp)
 configure_windows_unwind(libSceHttp)
@@ -92,8 +92,13 @@ if(BUILD_TESTING)
             ${LIBS_INCLUDE_DIR}/tests/AvPlayerHttpServer.py $<TARGET_FILE:guest_http_client_tests> client203 --transformed)
         set_tests_properties(guest_http_client_203 PROPERTIES
             WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_http_client_203 TIMEOUT 20)
+        file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_http_client_dns_override)
+        add_test(NAME guest_http_client_dns_override COMMAND ${Python3_EXECUTABLE}
+            ${LIBS_INCLUDE_DIR}/tests/AvPlayerHttpServer.py $<TARGET_FILE:guest_http_client_tests> dns-override --dns-override)
+        set_tests_properties(guest_http_client_dns_override PROPERTIES
+            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_http_client_dns_override TIMEOUT 20)
         if(WIN32)
-            set_tests_properties(guest_http_client guest_http_client_203 PROPERTIES ENVIRONMENT_MODIFICATION
+            set_tests_properties(guest_http_client guest_http_client_203 guest_http_client_dns_override PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceHttp>")
         endif()
     endif()
