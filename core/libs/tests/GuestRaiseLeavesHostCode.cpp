@@ -254,6 +254,7 @@ static void RaiseInYieldLoop() {
     Pthread yielder = nullptr;
     Require(scePthreadCreate(&yielder, nullptr, KeepYielding, &loop, "yielding in a loop") == 0);
     while (!loop.running.load()) std::this_thread::yield();
+    const int first = deliveries.load();
     auto delivering = std::chrono::steady_clock::duration::zero();
     for (int raise = 0; raise < YieldRaises; ++raise) {
         const int before = deliveries.load();
@@ -265,6 +266,7 @@ static void RaiseInYieldLoop() {
     }
     loop.stop.store(true);
     Require(scePthreadJoin(yielder, nullptr) == 0);
+    Require(deliveries.load() == first + YieldRaises);
     std::printf("%d raises on a yielding thread took %lld ms\n", YieldRaises, static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(delivering).count()));
     std::fflush(stdout);
     Require(delivering < YieldRaisesLimit);
@@ -340,6 +342,7 @@ int main() {
 
     Require(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(&Handler)) == 0);
     RaiseInYieldLoop();
+    Require(outsideImage.load() == 0);
     Require(sceKernelRemoveExceptionHandler(SigUsr1) == 0);
 
     Require(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(&Stop)) == 0);

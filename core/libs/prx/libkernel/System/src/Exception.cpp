@@ -30,6 +30,7 @@
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include <string_view>
 #include <windows.h>
+#include <psapi.h>
 #else
 #include <cerrno>
 #include <csignal>
@@ -400,6 +401,7 @@ enum class CodeKind : std::uint8_t { Unknown, Guest, Host };
 struct ImageKinds {
     static constexpr std::size_t Capacity = 256;
     std::array<std::atomic<DWORD64>, Capacity> bases{};
+    std::array<std::atomic<DWORD64>, Capacity> sizes{};
     std::array<std::atomic<std::uint8_t>, Capacity> kinds{};
     std::atomic<std::size_t> count{0};
 };
@@ -447,9 +449,12 @@ CodeKind ClassifyImage(DWORD64 base) {
         constexpr std::wstring_view guestSuffix = L".guest.prx";
         if (name.size() >= guestSuffix.size() && name.substr(name.size() - guestSuffix.size()) == guestSuffix) kind = CodeKind::Guest;
     }
+    MODULEINFO module{};
+    if (!K32GetModuleInformation(GetCurrentProcess(), reinterpret_cast<HMODULE>(base), &module, sizeof(module))) module.SizeOfImage = 0;
     auto& images = Images();
     if (const auto slot = images.count.fetch_add(1, std::memory_order_acq_rel); slot < ImageKinds::Capacity) {
         images.kinds[slot].store(static_cast<std::uint8_t>(kind), std::memory_order_release);
+        images.sizes[slot].store(module.SizeOfImage, std::memory_order_release);
         images.bases[slot].store(base, std::memory_order_release);
     }
     return kind;
@@ -552,9 +557,7 @@ bool InGuestImage(DWORD64 address) {
     for (std::size_t index = 0; index < count; ++index) {
         const auto base = images.bases[index].load(std::memory_order_acquire);
         if (base == 0 || address < base || static_cast<CodeKind>(images.kinds[index].load(std::memory_order_acquire)) != CodeKind::Guest) continue;
-        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-        const auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + static_cast<DWORD64>(dos->e_lfanew));
-        if (address - base < headers->OptionalHeader.SizeOfImage) return true;
+        if (address - base < images.sizes[index].load(std::memory_order_acquire)) return true;
     }
     return false;
 }
@@ -1188,7 +1191,7 @@ LONG CALLBACK FaultReturnHandler(EXCEPTION_POINTERS* info) {
         if (pending.handler != nullptr || pending.siginfo) break;
         auto* queued = ClaimOwnReturn(entry, self);
         if (queued == nullptr) continue;
-        ClearReturnBreak(context);
+        if (entry.at.load(std::memory_order_acquire) != FaultReturn) ClearReturnBreak(context);
         const bool claimed = !queued->taken.exchange(true, std::memory_order_acq_rel);
         if (claimed) {
             pending.handler = queued->handler;
