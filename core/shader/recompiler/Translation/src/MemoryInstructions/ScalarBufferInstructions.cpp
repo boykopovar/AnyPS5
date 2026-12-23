@@ -144,7 +144,6 @@ bool TranslationContext::sAtomic(const RdnaInstruction& inst, bool raw, IrOpcode
             comparator = &other.Value();
         }
     }
-    // Helper lanes cannot write memory, so a pixel shader elects among the others.
     IrValue& candidate = scalarMemoryCandidate(ir, program.Resources().stage);
     const IrU32 lane(ir.Emit(IrOpcode::LaneId, IrType::U32, {}));
     const IrU32 first(ir.Emit(IrOpcode::ReadFirstLane, IrType::U32, {&lane.Value(), &candidate}));
