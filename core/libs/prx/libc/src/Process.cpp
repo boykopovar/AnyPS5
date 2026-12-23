@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include <csignal>
 #include "prx/libc/include/HostThread.hpp"
+#include "prx/libc/include/SyncTrace.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,8 @@
 #endif
 #include <atomic>
 #include <stdexcept>
+#include <system_error>
+#include "prx/libc/include/ChildProcesses.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/RunReport.hpp"
 
@@ -28,7 +31,12 @@ namespace {
 
 std::mutex shutdownMutex;
 std::condition_variable shutdownChanged;
+struct ShutdownWaitHook {
+    void (*beforeWait)();
+    void (*afterWait)();
+};
 std::vector<void (*)()> shutdownCallbacks;
+std::vector<ShutdownWaitHook> shutdownWaitHooks;
 std::thread::id shutdownThread;
 bool shutdownStarted = false;
 bool shutdownFinished = false;
@@ -74,12 +82,45 @@ extern "C" void LibcRegisterShutdown_nid_postfix(void (*callback)()) {
     shutdownCallbacks.push_back(callback);
 }
 
+extern "C" bool LibcTryRegisterShutdownWithWaitHooks_nid_no_patch(void (*callback)(), void (*beforeWait)(), void (*afterWait)()) {
+    std::lock_guard lock(shutdownMutex);
+    if (callback == nullptr || beforeWait == nullptr || afterWait == nullptr) throw std::runtime_error("libc: invalid shutdown wait hook");
+    if (shutdownStarted) return false;
+    shutdownWaitHooks.reserve(shutdownWaitHooks.size() + 1);
+    shutdownCallbacks.push_back(callback);
+    shutdownWaitHooks.push_back({beforeWait, afterWait});
+    return true;
+}
+
 extern "C" void LibcRunShutdown_nid_postfix() {
     std::unique_lock lock(shutdownMutex);
     if (shutdownStarted) {
         if (!shutdownFinished && shutdownThread == std::this_thread::get_id()) throw std::runtime_error("libc: recursive shutdown");
-        shutdownChanged.wait(lock, [] { return shutdownFinished; });
-        if (shutdownFailure) std::rethrow_exception(shutdownFailure);
+        if (!shutdownFinished) {
+            const auto hooks = shutdownWaitHooks;
+            lock.unlock();
+            std::size_t entered = 0;
+            struct RestoreHooks {
+                const std::vector<ShutdownWaitHook>& hooks;
+                std::size_t& entered;
+                ~RestoreHooks() {
+                    while (entered > 0) {
+                        --entered;
+                        hooks[entered].afterWait();
+                    }
+                }
+            } restore{hooks, entered};
+            for (; entered < hooks.size(); ++entered) hooks[entered].beforeWait();
+            lock.lock();
+            shutdownChanged.wait(lock, [] { return shutdownFinished; });
+            const auto failure = shutdownFailure;
+            lock.unlock();
+            if (failure) std::rethrow_exception(failure);
+            return;
+        }
+        const auto failure = shutdownFailure;
+        lock.unlock();
+        if (failure) std::rethrow_exception(failure);
         return;
     }
     shutdownStarted = true;
@@ -107,6 +148,7 @@ std::atomic<void (*)()> exitDrain{nullptr};
 void (*previousAbortHandler)(int) = SIG_DFL;
 
 void FlushOnAbort(int number) {
+    SyncTraceReportRing_nid_no_patch();
     LibcRunEndFlush_nid_no_patch();
     if (previousAbortHandler == SIG_IGN) return;
     if (previousAbortHandler != SIG_DFL && previousAbortHandler != SIG_ERR) {
@@ -127,6 +169,20 @@ extern "C" void LibcSetEndFlush_nid_no_patch(void (*flush)()) {
     if (!endFlush.compare_exchange_strong(registered, flush) && registered != flush) throw std::runtime_error("libc: end flush already registered");
     static std::once_flag installed;
     std::call_once(installed, [] { previousAbortHandler = std::signal(SIGABRT, FlushOnAbort); });
+}
+
+namespace {
+
+std::atomic<const char*> crashHint{nullptr};
+
+}
+
+extern "C" void LibcSetCrashHint_nid_no_patch(const char* text) {
+    crashHint.store(text, std::memory_order_release);
+}
+
+extern "C" const char* LibcCrashHint_nid_no_patch() {
+    return crashHint.load(std::memory_order_acquire);
 }
 
 extern "C" void LibcRunEndFlush_nid_no_patch() {
@@ -197,6 +253,10 @@ void LibcStartExit_nid_postfix() {
     StartExit();
 }
 
+bool LibcExitStarted_nid_no_patch() {
+    return exitStarted.load();
+}
+
 [[noreturn]] void LibcExit_nid_no_patch(int code) {
     StartExit();
     CxaFinalize_nid_no_patch(nullptr);
@@ -225,7 +285,7 @@ void APS5_VABI exit_nid_postfix(int code) {
     LibcExit_nid_no_patch(status);
 }
 
-[[noreturn]] void abort_nid_postfix(
+[[noreturn]] void APS5_VABI abort_nid_postfix(
     uint64_t arg0, uint64_t arg1, uint64_t arg2,
     uint64_t arg3, uint64_t arg4, uint64_t arg5
 ) {
@@ -242,12 +302,20 @@ int* APS5_VABI libc_error_nid_postfix() {
     return &errno;
 }
 
-int* APS5_VABI __error_nid_postfix() {
+int* GuestError_nid_no_patch() {
     return &errno;
 }
 
-[[noreturn]] void __stack_chk_fail_nid_postfix() {
+int* APS5_VABI __error_nid_postfix() {
+    return GuestError_nid_no_patch();
+}
+
+[[noreturn]] void GuestStackChkFail_nid_no_patch() {
     std::abort();
+}
+
+[[noreturn]] void __stack_chk_fail_nid_postfix() {
+    GuestStackChkFail_nid_no_patch();
 }
 
 int APS5_VABI atexit_nid_postfix(GuestExitCallback func) {
@@ -281,10 +349,9 @@ int APS5_VABI at_quick_exit_nid_postfix(GuestExitCallback func) {
 }
 
 int APS5_VABI daemon_nid_postfix(int noChdir, int noClose) {
-    (void)noChdir;
     (void)noClose;
-    NotImplemented_nid_no_patch("daemon: forking into the background");
-    return -1;
+    if (!noChdir && chdir_nid_postfix("/") != 0) return -1;
+    return 0;
 }
 
 #ifdef _WIN32
@@ -296,6 +363,7 @@ struct ChildProcess {
 
 std::mutex childProcessMutex;
 std::vector<ChildProcess> childProcesses;
+ChildProcessTimes reapedChildProcessTimes{};
 
 int ChildProcessWaitStatus(DWORD code) {
     switch (code) {
@@ -318,7 +386,12 @@ extern "C" void RegisterChildProcess_nid_no_patch(std::int32_t processId, std::i
     childProcesses.push_back({processId, processHandle});
 }
 
-extern "C" std::int64_t WaitChildProcess_nid_no_patch(std::int32_t processId, unsigned options, int* status, bool requireUsage) {
+extern "C" ChildProcessTimes GetReapedChildProcessTimes_nid_no_patch() {
+    std::lock_guard lock(childProcessMutex);
+    return reapedChildProcessTimes;
+}
+
+extern "C" std::int64_t WaitChildProcess_nid_no_patch(std::int32_t processId, unsigned options, int* status, ChildProcessTimes* times) {
     const bool noWait = (options & 1u) != 0;
     const auto matches = [&](const ChildProcess& child) { return processId <= 0 || child.processId == processId; };
     {
@@ -340,7 +413,21 @@ extern "C" std::int64_t WaitChildProcess_nid_no_patch(std::int32_t processId, un
                     *__error_nid_postfix() = 14;
                     return -1;
                 }
-                if (requireUsage) NotImplemented_nid_no_patch("wait4: child resource accounting on Windows");
+                FILETIME creation{};
+                FILETIME exitTime{};
+                FILETIME kernel{};
+                FILETIME user{};
+                if (GetProcessTimes(handle, &creation, &exitTime, &kernel, &user)) {
+                    const ChildProcessTimes childTimes{
+                        (static_cast<std::uint64_t>(user.dwHighDateTime) << 32) | user.dwLowDateTime,
+                        (static_cast<std::uint64_t>(kernel.dwHighDateTime) << 32) | kernel.dwLowDateTime,
+                    };
+                    reapedChildProcessTimes.user += childTimes.user;
+                    reapedChildProcessTimes.kernel += childTimes.kernel;
+                    if (times != nullptr) *times = childTimes;
+                } else if (times != nullptr) {
+                    throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "wait4: GetProcessTimes failed");
+                }
                 encoded = ChildProcessWaitStatus(code);
                 CloseHandle(handle);
                 reaped = child.processId;
