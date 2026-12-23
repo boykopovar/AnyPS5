@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <thread>
 
+extern "C" void GuestSocketWaitEnteredForTests_nid_no_patch(void (*hook)());
+
 static constexpr int SigUsr1 = 30;
 static constexpr auto Limit = std::chrono::seconds(5);
 
@@ -28,6 +30,11 @@ struct Worker {
 
 static std::atomic<bool> handlerEntered{false};
 static std::atomic<bool> handlerMayExit{false};
+static std::atomic<bool> waitEntered{false};
+
+static void WaitEntered() {
+    waitEntered.store(true);
+}
 
 static void Await(const std::atomic<bool>& flag, const char* what) {
     const auto deadline = std::chrono::steady_clock::now() + Limit;
@@ -61,10 +68,12 @@ int main() {
     Check(sceKernelCreateEqueue(&equeue, "exit waiter") == 0, "create equeue");
     Check(sceKernelAddReadEvent(equeue, pipes[0], 1, nullptr) == 0, "add read event");
     Check(sceKernelAddUserEvent(equeue, 7) == 0, "add user event");
+    GuestSocketWaitEnteredForTests_nid_no_patch(&WaitEntered);
     Worker worker;
     Check(scePthreadCreate(&worker.thread, nullptr, EqueueWaiter, &worker, "equeue waiter") == 0, "create waiter");
     Await(worker.started, "the waiter did not start");
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    Await(waitEntered, "the waiter did not enter the poll wait");
+    GuestSocketWaitEnteredForTests_nid_no_patch(nullptr);
     Check(sceKernelRaiseException(worker.thread, SigUsr1) == 0, "raise");
     Await(handlerEntered, "the handler did not run in the equeue wait");
     handlerMayExit.store(true);

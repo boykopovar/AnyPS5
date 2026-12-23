@@ -81,14 +81,6 @@
 #include <string>
 #include <vector>
 
-namespace GuestSockets {
-struct WakerState {
-    std::mutex mutex;
-    std::uintptr_t descriptor = ~std::uintptr_t{0};
-    bool active = true;
-};
-}
-
 #ifdef __APPLE__
 #include <sys/event.h>
 #include <sys/param.h>
@@ -243,6 +235,9 @@ struct Waker {
     }
     ~Waker() { Close(); }
     void Close() {
+#ifndef _WIN32
+        TimedWait::DeliveryDeferral deferral;
+#endif
         std::lock_guard lock(state->mutex);
         state->active = false;
         state->descriptor = ~std::uintptr_t{0};
@@ -365,6 +360,7 @@ int Install(std::shared_ptr<Socket> socket) {
 std::atomic<const KernelSocketPoll::Forwards*> socketForwards{nullptr};
 std::atomic<void (*)(int)> g_connectStartForTests{nullptr};
 std::atomic<void (*)(int)> g_closingForTests{nullptr};
+std::atomic<void (*)()> g_waitEnteredForTests{nullptr};
 struct Forwarded {
     const KernelSocketPoll::Forwards* forwards = nullptr;
     int family = 0;
@@ -738,16 +734,23 @@ void GuestSockets::Forget(int descriptor) {
 #endif
 }
 
-std::shared_ptr<GuestSockets::WakerState> GuestSockets::CurrentWaker() {
-    return ThreadWaker().state;
+GuestSockets::WakerState* GuestSockets::CurrentWaker() {
+    return ThreadWaker().state.get();
 }
 
-bool GuestSockets::Wake(const std::shared_ptr<WakerState>& waker) {
-    if (!waker) return false;
-    std::lock_guard lock(waker->mutex);
-    if (!waker->active) return false;
+bool GuestSockets::Wake(const std::weak_ptr<WakerState>& waker) {
+#ifndef _WIN32
+    struct DeliverAfterUnlock {
+        ~DeliverAfterUnlock() { TimedWait::DeliverDeferred(); }
+    } deliverAfterUnlock;
+    TimedWait::DeliveryDeferral deferral;
+#endif
+    const auto state = waker.lock();
+    if (!state) return false;
+    std::lock_guard lock(state->mutex);
+    if (!state->active) return false;
     const char signal = 0;
-    if (send(static_cast<NativeSocket>(waker->descriptor), &signal, 1, 0) < 0 && NativeError() != 35)
+    if (send(static_cast<NativeSocket>(state->descriptor), &signal, 1, 0) < 0 && NativeError() != 35)
         throw std::runtime_error("equeue waker: send failed, guest errno " + std::to_string(NativeError()));
     return true;
 }
@@ -788,6 +791,7 @@ bool GuestSockets::WaitAny(const std::vector<Interest>& interests, std::uint64_t
         if (now >= deadlineNanos) return true;
         remaining = deadlineNanos - now;
     }
+    if (const auto hook = g_waitEnteredForTests.load()) hook();
 #ifdef _WIN32
     INT timeout = -1;
     if (deadlineNanos != 0) {
@@ -1155,12 +1159,12 @@ bool ReceiveShut(Socket& socket) {
     return socket.receiveShut;
 }
 std::mutex readWatchersMutex;
-std::multimap<int, std::shared_ptr<GuestSockets::WakerState>> readWatchers;
+std::multimap<int, std::weak_ptr<GuestSockets::WakerState>> readWatchers;
 struct ReadWatch {
-    std::vector<std::multimap<int, std::shared_ptr<GuestSockets::WakerState>>::iterator> entries;
+    std::vector<std::multimap<int, std::weak_ptr<GuestSockets::WakerState>>::iterator> entries;
     explicit ReadWatch(const std::vector<int>& descriptors) {
         if (descriptors.empty()) return;
-        const auto waker = ThreadWaker().state;
+        const std::weak_ptr<GuestSockets::WakerState> waker = ThreadWaker().state;
         entries.reserve(descriptors.size());
         std::lock_guard lock(readWatchersMutex);
         try {
@@ -4161,6 +4165,10 @@ extern "C" void GuestSocketConnectStartForTests_nid_no_patch(void (*hook)(int de
 
 extern "C" void GuestSocketClosingForTests_nid_no_patch(void (*hook)(int descriptor)) {
     g_closingForTests.store(hook);
+}
+
+extern "C" void GuestSocketWaitEnteredForTests_nid_no_patch(void (*hook)()) {
+    g_waitEnteredForTests.store(hook);
 }
 
 std::int64_t GuestSockets::Read(int descriptor, void* buffer, std::size_t length) {
