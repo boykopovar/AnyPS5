@@ -55,6 +55,7 @@ struct WaiterNode {
     uint64_t bitPattern = 0;
     uint32_t waitMode = 0;
     uint64_t resultPattern = 0;
+    uint64_t generation = 0;
     Outcome outcome = Outcome::Pending;
     TimedWait::SingleWaiterCondition wake;
     WaiterNode* prev = nullptr;
@@ -69,6 +70,7 @@ struct KernelEventFlagPrivate {
     bool _multipleWaiters = false;
     bool _shared = false;
     bool _deleted = false;
+    uint64_t _generation = 0;
     int _waiters = 0;
     WaiterNode* _waiterHead = nullptr;
     WaiterNode* _waiterTail = nullptr;
@@ -223,6 +225,7 @@ void WakeSatisfiedWaiters(KernelEventFlagPrivate* flag) {
 struct EventFlagWaiterExit {
     KernelEventFlagPrivate* flag;
     WaiterNode* node;
+    bool* cleaned;
 };
 
 void ReleaseEventFlagWaiterOnThreadExit(void* raw) {
@@ -230,10 +233,11 @@ void ReleaseEventFlagWaiterOnThreadExit(void* raw) {
     KernelEventFlagPrivate* flag = context->flag;
     WaiterNode* node = context->node;
     std::lock_guard lock(flag->_mutex);
+    *context->cleaned = true;
     --flag->_waiters;
     if (node->outcome == WaiterNode::Outcome::Pending) {
         flag->removeWaiter(node);
-    } else if (node->outcome == WaiterNode::Outcome::Satisfied && !flag->_deleted) {
+    } else if (node->outcome == WaiterNode::Outcome::Satisfied && !flag->_deleted && node->generation == flag->_generation) {
         uint64_t restored = 0;
         if (node->waitMode & EVF_WAITMODE_CLEAR_ALL) restored = node->resultPattern;
         else if (node->waitMode & EVF_WAITMODE_CLEAR_PAT) restored = node->resultPattern & node->bitPattern;
@@ -363,6 +367,7 @@ int APS5_VABI sceKernelCancelEventFlag(KernelEventFlag ef, uint64_t set_pattern,
     for (auto* waiter = flag->_waiterHead; waiter != nullptr; waiter = waiter->next) ++waiting;
     if (num_wait_threads && !StoreGuest(num_wait_threads, waiting)) return SCE_KERNEL_ERROR_EFAULT;
     flag->_pattern = set_pattern;
+    ++flag->_generation;
     while (flag->_waiterHead) flag->releaseWaiter(flag->_waiterHead, WaiterNode::Outcome::Canceled);
     return SCE_OK;
 }
@@ -417,17 +422,21 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
     WaiterNode waiter;
     waiter.bitPattern = bit_pattern;
     waiter.waitMode = wait_mode;
+    waiter.generation = flag->_generation;
     flag->pushWaiter(&waiter);
+    bool cleanedUp = false;
     struct WaiterGuard {
         KernelEventFlagPrivate* flag;
         WaiterNode* node;
+        bool* cleaned;
         ~WaiterGuard() {
+            if (*cleaned) return;
             if (node->outcome == WaiterNode::Outcome::Pending) flag->removeWaiter(node);
             --flag->_waiters;
             if (flag->_deleted) flag->_changed.NotifyAll();
         }
-    } waiterGuard{flag, &waiter};
-    EventFlagWaiterExit exitContext{flag, &waiter};
+    } waiterGuard{flag, &waiter, &cleanedUp};
+    EventFlagWaiterExit exitContext{flag, &waiter, &cleanedUp};
     TimedWait::ThreadExitCleanup exitCleanup;
     exitCleanup.Register(ReleaseEventFlagWaiterOnThreadExit, &exitContext);
     const auto released = [&] { return waiter.outcome != WaiterNode::Outcome::Pending; };

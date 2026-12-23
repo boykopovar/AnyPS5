@@ -31,6 +31,7 @@ struct Worker {
     Pthread thread = nullptr;
     WaitKind kind = WaitKind::Sema;
     KernelSema sema = nullptr;
+    int need = 1;
     KernelEventFlag flag = nullptr;
     std::uint32_t waitMode = 2;
     std::uint32_t* address = nullptr;
@@ -60,7 +61,7 @@ static void* APS5_VABI Waiter(void* opaque) {
     auto& worker = *static_cast<Worker*>(opaque);
     worker.started.store(true);
     if (worker.kind == WaitKind::Sema) {
-        Check(sceKernelWaitSema(worker.sema, 1, nullptr) == 0, "semaphore wait");
+        Check(sceKernelWaitSema(worker.sema, worker.need, nullptr) == 0, "semaphore wait");
     } else if (worker.kind == WaitKind::EventFlag) {
         Check(sceKernelWaitEventFlag(worker.flag, 1, worker.waitMode, nullptr, nullptr) == 0, "event flag wait");
     } else {
@@ -187,6 +188,63 @@ static void EventFlagSignaled() {
     Check(sceKernelDeleteEventFlag(flag) == 0, "delete event flag");
 }
 
+static void SemaHeadExitWakesNext() {
+    KernelSema sem = nullptr;
+    Check(sceKernelCreateSema(&sem, "sema", 0, 0, 2, nullptr) == 0, "create semaphore");
+    Worker exiting, waiting;
+    exiting.kind = waiting.kind = WaitKind::Sema;
+    exiting.sema = waiting.sema = sem;
+    exiting.need = 2;
+    waiting.need = 1;
+    Start(exiting);
+    Start(waiting);
+    std::this_thread::sleep_for(Settle);
+    EnterHandler(exiting);
+    Check(sceKernelSignalSema(sem, 1) == 0, "signal semaphore");
+    ExitFromHandler(exiting);
+    Await(waiting.woke, "the token behind an exited head waiter was not handed on");
+    Join(waiting);
+    Join(exiting);
+    Check(sceKernelDeleteSema(sem) == 0, "delete semaphore");
+}
+
+static void SemaCanceled() {
+    KernelSema sem = nullptr;
+    Check(sceKernelCreateSema(&sem, "sema", 0, 0, 2, nullptr) == 0, "create semaphore");
+    Worker exiting;
+    exiting.kind = WaitKind::Sema;
+    exiting.sema = sem;
+    Start(exiting);
+    std::this_thread::sleep_for(Settle);
+    EnterHandler(exiting);
+    Check(sceKernelSignalSema(sem, 1) == 0, "signal semaphore");
+    Check(sceKernelCancelSema(sem, 1, nullptr) == 0, "cancel semaphore");
+    ExitFromHandler(exiting);
+    Join(exiting);
+    Check(sceKernelPollSema(sem, 2) == SCE_KERNEL_ERROR_EBUSY, "a canceled semaphore gained a grant from the old waiter");
+    Check(sceKernelPollSema(sem, 1) == 0, "the replacement count is available");
+    Check(sceKernelDeleteSema(sem) == 0, "delete semaphore");
+}
+
+static void EventFlagCanceled() {
+    KernelEventFlag flag = nullptr;
+    Check(sceKernelCreateEventFlag(&flag, "flag", 0x20, 0, nullptr) == 0, "create event flag");
+    Worker exiting;
+    exiting.kind = WaitKind::EventFlag;
+    exiting.flag = flag;
+    exiting.waitMode = 0x22;
+    Start(exiting);
+    std::this_thread::sleep_for(Settle);
+    EnterHandler(exiting);
+    Check(sceKernelSetEventFlag(flag, 1) == 0, "set event flag");
+    Check(sceKernelCancelEventFlag(flag, 0, nullptr) == 0, "cancel event flag");
+    ExitFromHandler(exiting);
+    Join(exiting);
+    std::uint64_t remaining = 0;
+    Check(sceKernelPollEventFlag(flag, 1, 2, &remaining) == SCE_KERNEL_ERROR_EBUSY, "a canceled event flag regained bits from the old waiter");
+    Check(sceKernelDeleteEventFlag(flag) == 0, "delete event flag");
+}
+
 static void SyncOnAddressWoken() {
     syncWord = 0;
     Worker exiting, waiting;
@@ -212,6 +270,9 @@ int main(int argc, char** argv) {
     else if (name == "evf_queued") EventFlagQueued();
     else if (name == "sync_queued") SyncOnAddressQueued();
     else if (name == "sema_signaled") SemaSignaled();
+    else if (name == "sema_head_exit") SemaHeadExitWakesNext();
+    else if (name == "sema_canceled") SemaCanceled();
+    else if (name == "evf_canceled") EventFlagCanceled();
     else if (name == "evf_signaled") EventFlagSignaled();
     else if (name == "sync_woken") SyncOnAddressWoken();
     else Check(false, "a known case name");

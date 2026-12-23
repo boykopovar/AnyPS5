@@ -63,6 +63,8 @@ void WakeSatisfiedWaiters(KernelSemaPrivate* sem) {
 struct SemaWaiterExit {
  KernelSemaPrivate* sem;
  KernelSemaWaiter* waiter;
+ std::uint64_t generation;
+ bool* cleaned;
 };
 
 void ReleaseSemaWaiterOnThreadExit(void* raw) {
@@ -70,14 +72,15 @@ void ReleaseSemaWaiterOnThreadExit(void* raw) {
  std::lock_guard<std::mutex> lock(context->sem->mutex);
  KernelSemaPrivate* sem = context->sem;
  KernelSemaWaiter* waiter = context->waiter;
+ *context->cleaned = true;
  --sem->waiterCount;
  if (!waiter->released) {
   sem->queue.remove(waiter);
- } else if (!sem->deleted) {
+ } else if (!sem->deleted && sem->cancelGeneration == context->generation) {
   if (sem->tokenCount <= sem->maxCount - waiter->need) sem->tokenCount += waiter->need;
   else sem->tokenCount = sem->maxCount;
-  WakeSatisfiedWaiters(sem);
  }
+ if (!sem->deleted) WakeSatisfiedWaiters(sem);
  if (sem->deleted) sem->condition.NotifyAll();
 }
 
@@ -240,18 +243,21 @@ int APS5_VABI sceKernelWaitSema(KernelSema handle, int need, KernelUseconds* tim
   sem->queue.push_back(&waiter);
  }
  ++sem->waiterCount;
+ bool cleanedUp = false;
  struct WaiterGuard {
   KernelSemaPrivate* sem;
   KernelSemaWaiter* waiter;
+  bool* cleaned;
   ~WaiterGuard() {
+   if (*cleaned) return;
    --sem->waiterCount;
    if (!waiter->released) {
     sem->queue.remove(waiter);
    }
    if (sem->deleted) sem->condition.NotifyAll();
   }
- } waiterGuard{sem.get(), &waiter};
- SemaWaiterExit exitContext{sem.get(), &waiter};
+ } waiterGuard{sem.get(), &waiter, &cleanedUp};
+ SemaWaiterExit exitContext{sem.get(), &waiter, generation, &cleanedUp};
  TimedWait::ThreadExitCleanup exitCleanup;
  exitCleanup.Register(ReleaseSemaWaiterOnThreadExit, &exitContext);
 
