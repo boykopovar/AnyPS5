@@ -1359,6 +1359,7 @@ void FlushWaitCountsAsAHookWait(Mode mode) {
     {
         std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
         const auto before = ForeignWaits();
+        const auto syncs = Recorder::HookSyncCount();
         flush = std::async(std::launch::async, [&waits] {
             flusherThread = true;
             const auto start = Recorder::ThreadHookWaits();
@@ -1366,6 +1367,7 @@ void FlushWaitCountsAsAHookWait(Mode mode) {
             waits = Recorder::ThreadHookWaits() - start;
         });
         Expect(mode, WaitForFlusher(before), "the flush of a held batch never waited on the timeline");
+        Expect(mode, Recorder::HookSyncCount() == syncs + 1, "a flush waiting on the timeline for its batch was not counted as a hook sync while it waited");
         ReleaseHeld();
         CompleteAll();
         Expect(mode, Returns(flush, std::chrono::seconds(2)), "a flush did not return once its batch completed while another thread held the GPU mutex");

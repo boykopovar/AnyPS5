@@ -729,6 +729,7 @@ struct SubmittedWriteTable {
 AtomicSharedPtr<const WriteRanges> openPendingWrites;
 AtomicSharedPtr<const SubmittedWriteTable> submittedPendingWrites;
 std::atomic<std::uint64_t> settleCalls{0}, settleUnlocked{0}, settleWaits{0}, settleLocked{0}, settleWaitedUs{0};
+std::atomic<std::uint64_t> unlockedHookSyncs{0};
 
 bool UnlockedSettleEnabled() {
 #ifdef _WIN32
@@ -2032,7 +2033,7 @@ Recorder::OwnLabelLookup Recorder::LookupOwnLabelBytes(std::uint64_t address, st
 
 std::uint64_t Recorder::HookSyncCount() {
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
-    return syncCounts[1] + syncCounts[2];
+    return syncCounts[1] + syncCounts[2] + unlockedHookSyncs.load(std::memory_order_relaxed);
 }
 
 bool Recorder::LookupStoredBytes(std::uint64_t address, std::span<std::byte> bytes) {
@@ -6163,6 +6164,7 @@ bool SettledWithoutLock(std::uint64_t address, std::size_t bytes, bool counted) 
     if (!RecorderAlive(table->recorder)) return locked();
     std::uint64_t reached = 0;
     if (table->read == nullptr || table->read(table->device, table->timeline, &reached) != VK_SUCCESS || reached < target) {
+        unlockedHookSyncs.fetch_add(1, std::memory_order_relaxed);
         const auto start = std::chrono::steady_clock::now();
         const auto result = WaitTimeline(table->device, table->timeline, table->wait, table->read, *table->progress, target);
         const auto waited = std::chrono::steady_clock::now() - start;
