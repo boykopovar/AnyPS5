@@ -202,7 +202,9 @@
 #include <utility>
 
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestCpu.hpp"
+#include "prx/libc/include/GuestStacks.hpp"
 #include "prx/libc/include/SonyCrt.hpp"
 #include "prx/libc/include/general/RemPio2Table.hpp"
 
@@ -455,10 +457,6 @@ T GuestFmax(T x, T y) {
     return x < y ? y : x;
 }
 
-float GuestBesselSecondKindZero() {
-    return -std::numeric_limits<float>::infinity();
-}
-
 float ScaledSine(float x, float y) {
     const float magnitude = std::fabs(x);
     float result;
@@ -507,8 +505,11 @@ float ScaledHyperbolic(float x, float y, bool sine) {
 
 namespace {
 
-std::lldiv_t wrappingLldiv(long long numerator, long long denominator) {
-    if (denominator == -1) return {static_cast<long long>(0ull - static_cast<unsigned long long>(numerator)), 0};
+std::lldiv_t wrappingLldiv(long long numerator, long long denominator, const char* function) {
+    if (denominator == -1) {
+        if (numerator == std::numeric_limits<long long>::min()) GuestFault_nid_no_patch(function);
+        return {static_cast<long long>(0ull - static_cast<unsigned long long>(numerator)), 0};
+    }
     return std::lldiv(numerator, denominator);
 }
 
@@ -517,15 +518,15 @@ std::lldiv_t wrappingLldiv(long long numerator, long long denominator) {
 extern "C" {
 
 std::lldiv_t APS5_VABI lldiv_nid_postfix(long long numerator, long long denominator) {
-    return wrappingLldiv(numerator, denominator);
+    return wrappingLldiv(numerator, denominator, __func__);
 }
 
 std::lldiv_t APS5_VABI ldiv_nid_postfix(std::int64_t numerator, std::int64_t denominator) {
-    return wrappingLldiv(numerator, denominator);
+    return wrappingLldiv(numerator, denominator, __func__);
 }
 
 std::lldiv_t APS5_VABI imaxdiv_nid_postfix(std::int64_t numerator, std::int64_t denominator) {
-    return wrappingLldiv(numerator, denominator);
+    return wrappingLldiv(numerator, denominator, __func__);
 }
 
 std::int64_t APS5_VABI labs_nid_postfix(std::int64_t x) {
@@ -540,24 +541,103 @@ std::int64_t APS5_VABI imaxabs_nid_postfix(std::int64_t x) {
     return labs_nid_postfix(x);
 }
 
+/* Adapted from FreeBSD release/11.4.0 lib/msun/src/e_fmodf.c: https://github.com/freebsd/freebsd-src/blob/release/11.4.0/lib/msun/src/e_fmodf.c */
+/* e_fmodf.c -- float version of e_fmod.c.
+ * Conversion to float by Ian Lance Taylor, Cygnus Support, ian@cygnus.com.
+ */
+/*
+ * ====================================================
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunPro, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this
+ * software is freely granted, provided that this notice
+ * is preserved.
+ * ====================================================
+ */
 float APS5_VABI fmodf_nid_no_patch(float x, float y) {
-    const std::uint32_t ix = std::bit_cast<std::uint32_t>(x) & 0x7fffffffu;
-    const std::uint32_t iy = std::bit_cast<std::uint32_t>(y) & 0x7fffffffu;
-    if (iy == 0 || ix >= 0x7f800000u || iy > 0x7f800000u) {
+    const std::uint32_t rawX = std::bit_cast<std::uint32_t>(x);
+    const std::uint32_t sx = rawX & 0x80000000u;
+    std::int32_t hx = static_cast<std::int32_t>(rawX & 0x7fffffffu);
+    std::int32_t hy = static_cast<std::int32_t>(std::bit_cast<std::uint32_t>(y) & 0x7fffffffu);
+    if (hy == 0 || hx >= 0x7f800000 || hy > 0x7f800000) {
         _Feraise_nid_postfix(0x01);
-        if (iy > 0x7f800000u) {
+        if (hy > 0x7f800000) {
             return y + y;
         }
-        if (ix > 0x7f800000u) {
+        if (hx > 0x7f800000) {
             return x + x;
         }
         return (x * y) / (x * y);
     }
-    const int saved_errno = errno;
-    const float result = std::fmod(x, y);
-    errno = saved_errno;
+    if (hx < hy) {
+        return x;
+    }
+    if (hx == hy) {
+        return std::bit_cast<float>(sx);
+    }
+    std::int32_t ix = 0;
+    if (hx < 0x00800000) {
+        ix = -126;
+        for (std::uint32_t i = static_cast<std::uint32_t>(hx) << 8; (i & 0x80000000u) == 0; i <<= 1) {
+            ix -= 1;
+        }
+    } else {
+        ix = (hx >> 23) - 127;
+    }
+    std::int32_t iy = 0;
+    if (hy < 0x00800000) {
+        iy = -126;
+        for (std::uint32_t i = static_cast<std::uint32_t>(hy) << 8; (i & 0x80000000u) == 0; i <<= 1) {
+            iy -= 1;
+        }
+    } else {
+        iy = (hy >> 23) - 127;
+    }
+    if (ix >= -126) {
+        hx = 0x00800000 | (0x007fffff & hx);
+    } else {
+        hx <<= (-126 - ix);
+    }
+    if (iy >= -126) {
+        hy = 0x00800000 | (0x007fffff & hy);
+    } else {
+        hy <<= (-126 - iy);
+    }
+    std::int32_t n = ix - iy;
+    while (n--) {
+        const std::int32_t hz = hx - hy;
+        if (hz < 0) {
+            hx = hx + hx;
+        } else {
+            if (hz == 0) {
+                return std::bit_cast<float>(sx);
+            }
+            hx = hz + hz;
+        }
+    }
+    const std::int32_t hz = hx - hy;
+    if (hz >= 0) {
+        hx = hz;
+    }
+    if (hx == 0) {
+        return std::bit_cast<float>(sx);
+    }
+    while (hx < 0x00800000) {
+        hx = hx + hx;
+        iy -= 1;
+    }
+    if (iy >= -126) {
+        hx = (hx - 0x00800000) | ((iy + 127) << 23);
+        return std::bit_cast<float>(static_cast<std::uint32_t>(hx) | sx);
+    }
+    const std::int32_t shift = -126 - iy;
+    hx >>= shift;
+    float result = std::bit_cast<float>(static_cast<std::uint32_t>(hx) | sx);
+    result *= 1.0f;
     return result;
 }
+
 
 float APS5_VABI fmodf_nid_postfix(float x, float y) {
     return fmodf_nid_no_patch(x, y);
@@ -592,6 +672,7 @@ float APS5_VABI asinf_nid_no_patch(float x) {
     return hx > 0 ? result : -result;
 }
 
+
 float APS5_VABI asinf_nid_postfix(float x) {
     return asinf_nid_no_patch(x);
 }
@@ -622,6 +703,7 @@ float APS5_VABI acosf_nid_no_patch(float x) {
     const float correction = (z - high * high) / (s + high);
     return 2.0f * (high + (AcosfRational(z) * s + correction));
 }
+
 
 float APS5_VABI acosf_nid_postfix(float x) {
     return acosf_nid_no_patch(x);
@@ -705,6 +787,7 @@ float APS5_VABI hypotf_nid_no_patch(float x, float y) {
     }
     return w;
 }
+
 
 float APS5_VABI hypotf_nid_postfix(float x, float y) {
     return hypotf_nid_no_patch(x, y);
@@ -791,6 +874,7 @@ double APS5_VABI hypot_nid_no_patch(double x, double y) {
     }
     return w;
 }
+
 
 double APS5_VABI hypot_nid_postfix(double x, double y) {
     return hypot_nid_no_patch(x, y);
@@ -897,6 +981,7 @@ float APS5_VABI log10f_nid_no_patch(float x) {
     return z + y * log10_2hi;
 }
 
+
 float APS5_VABI log10f_nid_postfix(float x) {
     return log10f_nid_no_patch(x);
 }
@@ -914,6 +999,7 @@ float APS5_VABI logbf_nid_no_patch(float x) {
     }
     return static_cast<float>(static_cast<int>(bits >> 23) - 127);
 }
+
 
 float APS5_VABI logbf_nid_postfix(float x) {
     return logbf_nid_no_patch(x);
@@ -963,6 +1049,7 @@ float APS5_VABI exp2f_nid_no_patch(float x) {
     const double tv = exp2ft[i0] + u * (P1 + z * P2) + u * (z * z) * (P3 + z * P4);
     return static_cast<float>(tv * twopk);
 }
+
 
 float APS5_VABI exp2f_nid_postfix(float x) {
     return exp2f_nid_no_patch(x);
@@ -1174,6 +1261,7 @@ double APS5_VABI exp2_nid_no_patch(double x) {
     return r * std::bit_cast<double>(static_cast<std::uint64_t>(static_cast<std::uint32_t>(0x3ff00000 + k + (1000 << 20))) << 32) * twom1000;
 }
 
+
 double APS5_VABI exp2_nid_postfix(double x) {
     return exp2_nid_no_patch(x);
 }
@@ -1186,6 +1274,7 @@ double APS5_VABI ldexp_nid_no_patch(double x, int exponent) {
     return x;
 }
 
+
 double APS5_VABI ldexp_nid_postfix(double x, int exponent) {
     return ldexp_nid_no_patch(x, exponent);
 }
@@ -1193,12 +1282,14 @@ double APS5_VABI scalbn_nid_no_patch(double x, int exponent) {
     return GuestCpu::X87Scale(x, exponent);
 }
 
+
 double APS5_VABI scalbn_nid_postfix(double x, int exponent) {
     return scalbn_nid_no_patch(x, exponent);
 }
 float APS5_VABI scalbnf_nid_no_patch(float x, int exponent) {
     return GuestCpu::X87Scale(x, exponent);
 }
+
 
 float APS5_VABI scalbnf_nid_postfix(float x, int exponent) {
     return scalbnf_nid_no_patch(x, exponent);
@@ -1232,6 +1323,7 @@ double APS5_VABI frexp_nid_no_patch(double x, int* exponent) {
     return result;
 }
 
+
 double APS5_VABI frexp_nid_postfix(double x, int* exponent) {
     return frexp_nid_no_patch(x, exponent);
 }
@@ -1256,22 +1348,26 @@ float APS5_VABI frexpf_nid_no_patch(float x, int* exponent) {
     return result;
 }
 
+
 float APS5_VABI frexpf_nid_postfix(float x, int* exponent) {
     return frexpf_nid_no_patch(x, exponent);
 }
 // Guest long is 64-bit, including on Windows where native long is 32-bit.
 std::int64_t APS5_VABI lround_nid_no_patch(double x) { return NudgedToInt64<double, std::uint64_t, 52>(x, 0x1.fffffffffffffp-2); }
 
+
 std::int64_t APS5_VABI lround_nid_postfix(double x) {
     return lround_nid_no_patch(x);
 }
 std::int64_t APS5_VABI lroundf_nid_no_patch(float x) { return NudgedToInt64<float, std::uint32_t, 23>(x, 0x1.fffffep-2f); }
+
 
 std::int64_t APS5_VABI lroundf_nid_postfix(float x) {
     return lroundf_nid_no_patch(x);
 }
 std::int64_t APS5_VABI llround_nid_postfix(double x) { return NudgedToInt64<double, std::uint64_t, 52>(x, 0x1.fffffffffffffp-2); }
 std::int64_t APS5_VABI llroundf_nid_no_patch(float x) { return NudgedToInt64<float, std::uint32_t, 23>(x, 0x1.fffffep-2f); }
+
 
 std::int64_t APS5_VABI llroundf_nid_postfix(float x) {
     return llroundf_nid_no_patch(x);
@@ -1282,6 +1378,7 @@ int APS5_VABI __isfinitef_nid_no_patch(float x) {
     return exponent != 0x7f800000u ? 1 : 0;
 }
 
+
 int APS5_VABI __isfinitef_nid_postfix(float x) {
     return __isfinitef_nid_no_patch(x);
 }
@@ -1289,6 +1386,7 @@ int APS5_VABI __isnormal_nid_no_patch(double x) {
     const auto exponent = std::bit_cast<std::uint64_t>(x) & 0x7ff0000000000000ull;
     return exponent != 0 && exponent != 0x7ff0000000000000ull ? 1 : 0;
 }
+
 
 int APS5_VABI __isnormal_nid_postfix(double x) {
     return __isnormal_nid_no_patch(x);
@@ -1300,6 +1398,7 @@ int APS5_VABI __isnormalf_nid_postfix(float x) {
 int APS5_VABI __isinff_nid_no_patch(float x) {
     return (std::bit_cast<std::uint32_t>(x) & 0x7fffffffu) == 0x7f800000u ? 1 : 0;
 }
+
 
 int APS5_VABI __isinff_nid_postfix(float x) {
     return __isinff_nid_no_patch(x);
@@ -1342,6 +1441,7 @@ double APS5_VABI cbrt_nid_no_patch(double x) {
     r = (r - t) / (w + r);
     return t + t * r;
 }
+
 
 double APS5_VABI cbrt_nid_postfix(double x) {
     return cbrt_nid_no_patch(x);
@@ -1409,6 +1509,7 @@ double APS5_VABI asin_nid_no_patch(double x) {
     return hx > 0 ? result : -result;
 }
 
+
 double APS5_VABI asin_nid_postfix(double x) {
     return asin_nid_no_patch(x);
 }
@@ -1458,12 +1559,14 @@ double APS5_VABI acos_nid_no_patch(double x) {
     return 2.0 * (df + w);
 }
 
+
 double APS5_VABI acos_nid_postfix(double x) {
     return acos_nid_no_patch(x);
 }
 double APS5_VABI sqrt_nid_postfix(double x) { return std::sqrt(x); }
 float APS5_VABI sqrtf_nid_postfix(float x) { return std::sqrt(x); }
 double APS5_VABI fabs_nid_no_patch(double x) { return std::fabs(x); }
+
 
 double APS5_VABI fabs_nid_postfix(double x) {
     return fabs_nid_no_patch(x);
@@ -1780,8 +1883,12 @@ long double APS5_VABI asinl_nid_postfix(long double x) {
 
 long double APS5_VABI frexpl_nid_no_patch(long double x, int* exponent) {
     if (!std::isfinite(x)) return x;
-    return std::frexp(x, exponent);
+    int scale = 0;
+    const long double result = std::frexp(x, &scale);
+    if (!GuestCopyOut_nid_no_patch(exponent, &scale, sizeof(scale))) throw std::invalid_argument("frexpl: unwritable exponent");
+    return result;
 }
+
 
 long double APS5_VABI frexpl_nid_postfix(long double x, int* exponent) {
     return frexpl_nid_no_patch(x, exponent);
@@ -1867,6 +1974,7 @@ double APS5_VABI exp_nid_no_patch(double x) {
     return y * twopk * twom1000;
 }
 
+
 double APS5_VABI exp_nid_postfix(double x) {
     return exp_nid_no_patch(x);
 }
@@ -1923,6 +2031,7 @@ double APS5_VABI atan_nid_no_patch(double x) {
     z = atanhi[id] - ((x * (s1 + s2) - atanlo[id]) - x);
     return hx < 0 ? -z : z;
 }
+
 
 double APS5_VABI atan_nid_postfix(double x) {
     return atan_nid_no_patch(x);
@@ -2015,6 +2124,7 @@ double APS5_VABI log_nid_no_patch(double x) {
     return dk * ln2_hi - ((s * (f - R) - dk * ln2_lo) - f);
 }
 
+
 double APS5_VABI log_nid_postfix(double x) {
     return log_nid_no_patch(x);
 }
@@ -2106,6 +2216,7 @@ double APS5_VABI log1p_nid_no_patch(double x) {
     }
     return k * ln2_hi - ((hfsq - (s * (hfsq + R) + (k * ln2_lo + c))) - f);
 }
+
 
 double APS5_VABI log1p_nid_postfix(double x) {
     return log1p_nid_no_patch(x);
@@ -2280,6 +2391,7 @@ double APS5_VABI expm1_nid_no_patch(double x) {
     }
     return result;
 }
+
 
 double APS5_VABI expm1_nid_postfix(double x) {
     return expm1_nid_no_patch(x);
@@ -2500,7 +2612,7 @@ static float LogfMsun(float x, bool fused);
 double APS5_VABI lgamma_r_nid_postfix(double x, int* signgamp) {
     if (signgamp == nullptr) throw std::invalid_argument("lgamma_r: null signgamp");
     const double whole = std::floor(x);
-    const int sign = x < 0 && whole != x && std::fmod(whole, 2.0) != 0 ? -1 : 1;
+    const int sign = std::isless(x, 0.0) && whole != x && std::fmod(whole, 2.0) != 0 ? -1 : 1;
     const int savedErrno = errno;
     const bool written = GuestCopyOut_nid_no_patch(signgamp, &sign, sizeof(sign));
     errno = savedErrno;
@@ -2872,6 +2984,7 @@ float APS5_VABI sinf_nid_no_patch(float x) {
     }
 }
 
+
 float APS5_VABI sinf_nid_postfix(float x) {
     return sinf_nid_no_patch(x);
 }
@@ -2908,6 +3021,7 @@ float APS5_VABI cosf_nid_no_patch(float x) {
         default: return TrigfKernelSin(y);
     }
 }
+
 
 float APS5_VABI cosf_nid_postfix(float x) {
     return cosf_nid_no_patch(x);
@@ -2952,14 +3066,27 @@ float APS5_VABI tanf_nid_no_patch(float x) {
     return TrigfKernelTan(y, 1 - ((n & 1) << 1));
 }
 
+
 float APS5_VABI tanf_nid_postfix(float x) {
     return tanf_nid_no_patch(x);
 }
 
-void APS5_VABI sincosf_nid_no_patch(float x, float* sinp, float* cosp) {
-    *sinp = sinf_nid_postfix(x);
-    *cosp = cosf_nid_postfix(x);
+static void StoreSincosOutput(void* destination, const void* source, std::size_t bytes, const char* function) {
+    if (GuestStacks::GuestStackWritable_nid_no_patch(destination, bytes)) {
+        GuestArena::Hooks::PrepareHostWrite(destination, bytes);
+        std::memcpy(destination, source, bytes);
+        return;
+    }
+    if (!GuestCopyOut_nid_no_patch(destination, source, bytes)) GuestFault_nid_no_patch(function);
 }
+
+void APS5_VABI sincosf_nid_no_patch(float x, float* sinp, float* cosp) {
+    const float sine = sinf_nid_postfix(x);
+    const float cosine = cosf_nid_postfix(x);
+    StoreSincosOutput(sinp, &sine, sizeof(sine), __func__);
+    StoreSincosOutput(cosp, &cosine, sizeof(cosine), __func__);
+}
+
 
 void APS5_VABI sincosf_nid_postfix(float x, float* sinp, float* cosp) {
     sincosf_nid_no_patch(x, sinp, cosp);
@@ -3844,6 +3971,7 @@ double APS5_VABI sin_nid_no_patch(double x) {
     }
 }
 
+
 double APS5_VABI sin_nid_postfix(double x) {
     return sin_nid_no_patch(x);
 }
@@ -3882,6 +4010,7 @@ double APS5_VABI cos_nid_no_patch(double x) {
     }
 }
 
+
 double APS5_VABI cos_nid_postfix(double x) {
     return cos_nid_no_patch(x);
 }
@@ -3914,6 +4043,7 @@ double APS5_VABI tan_nid_no_patch(double x) {
     const int n = RemPio2(x, y);
     return KernelTan(y[0], y[1], 1 - ((n & 1) << 1));
 }
+
 
 double APS5_VABI tan_nid_postfix(double x) {
     return tan_nid_no_patch(x);
@@ -3954,6 +4084,7 @@ double APS5_VABI sinh_nid_no_patch(double x) {
     errno = ERANGE;
     return x * shuge;
 }
+
 
 double APS5_VABI sinh_nid_postfix(double x) {
     return sinh_nid_no_patch(x);
@@ -3999,6 +4130,7 @@ double APS5_VABI cosh_nid_no_patch(double x) {
     return result;
 }
 
+
 double APS5_VABI cosh_nid_postfix(double x) {
     return cosh_nid_no_patch(x);
 }
@@ -4006,10 +4138,14 @@ float APS5_VABI coshf_nid_postfix(float x) {
     const std::uint32_t magnitude = std::bit_cast<std::uint32_t>(x) & 0x7fffffffu;
     if (magnitude >= 0x7f800000u) return x * x;
     const float absolute = std::fabs(x);
+    if (magnitude < 0x39800000u) {
+        const volatile float sum = 1.0f + (magnitude < 0x33000000u ? absolute : SinhfExpm1(absolute));
+        static_cast<void>(sum);
+        return 1.0f;
+    }
     if (magnitude < 0x3eb17218u) {
         const float t = SinhfExpm1(absolute);
         const float w = 1.0f + t;
-        if (magnitude < 0x39800000u) return 1.0f;
         return 1.0f + (t * t) / (w + w);
     }
     if (magnitude < 0x41100000u) {
@@ -4047,6 +4183,7 @@ float APS5_VABI sinhf_nid_no_patch(float x) {
     return x * 1.0e37f;
 }
 
+
 float APS5_VABI sinhf_nid_postfix(float x) {
     return sinhf_nid_no_patch(x);
 }
@@ -4083,6 +4220,7 @@ double APS5_VABI asinh_nid_no_patch(double x) {
     return hx > 0 ? w : -w;
 }
 
+
 double APS5_VABI asinh_nid_postfix(double x) {
     return asinh_nid_no_patch(x);
 }
@@ -4107,6 +4245,7 @@ float APS5_VABI asinhf_nid_no_patch(float x) {
     }
     return std::copysign(result, x);
 }
+
 
 float APS5_VABI asinhf_nid_postfix(float x) {
     return asinhf_nid_no_patch(x);
@@ -4145,6 +4284,7 @@ double APS5_VABI acosh_nid_no_patch(double x) {
     const double t = x - one;
     return log1p_nid_postfix(t + std::sqrt(2.0 * t + t * t));
 }
+
 
 double APS5_VABI acosh_nid_postfix(double x) {
     return acosh_nid_no_patch(x);
@@ -4211,6 +4351,7 @@ double APS5_VABI atanh_nid_no_patch(double x) {
     return hx >= 0 ? t : -t;
 }
 
+
 double APS5_VABI atanh_nid_postfix(double x) {
     return atanh_nid_no_patch(x);
 }
@@ -4248,45 +4389,57 @@ float APS5_VABI atanhf_nid_postfix(float x) {
  * s_sin.c and s_cos.c merged by Steven G. Kargl.  Descriptions of the
  * algorithms are contained in the original files.
  */
-void APS5_VABI sincos_nid_no_patch(double x, double* sinp, double* cosp) {
+static void SincosHost(double x, double& sine, double& cosine) {
     const std::int32_t ix = HighWord(x) & 0x7fffffff;
     if (ix <= 0x3fe921fb) {
         if (ix < 0x3e400000 && static_cast<int>(x) == 0) {
-            *sinp = x;
-            *cosp = 1;
+            sine = x;
+            cosine = 1;
             return;
         }
-        *sinp = KernelSin(x, 0, 0);
-        *cosp = KernelCos(x, 0);
+        sine = KernelSin(x, 0, 0);
+        cosine = KernelCos(x, 0);
         return;
     }
     if (ix >= 0x7ff00000) {
         if (ix == 0x7ff00000) {
             errno = EDOM;
         }
-        *sinp = x - x;
-        *cosp = x - x;
+        sine = x - x;
+        cosine = x - x;
         return;
     }
     double y[2];
     switch (RemPio2(x, y) & 3) {
         case 0:
-            *sinp = KernelSin(y[0], y[1], 1);
-            *cosp = KernelCos(y[0], y[1]);
+            sine = KernelSin(y[0], y[1], 1);
+            cosine = KernelCos(y[0], y[1]);
             break;
         case 1:
-            *sinp = KernelCos(y[0], y[1]);
-            *cosp = -KernelSin(y[0], y[1], 1);
+            sine = KernelCos(y[0], y[1]);
+            cosine = -KernelSin(y[0], y[1], 1);
             break;
         case 2:
-            *sinp = -KernelSin(y[0], y[1], 1);
-            *cosp = -KernelCos(y[0], y[1]);
+            sine = -KernelSin(y[0], y[1], 1);
+            cosine = -KernelCos(y[0], y[1]);
             break;
         default:
-            *sinp = -KernelCos(y[0], y[1]);
-            *cosp = KernelSin(y[0], y[1], 1);
+            sine = -KernelCos(y[0], y[1]);
+            cosine = KernelSin(y[0], y[1], 1);
     }
 }
+
+extern "C" void SincosHost_nid_no_patch(double x, double* sine, double* cosine) {
+    SincosHost(x, *sine, *cosine);
+}
+
+void APS5_VABI sincos_nid_no_patch(double x, double* sinp, double* cosp) {
+    double sine, cosine;
+    SincosHost_nid_no_patch(x, &sine, &cosine);
+    StoreSincosOutput(sinp, &sine, sizeof(sine), __func__);
+    StoreSincosOutput(cosp, &cosine, sizeof(cosine), __func__);
+}
+
 
 void APS5_VABI sincos_nid_postfix(double x, double* sinp, double* cosp) {
     sincos_nid_no_patch(x, sinp, cosp);
@@ -4337,6 +4490,7 @@ float APS5_VABI atanf_nid_no_patch(float x) {
     const float result = atanhi[id] - ((x * (s1 + s2) - atanlo[id]) - x);
     return hx < 0 ? -result : result;
 }
+
 
 float APS5_VABI atanf_nid_postfix(float x) {
     return atanf_nid_no_patch(x);
@@ -4407,6 +4561,7 @@ float APS5_VABI atan2f_nid_no_patch(float y, float x) {
         default: return (z - pi_lo) - pi;
     }
 }
+
 
 float APS5_VABI atan2f_nid_postfix(float y, float x) {
     return atan2f_nid_no_patch(y, x);
@@ -4480,6 +4635,7 @@ double APS5_VABI atan2_nid_no_patch(double y, double x) {
         default: return (z - pi_lo) - pi;
     }
 }
+
 
 double APS5_VABI atan2_nid_postfix(double y, double x) {
     return atan2_nid_no_patch(y, x);
@@ -4647,8 +4803,9 @@ float APS5_VABI powf_nid_no_patch(float x, float y) {
     return sn * z;
 }
 
-float APS5_VABI powf_nid_postfix(float base, float exp) {
-    return powf_nid_no_patch(base, exp);
+
+float APS5_VABI powf_nid_postfix(float x, float y) {
+    return powf_nid_no_patch(x, y);
 }
 /* Adapted from FreeBSD release/11.4.0 lib/msun/src/e_pow.c: https://github.com/freebsd/freebsd-src/blob/release/11.4.0/lib/msun/src/e_pow.c */
 /*
@@ -4875,8 +5032,9 @@ double APS5_VABI pow_nid_no_patch(double x, double y) {
     return s * z;
 }
 
-double APS5_VABI pow_nid_postfix(double base, double exp) {
-    return pow_nid_no_patch(base, exp);
+
+double APS5_VABI pow_nid_postfix(double x, double y) {
+    return pow_nid_no_patch(x, y);
 }
 float APS5_VABI __powisf2_nid_no_patch(float base, int exponent) {
     const bool reciprocal = exponent < 0;
@@ -4890,6 +5048,7 @@ float APS5_VABI __powisf2_nid_no_patch(float base, int exponent) {
     }
     return reciprocal ? 1.0f / result : result;
 }
+
 
 float APS5_VABI __powisf2_nid_postfix(float base, int exponent) {
     return __powisf2_nid_no_patch(base, exponent);
@@ -4906,6 +5065,7 @@ double APS5_VABI __powidf2_nid_no_patch(double base, int exponent) {
     }
     return reciprocal ? 1.0 / result : result;
 }
+
 
 double APS5_VABI __powidf2_nid_postfix(double base, int exponent) {
     return __powidf2_nid_no_patch(base, exponent);
@@ -5031,7 +5191,7 @@ static float LogfMsun(float x, bool fused) {
             return -two25 / vzero;
         }
         if (ix < 0) {
-            errno = EDOM;
+            _Feraise_nid_postfix(0x01);
             return (x - x) / 0.0f;
         }
         k -= 25;
@@ -5088,6 +5248,7 @@ static float LogfMsun(float x, bool fused) {
 
 float APS5_VABI logf_nid_no_patch(float x) { return LogfMsun(x, false); }
 
+
 float APS5_VABI logf_nid_postfix(float x) {
     return logf_nid_no_patch(x);
 }
@@ -5116,6 +5277,7 @@ float APS5_VABI log2f_nid_no_patch(float x) {
     const float lo = x - hi;
     return (x + f) * ivln2lo + (lo + f) * ivln2hi + hi * ivln2hi + k;
 }
+
 
 float APS5_VABI log2f_nid_postfix(float x) {
     return log2f_nid_no_patch(x);
@@ -5194,6 +5356,7 @@ double APS5_VABI log10_nid_no_patch(double x) {
     return z + y * log10_2hi;
 }
 
+
 double APS5_VABI log10_nid_postfix(double x) {
     return log10_nid_no_patch(x);
 }
@@ -5235,12 +5398,14 @@ double APS5_VABI log2_nid_no_patch(double x) {
     return (x + f) * ivln2lo + (lo + f) * ivln2hi + hi * ivln2hi + k;
 }
 
+
 double APS5_VABI log2_nid_postfix(double x) {
     return log2_nid_no_patch(x);
 }
 float APS5_VABI ldexpf_nid_no_patch(float x, int exp) {
     return scalbnf_nid_postfix(x, exp);
 }
+
 
 float APS5_VABI ldexpf_nid_postfix(float x, int exp) {
     return ldexpf_nid_no_patch(x, exp);
@@ -5495,7 +5660,7 @@ static constexpr double SinhlS11 = 2.5052108406704084e-8;
 static constexpr double SinhlS13 = 1.6059042748655297e-10;
 static constexpr double SinhlS15 = 7.6470006914396920e-13;
 static constexpr double SinhlS17 = 2.8346142308424267e-15;
-static constexpr float HyperbolicOverflowThreshold = 1.13572168e4F;
+static constexpr long double HyperbolicOverflowThreshold = 0xb174ddc031aec0e9p-50L;
 static constexpr long double SinhlHuge = 0x1p16383L;
 
 static long double SinhlSmall(long double x) {
@@ -5510,12 +5675,13 @@ static long double SinhlMsun(long double x) {
     if (exponent >= 0x7fff) return x + x;
     const double sign = signExponent < 0 ? -1 : 1;
     if (exponent < 0x4005) {
-        if (exponent < ExplBias - 32) return x;
+        if (exponent < ExplBias - 33) return x;
         if (exponent < 0x3fff) return SinhlSmall(x);
         const ExplReduced half = ExplHalfKernel(std::fabs(x));
         return sign * (half.lo - 0.25 / (half.hi + half.lo) + half.hi);
     }
     if (std::fabs(x) <= HyperbolicOverflowThreshold) return sign * ExplHalf(std::fabs(x));
+    errno = ERANGE;
     return x * SinhlHuge;
 }
 /* Adapted from FreeBSD release/11.4.0 lib/msun/src/e_coshl.c: https://github.com/freebsd/freebsd-src/blob/release/11.4.0/lib/msun/src/e_coshl.c */
@@ -5546,6 +5712,7 @@ static long double CoshlMsun(long double x) {
         return half.lo + 0.25 / (half.hi + half.lo) + half.hi;
     }
     if (std::fabs(x) <= HyperbolicOverflowThreshold) return ExplHalf(std::fabs(x));
+    errno = ERANGE;
     return ExplHuge * ExplHuge;
 }
 /* Adapted from FreeBSD release/11.4.0 lib/msun/src/s_tanhl.c: https://github.com/freebsd/freebsd-src/blob/release/11.4.0/lib/msun/src/s_tanhl.c */
@@ -5756,6 +5923,7 @@ double APS5_VABI fmod_nid_no_patch(double x, double y) {
     return result;
 }
 
+
 double APS5_VABI fmod_nid_postfix(double x, double y) {
     return fmod_nid_no_patch(x, y);
 }
@@ -5781,10 +5949,12 @@ static TFloat RoundHalfAway(TFloat x) {
 }
 float APS5_VABI roundf_nid_no_patch(float x) { return RoundHalfAway<float, std::uint32_t, 23>(x); }
 
+
 float APS5_VABI roundf_nid_postfix(float x) {
     return roundf_nid_no_patch(x);
 }
 double APS5_VABI round_nid_no_patch(double x) { return RoundHalfAway<double, std::uint64_t, 52>(x); }
+
 
 double APS5_VABI round_nid_postfix(double x) {
     return round_nid_no_patch(x);
@@ -5817,6 +5987,7 @@ float APS5_VABI cbrtf_nid_no_patch(float x) {
     return static_cast<float>(T);
 }
 
+
 float APS5_VABI cbrtf_nid_postfix(float x) {
     return cbrtf_nid_no_patch(x);
 }
@@ -5843,6 +6014,7 @@ float APS5_VABI remainderf_nid_no_patch(float x, float y) {
     SetRemainderDomainError(x, y);
     return static_cast<float>(remainder);
 }
+
 
 float APS5_VABI remainderf_nid_postfix(float x, float y) {
     return remainderf_nid_no_patch(x, y);
@@ -5877,6 +6049,7 @@ float APS5_VABI nextafterf_nid_no_patch(float x, float y) {
     return std::bit_cast<float>(next);
 }
 
+
 float APS5_VABI nextafterf_nid_postfix(float x, float y) {
     return nextafterf_nid_no_patch(x, y);
 }
@@ -5909,6 +6082,7 @@ double APS5_VABI nextafter_nid_no_patch(double x, double y) {
     }
     return std::bit_cast<double>(next);
 }
+
 
 double APS5_VABI nextafter_nid_postfix(double x, double y) {
     return nextafter_nid_no_patch(x, y);
@@ -6019,12 +6193,14 @@ int APS5_VABI __isfinite_nid_no_patch(double x) {
     return exponent != 0x7ff0000000000000ull ? 1 : 0;
 }
 
+
 int APS5_VABI __isfinite_nid_postfix(double x) {
     return __isfinite_nid_no_patch(x);
 }
 int APS5_VABI __isnan_nid_no_patch(double x) {
     return (std::bit_cast<std::uint64_t>(x) & 0x7fffffffffffffffull) > 0x7ff0000000000000ull ? 1 : 0;
 }
+
 
 int APS5_VABI __isnan_nid_postfix(double x) {
     return __isnan_nid_no_patch(x);
@@ -6033,10 +6209,12 @@ int APS5_VABI __isinf_nid_no_patch(double x) {
     return (std::bit_cast<std::uint64_t>(x) & 0x7fffffffffffffffull) == 0x7ff0000000000000ull ? 1 : 0;
 }
 
+
 int APS5_VABI __isinf_nid_postfix(double x) {
     return __isinf_nid_no_patch(x);
 }
 int APS5_VABI __signbit_nid_no_patch(double x) { return std::signbit(x) ? 0x8000 : 0; }
+
 
 int APS5_VABI __signbit_nid_postfix(double x) {
     return __signbit_nid_no_patch(x);
@@ -6045,6 +6223,7 @@ float APS5_VABI nanf_nid_no_patch(const char* tagp) {
     (void)tagp;
     return std::bit_cast<float>(0x7fc00000u);
 }
+
 
 float APS5_VABI nanf_nid_postfix(const char* tagp) {
     return nanf_nid_no_patch(tagp);
@@ -6074,6 +6253,7 @@ double APS5_VABI modf_nid_no_patch(double x, double* integral) {
     return fraction;
 }
 
+
 double APS5_VABI modf_nid_postfix(double x, double* integral) {
     return modf_nid_no_patch(x, integral);
 }
@@ -6099,6 +6279,7 @@ float APS5_VABI modff_nid_no_patch(float x, float* integral) {
     if (signaling) GuestCpu::RaiseInvalidForSignalingNan(x);
     return fraction;
 }
+
 
 float APS5_VABI modff_nid_postfix(float x, float* integral) {
     return modff_nid_no_patch(x, integral);
@@ -6128,6 +6309,7 @@ double APS5_VABI tanh_nid_no_patch(double x) {
     return jx >= 0 ? z : -z;
 }
 
+
 double APS5_VABI tanh_nid_postfix(double x) {
     return tanh_nid_no_patch(x);
 }
@@ -6156,6 +6338,7 @@ float APS5_VABI tanhf_nid_no_patch(float x) {
     }
     return jx >= 0 ? z : -z;
 }
+
 
 float APS5_VABI tanhf_nid_postfix(float x) {
     return tanhf_nid_no_patch(x);
@@ -6456,6 +6639,7 @@ double APS5_VABI logb_nid_no_patch(double x) {
     return static_cast<double>(static_cast<int>(bits >> 52) - 1023);
 }
 
+
 double APS5_VABI logb_nid_postfix(double x) {
     return logb_nid_no_patch(x);
 }
@@ -6480,6 +6664,7 @@ double APS5_VABI remainder_nid_no_patch(double x, double y) {
     return static_cast<double>(remainder);
 }
 
+
 double APS5_VABI remainder_nid_postfix(double x, double y) {
     return remainder_nid_no_patch(x, y);
 }
@@ -6501,10 +6686,12 @@ float APS5_VABI remquof_nid_postfix(float x, float y, int* quo) {
 }
 float APS5_VABI _FSinh_nid_no_patch(float x, float y) { return ScaledHyperbolic(x, y, true); }
 
+
 float APS5_VABI _FSinh_nid_postfix(float x, float y) {
     return _FSinh_nid_no_patch(x, y);
 }
 float APS5_VABI _FCosh_nid_no_patch(float x, float y) { return ScaledHyperbolic(x, y, false); }
+
 
 float APS5_VABI _FCosh_nid_postfix(float x, float y) {
     return _FCosh_nid_no_patch(x, y);
@@ -6529,6 +6716,7 @@ short APS5_VABI _FDtest_nid_no_patch(const float* value) {
     if (!GuestCopyIn_nid_no_patch(&bits, value, sizeof(bits))) throw std::invalid_argument("_FDtest: unreadable value");
     return ClassifyFloatBits(bits);
 }
+
 
 short APS5_VABI _FDtest_nid_postfix(const float* value) {
     return _FDtest_nid_no_patch(value);
@@ -6562,6 +6750,7 @@ int APS5_VABI __isnanf_nid_no_patch(float x) {
     return (std::bit_cast<std::uint32_t>(x) & 0x7fffffffu) > 0x7f800000u ? 1 : 0;
 }
 
+
 int APS5_VABI __isnanf_nid_postfix(float x) {
     return __isnanf_nid_no_patch(x);
 }
@@ -6570,6 +6759,7 @@ int APS5_VABI isnan_nid_postfix(double x) { return __isnan_nid_postfix(x); }
 int APS5_VABI isinf_nid_postfix(double x) { return __isinf_nid_postfix(x); }
 int APS5_VABI __fpclassifyf_nid_postfix(float x) { return ClassifyFloatBits(std::bit_cast<std::uint32_t>(x)); }
 int APS5_VABI __signbitf_nid_no_patch(float x) { return std::signbit(x) ? 0x8000 : 0; }
+
 
 int APS5_VABI __signbitf_nid_postfix(float x) {
     return __signbitf_nid_no_patch(x);
@@ -6585,6 +6775,7 @@ int APS5_VABI __isfinitel_nid_no_patch(long double x) {
     std::memcpy(&exponent, reinterpret_cast<const std::uint8_t*>(&x) + 8, sizeof(exponent));
     return (exponent & 0x7fffu) != 0x7fffu;
 }
+
 
 int APS5_VABI __isfinitel_nid_postfix(long double x) {
     return __isfinitel_nid_no_patch(x);
@@ -6629,6 +6820,7 @@ int APS5_VABI rand_nid_no_patch() {
     return static_cast<int>((g_randState >> 32u) & 0x3fffffffu);
 }
 
+
 int APS5_VABI rand_nid_postfix() {
     return rand_nid_no_patch();
 }
@@ -6646,6 +6838,7 @@ void APS5_VABI srand_nid_no_patch(unsigned int seed) {
     std::lock_guard lock(g_randLock);
     g_randState = seed;
 }
+
 
 void APS5_VABI srand_nid_postfix(unsigned int seed) {
     srand_nid_no_patch(seed);
@@ -6673,6 +6866,7 @@ double APS5_VABI _Sinh_nid_no_patch(double x, double y) {
     return result;
 }
 
+
 double APS5_VABI _Sinh_nid_postfix(double x, double y) {
     return _Sinh_nid_no_patch(x, y);
 }
@@ -6693,6 +6887,7 @@ double APS5_VABI _Cosh_nid_no_patch(double x, double y) {
     else if (std::isinf(result) && std::isfinite(x) && std::isfinite(y)) errno = ERANGE;
     return result;
 }
+
 
 double APS5_VABI _Cosh_nid_postfix(double x, double y) {
     return _Cosh_nid_no_patch(x, y);
@@ -6792,7 +6987,7 @@ int APS5_VABI feholdexcept_nid_postfix(GuestFloatingPointEnvironment* environmen
     return 0;
 }
 
-const GuestFloatingPointEnvironment __fe_dfl_env_nid_postfix {0xffff037fu, 0xffff0000u, 0xffffffffu, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff}, 0x9fc0u};
+extern const GuestFloatingPointEnvironment __fe_dfl_env_nid_postfix {0xffff037fu, 0xffff0000u, 0xffffffffu, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff}, 0x9fc0u};
 
 union SonyDconst {
     unsigned short _Word[8];

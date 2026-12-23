@@ -139,10 +139,7 @@ int APS5_VABI fgetc_nid_postfix(FileStream* stream) {
     return fgetc_nid_no_patch(stream);
 }
 std::int32_t APS5_VABI fgetwc_nid_postfix(FileStream* stream) {
-    if (stream == nullptr) {
-        errno = 22;
-        return -1;
-    }
+    if (stream == nullptr) GuestFault_nid_no_patch(__func__);
     const FileStreamOperation_nid_no_patch operation(stream);
     if (!operation.Valid()) { errno = 9; return -1; }
     static_cast<void>(GetNativeStream(stream));
@@ -175,7 +172,7 @@ std::int32_t APS5_VABI fgetwc_nid_postfix(FileStream* stream) {
 }
 
 std::int32_t APS5_VABI ungetwc_nid_postfix(std::int32_t value, FileStream* stream) {
-    if (stream == nullptr) { errno = 22; return -1; }
+    if (stream == nullptr) GuestFault_nid_no_patch(__func__);
     const FileStreamOperation_nid_no_patch operation(stream);
     if (!operation.Open()) { errno = 9; return -1; }
     stream->Orientation(1);
@@ -211,17 +208,12 @@ std::int32_t APS5_VABI ungetwc_nid_postfix(std::int32_t value, FileStream* strea
         bytes[count++] = static_cast<unsigned char>(0x80 | (code & 0x3f));
     }
     const std::size_t total = count;
-    const bool wasLive = stream->PushbackLive();
     int result = 0;
     while (count != 0 && result != -1) result = stream->PushBack(bytes[--count]);
-    stream->SyncStatus();
+    stream->RefreshStatus();
     if (stream->IsRegularFile()) {
         const std::size_t first = result == -1 ? count + 1 : count;
-        bool live = wasLive;
-        for (std::size_t index = total; index > first; --index) {
-            stream->NotePushedBackByte(static_cast<char>(bytes[index - 1]), live);
-            live = true;
-        }
+        for (std::size_t index = total; index > first; --index) stream->NotePushedBackByte(static_cast<char>(bytes[index - 1]));
     }
     if (result == -1) {
         if (low != 0 && count + 1 == total) stream->SetLowSurrogate(low);
@@ -373,7 +365,7 @@ int APS5_VABI getchar_unlocked_nid_postfix() { return getc_unlocked_nid_postfix(
 int APS5_VABI fputc_nid_no_patch(int value, FileStream* stream) {
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) return -1;
-    auto* native = GetNativeStream(stream);
+    auto* native = GetStreamHandle(stream);
     stream->Orientation(-1);
     if (!stream->SwitchToWriting()) return -1;
     const bool writable = stream->OpenForWriting();
@@ -393,7 +385,7 @@ int APS5_VABI fputc_nid_postfix(int value, FileStream* stream) {
 int APS5_VABI putc_nid_postfix(int value, FileStream* stream) { return fputc_nid_postfix(value, stream); }
 int APS5_VABI putc_unlocked_nid_postfix(int value, FileStream* stream) {
     if (stream && !stream->IsOpen()) { errno = 9; return -1; }
-    auto* native = GetNativeStream(stream);
+    auto* native = GetStreamHandle(stream);
     if (!stream->SwitchToWritingUnlocked()) return -1;
     const bool writable = stream->OpenForWriting();
     const int previousError = errno;
@@ -429,10 +421,9 @@ int APS5_VABI ungetc_nid_no_patch(int value, FileStream* stream) {
         if (!stream->SwitchToReading()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return -1; }
         errno = previousError;
     }
-    const bool wasLive = stream->PushbackLive();
     const int result = stream->PushBack(value);
-    stream->SyncStatus();
-    if (result != EOF && stream->IsRegularFile()) stream->NotePushedBackByte(static_cast<char>(result), wasLive);
+    stream->RefreshStatus();
+    if (result != EOF && stream->IsRegularFile()) stream->NotePushedBackByte(static_cast<char>(result));
     return result;
 }
 
@@ -463,7 +454,7 @@ char* APS5_VABI fgets_nid_postfix(char* buffer, int size, FileStream* stream) {
 int APS5_VABI feof_nid_no_patch(FileStream* stream) {
     const FileStreamOperation_nid_no_patch operation(stream);
     operation.Require(__func__);
-    stream->SyncStatus();
+    stream->RefreshStatus();
     return (stream->GuestState().flags & 0x20) != 0;
 }
 
@@ -473,7 +464,7 @@ int APS5_VABI feof_nid_postfix(FileStream* stream) {
 int APS5_VABI ferror_nid_no_patch(FileStream* stream) {
     const FileStreamOperation_nid_no_patch operation(stream);
     operation.Require(__func__);
-    stream->SyncStatus();
+    stream->RefreshStatus();
     return (stream->GuestState().flags & 0x40) != 0;
 }
 
@@ -482,12 +473,12 @@ int APS5_VABI ferror_nid_postfix(FileStream* stream) {
 }
 
 int APS5_VABI feof_unlocked_nid_postfix(FileStream* stream) {
-    stream->SyncUnlockedStatus();
+    stream->RefreshUnlockedStatus();
     return (stream->GuestState().flags & 0x20) != 0;
 }
 
 int APS5_VABI ferror_unlocked_nid_postfix(FileStream* stream) {
-    stream->SyncUnlockedStatus();
+    stream->RefreshUnlockedStatus();
     return (stream->GuestState().flags & 0x40) != 0;
 }
 void APS5_VABI clearerr_nid_postfix(FileStream* stream) {

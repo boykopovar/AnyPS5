@@ -13,6 +13,40 @@ except ModuleNotFoundError:
     progress_prs = None
 
 
+PROGRESS_PRS_TEST_SHARDS = 3
+
+
+def iter_test_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_test_cases(test)
+        else:
+            yield test
+
+
+def discovered_test_cases():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    return sorted(iter_test_cases(suite), key=lambda test: test.id())
+
+
+def progress_prs_test_shard(shard, shard_count=PROGRESS_PRS_TEST_SHARDS):
+    if shard_count <= 0 or shard < 0 or shard >= shard_count:
+        raise ValueError("shard index must be within the shard count")
+    tests = discovered_test_cases()
+    return unittest.TestSuite(test for index, test in enumerate(tests) if index % shard_count == shard)
+
+
+class TestShardTests(unittest.TestCase):
+    def test_shards_discover_each_case_once(self):
+        discovered = [test.id() for test in discovered_test_cases()]
+        sharded = [test.id() for shard in range(PROGRESS_PRS_TEST_SHARDS)
+                   for test in iter_test_cases(progress_prs_test_shard(shard))]
+        self.assertEqual(sorted(sharded), sorted(discovered))
+        self.assertEqual(len(sharded), len(set(sharded)))
+        self.assertTrue(all(len(list(iter_test_cases(progress_prs_test_shard(shard)))) > 0
+                            for shard in range(PROGRESS_PRS_TEST_SHARDS)))
+
+
 class OpenPrProgressTests(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(progress_prs, "open-PR progress estimator must be available")
@@ -228,6 +262,34 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertEqual(excluded, {2: "head_unavailable", 3: "dependency_excluded"})
         self.assertEqual(progress_prs.measure(self.root, combined)["done"], 1)
 
+    def test_custom_base_branch_is_forwarded_to_open_prs_and_fetch(self):
+        custom_base = self.branch(1, {"first": "1"})["sha"]
+        self.git("branch", "AnyKyty", custom_base)
+        remote = Path(self.temp.name) / "fixture" / "repo.git"
+        subprocess.run(["git", "clone", "-q", "--mirror", str(self.root), str(remote)], check=True)
+        checkout = Path(self.temp.name) / "checkout"
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        with patch.object(progress_prs, "REMOTE", self.temp.name), \
+                patch.object(progress_prs.pr_overlap, "open_prs", return_value={}) as open_prs:
+            pulls, base = progress_prs.collect_open_prs("fixture/repo", checkout, base="AnyKyty")
+        open_prs.assert_called_once_with("AnyKyty")
+        self.assertEqual(pulls, {})
+        self.assertEqual(base, custom_base)
+
+    def test_cli_base_argument_defaults_to_main_and_accepts_override(self):
+        output = Path(self.temp.name) / "out.json"
+        with patch.object(progress_prs, "estimate", return_value={"available": True}) as estimate:
+            rc = progress_prs.main(["--repo", "simnJS/AnyPS5", "--base", "AnyKyty", "--root", str(self.root),
+                                    "--output", str(output)])
+        self.assertEqual(rc, 0)
+        estimate.assert_called_once_with("simnJS/AnyPS5", self.root, "AnyKyty")
+
+        with patch.dict(progress_prs.os.environ, {}, clear=True), \
+                patch.object(progress_prs, "estimate", return_value={"available": True}) as estimate:
+            rc = progress_prs.main(["--root", str(self.root), "--output", str(output)])
+        self.assertEqual(rc, 0)
+        estimate.assert_called_once_with("boykopovar/AnyPS5", self.root, "main")
+
     def test_unavailable_estimate_keeps_failure_reason(self):
         with patch.object(progress_prs, "collect_open_prs", side_effect=RuntimeError("API unavailable")):
             result = progress_prs.estimate("boykopovar/AnyPS5", self.root)
@@ -418,4 +480,16 @@ class MainTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--shard":
+        if len(sys.argv) != 3 or "/" not in sys.argv[2]:
+            print("usage: test_progress_prs.py --shard INDEX/COUNT", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            shard_index, shard_count = (int(part) for part in sys.argv[2].split("/", 1))
+            suite = progress_prs_test_shard(shard_index, shard_count)
+        except ValueError as error:
+            print(f"invalid shard: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        result = unittest.TextTestRunner().run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main()

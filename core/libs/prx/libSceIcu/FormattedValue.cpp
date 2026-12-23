@@ -1,3 +1,4 @@
+#include "prx/libSceIcu/ConstrainedFieldPosition.hpp"
 #include "prx/libSceIcu/FormattedValueBackend.hpp"
 #include "prx/libSceIcu/ListFormatterInternal.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
@@ -11,6 +12,7 @@ namespace {
 
 constexpr std::int32_t InvalidFormat = 3;
 constexpr std::int32_t FormattedValueMagic = 0x55465600;
+constexpr std::int32_t ConstrainedFieldPositionMagic = 0x55434600;
 
 bool CopyIn(void* destination, const void* source, std::size_t size) {
     const int savedErrno = errno;
@@ -68,16 +70,32 @@ const char16_t* APS5_VABI ufmtval_getString_nid_postfix(const UFormattedValue* u
 }
 
 std::int8_t APS5_VABI ufmtval_nextPosition_nid_postfix(const UFormattedValue* ufmtval, UConstrainedFieldPosition* ucfpos, std::int32_t* ec) {
-    if (ReadStatus(ec, __func__) > 0) return 0;
+    const auto incoming = ReadStatus(ec, __func__);
+    if (incoming > 0) return 0;
     if (!ufmtval) {
         WriteStatus(ec, Icu::IllegalArgument, __func__);
+        return 0;
+    }
+    std::int32_t magic = 0;
+    if (!CopyIn(&magic, ufmtval, sizeof(magic))) GuestFault_nid_no_patch(__func__);
+    if (magic != FormattedValueMagic) {
+        WriteStatus(ec, InvalidFormat, __func__);
         return 0;
     }
     if (!ucfpos) {
         WriteStatus(ec, Icu::IllegalArgument, __func__);
         return 0;
     }
-    NotImplemented_nid_no_patch(__func__);
+    if (!CopyIn(&magic, ucfpos, sizeof(magic))) GuestFault_nid_no_patch(__func__);
+    if (magic != ConstrainedFieldPositionMagic) {
+        WriteStatus(ec, InvalidFormat, __func__);
+        return 0;
+    }
+    if (!Icu::IsFormattedListValue(ufmtval)) GuestFault_nid_no_patch(__func__);
+    auto outgoing = incoming;
+    const auto found = Icu::NextFieldPosition(ufmtval, ucfpos, &outgoing, __func__);
+    if (outgoing != incoming) WriteStatus(ec, outgoing, __func__);
+    return found;
 }
 
 }

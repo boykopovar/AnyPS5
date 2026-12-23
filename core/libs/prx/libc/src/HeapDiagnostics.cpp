@@ -76,12 +76,13 @@ void APS5_VABI sceLibcInternalBacktraceForGame_nid_no_patch(const char* heapName
         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(__builtin_return_address(0))));
 }
 
+
 void APS5_VABI sceLibcInternalBacktraceForGame_nid_postfix(const char* heapName) {
     sceLibcInternalBacktraceForGame_nid_no_patch(heapName);
 }
 
 void APS5_VABI sceLibcInternalHeapErrorReportForGame_nid_no_patch(void* heap, void* block, std::uint32_t error) {
-    if (heap == nullptr) throw std::invalid_argument("sceLibcInternalHeapErrorReportForGame: null heap");
+    if (heap == nullptr) GuestFault_nid_no_patch("sceLibcInternalHeapErrorReportForGame");
     const auto* state = static_cast<const char*>(heap);
     std::uint32_t number = 0;
     std::memcpy(&number, state + MspaceNumberOffset, sizeof(number));
@@ -98,6 +99,7 @@ void APS5_VABI sceLibcInternalHeapErrorReportForGame_nid_no_patch(void* heap, vo
     std::fprintf(stderr, "[libc] heap error 0x%x: heap %p, block %p, reported from guest 0x%llx\n", error, heap, block,
         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(__builtin_return_address(0))));
 }
+
 
 void APS5_VABI sceLibcInternalHeapErrorReportForGame_nid_postfix(void* heap, void* block, std::uint32_t error) {
     sceLibcInternalHeapErrorReportForGame_nid_no_patch(heap, block, error);
