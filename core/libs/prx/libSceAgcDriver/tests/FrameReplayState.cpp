@@ -251,6 +251,36 @@ void testPartialWalk(const std::filesystem::path& directory) {
     check(reset().compared == 0, "the writes of a reset after a partial walk counted as writes of the next pass");
 }
 
+void testSinglePageCut(const std::filesystem::path& directory) {
+    constexpr std::size_t Block = 65536;
+    auto* const bytes = allocate(Block);
+    std::uintptr_t base = 0;
+    std::size_t arenaSize = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&base, &arenaSize);
+    FrameCaptureWriter writer(directory);
+    writer.WriteRange(address(bytes), Block, FrameRangeKind::Watched, ReadWrite, FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu);
+    writer.Finish("{\"arena_base\":" + std::to_string(base) + "}");
+    const FrameCaptureReader reader(directory);
+    const auto skipped = restoreMemory(reader);
+    check(skipped.bytes == 0, "the captured range was skipped");
+    static_cast<void>(watchBaseline(reader, skipped));
+    constexpr std::size_t Page = 4096;
+    const auto page = address(bytes) + 3 * Page;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> changed;
+    const auto baseline = AgcDriver::GuestMemory::ChangedSince(page, Page, 0, changed);
+    check(baseline != 0 && AgcDriver::GuestMemory::UnchangedSince(page, Page, baseline), "the page was not proven unchanged after its baseline walk");
+    bytes[3 * Page + 7] = ~bytes[3 * Page + 7];
+    AgcDriver::GuestMemory::SetChangedSinceWalkFailureForTest(true);
+    try {
+        AgcDriver::GuestMemory::ChangedSince(page, Page, baseline, changed);
+    } catch (...) {
+        AgcDriver::GuestMemory::SetChangedSinceWalkFailureForTest(false);
+        throw;
+    }
+    AgcDriver::GuestMemory::SetChangedSinceWalkFailureForTest(false);
+    check(!AgcDriver::GuestMemory::UnchangedSince(page, Page, baseline), "a write found by a single-page walk that failed was recorded with the generation of the baseline and lost");
+}
+
 void testLargeRange(const std::filesystem::path& directory) {
     constexpr std::size_t Bytes = 2 * ResetPiece + 65536;
     auto* const bytes = allocate(Bytes);
@@ -2232,6 +2262,7 @@ int main(int argc, char** argv) {
         else if (mode == "watched_existing") testWatchedExisting(directory);
         else if (mode == "sub_page_resets") testSubPageResets(directory);
         else if (mode == "partial_walk") testPartialWalk(directory);
+        else if (mode == "single_page_cut") testSinglePageCut(directory);
         else if (mode == "large_range") testLargeRange(directory);
         else if (mode == "flushed_owner") {
             if (!testFlushedOwner(directory)) return 77;

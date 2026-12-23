@@ -88,7 +88,7 @@ def build_elf(symbols, needed=()):
     return bytes(image)
 
 
-def build_sectionless_elf(symbols, needed=(), gnu_hash=False, gnu_buckets=(1,), extra_dynamic=()):
+def build_sectionless_elf(symbols, needed=(), gnu_hash=False, gnu_buckets=(1,), extra_dynamic=(), extra_strings=()):
     strings = b"\0"
     entries = [struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0)]
     for name, index, info in symbols:
@@ -98,6 +98,7 @@ def build_sectionless_elf(symbols, needed=(), gnu_hash=False, gnu_buckets=(1,), 
     for library in needed:
         libraries.append(len(strings))
         strings += library.encode() + b"\0"
+    strings += b"".join(text.encode() + b"\0" for text in extra_strings)
     program_offset = 64
     content_offset = program_offset + 2 * 56
     strings_offset = content_offset
@@ -147,7 +148,7 @@ def build_empty_gnu_imports(overrides=None, kinds=(6, 7), indices=(1, 2)):
     return image
 
 
-def build_sce_module(symbols, needed=(), extra_dynamic=(), table_tags=None, block_types=(0x61000000,)):
+def build_sce_module(symbols, needed=(), extra_dynamic=(), table_tags=None, block_types=(0x61000000,), extra_strings=()):
     strings = b"\0"
     entries = [struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0)]
     for name, index, info in symbols:
@@ -157,6 +158,7 @@ def build_sce_module(symbols, needed=(), extra_dynamic=(), table_tags=None, bloc
     for library in needed:
         libraries.append(len(strings))
         strings += library.encode() + b"\0"
+    strings += b"".join(text.encode() + b"\0" for text in extra_strings)
     symbol_table = b"".join(entries)
     program_offset = 64
     count = 2 + len(block_types)
@@ -181,6 +183,19 @@ def build_sce_module(symbols, needed=(), extra_dynamic=(), table_tags=None, bloc
     image[program_offset:block_offset] = b"".join(headers)
     image[:64] = struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01" + bytes(9), 0xfe18, 0x3e, 1, 0, program_offset, 0, 0, 64, 56, count, 64, 0, 0)
     return bytes(image)
+
+
+def build_identified_module(symbols, needed=(), soname=None, declared=(), build=build_sectionless_elf, tag=0x61000043):
+    offset = 1 + sum(len(name.encode()) + 1 for name in (*(symbol[0] for symbol in symbols), *needed))
+    tags, strings = [], []
+    for position, name in enumerate(declared):
+        tags.append((tag, position << 48 | 0x0101 << 32 | offset))
+        strings.append(name)
+        offset += len(name.encode()) + 1
+    if soname is not None:
+        tags.append((14, offset))
+        strings.append(soname)
+    return build(symbols, needed, extra_dynamic=tuple(tags), extra_strings=tuple(strings))
 
 
 def gnu_hash_chain_offset(image):
@@ -606,6 +621,36 @@ class ImportAuditTests(unittest.TestCase):
         stops = json.loads(report.read_text())["stops"]
         self.assertEqual([(stop["registry"], stop["nid"], stop["linux_lookup"]) for stop in stops],
                          [(str(literal), name, name), (str(hashed), name, nid)])
+
+    def test_linux_lookup_lists_all_built_providers(self):
+        work = self.work
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        registry.write_text(json.dumps([{"nid": "shared", "library": "", "linuxLookup": "shared"}]))
+        import_audit.needed_registry_path(registry).write_text(json.dumps(["host.prx"]))
+        providers = ["a.prx", "b.prx"]
+        for name in providers:
+            (work.libs / name).write_bytes(exporting("shared"))
+        host = work.libs / "host.prx"
+        for needed in (providers, providers[::-1], []):
+            with self.subTest(needed=needed):
+                host.write_bytes(build_elf([], needed))
+                code, _, err = work.run(registry, "--json", str(report))
+                self.assertEqual((code, err), (0, ""))
+                data = json.loads(report.read_text())
+                self.assertEqual(data["needed_libraries"], ["host.prx"])
+                self.assertCountEqual(data["imports"][0]["providers"], providers)
+                self.assertIsNone(data["stops"][0]["nid"])
+
+        host.write_bytes(build_elf([], providers))
+        (work.libs / "b.prx").unlink()
+        code, _, err = work.run(registry, "--json", str(report))
+        self.assertEqual((code, err), (1, ""))
+        data = json.loads(report.read_text())
+        self.assertEqual(data["imports"][0]["providers"], ["a.prx"])
+        self.assertIsNone(data["stops"][0]["nid"])
+        self.assertEqual(data["missing_host_dependencies"], [
+            {"importer": "host.prx", "chain": ["host.prx", "b.prx"]},
+        ])
 
     def test_linux_lookup_preserves_weak_and_legacy_imports(self):
         name, nid = "strlen", nid_names.compute_nid("strlen")
@@ -1279,6 +1324,190 @@ class ImportAuditTests(unittest.TestCase):
         self.assertEqual(records[0]["class"], "implemented")
         self.assertTrue(records[0]["weak"])
 
+    def test_linux_qualified_guest_import_requires_the_literal_export(self):
+        work = self.work
+        name, nid = "shared", nid_names.compute_nid("shared")
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        (work.libs / "other.prx").write_bytes(exporting(name))
+        guest = work.modules / "Game.prx"
+        for owner, identity in (("Game.prx", {}), ("Alias.prx", {"declared": ("Alias",)}), ("Alias.prx", {"soname": "Alias.prx"})):
+            for request, export, weak, mismatch in ((name, nid, False, True), (name, nid, True, True),
+                                                    (name, name, False, False), (nid, nid, False, False)):
+                with self.subTest(owner=owner, identity=identity, request=request, export=export, weak=weak):
+                    guest.write_bytes(build_identified_module([(export, 1, GLOBAL_FUNCTION)], **identity))
+                    write_registry(registry, [(request, owner, weak)])
+                    code, _, err = work.run(registry, "--json", str(report))
+                    self.assertEqual((code, err), (int(mismatch), ""))
+                    data = json.loads(report.read_text())
+                    record, = data["imports"]
+                    self.assertEqual((record["class"], record["providers"], record["symbol_mismatch"]), ("module", [guest.name], mismatch))
+                    self.assertEqual((data["stops"][0]["nid"], data["missing_libraries"]), (name if mismatch and not weak else None, {}))
+
+    def test_mixed_host_formats_do_not_infer_linux_guest_lookup(self):
+        work = self.work
+        (work.libs / "other.prx").write_bytes(exporting())
+        (work.modules / "Game.prx").write_bytes(exporting(nid_names.compute_nid("shared")))
+        registry = work.root / "game.registry.json"
+        write_registry(registry, [("shared", "Game.prx")])
+        for image in (build_pe([]), build_macho(["other"])):
+            with self.subTest(magic=image[:4]):
+                (work.libs / "second.prx").write_bytes(image)
+                code, _, err = work.run(registry)
+                self.assertEqual((code, err), (0, ""))
+
+    def test_linux_needed_host_literal_precedes_a_guest_nid_only_export(self):
+        work = self.work
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        (work.libs / "other.prx").write_bytes(exporting("shared"))
+        (work.modules / "Game.prx").write_bytes(exporting(nid_names.compute_nid("shared")))
+        write_registry(registry, [("shared", "Game.prx")])
+        (work.root / "game.needed.json").write_text('["other.prx"]')
+        code, _, err = work.run(registry, "--json", str(report))
+        self.assertEqual((code, err), (0, ""))
+        record, = json.loads(report.read_text())["imports"]
+        self.assertEqual((record["providers"], record["symbol_mismatch"]), (["other.prx"], False))
+
+    def test_linux_guest_literal_from_reachable_host_dependency(self):
+        work = self.work
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        write_registry(registry, [("shared", "Game.prx")])
+        (work.root / "game.needed.json").write_text('["root.prx"]')
+        (work.modules / "Game.prx").write_bytes(exporting(nid_names.compute_nid("shared")))
+        (work.libs / "leaf.prx").write_bytes(build_sectionless_elf([("shared", 1, GLOBAL_FUNCTION)], ["$ORIGIN/root.prx"]))
+        (work.libs / "mid.prx").write_bytes(build_sectionless_elf([], ["${ORIGIN}/leaf.prx"]))
+        for dependency, runpath, found in (("$ORIGIN/mid.prx", "", True), ("leaf.prx", "$ORIGIN", True),
+                                           ("leaf.prx", "", False), ("$ORIGIN/sub/leaf.prx", "", False)):
+            with self.subTest(dependency=dependency, runpath=runpath):
+                (work.libs / "root.prx").write_bytes(build_sectionless_elf(
+                    [], [dependency], extra_dynamic=[(29, len(dependency) + 2)] if runpath else (), extra_strings=[runpath]))
+                code, _, err = work.run(registry, "--json", str(report))
+                self.assertEqual((code, err), (int(not found), ""))
+                record, = json.loads(report.read_text())["imports"]
+                self.assertEqual(record["providers"], ["leaf.prx" if found else "Game.prx"])
+                self.assertEqual(record["symbol_mismatch"], not found)
+
+    def test_linux_guest_literal_requires_the_host_to_load_its_dependencies(self):
+        work = self.work
+        registry = work.root / "game.registry.json"
+        write_registry(registry, [("shared", "Game.prx")])
+        (work.modules / "Game.prx").write_bytes(exporting("other"))
+        (work.libs / "leaf.prx").write_bytes(build_sectionless_elf([], extra_dynamic=[(14, 1)], extra_strings=["leaf.prx"]))
+        (work.libs / "first.prx").write_bytes(build_sectionless_elf([], ["$ORIGIN/leaf.prx"]))
+        (work.libs / "mid.prx").write_bytes(build_sectionless_elf([], ["leaf.prx"]))
+        for dependency, order, code in (("leaf.prx", ["root"], 1), ("$ORIGIN/mid.prx", ["root"], 1),
+                                        ("$ORIGIN/leaf.prx", ["root"], 0), ("leaf.prx", ["first", "root"], 0),
+                                        ("leaf.prx", ["root", "first"], 1), ("$ORIGIN/leaf.prx", ["mid", "root"], 1)):
+            with self.subTest(dependency=dependency, order=order):
+                (work.root / "game.needed.json").write_text(json.dumps([name + ".prx" for name in order]))
+                (work.libs / "root.prx").write_bytes(build_sectionless_elf([("shared", 1, GLOBAL_FUNCTION)], [dependency]))
+                self.assertEqual(work.run(registry)[0], code)
+
+    def test_linux_guest_literal_inherits_rpath_but_not_runpath(self):
+        work = self.work
+        registry = work.root / "game.registry.json"
+        write_registry(registry, [("shared", "Game.prx")])
+        (work.modules / "Game.prx").write_bytes(exporting(nid_names.compute_nid("shared")))
+        (work.libs / "leaf.prx").write_bytes(exporting("shared"))
+        for tag, override, direct, code in ((15, False, False, 0), (29, False, False, 1),
+                                            (15, True, False, 1), (15, False, True, 1)):
+            with self.subTest(tag=tag, override=override, direct=direct):
+                needed = ["root.prx", "mid.prx"] if direct else ["root.prx"]
+                (work.root / "game.needed.json").write_text(json.dumps(needed))
+                (work.libs / "root.prx").write_bytes(build_sectionless_elf(
+                    [], ["mid.prx"], extra_dynamic=[(tag, len("mid.prx") + 2)], extra_strings=["$ORIGIN"]))
+                (work.libs / "mid.prx").write_bytes(build_sectionless_elf(
+                    [], ["leaf.prx"], extra_dynamic=[(29, len("leaf.prx") + 2)] if override else (), extra_strings=["$ORIGIN/sub"]))
+                self.assertEqual(work.run(registry)[0], code)
+
+    def test_linux_inherited_rpath_follows_first_needed_parent(self):
+        work = self.work
+        registry = work.root / "game.registry.json"
+        write_registry(registry, [("shared", "Game.prx")])
+        (work.root / "game.needed.json").write_text('["root.prx"]')
+        (work.modules / "Game.prx").write_bytes(exporting(nid_names.compute_nid("shared")))
+        (work.libs / "leaf.prx").write_bytes(exporting("shared"))
+        (work.libs / "mid.prx").write_bytes(build_sectionless_elf([], ["leaf.prx"]))
+        mid = "$ORIGIN/mid.prx"
+        (work.libs / "a.prx").write_bytes(build_sectionless_elf([], [mid]))
+        (work.libs / "z.prx").write_bytes(build_sectionless_elf(
+            [], [mid], extra_dynamic=[(15, len(mid) + 2)], extra_strings=["$ORIGIN"]))
+        for order, code in (("za", 0), ("az", 1)):
+            with self.subTest(order=order):
+                (work.libs / "root.prx").write_bytes(build_sectionless_elf([], [f"$ORIGIN/{name}.prx" for name in order]))
+                self.assertEqual(work.run(registry)[0], code)
+
+    def test_linux_guest_imports_use_the_host_dependencies_of_each_registry(self):
+        work = self.work
+        game, report = work.root / "game.registry.json", work.root / "audit.json"
+        plugin = work.root / "game.plugin.prx.guest.prx.registry.json"
+        sibling = work.root / "game.second.prx.guest.prx.registry.json"
+        other = work.root / "other.registry.json"
+        (work.libs / "leaf.prx").write_bytes(exporting("shared"))
+        (work.modules / "Game.prx").write_bytes(exporting(nid_names.compute_nid("shared")))
+        for path in (game, plugin, sibling, other):
+            write_registry(path, [("shared", "Game.prx")])
+        import_audit.needed_registry_path(plugin).write_text('["leaf.prx"]')
+        import_audit.needed_registry_path(other).write_text('["leaf.prx"]')
+        for paths in ((game, plugin, sibling), (sibling, plugin, game), (plugin, sibling), (plugin,), (other, game, sibling)):
+            with self.subTest(paths=paths):
+                code, _, err = work.run(paths[0], "--json", str(report), registries=paths[1:])
+                self.assertEqual((code, err), (int(len(paths) > 1), ""))
+                data = json.loads(report.read_text())
+                self.assertEqual(data["references"], len(paths))
+                self.assertEqual([stop["nid"] for stop in data["stops"]],
+                                 [None if path in (plugin, other) else "shared" for path in paths])
+                resolved, = [record for record in data["imports"] if not record["symbol_mismatch"]]
+                self.assertEqual((resolved["providers"], resolved["references"]), (["leaf.prx"], 1))
+        import_audit.needed_registry_path(game).write_text('["leaf.prx"]')
+        alternate = work.libs / ".." / game.name
+        code, _, err = work.run(alternate, "--json", str(report), registries=[plugin, sibling])
+        self.assertEqual((code, err), (0, ""))
+        data = json.loads(report.read_text())
+        self.assertEqual(data["registries"], [str(alternate), str(plugin), str(sibling)])
+        record, = data["imports"]
+        self.assertEqual((record["providers"], record["references"]), (["leaf.prx"], 3))
+
+    def test_linux_plugin_can_reach_a_host_through_a_guest_dependency(self):
+        work = self.work
+        game, report = work.root / "game.registry.json", work.root / "audit.json"
+        plugin = work.root / "game.plugin.prx.guest.prx.registry.json"
+        child = work.root / "game.child.prx.guest.prx.registry.json"
+        (work.libs / "leaf.prx").write_bytes(exporting("shared"))
+        (work.modules / "Game.prx").write_bytes(exporting(nid_names.compute_nid("shared")))
+        (work.modules / "child.prx").write_bytes(build_identified_module([], ["leaf.prx"], declared=["Child"]))
+        write_registry(game, [("shared", "Game.prx")])
+        write_registry(plugin, [("shared", "Game.prx")])
+        write_registry(child, [])
+        import_audit.needed_registry_path(plugin).write_text("[]")
+        import_audit.needed_registry_path(child).write_text('["leaf.prx"]')
+        for filename, needed in (("plugin.prx", []), ("plugin.prx", ["Child.prx"]),
+                                 ("plugin.prx.guest.prx", []), ("plugin.prx.guest.prx", ["$ORIGIN/child.prx.guest.prx"])):
+            with self.subTest(filename=filename, needed=needed):
+                (work.modules / filename).write_bytes(build_sectionless_elf([], needed))
+                code, _, err = work.run(game, "--json", str(report), registries=[child, plugin])
+                self.assertEqual((code, err), (1, ""))
+                data = json.loads(report.read_text())
+                self.assertEqual([stop["nid"] for stop in data["stops"]], ["shared", None, None if needed else "shared"])
+                self.assertEqual(data["references"], 2)
+
+    def test_linux_guest_literal_ignores_hosts_needed_only_by_a_deferred_module(self):
+        work = self.work
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        plugin = work.root / "game.plugin.prx.guest.prx.registry.json"
+        write_registry(plugin, [])
+        (work.root / "game.plugin.prx.guest.prx.needed.json").write_text('["leaf.prx"]')
+        (work.libs / "leaf.prx").write_bytes(exporting("shared"))
+        (work.modules / "Game.prx").write_bytes(exporting(nid_names.compute_nid("shared")))
+        for startup, weak in ((False, False), (False, True), (True, False)):
+            with self.subTest(startup=startup, weak=weak):
+                (work.root / "game.needed.json").write_text('["leaf.prx"]' if startup else '[]')
+                write_registry(registry, [("shared", "Game.prx", weak)])
+                code, _, err = work.run(registry, "--json", str(report), registries=[plugin])
+                self.assertEqual((code, err), (int(not startup), ""))
+                data = json.loads(report.read_text())
+                self.assertEqual(data["stops"][0]["nid"], None if startup or weak else "shared")
+                self.assertEqual(data["needed_libraries"], ["leaf.prx"])
+
     def test_qualified_windows_guest_import_requires_the_literal_export(self):
         work = self.work
         name, library = "strlen", "example.prx"
@@ -1774,6 +2003,354 @@ class ImportAuditTests(unittest.TestCase):
         self.assertEqual(data["missing_libraries"], {})
         record = next(record for record in data["imports"] if record["library"] == "libSceFace.prx")
         self.assertEqual(record["class"], "module")
+
+    def audit_library(self, library, *, nid="AAAAAAAAAAA"):
+        work = self.work
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        write_registry(registry, [(nid, library)])
+        code, out, err = work.run(registry, "--json", str(report))
+        self.assertEqual(err, "")
+        data = json.loads(report.read_text(encoding="utf-8"))
+        record, = (record for record in data["imports"] if record["library"] == library)
+        return code, record["class"], record["providers"], data["missing_libraries"]
+
+    def test_module_identity_is_read_from_standard_and_sce_tables(self):
+        symbols = [("AAAAAAAAAAA", 1, GLOBAL_FUNCTION), ("BBBBBBBBBBB", 0, GLOBAL_FUNCTION)]
+        for build in (build_sectionless_elf, build_sce_module):
+            for tag in (0x61000043, 0x6100000d):
+                with self.subTest(build=build.__name__, tag=hex(tag)):
+                    image = build_identified_module(symbols, ["libc.prx"], soname="libOriginal.prx", declared=("Core", "Other"),
+                                                    build=build, tag=tag)
+                    self.assertEqual(import_audit.elf_module_identity("module.prx", image), ("libOriginal.prx", ("Core", "Other")))
+                    self.assertEqual(import_audit.elf_imports("module.prx", image), ({"BBBBBBBBBBB": False}, {"libc.prx"}))
+                    self.assertEqual(import_audit.elf_exports("module.prx", image), {"AAAAAAAAAAA"})
+            with self.subTest(build=build.__name__, identity="none"):
+                self.assertEqual(import_audit.elf_module_identity("module.prx", build(symbols)), (None, ()))
+                self.assertEqual(import_audit.elf_module_identity("module.prx", build_identified_module(symbols, declared=("Core",), build=build)),
+                                 (None, ("Core",)))
+                self.assertEqual(import_audit.elf_module_identity("module.prx", build_identified_module(symbols, soname="libOriginal.prx", build=build)),
+                                 ("libOriginal.prx", ()))
+        self.assertEqual(import_audit.elf_module_identity("module.prx", exporting("AAAAAAAAAAA")), (None, ()))
+        image = bytearray(build_identified_module(symbols[:1], declared=("Core",)))
+        dynamic = struct.unpack_from("<IIQQQQQQ", image, 120)
+        position = next(position for position in range(dynamic[2], dynamic[2] + dynamic[5], 16)
+                        if struct.unpack_from("<q", image, position)[0] == 0x61000043)
+        struct.pack_into("<Q", image, position + 8, 0x0101 << 32 | 0x10000)
+        self.assertEqual(import_audit.elf_module_identity("module.prx", image), (None, ()))
+        (self.work.libs / "libc.prx").write_bytes(exporting())
+        (self.work.modules / "module.prx").write_bytes(image)
+        self.assertEqual(self.audit_library("module.prx"), (0, "module", ["module.prx"], {}))
+        self.assertEqual(self.audit_library("Core.prx"), (1, "absent", [], {"Core.prx": 1}))
+
+    def test_library_resolves_to_the_module_that_declares_its_name(self):
+        work = self.work
+        (work.libs / "libc.prx").write_bytes(exporting("BBBBBBBBBBB"))
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        write_registry(registry, [("AAAAAAAAAAA", "Gameassemblies.prx"), ("BBBBBBBBBBB", "Gameassemblies.prx")])
+        symbols = [("AAAAAAAAAAA", 1, GLOBAL_FUNCTION), ("BBBBBBBBBBB", 1, GLOBAL_FUNCTION)]
+        module = work.modules / "GameAssemblies.prx"
+        for build in (build_sectionless_elf, build_sce_module):
+            for tag in (0x61000043, 0x6100000d):
+                with self.subTest(build=build.__name__, tag=hex(tag)):
+                    module.write_bytes(build_identified_module(symbols, declared=("Gameassemblies",), build=build, tag=tag))
+                    code, out, err = work.run(registry, "--json", str(report))
+                    self.assertEqual((code, err), (0, ""))
+                    data = json.loads(report.read_text(encoding="utf-8"))
+                    self.assertEqual(data["missing_libraries"], {})
+                    self.assertEqual(data["unique_by_class"], {"implemented": 0, "partial": 0, "stub": 0, "absent": 0, "module": 2})
+                    self.assertEqual([record["providers"] for record in data["imports"]], [[module.name], [module.name]])
+                    self.assertIsNone(data["stops"][0]["nid"])
+                    self.assertNotIn("Gameassemblies.prx", out)
+        module.write_bytes(build_sectionless_elf(symbols))
+        code, out, err = work.run(registry, "--json", str(report))
+        self.assertEqual((code, err), (1, ""))
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(data["missing_libraries"], {"Gameassemblies.prx": 2})
+        self.assertEqual({record["nid"]: (record["class"], record["providers"]) for record in data["imports"]},
+                         {"AAAAAAAAAAA": ("absent", []), "BBBBBBBBBBB": ("implemented", ["libc.prx"])})
+
+    def test_declared_module_name_need_not_resemble_the_file_name(self):
+        work = self.work
+        (work.libs / "libc.prx").write_bytes(exporting())
+        (work.modules / "plugin.prx").write_bytes(build_identified_module(
+            [("AAAAAAAAAAA", 1, GLOBAL_FUNCTION)], declared=("0123456789abcdef", "EngineCore")))
+        for library in ("EngineCore.prx", "EngineCore.sprx", "EngineCore.suprx", "EngineCore.debug_prx", "EngineCore",
+                        "0123456789abcdef.prx"):
+            with self.subTest(library=library):
+                self.assertEqual(self.audit_library(library), (0, "module", ["plugin.prx"], {}))
+
+    def test_library_that_no_module_declares_stays_missing(self):
+        work = self.work
+        (work.libs / "libc.prx").write_bytes(exporting())
+        (work.modules / "plugin.prx").write_bytes(build_identified_module(
+            [("AAAAAAAAAAA", 1, GLOBAL_FUNCTION)], declared=("EngineCore",)))
+        for library in ("Unknown.prx", "enginecore.prx", "ENGINECORE.prx", "EngineCore.PRX", "EngineCore.elf", "Engine.prx",
+                        "EngineCore.prx.prx"):
+            with self.subTest(library=library):
+                self.assertEqual(self.audit_library(library), (1, "absent", [], {library: 1}))
+
+    def test_module_dependency_resolves_to_the_module_that_declares_its_name(self):
+        work = self.work
+        (work.libs / "libc.prx").write_bytes(exporting("AAAAAAAAAAA"))
+        (work.modules / "plugin.prx").write_bytes(build_identified_module(
+            [("AAAAAAAAAAA", 1, GLOBAL_FUNCTION)], declared=("EngineCore",)))
+        consumer = work.modules / "consumer.prx"
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        write_registry(registry, [])
+        for needed, resolved in (("EngineCore.prx", True), ("Enginecore.prx", False)):
+            with self.subTest(needed=needed):
+                consumer.write_bytes(build_elf([("AAAAAAAAAAA", 0, GLOBAL_FUNCTION)], [needed]))
+                code, _, err = work.run(registry, "--json", str(report))
+                self.assertEqual((code, err), (0 if resolved else 1, ""))
+                data = json.loads(report.read_text(encoding="utf-8"))
+                self.assertEqual(data["missing_libraries"], {} if resolved else {needed: 1})
+                record, = data["imports"]
+                self.assertEqual((record["module"], record["providers"]),
+                                 ("consumer.prx", ["libc.prx", "plugin.prx"] if resolved else ["libc.prx"]))
+        module_registry = work.root / "game.consumer.prx.guest.prx.registry.json"
+        write_registry(module_registry, [("AAAAAAAAAAA", "EngineCore.prx")])
+        consumer.write_bytes(build_elf([("AAAAAAAAAAA", 0, GLOBAL_FUNCTION)], ["EngineCore.prx"]))
+        code, _, err = work.run(registry, "--json", str(report), registries=[module_registry])
+        self.assertEqual((code, err), (0, ""))
+        record, = json.loads(report.read_text(encoding="utf-8"))["imports"]
+        self.assertEqual((record["library"], record["class"], record["providers"]), ("EngineCore.prx", "module", ["plugin.prx"]))
+
+    def test_module_name_declared_by_two_modules_matches_neither(self):
+        work = self.work
+        (work.libs / "libc.prx").write_bytes(exporting())
+        (work.libs / "libSceFoo.prx").write_bytes(exporting("BBBBBBBBBBB"))
+        image = build_identified_module([("AAAAAAAAAAA", 1, GLOBAL_FUNCTION), ("BBBBBBBBBBB", 1, GLOBAL_FUNCTION)],
+                                        declared=("Shared", "libSceFoo"))
+        for name in ("first.prx", "second.prx"):
+            (work.modules / name).write_bytes(image)
+        for library in ("Shared.prx", "Shared.sprx", "Shared"):
+            with self.subTest(library=library):
+                self.assertEqual(self.audit_library(library), (1, "absent", [], {library: 1}))
+        self.assertEqual(self.audit_library("libSceFoo.prx", nid="BBBBBBBBBBB"), (0, "implemented", ["libSceFoo.prx"], {}))
+        self.assertEqual(self.audit_library("first.prx"), (0, "module", ["first.prx"], {}))
+        (work.modules / "Shared.prx").write_bytes(exporting("AAAAAAAAAAA"))
+        self.assertEqual(self.audit_library("Shared.prx"), (0, "module", ["Shared.prx"], {}))
+        self.assertEqual(self.audit_library("Shared.sprx"), (0, "module", ["Shared.prx"], {}))
+
+    def test_backup_copy_does_not_make_a_module_identity_ambiguous(self):
+        work = self.work
+        (work.libs / "libc.prx").write_bytes(exporting())
+        symbols = [("AAAAAAAAAAA", 1, GLOBAL_FUNCTION)]
+        cases = ((build_identified_module(symbols, declared=("Core",)), "Core.prx", (None, ("Core",))),
+                 (build_identified_module(symbols, soname="libCore.prx", declared=("Core",)), "libCore.prx", ("libCore.prx", ("Core",))))
+        for image, library, identity in cases:
+            with self.subTest(library=library):
+                for name in ("main.prx", "main.prx.bak", "main.prx.bak.old"):
+                    (work.modules / name).write_bytes(image)
+                self.assertEqual(import_audit.read_modules([work.modules])[3], {"main.prx": identity})
+                self.assertEqual(self.audit_library(library), (0, "module", ["main.prx"], {}))
+        (work.modules / "main.prx.bak").write_bytes(build_identified_module(symbols, declared=("Other",)))
+        (work.modules / "main.prx.bak.old").unlink()
+        self.assertEqual(import_audit.read_modules([work.modules])[3],
+                         {"main.prx": ("libCore.prx", ("Core",)), "main.prx.bak": (None, ("Other",))})
+        self.assertEqual(self.audit_library("Other.prx"), (0, "module", ["main.prx.bak"], {}))
+        elsewhere = work.root / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "main.prx.copy").write_bytes(build_identified_module(symbols, soname="libCore.prx", declared=("Core",)))
+        self.assertEqual(sorted(import_audit.read_modules([work.modules, elsewhere])[3]), ["main.prx", "main.prx.bak", "main.prx.copy"])
+
+    def test_library_resolves_to_the_module_with_that_soname(self):
+        work = self.work
+        symbols = [("AAAAAAAAAAA", 1, GLOBAL_FUNCTION)]
+        for windows in (False, True):
+            (work.libs / "libc.prx").write_bytes(build_pe([]) if windows else exporting())
+            for build in (build_sectionless_elf, build_sce_module):
+                (work.modules / "renamed.prx").write_bytes(build_identified_module(symbols, soname="libOriginal.prx", build=build))
+                with self.subTest(windows=windows, build=build.__name__):
+                    self.assertEqual(self.audit_library("libOriginal.prx"), (0, "module", ["renamed.prx"], {}))
+                    for library in ("libOriginal.sprx", "liboriginal.prx", "libOriginal"):
+                        self.assertEqual(self.audit_library(library), (1, "absent", [], {library: 1}))
+
+    def test_soname_of_two_modules_or_of_another_file_matches_neither(self):
+        work = self.work
+        (work.libs / "libc.prx").write_bytes(exporting())
+        first, second = [("AAAAAAAAAAA", 1, GLOBAL_FUNCTION)], [("BBBBBBBBBBB", 1, GLOBAL_FUNCTION)]
+        cases = (("libfoo.prx", None, "libfoo_old.prx", "libfoo.prx", "libfoo.prx"),
+                 ("libfoo.prx", "libfoo.prx", "libfoo_old.prx", "libfoo.prx", "libfoo.prx"),
+                 ("physical.prx", None, "renamed.prx", "physical.prx", "physical.prx"),
+                 ("first.prx", "libShared.prx", "second.prx", "libShared.prx", "libShared.prx"))
+        for filename, soname, other, other_soname, library in cases:
+            with self.subTest(filename=filename, soname=soname, other=other):
+                (work.modules / filename).write_bytes(build_identified_module(first, soname=soname))
+                (work.modules / other).write_bytes(build_identified_module(second, soname=other_soname))
+                try:
+                    matched = (0, "module", [filename], {}) if filename == library else (1, "absent", [], {library: 1})
+                    self.assertEqual(self.audit_library(library), matched)
+                    unmatched = (1, "absent", [], {} if filename == library else {library: 1})
+                    self.assertEqual(self.audit_library(library, nid="BBBBBBBBBBB"), unmatched)
+                finally:
+                    (work.modules / filename).unlink()
+                    (work.modules / other).unlink()
+
+    def test_soname_of_two_modules_is_not_matched_by_a_declared_name(self):
+        work = self.work
+        (work.libs / "libc.prx").write_bytes(exporting())
+        symbols = [("AAAAAAAAAAA", 1, GLOBAL_FUNCTION)]
+        (work.modules / "a.prx").write_bytes(build_identified_module(symbols, soname="libS.prx"))
+        (work.modules / "b.prx").write_bytes(build_identified_module(symbols, soname="libS.prx"))
+        (work.modules / "c.prx").write_bytes(build_identified_module(symbols, declared=("libS",)))
+        modules = import_audit.ModuleNames({"a.prx", "b.prx", "c.prx"}, identities=import_audit.read_modules([work.modules])[3])
+        self.assertNotIn("libS.prx", modules)
+        self.assertEqual(self.audit_library("libS.prx"), (1, "absent", [], {"libS.prx": 1}))
+        (work.modules / "b.prx").unlink()
+        self.assertEqual(self.audit_library("libS.prx"), (0, "module", ["a.prx"], {}))
+
+    def test_guest_libc_fallback_record_is_matched_by_file_name_only(self):
+        work = self.work
+        internal, libc, guest = "libSceLibcInternal.prx", "libc.prx", "LibC.prx.guest.prx"
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        registry.write_text(json.dumps([{"nid": "shared#A#B", "library": internal, "guestLibcFallback": guest}]))
+        (work.modules / guest).write_bytes(build_pe(["shared"]))
+        (work.libs / internal).write_bytes(build_pe([]))
+        (work.libs / libc).write_bytes(build_pe([]))
+        exported = [("shared", 1, GLOBAL_FUNCTION)]
+        extras = (None, build_identified_module([], declared=("libSceLibcInternal",)),
+                  build_identified_module(exported, declared=("libSceLibcInternal",)),
+                  build_identified_module([], soname=internal))
+        for companion, expected in (([internal, libc], (0, "module", [guest])), (None, (1, "absent", []))):
+            if companion:
+                import_audit.needed_registry_path(registry).write_text(json.dumps(companion))
+            else:
+                import_audit.needed_registry_path(registry).unlink()
+            for index, extra in enumerate(extras):
+                with self.subTest(companion=companion, extra=index):
+                    if extra is None:
+                        (work.modules / "extra.prx").unlink(missing_ok=True)
+                    else:
+                        (work.modules / "extra.prx").write_bytes(extra)
+                    code, _, err = work.run(registry, "--json", str(report))
+                    self.assertEqual(err, "")
+                    record, = json.loads(report.read_text(encoding="utf-8"))["imports"]
+                    self.assertEqual((code, record["class"], record["providers"]), expected)
+
+    def test_identity_match_selects_the_providers_of_a_file_name_match(self):
+        work = self.work
+        symbols = [("AAAAAAAAAAA", 1, GLOBAL_FUNCTION)]
+        module, converted = work.modules / "GameAssemblies.prx", work.modules / "GameAssemblies.prx.guest.prx"
+        for windows in (False, True):
+            (work.libs / "libc.prx").write_bytes(build_pe([]) if windows else exporting())
+            converted.write_bytes(build_pe(["AAAAAAAAAAA"]) if windows else exporting("AAAAAAAAAAA"))
+            for identity in ({"soname": "Gameassemblies.prx"}, {"declared": ("Gameassemblies",)}):
+                module.write_bytes(build_identified_module(symbols, **identity))
+                for library in (module.name, "Gameassemblies.prx"):
+                    with self.subTest(windows=windows, identity=identity, library=library):
+                        self.assertEqual(self.audit_library(library), (0, "module", [module.name, converted.name], {}))
+
+    def test_windows_output_folds_file_names_and_not_declared_module_names(self):
+        work = self.work
+        (work.libs / "libc.prx").write_bytes(build_pe([]))
+        symbols = [("AAAAAAAAAAA", 1, GLOBAL_FUNCTION)]
+        module = work.modules / "GameAssemblies.prx"
+        for declared in ((), ("Gameassemblies",)):
+            module.write_bytes(build_identified_module(symbols, declared=declared))
+            for library in ("Gameassemblies.prx", "GAMEASSEMBLIES.PRX", "gameassemblies.sprx"):
+                with self.subTest(declared=declared, library=library):
+                    self.assertEqual(self.audit_library(library), (0, "module", [module.name], {}))
+            with self.subTest(declared=declared, library="Gameassemblies.elf"):
+                self.assertEqual(self.audit_library("Gameassemblies.elf"), (1, "absent", [], {"Gameassemblies.elf": 1}))
+        module.unlink()
+        (work.modules / "plugin.prx").write_bytes(build_identified_module(symbols, declared=("EngineCore",)))
+        self.assertEqual(self.audit_library("EngineCore.prx"), (0, "module", ["plugin.prx"], {}))
+        for library in ("enginecore.prx", "ENGINECORE.PRX"):
+            with self.subTest(library=library):
+                self.assertEqual(self.audit_library(library), (1, "absent", [], {library: 1}))
+
+    def test_module_name_precedence_follows_the_relinker(self):
+        work = self.work
+        first, second = [("AAAAAAAAAAA", 1, GLOBAL_FUNCTION)], [("BBBBBBBBBBB", 1, GLOBAL_FUNCTION)]
+        physical, renamed = work.modules / "ENGINECORE.suprx", work.modules / "renamed.prx"
+        for windows in (False, True):
+            (work.libs / "libc.prx").write_bytes(build_pe([]) if windows else exporting())
+            physical.write_bytes(build_identified_module(first, declared=("unrelated",)))
+            renamed.write_bytes(build_identified_module(second, declared=("EngineCore",)))
+            chosen, other = (physical.name, renamed.name) if windows else (renamed.name, physical.name)
+            with self.subTest(windows=windows, precedence="file name before declared name"):
+                for nid, provider in (("AAAAAAAAAAA", physical.name), ("BBBBBBBBBBB", renamed.name)):
+                    expected = (0, "module", [chosen], {}) if provider == chosen else (1, "absent", [], {})
+                    self.assertEqual(self.audit_library("EngineCore.suprx", nid=nid), expected)
+            renamed.write_bytes(build_identified_module(second, soname="EngineCore.suprx", declared=("Other",)))
+            with self.subTest(windows=windows, precedence="SONAME before folded file name"):
+                self.assertEqual(self.audit_library("EngineCore.suprx", nid="BBBBBBBBBBB"), (0, "module", [renamed.name], {}))
+                self.assertEqual(self.audit_library("EngineCore.suprx", nid="AAAAAAAAAAA"), (1, "absent", [], {}))
+            physical.write_bytes(build_identified_module(first, declared=("EngineCore",)))
+            with self.subTest(windows=windows, precedence="SONAME before declared name"):
+                self.assertEqual(self.audit_library("EngineCore.suprx", nid="BBBBBBBBBBB"), (0, "module", [renamed.name], {}))
+                self.assertEqual(self.audit_library("EngineCore.suprx", nid="AAAAAAAAAAA"), (1, "absent", [], {}))
+
+    def test_module_names_without_identities_match_as_before(self):
+        imports = [("AAAAAAAAAAA", "EngineCore.prx", False)]
+        exports = {"AAAAAAAAAAA": ["plugin.prx"]}
+        for fold in (False, True):
+            with self.subTest(fold=fold):
+                records, missing = import_audit.audit(imports, {}, {}, set(), import_audit.ModuleNames({"plugin.prx"}, fold=fold),
+                                                     module_exports=exports)
+                self.assertEqual((records[0]["class"], missing), ("absent", {"EngineCore.prx": 1}))
+                modules = import_audit.ModuleNames({"plugin.prx"}, fold=fold, identities={"plugin.prx": (None, ("EngineCore",))})
+                records, missing = import_audit.audit(imports, {}, {}, set(), modules, module_exports=exports)
+                self.assertEqual((records[0]["class"], records[0]["providers"], missing), ("module", ["plugin.prx"], {}))
+                self.assertEqual(sorted(modules), ["plugin.prx"])
+
+    def test_windows_identity_match_checks_corresponding_pe_exports(self):
+        work = self.work
+        name = "strlen"
+        nid = nid_names.compute_nid(name)
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        write_registry(registry, [(name, "Alias.prx")])
+        (work.libs / "libc.prx").write_bytes(build_pe([]))
+        (work.libs / "Alias.prx").write_bytes(build_pe([name]))
+        (work.modules / "Game.sprx.guest.prx").write_bytes(build_pe([name]))
+        module, converted = work.modules / "Game.prx", work.modules / "game.prx.guest.prx"
+        cases = (
+            (None, 0, "module", False, [module.name]),
+            ([nid], 1, "module", True, [module.name, converted.name]),
+            ([name], 0, "module", False, [module.name, converted.name]),
+            ([], 1, "absent", False, []),
+        )
+        for identity in ({"soname": "Alias.prx"}, {"declared": ("Alias",)}):
+            module.write_bytes(build_identified_module(
+                [(name, 1, GLOBAL_FUNCTION), (nid, 2, GLOBAL_FUNCTION)], **identity
+            ))
+            for pe_exports, status, kind, mismatch, providers in cases:
+                with self.subTest(identity=identity, pe_exports=pe_exports):
+                    if pe_exports is None:
+                        converted.unlink(missing_ok=True)
+                    else:
+                        converted.write_bytes(build_pe(pe_exports))
+                    code, out, err = work.run(registry, "--json", str(report))
+                    self.assertEqual((code, err), (status, ""))
+                    data = json.loads(report.read_text(encoding="utf-8"))
+                    record, = data["imports"]
+                    self.assertEqual((record["class"], record["symbol_mismatch"], record["providers"]),
+                                     (kind, mismatch, providers))
+                    self.assertEqual((data["stops"][0]["nid"], data["missing_libraries"]),
+                                     (name if status else None, {}))
+                    self.assertEqual("Qualified import names exported only as their NID" in out, mismatch)
+
+    def test_windows_identity_does_not_infer_an_ambiguous_pe_pair(self):
+        work = self.work
+        name = "strlen"
+        nid = nid_names.compute_nid(name)
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        write_registry(registry, [(name, "Alias.prx")])
+        (work.libs / "libc.prx").write_bytes(build_pe([]))
+        module = work.modules / "Game.prx"
+        module.write_bytes(build_identified_module([(nid, 1, GLOBAL_FUNCTION)], soname="Alias.prx"))
+        first = work.modules / "Game.prx.guest.prx"
+        other_modules = work.root / "other-modules"
+        other_modules.mkdir()
+        second = other_modules / "game.prx.guest.prx"
+        for converted in (first, second):
+            converted.write_bytes(build_pe([nid]))
+        code, _, err = work.run(registry, "--modules", str(other_modules), "--json", str(report))
+        self.assertEqual((code, err), (0, ""))
+        record, = json.loads(report.read_text(encoding="utf-8"))["imports"]
+        self.assertEqual((record["class"], record["symbol_mismatch"], record["providers"]),
+                         ("module", False, [module.name, first.name, second.name]))
 
     def test_bad_named_modules_and_malformed_elf_are_not_ignored(self):
         work = self.work
@@ -3623,9 +4200,10 @@ class ImportAuditTests(unittest.TestCase):
         module = self.work.modules / "libc.prx.guest.prx"
         module.write_bytes(build_pe(["sceKernelGettimeofday#guest", "sceKernelSleep"]))
 
-        imports, exports, windows = import_audit.read_modules([self.work.modules])
+        imports, exports, windows, identities = import_audit.read_modules([self.work.modules])
 
         self.assertEqual(windows, {module.name: {"sceKernelGettimeofday#guest", "sceKernelSleep"}})
+        self.assertEqual(identities, {module.name: (None, ())})
         self.assertEqual(imports, {module.name: ([], [])})
         self.assertEqual(exports, {
             "sceKernelGettimeofday": [module.name],
@@ -4111,9 +4689,9 @@ class ImportAuditTests(unittest.TestCase):
         self.assertEqual(exports, {"AAAAAAAAAAA": ["libSceA.prx", "libSceB.prx"], "BBBBBBBBBBB": ["libSceA.prx"],
                                    "CCCCCCCCCCC": ["libSceC.prx"]})
         self.assertEqual(libraries, {"libSceA.prx", "libSceB.prx", "libSceC.prx"})
-        direct, windows = import_audit.built_host_dependencies([work.libs])
+        direct, windows, elf = import_audit.built_host_dependencies([work.libs])
         self.assertEqual(direct, {"libSceA.prx": ["libkernel.prx"], "libSceB.prx": [], "libSceC.prx": []})
-        self.assertEqual(windows, set())
+        self.assertEqual((windows, elf), (set(), {}))
 
     def test_macho_export_range_must_be_in_its_load_command(self):
         for command, length in ((0x22, 40), (0x80000022, 40), (0x80000033, 8)):

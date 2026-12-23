@@ -137,8 +137,15 @@ def run_data(item, data):
     if data["coverage"]["milestones"] and type(run.get("framesPresented")) is int and run["framesPresented"] > 1:
         if run.get("averageFps") is not None:
             item["performance"] = {"average_fps": performance.number(run["averageFps"], "averageFps")}
-    if data["coverage"]["shaders"]:
-        item["gpu"] = data["shaders"]
+    coverage, shaders = data["coverage"], data["shaders"]
+    gpu = {}
+    if coverage["shaders"]:
+        gpu = {key: shaders[key] for key in ("compiled", "failed", "cacheHits", "compileMs", "slowCompiles") if key in shaders}
+    for key in ("unsupported", "imageFormats", "descriptors"):
+        if coverage.get(key) is True and key in shaders:
+            gpu[key] = shaders[key]
+    if gpu:
+        item["gpu"] = gpu
     calls = collections.Counter()
     for entry in reports.diagnostic_entries(data, "missing", "functions"):
         name, library = entry.get("name"), entry.get("library")
@@ -172,11 +179,12 @@ def trace_data(item, data, options, summary):
                 "Unrecorded work is unknown", "Retry with a shorter capture")
     if options.thread:
         trace.select_threads(options.thread)
+    end = None
     if summary:
         performance.validate(summary)
+        end = trace.summary_end(summary) if hasattr(trace, "summary_end") else summary["window"]["ms"] * 1000
         if "device_allocations" in summary:
             item["memory"] = {"device_allocations": summary["device_allocations"]}
-    end = summary["window"]["ms"] * 1000 if summary else None
     intervals = sorted((b - a) / 1000 for _, a, b, _ in trace.frames(end) if b > a)
     count = len(intervals)
     item.update(kind="trace", metadata={"summary": summary, "threads": options.thread})
@@ -473,12 +481,12 @@ def timeline(options):
     if not options.path.is_file():
         raise ValueError("expected a trace file")
     trace = digest.Trace(read_document(options.path))
-    if options.thread:
-        trace.select_threads(options.thread)
     end = max(max(trace.frame_boundaries(), default=0), max((t + duration for rows in trace.slices.values()
                                                             for t, duration, *_ in rows), default=0))
     if end <= 0:
         raise ValueError("no timeline window")
+    if options.thread:
+        trace.select_threads(options.thread)
     slices = trace_timeline.iter_window_slices(trace, 0, end, options.thread)
     layout = trace_timeline.layout(slices, 0, end, 1000, 5000, trace.presents)
     notes = [f"{layout['left_out']} bars omitted", f"{sum(x[2] for x in trace.losses)} recorded lost events"]
