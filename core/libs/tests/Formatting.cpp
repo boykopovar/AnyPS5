@@ -1,4 +1,5 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
@@ -500,7 +501,7 @@ static bool CheckWidePrecision() {
         bool faulted = false;
         try {
             snprintf_nid_postfix(nullptr, 32, "%.1ls", u"\u00e9");
-        } catch (const std::exception&) {
+        } catch (const GuestFaultError&) {
             faulted = true;
         }
         Require(faulted);
