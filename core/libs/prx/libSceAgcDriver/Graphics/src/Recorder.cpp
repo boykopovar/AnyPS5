@@ -721,6 +721,7 @@ struct SubmittedWriteTable {
     VkSemaphore timeline = VK_NULL_HANDLE;
     PFN_vkWaitSemaphoresKHR wait = nullptr;
     PFN_vkGetSemaphoreCounterValueKHR read = nullptr;
+    StalledBatches* progress = nullptr;
     std::uint64_t oldestValidation = 0;
     std::vector<std::shared_ptr<const SubmittedWrites>> batches;
 };
@@ -5137,6 +5138,7 @@ void Recorder::publishSettleState() const {
     table->recorder = id;
     table->device = context.device;
     table->timeline = timeline;
+    table->progress = &faultBatchProgress;
     table->wait = same ? previous->wait : context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR");
     table->read = same ? previous->read : context.Function<PFN_vkGetSemaphoreCounterValueKHR>("vkGetSemaphoreCounterValueKHR");
     std::size_t reuse = 0;
@@ -6162,7 +6164,7 @@ bool SettledWithoutLock(std::uint64_t address, std::size_t bytes, bool counted) 
     std::uint64_t reached = 0;
     if (table->read == nullptr || table->read(table->device, table->timeline, &reached) != VK_SUCCESS || reached < target) {
         const auto start = std::chrono::steady_clock::now();
-        const auto result = WaitTimeline(table->device, table->timeline, table->wait, target);
+        const auto result = WaitTimeline(table->device, table->timeline, table->wait, table->read, *table->progress, target);
         const auto waited = std::chrono::steady_clock::now() - start;
         AgcDriver::PerformanceTrace::WaitedForGpuWrite(waited);
         if (profile) {
