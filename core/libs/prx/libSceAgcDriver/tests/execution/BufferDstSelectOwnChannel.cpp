@@ -89,6 +89,18 @@ alignas(256) constexpr std::array<std::uint32_t, 22> UserLoad{
     0x80010a00u, 0x7e1c02ffu, 0x600d600du, 0xe0700010u, 0x80010e00u, 0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 33> MaskedLoad{
+    0xbf800000u, 0xe0380000u, 0x80000200u, 0xe03c0010u, 0x80000600u, 0xbf8c3f70u, 0x7e100502u, 0x7e120503u,
+    0x7e140504u, 0x7e160505u, 0x7e180508u, 0x7e1402ffu, 0xdeadbeefu, 0x7e1602ffu, 0xdeadbeefu, 0xbefe0381u,
+    0xe0043000u, 0x0c020a06u, 0xbf8c3f70u, 0xbefe03c1u, 0xd760000du, 0x0001010au, 0xd760000eu, 0x0001010bu,
+    0xbefe0382u, 0x7e14020du, 0x7e16020eu, 0x7e1802ffu, 0x600d600du, 0xbf8c3f70u, 0xe07c0000u, 0x80010a00u, 0xbf810000u,
+};
+
+constexpr std::uint32_t Barrier = 0xbf8a0000u;
+constexpr std::size_t MaskedWord3Read = 9;
+constexpr std::uint32_t MaskedThreads = 32;
+constexpr std::uint32_t OneChannelBothOwn = 0x31014012u;
+
 alignas(256) constexpr std::array<std::uint32_t, 6> VertexCode{
     0xe0382000u, 0x80000005u, 0xbf8c3f70u, 0xf80008cfu, 0x03020100u, 0xbf810000u,
 };
@@ -190,7 +202,7 @@ void Draw(AgcDriver::VulkanDevice& device, const VertexStage& vertex, const Shad
     device.WaitIdle();
 }
 
-ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::span<const std::uint32_t> code, Path path, const std::array<std::uint32_t, 4>& descriptor, std::uint32_t vertexPush) {
+ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::span<const std::uint32_t> code, Path path, const std::array<std::uint32_t, 4>& descriptor, std::uint32_t vertexPush, std::uint32_t threads = 1u) {
     const auto control = Descriptor(guest.Control().data(), 0u, static_cast<std::uint32_t>(guest.Control().size_bytes()), 0x31016facu);
     const auto output = Descriptor(guest.Output().data(), 0u, static_cast<std::uint32_t>(guest.Output().size_bytes()), 0x31016facu);
     std::array<std::uint32_t, 12> userData{};
@@ -217,7 +229,7 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, Guest
         request.useCache = false;
         return ShaderRecompiler::Recompile(request);
     }
-    const ShaderRecompiler::ShaderComputeStageInfo compute{{1, 1, 1}, 0u, {false, false, false}, false, 1};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{threads, 1, 1}, 0u, {false, false, false}, false, 1};
     auto target = device.ComputeTarget(32);
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
@@ -279,6 +291,29 @@ void Loads(AgcDriver::VulkanDevice& device, GuestBlock& guest, Path path) {
     }
 }
 
+void MaskedLoads(AgcDriver::VulkanDevice& device, GuestBlock& guest, Path path, bool barrier) {
+    const auto descriptor = Descriptor(guest.Data().data(), 0u, static_cast<std::uint32_t>(guest.Data().size_bytes()), OneChannelBothOwn);
+    std::fill(guest.Control().begin(), guest.Control().end(), 0u);
+    std::copy(descriptor.begin(), descriptor.end(), guest.Control().begin());
+    std::vector<std::uint32_t> words(MaskedLoad.begin(), MaskedLoad.end());
+    if (path == Path::ConstantWord3) {
+        words.erase(words.begin() + MaskedWord3Read);
+        words.insert(words.begin() + MaskedWord3Read, {MoveWord3, OneChannelBothOwn});
+    }
+    if (barrier) words.front() = Barrier;
+    alignas(256) std::array<std::uint32_t, 40> code{};
+    std::copy(words.begin(), words.end(), code.begin());
+    const std::span<const std::uint32_t> program(code.data(), words.size());
+    const std::string context = std::string("buffer dst_sel own channel, ") + Name(path) + ", 32_UINT, selectors 2 2, faults mask writes" + (barrier ? " with a barrier" : "");
+    const auto shader = Compile(device, guest, program, path, descriptor, 0u, MaskedThreads);
+    std::fill(guest.Output().begin(), guest.Output().end(), Fill);
+    device.Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(program.data()));
+    device.WaitIdle();
+    Require(guest.Output()[2] == Marker, context + ": the lane without a fault did not store");
+    Require(guest.Output()[0] == Payload[0], context + ": output 0 has a channel and is " + Hex(guest.Output()[0]) + ", expected " + Hex(Payload[0]));
+    Require(guest.Output()[1] == 0u, context + ": output 1 has no channel and is " + Hex(guest.Output()[1]) + ", expected 0");
+}
+
 }
 
 int main() {
@@ -287,6 +322,13 @@ int main() {
         if (!device) return VulkanTestSkipped;
         GuestBlock guest;
         for (const auto path : {Path::Runtime, Path::ConstantWord3, Path::Specialized, Path::Registration}) Loads(*device, guest, path);
+        if (const auto subgroupSize = device->ComputeTarget(32).subgroupSize; subgroupSize >= 32u) {
+            for (const auto path : {Path::Runtime, Path::ConstantWord3}) {
+                for (const bool barrier : {false, true}) MaskedLoads(*device, guest, path, barrier);
+            }
+        } else {
+            std::printf("skipped, the masked fault case reads one lane from another and needs subgroup size 32 or more, device reports %u\n", subgroupSize);
+        }
         std::puts("buffer dst_sel own channel tests passed");
         return 0;
     } catch (const std::exception& error) {
