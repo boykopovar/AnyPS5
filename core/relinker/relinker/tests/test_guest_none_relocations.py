@@ -221,15 +221,17 @@ def unsized_lifecycle(rela, sce, initial):
     return change_tag(change_tag(image, 27, replacement=0x61000001), 28, replacement=0x61000001)
 
 
-def relative_module(addend, sce, encoding, lifecycle=False):
-    entries = [(TARGET, 8, addend)]
-    initial = addend if encoding == "relr" else UNCHANGED
+def relative_module(addend, sce, encoding, lifecycle=False, target=TARGET):
+    entries = [(target, 8, addend)]
+    initial = addend if encoding == "relr" and target == TARGET else UNCHANGED if not lifecycle else 0
     image = module(entries if encoding != "repeated" else [RELATIVE, *entries], sce=sce, initial=initial, lifecycle=lifecycle)
     if encoding == "relr":
+        if target != TARGET:
+            struct.pack_into("<Q", image, target, addend)
         for tag, replacement, value in ((7, 36, 0x2300), (8, 35, 8), (9, 37, 8)):
             change_tag(image, {7: 0x6100002f, 8: 0x61000031, 9: 0x61000033}[tag] if sce else tag,
                        value=value, replacement=replacement)
-        struct.pack_into("<Q", image, 0x2300, TARGET)
+        struct.pack_into("<Q", image, 0x2300, target)
     return image, initial
 
 
@@ -283,7 +285,8 @@ def valid_cases(sce):
              ("plt-mixed", [], [NOOP, OVERLAP, JUMP_SLOT, IGNORED], False, UNCHANGED),
              ("plt-only-none", [], [NOOP, IGNORED, OVERLAP], False, UNCHANGED),
              ("lifecycle-zero", [(TARGET, 0xffffffff00000000, -1)], [], True, 0),
-             ("lifecycle-relative", [(TARGET, 0, -1), RELATIVE, OVERLAP], [], True, 0))
+             ("lifecycle-relative", [(TARGET, 0, -1), RELATIVE, OVERLAP], [], True, 0),
+             ("lifecycle-adjacent", [(TARGET - 8, 8, FUNCTION), RELATIVE, (TARGET + 8, 8, FUNCTION)], [], True, 0))
     for name, rela, plt, lifecycle, initial in cases:
         symbol_info = 0x11 if name == "relative-defined-object" else 0x12
         yield name, module(rela, plt, sce, lifecycle, initial, symbol_info=symbol_info), rela, plt, initial, FUNCTION
@@ -313,6 +316,19 @@ def invalid_cases(sce):
     yield "relative-over-defined-relative", module([RELATIVE_DEFINED, RELATIVE], sce=sce), "Overlapping guest relocations"
     yield "invalid-plt-kind", module(plt=[NOOP, RELATIVE], sce=sce), "Unsupported relocation or symbol index"
     yield "unrelocated-lifecycle", module([(TARGET, 0, FUNCTION)], sce=sce, lifecycle=True, initial=FUNCTION), "Unrelocated guest lifecycle pointer"
+    yield "misaligned-lifecycle-before", module([(TARGET - 4, 8, FUNCTION)], sce=sce, lifecycle=True, initial=0), "Misaligned guest lifecycle relocation"
+    yield "misaligned-lifecycle-after", module([(TARGET + 4, 8, FUNCTION)], sce=sce, lifecycle=True, initial=0), "Misaligned guest lifecycle relocation"
+    yield "misaligned-lifecycle-before-byte", module([(TARGET - 7, 8, FUNCTION)], sce=sce, lifecycle=True, initial=0), "Misaligned guest lifecycle relocation"
+    yield "misaligned-lifecycle-after-byte", module([(TARGET + 7, 8, FUNCTION)], sce=sce, lifecycle=True, initial=0), "Misaligned guest lifecycle relocation"
+    yield "misaligned-lifecycle-plt-before", module(plt=[(TARGET - 4, (1 << 32) | 7, 0)], sce=sce, lifecycle=True, initial=0), "Misaligned guest lifecycle relocation"
+    yield "misaligned-lifecycle-plt-after", module(plt=[(TARGET + 4, (1 << 32) | 7, 0)], sce=sce, lifecycle=True, initial=0), "Misaligned guest lifecycle relocation"
+    for suffix, target in (("before", TARGET - 4), ("after", TARGET + 4)):
+        image, _ = relative_module(FUNCTION, sce, "relr", lifecycle=True, target=target)
+        yield f"misaligned-lifecycle-relr-{suffix}", image, "Misaligned guest lifecycle relocation"
+    fini_only = change_tag(module([(TARGET + 4, 8, FUNCTION)], sce=sce, lifecycle=True, initial=0), 27, 0)
+    yield "misaligned-fini-array-only", fini_only, "Misaligned guest lifecycle relocation"
+    multi_slot = change_tag(module([RELATIVE, (TARGET + 12, 8, FUNCTION)], sce=sce, lifecycle=True, initial=0), 27, 16)
+    yield "misaligned-lifecycle-multi-slot", multi_slot, "Misaligned guest lifecycle relocation"
     yield "unaligned-lifecycle-size", change_tag(module([RELATIVE], sce=sce, lifecycle=True, initial=0), 27, 4), "Unaligned guest lifecycle array size"
     yield "plt-lifecycle", module(plt=[JUMP_SLOT], sce=sce, lifecycle=True, initial=0), "Unsupported guest lifecycle relocation"
     yield "invalid-lifecycle-function-addend", module([(TARGET, (1 << 32) | 1, 1)], sce=sce, lifecycle=True, initial=0), "Invalid guest lifecycle function relocation"
@@ -344,6 +360,7 @@ def invalid_cases(sce):
         yield "ambiguous-pltgot", insert_dynamic_tag(module(plt=[NOOP], sce=True), 3, TARGET), "Missing or ambiguous dynamic tag 3"
         yield "os-lifecycle-without-address", change_tag(module([RELATIVE], sce=True, lifecycle=True, initial=0, sce_lifecycle=True), 0x60000019, replacement=0x61000001), "Incomplete guest lifecycle array"
         yield "os-unaligned-lifecycle-size", change_tag(module([RELATIVE], sce=True, lifecycle=True, initial=0, sce_lifecycle=True), 0x6000001b, 4), "Unaligned guest lifecycle array size"
+        yield "os-misaligned-lifecycle-after", module([(TARGET + 4, 8, FUNCTION)], sce=True, lifecycle=True, initial=0, sce_lifecycle=True), "Misaligned guest lifecycle relocation"
         yield "os-preinit-without-address", change_tag(module([NOOP], sce=True, preinit=True, sce_lifecycle=True, init=FUNCTION), 0x60000020, replacement=0x61000001), "Incomplete guest lifecycle array"
         yield "os-preinit-without-size", change_tag(module([NOOP], sce=True, preinit=True, sce_lifecycle=True, init=FUNCTION), 0x60000021, replacement=0x61000001), "Incomplete guest lifecycle array"
         yield "os-preinit-without-init", module([NOOP], sce=True, preinit=True, sce_lifecycle=True), "Guest PREINIT_ARRAY has no module initializer"
@@ -456,6 +473,36 @@ def main():
                 result, artifact, output = convert(f"{sce}-identical-dynamic-tag-strtab", "linux", image)
                 assert result.returncode == 0, (sce, result.stdout, result.stderr)
                 check_output(artifact.read_bytes(), "linux", [RELATIVE], [], UNCHANGED)
+
+                backup_case = work / f"{sce}-misaligned-lifecycle-backup" / "linux"
+                backup_modules = backup_case / "sce_module"
+                backup_modules.mkdir(parents=True)
+                valid_lifecycle = insert_dynamic_tag(module([RELATIVE], sce=sce, lifecycle=True, initial=0), 14, 1)
+                misaligned_backup = insert_dynamic_tag(module([(TARGET + 4, 8, FUNCTION)], sce=sce, lifecycle=True, initial=0), 14, 1)
+                (backup_modules / "module.prx").write_bytes(valid_lifecycle)
+                (backup_modules / "module.prx.esbak").write_bytes(misaligned_backup)
+                backup_source = backup_case / "input.elf"
+                backup_source.write_bytes(main_fixture())
+                backup_output = backup_case / "output.elf"
+                result = subprocess.run([str(relinker), str(backup_source), str(backup_output)],
+                                        capture_output=True, text=True, timeout=10)
+                assert result.returncode == 0, (sce, result.stdout, result.stderr)
+                assert "Skipping backup copy: sce_module/module.prx.esbak (same SONAME as sce_module/module.prx)" in result.stdout, result.stdout
+                assert (backup_case / "app0" / "sce_module" / "module.prx.guest.prx").is_file()
+                assert not (backup_case / "app0" / "sce_module" / "module.prx.esbak.guest.prx").exists()
+
+                non_backup_case = work / f"{sce}-misaligned-lifecycle-non-backup" / "linux"
+                non_backup_modules = non_backup_case / "sce_module"
+                non_backup_modules.mkdir(parents=True)
+                (non_backup_modules / "module.prx").write_bytes(module([RELATIVE], sce=sce, lifecycle=True, initial=0))
+                (non_backup_modules / "module.prx.esbak").write_bytes(misaligned_backup)
+                non_backup_source = non_backup_case / "input.elf"
+                non_backup_source.write_bytes(main_fixture())
+                non_backup_output = non_backup_case / "output.elf"
+                result = subprocess.run([str(relinker), str(non_backup_source), str(non_backup_output)],
+                                        capture_output=True, text=True, timeout=10)
+                assert result.returncode == 2 and "Misaligned guest lifecycle relocation" in result.stderr, (sce, result.returncode, result.stderr)
+                assert not non_backup_output.exists()
     print(f"Guest no-op relocation {group} tests passed")
 
 
