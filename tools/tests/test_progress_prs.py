@@ -513,6 +513,37 @@ class MainTests(unittest.TestCase):
             self.assertIn("Permission denied", errors.getvalue())
             estimate.assert_called_once()
 
+    def test_dangling_output_symlink_is_treated_as_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "progress.json"
+            output.write_bytes(b"old")
+            original_stat = Path.stat
+
+            def stat(path, *, follow_symlinks=True):
+                if path == output and follow_symlinks:
+                    raise FileNotFoundError(2, "No such file or directory")
+                return original_stat(path, follow_symlinks=follow_symlinks)
+
+            with patch.object(Path, "stat", stat), \
+                    patch.object(progress_prs, "estimate", return_value={"available": True}) as estimate, \
+                    patch("sys.stdout", io.StringIO()):
+                code = progress_prs.main(["--output", str(output)])
+            self.assertEqual(code, 0)
+            estimate.assert_called_once()
+
+    def test_directory_creation_error_is_named_after_the_estimate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "nested" / "progress.json"
+            with patch.object(Path, "mkdir", side_effect=OSError(13, "Permission denied")), \
+                    patch.object(progress_prs, "estimate", return_value={"available": True}) as estimate, \
+                    patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()) as errors, \
+                    self.assertRaises(SystemExit) as raised:
+                progress_prs.main(["--output", str(output)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(str(output), errors.getvalue())
+            self.assertIn("Permission denied", errors.getvalue())
+            estimate.assert_called_once()
+
     def test_a_directory_output_is_rejected_before_the_estimate(self):
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(progress_prs, "estimate") as estimate, \

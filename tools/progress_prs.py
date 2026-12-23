@@ -259,9 +259,11 @@ def main(argv=None):
     if output_info is not None:
         try:
             output_info = args.output.stat()
+        except FileNotFoundError:
+            output_info = None
         except OSError as error:
             parser.error(f"{args.output}: {error.strerror or error}")
-        if stat.S_ISDIR(output_info.st_mode):
+        if output_info is not None and stat.S_ISDIR(output_info.st_mode):
             parser.error(f"--output must be a file, not a directory: {args.output}")
     try:
         ancestor = args.output.parent
