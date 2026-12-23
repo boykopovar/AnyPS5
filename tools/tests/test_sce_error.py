@@ -100,6 +100,20 @@ class SceErrorScanAndCliTests(unittest.TestCase):
                 sce_error.main(["--root", str(root), "--conflicts"])
             self.assertEqual(error.exception.code, 2)
 
+    def test_missing_root_error_names_the_root(self):
+        from contextlib import redirect_stderr
+
+        regular = self.root / "not-a-directory"
+        regular.write_text("x", encoding="utf-8")
+        for root in (regular, self.root / "missing"):
+            with self.subTest(root=root.name):
+                errors = io.StringIO()
+                with redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+                    sce_error.main(["--root", str(root), "--conflicts"])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("scan root must be an existing directory", errors.getvalue())
+                self.assertIn(str(root), errors.getvalue())
+
     def tearDown(self):
         self.tempdir.cleanup()
 
