@@ -635,6 +635,76 @@ void testInternedSpirvReleasesUnusedWords() {
     check(std::ranges::equal(again.Words(), words) && released.Lock().empty(), "SPIR-V interned again after its release changed its words");
 }
 
+struct SpecializerFixture {
+    SpirvModule module;
+    std::uint32_t voidType = 0u;
+    std::uint32_t boolType = 0u;
+    std::uint32_t wordType = 0u;
+    std::uint32_t floatType = 0u;
+    std::uint32_t input = 0u;
+    std::uint32_t output = 0u;
+    std::uint32_t floatOutput = 0u;
+
+    SpecializerFixture() {
+        module.EmitCapability(spv::CapabilityShader);
+        module.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
+        voidType = module.Type(spv::OpTypeVoid);
+        boolType = module.Type(spv::OpTypeBool);
+        wordType = module.Type(spv::OpTypeInt, 32u, 0u);
+        floatType = module.Type(spv::OpTypeFloat, 32u);
+        input = module.DefineGlobalVariable(module.Type(spv::OpTypePointer, spv::StorageClassInput, wordType), spv::StorageClassInput);
+        output = module.DefineGlobalVariable(module.Type(spv::OpTypePointer, spv::StorageClassPrivate, wordType), spv::StorageClassPrivate);
+        floatOutput = module.DefineGlobalVariable(module.Type(spv::OpTypePointer, spv::StorageClassPrivate, floatType), spv::StorageClassPrivate);
+        module.AddAnnotation(spv::OpDecorate, input, spv::DecorationBuiltIn, spv::BuiltInLocalInvocationIndex);
+        const auto mainId = module.AllocateId();
+        module.EmitEntryPoint(spv::ExecutionModelGLCompute, mainId, "main", {input});
+        module.AddExecutionMode(mainId, spv::ExecutionModeLocalSize, 1u, 1u, 1u);
+        module.AddFunction(spv::OpFunction, voidType, mainId, spv::FunctionControlMaskNone, module.Type(spv::OpTypeFunction, voidType));
+        module.AddFunction(spv::OpLabel, module.AllocateId());
+    }
+
+    std::uint32_t Word(std::uint32_t value) {
+        return module.Constant(spv::OpConstant, wordType, value);
+    }
+
+    template<typename... TOperands>
+    std::uint32_t Value(spv::Op op, std::uint32_t type, const TOperands&... operands) {
+        const auto id = module.AllocateId();
+        module.AddFunction(op, type, id, operands...);
+        return id;
+    }
+
+    void Store(std::uint32_t value) {
+        module.AddFunction(spv::OpStore, output, value);
+    }
+
+    std::map<std::uint32_t, std::size_t> Specialize() {
+        module.AddFunction(spv::OpReturn);
+        module.AddFunction(spv::OpFunctionEnd);
+        const auto specialized = SpecializeSpirv(module.Finalize());
+        check(SpecializeSpirv(specialized) == specialized, "specializing a specialized module changed it");
+        return opcodeCounts(specialized);
+    }
+};
+
+void testUnusedExtendedInstructionsAreRemoved() {
+    SpecializerFixture fixture;
+    auto& module = fixture.module;
+    const auto glsl = module.Import("GLSL.std.450");
+    const auto loaded = fixture.Value(spv::OpLoad, fixture.wordType, fixture.input);
+    const auto reversed = fixture.Value(spv::OpBitReverse, fixture.wordType, loaded);
+    static_cast<void>(fixture.Value(spv::OpExtInst, fixture.wordType, glsl, static_cast<std::uint32_t>(GLSLstd450UMin), reversed, fixture.Word(7u)));
+    fixture.Store(fixture.Value(spv::OpExtInst, fixture.wordType, glsl, static_cast<std::uint32_t>(GLSLstd450UMax), loaded, fixture.Word(7u)));
+    const auto value = fixture.Value(spv::OpConvertUToF, fixture.floatType, loaded);
+    static_cast<void>(fixture.Value(spv::OpExtInst, fixture.floatType, glsl, static_cast<std::uint32_t>(GLSLstd450Modf), value, fixture.floatOutput));
+    auto counts = fixture.Specialize();
+    check(counts[spv::OpBitReverse] == 0u, "an unused GLSL instruction kept its operands alive");
+    check(counts[spv::OpExtInst] == 2u, "specialization kept an unused GLSL instruction, or removed a used one or one that writes through a pointer");
+    check(counts[spv::OpConvertUToF] == 1u, "specialization removed the operand of a GLSL instruction that writes through a pointer");
+}
+
+
+
 std::vector<std::uint32_t> foldedBitcasts(bool separateBlocks, bool differentInput, bool differentType, std::uint32_t nanOpcode, std::uint32_t decorationMask = 0u) {
     SpirvModule module;
     module.EmitCapability(spv::CapabilityShader);
@@ -1449,6 +1519,7 @@ int main() {
     testTruncatedNamesAreRejected();
     testUntypedResultsAtTheBoundAreRejected();
     testFoldedBitcastsAndNanTests();
+    testUnusedExtendedInstructionsAreRemoved();
     testFoldedBitNanTests();
     testFoldingLeavesNoDeadBlocksOrConstants();
     testEarlyReturnNestedSelectionKeepsOuterMerge();

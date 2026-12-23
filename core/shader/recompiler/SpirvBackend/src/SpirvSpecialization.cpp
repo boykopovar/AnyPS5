@@ -1,6 +1,7 @@
 #define SPV_ENABLE_UTILITY_CODE
 #include <spirv/unified1/spirv.hpp>
 #undef SPV_ENABLE_UTILITY_CODE
+#include <spirv/unified1/GLSL.std.450.h>
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include "SpirvInstructionOperands.hpp"
 #include <algorithm>
@@ -80,7 +81,11 @@ Instruction Make(spv::Op op, std::initializer_list<std::uint32_t> operands) {
     return result;
 }
 
-bool PureInstruction(const Instruction& instruction) {
+bool WritesThroughPointer(std::uint32_t glslInstruction) {
+    return glslInstruction == GLSLstd450Modf || glslInstruction == GLSLstd450Frexp;
+}
+
+bool PureInstruction(const Instruction& instruction, const IdOnlyExtInstImports& extInstImports) {
     switch (Opcode(instruction)) {
     case spv::OpVectorExtractDynamic:
     case spv::OpVectorInsertDynamic:
@@ -199,72 +204,13 @@ bool PureInstruction(const Instruction& instruction) {
     case spv::OpArrayLength:
     case spv::OpPhi:
         return true;
+    case spv::OpExtInst:
+        return extInstImports.IsGlslStd450(instruction.at(3)) && !WritesThroughPointer(instruction.at(4));
     case spv::OpLoad:
         return instruction.size() == 4u || (instruction.size() == 5u && instruction[4] == spv::MemoryAccessMaskNone);
     default:
         return false;
     }
-}
-
-template<typename TVisitor>
-bool VisitInputs(const Instruction& instruction, const TVisitor& visit) {
-    std::size_t first = 3u;
-    std::size_t end = instruction.size();
-    switch (Opcode(instruction)) {
-    case spv::OpVectorShuffle:
-    case spv::OpCompositeInsert:
-        end = 5u;
-        break;
-    case spv::OpCompositeExtract:
-    case spv::OpGenericCastToPtrExplicit:
-    case spv::OpArrayLength:
-        end = 4u;
-        break;
-    case spv::OpLoad:
-        if (instruction.size() > 5u) return false;
-        end = 4u;
-        break;
-    case spv::OpStore:
-        if (instruction.size() > 4u) return false;
-        first = 1u;
-        end = 3u;
-        break;
-    case spv::OpBranch:
-    case spv::OpReturnValue:
-        first = 1u;
-        end = 2u;
-        break;
-    case spv::OpBranchConditional:
-        first = 1u;
-        end = 4u;
-        break;
-    case spv::OpSelectionMerge:
-        first = 1u;
-        end = 2u;
-        break;
-    case spv::OpLoopMerge:
-        first = 1u;
-        end = 3u;
-        break;
-    case spv::OpFunctionCall:
-        break;
-    case spv::OpReturn:
-    case spv::OpUnreachable:
-    case spv::OpKill:
-    case spv::OpLabel:
-    case spv::OpFunction:
-    case spv::OpFunctionEnd:
-    case spv::OpFunctionParameter:
-    case spv::OpLine:
-    case spv::OpNoLine:
-        return true;
-    default:
-        if (!PureInstruction(instruction)) return false;
-        break;
-    }
-    if (end > instruction.size()) throw std::runtime_error("truncated prepared instruction operands");
-    for (auto index = first; index < end; ++index) visit(index);
-    return true;
 }
 
 struct ScalarType {
@@ -408,16 +354,11 @@ public:
             }
             if (op == spv::OpLoad && instruction.size() == 4u && tablePointers.contains(instruction[3])) continue;
             if (op == spv::OpVariable || op == spv::OpEntryPoint) continue;
-            std::uint32_t switchLiteralWords = 1u;
-            if (op == spv::OpSwitch && instruction.size() > 1u) {
-                const auto* selectorType = resultTypes.find(instruction[1]);
-                if (selectorType != nullptr && types.contains(*selectorType) && types.at(*selectorType).width == 64u) switchLiteralWords = 2u;
-            }
             const auto escape = [&](std::size_t index) {
                 privateTables.erase(instruction[index]);
                 if (const auto* table = tablePointers.find(instruction[index])) privateTables.erase(*table);
             };
-            if (!VisitIdOperands(instruction, switchLiteralWords, extInstImports, escape)) {
+            if (!visitIds(instruction, escape)) {
                 for (std::size_t index = 1; index < instruction.size(); ++index) escape(index);
             }
         }
@@ -454,6 +395,28 @@ public:
     }
 
 private:
+    std::uint32_t switchLiteralWords(const Instruction& instruction) const {
+        if (Opcode(instruction) != spv::OpSwitch) return 1u;
+        const auto* selectorType = resultTypes.find(instruction.at(1));
+        return selectorType != nullptr && types.contains(*selectorType) && types.at(*selectorType).width == 64u ? 2u : 1u;
+    }
+
+    template<typename TVisitor>
+    bool visitIds(const Instruction& instruction, const TVisitor& visit) const {
+        return VisitIdOperands(instruction, switchLiteralWords(instruction), extInstImports, visit);
+    }
+
+    template<typename TVisitor>
+    bool visitInputs(const Instruction& instruction, const TVisitor& visit) const {
+        bool hasResult = false;
+        bool hasType = false;
+        spv::HasResultAndType(Opcode(instruction), &hasResult, &hasType);
+        const std::size_t first = hasResult ? (hasType ? 3u : 2u) : 1u;
+        return visitIds(instruction, [&](std::size_t index) {
+            if (index >= first) visit(index);
+        });
+    }
+
     std::optional<std::uint32_t> value(std::uint32_t id) const {
         const auto* found = values.find(id);
         return found != nullptr ? std::optional(*found) : std::nullopt;
@@ -687,8 +650,7 @@ private:
             out.push_back(terminal.at(3));
         } else if (op == spv::OpSwitch) {
             out.push_back(terminal.at(2));
-            const auto* selectorType = resultTypes.find(terminal.at(1));
-            const auto stride = selectorType != nullptr && types.contains(*selectorType) && types.at(*selectorType).width == 64u ? 3u : 2u;
+            const auto stride = switchLiteralWords(terminal) + 1u;
             for (std::size_t index = 3; index + stride <= terminal.size(); index += stride) out.push_back(terminal[index + stride - 1u]);
         }
     }
@@ -908,12 +870,7 @@ private:
         referenced.Reset(bound);
         for (const auto& instruction : instructions) {
             if (instruction.empty()) continue;
-            std::uint32_t switchLiteralWords = 1u;
-            if (Opcode(instruction) == spv::OpSwitch && instruction.size() > 1u) {
-                const auto* selectorType = resultTypes.find(instruction[1]);
-                if (selectorType != nullptr && types.contains(*selectorType) && types.at(*selectorType).width == 64u) switchLiteralWords = 2u;
-            }
-            if (!VisitIdOperands(instruction, switchLiteralWords, extInstImports, [&](std::size_t index) { referenced.insert(instruction[index]); })) {
+            if (!visitIds(instruction, [&](std::size_t index) { referenced.insert(instruction[index]); })) {
                 for (std::size_t index = 1; index < instruction.size(); ++index) {
                     if (instruction[index] < bound) referenced.insert(instruction[index]);
                 }
@@ -1131,7 +1088,7 @@ private:
             if (op == spv::OpFunction) function = true;
             if (op == spv::OpFunctionEnd) function = false;
             if (!function) continue;
-            VisitInputs(instruction, [&](std::size_t index) {
+            visitInputs(instruction, [&](std::size_t index) {
                 const auto* found = aliases.find(instruction[index]);
                 if (found != nullptr) instruction[index] = *found;
             });
@@ -1142,7 +1099,7 @@ private:
         IdTable<std::uint32_t> copies;
         copies.Reset(bound);
         for (const auto& instruction : instructions) {
-            if (Opcode(instruction) != spv::OpCopyObject) continue;
+            if (Opcode(instruction) != spv::OpCopyObject || decoratedResults.contains(instruction.at(2))) continue;
             if (instruction.size() != 4u) throw std::runtime_error("invalid prepared copy instruction");
             copies.emplace(instruction[2], instruction[3]);
         }
@@ -1151,7 +1108,7 @@ private:
             if (instruction.empty()) continue;
             const auto op = Opcode(instruction);
             if (op == spv::OpName || op == spv::OpMemberName) continue;
-            if (VisitInputs(instruction, [](std::size_t) {})) continue;
+            if (visitInputs(instruction, [](std::size_t) {})) continue;
             bool hasResult = false;
             bool hasType = false;
             spv::HasResultAndType(op, &hasResult, &hasType);
@@ -1179,7 +1136,7 @@ private:
                 instruction.clear();
                 continue;
             }
-            VisitInputs(instruction, [&](std::size_t index) { instruction[index] = resolve(instruction[index]); });
+            visitInputs(instruction, [&](std::size_t index) { instruction[index] = resolve(instruction[index]); });
         }
         return true;
     }
@@ -1201,11 +1158,11 @@ private:
                 }
                 continue;
             }
-            if (PureInstruction(instruction)) {
+            if (PureInstruction(instruction, extInstImports)) {
                 definitions.emplace(Result(instruction), index);
                 continue;
             }
-            if (VisitInputs(instruction, [&](std::size_t operand) { pending.push_back(instruction[operand]); })) continue;
+            if (visitInputs(instruction, [&](std::size_t operand) { pending.push_back(instruction[operand]); })) continue;
             bool hasResult = false;
             bool hasType = false;
             spv::HasResultAndType(op, &hasResult, &hasType);
@@ -1220,7 +1177,7 @@ private:
             const auto* found = definitions.find(id);
             if (found == nullptr || !live.insert(id)) continue;
             const auto& instruction = instructions[*found];
-            if (!VisitInputs(instruction, [&](std::size_t operand) { pending.push_back(instruction[operand]); })) throw std::runtime_error("missing prepared pure instruction operands");
+            if (!visitInputs(instruction, [&](std::size_t operand) { pending.push_back(instruction[operand]); })) throw std::runtime_error("missing prepared pure instruction operands");
         }
         for (const auto& [id, index] : definitions) {
             if (live.contains(id)) continue;
