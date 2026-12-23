@@ -360,10 +360,15 @@ int APS5_VABI _ZN3sce2np13RingBufMemory4InitEm(NpRingBufMemory* self, std::size_
     const NpAllocatorEx allocator = Load(memory.allocator, Function);
     auto* buf = static_cast<std::uint8_t*>(allocator.allocator.allocate(bufSize, allocator.allocator.context));
     if (buf == nullptr) return allocator.outOfMemoryError;
-    Require(memory.ringBuf.buf == nullptr, "sce::np::RingBufMemory::Init: the ring buffer already has a buffer");
-    Require(bufSize != 0, "sce::np::RingBufMemory::Init: empty buffer");
-    Attach(memory.ringBuf, buf, bufSize);
-    Store(self, memory, Function);
+    try {
+        Require(memory.ringBuf.buf == nullptr, "sce::np::RingBufMemory::Init: the ring buffer already has a buffer");
+        Require(bufSize != 0, "sce::np::RingBufMemory::Init: empty buffer");
+        Attach(memory.ringBuf, buf, bufSize);
+        Store(self, memory, Function);
+    } catch (...) {
+        allocator.allocator.release(buf, allocator.allocator.context);
+        throw;
+    }
     return 0;
 }
 

@@ -913,6 +913,59 @@ void TestRingBufGuestPointers() {
     Require(errno == 71, "refusing unmapped guest memory keeps errno");
 }
 
+struct RingBufferAllocator {
+    std::size_t allocations = 0;
+    std::size_t releases = 0;
+    std::vector<void*> live;
+};
+
+void* APS5_VABI RingBufferAllocate(std::size_t size, void* context) {
+    auto* state = static_cast<RingBufferAllocator*>(context);
+    ++state->allocations;
+    void* block = std::malloc(size == 0 ? 1 : size);
+    if (block != nullptr) state->live.push_back(block);
+    return block;
+}
+
+void APS5_VABI RingBufferRelease(void* block, void* context) {
+    auto* state = static_cast<RingBufferAllocator*>(context);
+    ++state->releases;
+    const auto found = std::find(state->live.begin(), state->live.end(), block);
+    if (found != state->live.end()) state->live.erase(found);
+    std::free(block);
+}
+
+void TestRingBufInitCleanup() {
+    RingBufferAllocator tracker;
+    NpAllocatorEx allocator {{RingBufferAllocate, nullptr, RingBufferRelease, &tracker}, 0x1234};
+    NpRingBufMemory memory {};
+    _ZN3sce2np13RingBufMemoryC1EP16SceNpAllocatorEx(&memory, &allocator);
+    Require(_ZN3sce2np13RingBufMemory4InitEm(&memory, 4) == 0 && tracker.live.size() == 1
+            && tracker.live.front() == memory.ringBuf.buf,
+        "a memory ring buffer records its allocated storage");
+    bool refused = false;
+    try {
+        _ZN3sce2np13RingBufMemory4InitEm(&memory, 8);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    Require(refused && tracker.allocations == 2 && tracker.releases == 1 && tracker.live.size() == 1
+            && tracker.live.front() == memory.ringBuf.buf,
+        "a refused reinitialization releases the block it allocated");
+    refused = false;
+    try {
+        _ZN3sce2np13RingBufMemory4InitEm(&memory, 0);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    Require(refused && tracker.allocations == 3 && tracker.releases == 2 && tracker.live.size() == 1
+            && tracker.live.front() == memory.ringBuf.buf,
+        "an empty reinitialization releases the block it allocated");
+    _ZN3sce2np13RingBufMemory7DestroyEv(&memory);
+    Require(tracker.releases == 3 && tracker.live.empty() && memory.ringBuf.buf == nullptr,
+        "destroying the memory ring buffer releases its original storage");
+}
+
 void TestRingBufBounds() {
     constexpr int NoSpace = static_cast<int>(0x80559E0A);
     std::uint8_t storage[8];
@@ -2918,6 +2971,7 @@ int main(int argc, char** argv) {
     TestAllocatorExRecorded();
     TestRingBuf();
     TestRingBufBounds();
+    TestRingBufInitCleanup();
     TestRingBufGuestPointers();
     TestMemoryStreams();
     TestTitleIdObjects();
