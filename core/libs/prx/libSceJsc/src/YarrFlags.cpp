@@ -25,9 +25,9 @@
  */
 
 #include "prx/libSceJsc/include/YarrFlagsExports.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <cstdint>
-#include <stdexcept>
 
 namespace {
 
@@ -58,7 +58,7 @@ char16_t CodeUnit(const StringView& string, unsigned index) {
 extern "C" {
 
 OptionalFlags APS5_VABI _ZN3JSC4Yarr10parseFlagsEN3WTF10StringViewE(StringView string) {
-    if (string.length && !string.characters) throw std::invalid_argument("JSC::Yarr::parseFlags: null characters with a nonzero length");
+    if (string.length && !string.characters) GuestFault_nid_no_patch("JSC::Yarr::parseFlags");
     std::uint8_t flags = 0;
     for (unsigned index = 0; index < string.length; ++index) {
         Flags flag;

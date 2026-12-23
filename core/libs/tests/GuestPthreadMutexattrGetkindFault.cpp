@@ -12,6 +12,7 @@
 
 static constexpr int GuestEinval = 22;
 static constexpr int GuestEfault = 14;
+static constexpr int SceFailedCall = static_cast<int>(0x8001ffffu);
 
 static void Require(bool value) {
     if (!value) std::abort();
@@ -42,7 +43,10 @@ int main() {
     Require(pthread_mutexattr_getkind_np_nid_postfix(attr) == 1);
     Require(pthread_mutexattr_setkind_np_nid_postfix(&attr, 2) == 0);
     Require(pthread_mutexattr_getkind_np_nid_postfix(attr) == 2);
+    Require(scePthreadMutexattrGetkind(attr) == static_cast<int>(0x80020002u));
     Require(pthread_mutexattr_destroy_nid_postfix(&attr) == 0);
+    *__error_nid_postfix() = 71;
+    Require(scePthreadMutexattrGetkind(nullptr) == SceFailedCall && *__error_nid_postfix() == GuestEinval);
 
     void* const unreadable = UnreadablePage();
     PthreadMutexattr const bad[] = {
@@ -52,6 +56,8 @@ int main() {
     for (PthreadMutexattr pointer : bad) {
         *__error_nid_postfix() = 71;
         Require(pthread_mutexattr_getkind_np_nid_postfix(pointer) == -1 && *__error_nid_postfix() == GuestEfault);
+        *__error_nid_postfix() = 71;
+        Require(scePthreadMutexattrGetkind(pointer) == SceFailedCall && *__error_nid_postfix() == GuestEfault);
     }
     return 0;
 }
