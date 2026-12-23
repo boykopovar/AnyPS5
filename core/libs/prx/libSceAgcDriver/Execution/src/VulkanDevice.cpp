@@ -3445,7 +3445,7 @@ VulkanDevice::ComputePrebuildOutcome VulkanDevice::PrebuildComputePipeline(const
             struct AdmissionWait {
                 State& state;
                 const ComputePipelineKey& key;
-                AdmissionWait(State& state, const ComputePipelineKey& key) : state(state), key(key) {
+                void Blocked() {
                     std::lock_guard pipelines(state.computePipelinesMutex);
                     state.computePipelinesAdmitting.insert(key);
                 }
@@ -3453,8 +3453,8 @@ VulkanDevice::ComputePrebuildOutcome VulkanDevice::PrebuildComputePipeline(const
                     std::lock_guard pipelines(state.computePipelinesMutex);
                     state.computePipelinesAdmitting.erase(key);
                 }
-            } waiting(*state, *key);
-            admission.emplace(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t));
+            } waiting{*state, *key};
+            admission.emplace(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t), [&] { waiting.Blocked(); });
         }
         if (const auto outcome = existing()) {
             settle(false);
