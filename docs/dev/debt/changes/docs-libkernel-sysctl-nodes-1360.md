@@ -2,7 +2,7 @@
 
 ## change [hw.realmem]
 
-- [hw.realmem](../../../core/libs/prx/libkernel/System/src/SystemConfiguration.cpp) (libkernel) - `sysctl` {`CTL_HW`, 12} and `sysctlbyname` report the same 8-byte value as `hw.physmem` (the guest physical-page count times 16 KiB), read-only with `EPERM` for a write and `ENOMEM` for a short buffer. Payload processes on PS5 firmware 12.70 and a PS5 Pro on 13.60 instead returned `ENOENT` for reads and size queries of both `hw.physmem` and `hw.realmem`; the 13.60 write probe returned `EPERM`, so the kernel reaches permission checking even though reads cannot resolve the node. `hw.usermem64` also returned `ENOENT`. Title-process behavior was not measured. Dolphin reads `hw.realmem` as machine memory in RetroArch's `dolphin_libretro` core.
+- [hw.realmem](../../../core/libs/prx/libkernel/System/src/SystemConfiguration.cpp) (libkernel) - `hw.physmem` and `hw.realmem`, by name and as {`CTL_HW`, 5} and {`CTL_HW`, 12}, return -1 with `ENOENT` for a read and a size query and leave the buffer and length alone; a write returns `EPERM`. Payload processes on PS5 firmware 12.70 and a PS5 Pro on 13.60 measured the reads, and the 13.60 one the write. For a title process, [PS5Term's notes](https://github.com/phantomptr/ps5term/blob/00.001.005/docs/superpowers/plans/2026-11-07-native-system-tools.md) say both names do not exist on a 13.60 console, without the errno. Dolphin (RetroArch's `dolphin_libretro` core) reads `hw.realmem` without checking the result.
 
 ## change [vm.overcommit]
 
