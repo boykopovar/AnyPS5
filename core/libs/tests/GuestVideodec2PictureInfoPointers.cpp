@@ -107,6 +107,15 @@ void CheckUnmappedPointers() {
     RequireGuestFault([&] { sceVideodec2GetAvcPictureInfo_nid_postfix(&output, &avc, unmappedAvc); }, "sceVideodec2GetAvcPictureInfo_nid_postfix");
 }
 
+void CheckReadOnlySecondDestination(const OutputInfo& output, AvcPictureInfo* readOnly) {
+    AvcPictureInfo first{sizeof(AvcPictureInfo)};
+    first.isValid = true;
+    RequireGuestFault([&] { sceVideodec2GetPictureInfo_nid_postfix(&output, &first, readOnly); }, "sceVideodec2GetPictureInfo_nid_postfix");
+    Require(first.isValid && readOnly->isValid, "read-only second picture info cleared a validity word");
+    RequireGuestFault([&] { sceVideodec2GetAvcPictureInfo_nid_postfix(&output, &first, readOnly); }, "sceVideodec2GetAvcPictureInfo_nid_postfix");
+    Require(first.isValid && readOnly->isValid, "read-only second AVC picture info cleared a validity word");
+}
+
 void CheckReadOnlyDestination() {
     auto output = ValidOutput();
 #ifdef _WIN32
@@ -122,6 +131,7 @@ void CheckReadOnlyDestination() {
     Require(VirtualProtect(memory, page, PAGE_READONLY, &previous), "protect picture info page");
     RequireGuestFault([&] { sceVideodec2GetAvcPictureInfo_nid_postfix(&output, avc, nullptr); }, "sceVideodec2GetAvcPictureInfo_nid_postfix");
     Require(avc->isValid, "read-only picture info was mutated");
+    CheckReadOnlySecondDestination(output, avc);
     Require(VirtualProtect(memory, page, PAGE_READWRITE, &previous), "restore picture info page");
     Require(VirtualFree(memory, 0, MEM_RELEASE), "release picture info page");
 #else
@@ -134,6 +144,7 @@ void CheckReadOnlyDestination() {
     Require(mprotect(memory, page, PROT_READ) == 0, "protect picture info page");
     RequireGuestFault([&] { sceVideodec2GetAvcPictureInfo_nid_postfix(&output, avc, nullptr); }, "sceVideodec2GetAvcPictureInfo_nid_postfix");
     Require(avc->isValid, "read-only picture info was mutated");
+    CheckReadOnlySecondDestination(output, avc);
     Require(mprotect(memory, page, PROT_READ | PROT_WRITE) == 0, "restore picture info page");
     Require(munmap(memory, page) == 0, "release picture info page");
 #endif

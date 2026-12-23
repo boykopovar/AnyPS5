@@ -976,6 +976,12 @@ static void ClearPictureValidity(void* info, const char* function) {
     if (!CopyOutGuestBytes(static_cast<std::uint8_t*>(info) + 8, &cleared, sizeof(cleared))) GuestFault_nid_no_patch(function);
 }
 
+static void RequirePictureValidityWritable(void* info, const char* function) {
+    auto* validity = static_cast<std::uint8_t*>(info) + 8;
+    std::uint32_t value = 0;
+    if (!CopyInGuestBytes(&value, validity, sizeof(value)) || !CopyOutGuestBytes(validity, &value, sizeof(value))) GuestFault_nid_no_patch(function);
+}
+
 static void WritePictureInfoRecord(void* destination, void* record, std::size_t bytes, const char* function) {
     auto* raw = static_cast<std::uint8_t*>(record);
     std::uint32_t validity = 0;
@@ -990,6 +996,7 @@ static void WritePictureInfoRecord(void* destination, void* record, std::size_t 
 
 static int PictureArguments(const OutputInfo* output, void* first, void* second, OutputInfo& localOutput, const char* function) {
     if (!first) return Videodec2ErrorArgumentPointer;
+    if (second) RequirePictureValidityWritable(second, function);
     ClearPictureValidity(first, function);
     if (second) ClearPictureValidity(second, function);
     if (!output) return Videodec2ErrorArgumentPointer;
