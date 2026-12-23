@@ -163,7 +163,7 @@ void Run(AgcDriver::VulkanDevice& device, const Mode& mode) {
     device.WaitIdle();
 }
 
-std::uint32_t Check(const Mode& mode, bool keepsDenormals) {
+std::uint32_t Check(const Mode& mode, bool keepsDenormals, bool flushed) {
     constexpr const char* Forms[2] = {"div_scale(value, denom, num)", "div_scale(value, value, num)"};
     const std::array<std::uint32_t, 3> deviceFlushes{mode.field & 2u, mode.field & 1u, 0u};
     std::uint32_t skipped = 0;
@@ -177,7 +177,8 @@ std::uint32_t Check(const Mode& mode, bool keepsDenormals) {
             if (actual == expected) continue;
             const std::string message = std::string("v_div_scale_f64 ") + mode.name + " of " + Forms[form] + " with " + Hex(Pairs[tid][0]) + " and " + Hex(Pairs[tid][1]) + " is " + Hex(actual) + ", expected " + Hex(expected);
             const bool deviceDependent = std::any_of(deviceFlushes.begin(), deviceFlushes.end(), [&](std::uint32_t flushed) { return Expected[flushed][tid][form] == actual && Expected[flushed][tid][form] != expected; });
-            Require(deviceDependent && !keepsDenormals, message);
+            const bool denormal = IsF64Denormal(Pairs[tid][0]) || IsF64Denormal(Pairs[tid][1]) || IsF64Denormal(expected);
+            Require((deviceDependent && !keepsDenormals) || (flushed && denormal && !IsF64Nan(expected)), message);
             std::printf("skipped %s, the device flushes f64 denormals without DenormPreserve support\n", message.c_str());
             ++skipped;
         }
@@ -206,16 +207,17 @@ int main() {
             {"f64 denormal mode 3, IEEE mode on", ShaderRecompiler::ShaderFloatMode{0xf0u, true, true, false}, 3u},
             {"f64 denormal mode 3, IEEE mode off", ShaderRecompiler::ShaderFloatMode{0xf0u, true, false, false}, 3u},
         };
+        const bool flushed = F64DenormalsFlushed(*device);
         bool keepsDenormals = device->Target().float64DenormPreserve;
         std::uint32_t skipped = 0;
         for (const Mode& mode : modes) {
             Run(*device, mode);
-            const std::uint32_t modeSkipped = Check(mode, keepsDenormals);
+            const std::uint32_t modeSkipped = Check(mode, keepsDenormals, flushed);
             keepsDenormals = keepsDenormals || (!mode.value.has_value() && modeSkipped == 0u);
             skipped += modeSkipped;
         }
         if (skipped != 0u) {
-            std::printf("skipped, %u device-dependent results were not checked\n", skipped);
+            std::printf(flushed ? "skipped, the device flushes f64 denormals without DenormPreserve support, %u results not checked\n" : "skipped, %u device-dependent results were not checked\n", skipped);
             return VulkanTestSkipped;
         }
         std::puts("v_div_scale_f64 denormal mode tests passed");

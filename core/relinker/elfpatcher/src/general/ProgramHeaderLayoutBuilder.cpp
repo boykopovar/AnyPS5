@@ -30,7 +30,7 @@ bool hasWritableLoadCoverage(
 
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writableRanges;
     for (const auto& header : headers) {
-        if (header.Type != PT_LOAD || (header.Flags & PF_W) == 0) continue;
+        if (header.Type != PT_LOAD || header.MemorySize == 0 || (header.Flags & PF_W) == 0) continue;
         const std::uint64_t size = std::max(header.FileSize, header.MemorySize);
         if (size > std::numeric_limits<std::uint64_t>::max() - header.MappedAddress) continue;
         const std::uint64_t start = header.MappedAddress & ~pageMask;
@@ -146,6 +146,7 @@ std::vector<Domain::ProgramHeader> ProgramHeaderLayoutBuilder::_keptHeaders(cons
     std::vector<Domain::ProgramHeader> kept;
     for (const auto& ph : originalHeaders) {
         if (_segmentFilter->ShouldSkip(ph)) continue;
+        if (ph.Type == PT_LOAD && ph.MemorySize == 0) continue;
         if (ph.Type == PT_GNU_RELRO && !hasWritableLoadCoverage(originalHeaders, ph)) continue;
         if (ph.Type == PT_GNU_STACK && &ph != lastStackPtr) continue;
         kept.push_back(ph);
@@ -201,13 +202,16 @@ std::uint16_t ProgramHeaderLayoutBuilder::WriteLayout(
     auto kept = _outputHeaders(request.OriginalHeaders);
     const auto frameCount = std::count_if(kept.begin(), kept.end(), [](const Domain::ProgramHeader& ph) { return ph.Type == PT_GNU_EH_FRAME; });
 
-    const bool keepFrames = kept.size() + kSyntheticProgramHeaderCount <= request.PhNum;
+    const std::size_t extraCount = request.PageZeroAlias ? 1u : 0u;
+    const bool keepFrames = kept.size() + kSyntheticProgramHeaderCount + extraCount <= request.PhNum;
     if (!keepFrames && frameCount > 0) {
         throw Domain::RelinkerException("No free program header slot for PT_GNU_EH_FRAME");
     }
     _sortLoadHeaders(kept);
 
-    const std::size_t neededPh = kept.size() + kSyntheticProgramHeaderCount;
+    const std::size_t neededPh = kept.size() + kSyntheticProgramHeaderCount + extraCount;
+    if (neededPh >= kExtendedProgramHeaderCount)
+        throw Domain::RelinkerException("Extended program header counts are not supported");
     if (neededPh > request.PhNum)
         throw Domain::RelinkerException(
             "Not enough program header slots: need " + std::to_string(neededPh) +
@@ -268,6 +272,8 @@ std::uint16_t ProgramHeaderLayoutBuilder::WriteLayout(
     const std::uint64_t phdrVaddr = tableInExtraBlock ? extraBlockVaddr + (request.PhOff - request.ExtraBlockOffset) : headerBlockVaddr + request.PhOff;
     layout.push_back(_makePhdrHeader(request.PhOff, phdrVaddr, static_cast<std::uint64_t>(neededPh) * request.PhEntSize));
     layout.push_back(_makeInterpHeader(request.InterpOffset, interpVaddr, request.InterpSize));
+    if (request.PageZeroAlias)
+        layout.push_back(*request.PageZeroAlias);
     for (auto ph : kept) {
         if (ph.Type == PT_LOAD)
             ph.Flags = _fixLoadFlags(ph.Flags);

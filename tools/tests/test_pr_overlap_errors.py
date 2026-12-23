@@ -21,6 +21,12 @@ def fake_run(command, **kwargs):
 
 
 class ErrorReportTests(unittest.TestCase):
+    def setUp(self):
+        for name in ("BASE_REF", "REPO"):
+            patcher = patch.object(pr_overlap, name, getattr(pr_overlap, name, None), create=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_missing_github_cli_reports_a_setup_error_without_traceback(self):
         with patch.object(subprocess, "run", side_effect=FileNotFoundError(2, "No such file or directory", "gh")):
             with self.assertRaises(SystemExit) as raised:
@@ -107,10 +113,12 @@ class ErrorReportTests(unittest.TestCase):
             self.assertRegex(str(raised.exception), r"Too many levels of symbolic links|Symlink loop|WinError 1921")
 
     def test_output_path_that_is_a_file_reports_an_error_without_traceback(self):
+        base_ref_before = pr_overlap.BASE_REF
         with TemporaryDirectory() as directory:
             out = Path(directory) / "reports"
             out.write_text("not a directory", encoding="utf-8")
             with patch.object(pr_overlap, "open_prs", return_value={}), \
+                    patch.object(pr_overlap, "BASE_REF", "refs/pr/fixture"), \
                     patch.object(pr_overlap, "base_commit", return_value="0" * 40), \
                     patch.object(pr_overlap, "fetch_heads"), \
                     patch.object(pr_overlap, "scan_all"), \
@@ -118,6 +126,8 @@ class ErrorReportTests(unittest.TestCase):
                     patch.object(pr_overlap, "main_export_findings", return_value={}):
                 with self.assertRaises(SystemExit) as raised:
                     pr_overlap.main(["--repo", "owner/project", "--out", str(out)])
+                self.assertEqual(pr_overlap.BASE_REF, "0" * 40)
+        self.assertEqual(pr_overlap.BASE_REF, base_ref_before)
         self.assertTrue(str(raised.exception.code).startswith("pr_overlap: "), raised.exception.code)
 
     def test_main_reconfigures_streams(self):
@@ -238,6 +248,27 @@ class ErrorReportTests(unittest.TestCase):
         self.assertEqual(run_mock.call_count, 3)
         self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [0.01, 0.02])
         self.assertEqual(raised.exception.stderr, message)
+
+    def test_gh_retries_windows_connection_resets(self):
+        for message in ('Get "https://api.github.com/repos/owner/project/pulls?state=open": '
+                        'read tcp 192.0.2.2:54321->192.0.2.1:443: wsarecv: An existing connection was forcibly closed by the remote host.',
+                        'Post "https://api.github.com/graphql": '
+                        'read tcp 192.0.2.2:54321->192.0.2.1:443: wsarecv: An established connection was aborted by the software in your host machine.'):
+            with self.subTest(message=message):
+                failed = subprocess.CompletedProcess([], 1, stdout="", stderr=message)
+                success = subprocess.CompletedProcess([], 0, stdout='[{"number": 17}]\n', stderr="")
+                with patch.object(pr_overlap.subprocess, "run", side_effect=[failed, success]) as run_mock, \
+                        patch.object(pr_overlap.time, "sleep") as sleep_mock:
+                    self.assertEqual(pr_overlap.gh("api", "repos/owner/project/pulls", delay=0.01), '[{"number": 17}]\n')
+                self.assertEqual(run_mock.call_count, 2)
+                sleep_mock.assert_called_once_with(0.01)
+                with patch.object(pr_overlap.subprocess, "run", return_value=failed) as run_mock, \
+                        patch.object(pr_overlap.time, "sleep") as sleep_mock:
+                    with self.assertRaises(subprocess.CalledProcessError) as raised:
+                        pr_overlap.gh("api", "repos/owner/project/pulls", attempts=3, delay=0.01)
+                self.assertEqual(run_mock.call_count, 3)
+                self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [0.01, 0.02])
+                self.assertEqual(raised.exception.stderr, message)
 
     def test_gh_does_not_retry_windows_socket_permission_errors(self):
         message = ('dial tcp 192.0.2.1:443: connectex: An attempt was made to access a socket '
