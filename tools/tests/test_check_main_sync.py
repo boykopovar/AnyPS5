@@ -427,7 +427,9 @@ class CheckMainSyncGitTests(CheckMainSyncFixture):
 
 
     def test_missing_base_is_an_error_not_a_pass(self):
-        result = subprocess.run([sys.executable, str(TOOL), "--repo", self.directory.name, "--base", "upstream/main"], capture_output=True, text=True)
+        result = subprocess.run([sys.executable, str(TOOL), "--repo", self.directory.name, "--base", "upstream/main"],
+                                capture_output=True, text=True, encoding="utf-8",
+                                env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         self.assertEqual(result.returncode, 2)
         self.assertIn("no base ref found", result.stderr)
         self.assertIn(self.directory.name, result.stderr)
@@ -729,6 +731,7 @@ class ResolveBaseTests(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, str(TOOL), "--repo", str(clone), "--fetch", "--strict"],
                 capture_output=True, text=True, encoding="utf-8",
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
             )
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
             self.assertIn("git fetch --quiet failed", result.stderr)
