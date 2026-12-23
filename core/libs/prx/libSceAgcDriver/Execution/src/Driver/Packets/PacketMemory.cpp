@@ -454,6 +454,7 @@ bool Driver::enqueueDmaPacket(std::span<const std::uint32_t> packet, std::uint32
         auto queued = known;
         DrawPipeline::Queue0().EnqueueStore([this, queue, address = copy->destination, bytes = std::move(known)] {
             GuestMemory::SetCurrentPacket(0x50, queue);
+            Graphics::NoteCopyDestination(address, bytes.size());
             commitStore(queue, address, bytes);
         }, copy->destination, std::move(queued));
         ++dmaCopiesOfKnownBytes;
