@@ -429,10 +429,10 @@ bool PackedLoadable(const Format& format) {
 
 void PackedStores(AgcDriver::VulkanDevice& device) {
     constexpr std::array formats{
-        Format{5u, 1u, 1u}, Format{11u, 2u, 1u}, Format{12u, 2u, 1u}, Format{18u, 2u, 2u}, Format{19u, 2u, 2u},
+        Format{5u, 1u, 1u}, Format{6u, 1u, 1u}, Format{11u, 2u, 1u}, Format{12u, 2u, 1u}, Format{18u, 2u, 2u}, Format{19u, 2u, 2u},
         Format{20u, 4u, 1u}, Format{21u, 4u, 1u}, Format{22u, 4u, 1u, true},
-        Format{27u, 4u, 2u}, Format{28u, 4u, 2u}, Format{60u, 4u, 4u}, Format{62u, 8u, 2u},
-        Format{63u, 8u, 2u}, Format{64u, 8u, 2u, true}, Format{69u, 8u, 4u},
+        Format{27u, 4u, 2u}, Format{28u, 4u, 2u}, Format{60u, 4u, 4u}, Format{61u, 4u, 4u}, Format{62u, 8u, 2u},
+        Format{63u, 8u, 2u}, Format{64u, 8u, 2u, true}, Format{69u, 8u, 4u}, Format{70u, 8u, 4u},
         Format{1u, 1u, 1u}, Format{2u, 1u, 1u}, Format{7u, 2u, 1u}, Format{8u, 2u, 1u}, Format{13u, 2u, 1u},
         Format{14u, 2u, 2u}, Format{23u, 4u, 2u}, Format{29u, 4u, 2u}, Format{56u, 4u, 4u}, Format{57u, 4u, 4u},
         Format{65u, 8u, 4u}, Format{71u, 8u, 4u},
@@ -745,8 +745,6 @@ void RejectedEntries(AgcDriver::VulkanDevice& device) {
         Rejection{0x71u, 1u, {11u, 2u, 1u}, Identity},
         Rejection{0x74u, 1u, {18u, 2u, 2u}, Identity},
         Rejection{10u, 1u, {44u, 4u, 4u}, Identity},
-        Rejection{10u, 1u, {6u, 1u, 1u}, Identity},
-        Rejection{10u, 1u, {61u, 4u, 4u}, Identity},
         Rejection{10u, 1u, {50u, 4u, 4u}, Identity},
         Rejection{10u, 1u, {133u, 2u, 3u}, Identity},
         Rejection{10u, 1u, {72u, 12u, 3u}, Identity},
