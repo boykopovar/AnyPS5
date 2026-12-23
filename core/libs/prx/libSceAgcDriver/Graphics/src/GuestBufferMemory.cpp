@@ -7326,10 +7326,8 @@ bool GuestBufferMemory::RebaseSpace() {
             if (region.mirror != owner.mirror.lock() || region.buffer != owner.buffer.lock()) return false;
         }
     }
-    if (!overlaysOnRetake()) {
-        tableSerial = 0;
-        tableRanges.reset();
-    }
+    tableSerial = 0;
+    tableRanges.reset();
     return takeSpace(std::move(current));
 }
 
