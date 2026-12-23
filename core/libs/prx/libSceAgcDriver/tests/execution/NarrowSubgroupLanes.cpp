@@ -7,9 +7,11 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -65,6 +67,8 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::span<cons
     };
     request.useCache = false;
     const auto result = ShaderRecompiler::Recompile(request);
+    const char* singleLane = std::getenv("APS5_SINGLE_LANE");
+    const bool oneLane = waveSize == 64u && singleLane != nullptr && std::string_view(singleLane) == "all";
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
     for (std::uint32_t tid = 0; tid < threads; ++tid) {
@@ -75,7 +79,7 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::span<cons
             Require(actual == expected[slot], "narrow subgroup lanes wave" + std::to_string(waveSize) + " thread " + std::to_string(tid) + " (lane " + std::to_string(lane) + ") " + Names[slot] + " is " + Hex(actual) + ", expected " + Hex(expected[slot]));
         }
     }
-    std::printf("narrow subgroup lanes wave%u: %u threads in %u waves on %u-lane host subgroups passed\n", waveSize, threads, Waves, device.Target().subgroupSize);
+    std::printf("narrow subgroup lanes wave%u: %u threads in %u waves%s on %u-lane host subgroups passed\n", waveSize, threads, Waves, oneLane ? " at one lane per invocation" : "", device.Target().subgroupSize);
 }
 
 }

@@ -2,6 +2,7 @@
 #include "prx/libSceLibreSsl3/include/Pkcs7.hpp"
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
+#include "prx/libSceLibreSsl/include/SslInternal.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/FileStream.hpp"
@@ -1305,7 +1306,7 @@ bool ReadFile(const char* path, std::string& contents, LoadReport& report) {
 void AddCertificate(LibreSslX509Store* store, CertificateObject* certificate) {
     int added = 0;
     try {
-        added = X509_STORE_add_cert_nid_postfix(
+        added = LibreSslX509StoreAddCertificateStrict_nid_no_patch(
             store, reinterpret_cast<LibreSslX509*>(reinterpret_cast<LibreSsl3X509*>(certificate)));
     } catch (...) {
         FreeCertificate(certificate);
