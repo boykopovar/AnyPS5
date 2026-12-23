@@ -29,6 +29,8 @@
 #include "prx/libSceVideoOut/include/Buffer.hpp"
 #include "prx/libSceGnmDriver/include/CommandStream.hpp"
 #include "prx/libSceGnmDriverForNeoMode/include/InitSequences.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
+#include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libSceGnmDriverForNeoMode/include/EmbeddedShaders.hpp"
 #include "prx/libSceGnmDriverForNeoMode/include/InitSequences.hpp"
@@ -697,6 +699,10 @@ void APS5_VABI sceGnmFlushGarlic() {
 }
 
 int APS5_VABI sceGnmAddEqEvent(KernelEqueue eq, std::uint64_t id, void* udata) {
+    if (eq == 0 || !EqueuePin_nid_postfix(eq)) throw std::runtime_error(std::string(__func__) + ": invalid event queue");
+    const std::uint8_t kind = static_cast<std::uint8_t>(id);
+    if (kind == 0x08 || kind == 0x84) return SCE_KERNEL_ERROR_EPERM;
+    if ((kind >= 0x59 && kind <= 0x7f) || kind >= 0x8a) return SCE_KERNEL_ERROR_EINVAL;
     if (id < ComputePipes)
         return AgcDriverAddQueueRangeEqEvent_nid_postfix(eq, FirstComputeQueue + static_cast<std::uint32_t>(id) * QueuesPerPipe, QueuesPerPipe, static_cast<std::uintptr_t>(id), udata);
     if (id != GfxEndOfPipeEvent) NotImplemented_nid_no_patch("sceGnmAddEqEvent for an event other than the graphics end of pipe and the releases of the seven compute pipes");
