@@ -199,6 +199,24 @@ bool Run(AgcDriver::VulkanDevice& device) {
     Require(!LabelDemand::Owns(page, page + PageBytes), Text("a submit kept a demand page with no image write-back in flight"));
     LabelDemand::ReleaseAll();
 
+    Require(LabelDemand::Arm(context, resource.baseAddress + 16, 4), Text("the label page was not armed before a discarded batch"));
+    write(0x8A);
+    label();
+    recorder.Submit();
+    static_cast<void>(recorder.Commands());
+    Recorder::FailNextSubmitsForTest(1);
+    bool failed = false;
+    try {
+        recorder.Submit();
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    Require(failed, Text("the injected submit failure did not fail the submit"));
+    Require(LabelDemand::Owns(page, page + PageBytes), Text("a discarded batch released a demand page whose earlier image write-back was still in flight"));
+    read();
+    Require(holds(0x8A), Text("a demand read after a discarded batch returned before the earlier image write-back"));
+    LabelDemand::ReleaseAll();
+
     static std::function<void()> duringResolve;
     duringResolve = [&] {
         write(0x8B);

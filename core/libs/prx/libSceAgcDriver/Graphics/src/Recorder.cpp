@@ -6661,7 +6661,7 @@ void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
     if (batch->validationCount != 0) SubtractCount(validationCompletions, batch->validationCount);
     if (activeRecorder == this) {
         resetPendingLabels();
-        LabelDemand::ReleaseAll();
+        LabelDemand::ReleaseSubmitted(*this);
     }
     release(*batch);
     try {
