@@ -287,7 +287,7 @@ void CheckBasicConstraints() {
 
     LibreSslBasicConstraints ca{1, nullptr};
     Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, BasicConstraintsNid, &ca, 0, AppendFlag) == 1);
-    Require(ValueBytes(ExtensionAt(certificate, 1)) == Expected({0x30, 0x03, 0x01, 0x01, 0xff}));
+    Require(ValueBytes(ExtensionAt(certificate, 1)) == Expected({0x30, 0x03, 0x01, 0x01, 0x01}));
 
     const unsigned char pathBytes[] = {0x03};
     Asn1String path = StringValue(2, pathBytes, 1);
@@ -300,6 +300,13 @@ void CheckBasicConstraints() {
     LibreSslBasicConstraints pathOnly{-1, &zero};
     Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, BasicConstraintsNid, &pathOnly, 0, AppendFlag) == 1);
     Require(ValueBytes(ExtensionAt(certificate, 3)) == Expected({0x30, 0x03, 0x02, 0x01, 0x00}));
+
+    LibreSslBasicConstraints decodedTrue{0xff, nullptr};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, BasicConstraintsNid, &decodedTrue, 0, AppendFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 4)) == Expected({0x30, 0x03, 0x01, 0x01, 0xff}));
+    LibreSslBasicConstraints notCa{0, nullptr};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, BasicConstraintsNid, &notCa, 0, AppendFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 5)) == Expected({0x30, 0x00}));
 
     ClearErrors();
     Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, BasicConstraintsNid, nullptr, 0, AppendFlag) == 0);

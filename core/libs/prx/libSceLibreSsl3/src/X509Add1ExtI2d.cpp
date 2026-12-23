@@ -278,7 +278,7 @@ std::vector<unsigned char> BasicConstraintsValue(const LibreSslBasicConstraints*
     if (!constraints) throw std::invalid_argument("X509_add1_ext_i2d: null basic constraints value");
     std::vector<unsigned char> content;
     if (constraints->ca != -1 && constraints->ca != 0) {
-        const auto boolean = Element(BooleanTag, {static_cast<unsigned char>(0xff)});
+        const auto boolean = Element(BooleanTag, {static_cast<unsigned char>(constraints->ca)});
         content.insert(content.end(), boolean.begin(), boolean.end());
     }
     if (constraints->pathLength) {
