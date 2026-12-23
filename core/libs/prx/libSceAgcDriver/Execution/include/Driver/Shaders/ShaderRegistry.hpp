@@ -377,6 +377,7 @@ private:
     friend void PrepareSpeculatively(const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& source);
     friend void LoadPlanSpeculatively(const ShaderRecompiler::PreparedShaderInvocation& invocation);
 };
+void DropIdleComputePrebuilds();
 void AwaitLibraryPrebuilds();
 void CloseRegistrationPreparation();
 unsigned RegistrationPreparationThreads();
