@@ -265,3 +265,20 @@ python tools/benchmark_compare.py compare-presentmon series.json --sha256 MANIFE
 ```
 
 Add `--json` for a machine-readable report. Each run counts application presents in `[start_s, start_s + duration_s)`, including rows marked dropped. The report counts those rows separately and gives median and nearest-rank p99 for intervals with both presents inside the window. Check the attempt results and paired changes together. The hashes verify the manifest and CSV bytes. Build identity, host, save, input and scene are operator declarations. Use the native trace workflow above for the project's performance report requirements.
+
+## Frame-interval tails and A/A2/B visual triplet gate
+
+`tools/performance_compare.py` accepts optional flags for tail/hitch summaries and a local-tile visual regression gate alongside two `aps5-summary.jsonl` captures:
+
+```sh
+python3 tools/performance_compare.py base.jsonl cand.jsonl \
+  --frame-intervals-base base-frame-timing.log \
+  --frame-intervals-candidate cand-frame-timing.log \
+  --visual-triplet base-a.bmp base-a2.bmp cand-b.bmp \
+  --tile-size 16
+```
+
+- **Flags:** `--frame-intervals-base` and `--frame-intervals-candidate` (must be passed together), `--visual-triplet BASE_A BASE_A2 CANDIDATE_B`, `--tile-size` (default `16`), and `--json`.
+- **Interval inputs:** `[FrameTiming]` lines from `frame-timing.log` (reads `flip_interval_ms=<value>`, skipping lines without it such as frame 1), JSON arrays, JSON objects with `frame_intervals_ms`/`intervals_ms`/`frame_ms`/`interval_ms`/`ms` (including replay JSON with `frame_ms.each`), JSONL records (one or more lines with `frame_ms`/`interval_ms`/`ms`), or plain whitespace/comma-separated positive numbers.
+- **Image inputs:** 24-bit or 32-bit uncompressed BMP (as written by `APS5_DUMP_FRAMES` or frame replay `--frames`) or binary `P6` PPM. To capture three frames of the same moment, run the baseline build twice (`BASE_A`, `BASE_A2`) to measure run-to-run noise and the candidate build once (`CANDIDATE_B`) on the same scene, frame index, and resolution.
+- **Exit codes:** `0` when the report succeeds and the visual triplet gate passes (or is omitted), `1` when `--visual-triplet` reports **FAIL**, and `2` on invalid arguments or input errors.

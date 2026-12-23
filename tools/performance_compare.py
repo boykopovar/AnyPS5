@@ -262,34 +262,57 @@ def compare(baseline, candidate):
             "graphics_track": graphics, "notes": notes}
 
 
+FRAME_TIMING_INTERVAL = re.compile(r"\bflip_interval_ms=([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)")
+
+
 def load_frame_intervals(path):
     text = Path(path).read_text(encoding="utf-8-sig")
     stripped = text.strip()
     if not stripped:
         raise ValueError(f"{path}: frame interval file is empty")
     raw_values = []
-    if stripped[0] in "[{":
+    parsed_whole_json = False
+    if stripped[0] in "[{" and "[FrameTiming]" not in stripped:
         try:
             payload = json.loads(stripped, object_pairs_hook=unique_json_object)
-        except (ValueError, RecursionError) as error:
+        except RecursionError as error:
             raise ValueError(f"{path}: {error}") from error
-        if isinstance(payload, list):
-            raw_values = payload
-        elif isinstance(payload, dict):
-            for key in ("frame_intervals_ms", "intervals_ms", "frame_ms", "interval_ms", "ms"):
-                if key in payload:
-                    if not isinstance(payload[key], list):
-                        raise ValueError(f"{path}: {key} must be a JSON array")
-                    raw_values = payload[key]
-                    break
-            else:
-                raise ValueError(f"{path}: JSON object missing frame interval list")
+        except ValueError as error:
+            if stripped[0] == "[":
+                raise ValueError(f"{path}: {error}") from error
         else:
-            raise ValueError(f"{path}: expected JSON array or object")
-    else:
+            parsed_whole_json = True
+            if isinstance(payload, list):
+                raw_values = payload
+            elif isinstance(payload, dict):
+                for key in ("frame_intervals_ms", "intervals_ms", "frame_ms", "interval_ms", "ms"):
+                    if key in payload:
+                        field = payload[key]
+                        if isinstance(field, list):
+                            raw_values = field
+                        elif key == "frame_ms" and isinstance(field, dict) and isinstance(field.get("each"), list):
+                            raw_values = field["each"]
+                        elif key in ("frame_ms", "interval_ms", "ms") and not isinstance(field, bool) and isinstance(field, (int, float)):
+                            raw_values = [field]
+                        else:
+                            raise ValueError(f"{path}: {key} must be a JSON array")
+                        break
+                else:
+                    raise ValueError(f"{path}: JSON object missing frame interval list")
+            else:
+                raise ValueError(f"{path}: expected JSON array or object")
+    if not parsed_whole_json:
         for line_number, line in enumerate(stripped.splitlines(), 1):
             item = line.strip()
             if not item or item.startswith("#"):
+                continue
+            if "[FrameTiming]" in item:
+                match = FRAME_TIMING_INTERVAL.search(item)
+                if match:
+                    try:
+                        raw_values.append(float(match.group(1)))
+                    except ValueError as error:
+                        raise ValueError(f"{path}:{line_number}: invalid flip_interval_ms {match.group(1)!r}") from error
                 continue
             if item.startswith("{"):
                 try:
@@ -548,14 +571,17 @@ def evaluate_visual_triplet(baseline_a, baseline_a2, candidate_b, *, tile_size=1
             worst_tile_threshold = limit
     threshold_frame = max(aa2["mean_abs_diff"] * noise_multiplier, floor)
     passed = tile_passed and ab["mean_abs_diff"] <= threshold_frame
+    aa2_summary = {key: value for key, value in aa2.items() if key != "tile_means"}
+    ab_summary = {key: value for key, value in ab.items() if key != "tile_means"}
     return {
         "passed": passed,
         "tile_size": tile_size,
+        "worst_tile_diff": worst_tile_diff,
         "threshold_tile_diff": worst_tile_threshold,
         "threshold_frame_diff": threshold_frame,
         "failed_tile_xy": failed_tile_xy,
-        "baseline_noise": aa2,
-        "candidate_diff": ab,
+        "baseline_noise": aa2_summary,
+        "candidate_diff": ab_summary,
     }
 
 
@@ -604,10 +630,17 @@ def markdown(report):
     if "visual_triplet" in report:
         vt = report["visual_triplet"]
         status = "PASS" if vt["passed"] else "FAIL"
+        failed_xy = vt.get("failed_tile_xy")
+        tile_diff = vt.get("worst_tile_diff", vt["candidate_diff"]["max_tile_mean_abs_diff"])
+        if failed_xy is not None:
+            tile_clause = f"failed tile ({failed_xy[0]}, {failed_xy[1]}) diff `{tile_diff:.3f}` > `{vt['threshold_tile_diff']:.3f}`"
+        else:
+            tile_clause = f"max tile diff `{tile_diff:.3f}` <= `{vt['threshold_tile_diff']:.3f}`"
+        mean_diff = vt["candidate_diff"]["mean_abs_diff"]
+        mean_op = "<=" if mean_diff <= vt["threshold_frame_diff"] else ">"
         lines.extend(["", "## Visual triplet gate", "",
                       f"- Verdict: **{status}** (tile {vt['tile_size']}x{vt['tile_size']}, "
-                      f"max tile diff `{vt['candidate_diff']['max_tile_mean_abs_diff']:.3f}` <= `{vt['threshold_tile_diff']:.3f}`, "
-                      f"mean diff `{vt['candidate_diff']['mean_abs_diff']:.3f}` <= `{vt['threshold_frame_diff']:.3f}`)"])
+                      f"{tile_clause}, mean diff `{mean_diff:.3f}` {mean_op} `{vt['threshold_frame_diff']:.3f}`)"])
     return "\n".join(lines) + "\n"
 
 
@@ -656,8 +689,9 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
-    parser = argparse.ArgumentParser(description="Compare two aps5-summary.jsonl captures. "
-                                     "Reports numerical differences, not statistical significance or an automatic pass/fail verdict.")
+    parser = argparse.ArgumentParser(description="Compare two aps5-summary.jsonl captures with optional "
+                                     "frame-interval tail summaries and an A/A2/B visual triplet gate (exits 1 on visual FAIL). "
+                                     "Timing comparisons report numerical differences, not statistical significance.")
     parser.add_argument("baseline", type=Path, help="Baseline summary JSONL file")
     parser.add_argument("candidate", type=Path, help="Candidate summary JSONL file")
     parser.add_argument("--require-matching-context", action="store_true",
