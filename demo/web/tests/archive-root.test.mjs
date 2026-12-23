@@ -393,12 +393,12 @@ for (const [files, chosen] of [
   [{ "eboot.elf": header, "eboot.dec.elf": header }, null],
   [{ "game.self": plainSelf, "other.self": plainSelf }, null]
 ]) {
-  for (const root of ["title/", "prx/"]) {
+  for (const [root, refusal] of [["title/", /Found 2 executables next to sce_sys/], ["prx/", /This doesn't look like a PS5 app/]]) {
     const entries = [...Object.entries(files).map(([name, bytes]) => [root + name, false, bytes]), [root + "sce_sys/param.json", false, new TextEncoder().encode("{}")]];
     for (const selection of [await zipped(entries), entries.map(([name, , bytes]) => ({ path: name, file: new Blob([bytes]) }))]) {
       const archive = new Archive(selection);
       try {
-        if (chosen === null) await assert.rejects(archive.inspect(() => {}));
+        if (chosen === null) await assert.rejects(archive.inspect(() => {}), refusal);
         else {
           const summary = await archive.inspect(() => {});
           assert.equal(summary.name, chosen);
