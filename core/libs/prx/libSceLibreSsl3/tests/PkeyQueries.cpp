@@ -265,7 +265,7 @@ void CheckEcQueries() {
     LibreSsl3EvpPkey* cmacKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
     Require(cmacKey != nullptr, "CMAC pkey allocation");
     Require(EVP_PKEY_assign_nid_postfix(cmacKey, 894, &dummyCmac) == 1, "CMAC assign");
-    Require(EVP_PKEY_size_nid_postfix(cmacKey) == 16, "CMAC key size");
+    Require(EVP_PKEY_size_nid_postfix(cmacKey) == 32, "CMAC key size");
     cmacKey->key = nullptr;
     EVP_PKEY_free_nid_disambig1_nid_postfix(cmacKey);
 }

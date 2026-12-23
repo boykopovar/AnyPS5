@@ -58,7 +58,7 @@ int APS5_VABI EVP_PKEY_size_nid_postfix(const LibreSsl3EvpPkey* key) {
     const auto guestKey = CopyKey(key, __func__);
     if (!guestKey.method) {
         if (guestKey.type == 894)
-            return 16;
+            return 32;
         if (guestKey.type == 408 && guestKey.key) {
             LibreSsl3EcKey ec{};
             if (!CopyGuestInPreservingErrno(ec, static_cast<const LibreSsl3EcKey*>(guestKey.key)))
