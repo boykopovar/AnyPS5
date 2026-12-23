@@ -1,13 +1,16 @@
 #include "prx/libSceXml/include/Api.hpp"
 
 #include <cerrno>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -313,6 +316,91 @@ void TestPreservedWrapperRelease() {
     }
 }
 
+struct PausedAllocator {
+    XmlMemAllocator base;
+    void* userData;
+    std::vector<void*> blocks;
+    std::string log;
+    std::size_t allocations = 0;
+    std::size_t pauseAt = 0;
+    std::size_t failAt = 0;
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool paused = false;
+    bool release = false;
+};
+
+void* APS5_VABI PausedAllocate(XmlMemAllocator* self, std::size_t size, void* userData) {
+    auto* allocator = reinterpret_cast<PausedAllocator*>(self);
+    Require(userData == allocator->userData, "paused allocate receives this allocator's user data");
+    ++allocator->allocations;
+    allocator->log += "a" + std::to_string(size) + " ";
+    if (allocator->allocations == allocator->failAt) return nullptr;
+    if (allocator->allocations == allocator->pauseAt) {
+        std::unique_lock lock(allocator->mutex);
+        allocator->paused = true;
+        allocator->changed.notify_all();
+        allocator->changed.wait(lock, [allocator] { return allocator->release; });
+    }
+    void* block = std::malloc(size);
+    std::memset(block, 0xcd, size);
+    allocator->blocks.push_back(block);
+    return block;
+}
+
+void APS5_VABI PausedDeallocate(XmlMemAllocator* self, void* pointer, void* userData) {
+    auto* allocator = reinterpret_cast<PausedAllocator*>(self);
+    Require(userData == allocator->userData, "paused deallocate receives this allocator's user data");
+    std::size_t index = 0;
+    while (index < allocator->blocks.size() && allocator->blocks[index] != pointer) ++index;
+    Require(index < allocator->blocks.size(), "paused deallocate receives a live block");
+    allocator->log += "f" + std::to_string(index) + " ";
+    std::free(pointer);
+    allocator->blocks[index] = nullptr;
+}
+
+const XmlMemAllocatorVtable g_pausedVtable{TestDestroy, TestDestroy, PausedAllocate, PausedDeallocate};
+
+void TestConcurrentInitialize() {
+    PausedAllocator first{};
+    PausedAllocator second{};
+    first.base.vtable = &g_pausedVtable;
+    first.userData = reinterpret_cast<void*>(0x1234);
+    second.base.vtable = &g_pausedVtable;
+    second.userData = reinterpret_cast<void*>(0x5678);
+    first.pauseAt = 2;
+    const XmlInitParameter firstParameter{&first.base, first.userData, {0x10000, 0x7777}};
+    const XmlInitParameter secondParameter{&second.base, second.userData, {0x10000, 0x7777}};
+    XmlHandle one{nullptr};
+    XmlHandle two{nullptr};
+    int resultOne = -1;
+    std::thread worker([&] {
+        resultOne = Initialize(&one, &firstParameter);
+    });
+    {
+        std::unique_lock lock(first.mutex);
+        first.changed.wait(lock, [&first] { return first.paused; });
+    }
+    const int resultTwo = Initialize(&two, &secondParameter);
+    {
+        std::lock_guard lock(first.mutex);
+        first.release = true;
+    }
+    first.changed.notify_all();
+    worker.join();
+
+    Require(resultOne == 0 && one.impl != nullptr, "the parked initializer completes once its allocator returns");
+    Require(resultTwo == 0x00850003 && two.impl == nullptr, "a concurrent initialize reports the initializer that is already running");
+    Require(second.allocations == 0 && second.blocks.empty(), "the losing initializer never calls its allocator");
+    Require(first.log == "a32 a16 a200 ", "only the winning initializer allocates the wrapper and the engine block");
+    Require(_ZN3sce3Xml11Initializer9terminateEv(&two) == static_cast<int>(0x80850002) && second.log.empty(), "terminating the losing handle frees nothing");
+    Require(_ZN3sce3Xml11Initializer9terminateEv(&one) == 0, "the winning initializer terminates");
+    Require(first.log == "a32 a16 a200 f2 f1 f0 ", "the winning initializer frees its own blocks through its own allocator");
+    for (void* block : first.blocks) {
+        if (block != nullptr) std::free(block);
+    }
+}
+
 void TestReusedImplementationAddress() {
     NamedAllocator first{{&g_namedVtable}, 'A', reinterpret_cast<void*>(0x1234)};
     NamedAllocator second{{&g_namedVtable}, 'B', reinterpret_cast<void*>(0x5678)};
@@ -333,6 +421,247 @@ void TestReusedImplementationAddress() {
     Require(first.log.empty() && first.blocks[1] != nullptr, "the abandoned handle's wrapper is not freed through another allocator");
     Require(second.blocks.size() == 1 && second.blocks[0] == nullptr, "the initializer on the reused block left no live block");
     for (void* block : first.blocks) {
+        if (block != nullptr) std::free(block);
+    }
+}
+
+void TestRetainedFailedHandleDoesNotReleaseOtherClaim() {
+    PausedAllocator retained{};
+    retained.base.vtable = &g_pausedVtable;
+    retained.userData = reinterpret_cast<void*>(0x1234);
+    retained.failAt = 3;
+    PausedAllocator concurrent{};
+    concurrent.base.vtable = &g_pausedVtable;
+    concurrent.userData = reinterpret_cast<void*>(0x5678);
+    concurrent.pauseAt = 2;
+    PausedAllocator third{};
+    third.base.vtable = &g_pausedVtable;
+    third.userData = reinterpret_cast<void*>(0x9abc);
+    const XmlInitParameter retainedParameter{&retained.base, retained.userData, {0x10000, 0x7777}};
+    const XmlInitParameter concurrentParameter{&concurrent.base, concurrent.userData, {0x10000, 0x7777}};
+    const XmlInitParameter thirdParameter{&third.base, third.userData, {0x10000, 0x7777}};
+    XmlHandle a{nullptr};
+    XmlHandle b{nullptr};
+    XmlHandle c{nullptr};
+    Require(Initialize(&a, &retainedParameter) == static_cast<int>(0x80851000) && a.impl != nullptr, "a failed engine allocation keeps the handle set");
+    Require(retained.log == "a32 a16 a200 ", "the retained handle allocates the implementation, the wrapper and the engine block");
+
+    int resultB = -1;
+    std::thread worker([&] {
+        resultB = Initialize(&b, &concurrentParameter);
+    });
+    {
+        std::unique_lock lock(concurrent.mutex);
+        concurrent.changed.wait(lock, [&concurrent] { return concurrent.paused; });
+    }
+
+    Require(Terminate(&a, &retainedParameter) == 0, "the retained handle terminates while another initializer is parked");
+    Require(retained.log == "a32 a16 a200 f1 f0 ", "the retained handle frees only its own wrapper and implementation");
+
+    const int resultC = Initialize(&c, &thirdParameter);
+    if (resultC != 0x00850003 || c.impl != nullptr) {
+        std::fprintf(stderr, "C: result %#x set %d log '%s'\n", static_cast<unsigned>(resultC), c.impl != nullptr ? 1 : 0, third.log.c_str());
+        Require(false, "a third initializer stays excluded while the parked initializer owns the claim");
+    }
+    Require(third.allocations == 0 && third.blocks.empty(), "the excluded initializer never calls its allocator");
+
+    {
+        std::lock_guard lock(concurrent.mutex);
+        concurrent.release = true;
+    }
+    concurrent.changed.notify_all();
+    worker.join();
+
+    Require(resultB == 0 && b.impl != nullptr, "the parked initializer completes once its allocator returns");
+    Require(concurrent.log == "a32 a16 a200 ", "the parked initializer allocates the wrapper and the engine block");
+    Require(Terminate(&b, &concurrentParameter) == 0, "the parked initializer terminates");
+    Require(concurrent.log == "a32 a16 a200 f2 f1 f0 ", "the parked initializer frees its own blocks");
+    for (void* block : retained.blocks) {
+        if (block != nullptr) std::free(block);
+    }
+    for (void* block : concurrent.blocks) {
+        if (block != nullptr) std::free(block);
+    }
+}
+
+void TestTerminateEmptyHandleKeepsActiveClaim() {
+    PausedAllocator retiredOwner{};
+    retiredOwner.base.vtable = &g_pausedVtable;
+    retiredOwner.userData = reinterpret_cast<void*>(0x1234);
+    PausedAllocator parked{};
+    parked.base.vtable = &g_pausedVtable;
+    parked.userData = reinterpret_cast<void*>(0x5678);
+    parked.pauseAt = 2;
+    PausedAllocator excluded{};
+    excluded.base.vtable = &g_pausedVtable;
+    excluded.userData = reinterpret_cast<void*>(0x9abc);
+    const XmlInitParameter retiredOwnerParameter{&retiredOwner.base, retiredOwner.userData, {0x10000, 0x7777}};
+    const XmlInitParameter parkedParameter{&parked.base, parked.userData, {0x10000, 0x7777}};
+    const XmlInitParameter excludedParameter{&excluded.base, excluded.userData, {0x10000, 0x7777}};
+    XmlHandle retired{nullptr};
+    XmlHandle empty{nullptr};
+    XmlHandle parkedHandle{nullptr};
+    XmlHandle excludedHandle{nullptr};
+
+    Require(Initialize(&retired, &retiredOwnerParameter) == 0 && retired.impl != nullptr, "the handle retired before the parked initializer initializes");
+    Require(Terminate(&retired, &retiredOwnerParameter) == 0 && retired.impl == nullptr, "the handle retired before the parked initializer terminates");
+    retiredOwner.log.clear();
+
+    int resultParked = -1;
+    std::thread worker([&] {
+        resultParked = Initialize(&parkedHandle, &parkedParameter);
+    });
+    {
+        std::unique_lock lock(parked.mutex);
+        parked.changed.wait(lock, [&parked] { return parked.paused; });
+    }
+
+    Require(Terminate(&empty, nullptr) == static_cast<int>(0x80850002) && empty.impl == nullptr, "terminating a zero-initialized handle reports the uninitialized status");
+    Require(Terminate(&retired, nullptr) == static_cast<int>(0x80850002) && retired.impl == nullptr, "terminating a handle retired by an earlier terminate reports the uninitialized status");
+    Require(retiredOwner.log.empty(), "terminating an empty handle calls no allocator");
+
+    const int resultExcluded = Initialize(&excludedHandle, &excludedParameter);
+    if (resultExcluded != 0x00850003 || excludedHandle.impl != nullptr) {
+        std::fprintf(stderr, "excluded: result %#x set %d log '%s'\n", static_cast<unsigned>(resultExcluded), excludedHandle.impl != nullptr ? 1 : 0, excluded.log.c_str());
+        Require(false, "an empty handle terminated while another initializer is parked keeps that initializer's claim");
+    }
+    Require(excluded.allocations == 0 && excluded.blocks.empty(), "the excluded initializer never calls its allocator");
+
+    {
+        std::lock_guard lock(parked.mutex);
+        parked.release = true;
+    }
+    parked.changed.notify_all();
+    worker.join();
+
+    Require(resultParked == 0 && parkedHandle.impl != nullptr, "the parked initializer completes after the empty handles are terminated");
+    Require(parked.log == "a32 a16 a200 ", "the parked initializer allocates the wrapper and the engine block");
+    Require(Terminate(&parkedHandle, &parkedParameter) == 0, "the parked initializer terminates");
+    Require(parked.log == "a32 a16 a200 f2 f1 f0 ", "the parked initializer frees only its own blocks");
+    for (void* block : parked.blocks) {
+        if (block != nullptr) std::free(block);
+    }
+    for (void* block : retiredOwner.blocks) {
+        if (block != nullptr) std::free(block);
+    }
+}
+
+struct FaultingAllocator {
+    XmlMemAllocator base;
+    void* userData;
+    std::vector<void*> blocks;
+    std::string log;
+    std::size_t allocations = 0;
+    std::size_t deallocations = 0;
+    std::size_t throwAllocateAt = 0;
+    std::size_t throwDeallocateAt = 0;
+};
+
+void* APS5_VABI FaultingAllocate(XmlMemAllocator* self, std::size_t size, void* userData) {
+    auto* allocator = reinterpret_cast<FaultingAllocator*>(self);
+    Require(userData == allocator->userData, "faulting allocate receives the allocator's user data");
+    ++allocator->allocations;
+    allocator->log += "a" + std::to_string(size) + " ";
+    if (allocator->allocations == allocator->throwAllocateAt) throw std::runtime_error("guest allocator fault");
+    void* block = std::malloc(size);
+    std::memset(block, 0xcd, size);
+    allocator->blocks.push_back(block);
+    return block;
+}
+
+void APS5_VABI FaultingDeallocate(XmlMemAllocator* self, void* pointer, void* userData) {
+    auto* allocator = reinterpret_cast<FaultingAllocator*>(self);
+    Require(userData == allocator->userData, "faulting deallocate receives the allocator's user data");
+    ++allocator->deallocations;
+    std::size_t index = 0;
+    while (index < allocator->blocks.size() && allocator->blocks[index] != pointer) ++index;
+    Require(index < allocator->blocks.size(), "faulting deallocate receives a live block");
+    allocator->log += "f" + std::to_string(index) + " ";
+    if (allocator->deallocations == allocator->throwDeallocateAt) throw std::runtime_error("guest deallocator fault");
+    std::free(pointer);
+    allocator->blocks[index] = nullptr;
+}
+
+const XmlMemAllocatorVtable g_faultingVtable{TestDestroy, TestDestroy, FaultingAllocate, FaultingDeallocate};
+
+void TestInitializerAllocatorFault() {
+    FaultingAllocator faulting{};
+    faulting.base.vtable = &g_faultingVtable;
+    faulting.userData = reinterpret_cast<void*>(0x1234);
+    faulting.throwAllocateAt = 1;
+    const XmlInitParameter faultingParameter{&faulting.base, faulting.userData, {0x10000, 0x7777}};
+    XmlHandle failed{nullptr};
+    bool threwAllocate = false;
+    try {
+        Initialize(&failed, &faultingParameter);
+    } catch (const std::runtime_error&) {
+        threwAllocate = true;
+    }
+    Require(threwAllocate, "an allocator fault propagates out of initialize");
+    Require(faulting.allocations == 1 && faulting.blocks.empty() && failed.impl == nullptr, "the faulting initialize leaves the handle clear");
+
+    TestAllocator allocator{};
+    allocator.base.vtable = &g_testVtable;
+    void* const userData = reinterpret_cast<void*>(0x5678);
+    allocator.expectedUserData = userData;
+    const XmlInitParameter parameter{&allocator.base, userData, {0x10000, 0x7777}};
+    XmlHandle recovered{nullptr};
+    Require(Initialize(&recovered, &parameter) == 0 && recovered.impl != nullptr, "an initialize after an allocator fault succeeds");
+    Require(allocator.log == "a32 a16 a200 ", "the initialize after an allocator fault allocates the wrapper and the engine block");
+    Require(Terminate(&recovered, &parameter) == 0, "the initializer after an allocator fault terminates");
+    Require(allocator.log == "a32 a16 a200 f2 f1 f0 ", "the initializer after an allocator fault frees its own blocks");
+    for (void* block : allocator.blocks) {
+        if (block != nullptr) std::free(block);
+    }
+
+    FaultingAllocator terminating{};
+    terminating.base.vtable = &g_faultingVtable;
+    terminating.userData = reinterpret_cast<void*>(0x9abc);
+    terminating.throwDeallocateAt = 1;
+    const XmlInitParameter terminatingParameter{&terminating.base, terminating.userData, {0x10000, 0x7777}};
+    XmlHandle stuck{nullptr};
+    Require(Initialize(&stuck, &terminatingParameter) == 0 && stuck.impl != nullptr, "the faulting deallocator initializes");
+    bool threwDeallocate = false;
+    try {
+        Terminate(&stuck, &terminatingParameter);
+    } catch (const std::runtime_error&) {
+        threwDeallocate = true;
+    }
+    Require(threwDeallocate, "a deallocator fault propagates out of terminate");
+    Require(stuck.impl == nullptr, "a throwing terminate retires the initializer handle");
+    Require(terminating.log == "a32 a16 a200 f2 ", "the throwing terminate attempts to release only the engine block it reached");
+
+    TestAllocator afterAllocator{};
+    afterAllocator.base.vtable = &g_testVtable;
+    void* const afterUserData = reinterpret_cast<void*>(0xdef0);
+    afterAllocator.expectedUserData = afterUserData;
+    const XmlInitParameter afterParameter{&afterAllocator.base, afterUserData, {0x10000, 0x7777}};
+    XmlHandle afterTerminateFault{nullptr};
+    Require(Initialize(&afterTerminateFault, &afterParameter) == 0 && afterTerminateFault.impl != nullptr, "an initialize after a deallocator fault succeeds");
+    Require(afterAllocator.log == "a32 a16 a200 ", "the initialize after a deallocator fault allocates the wrapper and the engine block");
+    Require(Terminate(&stuck, &terminatingParameter) == static_cast<int>(0x80850002), "a retired handle does not terminate after another initializer starts");
+    Require(terminating.log == "a32 a16 a200 f2 ", "a retired handle releases nothing of the initializer that follows");
+    _ZN3sce3Xml11InitializerD1Ev(&stuck);
+    Require(terminating.log == "a32 a16 a200 f2 ", "the destructor of a retired handle releases nothing of the initializer that follows");
+    Require(Terminate(&afterTerminateFault, &afterParameter) == 0, "the initializer after a deallocator fault terminates");
+    Require(afterAllocator.log == "a32 a16 a200 f2 f1 f0 ", "the initializer after a deallocator fault frees its own blocks");
+    for (void* block : afterAllocator.blocks) {
+        if (block != nullptr) std::free(block);
+    }
+    TestAllocator finalAllocator{};
+    finalAllocator.base.vtable = &g_testVtable;
+    void* const finalUserData = reinterpret_cast<void*>(0x1357);
+    finalAllocator.expectedUserData = finalUserData;
+    const XmlInitParameter finalParameter{&finalAllocator.base, finalUserData, {0x10000, 0x7777}};
+    XmlHandle afterRetiredHandle{nullptr};
+    Require(Initialize(&afterRetiredHandle, &finalParameter) == 0 && afterRetiredHandle.impl != nullptr, "an initialize after a retired handle succeeds");
+    Require(finalAllocator.log == "a32 a16 a200 ", "the initialize after a retired handle allocates the wrapper and the engine block");
+    Require(Terminate(&afterRetiredHandle, &finalParameter) == 0, "the initializer after a retired handle terminates");
+    Require(finalAllocator.log == "a32 a16 a200 f2 f1 f0 ", "the initializer after a retired handle frees its own blocks");
+    for (void* block : finalAllocator.blocks) {
+        if (block != nullptr) std::free(block);
+    }
+    for (void* block : terminating.blocks) {
         if (block != nullptr) std::free(block);
     }
 }
@@ -569,18 +898,112 @@ void TestSaxSplitUtf8Bom() {
     }
 }
 
+struct CrossFreeAllocator {
+    XmlMemAllocator base;
+    void* userData;
+    std::vector<void*> blocks;
+    std::vector<void*> foreign;
+    std::string log;
+    std::size_t allocations = 0;
+    std::size_t deallocations = 0;
+    std::size_t failAllocateAt = 0;
+    void* throwOnPointer = nullptr;
+};
+
+void* APS5_VABI CrossFreeAllocate(XmlMemAllocator* self, std::size_t size, void* userData) {
+    auto* allocator = reinterpret_cast<CrossFreeAllocator*>(self);
+    Require(userData == allocator->userData, "cross-free allocate receives the allocator's user data");
+    ++allocator->allocations;
+    allocator->log += "a" + std::to_string(size) + " ";
+    if (allocator->allocations == allocator->failAllocateAt) return nullptr;
+    void* block = std::malloc(size);
+    std::memset(block, 0xcd, size);
+    allocator->blocks.push_back(block);
+    return block;
 }
 
-int main() {
-    TestReusedImplementationAddress();
-    TestPreservedWrapperRelease();
-    TestWrapperOwnership();
-    TestMemAllocatorBase();
-    TestInitializerNullValidation();
-    TestSimpleDataConstructors();
-    TestTwoAllocators();
-    TestInitializer();
-    TestSaxSplitUtf8Bom();
+void APS5_VABI CrossFreeDeallocate(XmlMemAllocator* self, void* pointer, void* userData) {
+    auto* allocator = reinterpret_cast<CrossFreeAllocator*>(self);
+    Require(userData == allocator->userData, "cross-free deallocate receives the allocator's user data");
+    ++allocator->deallocations;
+    std::size_t index = 0;
+    while (index < allocator->blocks.size() && allocator->blocks[index] != pointer) ++index;
+    if (index == allocator->blocks.size()) {
+        allocator->log += "x ";
+        allocator->foreign.push_back(pointer);
+        return;
+    }
+    allocator->log += "f" + std::to_string(index) + " ";
+    if (pointer == allocator->throwOnPointer) throw std::runtime_error("cross-free deallocator fault");
+    std::free(pointer);
+    allocator->blocks[index] = nullptr;
+}
+
+const XmlMemAllocatorVtable g_crossFreeVtable{TestDestroy, TestDestroy, CrossFreeAllocate, CrossFreeDeallocate};
+
+void TestThrowingWrapperDeallocationLeavesNoStaleWrapper() {
+    CrossFreeAllocator retiring{};
+    retiring.base.vtable = &g_crossFreeVtable;
+    retiring.userData = reinterpret_cast<void*>(0x1234);
+    const XmlInitParameter retiringParameter{&retiring.base, retiring.userData, {0x10000, 0x7777}};
+    XmlHandle retired{nullptr};
+    Require(Initialize(&retired, &retiringParameter) == 0 && retired.impl != nullptr, "the wrapper-fault initializer starts");
+    Require(retiring.blocks.size() >= 2 && retiring.log.starts_with("a32 a16 "), "the wrapper-fault initializer allocates the implementation and the wrapper");
+    void* const retiredWrapper = retiring.blocks[1];
+    retiring.throwOnPointer = retiredWrapper;
+
+    bool threwWrapperDeallocation = false;
+    try {
+        Terminate(&retired, &retiringParameter);
+    } catch (const std::runtime_error&) {
+        threwWrapperDeallocation = true;
+    }
+    Require(threwWrapperDeallocation, "a wrapper deallocator fault propagates out of terminate");
+    Require(retired.impl == nullptr, "the wrapper deallocator fault retires the initializer handle");
+    Require(retiring.blocks[1] == retiredWrapper, "the throwing deallocation leaves the wrapper block unfreed");
+
+    CrossFreeAllocator failing{};
+    failing.base.vtable = &g_crossFreeVtable;
+    failing.userData = reinterpret_cast<void*>(0x5678);
+    failing.failAllocateAt = 2;
+    const XmlInitParameter failingParameter{&failing.base, failing.userData, {0x10000, 0x7777}};
+    XmlHandle failed{nullptr};
+    Require(Initialize(&failed, &failingParameter) == static_cast<int>(0x80850001), "an initialize whose wrapper allocation fails reports no memory");
+    Require(failed.impl == nullptr, "the failed wrapper allocation retires the new handle");
+    if (!failing.foreign.empty() || failing.log != "a32 a16 f0 ") {
+        std::fprintf(stderr, "cross-free: foreign %zu log '%s'\n", failing.foreign.size(), failing.log.c_str());
+        Require(false, "the failed wrapper allocation never frees the retired initializer's wrapper through the new allocator");
+    }
+    Require(retiring.blocks[1] == retiredWrapper, "the unfreed wrapper stays owned by the retired initializer's allocator");
+    for (void* block : retiring.blocks) {
+        if (block != nullptr) std::free(block);
+    }
+    for (void* block : failing.blocks) {
+        if (block != nullptr) std::free(block);
+    }
+}
+
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "wrapper") == 0) {
+        TestWrapperOwnership();
+    } else if (argc > 1 && std::strcmp(argv[1], "preserved") == 0) {
+        TestPreservedWrapperRelease();
+    } else {
+        TestReusedImplementationAddress();
+        TestRetainedFailedHandleDoesNotReleaseOtherClaim();
+        TestMemAllocatorBase();
+        TestInitializerNullValidation();
+        TestSimpleDataConstructors();
+        TestTwoAllocators();
+        TestConcurrentInitialize();
+        TestTerminateEmptyHandleKeepsActiveClaim();
+        TestInitializerAllocatorFault();
+        TestInitializer();
+        TestSaxSplitUtf8Bom();
+        TestThrowingWrapperDeallocationLeavesNoStaleWrapper();
+    }
     std::puts("guest_xml_initializer: all checks passed");
     return 0;
 }
