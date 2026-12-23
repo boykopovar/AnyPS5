@@ -565,7 +565,7 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
                 Require(!vertexArray || (outer[0] & 0xffffu) == spv::OpTypeArray, "per-vertex interface lacks a control-point or mesh-output dimension");
                 Require(!decoration.perPrimitive || ((mesh && output) || (fragment && input)), "per-primitive user interface is unsupported for this stage");
                 Require(!decoration.perPrimitive || !decoration.patch, "a per-primitive interface cannot be a patch");
-                Require(!decoration.perPrimitive || std::ranges::find(primitiveLocations, *decoration.location) != primitiveLocations.end(), "per-primitive user interface at a location the barycentric emulation does not reserve");
+                Require(!decoration.perPrimitive || std::ranges::find(primitiveLocations, *decoration.location) != primitiveLocations.end(), "per-primitive user interface at a location neither the barycentric emulation nor the mesh Layer reserves");
                 Require(!decoration.builtin, "shader input cannot have both location and built-in decorations");
                 auto& locations = variable.storage == spv::StorageClassInput ? module.inputs : module.outputs;
                 module.AddLocations(locations, *decoration.location, typeId, decoration.patch, decoration.perPrimitive);
@@ -673,7 +673,7 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
     Require(push == (!shader.pushConstants.empty() || shader.readsDepthRemapPush || mesh || (control && !rectListControl && !barycentricPatches) || (geometry && state.tessellationCapture)), "recompiler push constant metadata disagrees with SPIR-V");
     for (const auto id : module.interface) Require(module.variables.contains(id), "entry point interface contains an unknown variable");
     if (mesh) Require(module.primitiveIndices == state.stages.mesh->outputPrimitiveSize, "mesh shader does not export primitive indices");
-    if (fragment) Require(module.primitiveInputs == 0 || !primitiveLocations.empty(), "per-primitive pixel inputs need the barycentric emulation layout");
+    if (fragment) Require(module.primitiveInputs == 0 || !primitiveLocations.empty(), "per-primitive pixel inputs need the barycentric emulation layout or the mesh Layer location");
     if (fragment) Require(!module.meshCapability || module.primitiveInputs != 0, "a pixel shader declares mesh shading without a per-primitive input");
     if (mesh || ((stage == Stage::Vertex || evaluation || geometry) && !state.rasterizerDiscard)) Require(module.position, "vertex shader does not export position");
     return module;
@@ -726,6 +726,10 @@ std::set<std::uint32_t> ValidateShaders(std::span<const CompiledShader> shaders,
             static_cast<void>(guest);
             for (std::uint32_t corner = 0; corner < 3u; ++corner) primitiveLocations.push_back(relocated + corner);
         }
+    }
+    if (mesh && !shaders.empty() && shaders.back().program != nullptr && shaders.back().program->meshLayerLocation != ShaderRecompiler::BarycentricEmulationLayout::NoLocation) {
+        Require(shaders.front().program != nullptr && shaders.front().program->meshLayerLocation == shaders.back().program->meshLayerLocation, "the mesh program does not pass Layer at its pixel shader's location");
+        primitiveLocations.push_back(shaders.back().program->meshLayerLocation);
     }
     Module previous;
     for (std::size_t i = 0; i < shaders.size(); ++i) {

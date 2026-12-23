@@ -207,6 +207,8 @@ struct SpirvEmitterState {
     std::uint32_t meshClipLinear = 0;
     std::uint32_t meshFlatPositions = 0;
     std::uint32_t pixelFlatPositions = 0;
+    std::uint32_t meshLayerLocation = 0xffffffffu;
+    std::uint32_t meshLayerVariable = 0;
     std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> solvedBarycentrics;
     bool waveLdsMemoryBarriers = false;
     bool deviceScopeLdsMemoryBarriers = false;

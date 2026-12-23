@@ -9,6 +9,7 @@
 #include "SpirvBackend/SpirvMemory/SpirvInputOutput.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -298,6 +299,31 @@ void DefineInputs(SpirvEmitterState& state) {
             state.module.AddAnnotation(spv::OpDecorate, state.barycentricReciprocalWVariable, spv::DecorationLocation, emulation.reciprocalWLocation);
         }
     }
+    const bool meshLayer = pixelStage && state.meshBarycentricPixel && std::any_of(state.inputs.begin(), state.inputs.end(), [](const SpirvInputBinding& input) { return input.kind == StageInputKind::Layer; });
+    if (meshLayer) {
+        std::array<bool, 32> used {};
+        const auto mark = [&](std::uint32_t location, std::uint32_t count) {
+            if (location == BarycentricEmulationLayout::NoLocation) return;
+            for (std::uint32_t slot = location; slot < location + count && slot < used.size(); ++slot) used[slot] = true;
+        };
+        for (const auto& input : state.inputs) {
+            if (input.kind != StageInputKind::Parameter) continue;
+            const auto location = PixelParameterLocation(state, input.location);
+            if (input.perVertex && emulated) {
+                const auto relocated = std::find_if(emulation.perVertexLocations.begin(), emulation.perVertexLocations.end(), [&](const auto& entry) { return entry.first == location; });
+                if (relocated != emulation.perVertexLocations.end()) mark(relocated->second, 3u);
+            } else {
+                mark(location, 1u);
+            }
+        }
+        mark(emulation.smoothLocation, 1u);
+        mark(emulation.linearLocation, 1u);
+        mark(emulation.positionsLocation, 3u);
+        mark(emulation.reciprocalWLocation, 1u);
+        const auto free = std::find(used.begin(), used.end(), false);
+        if (free == used.end()) throw std::runtime_error("SPIR-V module emission failed: a pixel shader behind a mesh shader reads Layer, and its inputs leave no location to pass it in");
+        state.meshLayerLocation = static_cast<std::uint32_t>(free - used.begin());
+    }
     for (auto& input : state.inputs) {
         if (pixelStage && input.kind == StageInputKind::Parameter) {
             const auto location = PixelParameterLocation(state, input.location);
@@ -392,6 +418,12 @@ void DefineInputs(SpirvEmitterState& state) {
                 state.module.AddAnnotation(spv::OpDecorate, input.variableId, spv::DecorationNoPerspective);
             }
             state.module.AddAnnotation(spv::OpDecorate, input.variableId, spv::DecorationLocation, linear ? emulation.linearLocation : emulation.smoothLocation);
+        } else if (meshLayer && input.kind == StageInputKind::Layer) {
+            state.meshLayerVariable = input.variableId;
+            state.module.AddAnnotation(spv::OpDecorate, input.variableId, spv::DecorationLocation, state.meshLayerLocation);
+            state.module.AddAnnotation(spv::OpDecorate, input.variableId, spv::DecorationPerPrimitiveEXT);
+            state.module.EmitCapability(spv::CapabilityMeshShadingEXT);
+            state.module.EmitExtension("SPV_EXT_mesh_shader");
         } else if (const auto builtin = BuiltInForInput(input.kind); builtin != NoBuiltIn) {
             state.module.AddAnnotation(spv::OpDecorate, input.variableId, spv::DecorationBuiltIn, builtin);
         }
