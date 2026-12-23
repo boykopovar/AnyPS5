@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
+#include <limits>
 #include <span>
 #include <string>
 #include <vector>
@@ -67,11 +68,45 @@ alignas(256) constexpr std::array<std::uint32_t, 44> DataShareWave64{
     0x80000d04u, 0xe0701010u, 0x80000804u, 0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 40> ReversedWave32{
+    0x34060283u, 0x4a060103u, 0xbe943dc1u, 0xd7650008u, 0x000100c1u, 0x4a0a10ffu, 0x00000064u, 0x7e0c02ffu,
+    0x80000000u, 0x34140afau, 0xff016f08u, 0x30160cfau, 0xff016f08u, 0x4e180afau, 0xff016f08u, 0xbefe0314u,
+    0x93198311u, 0x81191019u, 0x931aff19u, 0x00000800u, 0x341a0290u, 0x381a010du, 0x8f199819u, 0x381a1a19u,
+    0x361c069fu, 0x4c1c1d08u, 0x4a1c070eu, 0x16081c94u, 0x4a08081au, 0xe0701000u, 0x80000a04u, 0xe0701004u,
+    0x80000b04u, 0xe0701008u, 0x80000c04u, 0xe070100cu, 0x80000d04u, 0xe0701010u, 0x80000804u, 0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 42> ReversedWave64{
+    0x34060283u, 0x4a060103u, 0xbe9425c1u, 0xd7650008u, 0x000100c1u, 0xd7660008u, 0x000210c1u, 0x4a0a10ffu,
+    0x00000064u, 0x7e0c02ffu, 0x80000000u, 0x34140afau, 0xff016f08u, 0x30160cfau, 0xff016f08u, 0x4e180afau,
+    0xff016f08u, 0xbefe0414u, 0x93198311u, 0x81191019u, 0x931aff19u, 0x00000800u, 0x341a0290u, 0x381a010du,
+    0x8f199819u, 0x381a1a19u, 0x361c06bfu, 0x4c1c1d08u, 0x4a1c070eu, 0x16081c94u, 0x4a08081au, 0xe0701000u,
+    0x80000a04u, 0xe0701004u, 0x80000b04u, 0xe0701008u, 0x80000c04u, 0xe070100cu, 0x80000d04u, 0xe0701010u,
+    0x80000804u, 0xbf810000u,
+};
+
 using Names = std::array<const char*, Results>;
 constexpr Names ReductionNames{"minimum over the wave", "v_readlane_b32 of the last lane", "v_permlanex16_b32", "group and thread id", "lane"};
 constexpr Names DataShareNames{"ds_swizzle_b32", "ds_bpermute_b32", "ds_permute_b32", "group and thread id", "lane"};
+constexpr Names ReversedNames{"v_lshlrev_b32 with DPP", "v_ashrrev_i32 with DPP", "v_subrev_nc_u32 with DPP", "group and thread id", "lane"};
 
-enum class Program { Reduction, DataShare };
+enum class Program { Reduction, DataShare, Reversed };
+
+struct ProgramInfo {
+    const char* label;
+    const Names& names;
+    std::span<const std::uint32_t> wave32;
+    std::span<const std::uint32_t> wave64;
+};
+
+const ProgramInfo& Info(Program program) {
+    static const std::array<ProgramInfo, 3> programs{{
+        {"reduction", ReductionNames, ReductionWave32, ReductionWave64},
+        {"data share", DataShareNames, DataShareWave32, DataShareWave64},
+        {"reversed operands", ReversedNames, ReversedWave32, ReversedWave64},
+    }};
+    return programs.at(static_cast<std::size_t>(program));
+}
 
 struct Case {
     Program program;
@@ -83,7 +118,7 @@ constexpr std::array<std::array<std::uint32_t, 2>, 7> Shapes{{{32, 1}, {32, 2}, 
 
 std::vector<Case> Cases() {
     std::vector<Case> cases;
-    for (const auto program : {Program::Reduction, Program::DataShare}) {
+    for (const auto program : {Program::Reduction, Program::DataShare, Program::Reversed}) {
         for (const auto& [waveSize, rows] : Shapes) cases.push_back({program, waveSize, rows});
     }
     return cases;
@@ -95,12 +130,16 @@ std::array<std::uint32_t, Results> Expected(const Case& test, std::uint32_t grou
     const auto last = std::min(threads, thread - lane + test.waveSize) - 1u;
     const auto id = (group << 24u) | ((thread / RowThreads) << 16u) | (thread % RowThreads);
     if (test.program == Program::DataShare) return {100u + (lane ^ 31u), 100u + (lane ^ 16u), 100u + (lane ^ 8u), id, lane};
+    if (test.program == Program::Reversed) {
+        const auto other = lane ^ 15u;
+        return {(100u + other) << (lane & 31u), static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::min() >> (lane & 31u)), 100u + other - lane, id, lane};
+    }
     return {std::bit_cast<std::uint32_t>(100.0f - static_cast<float>(last)), test.waveSize - 1u, (lane & ~15u) ^ 16u, id, lane};
 }
 
 std::span<const std::uint32_t> Code(const Case& test) {
-    if (test.program == Program::DataShare) return test.waveSize == 32u ? std::span<const std::uint32_t>{DataShareWave32} : std::span<const std::uint32_t>{DataShareWave64};
-    return test.waveSize == 32u ? std::span<const std::uint32_t>{ReductionWave32} : std::span<const std::uint32_t>{ReductionWave64};
+    const auto& info = Info(test.program);
+    return test.waveSize == 32u ? info.wave32 : info.wave64;
 }
 
 ShaderRecompiler::RecompileResult Translate(const Case& test, const ShaderRecompiler::SpirvTarget& target) {
@@ -122,7 +161,7 @@ ShaderRecompiler::RecompileResult Translate(const Case& test, const ShaderRecomp
 }
 
 std::string Label(const Case& test, std::uint32_t hostLanes) {
-    return std::string(test.program == Program::DataShare ? "data share" : "reduction") + " in wave" + std::to_string(test.waveSize) + " with " + std::to_string(test.rows * RowThreads) + " threads on " + std::to_string(hostLanes) + " host lanes";
+    return std::string(Info(test.program).label) + " in wave" + std::to_string(test.waveSize) + " with " + std::to_string(test.rows * RowThreads) + " threads on " + std::to_string(hostLanes) + " host lanes";
 }
 
 void CheckGroupSize(const Case& test, std::uint32_t hostLanes) {
@@ -151,7 +190,7 @@ void Run(AgcDriver::VulkanDevice& device, const Case& test, const ShaderRecompil
     Output.fill(0u);
     device.Dispatch(Translate(test, target), Groups[0], Groups[1], Groups[2], {}, reinterpret_cast<std::uintptr_t>(Code(test).data()));
     device.WaitIdle();
-    const auto& names = test.program == Program::DataShare ? DataShareNames : ReductionNames;
+    const auto& names = Info(test.program).names;
     for (std::uint32_t group = 0; group < Groups[0] * Groups[1]; ++group) {
         for (std::uint32_t thread = 0; thread < test.rows * RowThreads; ++thread) {
             const auto expected = Expected(test, group, thread);

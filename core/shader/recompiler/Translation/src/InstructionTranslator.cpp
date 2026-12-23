@@ -234,7 +234,7 @@ bool readsOtherLanes(const RdnaInstruction& instruction) {
         case RdnaOpcode::DsSwizzleB32:
         case RdnaOpcode::DsBpermuteB32:
         case RdnaOpcode::DsPermuteB32: return true;
-        default: return instruction.source0.dpp || instruction.source0.dpp8;
+        default: return instruction.source0.dpp || instruction.source1.dpp;
     }
 }
 
