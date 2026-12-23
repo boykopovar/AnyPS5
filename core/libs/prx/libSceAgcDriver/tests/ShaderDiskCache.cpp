@@ -3774,7 +3774,8 @@ void verifyEntryRefresh() {
 
     auto changed = variant;
     changed.artifact.descriptorFaults += 1u;
-    const auto payloadOffset = entryFixedOffset(key.size()) + oldFixed.size();
+    const auto fixedEnd = entryFixedOffset(key.size()) + oldFixed.size();
+    const auto payloadOffset = (fixedEnd + 7u) / 8u * 8u;
     const auto changedPayload = EncodeEntry(key, changed).size() - payloadOffset;
     require(WriteFileAtomically(path, older), "cannot write the stale entry for changed metadata");
     before = Totals();
@@ -3802,7 +3803,7 @@ void verifyEntryRefresh() {
     require(Refresh(key, variant) == nullptr && readEntry(path) == otherFile, "a refresh patched an entry whose final SPIR-V is not the reused one");
 
     auto damaged = older;
-    damaged[payloadOffset - 2u] ^= std::byte{0x10};
+    damaged[fixedEnd - 2u] ^= std::byte{0x10};
     require(WriteFileAtomically(path, damaged), "cannot write the entry with damaged words");
     require(Refresh(key, variant) == nullptr && readEntry(path) == damaged, "a refresh patched an entry whose final SPIR-V was damaged on disk");
 
@@ -3836,7 +3837,7 @@ void verifyEntryRefresh() {
     std::copy(older.begin() + static_cast<std::ptrdiff_t>(payloadOffset), older.end(), newHeaderOldPayload.begin() + static_cast<std::ptrdiff_t>(payloadOffset));
     require(DecodeEntry(newHeaderOldPayload, key, stale) == LoadStatus::Stale && stale.artifact.spirv == variant.artifact.spirv, "an entry whose header does not match its metadata is not offered as stale with its words");
     auto newHeaderBrokenWords = newHeaderOldPayload;
-    newHeaderBrokenWords[payloadOffset - 2u] ^= std::byte{0x10};
+    newHeaderBrokenWords[fixedEnd - 2u] ^= std::byte{0x10};
     require(DecodeEntry(newHeaderBrokenWords, key, stale) == LoadStatus::Rejected, "an entry whose metadata and words both disagree with its header is offered for reuse");
     for (std::size_t split = 4; split < HeaderBytes; split += 4) {
         auto torn = older;
