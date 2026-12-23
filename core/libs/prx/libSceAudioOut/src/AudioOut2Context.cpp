@@ -436,8 +436,12 @@ int APS5_VABI sceAudioOut2ContextCreate(const AudioOut2ContextParam* params, voi
     AUDIOOUT2_TRACE("t=%.3f ContextCreate: max_ports=%u max_object_ports=%u guarantee_object_ports=%u queue_depth=%u num_grains=%u flags=0x%x buffer=%p size=%zu -> ctx %p: %u-sample grains (%.2f ms), %u queued, %u Hz stereo float output\n",
         AudioOut2TraceSeconds(), guestParams.max_ports, guestParams.max_object_ports, guestParams.guarantee_object_ports, guestParams.queue_depth, guestParams.num_grains, guestParams.flags, buffer, buffer_size,
         static_cast<void*>(context.get()), context->grain, 1000.0 * context->grain / AUDIO_OUT2_SAMPLE_RATE, context->queueDepth, AUDIO_OUT2_SAMPLE_RATE);
-    context->device = OpenDevice(*context);
-    context->deviceBacked = context->device != 0;
+    const auto device = OpenDevice(*context);
+    {
+        std::lock_guard lock(context->lock);
+        context->device = device;
+        context->deviceBacked = device != 0;
+    }
     {
         std::lock_guard lock(g_contextsLock);
         g_contexts.insert(context.get());

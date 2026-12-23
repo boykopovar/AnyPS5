@@ -335,7 +335,7 @@ private:
     std::atomic<int> state{0};
     bool quitRequested = false;
     bool quitWithoutWindowClose = false;
-    bool started_ = false;
+    std::atomic<bool> started_{false};
     struct GameState;
     std::shared_ptr<GameState> game;
     mutable std::mutex machineMutex;
