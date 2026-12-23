@@ -3775,14 +3775,16 @@ static bool SocketErrorPending(NativeSocket descriptor) {
 #endif
 
 #ifdef _WIN32
-static bool UnrecordedNullDevice(int descriptor) {
-    const auto handle = reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor));
+static bool PollUnsupported(int descriptor) {
     DWORD mode = 0;
-    if (::GetFileType(handle) != FILE_TYPE_CHAR || ::GetConsoleMode(handle, &mode)) return false;
+    return IsMessageQueueDescriptor_nid_no_patch(descriptor) || ::GetConsoleMode(reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor)), &mode);
+}
+
+static bool PollKindRecorded(int descriptor) {
     std::shared_ptr<void> owner;
     std::uintptr_t value = 0;
-    return !Find(descriptor) && !KernelFindSocketNative_nid_no_patch(descriptor, &owner, &value) && !IsKqueueDescriptor_nid_no_patch(descriptor)
-        && !IsKsemDescriptor_nid_no_patch(descriptor) && !File::IsNullDevice(descriptor) && !File::IsRandomDevice(descriptor) && !File::IsVnode(descriptor);
+    return Find(descriptor) || KernelFindSocketNative_nid_no_patch(descriptor, &owner, &value) || IsKqueueDescriptor_nid_no_patch(descriptor)
+        || IsKsemDescriptor_nid_no_patch(descriptor) || File::IsNullDevice(descriptor) || File::IsRandomDevice(descriptor) || File::IsVnode(descriptor);
 }
 #endif
 
@@ -3857,8 +3859,9 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
                     continue;
                 }
 #ifdef _WIN32
-                if (UnrecordedNullDevice(entry.descriptor)) {
-                    pipes.push_back(i);
+                if (!PollUnsupported(entry.descriptor)) {
+                    if (PollKindRecorded(entry.descriptor) || PipeReadiness(entry.descriptor, entry.events, revents)) --i;
+                    else pipes.push_back(i);
                     continue;
                 }
 #endif
@@ -4026,7 +4029,7 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
     constexpr bool waitsForUrgent = false;
 #endif
 #ifdef _WIN32
-    bool pipeReplaced = false;
+    std::vector<bool> pipeReplaced(pipes.size());
     const bool fastSlices = !pipes.empty() || !kqueues.empty();
 #else
     const bool fastSlices = !kqueues.empty() || waitsForUrgent;
@@ -4053,18 +4056,14 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
         }
         const bool urgent = anyUrgentPending();
 #ifdef _WIN32
-        bool replaced = false;
-        bool settling = false;
-        for (const auto index : pipes) {
-            auto& entry = descriptors[index];
-            if (!PipeReadiness(entry.descriptor, entry.events, entry.revents)) {
-                replaced = true;
-                if (!pipeReplaced || UnrecordedNullDevice(entry.descriptor)) settling = true;
-            }
+        for (std::size_t i = 0; i < pipes.size(); ++i) {
+            auto& entry = descriptors[pipes[i]];
+            const bool replaced = !PipeReadiness(entry.descriptor, entry.events, entry.revents);
+            if (replaced && pipeReplaced[i] && (PollUnsupported(entry.descriptor) || PollKindRecorded(entry.descriptor) || !DescriptorIsOpen_nid_no_patch(entry.descriptor)))
+                return repollAfterReuse();
+            pipeReplaced[i] = replaced;
             if (entry.revents) ++checkedReady;
         }
-        if (replaced && !settling) return repollAfterReuse();
-        pipeReplaced = replaced;
 #endif
         for (const auto index : kqueues) {
             auto& entry = descriptors[index];
