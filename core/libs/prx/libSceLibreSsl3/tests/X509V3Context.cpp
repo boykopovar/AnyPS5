@@ -1,4 +1,8 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 
 #include <cerrno>
 #include <cstddef>
@@ -7,6 +11,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -49,6 +54,7 @@ public:
     }
 
     unsigned char* Page(std::size_t index) { return base + index * pageSize; }
+    std::size_t PageSize() const { return pageSize; }
 
     void ProtectReadOnly(std::size_t index) {
 #ifdef _WIN32
@@ -65,14 +71,23 @@ private:
     std::size_t pageCount = 0;
 };
 
+std::uintptr_t g_hostWriteAddr = 0;
+std::size_t g_hostWriteBytes = 0;
+std::size_t g_hostWriteHits = 0;
+
+void HostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_hostWriteAddr && bytes == g_hostWriteBytes) ++g_hostWriteHits;
+    errno = EIO;
+}
+
 template <typename TCall>
 void Rejects(TCall call) {
     errno = EINVAL;
     bool threw = false;
     try {
         call();
-    } catch (const std::runtime_error&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        threw = std::string_view(error.what()).find("faults on") != std::string_view::npos;
     }
     Require(threw);
     Require(errno == EINVAL);
@@ -88,8 +103,48 @@ void GuestPointers(LibreSslX509* issuer, LibreSslX509* subject, void* request, v
         roContext->flags = 9;
         roContext->issuerCertificate = issuer;
         pages.ProtectReadOnly(0);
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(roContext);
+        g_hostWriteBytes = offsetof(LibreSsl3X509V3Context, database);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
         Rejects([&] { X509V3_set_ctx_nid_postfix(roContext, nullptr, subject, request, crl, 1); });
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(g_hostWriteHits == 1);
         Require(roContext->flags == 9 && roContext->issuerCertificate == issuer);
+    }
+
+    {
+        ProtectedPages pages(1);
+        auto* writableContext = reinterpret_cast<LibreSsl3X509V3Context*>(pages.Page(0));
+        std::memset(writableContext, 0, sizeof(*writableContext));
+        int database = 0;
+        writableContext->database = &database;
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(writableContext);
+        g_hostWriteBytes = offsetof(LibreSsl3X509V3Context, database);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        errno = EINVAL;
+        X509V3_set_ctx_nid_postfix(writableContext, issuer, subject, request, crl, 5);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(errno == EINVAL && g_hostWriteHits == 1);
+        Require(writableContext->flags == 5 && writableContext->issuerCertificate == issuer);
+        Require(writableContext->subjectCertificate == subject && writableContext->subjectRequest == request);
+        Require(writableContext->crl == crl && writableContext->database == &database);
+#ifndef _WIN32
+        if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(pages.Page(0), pages.PageSize());
+            if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(pages.Page(0)), pages.PageSize())) {
+                const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(pages.Page(0)), pages.PageSize(), ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(pages.Page(0)), pages.PageSize(), ignore, nullptr);
+                X509V3_set_ctx_nid_postfix(writableContext, nullptr, subject, nullptr, crl, 7);
+                Require(writableContext->flags == 7 && writableContext->issuerCertificate == nullptr);
+                Require(writableContext->subjectCertificate == subject && writableContext->crl == crl);
+                Require(writableContext->database == &database);
+            }
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(pages.Page(0), pages.PageSize());
+        }
+#endif
     }
 
     {

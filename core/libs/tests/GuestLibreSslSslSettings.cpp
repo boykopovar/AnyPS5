@@ -17,11 +17,14 @@ struct TestSslInternal {
     void* msgCallbackArg;
     unsigned char beforeVerifyCallback[8];
     void* verifyCallback;
-    unsigned char beforeShutdown[72];
+    unsigned char beforeTlsextDebugArg[16];
+    void* tlsextDebugArg;
+    unsigned char beforeShutdown[48];
     int shutdown;
     unsigned char beforeReadAhead[40];
     int readAhead;
-    unsigned char beforeAeadReadCtx[24];
+    int hit;
+    unsigned char beforeAeadReadCtx[20];
     void* aeadReadCtx;
     void* aeadWriteCtx;
     void* encWriteCtx;
@@ -35,7 +38,10 @@ struct TestSslInternal {
 };
 
 struct TestSsl3Internal {
-    unsigned char beforeSendConnectionBinding[1012];
+    unsigned char beforeTotalRenegotiations[336];
+    int totalRenegotiations;
+    int numRenegotiations;
+    unsigned char beforeSendConnectionBinding[668];
     int sendConnectionBinding;
     unsigned char beforeAlpnSelected[8];
     const unsigned char* alpnSelected;
@@ -44,7 +50,8 @@ struct TestSsl3Internal {
 };
 
 struct TestSsl3 {
-    unsigned char beforeInternal[136];
+    std::int64_t flags;
+    unsigned char beforeInternal[128];
     TestSsl3Internal* internal;
 };
 
@@ -101,6 +108,8 @@ static_assert(offsetof(TestSslInternal, aeadReadCtx) == 240 && offsetof(TestSslI
 static_assert(offsetof(TestSslInternal, writeHash) == 264 && offsetof(TestSslInternal, maxCertList) == 296);
 static_assert(offsetof(TestSslInternal, state) == 412 && offsetof(TestSslInternal, rstate) == 416);
 static_assert(sizeof(TestSsl3Internal) == 1040 && offsetof(TestSsl3Internal, sendConnectionBinding) == 1012);
+static_assert(offsetof(TestSsl3Internal, totalRenegotiations) == 336 && offsetof(TestSsl3Internal, numRenegotiations) == 340);
+static_assert(offsetof(TestSsl3, internal) == 136 && offsetof(TestSslInternal, hit) == 216 && offsetof(TestSslInternal, tlsextDebugArg) == 112);
 static_assert(offsetof(TestSsl3Internal, alpnSelected) == 1024 && offsetof(TestSsl3Internal, alpnSelectedLength) == 1032);
 static_assert(sizeof(TestSsl3) == 144 && sizeof(TestDtls1) == 40 && offsetof(TestDtls1Internal, mtu) == 636);
 static_assert(sizeof(TestMethodInternal) == 160 && offsetof(TestMethodInternal, accept) == 32 && offsetof(TestMethodInternal, connect) == 40);
@@ -203,6 +212,12 @@ static void TestGetAlpnSelected() {
     data = nullptr;
     SSL_get0_alpn_selected_nid_postfix(connection.Ssl(), &data, &length);
     Require(data == protocol && length == 2);
+    data = nullptr;
+    RequireThrows([&] { SSL_get0_alpn_selected_nid_postfix(connection.Ssl(), &data, reinterpret_cast<unsigned int*>(std::uintptr_t{0x10})); });
+    Require(data == nullptr);
+    length = 77;
+    RequireThrows([&] { SSL_get0_alpn_selected_nid_postfix(connection.Ssl(), reinterpret_cast<const unsigned char**>(std::uintptr_t{0x10}), &length); });
+    Require(length == 77);
     stateInternal.alpnSelected = nullptr;
     stateInternal.alpnSelectedLength = 0;
     SSL_get0_alpn_selected_nid_postfix(connection.Ssl(), &data, &length);
@@ -247,6 +262,44 @@ static void TestSetConnectState() {
     connection.ssl.internal = nullptr;
     RequireThrows([&] { SSL_set_connect_state_nid_postfix(connection.Ssl()); });
     Require(connection.ssl.server == 1);
+}
+
+static void TestSetAcceptState() {
+    int accept = 0;
+    int connect = 0;
+    TestMethodInternal methodInternal {};
+    TestMethod method {};
+    Fill(methodInternal, 0x30);
+    methodInternal.accept = &accept;
+    methodInternal.connect = &connect;
+    method.internal = &methodInternal;
+    Connection connection;
+    connection.ssl.method = &method;
+    connection.ssl.server = 0;
+    connection.internal.shutdown = 3;
+    connection.internal.state = 0x1234;
+    Connection expected = connection;
+    RequireThrows([] { SSL_set_accept_state_nid_postfix(nullptr); });
+    SSL_set_accept_state_nid_postfix(connection.Ssl());
+    expected.ssl.server = 1;
+    expected.internal.shutdown = 0;
+    expected.internal.state = 0x6000;
+    expected.internal.handshakeFunc = &accept;
+    Require(Same(connection.ssl, expected.ssl) && Same(connection.internal, expected.internal));
+    methodInternal.accept = nullptr;
+    connection.internal.handshakeFunc = &connect;
+    SSL_set_accept_state_nid_postfix(connection.Ssl());
+    Require(connection.internal.handshakeFunc == nullptr);
+    connection.ssl.server = 0;
+    method.internal = nullptr;
+    RequireThrows([&] { SSL_set_accept_state_nid_postfix(connection.Ssl()); });
+    connection.ssl.method = nullptr;
+    RequireThrows([&] { SSL_set_accept_state_nid_postfix(connection.Ssl()); });
+    connection.ssl.method = &method;
+    method.internal = &methodInternal;
+    connection.ssl.internal = nullptr;
+    RequireThrows([&] { SSL_set_accept_state_nid_postfix(connection.Ssl()); });
+    Require(connection.ssl.server == 0);
 }
 
 static void TestControlReadAhead() {
@@ -407,14 +460,115 @@ static void TestControlRenegotiationInfoSupport() {
     Require(Same(connection.ssl, expected.ssl));
 }
 
+template<typename TAction> static void RequireNotImplemented(TAction action, std::source_location location = std::source_location::current()) {
+    try { action(); } catch (const std::exception& error) {
+        Require(std::strstr(error.what(), "not implemented") != nullptr, location);
+        return;
+    }
+    Require(false, location);
+}
+
+static void TestControlSsl3Commands() {
+    TestMethodInternal methodInternal {};
+    methodInternal.version = 0x0303;
+    TestMethod method {};
+    method.internal = &methodInternal;
+    TestSsl3Internal stateInternal {};
+    TestSsl3 state {};
+    Connection connection;
+    connection.ssl.method = &method;
+    for (int command : {1, 8, 9, 10, 13, 57, 200}) RequireThrows([&] { SSL_ctrl_nid_postfix(nullptr, command, 0, nullptr); });
+    connection.internal.hit = 1;
+    Require(Control(connection, 8, 0) == 1);
+    connection.internal.hit = 0;
+    Require(Control(connection, 8, 0) == 0);
+    Require(Control(connection, 1, 0) == 0);
+    Require(Control(connection, 9, 0) == 0);
+    int argument = 0;
+    Require(Control(connection, 57, 5, &argument) == 1 && connection.internal.tlsextDebugArg == &argument);
+    for (int command : {10, 11, 12, 13}) RequireThrows([&] { Control(connection, command, 0); });
+    connection.ssl.s3 = &state;
+    state.flags = 0x7fffffff00000005;
+    Require(Control(connection, 13, 0) == 5);
+    for (int command : {10, 11, 12}) RequireThrows([&] { Control(connection, command, 0); });
+    state.internal = &stateInternal;
+    Fill(stateInternal, 0x30);
+    stateInternal.totalRenegotiations = 7;
+    stateInternal.numRenegotiations = 3;
+    TestSsl3Internal expected = stateInternal;
+    Require(Control(connection, 12, 0) == 7);
+    Require(Control(connection, 10, 0) == 3);
+    Require(Same(stateInternal, expected));
+    Require(Control(connection, 11, 0) == 3);
+    expected.numRenegotiations = 0;
+    Require(Same(stateInternal, expected));
+    Require(Control(connection, 10, 0) == 0);
+    for (int command : {-1, 0, 14, 15, 72, 73, 74, 75, 200}) Require(Control(connection, command, 1, &argument) == 0);
+    for (int command : {2, 3, 4, 5, 6, 7, 65, 66, 67, 68, 69, 70, 71, 88, 89, 91, 92, 93, 108, 109, 115, 123, 124, 127, 130, 131, 132})
+        RequireNotImplemented([&] { Control(connection, command, 0); });
+    methodInternal.version = 0xFEFF;
+    for (int command : {73, 74, 75}) RequireNotImplemented([&] { Control(connection, command, 0); });
+    Require(Control(connection, 200, 0) == 0);
+    connection.ssl.method = nullptr;
+    for (int command : {1, 8, 200}) RequireThrows([&] { Control(connection, command, 0); });
+}
+
 static void TestControlNullConnection() {
     for (int command : {16, 32, 33, 50, 51, 77, 78}) RequireThrows([&] { SSL_ctrl_nid_postfix(nullptr, command, 1, nullptr); });
+}
+
+template<typename TAction> static void RequireFaults(TAction action, std::source_location location = std::source_location::current()) {
+    try { action(); } catch (const std::exception& error) {
+        Require(std::strstr(error.what(), "faults on") != nullptr, location);
+        return;
+    }
+    Require(false, location);
+}
+
+static void SetCertificate(Connection& connection, void* certificate) {
+    static_assert(offsetof(LibreSslSsl, cert) == 80 && offsetof(TestSsl, beforeVerifyMode) == 64);
+    std::memcpy(reinterpret_cast<unsigned char*>(&connection.ssl) + offsetof(LibreSslSsl, cert), &certificate, sizeof(certificate));
+}
+
+static void TestControlCertificateAuto() {
+    TestMethodInternal methodInternal {};
+    methodInternal.version = 0x0303;
+    TestMethod method {};
+    method.internal = &methodInternal;
+    Connection connection;
+    connection.ssl.method = &method;
+    LibreSslCert certificate {};
+    Fill(certificate, 0x70);
+    SetCertificate(connection, &certificate);
+    const Connection before = connection;
+    LibreSslCert expected = certificate;
+    Require(Control(connection, 94, 1) == 1);
+    expected.ecdhTemporaryAuto = 1;
+    Require(Same(certificate, expected));
+    Require(Control(connection, 118, 0x100000002) == 1);
+    expected.dhTemporaryAuto = 2;
+    Require(Same(certificate, expected));
+    Require(Control(connection, 94, 0) == 1);
+    expected.ecdhTemporaryAuto = 0;
+    Require(Same(certificate, expected));
+    Require(Same(connection.ssl, before.ssl) && Same(connection.internal, before.internal));
+    SetCertificate(connection, nullptr);
+    RequireFaults([&] { Control(connection, 94, 1); });
+    RequireFaults([&] { Control(connection, 118, 1); });
+    SetCertificate(connection, reinterpret_cast<void*>(std::uintptr_t{0x10}));
+    RequireFaults([&] { Control(connection, 94, 1); });
+    SetCertificate(connection, &certificate);
+    connection.ssl.method = nullptr;
+    RequireThrows([&] { Control(connection, 94, 1); });
+    RequireThrows([&] { Control(connection, 118, 1); });
+    Require(Same(certificate, expected));
 }
 
 int main() {
     TestSetVerify();
     TestGetAlpnSelected();
     TestSetConnectState();
+    TestSetAcceptState();
     TestControlReadAhead();
     TestControlMessageCallbackArgument();
     TestControlOptionsAndMode();
@@ -423,5 +577,7 @@ int main() {
     TestControlMaxSendFragment();
     TestControlRenegotiationInfoSupport();
     TestControlNullConnection();
+    TestControlSsl3Commands();
+    TestControlCertificateAuto();
     return 0;
 }
