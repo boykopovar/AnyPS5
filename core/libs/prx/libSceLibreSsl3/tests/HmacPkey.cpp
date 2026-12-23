@@ -162,8 +162,8 @@ void UnsupportedOperations() {
     Require(EVP_DigestVerifyInit_nid_disambig1_nid_postfix(md, nullptr, Sha256(), &engineMarker, key) == 0);
     ExpectErrors({EvpCode(150)});
     Require(md->keyContext != nullptr);
-    Require(EVP_MD_CTX_cleanup_nid_no_patch(md) == 1);
-    Require(md->keyContext == nullptr);
+    EVP_MD_CTX_free_nid_postfix(md);
+    md = EVP_MD_CTX_new_nid_postfix();
     LibreSsl3PkeyContext* signing = nullptr;
     Require(EVP_DigestSignInit_nid_postfix(md, &signing, Sha256(), nullptr, key) == 1);
     Require(EVP_DigestVerifyInit_nid_disambig1_nid_postfix(md, nullptr, Sha256(), nullptr, key) == 0);

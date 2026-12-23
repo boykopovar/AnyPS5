@@ -545,7 +545,6 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
-extern "C" int APS5_VABI EVP_MD_CTX_cleanup_nid_postfix(EvpMdContext* context);
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -2361,33 +2360,6 @@ void APS5_VABI EVP_PKEY_CTX_free_nid_postfix(LibreSsl3PkeyContext* context) {
     EVP_PKEY_free_nid_disambig1_nid_postfix(static_cast<LibreSsl3EvpPkey*>(cleared.key));
     EVP_PKEY_free_nid_disambig1_nid_postfix(static_cast<LibreSsl3EvpPkey*>(cleared.peerKey));
     free_nid_postfix(context);
-}
-
-int APS5_VABI EVP_MD_CTX_cleanup_nid_no_patch(void* rawContext) {
-    if (!rawContext) return EVP_MD_CTX_cleanup_nid_postfix(nullptr);
-    auto* context = static_cast<EvpMdContext*>(rawContext);
-    EvpMdContext local{};
-    if (!GuestCopyIn_nid_no_patch(&local, context, sizeof(local)) || !local.pkeyContext)
-        return EVP_MD_CTX_cleanup_nid_postfix(context);
-    void* native = local.pkeyContext;
-    const auto* method = static_cast<const LibreSsl3PkeyMethod*>(
-        static_cast<const LibreSsl3PkeyContext*>(native)->method);
-    if (!method || FindNativePkeyMethod_nid_no_patch(method->keyType) != method)
-        return EVP_MD_CTX_cleanup_nid_postfix(context);
-    void* const nullContext = nullptr;
-    const std::uintptr_t field = reinterpret_cast<std::uintptr_t>(context) + offsetof(EvpMdContext, pkeyContext);
-    if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(field), &nullContext, sizeof(nullContext))) {
-        EVP_PKEY_CTX_free_nid_postfix(static_cast<LibreSsl3PkeyContext*>(native));
-        return EVP_MD_CTX_cleanup_nid_postfix(context);
-    }
-    try {
-        const int result = EVP_MD_CTX_cleanup_nid_postfix(context);
-        EVP_PKEY_CTX_free_nid_postfix(static_cast<LibreSsl3PkeyContext*>(native));
-        return result;
-    } catch (...) {
-        EVP_PKEY_CTX_free_nid_postfix(static_cast<LibreSsl3PkeyContext*>(native));
-        throw;
-    }
 }
 
 int APS5_VABI EVP_PKEY_CTX_ctrl_nid_postfix(LibreSsl3PkeyContext* context, int keyType, int operationType, int command,
