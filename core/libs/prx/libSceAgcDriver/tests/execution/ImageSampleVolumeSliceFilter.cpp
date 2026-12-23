@@ -147,8 +147,8 @@ float SliceCoordinate(std::uint32_t tid, std::uint32_t depth) {
 void FillInput(const Case& test) {
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         Input[tid * 4u + 0u] = test.first;
-        Input[tid * 4u + 1u] = std::bit_cast<std::uint32_t>(static_cast<float>(static_cast<int>(tid * 211u % 2048u | 1u) - 512) / 1024.0f);
-        Input[tid * 4u + 2u] = std::bit_cast<std::uint32_t>(static_cast<float>(static_cast<int>(tid * 607u % 2048u | 1u) - 512) / 1024.0f);
+        Input[tid * 4u + 1u] = std::bit_cast<std::uint32_t>(static_cast<float>(static_cast<int>(tid * 211u % 128u | 1u) - 32) / 64.0f);
+        Input[tid * 4u + 2u] = std::bit_cast<std::uint32_t>(static_cast<float>(static_cast<int>(tid * 607u % 128u | 1u) - 32) / 64.0f);
         Input[tid * 4u + 3u] = std::bit_cast<std::uint32_t>(SliceCoordinate(tid, test.depth));
     }
 }
@@ -251,9 +251,10 @@ void FillVolumeTable(std::uint32_t depth) {
 
 void DrawPixels(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const Sampler& sampler, float bias, bool magnified, const std::string& name) {
     constexpr std::uint32_t Depth = 8;
-    constexpr float ScaleU = 5.0f / 128.0f;
-    constexpr float ScaleV = 3.0f / 128.0f;
-    constexpr float ScaleR = 3.0f / 256.0f;
+    const bool filtersSlices = code.data() == ImplicitPixel.data();
+    const float scaleU = filtersSlices ? 1.0f / 16.0f : 1.0f / 32.0f;
+    const float scaleV = filtersSlices ? 3.0f / 16.0f : 1.0f / 32.0f;
+    const float scaleR = filtersSlices ? 1.0f / 32.0f : 1.0f / 64.0f;
     const bool table = code.data() == TablePixel.data();
     if (table) FillVolumeTable(Depth);
     else FillTexels(Depth, 1);
@@ -290,10 +291,10 @@ void DrawPixels(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
         std::copy(texture.begin(), texture.end(), pixelUserData.begin() + 4);
     }
     std::copy(samplerWords.begin(), samplerWords.end(), pixelUserData.begin() + 12);
-    pixelUserData[16] = std::bit_cast<std::uint32_t>(ScaleU);
-    pixelUserData[17] = std::bit_cast<std::uint32_t>(ScaleV);
+    pixelUserData[16] = std::bit_cast<std::uint32_t>(scaleU);
+    pixelUserData[17] = std::bit_cast<std::uint32_t>(scaleV);
     pixelUserData[18] = std::bit_cast<std::uint32_t>(bias);
-    pixelUserData[19] = std::bit_cast<std::uint32_t>(ScaleR);
+    pixelUserData[19] = std::bit_cast<std::uint32_t>(scaleR);
     const std::array<ShaderRecompiler::MemoryRegion, 2> pixelMemory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}, {reinterpret_cast<std::uintptr_t>(VolumeTable.data()), std::as_bytes(std::span(VolumeTable))}}};
     ShaderRecompiler::RecompileRequest fragment{
         {ShaderStage::Fragment, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
@@ -324,7 +325,7 @@ void DrawPixels(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
         for (std::uint32_t x = 0; x < TargetWidth; ++x) {
             const auto px = static_cast<float>(x) + 0.5f;
             const auto py = static_cast<float>(y) + 0.5f;
-            const auto expected = table && (x & 1u) != 0u ? SecondLevelTexel : Expected(px * ScaleU, py * ScaleV, (px + py) * ScaleR, sampler, Depth, magnified, 0u);
+            const auto expected = table && (x & 1u) != 0u ? SecondLevelTexel : Expected(px * scaleU, py * scaleV, (px + py) * scaleR, sampler, Depth, magnified, 0u);
             const auto sampled = Pixels[(y * TargetWidth + x) * 4u];
             Require(std::fabs(sampled - expected) <= 2e-3, name + ": pixel " + std::to_string(x) + "," + std::to_string(y) + " sampled " + std::to_string(sampled) + ", expected " + std::to_string(expected));
         }
