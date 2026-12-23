@@ -23,8 +23,11 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/BidiContextExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
@@ -110,6 +113,11 @@ extern "C" {
 BidiContextRef* APS5_VABI _ZN7WebCore11BidiContext6createEh14UCharDirectionbNS_19BidiEmbeddingSourceEPS0_(
     BidiContextRef* result, unsigned char level, std::int32_t direction, bool override, std::uint32_t source, BidiContext* parent) {
     if (!result) throw std::invalid_argument("WebCore::BidiContext::create: null result");
+    const int savedErrno = errno;
+    const GuestArena::HostWrite guard(result, sizeof(*result));
+    const bool writable = guard.Open() && GuestWritable_nid_no_patch(result, sizeof(*result));
+    errno = savedErrno;
+    if (!writable) throw std::invalid_argument("WebCore::BidiContext::create: unwritable result");
     result->ptr = Create(level, direction, override, source, parent);
     return result;
 }
@@ -117,6 +125,11 @@ BidiContextRef* APS5_VABI _ZN7WebCore11BidiContext6createEh14UCharDirectionbNS_1
 BidiContextRef* APS5_VABI _ZN7WebCore11BidiContext41copyStackRemovingUnicodeEmbeddingContextsEv(BidiContextRef* result, BidiContext* self) {
     if (!result) throw std::invalid_argument("WebCore::BidiContext::copyStackRemovingUnicodeEmbeddingContexts: null result");
     if (!self) throw std::invalid_argument("WebCore::BidiContext::copyStackRemovingUnicodeEmbeddingContexts: null this");
+    const int savedErrno = errno;
+    const GuestArena::HostWrite guard(result, sizeof(*result));
+    const bool writable = guard.Open() && GuestWritable_nid_no_patch(result, sizeof(*result));
+    errno = savedErrno;
+    if (!writable) throw std::invalid_argument("WebCore::BidiContext::copyStackRemovingUnicodeEmbeddingContexts: unwritable result");
     std::vector<const BidiContext*> contexts;
     for (const BidiContext* ancestor = self; ancestor; ancestor = ancestor->parent)
         if (Source(*ancestor) != kFromUnicode) contexts.push_back(ancestor);

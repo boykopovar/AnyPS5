@@ -371,6 +371,17 @@ RuntimeAddress address(SpirvValueEmitContext& context, const IrValue& instructio
     return {Binary(state, spv::OpIAdd, TypeScalarU64(state), base, Unary(state, spv::OpUConvert, TypeScalarU64(state), bytesAddress.guest)), bytesAddress.inBounds};
 }
 
+std::uint32_t boundElements(SpirvEmitterState& state, std::uint32_t block, std::uint32_t addressableElements) {
+    const auto length = state.module.AllocateId();
+    state.module.AddFunction(spv::OpArrayLength, TypeU32(state), length, block, 0u);
+    if (!state.exactRobustLoads) return length;
+    return Select(state, TypeU32(state), nonzero(state, length), length, ConstantU32(state, addressableElements));
+}
+
+std::uint32_t withoutWrap(SpirvEmitterState& state, std::uint32_t guest, std::uint32_t descriptorByte) {
+    return Binary(state, spv::OpULessThanEqual, TypeBool(state), guest, descriptorByte);
+}
+
 MemoryResourceAccess directAccess(SpirvValueEmitContext& context, const IrValue& instruction, bool wide = false, bool plainLoad = false) {
     auto& state = context.state;
     const auto& memory = context.Memory(instruction);
@@ -392,8 +403,7 @@ MemoryResourceAccess directAccess(SpirvValueEmitContext& context, const IrValue&
         });
         if (found != state.bufferLengths.end()) access.length = found->length;
         else {
-            access.length = state.module.AllocateId();
-            state.module.AddFunction(spv::OpArrayLength, TypeU32(state), access.length, access.objectPointer, 0u);
+            access.length = boundElements(state, access.objectPointer, wide ? 0x20000000u : 0x40000000u);
             state.bufferLengths.push_back({key, variable, element, state.currentLabel, access.length});
         }
     }
@@ -536,8 +546,7 @@ void writeBuffer(SpirvValueEmitContext& context, const IrValue& instruction, std
         const auto element = ResourceForDescriptor(state, DescriptorBindingKind::Buffers, context.Memory(instruction).resource);
         const auto block = state.module.AllocateId();
         state.module.AddFunction(spv::OpAccessChain, TypeStorageBufferU8Pointer(state), block, bytes, ConstantU32(state, element));
-        const auto length = state.module.AllocateId();
-        state.module.AddFunction(spv::OpArrayLength, u32, length, block, 0u);
+        const auto length = boundElements(state, block, 0xffffffffu);
         const auto base = Binary(state, spv::OpShiftLeftLogical, u32, index, ConstantU32(state, 2u));
         const auto first = EmitAddU32(state, EmitAddU32(state, base, misalignment), EmitAndConstant(state, address, 3u));
         const auto width = ConstantU32(state, bits / 8u);
@@ -628,6 +637,75 @@ std::array<std::uint32_t, 4> storeValues(SpirvEmitterState& state, std::uint32_t
     return result;
 }
 
+std::uint32_t storeChannelSource(SpirvValueEmitContext& context, std::uint32_t selector, const std::array<std::uint32_t, 4>& slots, std::uint32_t one, bool reversed) {
+    auto& state = context.state;
+    const auto u32 = TypeU32(state);
+    auto value = Select(state, u32, equal(state, selector, ConstantU32(state, 1u)), one, ConstantU32(state, 0u));
+    for (std::uint32_t index = 0; index < 4u; ++index) {
+        value = Select(state, u32, equal(state, selector, ConstantU32(state, 4u + index)), slots[reversed ? 3u - index : index], value);
+    }
+    return value;
+}
+
+std::array<std::uint32_t, 4> storeChannels(SpirvValueEmitContext& context, const SpirvBufferFormatInfo& info, const std::array<std::uint32_t, 4>& selectors, const std::array<std::uint32_t, 4>& slots, std::uint32_t one) {
+    auto& state = context.state;
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto constant = [&](std::uint32_t value) { return ConstantU32(state, value); };
+    const auto pick = [&](std::uint32_t condition, std::uint32_t yes, std::uint32_t no) { return Select(state, u32, condition, yes, no); };
+    const auto names = [&](std::uint32_t selector) { return Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, selector, constant(4u)), constant(0u)); };
+    std::array<std::uint32_t, 4> result{};
+    if (info.componentCount == 1u) {
+        result[0] = pick(equal(state, selectors[0], constant(4u)), slots[0], slots[3]);
+        return result;
+    }
+    const auto xIsX = equal(state, selectors[0], constant(4u));
+    if (info.componentCount == 2u) {
+        const auto yNames = names(selectors[1]);
+        const auto zConstant = Unary(state, spv::OpLogicalNot, boolean, names(selectors[2]));
+        const auto pair = both(state, yNames, zConstant);
+        const auto neither = both(state, Unary(state, spv::OpLogicalNot, boolean, yNames), zConstant);
+        result[0] = pick(xIsX, slots[0], pick(neither, slots[0], pick(pair, slots[1], slots[3])));
+        result[1] = pick(xIsX, pick(pair, slots[1], slots[3]), pick(neither, slots[3], slots[0]));
+        return result;
+    }
+    if (info.componentCount == 4u) {
+        const auto own = equal(state, selectors[1], constant(5u));
+        for (std::uint32_t component = 0; component < 4u; ++component) {
+            result[component] = pick(own, storeChannelSource(context, selectors[component], slots, one, false), storeChannelSource(context, selectors[3u - component], slots, one, true));
+        }
+        return result;
+    }
+    return slots;
+}
+
+std::array<std::uint32_t, 4> storeChannelsRuntime(SpirvValueEmitContext& context, std::uint32_t count, std::uint32_t one, const std::array<std::uint32_t, 4>& selectors, const std::array<std::uint32_t, 4>& slots) {
+    auto& state = context.state;
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto constant = [&](std::uint32_t value) { return ConstantU32(state, value); };
+    const auto pick = [&](std::uint32_t condition, std::uint32_t yes, std::uint32_t no) { return Select(state, u32, condition, yes, no); };
+    const auto names = [&](std::uint32_t selector) { return Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, selector, constant(4u)), constant(0u)); };
+    const auto xIsX = equal(state, selectors[0], constant(4u));
+    const auto yNames = names(selectors[1]);
+    const auto zConstant = Unary(state, spv::OpLogicalNot, boolean, names(selectors[2]));
+    const auto pair = both(state, yNames, zConstant);
+    const auto neither = both(state, Unary(state, spv::OpLogicalNot, boolean, yNames), zConstant);
+    const std::array<std::uint32_t, 2> two{pick(xIsX, slots[0], pick(neither, slots[0], pick(pair, slots[1], slots[3]))), pick(xIsX, pick(pair, slots[1], slots[3]), pick(neither, slots[3], slots[0]))};
+    const auto own = equal(state, selectors[1], constant(5u));
+    const auto isOne = equal(state, count, constant(1u));
+    const auto isTwo = equal(state, count, constant(2u));
+    const auto isFour = equal(state, count, constant(4u));
+    std::array<std::uint32_t, 4> result{};
+    for (std::uint32_t component = 0; component < 4u; ++component) {
+        auto value = pick(isFour, pick(own, storeChannelSource(context, selectors[component], slots, one, false), storeChannelSource(context, selectors[3u - component], slots, one, true)), slots[component]);
+        if (component < 2u) value = pick(isTwo, two[component], value);
+        if (component == 0u) value = pick(isOne, pick(xIsX, slots[0], slots[3]), value);
+        result[component] = value;
+    }
+    return result;
+}
+
 std::uint32_t formatted(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, const SpirvBufferFormatInfo& info, std::uint32_t components, bool store, std::uint32_t data) {
     auto& state = context.state;
     const auto& memory = context.Memory(instruction);
@@ -657,8 +735,18 @@ std::uint32_t formatted(SpirvValueEmitContext& context, const IrValue& instructi
         const auto values = storeValues(state, data, components);
         EmitIfCondition(state, inBounds, [&] {
             auto packed = ConstantU32(state, 0u);
+            std::array<std::uint32_t, 4> slots{};
+            for (std::uint32_t component = 0; component < 4u; ++component) slots[component] = component < components ? values[component] : ConstantU32(state, 0u);
+            const bool dstSel = !memory.typed && !memory.d16 && (info.componentCount == 1u || info.componentCount == 2u || info.componentCount == 4u);
+            auto channels = slots;
+            if (dstSel) {
+                std::array<std::uint32_t, 4> channelSelectors{};
+                for (std::uint32_t index = 0; index < 4u; ++index) channelSelectors[index] = field(state, resource.word3, index * 3u, 3u);
+                const bool integer = info.type == SpirvFormatComponentType::Uint || info.type == SpirvFormatComponentType::Sint;
+                channels = storeChannels(context, info, channelSelectors, slots, ConstantU32(state, integer ? 1u : 0x3f800000u));
+            }
             for (std::uint32_t component = 0; component < info.componentCount; ++component) {
-                const auto encoded = component >= components ? ConstantU32(state, 0u) : memory.d16 ? EmitD16StoreComponent(state, info, component, values[component]) : EmitFormatStoreComponent(state, info, component, values[component]);
+                const auto encoded = component >= components && !dstSel ? ConstantU32(state, 0u) : memory.d16 ? EmitD16StoreComponent(state, info, component, channels[component]) : EmitFormatStoreComponent(state, info, component, channels[component]);
                 if (info.packedBitfield) {
                     packed = EmitOrU32(state, packed, Binary(state, spv::OpShiftLeftLogical, u32, EmitAndConstant(state, encoded, (1u << info.componentBits[component]) - 1u), ConstantU32(state, info.componentBitOffset[component])));
                 } else {
@@ -787,12 +875,22 @@ std::uint32_t genericFormattedStore(SpirvValueEmitContext& context, const IrValu
         inBounds = Select(state, boolean, active, both(state, inBounds, addresses[component].inBounds), inBounds);
     }
     const auto values = storeValues(state, data, components);
+    std::array<std::uint32_t, 4> slots{};
+    for (std::uint32_t component = 0; component < 4u; ++component) slots[component] = component < components ? values[component] : constant(0u);
+    auto channels = slots;
+    if (!memory.d16) {
+        std::array<std::uint32_t, 4> selectors{};
+        for (std::uint32_t index = 0; index < 4u; ++index) selectors[index] = field(state, resource.word3, index * 3u, 3u);
+        const auto integer = Binary(state, spv::OpLogicalOr, boolean, equal(state, type, constant(static_cast<std::uint32_t>(SpirvFormatComponentType::Uint))), equal(state, type, constant(static_cast<std::uint32_t>(SpirvFormatComponentType::Sint))));
+        const auto one = Select(state, u32, integer, constant(1u), constant(0x3f800000u));
+        channels = storeChannelsRuntime(context, componentCount, one, selectors, slots);
+    }
     EmitIfCondition(state, inBounds, [&] {
         std::array<std::uint32_t, 4> encoded{};
         auto packedValue = constant(0u);
         for (std::uint32_t component = 0; component < 4u; ++component) {
             encoded[component] = constant(0u);
-            if (component < components) {
+            if (!memory.d16 || component < components) {
                 std::vector<std::pair<SpirvFormatComponentType, std::uint32_t>> conversions;
                 for (std::uint32_t index = 1u; index <= formats; ++index) {
                     const auto info = GetFormatInfo(static_cast<IrBufferFormat>(index));
@@ -805,7 +903,7 @@ std::uint32_t genericFormattedStore(SpirvValueEmitContext& context, const IrValu
                     info.type = conversionType;
                     info.componentCount = 1u;
                     info.componentBits[0] = conversionBits;
-                    const auto value = memory.d16 ? EmitD16StoreComponent(state, info, 0u, values[component]) : EmitFormatStoreComponent(state, info, 0u, values[component]);
+                    const auto value = memory.d16 ? EmitD16StoreComponent(state, info, 0u, channels[component]) : EmitFormatStoreComponent(state, info, 0u, channels[component]);
                     const auto matches = both(state, equal(state, type, constant(static_cast<std::uint32_t>(conversionType))), equal(state, bits[component], constant(conversionBits)));
                     encoded[component] = Select(state, u32, matches, value, encoded[component]);
                 }
@@ -1155,10 +1253,10 @@ std::uint32_t formattedGpuCall(SpirvValueEmitContext& context, const IrValue& in
     const auto u32 = TypeU32(state);
     const auto u64 = TypeScalarU64(state);
     const auto boolean = TypeBool(state);
-    const bool stops = state.bdaStopsInvocations;
+    const bool reportsFault = state.bdaStopsInvocations || state.bdaFaultMasksWrites;
     const auto valueType = components == 1u ? u32 : TypeU32Composite(state, components);
-    const auto resultType = stops ? (store ? u32 : state.module.Type(spv::OpTypeStruct, valueType, u32)) : (store ? state.module.Type(spv::OpTypeVoid) : valueType);
-    const std::array<std::uint32_t, 6> key{components, store ? 1u : 0u, memory.d16 ? 1u : 0u, memory.coherent ? 1u : 0u, static_cast<std::uint32_t>(memory.kind), stops ? 1u : 0u};
+    const auto resultType = reportsFault ? (store ? u32 : state.module.Type(spv::OpTypeStruct, valueType, u32)) : (store ? state.module.Type(spv::OpTypeVoid) : valueType);
+    const std::array<std::uint32_t, 6> key{components, store ? 1u : 0u, memory.d16 ? 1u : 0u, memory.coherent ? 1u : 0u, static_cast<std::uint32_t>(memory.kind), reportsFault ? 1u : 0u};
     auto function = state.formattedGpuBufferFunctions.find(key);
     if (function == state.formattedGpuBufferFunctions.end()) {
         const auto id = state.module.AllocateId();
@@ -1168,15 +1266,21 @@ std::uint32_t formattedGpuCall(SpirvValueEmitContext& context, const IrValue& in
             SpirvEmitterState& state;
             std::uint32_t label;
             std::uint32_t stopValue;
+            bool stops;
+            bool masksWrites;
             ~Restore() {
                 state.module.EndHelperFunction();
                 state.currentLabel = label;
                 state.bdaStopValue = stopValue;
+                state.bdaStopsInvocations = stops;
+                state.bdaFaultMasksWrites = masksWrites;
                 state.bdaPcOverride = 0u;
             }
         };
         state.module.BeginHelperFunction();
-        const Restore restore{state, state.currentLabel, state.bdaStopValue};
+        const Restore restore{state, state.currentLabel, state.bdaStopValue, state.bdaStopsInvocations, state.bdaFaultMasksWrites};
+        state.bdaStopsInvocations = reportsFault;
+        state.bdaFaultMasksWrites = false;
         state.module.AddName(id, std::string(store ? "store" : "load") + "_formatted_gpu_buffer_x" + std::to_string(components));
         state.module.AddFunction(spv::OpFunction, resultType, id, spv::FunctionControlDontInlineMask, functionType);
         const std::array<std::uint32_t, 11> types{u64, u32, u32, u32, boolean, u32, boolean, u32, u32, u32, valueType};
@@ -1187,15 +1291,15 @@ std::uint32_t formattedGpuCall(SpirvValueEmitContext& context, const IrValue& in
         }
         EmitLabel(state, state.module.AllocateId());
         const auto zero = components == 1u ? ConstantU32(state, 0u) : ConstantU32CompositeZero(state, components);
-        if (stops) state.bdaStopValue = store ? ConstantU32(state, 1u) : state.module.Constant(spv::OpConstantComposite, resultType, zero, ConstantU32(state, 1u));
+        state.bdaStopValue = reportsFault ? (store ? ConstantU32(state, 1u) : state.module.Constant(spv::OpConstantComposite, resultType, zero, ConstantU32(state, 1u))) : 0u;
         state.bdaPcOverride = parameters[9];
         const RuntimeDescriptor shared{parameters[0], parameters[1], parameters[2], parameters[3], parameters[4], parameters[5], parameters[6], parameters[7], parameters[8]};
         const auto value = formatSwitch(context, instruction, shared, components, store, store ? parameters[10] : 0u);
-        if (!stops && store) {
+        if (!reportsFault && store) {
             state.module.AddFunction(spv::OpReturn);
         } else {
-            auto returned = stops && store ? ConstantU32(state, 0u) : value;
-            if (stops && !store) {
+            auto returned = reportsFault && store ? ConstantU32(state, 0u) : value;
+            if (reportsFault && !store) {
                 returned = state.module.AllocateId();
                 state.module.AddFunction(spv::OpCompositeConstruct, resultType, returned, value, ConstantU32(state, 0u));
             }
@@ -1209,7 +1313,7 @@ std::uint32_t formattedGpuCall(SpirvValueEmitContext& context, const IrValue& in
     if (store) call.push_back(data);
     state.module.AddFunction(call);
     const auto result = call[2];
-    if (!stops) return store ? ConstantU32(state, 0u) : result;
+    if (!reportsFault) return store ? ConstantU32(state, 0u) : result;
     if (store) {
         StopBdaInvocationIf(state, Binary(state, spv::OpINotEqual, boolean, result, ConstantU32(state, 0u)));
         return ConstantU32(state, 0u);
@@ -1239,7 +1343,7 @@ std::optional<CoherentPair> coherentPair(SpirvValueEmitContext& context, const I
     const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), byte, ConstantU32(state, 3u));
     const auto aligned = both(state, equal(state, baseMisalignment(context, instruction), ConstantU32(state, 0u)), equal(state, EmitAndConstant(state, byte, 7u), ConstantU32(state, 0u)));
     const auto adjacent = equal(state, high.guest, EmitAddU32(state, low.guest, ConstantU32(state, 4u)));
-    const auto inBounds = both(state, both(state, low.inBounds, high.inBounds), EmitMemoryElementInBounds(state, wide, index));
+    const auto inBounds = both(state, both(state, both(state, low.inBounds, high.inBounds), withoutWrap(state, low.guest, byte)), EmitMemoryElementInBounds(state, wide, index));
     return CoherentPair{wide, index, both(state, both(state, aligned, adjacent), inBounds)};
 }
 
@@ -1436,8 +1540,9 @@ static std::uint32_t RuntimeBufferAtomic(SpirvValueEmitContext& context, const I
         const auto resource = descriptor(context, instruction, active);
         const auto access = address(context, instruction, resource, 0u, 4u);
         const auto storage = directAccess(context, instruction);
-        const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), EmitAddU32(state, access.guest, storage.byteOffset), ConstantU32(state, 2u));
-        const auto guard = both(state, active, both(state, access.inBounds, EmitMemoryElementInBounds(state, storage, index)));
+        const auto byte = EmitAddU32(state, access.guest, storage.byteOffset);
+        const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), byte, ConstantU32(state, 2u));
+        const auto guard = both(state, active, both(state, both(state, access.inBounds, withoutWrap(state, access.guest, byte)), EmitMemoryElementInBounds(state, storage, index)));
         const auto apply = [&] {
             const auto pointer = EmitStorageBufferElementPointer(state, storage, index, TypeStorageBufferElementPointer(state));
             if (state.requirements.bufferAtomicLocks) {
@@ -1459,7 +1564,7 @@ static std::uint32_t RuntimeBufferAtomic(SpirvValueEmitContext& context, const I
                 const auto byte = EmitAddU32(state, access.guest, storage.byteOffset);
                 const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), byte, ConstantU32(state, wide ? 3u : 2u));
                 const auto highIndex = split ? EmitAddU32(state, index, ConstantU32(state, 1u)) : index;
-                auto valid = EmitMemoryElementInBounds(state, storage, highIndex);
+                auto valid = both(state, withoutWrap(state, access.guest, byte), EmitMemoryElementInBounds(state, storage, highIndex));
                 if (bits == 64u) {
                     const auto unaligned = nonzero(state, EmitAndConstant(state, byte, bits / 8u - 1u));
                     const auto guest = Binary(state, spv::OpIAdd, TypeScalarU64(state), resource.base, Unary(state, spv::OpUConvert, TypeScalarU64(state), access.guest));
@@ -1541,7 +1646,7 @@ std::uint32_t EmitRuntimeBufferAtomicPair(SpirvValueEmitContext& context, const 
                     RecordBdaFaultWords(state, Unary(state, spv::OpUConvert, TypeU32(state), guest), guestHigh, ConstantU32(state, 8u), BdaInstructionPc(state, instruction), BdaAbi::FaultReason::Unaligned);
                 });
                 StopBdaInvocationIf(state, unaligned);
-                const auto valid = both(state, Unary(state, spv::OpLogicalNot, TypeBool(state), unaligned), EmitMemoryElementInBounds(state, storage, high));
+                const auto valid = both(state, both(state, Unary(state, spv::OpLogicalNot, TypeBool(state), unaligned), withoutWrap(state, access.guest, byte)), EmitMemoryElementInBounds(state, storage, high));
                 return EmitValueOrDefaultIfCondition(state, valid, type, zero, [&] {
                     const auto lowPointer = EmitStorageBufferElementPointer(state, storage, low, TypeStorageBufferElementPointer(state));
                     const auto highPointer = EmitStorageBufferElementPointer(state, storage, high, TypeStorageBufferElementPointer(state));
