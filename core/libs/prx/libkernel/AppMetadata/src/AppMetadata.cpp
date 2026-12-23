@@ -111,8 +111,7 @@ const bool g_sandboxApp0Mounted = [] {
         const auto parsed = parseParams(metadata / "param.json", metadata / "param.sfo");
         if (parsed.titleId.empty()) return false;
         AddPathAlias_nid_no_patch((std::string("/mnt/sandbox/") + parsed.titleId + "_000/app0").c_str(), (run / "app0").string().c_str());
-        const std::filesystem::path sandbox = parsed.titleId + "_000";
-        return sandbox == sandbox.filename() && mountDirectory(run / "mnt" / "sandbox" / sandbox);
+        return parsed.titleId.find_first_of("/\\:") == std::string::npos && mountDirectory(run / "mnt" / "sandbox" / (parsed.titleId + "_000"));
     } catch (const std::exception&) {
         return false;
     }
