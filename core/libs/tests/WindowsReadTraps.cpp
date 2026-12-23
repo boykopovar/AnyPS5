@@ -1,12 +1,16 @@
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <windows.h>
 
@@ -202,6 +206,111 @@ void CheckAlias() {
     CloseHandle(section);
 }
 
+void CheckStore() {
+    Region region(Block);
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), 2 * Page), "a read-write range was not trapped");
+    std::thread writer([&] { static_cast<volatile std::uint8_t*>(region.base)[Page + 5] = 0x5c; });
+    writer.join();
+    Require(resolved.load() == 1, "a store into a trapped page did not resolve the trap exactly once");
+    Require(region.base[Page + 5] == 0x5c, "the resolver ran after the store into a trapped page and overwrote it");
+    Require(region.base[0] == Stored && region.base[Page + 6] == Stored, "a store into a trapped page did not see the resolver's bytes around it");
+    Require(Protection(region.base) == PAGE_READWRITE && Protection(region.base + Page) == PAGE_READWRITE, "a store into a trapped page did not give back its pages");
+    Require(region.base[2 * Page] == 0x11 && Protection(region.base + 2 * Page) == PAGE_READWRITE, "resolving a trap changed the untrapped page next to it");
+}
+
+constexpr unsigned OnePageReaders = 8;
+std::array<std::atomic<DWORD>, OnePageReaders> onePageThreads{};
+std::atomic<bool> onePageStalled{false};
+
+void ResolveOnePage(std::uintptr_t, std::uintptr_t) {
+    const auto deadline = GetTickCount64() + 5000;
+    for (auto& thread : onePageThreads) {
+        while (!GuestWriteWatchAwaitsReadTrap_nid_postfix(thread.load(std::memory_order_acquire))) {
+            if (GetTickCount64() > deadline) {
+                onePageStalled.store(true, std::memory_order_release);
+                break;
+            }
+            SwitchToThread();
+        }
+    }
+    resolved.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void CheckOnePage() {
+    constexpr unsigned Rounds = 200;
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&ResolveOnePage), "cannot set the read trap resolver");
+    Region region(Block);
+    for (unsigned round = 0; round < Rounds; ++round) {
+        for (auto& thread : onePageThreads) thread.store(0, std::memory_order_release);
+        Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), 2 * Page), "a read-write range was not trapped");
+        std::atomic<bool> start{false};
+        std::atomic<unsigned> early{0};
+        std::vector<std::thread> readers;
+        for (unsigned reader = 0; reader < OnePageReaders; ++reader) {
+            readers.emplace_back([&, reader] {
+                onePageThreads[reader].store(GetCurrentThreadId(), std::memory_order_release);
+                while (!start.load()) std::this_thread::yield();
+                static_cast<void>(static_cast<volatile std::uint8_t*>(region.base)[Page + reader]);
+                if (resolved.load(std::memory_order_acquire) <= round) early.fetch_add(1);
+            });
+        }
+        start.store(true);
+        for (auto& reader : readers) reader.join();
+        Require(!onePageStalled.load(), "not every reader of one trapped page waited for its trap while the resolver ran");
+        Require(early.load() == 0, "a concurrent read of a trapped page went on before the resolver returned");
+        Require(resolved.load() == round + 1, "concurrent reads of one trapped page did not resolve its trap exactly once");
+    }
+}
+
+thread_local bool bypassing = false;
+
+void CheckBypassOnly() {
+    GuestWriteWatchSetReadTrapBypass_nid_postfix(+[] { return bypassing; });
+    Region region(Block);
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), 2 * Page), "a read-write range was not trapped");
+    std::uint8_t seen = 0;
+    std::thread reader([&] {
+        bypassing = true;
+        seen = static_cast<volatile std::uint8_t*>(region.base)[3];
+    });
+    reader.join();
+    Require(seen == 0x11, "a read by a bypassing thread did not see the bytes under the trap");
+    Require(resolved.load() == 0, "a read by a bypassing thread ran the resolver");
+    Require(Protection(region.base) == PAGE_READWRITE, "a read by a bypassing thread did not open its page");
+    Require(Protection(region.base + Page) == PAGE_NOACCESS, "a read by a bypassing thread opened a trapped page it did not read");
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> trapped;
+    GuestWriteWatchReadTraps_nid_postfix(region.Address(), region.bytes, +[](void* context, std::uintptr_t begin, std::uintptr_t end) { static_cast<std::vector<std::pair<std::uintptr_t, std::uintptr_t>>*>(context)->emplace_back(begin, end); }, &trapped);
+    Require(trapped.size() == 1 && trapped[0].first == region.Address(1) && trapped[0].second == region.Address(2), "a read by a bypassing thread did not leave exactly the page it did not read reported as trapped");
+    Require(region.ReadFromThread(Page + 1) == Stored, "a read of the page a bypass left trapped did not see the resolver's store");
+    Require(resolved.load() == 1, "the trap a bypass left on a page was not resolved exactly once");
+    Require(Protection(region.base + Page) == PAGE_READWRITE, "a resolved trap did not give back the page a bypass left trapped");
+}
+
+std::vector<std::uintptr_t> Written(const Region& region, std::size_t pages) {
+    std::vector<void*> written(pages);
+    ULONG_PTR count = written.size();
+    DWORD granularity = 0;
+    Require(GetWriteWatch(0, region.base, pages * Page, written.data(), &count, &granularity) == 0, "cannot read the write watch");
+    std::vector<std::uintptr_t> found;
+    for (ULONG_PTR index = 0; index < count; ++index) found.push_back((reinterpret_cast<std::uintptr_t>(written[index]) - region.Address()) / Page);
+    return found;
+}
+
+void CheckReleaseWatch() {
+    Region region(Block);
+    Require(ResetWriteWatch(region.base, region.bytes) == 0, "cannot reset the write watch");
+    region.base[0] = 0x55;
+    Require(Written(region, 2) == std::vector<std::uintptr_t>{0}, "a store before the trap was not recorded by the write watch");
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), 2 * Page), "a read-write range was not trapped");
+    GuestWriteWatchReleaseReads_nid_postfix(region.Address(), 2 * Page);
+    Require(Protection(region.base) == PAGE_READWRITE && Protection(region.base + Page) == PAGE_READWRITE, "a released trap did not give back its pages");
+    Require(resolved.load() == 0, "releasing a trap ran the resolver");
+    Require(Written(region, 2) == std::vector<std::uintptr_t>{0}, "releasing a trap changed the write watch of its pages");
+    region.base[Page] = 0x66;
+    Require(Written(region, 3) == std::vector<std::uintptr_t>({0, 1}), "a store after a trap was released was not recorded by the write watch, or the untrapped page next to it was marked written");
+    Require(region.base[0] == 0x55 && region.base[Page] == 0x66, "a released trap lost the bytes stored around it");
+}
+
 std::atomic<bool> resolving{false};
 SRWLOCK holderLock = SRWLOCK_INIT;
 thread_local bool holding = false;
@@ -229,6 +338,57 @@ void CheckHolder() {
     reader.join();
     Require(seen == Stored, "a read of a trapped page did not wait for the resolver");
     Require(resolved.load() == 1, "the trap was not resolved exactly once");
+}
+
+void CheckUnmapLock() {
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&ResolveHeld), "cannot set the read trap resolver");
+    Region region(Block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(region.base, region.bytes, true, true, false);
+    }
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(1), Page), "a read-write page was not trapped");
+    std::atomic<bool> held{false};
+    std::atomic<bool> mutating{false};
+    std::atomic<bool> leased{false};
+    std::atomic<bool> finished{false};
+    std::thread device([&] {
+        AcquireSRWLockExclusive(&holderLock);
+        held.store(true, std::memory_order_release);
+        while (!mutating.load(std::memory_order_acquire)) std::this_thread::yield();
+        static_cast<void>(GuestAllocations::GuestAllocationsAcquire_nid_postfix());
+        leased.store(true, std::memory_order_release);
+        ReleaseSRWLockExclusive(&holderLock);
+    });
+    std::thread watchdog([&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!finished.load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                std::fprintf(stderr, "an unmap over a trapped range waited for the resolver's lock inside the allocations lock\n");
+                std::fflush(stderr);
+                TerminateProcess(GetCurrentProcess(), 1);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    });
+    while (!held.load(std::memory_order_acquire)) std::this_thread::yield();
+    {
+        GuestAllocations::Mutation mutation;
+        mutating.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        mutation.Unmap(region.base, region.bytes, [&](const void* piece, std::size_t bytes, const void*, bool) {
+            GuestArena::GuestArenaReset_nid_postfix(const_cast<void*>(piece), bytes);
+        });
+    }
+    finished.store(true, std::memory_order_release);
+    device.join();
+    watchdog.join();
+    Require(leased.load() && resolved.load() == 1, "the unmap did not resolve the trap before the range went away");
+    GuestArena::GuestArenaCommit_nid_postfix(region.base, region.bytes, PAGE_READWRITE, region.bytes);
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(1), Page), "the unmap left its host write open");
+    GuestWriteWatchReleaseReads_nid_postfix(region.Address(1), Page);
+    GuestArena::GuestArenaRelease_nid_postfix(region.base, region.bytes);
+    region.base = nullptr;
 }
 
 void CheckThreads() {
@@ -260,15 +420,27 @@ void CheckThreads() {
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected trap, release, host, arenahost, unknown, reset, alias, trapped, generation, untrapped, holder or threads");
+        Require(argc == 2, "expected trap, release, host, arenahost, unknown, reset, alias, trapped, generation, untrapped, holder, unmaplock, threads, store, onepage, bypassonly or releasewatch");
         const std::string mode = argv[1];
         if (mode == "holder") {
             CheckHolder();
             return 0;
         }
+        if (mode == "unmaplock") {
+            CheckUnmapLock();
+            return 0;
+        }
         if (mode == "threads") {
             CheckThreads();
             return 0;
+        }
+        if (mode == "onepage") {
+            CheckOnePage();
+            return 0;
+        }
+        if (mode == "releasewatch" && !GuestArena::GuestArenaWriteWatched_nid_postfix()) {
+            std::fprintf(stderr, "the guest arena is not write-watched\n");
+            return 77;
         }
         Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&Resolve), "cannot set the read trap resolver");
         if (mode == "trap") CheckTrap();
@@ -281,6 +453,9 @@ int main(int argc, char** argv) {
         else if (mode == "trapped") CheckTrapped();
         else if (mode == "generation") CheckGeneration();
         else if (mode == "untrapped") CheckUntrapped();
+        else if (mode == "store") CheckStore();
+        else if (mode == "bypassonly") CheckBypassOnly();
+        else if (mode == "releasewatch") CheckReleaseWatch();
         else throw std::runtime_error("unknown mode");
         return 0;
     } catch (const std::exception& error) {

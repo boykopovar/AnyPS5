@@ -1,0 +1,5 @@
+# libSceContentExport
+
+## add Functional
+
+- [sceContentExportFromData end state](../../../core/libs/prx/libSceContentExport/Export.cpp) (libSceContentExport) - when it returns past the session check, with success or an error, the session ends, so GetProgress answers 100 (`0x809D3002` below SDK 6.00) instead of throwing. The firmware 9.20 [reading](https://github.com/boykopovar/AnyPS5/issues/25863#issuecomment-7136157911) lists a store of state 2 (ended, success or failure) at `0x137d`, after the state-5 and state-6 stores at `0x1067` and `0x12de` around this export's chunk-writer call at `0x118f`; that routine was not read as this export's by name. A running export's progress is not tracked, and a session restarted during the callbacks is left as it is. Temporary names add an index no running export of the slot holds, so a nested export never shares a running export's files; a 65th export nested on one slot answers `0x809D3006`, a host limit. Nothing removes the files, as in the module.

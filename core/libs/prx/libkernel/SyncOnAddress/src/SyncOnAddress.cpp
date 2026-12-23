@@ -31,6 +31,7 @@
  */
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -45,10 +46,20 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <vector>
+
+#ifdef __linux__
+#include <cstdio>
+#include <sys/sysmacros.h>
+#elif defined(__APPLE__)
+#include <libproc.h>
+#include <unistd.h>
+#endif
 
 #include "SceTypes.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Pthread/include/ThreadLifecycle.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
@@ -392,11 +403,22 @@ int UmtxDeadline(const void* sizeArgument, const void* timeArgument, std::option
     } else {
         KernelTimespec now{};
         clock_gettime_nid_postfix(static_cast<int>(time.clockId), &now);
-
-        remaining = SaturatingNanos(time.timeout.tv_sec - now.tv_sec, time.timeout.tv_nsec - now.tv_nsec);
+        if (time.timeout.tv_sec < now.tv_sec) {
+            remaining = 0;
+        } else {
+            const std::uint64_t secDiff = static_cast<std::uint64_t>(time.timeout.tv_sec) - static_cast<std::uint64_t>(now.tv_sec);
+            if (secDiff >= UNBOUNDED_WAIT_NANOS / NANOS_PER_SECOND) {
+                remaining = UNBOUNDED_WAIT_NANOS;
+            } else {
+                remaining = SaturatingNanos(static_cast<std::int64_t>(secDiff), time.timeout.tv_nsec - now.tv_nsec);
+            }
+        }
     }
     if (remaining < UNBOUNDED_WAIT_NANOS) {
-        deadlineNanos = TimedWait::NowNanos() + remaining;
+        const std::uint64_t waitNow = TimedWait::NowNanos();
+        deadlineNanos = remaining > std::numeric_limits<std::uint64_t>::max() - waitNow
+            ? std::numeric_limits<std::uint64_t>::max()
+            : waitNow + remaining;
     }
     return 0;
 }
@@ -435,9 +457,18 @@ int UmtxNwakePrivate(void* object, std::uint64_t value) {
     if (object == nullptr) {
         return GUEST_EFAULT;
     }
+    constexpr std::int32_t batchSize = 128;
     const auto* addresses = static_cast<void* const*>(object);
-    for (std::int32_t index = 0; index < count; ++index) {
-        WakeAddress(reinterpret_cast<std::uintptr_t>(addresses[index]), std::numeric_limits<std::int32_t>::max(), true);
+    void* batch[batchSize];
+    for (std::int32_t position = 0; position < count;) {
+        const std::int32_t chunk = std::min(count - position, batchSize);
+        if (!GuestCopyIn_nid_no_patch(batch, addresses + position, static_cast<std::size_t>(chunk) * sizeof(void*))) {
+            return GUEST_EFAULT;
+        }
+        for (std::int32_t index = 0; index < chunk; ++index) {
+            WakeAddress(reinterpret_cast<std::uintptr_t>(batch[index]), std::numeric_limits<std::int32_t>::max(), true);
+        }
+        position += chunk;
     }
     return 0;
 }
@@ -473,6 +504,9 @@ int SemWait(UserSemaphore* semaphore, const void* sizeArgument, const void* time
     if (!IsAlignedAddress<std::uint32_t>(reinterpret_cast<std::uintptr_t>(semaphore))) {
         APS5_INVALID_ARG_EX;
     }
+    if (!TryLoadAddressValue(&semaphore->hasWaiters) || !TryLoadAddressValue(&semaphore->count)) {
+        return GUEST_EFAULT;
+    }
     const bool woken = WaitOnKeyUntil(reinterpret_cast<std::uintptr_t>(semaphore), [&] {
         std::uint32_t idle = 0;
         std::atomic_ref<std::uint32_t>(semaphore->hasWaiters).compare_exchange_strong(idle, 1);
@@ -487,6 +521,9 @@ int SemWake(UserSemaphore* semaphore) {
     }
     if (!IsAlignedAddress<std::uint32_t>(reinterpret_cast<std::uintptr_t>(semaphore))) {
         APS5_INVALID_ARG_EX;
+    }
+    if (!TryLoadAddressValue(&semaphore->hasWaiters)) {
+        return GUEST_EFAULT;
     }
     const auto key = reinterpret_cast<std::uintptr_t>(semaphore);
     DeferringDelivery([&] { WakeSemaphoreLocked(key, semaphore); });
@@ -577,7 +614,7 @@ int MutexWake2(void* object, std::uint64_t value) {
         while ((current & UMUTEX_CONTESTED) == 0 && (queue.size() > 1 || (current & ~UMUTEX_CONTESTED) != 0) &&
                !owner.compare_exchange_weak(current, current | UMUTEX_CONTESTED)) {
         }
-        if ((current & ~UMUTEX_CONTESTED) != 0) {
+        if ((current & ~UMUTEX_CONTESTED) != 0 && current != UMUTEX_RB_OWNERDEAD && current != UMUTEX_RB_NOTRECOV) {
             return;
         }
         AddressWaiter* waiter = queue.front();
@@ -606,10 +643,6 @@ int CheckMutex(UserMutex* mutex) {
     }
     if (!IsAlignedAddress<std::uint32_t>(reinterpret_cast<std::uintptr_t>(mutex))) {
         APS5_INVALID_ARG_EX;
-    }
-    const std::uint32_t flags = std::atomic_ref<std::uint32_t>(mutex->flags).load();
-    if ((flags & UMUTEX_ROBUST) != 0 && (flags & (UMUTEX_PRIO_INHERIT | UMUTEX_PRIO_PROTECT)) != 0) {
-        NotImplemented_nid_no_patch("_umtx_op on a priority-inheriting or priority-protected robust umutex");
     }
     return 0;
 }
@@ -677,6 +710,11 @@ int MutexLock(UserMutex* mutex, bool acquire, const void* sizeArgument, const vo
         return error;
     }
     const std::uint32_t id = CurrentOwnerId();
+    if (!acquire && (std::atomic_ref<std::uint32_t>(mutex->flags).load() & UMUTEX_PRIO_INHERIT) != 0) {
+        int error = 0;
+        TryAcquireMutex(mutex, id, error);
+        return error;
+    }
     const auto key = reinterpret_cast<std::uintptr_t>(&mutex->owner);
     for (;;) {
         bool done = false;
@@ -719,12 +757,15 @@ int MutexUnlock(UserMutex* mutex, bool ownerDied = false) {
         return error;
     }
     const std::uint32_t flags = std::atomic_ref<std::uint32_t>(mutex->flags).load();
-    if ((flags & UMUTEX_PRIO_PROTECT) != 0) {
-        NotImplemented_nid_no_patch("_umtx_op unlock of a priority-protected umutex");
+    if ((flags & (UMUTEX_PRIO_INHERIT | UMUTEX_PRIO_PROTECT)) == (UMUTEX_PRIO_INHERIT | UMUTEX_PRIO_PROTECT)) {
+        return GUEST_EINVAL;
     }
     std::atomic_ref<std::uint32_t> owner(mutex->owner);
     if ((owner.load() & ~UMUTEX_CONTESTED) != CurrentOwnerId()) {
         return GUEST_EPERM;
+    }
+    if ((flags & UMUTEX_PRIO_PROTECT) != 0) {
+        NotImplemented_nid_no_patch("_umtx_op unlock of a priority-protected umutex");
     }
     const auto key = reinterpret_cast<std::uintptr_t>(&mutex->owner);
     DeferringDelivery([&] {
@@ -789,12 +830,13 @@ int ConditionWait(UserCondition* condition, UserMutex* mutex, std::uint64_t flag
     if (const int error = CheckMutex(mutex); error != 0) {
         return error;
     }
-    if ((std::atomic_ref<std::uint32_t>(mutex->flags).load() & UMUTEX_PRIO_PROTECT) != 0) {
-        NotImplemented_nid_no_patch("_umtx_op condition wait on a priority-protected umutex");
-    }
     std::optional<std::uint64_t> deadline;
     if (const int error = ConditionDeadline(condition, flags, timeArgument, deadline); error != 0) {
         return error;
+    }
+    if ((std::atomic_ref<std::uint32_t>(mutex->flags).load() & (UMUTEX_PRIO_INHERIT | UMUTEX_PRIO_PROTECT)) == UMUTEX_PRIO_PROTECT &&
+        (std::atomic_ref<std::uint32_t>(mutex->owner).load() & ~UMUTEX_CONTESTED) == CurrentOwnerId()) {
+        NotImplemented_nid_no_patch("_umtx_op condition wait on a priority-protected umutex");
     }
     const auto key = reinterpret_cast<std::uintptr_t>(condition);
     auto& bucket = BucketOf(key);
@@ -938,6 +980,10 @@ int RwlockLock(UserRwlock* rwlock, bool writer, std::uint64_t operationFlags, co
             }
         }
         if (!woken) {
+            constexpr auto rwlockWaiterState = URWLOCK_WRITE_OWNER | URWLOCK_WRITE_WAITERS | URWLOCK_READ_WAITERS;
+            if (writer && left == 0 && (state.load() & rwlockWaiterState) == URWLOCK_READ_WAITERS) {
+                WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->state), std::numeric_limits<std::int32_t>::max(), false);
+            }
             return GUEST_ETIMEDOUT;
         }
     }
@@ -968,9 +1014,175 @@ int RwlockUnlock(UserRwlock* rwlock) {
     if (writers && (!preferReader || !readers)) {
         WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->blockedWriters), 1, false);
     } else if (readers) {
-        WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->state), std::numeric_limits<std::int32_t>::max(), false);
+        if (WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->state), std::numeric_limits<std::int32_t>::max(), false) == 0 && writers) {
+            WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->blockedWriters), 1, false);
+        }
     }
     return 0;
+}
+
+constexpr int UMTX_OP_SHM = 25;
+constexpr std::uint32_t UMTX_SHM_CREAT = 0x0001;
+constexpr std::uint32_t UMTX_SHM_LOOKUP = 0x0002;
+constexpr std::uint32_t UMTX_SHM_DESTROY = 0x0004;
+constexpr std::uint32_t UMTX_SHM_ALIVE = 0x0008;
+constexpr int GUEST_ESRCH = 3;
+constexpr int GUEST_EBADF = 9;
+constexpr int GUEST_ENOTTY = 25;
+constexpr int GUEST_O_RDWR = 0x0002;
+constexpr int GUEST_O_CLOEXEC = 0x00100000;
+constexpr int GUEST_F_DUPFD = 0;
+constexpr int GUEST_F_SETFD = 2;
+constexpr int GUEST_FD_CLOEXEC = 1;
+
+struct ShmIdentity {
+    std::uint32_t device;
+    std::uint32_t inode;
+    bool operator==(const ShmIdentity&) const = default;
+};
+
+struct ShmRegistration {
+    int descriptor;
+    ShmIdentity identity;
+};
+
+std::mutex g_shmMutex;
+std::unordered_map<std::uintptr_t, ShmRegistration> g_shmRegistry;
+std::vector<ShmIdentity> g_shmDestroyed;
+
+std::optional<ShmIdentity> DescriptorIdentity(int descriptor) {
+    FileStat status{};
+    if (_fstat_nid_postfix(descriptor, &status) != 0) {
+        return std::nullopt;
+    }
+    return ShmIdentity{status.st_dev, status.st_ino};
+}
+
+std::optional<ShmIdentity> MappedIdentity(void* address) {
+    const auto start = reinterpret_cast<std::uintptr_t>(address);
+#ifdef __linux__
+    std::FILE* maps = std::fopen("/proc/self/maps", "re");
+    if (maps == nullptr) {
+        NotImplemented_nid_no_patch("_umtx_op UMTX_SHM_ALIVE without /proc/self/maps");
+    }
+    std::optional<ShmIdentity> identity;
+    char line[4096];
+    while (std::fgets(line, sizeof(line), maps) != nullptr) {
+        unsigned long begin = 0;
+        unsigned long end = 0;
+        unsigned int major = 0;
+        unsigned int minor = 0;
+        unsigned long inode = 0;
+        if (std::sscanf(line, "%lx-%lx %*s %*s %x:%x %lu", &begin, &end, &major, &minor, &inode) == 5 && begin <= start && start < end) {
+            if (inode != 0) {
+                identity = ShmIdentity{static_cast<std::uint32_t>(makedev(major, minor)), static_cast<std::uint32_t>(inode)};
+            }
+            break;
+        }
+    }
+    std::fclose(maps);
+    return identity;
+#elif defined(__APPLE__)
+    proc_regionwithpathinfo region{};
+    if (proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, start, &region, sizeof(region)) != static_cast<int>(sizeof(region))) {
+        return std::nullopt;
+    }
+    const auto& info = region.prp_prinfo;
+    if (start < info.pri_address || start - info.pri_address >= info.pri_size || region.prp_vip.vip_vi.vi_stat.vst_ino == 0) {
+        return std::nullopt;
+    }
+    return ShmIdentity{static_cast<std::uint32_t>(region.prp_vip.vip_vi.vi_stat.vst_dev), static_cast<std::uint32_t>(region.prp_vip.vip_vi.vi_stat.vst_ino)};
+#else
+    (void)start;
+    NotImplemented_nid_no_patch("_umtx_op UMTX_SHM_ALIVE on a host without a mapping query");
+#endif
+}
+
+bool ShmKeyWritable(void* address) {
+    if (!TryLoadAddressValue(static_cast<std::uint8_t*>(address))) {
+        return false;
+    }
+    const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(address), false);
+    return range == nullptr || range->writable;
+}
+
+int CreateShmRegistration(ShmRegistration& created) {
+    const int descriptor = shm_open_nid_postfix(reinterpret_cast<const char*>(1), GUEST_O_RDWR | GUEST_O_CLOEXEC, 0);
+    if (descriptor < 0) {
+        return *__error_nid_postfix();
+    }
+    std::optional<ShmIdentity> identity;
+    if (ftruncate_nid_postfix(descriptor, static_cast<std::int64_t>(PS5_PAGE_SIZE)) != 0 || !(identity = DescriptorIdentity(descriptor))) {
+        const int error = *__error_nid_postfix();
+        close_nid_postfix(descriptor);
+        return error;
+    }
+    created = ShmRegistration{descriptor, *identity};
+    std::erase(g_shmDestroyed, *identity);
+    return 0;
+}
+
+int OpenShmRegistration(const ShmRegistration& registration, int& descriptor) {
+    descriptor = fcntl_nid_postfix(registration.descriptor, GUEST_F_DUPFD, 0);
+    if (descriptor >= 0 && DescriptorIdentity(descriptor) == registration.identity) {
+        if (fcntl_nid_postfix(descriptor, GUEST_F_SETFD, GUEST_FD_CLOEXEC) == 0) {
+            return 0;
+        }
+        const int error = *__error_nid_postfix();
+        close_nid_postfix(descriptor);
+        return error;
+    }
+    if (descriptor >= 0) {
+        close_nid_postfix(descriptor);
+    } else if (const int error = *__error_nid_postfix(); error != GUEST_EBADF) {
+        return error;
+    }
+    NotImplemented_nid_no_patch("_umtx_op UMTX_OP_SHM after the title closed the registry descriptor");
+}
+
+int UmtxShm(void* address, std::uint64_t value, int& descriptor) {
+    const auto flags = static_cast<std::uint32_t>(value);
+    const auto operation = flags & (UMTX_SHM_CREAT | UMTX_SHM_LOOKUP | UMTX_SHM_DESTROY | UMTX_SHM_ALIVE);
+    if (operation == 0 || (operation & (operation - 1)) != 0) {
+        return GUEST_EINVAL;
+    }
+    if (operation == UMTX_SHM_ALIVE) {
+        if (!TryLoadAddressValue(static_cast<std::uint8_t*>(address))) {
+            return GUEST_EFAULT;
+        }
+        std::lock_guard<std::mutex> lock(g_shmMutex);
+        if (g_shmDestroyed.empty()) {
+            return 0;
+        }
+        const auto backing = MappedIdentity(address);
+        return backing && std::find(g_shmDestroyed.begin(), g_shmDestroyed.end(), *backing) != g_shmDestroyed.end() ? GUEST_ENOTTY : 0;
+    }
+    if (!ShmKeyWritable(address)) {
+        return GUEST_EFAULT;
+    }
+    const auto key = reinterpret_cast<std::uintptr_t>(address);
+    std::lock_guard<std::mutex> lock(g_shmMutex);
+    auto found = g_shmRegistry.find(key);
+    if (operation == UMTX_SHM_CREAT && found == g_shmRegistry.end()) {
+        ShmRegistration created{};
+        if (const int error = CreateShmRegistration(created); error != 0) {
+            return error;
+        }
+        found = g_shmRegistry.emplace(key, created).first;
+    }
+    if (found == g_shmRegistry.end()) {
+        return GUEST_ESRCH;
+    }
+    if (operation == UMTX_SHM_DESTROY) {
+        const ShmRegistration destroyed = found->second;
+        g_shmRegistry.erase(found);
+        g_shmDestroyed.push_back(destroyed.identity);
+        if (DescriptorIdentity(destroyed.descriptor) == destroyed.identity) {
+            close_nid_postfix(destroyed.descriptor);
+        }
+        return 0;
+    }
+    return OpenShmRegistration(found->second, descriptor);
 }
 
 int SetRobustLists(std::uint64_t size, const void* parameters) {
@@ -1127,13 +1339,20 @@ int APS5_VABI _umtx_op_nid_postfix(void* object, int operation, std::uint64_t va
         case UMTX_OP_MUTEX_WAKE:
             error = MutexWake(static_cast<UserMutex*>(object));
             break;
-        case UMTX_OP_SET_CEILING:
-            if (object == nullptr || (std::atomic_ref<std::uint32_t>(static_cast<UserMutex*>(object)->flags).load() & UMUTEX_PRIO_PROTECT) == 0) {
-                error = object == nullptr ? GUEST_EFAULT : GUEST_EINVAL;
+        case UMTX_OP_SET_CEILING: {
+            std::optional<std::uint32_t> flags;
+            if (object != nullptr) {
+                flags = TryLoadAddressValue(reinterpret_cast<std::uint32_t*>(static_cast<unsigned char*>(object) + offsetof(UserMutex, flags)));
+            }
+            if (!flags) {
+                error = GUEST_EFAULT;
+            } else if ((*flags & UMUTEX_PRIO_PROTECT) == 0) {
+                error = GUEST_EINVAL;
             } else {
                 NotImplemented_nid_no_patch("_umtx_op ceiling of a priority-protected umutex");
             }
             break;
+        }
         case UMTX_OP_CV_WAIT:
             error = ConditionWait(static_cast<UserCondition*>(object), static_cast<UserMutex*>(sizeArgument), value, timeArgument, caller);
             break;
@@ -1148,6 +1367,14 @@ int APS5_VABI _umtx_op_nid_postfix(void* object, int operation, std::uint64_t va
         case UMTX_OP_RW_UNLOCK:
             error = RwlockUnlock(static_cast<UserRwlock*>(object));
             break;
+        case UMTX_OP_SHM: {
+            int result = 0;
+            error = UmtxShm(sizeArgument, value, result);
+            if (error == 0) {
+                return result;
+            }
+            break;
+        }
         case UMTX_OP_MEASURED_NOOP:
             break;
         default:

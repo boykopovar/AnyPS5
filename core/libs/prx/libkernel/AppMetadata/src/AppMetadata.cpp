@@ -140,6 +140,7 @@ const bool g_dataMounted = [] {
         if (error) return false;
         const auto metadata = run / "app0" / "sce_sys";
         if (!fileExists(metadata / "param.json") && !fileExists(metadata / "param.sfo")) return false;
+        mountDirectory(run / "devlog" / "app");
         return mountDirectory(run / "data");
     } catch (const std::exception&) {
         return false;

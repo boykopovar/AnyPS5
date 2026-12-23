@@ -5,6 +5,7 @@
 #if defined(__x86_64__)
 #include "prx/libc/include/ExtendedPrecisionParts.hpp"
 #endif
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestLongDouble.hpp"
 #include <algorithm>
 #include <array>
@@ -23,6 +24,7 @@
 
 extern "C" std::FILE* GuestStandardOutputFile_nid_no_patch();
 extern "C" std::FILE* GuestStandardOutputForWriting_nid_no_patch();
+extern "C" int GuestStandardOutputPrint_nid_no_patch(const char* format, const void* args);
 
 namespace LibcDetail {
 
@@ -40,7 +42,7 @@ class FormatArguments {
 
 public:
     explicit FormatArguments(const void* source) {
-        std::memcpy(&args, source, sizeof(args));
+        if (!GuestCopyIn_nid_no_patch(&args, source, sizeof(args))) GuestFault_nid_no_patch(__func__);
     }
 
     void Number(const std::vector<ArgumentClass>& classes) {
@@ -92,10 +94,12 @@ private:
             }
         }
         if constexpr (std::is_same_v<T, long double>) {
-            return GuestLongDoubleLoad(address);
+            unsigned char bytes[GuestLongDoubleBytes];
+            if (!GuestCopyIn_nid_no_patch(bytes, address, sizeof(bytes))) GuestFault_nid_no_patch(__func__);
+            return GuestLongDoubleLoad(bytes);
         } else {
             T value;
-            std::memcpy(&value, address, sizeof(value));
+            if (!GuestCopyIn_nid_no_patch(&value, address, sizeof(value))) GuestFault_nid_no_patch(__func__);
             return value;
         }
     }
@@ -906,9 +910,7 @@ inline int PrintWindows(const char* format, const void* args) {
     if (!output) return -1;
     std::string buffer;
     const int size = FormatWindows(nullptr, 0, format, args, &buffer);
-    if (std::fwrite(buffer.data(), 1, static_cast<size_t>(size), output) != static_cast<size_t>(size))
-        throw std::runtime_error("Formatted output write failed");
-    return size;
+    return std::fwrite(buffer.data(), 1, static_cast<size_t>(size), output) == static_cast<size_t>(size) ? size : -1;
 }
 
 }

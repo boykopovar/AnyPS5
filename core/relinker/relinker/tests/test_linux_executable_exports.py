@@ -344,10 +344,11 @@ def main():
             "    int (*function)(void) = dlsym(RTLD_DEFAULT, \"FixtureExport\");\n"
             "    _exit(function && function() == 42 ? 42 : 1);\n"
             "}\n")
-        library = work / "probe.so"
+        (work / "libs").mkdir()
+        library = work / "libs" / "probe.so"
         subprocess.run([os.environ.get("CC", "cc"), "-shared", "-fPIC", str(probe), "-o", str(library), "-ldl", "-Wl,-init,check"], check=True)
         image = fixture()
-        strings = b"\0FixtureExport#A#B\0".ljust(32, b"\0") + str(library).encode() + b"\0"
+        strings = b"\0FixtureExport#A#B\0".ljust(32, b"\0") + library.name.encode() + b"\0"
         image[0x4600:0x4600 + len(strings)] = strings
         image[0x4210:0x4216] = bytes.fromhex("b82a000000c3")
         struct.pack_into("<IBBHQQ", image, 0x4900, 0, 0, 0, 0, 0, 0)
@@ -380,7 +381,7 @@ def main():
             "    int (*fd)(void) = dlsym(RTLD_DEFAULT, \"Ab\");\n"
             "    _exit(fa && fb && fc && fd && fa() == 42 && fb() == 42 && fc() == 42 && fd() == 42 ? 42 : 1);\n"
             "}\n")
-        multi_lib = work / "multi_probe.so"
+        multi_lib = work / "libs" / "multi_probe.so"
         subprocess.run([os.environ.get("CC", "cc"), "-shared", "-fPIC", str(multi_probe), "-o", str(multi_lib), "-ldl", "-Wl,-init,check"], check=True)
         multi_image = fixture()
         multi_names = ["Ae", "Ad", "Ac", "Ab"]
@@ -390,7 +391,7 @@ def main():
             offset = len(multi_strings)
             multi_strings.extend(name.encode() + b"\0")
             struct.pack_into("<IBBHQQ", multi_image, 0x4900 + index * 24, offset, info, visibility, section, value, size)
-        multi_strings = multi_strings.ljust(64, b"\0") + str(multi_lib).encode() + b"\0"
+        multi_strings = multi_strings.ljust(64, b"\0") + multi_lib.name.encode() + b"\0"
         multi_image[0x4600:0x4600 + len(multi_strings)] = multi_strings
         multi_image[0x4210:0x4216] = bytes.fromhex("b82a000000c3")
         multi_tags = [(5, 0x600), (10, len(multi_strings)), (6, 0x900), (11, 24), (7, 0x700),

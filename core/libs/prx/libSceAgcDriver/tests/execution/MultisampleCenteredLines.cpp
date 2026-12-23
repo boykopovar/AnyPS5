@@ -50,6 +50,8 @@ constexpr std::uint32_t MultisampledAttrib = (SampleShift << 12u) | (SampleShift
 constexpr std::uint32_t TiledAttrib3 = 0x4dc6c000u;
 constexpr std::uint32_t AaConfig4x = 0x0020c002u;
 constexpr std::uint32_t MsaaEnableClear = 2;
+constexpr std::uint32_t MsaaEnableSet = 3;
+constexpr std::uint32_t TriangleList = 4;
 constexpr std::uint32_t StandardLocations4x = 0x622ae6aeu;
 constexpr std::uint32_t Format16161616Float = 71;
 constexpr std::uint32_t Type2DMsaa = 14;
@@ -87,6 +89,7 @@ alignas(256) constexpr std::array<std::array<float, 4>, 4> Lines{{
 
 alignas(256) std::array<std::uint32_t, Threads * Words> Buffer{};
 alignas(256) std::array<std::array<std::byte, 4096>, Primitives.size()> LinePixels{};
+alignas(256) std::array<std::byte, 4096> TrianglePixels{};
 
 struct Block {
     explicit Block(std::size_t bytes) : bytes(bytes) {
@@ -121,11 +124,12 @@ struct Block {
 AgcDriver::QueueState LineQueue(const Block& block, std::uint32_t primitive) {
     const auto half = std::bit_cast<std::uint32_t>(static_cast<float>(Side) / 2.0f);
     const auto extent = (Side << 16u) | Side;
+    const bool triangle = primitive == TriangleList;
     AgcDriver::QueueState queue;
     queue.userConfig[0x242] = primitive;
     queue.context = {
         {0x2d5, 0x2000}, {0x1b6, 0}, {0x207, 0}, {0x200, 0}, {0x203, 0x800},
-        {0x2dc, 0xaa00}, {0x2f8, AaConfig4x}, {0x292, MsaaEnableClear}, {0x293, 0},
+        {0x2dc, 0xaa00}, {0x2f8, triangle ? 0u : AaConfig4x}, {0x292, triangle ? MsaaEnableSet : MsaaEnableClear}, {0x293, 0},
         {0x80, 0}, {0x8d, 0}, {0x83, 0xffff}, {0x8c, 0xa},
         {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
         {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240},
@@ -139,7 +143,7 @@ AgcDriver::QueueState LineQueue(const Block& block, std::uint32_t primitive) {
         {0x10f, half}, {0x110, half}, {0x111, std::bit_cast<std::uint32_t>(-static_cast<float>(Side) / 2.0f)}, {0x112, half},
         {0x113, std::bit_cast<std::uint32_t>(1.0f)}, {0x114, 0}, {0xb4, 0}, {0xb5, std::bit_cast<std::uint32_t>(1.0f)}
     };
-    for (std::uint32_t offset = 0x2fe; offset <= 0x30d; ++offset) queue.context[offset] = (offset - 0x2feu) % 4u == 0 ? StandardLocations4x : 0u;
+    for (std::uint32_t offset = 0x2fe; offset <= 0x30d; ++offset) queue.context[offset] = !triangle && (offset - 0x2feu) % 4u == 0 ? StandardLocations4x : 0u;
     queue.shader[0x008] = 0x100;
     queue.shader[0x009] = 0;
     return queue;
@@ -148,7 +152,7 @@ AgcDriver::QueueState LineQueue(const Block& block, std::uint32_t primitive) {
 AgcDriver::Graphics::State DecodeLines(const Block& block, std::uint32_t primitive) {
     const auto state = AgcDriver::Graphics::DecodeState(LineQueue(block, primitive));
     const auto& color = state.color;
-    Require(state.topology == (primitive == 2u ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : VK_PRIMITIVE_TOPOLOGY_LINE_STRIP), "VGT_PRIMITIVE_TYPE " + std::to_string(primitive) + " did not decode as a line list or strip");
+    Require(state.topology == (primitive == 2u ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : primitive == 3u ? VK_PRIMITIVE_TOPOLOGY_LINE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST), "VGT_PRIMITIVE_TYPE " + std::to_string(primitive) + " did not decode as a line list, a line strip or a triangle list");
     Require(state.colors.size() == 1 && color.address == block.Address() && color.format == VK_FORMAT_R16G16B16A16_SFLOAT && color.samples == Samples && color.extent.width == Side && color.extent.height == Side, "the target did not decode as a 16x16 RGBA16F surface of 4 samples");
     Require(state.samples == Samples && !state.depth && !state.perSampleShading && !state.alphaToCoverage, "the lines did not decode as a 4x draw without depth, sample shading or alpha-to-coverage");
     const auto locations = AgcDriver::Graphics::SampleLocations(state);
@@ -290,12 +294,13 @@ void CompareLines(AgcDriver::VulkanDevice& device, const Block& block, std::uint
             Require(oneSample || std::all_of(bytes, bytes + 4, [](std::byte value) { return value == std::byte{0}; }), std::string(where) + " of the one-sample target holds neither the line color nor zero");
             covered += drawn == Samples ? 1u : 0u;
             single += oneSample ? 1u : 0u;
-            if (NearEndpoint(x, y)) continue;
+            if (primitive != TriangleList && NearEndpoint(x, y)) continue;
             ++compared;
             differing += (drawn == Samples) != oneSample ? 1u : 0u;
             Require(!oneSample || drawn == Samples, std::string(where) + " is drawn by the one-sample line but not covered in the 4x target");
         }
     }
+    Require(primitive != TriangleList || differing == 0u, "a triangle scanned at one sample with MSAA_ENABLE set into the 4x target differs from the one-sample triangle in " + std::to_string(differing) + " pixels");
     Require(covered >= 20u && covered <= 2u * single && compared >= 200u, "VGT_PRIMITIVE_TYPE " + std::to_string(primitive) + ": the 4x lines covered " + std::to_string(covered) + " pixels and the one-sample lines " + std::to_string(single) + ", with " + std::to_string(compared) + " pixels compared");
     std::printf("VGT_PRIMITIVE_TYPE %u: 4x lines with every sample at the pixel center covered %u pixels in full and none in part; the one-sample lines drew %u; %u of the %u pixels away from the endpoints differ\n", primitive, covered, single, differing, compared);
 }
@@ -316,12 +321,14 @@ int main() {
         }
         Block listTarget(4u * BlockBytes);
         Block stripTarget(4u * BlockBytes);
+        Block triangleTarget(4u * BlockBytes);
         struct ReleaseDevice {
             std::unique_ptr<AgcDriver::VulkanDevice>& value;
             ~ReleaseDevice() { value.reset(); }
         } releaseDevice{device};
         const std::array<const Block*, Primitives.size()> targets{&listTarget, &stripTarget};
         for (std::size_t index = 0; index < Primitives.size(); ++index) CompareLines(*device, *targets[index], Primitives[index], LinePixels[index]);
+        CompareLines(*device, triangleTarget, TriangleList, TrianglePixels);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

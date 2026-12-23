@@ -8,6 +8,7 @@
 #include "IntermediateRepresentation/IrMetadata/ResourceInfo.hpp"
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ShaderRecompiler {
@@ -50,6 +51,7 @@ struct IrProgramMetadata {
     std::uint32_t nanSpeculationPrunedChecks = 0u;
     std::uint32_t nanSpeculationFastOps = 0u;
     std::uint32_t nanSpeculationRepairedOps = 0u;
+    std::unordered_map<const IrValue*, std::vector<IrValue*>> bindlessHandleWords;
     bool shaderInfoComplete = false;
     IrBindingLayout bindings;
     bool bindingLayoutComplete = false;
@@ -57,6 +59,8 @@ struct IrProgramMetadata {
     std::uint32_t vectorWindowBase = 0;
     std::uint32_t vectorWindowSize = 0;
     bool vectorWindowIndexedWrites = false;
+    std::uint32_t vectorWindowIndexedReadSlot = 0;
+    std::uint32_t vectorWindowIndexedWriteSlot = 0;
     bool splitState = false;
     std::uint32_t tessellationControlStride = 0;
     std::uint32_t tessellationPatchStride = 0;
