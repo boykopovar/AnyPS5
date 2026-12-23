@@ -6004,8 +6004,8 @@ bool VulkanDevice::PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderS
 }
 
 bool VulkanDevice::RequestDrawPipeline(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) {
-    static const bool disabled = std::getenv("APS5_NO_HANDOVER_PIPELINES") != nullptr;
-    if (disabled) return false;
+    static const bool enabled = [] { const char* text = std::getenv("APS5_HANDOVER_PIPELINES"); return text != nullptr && std::strcmp(text, "1") == 0; }();
+    if (!enabled) return false;
     if (state->handoverClosed.load(std::memory_order_acquire)) {
         Graphics::NoteHandoverRefusal(Graphics::HandoverRefusal::Retired);
         return false;
