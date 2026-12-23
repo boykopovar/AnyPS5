@@ -101,7 +101,7 @@ void Finish(std::uint32_t endStatus) {
     ReleaseInput();
 }
 
-std::size_t Insert(Dialog& dialog, const char16_t* units, std::size_t length) {
+void Insert(Dialog& dialog, const char16_t* units, std::size_t length) {
     std::u16string accepted;
     for (std::size_t i = 0; i < length; ++i) {
         if (units[i] != u'\n' && units[i] != u'\r') accepted.push_back(units[i]);
@@ -110,10 +110,10 @@ std::size_t Insert(Dialog& dialog, const char16_t* units, std::size_t length) {
     if (count > 0 && count < accepted.size() && IsHighSurrogate(accepted[count - 1])) --count;
     dialog.text.insert(dialog.caret, accepted, 0, count);
     dialog.caret += count;
-    return count;
 }
 
 void Apply(Dialog& dialog, ImeHostInputKind kind, const char16_t* units, std::size_t length) {
+    if (ImeRouteWhileComposing(dialog.composition, kind) == ImeCompositionRoute::Swallow) return;
     switch (kind) {
         case ImeHostInputKind::Text:
             Insert(dialog, units, length);
@@ -160,7 +160,6 @@ void Apply(Dialog& dialog, ImeHostInputKind kind, const char16_t* units, std::si
 void Receive(ImeHostInputKind kind, const char16_t* units, std::size_t length) {
     std::lock_guard lock(g_mutex);
     if (g_dialog.status != StatusRunning) return;
-    if (ImeRouteWhileComposing(g_dialog.composition, kind) == ImeCompositionRoute::Swallow) return;
     Apply(g_dialog, kind, units, length);
 }
 
@@ -178,15 +177,20 @@ void ReceivePad(const ImeHostPad& pad) {
     switch (result.edit) {
         case ImeDialog::PadEdit::None:
             break;
-        case ImeDialog::PadEdit::Insert:
-            ImeDialog::PadKeyboardNoteInsert(dialog.keyboard, Insert(dialog, result.text.data(), result.text.size()) != 0);
+        case ImeDialog::PadEdit::Insert: {
+            const auto before = dialog.text.size();
+            Apply(dialog, ImeHostInputKind::Paste, result.text.data(), result.text.size());
+            ImeDialog::PadKeyboardNoteInsert(dialog.keyboard, dialog.text.size() != before);
             break;
+        }
         case ImeDialog::PadEdit::Backspace:
             Apply(dialog, ImeHostInputKind::Backspace, nullptr, 0);
             break;
         case ImeDialog::PadEdit::Clear:
-            dialog.text.clear();
-            dialog.caret = 0;
+            if (ImeRouteWhileComposing(dialog.composition, ImeHostInputKind::Backspace) == ImeCompositionRoute::Apply) {
+                dialog.text.clear();
+                dialog.caret = 0;
+            }
             break;
         case ImeDialog::PadEdit::CaretLeft:
             Apply(dialog, ImeHostInputKind::Left, nullptr, 0);
