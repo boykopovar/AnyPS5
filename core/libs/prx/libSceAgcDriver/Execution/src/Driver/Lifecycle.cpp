@@ -278,7 +278,6 @@ bool queueMapImport(MapImport entry) {
 }
 
 bool queueJoin(std::uint64_t key, std::uint64_t begin, std::uint64_t end, bool straddling) {
-    if (Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoMapImportThread)) return false;
     MapImport entry;
     entry.join = true;
     entry.key = key;

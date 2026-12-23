@@ -3004,7 +3004,7 @@ const HostImport* importJoined(const Context& context, HostImports& state, std::
     if (queueWorker) {
         if (const auto prepared = state.prepared.find(run.base); prepared != state.prepared.end() && sameRun(prepared->second->owner->entry, run)) return publishPrepared(context, state, prepared, lease);
     }
-    if (const auto preparer = joinPreparer.load(std::memory_order_acquire); queueWorker && preparer != nullptr) {
+    if (const auto preparer = joinPreparer.load(std::memory_order_acquire); queueWorker && preparer != nullptr && !RuntimeSwitches::Set(RuntimeSwitch::NoMapImportThread)) {
         const auto declined = state.declinedJoins.find(run.base);
         if (declined != state.declinedJoins.end() && sameRun(declined->second, run)) {
             state.declinedJoins.erase(declined);

@@ -1,6 +1,7 @@
 #include "HostImportFailure.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -914,6 +915,29 @@ void DroppedPreparedJoinRewatches(bool cleared) {
     Expect(AgcDriver::GuestMemory::Watched(heap.Address(RangeBytes), RangeBytes), "the range a prepared join leaves mapped was left unwatched after " + name);
     ClearHostImports(context.device);
 }
+
+void SwitchedPendingJoinMadeInPlace() {
+    const RestoreBudget restore;
+    const RestorePreparer restorePreparer;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heap;
+    heap.Grow();
+    SetHostImportWindow(Alignment);
+    SetHostImportBudget(4 * RangeBytes);
+    requestedJoin[0] = 0;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto joined = [&] { return HostImportJoinedFor(context, heap.Address(RangeBytes - 4096), 8192) != nullptr; };
+        SetJoinPreparer(RecordJoin);
+        Expect(!joined() && requestedJoin[0] != 0, "the access across the two ranges was not handed to the join preparer");
+        RuntimeSwitches::Assign(RuntimeSwitch::NoMapImportThread, true);
+        Expect(joined(), "a use after APS5_NO_MAP_IMPORT_THREAD was set waited for the join already requested");
+        RuntimeSwitches::Assign(RuntimeSwitch::NoMapImportThread, false);
+        SetJoinPreparer(nullptr);
+    }
+    ClearHostImports(context.device);
+}
 #endif
 
 }
@@ -948,6 +972,7 @@ int main() {
         RefusalEndsWithThePreparedJoin();
         DroppedPreparedJoinRewatches(false);
         DroppedPreparedJoinRewatches(true);
+        SwitchedPendingJoinMadeInPlace();
 #endif
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
