@@ -54,6 +54,27 @@ constexpr std::array<std::uint32_t, 38> AccessCode(std::uint32_t instruction) {
     return code;
 }
 
+constexpr std::array<std::uint32_t, 57> SamplerPairCode() {
+    constexpr auto single = AccessCode(0xf11c0110u);
+    constexpr std::array<std::uint32_t, 4> borderedSampler{6u << 3u | 6u << 6u, 0xfffu << 12u, 1u << 26u, 2u << 30u};
+    std::array<std::uint32_t, 57> code{};
+    std::size_t next = 0;
+    for (std::uint32_t word = 0; word < borderedSampler.size(); ++word) {
+        code[next++] = 0xbe9003ffu + (word << 16u);
+        code[next++] = borderedSampler[word];
+    }
+    for (std::size_t word = 0; word < 28u; ++word) code[next++] = single[word];
+    code[next++] = 0xf11c0110u;
+    code[next++] = 0x00811014u;
+    code[next++] = 0xbf8c3f70u;
+    for (std::uint32_t word = 0; word < 8u; ++word) {
+        code[next++] = 0xe0701000u | ((Result + word) * 4u);
+        code[next++] = 0x80000001u | ((12u + word) << 8u);
+    }
+    code[next++] = 0xbf810000u;
+    return code;
+}
+
 enum class Address { Offset, Bias, Gradients, Coordinates, Level };
 
 struct Access {
@@ -81,6 +102,8 @@ alignas(256) constinit auto Codes = [] {
     for (std::size_t index = 0; index < codes.size(); ++index) codes[index].words = AccessCode(Accesses[index].instruction);
     return codes;
 }();
+
+alignas(256) constinit auto PairCode = SamplerPairCode();
 
 constexpr std::array<float, 8> LineV{0.0f, 0.5f, 1.0f, 1.5f, -0.25f, 3.0f, 0.25f, 0.75f};
 constexpr std::array<float, 4> OtherGradients{0.0f, 8.0f, -3.0f, 0.5f};
@@ -192,13 +215,13 @@ void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, b
     device.WaitIdle();
 }
 
-void Check(const Access& access, std::uint32_t level) {
+void Check(const Access& access, std::uint32_t level, std::uint32_t result = Result) {
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         const auto x = AddressedTexel(access, tid, level);
         std::array<float, 4> expected{TexelValue(level, x)};
         if (access.gathered) expected = {TexelValue(level, x), TexelValue(level, x + 1u), TexelValue(level, x + 1u), TexelValue(level, x)};
         for (std::uint32_t component = 0; component < (access.gathered ? 4u : 1u); ++component) {
-            const float value = std::bit_cast<float>(Buffer[tid * Words + Result + component]);
+            const float value = std::bit_cast<float>(Buffer[tid * Words + result + component]);
             Require(std::fabs(value - expected[component]) <= 1.0e-6f, std::string(access.name) + " 3d on a 1D texture at mip " + std::to_string(level) + ": thread " + std::to_string(tid) + " component " + std::to_string(component) + " is " + std::to_string(value) + ", expected " + std::to_string(expected[component]));
         }
     }
@@ -221,6 +244,11 @@ int main() {
                 }
             }
         }
+        const auto& gather = Accesses.back();
+        FillInput(gather, 0u);
+        Run(*device, PairCode, false);
+        Check(gather, 0u);
+        Check(gather, 0u, Result + 4u);
         std::puts("image volume clamp and gather on line tests passed");
         return 0;
     } catch (const std::exception& error) {

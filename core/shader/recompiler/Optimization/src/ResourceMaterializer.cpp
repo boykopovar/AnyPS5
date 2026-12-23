@@ -3765,11 +3765,15 @@ std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, co
         if (pair.sampler >= snapshot.samplers.size() || snapshot.samplers[pair.sampler].dwordCount != 4u) throw std::runtime_error("a 3D gather has no sampler descriptor");
         const auto& words = snapshot.samplers[pair.sampler].dwords;
         if (((words[0] >> 15u) & 0x1u) != 0u) throw std::runtime_error("a 3D gather with unnormalized coordinates is not implemented");
+        if (rawImageType(descriptor) == ImageType::Color1D) {
+            samplerState = 0u;
+            continue;
+        }
         const auto clampX = words[0] & 0x7u;
         const auto clampY = (words[0] >> 3u) & 0x7u;
         const auto clampZ = (words[0] >> 6u) & 0x7u;
         const auto border = (words[3] >> 30u) & 0x3u;
-        const bool bordered = rawImageType(descriptor) != ImageType::Color1D && (clampX >= 4u || clampY >= 4u || clampZ >= 6u);
+        const bool bordered = clampX >= 4u || clampY >= 4u || clampZ >= 6u;
         if (bordered && border == 3u) throw std::runtime_error("a 3D gather with a border color table is not implemented");
         if (bordered && (image.numericClass == IrTextureNumericClass::Uint || image.numericClass == IrTextureNumericClass::Sint)) throw std::runtime_error("a 3D gather of an integer texture with border addressing is not implemented");
         if (bordered && descriptorImageSwizzle(descriptor) != ShaderImageIdentitySwizzle) throw std::runtime_error("a 3D gather of a swizzled texture with border addressing is not implemented");
