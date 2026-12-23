@@ -8,9 +8,9 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 namespace NKWebKit::WebCoreAbi {
 
@@ -42,9 +42,9 @@ struct Item {
     double absoluteExpiryTime = 0;
     WebCoreAbi::StoredCredentialsPolicy storedCredentialsPolicy{};
     bool hasMethodsTable = false;
-    std::set<std::u16string> methods;
+    std::vector<std::u16string> methods;
     bool hasHeadersTable = false;
-    std::set<std::u16string> headers;
+    std::vector<std::u16string> headers;
 };
 
 struct Creation {
@@ -56,5 +56,6 @@ double LifetimeSeconds(const WtfAbi::String& maxAge);
 Creation Create(WebCoreAbi::StoredCredentialsPolicy storedCredentialsPolicy, const WebCoreAbi::ResourceResponseBase& response);
 std::optional<WtfAbi::String> ValidateMethodAndHeaders(const Item& item, const WtfAbi::String& method, const HttpAbi::HTTPHeaderMap& requestHeaders);
 void Append(const WtfAbi::String& origin, const WtfAbi::URL& url, std::unique_ptr<Item> item);
+WtfAbi::String UnsafeRequestHeaderNames(const HttpAbi::HTTPHeaderMap& requestHeaders);
 
 }  // namespace NKWebKit::PreflightCache

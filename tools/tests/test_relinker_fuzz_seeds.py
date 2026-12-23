@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -58,6 +59,39 @@ class RelinkerFuzzSeedsTests(unittest.TestCase):
             except SystemExit as error:
                 code = error.code
         return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_replacing_linked_seed_preserves_original_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "seeds"
+            output.mkdir()
+            original = root / "original"
+            original.write_bytes(b"preserve this file")
+            target = output / "fixture-0"
+            os.link(original, target)
+            with mock.patch.object(relinker_fuzz_seeds, "images", return_value=[("fixture", b"A" * 64)]):
+                for _ in range(2):
+                    code, stdout, stderr = self.run_main(output)
+                    self.assertEqual(code, 0, stderr)
+                    self.assertEqual(original.read_bytes(), b"preserve this file")
+                    self.assertEqual({path.name: path.read_bytes() for path in output.iterdir()},
+                                     {f"fixture-{selector}": bytes([selector]) + b"A" * 64
+                                      for selector in relinker_fuzz_seeds.SELECTORS})
+
+    def test_failed_seed_replacement_preserves_existing_seed_and_cleans_temporary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            target = output / "fixture-0"
+            target.write_bytes(b"previous seed")
+            with mock.patch.object(relinker_fuzz_seeds, "images", return_value=[("fixture", b"A" * 64)]), \
+                    mock.patch.object(Path, "replace", side_effect=OSError("replacement failed")):
+                code, stdout, stderr = self.run_main(output)
+            self.assertEqual(code, 2)
+            self.assertIn("replacement failed", stderr)
+            self.assertNotIn("Traceback", stderr)
+            self.assertEqual(stdout, "")
+            self.assertEqual(list(output.iterdir()), [target])
+            self.assertEqual(target.read_bytes(), b"previous seed")
 
     def test_seeds_written_to_directory(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -132,6 +166,19 @@ class RelinkerFuzzSeedsTests(unittest.TestCase):
                                     env=env, capture_output=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", errors="replace"))
             self.assertIn(f"seeds written to {output}", result.stdout.decode("utf-8"))
+
+
+class WithoutArgumentsTests(unittest.TestCase):
+    def test_without_arguments_needs_no_required_positional_parameter(self):
+        def required(a):
+            return a
+        def optional(a=1):
+            return a
+        def variadic(*args):
+            return args
+        self.assertFalse(relinker_fuzz_seeds.without_arguments(required))
+        self.assertTrue(relinker_fuzz_seeds.without_arguments(optional))
+        self.assertTrue(relinker_fuzz_seeds.without_arguments(variadic))
 
 
 if __name__ == "__main__":

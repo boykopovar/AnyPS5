@@ -14,6 +14,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/AppArchive.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <algorithm>
 #include <array>
@@ -26,12 +27,14 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -71,6 +74,16 @@ void Require(bool value, int line) {
 }
 #define Check(value) Require((value), __LINE__)
 
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
 template <typename TCall> bool NotImplemented(TCall call) {
     try {
         call();
@@ -86,6 +99,7 @@ constexpr std::uint16_t RegularType = 0100000;
 constexpr std::uint16_t DirectoryType = 0040000;
 constexpr int DuplicateFrom = 0;
 constexpr std::uint64_t ReadableRequest = 0x4004667f;
+constexpr std::uint64_t NonblockingRequest = 0x8004667e;
 
 void Archive(const std::filesystem::path& root) {
     std::map<std::string, std::vector<char>> files{
@@ -254,12 +268,13 @@ void Directories() {
     Check(ftruncate_nid_postfix(fd, 8) == -1 && *__error_nid_postfix() == 22);
     Check(sceKernelFchmod(fd, 0600) == SCE_KERNEL_ERROR_EISDIR);
     Check(sceKernelFutimes(fd, nullptr) == SCE_KERNEL_ERROR_EISDIR);
-    Check(flock_nid_postfix(fd, 1) == -1);
+    Check(flock_nid_postfix(fd, 1) == 0 && flock_nid_postfix(fd, 8) == 0);
     KernelLock recordLock{};
     Check(fcntl_nid_postfix(fd, 12, &recordLock) == -1);
-    Check(_fstatfs_nid_postfix(fd, nullptr) == -1);
+    Check(_fstatfs_nid_postfix(fd, nullptr) == -1 && *__error_nid_postfix() == 14);
     int available = 0;
     Check(ioctl_nid_postfix(fd, ReadableRequest, &available) == -1);
+    Check(ioctl_nid_postfix(fd, NonblockingRequest, reinterpret_cast<void*>(std::uintptr_t{0x10})) == -1 && *__error_nid_postfix() == 14);
     Check(mmap_nid_postfix(nullptr, 4096, 1, 1, fd, 0) == reinterpret_cast<void*>(static_cast<std::uintptr_t>(-1)));
     std::array<char, 12> first{};
     Check(sceKernelGetdents(fd, first.data(), 1) == SCE_KERNEL_ERROR_EINVAL);
@@ -337,6 +352,27 @@ void DirectoryClosedThroughStream(const std::filesystem::path& root) {
     Check(sceKernelRead(file, data, sizeof(data)) == 3);
     Check(sceKernelClose(file) == 0);
     Check(std::filesystem::remove(root / "app0" / "StreamClose.txt"));
+}
+
+void ArchivedDirectoryStream() {
+    auto* stream = fopen_nid_postfix("/app0/Data", "r");
+    Check(stream != nullptr);
+    char data[4]{};
+    errno = 0;
+    Check(fread_nid_postfix(data, 1, sizeof(data), stream) == 0);
+    Check(errno == 21 && ferror_nid_postfix(stream) != 0 && feof_nid_postfix(stream) == 0);
+    clearerr_nid_postfix(stream);
+    errno = 0;
+    Check(fgetc_nid_postfix(stream) == EOF);
+    Check(errno == 21 && ferror_nid_postfix(stream) != 0 && feof_nid_postfix(stream) == 0);
+    Check(fflush_nid_postfix(stream) == 0);
+    Check(fclose_nid_postfix(stream) == 0);
+    stream = fopen_nid_postfix("/APP0/data/", "rb");
+    Check(stream != nullptr);
+    Check(freopen_nid_postfix("/app0/eboot.bin", "r", stream) == stream);
+    errno = 0;
+    Check(fgetc_nid_postfix(stream) == 'd' && ferror_nid_postfix(stream) == 0);
+    Check(fclose_nid_postfix(stream) == 0);
 }
 
 void Reads() {
@@ -417,30 +453,143 @@ void Status() {
     Check(sceKernelStat("/app0/Data/Missing.txt", &status) == SCE_KERNEL_ERROR_ENOENT);
     Check(sceKernelStat("/app0/eboot.bin", &status) == 0 && status.st_size == 4);
     Check(sceKernelCheckReachability("/app0/Data/Small.txt") == 0);
+    Check(sceKernelCheckReachability("/app0/Data/Small.txt/") == SCE_KERNEL_ERROR_ENOTDIR);
+    Check(sceKernelCheckReachability("/app0/MaskedFile/") == 0);
     Check(sceKernelCheckReachability("/app0/Data/Missing.txt") == SCE_KERNEL_ERROR_ENOENT);
+
+    *__error_nid_postfix() = 71;
+    Check(lstat_nid_postfix("/app0/Data/Small.txt", &status) == 0 && *__error_nid_postfix() == 71);
+    Check(status.st_mode == (RegularType | 0444) && status.st_size == 3 && status.st_blocks == 1);
+    Check(lstat_nid_postfix("/app0/data/", &status) == 0);
+    Check(status.st_mode == (DirectoryType | 0555) && status.st_blksize == 0x10000);
+    Check(lstat_nid_postfix("/app0/eboot.bin", &status) == 0 && status.st_size == 4);
+    Check(lstat_nid_postfix("/app0/Data/Small.txt/", &status) == -1 && *__error_nid_postfix() == 20);
+    Check(lstat_nid_postfix("/app0/Data/Missing.txt", &status) == -1 && *__error_nid_postfix() == 2);
+    Check(lstat_nid_postfix("/app0/Data/Small.txt", badStatus) == -1 && *__error_nid_postfix() == 14);
+#ifndef _WIN32
+    Check(std::filesystem::create_directory("app0/Data"));
+    std::filesystem::create_symlink("missing.txt", "app0/Data/Small.txt");
+    Check(lstat_nid_postfix("/app0/Data/Small.txt", &status) == 0 && (status.st_mode & TypeMask) == 0120000);
+    Check(std::filesystem::remove("app0/Data/Small.txt") && std::filesystem::remove("app0/Data"));
+#endif
+}
+
+void CheckArchiveStatfs() {
+    KernelStatfs backing{};
+    Check(PosixStatfs_nid_no_patch("/app0.zar", &backing) == 0);
+    Check(backing.f_blocks > 2 && backing.f_bsize > 0);
+    const auto checkVolume = [&](const KernelStatfs& fs, bool archived) {
+        Check(fs.f_version == backing.f_version && fs.f_flags == (backing.f_flags | (archived ? 1u : 0u)));
+        Check(fs.f_blocks == backing.f_blocks && fs.f_bsize == backing.f_bsize && fs.f_iosize == backing.f_iosize);
+        Check(fs.f_namemax == backing.f_namemax);
+    };
+    const struct { const char* path; bool archived; } cases[] = {
+        {"/app0/Data/Small.txt", true}, {"/app0/data/", true}, {"/app0/EmptyArchive", true},
+        {"/app0", false}, {"/app0/eboot.bin", false},
+    };
+    for (const auto& [path, archived] : cases) {
+        KernelStatfs fs{};
+        Check(PosixStatfs_nid_no_patch(path, &fs) == 0);
+        checkVolume(fs, archived);
+        LibcStatvfs volume{};
+        *__error_nid_postfix() = 71;
+        Check(statvfs_nid_postfix(path, &volume) == 0 && *__error_nid_postfix() == 71);
+        Check(volume.f_blocks == fs.f_blocks && volume.f_frsize == fs.f_bsize && (volume.f_flag & 1) == (fs.f_flags & 1));
+        const int fd = sceKernelOpen(path, SCE_KERNEL_O_RDONLY, 0);
+        Check(fd >= 0);
+        const int duplicate = dup_nid_postfix(fd);
+        Check(duplicate >= 0 && sceKernelClose(fd) == 0);
+        KernelStatfs byDescriptor{};
+        Check(_fstatfs_nid_postfix(duplicate, &byDescriptor) == 0);
+        checkVolume(byDescriptor, archived);
+        LibcStatvfs byDescriptorVfs{};
+        Check(fstatvfs_nid_postfix(duplicate, &byDescriptorVfs) == 0);
+        Check(byDescriptorVfs.f_blocks == volume.f_blocks && byDescriptorVfs.f_flag == volume.f_flag);
+        Check(sceKernelClose(duplicate) == 0);
+    }
+    KernelStatfs fs{};
+    const int directory = sceKernelOpen("/app0/EmptyArchive", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Check(directory >= 0 && std::filesystem::create_directory("app0/EmptyArchive"));
+    Check(PosixStatfs_nid_no_patch("/app0/EmptyArchive", &fs) == 0);
+    checkVolume(fs, false);
+    Check(_fstatfs_nid_postfix(directory, &fs) == 0);
+    checkVolume(fs, true);
+    Check(sceKernelClose(directory) == 0 && std::filesystem::remove("app0/EmptyArchive"));
+    Check(PosixStatfs_nid_no_patch("/app0/Data/Small.txt/", &fs) == -1 && *__error_nid_postfix() == 20);
+    Check(PosixStatfs_nid_no_patch("/app0/Data/Small.txt/child", &fs) == -1 && *__error_nid_postfix() == 20);
+    Check(PosixStatfs_nid_no_patch("/app0/Data/Missing.txt", &fs) == -1 && *__error_nid_postfix() == 2);
+    Check(PosixStatfs_nid_no_patch("/app0/Data", nullptr) == -1 && *__error_nid_postfix() == 14);
+    LibcStatvfs volume{};
+    Check(statvfs_nid_postfix("/app0/Data/Small.txt/child", &volume) == -1 && *__error_nid_postfix() == 20);
+    Check(statvfs_nid_postfix("/app0/Data/Small.txt/", &volume) == -1 && *__error_nid_postfix() == 20);
+    Check(Faults([] { statvfs_nid_postfix("/app0/Data", reinterpret_cast<LibcStatvfs*>(0x10)); }));
+    Check(Faults([] { statvfs_nid_postfix("/app0/Data", nullptr); }));
+    FileStream* const stream = fopen_nid_postfix("/app0/Data/Small.txt", "r");
+    Check(stream != nullptr && _fstatfs_nid_postfix(fileno_nid_postfix(stream), &fs) == 0);
+    checkVolume(fs, true);
+    Check(fclose_nid_postfix(stream) == 0);
 }
 
 void Refusals() {
+    for (const char* path : {"/app0/Data/Small.txt/", "/APP0/data/SMALL.TXT///", "/app0/Data/Small.txt\\"}) {
+        Check(sceKernelOpen(path, SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOTDIR);
+        Check(sceKernelOpen(path, SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL, 0666) == SCE_KERNEL_ERROR_ENOTDIR);
+        Check(fopen_nid_postfix(path, "rb") == nullptr && *__error_nid_postfix() == 20);
+        Check(fopen_nid_postfix(path, "w") == nullptr && *__error_nid_postfix() == 20);
+    }
     Check(sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_RDWR, 0) == SCE_KERNEL_ERROR_EROFS);
     Check(sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC, 0) == SCE_KERNEL_ERROR_EROFS);
+    for (const int lock : {SCE_KERNEL_O_SHLOCK, SCE_KERNEL_O_EXLOCK}) {
+        const int flags = SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC | lock;
+        Check(sceKernelOpen("/app0/Data/Small.txt", flags, 0) == SCE_KERNEL_ERROR_EROFS);
+        Check(sceKernelOpen("/app0/Data", flags, 0) == SCE_KERNEL_ERROR_EISDIR);
+    }
     Check(sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL, 0666) == SCE_KERNEL_ERROR_EEXIST);
     Check(sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0) == SCE_KERNEL_ERROR_ENOTDIR);
+    Check(sceKernelMkdir("/app0/Data", 0777) == SCE_KERNEL_ERROR_EEXIST);
+    Check(sceKernelMkdir("/app0/Data/", 0777) == SCE_KERNEL_ERROR_EEXIST);
+    Check(sceKernelMkdir("/app0/Data/Small.txt", 0777) == SCE_KERNEL_ERROR_EEXIST);
+    Check(sceKernelMkdir("/app0/Data/New", 0777) == SCE_KERNEL_ERROR_EROFS);
+    Check(sceKernelMkdir("/app0/Data/New/", 0777) == SCE_KERNEL_ERROR_EROFS);
+    Check(sceKernelMkdir("/app0/Data/Small.txt/New", 0777) == SCE_KERNEL_ERROR_ENOTDIR);
+    Check(sceKernelMkdir("/app0/Data/Missing/New", 0777) == SCE_KERNEL_ERROR_ENOENT);
+    Check(mkdir_nid_postfix("/app0/Data", 0777) == -1 && *__error_nid_postfix() == 17);
+    Check(mkdir_nid_postfix("/app0/Data/New", 0777) == -1 && *__error_nid_postfix() == 30);
+    Check(mkdir_nid_postfix("/app0/Data/Small.txt/New", 0777) == -1 && *__error_nid_postfix() == 20);
+    Check(sceKernelOpen("/app0/Data/New.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC, 0666) == SCE_KERNEL_ERROR_EROFS);
+    Check(sceKernelOpen("/app0/Data/New.txt", SCE_KERNEL_O_RDWR | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL, 0666) == SCE_KERNEL_ERROR_EROFS);
+    Check(sceKernelOpen("/app0/Data/New.txt", SCE_KERNEL_O_RDWR, 0) == SCE_KERNEL_ERROR_ENOENT);
+    Check(sceKernelOpen("/app0/Data/Small.txt/New.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0666) == SCE_KERNEL_ERROR_ENOTDIR);
+    const int existing = sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_CREAT, 0666);
+    Check(existing >= 0 && sceKernelClose(existing) == 0);
+    FileStat created{};
+    Check(sceKernelStat("/app0/Data/New", &created) == SCE_KERNEL_ERROR_ENOENT);
+    Check(sceKernelStat("/app0/Data/New.txt", &created) == SCE_KERNEL_ERROR_ENOENT);
     Check(sceKernelOpen("/app0/Data/Missing.txt", SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOENT);
     const int directory = sceKernelOpen("/app0/Data", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
-    Check(directory >= 0 && sceKernelClose(directory) == 0);
+    Check(directory >= 0);
+    Check(OpenInDirectory_nid_no_patch(directory, "Small.txt/", SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOTDIR);
+    const int relative = OpenInDirectory_nid_no_patch(directory, "Small.txt", SCE_KERNEL_O_RDONLY, 0);
+    Check(relative >= 0 && sceKernelClose(relative) == 0);
+    Check(sceKernelClose(directory) == 0);
     void* archivedDirectory = opendir_nid_postfix("/app0/sce_sys");
     Check(archivedDirectory != nullptr && closedir_nid_postfix(archivedDirectory) == 0);
     Directories();
     const int fd = sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_RDONLY, 0);
     Check(fd >= 0);
     Check(NotImplemented([fd] { (void)fdopen_nid_postfix(fd, "r"); }));
-    Check(NotImplemented([fd] { (void)flock_nid_postfix(fd, 1); }));
-    Check(NotImplemented([fd] { alignas(8) char statfs[512]; (void)_fstatfs_nid_postfix(fd, reinterpret_cast<KernelStatfs*>(statfs)); }));
+    Check(flock_nid_postfix(fd, 1) == 0 && flock_nid_postfix(fd, 8) == 0);
+    Check(_fstatfs_nid_postfix(fd, nullptr) == -1 && *__error_nid_postfix() == 14);
     Check(ftruncate_nid_postfix(fd, 0) == -1 && *__error_nid_postfix() == 22);
     Check(ftruncate_nid_postfix(fd, 8) == -1 && *__error_nid_postfix() == 22);
     Check(sceKernelFtruncate(fd, 0) == SCE_KERNEL_ERROR_EINVAL);
-    Check(NotImplemented([fd] { (void)sceKernelFsync(fd); }));
-    Check(NotImplemented([fd] { (void)sceKernelFdatasync(fd); }));
+    Check(sceKernelFsync(fd) == 0 && sceKernelFdatasync(fd) == 0);
+    Check(fsync_nid_postfix(fd) == 0 && fdatasync_nid_postfix(fd) == 0);
+    FileStream* const stream = fopen_nid_postfix("/app0/Data/Small.txt", "r");
+    Check(stream != nullptr);
+    const int streamed = fileno_nid_postfix(stream);
+    Check(sceKernelFsync(streamed) == 0 && sceKernelFdatasync(streamed) == 0);
+    Check(fclose_nid_postfix(stream) == 0);
     char entries[512];
     std::int64_t base = -1;
     Check(sceKernelGetdents(fd, entries, sizeof(entries)) == SCE_KERNEL_ERROR_EINVAL);
@@ -455,6 +604,40 @@ void Refusals() {
     Check(sceKernelClose(fd) == 0);
 }
 
+void Locks() {
+    constexpr int sharedNonblocking = SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_NONBLOCK;
+    constexpr int exclusiveNonblocking = SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_EXLOCK | SCE_KERNEL_O_NONBLOCK;
+    for (const char* path : {"/app0/Data/Small.txt", "/app0/Data"}) {
+        const int holder = sceKernelOpen(path, SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_EXLOCK, 0);
+        Check(holder >= 0);
+        Check(sceKernelOpen(path, sharedNonblocking, 0) == SCE_KERNEL_ERROR_EWOULDBLOCK);
+        Check(open_nid_postfix(path, exclusiveNonblocking, 0) == -1 && *__error_nid_postfix() == 35);
+        const int plain = sceKernelOpen(path, SCE_KERNEL_O_RDONLY, 0);
+        Check(plain >= 0 && flock_nid_postfix(plain, 1 | 4) == -1 && *__error_nid_postfix() == 35);
+        Check(flock_nid_postfix(plain, 0) == -1 && *__error_nid_postfix() == 9);
+        const int duplicate = dup_nid_postfix(holder);
+        Check(duplicate >= 0 && sceKernelClose(holder) == 0);
+        Check(sceKernelOpen(path, sharedNonblocking, 0) == SCE_KERNEL_ERROR_EWOULDBLOCK);
+        Check(sceKernelClose(duplicate) == 0);
+        const int first = sceKernelOpen(path, sharedNonblocking, 0);
+        const int second = open_nid_postfix(path, sharedNonblocking, 0);
+        Check(first >= 0 && second >= 0);
+        Check(flock_nid_postfix(first, 2 | 4) == -1 && *__error_nid_postfix() == 35);
+        Check(sceKernelClose(second) == 0);
+        Check(flock_nid_postfix(plain, 2 | 4) == -1 && *__error_nid_postfix() == 35);
+        Check(flock_nid_postfix(first, 2 | 4) == 0);
+        auto waiter = std::async(std::launch::async, [path] { return sceKernelOpen(path, SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_SHLOCK, 0); });
+        Check(waiter.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout);
+        Check(flock_nid_postfix(first, 8) == 0);
+        const int waited = waiter.get();
+        Check(waited >= 0 && flock_nid_postfix(plain, 2 | 4) == -1 && *__error_nid_postfix() == 35);
+        Check(sceKernelClose(waited) == 0 && flock_nid_postfix(plain, 2 | 4) == 0);
+        Check(sceKernelClose(first) == 0 && sceKernelClose(plain) == 0);
+        const int after = sceKernelOpen(path, exclusiveNonblocking, 0);
+        Check(after >= 0 && sceKernelClose(after) == 0);
+    }
+}
+
 void WithoutArchive() {
     { std::ofstream file(std::filesystem::current_path() / "app0" / "Plain.txt", std::ios::binary); file << "plain"; }
     const int fd = sceKernelOpen("/app0/Plain.txt", SCE_KERNEL_O_RDONLY, 0);
@@ -467,6 +650,19 @@ void WithoutArchive() {
     Check(sceKernelStat("/app0/Data/Small.txt", &status) == SCE_KERNEL_ERROR_ENOENT);
     const int directory = sceKernelOpen("/app0/sce_sys", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Check(directory >= 0 && sceKernelClose(directory) == 0);
+
+    Check(sceKernelOpen("/hostapp/Plain.txt", SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOENT);
+    Check(std::filesystem::create_directory("hostapp"));
+    { std::ofstream file("hostapp/Host.txt", std::ios::binary); file << "host"; }
+    Check(sceKernelOpen("/hostapp/Plain.txt", SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOENT);
+    Check(sceKernelStat("/hostapp/Plain.txt", &status) == SCE_KERNEL_ERROR_ENOENT);
+    Check(sceKernelOpen("/app0/Host.txt", SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOENT);
+    std::filesystem::rename("hostapp/Host.txt", "hostapp/Plain.txt");
+    const int host = sceKernelOpen("/hostapp/Plain.txt", SCE_KERNEL_O_RDONLY, 0);
+    Check(host >= 0);
+    Check(sceKernelRead(host, buffer, sizeof(buffer)) == 4 && std::memcmp(buffer, "host", 4) == 0);
+    Check(sceKernelClose(host) == 0);
+    Check(sceKernelStat("/app0/Plain.txt", &status) == 0 && status.st_size == 5);
 }
 
 void NativeDirectoryIdentity(const std::filesystem::path& root) {
@@ -616,9 +812,7 @@ int MappingLifecycle(const char* path) {
     Check(shared.address != MapFailed && std::memcmp(shared.address, expected.data(), MapPage * 3) == 0);
     const int upgrade = mprotect_nid_postfix(shared.address, MapPage, 3);
     const int upgradeError = upgrade == 0 ? 0 : *__error_nid_postfix();
-#ifndef __APPLE__
     Check(upgrade == -1 && upgradeError == 13);
-#endif
     Check(mprotect_nid_postfix(shared.address, MapPage, 0) == 0);
     Check(mprotect_nid_postfix(shared.address, MapPage, 1) == 0);
     Check(sceKernelPread(fd, shared.address, 1, 0) == static_cast<std::int64_t>(SCE_KERNEL_ERROR_EFAULT));
@@ -1065,9 +1259,7 @@ int MappingTailProtections(const char* directory) {
     auto* tail = static_cast<char*>(mapping.address) + MapPage;
     const int upgrade = mprotect_nid_postfix(tail, MapPage, 3);
     const int upgradeError = upgrade == 0 ? 0 : *__error_nid_postfix();
-#ifndef __APPLE__
     Check(upgrade == -1 && upgradeError == 13);
-#endif
     Check(mprotect_nid_postfix(tail, MapPage, 0) == 0 && mprotect_nid_postfix(tail, MapPage, 1) == 0);
     Check(tail[76] == AppArchiveFixture::Pattern(MapPage + 77).back() && tail[77] == 0);
     Check(sceKernelClose(fd) == 0 && munmap_nid_postfix(mapping.address, MapPage * 2) == 0);
@@ -1089,7 +1281,10 @@ void MappingEndOfFile(const char* directory) {
         const auto child = fork();
         Check(child >= 0);
         if (child == 0) {
-            const rlimit coreLimit{0, 0};
+            rlimit coreLimit{};
+            if (getrlimit(RLIMIT_CORE, &coreLimit) != 0) _exit(1);
+            coreLimit.rlim_cur = coreLimit.rlim_max >= 1 ? 1 : 0;
+            coreLimit.rlim_max = coreLimit.rlim_cur;
             if (setrlimit(RLIMIT_CORE, &coreLimit) != 0) _exit(1);
             std::signal(SIGBUS, SIG_DFL);
             _exit(bytes[4096]);
@@ -1166,21 +1361,97 @@ void Mappings(const std::filesystem::path& root) {
 
 }
 
+void ArchivedDirectoryDescriptorResolution() {
+    const int directory = sceKernelOpen("/app0/Data", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Check(directory >= 0);
+    const int dot = OpenInDirectory_nid_no_patch(directory, ".", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Check(dot >= 0 && sceKernelClose(dot) == 0);
+    FileStat status{};
+    Check(StatInDirectory_nid_no_patch(directory, ".", &status, true) == 0 && (status.st_mode & TypeMask) == DirectoryType);
+    const int parentRelative = OpenInDirectory_nid_no_patch(directory, "../Data/Small.txt", SCE_KERNEL_O_RDONLY, 0);
+    Check(parentRelative >= 0);
+    char text[3]{};
+    Check(sceKernelRead(parentRelative, text, sizeof(text)) == sizeof(text) && std::memcmp(text, "zar", 3) == 0);
+    Check(sceKernelClose(parentRelative) == 0);
+    const int parent = OpenInDirectory_nid_no_patch(directory, "..", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Check(parent >= 0);
+    Check(StatInDirectory_nid_no_patch(directory, "..", &status, true) == 0 && (status.st_mode & TypeMask) == DirectoryType);
+    const int parentFile = OpenInDirectory_nid_no_patch(parent, "Data/Small.txt", SCE_KERNEL_O_RDONLY, 0);
+    Check(parentFile >= 0);
+    char parentText[3]{};
+    Check(sceKernelRead(parentFile, parentText, sizeof(parentText)) == sizeof(parentText) && std::memcmp(parentText, "zar", 3) == 0);
+    Check(sceKernelClose(parentFile) == 0);
+    Check(sceKernelClose(parent) == 0);
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path shadow = std::filesystem::current_path() / ("shadow-app0-" + stamp);
+    Check(std::filesystem::create_directory(shadow));
+    AddPathAlias_nid_no_patch("/app0", std::filesystem::canonical(shadow).string().c_str());
+    const int shadowedParent = OpenInDirectory_nid_no_patch(directory, "..", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Check(shadowedParent >= 0);
+    Check(StatInDirectory_nid_no_patch(directory, "..", &status, true) == 0 && (status.st_mode & TypeMask) == DirectoryType);
+    const int shadowedFile = OpenInDirectory_nid_no_patch(shadowedParent, "Data/Small.txt", SCE_KERNEL_O_RDONLY, 0);
+    Check(shadowedFile >= 0);
+    char shadowedText[3]{};
+    Check(sceKernelRead(shadowedFile, shadowedText, sizeof(shadowedText)) == sizeof(shadowedText) && std::memcmp(shadowedText, "zar", 3) == 0);
+    Check(sceKernelClose(shadowedFile) == 0);
+    const int shadowedDirectory = OpenInDirectory_nid_no_patch(shadowedParent, "Data\\", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Check(shadowedDirectory >= 0);
+    Check(sceKernelClose(shadowedDirectory) == 0);
+    Check(OpenInDirectory_nid_no_patch(directory, "Small.txt\\", SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOTDIR);
+    Check(StatInDirectory_nid_no_patch(directory, "Small.txt\\", &status, true) == SCE_KERNEL_ERROR_ENOTDIR);
+    Check(sceKernelClose(shadowedParent) == 0);
+    RemovePathAlias_nid_no_patch("/app0");
+    Check(std::filesystem::remove(shadow));
+    Check(sceKernelClose(directory) == 0);
+}
+
+#ifdef _WIN32
+std::optional<std::filesystem::path> ShortHostRoot(const std::filesystem::path& root) {
+    std::wstring buffer(root.native().size() + 1, L'\0');
+    for (;;) {
+        const DWORD requested = static_cast<DWORD>(buffer.size());
+        const DWORD length = ::GetShortPathNameW(root.c_str(), buffer.data(), requested);
+        if (length == 0) return std::nullopt;
+        buffer.resize(length);
+        if (length < requested) return std::filesystem::path(buffer);
+    }
+}
+#endif
+
 int main(int argc, char** argv) {
     if (argc != 2) {
-        std::fprintf(stderr, "usage: guest_kernel_app_archive_tests archive|plain|mmap|mmap-failure|mmap-damaged\n");
+        std::fprintf(stderr, "usage: guest_kernel_app_archive_tests archive|plain|mmap|mmap-failure|mmap-damaged|short\n");
         return 2;
     }
     const std::string mode = argv[1];
     const auto root = AppArchiveFixture::EnterFreshRoot("anyps5-kernel-app-archive");
     if (mode == "archive") {
         Archive(root);
+        ArchivedDirectoryDescriptorResolution();
         FileNumbers();
         ConcurrentArchiveDirectoryEntries();
         DirectoryClosedThroughStream(root);
+        ArchivedDirectoryStream();
         Reads();
         Status();
+        CheckArchiveStatfs();
         Refusals();
+        Locks();
+#ifdef _WIN32
+    } else if (mode == "short") {
+        if (const auto shortRoot = ShortHostRoot(root)) std::filesystem::current_path(*shortRoot);
+        Archive(root);
+        ArchivedDirectoryDescriptorResolution();
+        FileNumbers();
+        ConcurrentArchiveDirectoryEntries();
+        DirectoryClosedThroughStream(root);
+        ArchivedDirectoryStream();
+        Reads();
+        Status();
+        CheckArchiveStatfs();
+        Refusals();
+        Locks();
+#endif
     } else if (mode == "mmap") {
         Mappings(root);
     } else if (mode == "mmap-failure" || mode == "mmap-damaged") {

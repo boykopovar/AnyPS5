@@ -122,10 +122,12 @@ public:
         std::lock_guard lock(mutex);
         if (zeroSection == nullptr && (zeroSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READONLY, 0, static_cast<DWORD>(pageBytes), nullptr)) == nullptr) fail("create the read-only zero guest page");
         const auto start = reinterpret_cast<std::uintptr_t>(address);
+        const auto end = start + bytes;
         reset(start, bytes);
-        for (auto cursor = start; cursor < start + bytes; cursor += pageBytes) {
-            split(cursor, pageBytes);
+        for (auto cursor = start; cursor < end; cursor += pageBytes) {
+            if (end - cursor > pageBytes && !VirtualFree(reinterpret_cast<void*>(cursor), pageBytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("split the placeholder for a read-only zero guest page");
             if (!map(zeroSection, GetCurrentProcess(), reinterpret_cast<void*>(cursor), 0, pageBytes, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0)) fail("map the read-only zero guest page");
+            remember(zeroViews, cursor, cursor + pageBytes);
         }
     }
 
@@ -209,7 +211,9 @@ public:
                 mapShared(base, section, offset + done, protection, viewProtection, viewBytes);
                 slot->stored = true;
                 shared->aliases.push_back(base);
+                shared->aliasStamp = aliasSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
                 const auto created = views.emplace(base, View{shared, protection, {}, 0, false, 0, owned, offset + done, 0, 0, false, slot, hostPages(viewBytes)}).first;
+                created->second.fileBacked = true;
                 if (shared->comparedWhenShared) created->second.unreported = allSubpages;
                 remember(freshRanges, base, base + pageBytes);
                 invalidate(*shared);
@@ -237,6 +241,7 @@ public:
                 auto& [slot, shared] = pages[at / pageBytes];
                 slot->stored = true;
                 shared->aliases.push_back(base + at);
+                shared->aliasStamp = aliasSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
                 invalidate(*shared);
                 const auto created = views.emplace(base + at, View{std::move(shared), protection, {}, 0, false, 0, owned, offset + done + at, 0, 0, false, std::move(slot)}).first;
                 if (created->second.page->comparedWhenShared) created->second.unreported = allSubpages;
@@ -368,6 +373,22 @@ public:
         return true;
     }
 
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ResidentRunsOfSection(HANDLE section, std::uint64_t offset, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+        const auto key = reinterpret_cast<std::uintptr_t>(section);
+        for (std::size_t done = 0; done < bytes;) {
+            const auto run = residentRun(key, offset + done);
+            if (run == residentRuns.end()) {
+                done += pageBytes;
+                continue;
+            }
+            runs.emplace_back(run->first, run->second.end);
+            done += run->second.end - run->first - (offset + done - run->second.offset);
+        }
+        return runs;
+    }
+
     bool ForgetSection(HANDLE section) {
         std::lock_guard lock(mutex);
         const auto key = reinterpret_cast<std::uintptr_t>(section);
@@ -377,6 +398,13 @@ public:
         physical.erase(first, last);
         for (auto run = residentIndex.lower_bound(std::make_pair(key, std::uint64_t{0})); run != residentIndex.end() && run->first.first == key; run = residentIndex.erase(run)) blank = false;
         return blank;
+    }
+
+    std::uint64_t Replacements() const noexcept { return mutex.Replacements(); }
+
+    bool ReplacedSince(std::uint64_t replacements) {
+        std::lock_guard lock(mutex);
+        return mutex.Replacements() != replacements;
     }
 
     bool BeginHostWrite(std::uintptr_t address, std::size_t bytes, bool store = true) {
@@ -504,6 +532,14 @@ public:
         if (!unmap(GetCurrentProcess(), reinterpret_cast<void*>(base), 0)) fail("unmap shared guest alias");
     }
 
+    bool ProtectsItself(std::uintptr_t address, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < address + bytes; ++it) {
+            if (!it->second.resident || it->second.aliasDemoted) return true;
+        }
+        return false;
+    }
+
     bool Protection(std::uintptr_t address, std::uint32_t* protection) {
         std::lock_guard lock(mutex);
         const auto found = views.find(address & ~(pageBytes - 1));
@@ -594,6 +630,7 @@ public:
     void KnownZero(std::uintptr_t address, std::size_t bytes, void (*zero)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context) {
         if (bytes == 0 || bytes > UINTPTR_MAX - address) return;
         const auto end = address + bytes;
+        if (!maybeZero(address, end)) return;
         std::uintptr_t reportStart = 0;
         std::uintptr_t reportEnd = 0;
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> found;
@@ -645,66 +682,140 @@ public:
         if (reportEnd > reportStart) zero(context, reportStart, reportEnd);
     }
 
-    bool Collect(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear, Collection collection = Collection::All) {
+    bool Collect(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear, Collection collection = Collection::All, bool skipRefused = false) {
         std::lock_guard lock(mutex);
+        const auto end = address + bytes;
+        if (clear) disown(address, end);
+        const auto admission = admit(address, end, clear, collection, skipRefused);
+        if (!ownedHostStores.empty() && overlapsOwnedRange(ownedHostStores, address, end)) return collectBesideHostStores(address, end, pages, count, clear, collection, skipRefused, admission);
+        if (admission == Admission::Walk) return collect(address, end, pages, count, clear, collection, skipRefused);
+        *count = 0;
+        return admission == Admission::Empty;
+    }
+
+    std::uint64_t AliasSerial() const { return aliasSerial.load(std::memory_order_acquire); }
+
+    bool AliasRanges(std::uintptr_t address, std::size_t bytes, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count, std::uint64_t* stamp = nullptr) {
+        std::lock_guard lock(mutex);
+        *count = 0;
+        if (stamp != nullptr) *stamp = 0;
+        const auto end = address + bytes;
+        const auto add = [&](std::uintptr_t begin, std::uintptr_t stop) {
+            for (std::size_t index = 0; index < *count; ++index) {
+                auto& first = ranges[2 * index];
+                auto& last = ranges[2 * index + 1];
+                if (begin > last || first > stop) continue;
+                first = std::min(first, begin);
+                last = std::max(last, stop);
+                return true;
+            }
+            if (*count == capacity) return false;
+            ranges[2 * *count] = begin;
+            ranges[2 * *count + 1] = stop;
+            ++*count;
+            return true;
+        };
+        if (!add(address, end)) return false;
+        for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
+            if (it->second.resident) continue;
+            if (it->second.fileBacked || it->second.page == nullptr) {
+                *count = 0;
+                return false;
+            }
+            if (stamp != nullptr) *stamp = std::max(*stamp, it->second.page->aliasStamp);
+            const auto from = std::max(address, it->first) - it->first;
+            const auto to = std::min(end, it->first + pageBytes) - it->first;
+            for (const auto alias : it->second.page->aliases) {
+                if (views.at(alias).fileBacked) {
+                    *count = 0;
+                    return false;
+                }
+                if (alias != it->first && !add(alias + from, alias + to)) return false;
+            }
+        }
+        return true;
+    }
+private:
+    enum class Admission { Refused, Empty, Walk };
+
+    bool collectBesideHostStores(std::uintptr_t address, std::uintptr_t end, void** pages, std::size_t* count, bool clear, Collection collection, bool skipRefused, Admission admission) {
         const auto capacity = *count;
-        if (!collect(address, bytes, pages, count, clear, collection)) return false;
-        addHostWrites(address, address + bytes, pages, count, capacity);
+        *count = 0;
+        if (admission == Admission::Refused) return false;
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> spans;
+        for (const auto& [first, last] : ownedHostStores) {
+            const auto from = std::max(first, address) & ~std::uintptr_t{4095};
+            const auto stop = std::min(last, end);
+            if (from >= stop) continue;
+            const auto to = (stop + 4095) & ~std::uintptr_t{4095};
+            if (!spans.empty() && spans.back().second >= from) spans.back().second = std::max(spans.back().second, to);
+            else spans.emplace_back(from, to);
+        }
+        std::size_t delivered = 0;
+        std::size_t found = 0;
+        const auto walk = [&](std::uintptr_t from, std::uintptr_t to) {
+            found = 0;
+            if (admission != Admission::Walk || from >= to) return true;
+            found = capacity - delivered;
+            if (collect(from, to, pages + delivered, &found, clear, collection, skipRefused)) return true;
+            *count = delivered + found;
+            return false;
+        };
+        auto cursor = address;
+        for (const auto& [first, last] : spans) {
+            const auto from = std::max(first, cursor);
+            if (!walk(cursor, from)) return false;
+            delivered += found;
+            if (delivered == capacity) break;
+            const auto window = std::min(last, (from & ~std::uintptr_t{4095}) + (capacity - delivered) * 4096);
+            if (!walk(from, window)) return false;
+            for (auto page = from & ~std::uintptr_t{4095}; page < window; page += 4096) pages[delivered++] = reinterpret_cast<void*>(std::max(page, address));
+            cursor = window;
+            if (delivered == capacity) break;
+        }
+        if (delivered < capacity) {
+            if (!walk(cursor, end)) return false;
+            delivered += found;
+        }
+        *count = delivered;
         return true;
     }
 
-private:
-    void addHostWrites(std::uintptr_t address, std::uintptr_t end, void** pages, std::size_t* count, std::size_t capacity) const {
-        if (ownedHostStores.empty() || !overlapsOwnedRange(ownedHostStores, address, end)) return;
-        std::vector<std::uintptr_t> merged;
-        merged.reserve(*count);
-        for (std::size_t index = 0; index < *count; ++index) merged.push_back(reinterpret_cast<std::uintptr_t>(pages[index]));
-        const auto collected = merged.size();
-        for (const auto& [first, last] : ownedHostStores) {
-            const auto from = std::max(first, address) & ~std::uintptr_t{4095};
-            const auto to = std::min(last, end);
-            for (auto page = from; page < to; page += 4096) merged.push_back(std::max(page, address));
-        }
-        if (merged.size() == collected) return;
-        std::sort(merged.begin(), merged.end());
-        merged.erase(std::unique(merged.begin(), merged.end()), merged.end());
-        *count = std::min(merged.size(), capacity);
-        for (std::size_t index = 0; index < *count; ++index) pages[index] = reinterpret_cast<void*>(merged[index]);
-    }
-
-    bool collect(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear, Collection collection) {
-        const auto capacity = *count;
-        *count = 0;
-        const auto end = address + bytes;
-        if (clear) disown(address, end);
-        auto resIt = residentRuns.upper_bound(address);
-        if (resIt != residentRuns.begin() && std::prev(resIt)->second.end > address) --resIt;
-        if (collection == Collection::Fresh) {
-            const auto fresh = freshRanges.upper_bound(address);
-            if ((fresh == freshRanges.begin() || std::prev(fresh)->second <= address) && (fresh == freshRanges.end() || fresh->first >= end)) return true;
-            auto checkRun = resIt;
-            for (auto checkAt = address & ~(pageBytes - 1); checkAt < end;) {
-                while (checkRun != residentRuns.end() && checkRun->second.end <= checkAt) ++checkRun;
-                if (checkRun != residentRuns.end() && checkRun->first <= checkAt) {
-                    if (!watchResident) return false;
-                    checkAt = checkRun->second.end;
+    Admission admit(std::uintptr_t address, std::uintptr_t end, bool clear, Collection collection, bool skipRefused) {
+        if (collection != Collection::Fresh) return clear && !skipRefused && !collectable(address, end) ? Admission::Refused : Admission::Walk;
+        const auto fresh = freshRanges.upper_bound(address);
+        if ((fresh == freshRanges.begin() || std::prev(fresh)->second <= address) && (fresh == freshRanges.end() || fresh->first >= end)) return Admission::Empty;
+        auto checkRun = residentRuns.upper_bound(address);
+        if (checkRun != residentRuns.begin() && std::prev(checkRun)->second.end > address) --checkRun;
+        for (auto checkAt = address & ~(pageBytes - 1); checkAt < end;) {
+            while (checkRun != residentRuns.end() && checkRun->second.end <= checkAt) ++checkRun;
+            if (checkRun != residentRuns.end() && checkRun->first <= checkAt) {
+                if (!watchResident) return Admission::Refused;
+                checkAt = checkRun->second.end;
+                continue;
+            }
+            const auto stopAt = checkRun == residentRuns.end() ? end : std::min(end, checkRun->first);
+            for (auto it = views.lower_bound(checkAt); it != views.end() && it->first < stopAt; ++it) {
+                if (it->second.resident) {
+                    if (!watchResident) return Admission::Refused;
                     continue;
                 }
-                const auto stopAt = checkRun == residentRuns.end() ? end : std::min(end, checkRun->first);
-                for (auto it = views.lower_bound(checkAt); it != views.end() && it->first < stopAt; ++it) {
-                    if (it->second.resident) {
-                        if (!watchResident) return false;
-                        continue;
-                    }
-                    if (it->second.page->comparedWhenShared) return false;
-                    if (it->second.protection != PAGE_NOACCESS) continue;
-                    for (auto at = std::max(address, it->first); at < std::min(end, it->first + pageBytes); at += 4096) {
-                        if ((it->second.collected & (1u << ((at - it->first) / 4096))) == 0) return false;
-                    }
+                if (it->second.page->comparedWhenShared) return Admission::Refused;
+                if (it->second.protection != PAGE_NOACCESS) continue;
+                for (auto at = std::max(address, it->first); at < std::min(end, it->first + pageBytes); at += 4096) {
+                    if ((it->second.collected & (1u << ((at - it->first) / 4096))) == 0) return Admission::Refused;
                 }
-                checkAt = stopAt;
             }
-        } else if (clear && !collectable(address, end)) return false;
+            checkAt = stopAt;
+        }
+        return Admission::Walk;
+    }
+
+    bool collect(std::uintptr_t address, std::uintptr_t end, void** pages, std::size_t* count, bool clear, Collection collection, bool skipRefused) {
+        const auto capacity = *count;
+        *count = 0;
+        auto resIt = residentRuns.upper_bound(address);
+        if (resIt != residentRuns.begin() && std::prev(resIt)->second.end > address) --resIt;
         bool viewsReady = false;
         Views::iterator position = views.end();
         std::uintptr_t cleanStart = 0;
@@ -729,7 +840,11 @@ private:
             while (resIt != residentRuns.end() && resIt->second.end <= cursor) ++resIt;
             if (resIt != residentRuns.end() && resIt->first <= cursor) {
                 flushClean();
-                if (!watchResident) return false;
+                if (!watchResident) {
+                    if (!skipRefused) return false;
+                    cursor = std::min(end, resIt->second.end);
+                    continue;
+                }
                 const auto available = capacity - *count;
                 if (available == 0) return true;
                 const auto stop = std::min({cleanLimit, resIt->second.end, (cursor & ~std::uintptr_t{4095}) + available * 4096});
@@ -761,7 +876,12 @@ private:
                         }
                     }
                 }
-                if (view.protection == PAGE_NOACCESS) {
+                if (skipRefused && view.page->comparedWhenShared) {
+                    flushClean();
+                    cursor = stop;
+                    continue;
+                }
+                if (view.protection == PAGE_NOACCESS && !skipRefused) {
                     flushClean();
                     return false;
                 }
@@ -831,8 +951,18 @@ private:
                     cursor = next == views.end() ? end : std::min(end, next->first);
                     continue;
                 }
+                if (const auto zeroEnd = rangeEnd(zeroViews, cursor); zeroEnd != 0) {
+                    cursor = std::min(end, zeroEnd);
+                    continue;
+                }
                 const auto allocationEnd = privateAllocationEnd(cursor);
-                if (allocationEnd == 0) return false;
+                if (allocationEnd == 0) {
+                    if (!skipRefused) return false;
+                    const auto nextView = views.lower_bound(cursor);
+                    const auto nextPrivate = privateAllocations.upper_bound(cursor);
+                    cursor = std::min({end, nextView == views.end() ? end : nextView->first, nextPrivate == privateAllocations.end() ? end : nextPrivate->first});
+                    continue;
+                }
                 if (capacity == *count) return true;
                 const auto stop = ownedPending.empty() ? std::min(end, allocationEnd) : std::min({end, allocationEnd, (cursor & ~std::uintptr_t{4095}) + (capacity - *count) * 4096});
                 const auto touched = (((stop + 4095) & ~static_cast<std::uintptr_t>(4095)) - (cursor & ~static_cast<std::uintptr_t>(4095))) / 4096;
@@ -845,7 +975,11 @@ private:
                 const bool committed = !verifyDirect() || committedPrivate(cursor, stop);
                 if (collectOwnedWrites(clear ? WRITE_WATCH_FLAG_RESET : 0, reinterpret_cast<void*>(cursor), stop - cursor, pages + *count, &available, &granularity) != 0) {
                     const auto memory = query(cursor);
-                    if (memory.State != MEM_COMMIT || memory.Type != MEM_PRIVATE) return false;
+                    if (memory.State != MEM_COMMIT || memory.Type != MEM_PRIVATE) {
+                        if (!skipRefused) return false;
+                        cursor = std::min(stop, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
+                        continue;
+                    }
                     fail("collect private guest writes");
                 }
                 if (!committed) staleProof(cursor, stop);
@@ -875,13 +1009,21 @@ private:
             return pthread ? fallback.try_lock() : TryAcquireSRWLockExclusive(&native) != 0;
         }
         void unlock() {
+            if (replaced) {
+                replaced = false;
+                replacements.fetch_add(1, std::memory_order_release);
+            }
             if (pthread) fallback.unlock();
             else ReleaseSRWLockExclusive(&native);
         }
+        void Replace() noexcept { replaced = true; }
+        std::uint64_t Replacements() const noexcept { return replacements.load(std::memory_order_acquire); }
 
     private:
         SRWLOCK native = SRWLOCK_INIT;
         std::mutex fallback;
+        std::atomic<std::uint64_t> replacements{0};
+        bool replaced = false;
         bool pthread;
     };
 
@@ -952,14 +1094,36 @@ private:
             const auto chunk = start & ~(chunkBytes - 1);
             const auto stop = std::min(end, chunk + chunkBytes);
             auto& bits = zeroPages[chunk];
-            for (auto bit = (start - chunk) >> 12; bit < (stop - chunk) >> 12; ++bit) bits[bit >> 6] |= std::uint64_t{1} << (bit & 63);
+            for (auto bit = (start - chunk) >> 12; bit < (stop - chunk) >> 12; ++bit) {
+                const auto mask = std::uint64_t{1} << (bit & 63);
+                if ((bits[bit >> 6] & mask) != 0) continue;
+                bits[bit >> 6] |= mask;
+                zeroFilter[zeroFilterSlot(chunk + (bit << 12))].fetch_add(1, std::memory_order_release);
+            }
             start = stop;
         }
         zeroMarks.fetch_add(1, std::memory_order_release);
     }
 
-    static void clearZeroBits(auto& bits, std::uintptr_t chunk, std::uintptr_t from, std::uintptr_t to) {
-        for (auto bit = (from - chunk) >> 12; bit < (to - chunk) >> 12; ++bit) bits[bit >> 6] &= ~(std::uint64_t{1} << (bit & 63));
+    void clearZeroBits(auto& bits, std::uintptr_t chunk, std::uintptr_t from, std::uintptr_t to) {
+        for (auto bit = (from - chunk) >> 12; bit < (to - chunk) >> 12; ++bit) {
+            const auto mask = std::uint64_t{1} << (bit & 63);
+            if ((bits[bit >> 6] & mask) == 0) continue;
+            bits[bit >> 6] &= ~mask;
+            zeroFilter[zeroFilterSlot(chunk + (bit << 12))].fetch_sub(1, std::memory_order_release);
+        }
+    }
+
+    static std::size_t zeroFilterSlot(std::uintptr_t page) {
+        return (page >> 12) & (zeroFilterSlots - 1);
+    }
+
+    bool maybeZero(std::uintptr_t start, std::uintptr_t end) const {
+        for (auto page = start & ~std::uintptr_t{4095}; page < end; page += 4096) {
+            if (zeroFilter[zeroFilterSlot(page)].load(std::memory_order_acquire) != 0) return true;
+            if (page > UINTPTR_MAX - 4096) break;
+        }
+        return false;
     }
 
     static bool noZeroBits(const auto& bits) {
@@ -1144,9 +1308,10 @@ private:
                 cursor = std::min(end, base + pageBytes);
                 continue;
             }
-            const auto allocationEnd = privateAllocationEnd(cursor);
-            if (allocationEnd == 0) return false;
-            cursor = std::min(end, allocationEnd);
+            const auto zeroEnd = rangeEnd(zeroViews, cursor);
+            const auto collectableEnd = zeroEnd != 0 ? zeroEnd : privateAllocationEnd(cursor);
+            if (collectableEnd == 0) return false;
+            cursor = std::min(end, collectableEnd);
         }
         remember(collectableRanges, address, end);
         return true;
@@ -1172,11 +1337,15 @@ private:
         throw std::runtime_error(text);
     }
 
-    std::uintptr_t privateAllocationEnd(std::uintptr_t address) const {
-        const auto next = privateAllocations.upper_bound(address);
-        if (next == privateAllocations.begin()) return 0;
+    static std::uintptr_t rangeEnd(const std::map<std::uintptr_t, std::uintptr_t>& ranges, std::uintptr_t address) {
+        const auto next = ranges.upper_bound(address);
+        if (next == ranges.begin()) return 0;
         const auto allocation = std::prev(next);
         return address < allocation->second ? allocation->second : 0;
+    }
+
+    std::uintptr_t privateAllocationEnd(std::uintptr_t address) const {
+        return rangeEnd(privateAllocations, address);
     }
 
     static constexpr std::size_t pageBytes = 0x4000;
@@ -1192,6 +1361,7 @@ private:
             return initial;
         }();
         std::vector<std::uintptr_t> aliases;
+        std::uint64_t aliasStamp = 0;
         std::uint32_t pins = 0;
         bool comparedWhenShared = false;
     };
@@ -1246,6 +1416,7 @@ private:
         std::uint32_t hostImports = 0;
         bool aliasDemoted = false;
         std::uint8_t unreported = 0;
+        bool fileBacked = false;
     };
     struct Run {
         std::uintptr_t end;
@@ -1446,6 +1617,7 @@ private:
     }
 
     void demote(std::uintptr_t address, bool alias = false) {
+        mutex.Replace();
         const auto run = std::prev(residentRuns.upper_bound(address));
         const auto start = run->first;
         const auto stop = run->second.end;
@@ -1461,6 +1633,7 @@ private:
             const auto& view = views.at(page);
             auto shared = std::make_shared<SharedPage>();
             shared->aliases.push_back(page);
+            shared->aliasStamp = aliasSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
             shared->pins = view.pins;
             shared->comparedWhenShared = view.comparedWhenShared;
             auto slot = std::make_shared<Physical>();
@@ -1702,12 +1875,14 @@ private:
     }
 
     void reset(std::uintptr_t address, std::size_t bytes) {
+        mutex.Replace();
         disown(address, address + bytes);
         forgetOwnedPending(address, address + bytes);
         forgetZero(address, address + bytes);
         collectableRanges.clear();
         const auto end = address + bytes;
         privateAllocations.erase(privateAllocations.lower_bound(address), privateAllocations.lower_bound(end));
+        forget(zeroViews, address, end);
         forgetClean(address, end);
         breakRun(address);
         breakRun(end);
@@ -1745,7 +1920,10 @@ private:
             if (memory.Type == MEM_MAPPED) {
                 if (!unmap(GetCurrentProcess(), reinterpret_cast<void*>(cursor), MEM_PRESERVE_PLACEHOLDER)) fail("unmap shared guest page");
                 for (auto found = views.lower_bound(cursor); found != views.end() && found->first < allocationEnd;) {
-                    if (found->second.page != nullptr) std::erase(found->second.page->aliases, found->first);
+                    if (found->second.page != nullptr) {
+                        std::erase(found->second.page->aliases, found->first);
+                        found->second.page->aliasStamp = aliasSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
+                    }
                     found = views.erase(found);
                 }
                 forget(freshRanges, cursor, allocationEnd);
@@ -1810,12 +1988,15 @@ private:
     Ranges cleanRanges;
     Ranges collectableRanges;
     Ranges privateAllocations;
+    Ranges zeroViews;
 #ifdef APS5_COUNT_MAPPING_QUERIES
     std::uint64_t collectSystemCalls = 0;
     std::uint64_t collectPieces = 0;
 #endif
     Ranges freshRanges;
     std::unordered_map<std::uintptr_t, std::array<std::uint64_t, chunkBytes / 4096 / 64>> zeroPages;
+    static constexpr std::size_t zeroFilterSlots = std::size_t{1} << 20;
+    std::unique_ptr<std::atomic<std::uint32_t>[]> zeroFilter = std::make_unique<std::atomic<std::uint32_t>[]>(zeroFilterSlots);
     std::atomic<std::uint64_t> zeroMarks{0};
     std::map<std::uintptr_t, View> views;
 
@@ -1836,6 +2017,7 @@ private:
     std::map<std::uintptr_t, std::size_t> splitAliases;
     std::size_t granularity = 0x10000;
     bool watchResident = false;
+    std::atomic<std::uint64_t> aliasSerial{1};
 #ifdef APS5_COUNT_MAPPING_QUERIES
     static inline std::atomic<std::uint64_t> queries{0};
 #endif
