@@ -208,6 +208,9 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertEqual(engine.sanitize(value), "[redacted]")
         self.assertEqual(engine.sanitize("core/libs/prx/libSceNet/Export.cpp:12"), "core/libs/prx/libSceNet/Export.cpp:12")
         for value, clean in (({"file": "audio/alice.wav"}, {"file": "audio[redacted]"}),
+                             ({"artifact": "sceUserAlice", "subject": "sceUserServiceInitialize"},
+                              {"artifact": "[redacted]", "subject": "sceUserServiceInitialize"}),
+                             ({"baseline": "sceUserAlice", "candidate": "trace.json"}, {"baseline": "[redacted]", "candidate": "trace.json"}),
                              ({"comparability": "custom", "new": [1]}, {"comparability": "custom", "new": [1]}),
                              ({"comparability": "custom", "new": ["audio/alice.wav"]}, {"comparability": "custom", "new": ["audio[redacted]"]})):
             self.assertEqual(engine.sanitize({"additional": value}), {"additional": clean})
@@ -221,6 +224,8 @@ class DiagnosticsTests(unittest.TestCase):
         for value in ("missing//home/private/file", "stop/password=private", "audio//Users/private", "stop/C:\\Users\\private"):
             self.assertRegex(compared(value), r"^(?:missing|stop|audio)/\[redacted\]$")
         self.assertEqual(compared("stop/" * 5000 + "crash"), "stop/stop[redacted]")
+        self.assertEqual(compared("stop/" + "a" * 1000000), "stop/" + "a" * 1000000)
+        self.assertEqual(engine.sanitize("written by alice.b+c@example.com today"), "written by [redacted]")
 
     def test_timeline_thread_filter_preserves_capture_window(self):
         events = [
