@@ -608,15 +608,19 @@ int APS5_VABI FT_Done_Size_nid_postfix(GuestSizeRec* size) {
     return 0;
 }
 
-int APS5_VABI FT_Set_Pixel_Sizes_nid_postfix(GuestFaceRec* face, std::uint32_t pixel_width, std::uint32_t pixel_height) {
+int APS5_VABI FreeTypeSetPixelSizes_nid_no_patch(GuestFaceRec* face, std::uint32_t pixel_width, std::uint32_t pixel_height) {
     GuestFace* owner = FaceOf(face);
     const FT_Error error = FT_Set_Pixel_Sizes(owner ? owner->host : nullptr, pixel_width, pixel_height);
     if (owner) SyncSize(*owner);
     return error;
 }
 
-int APS5_VABI FT_Set_Char_Size_nid_postfix(GuestFaceRec* face, std::int64_t charWidth, std::int64_t charHeight,
-                                        std::uint32_t horizontalResolution, std::uint32_t verticalResolution) {
+int APS5_VABI FT_Set_Pixel_Sizes_nid_postfix(GuestFaceRec* face, std::uint32_t pixel_width, std::uint32_t pixel_height) {
+    return FreeTypeSetPixelSizes_nid_no_patch(face, pixel_width, pixel_height);
+}
+
+int APS5_VABI FreeTypeSetCharSize_nid_no_patch(GuestFaceRec* face, std::int64_t charWidth, std::int64_t charHeight,
+                                               std::uint32_t horizontalResolution, std::uint32_t verticalResolution) {
     GuestFace* owner = FaceOf(face);
     if (!owner) return FT_Err_Invalid_Face_Handle;
     if (!owner->host->size) return FT_Err_Invalid_Size_Handle;
@@ -635,6 +639,11 @@ int APS5_VABI FT_Set_Char_Size_nid_postfix(GuestFaceRec* face, std::int64_t char
                                           horizontalResolution, verticalResolution);
     SyncSize(*owner);
     return error;
+}
+
+int APS5_VABI FT_Set_Char_Size_nid_postfix(GuestFaceRec* face, std::int64_t charWidth, std::int64_t charHeight,
+                                        std::uint32_t horizontalResolution, std::uint32_t verticalResolution) {
+    return FreeTypeSetCharSize_nid_no_patch(face, charWidth, charHeight, horizontalResolution, verticalResolution);
 }
 
 std::uint32_t APS5_VABI FT_Get_Char_Index_nid_postfix(GuestFaceRec* face, std::uint64_t charcode) {
