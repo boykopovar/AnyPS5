@@ -1,6 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -133,6 +134,9 @@ static void TestMotion() {
     Require(Throws([&] { create(nullptr, &vector, &vector, &interval); }));
     Require(Throws([&] { create(&vector, nullptr, &vector, &interval); }));
     Require(Throws([&] { create(&vector, &vector, nullptr, &interval); }));
+    Require(Throws([&] { create(reinterpret_cast<LegacyDeviceMotionVector**>(std::uintptr_t{0x10}), &vector, &vector, &interval); }));
+    Require(Throws([&] { create(&vector, reinterpret_cast<LegacyDeviceMotionVector**>(std::uintptr_t{0x10}), &vector, &interval); }));
+    Require(Throws([&] { create(&vector, &vector, reinterpret_cast<LegacyDeviceMotionVector**>(std::uintptr_t{0x10}), &interval); }));
     LegacyDeviceMotionVector* kept = Vector(5);
     LegacyDeviceMotionVector* const original = kept;
     Require(Throws([&] { create(&kept, &vector, &vector, nullptr); }));

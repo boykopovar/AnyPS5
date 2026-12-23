@@ -52,6 +52,7 @@
 
 #include "prx/libSceNKWebKit/include/DeviceMotionDataExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <stdexcept>
 #include <utility>
@@ -111,10 +112,23 @@ LegacyDeviceRef<LegacyDeviceMotionData> APS5_VABI _ZN7WebCore16DeviceMotionData6
     const LegacyOptionalDouble* interval) {
     if (!acceleration || !accelerationIncludingGravity || !rotationRate) throw std::invalid_argument("null WTF::RefPtr");
     const LegacyOptionalDouble intervalValue = Copy(Checked(interval));
+    const LegacyDeviceMotionVector* none = nullptr;
+    LegacyDeviceMotionVector* accelerationValue = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&accelerationValue, acceleration, sizeof(accelerationValue)) ||
+        !GuestCopyOut_nid_no_patch(acceleration, &none, sizeof(none)))
+        throw std::invalid_argument("WTF::RefPtr cannot be moved");
+    LegacyDeviceMotionVector* accelerationIncludingGravityValue = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&accelerationIncludingGravityValue, accelerationIncludingGravity, sizeof(accelerationIncludingGravityValue)) ||
+        !GuestCopyOut_nid_no_patch(accelerationIncludingGravity, &none, sizeof(none)))
+        throw std::invalid_argument("WTF::RefPtr cannot be moved");
+    LegacyDeviceMotionVector* rotationRateValue = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&rotationRateValue, rotationRate, sizeof(rotationRateValue)) ||
+        !GuestCopyOut_nid_no_patch(rotationRate, &none, sizeof(none)))
+        throw std::invalid_argument("WTF::RefPtr cannot be moved");
     auto* data = Allocate<LegacyDeviceMotionData>();
-    data->acceleration = std::exchange(*acceleration, nullptr);
-    data->accelerationIncludingGravity = std::exchange(*accelerationIncludingGravity, nullptr);
-    data->rotationRate = std::exchange(*rotationRate, nullptr);
+    data->acceleration = accelerationValue;
+    data->accelerationIncludingGravity = accelerationIncludingGravityValue;
+    data->rotationRate = rotationRateValue;
     data->interval = intervalValue;
     return LegacyDeviceRef<LegacyDeviceMotionData>(data);
 }
