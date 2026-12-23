@@ -1,3 +1,4 @@
+#include "BdaAbi.hpp"
 #include "ShaderDiskCache.hpp"
 #include "ImageTableAbi.hpp"
 #include "CacheKey.hpp"
@@ -13,6 +14,7 @@
 #include "Optimization/SrtWalker.hpp"
 #include "IntermediateRepresentation/IrBlock.hpp"
 #include "tests/CommandLineArgument.hpp"
+#include <spirv-tools/libspirv.hpp>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -156,7 +158,7 @@ void removeCacheDirectory(const std::filesystem::path& directory) {
 }
 
 bool sameBinding(const DescriptorBinding& left, const DescriptorBinding& right) {
-    return left.kind == right.kind && left.role == right.role && left.descriptorSet == right.descriptorSet && left.binding == right.binding && left.count == right.count && left.guestDescriptor == right.guestDescriptor && left.readOnly == right.readOnly && left.imageShape == right.imageShape && left.samplerDepthCompare == right.samplerDepthCompare && left.imageWritten == right.imageWritten && left.imageUintStorage == right.imageUintStorage && left.imageDepthCompare == right.imageDepthCompare && left.imageAtomic == right.imageAtomic && left.imageShapes == right.imageShapes && left.bufferAtomic == right.bufferAtomic && left.bufferWritten == right.bufferWritten && left.bufferRead == right.bufferRead && left.bufferExtent == right.bufferExtent && left.bufferReadBound == right.bufferReadBound && left.samplerUnnormalized == right.samplerUnnormalized && left.samplerIntegerBorder == right.samplerIntegerBorder && left.samplerCoordinatesIgnored == right.samplerCoordinatesIgnored && left.imageUnnormalized == right.imageUnnormalized && left.imageUnnormalizedBaseLevel == right.imageUnnormalizedBaseLevel && left.imageSamplers == right.imageSamplers;
+    return left.kind == right.kind && left.role == right.role && left.descriptorSet == right.descriptorSet && left.binding == right.binding && left.count == right.count && left.guestDescriptor == right.guestDescriptor && left.readOnly == right.readOnly && left.imageShape == right.imageShape && left.samplerDepthCompare == right.samplerDepthCompare && left.imageWritten == right.imageWritten && left.imageUintStorage == right.imageUintStorage && left.imageDepthCompare == right.imageDepthCompare && left.imageAtomic == right.imageAtomic && left.imageShapes == right.imageShapes && left.bufferAtomic == right.bufferAtomic && left.bufferWritten == right.bufferWritten && left.bufferRead == right.bufferRead && left.bufferExtent == right.bufferExtent && left.bufferReadBound == right.bufferReadBound && left.bufferReadExtent == right.bufferReadExtent && left.imageOverwrites == right.imageOverwrites && left.samplerUnnormalized == right.samplerUnnormalized && left.samplerIntegerBorder == right.samplerIntegerBorder && left.samplerCoordinatesIgnored == right.samplerCoordinatesIgnored && left.imageUnnormalized == right.imageUnnormalized && left.imageUnnormalizedBaseLevel == right.imageUnnormalizedBaseLevel && left.imageMips == right.imageMips && left.imageSamplers == right.imageSamplers;
 }
 
 bool sameBindings(const std::vector<DescriptorBinding>& left, const std::vector<DescriptorBinding>& right) {
@@ -211,6 +213,7 @@ void requireSameResult(const RecompileResult& left, const RecompileResult& right
     require(left.shaderDataUserWords == right.shaderDataUserWords, prefix + "shader-data user words differ");
     require(left.imageTableRanges == right.imageTableRanges && left.imageTableShader == right.imageTableShader && left.imageTableFaults == right.imageTableFaults && left.imageTablePoison.size() == right.imageTablePoison.size(), prefix + "image table invocation data differs");
     require(left.imageTableReadRanges == right.imageTableReadRanges, prefix + "image table read ranges differ");
+    require(left.imageTableRecords == right.imageTableRecords, prefix + "image table record layouts differ");
     require(left.userDataRegisterReads == right.userDataRegisterReads, prefix + "user data register read mask differs");
     for (std::size_t i = 0; i < left.imageTablePoison.size(); ++i) {
         const auto& a = left.imageTablePoison[i];
@@ -252,6 +255,7 @@ DescriptorBinding sampleBinding(std::uint32_t seed) {
     binding.samplerDepthCompare = {true, false, true};
     binding.imageDepthCompare = {false, true, false};
     binding.imageWritten = {false, true, true};
+    binding.imageMips = {0u, 0u, 1u};
     binding.imageUintStorage = {true, false, seed % 2 == 0};
     binding.imageAtomic = {false, true, false};
     binding.imageShapes = {DescriptorImageShape::Image2D, DescriptorImageShape::Image3D};
@@ -266,6 +270,10 @@ DescriptorBinding sampleBinding(std::uint32_t seed) {
     binding.bufferRead = {true, false, false, true, true, false};
     binding.bufferExtent = {32, 0, 16, 4096, 8, 0};
     binding.bufferReadBound = {0, 0, 16, 0, 68, 0};
+    binding.bufferReadExtent = {0, 4, 8, 12, 16, 0};
+    auto& overwrite = binding.imageOverwrites.emplace_back();
+    overwrite.proved = true;
+    overwrite.axes[0].tile = 8;
     return binding;
 }
 
@@ -319,6 +327,7 @@ RecompileResult sampleResult() {
     result.imageTablePoison = {{{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u}, 8u, 2u, 6u}, {{9u, 0u, 0u, 0u, 0u, 0u, 0u, 0u}, 4u, 0xffffffffu, 19u}};
     result.imageTableRanges = {{0x1000u, 0x200u}, {0x5000000000ull, 48u}};
     result.imageTableReadRanges = {{{0x1000u, 32u}, {0x1040u, 32u}}, {}, {{0x5000000000ull, 16u}}};
+    result.imageTableRecords = {{0x1000u, 32u, 32u}, {}, {0x5000000000ull, 64u, 16u}};
     result.imageTableShader = 0x80003aa700ull;
     result.imageTableFaults = 3u;
     result.userDataRegisterReads = (std::uint64_t{1} << 63u) | (std::uint64_t{1} << 32u) | 0x25u;
@@ -328,6 +337,19 @@ RecompileResult sampleResult() {
 CompiledVariant sampleVariant() {
     CompiledVariant variant;
     variant.artifact = sampleResult();
+    variant.artifact.spirv = std::vector<std::uint32_t>{
+        0x07230203u, 0x00010000u, 0u, 5u, 0u,
+        0x00020011u, 1u,
+        0x0003000eu, 0u, 1u,
+        0x0005000fu, 5u, 3u, 0x6e69616du, 0u,
+        0x00060010u, 3u, 17u, 1u, 1u, 1u,
+        0x00020013u, 1u,
+        0x00030021u, 2u, 1u,
+        0x00050036u, 1u, 3u, 0u, 2u,
+        0x000200f8u, 4u,
+        0x000100fdu,
+        0x00010038u,
+    };
     variant.layout = {0, 0, 0, 128};
     auto& info = variant.info;
     info.stage = IrShaderStage::Compute;
@@ -352,6 +374,8 @@ CompiledVariant sampleVariant() {
     buffer.descriptorFormatted = true;
     buffer.formattedReadMask = 5u;
     buffer.typedAlignment = 2u;
+    buffer.baseFormattedReads = true;
+    buffer.baseReadZeroMasks = {{2u, 0x00ff0000u}, {5u, 0xffffu}};
     info.info.buffers = {buffer, BufferResource{}};
     ImageResource image{};
     image.source = 5;
@@ -446,7 +470,7 @@ struct SampleRequest {
         request.target.vulkanVersion = 0x00403000u;
         request.target.spirvVersion = 0x00010600u;
         request.target.subgroupSize = 32;
-        request.target.bdaAbiVersion = 1;
+        request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
         request.target.supportedCapabilities = capabilities;
         request.target.supportedExtensions = extensions;
         request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
@@ -586,6 +610,10 @@ void verifyEntryRoundTrip() {
     incompatible.artifact.runtimeAbiVersion = RuntimeAbi::Version + 1u;
     const auto incompatibleFile = ShaderDiskCache::EncodeEntry(key, incompatible);
     require(ShaderDiskCache::DecodeEntry(incompatibleFile, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "an entry with an incompatible runtime ABI loads");
+    auto unknownStage = variant;
+    unknownStage.info.stage = static_cast<IrShaderStage>(static_cast<unsigned>(IrShaderStage::TessellationEvaluation) + 1u);
+    require(ShaderDiskCache::DecodeEntry(ShaderDiskCache::EncodeEntry(key, unknownStage), key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "an entry with an unknown shader stage loads");
+    requireSameVariant(variant, decoded, "a rejected entry changed the decoded variant");
 }
 
 std::vector<std::byte> packBytes(const std::vector<std::pair<std::vector<std::byte>, std::vector<std::byte>>>& entries) {
@@ -613,6 +641,77 @@ std::vector<std::byte> packBytes(const std::vector<std::pair<std::vector<std::by
     return bytes;
 }
 
+void verifyPrebuiltDynamicOffsets(const std::filesystem::path& directory) {
+    using namespace ShaderRecompiler::ShaderDiskCache;
+    constexpr auto assembly = R"(
+OpCapability Shader
+OpCapability ImageGatherExtended
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %texture %uv %offset %color
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %texture DescriptorSet 0
+OpDecorate %texture Binding 0
+OpDecorate %uv Location 0
+OpDecorate %offset Location 1
+OpDecorate %offset Flat
+OpDecorate %color Location 0
+%void = OpTypeVoid
+%function = OpTypeFunction %void
+%float = OpTypeFloat 32
+%int = OpTypeInt 32 1
+%coords = OpTypeVector %float 2
+%texels = OpTypeVector %int 2
+%rgba = OpTypeVector %float 4
+%image = OpTypeImage %float 2D 0 0 0 1 Unknown
+%combined = OpTypeSampledImage %image
+%texturePtr = OpTypePointer UniformConstant %combined
+%coordsPtr = OpTypePointer Input %coords
+%texelsPtr = OpTypePointer Input %texels
+%colorPtr = OpTypePointer Output %rgba
+%texture = OpVariable %texturePtr UniformConstant
+%uv = OpVariable %coordsPtr Input
+%offset = OpVariable %texelsPtr Input
+%color = OpVariable %colorPtr Output
+%lod = OpConstant %float 0
+%main = OpFunction %void None %function
+%entry = OpLabel
+%sampled = OpLoad %combined %texture
+%coordsValue = OpLoad %coords %uv
+%offsetValue = OpLoad %texels %offset
+%sample = OpImageSampleExplicitLod %rgba %sampled %coordsValue Lod|Offset %lod %offsetValue
+OpStore %color %sample
+OpReturn
+OpFunctionEnd
+)";
+    spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_4);
+    std::vector<std::uint32_t> words;
+    require(tools.Assemble(assembly, &words), "cannot assemble the dynamic-offset shader");
+    spvtools::ValidatorOptions options;
+    options.SetAllowOffsetTextureOperand(true);
+    require(tools.Validate(words.data(), words.size(), options), "the dynamic-offset shader fixture is invalid");
+
+    SampleRequest sample;
+    sample.request.shader.stage = ShaderStage::Fragment;
+    sample.request.context.compute.reset();
+    sample.request.target.nonConstantImageOffsets = true;
+    const auto key = sample.Key();
+    auto variant = sampleVariant();
+    variant.info.stage = IrShaderStage::Pixel;
+    variant.artifact.spirv = std::move(words);
+    const auto entry = EncodeEntry(key, variant);
+    const auto path = directory / "dynamic-offsets.pack";
+    require(WriteFileAtomically(path, packBytes({{key, entry}})), "cannot write the dynamic-offset pack");
+    const CachePack pack(path);
+    require(pack.Valid(), "the dynamic-offset test pack is invalid");
+    CompiledVariant decoded;
+    PackLoadTimings timings;
+    require(pack.Load(key, decoded, timings, false) == LoadStatus::Rejected, "a dynamic-offset pack entry loads without maintenance8");
+    require(pack.Load(key, decoded, timings, sample.request.target.nonConstantImageOffsets) == LoadStatus::Loaded, "valid dynamic-offset prebuilt shader was rejected");
+    requireSameVariant(variant, decoded, "packed dynamic-offset shader");
+    require(DecodePrebuiltEntry(entry, key, decoded, false) == LoadStatus::Rejected, "a loose dynamic-offset entry loads without maintenance8");
+    require(DecodePrebuiltEntry(entry, key, decoded, sample.request.target.nonConstantImageOffsets) == LoadStatus::Loaded, "valid loose dynamic-offset shader was rejected");
+}
+
 void verifyPrebuiltPackOwnership(const std::filesystem::path& directory) {
     using namespace ShaderRecompiler::ShaderDiskCache;
     SampleRequest sample;
@@ -620,33 +719,29 @@ void verifyPrebuiltPackOwnership(const std::filesystem::path& directory) {
     const auto variant = sampleVariant();
     const auto path = directory / "ownership.pack";
     require(WriteFileAtomically(path, packBytes({{key, EncodeEntry(key, variant)}})), "cannot write the ownership test pack");
+    const CachePack overBudget(path, sizeof(PackRecord) - 1u);
+    require(!overBudget.Valid() && overBudget.Count() == 0, "a pack index exceeds its remaining memory budget");
     CompiledVariant first, second;
     PackLoadTimings timings;
     const std::uint32_t* words = nullptr;
     {
-        CachePack pack(path);
+        CachePack pack(path, sizeof(PackRecord));
         require(pack.Valid(), "the ownership test pack is invalid");
         require(pack.Load(key, first, timings) == LoadStatus::Loaded, "cannot load the first packed variant");
         require(pack.Load(key, second, timings) == LoadStatus::Loaded, "cannot load the second packed variant");
         words = first.artifact.spirv.Words().data();
-        require(!first.artifact.spirv.empty() && words == second.artifact.spirv.Words().data(), "packed SPIR-V was copied instead of sharing its mapping");
+        require(!first.artifact.spirv.empty() && words != second.artifact.spirv.Words().data(), "packed SPIR-V shares storage across validated reads");
+        require(!first.artifact.spirv.Mapped() && !second.artifact.spirv.Mapped(), "validated SPIR-V still aliases the packed file");
     }
     requireSameVariant(variant, first, "packed variant outlives its pack");
-#ifdef _WIN32
-    MEMORY_BASIC_INFORMATION region{};
-    require(VirtualQuery(words, &region, sizeof(region)) == sizeof(region) && region.Type == MEM_MAPPED, "packed SPIR-V lost its mapping after pack destruction");
-#endif
     auto edited = first.artifact.spirv;
     edited[0] ^= 1u;
-    require(edited.Words().data() != words && edited.Words()[0] != first.artifact.spirv.Words()[0], "editing packed SPIR-V modified the shared mapping");
+    require(edited.Words().data() != words && edited.Words()[0] != first.artifact.spirv.Words()[0], "editing a retained shader changed its original words");
     first = {};
-    requireSameVariant(variant, second, "last packed variant retains its mapping");
+    requireSameVariant(variant, second, "last packed variant retains its words");
     std::vector<std::byte> published;
     require(ReadWholeFile(path, published) && published == packBytes({{key, EncodeEntry(key, variant)}}), "editing packed SPIR-V modified the cache file");
     second = {};
-#ifdef _WIN32
-    require(VirtualQuery(words, &region, sizeof(region)) == sizeof(region) && region.State == MEM_FREE, "the final packed variant did not release its mapping");
-#endif
     const auto offset = sizeof(PackHeader) + sizeof(PackRecord);
     published.insert(published.begin() + offset, std::byte{});
     PackHeader header;
@@ -702,6 +797,15 @@ void verifyPrebuiltPack(const std::filesystem::path& directory) {
         auto missingKey = key;
         missingKey.front() ^= std::byte{1};
         require(pack.Load(missingKey, decoded, timings) == LoadStatus::Absent, "an absent key loads from the pack");
+    }
+    for (const auto wordCount : {0u, 5u}) {
+        auto incompleteModule = variant;
+        const auto words = variant.artifact.spirv.Words().first(wordCount);
+        incompleteModule.artifact.spirv = std::vector<std::uint32_t>(words.begin(), words.end());
+        CachePack pack(writePack("incomplete-module.pack", packBytes({{key, EncodeEntry(key, incompleteModule)}})));
+        require(pack.Valid(), "the incomplete-module test pack has an invalid index");
+        require(pack.Load(key, decoded, timings) == LoadStatus::Rejected, "a pack entry without a complete SPIR-V module loads");
+        requireSameVariant(variant, decoded, "a rejected packed entry changed the decoded variant");
     }
     {
         std::vector<std::pair<std::vector<std::byte>, std::vector<std::byte>>> mismatched;
@@ -962,6 +1066,7 @@ void verifyKeySensitivity() {
     changes("the check of spanned waves kept past an OpUnreachable", [](SampleRequest& sample) { sample.request.target.spannedUnreachableVerify = true; });
     changes("inlined span reads in two-lane modules", [](SampleRequest& sample) { sample.request.target.twoLaneSpanReadInline = true; });
     changes("unrolled address lookup exits", [](SampleRequest& sample) { sample.request.target.allowBdaLookupUnroll = true; });
+    changes("per-request GCN decoding enabled", [](SampleRequest& sample) { sample.request.gcnGuestShaders = true; });
     changes("the workgroup size limit", [](SampleRequest& sample) { sample.request.target.maxWorkgroupSize[2] = 128; });
     changes("the invocation limit", [](SampleRequest& sample) { sample.request.target.maxWorkgroupInvocations = 512; });
     changes("the shared memory limit", [](SampleRequest& sample) { sample.request.target.maxWorkgroupSharedMemoryBytes = 32768; });
@@ -1438,6 +1543,15 @@ void verifyLongHostPaths() {
     CompiledVariant loaded;
     require(ShaderDiskCache::Load(key, loaded), "a long-path persisted cache entry did not load");
     requireSameVariant(variant, loaded, "long-path load round trip");
+    const std::vector<std::byte> specializedKey{std::byte{0x6c}, std::byte{0x6f}, std::byte{0x6e}, std::byte{0x67}};
+    const std::vector<std::uint32_t> specializedWords{0x07230203u, 0x00010600u, 0u, 16u, 0u, 0x00020011u, 1u};
+    files.push_back(entries / EntryName(specializedKey));
+    ShaderDiskCache::StoreSpecialized(specializedKey, specializedWords);
+    ShaderDiskCache::Flush();
+    std::vector<std::uint32_t> specializedLoaded;
+    bool pending = true;
+    require(ShaderDiskCache::LoadSpecialized(specializedKey, specializedLoaded, &pending, specializedWords.size()) && !pending && specializedLoaded == specializedWords,
+            "a long-path specialized entry of the size its module needs did not load from disk");
     const auto packPath = directory / (std::wstring(75, L'p') + L".pack");
     files.push_back(packPath);
     require(WriteFileAtomically(packPath, packBytes({{key, EncodeEntry(key, variant)}})), "cannot publish the long-path cache pack");
@@ -1469,7 +1583,7 @@ struct ComputeRequest {
         request.target.subgroupSize = 32;
         request.target.supportedCapabilities = capabilities;
         request.target.supportedExtensions = extensions;
-        request.target.bdaAbiVersion = 1u;
+        request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
         request.layout.pushConstantSizeBytes = 128;
         request.useCache = useCache;
     }
@@ -1530,7 +1644,7 @@ struct ClockRequest {
         request.target.subgroupSize = 32;
         request.target.supportedCapabilities = capabilities;
         request.target.supportedExtensions = extensions;
-        request.target.bdaAbiVersion = 1u;
+        request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
         request.layout.pushConstantSizeBytes = 128;
     }
 };
@@ -2062,7 +2176,7 @@ struct PlanFixture {
         request.target.subgroupSize = 32;
         request.target.supportedCapabilities = capabilities;
         request.target.supportedExtensions = extensions;
-        request.target.bdaAbiVersion = 1u;
+        request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
         request.layout.pushConstantSizeBytes = 128;
         request.useCache = useCache;
         return request;
@@ -3300,6 +3414,7 @@ int main(int argc, char** argv) {
             const auto directory = std::filesystem::temp_directory_path() / ("aps5-pack-ownership-" + std::to_string(std::random_device{}()));
             std::filesystem::create_directories(directory);
             verifyPrebuiltPackOwnership(directory);
+            verifyPrebuiltDynamicOffsets(directory);
             std::filesystem::remove_all(directory);
             return 0;
         }
@@ -3383,6 +3498,74 @@ int main(int argc, char** argv) {
         verifySharedPlanBudget();
         verifyQueuedPlanWrite();
         verifyPlanReport();
+        {
+            struct GcnRestore {
+                bool previous;
+                ~GcnRestore() { ShaderRecompiler::SetGcnGuestShaders(previous); }
+            } restore{ShaderRecompiler::GcnGuestShaders()};
+            ShaderRecompiler::SetGcnGuestShaders(false);
+            ComputeRequest gcn(false);
+            gcn.code = {0xc7400000u, 0xbf810000u};
+            gcn.request.shader.code = gcn.code;
+            gcn.request.shader.codeAddress = 0x51540u;
+            gcn.request.useCache = true;
+            gcn.request.gcnGuestShaders = true;
+            const auto plan = ShaderRecompiler::GetResourcePlan(gcn.request);
+            require(plan != nullptr, "per-request GCN GetResourcePlan returned null");
+            const auto source = ShaderRecompiler::ResolveSource(gcn.request);
+            require(source != nullptr, "per-request GCN ResolveSource returned null");
+            const auto recompiled = ShaderRecompiler::Recompile(gcn.request);
+            require(!recompiled.spirv.empty(), "per-request GCN Recompile returned empty SPIR-V");
+            require(!ShaderRecompiler::GcnGuestShaders(), "per-request GCN calls altered global GCN decoding mode");
+            ShaderRecompiler::ShaderPreparationContext preparation;
+            const auto firstFrontend = preparation.AcquireFrontend(gcn.request);
+            auto rdna = gcn;
+            rdna.request.gcnGuestShaders = false;
+            bool rdnaRejected = false;
+            try {
+                static_cast<void>(preparation.AcquireFrontend(rdna.request));
+            } catch (const std::exception&) {
+                rdnaRejected = true;
+            }
+            require(rdnaRejected, "AcquireFrontend reused a GCN frontend for an RDNA request with the same code");
+            auto sameEnd = ComputeRequest(false);
+            sameEnd.code = {0xbf810000u};
+            sameEnd.request.shader.code = sameEnd.code;
+            sameEnd.request.gcnGuestShaders = true;
+            const auto endGcn = preparation.AcquireFrontend(sameEnd.request);
+            sameEnd.request.gcnGuestShaders = false;
+            const auto endRdna = preparation.AcquireFrontend(sameEnd.request);
+            require(endGcn != endRdna, "AcquireFrontend reused a frontend across GCN modes");
+            ShaderRecompiler::SetGcnGuestShaders(true);
+            auto explicitRdna = ComputeRequest(false);
+            explicitRdna.code = {0xbf810000u};
+            explicitRdna.request.shader.code = explicitRdna.code;
+            explicitRdna.request.shader.codeAddress = 0x51544u;
+            explicitRdna.request.useCache = true;
+            explicitRdna.request.gcnGuestShaders = false;
+            const auto rdnaHandle = ShaderRecompiler::PrepareShader(explicitRdna.request);
+            const auto rdnaInvocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(explicitRdna.request, rdnaHandle);
+            require(rdnaInvocation.has_value(), "PreparedShaderInvocation rejected explicit RDNA handle");
+            ShaderRecompiler::RequestMemoryView emptyView({});
+            const auto runtime = emptyView.MakeRuntime(explicitRdna.request.context.userData, explicitRdna.request.shader.codeAddress);
+            const auto rdnaCapture = rdnaInvocation->Capture(runtime);
+            require(!rdnaInvocation->Materialize(*rdnaCapture)->spirv.empty(), "PreparedShaderInvocation::Materialize failed for explicit RDNA");
+            require(!ShaderRecompiler::MaterializeShader(explicitRdna.request, *rdnaCapture, *rdnaHandle)->spirv.empty(), "MaterializeShader failed for explicit RDNA");
+            static_cast<void>(ShaderRecompiler::RegistrationResult(explicitRdna.request, *rdnaHandle));
+            ShaderRecompiler::SetGcnGuestShaders(false);
+            auto unsetMode = ComputeRequest(false);
+            unsetMode.code = {0xbf810000u};
+            unsetMode.request.shader.code = unsetMode.code;
+            unsetMode.request.shader.codeAddress = 0x51548u;
+            unsetMode.request.useCache = true;
+            const auto unsetHandle = ShaderRecompiler::PrepareShader(unsetMode.request);
+            const auto unsetInvocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(unsetMode.request, unsetHandle);
+            require(unsetInvocation.has_value(), "PreparedShaderInvocation rejected unset-mode handle");
+            ShaderRecompiler::SetGcnGuestShaders(true);
+            const auto unsetCapture = unsetInvocation->Capture(runtime);
+            require(!unsetInvocation->Materialize(*unsetCapture)->spirv.empty(), "PreparedShaderInvocation failed after global GCN mode changed");
+            require(ShaderRecompiler::GcnGuestShaders(), "pinned PreparedShaderInvocation modified global GCN mode");
+        }
         ShaderRecompiler::ShaderDiskCache::Flush();
         removeCacheDirectory(directory);
         std::cout << "shader disk cache tests passed\n";

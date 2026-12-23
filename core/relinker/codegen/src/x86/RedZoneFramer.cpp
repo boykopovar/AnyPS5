@@ -496,8 +496,10 @@ void frameSegment(
                 if (use.RspBased) {
                     if (code[insn.Info.OpcodeOffset] == 0x62) { reason = "rsp operand that cannot move with rsp"; continue; }
                     if (overlapsExisting(insn.Offset, insn.Offset + insn.Length)) { reason = "overlaps another stub"; continue; }
-                    if (auto moved = movedDisplacement(use, shift)) moves.emplace(k, std::pair{insn.Offset + use.DispOffset, std::move(*moved)});
-                    else stubbed.push_back(k);
+                    if (auto moved = movedDisplacement(use, shift)) {
+                        if (segmentAccess(insn.Info)) { reason = "overlaps an FS/GS memory access"; continue; }
+                        moves.emplace(k, std::pair{insn.Offset + use.DispOffset, std::move(*moved)});
+                    } else stubbed.push_back(k);
                 }
             }
             if (flow == ControlFlowKind::IndirectJump) { reason = "indirect jump"; continue; }

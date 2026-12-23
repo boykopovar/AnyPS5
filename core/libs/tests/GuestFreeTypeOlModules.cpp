@@ -43,6 +43,12 @@ static void* APS5_VABI Allocate(GuestMemoryRec*, std::int64_t size) {
     return std::malloc(static_cast<std::size_t>(size));
 }
 
+static void* APS5_VABI AllocateDirty(GuestMemoryRec*, std::int64_t size) {
+    void* block = std::malloc(static_cast<std::size_t>(size));
+    if (block) std::memset(block, 0xA5, static_cast<std::size_t>(size));
+    return block;
+}
+
 static void* APS5_VABI AllocateMutatingErrno(GuestMemoryRec*, std::int64_t size) {
     errno = EIO;
     return std::malloc(static_cast<std::size_t>(size));
@@ -320,6 +326,15 @@ int main() {
     errno = 71;
     REQUIRE(sceFreeTypeOlAlloc_nid_postfix(&memory, 0, &block) == 0);
     REQUIRE(errno == 71 && block == nullptr);
+
+    GuestMemoryRec dirtyMemory = memory;
+    dirtyMemory.alloc = AllocateDirty;
+    REQUIRE(sceFreeTypeOlAlloc_nid_postfix(&dirtyMemory, 48, &block) == 0);
+    REQUIRE(block != nullptr);
+    for (std::size_t i = 0; i < 48; ++i)
+        REQUIRE(static_cast<const unsigned char*>(block)[i] == 0);
+    sceFreeTypeOlFree_nid_postfix(&dirtyMemory, &block);
+    REQUIRE(block == nullptr);
 
     GuestMemoryRec errnoMemory = memory;
     errnoMemory.alloc = AllocateMutatingErrno;
