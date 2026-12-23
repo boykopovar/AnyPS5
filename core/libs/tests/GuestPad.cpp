@@ -779,6 +779,34 @@ static void CheckLatchedPressLifetime(int handle) {
     Require((data.buttons & circle) != 0);
 }
 
+static void CheckIndependentPressExpiry(int handle) {
+    const auto r2 = static_cast<std::uint32_t>(Pad::PadButton::R2);
+    const auto cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        if (!ReadTwiceWithin(handle, std::chrono::milliseconds(50))) continue;
+        PadInputState trigger;
+        trigger.buttons = r2;
+        trigger.analogButtonsR2 = 200;
+        PadInputState button;
+        button.buttons = cross;
+        const auto first = std::chrono::steady_clock::now();
+        PadPublishInput_nid_postfix(trigger);
+        PadPublishInput_nid_postfix(PadInputState{});
+        std::this_thread::sleep_for(std::chrono::milliseconds(65));
+        const auto second = std::chrono::steady_clock::now();
+        PadPublishInput_nid_postfix(button);
+        PadPublishInput_nid_postfix(PadInputState{});
+        std::this_thread::sleep_for(std::chrono::milliseconds(65));
+        PadData data{};
+        Require(scePadReadState(handle, &data) == PAD_OK);
+        if (second - first >= std::chrono::milliseconds(100) || std::chrono::steady_clock::now() - second >= std::chrono::milliseconds(100)) continue;
+        Require((data.buttons & (r2 | cross)) == cross);
+        Require(data.analog_buttons_r2 == 0);
+        return;
+    }
+    std::abort();
+}
+
 static void CheckLatchedPressAtSlowReads(int handle) {
     const auto cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
     PadInputState pressed;
@@ -2119,6 +2147,7 @@ int main() {
     CheckTapBetweenReads();
     CheckCaptureHidesEarlierInput();
     CheckLatchedPressLifetime(handle);
+    CheckIndependentPressExpiry(handle);
     CheckLatchedPressAtSlowReads(handle);
     CheckLatchedPressPerPort();
     CheckReadStateHandle(handle);
