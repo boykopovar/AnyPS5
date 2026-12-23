@@ -68,7 +68,6 @@ bool ComputeSizes(const SdecConfig& config, const SdecRecord& record, std::uint3
 }
 
 int CheckCreate(const SdecConfig& config, const SdecRecord& record, const SdecMemory& memory) {
-    if (memory.blocks[0].size - HandleHeaderSize <= MinimumDecoderSize) return SdecInvalid;
     if (record.instanceMode > 1) return SdecInvalid;
     if (const int status = CheckShape(config); status != 0) return status;
     SdecSizes sizes{};
@@ -88,18 +87,27 @@ int APS5_VABI sceSdecCreateSw(const SdecConfig* config, const void* attributes, 
     SdecRecord localRecord{};
     SdecMemory localMemory{};
     const int savedErrno = errno;
-    const bool readable = GuestCopyIn_nid_no_patch(&localConfig, config, sizeof(localConfig)) &&
-        GuestCopyIn_nid_no_patch(&localRecord, record, sizeof(localRecord)) &&
-        GuestCopyIn_nid_no_patch(&localMemory, memory, sizeof(localMemory));
+    const bool configReadable = GuestCopyIn_nid_no_patch(&localConfig, config, sizeof(localConfig));
     errno = savedErrno;
-    if (!readable || localConfig.reserved0 != 0) return SdecInvalid;
+    if (!configReadable) GuestFault_nid_no_patch(__func__);
+    if (localConfig.reserved0 != 0) return SdecInvalid;
+    const bool memoryReadable = GuestCopyIn_nid_no_patch(&localMemory, memory, sizeof(localMemory));
+    errno = savedErrno;
+    if (!memoryReadable) GuestFault_nid_no_patch(__func__);
     if (localMemory.blocks[0].base == 0 || localMemory.blocks[0].size < HandleHeaderSize) return SdecInvalid;
-    if (const int status = CheckCreate(localConfig, localRecord, localMemory); status != 0) {
+    const char* const caller = __func__;
+    const auto refuse = [&](const int status) {
         void* const none = nullptr;
-        GuestCopyOut_nid_no_patch(handle, &none, sizeof(none));
+        const bool cleared = GuestCopyOut_nid_no_patch(handle, &none, sizeof(none));
         errno = savedErrno;
+        if (!cleared) GuestFault_nid_no_patch(caller);
         return status;
-    }
+    };
+    if (localMemory.blocks[0].size - HandleHeaderSize <= MinimumDecoderSize) return refuse(SdecInvalid);
+    const bool recordReadable = GuestCopyIn_nid_no_patch(&localRecord, record, sizeof(localRecord));
+    errno = savedErrno;
+    if (!recordReadable) GuestFault_nid_no_patch(__func__);
+    if (const int status = CheckCreate(localConfig, localRecord, localMemory); status != 0) return refuse(status);
     NotImplemented_nid_no_patch("sceSdecCreateSw decoder setup");
 }
 

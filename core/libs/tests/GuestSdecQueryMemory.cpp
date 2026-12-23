@@ -260,6 +260,12 @@ void CheckCreateRefusals() {
     Require(Create(config, record, header, &handle) == Invalid, "create accepted a first block smaller than its header");
     Require(handle == Sentinel, "a check before the decoder set-up wrote the handle");
 
+    errno = 71;
+    Require(Create(reserved, record, memory, reinterpret_cast<void**>(0x10)) == Invalid, "a first-word refusal wrote an unwritable handle");
+    Require(Create(config, record, noBase, reinterpret_cast<void**>(0x10)) == Invalid, "a missing block address wrote an unwritable handle");
+    Require(Create(config, record, header, reinterpret_cast<void**>(0x10)) == Invalid, "a short header wrote an unwritable handle");
+    Require(errno == 71, "an early refusal changed errno");
+
     const auto refusedWithHandle = [&](const SdecConfig& rowConfig, const SdecRecord& rowRecord, const SdecMemory& rowMemory, int expected, const char* message) {
         void* rowHandle = Sentinel;
         Require(Create(rowConfig, rowRecord, rowMemory, &rowHandle) == expected, message);
@@ -295,10 +301,27 @@ void CheckCreateRefusals() {
     refusedWithHandle(config, twoInstances, memory, MemoryMismatch, "create accepted memory queried for one instance with two");
 
     errno = 71;
-    Require(sceSdecCreateSw(reinterpret_cast<const SdecConfig*>(0x10), &attributes, &record, &memory, &handle) == Invalid, "create accepted an unmapped configuration");
-    Require(sceSdecCreateSw(&config, &attributes, &record, reinterpret_cast<const SdecMemory*>(0x10), &handle) == Invalid, "create accepted an unmapped memory record");
-    Require(Create(config, record, small, reinterpret_cast<void**>(0x10)) == Invalid, "create failed on an unwritable handle");
-    Require(errno == 71, "errno changed across unmapped creates");
+    Require(Faults([&] { sceSdecCreateSw(reinterpret_cast<const SdecConfig*>(0x10), &attributes, &record, &memory, &handle); }, "sceSdecCreateSw"), "an unmapped configuration did not fault");
+    Require(errno == 71, "an unmapped configuration changed errno");
+    errno = 71;
+    Require(Faults([&] { sceSdecCreateSw(&config, &attributes, reinterpret_cast<const SdecRecord*>(0x10), &memory, &handle); }, "sceSdecCreateSw"), "an unmapped record did not fault");
+    Require(errno == 71, "an unmapped record changed errno");
+    errno = 71;
+    Require(Faults([&] { sceSdecCreateSw(&config, &attributes, &record, reinterpret_cast<const SdecMemory*>(0x10), &handle); }, "sceSdecCreateSw"), "an unmapped memory record did not fault");
+    Require(errno == 71, "an unmapped memory record changed errno");
+    void* refusalHandle = Sentinel;
+    errno = 71;
+    Require(Faults([&] { Create(config, record, small, reinterpret_cast<void**>(0x10)); }, "sceSdecCreateSw"), "an unwritable handle refusal did not fault");
+    Require(errno == 71, "an unwritable handle refusal changed errno");
+    errno = 71;
+    Require(sceSdecCreateSw(&reserved, &attributes, reinterpret_cast<const SdecRecord*>(0x10), reinterpret_cast<const SdecMemory*>(0x10), &refusalHandle) == Invalid, "a non-zero first word read an unmapped later pointer");
+    Require(refusalHandle == Sentinel && errno == 71, "a non-zero first word wrote the handle or changed errno");
+    errno = 71;
+    Require(sceSdecCreateSw(&config, &attributes, reinterpret_cast<const SdecRecord*>(0x10), &noBase, &refusalHandle) == Invalid, "a missing block address read an unmapped record");
+    Require(refusalHandle == Sentinel && errno == 71, "a missing block address wrote the handle or changed errno");
+    errno = 71;
+    Require(sceSdecCreateSw(&config, &attributes, reinterpret_cast<const SdecRecord*>(0x10), &small, &refusalHandle) == Invalid, "a short first block read an unmapped record");
+    Require(refusalHandle == nullptr && errno == 71, "a short first block did not clear the handle or changed errno");
 }
 
 }
