@@ -1,4 +1,5 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/GuestTime.hpp"
@@ -589,7 +590,7 @@ static void CheckWcsftime() {
         bool faulted = false;
         try {
             wcsftime_nid_postfix(nullptr, 32, reinterpret_cast<const std::uint16_t*>(u"%Y"), &time);
-        } catch (const std::exception&) {
+        } catch (const GuestFaultError&) {
             faulted = true;
         }
         Require(faulted, "wcsftime null buffer faults");
