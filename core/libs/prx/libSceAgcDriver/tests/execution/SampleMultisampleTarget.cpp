@@ -88,6 +88,7 @@ constexpr std::uint32_t Format8Uint = 5;
 constexpr std::uint32_t Float10_11_11Info = 0x0718u;
 constexpr std::uint32_t Format11_11_10Float = 36;
 constexpr std::uint32_t Format32Float = 22;
+constexpr std::uint32_t Format16Unorm = 7;
 constexpr std::uint32_t Type2DMsaa = 14;
 constexpr std::uint32_t TileRenderTarget = 0x1b;
 constexpr std::uint32_t TileZ64KBX = 0x18;
@@ -226,15 +227,21 @@ bool BlocksWriteWatched() {
 }
 
 struct Block {
-    explicit Block(std::size_t bytes, bool watched = false, bool initialise = true) : bytes(bytes), watched(watched) {
+    explicit Block(std::size_t bytes, bool watched = false, bool initialise = true, bool direct = false) : bytes(bytes), watched(watched) {
+        Require(!direct || watched, "direct test memory must be write-watched");
 #ifdef _WIN32
         if (watched) {
-            data = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, BlockBytes));
-            GuestArena::GuestArenaCommit_nid_postfix(data, bytes, PAGE_READWRITE, bytes);
+            data = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, direct ? 2u * 1024u * 1024u : BlockBytes));
+            if (direct) {
+                section.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, static_cast<DWORD>(static_cast<std::uint64_t>(bytes) >> 32u), static_cast<DWORD>(bytes), nullptr));
+                Require(section != nullptr, "cannot create direct test memory");
+                GuestArena::GuestArenaMapDirect_nid_postfix(data, bytes, section.get(), 0, PAGE_READWRITE);
+            } else GuestArena::GuestArenaCommit_nid_postfix(data, bytes, PAGE_READWRITE, bytes);
         } else {
             data = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
         }
 #else
+        Require(!direct, "direct test memory requires Windows");
         if (watched) {
             void* raw = mmap(nullptr, bytes + BlockBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             Require(raw != MAP_FAILED, "cannot map the color target");
@@ -263,6 +270,7 @@ struct Block {
         if (watched) {
             GuestArena::GuestArenaReset_nid_postfix(data, bytes);
             GuestArena::GuestArenaRelease_nid_postfix(data, bytes);
+            if (section != nullptr) GuestArena::GuestArenaForgetSection_nid_postfix(section.get());
         } else {
             VirtualFree(data, 0, MEM_RELEASE);
         }
@@ -281,6 +289,9 @@ struct Block {
     std::size_t bytes;
     bool watched;
     std::uint8_t* data = nullptr;
+#ifdef _WIN32
+    std::unique_ptr<void, decltype(&CloseHandle)> section{nullptr, CloseHandle};
+#endif
 };
 
 AgcDriver::Graphics::ColorTarget DecodeTarget(std::uint64_t address, std::uint32_t sampleShift = SampleShift, VkExtent2D extent = {Side, Side}, std::uint32_t infoBits = 0u, std::uint32_t lastArraySlice = 0u) {
@@ -613,8 +624,8 @@ void CheckFirstSampleReads(AgcDriver::VulkanDevice& device, const std::array<std
     Require(!distinct || differs, "no pixel's sample 0 differs from its other samples " + what);
 }
 
-std::array<std::uint32_t, 8> CompressedDescriptor(const Block& block, std::uint32_t tileMode, std::uint64_t htile) {
-    auto texture = TargetDescriptor(block, SampleShift, Format16161616Float, tileMode);
+std::array<std::uint32_t, 8> CompressedDescriptor(const Block& block, std::uint32_t tileMode, std::uint64_t htile, std::uint32_t format = Format16161616Float) {
+    auto texture = TargetDescriptor(block, SampleShift, format, tileMode);
     const auto meta = htile >> 8u;
     texture[6] = (1u << 20u) | (1u << 21u) | (static_cast<std::uint32_t>(meta & 0xffu) << 24u);
     texture[7] = static_cast<std::uint32_t>(meta >> 8u);
@@ -1034,6 +1045,47 @@ void RequireRefused(AgcDriver::VulkanDevice& device, const std::array<std::uint3
         refusal = error.what();
     }
     Require(refusal.find(expected) != std::string::npos, what + " was not refused: " + refusal);
+}
+
+void CheckHtileClears(AgcDriver::VulkanDevice& device) {
+    const auto bytes = static_cast<std::size_t>(AgcDriver::Graphics::HtileMetadataBytes({Side, Side}));
+    struct ClearedFormat {
+        std::uint32_t guest;
+        std::array<float, 4> zero;
+        std::array<float, 4> one;
+    };
+    const auto integer = std::bit_cast<float>(255u);
+    const std::array formats{ClearedFormat{Format32Float, {0.0f, 0.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f, 1.0f}}, ClearedFormat{Format16Unorm, {0.0f, 0.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f, 1.0f}}, ClearedFormat{Format16161616Float, {}, Ones}, ClearedFormat{Format8888Uint, {}, {integer, integer, integer, integer}}};
+    const auto words = [&](Block& block, std::uint32_t even, std::uint32_t odd) {
+        for (std::size_t index = 0; index < bytes / sizeof(std::uint32_t); ++index) std::memcpy(block.data + BlockBytes + index * sizeof(std::uint32_t), index % 2u == 0u ? &even : &odd, sizeof(even));
+    };
+    const bool integers = (AgcDriver::VulkanDeviceTestAccess::ContextOf(device).limits.sampledImageIntegerSampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0;
+    for (const auto& format : formats) {
+        if (format.guest == Format8888Uint && !integers) {
+            std::puts("HTILE clears of a 4x 8_8_8_8_UINT texture not tested: sampledImageIntegerSampleCounts lacks VK_SAMPLE_COUNT_4_BIT");
+            continue;
+        }
+        const auto name = " of a Z swizzle surface of guest format " + std::to_string(format.guest);
+        for (const auto& [even, odd, one] : {std::tuple{0xfffffff0u, 0xfffffff0u, true}, std::tuple{0xfffc00f0u, 0xfffc0000u, true}, std::tuple{0xfffc03f0u, 0xfffffff0u, true}, std::tuple{0x000000f0u, 0x00000300u, false}}) {
+            Block block(2u * BlockBytes);
+            StoreWords(block, BlockBytes, 0x3e803e80u);
+            words(block, even, odd);
+            const auto descriptor = CompressedDescriptor(block, TileZ64KBX, block.Address() + BlockBytes, format.guest);
+            char held[64];
+            std::snprintf(held, sizeof(held), "HTILE words 0x%08x and 0x%08x", even, odd);
+            CheckUniform(LoadSamples(device, descriptor), one ? format.one : format.zero, "from " + std::string(held) + name);
+            AgcDriver::Graphics::NoteColorMetadataFill(block.Address() + BlockBytes, bytes, one ? 0u : 0xfffffff0u);
+            CheckUniform(LoadSamples(device, descriptor), one ? format.zero : format.one, "after a fill of the other clear over the whole HTILE" + name);
+            AgcDriver::Graphics::NoteColorMetadataFill(block.Address() + BlockBytes, bytes, even);
+            CheckUniform(LoadSamples(device, descriptor), one ? format.one : format.zero, "after a fill of the first clear over the whole HTILE" + name);
+        }
+    }
+    for (const auto& [even, odd, format] : {std::tuple{0xfffffff0u, 0u, Format32Float}, std::tuple{0xfffffff0u, 0xffffffffu, Format32Float}, std::tuple{0xfffffff1u, 0xfffffff1u, Format32Float}, std::tuple{0xfffffff0u, 0xfffffff0u, Format8Uint}}) {
+        Block block(2u * BlockBytes);
+        words(block, even, odd);
+        RequireRefused(device, CompressedDescriptor(block, TileZ64KBX, block.Address() + BlockBytes, format), "which is neither all cleared to 0.0", "loading a Z swizzle texture whose HTILE proves no one clear");
+    }
+    std::puts("a 4x Z swizzle texture no draw rendered to reads 0.0 or 1.0 from HTILE cleared in either layout, also after fills of its whole HTILE, and mixed or compressed HTILE is refused");
 }
 
 std::vector<std::array<float, 4>> StoreInitial(const Block& block, std::uint32_t fragments, std::uint32_t pipeBankXor, bool uniform) {
@@ -2545,6 +2597,61 @@ void ColdTextureDcc(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
     std::printf("Cold DCC color: %u samples preserve clears across overlapping imports and adjacent stores, and refuse real zero and nonzero stores\n", samples);
 }
 
+void ImportedRunTextureDcc(AgcDriver::VulkanDevice& device) {
+#ifdef _WIN32
+    using namespace AgcDriver::Graphics;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    for (const std::uint8_t stored : {0u, 1u}) {
+        Block color(2u * 1024u * 1024u, true, false, true), metadata(BlockBytes, true);
+        std::memset(metadata.data, 0x40, metadata.bytes);
+        std::uintptr_t first = 0, end = 0;
+        Require(GuestArena::GuestArenaResidentSpan_nid_postfix(color.Address(), color.bytes, &first, &end) && first == color.Address() && end == color.Address() + color.bytes, "the imported-run fixture is not a single resident run");
+        const auto neighbor = color.Address() + BlockBytes;
+        Require(AgcDriver::GuestMemory::ImportWatched(neighbor, BlockBytes, [&] {
+            GuestArena::HostImportAccess access(reinterpret_cast<void*>(neighbor), BlockBytes);
+            return true;
+        }), "the neighboring resident-run import failed");
+        auto target = DecodePackedFloatTarget(color);
+        Require(MultisampledColorBytes(target) <= BlockBytes, "the imported-run color overlaps its neighboring import");
+        target.dccAddress = metadata.Address();
+        target.dccPipeAligned = true;
+        target.dccAlphaOnMsb = true;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            MaterializeMultisampleTargetClear(context, target);
+        }
+        auto words = TargetDescriptor(color, SampleShift, Format11_11_10Float);
+        words[6] = (1u << 19u) | (1u << 21u) | (1u << 22u) | (static_cast<std::uint32_t>(metadata.Address() >> 8u) << 24u);
+        words[7] = static_cast<std::uint32_t>(metadata.Address() >> 16u);
+        const std::array<float, 4> expected{0.0f, 0.0f, 0.0f, 1.0f};
+        CheckUniform(LoadSamples(device, words, Samples), expected, "a DCC texture beside an imported resident-run subrange");
+        Require(AgcDriver::GuestMemory::ImportWatched(color.Address(), BlockBytes, [] { return true; }), "the overlapping resident-run import failed");
+        CheckUniform(LoadSamples(device, words, Samples), expected, "an imported-run DCC texture after an overlapping import");
+        static_cast<volatile std::uint8_t*>(color.data)[color.bytes - 1u] = 7u;
+        CheckUniform(LoadSamples(device, words, Samples), expected, "an imported-run DCC texture after an adjacent store");
+        *static_cast<volatile std::uint8_t*>(color.data) = stored;
+        RequireRefused(device, words, "writes to a resident multisampled DCC", stored == 0u ? "a real zero store over imported-run DCC color" : "a real nonzero store over imported-run DCC color");
+        device.SubmitRecorded(true);
+        device.WaitIdle();
+        ClearCachedTextures(context.device);
+        ClearMultisampleTargets(context.device);
+    }
+    std::puts("Imported-run DCC color preserves samples across imports and adjacent stores, and refuses real zero and nonzero stores");
+#else
+    static_cast<void>(device);
+#endif
+}
+
+void FailDccMaterialization() {
+    AgcDriver::Graphics::SetMultisampleDccMaterializeHookForTest(nullptr);
+    throw std::runtime_error("injected DCC color materialization failure");
+}
+
+void FailDccAfterRecreate() {
+    AgcDriver::Graphics::SetMultisampleDccRecreateHookForTest(nullptr);
+    throw std::runtime_error("injected DCC post-recreation failure");
+}
+
 void TextureDccTarget(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
     using namespace AgcDriver::Graphics;
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
@@ -2621,6 +2728,48 @@ void TextureDccTarget(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
         }
         clear();
     }
+#ifdef _WIN32
+    {
+        Block color(8u * BlockBytes, true), dcc(BlockBytes, true);
+        std::memset(dcc.data, 0x40, dcc.bytes);
+        auto target = DecodeTarget(color.Address(), shift);
+        target.dccAddress = dcc.Address();
+        target.dccPipeAligned = true;
+        target.dccAlphaOnMsb = true;
+        bind(target);
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> metadata{{{dcc.Address(), dcc.Address() + dcc.bytes}}};
+        Require(MultisampleDccUnwatchLocksGpu(metadata), "the original DCC target has no guard");
+        auto recreated = target;
+        recreated.pipeBankXor ^= 0x4000u;
+        SetMultisampleDccMaterializeHookForTest(&FailDccMaterialization);
+        std::string failure;
+        try {
+            bind(recreated);
+        } catch (const std::exception& error) {
+            failure = error.what();
+        }
+        SetMultisampleDccMaterializeHookForTest(nullptr);
+        Require(failure == "injected DCC color materialization failure", "recreation did not propagate the materialization failure: " + failure);
+        bind(recreated);
+        Require(MultisampleDccUnwatchLocksGpu(metadata), "recreation retry left the DCC target without guards");
+        device.SubmitRecorded(true);
+        device.WaitIdle();
+        SetMultisampleDccRecreateHookForTest(&FailDccAfterRecreate);
+        failure.clear();
+        try {
+            Draw(device, TargetState(target));
+        } catch (const std::exception& error) {
+            failure = error.what();
+        }
+        SetMultisampleDccRecreateHookForTest(nullptr);
+        Require(failure == "injected DCC post-recreation failure", "recorded recreation did not propagate its failure: " + failure);
+        Draw(device, TargetState(target));
+        device.SubmitRecorded(true);
+        device.WaitIdle();
+        Require(MultisampleDccUnwatchLocksGpu(metadata), "recorded recreation retry left the DCC target without guards");
+        clear();
+    }
+#endif
     std::printf("Texture DCC owner as color target: samples=%u, CMASK, FMASK and DCC control taken; alpha placement, stores, drawn owners and later changes refused\n", samples);
 }
 
@@ -2900,6 +3049,14 @@ int main(int argc, char** argv) {
             ColdTextureDcc(*device, samples);
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--imported-run-texture-dcc") {
+#ifdef _WIN32
+            ImportedRunTextureDcc(*device);
+            return 0;
+#else
+            return VulkanTestSkipped;
+#endif
+        }
         if (argc == 3 && (std::string_view(argv[1]) == "--initial-texture-dcc" || std::string_view(argv[1]) == "--texture-dcc-target")) {
             const auto samples = static_cast<std::uint32_t>(std::stoul(argv[2]));
             Require(samples == 2u || samples == 4u || samples == 8u, "unsupported initial texture sample count");
@@ -2966,6 +3123,12 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--initial-uniform_hook") { UniformInitialFlushHook(*device); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--initial-uniform_cmask") return UniformInitialCmask(*device);
         if (argc == 2 && std::string_view(argv[1]) == "--initial-uniform_cmask_refusal") { UniformInitialCmaskRefusal(*device); return 0; }
+        if (argc == 2 && std::string_view(argv[1]) == "--htile-clears") {
+            const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+            if ((context.limits.sampledImageColorSampleCounts & Samples) == 0u) return VulkanTestSkipped;
+            CheckHtileClears(*device);
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--htile-hiz-patch") { HtileHiZPatch(*device); return 0; }
         Block block(4u * BlockBytes);
         Block other(BlockBytes);
@@ -3190,7 +3353,7 @@ int main(int argc, char** argv) {
         StoreWords(partial, colorBytes, FillOnes);
         const std::uint32_t expandedTile = 0xfu;
         std::memcpy(partial.data + BlockBytes + htileBytes - sizeof(expandedTile), &expandedTile, sizeof(expandedTile));
-        RequireRefused(*device, CompressedDescriptor(partial, TileZ64KBX, partial.Address() + BlockBytes), "neither all cleared to 0.0 nor all expanded", "loading a Z swizzle texture whose HTILE mixes cleared and expanded tiles");
+        RequireRefused(*device, CompressedDescriptor(partial, TileZ64KBX, partial.Address() + BlockBytes), "which is neither all cleared to 0.0", "loading a Z swizzle texture whose HTILE mixes cleared and expanded tiles");
         Block display(2u * BlockBytes);
         StoreWords(display, colorBytes, FillOnes);
         RequireRefused(*device, CompressedDescriptor(display, TileD64KBX, display.Address() + BlockBytes), "compression metadata", "loading a D swizzle multisampled texture no draw rendered to with compression metadata");

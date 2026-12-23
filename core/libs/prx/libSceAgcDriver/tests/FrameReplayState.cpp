@@ -251,6 +251,36 @@ void testPartialWalk(const std::filesystem::path& directory) {
     check(reset().compared == 0, "the writes of a reset after a partial walk counted as writes of the next pass");
 }
 
+void testSinglePageCut(const std::filesystem::path& directory) {
+    constexpr std::size_t Block = 65536;
+    auto* const bytes = allocate(Block);
+    std::uintptr_t base = 0;
+    std::size_t arenaSize = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&base, &arenaSize);
+    FrameCaptureWriter writer(directory);
+    writer.WriteRange(address(bytes), Block, FrameRangeKind::Watched, ReadWrite, FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu);
+    writer.Finish("{\"arena_base\":" + std::to_string(base) + "}");
+    const FrameCaptureReader reader(directory);
+    const auto skipped = restoreMemory(reader);
+    check(skipped.bytes == 0, "the captured range was skipped");
+    static_cast<void>(watchBaseline(reader, skipped));
+    constexpr std::size_t Page = 4096;
+    const auto page = address(bytes) + 3 * Page;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> changed;
+    const auto baseline = AgcDriver::GuestMemory::ChangedSince(page, Page, 0, changed);
+    check(baseline != 0 && AgcDriver::GuestMemory::UnchangedSince(page, Page, baseline), "the page was not proven unchanged after its baseline walk");
+    bytes[3 * Page + 7] = ~bytes[3 * Page + 7];
+    AgcDriver::GuestMemory::SetChangedSinceWalkFailureForTest(true);
+    try {
+        AgcDriver::GuestMemory::ChangedSince(page, Page, baseline, changed);
+    } catch (...) {
+        AgcDriver::GuestMemory::SetChangedSinceWalkFailureForTest(false);
+        throw;
+    }
+    AgcDriver::GuestMemory::SetChangedSinceWalkFailureForTest(false);
+    check(!AgcDriver::GuestMemory::UnchangedSince(page, Page, baseline), "a write found by a single-page walk that failed was recorded with the generation of the baseline and lost");
+}
+
 void testLargeRange(const std::filesystem::path& directory) {
     constexpr std::size_t Bytes = 2 * ResetPiece + 65536;
     auto* const bytes = allocate(Bytes);
@@ -1750,6 +1780,7 @@ bool testPassWork() {
     const auto idle = workCounters();
     check(!idle.batchStamps, "batch stamps were on before the replay requested them");
     check(workJson(workSince(idle)) == ",\"draws\":0,\"dispatches\":0,\"gpu_busy_ms\":null,\"timed_batches\":0", "a pass without batch stamps reported work or a GPU time");
+    check(drawProfileJson(drawProfileSince(drawProfileTotals())).empty(), "a pass without APS5_PROFILE_DRAW reported draw profile totals");
     std::unique_ptr<AgcDriver::VulkanDevice> device;
     try {
         device = std::make_unique<AgcDriver::VulkanDevice>();
@@ -1781,6 +1812,17 @@ bool testPassWork() {
     const auto json = workJson(work);
     check(json.starts_with(",\"draws\":2,\"dispatches\":1,\"gpu_busy_ms\":") && json.find("null") == std::string::npos && json.ends_with(",\"timed_batches\":" + std::to_string(work.stampedBatches)), "the pass did not report the GPU time of its timed batches");
     return true;
+}
+
+void testPassDrawProfile() {
+    const auto start = drawProfileTotals();
+    check(start.enabled, "APS5_PROFILE_DRAW did not enable the draw profile totals");
+    std::thread([] {
+        AgcDriver::PerformanceCounters::AddPacketNanoseconds(true, 2500000);
+        AgcDriver::PerformanceCounters::AddPacketNanoseconds(false, 1250000);
+    }).join();
+    const auto json = drawProfileJson(drawProfileSince(start));
+    check(json == ",\"profiled_draws\":0,\"draw_packet_ms\":2.500,\"dispatch_packet_ms\":1.250,\"draw_phase_totals_ms\":{\"validate\":0.000,\"vertex\":0.000,\"setup\":0.000,\"readTarget\":0.000,\"prepare\":0.000,\"lookup\":0.000,\"resources\":0.000,\"pipeline\":0.000,\"record\":0.000,\"keep\":0.000,\"sync\":0.000,\"writeBack\":0.000,\"describe\":0.000}", "a pass did not report the packet time its workers added and every draw phase");
 }
 
 void testBlockingSubmission(const std::filesystem::path& directory) {
@@ -2220,6 +2262,7 @@ int main(int argc, char** argv) {
         else if (mode == "watched_existing") testWatchedExisting(directory);
         else if (mode == "sub_page_resets") testSubPageResets(directory);
         else if (mode == "partial_walk") testPartialWalk(directory);
+        else if (mode == "single_page_cut") testSinglePageCut(directory);
         else if (mode == "large_range") testLargeRange(directory);
         else if (mode == "flushed_owner") {
             if (!testFlushedOwner(directory)) return 77;
@@ -2264,6 +2307,7 @@ int main(int argc, char** argv) {
         else if (mode == "calls_v1") testVersionOneRefused(directory);
         else if (mode == "trace_window") testTraceWindow(directory);
         else if (mode == "tokens") testEopTokens();
+        else if (mode == "pass_draw_profile") testPassDrawProfile();
         else if (mode == "pass_work") {
             if (!testPassWork()) return 77;
         }

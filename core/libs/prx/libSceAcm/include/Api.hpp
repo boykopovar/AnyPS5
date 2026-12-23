@@ -16,8 +16,13 @@ int APS5_VABI sceAcmChain_Audio3dPO2_RenderDelay(AcmBatchInfo* batch, std::uint3
 int APS5_VABI sceAcmGetTelemetry();
 int APS5_VABI sceAcm_ConvReverb_SharedInput_2();
 
+int APS5_VABI sceAcmBatchInitialize(void* buffer, size_t bufferSize, AcmBatchInfo* info);
+int APS5_VABI sceAcmBatchInitializeLite(void* buffer, size_t bufferSize, AcmBatchInfo* info);
+int APS5_VABI sceAcmBatchProcess(AcmContextId context, const AcmBatchInfo* info, AcmBatchError* batchError);
+int APS5_VABI sceAcmBatchStart(AcmContextId context, const AcmBatchInfo* info, AcmBatchError* batchError, AcmBatchId* batch);
 int APS5_VABI sceAcmBatchStartBuffer(AcmContextId context, const void* batchCommands, size_t batchSize, AcmBatchError* batchError, AcmBatchId* batch);
 int APS5_VABI sceAcmBatchStartBuffers(AcmContextId context, uint32_t mode, const AcmBatchInfo* const batch_info[], AcmBatchError* batchError, AcmBatchId* batch);
+int APS5_VABI sceAcmBatchStartMultiple(AcmContextId context, uint32_t count, const AcmBatchInfo* const infos[], AcmBatchError* batchError, AcmBatchId* batch);
 int APS5_VABI sceAcmBatchWait(AcmContextId context, AcmBatchId batch, uint32_t timeout);
 int APS5_VABI sceAcmContextCreate(AcmContextId* context);
 int APS5_VABI sceAcmContextDestroy(AcmContextId context);
