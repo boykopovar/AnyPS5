@@ -62,6 +62,7 @@ constexpr std::uint64_t Gf2mNotSupported = 0x10fff093;
 constexpr std::uint64_t UnknownCofactor = 0x10fff0a4;
 constexpr std::uint64_t BnDivisionByZero = 0x03fff067;
 constexpr std::uint64_t BnNoInverse = 0x03fff06c;
+constexpr std::uint64_t BnPIsNotPrime = 0x03fff070;
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (condition) return;
@@ -146,6 +147,10 @@ struct ExplicitCurve {
 };
 
 constexpr ExplicitCurve ExplicitCurves[] = {
+    {705,
+     "3073020101301a06072a8648ce3d0101020f00db7c2abf62e35e668076bead208b3020040e6127c24c05f38a0aaaf65c"
+     "0ef02c040e51def1815db5ed74fcc34c85d709041d044ba30ab5e892b4e1649dd0928643adcd46f5882e3747def36e95"
+     "6e97020e36df0aafd8b8d7597ca10520d04b020104"},
     {409,
      "3081c7020101302406072a8648ce3d0101021900fffffffffffffffffffffffffffffffeffffffffffffffff304b0418"
      "fffffffffffffffffffffffffffffffefffffffffffffffc041864210519e59c80e70fa7e9ab72243049feb8deecc146"
@@ -276,6 +281,35 @@ constexpr Curve Curves[] = {
     {928, 256, "06092b2403030208010107"},
     {932, 384, "06092b240303020801010b"},
     {934, 512, "06092b240303020801010d"},
+    {704, 112, "06052b81040006"},
+    {705, 112, "06052b81040007"},
+    {706, 128, "06052b8104001c"},
+    {707, 128, "06052b8104001d"},
+    {708, 160, "06052b81040009"},
+    {709, 160, "06052b81040008"},
+    {710, 160, "06052b8104001e"},
+    {410, 192, "06082a8648ce3d030102"},
+    {411, 192, "06082a8648ce3d030103"},
+    {412, 239, "06082a8648ce3d030104"},
+    {413, 239, "06082a8648ce3d030105"},
+    {414, 239, "06082a8648ce3d030106"},
+    {739, 112, "0605672b010406"},
+    {740, 160, "0605672b010407"},
+    {741, 112, "0605672b010408"},
+    {742, 160, "0605672b010409"},
+    {745, 224, "0605672b01040c"},
+    {922, 160, "06092b2403030208010101"},
+    {923, 160, "06092b2403030208010102"},
+    {924, 192, "06092b2403030208010103"},
+    {925, 192, "06092b2403030208010104"},
+    {926, 224, "06092b2403030208010105"},
+    {927, 224, "06092b2403030208010106"},
+    {929, 256, "06092b2403030208010108"},
+    {930, 320, "06092b2403030208010109"},
+    {931, 320, "06092b240303020801010a"},
+    {933, 384, "06092b240303020801010c"},
+    {935, 512, "06092b240303020801010e"},
+    {936, 256, "060a2a817a01815f65820001"},
 };
 
 const std::vector<unsigned char> P256 = Hex("06082a8648ce3d030107");
@@ -616,13 +650,14 @@ void Decodes(const std::vector<unsigned char>& der, int nid, std::source_locatio
     EC_KEY_free_nid_postfix(key);
 
     EcKey* reused = EC_KEY_new_by_curve_name_nid_postfix(Secp384r1);
-    Require(reused != nullptr, location);
+    Require(reused != nullptr && EC_KEY_generate_key_nid_postfix(reused) == 1, location);
     EcKey* const original = reused;
     cursor = buffer.data();
     Require(d2i_ECParameters_nid_postfix(&reused, &cursor, static_cast<std::int64_t>(buffer.size())) == original, location);
     Require(reused == original && cursor == buffer.data() + der.size(), location);
     RequireExplicitGroup(reused, nid, location);
     RequireErrors({}, location);
+    SignsAndVerifies(reused);
     EC_KEY_free_nid_postfix(reused);
 }
 
@@ -632,7 +667,7 @@ void DecodesEachExplicitCurve() {
 
 void AcceptsEquivalentEncodings() {
     const ExplicitParameters standard;
-    Require(standard.Encode() == Hex(ExplicitCurves[1].der));
+    Require(standard.Encode() == Hex(ExplicitCurves[2].der));
 
     ExplicitParameters parameters;
     parameters.seed.clear();
@@ -856,48 +891,145 @@ void RejectsMalformedExplicitDer() {
     Fails(unterminated, static_cast<std::int64_t>(unterminated.size()), 0, {MissingEoc, Nested, Nested, D2iFailure, EcLibraryFailure}, std::source_location::current());
 }
 
-void RequireNotImplemented(const std::vector<unsigned char>& der, std::source_location location = std::source_location::current()) {
+EcKey* DecodeCustom(const std::vector<unsigned char>& der, std::source_location location = std::source_location::current()) {
     const unsigned char* cursor = der.data();
-    bool threw = false;
-    try {
-        d2i_ECParameters_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(der.size()));
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    Require(threw, location);
+    EcKey* key = d2i_ECParameters_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(der.size()));
+    Require(key != nullptr && key->group != nullptr, location);
+    Require(cursor == der.data() + der.size(), location);
+    Require(key->group->curve.nid == 0 && key->group->curve.serial != 0 && key->group->asn1Flag == 0, location);
+    Require(ERR_get_error_nid_postfix() == 0, location);
+    return key;
 }
 
-void ThrowsForCurvesItCannotRepresent() {
+void DecodesCurvesThatMatchNoNamedCurve() {
+    EcGroup* p256 = EC_GROUP_new_by_curve_name_nid_postfix(415);
+    Require(p256 != nullptr);
     const ExplicitParameters standard;
     ExplicitParameters parameters = standard;
     parameters.base = Tlv(0x04, Hex(
         "047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978"
         "07775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1"));
-    RequireNotImplemented(parameters.Encode());
+    EcKey* otherBase = DecodeCustom(parameters.Encode());
+    Require(EC_GROUP_cmp_nid_postfix(otherBase->group, p256, nullptr) == 1);
+    Require(EC_GROUP_cmp_nid_postfix(p256, otherBase->group, nullptr) == 1);
+    Require(EC_GROUP_get_degree_nid_postfix(otherBase->group) == 256);
+    EC_KEY_free_nid_postfix(otherBase);
 
     parameters = standard;
     parameters.base = Tlv(0x04, Hex("00"));
-    RequireNotImplemented(parameters.Encode());
+    EcKey* infinity = DecodeCustom(parameters.Encode());
+    Require(mbedtls_ecp_is_zero(&infinity->group->group.G) == 1);
+    EC_KEY_free_nid_postfix(infinity);
 
     parameters = standard;
     parameters.cofactor = Hex("020102");
-    RequireNotImplemented(parameters.Encode());
+    EcKey* cofactorTwo = DecodeCustom(parameters.Encode());
+    Require(mbedtls_mpi_cmp_int(&cofactorTwo->group->cofactor, 2) == 0);
+    Require(EC_GROUP_cmp_nid_postfix(cofactorTwo->group, p256, nullptr) == 1);
+    EC_KEY_free_nid_postfix(cofactorTwo);
+
+    parameters = standard;
+    parameters.order = Tlv(0x02, Hex("13"));
+    parameters.cofactor = {};
+    EcKey* unknownCofactor = DecodeCustom(parameters.Encode());
+    Require(mbedtls_mpi_cmp_int(&unknownCofactor->group->cofactor, 0) == 0);
+    Require(EC_GROUP_cmp_nid_postfix(unknownCofactor->group, unknownCofactor->group, nullptr) == -1);
+    EC_KEY_free_nid_postfix(unknownCofactor);
 
     parameters = standard;
     parameters.order = Tlv(0x02, Hex("00ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254f"));
-    RequireNotImplemented(parameters.Encode());
+    EcKey* otherOrder = DecodeCustom(parameters.Encode());
+    Require(EC_GROUP_cmp_nid_postfix(otherOrder->group, p256, nullptr) == 1);
+    EC_KEY_free_nid_postfix(otherOrder);
 
     parameters = standard;
     parameters.b = Tlv(0x04, Hex("fa8cbb9ea66f931ed1bb93ea6eb7c2e8bcb96d5fa2b66e93d33abd0e97510436"));
     parameters.base = Tlv(0x04, HexOf({"04", P256X, "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f6"}));
-    RequireNotImplemented(parameters.Encode());
+    EcKey* uncompressed = DecodeCustom(parameters.Encode());
     parameters.base = Tlv(0x04, HexOf({"02", P256X}));
-    RequireNotImplemented(parameters.Encode());
+    EcKey* compressed = DecodeCustom(parameters.Encode());
+    Require(uncompressed->group->curve == compressed->group->curve);
+    Require(EC_GROUP_cmp_nid_postfix(uncompressed->group, compressed->group, nullptr) == 0);
+    EcKey* copy = EC_KEY_new_nid_postfix();
+    Require(copy != nullptr && EC_KEY_set_group_nid_postfix(copy, compressed->group) == 1);
+    Require(copy->group->curve == compressed->group->curve);
+    Require(EC_GROUP_cmp_nid_postfix(copy->group, compressed->group, nullptr) == 0);
+    EC_KEY_free_nid_postfix(copy);
+    EC_KEY_free_nid_postfix(uncompressed);
+    EC_KEY_free_nid_postfix(compressed);
 
     parameters = standard;
     parameters.fieldType = Hex("06022a03");
     parameters.field = Hex("170d3234303130313030303030305a");
-    RequireNotImplemented(parameters.Encode());
+    const std::vector<unsigned char> unknownField = parameters.Encode();
+    const unsigned char* cursor = unknownField.data();
+    Require(d2i_ECParameters_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(unknownField.size())) == nullptr);
+    Require(ERR_get_error_nid_postfix() != 0);
+    while (ERR_get_error_nid_postfix() != 0) {}
+
+    parameters.field = Hex("170d3234313333313030303030305a");
+    const std::vector<unsigned char> badTime = parameters.Encode();
+    cursor = badTime.data();
+    Require(d2i_ECParameters_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(badTime.size())) == nullptr);
+    Require((ERR_get_error_nid_postfix() & 0xfff) == 132);
+    while (ERR_get_error_nid_postfix() != 0) {}
+    EC_GROUP_free_nid_postfix(p256);
+}
+
+void RejectsCompressedBasesOverACompositeField() {
+    ExplicitParameters parameters;
+    parameters.field = Tlv(0x02, Hex("21"));
+    parameters.a = Tlv(0x04, Hex("01"));
+    parameters.b = Tlv(0x04, Hex("01"));
+    parameters.seed = {};
+    parameters.base = Tlv(0x04, Hex("0203"));
+    parameters.order = Tlv(0x02, Hex("07"));
+    const std::vector<unsigned char> der = parameters.Encode();
+    const unsigned char* cursor = der.data();
+    Require(d2i_ECParameters_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(der.size())) == nullptr);
+    RequireErrors({BnPIsNotPrime, EcBnLibrary, EcLibraryFailure, EcLibraryFailure, ToGroupFailure, EcLibraryFailure});
+
+    parameters.base = Tlv(0x04, Hex("0208"));
+    const std::vector<unsigned char> notSquare = parameters.Encode();
+    cursor = notSquare.data();
+    Require(d2i_ECParameters_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(notSquare.size())) == nullptr);
+    RequireErrors({InvalidCompressedPoint, EcLibraryFailure, EcLibraryFailure, ToGroupFailure, EcLibraryFailure});
+}
+
+void UsesAnEvenOrderCurve() {
+    ExplicitParameters parameters;
+    parameters.order = Tlv(0x02, Hex("01fffffffe00000001ffffffffffffffff79cdf55b4e2f3d09e7739585f8c64aa2"));
+    EcKey* key = DecodeCustom(parameters.Encode());
+    Require(EC_KEY_generate_key_nid_postfix(key) == 1);
+    Require(EC_KEY_check_key_nid_postfix(key) == 1);
+    unsigned char digest[32];
+    for (unsigned index = 0; index < sizeof(digest); ++index) digest[index] = static_cast<unsigned char>(index * 7 + 1);
+    std::vector<unsigned char> signature(static_cast<std::size_t>(ECDSA_size_nid_postfix(key)));
+    int verified = 0;
+    unsigned int length = 0;
+    for (int attempt = 0; attempt < 64 && verified != 1; ++attempt) {
+        digest[sizeof(digest) - 1] = static_cast<unsigned char>(attempt);
+        Require(ECDSA_sign_nid_postfix(0, digest, sizeof(digest), signature.data(), &length, key) == 1);
+        verified = ECDSA_verify_nid_postfix(0, digest, sizeof(digest), signature.data(), static_cast<int>(length), key);
+        Require(verified == 1 || verified == -1);
+        while (ERR_get_error_nid_postfix() != 0) {}
+    }
+    Require(verified == 1);
+    digest[0] ^= 1;
+    Require(ECDSA_verify_nid_postfix(0, digest, sizeof(digest), signature.data(), static_cast<int>(length), key) == 0);
+    digest[0] ^= 1;
+    Require(ERR_get_error_nid_postfix() == 0);
+
+    EcKey* peer = DecodeCustom(parameters.Encode());
+    Require(peer->group->curve == key->group->curve);
+    Require(EC_KEY_generate_key_nid_postfix(peer) == 1);
+    unsigned char first[32];
+    unsigned char second[32];
+    Require(ECDH_compute_key_nid_postfix(first, sizeof(first), peer->publicKey, key, nullptr) == 32);
+    Require(ECDH_compute_key_nid_postfix(second, sizeof(second), key->publicKey, peer, nullptr) == 32);
+    Require(std::memcmp(first, second, sizeof(first)) == 0);
+    EC_KEY_free_nid_postfix(peer);
+    EC_KEY_free_nid_postfix(key);
 }
 
 void ReadsOnlyTheExplicitBytesItNeeds() {
@@ -959,7 +1091,9 @@ int main() {
     ClearsTheQueueForACompressedBase();
     RejectsInvalidOrdersAndCofactors();
     RejectsMalformedExplicitDer();
-    ThrowsForCurvesItCannotRepresent();
+    DecodesCurvesThatMatchNoNamedCurve();
+    RejectsCompressedBasesOverACompositeField();
+    UsesAnEvenOrderCurve();
     ReadsOnlyTheExplicitBytesItNeeds();
     std::puts("libSceLibreSsl3 d2i_ECParameters tests passed");
 }
