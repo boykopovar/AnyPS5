@@ -2957,7 +2957,6 @@ const HostImport* publishPrepared(const Context& context, HostImports& state, st
         return nullptr;
     }
     const auto prepared = it->second;
-    forgetPrepared(state, it);
     const auto base = entry.base;
     const auto bytes = entry.bytes;
     std::uint64_t replaced = 0;
@@ -2976,6 +2975,11 @@ const HostImport* publishPrepared(const Context& context, HostImports& state, st
     const auto retired = publish.pinned - budgetedLive(state);
     const auto allowance = !publish.freed && importRetireCredit.load(std::memory_order_relaxed) ? publish.budget / 4 : 0;
     publish.immediate = publish.freed || (allowance != 0 && retired + replaced <= allowance);
+    if (const auto held = !publish.freed && publish.immediate ? budgetedLive(state) : publish.pinned; held + state.preparedBytes > publish.budget + (publish.immediate ? replaced : 0)) {
+        dropPrepared(state, it, lease);
+        return nullptr;
+    }
+    forgetPrepared(state, it);
     publish.reserved = state.heapOwedBytes != 0 && (base + bytes <= state.heapOwedBase || base >= state.heapOwedBase + state.heapOwedBytes) ? state.heapOwedBytes : 0;
 #ifdef _WIN32
     publish.writable = prepared->writable;
