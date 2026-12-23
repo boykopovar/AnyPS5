@@ -1574,6 +1574,7 @@ void UnmapRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t le
     EraseReservations(addr, len);
     RecordProtection(addr, len, -1);
     SetSharedMapping(addr, len, false);
+    DropRangeNames(reinterpret_cast<std::uintptr_t>(addr), len);
 }
 
 void ClearFixedTarget(GuestAllocations::Mutation& mutation, void* addr, size_t len, int flags) {
@@ -2503,7 +2504,7 @@ bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes) {
     return false;
 }
 
-GuestAllocations::Spans UnmapDirectMemoryRange(int64_t start, size_t len) {
+void UnmapDirectMemoryRange(int64_t start, size_t len) {
     const auto first = static_cast<std::uint64_t>(start);
     const auto released = PhysicalViews(first, len);
     const auto mapperOnly = std::find_if(released.begin(), released.end(), [](const auto& view) { return GuestArena::GuestArenaMapperOnly_nid_no_patch(reinterpret_cast<const void*>(view.first), view.second); });
@@ -2525,7 +2526,6 @@ GuestAllocations::Spans UnmapDirectMemoryRange(int64_t start, size_t len) {
         UnmapRegistered(mutation, reinterpret_cast<void*>(address), bytes);
     }
     if (!PhysicalViews(first, len).empty()) throw std::runtime_error("released direct memory view survived its unmap");
-    return views;
 }
 
 void DirectMemoryPauseBeforeRetypeForTest(void (*pause)()) {

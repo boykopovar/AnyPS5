@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <cstddef>
 #include <mutex>
-#include <utility>
 #include <vector>
 
 #include "prx/libkernel/KernelErrors.hpp"
@@ -41,7 +40,7 @@ bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes);
 bool DirectMemoryUse(const std::uintptr_t* bounds, std::size_t count, std::uint64_t* direct, std::uint64_t* mapped);
 void ForgetDirectMemory(int64_t start, size_t len);
 
-std::vector<std::pair<std::uintptr_t, std::size_t>> UnmapDirectMemoryRange(int64_t start, size_t len);
+void UnmapDirectMemoryRange(int64_t start, size_t len);
 bool DirectMemoryReleaseClaimed(std::uint64_t first, std::uint64_t last, std::uint64_t* claimEnd);
 bool DirectMemoryTryAddReleaseClaim(std::uint64_t first, std::uint64_t last);
 bool DirectMemoryMapHeld(std::uint64_t first, std::uint64_t last);
@@ -62,6 +61,7 @@ int DoMapFlexibleAnon(void** addr, size_t len, int prot, int flags);
 int DoMapZero(void** addr, size_t len, int prot, int flags);
 int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, int descriptor, std::uint64_t offset, size_t alignment);
 void ReleaseFlexibleMappingRange(std::uintptr_t address, size_t len);
+void DropRangeNames(std::uintptr_t address, size_t len);
 int DoMapShared(void** addr, size_t len, int prot, HostSharedMemory object);
 int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart = true);
 int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart = true);
