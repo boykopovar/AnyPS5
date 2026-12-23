@@ -159,6 +159,10 @@ class PackageHeadersFilteringTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Public header is outside core/libs"):
             package_headers.package(self.root, self.output, "v1.0.0")
 
+    def test_sys_stat_is_a_host_header(self):
+        self.api.write_bytes(b"#include <sys/stat.h>\n")
+        self.assertEqual(set(package_headers.public_headers(self.root)), {self.api.resolve(), self.umbrella.resolve()})
+
     def test_unsupported_external_include_raises_runtime_error(self):
         self.api.write_text("#include <external_third_party.h>\n", encoding="utf-8")
         with self.assertRaisesRegex(RuntimeError, "Missing project or unsupported external include"):
@@ -233,6 +237,23 @@ class PackageHeadersSymlinkTests(unittest.TestCase):
         with patch.object(Path, "is_symlink", return_value=True):
             with self.assertRaisesRegex(RuntimeError, "Symbolic link loop"):
                 package_headers.resolved_path(self.lib_dir / "fake_loop.hpp")
+
+
+class PackageHeadersPublicAndResolvedTests(unittest.TestCase):
+    def test_public_headers_requires_some_library_headers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "core" / "libs" / "prx").mkdir(parents=True)
+            with self.assertRaisesRegex(RuntimeError, "No public library headers found"):
+                package_headers.public_headers(root)
+
+    @unittest.skipIf(os.name == "nt", "symbolic link loops need POSIX symlinks here")
+    def test_resolved_path_refuses_a_symbolic_link_loop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            loop = Path(directory) / "loop.hpp"
+            os.symlink(loop, loop)
+            with self.assertRaisesRegex(RuntimeError, "Symbolic link loop"):
+                package_headers.resolved_path(loop)
 
 
 if __name__ == "__main__":
