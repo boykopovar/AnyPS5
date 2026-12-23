@@ -5164,6 +5164,7 @@ void Recorder::publishPendingWrites(std::span<const std::pair<std::uint64_t, std
             if (open != nullptr) merged->insert(merged->end(), open->writes.begin(), open->writes.end());
             for (const auto& batch : inFlight) merged->insert(merged->end(), batch->writes.begin(), batch->writes.end());
             for (const auto* batch : finishing) merged->insert(merged->end(), batch->writes.begin(), batch->writes.end());
+            merged->insert(merged->end(), strandedWrites.begin(), strandedWrites.end());
             publishSettleState();
         }
         std::sort(merged->begin(), merged->end());
@@ -5331,7 +5332,7 @@ bool Recorder::PendingWriteOverlaps(std::uint64_t address, std::size_t bytes) co
     for (const auto& batch : inFlight) {
         if (overlaps(*batch, address, end)) return true;
     }
-    return false;
+    return std::any_of(strandedWrites.begin(), strandedWrites.end(), [&](const auto& range) { return address < range.second && range.first < end; });
 }
 
 bool Recorder::PendingStoreOverlaps(std::uint64_t address, std::size_t bytes) const {
@@ -5436,6 +5437,9 @@ bool Recorder::PendingWriteSettled(std::uint64_t address, std::size_t bytes) con
     if (open != nullptr && overlaps(*open, address, end)) return false;
     for (const auto& batch : inFlight) {
         if (overlaps(*batch, address, end) && !signaled(*batch)) return false;
+    }
+    for (const auto& [begin, finish] : strandedWrites) {
+        if (address < finish && begin < end) return false;
     }
     return true;
 }
@@ -7124,6 +7128,12 @@ std::exception_ptr Recorder::ReapForSubmission() {
     return nullptr;
 }
 
+void Recorder::strand(Batch& batch) {
+    strandedWrites.insert(strandedWrites.end(), batch.writes.begin(), batch.writes.end());
+    strandedKept.push_back(std::move(batch.kept));
+    if (!validationFailure) validationFailure = std::make_exception_ptr(std::runtime_error("transfer queue work is still pending after vkDeviceWaitIdle failed"));
+}
+
 void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow, bool publishActions) {
     inFlightKeptBytes -= batch->keptBytes;
     // The batch's writes stay published until its completions ran, on every exit path.
@@ -7166,7 +7176,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
                 if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
             }
             removeLabels(*batch);
-            if (batch->transferSignal != 0 && !transferIdle(waitTransfer(batch->transferSignal, "upload"))) strandedKept.push_back(std::move(batch->kept));
+            if (batch->transferSignal != 0 && !transferIdle(waitTransfer(batch->transferSignal, "upload"))) strand(*batch);
             release(*batch);
             Check(submitted, "vkQueueSubmit recorder");
         }
@@ -7241,7 +7251,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
                 const QueueAccess access(context.queue);
                 idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
             }
-            if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST && (batch->transferSignal != 0 || batch->copyBackSignal != 0)) strandedKept.push_back(std::move(batch->kept));
+            if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST && (batch->transferSignal != 0 || batch->copyBackSignal != 0)) strand(*batch);
             Check(idle, "vkDeviceWaitIdle after recorder fence failure");
         }
         if (result != VK_SUCCESS) {
@@ -7257,7 +7267,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
                 idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
             }
             if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) {
-                strandedKept.push_back(std::move(batch->kept));
+                strand(*batch);
                 release(*batch);
             }
             Check(idle, "vkDeviceWaitIdle after copy-back wait failure");
