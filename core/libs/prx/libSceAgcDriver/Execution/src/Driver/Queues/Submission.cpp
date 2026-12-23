@@ -819,6 +819,24 @@ void Driver::waitFlipWork(std::uint64_t workSerial) {
             localDevice.reset();
             throw;
         }
+        bool settled = false;
+        try {
+            settled = localDevice->SettleRecorded(workSerial);
+        } catch (...) {
+            GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Wait);
+            std::lock_guard gpuLock(GuestMemory::GpuMutex());
+            localDevice.reset();
+            throw;
+        }
+        if (settled) {
+            std::lock_guard retirement(deviceRetirement);
+            if (device.Load() == localDevice) {
+                localDevice.reset();
+                GuestMemory::NoteFlipWait(false);
+                return;
+            }
+        }
+        GuestMemory::NoteFlipWait(true);
         GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Wait);
         std::lock_guard gpuLock(GuestMemory::GpuMutex());
         localDevice->ReapRecorded(workSerial);

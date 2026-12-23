@@ -187,6 +187,7 @@ public:
     std::uint64_t SubmittedEpoch() const;
     bool WaitRecordedFor(std::uint64_t serial, std::uint64_t timeoutNanos);
     void ReapRecorded(std::uint64_t serial);
+    bool SettleRecorded(std::uint64_t serial);
     // Completes the batches that already finished (non-blocking); under the mutex.
     void ReapRecorded();
     // Records a store of `bytes` at a guest address behind the recorded work, so the value appears

@@ -4007,6 +4007,12 @@ void VulkanDevice::ReapRecorded(std::uint64_t serial) {
     state->recorder->FinishUpTo(serial);
 }
 
+bool VulkanDevice::SettleRecorded(std::uint64_t serial) {
+    if (!state->recorder) return false;
+    Graphics::Recorder::AnnounceSyncSite(__builtin_return_address(0));
+    return state->recorder->SettleSubmitted(serial);
+}
+
 void VulkanDevice::ReapRecorded() {
     if (state->recorder) state->recorder->Reap();
 }
@@ -4032,6 +4038,7 @@ bool VulkanDevice::RecordedWritesSettled(std::uint64_t address, std::size_t byte
 }
 
 void VulkanDevice::SyncRecordedWrites(std::uint64_t address, std::size_t bytes) {
+    if (state->recorder && state->recorder->SnapshotExcludesWrite(address, bytes)) return;
     std::lock_guard gpu(GuestMemory::GpuMutex());
     if (state->recorder && state->recorder->PendingWriteOverlaps(address, bytes)) state->recorder->SyncThrough(address, bytes, true);
 }
