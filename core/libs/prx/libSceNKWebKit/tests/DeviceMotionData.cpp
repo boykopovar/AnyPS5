@@ -204,6 +204,12 @@ static void TestMotion() {
         kept->deref();
     }
     {
+        LegacyDeviceMotionVector* acceleration = reinterpret_cast<LegacyDeviceMotionVector*>(std::uintptr_t{0x10});
+        LegacyDeviceMotionVector* rotation = nullptr;
+        Require(Throws([&] { create(&acceleration, reinterpret_cast<LegacyDeviceMotionVector**>(std::uintptr_t{0x10}), &rotation, &interval); }));
+        Require(acceleration == nullptr);
+    }
+    {
         LegacyDeviceMotionVector* vector = Vector(7);
         LegacyDeviceMotionVector* const kept = vector;
         ++kept->refCount;

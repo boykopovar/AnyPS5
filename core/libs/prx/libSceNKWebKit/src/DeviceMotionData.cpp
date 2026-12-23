@@ -89,15 +89,19 @@ T* Allocate() {
     return object;
 }
 
+void ReleaseReference(LegacyDeviceMotionVector* reference) {
+    if (reference == nullptr) return;
+    if (!GuestWritable_nid_no_patch(reference, sizeof(LegacyDeviceMotionVector))) return;
+    reference->deref();
+}
+
 struct ConsumedReference {
     LegacyDeviceMotionVector* pointer;
 
     explicit ConsumedReference(LegacyDeviceMotionVector* value) : pointer(value) {}
     ConsumedReference(const ConsumedReference&) = delete;
     ConsumedReference& operator=(const ConsumedReference&) = delete;
-    ~ConsumedReference() {
-        if (pointer != nullptr) pointer->deref();
-    }
+    ~ConsumedReference() { ReleaseReference(pointer); }
 
     LegacyDeviceMotionVector* Release() {
         LegacyDeviceMotionVector* released = pointer;
@@ -114,9 +118,7 @@ LegacyDeviceMotionVector* TakeSlot(LegacyDeviceMotionVector** slot) {
         throw std::invalid_argument("WTF::RefPtr cannot be moved");
     const LegacyDeviceMotionVector* none = nullptr;
     if (!GuestCopyOut_nid_no_patch(slot, &none, sizeof(none))) {
-        LegacyDeviceMotionVector* remaining = nullptr;
-        if (GuestCopyIn_nid_no_patch(&remaining, slot, sizeof(remaining)) && remaining != value && value != nullptr)
-            value->deref();
+        static_cast<void>(GuestCopyOut_nid_no_patch(slot, &value, sizeof(value)));
         throw std::invalid_argument("WTF::RefPtr cannot be moved");
     }
     return value;
