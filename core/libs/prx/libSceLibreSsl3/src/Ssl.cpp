@@ -306,10 +306,6 @@ int APS5_VABI SSL_SESSION_up_ref_nid_postfix(LibreSsl3SslSession* session) {
     return RetainGuest(session, __func__);
 }
 
-void APS5_VABI SSL_SESSION_free_nid_disambig1_nid_postfix(LibreSsl3SslSession* session) {
-    if (session) NotImplemented_nid_no_patch("SSL_SESSION_free of a libSceLibreSsl3 session");
-}
-
 int APS5_VABI SSL_set_session_nid_disambig1_nid_postfix(LibreSslSsl* ssl, LibreSsl3SslSession* session) {
     if (session) NotImplemented_nid_no_patch("SSL_set_session with a libSceLibreSsl3 session");
     if (!ssl) APS5_INVALID_ARG_EX;
@@ -418,7 +414,9 @@ std::size_t APS5_VABI SSL_get_client_random_nid_postfix(const LibreSsl3Ssl* ssl,
         throw std::invalid_argument("SSL_get_client_random requires an SSL");
     const auto length = std::min(randomSize, maxOut);
     if (length == 0) return 0;
-    const auto* state = ReadField(ssl, &LibreSsl3Ssl::s3, __func__);
+    const auto* state = ParentLayout(ssl, __func__)
+        ? static_cast<const LibreSsl3Ssl3State*>(ReadField(reinterpret_cast<const LibreSslSsl*>(ssl), &LibreSslSsl::s3, __func__))
+        : ReadField(ssl, &LibreSsl3Ssl::s3, __func__);
     if (!state)
         throw std::invalid_argument("SSL_get_client_random requires SSL3 state");
     std::array<unsigned char, randomSize> random;
