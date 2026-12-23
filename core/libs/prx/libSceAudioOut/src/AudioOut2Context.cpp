@@ -437,11 +437,15 @@ int APS5_VABI sceAudioOut2ContextCreate(const AudioOut2ContextParam* params, voi
     AUDIOOUT2_TRACE("t=%.3f ContextCreate: max_ports=%u max_object_ports=%u guarantee_object_ports=%u queue_depth=%u num_grains=%u flags=0x%x buffer=%p size=%zu -> ctx %p: %u-sample grains (%.2f ms), %u queued, %u Hz stereo float output\n",
         AudioOut2TraceSeconds(), guestParams.max_ports, guestParams.max_object_ports, guestParams.guarantee_object_ports, guestParams.queue_depth, guestParams.num_grains, guestParams.flags, buffer, buffer_size,
         static_cast<void*>(context.get()), context->grain, 1000.0 * context->grain / AUDIO_OUT2_SAMPLE_RATE, context->queueDepth, AUDIO_OUT2_SAMPLE_RATE);
-    context->device = OpenDevice(*context);
-    context->deviceBacked = true;
-    if (context->device == 0) {
-        context->nextDeviceRetry = Clock::now() + DEFAULT_OUTPUT_CHECK;
-        context->publishedQueueLevel.store(UNPUBLISHED_QUEUE_LEVEL, std::memory_order_release);
+    const auto device = OpenDevice(*context);
+    {
+        std::lock_guard deviceState(context->lock);
+        context->device = device;
+        context->deviceBacked = true;
+        if (device == 0) {
+            context->nextDeviceRetry = Clock::now() + DEFAULT_OUTPUT_CHECK;
+            context->publishedQueueLevel.store(UNPUBLISHED_QUEUE_LEVEL, std::memory_order_release);
+        }
     }
     const auto handle = reinterpret_cast<AudioOut2ContextHandle>(context.get());
     std::lock_guard lock(g_contextsLock);
@@ -460,11 +464,11 @@ int APS5_VABI sceAudioOut2ContextDestroy(AudioOut2ContextHandle ctx) try {
         context = std::move(found->second);
         g_contexts.erase(found);
     }
-    AUDIOOUT2_TRACE("t=%.3f ContextDestroy ctx %p after %llu pushes\n", AudioOut2TraceSeconds(), static_cast<void*>(context.get()), static_cast<unsigned long long>(context->pushes));
     SDL_AudioDeviceID device = 0;
     {
         std::lock_guard deviceLock(context->deviceLock);
         std::lock_guard lock(context->lock);
+        AUDIOOUT2_TRACE("t=%.3f ContextDestroy ctx %p after %llu pushes\n", AudioOut2TraceSeconds(), static_cast<void*>(context.get()), static_cast<unsigned long long>(context->pushes));
         context->destroyed = true;
         device = std::exchange(context->device, 0);
         ClosePadDevice(*context);
