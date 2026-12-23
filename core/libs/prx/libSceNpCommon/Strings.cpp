@@ -1377,8 +1377,10 @@ bool APS5_VABI _sceNpMsgPackStrUtilIsValidUtf8String(const char* text) {
 
 int APS5_VABI sceNpUtilNumChars(const char* text) {
     if (text == nullptr) return NP_UTIL_ERROR_INVALID_ARGUMENT;
+    std::string input;
+    if (!ReadGuestText(text, input)) return NP_UTIL_ERROR_INVALID_ARGUMENT;
     std::size_t count = 0;
-    for (const char* p = text; *p != '\0';) {
+    for (const char* p = input.c_str(); *p != '\0';) {
         const auto lead = static_cast<unsigned char>(*p);
         std::size_t length = 1;
         if (lead < 0x80) {
@@ -1405,11 +1407,11 @@ int APS5_VABI sceNpJwsHs256GetEncodeSize(std::uint32_t payloadSize, std::uint32_
 
 int APS5_VABI sceNpXmlParseInit(void* context, void* arg2, void* arg3, void* arg4) {
     if (context == nullptr) return NP_UTIL_ERROR_INVALID_ARGUMENT;
-    auto* parser = static_cast<char*>(context);
-    std::memset(parser + 8, 0, 0x248);
-    *reinterpret_cast<void**>(parser) = arg2;
-    *reinterpret_cast<void**>(parser + 0x250) = arg3;
-    *reinterpret_cast<void**>(parser + 0x258) = arg4;
+    std::array<std::uint8_t, 0x260> parser{};
+    std::memcpy(parser.data(), &arg2, sizeof(arg2));
+    std::memcpy(parser.data() + 0x250, &arg3, sizeof(arg3));
+    std::memcpy(parser.data() + 0x258, &arg4, sizeof(arg4));
+    if (!GuestCopyOut_nid_no_patch(context, parser.data(), parser.size())) return NP_UTIL_ERROR_INVALID_ARGUMENT;
     return 0;
 }
 
