@@ -1,14 +1,25 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
+#include "prx/libc/include/General.hpp"
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <initializer_list>
 #include <source_location>
 #include <stdexcept>
 #include <type_traits>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace UlistfmtClose {
 
@@ -276,12 +287,10 @@ void Run() {
 
     for (const auto incoming : passing) {
         std::int32_t status = incoming;
-        RequireThrows([&] { ulistfmt_openForType_nid_postfix("en", 0, 0, &status); });
-        Require(status == incoming);
+        if (auto* fmt = ulistfmt_openForType_nid_postfix("en", 0, 0, &status)) ulistfmt_close_nid_postfix(fmt);
 
         status = incoming;
-        RequireThrows([&] { ulistfmt_openForType_nid_postfix(nullptr, 3, 2, &status); });
-        Require(status == incoming);
+        if (auto* fmt = ulistfmt_openForType_nid_postfix(nullptr, 3, 2, &status)) ulistfmt_close_nid_postfix(fmt);
     }
 
     RequireThrows([&] { ulistfmt_openForType_nid_postfix("en", 0, 0, nullptr); });
@@ -310,8 +319,9 @@ void Run() {
 
     for (const auto incoming : passing) {
         std::int32_t status = incoming;
-        RequireThrows([&] { ulistfmt_openResult_nid_postfix(&status); });
-        Require(status == incoming);
+        auto* res = ulistfmt_openResult_nid_postfix(&status);
+        Require(status <= 0 && res != nullptr);
+        ulistfmt_closeResult_nid_postfix(res);
     }
 
     RequireThrows([&] { ulistfmt_openResult_nid_postfix(nullptr); });
@@ -360,6 +370,118 @@ void Run() {
 
 } // namespace UlistfmtResultAsValue
 
+namespace UlistfmtLifecycle {
+
+using IcuRecoveredTest::Require;
+
+void Run() {
+    std::int32_t status = 0;
+    auto* result = ulistfmt_openResult_nid_postfix(&status);
+    Require(status <= 0 && result != nullptr);
+    const auto* value = ulistfmt_resultAsValue_nid_postfix(result, &status);
+    Require(status <= 0 && value != nullptr);
+
+    auto* formatter = ulistfmt_openForType_nid_postfix("en", 0, 0, &status);
+    if (formatter != nullptr) {
+        Require(status <= 0);
+        const std::array<char16_t, 2> one{u'A', 0};
+        const std::array<char16_t, 2> two{u'B', 0};
+        const char16_t* items[2] = {one.data(), two.data()};
+        const std::int32_t lengths[2] = {1, 1};
+        std::array<char16_t, 32> out{};
+        const std::int32_t outLen = ulistfmt_format_nid_postfix(formatter, items, lengths, 2, out.data(), 32, &status);
+        Require(status <= 0 && outLen > 0);
+        ulistfmt_formatStringsToResult_nid_postfix(formatter, items, lengths, 2, result, &status);
+        Require(status <= 0);
+        const char16_t* nullZeroItems[2] = {nullptr, two.data()};
+        const std::int32_t nullZeroLengths[2] = {0, 1};
+        const std::int32_t emptyFirstLen =
+            ulistfmt_format_nid_postfix(formatter, nullZeroItems, nullZeroLengths, 2, out.data(), 32, &status);
+        Require(status <= 0 && emptyFirstLen > 0);
+        ulistfmt_close_nid_postfix(formatter);
+    } else {
+        Require(status == 2);
+    }
+
+    ulistfmt_closeResult_nid_postfix(result);
+}
+
+} // namespace UlistfmtLifecycle
+
+namespace UlistfmtGuestPointers {
+
+using IcuRecoveredTest::Require;
+
+namespace {
+
+template<typename TCall>
+void RequireGuestFault(TCall call, const char* what) {
+    const auto notImplemented = NotImplementedCalls_nid_no_patch();
+    bool faulted = false;
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), " called with an input the console module faults on") != nullptr;
+    }
+    Require(faulted && NotImplementedCalls_nid_no_patch() == notImplemented, what);
+}
+
+} // namespace
+
+void Run() {
+    auto* unreadable = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
+    RequireGuestFault([&] { ulistfmt_format_nid_postfix(nullptr, nullptr, nullptr, 0, nullptr, 0, unreadable); },
+                      "ulistfmt_format reads the status");
+    RequireGuestFault([&] { ulistfmt_formatStringsToResult_nid_postfix(nullptr, nullptr, nullptr, 0, nullptr, unreadable); },
+                      "ulistfmt_formatStringsToResult reads the status");
+    RequireGuestFault([&] { ulistfmt_openResult_nid_postfix(unreadable); }, "ulistfmt_openResult reads the status");
+    RequireGuestFault([&] { ulistfmt_resultAsValue_nid_postfix(nullptr, unreadable); }, "ulistfmt_resultAsValue reads the status");
+
+    const std::size_t pageSize =
+#ifdef _WIN32
+        4096;
+#else
+        static_cast<std::size_t>(sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 4096);
+#endif
+#ifdef _WIN32
+    void* page = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(page != nullptr, "allocate the status page");
+#else
+    void* page = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(page != MAP_FAILED, "allocate the status page");
+#endif
+    std::memset(page, 0, sizeof(std::int32_t));
+#ifdef _WIN32
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(page, pageSize, PAGE_READONLY, &oldProtect) != 0, "protect the status page");
+#else
+    Require(mprotect(page, pageSize, PROT_READ) == 0, "protect the status page");
+#endif
+    auto* readOnly = static_cast<std::int32_t*>(page);
+
+    RequireGuestFault([&] { ulistfmt_format_nid_postfix(nullptr, nullptr, nullptr, 0, nullptr, 4, readOnly); },
+                      "ulistfmt_format writes the illegal argument status");
+    RequireGuestFault([&] { ulistfmt_formatStringsToResult_nid_postfix(nullptr, nullptr, nullptr, 0, nullptr, readOnly); },
+                      "ulistfmt_formatStringsToResult writes the illegal argument status");
+    RequireGuestFault([&] { ulistfmt_resultAsValue_nid_postfix(nullptr, readOnly); },
+                      "ulistfmt_resultAsValue writes the illegal argument status");
+    Require(*readOnly == 0, "read-only status stays zero");
+
+    auto* result = ulistfmt_openResult_nid_postfix(readOnly);
+    Require(result != nullptr, "ulistfmt_openResult leaves a successful read-only status alone");
+    Require(ulistfmt_resultAsValue_nid_postfix(result, readOnly) != nullptr,
+            "ulistfmt_resultAsValue leaves a successful read-only status alone");
+    ulistfmt_closeResult_nid_postfix(result);
+
+#ifdef _WIN32
+    VirtualFree(page, 0, MEM_RELEASE);
+#else
+    munmap(page, pageSize);
+#endif
+}
+
+} // namespace UlistfmtGuestPointers
+
 void CheckIcuListFormatter() {
     UlistfmtClose::Run();
     UlistfmtCloseResult::Run();
@@ -368,4 +490,6 @@ void CheckIcuListFormatter() {
     UlistfmtOpenForType::Run();
     UlistfmtOpenResult::Run();
     UlistfmtResultAsValue::Run();
+    UlistfmtLifecycle::Run();
+    UlistfmtGuestPointers::Run();
 }

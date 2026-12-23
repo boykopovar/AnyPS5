@@ -1,6 +1,10 @@
+import codecs
 import argparse
 from contextlib import suppress
+import errno
 import getpass
+import io
+from io import BytesIO, TextIOWrapper
 import json
 import os
 import platform
@@ -10,11 +14,43 @@ import socket
 import sys
 import zipfile
 
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
 from performance_compare import unique_json_object
 
 
 IPV4_OCTET = r"(?!25[6-9]|2[6-9][0-9]|[3-9][0-9]{2})\d{1,3}"
 IPV4 = re.compile(rf"\b(?:{IPV4_OCTET}\.){{3}}{IPV4_OCTET}\b")
+
+APPEND_MARKER = re.compile(rb"\[log\] ANYPS5_LOG_FILE: appending to this file, process [0-9]+\n")
+
+
+class AmbiguousLogEncoding(ValueError):
+    pass
 
 
 def redact(text, *, home, user, host):
@@ -94,16 +130,34 @@ def host_text():
 
 
 def bundle_members(report, *, home, user, host, log=None, input_config=None, environ=None):
-    data = json.loads(Path(report).read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_object)
+    try:
+        data = json.loads(Path(report).read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_object)
+    except ValueError as error:
+        raise ValueError(f"{report}: {error}") from error
     if not isinstance(data, dict):
-        raise ValueError("run report must be a JSON object")
+        raise ValueError(f"{report}: run report must be a JSON object")
     identity = {"home": home, "user": user, "host": host}
     members = {"anyps5-report.json": json.dumps(redact_report(data, identity), indent=2, allow_nan=False) + "\n"}
     profile = input_profile_path(data, input_config) if input_config else None
     if profile is not None and profile.is_file():
         members["anyps5-input-profile.ini"] = redact(profile.read_text(encoding="utf-8", errors="replace"), **identity)
     if log is not None and Path(log).is_file():
-        members["anyps5.log"] = redact(Path(log).read_text(encoding="utf-8", errors="replace"), **identity)
+        with Path(log).open("rb") as raw:
+            bom = raw.peek(4)[:4]
+            if bom in (codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE):
+                encoding = "utf-32"
+            elif bom[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+                encoding = "utf-16"
+            else:
+                encoding = "utf-8-sig"
+            source = raw
+            if encoding != "utf-8-sig":
+                content = raw.read()
+                if APPEND_MARKER.search(content):
+                    raise AmbiguousLogEncoding("log has ambiguous encoding; capture a fresh log using a single encoding")
+                source = BytesIO(content)
+            with TextIOWrapper(source, encoding=encoding, errors="replace") as stream:
+                members["anyps5.log"] = redact(stream.read(), **identity)
     if input_config is not None and Path(input_config).is_file():
         members["anyps5-input.ini"] = redact(Path(input_config).read_text(encoding="utf-8", errors="replace"), **identity)
     if environ is not None:
@@ -160,14 +214,16 @@ def main(argv=None):
         if args.preview:
             sizes = sorted((name, len(content)) for name, content in bundle_members(args.report, **inputs))
             for name, size in sizes:
-                print(f"{name} ({size} bytes)")
+                write_stdout(f"{name} ({size} bytes)\n")
             return 0
         names = make_bundle(args.report, args.out, **inputs)
     except (OSError, ValueError, RecursionError) as error:
-        message = "could not prepare the preview. Check the run report and input files." if args.preview else str(error)
+        message = str(error)
+        if args.preview and not isinstance(error, AmbiguousLogEncoding):
+            message = "could not prepare the preview. Check the run report and input files."
         print(f"bug_report: {message}", file=sys.stderr)
         return 1
-    print(f"wrote {args.out}: {', '.join(names)}")
+    write_stdout(f"wrote {args.out}: {', '.join(names)}\n")
     return 0
 
 

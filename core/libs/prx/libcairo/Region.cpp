@@ -27,7 +27,7 @@ T ReadGuest(const T* source, const char* caller) {
     T value{};
     const bool ok = GuestCopyIn_nid_no_patch(&value, source, sizeof(T));
     if (!ok)
-        NotImplemented_nid_no_patch(caller);
+        GuestFault_nid_no_patch(caller);
     return value;
 }
 
@@ -35,7 +35,7 @@ template <typename T>
 void WriteGuest(T* destination, const T& value, const char* caller) {
     const bool ok = GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
     if (!ok)
-        NotImplemented_nid_no_patch(caller);
+        GuestFault_nid_no_patch(caller);
 }
 
 }
@@ -55,18 +55,20 @@ void APS5_VABI cairo_region_destroy(CairoRegion* region) {
 }
 
 int APS5_VABI cairo_region_union_rectangle(CairoRegion* region, const CairoRectangleInt* rectangle) {
-    if (region == nullptr || rectangle == nullptr)
-        return CAIRO_STATUS_NULL_POINTER;
+    if (region == nullptr)
+        GuestFault_nid_no_patch(__func__);
+    if (const cairo_status_t status = aps5_cairo_region_status(Backend(region)); status != CAIRO_STATUS_SUCCESS)
+        return status;
     const CairoRectangleInt local = ReadGuest(rectangle, __func__);
     const cairo_rectangle_int_t added = std::bit_cast<cairo_rectangle_int_t>(local);
     return aps5_cairo_region_union_rectangle(Backend(region), &added);
 }
 
 void APS5_VABI cairo_region_get_rectangle(const CairoRegion* region, int nth, CairoRectangleInt* rectangle) {
-    if (rectangle == nullptr)
-        return;
+    if (region == nullptr)
+        GuestFault_nid_no_patch(__func__);
     CairoRectangleInt output{};
-    if (region != nullptr && nth >= 0 && nth < aps5_cairo_region_num_rectangles(Backend(region))) {
+    if (nth >= 0 && nth < aps5_cairo_region_num_rectangles(Backend(region))) {
         cairo_rectangle_int_t result;
         aps5_cairo_region_get_rectangle(Backend(region), nth, &result);
         output = std::bit_cast<CairoRectangleInt>(result);

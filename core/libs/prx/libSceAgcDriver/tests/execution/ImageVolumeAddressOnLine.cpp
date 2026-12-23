@@ -28,6 +28,8 @@ constexpr std::uint32_t Type3D = 10;
 constexpr std::uint32_t Depth = 2;
 constexpr std::uint32_t SampleResult = 8;
 constexpr std::uint32_t LoadResult = 12;
+constexpr std::uint32_t MipLoadResult = 16;
+constexpr std::uint32_t MipLevels = 3;
 alignas(256) std::array<std::uint32_t, Threads * Words> Buffer{};
 alignas(256) std::array<std::uint8_t, 16384> Line{};
 alignas(256) std::array<std::uint8_t, 16384> Volume{};
@@ -55,9 +57,16 @@ alignas(256) constexpr std::array<std::uint32_t, 26> ImplicitLodCode{
     0x80000f01, 0xbf810000,
 };
 
-alignas(256) constexpr std::array<std::uint32_t, 16> ExplicitLodCode{
+alignas(256) constexpr std::array<std::uint32_t, 22> ExplicitLodCode{
     0x34020087, 0xe0301000, 0x80000201, 0xe0301004, 0x80000301, 0xe0301008, 0x80000401, 0xe030100c,
-    0x80000501, 0xbf8c3f70, 0xf0900f10, 0x00610c02, 0xbf8c3f70, 0xe0701020, 0x80000c01, 0xbf810000,
+    0x80000501, 0xbf8c3f70, 0xf0900f10, 0x00610c02, 0xbf8c3f70, 0xe0701020, 0x80000c01, 0xe0701024,
+    0x80000d01, 0xe0701028, 0x80000e01, 0xe070102c, 0x80000f01, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 22> MipLoadCode{
+    0x34020087, 0xe0301000, 0x80000201, 0xe0301004, 0x80000301, 0xe0301008, 0x80000401, 0xe030100c,
+    0x80000501, 0xbf8c3f70, 0xf0041f10, 0x00011402, 0xbf8c3f70, 0xe0701040, 0x80001401, 0xe0701044,
+    0x80001501, 0xe0701048, 0x80001601, 0xe070104c, 0x80001701, 0xbf810000,
 };
 
 constexpr std::array<float, 8> LineV{0.0f, 0.5f, 1.0f, 1.5f, -0.25f, 3.0f, 0.25f, 0.75f};
@@ -211,14 +220,75 @@ void CheckVolume() {
     }
 }
 
-void RequireRefused(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::string& name) {
-    std::string refusal;
-    try {
-        Run(device, code, LineDescriptor());
-    } catch (const std::exception& error) {
-        refusal = error.what();
+std::array<std::uint32_t, 8> MipChainDescriptor() {
+    auto texture = LineDescriptor();
+    texture[3] |= (MipLevels - 1u) << 16u;
+    texture[5] = (MipLevels - 1u) << 4u;
+    return texture;
+}
+
+void CheckExplicitLod(AgcDriver::VulkanDevice& device) {
+    const auto texture = MipChainDescriptor();
+    const auto geometry = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(texture));
+    Require(geometry.guestBytes <= Line.size(), "explicit LOD mip chain exceeds line storage");
+    constexpr std::array<std::array<std::uint32_t, 4>, 3> colors{{
+        {0u, 0u, 255u, 255u}, {0u, 255u, 0u, 255u}, {255u, 0u, 0u, 255u},
+    }};
+    for (std::uint32_t level = 0; level < colors.size(); ++level) {
+        const auto& mip = geometry.mips.at(level);
+        for (std::uint32_t x = 0; x < (Size >> level); ++x) {
+            std::copy(colors[level].begin(), colors[level].end(), &Line[mip.tiledOffset + x * 4u]);
+        }
     }
-    Require(refusal.find("incompatible with the static runtime image interface") != std::string::npos, name + " on a 1D texture was not refused: " + refusal);
+    constexpr std::array<float, 5> coords{-0.25f, 0.0f, 0.5f, 1.0f, 1.5f};
+    for (std::uint32_t level = 0; level < colors.size(); ++level) {
+        Buffer.fill(0xdeadbeefu);
+        for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+            const std::array words{Bits(0.375f), Bits(coords[tid % coords.size()]), Bits(coords[(tid / coords.size()) % coords.size()]), Bits(static_cast<float>(level))};
+            std::copy(words.begin(), words.end(), &Buffer[tid * Words]);
+        }
+        Run(device, ExplicitLodCode, texture);
+        for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+            Expect(tid, SampleResult, colors[level], "image_sample_l 3d on a 1D texture at mip " + std::to_string(level));
+        }
+    }
+}
+
+std::uint8_t LevelMarker(std::uint32_t level) {
+    return static_cast<std::uint8_t>(40u + level * 100u);
+}
+
+void CheckMipLoad(AgcDriver::VulkanDevice& device) {
+    const auto texture = MipChainDescriptor();
+    const auto geometry = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(texture));
+    Require(geometry.guestBytes <= Line.size(), "mip load chain exceeds line storage");
+    std::fill(Line.begin(), Line.end(), 0xeeu);
+    for (std::uint32_t level = 0; level < MipLevels; ++level) {
+        const auto& mip = geometry.mips.at(level);
+        for (std::uint32_t x = 0; x < (Size >> level); ++x) {
+            const std::array<std::uint8_t, 4> texel{LevelMarker(level), static_cast<std::uint8_t>(x * 16u), 0u, 255u};
+            std::copy(texel.begin(), texel.end(), &Line[mip.tiledOffset + x * 4u]);
+        }
+    }
+    constexpr std::array<std::uint32_t, 8> xs{0u, 3u, 4u, 7u, 8u, 15u, 16u, 0xffffffffu};
+    constexpr std::array<std::uint32_t, 4> ys{0u, 7u, 0xffffffffu, 1u};
+    constexpr std::array<std::uint32_t, 4> zs{0u, 1u, 0u, 0xffffffffu};
+    for (std::uint32_t level = 0; level <= MipLevels; ++level) {
+        Buffer.fill(0xdeadbeefu);
+        for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+            const std::array<std::uint32_t, 4> words{xs[tid % xs.size()], ys[tid / xs.size()], zs[tid / xs.size()], level};
+            std::copy(words.begin(), words.end(), &Buffer[tid * Words]);
+        }
+        Run(device, MipLoadCode, texture);
+        for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+            const auto x = xs[tid % xs.size()];
+            const auto y = ys[tid / xs.size()];
+            const auto z = zs[tid / xs.size()];
+            const bool inside = z == 0u && level < MipLevels && x < (Size >> level);
+            const std::array<std::uint32_t, 4> texel = inside ? std::array<std::uint32_t, 4>{LevelMarker(level), x * 16u, 0u, 255u} : std::array<std::uint32_t, 4>{};
+            Expect(tid, MipLoadResult, texel, "image_load_mip 3d on a 1D texture at mip " + std::to_string(level) + " with x " + std::to_string(static_cast<std::int32_t>(x)) + ", y " + std::to_string(static_cast<std::int32_t>(y)) + " and z " + std::to_string(static_cast<std::int32_t>(z)));
+        }
+    }
 }
 
 }
@@ -242,7 +312,8 @@ int main() {
         FillInput(true);
         Run(*device, Code, VolumeDescriptor());
         CheckVolume();
-        RequireRefused(*device, ExplicitLodCode, "image_sample_l 3d");
+        CheckExplicitLod(*device);
+        CheckMipLoad(*device);
         std::puts("image volume address on line tests passed");
         return 0;
     } catch (const std::exception& error) {
