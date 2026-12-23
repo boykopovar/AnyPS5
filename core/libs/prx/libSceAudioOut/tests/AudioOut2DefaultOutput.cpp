@@ -226,6 +226,7 @@ extern "C" void SDLCALL SDL_ClearQueuedAudio(SDL_AudioDeviceID) {}
 
 int main() {
     try {
+        SetRequestedOutput("");
         Require(sceAudioOut2Initialize() == 0, "AudioOut2 did not initialize");
         CheckOutputThatAppearsLater();
         AudioOut2ContextParam params{};
