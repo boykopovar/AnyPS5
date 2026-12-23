@@ -66,7 +66,7 @@ public:
     ~GuestBlock() {
         GuestAllocations::Mutation().Remove(block);
 #ifdef _WIN32
-        VirtualFree(block, BlockBytes, MEM_RELEASE);
+        VirtualFree(block, 0, MEM_RELEASE);
 #else
         std::free(block);
 #endif
@@ -120,37 +120,51 @@ int main() {
         slot.label = 0;
         slot.done = 0;
         slot.parkedLabel = 0;
-        {
-            std::vector<std::uint32_t> words;
-            WaitEqual(words, &slot.parkedLabel, 0x63);
-            Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
-            Require(sceAgcDriverSubmitAcb(0x20, &packet) == 0, "the queue-0 parking submission failed");
-        }
-        {
-            std::vector<std::uint32_t> words;
-            WaitEqual(words, &slot.label, LabelValue);
-            WriteData(words, &slot.done, 1);
-            Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
-            Require(sceAgcDriverSubmitAcb(0x21, &packet) == 0, "the waiting submission failed");
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(400));
-        const std::array<std::uint32_t, 4> zero{};
-        {
-            std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
-            Require(device->FillBuffer(block.Address() + ScratchOffset, 256, zero), "the scratch fill was not recorded");
-            Slot* const stored = &slot;
-            Require(device->AfterRecordedWork([stored] { *reinterpret_cast<volatile std::uint32_t*>(&stored->label) = LabelValue; }, false), "the completion was not held behind the open batch");
-            Require(AgcDriver::Graphics::Recorder::PendingCompletionLabels() >= 1, "the pending completion was not counted");
-            device->SubmitRecorded(false);
-        }
-        if (!deliveryReap) {
-            Require(!WaitUntil([&slot] { return slot.done != 0; }, std::chrono::seconds(2)), "the starved waiter delivered its label without a reap escape");
+        bool delivered = false;
+        try {
+            {
+                std::vector<std::uint32_t> words;
+                WaitEqual(words, &slot.label, LabelValue);
+                WriteData(words, &slot.done, 1);
+                Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+                Require(sceAgcDriverSubmitAcb(0x21, &packet) == 0, "the waiting submission failed");
+            }
+            Require(WaitUntil([] { return AgcDriver::Graphics::Recorder::ParkSleeps() >= 1; }, std::chrono::seconds(10)), "the waiter never reached its park sleep");
+            {
+                std::vector<std::uint32_t> words;
+                WaitEqual(words, &slot.parkedLabel, 0x63);
+                Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+                Require(sceAgcDriverSubmitAcb(0x20, &packet) == 0, "the parking submission failed");
+            }
+            const std::array<std::uint32_t, 4> zero{};
             {
                 std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
-                device->ReapRecorded();
+                Require(device->FillBuffer(block.Address() + ScratchOffset, 256, zero), "the scratch fill was not recorded");
+                Slot* const stored = &slot;
+                Require(device->AfterRecordedWork([stored] { *reinterpret_cast<volatile std::uint32_t*>(&stored->label) = LabelValue; }, false), "the completion was not held behind the open batch");
+                Require(AgcDriver::Graphics::Recorder::PendingCompletionLabels() >= 1, "the pending completion was not counted");
+                device->SubmitRecorded(false);
             }
+            if (!deliveryReap) {
+                Require(!WaitUntil([&slot] { return slot.done != 0; }, std::chrono::seconds(2)), "the starved waiter delivered its label without a reap escape");
+                {
+                    std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+                    device->ReapRecorded();
+                }
+            }
+            delivered = WaitUntil([&slot] { return slot.done != 0; }, std::chrono::seconds(20));
+        } catch (...) {
+            slot.parkedLabel = 0x63;
+            try {
+                AgcDriverWaitIdle_nid_postfix();
+            } catch (...) {
+            }
+            try {
+                AgcDriverShutdown_nid_postfix();
+            } catch (...) {
+            }
+            throw;
         }
-        const bool delivered = WaitUntil([&slot] { return slot.done != 0; }, std::chrono::seconds(20));
         slot.parkedLabel = 0x63;
         AgcDriverWaitIdle_nid_postfix();
         AgcDriverShutdown_nid_postfix();

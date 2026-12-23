@@ -1,6 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
-#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
@@ -43,26 +42,6 @@ std::chrono::milliseconds recoveryPause() {
     }();
     return pause;
 }
-
-bool ReleasesGpuLockDuringAllocation() {
-    static const bool enabled = std::getenv("APS5_ALLOC_RELEASES_GPU_LOCK") != nullptr;
-    return enabled;
-}
-
-struct ReleaseGpuForAllocation {
-    std::uint32_t depth = 0;
-    explicit ReleaseGpuForAllocation(bool enabled) {
-        if (!enabled) return;
-        auto& lock = GuestMemory::GpuMutex();
-        if (!lock.HeldByThisThread()) return;
-        depth = lock.DepthOnThisThread();
-        for (std::uint32_t i = 0; i < depth; ++i) lock.unlock();
-    }
-    ~ReleaseGpuForAllocation() {
-        auto& lock = GuestMemory::GpuMutex();
-        for (std::uint32_t i = 0; i < depth; ++i) lock.lock();
-    }
-};
 
 bool exactSizes() {
     static const bool exact = std::getenv("APS5_NO_BUFFER_CLASSES") != nullptr;
@@ -112,11 +91,7 @@ VkDeviceMemory BufferPool::AllocateMemory(const VkMemoryAllocateInfo& allocation
 VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& allocation, const char* operation, std::optional<std::uint32_t> hostType, std::uint32_t* allocatedType, bool newImage, const std::function<bool(std::uint32_t)>& reuse, std::uint32_t spillTypes) {
     if (allocatedType != nullptr) *allocatedType = allocation.memoryTypeIndex;
     VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkResult result;
-    {
-        const ReleaseGpuForAllocation releaseLock(ReleasesGpuLockDuringAllocation());
-        result = allocateMemory(device, &allocation, nullptr, &memory);
-    }
+    auto result = allocateMemory(device, &allocation, nullptr, &memory);
     const auto initialResult = result;
     unsigned attempts = 1;
     VkDeviceSize reclaimed = 0;
@@ -138,10 +113,7 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
         if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
         if (reclaimed != 0 || kept) {
             memory = VK_NULL_HANDLE;
-            {
-                const ReleaseGpuForAllocation releaseLock(ReleasesGpuLockDuringAllocation());
-                result = allocateMemory(device, &allocation, nullptr, &memory);
-            }
+            result = allocateMemory(device, &allocation, nullptr, &memory);
             ++attempts;
         }
     }
@@ -157,10 +129,7 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
         if (reuse && reuse(allocation.memoryTypeIndex)) return true;
         if (trimmed != 0) {
             memory = VK_NULL_HANDLE;
-            {
-                const ReleaseGpuForAllocation releaseLock(ReleasesGpuLockDuringAllocation());
-                result = allocateMemory(device, &allocation, nullptr, &memory);
-            }
+            result = allocateMemory(device, &allocation, nullptr, &memory);
             ++attempts;
         }
         return false;
@@ -173,10 +142,7 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
             reclaimed += trim(heap);
             otherHeapsKept = otherHeapsKept || heap.has_value();
             memory = VK_NULL_HANDLE;
-            {
-                const ReleaseGpuForAllocation releaseLock(ReleasesGpuLockDuringAllocation());
-                result = allocateMemory(device, &allocation, nullptr, &memory);
-            }
+            result = allocateMemory(device, &allocation, nullptr, &memory);
             ++attempts;
         }
         if (exhausted(result) && releaseHeldImageRanges()) {
@@ -186,10 +152,7 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
             reclaimed += trim(heap);
             otherHeapsKept = otherHeapsKept || heap.has_value();
             memory = VK_NULL_HANDLE;
-            {
-                const ReleaseGpuForAllocation releaseLock(ReleasesGpuLockDuringAllocation());
-                result = allocateMemory(device, &allocation, nullptr, &memory);
-            }
+            result = allocateMemory(device, &allocation, nullptr, &memory);
             ++attempts;
         }
         return false;
@@ -203,20 +166,14 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
         auto host = allocation;
         host.memoryTypeIndex = *hostType;
         memory = VK_NULL_HANDLE;
-        {
-            const ReleaseGpuForAllocation releaseLock(ReleasesGpuLockDuringAllocation());
-            result = allocateMemory(device, &host, nullptr, &memory);
-        }
+        result = allocateMemory(device, &host, nullptr, &memory);
         ++attempts;
         if (exhausted(result) && otherHeapsKept) {
             const auto trimmed = trimKept();
             if (reuse && reuse(*hostType)) return VK_NULL_HANDLE;
             if (trimmed != 0) {
                 memory = VK_NULL_HANDLE;
-                {
-                    const ReleaseGpuForAllocation releaseLock(ReleasesGpuLockDuringAllocation());
-                    result = allocateMemory(device, &host, nullptr, &memory);
-                }
+                result = allocateMemory(device, &host, nullptr, &memory);
                 ++attempts;
             }
         }
@@ -251,10 +208,7 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
             auto spill = allocation;
             spill.memoryTypeIndex = type;
             memory = VK_NULL_HANDLE;
-            {
-                const ReleaseGpuForAllocation releaseLock(ReleasesGpuLockDuringAllocation());
-                result = allocateMemory(device, &spill, nullptr, &memory);
-            }
+            result = allocateMemory(device, &spill, nullptr, &memory);
             ++attempts;
             if (result == VK_SUCCESS) {
                 if (allocatedType != nullptr) *allocatedType = type;

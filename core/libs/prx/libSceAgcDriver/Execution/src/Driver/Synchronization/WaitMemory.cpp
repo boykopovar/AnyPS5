@@ -151,6 +151,7 @@ private:
 }
 
 void PollSleep() {
+    Graphics::Recorder::NoteParkSleep();
 #ifdef _WIN32
     PreciseSleepWaitableTimerWithHandle(PreciseWaitThreadTimer(), 2000);
 #else
