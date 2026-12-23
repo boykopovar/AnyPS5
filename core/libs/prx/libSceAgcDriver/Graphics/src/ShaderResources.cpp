@@ -182,6 +182,7 @@ TextureKey MakeTextureKey(VkDevice device, std::span<const std::uint32_t> words,
     std::copy(words.begin(), words.end(), key.words.begin());
     key.words[5] &= ~((0xfffu << 8u) | (1u << 25u));
     key.words[6] &= ~0xffu;
+    ClearIgnoredTextureFields(key.words);
     return key;
 }
 
@@ -1113,7 +1114,9 @@ PendingLookup pendingLookupSource(const Context& context, const GuestTextureReso
     lookup.source = StorageTexture::FindPending(resource.baseAddress, guestBytes);
     if (layerRows) lookup.source.reset();
     auto& source = lookup.source;
-    lookup.blockCopy = source != nullptr && !depthCompare && !lookup.srgbExpand && Texture::CanBlockCopyFrom(*source, resource);
+    const auto sampledFormat = resource.dimension == TextureDimension::k3D ? SampledTextureFormat(context, resource.format) : VK_FORMAT_UNDEFINED;
+    const bool depthVolume = sampledFormat == VK_FORMAT_D24_UNORM_S8_UINT || sampledFormat == VK_FORMAT_D32_SFLOAT_S8_UINT || (resource.format == 141u && sampledFormat == VK_FORMAT_R32_SFLOAT);
+    lookup.blockCopy = source != nullptr && !depthCompare && !lookup.srgbExpand && !depthVolume && Texture::CanBlockCopyFrom(*source, resource);
     lookup.repackCopy = source != nullptr && !depthCompare && Texture::CanRepackCopyFrom(*source, resource);
     if (source != nullptr && !lookup.blockCopy && !lookup.repackCopy && (depthCompare ? !lookup.depthCopy || !Texture::CanDepthCopyFrom(*source, resource) : lookup.srgbExpand ? !Texture::CanSrgbExpandFrom(context, *source, resource) : !Texture::CanCopyFrom(*source, resource))) source.reset();
     if (source != nullptr && !StorageImageServesMetadata(*source, resource)) source.reset();
@@ -1332,7 +1335,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
             texture->RefreshDepthCopy();
             return texture;
         }
-        if (source != nullptr && blockCopy) {
+        if (source != nullptr && blockCopy && Texture::CanBlockCopyFrom(*source, resource)) {
             auto texture = std::make_shared<Texture>(context, source, resource, components, Texture::BlockCopyTag{});
             texture->RefreshDepthCopy();
             return texture;
@@ -1455,7 +1458,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         if (depthCompare) {
             entry.texture = createTexture(source, resource, components, Texture::DepthCopyTag{});
             entry.texture->RefreshDepthCopy();
-        } else if (blockCopy) {
+        } else if (blockCopy && Texture::CanBlockCopyFrom(*source, resource)) {
             entry.texture = createTexture(source, resource, components, Texture::BlockCopyTag{});
             entry.texture->RefreshDepthCopy();
         } else if (IsRepackedTextureFormat(resource.format)) {
@@ -1691,7 +1694,7 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
 // last uploaded from or written back as, its next use skips the upload and detile.
 struct StorageKey {
     VkDevice device;
-    std::array<std::uint32_t, 8> words;
+    std::array<std::uint32_t, 11> words;
     bool operator==(const StorageKey&) const = default;
 };
 
@@ -1857,14 +1860,15 @@ std::shared_ptr<StorageTexture> evictStorage(StorageTextureCache& cache, std::li
 
 // Storage images are shared by every descriptor of one surface (address, extent, layers, format, tile
 // mode): the image holds the whole mip chain, and render targets in the same memory attach to it.
-std::array<std::uint32_t, 8> SurfaceKey(const Context& context, const GuestTextureResource& resource) {
+std::array<std::uint32_t, 11> SurfaceKey(const Context& context, const GuestTextureResource& resource) {
     // Guest formats that store in the same Vulkan format share the image (views carry the difference).
-    return {static_cast<std::uint32_t>(resource.baseAddress | resource.pipeBankXor), static_cast<std::uint32_t>(resource.baseAddress >> 32u), resource.width, resource.height, (resource.depthOrLastArray << 16u) | (resource.mipCount & 0xffffu), (static_cast<std::uint32_t>(resource.tileMode) << 12u) | (static_cast<std::uint32_t>(StorageDimension(resource)) << 20u), resource.baseArray, static_cast<std::uint32_t>(StorageFormatForGuest(context, resource.format))};
+    const std::uint32_t gcnFlags = (resource.mipCount > 1u && resource.gcnPow2Pad ? 1u : 0u) | (resource.gcnLinearGeneral ? 2u : 0u);
+    return {static_cast<std::uint32_t>(resource.baseAddress | resource.pipeBankXor), static_cast<std::uint32_t>(resource.baseAddress >> 32u), resource.width, resource.height, (resource.depthOrLastArray << 16u) | (resource.mipCount & 0xffffu), (static_cast<std::uint32_t>(resource.tileMode) << 12u) | (static_cast<std::uint32_t>(StorageDimension(resource)) << 20u), resource.baseArray, static_cast<std::uint32_t>(StorageFormatForGuest(context, resource.format)), resource.linearPitch, resource.gcnPitch, gcnFlags};
 }
 
 struct ExtendedSurfaces {
     AgcDriver::Mutex mutex;
-    std::map<std::array<std::uint32_t, 8>, std::uint32_t> levels;
+    std::map<std::array<std::uint32_t, 11>, std::uint32_t> levels;
     std::atomic<bool> any{false};
 };
 
@@ -2734,6 +2738,7 @@ bool SameAsPreviousStorageElement(const ShaderRecompiler::DescriptorBinding& bin
 ShaderResources::ShaderResources(const Context& context, const ShaderRecompiler::RecompileResult& vertex, const ShaderRecompiler::RecompileResult& fragment, const ColorTarget& target, std::uint64_t indexAddress, std::size_t indexBytes) : ShaderResources(context, std::array<CompiledShader, 2>{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, static_cast<std::uint32_t>(vertex.pushConstants.size())}}}, target, 1, indexAddress, indexBytes) {}
 
 void ShaderResources::KeepStorageImageBytes(Recorder& recorder) const {
+    if (bda != nullptr) bda->KeepBytes(recorder);
     const auto keep = [&](const std::shared_ptr<StorageTexture>& image) {
         if (image != nullptr && !image->Cached()) recorder.KeepBytes(image.get(), static_cast<std::size_t>(image->BudgetBytes()));
     };
@@ -3026,7 +3031,6 @@ struct ReusedTableElement {
     bool live = false;
     bool substitute = false;
     std::uint32_t representative = NoRepresentative;
-    GuestTextureResource representativeResource{};
     bool partner = false;
 };
 
@@ -4173,7 +4177,7 @@ void VisitContentKey(const CompiledShader& shader, bool dataWords, bool movableB
             hash.bytes(binding.guestDescriptor.data(), binding.guestDescriptor.size() * sizeof(std::uint32_t));
             hash.bytes(binding.imageSamplers.data(), binding.imageSamplers.size() * sizeof(binding.imageSamplers[0]));
             hash.bytes(binding.imageShapes.data(), binding.imageShapes.size() * sizeof(binding.imageShapes[0]));
-            for (const auto* set : {&binding.imageWritten, &binding.imageUintStorage, &binding.samplerDepthCompare, &binding.imageDepthCompare, &binding.imageAtomic, &binding.samplerUnnormalized, &binding.samplerIntegerBorder, &binding.samplerCoordinatesIgnored, &binding.imageUnnormalized, &binding.imageUnnormalizedBaseLevel, &binding.bufferWritten}) hash.bits(*set);
+            for (const auto* set : {&binding.imageWritten, &binding.imageUintStorage, &binding.samplerDepthCompare, &binding.imageDepthCompare, &binding.imageAtomic, &binding.samplerUnnormalized, &binding.samplerScaledUnnormalized, &binding.samplerIntegerBorder, &binding.samplerCoordinatesIgnored, &binding.imageUnnormalized, &binding.imageUnnormalizedBaseLevel, &binding.imageUnnormalizedScaled, &binding.bufferWritten}) hash.bits(*set);
             const auto first = hash.a();
             const auto second = hash.b();
             for (const auto word : {0xc0de7ab1u, static_cast<std::uint32_t>(first), static_cast<std::uint32_t>(first >> 32u), static_cast<std::uint32_t>(second), static_cast<std::uint32_t>(second >> 32u)}) visit(word);
@@ -4202,10 +4206,12 @@ void VisitContentKey(const CompiledShader& shader, bool dataWords, bool movableB
         packBits(binding.imageDepthCompare);
         packBits(binding.imageAtomic);
         packBits(binding.samplerUnnormalized);
+        packBits(binding.samplerScaledUnnormalized);
         packBits(binding.samplerIntegerBorder);
         packBits(binding.samplerCoordinatesIgnored);
         packBits(binding.imageUnnormalized);
         packBits(binding.imageUnnormalizedBaseLevel);
+        packBits(binding.imageUnnormalizedScaled);
         // Read-only elements are bound without a write set: an object built for one written set
         // must not serve a build with another (the variant implies it, this makes it explicit).
         packBits(binding.bufferWritten);
@@ -4239,13 +4245,13 @@ void ShaderResources::AppendContentKey(const CompiledShader& shader, bool dataWo
             addWords(13);
             continue;
         }
-        addWords(22);
+        addWords(24);
         addWords(binding.imageSamplers.size() * 2u);
         addWords(binding.imageShapes.size());
         addWords(binding.bufferReadExtent.size());
         if (binding.role == ShaderRecompiler::DescriptorRole::ImageTableMap && binding.guestDescriptor.size() > CompactTableKeyWords) addWords(5);
         else if ((dataWords && !movableBuffers) || !DataRole(binding.role)) addWords(binding.guestDescriptor.size());
-        for (const auto* bits : {&binding.imageWritten, &binding.imageUintStorage, &binding.samplerDepthCompare, &binding.imageDepthCompare, &binding.imageAtomic, &binding.samplerUnnormalized, &binding.samplerIntegerBorder, &binding.samplerCoordinatesIgnored, &binding.imageUnnormalized, &binding.imageUnnormalizedBaseLevel, &binding.bufferWritten}) addWords(bits->size() / 32u + (bits->size() % 32u != 0 ? 1u : 0u));
+        for (const auto* bits : {&binding.imageWritten, &binding.imageUintStorage, &binding.samplerDepthCompare, &binding.imageDepthCompare, &binding.imageAtomic, &binding.samplerUnnormalized, &binding.samplerScaledUnnormalized, &binding.samplerIntegerBorder, &binding.samplerCoordinatesIgnored, &binding.imageUnnormalized, &binding.imageUnnormalizedBaseLevel, &binding.imageUnnormalizedScaled, &binding.bufferWritten}) addWords(bits->size() / 32u + (bits->size() % 32u != 0 ? 1u : 0u));
     }
     key.reserve(words);
     VisitContentKey(shader, dataWords, movableBuffers, [&](std::uint32_t word) { key.push_back(word); });
@@ -4281,7 +4287,7 @@ bool LabelShaderKey(std::span<const std::uint32_t> key, std::size_t at, std::siz
             labels[at + i] = static_cast<std::uint8_t>(component);
         }
         at += words;
-        for (int flags = 0; flags < 11; ++flags) {
+        for (int flags = 0; flags < 13; ++flags) {
             if (at >= end) return false;
             const auto count = 1 + (static_cast<std::size_t>(key[at]) + 31) / 32;
             if (!label(at, count, Component::Other)) return false;
@@ -6038,7 +6044,7 @@ bool chargeShaderKey(ChurnCounts& profile, const ResourceCache::Key& key, std::s
             return true;
         }
         at += descriptorWords;
-        for (int flags = 0; flags < 11; ++flags) {
+        for (int flags = 0; flags < 13; ++flags) {
             if (at >= end) {
                 ++profile.layout;
                 return true;
@@ -6774,7 +6780,7 @@ std::size_t ShaderResources::addGuestBuffer(const ShaderRecompiler::DescriptorBi
     Require(!written || !overlap(address, size, indexAddress, indexBytes), "writable shader buffer aliases the index buffer");
     written = written || allWritten;
     const std::uint64_t recordBytes = descriptor.Stride() != 0 ? descriptor.Stride() : extent;
-    const bool swept = (read || (context.discreteGpu && descriptor.Stride() != 0)) && dispatchThreads != 0 && recordBytes != 0 && dispatchThreads * recordBytes * 2u >= byteSize;
+    const bool swept = (read || (context.memoryPolicy.stridedWritesSwept && descriptor.Stride() != 0)) && dispatchThreads != 0 && recordBytes != 0 && dispatchThreads * recordBytes * 2u >= byteSize;
     if (written) guestMemory.AddWritable(address, size, atomic, swept);
     else {
         guestMemory.AddReadable(address, size);
@@ -7044,6 +7050,7 @@ void ShaderResources::addImageBinding(const ShaderRecompiler::DescriptorBinding&
         if (capacity > context.limits.maxPerStageDescriptorSamplers) throw std::runtime_error(DescriptorLimitError("shader sampler descriptors exceed per-stage limits", capacity, context.limits.maxPerStageDescriptorSamplers));
         Require(binding.samplerDepthCompare.size() == binding.count, "guest sampler binding is missing depth comparison metadata");
         Require(binding.samplerUnnormalized.empty() || binding.samplerUnnormalized.size() == binding.count, "guest sampler binding has unnormalized coordinate metadata of another size");
+        Require(binding.samplerScaledUnnormalized.empty() || binding.samplerScaledUnnormalized.size() == binding.count, "guest sampler binding has scaled unnormalized coordinate metadata of another size");
         for (std::uint32_t element = 0; element < binding.count; ++element) {
             auto guestWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * elementWords, elementWords);
             std::array<std::uint32_t, 4> normalizedWords{};
@@ -7055,17 +7062,18 @@ void ShaderResources::addImageBinding(const ShaderRecompiler::DescriptorBinding&
             const auto words = guestWords;
             const bool compareEnable = binding.samplerDepthCompare.at(element);
             const bool unnormalized = element < binding.samplerUnnormalized.size() && binding.samplerUnnormalized[element];
+            const bool scaled = element < binding.samplerScaledUnnormalized.size() && binding.samplerScaledUnnormalized[element];
             const bool integerBorder = element < binding.samplerIntegerBorder.size() && binding.samplerIntegerBorder[element];
             const auto tableColor = readBorderColor(words);
             const auto* color = tableColor.has_value() ? &*tableColor : nullptr;
             if (context.samplerCache != nullptr && !SamplerCacheDisabled()) {
-                samplers.push_back(context.samplerCache->Get(context, words, compareEnable, unnormalized, true, integerBorder, std::nullopt, color));
+                samplers.push_back(context.samplerCache->Get(context, words, compareEnable, unnormalized, true, integerBorder, std::nullopt, color, scaled));
             } else {
-                auto resource = DecodeSamplerResource(words, unnormalized, true, integerBorder, color);
+                auto resource = DecodeSamplerResource(words, unnormalized, true, integerBorder, color, scaled);
                 resource.compareEnable = compareEnable;
                 samplers.push_back(std::make_shared<Sampler>(context, resource));
             }
-            samplerSources.push_back({{words[0], words[1], words[2], words[3]}, compareEnable, unnormalized, integerBorder, false, false, std::nullopt, {}, std::nullopt, tableColor});
+            samplerSources.push_back({{words[0], words[1], words[2], words[3]}, compareEnable, unnormalized, integerBorder, scaled, false, false, std::nullopt, {}, std::nullopt, tableColor});
             item.imageAllocations.push_back(samplers.size() - 1);
         }
         Require(samplers.size() <= context.limits.maxDescriptorSetSamplers, "pipeline sampler descriptors exceed device limits");
@@ -7228,9 +7236,9 @@ void ShaderResources::applySamplerVariants() {
         const auto words = source.pinnedLod.has_value() ? PinnedLodSamplerWords(variantWords, *source.pinnedLod) : variantWords;
         const auto* color = source.tableColor.has_value() ? &*source.tableColor : nullptr;
         if (context.samplerCache != nullptr && !SamplerCacheDisabled()) {
-            samplers[index] = context.samplerCache->Get(context, words, source.compareEnable, source.unnormalized, true, source.integerBorder, source.borderMapping, color);
+            samplers[index] = context.samplerCache->Get(context, words, source.compareEnable, source.unnormalized, true, source.integerBorder, source.borderMapping, color, source.scaled);
         } else {
-            auto resource = DecodeSamplerResource(words, source.unnormalized, true, source.integerBorder, color);
+            auto resource = DecodeSamplerResource(words, source.unnormalized, true, source.integerBorder, color, source.scaled);
             resource.compareEnable = source.compareEnable;
             samplers[index] = std::make_shared<Sampler>(context, resource, source.borderMapping);
         }
@@ -7295,10 +7303,11 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
             if (element < binding.imageUnnormalized.size() && binding.imageUnnormalized[element]) {
                 const auto range = texture->SampledViewRange(firstLayer);
                 const bool exactAtBase = element < binding.imageUnnormalizedBaseLevel.size() && binding.imageUnnormalizedBaseLevel[element];
+                const bool scaled = resource.baseLevel == 0u && element < binding.imageUnnormalizedScaled.size() && binding.imageUnnormalizedScaled[element];
                 const bool singleLevel = range.levels == 1u && resource.baseLevel == 0u;
-                const bool supported = range.layers == 1u && EffectiveMinLod(resource) == 0.0f && (singleLevel || exactAtBase);
+                const bool supported = range.layers == 1u && EffectiveMinLod(resource) == 0.0f && (singleLevel || exactAtBase || scaled);
                 if (!supported || (range.type != VK_IMAGE_VIEW_TYPE_1D && range.type != VK_IMAGE_VIEW_TYPE_2D)) throw std::runtime_error("AGC graphics: guest texture sampled with unnormalized coordinates is not a single-layer 1D or 2D view without a minimum LOD clamp, and is neither a single-level view at mip 0 nor read only by image_sample_lz through an S# without minimum LOD or bias, which is not implemented (base level " + std::to_string(resource.baseLevel) + ", levels " + std::to_string(range.levels) + ", layers " + std::to_string(range.layers) + ", view type " + std::to_string(static_cast<int>(range.type)) + ")");
-                baseLevel = range.levels > 1u;
+                baseLevel = range.levels > 1u && !scaled;
             }
             RequireFilterMinmax(context, texture->ViewFormat(), binding.imageSamplers[element], shaderSamplers);
             RequireBorderSwizzle(resource.bcSwizzle, binding.imageSamplers[element], shaderSamplers);
@@ -7853,9 +7862,21 @@ void ShaderResources::resolveImageTables() {
             const auto& source = samplerSources.at(table.firstSampler + sampler);
             samplerKey.push_back(source.singleLevelImage);
             samplerKey.insert(samplerKey.end(), source.words.begin(), source.words.end());
-            samplerKey.push_back((source.compareEnable ? 1u : 0u) | (source.unnormalized ? 2u : 0u) | (source.integerBorder ? 4u : 0u) | (BorderMappingKey(source.borderMapping) << 4u));
+            samplerKey.push_back((source.compareEnable ? 1u : 0u) | (source.unnormalized ? 2u : 0u) | (source.integerBorder ? 4u : 0u) | (source.scaled ? 8u : 0u) | (BorderMappingKey(source.borderMapping) << 4u));
         }
+        std::vector<bool> representativeNeeded;
+        std::unordered_map<std::uint32_t, GuestTextureResource> representativeSources;
+        const auto markRepresentatives = [&] {
+            representativeNeeded.assign(table.representatives.size(), false);
+            for (const auto representative : table.representatives) {
+                if (representative != NoRepresentative) representativeNeeded[representative] = true;
+            }
+        };
+        const auto needsSource = [&](std::uint32_t element) {
+            return element < representativeNeeded.size() && representativeNeeded[element];
+        };
         const auto place = [&](std::uint32_t element, std::shared_ptr<Texture> texture, const GuestTextureResource& resource, std::uint64_t guestBytes, bool firstLayer) {
+            if (needsSource(element)) representativeSources.emplace(element, resource);
             textures.push_back(std::move(texture));
             textureFirstLayer.push_back(firstLayer);
             describedRanges.push_back({"texture", resource.baseAddress, guestBytes, resource.width, resource.height, resource.format, static_cast<int>(resource.tileMode), resource.dccAddress, true});
@@ -7874,7 +7895,7 @@ void ShaderResources::resolveImageTables() {
                     const auto sampler = static_cast<std::uint32_t>(std::countr_zero(mask));
                     if (sampler >= stageSamplers.size()) break;
                     const auto& source = samplerSources.at(table.firstSampler + sampler);
-                    const auto descriptor = DecodeSamplerResource(source.words, source.unnormalized, true, source.integerBorder, source.tableColor.has_value() ? &*source.tableColor : nullptr);
+                    const auto descriptor = DecodeSamplerResource(source.words, source.unnormalized, true, source.integerBorder, source.tableColor.has_value() ? &*source.tableColor : nullptr, source.scaled);
                     const bool border = descriptor.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
                     Require(!border || source.integerBorder == integerImage, "an image table entry's sampler border color numeric class disagrees with its sampled image class, which needs dynamic pairing and is not implemented");
                     const bool keepsAnisotropy = resource.samples == 1u && resource.baseLevel < resource.lastLevel && !source.singleLevelImage;
@@ -7893,6 +7914,21 @@ void ShaderResources::resolveImageTables() {
             }
             place(element, std::move(texture), resource, guestBytes, firstLayer);
             return {};
+        };
+        const auto bindSubstitute = [&](std::uint32_t element, std::uint32_t representative) {
+            const auto representativeWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(representative) * 8u, 8u);
+            const auto index = table.elementTextures[representative];
+            const auto source = representativeSources.find(representative);
+            const auto message = index == std::numeric_limits<std::size_t>::max() || source == representativeSources.end() ? std::string("the dynamic-resolution variant this entry borrows from was rejected") : refusal(element, representativeWords, textures[index], source->second);
+            if (!message.empty()) {
+                const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
+                table.map[faults + element] = rejectTableElement(table, words, message);
+                counters.variantRejected.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            table.elementTextures[element] = index;
+            item->imageAllocations[static_cast<std::size_t>(table.elementBase) + element] = index;
+            counters.variantSubstituted.fetch_add(1, std::memory_order_relaxed);
         };
         struct DecodedEntry {
             GuestTextureResource resource{};
@@ -8035,6 +8071,7 @@ void ShaderResources::resolveImageTables() {
         if (reused != nullptr && TableCurrent(*reused) && CachedTableTextures(*reused, cached)) {
             logTableLookups(*reused, cached);
             table.representatives = reused->representatives;
+            markRepresentatives();
             const bool replay = TableReplay() && reused->replayable && reused->imageSamplers == binding.imageSamplers && reused->samplers == samplerKey;
             if (!replay) reused->bound.assign(binding.count, {});
             flushTableKeys([&](std::uint32_t element) { return reused->elements[element].live; });
@@ -8063,6 +8100,7 @@ void ShaderResources::resolveImageTables() {
                     } else {
                         reused->bound[element] = resolveLive(element, words);
                     }
+                    unresolvedLiveTableEntry |= !reused->bound[element].empty();
                 } else if (entry.live) {
                     auto message = resolveLive(element, words);
                     unresolvedLiveTableEntry |= !message.empty();
@@ -8081,18 +8119,7 @@ void ShaderResources::resolveImageTables() {
             for (std::uint32_t element = 0; element < binding.count; ++element) {
                 const auto& entry = reused->elements[element];
                 if (!entry.substitute || static_cast<std::uint64_t>(table.elementBase) + element >= context.imageTableCapacity) continue;
-                const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
-                const auto representativeWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(entry.representative) * 8u, 8u);
-                const auto index = table.elementTextures[entry.representative];
-                const auto message = index == std::numeric_limits<std::size_t>::max() ? std::string("the dynamic-resolution variant this entry borrows from was rejected") : refusal(element, representativeWords, textures[index], entry.representativeResource);
-                if (!message.empty()) {
-                    table.map[faults + element] = rejectTableElement(table, words, message);
-                    counters.variantRejected.fetch_add(1, std::memory_order_relaxed);
-                    continue;
-                }
-                table.elementTextures[element] = index;
-                item->imageAllocations[static_cast<std::size_t>(table.elementBase) + element] = index;
-                counters.variantSubstituted.fetch_add(1, std::memory_order_relaxed);
+                bindSubstitute(element, entry.representative);
             }
             if (!replay) {
                 reused->imageSamplers = binding.imageSamplers;
@@ -8110,12 +8137,8 @@ void ShaderResources::resolveImageTables() {
         std::vector<std::uint32_t> partners;
         const bool mixedExtents = resolveTableLayout(context.device, binding, table.elementBase, context.imageTableCapacity, table.representatives, partners);
         const auto& representatives = table.representatives;
-        std::vector<bool> representativeNeeded(representatives.size(), false);
-        for (const auto representative : representatives) {
-            if (representative != NoRepresentative) representativeNeeded[representative] = true;
-        }
+        markRepresentatives();
         flushTableKeys([&](std::uint32_t element) { return representatives.empty() || representatives[element] == NoRepresentative; });
-        std::unordered_map<std::uint32_t, GuestTextureResource> representativeSources;
         std::vector<std::uint32_t> substitutes;
         std::vector<std::uint32_t> order;
         if (!partners.empty()) {
@@ -8137,6 +8160,13 @@ void ShaderResources::resolveImageTables() {
             candidate.partner = true;
             candidate.representative = partners[element];
             return candidate;
+        };
+        const auto recordRejected = [&](std::uint32_t element, const std::string& message) {
+            unresolvedLiveTableEntry |= isCandidate(element) || needsSource(element);
+            if (!reusable) return;
+            if (isCandidate(element)) record(element) = candidateEntry(element);
+            else if (needsSource(element)) record(element).live = true;
+            else record(element) = ReusedTableElement{{}, {}, {}, 0, false, true, message};
         };
         for (std::uint32_t position = 0; position < binding.count; ++position) {
             const auto element = order.empty() ? position : order[position];
@@ -8170,6 +8200,7 @@ void ShaderResources::resolveImageTables() {
                         record(element) = std::move(shared);
                     }
                     fresh.bound[element] = bind(element, words, textures[index], partnerResource, DescribeSurface(partnerResource).guestBytes, false);
+                    unresolvedLiveTableEntry |= !fresh.bound[element].empty();
                     if (fresh.bound[element].empty()) {
                         arrayViewTextures.insert(textures.size() - 1u);
                         counters.arrayViewsShared.fetch_add(1, std::memory_order_relaxed);
@@ -8185,7 +8216,7 @@ void ShaderResources::resolveImageTables() {
             }
             if (!decoded.rejected.empty()) {
                 table.map[faults + element] = rejectTableElement(table, words, decoded.rejected);
-                if (reusable) record(element) = isCandidate(element) ? candidateEntry(element) : ReusedTableElement{{}, {}, {}, 0, false, true, decoded.rejected};
+                recordRejected(element, decoded.rejected);
                 continue;
             }
             const auto& resource = decoded.resource;
@@ -8242,7 +8273,7 @@ void ShaderResources::resolveImageTables() {
                 texture = lookupSampled(element, sampled);
             } catch (const std::runtime_error& error) {
                 table.map[faults + element] = rejectTableElement(table, words, error.what());
-                if (reusable) record(element) = isCandidate(element) ? candidateEntry(element) : ReusedTableElement{{}, {}, {}, 0, false, true, error.what()};
+                recordRejected(element, error.what());
                 continue;
             }
             bool liveEntry = false;
@@ -8264,28 +8295,11 @@ void ShaderResources::resolveImageTables() {
                     liveEntry = true;
                 }
             }
-            if (!representativeNeeded.empty() && representativeNeeded[element]) representativeSources.emplace(element, sampled.resource);
             fresh.bound[element] = bind(element, sampled.words, std::move(texture), sampled.resource, sampled.guestBytes, firstLayer);
-            unresolvedLiveTableEntry |= liveEntry && !fresh.bound[element].empty();
+            unresolvedLiveTableEntry |= !fresh.bound[element].empty() && (liveEntry || isCandidate(element) || needsSource(element));
         }
         for (const auto element : substitutes) {
-            const auto representative = representatives[element];
-            const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(representative) * 8u, 8u);
-            const auto index = table.elementTextures[representative];
-            const auto source = representativeSources.find(representative);
-            const auto message = index == std::numeric_limits<std::size_t>::max() || source == representativeSources.end() ? std::string("the dynamic-resolution variant this entry borrows from was rejected") : refusal(element, words, textures[index], source->second);
-            if (reusable) {
-                if (fresh.elements[representative].rejected || source == representativeSources.end()) reusable = false;
-                else fresh.elements[element].representativeResource = source->second;
-            }
-            if (!message.empty()) {
-                table.map[faults + element] = rejectTableElement(table, words, message);
-                counters.variantRejected.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
-            table.elementTextures[element] = index;
-            item->imageAllocations[static_cast<std::size_t>(table.elementBase) + element] = index;
-            counters.variantSubstituted.fetch_add(1, std::memory_order_relaxed);
+            bindSubstitute(element, representatives[element]);
         }
         counters.tablesResolved.fetch_add(1, std::memory_order_relaxed);
         const bool anyKept = std::any_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) { return !element.live && !element.partner; });
@@ -8353,7 +8367,7 @@ TableVramMiss StorageViewMiss(const TableVramImage& view, const TableVramImage& 
     if (other.residentLevels) return TableVramMiss::MinLod;
     if (IsBlockCompressed(sampled.format) || IsBlockCompressed(from.format) || IsRepackedTextureFormat(sampled.format) || BytesPerElement(sampled.format) != BytesPerElement(from.format) || BlockWidth(sampled.format) != BlockWidth(from.format)) return TableVramMiss::Format;
     if (sampled.width != from.width || sampled.height != from.height) return TableVramMiss::Extent;
-    if (sampled.linearPitch != from.linearPitch) return TableVramMiss::Pitch;
+    if (!SameSurfaceLayout(sampled, from)) return TableVramMiss::Pitch;
     if (sampled.tileMode != from.tileMode || sampled.pipeBankXor != from.pipeBankXor) return TableVramMiss::Tile;
     if (!ArrayLayersServeView(from, sampled)) return TableVramMiss::Layers;
     if (sampled.mipCount > from.mipCount) return TableVramMiss::Levels;
@@ -9115,6 +9129,7 @@ std::shared_ptr<ShaderResources::DrawUse> ShaderResources::BeginDrawUse(Recorder
         return use;
     }
     use->record = std::make_shared<BdaResources>(context, faultReportOnly);
+    use->record->KeepBytes(recorder);
     use->record->NoteUse(recorder.Device() == context.device ? recorder.OpenSerial() : std::numeric_limits<std::uint64_t>::max());
     if (separateBindings) {
         use->bindings = std::make_shared<DrawBindings>();
@@ -9242,7 +9257,10 @@ void ShaderResources::RequireStorageDccKeysWritable() const {
 }
 
 void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* drawBindings, const CompiledShader* compute) {
-    if (bda != nullptr && recorder.Device() == context.device) bda->NoteUse(recorder.OpenSerial());
+    if (bda != nullptr && recorder.Device() == context.device) {
+        bda->KeepBytes(recorder);
+        bda->NoteUse(recorder.OpenSerial());
+    }
     // The ranges this use reads in place through their host imports (read-only and written elements
     // alike, and an address-based build's whole leased heaps), before the writes: a CPU store into
     // one of them (the copy HLE) must not land before the recorded work read it.
@@ -9324,10 +9342,10 @@ void ShaderResources::WriteBackBuffers() {
         } catch (const BdaUnalignedAccess&) {
             unaligned = std::current_exception();
         } catch (...) {
-            guestMemory.NoteAddressStores(bda->TakeWrittenPages(), bda->TakeCoarseWrittenPages(), bda->TakeWrittenPagesGeneration(), bda->TakeWrittenPagesComplete());
+            guestMemory.NoteAddressStores(bda->TakeWrittenPages(), bda->TakeWrittenPagesGeneration(), bda->TakeWrittenPagesComplete());
             throw;
         }
-        guestMemory.NoteAddressStores(bda->TakeWrittenPages(), bda->TakeCoarseWrittenPages(), bda->TakeWrittenPagesGeneration(), bda->TakeWrittenPagesComplete());
+        guestMemory.NoteAddressStores(bda->TakeWrittenPages(), bda->TakeWrittenPagesGeneration(), bda->TakeWrittenPagesComplete());
         guestMemory.NoteStorePages(bda->TakeStorePages());
     }
     if (!SkipWriteBack()) guestMemory.WriteBack();
@@ -9342,6 +9360,7 @@ bool ShaderResources::RebaseSpace() {
     auto* recorder = Recorder::Active();
     if (!spaceReuse || bda == nullptr || recorder == nullptr || (_set == VK_NULL_HANDLE && fragment.set == VK_NULL_HANDLE) || tableDescriptors.empty()) return false;
     try {
+        Require(bdaReadOnly, "a BDA space rebase needs a shader that does not store through addresses");
         if (!guestMemory.RebaseSpace()) return false;
         spaceRebased = true;
         bda->Retable(context, guestMemory, *recorder);
