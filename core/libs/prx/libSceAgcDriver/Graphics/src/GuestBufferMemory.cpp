@@ -1552,9 +1552,14 @@ const char* prepareSettleBatch(const Context& context, ImportSettle& settle, Set
     return nullptr;
 }
 
+void forgetFailedSettle(HostImports& state, std::uint64_t base) {
+    state.pendingSettles.erase(base);
+    if (const auto import = state.imports.find(base); import != state.imports.end() && import->second.unwatched) import->second.settleOnDemand = true;
+}
+
 void dropWantedSettles(HostImports& state) {
     for (const auto base : state.settleWanted) {
-        if (const auto settle = state.pendingSettles.find(base); settle != state.pendingSettles.end() && settle->second.phase == SettlePhase::Wanted) state.pendingSettles.erase(settle);
+        if (const auto settle = state.pendingSettles.find(base); settle != state.pendingSettles.end() && settle->second.phase == SettlePhase::Wanted) forgetFailedSettle(state, base);
     }
     state.settleWanted.clear();
 }
@@ -1572,7 +1577,7 @@ void submitSettleBatch(const Context& context, HostImports& state) {
     const auto fail = [&](const char* step) {
         for (const auto alias : batch.aliases) destroyBuffer(context.device, alias, nullptr);
         batch.aliases.clear();
-        for (const auto base : batch.bases) state.pendingSettles.erase(base);
+        for (const auto base : batch.bases) forgetFailedSettle(state, base);
         batch.bases.clear();
         dropWantedSettles(state);
         std::fprintf(stderr, "[gpu] settling host imports under %llu KiB without waiting failed at %s (%d); they stay compared\n", static_cast<unsigned long long>(PrivateSettleFloorBytes() >> 10u), step, static_cast<int>(result));
@@ -1626,7 +1631,7 @@ void reapSettleBatches(const Context& context, HostImports& state) {
             const auto settle = state.pendingSettles.find(base);
             if (settle == state.pendingSettles.end() || settle->second.phase != SettlePhase::Submitted || settle->second.batch != index || settle->second.device != context.device) continue;
             if (result != VK_SUCCESS) {
-                state.pendingSettles.erase(settle);
+                forgetFailedSettle(state, base);
                 continue;
             }
             settle->second.phase = SettlePhase::Settled;
@@ -1700,8 +1705,8 @@ void settleUnwatchedImports(const Context& context, HostImports& state) {
     submitSettleBatch(context, state);
 }
 
-void settleImportsNow(const Context& context, HostImports& state, std::uint64_t begin, std::uint64_t end) {
-    if (context.settleQueue == VK_NULL_HANDLE || context.settleQueueMutex == nullptr || !GuestMemory::GpuMutex().HeldByThisThread()) return;
+bool settleImportsNow(const Context& context, HostImports& state, std::uint64_t begin, std::uint64_t end) {
+    if (context.settleQueue == VK_NULL_HANDLE || context.settleQueueMutex == nullptr || !GuestMemory::GpuMutex().HeldByThisThread()) return true;
     std::vector<std::uint64_t> needed;
     auto it = state.imports.lower_bound(begin);
     if (it != state.imports.begin()) --it;
@@ -1720,7 +1725,7 @@ void settleImportsNow(const Context& context, HostImports& state, std::uint64_t 
         }
         needed.push_back(it->first);
     }
-    if (needed.empty()) return;
+    if (needed.empty()) return true;
     auto& deviceSettle = settleFor(context, state);
     const auto wanted = [&] {
         return std::any_of(needed.begin(), needed.end(), [&](std::uint64_t base) {
@@ -1741,6 +1746,10 @@ void settleImportsNow(const Context& context, HostImports& state, std::uint64_t 
     }
     reapSettleBatches(context, state);
     rewatchSettledImports(state);
+    return std::none_of(needed.begin(), needed.end(), [&](std::uint64_t base) {
+        const auto import = state.imports.find(base);
+        return import != state.imports.end() && import->second.settleOnDemand;
+    });
 }
 #endif
 
@@ -2869,6 +2878,9 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     }
     if (alignment == 0 || base % alignment != 0 || bytes % alignment != 0) return nullptr;
     if (const auto limit = importMaxBytes.load(std::memory_order_relaxed); limit != 0 && bytes > limit) return nullptr;
+#ifdef __APPLE__
+    if (GuestWriteWatch::GuestWriteWatchResolveReadTrapsLater_nid_postfix(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(bytes))) return nullptr;
+#endif
 #ifdef _WIN32
     if (aliasOverlapsDirectImport(state, base, bytes)) {
         const auto pages = importPages(base, bytes);
@@ -6009,22 +6021,23 @@ bool WatchedAfterSettle(const Context& context, std::uint64_t address, std::size
     return GuestMemory::Watched(address, bytes);
 }
 
-void SettleOwnImports(const Context& context, std::uint64_t address, std::size_t bytes) {
+bool SettleOwnImports(const Context& context, std::uint64_t address, std::size_t bytes) {
 #ifdef _WIN32
-    if (context.hostImportAlignment == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address || !GuestMemory::GpuMutex().HeldByThisThread()) return;
+    if (context.hostImportAlignment == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address || !GuestMemory::GpuMutex().HeldByThisThread()) return true;
     ensurePinWaiter();
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
-    if (state.device != context.device) return;
+    if (state.device != context.device) return true;
     if (importsStale(context, state)) {
         const auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
         refreshImports(context, state, lease);
     }
-    settleImportsNow(context, state, address, address + bytes);
+    return settleImportsNow(context, state, address, address + bytes);
 #else
     static_cast<void>(context);
     static_cast<void>(address);
     static_cast<void>(bytes);
+    return true;
 #endif
 }
 
