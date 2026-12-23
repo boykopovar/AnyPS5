@@ -682,7 +682,7 @@ int Register(const KernelEqueueRef& queue, int kqueueDescriptor, KernelEvent& ch
             error = AddDescriptorKnote(queue, change, flags);
         }
         if (error == 0 && (change.flags & EV_DISABLE) != 0) {
-            queue->EditEvent(change.ident, change.filter, [](KernelEqueueEvent& event) { event.enabled = false; });
+            queue->EditEvent(change.ident, change.filter, [](KernelEqueueEvent& event) { event.enabled = event.enabled && event.filter.repoll; });
         }
         return error;
     }

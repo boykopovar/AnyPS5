@@ -548,6 +548,7 @@ int KernelEqueuePrivate::AddEvent(const KernelEqueueEvent& event) {
         it->intervalNs = event.intervalNs;
         it->lowWater = event.lowWater;
         it->lowWaterAlwaysMet = event.lowWaterAlwaysMet;
+        it->enabled = it->enabled && event.enabled;
         it->event.udata = event.event.udata;
         for (auto& pending : it->pendingEvents) {
             pending.udata = event.event.udata;

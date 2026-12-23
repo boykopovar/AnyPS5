@@ -375,6 +375,35 @@ static void RegularFiles() {
     Require(Poll(kq, events, 4) == 1 && events[0].filter == EvfiltWrite);
     RequireFailure(Apply(kq, Change(ident, EvfiltWrite, EvDelete)), GuestEnoent);
 
+    constexpr int Rounds = 4000;
+    std::atomic<int> started = 0;
+    std::atomic<int> finished = 0;
+    std::thread other([kq, ident, &started, &finished] {
+        for (int round = 1; round <= Rounds; ++round) {
+            while (started < round) std::this_thread::yield();
+            if (round % 2 == 0) {
+                Apply(kq, Change(ident, EvfiltWrite, EvAdd));
+            } else {
+                while (Apply(kq, Change(ident, EvfiltWrite, EvEnable)) != 0) {}
+            }
+            finished = round;
+        }
+    });
+    int lostEnables = 0;
+    int lostDisables = 0;
+    for (int round = 1; round <= Rounds; ++round) {
+        started = round;
+        Apply(kq, Change(ident, EvfiltWrite, EvAdd | EvDisable));
+        while (finished < round) std::this_thread::yield();
+        const int ready = Poll(kq, events, 4);
+        if (round % 2 == 0 && ready != 0) ++lostDisables;
+        if (round % 2 != 0 && ready != 1) ++lostEnables;
+        Apply(kq, Change(ident, EvfiltWrite, EvDelete));
+    }
+    other.join();
+    if (lostEnables != 0 || lostDisables != 0) std::fprintf(stderr, "lost %d enables and %d disables\n", lostEnables, lostDisables);
+    Require(lostEnables == 0 && lostDisables == 0);
+
     KernelEqueue eq = 0;
     Require(sceKernelCreateEqueue(&eq, "re-added file") == SceOk);
     const int shared = static_cast<int>(eq);
