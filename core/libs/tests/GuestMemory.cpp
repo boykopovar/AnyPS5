@@ -734,6 +734,165 @@ static void CheckVirtualQueryFindsNeighbours() {
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(high), page) == 0);
 }
 
+static void RequireRange(const unsigned char* base, std::size_t page, std::size_t first, std::size_t last, int protection, std::source_location location = std::source_location::current()) {
+    constexpr std::size_t pageBytes = 0x4000;
+    const auto start = reinterpret_cast<std::uintptr_t>(base) + first * pageBytes;
+    const auto end = reinterpret_cast<std::uintptr_t>(base) + last * pageBytes;
+    auto* address = const_cast<unsigned char*>(base) + page * pageBytes;
+    VirtualQueryInfo info{};
+    Require(sceKernelVirtualQuery(address, 0, &info, sizeof(info)) == 0, location);
+    Require(info.start == start && info.end == end && info.protection == protection, location);
+    void* rangeStart = nullptr;
+    void* rangeEnd = nullptr;
+    int rangeProtection = -1;
+    Require(sceKernelQueryMemoryProtection(address, &rangeStart, &rangeEnd, &rangeProtection) == 0, location);
+    Require(reinterpret_cast<std::uintptr_t>(rangeStart) == start && reinterpret_cast<std::uintptr_t>(rangeEnd) == end && rangeProtection == protection, location);
+}
+
+static void MapFixedPages(unsigned char* base, std::size_t first, std::size_t count, int protection, std::int64_t phys, std::source_location location = std::source_location::current()) {
+    constexpr std::size_t page = 0x4000;
+    void* const target = base + first * page;
+    void* mapped = target;
+    if (phys < 0) Require(sceKernelMapFlexibleMemory(&mapped, count * page, protection, 0x10) == 0, location);
+    else Require(sceKernelMapDirectMemory(&mapped, count * page, protection, 0x10, phys, 0) == 0, location);
+    Require(mapped == target, location);
+}
+
+static void CheckVirtualQueryReportsOneRangePerMap() {
+    constexpr std::size_t page = 0x4000;
+    constexpr std::size_t pages = 8;
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * pages, 0, 0, &phys) == 0);
+    void* reserved = nullptr;
+    Require(sceKernelReserveVirtualRange(&reserved, page * pages, 0, 0) == 0);
+    auto* const base = static_cast<unsigned char*>(reserved);
+    for (const auto wholePhys : {std::int64_t{-1}, phys}) {
+        MapFixedPages(base, 0, 1, 3, -1);
+        MapFixedPages(base, 1, 2, 1, -1);
+        MapFixedPages(base, 3, 2, 3, phys);
+        MapFixedPages(base, 0, pages, 3, wholePhys);
+        for (std::size_t index = 0; index < pages; ++index) RequireRange(base, index, 0, pages, 3);
+
+        Require(sceKernelMprotect(base + page * 2, page * 3, 1) == 0);
+        RequireRange(base, 0, 0, 2, 3);
+        RequireRange(base, 3, 2, 5, 1);
+        RequireRange(base, 7, 5, pages, 3);
+        Require(sceKernelMprotect(base + page * 3, page, 0x13) == 0);
+        RequireRange(base, 2, 2, 3, 1);
+        RequireRange(base, 3, 3, 4, 0x13);
+        RequireRange(base, 4, 4, 5, 1);
+        Require(sceKernelMprotect(base + page * 3, page, 1) == 0);
+        RequireRange(base, 3, 2, 5, 1);
+        Require(sceKernelMprotect(base + page * 2, page * 3, 3) == 0);
+        for (std::size_t index = 0; index < pages; ++index) RequireRange(base, index, 0, pages, 3);
+
+        MapFixedPages(base, 3, 2, 3, wholePhys < 0 ? phys : -1);
+        for (const int protection : {3, 1}) {
+            Require(sceKernelMprotect(base, page * pages, protection) == 0);
+            RequireRange(base, 0, 0, 3, protection);
+            RequireRange(base, 4, 3, 5, protection);
+            RequireRange(base, 5, 5, pages, protection);
+        }
+    }
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * pages) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page * pages) == 0);
+
+    constexpr std::size_t unrounded = page + 0x1001;
+    auto* const rounded = static_cast<unsigned char*>(mmap_nid_postfix(nullptr, unrounded, 3, 0x1002, -1, 0));
+    Require(rounded != reinterpret_cast<void*>(static_cast<std::uintptr_t>(-1)));
+    RequireRange(rounded, 0, 0, 2, 3);
+    RequireRange(rounded, 1, 0, 2, 3);
+    Require(sceKernelMprotect(rounded + page + 0x10, 0x20, 1) == 0);
+    RequireRange(rounded, 0, 0, 1, 3);
+    RequireRange(rounded, 1, 1, 2, 1);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(rounded), page * 2) == 0);
+}
+
+static void CheckVirtualQueryKeepsSeparateMapsApart() {
+    constexpr std::size_t page = 0x4000;
+    constexpr std::size_t pages = 8;
+    void* reserved = nullptr;
+    Require(sceKernelReserveVirtualRange(&reserved, page * pages, 0, 0) == 0);
+    auto* const base = static_cast<unsigned char*>(reserved);
+    MapFixedPages(base, 0, 4, 3, -1);
+    MapFixedPages(base, 4, 4, 3, -1);
+    RequireRange(base, 3, 0, 4, 3);
+    RequireRange(base, 4, 4, pages, 3);
+    Require(sceKernelMprotect(base + page * 3, page * 2, 1) == 0);
+    RequireRange(base, 3, 3, 4, 1);
+    RequireRange(base, 4, 4, 5, 1);
+    Require(sceKernelMprotect(base, page * pages, 3) == 0);
+    RequireRange(base, 3, 0, 4, 3);
+    RequireRange(base, 4, 4, pages, 3);
+
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base + page), page * 2) == 0);
+    VirtualQueryInfo info{};
+    Require(sceKernelVirtualQuery(base + page, 0, &info, sizeof(info)) == SCE_KERNEL_ERROR_EACCES);
+    RequireRange(base, 0, 0, 1, 3);
+    RequireRange(base, 3, 3, 4, 3);
+    MapFixedPages(base, 1, 2, 3, -1);
+    RequireRange(base, 0, 0, 1, 3);
+    RequireRange(base, 2, 1, 3, 3);
+    RequireRange(base, 3, 3, 4, 3);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * pages) == 0);
+}
+
+static void CheckVirtualQueryReadsOneState() {
+    constexpr std::size_t page = 0x4000;
+    constexpr std::size_t pages = 8;
+    constexpr int changes = 4000;
+    void* mapped = nullptr;
+    Require(sceKernelMapFlexibleMemory(&mapped, page * pages, 3, 0) == 0);
+    auto* const base = static_cast<unsigned char*>(mapped);
+    std::atomic<bool> done{false};
+    std::thread protector([&] {
+        for (int change = 0; change < changes; ++change) Require(sceKernelMprotect(base + page * 2, page * 3, change % 2 == 0 ? 1 : 3) == 0);
+        done.store(true);
+    });
+    const auto start = reinterpret_cast<std::uintptr_t>(base);
+    while (!done.load()) {
+        VirtualQueryInfo info{};
+        Require(sceKernelVirtualQuery(base + page * 3, 0, &info, sizeof(info)) == 0);
+        const bool whole = info.start == start && info.end == start + page * pages;
+        const bool middle = info.start == start + page * 2 && info.end == start + page * 5;
+        Require(info.protection == 3 ? whole : info.protection == 1 && middle);
+    }
+    protector.join();
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * pages) == 0);
+}
+
+static void CheckVirtualQueryOfADirectMapAcrossAllocations() {
+    constexpr std::size_t page = 0x4000;
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 4, 0, 0, &phys) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page * 4) == 0);
+    const auto limit = phys + static_cast<std::int64_t>(page * 4);
+    std::int64_t low = 0;
+    std::int64_t high = 0;
+    Require(sceKernelAllocateDirectMemory(phys, limit, page * 2, 0, 0, &low) == 0 && low == phys);
+    Require(sceKernelAllocateDirectMemory(phys, limit, page * 2, 0, 0, &high) == 0 && high == phys + static_cast<std::int64_t>(page * 2));
+    void* mapped = nullptr;
+    Require(sceKernelMapDirectMemory(&mapped, page * 4, 3, 0, phys, 0) == 0);
+    auto* const base = static_cast<unsigned char*>(mapped);
+    const auto requireDirect = [&](std::size_t index, std::size_t first, std::size_t last, int type, std::source_location location = std::source_location::current()) {
+        VirtualQueryInfo info{};
+        Require(sceKernelVirtualQuery(base + index * page, 0, &info, sizeof(info)) == 0, location);
+        Require(info.start == reinterpret_cast<std::uintptr_t>(base) + first * page && info.end == reinterpret_cast<std::uintptr_t>(base) + last * page, location);
+        Require(info.is_direct == 1 && info.memory_type == type && info.offset == static_cast<std::uint64_t>(phys) + first * page, location);
+    };
+    for (std::size_t index = 0; index < 4; ++index) requireDirect(index, 0, 4, 0);
+    Require(sceKernelMtypeprotect(base + page, page * 2, 3, 3) == 0);
+    requireDirect(0, 0, 1, 0);
+    requireDirect(1, 1, 3, 3);
+    requireDirect(2, 1, 3, 3);
+    requireDirect(3, 3, 4, 0);
+    Require(sceKernelMtypeprotect(base + page, page * 2, 0, 3) == 0);
+    for (std::size_t index = 0; index < 4; ++index) requireDirect(index, 0, 4, 0);
+    Require(sceKernelReleaseDirectMemory(high, page * 2) == 0);
+    requireDirect(1, 0, 2, 0);
+    Require(sceKernelReleaseDirectMemory(low, page * 2) == 0);
+}
+
 static void CheckVirtualQueryFindsNextReservation() {
     constexpr std::size_t page = 0x4000;
     void* free = nullptr;
@@ -2932,6 +3091,11 @@ static void CheckSharedDirectMemoryLifecycle() {
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(left + page * 2), page) == 0);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(middle), page) == 0);
     Require(sceKernelMprotect(second, page * 3, 3) == 0);
+    Require(sceKernelMprotect(right + page, page, 1) == 0);
+    Require(sceKernelVirtualQuery(right + page, 0, &info, sizeof(info)) == 0);
+    Require(info.start == reinterpret_cast<std::uintptr_t>(right + page) && info.end == reinterpret_cast<std::uintptr_t>(right + page * 2));
+    Require(info.offset == static_cast<std::uint64_t>(phys) + page);
+    Require(sceKernelMprotect(right + page, page, 3) == 0);
     right[page * 2] = 111;
     void* reserved = nullptr;
     Require(sceKernelReserveVirtualRange(&reserved, page * 3, 0, 0) == 0);
@@ -5411,7 +5575,8 @@ static double MapAcrossBackingsSeconds(std::int64_t phys, std::size_t backings) 
         std::uintptr_t end = 0;
         std::uint64_t offset = 0;
         int type = 0;
-        Require(QueryDirectMapping(last, &start, &end, &offset, &type) && start == last && end == last + page);
+        Require(QueryNextDirectMapping(last, last + page, &start, &end, &offset) && start == last && end == last + page);
+        Require(QueryDirectMapping(last, &start, &end, &offset, &type) && start == reinterpret_cast<std::uintptr_t>(mapped) && end == last + page);
         Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), page * backings) == 0);
     }
     return best;
@@ -6519,6 +6684,10 @@ int main(int argc, char** argv) {
     CheckPosixMappingFlags();
     CheckInternalMemoryAvailableSize();
     CheckVirtualQueryPartialMunmap();
+    CheckVirtualQueryReportsOneRangePerMap();
+    CheckVirtualQueryKeepsSeparateMapsApart();
+    CheckVirtualQueryReadsOneState();
+    CheckVirtualQueryOfADirectMapAcrossAllocations();
     CheckMunmapOverUnmappedPages();
     CheckPageTableStats();
     CheckVirtualQueryWireLayout();

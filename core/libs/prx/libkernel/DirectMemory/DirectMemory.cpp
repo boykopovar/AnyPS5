@@ -639,6 +639,7 @@ struct PhysicalSpan {
 struct ProtectedRange {
     std::uintptr_t end;
     int prot;
+    std::uint64_t map = 0;
 };
 
 struct ReservationRange {
@@ -662,6 +663,7 @@ struct DirectMemoryState {
 #endif
     std::mutex protectionLock;
     std::map<std::uintptr_t, ProtectedRange> protections;
+    std::uint64_t lastMap = 0;
     std::mutex reservationLock;
     std::map<std::uintptr_t, ReservationRange> reservations;
 };
@@ -1406,15 +1408,32 @@ void* MapPlaced(void* addr, size_t len, int prot, int flags, size_t alignment) {
     return aligned;
 }
 
+void SplitProtection(std::map<std::uintptr_t, ProtectedRange>& protections, std::uintptr_t at) {
+    const auto next = protections.lower_bound(at);
+    if (next == protections.begin() || std::prev(next)->second.end <= at) return;
+    const auto range = std::prev(next);
+    protections.emplace_hint(next, at, range->second);
+    range->second.end = at;
+}
+
 void EraseProtections(std::uintptr_t start, std::uintptr_t end, std::map<std::uintptr_t, ProtectedRange>& protections = g_protections) {
-    auto it = protections.lower_bound(start);
-    if (it != protections.begin() && std::prev(it)->second.end > start) --it;
-    while (it != protections.end() && it->first < end) {
-        const auto rangeStart = it->first;
-        const auto range = it->second;
-        it = protections.erase(it);
-        if (rangeStart < start) protections.emplace(rangeStart, ProtectedRange{start, range.prot});
-        if (range.end > end) it = protections.emplace(end, ProtectedRange{range.end, range.prot}).first;
+    SplitProtection(protections, start);
+    SplitProtection(protections, end);
+    protections.erase(protections.lower_bound(start), protections.lower_bound(end));
+}
+
+void JoinProtections(std::uintptr_t start, std::uintptr_t end) {
+    auto range = g_protections.lower_bound(start);
+    if (range != g_protections.begin()) --range;
+    while (range != g_protections.end()) {
+        const auto next = std::next(range);
+        if (next == g_protections.end() || next->first > end) return;
+        if (range->second.end == next->first && range->second.map == next->second.map && range->second.prot == next->second.prot) {
+            range->second.end = next->second.end;
+            g_protections.erase(next);
+        } else {
+            range = next;
+        }
     }
 }
 
@@ -1484,11 +1503,32 @@ int ReportedProtection(int prot) {
     return prot;
 }
 
-void RecordProtection(const void* addr, size_t len, int prot) {
+void ForgetMap(const void* addr, size_t len) {
     const auto start = reinterpret_cast<std::uintptr_t>(addr);
     std::lock_guard lock(g_protectionLock);
     EraseProtections(start, start + len);
-    if (prot >= 0) g_protections.emplace(start, ProtectedRange{start + len, ReportedProtection(prot)});
+}
+
+void RecordMap(const void* addr, size_t len, int prot) {
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    std::lock_guard lock(g_protectionLock);
+    EraseProtections(start, start + len);
+    g_protections.emplace(start, ProtectedRange{start + len, ReportedProtection(prot), ++MemoryState().lastMap});
+}
+
+void RecordProtection(const void* addr, size_t len, int prot) {
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    const auto end = start + len;
+    std::lock_guard lock(g_protectionLock);
+    SplitProtection(g_protections, start);
+    SplitProtection(g_protections, end);
+    auto range = g_protections.lower_bound(start);
+    for (auto cursor = start; cursor < end; ++range) {
+        if (range == g_protections.end() || range->first > cursor) range = g_protections.emplace_hint(range, cursor, ProtectedRange{range == g_protections.end() ? end : std::min(end, range->first), 0});
+        range->second.prot = ReportedProtection(prot);
+        cursor = range->second.end;
+    }
+    JoinProtections(start, end);
 }
 
 std::map<std::uintptr_t, std::uintptr_t>& SharedMappings() {
@@ -1572,7 +1612,7 @@ void UnmapRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t le
 #endif
     });
     EraseReservations(addr, len);
-    RecordProtection(addr, len, -1);
+    ForgetMap(addr, len);
     SetSharedMapping(addr, len, false);
 }
 
@@ -1661,7 +1701,7 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
     flags = placement->flags;
     if (RemapFixedIntoRegistered(mutation, placed, len, prot, flags, physStart)) {
         EraseReservations(placed, len);
-        RecordProtection(placed, len, prot);
+        RecordMap(placed, len, prot);
         SetSharedMapping(placed, len, false);
         *addr = placed;
         return 0;
@@ -1681,7 +1721,7 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
     }
     *addr = mapped;
     EraseReservations(mapped, len);
-    RecordProtection(mapped, len, prot);
+    RecordMap(mapped, len, prot);
     SetSharedMapping(mapped, len, false);
     Trace("map direct %p+0x%zx phys=0x%llx prot=0x%x flags=0x%x align=0x%zx", mapped, len, static_cast<unsigned long long>(physStart), prot, flags, alignment);
     return 0;
@@ -1695,7 +1735,7 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
     flags = placement->flags;
     if (RemapFixedIntoRegistered(mutation, placed, len, prot, flags, -1, zero)) {
         EraseReservations(placed, len);
-        RecordProtection(placed, len, prot);
+        RecordMap(placed, len, prot);
         SetSharedMapping(placed, len, false);
         *addr = placed;
         return 0;
@@ -1723,7 +1763,7 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
     }
     *addr = mapped;
     EraseReservations(mapped, len);
-    RecordProtection(mapped, len, prot);
+    RecordMap(mapped, len, prot);
     SetSharedMapping(mapped, len, false);
     Trace("map anon %p+0x%zx prot=0x%x flags=0x%x", mapped, len, prot, flags);
     return 0;
@@ -1779,7 +1819,7 @@ int DoMapAnon(void** addr, size_t len, int prot, int flags, size_t alignment, bo
             std::lock_guard lock(g_protectionLock);
             auto replacement = g_protections;
             EraseProtections(start, start + len, replacement);
-            const auto recorded = replacement.emplace(start, ProtectedRange{start + len, ReportedProtection(prot)}).first;
+            const auto recorded = replacement.emplace(start, ProtectedRange{start + len, ReportedProtection(prot), ++MemoryState().lastMap}).first;
             result = SCE_KERNEL_ERROR_ENOMEM;
             if (!VirtualFree(*addr, len, MEM_DECOMMIT)) return false;
             if (VirtualAlloc(*addr, len, MEM_COMMIT, WinProtFromPosix(LinuxProtFromSce(prot))) != *addr) {
@@ -1849,7 +1889,7 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
     }
     *addr = mapped;
     EraseReservations(mapped, len);
-    RecordProtection(mapped, len, prot);
+    RecordMap(mapped, len, prot);
     SetSharedMapping(mapped, len, shared);
     Trace("map file %p+0x%zx offset=0x%llx prot=0x%x flags=0x%x", mapped, len, static_cast<unsigned long long>(offset), prot, flags);
     return 0;
@@ -1917,7 +1957,7 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
     closeSection();
     *addr = mapped;
     EraseReservations(mapped, len);
-    RecordProtection(mapped, len, prot);
+    RecordMap(mapped, len, prot);
     SetSharedMapping(mapped, len, true);
     Trace("map file %p+0x%zx offset=0x%llx prot=0x%x flags=0x%x", mapped, len, static_cast<unsigned long long>(offset), prot, flags);
     return 0;
@@ -1948,7 +1988,7 @@ int DoMapShared(void** addr, size_t len, int prot, HostSharedMemory object) {
         throw;
     }
     *addr = mapped;
-    RecordProtection(mapped, len, prot);
+    RecordMap(mapped, len, prot);
     SetSharedMapping(mapped, len, true);
     Trace("map shared %p+0x%zx prot=0x%x", mapped, len, prot);
     return 0;
@@ -2266,7 +2306,7 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment, bool*
         } while (mutation.WaitedForPins(TargetSpans(*addr, len), deadline));
         if (mutation.Covers(*addr, len)) {
             if ((flags & GuestMapNoOverwrite) == 0 && RemapFixedIntoRegistered(mutation, *addr, len, 0, GuestMapFixedFlag)) {
-                RecordProtection(*addr, len, -1);
+                ForgetMap(*addr, len);
                 RecordReservation(*addr, len, ReservationMappingSerial(mutation, *addr, len));
                 return 0;
             }
@@ -2349,6 +2389,18 @@ bool GuestProtection(uintptr_t addr, int* prot) {
     return true;
 }
 
+bool GuestMapRange(std::uintptr_t addr, std::uintptr_t* start, std::uintptr_t* end, int* prot) {
+    std::lock_guard lock(g_protectionLock);
+    const auto next = g_protections.upper_bound(addr);
+    if (next == g_protections.begin()) return false;
+    const auto containing = std::prev(next);
+    if (addr >= containing->second.end || containing->second.map == 0) return false;
+    *start = containing->first;
+    *end = containing->second.end;
+    *prot = containing->second.prot;
+    return true;
+}
+
 void GuestPageTableUsage(std::uint64_t granularity, std::uint64_t* cpuEntries, std::uint64_t* gpuEntries) {
     constexpr std::uint64_t GpuDirectorySpan = 1ULL << 30;
     struct DirectSpan {
@@ -2405,12 +2457,25 @@ bool QueryDirectMapping(std::uintptr_t address, std::uintptr_t* start, std::uint
         if (address >= it->second.end) return false;
         *start = it->first;
         *end = it->second.end;
-        *offset = it->second.phys;
         phys = it->second.phys + (address - it->first);
+        const auto sameRun = [&](std::uintptr_t at) {
+            const auto after = g_directMappings.upper_bound(at);
+            if (after == g_directMappings.begin()) return false;
+            const auto& [pieceStart, piece] = *std::prev(after);
+            return at < piece.end && piece.phys + (at - pieceStart) + address == phys + at;
+        };
+        std::uintptr_t mapStart = 0;
+        std::uintptr_t mapEnd = 0;
+        int prot = 0;
+        if (GuestMapRange(address, &mapStart, &mapEnd, &prot) && sameRun(mapStart) && sameRun(mapEnd - 1)) {
+            *start = mapStart;
+            *end = mapEnd;
+        }
     }
+    *offset = phys - (address - *start);
     std::int64_t blockStart = 0;
     std::int64_t blockEnd = 0;
-    if (!DirectMemoryFind(static_cast<std::int64_t>(phys), false, &blockStart, &blockEnd, memoryType)) return false;
+    if (!DirectMemoryFindTypeRun(phys, *offset, phys + (*end - address), &blockStart, &blockEnd, memoryType)) return false;
     const auto behind = phys - static_cast<std::uint64_t>(blockStart);
     const auto ahead = static_cast<std::uint64_t>(blockEnd) - phys;
     if (address - *start > behind) {

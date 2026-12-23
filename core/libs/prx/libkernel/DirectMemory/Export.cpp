@@ -575,6 +575,7 @@ static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info
   info->protection = (best->readable ? 1 : 0) | (best->writable ? 2 : 0) | (!best->releasable ? 4 : 0);
   int recorded = 0;
   if (GuestProtection(std::max<uintptr_t>(address, info->start), &recorded)) info->protection = recorded;
+  GuestMapRange(std::max<uintptr_t>(address, info->start), &info->start, &info->end, &info->protection);
   std::uintptr_t directStart = 0;
   std::uintptr_t directEnd = 0;
   std::uint64_t physicalOffset = 0;

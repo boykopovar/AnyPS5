@@ -46,6 +46,7 @@ bool DirectMemoryTryAddReleaseClaim(std::uint64_t first, std::uint64_t last);
 bool DirectMemoryMapHeld(std::uint64_t first, std::uint64_t last);
 void DirectMemoryRemoveReleaseClaim(std::uint64_t first);
 bool DirectMemoryFind(int64_t offset, bool findNext, int64_t* start, int64_t* end, int* memoryType);
+bool DirectMemoryFindTypeRun(uint64_t offset, uint64_t low, uint64_t high, int64_t* start, int64_t* end, int* memoryType);
 void DirectMemoryRetype(int64_t start, size_t len, int memoryType);
 std::unique_lock<std::mutex> DirectMemoryPoolLock();
 void DirectMemoryRetypeLocked(const std::unique_lock<std::mutex>& pool, int64_t start, size_t len, int memoryType);
@@ -69,6 +70,7 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment, bool*
 bool GuestProtection(uintptr_t addr, int* prot);
 bool GuestReservation(std::uintptr_t addr, std::uintptr_t* start, std::uintptr_t* end);
 bool GuestRangeMapped(std::uintptr_t start, std::uintptr_t end);
+bool GuestMapRange(std::uintptr_t addr, std::uintptr_t* start, std::uintptr_t* end, int* prot);
 void ForgetJitSharedMemory(int descriptor);
 void DuplicateJitSharedMemory(int from, int to);
 bool IsJitSharedMemory(int descriptor);
