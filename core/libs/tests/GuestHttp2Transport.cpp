@@ -130,6 +130,7 @@ struct ResponseSpec {
     std::vector<std::pair<std::string, std::string>> informationalHeaders;
     std::uint32_t error = 0;
     std::array<std::string, 3> chunkWhitespace{};
+    std::string trailer = "done";
     std::string encoding;
 };
 
@@ -569,7 +570,7 @@ private:
         if (headers.find(":method")->second != "HEAD") {
             if (mode == Mode::Http11Chunked) response += "8" + configured.chunkWhitespace[0] + ";test=yes\r\nresponse\r\n5" +
                 configured.chunkWhitespace[1] + (configured.chunkWhitespace[1].empty() ? "" : ";part=two") + "\r\n body\r\n0" +
-                configured.chunkWhitespace[2] + (configured.chunkWhitespace[2].empty() ? "" : ";last=yes") + "\r\nX-Trailer: done\r\n\r\n";
+                configured.chunkWhitespace[2] + (configured.chunkWhitespace[2].empty() ? "" : ";last=yes") + "\r\nX-Trailer: " + configured.trailer + "\r\n\r\n";
             else if (mode == Mode::Http11BadChunk) response += "z\r\n";
             else if (mode == Mode::Http11ChunkCut) response += "5\r\nhello\r\na\r\nabc";
             else if (mode == Mode::Http11ChunkNoEnd) response += "5\r\nhello\r\n";
@@ -1235,6 +1236,67 @@ void Http1ChunkWhitespace(int ssl) {
     }
     std::printf("HTTP1 chunk extension whitespace accepted: %u/9\n", accepted);
     Require(accepted == 9, "HTTP1 valid chunk extension whitespace rejected");
+}
+
+void Http1FoldedFields(int ssl) {
+    for (const std::string fold : {"\r\n ", "\r\n\t", " \r\n \t "}) {
+        std::fprintf(stderr, "HTTP1 folded field scenario: %zu bytes\n", fold.size());
+        const std::string folded = "first" + fold + "second" + fold + "third";
+        {
+            Server server(Mode::Http11Chunked);
+            ResponseSpec response;
+            response.headers.emplace_back("X-Folded", folded);
+            response.trailer = folded;
+            server.SetResponse(std::move(response));
+            Client client(ssl, 1, 0, 2);
+            client.Create(server.Url());
+            Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "HTTP1 folded header send");
+            Response(client, 200);
+            char* block = nullptr;
+            std::size_t size = 0;
+            Require(sceHttp2GetAllResponseHeaders(client.request, &block, &size) == 0 && block &&
+                std::string_view(block, size).find("X-Folded: " + folded + "\r\n") != std::string_view::npos, "HTTP1 folded header block retained");
+            Require(sceHttp2GetAllTrailingHeaders(client.request, &block, &size) == 0 && block &&
+                std::string_view(block, size) == "X-Trailer: " + folded + "\r\n\r\n", "HTTP1 folded trailer block retained");
+            server.Join();
+        }
+        {
+            Server target(Mode::Http11);
+            Server redirect(Mode::Http11Redirect, fold + target.Url());
+            Client client(ssl, 1, 0, 2);
+            client.Create(redirect.Url());
+            Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "HTTP1 folded redirect send");
+            Response(client, 200);
+            redirect.Join();
+            target.Join();
+        }
+        {
+            Server server(Mode::Http11Gzip);
+            ResponseSpec response;
+            response.encoding = fold + "gzip";
+            server.SetResponse(std::move(response));
+            Client client(ssl, 1, 0, 2);
+            Require(sceHttp2SetInflateGZIPEnabled(client.tmpl, 1) == 0 && sceHttp2SetStripGZIPHeadersEnabled(client.tmpl, 1) == 0, "HTTP1 folded gzip options");
+            client.Create(server.Url());
+            Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "HTTP1 folded gzip send");
+            char* block = nullptr;
+            std::size_t size = 0;
+            Require(sceHttp2GetAllResponseHeaders(client.request, &block, &size) == 0 && block &&
+                std::string_view(block, size).find("gzip") == std::string_view::npos, "HTTP1 folded gzip field stripped");
+            std::array<char, 64> buffer;
+            Require(sceHttp2ReadData(client.request, buffer.data(), buffer.size()) == 13 &&
+                std::string_view(buffer.data(), 13) == "response body", "HTTP1 folded gzip body");
+            server.Join();
+        }
+    }
+    Server server(Mode::Http11Close);
+    ResponseSpec response;
+    response.headers.emplace_back(" X-First", "yes");
+    server.SetResponse(std::move(response));
+    Client client(ssl, 1, 0, 2);
+    client.Create(server.Url());
+    Require(Throws([&] { sceHttp2SendRequest(client.request, nullptr, 0); }), "HTTP1 fold without a preceding field rejected");
+    server.Join();
 }
 
 void StreamedUpload(int ssl) {
@@ -3388,6 +3450,7 @@ int main(int argc, char** argv) {
         Http1Transport(ssl);
         Version3Fallback(ssl);
         Http1ChunkWhitespace(ssl);
+        Http1FoldedFields(ssl);
         Http1Policies(ssl);
         Http1ContentLengthLists(ssl);
         Http1Cancellation(ssl);
