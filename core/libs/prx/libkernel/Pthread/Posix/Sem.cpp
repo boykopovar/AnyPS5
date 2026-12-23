@@ -22,7 +22,8 @@ struct PosixSemaphore {
     std::mutex lock;
     TimedWait::Condition available;
     unsigned int count;
-    std::atomic<unsigned int> waiters{0};
+    unsigned int sleeping = 0;
+    bool destroyed = false;
     bool named = false;
 };
 
@@ -104,29 +105,31 @@ static int NamedFileError(const char* function, const std::string& name) {
     return 0;
 }
 
-class SemaphoreWaiter {
-public:
-    explicit SemaphoreWaiter(PosixSemaphore& semaphore) : semaphore(semaphore) { ++semaphore.waiters; }
-    ~SemaphoreWaiter() { --semaphore.waiters; }
-    SemaphoreWaiter(const SemaphoreWaiter&) = delete;
-    SemaphoreWaiter& operator=(const SemaphoreWaiter&) = delete;
-
-private:
-    PosixSemaphore& semaphore;
-};
+static void Leave(PosixSemaphore* semaphore, std::unique_lock<std::mutex>& lock) {
+    const bool last = semaphore->destroyed && semaphore->sleeping == 0;
+    lock.unlock();
+    if (last) delete semaphore;
+}
 
 static int WaitFor(PosixSemaphore* semaphore, const KernelUseconds* usec) {
     ThreadCancel::Check();
     std::unique_lock lock(semaphore->lock);
-    const SemaphoreWaiter waiter(*semaphore);
-    const auto ready = [&] { return semaphore->count > 0; };
-    if (usec) {
-        if (!ThreadCancel::WaitUntil(semaphore->available, lock, TimedWait::DeadlineNanos(*usec), ready)) return Fail(PosixThread::GUEST_ETIMEDOUT);
-    } else {
-        ThreadCancel::WaitUntil(semaphore->available, lock, std::nullopt, ready);
+    const auto deadline = usec ? std::optional(TimedWait::DeadlineNanos(*usec)) : std::nullopt;
+    bool signaled = true;
+    while (semaphore->count == 0 && signaled) {
+        ++semaphore->sleeping;
+        signaled = ThreadCancel::Wait(semaphore->available, lock, deadline);
+        --semaphore->sleeping;
+        if (ThreadCancel::Requested()) {
+            semaphore->available.NotifyOne();
+            Leave(semaphore, lock);
+            ThreadCancel::Check();
+        }
     }
-    --semaphore->count;
-    return 0;
+    const bool acquired = semaphore->count > 0;
+    if (acquired) --semaphore->count;
+    Leave(semaphore, lock);
+    return acquired ? 0 : Fail(PosixThread::GUEST_ETIMEDOUT);
 }
 
 extern "C" {
@@ -147,12 +150,9 @@ int APS5_VABI sem_destroy_nid_postfix(void* sem) {
     if (!semaphore || IsNamed(sem)) return Fail(PosixThread::GUEST_EINVAL);
     PosixSemaphore* cleared = nullptr;
     if (!GuestCopyOut_nid_no_patch(sem, &cleared, sizeof(cleared))) return Fail(PosixThread::GUEST_EINVAL);
-    bool idle = false;
-    {
-        std::lock_guard lock(semaphore->lock);
-        idle = semaphore->waiters == 0;
-    }
-    if (idle) delete semaphore;
+    std::unique_lock lock(semaphore->lock);
+    semaphore->destroyed = true;
+    Leave(semaphore, lock);
     return 0;
 }
 
