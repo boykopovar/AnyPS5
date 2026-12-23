@@ -1054,6 +1054,13 @@ bool Texture::CanDepthCopyFrom(const StorageTexture& source, const GuestTextureR
 bool Texture::CanBlockCopyFrom(const StorageTexture& source, const GuestTextureResource& descriptor) {
     if (DecodeRdna2Bc1(descriptor.format)) return false;
     const auto& from = source.Descriptor();
+    if (descriptor.dimension == TextureDimension::k3D) {
+        if (IsBlockCompressed(descriptor.format) || IsBlockCompressed(from.format) || IsRepackedTextureFormat(descriptor.format) || BytesPerElement(from.format) != BytesPerElement(descriptor.format)) return false;
+        if (from.dimension != TextureDimension::k2DArray || descriptor.tileMode == TextureTileMode::kLinear) return false;
+        if (descriptor.baseAddress != from.baseAddress || descriptor.pipeBankXor != from.pipeBankXor || descriptor.tileMode != from.tileMode || descriptor.mipCount != 1u || from.mipCount != 1u || descriptor.width > from.width || descriptor.height > from.height) return false;
+        const auto geometry = DescribeSurface(descriptor);
+        return geometry.imageDepth > 1u && source.ImageDepth() == 1u && source.ImageLayers() == geometry.imageDepth;
+    }
     if (descriptor.gcnPitch != 0 && from.gcnPitch == descriptor.gcnPitch && (descriptor.width != from.width || descriptor.height != from.height)) {
         return !IsBlockCompressed(descriptor.format) && !IsBlockCompressed(from.format) && !IsSrgbTextureFormat(descriptor.format) && BytesPerElement(from.format) == BytesPerElement(descriptor.format)
             && descriptor.baseAddress == from.baseAddress && descriptor.tileMode == from.tileMode && descriptor.dimension == TextureDimension::k2D && from.dimension == TextureDimension::k2D
@@ -1149,15 +1156,16 @@ Texture::Texture(const Context& context, const std::shared_ptr<StorageTexture>& 
         copyHeight = descriptor.height;
         copyLevels = descriptor.mipCount;
         copyLayers = geometry.imageLayers;
+        copyDepth = geometry.imageDepth;
         copyElementBytes = BytesPerElement(descriptor.format);
 #ifdef APS5_DEBUG_LOG
         AGC_LOG_DEFERRED(stdout, "Texture address=0x%llx %ux%u mips=%u layers=%u block copy of storage image (guest format %u -> vk %d)", static_cast<unsigned long long>(descriptor.baseAddress), descriptor.width, descriptor.height, descriptor.mipCount, copyLayers, source->Descriptor().format, static_cast<int>(blockFormat));
 #endif
 
         VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        imageInfo.imageType = VK_IMAGE_TYPE_2D;
+        imageInfo.imageType = copyDepth > 1u ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
         imageInfo.format = blockFormat;
-        imageInfo.extent = {descriptor.width, descriptor.height, 1u};
+        imageInfo.extent = {descriptor.width, descriptor.height, copyDepth};
         imageInfo.mipLevels = copyLevels;
         imageInfo.arrayLayers = copyLayers;
         imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -1436,9 +1444,9 @@ bool Texture::refreshBlockCopy() {
     std::vector<VkImageCopy> regions;
     for (std::uint32_t level = 0; level < copyLevels; ++level) {
         VkImageCopy region{};
-        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, copyLayers};
-        region.dstSubresource = region.srcSubresource;
-        region.extent = {std::max(copyWidth >> level, 1u) / copyTexelsPerElement, std::max(copyHeight >> level, 1u) / copyTexelsPerElement, 1u};
+        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, copyDepth > 1u ? copyDepth : copyLayers};
+        region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, copyLayers};
+        region.extent = {std::max(copyWidth >> level, 1u) / copyTexelsPerElement, std::max(copyHeight >> level, 1u) / copyTexelsPerElement, copyDepth};
         regions.push_back(region);
     }
     auto* recorder = Recorder::Active();
@@ -5453,9 +5461,16 @@ bool StorageTexture::keysReplacedByClear() const {
     return IsDccClear(keys) && keys != uploadedKeys;
 }
 
+void StorageTexture::RequireDccKeysWritableForFirstWrite() const {
+    if (descriptor.dccAddress != 0 && (IsDccClear(uploadedKeys) || uploadedKeys == DccKeys::ClearSingle) && !IsDccClear(filledKeys) && !keysReplacedByClear()) {
+        RequireDccKeysWritable(descriptor.dccAddress, guestBytes, DccKeyCount(descriptor, guestBytes));
+    }
+}
+
 void StorageTexture::MarkDirty() {
     if (descriptor.dccAddress != 0 && (IsDccClear(uploadedKeys) || uploadedKeys == DccKeys::ClearSingle) && !IsDccClear(filledKeys)) {
         traceKeyStore("first write", descriptor, guestBytes);
+        RequireDccKeysWritableForFirstWrite();
         if (!keysReplacedByClear()) MarkDccUncompressed(context, descriptor.dccAddress, guestBytes, DccKeyCount(descriptor, guestBytes));
         uploadedKeys = DccKeys::Uncompressed;
     }
@@ -5561,6 +5576,7 @@ std::optional<StorageTexture::WriteRecord> StorageTexture::LastWrite(std::uint64
 namespace {
 std::atomic<std::uint64_t> flipSerial{0};
 std::atomic<std::uint64_t> occasionalLabelStores{0};
+std::atomic<std::uint64_t> completionLabelStores{0};
 }
 
 void StorageTexture::NoteFlip() {
@@ -5573,6 +5589,17 @@ std::uint64_t StorageTexture::FlipSerial() {
 
 std::uint64_t StorageTexture::OccasionalLabelStores() {
     return occasionalLabelStores.load(std::memory_order_relaxed);
+}
+
+std::uint64_t StorageTexture::CompletionLabelStores() {
+    return completionLabelStores.load(std::memory_order_relaxed);
+}
+
+bool StorageTexture::hasTiledReadbackEdges() const {
+    if (descriptor.tileMode == TextureTileMode::kLinear || guestBytes <= SmallStoreBytes || guestBytes > OccasionalStoreBytes) return false;
+    constexpr std::uint64_t writebackUnitBytes = 64 * 1024;
+    const auto end = descriptor.baseAddress + guestBytes;
+    return descriptor.baseAddress % writebackUnitBytes != 0 || end % writebackUnitBytes != 0;
 }
 
 void StorageTexture::noteGpuWrite(std::uint32_t first, std::uint32_t count) {
@@ -5674,7 +5701,7 @@ void StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
     }
 }
 
-void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count) {
+void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count, bool countForFlip) {
     if (anyUnmapped.load(std::memory_order_acquire)) {
         auto& pending = Pending();
         std::lock_guard lock(pending.mutex);
@@ -5711,9 +5738,15 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count)
     const auto recorded = NextRecordOrder();
     for (std::uint32_t layer = first; layer < first + count && layer < layerRecorded.size(); ++layer) layerRecorded[layer] = recorded;
     static const bool eager = std::getenv("APS5_EAGER_WRITEBACK") != nullptr || std::getenv("APS5_NO_TEXTURE_CACHE") != nullptr;
-    if (const auto flip = flipSerial.load(std::memory_order_relaxed); writes == 1u || flip != writtenFlip) {
-        writtenOccasionally = writes == 1u || flip - writtenFlip > OccasionalWriteFlips;
-        writtenFlip = flip;
+    if (countForFlip) {
+        const auto flip = flipSerial.load(std::memory_order_relaxed);
+        if (writes == 1u || flip != writtenFlip) {
+            writtenOccasionally = writes == 1u || flip - writtenFlip > OccasionalWriteFlips;
+            repeatedWriteThisFlip.store(false, std::memory_order_relaxed);
+            writtenFlip = flip;
+        } else {
+            repeatedWriteThisFlip.store(true, std::memory_order_relaxed);
+        }
     }
     std::optional<MapImportGate::PublishHold> publication;
     if (!layerPending.Any()) publication.emplace(descriptor.baseAddress, guestBytes);
@@ -6241,11 +6274,12 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         return false;
     }
     std::unique_lock<GuestMemory::GpuMutexType> drawnHold;
-    if (auto& drawnPending = Pending(); drawnPending.drawnCount.load(std::memory_order_acquire) != 0 && !GuestMemory::GpuMutex().HeldByThisThread()) {
+    auto& pending = Pending();
+    if (pending.drawnCount.load(std::memory_order_acquire) != 0 && !GuestMemory::GpuMutex().HeldByThisThread()) {
         bool overlap = false;
         {
-            std::lock_guard lock(drawnPending.mutex);
-            overlap = std::any_of(drawnPending.drawn.begin(), drawnPending.drawn.end(), [&](const PendingWrites::Drawn& entry) { return entry.texture->dirty && entry.texture->overlaps(address, bytes); });
+            std::lock_guard lock(pending.mutex);
+            overlap = std::any_of(pending.drawn.begin(), pending.drawn.end(), [&](const PendingWrites::Drawn& entry) { return entry.texture->dirty && entry.texture->overlaps(address, bytes); });
         }
         if (overlap) {
             GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
@@ -6257,7 +6291,6 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
     std::vector<std::shared_ptr<StorageTexture>> flush;
     std::vector<std::uint64_t> ownNotes;
     {
-        auto& pending = Pending();
         std::unique_lock lock(pending.mutex);
         while (pending.selectionExcluders != 0 && !GuestMemory::GpuMutex().HeldByThisThread()) {
             lock.unlock();
@@ -6266,6 +6299,18 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             lock.lock();
         }
         const auto* exempt = Refreshing::Get();
+        if (!GuestMemory::GpuMutex().HeldByThisThread() && pending.textures.MayOverlap(address, bytes)) {
+            const bool serializeTiled = std::any_of(pending.textures.begin(), pending.textures.end(), [&](const StorageTexture* texture) {
+                return texture != except && texture != exempt && (device == VK_NULL_HANDLE || texture->context.device == device) &&
+                       texture->overlaps(address, bytes) && texture->hasTiledReadbackEdges();
+            });
+            if (serializeTiled) {
+                lock.unlock();
+                GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
+                drawnHold = std::unique_lock(GuestMemory::GpuMutex());
+                lock.lock();
+            }
+        }
         for (auto it = pending.textures.MayOverlap(address, bytes) ? pending.textures.begin() : pending.textures.end(); it != pending.textures.end();) {
             auto* texture = *it;
             if (texture != except && texture != exempt && (device == VK_NULL_HANDLE || texture->context.device == device) && texture->overlaps(address, bytes)) {
@@ -6994,7 +7039,7 @@ bool StorageTexture::trapReadsAtLabel(const StorageTexture* texture) {
 }
 #endif
 
-void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice device) {
+void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice device, bool completionLabel) {
     static const bool disabled = std::getenv("APS5_NO_LABEL_READBACK_STORE") != nullptr;
     if (disabled) return;
     static const bool gpuOrdered = std::getenv("APS5_NO_FLUSH_GPU_ORDERED") == nullptr;
@@ -7004,7 +7049,12 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
         ~OrderedScope() { GpuOrderedFlush() = previous; }
     } ordered{gpuOrdered};
     std::vector<std::pair<std::uint64_t, std::size_t>> ranges;
-    std::vector<std::pair<std::uint64_t, std::size_t>> occasional;
+    struct TiledReadback {
+        std::uint64_t address;
+        std::size_t bytes;
+        bool completionOnly;
+    };
+    std::vector<TiledReadback> tiled;
 #if defined(__linux__) || defined(_WIN32)
     std::vector<std::shared_ptr<StorageTexture>> imported;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> refusedImports;
@@ -7092,18 +7142,25 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
         for (auto* texture : pending.textures) {
             if (texture->descriptor.tileMode == TextureTileMode::kLinear || texture->guestBytes <= SmallStoreBytes || texture->guestBytes > OccasionalStoreBytes) continue;
             if (device != VK_NULL_HANDLE && texture->context.device != device) continue;
-            if (!texture->writtenOccasionally.load(std::memory_order_relaxed)) continue;
+            const bool completionCandidate = completionLabel && texture->repeatedWriteThisFlip.load(std::memory_order_relaxed) && texture->hasTiledReadbackEdges();
+            if (!texture->writtenOccasionally.load(std::memory_order_relaxed) && !completionCandidate) continue;
 #if defined(__APPLE__) || defined(_WIN32)
             const auto coversTrapped = [&](const StorageTexture* other) { return other != texture && other->readTrapped.load(std::memory_order_acquire) && other->overlaps(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)); };
             if (trap && std::any_of(pending.textures.begin(), pending.textures.end(), coversTrapped)) continue;
 #endif
-            if (!texture->writtenOccasionally.exchange(false, std::memory_order_relaxed)) continue;
-            occasionalLabelStores.fetch_add(1, std::memory_order_relaxed);
-            occasional.emplace_back(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes));
+            const bool writtenOccasionally = texture->writtenOccasionally.exchange(false, std::memory_order_relaxed);
+            if (!writtenOccasionally && !completionCandidate) continue;
+            if (writtenOccasionally) occasionalLabelStores.fetch_add(1, std::memory_order_relaxed);
+            tiled.push_back({texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes), !writtenOccasionally});
         }
     }
     for (const auto& [address, bytes] : ranges) static_cast<void>(FlushPending(address, bytes, nullptr, reason));
-    for (const auto& [address, bytes] : occasional) static_cast<void>(FlushPending(address, bytes, nullptr, reason, PublishScope::Whole, nullptr, false, device));
+    for (const auto& [address, bytes, completionOnly] : tiled) {
+        if (FlushPending(address, bytes, nullptr, reason, PublishScope::Whole, nullptr, false, device) && completionOnly) {
+            completionLabelStores.fetch_add(1, std::memory_order_relaxed);
+            CaptureTrace::Log("completion-label-storage flip=%llu image=%llx bytes=%zu", static_cast<unsigned long long>(FlipSerial()), static_cast<unsigned long long>(address), bytes);
+        }
+    }
 }
 
 std::size_t StorageTexture::StoreDrawnLinear(const char* reason) {
@@ -8712,11 +8769,13 @@ void StorageTexture::MarkUnitsWritten(const std::vector<bool>& units) {
         for (auto unit = first; unit < first + count; ++unit) layerGeneration[unit] = collected;
     }
     refreshGeneration();
+    bool countForFlip = true;
     for (const auto& [begin, end] : runs) {
         const auto first = static_cast<std::uint32_t>(begin / trackedLayerBytes);
         const auto count = static_cast<std::uint32_t>((end - begin + trackedLayerBytes - 1) / trackedLayerBytes);
         forgetBorrowed(first, count);
-        markLayersPending(first, count);
+        markLayersPending(first, count, countForFlip);
+        countForFlip = false;
     }
 }
 

@@ -4,7 +4,6 @@
 #include "prx/libSceAgc/Command/include/Packet.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PipelineLinkOptimization.hpp"
-#include "prx/libSceAgcDriver/Execution/include/ReadTrapsOverHostPointerImports.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "Triangle_frag_spv.h"
 #include "Triangle_vert_spv.h"
@@ -555,7 +554,12 @@ public:
                 VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &hostProperties};
                 function<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")(context.physical, &properties);
                 context.hostImportAlignment = hostProperties.minImportedHostPointerAlignment;
-                context.discreteGpu = properties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+                const auto chosen = AgcDriver::Graphics::ChooseMemoryPolicy({.driver = driverProperties.driverID, .type = properties.properties.deviceType});
+                context.memoryPolicy.deviceClass = chosen.deviceClass;
+                context.memoryPolicy.writtenShadowMax = chosen.writtenShadowMax;
+                context.memoryPolicy.sweptShadowMax = chosen.sweptShadowMax;
+                context.memoryPolicy.stridedWritesSwept = chosen.stridedWritesSwept;
+                context.memoryPolicy.residentOnlyStaging = chosen.residentOnlyStaging;
                 if (const char* forced = std::getenv("ANYPS5_TEST_HOST_IMPORT_ALIGNMENT"); forced != nullptr) {
                     VkDeviceSize alignment = 0;
                     const auto [end, error] = std::from_chars(forced, forced + std::strlen(forced), alignment);
@@ -569,7 +573,7 @@ public:
                 extensionsEnabled.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
                 context.dmaBufImport = true;
             }
-            context.readTrapsOverHostPointerImports = AgcDriver::ReadTrapsOverHostPointerImportsUsable(driverProperties.driverID);
+            context.memoryPolicy.readTrapsOverHostPointerImports = AgcDriver::Graphics::ChooseMemoryPolicy({.driver = driverProperties.driverID, .hostPointerImport = true}).readTrapsOverHostPointerImports;
             VkPhysicalDeviceImageViewMinLodFeaturesEXT minLod{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT};
             if (hasExtension(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME)) {
                 VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &minLod};
@@ -5230,6 +5234,36 @@ void resourceReadTests(const Device& device, Recorder& recorder) {
         Require(!recorder.PendingReadOverlaps(element, 16), "the build's read refuses after its batch ran");
         recorder.Sync();
     }
+    for (const std::size_t oddBytes : {std::size_t{1}, std::size_t{5}, ShaderResources::DrawUploadLimit() + 6}) {
+        const auto odd = address + 16384;
+        const auto whole = (oddBytes + 3) & ~std::size_t{3};
+        if (whole > bytes - 16384) {
+            std::cout << "draw upload limit too large for the test block: kept draw snapshot word tail not tested\n";
+            continue;
+        }
+        auto* guest = reinterpret_cast<std::uint8_t*>(odd);
+        for (std::size_t index = 0; index < whole; ++index) guest[index] = static_cast<std::uint8_t>(0x41 + index % 59);
+        AgcDriver::GuestMemory::MarkWritten(odd, whole);
+        ShaderRecompiler::RecompileResult oddProgram;
+        auto oddBinding = binding;
+        oddBinding.guestDescriptor = {static_cast<std::uint32_t>(odd), static_cast<std::uint32_t>(odd >> 32u) & 0xffffu, static_cast<std::uint32_t>(oddBytes), 0x31000000u};
+        oddProgram.bindings.push_back(oddBinding);
+        const CompiledShader oddCompute{ShaderRecompiler::ShaderStage::Compute, &oddProgram, 0};
+        auto snapshotContext = context;
+        DescriptorCache cache(snapshotContext);
+        snapshotContext.descriptorCache = &cache;
+        Recorder snapshotRecorder(snapshotContext);
+        snapshotRecorder.Activate();
+        ShaderResources resources(snapshotContext, oddCompute);
+        const auto bindings = resources.PrepareDrawBindings(snapshotRecorder);
+        Require(bindings != nullptr && bindings->snapshots.size() == 1 && bindings->snapshots[0].buffer != nullptr && bindings->snapshots[0].bytes == oddBytes, "a read-only input whose size is not a multiple of four was not snapshotted");
+        const auto& snapshot = bindings->snapshots[0];
+        Require(snapshot.buffer->Bytes().size() >= snapshot.offset + whole, "a draw snapshot ends inside the last DWORD of its buffer");
+        Require(std::memcmp(snapshot.buffer->Bytes().data() + snapshot.offset, guest, whole) == 0, "a draw snapshot left the rest of its last DWORD without the guest's bytes");
+        snapshotRecorder.Sync();
+        std::memset(guest, 0x11, whole);
+        AgcDriver::GuestMemory::MarkWritten(odd, whole);
+    }
     std::weak_ptr<ShaderResources::DrawBindings> snapshotLifetime;
     {
         auto snapshotContext = context;
@@ -6240,10 +6274,16 @@ bool residentOnlyStagingTests(const Device& device, Recorder& recorder, Resident
         std::cout << "host import of the test block refused: resident-only staging not tested\n";
         return false;
     }
-    auto discrete = context;
-    discrete.discreteGpu = true;
-    auto integrated = context;
-    integrated.discreteGpu = false;
+    const auto withStagingOf = [&](VkPhysicalDeviceType type) {
+        auto gpu = context;
+        const auto chosen = ChooseMemoryPolicy({.type = type});
+        gpu.memoryPolicy.writtenShadowMax = chosen.writtenShadowMax;
+        gpu.memoryPolicy.sweptShadowMax = chosen.sweptShadowMax;
+        gpu.memoryPolicy.residentOnlyStaging = chosen.residentOnlyStaging;
+        return gpu;
+    };
+    const auto discrete = withStagingOf(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    const auto integrated = withStagingOf(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
     const auto element = address + 65536;
     const std::size_t elementBytes = small ? 32u << 10u : 12u << 20u;
     constexpr std::uint32_t promoteAfter = 8;
@@ -6432,6 +6472,7 @@ bool residentOnlyStagingTests(const Device& device, Recorder& recorder, Resident
 
 bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
     const auto& context = device.GetContext();
+    const bool discrete = AgcDriver::Graphics::Discrete(context.memoryPolicy.deviceClass);
     if (context.hostImportAlignment == 0) {
         std::cout << "host imports unavailable: read and written staging not tested\n";
         return false;
@@ -6467,7 +6508,7 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
         return direct;
     };
     Require(!boundInPlace(address + 4096, 1u << 20u, false), "a written 1 MiB element was not staged");
-    Require(boundInPlace(address + 4096, 4u << 20u, false) != context.discreteGpu, context.discreteGpu ? "a written-only 4 MiB element was bound in place on a discrete GPU" : "a written-only 4 MiB element was staged past the written window");
+    Require(boundInPlace(address + 4096, 4u << 20u, false) != discrete, discrete ? "a written-only 4 MiB element was bound in place on a discrete GPU" : "a written-only 4 MiB element was staged past the written window");
     Require(boundInPlace(address + 4096, 12u << 20u, false), "a written-only 12 MiB element was staged past the discrete written window");
     Require(!boundInPlace(address + 4096, 4u << 20u, true), "a read and written 4 MiB element was bound in place");
     const auto buildInPlace = [&](std::uint64_t dispatchThreads, bool read, std::uint32_t stride, std::uint32_t extent, std::uint32_t elementBytes = 12u << 20u) {
@@ -6547,13 +6588,13 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
     Require(!buildInPlace((12u << 20u) / 16u, true, 16, 0), "a dispatch sweeping a read and written 12 MiB element bound it in place");
     Require(buildInPlace(1024, true, 16, 0), "a dispatch touching 16 KiB of a read and written 12 MiB element staged all of it");
     Require(buildInPlace(0, true, 16, 0), "a dispatch of unknown size staged a read and written 12 MiB element");
-    Require(buildInPlace((12u << 20u) / 32u, false, 32, 0) != context.discreteGpu, context.discreteGpu ? "a dispatch sweeping a written-only 12 MiB element of 32-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 12 MiB element of 32-byte records staged it on a GPU without separate VRAM");
-    Require(buildInPlace((12u << 20u) / 16u, false, 16, 0) != context.discreteGpu, context.discreteGpu ? "a dispatch sweeping a written-only 12 MiB element of 16-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 12 MiB element of 16-byte records staged it on an integrated GPU");
-    Require(buildInPlace((12u << 20u) / 12u, false, 12, 0) != context.discreteGpu, context.discreteGpu ? "a dispatch sweeping a written-only 12 MiB element of 12-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 12 MiB element of 12-byte records staged it on an integrated GPU");
+    Require(buildInPlace((12u << 20u) / 32u, false, 32, 0) != discrete, discrete ? "a dispatch sweeping a written-only 12 MiB element of 32-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 12 MiB element of 32-byte records staged it on a GPU without separate VRAM");
+    Require(buildInPlace((12u << 20u) / 16u, false, 16, 0) != discrete, discrete ? "a dispatch sweeping a written-only 12 MiB element of 16-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 12 MiB element of 16-byte records staged it on an integrated GPU");
+    Require(buildInPlace((12u << 20u) / 12u, false, 12, 0) != discrete, discrete ? "a dispatch sweeping a written-only 12 MiB element of 12-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 12 MiB element of 12-byte records staged it on an integrated GPU");
     Require(buildInPlace(1024, false, 32, 0), "a dispatch touching 32 KiB of a written-only 12 MiB element staged all of it");
     Require(buildInPlace((12u << 20u) / 32u, false, 0, 32), "a dispatch writing a written-only 12 MiB raw element staged it");
-    Require(buildInPlace(204800, false, 160, 0, 204800u * 160u) != context.discreteGpu, context.discreteGpu ? "a dispatch sweeping a written-only 31.25 MiB element of 160-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 31.25 MiB element of 160-byte records staged it on a GPU without separate VRAM");
-    Require(buildInPlace(204800, true, 160, 0, 204800u * 160u) != context.discreteGpu, context.discreteGpu ? "a dispatch sweeping a read and written 31.25 MiB element bound it in place on a discrete GPU" : "a dispatch sweeping a read and written 31.25 MiB element staged it past the 16 MiB cap on a GPU without separate VRAM");
+    Require(buildInPlace(204800, false, 160, 0, 204800u * 160u) != discrete, discrete ? "a dispatch sweeping a written-only 31.25 MiB element of 160-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 31.25 MiB element of 160-byte records staged it on a GPU without separate VRAM");
+    Require(buildInPlace(204800, true, 160, 0, 204800u * 160u) != discrete, discrete ? "a dispatch sweeping a read and written 31.25 MiB element bound it in place on a discrete GPU" : "a dispatch sweeping a read and written 31.25 MiB element staged it past the 16 MiB cap on a GPU without separate VRAM");
     Require(!buildInPlace((12u << 20u) / 32u, true, 0, 32), "a dispatch sweeping a read and written 12 MiB raw element bound it in place");
     Require(buildInPlace(1024, true, 0, 32), "a dispatch touching 32 KiB of a read and written 12 MiB raw element staged all of it");
     Require(buildInPlace((12u << 20u) / 32u, true, 0, 0), "a raw element without an access extent was staged");
@@ -8219,7 +8260,7 @@ void ownedDrawInputTests(const Device& device, Recorder& recorder) {
         }
     } release{block};
     auto context = device.GetContext();
-    context.drawInputsInPlace = false;
+    context.memoryPolicy.drawInputsInPlace = false;
     const auto address = reinterpret_cast<std::uint64_t>(block);
     auto* words = static_cast<std::uint32_t*>(block);
     for (std::uint32_t i = 0; i < bytes / sizeof(std::uint32_t); ++i) words[i] = i * 3;
@@ -8456,11 +8497,32 @@ VKAPI_ATTR void VKAPI_CALL tightMemoryBudget(VkPhysicalDevice, VkPhysicalDeviceM
     }
 }
 
-void drawInputMirrorTests(const Device& device) {
-    if (Recorder::DrawInputMirrors() && SkipOnCpuVulkan(device, "a reused draw input came back without its device-local mirror")) return;
+std::atomic<std::uint32_t> countedBudgetReads{0};
+std::atomic<bool> countedBudgetFull{true};
+std::atomic<std::uint32_t> countedBudgetDelayMs{0};
+std::atomic<std::chrono::steady_clock::rep> countedBudgetReturned{0};
+
+VKAPI_ATTR void VKAPI_CALL countedMemoryBudget(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2* properties) {
+    countedBudgetReads.fetch_add(1, std::memory_order_relaxed);
+    if (const auto delay = countedBudgetDelayMs.load(std::memory_order_relaxed); delay != 0u) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        countedBudgetReturned = std::chrono::steady_clock::now().time_since_epoch().count();
+    }
+    for (auto* next = static_cast<VkBaseOutStructure*>(properties->pNext); next != nullptr; next = next->pNext) {
+        if (next->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) continue;
+        auto* budget = reinterpret_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(next);
+        for (std::uint32_t heap = 0; heap < VK_MAX_MEMORY_HEAPS; ++heap) {
+            budget->heapBudget[heap] = TightHeapBudget;
+            budget->heapUsage[heap] = countedBudgetFull.load(std::memory_order_relaxed) ? TightHeapBudget : 0;
+        }
+    }
+}
+
+bool drawInputMirrorTests(const Device& device) {
+    if (Recorder::DrawInputMirrors() && SkipOnCpuVulkan(device, "a reused draw input came back without its device-local mirror")) return false;
     if (!DmaBufDeviceOpens()) {
         std::cout << "skipped, host imports are unavailable: /dev/udmabuf cannot be opened; draw input mirrors not tested\n";
-        return;
+        return false;
     }
     using namespace AgcDriver::GuestMemory;
     using Use = Recorder::SnapshotUse;
@@ -8469,7 +8531,7 @@ void drawInputMirrorTests(const Device& device) {
     void* block = WriteWatched() ? AllocateWatched(bytes, 65536) : nullptr;
     if (block == nullptr) {
         std::cout << "write watching unavailable: draw input mirrors not tested\n";
-        return;
+        return false;
     }
     struct Release {
         void* block;
@@ -8509,7 +8571,7 @@ void drawInputMirrorTests(const Device& device) {
         Require(firstMirror == firstHost && reuse(second) == secondHost && use(2 * half + 4096, 0), "a draw input was mirrored with APS5_NO_INPUT_MIRRORS set or on a device whose memory is all device-local");
         Require(drawInputHolds(context, cache, firstMirror, first, held), "a reused draw input lost the bytes of its snapshot");
         cache.Sync();
-        return;
+        return true;
     }
     Require(firstMirror != nullptr && firstMirror != firstHost && !firstMirror->Mapped(), "a reused draw input came back without its device-local mirror");
     const auto firstSized = CopyDrawInput(context, &cache, first, held, 1, Use::Vertex, 0, false, 0, held);
@@ -8547,12 +8609,70 @@ void drawInputMirrorTests(const Device& device) {
     Require(narrow.ReusableDrawSnapshot(wideAt, wide, Use::Vertex, nullptr, 0, nullptr, 0, nullptr, true) == wideHost && narrow.DrawInputBytes() == std::pair<std::size_t, std::size_t>{Recorder::DrawInputBudget - 4096, 0}, "a mirror whose allocation the device-local headroom refuses was made");
     Require(narrow.ReusableDrawSnapshot(third, held, Use::Vertex) == olderHost, "a mirror the device-local headroom refused evicted an older snapshot");
     narrow.Sync();
+    const auto current = CollectWrites(address, bytes);
+    auto counted = context;
+    counted.memoryProperties2 = countedMemoryBudget;
+    counted.bufferPool = std::make_shared<BufferPool>(counted);
+    Recorder paused(counted);
+    constexpr std::size_t large = 16384;
+    const auto largeHost = std::make_shared<Buffer>(context, large, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    std::memcpy(largeHost->Bytes().data(), reinterpret_cast<const void*>(second), large);
+    const auto smallHost = snapshot(third);
+    paused.KeepDrawSnapshot(second, large, current, registry, largeHost, Use::Vertex);
+    paused.KeepDrawSnapshot(third, held, current, registry, smallHost, Use::Vertex);
+    const auto mirrored = [&](std::uint64_t at, std::size_t size) { return paused.ReusableDrawSnapshot(at, size, Use::Vertex, nullptr, 0, nullptr, 0, nullptr, true); };
+    countedBudgetFull = true;
+    countedBudgetReads = 0;
+    constexpr std::uint32_t reuses = 200;
+    const auto refusedBefore = Recorder::InputMirrorTotals().refused;
+    const auto refusedAt = std::chrono::steady_clock::now();
+    for (std::uint32_t i = 0; i < reuses; ++i) Require(mirrored(second, large) == largeHost, "a draw input was mirrored past the device-local headroom");
+    const auto allowed = 1 + static_cast<std::uint32_t>((std::chrono::steady_clock::now() - refusedAt) / Recorder::RefusedMirrorPause);
+    const auto reads = countedBudgetReads.load();
+    Require(reads <= allowed, "a refused draw input mirror was tried again on every reuse: " + std::to_string(reads) + " budget reads for " + std::to_string(reuses) + " reuses");
+    Require(Recorder::InputMirrorTotals().refused - refusedBefore == reuses, "the reuses during a refusal pause were not counted as refused mirrors");
+    bool smallRetryChecked = false;
+    for (std::uint32_t attempt = 0; attempt < 5 && !smallRetryChecked; ++attempt) {
+        auto refusalStart = refusedAt;
+        if (attempt != 0) {
+            std::this_thread::sleep_for(Recorder::RefusedMirrorPause + std::chrono::milliseconds(20));
+            refusalStart = std::chrono::steady_clock::now();
+            Require(mirrored(second, large) == largeHost, "a draw input was mirrored past the device-local headroom");
+        }
+        const auto before = countedBudgetReads.load();
+        const bool smallTried = mirrored(third, held) == smallHost && countedBudgetReads.load() == before + 1;
+        if (std::chrono::steady_clock::now() - refusalStart >= Recorder::RefusedMirrorPause) continue;
+        Require(smallTried, "a smaller draw input mirror was not tried while a larger one was refused");
+        smallRetryChecked = true;
+    }
+    if (!smallRetryChecked) std::cout << "skipped, the test thread was held past the refusal pause in each of 5 tries, so a smaller draw input was not checked while a larger one was refused\n";
+    bool slowReadChecked = false;
+    for (std::uint32_t attempt = 0; attempt < 5 && !slowReadChecked; ++attempt) {
+        std::this_thread::sleep_for(Recorder::RefusedMirrorPause + std::chrono::milliseconds(20));
+        const auto before = countedBudgetReads.load();
+        countedBudgetDelayMs = static_cast<std::uint32_t>(Recorder::RefusedMirrorPause.count()) + 20u;
+        Require(mirrored(second, large) == largeHost && countedBudgetReads.load() == before + 1, "a refused draw input mirror was not tried again once its refusal pause had passed");
+        countedBudgetDelayMs = 0;
+        const std::chrono::steady_clock::time_point slowReadReturned{std::chrono::steady_clock::duration{countedBudgetReturned.load()}};
+        Require(mirrored(second, large) == largeHost, "a draw input was mirrored past the device-local headroom after a slow budget read");
+        if (std::chrono::steady_clock::now() - slowReadReturned >= Recorder::RefusedMirrorPause) continue;
+        Require(countedBudgetReads.load() == before + 1, "a draw input mirror refused by a slow budget read was tried again at once: its refusal pause started before the read");
+        slowReadChecked = true;
+    }
+    if (!slowReadChecked) std::cout << "skipped, the test thread was held past the refusal pause after each of 5 slow budget reads, so the retry after one was not checked\n";
+    countedBudgetFull = false;
+    std::this_thread::sleep_for(Recorder::RefusedMirrorPause + std::chrono::milliseconds(20));
+    const auto resumed = mirrored(second, large);
+    Require(resumed != nullptr && resumed != largeHost && !resumed->Mapped(), "a draw input mirror was not made once the heap had room and the refusal pause had passed");
+    Require(drawInputHolds(context, paused, resumed, second, large), "a draw input mirror made after a refusal pause does not hold the bytes of its snapshot");
+    paused.Sync();
     auto unified = context;
     for (std::uint32_t heap = 0; heap < unified.memory.memoryHeapCount; ++heap) unified.memory.memoryHeaps[heap].flags |= VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
     Recorder shared(unified);
     const auto sharedHost = snapshot(fourth);
     shared.KeepDrawSnapshot(fourth, held, generation, registry, sharedHost, Use::Vertex);
     Require(shared.ReusableDrawSnapshot(fourth, held, Use::Vertex, nullptr, 0, nullptr, 0, nullptr, true) == sharedHost && shared.DrawInputBytes().second == 0, "a draw input was mirrored on a device whose memory is all device-local");
+    return slowReadChecked && smallRetryChecked;
 }
 
 bool keptInputMirrorTests(const Device& device) {
@@ -8972,11 +9092,11 @@ void drawInputInPlaceTests(const Device& device, Recorder& recorder, bool copied
     context.recorder = &recorder;
     recorder.Sync();
     const auto vertices = address + 4096;
-    context.drawInputsInPlace = !copied;
+    context.memoryPolicy.drawInputsInPlace = !copied;
     if (copied) {
         Require(InPlaceDrawInput(context, vertices, 256, 4) == nullptr, "an imported draw input was bound in place where draw inputs are copied");
         Require(!recorder.PendingReadOverlaps(vertices, 256), "a copied draw input's read was noted as an in-place read");
-        context.drawInputsInPlaceBelow = 64;
+        context.memoryPolicy.drawInputsInPlaceBelow = 64;
         Require(InPlaceDrawInput(context, vertices, 256, 4) == nullptr, "a draw input fetching its whole range above the in-place size was bound in place");
         Require(InPlaceDrawInput(context, vertices, 256, 4, nullptr, 128) == nullptr, "a draw input fetching more than the in-place size was bound in place");
         Require(InPlaceDrawInput(context, vertices, 256, 4, nullptr, 64) == nullptr, "a small draw input whose draw reads it an unknown number of times was bound in place");
@@ -9146,7 +9266,7 @@ bool indexBehindWriterTests(const Device& device, Recorder& recorder) {
         return false;
     }
     context.recorder = &recorder;
-    context.drawInputsInPlace = false;
+    context.memoryPolicy.drawInputsInPlace = false;
     context.limits.maxDrawIndexedIndexValue = 0xffffffffu;
     recorder.Sync();
     const bool configured = RuntimeSwitches::Set(RuntimeSwitch::IndexInPlaceBehindWriter);
@@ -10401,8 +10521,8 @@ bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
     Require(held == 32u * 32u * 4u, "the label readback did not publish the small tiled image");
 #if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
 #ifdef _WIN32
-    if (!base.readTrapsOverHostPointerImports) std::cout << "small tiled label read traps skipped, this driver keeps label read traps off host pointer imports\n";
-    if (std::getenv("APS5_NO_LABEL_READ_TRAP") == nullptr && base.readTrapsOverHostPointerImports) {
+    if (!base.memoryPolicy.readTrapsOverHostPointerImports) std::cout << "small tiled label read traps skipped, this driver keeps label read traps off host pointer imports\n";
+    if (std::getenv("APS5_NO_LABEL_READ_TRAP") == nullptr && base.memoryPolicy.readTrapsOverHostPointerImports) {
 #else
     if (std::getenv("APS5_NO_LABEL_READ_TRAP") == nullptr) {
 #endif
@@ -12555,6 +12675,11 @@ bool mapGateDisjointTests(const Device& device, Recorder& recorder) {
 
 std::atomic<int> exclusionStage{0};
 std::atomic<bool> exclusionSelected{false};
+std::atomic<bool> tiledFlushSelectedWithGpuLock{false};
+
+void TiledFlushSelectedLockHook() {
+    tiledFlushSelectedWithGpuLock.store(GpuMutex().HeldByThisThread(), std::memory_order_release);
+}
 
 void ExclusionSelectedBeforeHook() {
     exclusionStage.store(1, std::memory_order_release);
@@ -12586,6 +12711,13 @@ bool flushExclusionTests(const Device& device, Recorder& recorder) {
         images.back()->MarkDirty();
         Require(pendingOver(index), "(x) a dirty image is not pending");
     }
+    auto* tiledBlock = fixture.Allocate(1 << 20, 65536);
+    Require(tiledBlock != nullptr, "(x) cannot allocate the tiled selection-lock block");
+    const auto tiledAddress = tiledBlock->Address() + 0x1000;
+    auto tiledImage = fixture.Image(tiledAddress, 256);
+    recorder.Keep(tiledImage);
+    tiledImage->MarkDirty();
+    tiledImage->MarkDirty();
     Require(GpuMutex().DepthOnThisThread() == 1, "the test thread holds the GPU mutex more than once");
     struct Released {
         Released() { GpuMutex().unlock(); }
@@ -12646,6 +12778,15 @@ bool flushExclusionTests(const Device& device, Recorder& recorder) {
         flusher.join();
         StorageTexture::SetFlushSelectedHookForTest(nullptr);
         Require(!selectedInside, "(x) another thread selected pending images inside an exclusion after an overlapping exclusion ended");
+    }
+    {
+        GateWatchdog watchdog("(x) a tiled flush selected an image without the GPU mutex", 20);
+        tiledFlushSelectedWithGpuLock.store(false, std::memory_order_release);
+        StorageTexture::SetFlushSelectedHookForTest(&TiledFlushSelectedLockHook);
+        std::thread flusher([&] { StorageTexture::FlushPending(tiledAddress, 256u * 256u * 4u); });
+        flusher.join();
+        StorageTexture::SetFlushSelectedHookForTest(nullptr);
+        Require(tiledFlushSelectedWithGpuLock.load(std::memory_order_acquire), "(x) a tiled image in the label-readback size range was selected before the flush acquired the GPU mutex");
     }
     released.reset();
     const auto keptBegin = range(2).first;
@@ -20620,7 +20761,9 @@ std::filesystem::path pipelineCacheFileIn(const std::filesystem::path& directory
     Require(cache != files.end(), "the shader cache directory is missing the pipeline cache file");
     auto lock = *cache;
     lock += ".lock";
-    Require(std::ranges::all_of(files, [&](const auto& file) { return file == *cache || file == lock; }),
+    auto marker = *cache;
+    marker += ".seeded";
+    Require(std::ranges::all_of(files, [&](const auto& file) { return file == *cache || file == lock || file == marker; }),
         "the shader cache directory contains unexpected files alongside the pipeline cache");
     return *cache;
 }
@@ -20846,6 +20989,50 @@ int pipelineCacheFileTests(const Device& device) {
     {
         PipelineCache reloaded(context, properties);
         Require(holds(reloaded.Handle(), 0) && holds(reloaded.Handle(), 1), "an unseeded cache dropped pipelines from the cache file when it saved");
+    }
+    {
+        char version[17];
+        std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion));
+        const auto setSeeding = [](const char* value) {
+#ifdef _WIN32
+            _putenv_s("APS5_NO_PIPELINE_CACHE_SEED", value);
+#else
+            if (*value != '\0') setenv("APS5_NO_PIPELINE_CACHE_SEED", value, 1);
+            else unsetenv("APS5_NO_PIPELINE_CACHE_SEED");
+#endif
+        };
+        const char* inherited = std::getenv("APS5_NO_PIPELINE_CACHE_SEED");
+        struct RestoreSeeding {
+            std::optional<std::string> value;
+            ~RestoreSeeding() {
+#ifdef _WIN32
+                _putenv_s("APS5_NO_PIPELINE_CACHE_SEED", value.has_value() ? value->c_str() : "");
+#else
+                if (value.has_value()) setenv("APS5_NO_PIPELINE_CACHE_SEED", value->c_str(), 1);
+                else unsetenv("APS5_NO_PIPELINE_CACHE_SEED");
+#endif
+            }
+        } restoreSeeding{inherited != nullptr ? std::optional<std::string>(inherited) : std::nullopt};
+        setSeeding("");
+        std::filesystem::remove_all(directory);
+        {
+            PipelineCache writer(context, properties);
+            build(writer.Handle(), 0);
+            build(writer.Handle(), 1);
+        }
+        std::filesystem::rename(directory / version, directory / "0000000000000001");
+        {
+            PipelineCache seeded(context, properties);
+            Require(holds(seeded.Handle(), 0) && holds(seeded.Handle(), 1), "a new shader cache version did not inherit the pipelines of the newest older one");
+        }
+        std::filesystem::remove_all(directory / version);
+        setSeeding("1");
+        {
+            PipelineCache optedOut(context, properties);
+            Require(!holds(optedOut.Handle(), 0), "the opt-out switch did not stop a new shader cache version from inheriting pipelines");
+        }
+        setSeeding("");
+        std::filesystem::remove_all(directory);
     }
     std::filesystem::remove_all(directory);
     {
@@ -23363,9 +23550,10 @@ int main(int argc, char** argv) {
                 std::cout << "skipped, the device has no memory type outside its device-local heaps, so draw inputs get no device-local mirror\n";
                 return 77;
             }
-            drawInputMirrorTests(device);
+            const bool checked = drawInputMirrorTests(device);
             if (Recorder::DrawInputMirrors()) vertexWindowMirrorTests(device);
             drawInputReuseTests(device, recorder);
+            if (!checked) return 77;
             std::cout << "Draw input mirror tests passed with mirrors " << (Recorder::DrawInputMirrors() ? "on" : "off") << "\n";
             return 0;
         }
