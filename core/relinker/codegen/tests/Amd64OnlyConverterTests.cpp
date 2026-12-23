@@ -904,6 +904,8 @@ void converterShortSiteNeighbours() {
         const auto island = convert(join({instruction, addPacked, addPacked, addPacked, addPacked, ret, {0xEB, 0xED}}));
         require(island.Trampolines.size() == 2 && island.Reports.size() == 1 && island.Reports[0].InstructionName == name, "A short instruction between branch targets was not lowered through an island");
         require(island.Bytes[0x200] == 0xEB && Bytes(island.Bytes.begin() + 0x200 + static_cast<std::ptrdiff_t>(size), island.Bytes.begin() + 0x204 + static_cast<std::ptrdiff_t>(size)) == addPacked, "A short instruction between branch targets did not become a short jump");
+        const auto islandOffset = 0x200 + size + 2 * addPacked.size();
+        require(island.Bytes[0x201] == islandOffset - 0x202 && island.Trampolines[1].Offset == islandOffset, "The short jump does not reach the island's stub");
     }
 }
 
