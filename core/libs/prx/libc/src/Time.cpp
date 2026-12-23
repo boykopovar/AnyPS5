@@ -952,7 +952,10 @@ size_t APS5_VABI strftime_nid_postfix(char* str, size_t count, const char* forma
 size_t APS5_VABI wcsftime_nid_postfix(std::uint16_t* str, size_t count, const std::uint16_t* format, const GuestTm* timeptr) {
     if (format == nullptr) throw std::invalid_argument("wcsftime: null format");
     if (timeptr == nullptr) throw std::invalid_argument("wcsftime: null time");
-    if (str == nullptr) return 0;
+    if (str == nullptr) {
+        if (count != 0) GuestFault_nid_no_patch(__func__);
+        return 0;
+    }
     const int callerError = errno;
     GuestTm time{};
     if (!GuestCopyIn_nid_no_patch(&time, timeptr, sizeof(time))) throw std::invalid_argument("wcsftime: unreadable time");
