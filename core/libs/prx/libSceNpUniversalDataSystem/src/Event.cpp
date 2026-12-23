@@ -39,8 +39,14 @@ void post(const NpUniversalDataSystemEvent& event, int context) {
         ignore(event, context, trophy.problem);
         return;
     case Uds::TrophyEventKind::Unlock:
-        if (const auto owner = Uds::FindContext(context)) NpTrophy2RecordUnlock_nid_no_patch(owner->userId, owner->serviceLabel, trophy.trophyId);
-        else ignore(event, context, "the context does not exist");
+        if (const auto owner = Uds::FindContext(context)) {
+            const auto statEvent = Uds::StatEvent(event);
+            if (NpTrophy2RecordUnlock_nid_no_patch(owner->userId, owner->serviceLabel, trophy.trophyId)) {
+                NpTrophy2ApplyEvent_nid_no_patch(owner->userId, owner->serviceLabel, statEvent);
+            }
+        } else {
+            ignore(event, context, "the context does not exist");
+        }
         return;
     }
 }
@@ -48,6 +54,8 @@ void post(const NpUniversalDataSystemEvent& event, int context) {
 }
 
 namespace Uds {
+
+bool PublicObjectIsLive(const void* target);
 
 Owned<NpUniversalDataSystemEvent>& PublicEvents() {
     return events();
@@ -70,6 +78,7 @@ int APS5_VABI sceNpUniversalDataSystemCreateEvent(
         return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_EVENT_NAME;
     }
     if (new_event == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
+    if (prop != nullptr && !Uds::PublicObjectIsLive(prop)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_OBJECT;
     auto event = std::make_unique<NpUniversalDataSystemEvent>();
     event->name = std::move(name);
     if (prop != nullptr) event->properties = prop->Clone();
@@ -87,6 +96,10 @@ int APS5_VABI sceNpUniversalDataSystemCreateEvent(
         copied = GuestCopyOut_nid_no_patch(prop_ptr, &properties, sizeof(properties));
         errno = savedErrno;
         if (!copied) {
+            NpUniversalDataSystemEvent* cleared = nullptr;
+            savedErrno = errno;
+            GuestCopyOut_nid_no_patch(new_event, &cleared, sizeof(cleared));
+            errno = savedErrno;
             events().Release(created);
             return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
         }

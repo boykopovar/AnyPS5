@@ -141,6 +141,8 @@ constexpr int X509Library = 11;
 constexpr int AnyFunction = 0xfff;
 constexpr int MallocFailure = 65;
 constexpr int InvalidCall = 65;
+constexpr int VerifyOk = 0;
+constexpr std::uint64_t ExtensionInvalid = 0x80;
 constexpr std::uint64_t UseCheckTime = 0x2;
 constexpr std::uint64_t TrustedFirst = 0x8000;
 constexpr std::uint64_t InheritDefault = 0x1;
@@ -167,11 +169,6 @@ int APS5_VABI GetIssuer(LibreSsl3X509**, LibreSslX509StoreContext*, LibreSsl3X50
     return 0;
 }
 
-int APS5_VABI CheckIssued(LibreSslX509StoreContext*, LibreSsl3X509*, LibreSsl3X509*) {
-    NotImplemented_nid_no_patch("X509_STORE_CTX: check_issued");
-    return 0;
-}
-
 LibreSslX509VerifyParam* NewVerifyParam() {
     auto* const param = static_cast<LibreSslX509VerifyParam*>(calloc_nid_postfix(1, sizeof(LibreSslX509VerifyParam)));
     if (!param) return nullptr;
@@ -186,15 +183,35 @@ LibreSslX509VerifyParam* NewVerifyParam() {
 
 void CheckReleasable(const LibreSslX509VerifyParam* param) {
     if (!param->id) throw std::invalid_argument("X509_STORE_CTX_free: verify parameters without identity");
-    const auto* const policies = static_cast<const LibreSslStack*>(param->policies);
-    if (policies && policies->num > 0) NotImplemented_nid_no_patch("X509_STORE_CTX_free: verify parameter policies");
+}
+
+constexpr int ObjectDynamic = 0x01;
+
+void APS5_VABI FreePolicy(void* policy) {
+    ASN1_OBJECT_free_nid_postfix(static_cast<Asn1Object_nid_no_patch*>(policy));
+}
+
+LibreSslStack* CopyPolicies(const LibreSslStack* policies) {
+    auto* const copy = sk_new_nid_postfix(nullptr);
+    if (!copy) return nullptr;
+    for (int index = 0; index < sk_num_nid_postfix(policies); ++index) {
+        auto* const policy = static_cast<Asn1Object_nid_no_patch*>(sk_value_nid_disambig1_nid_postfix(policies, index));
+        Asn1Object_nid_no_patch* duplicate = policy;
+        if (policy && (policy->flags & ObjectDynamic)) duplicate = DuplicateObject_nid_no_patch(policy);
+        if (!duplicate || sk_push_nid_postfix(copy, duplicate) <= 0) {
+            if (duplicate != policy) FreePolicy(duplicate);
+            sk_pop_free_nid_disambig1_nid_postfix(copy, FreePolicy);
+            return nullptr;
+        }
+    }
+    return copy;
 }
 
 void FreeVerifyParam(LibreSslX509VerifyParam* param) {
     auto* const id = param->id;
     free_nid_postfix(param->name);
-    sk_free_nid_postfix(static_cast<LibreSslStack*>(param->policies));
-    sk_pop_free_nid_postfix(static_cast<LibreSslStack*>(id->hosts), free_nid_postfix);
+    sk_pop_free_nid_disambig1_nid_postfix(static_cast<LibreSslStack*>(param->policies), FreePolicy);
+    sk_pop_free_nid_disambig1_nid_postfix(static_cast<LibreSslStack*>(id->hosts), free_nid_postfix);
     free_nid_postfix(id->peerName);
     free_nid_postfix(id->email);
     free_nid_postfix(id->ip);
@@ -206,9 +223,9 @@ LibreSslStack* CopyHosts(const LibreSslStack* hosts) {
     auto* const copy = sk_new_nid_postfix(nullptr);
     if (!copy) return nullptr;
     for (int index = 0; index < sk_num_nid_postfix(hosts); ++index) {
-        char* const host = strdup_nid_postfix(static_cast<const char*>(sk_value_nid_postfix(hosts, index)));
+        char* const host = strdup_nid_postfix(static_cast<const char*>(sk_value_nid_disambig1_nid_postfix(hosts, index)));
         if (!host || sk_push_nid_postfix(copy, host) <= 0) {
-            sk_pop_free_nid_postfix(copy, free_nid_postfix);
+            sk_pop_free_nid_disambig1_nid_postfix(copy, free_nid_postfix);
             free_nid_postfix(host);
             return nullptr;
         }
@@ -264,11 +281,15 @@ bool Inherit(LibreSslX509VerifyParam* destination, const LibreSslX509VerifyParam
     }
     if (flags & InheritResetFlags) destination->flags = 0;
     destination->flags |= source->flags;
-    if (copy(source->policies, destination->policies) && (source->policies || destination->policies))
-        NotImplemented_nid_no_patch("X509_STORE_CTX_init: verify parameter policies");
+    if (copy(source->policies, destination->policies)) {
+        sk_pop_free_nid_disambig1_nid_postfix(static_cast<LibreSslStack*>(destination->policies), FreePolicy);
+        destination->policies = nullptr;
+        if (source->policies && !(destination->policies = CopyPolicies(static_cast<const LibreSslStack*>(source->policies))))
+            return false;
+    }
     if (copy(from->hostFlags != 0, to->hostFlags != 0)) to->hostFlags = from->hostFlags;
     if (copy(from->hosts, to->hosts)) {
-        sk_pop_free_nid_postfix(static_cast<LibreSslStack*>(to->hosts), free_nid_postfix);
+        sk_pop_free_nid_disambig1_nid_postfix(static_cast<LibreSslStack*>(to->hosts), free_nid_postfix);
         to->hosts = nullptr;
         if (from->hosts && !(to->hosts = CopyHosts(static_cast<const LibreSslStack*>(from->hosts)))) return false;
     }
@@ -304,6 +325,16 @@ struct SavedErrno {
     int value = errno;
     ~SavedErrno() { errno = value; }
 };
+
+int APS5_VABI CheckIssued(LibreSslX509StoreContext*, LibreSsl3X509* subject, LibreSsl3X509* issuer) {
+    if (X509_check_issued_nid_postfix(reinterpret_cast<LibreSslX509*>(issuer), reinterpret_cast<LibreSslX509*>(subject)) != VerifyOk)
+        return 0;
+    const auto issuerFields = CopyIn(reinterpret_cast<const LibreSslX509*>(issuer), __func__);
+    const auto subjectFields = CopyIn(reinterpret_cast<const LibreSslX509*>(subject), __func__);
+    if ((issuerFields.extensionFlags & ExtensionInvalid) != 0 || (subjectFields.extensionFlags & ExtensionInvalid) != 0)
+        return 0;
+    return 1;
+}
 
 }
 

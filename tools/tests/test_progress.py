@@ -517,6 +517,23 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(group["done_names"], ["Exported", "Inline", "Member", "Visible"])
         self.assertEqual(group["todo_names"], [])
 
+    def test_exports_with_a_trailing_return_type_are_counted(self):
+        source = (
+            "auto APS5_VABI sceTrailingStub(int value) -> int { return NotImplemented_nid_no_patch(__func__); }\n"
+            "auto APS5_VABI sceTrailingDone(int value) noexcept -> int { return value; }\n"
+            "static auto APS5_VABI Forwarded(int) -> int;\n"
+            "auto APS5_VABI Forwarded(int value) -> int { return value + 1; }\n"
+            "auto APS5_VABI sceTrailingTry() -> int try { return Forwarded(1); } catch (...) { return 0; }\n"
+            "auto APS5_VABI sceBracedStub() -> decltype(int{}) { return NotImplemented_nid_no_patch(__func__); }\n"
+            "auto APS5_VABI sceBracedDone(int value) -> decltype(int{} + 1) { return value; }\n")
+        with tempfile.TemporaryDirectory() as directory:
+            library = Path(directory) / "libSceExample"
+            library.mkdir()
+            (library / "Export.cpp").write_text(source, encoding="utf-8")
+            group = progress.scan_library(library)
+        self.assertEqual(group["done_names"], ["sceBracedDone", "sceTrailingDone", "sceTrailingTry"])
+        self.assertEqual(group["todo_names"], ["sceBracedStub", "sceTrailingStub"])
+
     def test_stub_marker_inside_raw_literals_does_not_mark_implementation_as_stub(self):
         for prefix in ("", "u8", "u", "U", "L"):
             source = ('int APS5_VABI Ready(int value) {\n'
@@ -889,6 +906,25 @@ class ProgressTests(unittest.TestCase):
              patch("sys.stdout", stdout):
             code = progress.main(argv)
         return code, stdout.getvalue()
+
+    def test_shader_source_failure_names_the_scanned_root(self):
+        libraries, shaders = self.library_snapshot()
+        failure = progress.shader_scan.ScanError("no RdnaOpcode cases in the translator")
+        for arguments, expected_code in ((["--json", "--require-shader-source"], 2), (["--json"], 0)):
+            with self.subTest(arguments=arguments):
+                stderr = io.StringIO()
+                stdout = io.StringIO()
+                with patch.object(progress, "collect_libraries", return_value=libraries), \
+                        patch.object(progress, "collect_shaders", return_value=shaders), \
+                        patch.object(progress, "collect_shader_source", side_effect=failure), \
+                        patch("sys.stderr", stderr), patch("sys.stdout", stdout):
+                    try:
+                        code = progress.main(arguments)
+                    except SystemExit as error:
+                        code = error.code
+                self.assertEqual(code, expected_code)
+                self.assertIn(str(progress.ROOT), stderr.getvalue())
+                self.assertIn("no RdnaOpcode cases in the translator", stderr.getvalue())
 
     def test_module_filter_recomputes_library_totals(self):
         libraries, shaders = self.library_snapshot()
@@ -1534,6 +1570,33 @@ class ParallelLibraryScanTests(unittest.TestCase):
                 self.assertIn("AddedReady", grown["groups"][0]["done_names"])
                 self.assertEqual(grown["done"], first["done"])
             self.assertFalse((Path(directory) / ".cache").exists())
+
+
+class RegenerateFormsTests(unittest.TestCase):
+    def test_undecodable_isa_xml_names_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            xml = Path(directory) / "isa.xml"
+            xml.write_bytes(b"\xff\xfe<Spec/>")
+            with self.assertRaises(ValueError) as raised:
+                progress.regenerate_isa_forms(xml)
+            self.assertIn(str(xml), str(raised.exception))
+            self.assertIn("can't decode", str(raised.exception))
+
+    def test_undecodable_gfx1013_xml_names_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            bad = folder / "rdna1.xml"
+            bad.write_bytes(b"\xff\xfe<Spec/>")
+            good = folder / "rdna2.xml"
+            good.write_text("<Spec/>", encoding="utf-8")
+            target = folder / "forms.txt"
+            stderr = io.StringIO()
+            with patch.object(progress, "ISA_GFX1013", target), patch("sys.stderr", stderr), \
+                    self.assertRaises(SystemExit) as raised:
+                progress.main(["--regenerate-gfx1013-forms", str(bad), str(good)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(str(bad), stderr.getvalue())
+            self.assertFalse(target.exists())
 
 
 if __name__ == "__main__":

@@ -13,7 +13,8 @@ layout(push_constant) uniform Parameters {
     uint groupX;
     uint groupY;
     uint groupZ;
-    uint unused;
+    uint site;
+    Words fault;
 } parameters;
 
 uint groups(uint threads, uint group) {
@@ -36,4 +37,9 @@ void main() {
     parameters.arguments.words[0] = valid ? x : 0u;
     parameters.arguments.words[1] = valid ? y : 0u;
     parameters.arguments.words[2] = valid ? z : 0u;
+    if (!valid && x != 0u && y != 0u && z != 0u && parameters.site != 0u && atomicCompSwap(parameters.fault.words[0], 0u, parameters.site) == 0u) {
+        parameters.fault.words[1] = x;
+        parameters.fault.words[2] = y;
+        parameters.fault.words[3] = z;
+    }
 }
