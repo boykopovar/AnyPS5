@@ -875,7 +875,7 @@ public:
         bool completed = false;
         for (std::uint32_t attempt = 0; attempt < 3u; ++attempt) {
             parentKeysRemaining = ImageTableAbi::MaxParentKeys;
-            nestedKeysRemaining = ImageTableAbi::MaxNestedKeys;
+            nestedChildren.clear();
             parentScans.clear();
             if (attempt != 0u) {
                 columns.clear();
@@ -893,6 +893,7 @@ public:
             for (const auto& sampler : plan.info.samplers) {
                 if (sampler.table != NoTable) Snapshot(sampler.source, sampler.table);
             }
+            ReadNestedChildren();
             if (!checkEpoch || runtime.descriptorScope(runtime.userContext, 0u) == invalidationsBefore) {
                 completed = true;
                 break;
@@ -1831,26 +1832,71 @@ private:
                 records.words[key] = found->second;
                 continue;
             }
-            ColumnRecords child;
+            NestedChild child;
+            child.column = &column;
             const auto heap = decodeBufferDescriptor(value);
             if (heap.Type() != 0u) {
                 child.fault = ImageTableAbi::PoisonCode(static_cast<std::uint32_t>(PoisonReason::NotBuffer));
             } else {
                 child.base = heap.Base48();
                 child.size = heap.GetSize();
-                child.records = ImageTableAbi::ScalarBufferRecords(column.addend, column.stride, column.offset, child.size);
+                child.records = std::min(ImageTableAbi::ScalarBufferRecords(column.addend, column.stride, column.offset, child.size), ImageTableAbi::KeyRecords(column.maxKey, column.stride));
                 if (child.size != 0u) {
                     tables.ranges.emplace_back(child.base, child.size);
                     records.readRanges.emplace_back(child.base, child.size);
                 }
-                ReadColumn(column, child, nestedKeysRemaining, false);
-                nestedKeysRemaining -= child.keys;
             }
-            const auto index = static_cast<std::uint32_t>(tables.nested.size());
-            if (!child.sealed) Seal(child);
-            tables.nested.push_back(CopyRecords(child));
+            const auto index = static_cast<std::uint32_t>(nestedChildren.size());
+            nestedChildren.push_back(child);
             children.emplace(value.dwords, index);
             records.words[key] = index;
+        }
+    }
+
+    std::vector<std::uint32_t> NestedKeyLimits() const {
+        std::vector<std::uint32_t> limits;
+        limits.reserve(nestedChildren.size());
+        std::uint64_t wanted = 0;
+        for (const auto& child : nestedChildren) {
+            limits.push_back(child.records);
+            wanted += child.records;
+        }
+        if (wanted <= ImageTableAbi::MaxNestedKeys) return limits;
+        auto ascending = limits;
+        std::sort(ascending.begin(), ascending.end());
+        std::uint32_t remaining = ImageTableAbi::MaxNestedKeys;
+        auto unserved = static_cast<std::uint32_t>(ascending.size());
+        for (const auto records : ascending) {
+            if (records > remaining / unserved) break;
+            remaining -= records;
+            --unserved;
+        }
+        const auto share = remaining / unserved;
+        auto extra = remaining % unserved;
+        for (auto& limit : limits) {
+            if (limit <= share) continue;
+            limit = share;
+            if (extra != 0u) {
+                ++limit;
+                --extra;
+            }
+        }
+        return limits;
+    }
+
+    void ReadNestedChildren() {
+        const auto limits = NestedKeyLimits();
+        tables.nested.reserve(nestedChildren.size());
+        for (std::size_t index = 0; index < nestedChildren.size(); ++index) {
+            const auto& child = nestedChildren[index];
+            ColumnRecords records;
+            records.base = child.base;
+            records.size = child.size;
+            records.records = child.records;
+            records.fault = child.fault;
+            if (records.fault == 0u) ReadColumn(*child.column, records, limits[index], false);
+            if (!records.sealed) Seal(records);
+            tables.nested.push_back(CopyRecords(records));
         }
     }
 
@@ -1903,13 +1949,21 @@ private:
         std::uint32_t keys = 0;
     };
 
+    struct NestedChild {
+        const TableColumn* column = nullptr;
+        std::uint64_t base = 0;
+        std::uint64_t size = 0;
+        std::uint32_t records = 0;
+        std::uint32_t fault = 0;
+    };
+
     const IrResourcePlan& plan;
     const SrtRuntime& runtime;
     SrtWalker& walker;
     const std::vector<std::uint8_t>& activeSources;
     ImageTableSnapshot& tables;
     std::uint32_t parentKeysRemaining = ImageTableAbi::MaxParentKeys;
-    std::uint32_t nestedKeysRemaining = ImageTableAbi::MaxNestedKeys;
+    std::vector<NestedChild> nestedChildren;
     std::vector<ParentScan> parentScans;
     std::map<std::uint32_t, ColumnRecords> columns;
     HashScratchIndex wordsIndex{threadScratch<HashSlot, WordsIndexTag>()};
