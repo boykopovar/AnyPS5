@@ -17,6 +17,8 @@
 #include <cstdlib>
 #include <cstring>
 
+extern "C" void MarkInitialPthread_nid_no_patch();
+
 namespace {
 
 struct GuestStart {
@@ -40,6 +42,7 @@ std::size_t guestStackBytes = 0;
 
 void* RunGuest(void* argument) {
     const auto start = *static_cast<const GuestStart*>(argument);
+    MarkInitialPthread_nid_no_patch();
     LibcRunReportMilestone_nid_no_patch(1);
     start.entry(start.block, nullptr);
     std::fprintf(stderr, "guest entry returned\n");

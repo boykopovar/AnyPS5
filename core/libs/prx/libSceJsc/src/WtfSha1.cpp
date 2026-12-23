@@ -85,16 +85,21 @@
  */
 
 #include "prx/libSceJsc/include/WtfSha1Exports.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libSceJsc/src/WtfStringAbi.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <new>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -107,28 +112,14 @@ std::atomic<const PersistenceAllocator*> registeredPersistenceAllocator{nullptr}
 constexpr std::size_t BlockSize = 64;
 constexpr std::size_t LengthOffset = 56;
 
-std::uint32_t F(int t, std::uint32_t b, std::uint32_t c, std::uint32_t d) {
-    if (t < 20) return (b & c) | ((~b) & d);
-    if (t < 40) return b ^ c ^ d;
-    if (t < 60) return (b & c) | (b & d) | (c & d);
-    return b ^ c ^ d;
-}
-
-std::uint32_t K(int t) {
-    if (t < 20) return 0x5a827999;
-    if (t < 40) return 0x6ed9eba1;
-    if (t < 60) return 0x8f1bbcdc;
-    return 0xca62c1d6;
-}
-
 std::uint32_t RotateLeft(int n, std::uint32_t x) {
     return (x << n) | (x >> (32 - n));
 }
 
-void ProcessBlock(SHA1& sha1) {
-    std::uint32_t w[80] = {0};
+void ProcessBlockData(SHA1& sha1, const std::uint8_t* block) {
+    std::uint32_t w[80];
     for (int t = 0; t < 16; ++t) {
-        const std::uint8_t* bytes = sha1.buffer + t * 4;
+        const std::uint8_t* bytes = block + t * 4;
         w[t] = (std::uint32_t{bytes[0]} << 24) | (std::uint32_t{bytes[1]} << 16) | (std::uint32_t{bytes[2]} << 8) | bytes[3];
     }
     for (int t = 16; t < 80; ++t)
@@ -140,8 +131,32 @@ void ProcessBlock(SHA1& sha1) {
     std::uint32_t d = sha1.hash[3];
     std::uint32_t e = sha1.hash[4];
 
-    for (int t = 0; t < 80; ++t) {
-        std::uint32_t temp = RotateLeft(5, a) + F(t, b, c, d) + e + w[t] + K(t);
+    for (int t = 0; t < 20; ++t) {
+        const std::uint32_t temp = RotateLeft(5, a) + ((b & c) | ((~b) & d)) + e + w[t] + 0x5a827999u;
+        e = d;
+        d = c;
+        c = RotateLeft(30, b);
+        b = a;
+        a = temp;
+    }
+    for (int t = 20; t < 40; ++t) {
+        const std::uint32_t temp = RotateLeft(5, a) + (b ^ c ^ d) + e + w[t] + 0x6ed9eba1u;
+        e = d;
+        d = c;
+        c = RotateLeft(30, b);
+        b = a;
+        a = temp;
+    }
+    for (int t = 40; t < 60; ++t) {
+        const std::uint32_t temp = RotateLeft(5, a) + ((b & c) | (b & d) | (c & d)) + e + w[t] + 0x8f1bbcdcu;
+        e = d;
+        d = c;
+        c = RotateLeft(30, b);
+        b = a;
+        a = temp;
+    }
+    for (int t = 60; t < 80; ++t) {
+        const std::uint32_t temp = RotateLeft(5, a) + (b ^ c ^ d) + e + w[t] + 0xca62c1d6u;
         e = d;
         d = c;
         c = RotateLeft(30, b);
@@ -154,7 +169,10 @@ void ProcessBlock(SHA1& sha1) {
     sha1.hash[2] += c;
     sha1.hash[3] += d;
     sha1.hash[4] += e;
+}
 
+void ProcessBlock(SHA1& sha1) {
+    ProcessBlockData(sha1, sha1.buffer);
     sha1.cursor = 0;
 }
 
@@ -179,10 +197,27 @@ void Finalize(SHA1& sha1) {
 }
 
 void AddBytes(SHA1& sha1, const std::uint8_t* input, std::size_t length) {
-    while (length--) {
-        sha1.buffer[sha1.cursor++] = *input++;
-        ++sha1.totalBytes;
-        if (sha1.cursor == BlockSize) ProcessBlock(sha1);
+    if (length == 0) return;
+    sha1.totalBytes += length;
+    if (sha1.cursor > 0) {
+        const std::size_t fill = std::min(length, BlockSize - sha1.cursor);
+        std::memcpy(sha1.buffer + sha1.cursor, input, fill);
+        sha1.cursor += fill;
+        input += fill;
+        length -= fill;
+        if (sha1.cursor == BlockSize) {
+            ProcessBlockData(sha1, sha1.buffer);
+            sha1.cursor = 0;
+        }
+    }
+    while (length >= BlockSize) {
+        ProcessBlockData(sha1, input);
+        input += BlockSize;
+        length -= BlockSize;
+    }
+    if (length > 0) {
+        std::memcpy(sha1.buffer, input, length);
+        sha1.cursor = length;
     }
 }
 
@@ -216,6 +251,47 @@ void EnsureEncoderCapacity(PersistenceEncoder& encoder, std::size_t additional) 
     encoder.capacity = static_cast<unsigned>(nextCapacity);
 }
 
+constexpr unsigned BoolSalt = 3;
+constexpr unsigned UInt32Salt = 11;
+constexpr unsigned DataSalt = 101;
+constexpr std::uint32_t NullStringLength = std::numeric_limits<std::uint32_t>::max();
+constexpr std::uint32_t MaxDecodedLength = std::numeric_limits<std::int32_t>::max();
+
+void CheckDecoder(const void* result, const Jsc::WtfAbi::PersistenceDecoder* decoder, const std::string& name) {
+    if (!result || !decoder) throw std::invalid_argument(name + " requires return storage and a decoder");
+    if (decoder->sha1.cursor >= BlockSize) throw std::invalid_argument(name + ": buffer cursor out of range");
+    if (decoder->bufferPosition > decoder->bufferEnd) throw std::invalid_argument(name + ": position past the buffer end");
+}
+
+std::size_t Remaining(const Jsc::WtfAbi::PersistenceDecoder& decoder) {
+    return static_cast<std::size_t>(decoder.bufferEnd - decoder.bufferPosition);
+}
+
+bool DecodeNumber(Jsc::WtfAbi::PersistenceDecoder& decoder, unsigned salt, void* value, std::size_t size) {
+    if (Remaining(decoder) < size) return false;
+    std::memcpy(value, decoder.bufferPosition, size);
+    decoder.bufferPosition += size;
+    AddBytes(decoder.sha1, reinterpret_cast<const std::uint8_t*>(&salt), sizeof(salt));
+    AddBytes(decoder.sha1, static_cast<const std::uint8_t*>(value), size);
+    return true;
+}
+
+void DecodeData(Jsc::WtfAbi::PersistenceDecoder& decoder, std::uint8_t* data, std::size_t size) {
+    std::memcpy(data, decoder.bufferPosition, size);
+    decoder.bufferPosition += size;
+    AddBytes(decoder.sha1, reinterpret_cast<const std::uint8_t*>(&DataSalt), sizeof(DataSalt));
+    AddBytes(decoder.sha1, data, size);
+}
+
+void* FastMalloc(std::size_t size, const std::string& name) {
+    const auto* allocator = registeredPersistenceAllocator.load(std::memory_order_acquire);
+    if (!allocator || !allocator->allocate || !allocator->deallocate)
+        throw std::runtime_error(name + ": the string requires libSceNKWebKit fastMalloc");
+    void* storage = allocator->allocate(size);
+    if (!storage) throw std::bad_alloc();
+    return storage;
+}
+
 }
 
 extern "C" {
@@ -234,6 +310,30 @@ void APS5_VABI _ZN3WTF4SHA111computeHashERSt5arrayIhLm20EE(SHA1* self, Jsc::WtfA
     }
 
     Reset(*self);
+}
+
+Jsc::WtfAbi::OwnedCString APS5_VABI _ZN3WTF4SHA19hexDigestERKSt5arrayIhLm20EE(const Jsc::WtfAbi::SHA1Digest* digest) {
+    if (!digest) throw std::invalid_argument("WTF::SHA1::hexDigest requires a digest");
+    Jsc::WtfAbi::SHA1Digest value{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(value.data(), digest, sizeof(value));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument("WTF::SHA1::hexDigest: unreadable digest");
+    const auto* allocator = registeredPersistenceAllocator.load(std::memory_order_acquire);
+    if (!allocator || !allocator->allocate)
+        throw std::runtime_error("WTF::SHA1::hexDigest: CString allocation requires libSceNKWebKit fastMalloc");
+    constexpr std::size_t HexLength = value.size() * 2;
+    void* memory = allocator->allocate(sizeof(Jsc::WtfAbi::CStringBuffer) + HexLength + 1);
+    if (!memory) throw std::bad_alloc();
+    auto* buffer = new (memory) Jsc::WtfAbi::CStringBuffer{1u, HexLength};
+    auto* output = reinterpret_cast<char*>(buffer + 1);
+    static constexpr char Digits[] = "0123456789ABCDEF";
+    for (std::size_t i = 0; i < value.size(); ++i) {
+        output[2 * i] = Digits[value[i] >> 4];
+        output[2 * i + 1] = Digits[value[i] & 15];
+    }
+    output[HexLength] = '\0';
+    return Jsc::WtfAbi::OwnedCString(buffer);
 }
 
 Jsc::WtfAbi::OptionalSHA1Digest APS5_VABI _ZN3WTF11Persistence5CoderISt5arrayIhLm20EEE6decodeERNS0_7DecoderE(Jsc::WtfAbi::PersistenceDecoder* decoder) {
@@ -268,8 +368,73 @@ void APS5_VABI _ZN3WTF11Persistence5CoderISt5arrayIhLm20EEE6encodeERNS0_7Encoder
     encoder->size += static_cast<unsigned>(value.size());
 }
 
+Jsc::WtfAbi::OptionalCString* APS5_VABI _ZN3WTF11Persistence5CoderINS_7CStringEE6decodeERNS0_7DecoderE(
+    Jsc::WtfAbi::OptionalCString* result, Jsc::WtfAbi::PersistenceDecoder* decoder) {
+    const std::string name = "WTF::Persistence::Coder<CString>::decode";
+    CheckDecoder(result, decoder, name);
+    *result = {};
+    std::uint32_t length = 0;
+    if (!DecodeNumber(*decoder, UInt32Salt, &length, sizeof(length))) return result;
+    if (length == NullStringLength) {
+        result->hasValue = true;
+        return result;
+    }
+    if (Remaining(*decoder) < length) return result;
+    if (length > MaxDecodedLength) throw std::length_error(name + ": length above INT32_MAX");
+    using Jsc::WtfAbi::CStringBuffer;
+    auto* buffer = new (FastMalloc(sizeof(CStringBuffer) + length + 1, name)) CStringBuffer{1u, length};
+    auto* characters = reinterpret_cast<std::uint8_t*>(buffer + 1);
+    DecodeData(*decoder, characters, length);
+    characters[length] = 0;
+    result->value.buffer = buffer;
+    result->hasValue = true;
+    return result;
+}
+
+Jsc::WtfAbi::OptionalString* APS5_VABI _ZN3WTF11Persistence5CoderINS_6StringEE6decodeERNS0_7DecoderE(
+    Jsc::WtfAbi::OptionalString* result, Jsc::WtfAbi::PersistenceDecoder* decoder) {
+    const std::string name = "WTF::Persistence::Coder<String>::decode";
+    CheckDecoder(result, decoder, name);
+    *result = {};
+    std::uint32_t length = 0;
+    if (!DecodeNumber(*decoder, UInt32Salt, &length, sizeof(length))) return result;
+    if (length == NullStringLength) {
+        result->hasValue = true;
+        return result;
+    }
+    std::uint8_t is8Bit = 0;
+    if (!DecodeNumber(*decoder, BoolSalt, &is8Bit, sizeof(is8Bit))) return result;
+    if (is8Bit > 1) throw std::invalid_argument(name + ": the 8-bit flag byte is neither 0 nor 1");
+    const std::size_t byteLength = static_cast<std::size_t>(length) * (is8Bit ? 1 : 2);
+    if (Remaining(*decoder) < byteLength) return result;
+    if (!length) NotImplemented_nid_no_patch(__func__);
+    if (length > MaxDecodedLength) throw std::length_error(name + ": length above INT32_MAX");
+    using Jsc::WtfAbi::StringImpl;
+    constexpr auto charactersOffset = offsetof(StringImpl, hashAndFlags) + sizeof(StringImpl::hashAndFlags);
+    const std::size_t allocationSize = std::max<std::size_t>(sizeof(StringImpl), charactersOffset + byteLength);
+    void* storage = FastMalloc(allocationSize, name);
+    auto* characters = static_cast<std::uint8_t*>(storage) + charactersOffset;
+    auto* string = new (storage) StringImpl{2u, length, characters, is8Bit ? Jsc::WtfAbi::StringImplFlag8Bit : 0u};
+    DecodeData(*decoder, characters, byteLength);
+    result->value = string;
+    result->hasValue = true;
+    return result;
+}
+
 void RegisterPersistenceAllocator_nid_no_patch(const PersistenceAllocator* allocator) {
     registeredPersistenceAllocator.store(allocator, std::memory_order_release);
 }
 
+const PersistenceAllocator* RegisteredPersistenceAllocator_nid_no_patch() {
+    return registeredPersistenceAllocator.load(std::memory_order_acquire);
 }
+
+}
+
+namespace Jsc::WtfAbi {
+
+const PersistenceAllocator* RegisteredFastMalloc() {
+    return registeredPersistenceAllocator.load(std::memory_order_acquire);
+}
+
+} // namespace Jsc::WtfAbi

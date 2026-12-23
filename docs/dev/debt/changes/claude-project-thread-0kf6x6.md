@@ -1,0 +1,5 @@
+# libSceFreeTypeOt
+
+## add Pending dependency exports
+
+- [FT_GlyphLoader_New, Done, Reset, Rewind, CreateExtra, CheckPoints, CheckSubGlyphs, Prepare, Add, CopyPoints](../../../core/libs/prx/libSceFreeTypeOt/src/GlyphLoader.cpp) (libSceFreeTypeOt) - console prototypes and version equivalence are unverified. `CopyPoints` (gone in 2.10) and `FT_Sqrt32` date this FreeType to 2.4.11-2.4.12, so the calls and LP64 records follow 2.4.12 [ftgloadr.c](https://github.com/freetype/freetype/blob/cecf93ef90c660a8b0b45e5adbbfb5ea443fb6b9/src/base/ftgloadr.c): tables pad to 8 points and 4 contours and stop at 0x7FFF, without the 1.5x growth, clamping, implicit `CreateExtra` and error `Reset` of FreeType 2.15.0; counts are signed 16-bit. `CheckPoints` frees the old tables only once all new ones are allocated, so a failure leaves the loader unchanged. `CopyPoints` reserves as for an append, as 2.4.12 does, except onto itself, where it only readjusts the loader. A null loader or source throws where FreeType dereferences it; `Done` and `Add` ignore it.

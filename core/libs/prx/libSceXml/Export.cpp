@@ -17,8 +17,10 @@
 #include "prx/libc/include/General.hpp"
 #include <cstring>
 #include <atomic>
+#include <new>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -38,7 +40,7 @@ struct XmlAllocatorWrapper {
 
 static_assert(sizeof(XmlAllocatorWrapper) == XmlAllocatorWrapperSize);
 
-int g_xmlActiveInitializers = 0;
+std::atomic<XmlHandle*> g_xmlInitializerClaim = nullptr;
 XmlAllocatorWrapper* g_xmlAllocatorWrapper = nullptr;
 std::atomic<int> g_xmlEngineUsers = 0;
 void* g_xmlEngineState = nullptr;
@@ -53,6 +55,25 @@ void XmlDeallocate(XmlMemAllocator* allocator, void* pointer, void* userData) {
     allocator->vtable->deallocate(allocator, pointer, userData);
 }
 
+struct ActiveInitializerGate {
+    XmlHandle* claim = nullptr;
+
+    explicit ActiveInitializerGate(XmlHandle* claimed) : claim(claimed) {}
+
+    ~ActiveInitializerGate() {
+        if (claim == nullptr) return;
+        XmlHandle* expected = claim;
+        g_xmlInitializerClaim.compare_exchange_strong(expected, nullptr);
+    }
+
+    ActiveInitializerGate(const ActiveInitializerGate&) = delete;
+    ActiveInitializerGate& operator=(const ActiveInitializerGate&) = delete;
+
+    void release() noexcept {
+        claim = nullptr;
+    }
+};
+
 int XmlEngineAcquire() {
     if (g_xmlEngineUsers.fetch_add(1) != 0) return 0;
     g_xmlEngineState = XmlAllocate(g_xmlEngineAllocator, XmlEngineStateSize, g_xmlEngineUserData);
@@ -65,6 +86,43 @@ void XmlEngineRelease() {
     if (g_xmlEngineUsers.fetch_sub(1) != 1) return;
     if (g_xmlEngineState != nullptr) XmlDeallocate(g_xmlEngineAllocator, g_xmlEngineState, g_xmlEngineUserData);
     g_xmlEngineState = nullptr;
+}
+
+struct XmlWrapperOwner {
+    void* impl;
+    XmlAllocatorWrapper* wrapper;
+};
+
+std::vector<XmlWrapperOwner> g_xmlWrapperOwners;
+
+bool RegisterWrapperOwner(void* impl, XmlAllocatorWrapper* wrapper) {
+    for (XmlWrapperOwner& owner : g_xmlWrapperOwners) {
+        if (owner.impl == impl) {
+            owner.wrapper = wrapper;
+            return true;
+        }
+    }
+    try {
+        g_xmlWrapperOwners.push_back({impl, wrapper});
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    return true;
+}
+
+XmlAllocatorWrapper* FindWrapperOwner(void* impl) {
+    for (const XmlWrapperOwner& owner : g_xmlWrapperOwners) {
+        if (owner.impl == impl) return owner.wrapper;
+    }
+    return nullptr;
+}
+
+void RemoveWrapperOwner(void* impl) {
+    for (std::size_t index = 0; index < g_xmlWrapperOwners.size(); ++index) {
+        if (g_xmlWrapperOwners[index].impl != impl) continue;
+        g_xmlWrapperOwners.erase(g_xmlWrapperOwners.begin() + static_cast<std::ptrdiff_t>(index));
+        return;
+    }
 }
 
 constexpr std::size_t XmlNodeIdFieldsSize = offsetof(XmlNodeId, flag) + sizeof(std::uint8_t);
@@ -137,14 +195,23 @@ std::size_t GuestStringLength(const char* buffer) {
 void XmlTerminate(XmlHandle* self) {
     XmlHandle localSelf{};
     if (!CopyInGuest(localSelf, self) || localSelf.impl == nullptr) return;
+    ActiveInitializerGate gate(self);
     const auto* impl = static_cast<const XmlInitParameter*>(localSelf.impl);
-    XmlEngineRelease();
-    if (g_xmlActiveInitializers > 0) --g_xmlActiveInitializers;
-    if (g_xmlAllocatorWrapper != nullptr) {
-        XmlDeallocate(impl->allocator, g_xmlAllocatorWrapper, impl->userData);
+    try {
+        XmlEngineRelease();
+        XmlAllocatorWrapper* wrapper = FindWrapperOwner(localSelf.impl);
+        if (wrapper != nullptr) {
+            RemoveWrapperOwner(localSelf.impl);
+            if (g_xmlAllocatorWrapper == wrapper) g_xmlAllocatorWrapper = nullptr;
+            XmlDeallocate(impl->allocator, wrapper, impl->userData);
+        }
+        XmlDeallocate(impl->allocator, localSelf.impl, impl->userData);
+    } catch (...) {
+        RemoveWrapperOwner(localSelf.impl);
         g_xmlAllocatorWrapper = nullptr;
+        ClearHandle(self);
+        throw;
     }
-    XmlDeallocate(impl->allocator, localSelf.impl, impl->userData);
     localSelf.impl = nullptr;
     CopyOutGuest(self, localSelf);
 }
@@ -217,12 +284,15 @@ int APS5_VABI _ZN3sce3Xml11Initializer10initializeEPKNS0_13InitParameterE(XmlHan
     if (!CopyInGuest(localSelf, self)) return XmlErrorInvalidParameter;
     if (localSelf.impl != nullptr) return XmlAlreadyInitialized;
     if (parameter == nullptr) return XmlErrorInvalidParameter;
-    if (g_xmlActiveInitializers > 0) return XmlAlreadyInitialized;
+    XmlHandle* expected = nullptr;
+    if (!g_xmlInitializerClaim.compare_exchange_strong(expected, self)) return XmlAlreadyInitialized;
+    ActiveInitializerGate gate(self);
     XmlInitParameter localParam{};
     if (!CopyInGuest(localParam, parameter)) return XmlErrorInvalidParameter;
     if (localParam.allocator == nullptr) throw std::invalid_argument("sce::Xml::Initializer::initialize: null allocator");
     void* impl = XmlAllocate(localParam.allocator, XmlInitializerImplSize, localParam.userData);
     if (impl == nullptr) return XmlErrorNoMemory;
+    RemoveWrapperOwner(impl);
     std::memcpy(impl, &localParam, XmlInitializerImplSize);
     localSelf.impl = impl;
     if (!CopyOutGuest(self, localSelf)) {
@@ -231,16 +301,22 @@ int APS5_VABI _ZN3sce3Xml11Initializer10initializeEPKNS0_13InitParameterE(XmlHan
     }
     auto* wrapper = static_cast<XmlAllocatorWrapper*>(XmlAllocate(localParam.allocator, XmlAllocatorWrapperSize, localParam.userData));
     if (wrapper == nullptr) {
+        gate.release();
         XmlTerminate(self);
         return XmlErrorNoMemory;
     }
-    *wrapper = {nullptr, localParam.allocator};
+    *wrapper = {impl, localParam.allocator};
+    if (!RegisterWrapperOwner(impl, wrapper)) {
+        XmlDeallocate(localParam.allocator, wrapper, localParam.userData);
+        XmlTerminate(self);
+        return XmlErrorNoMemory;
+    }
     g_xmlAllocatorWrapper = wrapper;
     g_xmlEngineAllocator = localParam.allocator;
     g_xmlEngineUserData = localParam.userData;
     const int result = XmlEngineAcquire();
     if (result < 0) return result;
-    ++g_xmlActiveInitializers;
+    gate.release();
     return result;
 }
 
@@ -383,16 +459,16 @@ void APS5_VABI _ZN3sce3Xml3Dom15DocumentBuilderD2Ev(XmlHandle* self) {
     XmlDom::BuilderDestroy(self);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom4Node11appendChildENS1_6NodeIdE() {
-    NotImplemented_nid_no_patch(__func__);
+XmlNodeId* APS5_VABI _ZN3sce3Xml3Dom4Node11appendChildENS1_6NodeIdE(XmlNodeId* result, XmlNode* self, XmlNodeId child) {
+    return XmlDom::NodeAppendChild(result, self, child);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom4Node11removeChildENS1_6NodeIdE() {
-    NotImplemented_nid_no_patch(__func__);
+XmlNodeId* APS5_VABI _ZN3sce3Xml3Dom4Node11removeChildENS1_6NodeIdE(XmlNodeId* result, XmlNode* self, XmlNodeId child) {
+    return XmlDom::NodeRemoveChild(result, self, child);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom4Node12insertBeforeENS1_6NodeIdES3_() {
-    NotImplemented_nid_no_patch(__func__);
+XmlNodeId* APS5_VABI _ZN3sce3Xml3Dom4Node12insertBeforeENS1_6NodeIdES3_(XmlNodeId* result, XmlNode* self, XmlNodeId newChild, XmlNodeId refChild) {
+    return XmlDom::NodeInsertBefore(result, self, newChild, refChild);
 }
 
 void APS5_VABI _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(XmlNode* self, XmlNodeId id) {
@@ -478,72 +554,79 @@ int APS5_VABI _ZN3sce3Xml3Dom8Document10importNodeENS1_6NodeIdES3_PKS2_S3_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom8Document10initializeEPKNS0_11InitializerE() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI _ZN3sce3Xml3Dom8Document10initializeEPKNS0_11InitializerE(XmlHandle* self, const XmlHandle* initializer) {
+    return XmlDom::DocumentInitialize(self, initializer);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom8Document10insertNodeENS1_6NodeIdES3_S3_() {
-    NotImplemented_nid_no_patch(__func__);
+XmlNodeId* APS5_VABI _ZN3sce3Xml3Dom8Document10insertNodeENS1_6NodeIdES3_S3_(XmlNodeId* result, XmlHandle* self, XmlNodeId parent, XmlNodeId refChild, XmlNodeId child) {
+    return XmlDom::DocumentInsertNode(result, self, parent, refChild, child);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom8Document11removeChildENS1_6NodeIdES3_() {
-    NotImplemented_nid_no_patch(__func__);
+XmlNodeId* APS5_VABI _ZN3sce3Xml3Dom8Document11removeChildENS1_6NodeIdES3_(XmlNodeId* result, XmlHandle* self, XmlNodeId child, XmlNodeId parent) {
+    return XmlDom::DocumentRemoveChild(result, self, child, parent);
 }
 
 void APS5_VABI _ZN3sce3Xml3Dom8Document11resetStatusEv(XmlHandle* self) {
     XmlDom::DocumentResetStatus(self);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom8Document11setWritableEv() {
-    NotImplemented_nid_no_patch(__func__);
+XmlNodeId* APS5_VABI _ZN3sce3Xml3Dom8Document11setWritableEv(XmlNodeId* result, XmlHandle* self) {
+    return XmlDom::DocumentSetWritable(result, self);
 }
 
 int APS5_VABI _ZN3sce3Xml3Dom8Document12importParentEPKS2_NS1_6NodeIdE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom8Document12setAttrValueENS1_6NodeIdEPKNS0_6StringES6_() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI _ZN3sce3Xml3Dom8Document12setAttrValueENS1_6NodeIdEPKNS0_6StringES6_(XmlHandle* self, XmlNodeId node, const XmlString* name, const XmlString* value) {
+    return XmlDom::DocumentSetAttrValue(self, node, name, value);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom8Document12setAttributeENS1_6NodeIdEPKNS0_6StringES6_() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI _ZN3sce3Xml3Dom8Document12setAttributeENS1_6NodeIdEPKNS0_6StringES6_(XmlHandle* self, XmlNodeId node, const XmlString* name, const XmlString* value) {
+    return XmlDom::DocumentSetAttribute(self, node, name, value);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom8Document13createElementEPKNS0_6StringEPKNS0_13AttributeListES5_() {
-    NotImplemented_nid_no_patch(__func__);
+XmlNodeId* APS5_VABI _ZN3sce3Xml3Dom8Document13createElementEPKNS0_6StringEPKNS0_13AttributeListES5_(XmlNodeId* result, XmlHandle* self, const XmlString* name, const XmlHandle* attrs, const XmlString* text) {
+    return XmlDom::DocumentCreateElement(result, self, name, attrs, text);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom8Document13recurseDeleteENS1_6NodeIdE() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI _ZN3sce3Xml3Dom8Document13recurseDeleteENS1_6NodeIdE(XmlHandle* self, XmlNodeId node) {
+    return XmlDom::DocumentRecurseDelete(self, node);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom8Document14createTextNodeEPKNS0_6StringE() {
-    NotImplemented_nid_no_patch(__func__);
+XmlNodeId* APS5_VABI _ZN3sce3Xml3Dom8Document14createTextNodeEPKNS0_6StringE(XmlNodeId* result, XmlHandle* self, const XmlString* text) {
+    return XmlDom::DocumentCreateTextNode(result, self, text);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom8Document15addElementChildENS1_6NodeIdEPKNS0_6StringEPKNS0_13AttributeListES6_() {
-    NotImplemented_nid_no_patch(__func__);
+XmlNodeId* APS5_VABI _ZN3sce3Xml3Dom8Document15addElementChildENS1_6NodeIdEPKNS0_6StringEPKNS0_13AttributeListES6_(XmlNodeId* result, XmlHandle* self, XmlNodeId parent, const XmlString* name, const XmlHandle* attrs, const XmlString* text) {
+    return XmlDom::DocumentAddElementChild(result, self, parent, name, attrs, text);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom8Document15removeAttributeENS1_6NodeIdEPKNS0_6StringE() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI _ZN3sce3Xml3Dom8Document15removeAttributeENS1_6NodeIdEPKNS0_6StringE(XmlHandle* self, XmlNodeId node, const XmlString* name) {
+    return XmlDom::DocumentRemoveAttribute(self, node, name);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom8Document16removeAttributesENS1_6NodeIdE() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI _ZN3sce3Xml3Dom8Document16removeAttributesENS1_6NodeIdE(XmlHandle* self, XmlNodeId node) {
+    return XmlDom::DocumentRemoveAttributes(self, node);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom8Document16setAttributeListENS1_6NodeIdEPKNS0_13AttributeListE() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI _ZN3sce3Xml3Dom8Document16setAttributeListENS1_6NodeIdEPKNS0_13AttributeListE(XmlHandle* self, XmlNodeId node, const XmlHandle* attrs) {
+    return XmlDom::DocumentSetAttributeList(self, node, attrs);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom8Document7setTextENS1_6NodeIdEPKNS0_6StringE() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI _ZN3sce3Xml3Dom8Document7setTextENS1_6NodeIdEPKNS0_6StringE(XmlHandle* self, XmlNodeId node, const XmlString* text) {
+    return XmlDom::DocumentSetText(self, node, text);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom8Document9serializeEPKNS0_18SerializeParameterEPNS0_6StringE() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI _ZN3sce3Xml3Dom8Document9serializeEPKNS0_18SerializeParameterEPNS0_6StringE(XmlHandle* self, const XmlSerializeParameter* parameter, XmlString* result) {
+    if (!XmlDom::DocumentIsAvailable(self)) return XmlErrorNotInitialized;
+    if (result == nullptr) return XmlErrorInvalidParameter;
+    std::uint8_t flags = 0;
+    if (parameter != nullptr && !CopyInGuest(flags, reinterpret_cast<const std::uint8_t*>(parameter))) throw std::logic_error("sce::Xml::Dom::Document::serialize: reading a parameter that is not readable faults in 13.40");
+    const std::string& text = XmlDom::DocumentSerialize(self, (flags & 1) != 0);
+    const XmlString value{text.c_str(), text.size()};
+    if (!CopyOutGuest(result, value)) throw std::logic_error("sce::Xml::Dom::Document::serialize: writing a result that is not writable faults in 13.40");
+    return 0;
 }
 
 int APS5_VABI _ZN3sce3Xml3Dom8Document9terminateEv(XmlHandle* self) {
@@ -864,8 +947,8 @@ int APS5_VABI _ZNK3sce3Xml13AttributeList9getLengthEv(const XmlHandle* self) {
     return XmlDom::ContainerGetLength(self);
 }
 
-int APS5_VABI _ZNK3sce3Xml3Dom4Node11getNodeNameEv() {
-    NotImplemented_nid_no_patch(__func__);
+XmlString* APS5_VABI _ZNK3sce3Xml3Dom4Node11getNodeNameEv(XmlString* result, const XmlNode* self) {
+    return XmlDom::NodeName(result, self, __func__);
 }
 
 std::uint32_t APS5_VABI _ZNK3sce3Xml3Dom4Node11getNodeTypeEv(const XmlNode* self) {
@@ -879,36 +962,36 @@ bool APS5_VABI _ZNK3sce3Xml3Dom4Node11isAvailableEv(const XmlNode* self) {
     return local.document != nullptr && local.node != nullptr;
 }
 
-int APS5_VABI _ZNK3sce3Xml3Dom4Node12getLastChildEv() {
-    NotImplemented_nid_no_patch(__func__);
+XmlNodeId* APS5_VABI _ZNK3sce3Xml3Dom4Node12getLastChildEv(XmlNodeId* result, const XmlNode* self) {
+    return XmlDom::NodeRelative(result, self, XmlDom::NodeQuery::LastChild, __func__);
 }
 
-int APS5_VABI _ZNK3sce3Xml3Dom4Node12getNodeValueEv() {
-    NotImplemented_nid_no_patch(__func__);
+XmlString* APS5_VABI _ZNK3sce3Xml3Dom4Node12getNodeValueEv(XmlString* result, const XmlNode* self) {
+    return XmlDom::NodeValue(result, self, __func__);
 }
 
-int APS5_VABI _ZNK3sce3Xml3Dom4Node13getAttributesEPNS1_8NodeListE() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI _ZNK3sce3Xml3Dom4Node13getAttributesEPNS1_8NodeListE(const XmlNode* self, XmlHandle* list) {
+    return XmlDom::NodeAttributes(self, list);
 }
 
 int APS5_VABI _ZNK3sce3Xml3Dom4Node13getAttributesEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK3sce3Xml3Dom4Node13getChildNodesEPNS1_8NodeListE() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI _ZNK3sce3Xml3Dom4Node13getChildNodesEPNS1_8NodeListE(const XmlNode* self, XmlHandle* list) {
+    return XmlDom::NodeChildNodes(self, list);
 }
 
 int APS5_VABI _ZNK3sce3Xml3Dom4Node13getChildNodesEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK3sce3Xml3Dom4Node13getFirstChildEv() {
-    NotImplemented_nid_no_patch(__func__);
+XmlNodeId* APS5_VABI _ZNK3sce3Xml3Dom4Node13getFirstChildEv(XmlNodeId* result, const XmlNode* self) {
+    return XmlDom::NodeRelative(result, self, XmlDom::NodeQuery::FirstChild, __func__);
 }
 
-int APS5_VABI _ZNK3sce3Xml3Dom4Node13getParentNodeEv() {
-    NotImplemented_nid_no_patch(__func__);
+XmlNodeId* APS5_VABI _ZNK3sce3Xml3Dom4Node13getParentNodeEv(XmlNodeId* result, const XmlNode* self) {
+    return XmlDom::NodeRelative(result, self, XmlDom::NodeQuery::Parent, __func__);
 }
 
 bool APS5_VABI _ZNK3sce3Xml3Dom4Node13hasAttributesEv(const XmlNode* self) {
@@ -919,20 +1002,20 @@ bool APS5_VABI _ZNK3sce3Xml3Dom4Node13hasChildNodesEv(const XmlNode* self) {
     return XmlDom::NodeHasChildNodes(self);
 }
 
-int APS5_VABI _ZNK3sce3Xml3Dom4Node14getNextSiblingEv() {
-    NotImplemented_nid_no_patch(__func__);
+XmlNodeId* APS5_VABI _ZNK3sce3Xml3Dom4Node14getNextSiblingEv(XmlNodeId* result, const XmlNode* self) {
+    return XmlDom::NodeRelative(result, self, XmlDom::NodeQuery::Sibling, __func__);
 }
 
-int APS5_VABI _ZNK3sce3Xml3Dom4Node16getOwnerDocumentEv() {
-    NotImplemented_nid_no_patch(__func__);
+XmlHandle* APS5_VABI _ZNK3sce3Xml3Dom4Node16getOwnerDocumentEv(XmlHandle* result, const XmlNode* self) {
+    return XmlDom::NodeGetOwnerDocument(result, self);
 }
 
 XmlNodeId* APS5_VABI _ZNK3sce3Xml3Dom8Document10getDocRootEv(XmlNodeId* result, const XmlHandle* self) {
-    return XmlDom::DocumentNode(result, self, XmlDom::NodeQuery::DocRoot, XmlNodeId{});
+    return XmlDom::DocumentNode(result, self, XmlDom::NodeQuery::DocRoot, XmlNodeId{}, __func__);
 }
 
 XmlNodeId* APS5_VABI _ZNK3sce3Xml3Dom8Document10getSiblingENS1_6NodeIdE(XmlNodeId* result, const XmlHandle* self, XmlNodeId node) {
-    return XmlDom::DocumentNode(result, self, XmlDom::NodeQuery::Sibling, node);
+    return XmlDom::DocumentNode(result, self, XmlDom::NodeQuery::Sibling, node, __func__);
 }
 
 
@@ -949,55 +1032,55 @@ bool APS5_VABI _ZNK3sce3Xml3Dom8Document10isReadOnlyEv(const XmlHandle* self) {
 }
 
 XmlNodeId* APS5_VABI _ZNK3sce3Xml3Dom8Document7getRootEv(XmlNodeId* result, const XmlHandle* self) {
-    return XmlDom::DocumentNode(result, self, XmlDom::NodeQuery::Root, XmlNodeId{});
+    return XmlDom::DocumentNode(result, self, XmlDom::NodeQuery::Root, XmlNodeId{}, __func__);
 }
 
 XmlNodeId* APS5_VABI _ZNK3sce3Xml3Dom8Document13getFirstChildENS1_6NodeIdE(XmlNodeId* result, const XmlHandle* self, XmlNodeId node) {
-    return XmlDom::DocumentNode(result, self, XmlDom::NodeQuery::FirstChild, node);
+    return XmlDom::DocumentNode(result, self, XmlDom::NodeQuery::FirstChild, node, __func__);
 }
 
 XmlNodeId* APS5_VABI _ZNK3sce3Xml3Dom8Document9getParentENS1_6NodeIdE(XmlNodeId* result, const XmlHandle* self, XmlNodeId node) {
-    return XmlDom::DocumentNode(result, self, XmlDom::NodeQuery::Parent, node);
+    return XmlDom::DocumentNode(result, self, XmlDom::NodeQuery::Parent, node, __func__);
 }
 
 XmlNodeId* APS5_VABI _ZNK3sce3Xml3Dom8Document12getLastChildENS1_6NodeIdE(XmlNodeId* result, const XmlHandle* self, XmlNodeId node) {
-    return XmlDom::DocumentNode(result, self, XmlDom::NodeQuery::LastChild, node);
+    return XmlDom::DocumentNode(result, self, XmlDom::NodeQuery::LastChild, node, __func__);
 }
 
 XmlNodeId* APS5_VABI _ZNK3sce3Xml3Dom8Document12getFirstAttrENS1_6NodeIdE(XmlNodeId* result, const XmlHandle* self, XmlNodeId node) {
-    return XmlDom::DocumentNode(result, self, XmlDom::NodeQuery::FirstAttribute, node);
+    return XmlDom::DocumentNode(result, self, XmlDom::NodeQuery::FirstAttribute, node, __func__);
 }
 
 XmlNodeId* APS5_VABI _ZNK3sce3Xml3Dom8Document11getNextAttrENS1_6NodeIdE(XmlNodeId* result, const XmlHandle* self, XmlNodeId node) {
-    return XmlDom::DocumentNode(result, self, XmlDom::NodeQuery::NextAttribute, node);
+    return XmlDom::DocumentNode(result, self, XmlDom::NodeQuery::NextAttribute, node, __func__);
 }
 
 XmlString* APS5_VABI _ZNK3sce3Xml3Dom8Document11getNodeNameENS1_6NodeIdE(XmlString* result, const XmlHandle* self, XmlNodeId node) {
-    return XmlDom::DocumentString(result, self, XmlDom::StringQuery::NodeName, node);
+    return XmlDom::DocumentString(result, self, XmlDom::StringQuery::NodeName, node, __func__);
 }
 
 XmlString* APS5_VABI _ZNK3sce3Xml3Dom8Document7getTextENS1_6NodeIdE(XmlString* result, const XmlHandle* self, XmlNodeId node) {
-    return XmlDom::DocumentString(result, self, XmlDom::StringQuery::Text, node);
+    return XmlDom::DocumentString(result, self, XmlDom::StringQuery::Text, node, __func__);
 }
 
 XmlString* APS5_VABI _ZNK3sce3Xml3Dom8Document14getSkippedTextENS1_6NodeIdE(XmlString* result, const XmlHandle* self, XmlNodeId node) {
-    return XmlDom::DocumentString(result, self, XmlDom::StringQuery::SkippedText, node);
+    return XmlDom::DocumentString(result, self, XmlDom::StringQuery::SkippedText, node, __func__);
 }
 
 XmlString* APS5_VABI _ZNK3sce3Xml3Dom8Document11getAttrNameENS1_6NodeIdE(XmlString* result, const XmlHandle* self, XmlNodeId node) {
-    return XmlDom::DocumentString(result, self, XmlDom::StringQuery::AttributeName, node);
+    return XmlDom::DocumentString(result, self, XmlDom::StringQuery::AttributeName, node, __func__);
 }
 
 XmlString* APS5_VABI _ZNK3sce3Xml3Dom8Document12getAttrValueENS1_6NodeIdE(XmlString* result, const XmlHandle* self, XmlNodeId node) {
-    return XmlDom::DocumentString(result, self, XmlDom::StringQuery::AttributeValue, node);
+    return XmlDom::DocumentString(result, self, XmlDom::StringQuery::AttributeValue, node, __func__);
 }
 
 XmlString* APS5_VABI _ZNK3sce3Xml3Dom8Document9getEntityENS1_6NodeIdE(XmlString* result, const XmlHandle* self, XmlNodeId node) {
-    return XmlDom::DocumentString(result, self, XmlDom::StringQuery::Entity, node);
+    return XmlDom::DocumentString(result, self, XmlDom::StringQuery::Entity, node, __func__);
 }
 
 XmlString* APS5_VABI _ZNK3sce3Xml3Dom8Document12getAttributeENS1_6NodeIdEPKNS0_6StringE(XmlString* result, const XmlHandle* self, XmlNodeId node, const XmlString* name) {
-    return XmlDom::DocumentAttribute(result, self, node, name);
+    return XmlDom::DocumentAttribute(result, self, node, name, __func__);
 }
 
 int APS5_VABI _ZNK3sce3Xml3Dom8Document11getNodeTypeENS1_6NodeIdE(const XmlHandle* self, XmlNodeId node) {
