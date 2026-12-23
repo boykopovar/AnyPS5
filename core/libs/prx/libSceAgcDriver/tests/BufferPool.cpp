@@ -2323,7 +2323,7 @@ void TableLookups() {
 
 VkDeviceSize FloorFromEnvironment() {
     const char* value = std::getenv("APS5_POOL_RETAINED_FLOOR_MIB");
-    return std::min<VkDeviceSize>(value != nullptr ? std::strtoull(value, nullptr, 10) : 128, VkDeviceSize{1} << 30u) * MiB;
+    return static_cast<VkDeviceSize>(value != nullptr ? std::clamp<long long>(std::strtoll(value, nullptr, 10), 0, 1LL << 30) : 128) * MiB;
 }
 
 VkDeviceSize KeptAboveFloor(VkDeviceSize floor, VkDeviceSize slot, VkDeviceSize total) {
