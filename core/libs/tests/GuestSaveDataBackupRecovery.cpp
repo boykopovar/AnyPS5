@@ -82,7 +82,7 @@ SceSaveDataDirName Name() {
 
 bool Step(const char* step, const char* path) {
     if (rollbackCall != 0 && std::strcmp(step, "backup.rollback") == 0 && ++rollbackCalls == rollbackCall) return false;
-    if (stopStep == nullptr || std::strcmp(stopStep, step) != 0 || ++calls != stopCall) return true;
+    if (stopStep == nullptr || (std::strcmp(stopStep, "any") != 0 && std::strcmp(stopStep, step) != 0) || ++calls != stopCall) return true;
     if (stepMode == StepMode::Fail) return false;
     if (stepMode == StepMode::Obstruct) {
         Write(path, "obstacle");
@@ -221,6 +221,15 @@ int Child(int argc, char** argv) {
         request.dir_name = &name;
         Require(sceSaveDataRestoreBackupData(&request) == 0);
         Require(Read("_sd/kept/nested/data.bin") == std::string(argv[3]) + std::string("\0\xff\x01", 3));
+    } else if (operation == "mount") {
+        auto name = Name();
+        SaveDataMount3 request{};
+        request.user_id = 7;
+        request.dir_name = &name;
+        request.mount_mode = 1;
+        SaveDataMountResult mounted{};
+        Require(sceSaveDataMount3(&request, &mounted) == 0);
+        Require(sceSaveDataUmount2(0, &mounted.mount_point) == 0);
     } else if (operation == "delete") {
         auto name = Name();
         SaveDataDelete request{};
@@ -404,6 +413,30 @@ void Restore(const std::filesystem::path& executable) {
     Require(Read("_sd/kept.param") == Read(Backup / "save.param"));
     Require(Read("_sd/kept.blocks") == Read(Backup / "save.blocks"));
     NoCopies();
+}
+
+void InterruptedRestore(const std::filesystem::path& executable) {
+    const auto live = [] {
+        return std::pair{Tree("_sd/kept"), std::pair{Read("_sd/kept.param"), Read("_sd/kept.blocks")}};
+    };
+    int call = 1;
+    for (;; ++call) {
+        const auto backup = Start(executable);
+        const auto saved = live();
+        Write("_sd/kept/live-only", "not in the backup");
+        Write("_sd/kept.param", "live" + saved.second.first.substr(4));
+        const auto newer = live();
+        const int status = Run(executable, {"restore", "old", "any", "stop", std::to_string(call).c_str()});
+        if (status == 0) break;
+        Require(status == Interrupted);
+        std::printf("interrupted at step %d\n", call);
+        std::fflush(stdout);
+        Require(Run(executable, {"mount", "kept"}) == 0);
+        Require(live() == newer || live() == saved);
+        Require(Run(executable, {"restore", "old"}) == 0);
+        Require(live() == saved && Tree(Backup) == backup);
+    }
+    Require(call > 12);
 }
 
 void Delete(const std::filesystem::path& executable) {
@@ -664,6 +697,7 @@ int main(int argc, char** argv) {
         else if (operation == "failure") RecoveryFailure(executable);
         else if (operation == "retry") Retry(executable);
         else if (operation == "restore") Restore(executable);
+        else if (operation == "interrupted_restore") InterruptedRestore(executable);
         else if (operation == "delete") Delete(executable);
 #ifndef _WIN32
         else if (operation == "delete_failure") {
