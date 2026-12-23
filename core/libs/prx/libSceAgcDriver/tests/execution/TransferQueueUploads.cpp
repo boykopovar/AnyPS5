@@ -278,9 +278,12 @@ void failedCopyBackSubmitKeepsBatch(AgcDriver::VulkanDevice& device) {
 
 struct DeviceFaults {
     static inline PFN_vkGetDeviceProcAddr real = nullptr;
+    static inline PFN_vkQueueSubmit queueSubmit = nullptr;
     static inline bool failWaits = false;
     static inline bool oversize = false;
     static inline bool failIdleAfterDrain = false;
+    static inline bool failMainSubmit = false;
+    static inline VkQueue mainQueue = VK_NULL_HANDLE;
 
     static VKAPI_ATTR void VKAPI_CALL requirements(VkDevice device, VkBuffer buffer, VkMemoryRequirements* result) {
         reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(real(device, "vkGetBufferMemoryRequirements"))(device, buffer, result);
@@ -296,16 +299,26 @@ struct DeviceFaults {
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
 
+    static VKAPI_ATTR VkResult VKAPI_CALL submit(VkQueue queue, std::uint32_t count, const VkSubmitInfo* submissions, VkFence fence) {
+        if (failMainSubmit && queue == mainQueue) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        return queueSubmit(queue, count, submissions, fence);
+    }
+
     static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL resolve(VkDevice device, const char* name) {
         if (failWaits && std::string_view(name) == "vkWaitSemaphoresKHR") return reinterpret_cast<PFN_vkVoidFunction>(&wait);
         if (failWaits && std::string_view(name) == "vkDeviceWaitIdle") return reinterpret_cast<PFN_vkVoidFunction>(&idle);
         if (failIdleAfterDrain && std::string_view(name) == "vkDeviceWaitIdle") return reinterpret_cast<PFN_vkVoidFunction>(&drainThenFail);
         if (oversize && std::string_view(name) == "vkGetBufferMemoryRequirements") return reinterpret_cast<PFN_vkVoidFunction>(&requirements);
+        if (std::string_view(name) == "vkQueueSubmit") {
+            queueSubmit = reinterpret_cast<PFN_vkQueueSubmit>(real(device, name));
+            return reinterpret_cast<PFN_vkVoidFunction>(&submit);
+        }
         return real(device, name);
     }
 
     static Context Wrap(Context context) {
         real = context.deviceProc;
+        mainQueue = context.queue;
         context.deviceProc = &resolve;
         return context;
     }
@@ -349,6 +362,35 @@ void failedCopyBackWaitKeepsOwners(AgcDriver::VulkanDevice& device, bool teardow
         Recorder::ReleaseAbandonedOwnersForTest();
     }
     Require(source.expired(), "the copy-back source was still kept after its recorder was destroyed");
+}
+
+void failedDiscardKeepsUploadOwners(AgcDriver::VulkanDevice& device) {
+    const auto context = device.graphicsContext();
+    constexpr std::size_t bytes = 65536;
+    auto host = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    auto mirror = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    const std::weak_ptr<Buffer> source = host;
+    BatchHold gate(context.device);
+    {
+        Recorder recorder(DeviceFaults::Wrap(context), true);
+        const ReleaseOnExit release{gate};
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            gate.ArmTransfer(recorder);
+            Require(recorder.CopyOnTransferQueue(*host, *mirror, bytes, VK_PIPELINE_STAGE_TRANSFER_BIT), "the upload was not recorded on the transfer queue");
+            recorder.Keep(std::move(host));
+            recorder.Keep(mirror);
+            DeviceFaults::failMainSubmit = true;
+            DeviceFaults::failWaits = true;
+            const bool failed = throws([&] { recorder.Submit(); });
+            DeviceFaults::failMainSubmit = false;
+            DeviceFaults::failWaits = false;
+            Require(failed, "a failed main-queue submission did not reach the caller");
+        }
+        Require(!source.expired(), "the upload source was destroyed while the upload may still run");
+        Require(gate.Release() == VK_SUCCESS, "cannot release the transfer hold");
+    }
+    Require(source.expired(), "the upload source was still kept after its recorder was destroyed");
 }
 
 void oversizedAliasRefused(AgcDriver::VulkanDevice& device) {
@@ -470,6 +512,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
         failedCopyBackSubmitKeepsBatch(*device);
         failedCopyBackWaitKeepsOwners(*device, false);
         failedCopyBackWaitKeepsOwners(*device, true);
+        failedDiscardKeepsUploadOwners(*device);
         oversizedAliasRefused(*device);
         RuntimeSwitches::Assign(RuntimeSwitch::TransferQueue, false);
         Require(!recorder->TransferLane(), "turning the switch off left the transfer lane on");
