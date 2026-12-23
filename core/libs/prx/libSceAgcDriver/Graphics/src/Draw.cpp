@@ -2606,8 +2606,8 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
             expand(readIndex);
             Require(IndexedVertexRangeFits(minIdx, maxIdx, draw.firstVertex), "indexed draw vertex range overflow");
             const auto& expandedAttributes = shaders.front().program->vertexAttributes;
-            if (!state.stages.mesh && !state.primitiveRestart && !expandedAttributes.empty() && ZeroFetchAllZeroPadded(expandedAttributes)) {
-                if (const auto record = ZeroFetchBaseRecord(ZeroFetchVertex(expandedAttributes), minIdx, draw.firstVertex)) {
+            if (!state.stages.mesh && !state.primitiveRestart && !expandedAttributes.empty() && !ShadersWriteMemory(shaders) && ZeroFetchAllZeroPadded(expandedAttributes)) {
+                if (const auto record = ZeroFetchBaseRecord(ZeroFetchVertex(expandedAttributes), minIdx, draw.firstVertex); record && ZeroFetchBasePastSlack(*record, maxIdx, draw.firstVertex)) {
                     std::fill(outIndices, outIndices + outputIndexCount, 0u);
                     minIdx = 0u;
                     maxIdx = 0u;
@@ -2645,7 +2645,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         constexpr std::uint32_t ZeroFetchSlack = 0x10000u;
         const auto& restartAttributes = shaders.front().program->vertexAttributes;
         if (const auto zeroFrom = bounds && !restartAttributes.empty() ? ZeroFetchVertex(restartAttributes) : std::nullopt) {
-            if (const auto clamp = ZeroFetchClampFor(zeroFrom, bounds->lowest, bounds->highest, draw.firstVertex, ZeroFetchSlack, !draw.indirect && ZeroFetchAllZeroPadded(restartAttributes))) {
+            if (const auto clamp = ZeroFetchClampFor(zeroFrom, bounds->lowest, bounds->highest, draw.firstVertex, ZeroFetchSlack, !draw.indirect && !ShadersWriteMemory(shaders) && ZeroFetchAllZeroPadded(restartAttributes))) {
                 bounds = ClampDrawIndices(kept, draw.indexSize, restartLeft, clamp->limit);
                 inputs.vertexOffset = clamp->vertexOffset;
                 baseClamped = clamp->baseRecord;
@@ -2713,7 +2713,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         constexpr std::uint32_t ZeroFetchSlack = 0x10000u;
         const auto& fetchAttributes = shaders.front().program->vertexAttributes;
         if (const auto zeroFrom = state.stages.mesh || fetchAttributes.empty() ? std::nullopt : ZeroFetchVertex(fetchAttributes)) {
-            const bool allowBaseClamp = !draw.indirect && behindWriter == nullptr && ZeroFetchAllZeroPadded(fetchAttributes);
+            const bool allowBaseClamp = !draw.indirect && behindWriter == nullptr && !ShadersWriteMemory(shaders) && ZeroFetchAllZeroPadded(fetchAttributes);
             if (const auto clamp = ZeroFetchClampFor(zeroFrom, lowest, *highest, draw.firstVertex, ZeroFetchSlack, allowBaseClamp)) {
                 GuestMemory::FlushGpuWrites(draw.indexAddress, static_cast<std::size_t>(indexBytes));
                 auto clamped = std::make_shared<Buffer>(context, static_cast<std::size_t>(indexBytes), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
@@ -2808,7 +2808,8 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         const auto validBytes = stride != 0 && select != 1u ? std::min(recordBytes, static_cast<std::uint64_t>(bytes)) : static_cast<std::uint64_t>(bytes);
         const auto address = fields[0] | (static_cast<std::uint64_t>(fields[1] & 0xffffu) << 32u);
         const auto firstByte = !wholeRange ? VertexBufferReadOffset(attribute, draw.indexed ? inputs.minIndex : draw.firstVertex, draw.firstInstance) : 0;
-        const bool aliasesTarget = VertexFetchAliasesTarget(address, bytes, firstByte, validBytes, baseClamped, state.hasColorTarget, state.color.MemoryAddress(), state.color.bytes);
+        const bool zeroPaddedVertex = baseClamped && attribute.fetchIndex == 0 && stride != 0;
+        const bool aliasesTarget = VertexFetchAliasesTarget(address, bytes, firstByte, zeroPaddedVertex, state.hasColorTarget, state.color.MemoryAddress(), state.color.bytes);
         if (aliasesTarget && args != nullptr && args->capturedRecords) {
             inputs.result = DrawResult::NeedsIndividualRecords;
             return inputs;

@@ -478,22 +478,25 @@ inline std::optional<std::uint32_t> ZeroFetchBaseRecord(std::optional<std::uint3
     return *zeroFrom;
 }
 
+inline bool ZeroFetchBasePastSlack(std::uint32_t zeroFrom, std::uint32_t highest, std::uint32_t firstVertex, std::uint32_t slack = 0x10000u) {
+    const auto base = static_cast<std::int64_t>(static_cast<std::int32_t>(firstVertex));
+    return static_cast<std::int64_t>(highest) + base >= static_cast<std::int64_t>(zeroFrom) + static_cast<std::int64_t>(slack);
+}
+
 inline std::optional<ZeroFetchClamp> ZeroFetchClampFor(std::optional<std::uint32_t> zeroFrom, std::uint32_t lowest, std::uint32_t highest, std::uint32_t firstVertex, std::uint32_t slack = 0x10000u, bool allowBaseClamp = true) {
     if (!zeroFrom) return std::nullopt;
     const auto base = static_cast<std::int64_t>(static_cast<std::int32_t>(firstVertex));
     if (allowBaseClamp) {
-        if (const auto record = ZeroFetchBaseRecord(zeroFrom, lowest, firstVertex)) return ZeroFetchClamp{0u, *record, true};
+        if (const auto record = ZeroFetchBaseRecord(zeroFrom, lowest, firstVertex); record && ZeroFetchBasePastSlack(*record, highest, firstVertex, slack)) return ZeroFetchClamp{0u, *record, true};
     }
     const auto limit = static_cast<std::uint32_t>(std::clamp<std::int64_t>(static_cast<std::int64_t>(*zeroFrom) - base, 0, std::numeric_limits<std::uint32_t>::max()));
     if (highest >= limit && highest - limit >= slack) return ZeroFetchClamp{limit, firstVertex};
     return std::nullopt;
 }
 
-inline bool VertexFetchAliasesTarget(std::uint64_t address, std::uint64_t bytes, std::uint64_t firstByte, std::uint64_t validBytes, bool baseClamped, bool hasColorTarget, std::uint64_t targetAddress, std::uint64_t targetBytes) {
-    if (!hasColorTarget) return false;
-    const auto begin = baseClamped ? address : address + firstByte;
-    const auto end = address + (baseClamped ? validBytes : bytes);
-    return end > targetAddress && targetAddress + targetBytes > begin;
+inline bool VertexFetchAliasesTarget(std::uint64_t address, std::uint64_t bytes, std::uint64_t firstByte, bool zeroPaddedVertex, bool hasColorTarget, std::uint64_t targetAddress, std::uint64_t targetBytes) {
+    if (!hasColorTarget || zeroPaddedVertex) return false;
+    return address + bytes > targetAddress && targetAddress + targetBytes > address + firstByte;
 }
 
 inline bool IndexedVertexRangeFits(std::uint32_t lowest, std::uint32_t highest, std::uint32_t firstVertex) {
