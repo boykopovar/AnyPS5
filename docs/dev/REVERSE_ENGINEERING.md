@@ -74,13 +74,12 @@ buffer did not, so the export still throws. A silent stub is allowed only when i
 
 ## Finding the call sites
 
-1. Unwrap the title's decrypted `eboot.bin` with `tools/unwrap_self.py`
-   ([GAME_TESTING](GAME_TESTING.md)).
-   Run `python3 tools/inspect_self.py eboot.bin` to read the original metadata. In the JSON, `inner_elf`
-   and `records[].offset` are byte offsets in the SELF. `program_headers[].offset` is the original ELF
+1. For an fSELF executable, run `python3 tools/inspect_self.py eboot.bin` to inspect the container metadata. Skip this step for a plain ELF.
+   In the JSON, `inner_elf`
+   and `records[].offset` are byte offsets in the fSELF container. `program_headers[].offset` is the original ELF
    `p_offset`, and `vaddr` is the virtual address. The program header's `size` and `memory` are its
    file and memory sizes in bytes.
-2. Relink it with `--registry` ([USAGE](../user/USAGE.md)). `app.registry.json` lists every import of the executable
+2. Pass the ELF or fSELF executable directly to [the relinker](../user/USAGE.md) with `--registry`. `app.registry.json` lists every import of the executable
    with its `nid`, `relocationType`, `targetOffset` (the GOT slot) and `callSites` (virtual addresses). Bundled modules'
    registries have no `callSites`. `tools/nid_names.py --name sceXxx` gives the NID of a name, and `--nid` the name of a
    NID (without the `#` suffix).
@@ -92,7 +91,8 @@ buffer did not, so the export still throws. A silent stub is allowed only when i
      registers at the instruction that later transfers control to it.
    - `R_X86_64_JUMP_SLOT`: the call site is the PLT stub (`jmp *slot(%rip)`); the callers are the `call <stub>`
      instructions.
-3. Disassemble around the site. The ELF has no section headers, so `objdump -d` prints nothing; take the executable
+3. For `readelf`, use the plain ELF as `eboot.elf` or extract it from fSELF with
+   `python3 tools/unwrap_self.py eboot.bin eboot.elf`. The ELF has no section headers, so `objdump -d` prints nothing; take the executable
    `LOAD` segment from `readelf -lW`, cut it out at its file offset and disassemble it at its virtual address:
 
    ```sh

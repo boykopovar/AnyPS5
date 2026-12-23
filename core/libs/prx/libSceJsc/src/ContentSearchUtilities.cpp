@@ -158,10 +158,9 @@ SizeVector* APS5_VABI _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF
     std::memcpy(buffer, endings.data(), endings.size() * sizeof(std::size_t));
     try {
         const ErrnoGuard savedErrno;
-        const GuestArena::HostWrite resultWrite(result, sizeof(SizeVector));
-        if (!resultWrite.Open())
+        const SizeVector value{buffer, static_cast<unsigned>(capacity), static_cast<unsigned>(endings.size())};
+        if (!GuestCopyOut_nid_no_patch(result, &value, sizeof(value)))
             throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: unwritable return storage");
-        *result = SizeVector{buffer, static_cast<unsigned>(capacity), static_cast<unsigned>(endings.size())};
     } catch (...) {
         allocator->deallocate(buffer);
         throw;
