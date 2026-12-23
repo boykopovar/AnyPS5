@@ -328,7 +328,11 @@ RdnaOperand PlainOperand(const Expectation& expected, std::string_view text) {
     if (!IsNumber(text)) throw std::runtime_error("unknown operand: " + std::string(text));
     if (text.find('.') != std::string_view::npos) return Constant(Kind::FloatInlineConstant, std::bit_cast<std::uint32_t>(std::strtof(std::string(text).c_str(), nullptr)));
     if (expected.instruction.family == Family::SOPK && expected.llvm.wordCount == 1u) return Constant(Kind::IntegerInlineConstant, expected.reading.mnemonic.ends_with("_u32") || expected.starts("s_waitcnt") ? Number(text) : SignExtended(Number(text)));
-    if (text.starts_with("0x") || expected.starts("s_setreg_imm32")) return Constant(Kind::LiteralConstant, expected.llvm.words.at(expected.llvm.wordCount - 1u));
+    if (text.starts_with("0x") || expected.starts("s_setreg_imm32")) {
+        const std::uint32_t literal = expected.llvm.words.at(expected.llvm.wordCount - 1u);
+        if (Number(text) != literal) throw std::runtime_error("not the encoded literal: " + std::string(text));
+        return Constant(Kind::LiteralConstant, literal);
+    }
     return Constant(Kind::IntegerInlineConstant, Number(text));
 }
 
@@ -427,7 +431,10 @@ std::uint32_t NamedRegisterCount(std::string_view mnemonic) {
 void ExpectOperands(Expectation& expected) {
     auto& i = expected.instruction;
     const bool memory = i.family >= Family::SMEM;
-    if (expected.starts("v_cndmask") && !expected.reading.mnemonic.ends_with("_e64")) expected.reading.operands.pop_back();
+    if (expected.starts("v_cndmask") && !expected.reading.mnemonic.ends_with("_e64")) {
+        if (expected.reading.operands.back() != "vcc_lo") throw std::runtime_error("not selected by vcc_lo");
+        expected.reading.operands.pop_back();
+    }
     const auto operands = PrintedOperands(expected);
     if (operands.empty() && memory && i.family != Family::DS) return;
     const auto slots = memory ? MemorySlots(expected) : AluSlots(expected);
@@ -518,7 +525,7 @@ void ExpectAluModifiers(Expectation& expected) {
         shuffled.dppCtrl = *control;
         shuffled.dppRowMask = reading.number("row_mask", 15u);
         shuffled.dppBankMask = reading.number("bank_mask", 15u);
-        shuffled.dppBoundCtrl = reading.value("bound_ctrl").has_value();
+        shuffled.dppBoundCtrl = reading.number("bound_ctrl", 0u) != 0u;
         shuffled.dppFetchInactive = reading.number("fi", 0u) == 1u;
     }
 }
@@ -720,10 +727,12 @@ void ExpectExport(Expectation& expected) {
     for (std::uint32_t source = 0; source < sources.size(); ++source) {
         *sources[source] = Register(Kind::VectorRegister, expected.bits(39u + source * 8u, 32u + source * 8u));
         const auto text = operands.at(source + 1u);
+        if (i.exportIsCompressed && text != operands.at((source | 1u) + 1u)) throw std::runtime_error("compressed export pair differs");
         if (text == "off") continue;
         i.exportEnableMask |= 1u << source;
         *sources[i.exportIsCompressed ? source / 2u : source] = Operand(expected, text);
     }
+    if (operands.size() != 1u + sources.size() + i.exportIsLast + i.exportIsCompressed + i.exportValidMask) throw std::runtime_error("unread export operand");
     const bool primitive = i.exportTarget == PrimitiveTarget && i.exportIsLast && i.exportEnableMask == 1u;
     i.sourceCount = i.exportEnableMask == 0u ? 0u : primitive ? 1u : i.exportIsCompressed ? 2u : 4u;
 }
