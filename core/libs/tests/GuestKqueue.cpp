@@ -365,7 +365,7 @@ static void RegularFiles() {
     int added = 0;
     int removed = 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-    while (added < 2000 && std::chrono::steady_clock::now() < deadline) {
+    while (added < 2000 && (added < 100 || std::chrono::steady_clock::now() < deadline)) {
         ++added;
         if (Apply(kq, Change(ident, EvfiltWrite, EvAdd | EvDisable | EvOneshot)) == 0 && Apply(kq, Change(ident, EvfiltWrite, EvDelete)) == 0) ++removed;
     }
