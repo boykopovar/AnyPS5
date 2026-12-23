@@ -276,7 +276,7 @@ void TestDsSrc2AddressOffsetDecodeAndTranslate() {
             EXPECT_EQ(inst.secondaryOffset, plain.second);
         }
     }
-    const auto checkTranslate = [](std::uint32_t encoding, std::uint32_t offset, IrOpcode expectedOp, bool addressMode) {
+    const auto checkTranslate = [](std::uint32_t encoding, std::uint32_t offset, IrOpcode expectedOp, bool addressMode, std::uint32_t dwords = 1u) {
         const std::array<std::uint32_t, 2> words = {0xd8000000u | (encoding << 18u) | offset, 7u};
         const RdnaInstruction inst = DecodeRdnaMemoryOp(std::span<const std::uint32_t>(words), 0u);
         IrProgram program;
@@ -295,12 +295,12 @@ void TestDsSrc2AddressOffsetDecodeAndTranslate() {
             if (val->Opcode() == IrOpcode::BitwiseAnd32 && val->Argument(1u)->Resolve()->HasImmediate()) {
                 const auto imm = val->Argument(1u)->Resolve()->ImmediateU32();
                 if (imm == 0xffffu) foundMaskLow = true;
-                if (imm == (addressMode ? 0x30003u : 3u)) foundValidMask = true;
+                if (imm == ((addressMode ? 0x30000u : 0u) | (dwords * 4u - 1u))) foundValidMask = true;
                 if (imm == 0xfff00000u) foundHighMask = true;
             }
             if (val->Opcode() == IrOpcode::UGreaterThan32) foundCmp = true;
             if (val->Opcode() == IrOpcode::SelectU32) foundSelect = true;
-            if (val->Opcode() == IrOpcode::LoadSharedU32) {
+            if (val->Opcode() == (dwords == 2u ? IrOpcode::LoadSharedU32x2 : IrOpcode::LoadSharedU32)) {
                 foundLoad = true;
                 const auto& mem = program.Resources().memoryInfo.at(val->Flags<MemoryFlags>().index);
                 EXPECT_EQ(mem.offset, addressMode ? 0u : (offset & 0x7fffu) * 4u);
@@ -325,6 +325,10 @@ void TestDsSrc2AddressOffsetDecodeAndTranslate() {
     checkTranslate(0x8du, 0xffffu, IrOpcode::WriteSharedU32, true);
     checkTranslate(0x95u, 0x8100u, IrOpcode::SharedAtomicFAdd32, true);
     checkTranslate(0x80u, 0x0001u, IrOpcode::SharedAtomicIAdd32, false);
+    checkTranslate(0xc0u, 0x8000u, IrOpcode::SharedAtomicIAdd64, true, 2u);
+    checkTranslate(0xcdu, 0xffffu, IrOpcode::WriteSharedU32x2, true, 2u);
+    checkTranslate(0xd3u, 0x8100u, IrOpcode::SharedAtomicFMax64, true, 2u);
+    checkTranslate(0xc0u, 0x0002u, IrOpcode::SharedAtomicIAdd64, false, 2u);
 }
 
 }
@@ -662,13 +666,18 @@ void TestGfx1013OnlyFormsTranslate() {
         program.SetEntryBlock(block);
         TranslationContext context(program, block, 256);
         context.TranslateInstruction(odd);
-        bool masked = false;
+        const IrValue* atomic = nullptr;
+        bool readsShared = false;
         for (const auto* value : block.Instructions()) {
-            if (value->Opcode() != IrOpcode::LoadSharedU32x2) continue;
-            const IrValue* sourceAddress = value->Argument(0)->Resolve();
-            masked = sourceAddress->Opcode() == IrOpcode::BitwiseAnd32 && sourceAddress->Argument(1)->Resolve()->ImmediateU32() == 0xfffffff8u;
+            if (value->Opcode() == IrOpcode::LoadSharedU32x2) readsShared = true;
+            if (value->Opcode() == IrOpcode::SharedAtomicIAdd64) atomic = value;
         }
-        EXPECT_EQ(masked, true);
+        EXPECT_EQ(readsShared, false);
+        EXPECT_EQ(atomic != nullptr, true);
+        const IrValue* source = atomic->Argument(1)->Resolve();
+        EXPECT_EQ(source->Opcode(), IrOpcode::CompositeConstructU64);
+        EXPECT_EQ(source->Argument(0)->Resolve()->ImmediateU32(), 0u);
+        EXPECT_EQ(source->Argument(1)->Resolve()->ImmediateU32(), 0u);
     }
 }
 

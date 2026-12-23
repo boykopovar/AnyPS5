@@ -2,13 +2,13 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
+#include "ExecutionHelpers.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
-#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -22,82 +22,103 @@ constexpr std::uint32_t Threads = 32;
 constexpr std::uint32_t Inputs = 4;
 constexpr std::uint32_t Results = 32;
 constexpr std::uint32_t Operations = 15;
-constexpr std::uint32_t RegionBytes = Threads * 8u;
+constexpr std::uint32_t SharedBytes = 65536u;
+constexpr std::uint32_t AddressOffsetMode = 0x8000u;
+constexpr std::uint32_t FirstSeedRegister = 42u;
+constexpr std::uint32_t FirstResultRegister = 10u;
+constexpr std::size_t CodeWords = 342;
+
+struct Seed {
+    std::uint32_t distance;
+    std::uint32_t high;
+};
+
+constexpr std::array<Seed, 4> Seeds{{{0x08u, 0xc0040000u}, {0x28u, 0x40140000u}, {0x48u, 0x40240000u}, {0x68u, 0xc0240000u}}};
+constexpr std::array<std::uint32_t, Operations> Opcodes{0xc0u, 0xc1u, 0xc2u, 0xc3u, 0xc4u, 0xc5u, 0xc6u, 0xc7u, 0xc8u, 0xc9u, 0xcau, 0xcbu, 0xcdu, 0xd2u, 0xd3u};
+constexpr std::array<const char*, Operations> Names{
+    "ds_add_src2_u64", "ds_sub_src2_u64", "ds_rsub_src2_u64", "ds_inc_src2_u64", "ds_dec_src2_u64",
+    "ds_min_src2_i64", "ds_max_src2_i64", "ds_min_src2_u64", "ds_max_src2_u64", "ds_and_src2_b64",
+    "ds_or_src2_b64", "ds_xor_src2_b64", "ds_write_src2_b64", "ds_min_src2_f64", "ds_max_src2_f64",
+};
+
 alignas(256) std::array<std::uint32_t, Threads * Inputs> Input{};
 alignas(256) std::array<std::uint32_t, Threads * Results> Output{};
 
-constexpr std::array<std::uint32_t, Operations> Opcodes{0xc0u, 0xc1u, 0xc2u, 0xc3u, 0xc4u, 0xc5u, 0xc6u, 0xc7u, 0xc8u, 0xc9u, 0xcau, 0xcbu, 0xcdu, 0xd2u, 0xd3u};
-
-constexpr std::uint32_t DsWord0(std::uint32_t opcode, std::uint32_t offset) {
-    return 0xd8000000u | (opcode << 18u) | (((offset >> 8u) & 0x7fu) << 8u) | (offset & 0xffu);
-}
-
-constexpr std::uint32_t DsWord1(std::uint32_t address, std::uint32_t data, std::uint32_t destination) {
-    return address | (data << 8u) | (destination << 24u);
-}
-
-constexpr auto BuildCode(bool unalignedOddLanes, bool unalignedSource) {
-    std::array<std::uint32_t, 7 + Operations * 13 + 19> code{};
+constexpr std::array<std::uint32_t, CodeWords> BuildCode(std::uint32_t offset) {
+    std::array<std::uint32_t, CodeWords> code{};
     std::size_t at = 0;
-    for (const std::uint32_t word : {0x34020084u, 0xe0381000u, 0x80000201u, 0x340c0083u, 0xbf8c3f70u, unalignedOddLanes ? 0x36120081u : 0x36120080u, 0x34121282u}) code[at++] = word;
+    for (const std::uint32_t word : {0x34020084u, 0xe0381000u, 0x80000201u, 0x340c008bu, 0xbf8c3f70u, 0x4a0e0906u, 0x7e100306u}) code[at++] = word;
+    for (std::uint32_t index = 0; index < Seeds.size(); ++index) {
+        const std::uint32_t low = FirstSeedRegister + index * 2u;
+        for (const std::uint32_t word : {0xd5250000u | low, 0x00010305u + (index << 9u), 0x7e0002ffu | ((low + 1u) << 17u), Seeds[index].high}) code[at++] = word;
+    }
     for (std::uint32_t op = 0; op < Operations; ++op) {
-        const bool sourceBelow = op % 2u == 0u;
-        const std::uint32_t target = RegionBytes * (2u * op + (sourceBelow ? 1u : 0u));
-        const std::uint32_t source = RegionBytes * (2u * op + (sourceBelow ? 0u : 1u));
-        const std::uint32_t slack = unalignedSource ? 1u : 0u;
-        const std::uint32_t dwords = sourceBelow ? 0x8000u - (RegionBytes / 4u - slack) : RegionBytes / 4u + slack;
-        for (const std::uint32_t word : {0x4a0e0cffu, target, 0x4a100cffu, source, 0x4a500f09u,
-                 DsWord0(0x4du, 0u), DsWord1(7u, 2u, 0u), DsWord0(0x4du, 0u), DsWord1(8u, 4u, 0u),
-                 DsWord0(Opcodes[op], dwords & 0x7fffu), DsWord1(40u, 0u, 0u),
-                 DsWord0(0x76u, 0u), DsWord1(7u, 0u, 10u + 2u * op)}) {
+        for (const std::uint32_t word : {0xd9340000u, 0x00000208u}) code[at++] = word;
+        for (std::uint32_t index = 0; index < Seeds.size(); ++index) {
+            for (const std::uint32_t word : {0xd9340000u | Seeds[index].distance, ((FirstSeedRegister + index * 2u) << 8u) | 8u}) code[at++] = word;
+        }
+        for (const std::uint32_t word : {
+                 0xbf8cc07fu, 0xd8000000u | (Opcodes[op] << 18u) | offset, 0x00000007u, 0xbf8cc07fu,
+                 0xd9d80000u, ((FirstResultRegister + op * 2u) << 24u) | 8u, 0x4a0e0effu, 0x00000080u, 0x4a1010ffu, 0x00000080u,
+             }) {
             code[at++] = word;
         }
     }
-    code[at++] = 0x34020087u;
-    code[at++] = 0xbf8cc07fu;
-    for (std::uint32_t store = 0; store < 8u; ++store) {
-        code[at++] = 0xe0781000u | (store * 16u);
-        code[at++] = 0x80010001u | ((10u + 4u * store) << 8u);
+    for (const std::uint32_t word : {0x34020087u, 0xbf8cc07fu}) code[at++] = word;
+    for (std::uint32_t store = 0; store < 7u; ++store) {
+        for (const std::uint32_t word : {0xe0781000u | (store * 16u), 0x80010001u | ((FirstResultRegister + store * 4u) << 8u)}) code[at++] = word;
     }
-    code[at++] = 0xbf810000u;
+    for (const std::uint32_t word : {0xe0741070u, 0x80012601u, 0xbf810000u}) code[at++] = word;
     return code;
 }
 
-alignas(256) constexpr auto Code = BuildCode(false, false);
-alignas(256) constexpr auto UnalignedSourceCode = BuildCode(false, true);
-alignas(256) constexpr auto UnalignedCode = BuildCode(true, false);
+alignas(256) constexpr auto NearSourceCode = BuildCode(2u);
+alignas(256) constexpr auto FarSourceCode = BuildCode(10u);
+alignas(256) constexpr auto SourceInsideTargetCode = BuildCode(1u);
+alignas(256) constexpr auto SourceBetweenSeedsCode = BuildCode(3u);
+alignas(256) constexpr auto AddressOffsetCode = BuildCode(AddressOffsetMode);
+alignas(256) constexpr auto AddressOffsetIgnoredBitsCode = BuildCode(0xffffu);
 
-alignas(256) constexpr std::array<std::uint32_t, 3> AddressOffsetCode{0xdb008000u, 0x00000000u, 0xbf810000u};
-
-std::uint64_t ValueA(std::uint32_t tid) {
-    if (tid % 8u == 0u) return 0u;
-    return std::bit_cast<std::uint64_t>(static_cast<double>(static_cast<std::int32_t>(tid % 9u) - 4) * 1.75 + 0.5);
+std::string Hex64(std::uint64_t value) {
+    return Hex(static_cast<std::uint32_t>(value >> 32u)) + "'" + Hex(static_cast<std::uint32_t>(value));
 }
 
-std::uint64_t ValueB(std::uint32_t tid) {
-    if (tid % 4u == 1u) return ValueA(tid);
-    return std::bit_cast<std::uint64_t>(static_cast<double>(static_cast<std::int32_t>((tid * 5u) % 11u) - 5) * 0.625 + 0.25);
+std::uint64_t Join(const std::uint32_t* words) {
+    return words[0] | (static_cast<std::uint64_t>(words[1]) << 32u);
 }
 
-std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t bytes) {
-    const auto address = reinterpret_cast<std::uintptr_t>(data);
-    return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
+std::uint64_t SeedValue(std::uint32_t lane, std::uint32_t index) {
+    return (static_cast<std::uint64_t>(Seeds[index].high) << 32u) | (Input[lane * Inputs + 3u] + index + 1u);
 }
 
-std::string Hex(std::uint64_t value) {
-    char text[24];
-    std::snprintf(text, sizeof(text), "0x%016llx", static_cast<unsigned long long>(value));
-    return text;
+std::uint64_t SourceValue(std::uint32_t lane, std::uint32_t distance) {
+    if (distance == 0u) return Join(&Input[lane * Inputs]);
+    for (std::uint32_t index = 0; index < Seeds.size(); ++index) {
+        if (Seeds[index].distance == distance) return SeedValue(lane, index);
+    }
+    return 0u;
 }
 
-ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code) {
+void Fill(std::span<const std::uint32_t> addressBits) {
+    for (std::uint32_t lane = 0; lane < Threads; ++lane) {
+        std::uint32_t* words = &Input[lane * Inputs];
+        words[2] = addressBits[lane % addressBits.size()];
+        words[3] = 100u + lane * 7u;
+        const std::array<std::uint64_t, 4> targets{0u, 0x3ff80000ffffffffull, SeedValue(lane, 0u), 0x4018000000000000ull + lane};
+        const std::uint64_t target = targets[(lane + lane / targets.size()) % targets.size()];
+        words[0] = static_cast<std::uint32_t>(target);
+        words[1] = static_cast<std::uint32_t>(target >> 32u);
+    }
+}
+
+void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code) {
     std::vector<std::uint32_t> userData(8, 0u);
     const auto input = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u));
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(Output.size() * 4u));
     std::copy(input.begin(), input.end(), userData.begin());
     std::copy(output.begin(), output.end(), userData.begin() + 4);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
-    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 10240u, {false, false, false}, false, 1};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, SharedBytes / 4u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
@@ -105,57 +126,69 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, std::
         {0, 0, 0, 128}
     };
     request.useCache = false;
-    return ShaderRecompiler::Recompile(request);
-}
-
-void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code) {
-    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
-        const std::uint64_t a = ValueA(tid);
-        const std::uint64_t b = ValueB(tid);
-        Input[tid * Inputs] = static_cast<std::uint32_t>(a);
-        Input[tid * Inputs + 1] = static_cast<std::uint32_t>(a >> 32u);
-        Input[tid * Inputs + 2] = static_cast<std::uint32_t>(b);
-        Input[tid * Inputs + 3] = static_cast<std::uint32_t>(b >> 32u);
-    }
     Output.fill(0xdeadbeefu);
-    const auto result = Compile(device, code);
-    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    device.Dispatch(ShaderRecompiler::Recompile(request), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
 }
 
-void CheckLanes(const std::string& pass, bool sourceReadsZero, bool oddLanesSkipped) {
-    constexpr std::array<const char*, Operations> names{
-        "ds_add_src2_u64", "ds_sub_src2_u64", "ds_rsub_src2_u64", "ds_inc_src2_u64", "ds_dec_src2_u64", "ds_min_src2_i64", "ds_max_src2_i64", "ds_min_src2_u64",
-        "ds_max_src2_u64", "ds_and_src2_b64", "ds_or_src2_b64", "ds_xor_src2_b64", "ds_write_src2_b64", "ds_min_src2_f64", "ds_max_src2_f64",
+std::array<std::uint64_t, Operations> ExpectedResults(std::uint64_t a, std::uint64_t b) {
+    const auto signedA = static_cast<std::int64_t>(a);
+    const auto signedB = static_cast<std::int64_t>(b);
+    const auto floatA = std::bit_cast<double>(a);
+    const auto floatB = std::bit_cast<double>(b);
+    return {
+        a + b, a - b, b - a, a >= b ? 0u : a + 1u, (a == 0u || a > b) ? b : a - 1u,
+        static_cast<std::uint64_t>(std::min(signedA, signedB)), static_cast<std::uint64_t>(std::max(signedA, signedB)), std::min(a, b), std::max(a, b), a & b,
+        a | b, a ^ b, b, std::bit_cast<std::uint64_t>(std::min(floatA, floatB)), std::bit_cast<std::uint64_t>(std::max(floatA, floatB)),
     };
-    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
-        const std::uint64_t a = ValueA(tid);
-        const std::uint64_t b = sourceReadsZero ? 0u : ValueB(tid);
-        const bool skipped = oddLanesSkipped && tid % 2u == 1u;
-        const auto sa = static_cast<std::int64_t>(a);
-        const auto sb = static_cast<std::int64_t>(b);
-        const auto fa = std::bit_cast<double>(a);
-        const auto fb = std::bit_cast<double>(b);
-        const std::array<std::uint64_t, Operations> expected{
-            a + b, a - b, b - a, a >= b ? 0u : a + 1u, (a == 0u || a > b) ? b : a - 1u,
-            static_cast<std::uint64_t>(std::min(sa, sb)), static_cast<std::uint64_t>(std::max(sa, sb)), std::min(a, b), std::max(a, b),
-            a & b, a | b, a ^ b, b, std::bit_cast<std::uint64_t>(std::min(fa, fb)), std::bit_cast<std::uint64_t>(std::max(fa, fb)),
-        };
+}
+
+template<typename Skips, typename Distance>
+void Check(const std::string& pass, Skips skips, Distance distance) {
+    for (std::uint32_t lane = 0; lane < Threads; ++lane) {
+        const std::uint32_t bits = Input[lane * Inputs + 2u];
+        const std::uint64_t a = Join(&Input[lane * Inputs]);
+        const auto expected = ExpectedResults(a, SourceValue(lane, distance(bits)));
         for (std::uint32_t op = 0; op < Operations; ++op) {
-            const std::uint64_t actual = Output[tid * Results + 2u * op] | (static_cast<std::uint64_t>(Output[tid * Results + 2u * op + 1u]) << 32u);
-            const std::uint64_t want = skipped ? a : expected[op];
-            Require(actual == want, "lds src2 64 " + pass + ": lane " + std::to_string(tid) + " " + names[op] + " is " + Hex(actual) + ", expected " + Hex(want));
+            const std::uint64_t want = skips(bits) ? a : expected[op];
+            const std::uint64_t actual = Join(&Output[lane * Results + op * 2u]);
+            Require(actual == want, "lds src2 64 " + pass + ": lane " + std::to_string(lane) + " address bits " + Hex(bits) + " " + Names[op] + " is " + Hex64(actual) + ", expected " + Hex64(want));
         }
     }
 }
 
-void CheckAddressOffsetRejected(AgcDriver::VulkanDevice& device) {
-    try {
-        (void)Compile(device, AddressOffsetCode);
-    } catch (const std::exception&) {
-        return;
+void CheckPlainOffset(AgcDriver::VulkanDevice& device) {
+    constexpr std::uint32_t ReadsZero = 0xffffffffu;
+    struct Pass {
+        const char* name;
+        std::span<const std::uint32_t> code;
+        std::uint32_t distance;
+    };
+    const std::array<Pass, 4> passes{{
+        {"B = A + 8", NearSourceCode, 0x08u},
+        {"B = A + 40", FarSourceCode, 0x28u},
+        {"B = A + 4", SourceInsideTargetCode, ReadsZero},
+        {"B = A + 12", SourceBetweenSeedsCode, ReadsZero},
+    }};
+    constexpr std::array<std::uint32_t, 5> addressBits{0u, 4u, 0u, 1u, 7u};
+    for (const auto& pass : passes) {
+        Fill(addressBits);
+        Run(device, pass.code);
+        Check(pass.name, [](std::uint32_t bits) { return (bits & 7u) != 0u; }, [&](std::uint32_t) { return pass.distance; });
     }
-    Require(false, "lds src2 64: an offset taken from the address was accepted");
+}
+
+void CheckAddressOffset(AgcDriver::VulkanDevice& device) {
+    constexpr std::array<std::uint32_t, 21> addressBits{
+        0x00000000u, 0x00010000u, 0x00020000u, 0x00030000u, 0x00040000u, 0x00080000u, 0x000c0000u,
+        0x00100000u, 0x00180000u, 0x00200000u, 0x00380000u, 0x00050000u, 0x00110000u, 0x00120000u,
+        0x80000000u, 0xfff00000u, 0x00100004u, 0x00000004u, 0x00100001u, 0x00300000u, 0x00040006u,
+    };
+    for (const auto& [name, code] : {std::pair{"offset 0x8000", std::span<const std::uint32_t>(AddressOffsetCode)}, std::pair{"offset 0xffff", std::span<const std::uint32_t>(AddressOffsetIgnoredBitsCode)}}) {
+        Fill(addressBits);
+        Run(device, code);
+        Check(name, [](std::uint32_t bits) { return (bits & 0x30007u) != 0u; }, [](std::uint32_t bits) { return bits > 0xffffu ? (bits >> 20u) * 32u + 8u : 0u; });
+    }
 }
 
 }
@@ -164,13 +197,8 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        Run(*device, Code);
-        CheckLanes("aligned", false, false);
-        Run(*device, UnalignedSourceCode);
-        CheckLanes("unaligned source", true, false);
-        Run(*device, UnalignedCode);
-        CheckLanes("unaligned address", false, true);
-        CheckAddressOffsetRejected(*device);
+        CheckPlainOffset(*device);
+        CheckAddressOffset(*device);
         std::puts("lds src2 64 tests passed");
         return 0;
     } catch (const std::exception& error) {
