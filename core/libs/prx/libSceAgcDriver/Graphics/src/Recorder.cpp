@@ -1926,6 +1926,7 @@ bool Recorder::wideLabelInLocked(std::uint64_t address, std::size_t bytes) const
 
 bool Recorder::RecordQueuedLabelsOver(std::uint64_t address, std::size_t bytes) {
     if (!QueuedLabelsOnThread::Get() || !QueuedLabelOverlaps(address, bytes)) return false;
+    if (GuestMemory::RefusingWaits()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::PendingWrite);
     if (completionDepth() != 0 && HookCompletionGuard()) {
         queuedLabelHookInCompletion.fetch_add(1, std::memory_order_relaxed);
         return false;

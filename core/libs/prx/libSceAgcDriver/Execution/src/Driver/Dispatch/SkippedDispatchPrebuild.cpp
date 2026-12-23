@@ -7,18 +7,18 @@
 
 namespace AgcDriver::DriverDetail {
 
-namespace {
-
-SkippedPrebuildBudget& SessionBudget() {
+SkippedPrebuildBudget& SessionSkippedPrebuilds() {
     static auto* budget = new SkippedPrebuildBudget(64, 32ull << 20u);
     return *budget;
 }
 
+bool SkippedDispatchPrebuildEnabled() {
+    static const bool enabled = std::getenv("APS5_NO_SKIPPED_DISPATCH_PREBUILD") == nullptr;
+    return enabled;
 }
 
 void Driver::prebuildSkippedPipeline(const std::shared_ptr<VulkanDevice>& localDevice, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& result, std::uint64_t address) {
-    static const bool enabled = std::getenv("APS5_NO_SKIPPED_DISPATCH_PREBUILD") == nullptr;
-    if (!enabled || SessionBudget().Admit(Graphics::DescribedPipelineIdentity(*result), result->spirv.size() * sizeof(std::uint32_t)) != SkippedPrebuildBudget::Admission::Admitted) return;
+    if (!SkippedDispatchPrebuildEnabled() || SessionSkippedPrebuilds().Admit(Graphics::DescribedPipelineIdentity(*result), result->spirv.size() * sizeof(std::uint32_t)) != SkippedPrebuildBudget::Admission::Admitted) return;
     SubmitIdleComputePrebuild([localDevice, result, address] {
         try {
             if (localDevice->ComputePipelineAhead(*result) == VulkanDevice::PipelineAhead::Start) localDevice->PrebuildComputePipeline(*result, address);
@@ -28,7 +28,7 @@ void Driver::prebuildSkippedPipeline(const std::shared_ptr<VulkanDevice>& localD
 }
 
 SkippedDispatchPrebuilds Driver::SkippedPrebuildCounts() {
-    return SessionBudget().Counts();
+    return SessionSkippedPrebuilds().Counts();
 }
 
 }

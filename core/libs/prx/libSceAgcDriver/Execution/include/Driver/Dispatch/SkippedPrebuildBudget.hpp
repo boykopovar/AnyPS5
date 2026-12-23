@@ -42,6 +42,8 @@ private:
     const std::uint64_t byteLimit;
 };
 
+SkippedPrebuildBudget& SessionSkippedPrebuilds();
+
 }
 
 #endif
