@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/include/Api.hpp"
+#include "prx/libSceLibreSsl3/include/X509.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <cerrno>
@@ -81,10 +82,15 @@ struct CanonicalName {
 
 CanonicalName Canonical(const LibreSslX509Name* name) {
     if (!name) Fail("null name");
-    const auto fields = Read<LibreSslX509Name>(name, "unreadable name");
-    if (fields.modified) NotImplemented_nid_no_patch("X509_check_akid: re-encoding a modified X509_NAME");
+    auto fields = Read<LibreSslX509Name>(name, "unreadable name");
+    const bool modified = fields.modified != 0;
+    if (modified) {
+        if (!fields.bytes) Fail("null name encoding");
+        if (!LibreSsl3ReencodeX509Name_nid_no_patch(const_cast<LibreSslX509Name*>(name))) return {true, 0, nullptr};
+        fields = Read<LibreSslX509Name>(name, "unreadable name");
+    }
     CanonicalName canonical{false, fields.canonEnclen, fields.canonEnc};
-    if (!fields.canonEnc) {
+    if (!fields.canonEnc || modified) {
         if (!fields.bytes) Fail("null name encoding");
         if (static_cast<int>(Read<std::size_t>(fields.bytes, "unreadable name encoding")) < 0) canonical.failed = true;
     }

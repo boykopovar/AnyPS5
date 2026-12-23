@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -31,6 +32,7 @@
 #include <mutex>
 #include <span>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace AgcDriver {
@@ -180,7 +182,9 @@ bool CheckBindings(AgcDriver::VulkanDevice& device, const Block& block, bool dat
     context.recorder->Sync();
     context.recorder->FlushDeferredReleases();
     SharedResourceCache().Clear();
-    Require(recipe->templateRef.expired(), "clearing the resource cache did not expire the recipe template");
+    const auto released = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!recipe->templateRef.expired() && std::chrono::steady_clock::now() < released) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(recipe->templateRef.expired(), "clearing the resource cache did not expire the recipe template within 10 s of handing its releases to the release thread");
     {
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         const auto miss = DrawWithRecipe(context, state, triangle, shaders, {}, *recipe);

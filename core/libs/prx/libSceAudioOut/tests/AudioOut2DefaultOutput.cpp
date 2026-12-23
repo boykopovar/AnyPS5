@@ -1,0 +1,212 @@
+#include "prx/libSceAudioOut/libSceAudioOut.hpp"
+#include "SDL.h"
+#include "prx/libSceAudioOut/include/AudioOutSdl.hpp"
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+
+namespace {
+const char* defaultName = "Main speakers";
+std::string openedName;
+SDL_AudioDeviceID device = 0;
+bool unplugged = false;
+int opened = 0;
+int closed = 0;
+int failNextOpens = 0;
+int failedOpens = 0;
+std::chrono::milliseconds failDelay{0};
+std::chrono::steady_clock::time_point lastOpen{};
+std::chrono::steady_clock::time_point lastFailedOpen{};
+
+void Require(bool value, const char* message) {
+    if (!value) throw std::runtime_error(message);
+}
+
+bool SecondPassedSince(std::chrono::steady_clock::time_point stamp) {
+    return std::chrono::steady_clock::now() - stamp >= std::chrono::seconds(1);
+}
+
+struct PendingPush {
+    std::atomic<bool> done{false};
+    std::atomic<int> result{-1};
+};
+
+std::shared_ptr<PendingPush> StartPush(AudioOut2ContextHandle context) {
+    auto pending = std::make_shared<PendingPush>();
+    std::thread([pending, context] {
+        pending->result = sceAudioOut2ContextPush(context, 1);
+        pending->done = true;
+    }).detach();
+    return pending;
+}
+
+void AwaitPush(const std::shared_ptr<PendingPush>& pending, const char* message) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!pending->done && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    if (!pending->done) {
+        std::fprintf(stderr, "%s\n", message);
+        std::fflush(stderr);
+        std::_Exit(1);
+    }
+    Require(pending->result == 0, message);
+}
+
+void CheckAdvancedPushWithoutOutput() {
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
+    params.queue_depth = 64;
+    AudioOut2ContextHandle context = 0;
+    Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &context) == 0 && opened == 5, "the advanced context did not open the output");
+    Require(sceAudioOut2ContextAdvance(context) == 0, "the first advance failed");
+    AwaitPush(StartPush(context), "a blocking push after an advance did not return");
+    auto waiting = StartPush(context);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    Require(!waiting->done, "a blocking push with the output open did not wait for the next advance");
+    Require(sceAudioOut2ContextAdvance(context) == 0, "an advance for a waiting push failed");
+    AwaitPush(waiting, "a blocking push with the output open did not return after the next advance");
+    unplugged = true;
+    failNextOpens = 1;
+    failDelay = std::chrono::milliseconds(0);
+    for (int frame = 0; frame < 3; ++frame) {
+        Require(sceAudioOut2ContextAdvance(context) == 0, "an advance without an output failed");
+        AwaitPush(StartPush(context), "a blocking push in advanced mode hung after the output could not be reopened");
+    }
+    Require(failedOpens == 2 && closed == 5 && (opened == 5 || (SecondPassedSince(lastFailedOpen) && opened == 6)),
+            "the advanced context did not try to reopen the stopped output");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    Require(sceAudioOut2ContextAdvance(context) == 0, "an advance before the retry failed");
+    AwaitPush(StartPush(context), "a blocking push in advanced mode hung on the push that reopened the output");
+    Require(opened == 6 && failedOpens == 2, "the advanced context did not retry the failed reopen");
+    waiting = StartPush(context);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    Require(!waiting->done, "a blocking push to the reopened output did not wait for the next advance");
+    Require(sceAudioOut2ContextAdvance(context) == 0, "an advance on the reopened output failed");
+    AwaitPush(waiting, "a blocking push to the reopened output did not return after the next advance");
+    Require(sceAudioOut2ContextDestroy(context) == 0 && closed == 6, "the reopened output was not closed with its context");
+}
+
+void CheckAdvancesWithoutOutputStayBounded() {
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
+    params.queue_depth = 4;
+    AudioOut2ContextHandle context = 0;
+    unplugged = false;
+    Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &context) == 0, "the bounded context was not created");
+    Require(sceAudioOut2ContextAdvance(context) == 0, "the first advance of the bounded context failed");
+    AwaitPush(StartPush(context), "a blocking push to the bounded context did not return");
+    unplugged = true;
+    failNextOpens = 1000;
+    Require(sceAudioOut2ContextAdvance(context) == 0, "an advance before the output went away failed");
+    AwaitPush(StartPush(context), "a blocking push after the output went away did not return");
+    for (int advance = 0; advance < 12; ++advance)
+        Require(sceAudioOut2ContextAdvance(context) == 0, "an advance without an output failed");
+    for (std::uint32_t push = 0; push < params.queue_depth; ++push)
+        AwaitPush(StartPush(context), "a blocking push did not take a grain advanced without an output");
+    auto waiting = StartPush(context);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    Require(!waiting->done, "advances without an output kept more grains than the queue depth");
+    Require(sceAudioOut2ContextAdvance(context) == 0, "an advance for the waiting push failed");
+    AwaitPush(waiting, "a blocking push without an output did not return after the next advance");
+    failNextOpens = 0;
+    Require(sceAudioOut2ContextDestroy(context) == 0, "the bounded context was not destroyed");
+}
+}
+
+int InitializeSdlAudio_nid_no_patch() { return 0; }
+bool WasapiDefaultOutputAbsent_nid_no_patch() { return false; }
+extern "C" Uint32 SDLCALL SDL_WasInit(Uint32) { return SDL_INIT_AUDIO; }
+extern "C" int SDLCALL SDL_GetNumAudioDevices(int) { return 2; }
+extern "C" const char* SDLCALL SDL_GetAudioDeviceName(int, int) { return "Main speakers"; }
+extern "C" int SDLCALL SDL_GetAudioDeviceSpec(int, int, SDL_AudioSpec* spec) { *spec = {}; spec->channels = 2; return 0; }
+extern "C" const char* SDLCALL SDL_GetCurrentAudioDriver() { return "wasapi"; }
+extern "C" const char* SDLCALL SDL_GetError() { return "test error"; }
+extern "C" int SDLCALL SDL_GetDefaultAudioInfo(char** name, SDL_AudioSpec* spec, int capture) {
+    Require(capture == 0 && spec != nullptr, "the default output was not queried as an output");
+    const auto bytes = std::strlen(defaultName) + 1;
+    *name = static_cast<char*>(std::malloc(bytes));
+    std::memcpy(*name, defaultName, bytes);
+    return 0;
+}
+extern "C" void SDLCALL SDL_free(void* memory) { std::free(memory); }
+extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int capture, const SDL_AudioSpec* desired, SDL_AudioSpec* obtained, int) {
+    Require(capture == 0 && name != nullptr && std::string_view(name) == defaultName, "the main output was not opened on the default output by name");
+    if (failNextOpens > 0) {
+        --failNextOpens;
+        ++failedOpens;
+        std::this_thread::sleep_for(failDelay);
+        lastFailedOpen = std::chrono::steady_clock::now();
+        return 0;
+    }
+    openedName = name;
+    ++opened;
+    device = static_cast<SDL_AudioDeviceID>(10 + opened);
+    unplugged = false;
+    *obtained = *desired;
+    lastOpen = std::chrono::steady_clock::now();
+    return device;
+}
+extern "C" void SDLCALL SDL_PauseAudioDevice(SDL_AudioDeviceID, int) {}
+extern "C" void SDLCALL SDL_CloseAudioDevice(SDL_AudioDeviceID id) {
+    Require(id == device, "the wrong output was closed");
+    ++closed;
+}
+extern "C" SDL_AudioStatus SDLCALL SDL_GetAudioDeviceStatus(SDL_AudioDeviceID id) { return id == device && !unplugged ? SDL_AUDIO_PLAYING : SDL_AUDIO_STOPPED; }
+extern "C" Uint32 SDLCALL SDL_GetQueuedAudioSize(SDL_AudioDeviceID) { return 0; }
+extern "C" int SDLCALL SDL_QueueAudio(SDL_AudioDeviceID, const void*, Uint32) { return 0; }
+extern "C" void SDLCALL SDL_ClearQueuedAudio(SDL_AudioDeviceID) {}
+
+int main() {
+    try {
+        Require(sceAudioOut2Initialize() == 0, "AudioOut2 did not initialize");
+        AudioOut2ContextParam params{};
+        Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
+        params.queue_depth = 64;
+        AudioOut2ContextHandle context = 0;
+        Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &context) == 0, "the context was not created");
+        Require(opened == 1 && openedName == "Main speakers", "the context did not open the default output by name");
+        const auto createdAt = lastOpen;
+        defaultName = "Headset";
+        Require(sceAudioOut2ContextPush(context, 0) == 0, "a push right after the context was created failed");
+        Require(opened == 1 || (SecondPassedSince(createdAt) && opened == 2 && closed == 1), "the default output was checked again within a second");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        Require(sceAudioOut2ContextPush(context, 0) == 0, "a push after the host changed its default output failed");
+        Require(opened == 2 && closed == 1 && openedName == "Headset", "the context did not follow the new default output");
+        unplugged = true;
+        Require(sceAudioOut2ContextPush(context, 0) == 0, "a push after the output went away failed");
+        Require(opened == 3 && closed == 2, "the context did not reopen a stopped output");
+        for (int push = 0; push < 16; ++push) Require(sceAudioOut2ContextPush(context, 0) == 0, "a push to the open output failed");
+        std::uint32_t level = 0;
+        std::uint32_t available = 0;
+        Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level > 0, "the open output published no queue level");
+        unplugged = true;
+        failNextOpens = 1;
+        failDelay = std::chrono::milliseconds(800);
+        Require(sceAudioOut2ContextPush(context, 0) == 0, "a push after the output went away again failed");
+        Require(failedOpens == 1 && opened == 3 && closed == 3, "the context did not try to reopen the stopped output");
+        const auto failedAt = lastFailedOpen;
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level == 0 && available == 64,
+            "the queue level stayed at the value published before the output went away");
+        Require(sceAudioOut2ContextPush(context, 0) == 0, "a push within a second of the failed reopen failed");
+        Require(failedOpens == 1 && (opened == 3 || (SecondPassedSince(failedAt) && opened == 4)), "the failed reopen was retried within a second of the failure");
+        std::this_thread::sleep_for(std::chrono::milliseconds(800));
+        Require(sceAudioOut2ContextPush(context, 0) == 0, "a push a second after the failed reopen failed");
+        Require(opened == 4 && failedOpens == 1 && openedName == "Headset", "the context did not retry the failed reopen");
+        Require(sceAudioOut2ContextDestroy(context) == 0 && closed == 4, "the output was not closed with its context");
+        CheckAdvancedPushWithoutOutput();
+        CheckAdvancesWithoutOutputStayBounded();
+        std::puts("AudioOut2 default output tests passed");
+        return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        return 1;
+    }
+}

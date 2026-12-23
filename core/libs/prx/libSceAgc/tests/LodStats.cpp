@@ -38,6 +38,25 @@ int main() {
         sceAgcDcbGetLodStats(&fields.buffer, 3, report.data(), 0x40, 0xff, 1, 0, 0xff);
         if (fields.words[4] != ((3u << 28u) | (1u << 18u) | (0xffu << 10u) | (0xffu << 2u))) return fail("the LOD stats control word lost a field");
     }
+    struct ConsoleMasks {
+        std::uint8_t reportAndReset;
+        std::uint32_t interval;
+        std::uint32_t control;
+    };
+    const std::array<ConsoleMasks, 6> masks{{
+        {1, 0x3456u, 0x200d1558u},
+        {2, 0x3456u, 0x20051558u},
+        {0xff, 0x3456u, 0x200d1558u},
+        {1, 0x1fffu, 0x200d17fcu},
+        {1, 0x10000u, 0x200d1400u},
+        {1, 0xffffffffu, 0x200d17fcu},
+    }};
+    for (const auto& row : masks) {
+        Storage dcb;
+        sceAgcDcbGetLodStats(&dcb.buffer, 2, report.data() + 1, 0x1234, 0x2345, 1, row.reportAndReset, row.interval);
+        if (dcb.words[0] != 0xc0038e00u || dcb.words[1] != 0x1234u || dcb.words[2] != static_cast<std::uint32_t>(address) || dcb.words[3] != static_cast<std::uint32_t>(address >> 32u)) return fail("the LOD stats packet of the console masks differs");
+        if (dcb.words[4] != row.control) return fail("the LOD stats control word does not mask reportAndReset to one bit and the interval to eight bits");
+    }
     struct Measured {
         std::uint8_t policy;
         std::uintptr_t buffer;
