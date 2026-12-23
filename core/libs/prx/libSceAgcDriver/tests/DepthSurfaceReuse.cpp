@@ -749,6 +749,31 @@ void TestRetiredSurfaceRelease(const Context& context) {
     ClearDepthSurfaces(context.device);
 }
 
+void TestLayeredSurfaceAllocation(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr std::uint64_t address = 0xa8000000;
+    constexpr VkExtent2D extent{256, 256};
+    constexpr std::uint32_t layers = 3;
+    const auto destroys = [](VkImage image) { return std::count(destroyedImages.begin(), destroyedImages.end(), image); };
+    DepthTarget target{address, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    target.layers = layers;
+    Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "a depth view of three slices must be an attachment");
+    const auto image = lastImage;
+    std::vector<std::shared_ptr<Texture>> views;
+    for (std::uint32_t layer = 0; layer < layers; ++layer) {
+        views.push_back(lookup(context, {address + layer * DepthSliceBytes(extent, 4u), FormatR32Float, 256, 256}));
+        Require(views.back() != nullptr && views.back()->RetainedBytes() == 65536u, "a sampled view of one layered depth slice must report the array allocation it keeps alive");
+        Require(views.back()->AllocationIdentity() == views.front()->AllocationIdentity() && views.back()->AllocationIdentity() != views.back().get(), "the sampled views of every layered depth slice must name one array allocation");
+    }
+    Require(views[0] != views[1] && views[1] != views[2], "each layered depth slice must have its own sampled view");
+    const auto released = ImageMemoryReleasedBytes();
+    ClearDepthSurfaces(context.device);
+    views.resize(1);
+    Require(destroys(image) == 0 && ImageMemoryReleasedBytes() == released, "a layered depth array must stay alive while one slice's sampled view is held");
+    views.clear();
+    Require(destroys(image) == 1 && ImageMemoryReleasedBytes() - released == 65536u, "the last view of a layered depth array must release its allocation once with its size");
+}
+
 void TestDisplacedSurfaceRelease(const Context& context) {
     ClearDepthSurfaces(context.device);
     const auto destroyed = [](VkImage image) { return std::find(destroyedImages.begin(), destroyedImages.end(), image) != destroyedImages.end(); };
@@ -1857,6 +1882,7 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
         Require(clearsAfter(2u * sliceHtile) == std::vector<VkImage>{firstImage, secondImage}, "an HTILE clear over both slices must clear both");
     }
     TestRetiredSurfaceRelease(context);
+    TestLayeredSurfaceAllocation(context);
     TestDisplacedSurfaceRelease(context);
 
     ClearDepthSurfaces(context.device);
