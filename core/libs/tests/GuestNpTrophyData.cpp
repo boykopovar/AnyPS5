@@ -15,7 +15,6 @@
 #include <cstring>
 #include <filesystem>
 #include <random>
-#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,6 +25,7 @@ struct NpUniversalDataSystemEventPropertyObject;
 static constexpr int InitialUser = 0x10000000;
 static constexpr int InvalidTrophyId = static_cast<int>(0x8055390Au);
 static constexpr int IconFileNotFound = static_cast<int>(0x80553911u);
+static constexpr int InvalidGroupId = static_cast<int>(0x8055390Bu);
 
 static const char TropConf[] = R"({"defaultLanguage":"en-US","trophies":[
     {"id":"0","grade":"P"},
@@ -195,8 +195,14 @@ static void ReportTrophyData(int context) {
     NpTrophy2GroupData groupData{};
     Require(sceNpTrophy2GetGroupInfo(context, 1, 1, &group, &groupData) == 0 && std::strcmp(group.title, "Expansion") == 0 && group.num_trophies == 2 && group.num_bronze == 2 && groupData.group_id == 1,
             "group 1 is not reported");
-    NpTrophy2GroupData unknownGroup{};
-    Require(ThrowsInvalidArgument([context, &unknownGroup] { sceNpTrophy2GetGroupInfo(context, 1, 7, nullptr, &unknownGroup); }), "a group that is not in the package was reported");
+    for (const int unknownId : {2, 7, -2}) {
+        NpTrophy2GroupDetails unknownDetails{};
+        NpTrophy2GroupData unknown{};
+        std::memset(&unknownDetails, 0x5a, sizeof(unknownDetails));
+        std::memset(&unknown, 0x5a, sizeof(unknown));
+        Require(sceNpTrophy2GetGroupInfo(context, 1, unknownId, &unknownDetails, &unknown) == InvalidGroupId, "a group that is not in the package did not return the invalid group id error");
+        Require(untouched(&unknownDetails, sizeof(unknownDetails)) && untouched(&unknown, sizeof(unknown)), "a group that is not in the package wrote its details or data");
+    }
     std::vector<NpTrophy2GroupDetails> groups(4);
     Require(sceNpTrophy2GetGroupInfoArray(context, 1, 0, 4, groups.data(), nullptr, &count) == 0 && count == 2 && groups[0].group_id == -1 && std::strcmp(groups[0].title, "Synthetic Game") == 0 &&
                 groups[0].num_trophies == 6 && groups[1].group_id == 1,
