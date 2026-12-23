@@ -44,6 +44,8 @@ int ProtectionAt(const unsigned char* address) {
     return info.protection;
 }
 
+constexpr int MapFixed = 0x10;
+
 unsigned char* Map(std::size_t pages) {
     void* raw = mmap_nid_postfix(nullptr, Page * pages, ProtectReadWrite, 0x1002, -1, 0);
     Require(raw != reinterpret_cast<void*>(static_cast<std::uintptr_t>(-1)), "mmap failed");
@@ -176,7 +178,8 @@ int main(int argc, char** argv) {
     Require(ProtectionAt(memory) == ProtectRead && ProtectionAt(memory + Page * 2) == ProtectRead, "the mapped parts on both sides of the gap must be protected");
     Require(mprotect_nid_postfix(memory, Page * 3, ProtectReadWrite) == 0, "mprotect over a range with a gap must succeed for its mapped parts");
     Require(ProtectionAt(memory) == ProtectReadWrite && ProtectionAt(memory + Page * 2) == ProtectReadWrite, "mprotect must change the mapped parts on both sides of the gap");
-    Require(sceKernelMtypeprotect(memory, Page * 3, 0, ProtectRead) == 0, "sceKernelMtypeprotect over a range with a gap must succeed for its mapped parts");
+    Require(sceKernelMtypeprotect(memory, Page * 3, 0, ProtectRead) == SCE_KERNEL_ERROR_ENOTSUP && sceKernelMtypeprotect(memory + Page, Page * 2, 0, ProtectRead) == SCE_KERNEL_ERROR_ENOTSUP, "sceKernelMtypeprotect over flexible pages must fail with ENOTSUP, also behind a gap");
+    Require(ProtectionAt(memory) == ProtectReadWrite && ProtectionAt(memory + Page * 2) == ProtectReadWrite, "a refused sceKernelMtypeprotect must not change the flexible pages");
 
     Require(Protect(memory + Page - 8, 16, ProtectReadWrite) == 0, "an unaligned range that reaches into the unmapped page protects the mapped page");
     Require(Protect(memory + 100, Page - 200, ProtectReadWrite) == 0, "an unaligned range inside the first page must work");
@@ -217,6 +220,15 @@ int main(int argc, char** argv) {
         Require(sceKernelGetDirectMemoryType(physical + page * static_cast<std::int64_t>(Page), &type, &start, &end) == 0, "direct memory type query failed");
         Require(type == (page == 0 ? 0 : 3), "only the mapped direct pages must take the new memory type");
     }
+    void* flexible = directPages + Page * 2;
+    Require(sceKernelMapFlexibleMemory(&flexible, Page, ProtectReadWrite, MapFixed) == 0 && flexible == directPages + Page * 2, "a flexible page behind the direct page was not mapped");
+    Require(sceKernelMtypeprotect(directPages + Page, Page + 1, 0, ProtectReadWrite) == SCE_KERNEL_ERROR_ENOTSUP, "sceKernelMtypeprotect over a direct and a flexible page must fail with ENOTSUP");
+    int unchangedType = -1;
+    std::int64_t typeStart = 0;
+    std::int64_t typeEnd = 0;
+    Require(sceKernelGetDirectMemoryType(physical + static_cast<std::int64_t>(Page), &unchangedType, &typeStart, &typeEnd) == 0 && unchangedType == 3, "a refused sceKernelMtypeprotect must not change the memory type");
+    Require(ProtectionAt(directPages + Page) == ProtectRead && ProtectionAt(directPages + Page * 2) == ProtectReadWrite, "a refused sceKernelMtypeprotect must not change the protection");
+    Require(sceKernelMtypeprotect(directPages + Page, Page, 0, ProtectReadWrite) == 0 && ProtectionAt(directPages + Page) == ProtectReadWrite, "sceKernelMtypeprotect of the direct page before a flexible page must succeed");
     Require(munmap_nid_postfix(directPages + Page, Page * 2) == 0, "munmap of the direct pages failed");
     Require(sceKernelReleaseDirectMemory(physical, Page * 3) == 0, "direct memory release failed");
     return 0;

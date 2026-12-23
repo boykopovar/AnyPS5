@@ -1,0 +1,9 @@
+# libkernel
+
+## change [sceKernelMprotect, sceKernelMtypeprotect]
+
+- [sceKernelMprotect, sceKernelMtypeprotect](../../../core/libs/prx/libkernel/DirectMemory/DirectMemory.cpp) (libkernel) - on a PS5 (firmware 13.60) both, and `mprotect`, change the mapped parts of a range, skip its gaps and return 0, also when the range starts in a gap or is wholly unmapped, as here. `sceKernelMtypeprotect` over a range with any flexible page returns `ENOTSUP` (`0x8002002d`) and changes nothing, as that console does; anonymous and file maps count as flexible. A thread's stack, not a registered allocation, is still protected. The batch map and memory pool protect operations still return `EINVAL` for an unmapped start, which was not measured. Every part is checked for a GPU or image pin before the first is protected; a host failure in a later part leaves the earlier parts changed. On Linux a range over the host-only pages around a guest thread's stack still fails with `EACCES`, where Windows returns 0.
+
+## change [sceKernelMtypeprotect]
+
+- [sceKernelMtypeprotect](../../../core/libs/prx/libkernel/DirectMemory/DirectMemory.cpp) (libkernel) - sets the memory type of the direct mappings in the page-rounded range and of the direct memory behind them, as shadPS4 and prosper do (KytyPS5 ignores the type); a payload process on a PS5 (firmware 11.60) set types 0 to 9, 11, 15 and 16, refused 10 with `EACCES` and 127 and -1 with `EINVAL`, and kept the old type on a refusal, as here; types 17 to 126 were not measured and are accepted here. A range with a flexible page is refused with `ENOTSUP`. Every mapping of the retyped direct memory reports the new type; whether the console retypes other mappings of the same direct memory was not measured. `sceKernelBatchMap2` operation 4 takes the same path with the entry type, without these refusals: there flexible pages only get the protection
