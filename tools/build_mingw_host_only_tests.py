@@ -1,4 +1,5 @@
 import argparse
+import functools
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import stat
 import subprocess
 import sys
 
+from check_test_registration import INCLUDED_SOURCE, cpp_source
 from performance_compare import unique_json_object
 
 BUILD_WIDE_PREFIXES = ("3rdparty/", "cmake/", ".gitmodules")
@@ -183,14 +185,43 @@ def source_relative_path(source_root, source):
         return None
 
 
+@functools.cache
+def included_sources(source_root, relative, include_dirs):
+    source = source_root / relative
+    try:
+        text = source.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ()
+    if '.cpp"' not in text.replace("\\\n", "").replace("\\\r\n", ""):
+        return ()
+    found = []
+    for name in INCLUDED_SOURCE.findall(cpp_source(text, keep_strings=True)):
+        for directory in (source.parent, *(source_root / include for include in include_dirs)):
+            included = (directory / name).resolve()
+            if included.is_file():
+                included = source_relative_path(source_root, included)
+                if included is not None:
+                    found.append(included)
+                break
+    return tuple(found)
+
+
+def compile_group_includes(target):
+    return [tuple(entry["path"] for entry in group.get("includes") or []
+                  if isinstance(entry, dict) and isinstance(entry.get("path"), str) and entry["path"])
+            if isinstance(group, dict) else () for group in target.get("compileGroups") or []]
+
+
 def target_reached_sources(target, targets, source_root, include_product_libraries=False):
     reached = set()
+    pending = []
     visited = set()
     queue = [target]
     if "id" in target:
         visited.add(target["id"])
     while queue:
         current = queue.pop()
+        groups = compile_group_includes(current)
         for item in current.get("sources") or []:
             if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not item["path"]:
                 raise ValueError("invalid target source: expected an object with a nonempty path")
@@ -198,6 +229,8 @@ def target_reached_sources(target, targets, source_root, include_product_librari
                 relative = source_relative_path(source_root, source_root / item["path"])
                 if relative is not None:
                     reached.add(relative)
+                    index = item.get("compileGroupIndex")
+                    pending.append((relative, groups[index] if isinstance(index, int) and 0 <= index < len(groups) else ()))
         dependencies = current.get("dependencies", [])
         if not isinstance(dependencies, list) or any(not isinstance(dep, dict) for dep in dependencies):
             raise ValueError("invalid dependency list: expected a list of objects")
@@ -215,6 +248,12 @@ def target_reached_sources(target, targets, source_root, include_product_librari
             if dep_id not in visited:
                 visited.add(dep_id)
                 queue.append(dependency)
+    while pending:
+        relative, include_dirs = pending.pop()
+        for included in included_sources(source_root, relative, include_dirs):
+            if included not in reached:
+                reached.add(included)
+                pending.append((included, include_dirs))
     return reached
 
 

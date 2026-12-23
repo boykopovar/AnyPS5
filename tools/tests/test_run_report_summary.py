@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import run_report_summary
@@ -675,6 +676,68 @@ class RunReportTriageTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 2)
                     self.assertEqual(result.stdout, "")
                     self.assertIn(diagnostic, result.stderr)
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        report = ROOT / "docs/run-report-fixtures" / "stop-none.json"
+        for options in ([], ["--triage"]):
+            with self.subTest(options=options):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run([sys.executable, str(ROOT / "tools/run_report_summary.py"), *options, str(report)],
+                                            stdout=write_fd, stderr=subprocess.PIPE)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = run_report_summary.sys.stdout
+        try:
+            run_report_summary.sys.stdout = None
+            run_report_summary.write_stdout("output")
+        finally:
+            run_report_summary.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = run_report_summary.sys.stdout
+        try:
+            broken = BrokenPipe()
+            run_report_summary.sys.stdout = broken
+            with patch.object(run_report_summary.os, "open", side_effect=OSError(24, "too many open files")):
+                run_report_summary.write_stdout("output")
+            self.assertIsNot(run_report_summary.sys.stdout, broken)
+            run_report_summary.sys.stdout.flush()
+        finally:
+            run_report_summary.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = run_report_summary.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            run_report_summary.sys.stdout = broken
+            with patch.object(run_report_summary.os, "open", return_value=devnull), \
+                    patch.object(run_report_summary.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                run_report_summary.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(run_report_summary.sys.stdout, broken)
+            run_report_summary.sys.stdout.flush()
+        finally:
+            run_report_summary.sys.stdout = original
 
 
 if __name__ == "__main__":
