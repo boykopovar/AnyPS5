@@ -26,18 +26,19 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #ifdef __APPLE__
-#include <new>
 #include <typeinfo>
 #endif
 #ifndef _WIN32
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -77,8 +78,17 @@ struct ThreadSignals {
     std::atomic<int> raised{0};
 };
 thread_local ThreadSignals* currentSignals = nullptr;
+ThreadSignals* CreateThreadSignals() {
+#ifdef _WIN32
+    return new ThreadSignals();
+#else
+    void* storage = ::mmap(nullptr, sizeof(ThreadSignals), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (storage == MAP_FAILED) throw std::bad_alloc();
+    return new (storage) ThreadSignals();
+#endif
+}
 ThreadSignals& CurrentSignals() {
-    if (currentSignals == nullptr) currentSignals = new ThreadSignals();
+    if (currentSignals == nullptr) currentSignals = CreateThreadSignals();
     return *currentSignals;
 }
 constexpr std::uint64_t HoldCount = 0xffffffffu;
@@ -147,7 +157,7 @@ bool SignalBlocked(ThreadSignals& self, int guest) {
     if (guest < 1 || guest > MaxSignal) return false;
     return (self.blocked[SignalWord(guest)].load() & SignalBit(guest)) != 0 || HeldByHandler(self, guest);
 }
-bool SignalBlocked(int guest) { return SignalBlocked(CurrentSignals(), guest); }
+bool SignalBlocked(int guest) { return currentSignals != nullptr && SignalBlocked(*currentSignals, guest); }
 // Delivers a raise HoldRaisedException or HoldBlockedDelivery held for this thread once its mask no
 // longer blocks the signal: after a mask change, sigsuspend and the end of a handler whose mask held it.
 bool DeliverHeldRaise(ThreadSignals& self) {
