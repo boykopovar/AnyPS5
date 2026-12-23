@@ -39,64 +39,6 @@ constexpr int kMaxFeatureSize = 0x4100;
 constexpr std::size_t kFeatureElementStride = 0x410;
 constexpr int kFeatureElementCount = 0x10;
 
-uint8_t *ctxByte(void *context, std::size_t off) {
-    return static_cast<uint8_t *>(context) + off;
-}
-
-int32_t ctxI32(void *context, std::size_t off) {
-    int32_t v;
-    std::memcpy(&v, ctxByte(context, off), sizeof(v));
-    return v;
-}
-
-uint8_t *userDb(void *context) {
-    return ctxByte(context, kUserDb);
-}
-
-int32_t userDbCount(void *context) {
-    int32_t v;
-    std::memcpy(&v, userDb(context) + kUserDbCount, sizeof(v));
-    return v;
-}
-
-uint8_t *userDbEntries(void *context) {
-    uint8_t *p;
-    std::memcpy(&p, userDb(context) + kUserDbEntries, sizeof(p));
-    return p;
-}
-
-uint8_t *userDbFeatures(void *context) {
-    uint8_t *p;
-    std::memcpy(&p, userDb(context) + kUserDbFeatures, sizeof(p));
-    return p;
-}
-
-bool entryUsed(uint8_t *entry) {
-    return entry[0] != 0;
-}
-
-int32_t entryUserId(uint8_t *entry) {
-    int32_t v;
-    std::memcpy(&v, entry + 8, sizeof(v));
-    return v;
-}
-
-int32_t trackCount(void *context) {
-    return ctxI32(context, kTrackCount);
-}
-
-uint8_t *trackRecord(void *context, int32_t index) {
-    uint8_t *base;
-    std::memcpy(&base, ctxByte(context, kTrackBase), sizeof(base));
-    return base + static_cast<std::size_t>(index) * kRecordStride;
-}
-
-int32_t recordI32(uint8_t *record, std::size_t off) {
-    int32_t v;
-    std::memcpy(&v, record + off, sizeof(v));
-    return v;
-}
-
 bool CopyIn(void *destination, const void *source, std::size_t bytes) {
     const int savedErrno = errno;
     const bool ok = GuestCopyIn_nid_no_patch(destination, source, bytes);
@@ -111,13 +53,39 @@ bool CopyOut(void *destination, const void *source, std::size_t bytes) {
     return ok;
 }
 
+bool CopyFieldIn(const void *object, std::size_t offset, void *destination, std::size_t bytes) {
+    const auto base = reinterpret_cast<std::uintptr_t>(object);
+    if (base == 0 || offset > UINTPTR_MAX - base) return false;
+    return CopyIn(destination, reinterpret_cast<const void *>(base + offset), bytes);
+}
+
+bool CopyFieldOut(void *object, std::size_t offset, const void *source, std::size_t bytes) {
+    const auto base = reinterpret_cast<std::uintptr_t>(object);
+    if (base == 0 || offset > UINTPTR_MAX - base) return false;
+    return CopyOut(reinterpret_cast<void *>(base + offset), source, bytes);
+}
+
+bool OffsetPointer(const void *base, std::size_t offset, const void *&result) {
+    const auto address = reinterpret_cast<std::uintptr_t>(base);
+    if (address == 0 || offset > UINTPTR_MAX - address) return false;
+    result = reinterpret_cast<const void *>(address + offset);
+    return true;
+}
+
+bool OffsetPointer(void *base, std::size_t offset, void *&result) {
+    const void *address = nullptr;
+    if (!OffsetPointer(static_cast<const void *>(base), offset, address)) return false;
+    result = const_cast<void *>(address);
+    return true;
+}
+
 bool CheckContext(const void *context, int &error) {
     if (context == nullptr) {
         error = kErrNullContext;
         return false;
     }
     std::uint8_t initFlag = 0;
-    if (!CopyIn(&initFlag, static_cast<const std::uint8_t *>(context) + kInitFlag, sizeof(initFlag))) {
+    if (!CopyFieldIn(context, kInitFlag, &initFlag, sizeof(initFlag))) {
         error = kErrInvalid;
         return false;
     }
@@ -133,11 +101,59 @@ int registerCallback(void *callback, void *userArg, void *context,
     if (int error = 0; !CheckContext(context, error)) {
         return error;
     }
-    if (!CopyOut(ctxByte(context, cbOff), &callback, sizeof(callback)) ||
-        !CopyOut(ctxByte(context, argOff), &userArg, sizeof(userArg))) {
+    if (!CopyFieldOut(context, cbOff, &callback, sizeof(callback)) ||
+        !CopyFieldOut(context, argOff, &userArg, sizeof(userArg))) {
         return kErrInvalid;
     }
     return 0;
+}
+
+bool ReadUserEntry(const void *context, int32_t index, std::array<std::uint8_t, kUserEntryStride> &entry) {
+    if (index < 0) return false;
+    std::uint8_t *entries = nullptr;
+    if (!CopyFieldIn(context, kUserDb + kUserDbEntries, &entries, sizeof(entries))) return false;
+    const void *address = nullptr;
+    if (!OffsetPointer(entries, static_cast<std::size_t>(index) * kUserEntryStride, address)) return false;
+    return CopyIn(entry.data(), address, entry.size());
+}
+
+bool WriteUserEntry(const void *context, int32_t index, const std::array<std::uint8_t, kUserEntryStride> &entry) {
+    if (index < 0) return false;
+    std::uint8_t *entries = nullptr;
+    if (!CopyFieldIn(context, kUserDb + kUserDbEntries, &entries, sizeof(entries))) return false;
+    void *address = nullptr;
+    if (!OffsetPointer(entries, static_cast<std::size_t>(index) * kUserEntryStride, address)) return false;
+    return CopyOut(address, entry.data(), entry.size());
+}
+
+bool UserFeatureBlock(const void *context, int32_t index, std::uint8_t *&block) {
+    if (index < 0) return false;
+    std::uint8_t *features = nullptr;
+    if (!CopyFieldIn(context, kUserDb + kUserDbFeatures, &features, sizeof(features))) return false;
+    void *address = nullptr;
+    if (!OffsetPointer(features, static_cast<std::size_t>(index) * kFeatureStride, address)) return false;
+    block = static_cast<std::uint8_t *>(address);
+    return true;
+}
+
+bool ReadTrackCount(const void *context, int32_t &count) {
+    return CopyFieldIn(context, kTrackCount, &count, sizeof(count));
+}
+
+bool TrackRecord(const void *context, int32_t index, std::uint8_t *&record) {
+    if (index < 0) return false;
+    std::uint8_t *base = nullptr;
+    if (!CopyFieldIn(context, kTrackBase, &base, sizeof(base))) return false;
+    void *address = nullptr;
+    if (!OffsetPointer(base, static_cast<std::size_t>(index) * kRecordStride, address)) return false;
+    record = static_cast<std::uint8_t *>(address);
+    return true;
+}
+
+bool ReadRecordI32(const std::uint8_t *record, std::size_t offset, int32_t &value) {
+    const void *address = nullptr;
+    if (!OffsetPointer(record, offset, address)) return false;
+    return CopyIn(&value, address, sizeof(value));
 }
 
 int userDbRegister(void *context, int userId, const void *feature, int featureSize) {
@@ -149,64 +165,91 @@ int userDbRegister(void *context, int userId, const void *feature, int featureSi
     if (!CopyIn(localFeature.data(), feature, localFeature.size())) {
         return kErrInvalid;
     }
-    const int32_t count = userDbCount(context);
+    int32_t count = 0;
+    if (!CopyFieldIn(context, kUserDb + kUserDbCount, &count, sizeof(count))) {
+        return kErrInvalid;
+    }
     if (count <= 0) {
         return kErrFull;
     }
-    uint8_t *entries = userDbEntries(context);
     int32_t freeIndex = -1;
     bool haveFree = false;
+    std::array<std::uint8_t, kUserEntryStride> freeEntry{};
     for (int32_t i = 0; i < count; ++i) {
-        uint8_t *entry = entries + static_cast<std::size_t>(i) * kUserEntryStride;
-        if (!haveFree && !entryUsed(entry)) {
+        std::array<std::uint8_t, kUserEntryStride> entry{};
+        if (!ReadUserEntry(context, i, entry)) {
+            return kErrInvalid;
+        }
+        if (!haveFree && entry[0] == 0) {
             freeIndex = i;
+            freeEntry = entry;
             haveFree = true;
         }
-        if (entryUserId(entry) == userId) {
+        int32_t existing = 0;
+        std::memcpy(&existing, entry.data() + 8, sizeof(existing));
+        if (existing == userId) {
             return kErrInvalid;
         }
     }
     if (freeIndex < 0) {
         return kErrFull;
     }
-    std::memcpy(userDbFeatures(context) + static_cast<std::size_t>(freeIndex) * kFeatureStride,
-                localFeature.data(), localFeature.size());
-    uint8_t *entry = entries + static_cast<std::size_t>(freeIndex) * kUserEntryStride;
-    entry[0] = 1;
-    std::memcpy(entry + 8, &userId, sizeof(userId));
-    return 0;
+    std::uint8_t *features = nullptr;
+    if (!UserFeatureBlock(context, freeIndex, features) ||
+        !CopyOut(features, localFeature.data(), localFeature.size())) {
+        return kErrInvalid;
+    }
+    freeEntry[0] = 1;
+    std::memcpy(freeEntry.data() + 8, &userId, sizeof(userId));
+    return WriteUserEntry(context, freeIndex, freeEntry) ? 0 : kErrInvalid;
 }
 
-void wipeFeature(uint8_t *block) {
-    const uint64_t sentinel = 0x1ffffffff;
-    const uint64_t zero = 0;
+bool wipeFeature(std::uint8_t *block) {
+    const std::uint64_t sentinel = 0x1ffffffff;
+    std::array<std::uint8_t, kFeatureElementStride> element{};
+    std::memcpy(element.data() + 0x400, &sentinel, sizeof(sentinel));
     for (int i = 0; i < kFeatureElementCount; ++i) {
-        uint8_t *element = block + static_cast<std::size_t>(i) * kFeatureElementStride;
-        std::memset(element, 0, kFeatureElementStride);
-        std::memcpy(element + 0x400, &sentinel, sizeof(sentinel));
-        std::memcpy(element + 0x408, &zero, sizeof(zero));
+        void *address = nullptr;
+        if (!OffsetPointer(block, static_cast<std::size_t>(i) * kFeatureElementStride, address) ||
+            !CopyOut(address, element.data(), element.size())) {
+            return false;
+        }
     }
+    return true;
 }
 
 int userDbUnregister(void *context, int userId) {
     if (userId <= 0) {
         return kErrInvalid;
     }
-    const int32_t count = userDbCount(context);
+    int32_t count = 0;
+    if (!CopyFieldIn(context, kUserDb + kUserDbCount, &count, sizeof(count))) {
+        return kErrInvalid;
+    }
     if (count <= 0) {
         return kErrNotFound;
     }
-    uint8_t *entries = userDbEntries(context);
     for (int32_t i = 0; i < count; ++i) {
-        uint8_t *entry = entries + static_cast<std::size_t>(i) * kUserEntryStride;
-        if (!entryUsed(entry) || entryUserId(entry) != userId) {
+        std::array<std::uint8_t, kUserEntryStride> entry{};
+        if (!ReadUserEntry(context, i, entry)) {
+            return kErrInvalid;
+        }
+        int32_t existing = 0;
+        std::memcpy(&existing, entry.data() + 8, sizeof(existing));
+        if (entry[0] == 0 || existing != userId) {
             continue;
         }
         const int32_t neg = -1;
-        std::memcpy(entry + 4, &neg, sizeof(neg));
-        std::memcpy(entry + 8, &neg, sizeof(neg));
+        std::memcpy(entry.data() + 4, &neg, sizeof(neg));
+        std::memcpy(entry.data() + 8, &neg, sizeof(neg));
         entry[0] = 0;
-        wipeFeature(userDbFeatures(context) + static_cast<std::size_t>(i) * kFeatureStride);
+        if (!WriteUserEntry(context, i, entry)) {
+            return kErrInvalid;
+        }
+        std::uint8_t *features = nullptr;
+        if (!UserFeatureBlock(context, i, features) || !wipeFeature(features)) {
+            return kErrInvalid;
+        }
         return 0;
     }
     return kErrNotFound;
@@ -265,12 +308,24 @@ int APS5_VABI sceFaceTrackerUnregisterUser(int userId, void *context) {
     if (ret != 0) {
         return ret;
     }
-    const int32_t count = trackCount(context);
+    int32_t count = 0;
+    if (!ReadTrackCount(context, count)) {
+        return kErrInvalid;
+    }
     for (int32_t i = 0; i < count; ++i) {
-        uint8_t *record = trackRecord(context, i);
-        if (recordI32(record, kRecordUserId) == userId) {
+        std::uint8_t *record = nullptr;
+        if (!TrackRecord(context, i, record)) {
+            return kErrInvalid;
+        }
+        int32_t current = 0;
+        if (!ReadRecordI32(record, kRecordUserId, current)) {
+            return kErrInvalid;
+        }
+        if (current == userId) {
             const int32_t neg = -1;
-            std::memcpy(record + kRecordUserId, &neg, sizeof(neg));
+            if (!CopyFieldOut(record, kRecordUserId, &neg, sizeof(neg))) {
+                return kErrInvalid;
+            }
         }
     }
     return 0;
@@ -297,20 +352,31 @@ int APS5_VABI sceFaceTrackerGetUserFeature(int userId, void **feature, int *feat
     if (!probedFeature || !probedSize) {
         return kErrInvalid;
     }
-    const int32_t count = userDbCount(context);
+    int32_t count = 0;
+    if (!CopyFieldIn(context, kUserDb + kUserDbCount, &count, sizeof(count))) {
+        return kErrInvalid;
+    }
     if (count <= 0) {
         return kErrNotFound;
     }
-    uint8_t *entries = userDbEntries(context);
     for (int32_t i = 0; i < count; ++i) {
-        uint8_t *entry = entries + static_cast<std::size_t>(i) * kUserEntryStride;
-        if (!entryUsed(entry) || entryUserId(entry) != userId) {
+        std::array<std::uint8_t, kUserEntryStride> entry{};
+        if (!ReadUserEntry(context, i, entry)) {
+            return kErrInvalid;
+        }
+        int32_t existing = 0;
+        std::memcpy(&existing, entry.data() + 8, sizeof(existing));
+        if (entry[0] == 0 || existing != userId) {
             continue;
         }
-        uint8_t *block = userDbFeatures(context) + static_cast<std::size_t>(i) * kFeatureStride;
+        std::uint8_t *block = nullptr;
+        if (!UserFeatureBlock(context, i, block)) {
+            return kErrInvalid;
+        }
         const int32_t size = kMaxFeatureSize;
+        void *featurePointer = block;
         const int savedErrno = errno;
-        const bool copiedFeature = GuestCopyOut_nid_no_patch(feature, &block, sizeof(block));
+        const bool copiedFeature = GuestCopyOut_nid_no_patch(feature, &featurePointer, sizeof(featurePointer));
         const bool copiedSize = GuestCopyOut_nid_no_patch(featureSize, &size, sizeof(size));
         errno = savedErrno;
         if (!copiedFeature || !copiedSize) {
@@ -328,14 +394,28 @@ int APS5_VABI sceFaceTrackerGetUserIdByTrackId(int trackId, void *context) {
     if (trackId < 0) {
         return kErrInvalid;
     }
-    const int32_t count = trackCount(context);
+    int32_t count = 0;
+    if (!ReadTrackCount(context, count)) {
+        return kErrInvalid;
+    }
     if (count <= 0) {
         return kErrNotFound;
     }
     for (int32_t i = 0; i < count; ++i) {
-        uint8_t *record = trackRecord(context, i);
-        if (recordI32(record, kRecordTrackId) == trackId) {
-            return recordI32(record, kRecordUserId);
+        std::uint8_t *record = nullptr;
+        if (!TrackRecord(context, i, record)) {
+            return kErrInvalid;
+        }
+        int32_t currentTrack = 0;
+        if (!ReadRecordI32(record, kRecordTrackId, currentTrack)) {
+            return kErrInvalid;
+        }
+        if (currentTrack == trackId) {
+            int32_t currentUser = 0;
+            if (!ReadRecordI32(record, kRecordUserId, currentUser)) {
+                return kErrInvalid;
+            }
+            return currentUser;
         }
     }
     return kErrNotFound;
@@ -348,14 +428,28 @@ int APS5_VABI sceFaceTrackerGetTrackIdByUserId(int userId, void *context) {
     if (userId <= 0) {
         return kErrInvalid;
     }
-    const int32_t count = trackCount(context);
+    int32_t count = 0;
+    if (!ReadTrackCount(context, count)) {
+        return kErrInvalid;
+    }
     if (count <= 0) {
         return kErrNotFound;
     }
     for (int32_t i = 0; i < count; ++i) {
-        uint8_t *record = trackRecord(context, i);
-        if (recordI32(record, kRecordUserId) == userId) {
-            return recordI32(record, kRecordTrackId);
+        std::uint8_t *record = nullptr;
+        if (!TrackRecord(context, i, record)) {
+            return kErrInvalid;
+        }
+        int32_t currentUser = 0;
+        if (!ReadRecordI32(record, kRecordUserId, currentUser)) {
+            return kErrInvalid;
+        }
+        if (currentUser == userId) {
+            int32_t currentTrack = 0;
+            if (!ReadRecordI32(record, kRecordTrackId, currentTrack)) {
+                return kErrInvalid;
+            }
+            return currentTrack;
         }
     }
     return kErrNotFound;

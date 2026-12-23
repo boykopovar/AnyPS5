@@ -35,3 +35,9 @@
 ## add Functional
 
 - [sceVrTracker2Initialize](../../../core/libs/prx/libSceVrTracker2/Export.cpp) (libSceVrTracker2) - tracker-mode work memory is cleared through checked guest copies; an unreadable or unwritable buffer returns `0x8A740006`, preserves `errno` and leaves the module uninitialized. Console behavior on inaccessible work memory is unmeasured.
+
+# libSceFaceTracker
+
+## add Functional
+
+- [sceFaceTrackerRegisterUser, sceFaceTrackerUnregisterUser, sceFaceTrackerGetUserFeature, sceFaceTrackerGetUserIdByTrackId and sceFaceTrackerGetTrackIdByUserId](../../../core/libs/prx/libSceFaceTracker/Export.cpp) (libSceFaceTracker) - context fields and the user and track arrays are read and written through checked guest copies; an unreadable or unwritable field returns `0x812a0001` and preserves `errno`. Console behavior on inaccessible memory is unmeasured.
