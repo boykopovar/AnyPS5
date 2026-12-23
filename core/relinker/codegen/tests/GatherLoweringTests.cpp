@@ -163,7 +163,7 @@ void execution() {
     alignas(64) static std::array<std::uint8_t, 1024> table{};
     for (std::size_t i = 0; i < table.size(); ++i) table[i] = static_cast<std::uint8_t>(i * 37 + 11);
     const auto middle = reinterpret_cast<std::uint64_t>(table.data() + 512);
-    const bool native = LoweringExecution::HostExecutes(Bytes{0xC4, 0xE2, 0x75, 0x90, 0x04, 0x20});
+    const bool native = LoweringExecution::HostExecutes(Bytes{0xC4, 0xE2, 0x7D, 0x47, 0xC0});
     const std::array<Site, 7> sites{{{0, 1, 2, 3, 0, 0}, {15, 14, 13, 0, 3, 8}, {8, 9, 10, 13, 2, -24}, {5, 6, 7, 7, 1, 100}, {3, 12, 15, 5, 3, 0}, {11, 4, 0, 15, 2, 400}, {14, 0, 15, 2, 0, -1}}};
     std::uint64_t seed = 0x243F6A8885A308D3ull;
     for (const auto& form : kForms) {
