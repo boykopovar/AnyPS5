@@ -561,6 +561,27 @@ void CheckStatusAndFraming(const std::string& base) {
     Check(accepted == 3 && refused == 11 && lateRefused, "HTTP status line and framing checks failed");
 }
 
+void CheckFoldedFields(const std::string& base) {
+    int accepted = 0;
+    for (const char* name : {"fold-space", "fold-tab", "fold-mixed", "fold-split", "fold-content-range", "fold-trailer"}) {
+        auto client = Create();
+        const auto url = base + "/framing-status/" + name + "/payload.bin";
+        if (Aps5HttpClient_Open_nid_postfix(client.get(), url.c_str()) != 1) {
+            std::fprintf(stderr, "HTTP response refused: %s\n", name);
+            continue;
+        }
+        Check(Aps5HttpClient_GetSize_nid_postfix(client.get()) == 100000, "folded HTTP field size differs");
+        Read(client.get(), 0, 64);
+        Check(Aps5HttpClient_Seek_nid_postfix(client.get(), 90000, 0) == 90000, "folded HTTP field seek failed");
+        Read(client.get(), 90000, 64);
+        ++accepted;
+    }
+    auto leading = Create();
+    const bool refused = Aps5HttpClient_Open_nid_postfix(leading.get(), (base + "/framing-status/fold-leading/payload.bin").c_str()) == 0;
+    std::printf("HTTP folded fields: %d/6; leading continuation refused: %d/1\n", accepted, refused);
+    Check(accepted == 6 && refused, "folded HTTP field checks failed");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -589,6 +610,7 @@ int main(int argc, char** argv) {
         CheckRangeUnits(base);
         CheckContentLengths(base);
         CheckStatusAndFraming(base);
+        CheckFoldedFields(base);
         std::puts("Reusable HTTP client body, framing, range, cache, reopen, isolation and cancellation tests passed");
         return 0;
     } catch (const std::exception& error) {
