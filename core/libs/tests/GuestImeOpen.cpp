@@ -803,6 +803,37 @@ void CheckTextFilter() {
     Require(sceImeClose_nid_postfix() == 0, "close the caret-inside session");
 }
 
+void CheckRefusedFilterKeepsCaret() {
+    Buffers buffers;
+    std::memcpy(buffers.text, u"ab", sizeof(u"ab"));
+    Param param = MakeParam(buffers, 8);
+    param.filter = reinterpret_cast<ImeTextFilter>(&StripXFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open with a filter refusing a character");
+    Drain();
+    Caret caret{};
+    caret.index = 1;
+    Require(sceImeSetCaret(&caret) == 0, "caret between two characters");
+    Publish(ImeHostInputKind::Text, "x");
+    Require(Drain().empty(), "a refused character sends no event");
+    ImeKeyboardView view;
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"ab", "a refused character leaves the text");
+    Require(view.caret == 1, "a refused character moved the caret");
+    Publish(ImeHostInputKind::Text, "c");
+    RequireText(Drain().at(0), EventUpdateText, u"acb", 2, 1, 1);
+    Require(sceImeClose_nid_postfix() == 0, "close the refused character session");
+
+    buffers = Buffers{};
+    std::memcpy(buffers.text, u"a", sizeof(u"a"));
+    param = MakeParam(buffers, 8);
+    param.filter = reinterpret_cast<ImeTextFilter>(&ShortenFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open with a filter refusing a backspace");
+    Drain();
+    Publish(ImeHostInputKind::Backspace);
+    Require(Drain().empty(), "a refused backspace sends no event");
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"a", "a refused backspace leaves the text");
+    Require(view.caret == 1, "a refused backspace moved the caret");
+    Require(sceImeClose_nid_postfix() == 0, "close the refused backspace session");
+}
 void CheckHostEvents() {
     Buffers buffers;
     Param param = MakeParam(buffers, 16);
@@ -1471,6 +1502,7 @@ int main() {
     CheckMultiline();
     CheckCaretSurrogateBoundary();
     CheckTextFilter();
+    CheckRefusedFilterKeepsCaret();
     CheckHostEvents();
     CheckMultilineHostNavigation();
     CheckMalformedHostText();
