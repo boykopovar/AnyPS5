@@ -1,4 +1,5 @@
 #include "Optimization/ReadLaneEliminator.hpp"
+#include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <iterator>
@@ -586,8 +587,21 @@ bool reaches(const IrValue* from, const IrValue* target, const std::vector<IrVal
     return false;
 }
 
+bool isLoadedFromUserData(const IrValue* value) {
+    std::vector<const IrValue*> pending{value};
+    std::vector<std::uint8_t> visited;
+    while (!pending.empty()) {
+        const IrValue* current = pending.back()->Resolve();
+        pending.pop_back();
+        if (current->HasImmediate() || current->Opcode() == IrOpcode::GetUserData || !markVisited(visited, current->Id())) continue;
+        if (current->Opcode() != IrOpcode::LoadAddressU32 && !Detail::IsDescriptorHandle(current->Opcode()) && !Detail::IsRuntimeUniformOp(current->Opcode())) return false;
+        for (std::size_t index = 0; index < current->ArgumentCount(); index++) pending.push_back(current->Argument(index));
+    }
+    return true;
+}
+
 bool isRecomputedAfterWrite(IrValue* stored, const IrValue* read, const std::vector<IrValue*>& writes) {
-    if (stored->Parent() == nullptr) return false;
+    if (stored->Parent() == nullptr || isLoadedFromUserData(stored)) return false;
     if (std::ranges::none_of(writes, [&](const IrValue* write) { return reaches(write, stored, {}); })) return false;
     std::vector<IrValue*> barriers{stored};
     std::ranges::copy_if(writes, std::back_inserter(barriers), [&](const IrValue* write) { return write->Argument(0)->Resolve() == stored; });
