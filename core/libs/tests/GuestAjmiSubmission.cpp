@@ -77,6 +77,7 @@ struct Api {
     decltype(&sceAjmBatchStartBuffer) reference;
     decltype(&sceAjmInitialize) initialize;
     decltype(&sceAjmInstanceCreate) create;
+    decltype(&sceAjmModuleRegister) moduleRegister;
     decltype(&sceAjmInstanceDestroy) destroy;
     decltype(&sceAjmBatchInitialize) batchInitialize;
     decltype(&sceAjmBatchJobInitialize) jobInitialize;
@@ -104,6 +105,7 @@ constexpr int MalformedBatch = static_cast<int>(0x80930011u);
 std::uint32_t Context(const Api& api) {
     std::uint32_t context = 0;
     Require(api.initialize(0, &context) == 0 && context != 0);
+    Require(api.moduleRegister(context, 23, 0) == 0);
     return context;
 }
 
@@ -252,6 +254,7 @@ int main(int argc, char** argv) {
         native.Import<decltype(Api::reference)>(patched ? "fFFkk0xfGWs" : "sceAjmBatchStartBuffer"),
         native.Import<decltype(Api::initialize)>(patched ? "dl+4eHSzUu4" : "sceAjmInitialize"),
         native.Import<decltype(Api::create)>(patched ? "AxoDrINp4J8" : "sceAjmInstanceCreate"),
+        native.Import<decltype(Api::moduleRegister)>(patched ? "Q3dyFuwGn64" : "sceAjmModuleRegister"),
         native.Import<decltype(Api::destroy)>(patched ? "RbLbuKv8zho" : "sceAjmInstanceDestroy"),
         native.Import<decltype(Api::batchInitialize)>(patched ? "MmpF1XsQiHw" : "sceAjmBatchInitialize"),
         native.Import<decltype(Api::jobInitialize)>(patched ? "ezM2OhNxzck" : "sceAjmBatchJobInitialize"),
