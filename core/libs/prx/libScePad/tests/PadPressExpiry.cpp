@@ -216,6 +216,18 @@ void CheckTouchpad() {
     }
 
     Begin();
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, finger));
+    const auto earlier = ExpectTouch("finger before it lifts", 0, 1, 400, 500);
+    Publish(0);
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, TouchPad, other));
+    Publish(0);
+    const auto later = ExpectTouch("click of the next finger", TouchPad, 1, 1500, 300);
+    if (later.touch_data_touch0_id == earlier.touch_data_touch0_id) {
+        ++failures;
+        std::fprintf(stderr, "click of the next finger: it kept the id of the finger that lifted\n");
+    }
+
+    Begin();
     PadPublishInputForPort_nid_postfix(0, Touching(false, false, TouchPad, finger));
     PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, other));
     ExpectTouch("finger that moved after its click", TouchPad, 1, 1500, 300);
