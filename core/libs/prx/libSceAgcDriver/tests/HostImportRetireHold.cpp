@@ -947,6 +947,7 @@ int main() {
 #ifdef _WIN32
         RefusalEndsWithThePreparedJoin();
         DroppedPreparedJoinRewatches(false);
+        DroppedPreparedJoinRewatches(true);
 #endif
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
