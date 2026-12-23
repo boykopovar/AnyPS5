@@ -349,7 +349,7 @@ std::vector<std::uint8_t> AdtsFrameOfBlocks(std::size_t blocks, bool withCrc) {
     for (std::size_t block = 0; block < blocks; ++block, frame += AdtsLength(frame)) {
         positions.push_back(payload.size());
         payload.insert(payload.end(), frame + 7, frame + AdtsLength(frame));
-        if (withCrc) payload.insert(payload.end(), {0xA5, 0x5A});
+        if (withCrc && blocks > 1) payload.insert(payload.end(), {0xA5, 0x5A});
     }
     std::vector<std::uint8_t> merged(AAC_ADTS, AAC_ADTS + 7);
     if (withCrc) {
