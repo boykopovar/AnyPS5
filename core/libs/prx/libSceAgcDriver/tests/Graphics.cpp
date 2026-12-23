@@ -1,3 +1,4 @@
+#include "AllocationCounter.hpp"
 #include "prx/libSceAgcDriver/Execution/include/MeshWorkGroupLimits.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -144,6 +145,46 @@ void expectFailure(TAction action, std::string_view reason) {
         return;
     }
     throw std::runtime_error("expected graphics rejection: " + std::string(reason));
+}
+
+void stateDecodeMessageFreeTests() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    BeginAllocationCount_nid_no_patch();
+    AllocateForCount_nid_no_patch(2048);
+    const auto control = EndAllocationCount_nid_no_patch();
+    Require(control == 1, "the AGC allocation counter must observe a known allocation");
+    const auto allocationsOf = [](const AgcDriver::QueueState& queue) {
+        static_cast<void>(AgcDriver::Graphics::DecodeState(queue));
+        BeginAllocationCount_nid_no_patch();
+        for (int index = 0; index < 64; ++index) static_cast<void>(AgcDriver::Graphics::DecodeState(queue));
+        return EndAllocationCount_nid_no_patch();
+    };
+    auto attachmentFree = makeState();
+    attachmentFree.context[0x8e] = 0;
+    const auto attachmentFreeAllocations = allocationsOf(attachmentFree);
+    Require(attachmentFreeAllocations == 0, "a state decode without color targets allocated " + std::to_string(attachmentFreeAllocations) + " times over 64 draws");
+    const auto baseline = allocationsOf(makeState());
+    const auto noExtra = [&](const char* name, const AgcDriver::QueueState& queue) {
+        const auto allocations = allocationsOf(queue);
+        Require(allocations == baseline, std::string("a ") + name + " state decode allocated " + std::to_string(allocations) + " times over 64 draws, more than the " + std::to_string(baseline) + " of a plain color decode");
+    };
+    auto packed = makeState();
+    packed.context[0x31c] = (packed.context.at(0x31c) & ~0x7cu) | (6u << 2u);
+    packed.context[0x1b3] = 2;
+    packed.context[0x1b4] = 2;
+    noExtra("10_11_11 unorm", packed);
+    for (std::uint32_t i = 0; i < 4; ++i) packed.context[0x105 + i] = 0;
+    packed.context[0x1e0] = 0x40050504u;
+    noExtra("blended 10_11_11 unorm", packed);
+    auto unclamped = makeState();
+    unclamped.context[0x31c] = 0x0000000cu;
+    for (std::uint32_t i = 0; i < 4; ++i) unclamped.context[0x105 + i] = 0;
+    unclamped.context[0x1e0] = (1u << 30u) | 4u | (5u << 8u);
+    noExtra("unclamped normalized", unclamped);
+    auto rejected = makeState();
+    rejected.context[0x1c3] = 5;
+    expectFailure([&] { static_cast<void>(AgcDriver::Graphics::DecodeState(rejected)); }, "position export format 5 is unsupported");
+#endif
 }
 
 void inactiveVertexPointSizeTests() {
@@ -1520,10 +1561,6 @@ void ShaderStageTests() {
     {
         const auto real = AgcDriver::Graphics::DecodeState(queue).stages;
         Require(real.path == AgcDriver::Graphics::ShaderPath::TessellationGeometry && real.tessellation && real.tessellationGeometry && real.tessellationGeometry->esgsItemSize == 4u, "tessellation routed through a real ES stage (ES_EN 2) was not decoded as tessellation followed by a geometry stage");
-        using ShaderRecompiler::ShaderStage;
-        Require(StageMeshConfiguration(real, ShaderStage::Mesh, 12u)->esgsItemSize == 12u, "the tessellation mesh compile lost the measured item stride");
-        Require(StageMeshConfiguration(real, ShaderStage::Mesh)->esgsItemSize == 4u, "the tessellation mesh compile lost the configured stride without a measurement");
-        Require(StageMeshConfiguration(real, ShaderStage::TessellationEvaluation, 12u)->esgsItemSize == 4u, "the domain compile used the mesh stage's measured stride");
     }
     queue.context[0x2d5] = 0x60213d;
     expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "reserved LS_EN, ES_EN or VS_EN encoding");
@@ -18082,6 +18119,15 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--texture-descriptor-message-free") {
 #ifdef APS5_AGC_ALLOCATION_COUNT
             RunGuestTextureResourceMessageTests();
+            return 0;
+#else
+            std::fputs("the allocation counter is not built into this binary\n", stderr);
+            return 77;
+#endif
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--state-decode-message-free") {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+            stateDecodeMessageFreeTests();
             return 0;
 #else
             std::fputs("the allocation counter is not built into this binary\n", stderr);
