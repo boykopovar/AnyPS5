@@ -38,7 +38,8 @@ void CopyIn(void* destination, const void* source, std::size_t bytes, const char
 
 void CopyOut(void* destination, const void* source, std::size_t bytes, const char* caller, const char* what) {
     const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    const bool writable = bytes == 0 || GuestWritable_nid_no_patch(destination, bytes);
+    const bool copied = writable && GuestCopyOut_nid_no_patch(destination, source, bytes);
     errno = savedErrno;
     if (!copied) throw std::invalid_argument(std::string(caller) + ": unwritable " + what);
 }
@@ -1000,17 +1001,32 @@ void APS5_VABI _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2ER
 }
 
 std::size_t APS5_VABI _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale) {
-    if (facet != nullptr && *facet == nullptr) {
-        if (locale == nullptr) GuestFault_nid_no_patch(__func__);
-        struct FacetGuard {
-            void* ptr;
-            ~FacetGuard() {
-                if (ptr != nullptr) _ZdlPv_nid_postfix(ptr);
+    if (facet != nullptr) {
+        GuestLocale::Facet* existing = Load<GuestLocale::Facet*>(facet, __func__, "facet pointer");
+        if (existing == nullptr) {
+            if (locale == nullptr) GuestFault_nid_no_patch(__func__);
+            const GuestLocale::Implementation* implementation = Load<const GuestLocale::Implementation*>(locale, __func__, "locale pointer");
+            const char* name = "";
+            if (implementation != nullptr) {
+                name = Load<const char*>(&implementation->name, __func__, "locale name");
+                if (name == nullptr) name = "";
             }
-        } guard{_Znwm_nid_postfix(sizeof(GuestTimeGetWideFacet))};
-        ConstructWideTimeGetFacet(static_cast<GuestLocale::Facet*>(guard.ptr), *locale != nullptr ? (*locale)->name : "", 0, __func__);
-        *facet = static_cast<GuestLocale::Facet*>(guard.ptr);
-        guard.ptr = nullptr;
+            const int savedErrno = errno;
+            struct ErrnoRestore {
+                int value;
+                ~ErrnoRestore() { errno = value; }
+            } restore{savedErrno};
+            struct FacetGuard {
+                void* ptr;
+                ~FacetGuard() {
+                    if (ptr != nullptr) _ZdlPv_nid_postfix(ptr);
+                }
+            } guard{_Znwm_nid_postfix(sizeof(GuestTimeGetWideFacet))};
+            ConstructWideTimeGetFacet(static_cast<GuestLocale::Facet*>(guard.ptr), name, 0, __func__);
+            auto* object = static_cast<GuestLocale::Facet*>(guard.ptr);
+            Store(facet, object, __func__, "facet pointer");
+            guard.ptr = nullptr;
+        }
     }
     return 5;
 }
@@ -1065,7 +1081,7 @@ void APS5_VABI _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2Em
 
 void APS5_VABI _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_InitERKSt8_Locinfo_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage*) {
     if (self == nullptr) GuestFault_nid_no_patch(__func__);
-    self->vtable = &g_timePutWideVtable.facet;
+    Store(reinterpret_cast<std::byte*>(self) + offsetof(GuestLocale::Facet, vtable), &g_timePutWideVtable.facet, __func__, "facet");
 }
 
 std::int32_t APS5_VABI _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE7_GetintERS3_S5_iiRiRKSt5ctypeIcE_nid_postfix(const GuestLocale::Facet* self, GuestLocale::InputIterator* first, GuestLocale::InputIterator* last, int lo, int hi, int* val, const GuestLocale::Facet* ctype) {

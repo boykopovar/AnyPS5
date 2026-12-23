@@ -139,7 +139,6 @@ void APS5_VABI cairo_scaled_font_glyph_extents(CairoScaledFont* scaledFont,
         native.resize(static_cast<std::size_t>(numGlyphs));
         for (std::size_t i = 0; i < native.size(); ++i) {
             const auto glyph = Read(glyphs + i, __func__);
-            if (glyph.index > std::numeric_limits<unsigned long>::max()) NotImplemented_nid_no_patch(__func__);
             native[i] = {static_cast<unsigned long>(glyph.index), glyph.x, glyph.y};
         }
     }
