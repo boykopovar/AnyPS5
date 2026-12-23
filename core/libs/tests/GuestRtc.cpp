@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -20,9 +21,14 @@
 #include <initializer_list>
 #include <limits>
 #include <random>
+#include <source_location>
 #include <stdexcept>
 
-static void Require(bool value) { if (!value) std::abort(); }
+static void Require(bool value, std::source_location location = std::source_location::current()) {
+    if (value) return;
+    std::fprintf(stderr, "check failed at %s:%u\n", location.file_name(), location.line());
+    std::abort();
+}
 
 template<typename TCall>
 static bool Faults(TCall call) {
