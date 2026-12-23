@@ -38,6 +38,8 @@ struct MemoryPolicy {
     bool residentOnlyStaging = false;
     bool stagingPoolInSystemMemory = false;
     bool importableGds = false;
+    bool writtenElementsInPlace = false;
+    bool drawInputMirrors = true;
 };
 
 using EnvironmentLookup = const char* (*)(const char*);
@@ -91,7 +93,8 @@ inline MemoryPolicy ChooseMemoryPolicy(const MemoryDevice& device, EnvironmentLo
     policy.deviceClass = ClassifyMemoryDevice(device);
     const bool integrated = policy.deviceClass == MemoryDeviceClass::Integrated;
     const bool discrete = Discrete(policy.deviceClass);
-    if (device.hostPointerImport || device.dmaBufImport) {
+    const bool imports = device.hostPointerImport || device.dmaBufImport;
+    if (imports) {
         const bool copied = DrawInputsCopiedByDriver(device);
         const bool noneInPlace = getenv("APS5_NO_DRAW_INPUTS_IN_PLACE") != nullptr;
         const char* below = getenv("APS5_DRAW_INPUTS_IN_PLACE_BELOW");
@@ -107,6 +110,9 @@ inline MemoryPolicy ChooseMemoryPolicy(const MemoryDevice& device, EnvironmentLo
     policy.residentOnlyStaging = discrete;
     policy.stagingPoolInSystemMemory = integrated;
     policy.importableGds = device.hostPointerImport && integrated;
+    const bool inPlace = integrated && device.windows && imports && !DrawInputsCopiedByDriver(device) && getenv("APS5_NO_INTEGRATED_IN_PLACE") == nullptr;
+    policy.writtenElementsInPlace = inPlace && writtenSetting == 0;
+    policy.drawInputMirrors = !(inPlace && policy.drawInputsInPlace);
     return policy;
 }
 

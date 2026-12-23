@@ -8146,6 +8146,10 @@ bool GuestBufferMemory::bindableInPlace(std::uint64_t offset, bool addressable) 
     return offset % context.limits.minStorageBufferOffsetAlignment == 0;
 }
 
+bool GuestBufferMemory::keptInPlace(std::uint64_t offset, bool addressable) const {
+    return context.memoryPolicy.writtenElementsInPlace && bindableInPlace(offset, addressable);
+}
+
 bool GuestBufferMemory::stagingEligible(const Region& region, bool addressable) const {
     return !region.adaptiveInPlace && stagingWanted(region, addressable);
 }
@@ -8198,7 +8202,7 @@ GuestBufferMemory::StagingWindow GuestBufferMemory::stagingWindow(const Region& 
 }
 
 bool GuestBufferMemory::overlayCandidate(const Region& inside, bool readOnly) const {
-    return !readOnly && bdaStagingEnabled() && stagingAllowed && addressStaging && gpuCopiesEnabled() && writtenShadowEnabled() && inside.direct != nullptr && inside.mirror == nullptr && !inside.sparse && Recorder::Active() != nullptr;
+    return !readOnly && !context.memoryPolicy.writtenElementsInPlace && bdaStagingEnabled() && stagingAllowed && addressStaging && gpuCopiesEnabled() && writtenShadowEnabled() && inside.direct != nullptr && inside.mirror == nullptr && !inside.sparse && Recorder::Active() != nullptr;
 }
 
 void GuestBufferMemory::resolveOverlays() {
@@ -8378,9 +8382,10 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
             // staged region (see stagingEligible) takes the same path, aligned or not, with a
             // device-local buffer that the CPU fallback replaces (none without a recorder to
             // record the copies: UploadFinish then binds the region in place).
-            region.adaptiveInPlace = Recorder::Active() != nullptr && stagingWanted(region, addressable) && adaptiveInPlace(region, true);
-            region.residentOnly = Recorder::Active() != nullptr && stagingWindow(region, addressable) == StagingWindow::ResidentOnly;
-            bool staged = Recorder::Active() != nullptr && stagingEligible(region, addressable);
+            const bool stagingPossible = Recorder::Active() != nullptr && !keptInPlace(HostImportOffset(*entry, region.begin), addressable);
+            region.adaptiveInPlace = stagingPossible && stagingWanted(region, addressable) && adaptiveInPlace(region, true);
+            region.residentOnly = stagingPossible && stagingWindow(region, addressable) == StagingWindow::ResidentOnly;
+            bool staged = stagingPossible && stagingEligible(region, addressable);
             const bool misaligned = !bindableInPlace(HostImportOffset(*entry, region.begin), addressable);
             if (staged) {
                 const auto allocateStart = std::chrono::steady_clock::now();
@@ -8611,7 +8616,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
             // A staged region (see stagingEligible) is copied out of the import even when aligned;
             // without a recorder to record the copies it binds in place like any other.
             region.residentOnly = region.residentOnly || (recorder != nullptr && stagingWindow(region, addressable) == StagingWindow::ResidentOnly);
-            bool staged = recorder != nullptr && stagingEligible(region, addressable);
+            bool staged = recorder != nullptr && (entry == nullptr || !keptInPlace(HostImportOffset(*entry, region.begin), addressable)) && stagingEligible(region, addressable);
             if (region.residentOnly && !(staged && stageResident(region, entry, addressable))) {
                 staged = false;
                 unstageResident(region);

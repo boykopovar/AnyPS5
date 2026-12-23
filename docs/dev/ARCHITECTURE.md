@@ -194,8 +194,10 @@ The decisions:
 | `residentOnlyStaging` (`stagingWindow`) | false | true | false | none |
 | `stagingPoolInSystemMemory` (`BufferPool::DeviceBudget`) | true | false | false | `APS5_STAGING_POOL_MIB` sets the pool size itself |
 | `importableGds` (`Pm4::RequestImportableGds`) | with host-pointer imports | false | false | none |
+| `writtenElementsInPlace` (`GuestBufferMemory::keptInPlace`, `overlayCandidate`) | true on Windows with imports, except NVIDIA's proprietary driver: false | false | false | `APS5_NO_INTEGRATED_IN_PLACE` (false), a non-zero `APS5_WRITTEN_SHADOW_MAX_KIB` (false) |
+| `drawInputMirrors` (`Recorder::ReusableDrawSnapshot`) | false on Windows with imports, except NVIDIA's proprietary driver: true | true | true | `APS5_NO_INTEGRATED_IN_PLACE` (true), `APS5_NO_DRAW_INPUTS_IN_PLACE` (true) |
 
-Without host-pointer or dma-buf imports the three import rows keep their defaults (in place, 0, no read traps) and their overrides are not read. NVIDIA's proprietary driver copies draw inputs and takes read traps over host-pointer imports on Linux too, whatever the class of its device. `BufferPool::DeviceBudget` also sizes the staging pool as system memory when the largest device-local heap of the budget-capped heaps has only host-visible memory types. The policy is tested by `agc_memory_policy_driver` with mocked devices of each class.
+Without host-pointer or dma-buf imports the three import rows keep their defaults (in place, 0, no read traps) and their overrides are not read. NVIDIA's proprietary driver copies draw inputs and takes read traps over host-pointer imports on Linux too, whatever the class of its device. `BufferPool::DeviceBudget` also sizes the staging pool as system memory when the largest device-local heap of the budget-capped heaps has only host-visible memory types. With `writtenElementsInPlace`, a written or atomic buffer element whose offset in its host import can be bound is bound there, whatever the staging windows say, and gets no overlay inside an address space; a misaligned element and an element without an import take the same path as without it. The policy is tested by `agc_memory_policy_driver` with mocked devices of each class.
 
 ### Log output
 

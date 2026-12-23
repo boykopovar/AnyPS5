@@ -4552,7 +4552,7 @@ std::shared_ptr<Buffer> Recorder::ReusableDrawSnapshot(std::uint64_t address, st
     recency.splice(recency.end(), recency, found->second.recent);
     if (derived != nullptr) *derived = found->second.derived;
     if (lowest != nullptr) *lowest = found->second.lowest;
-    if (!mirrored || use == SnapshotUse::Storage || !DrawInputMirrors()) return found->second.buffer;
+    if (!mirrored || use == SnapshotUse::Storage || !DrawInputMirrors() || !context.memoryPolicy.drawInputMirrors) return found->second.buffer;
     if (found->second.mirror == nullptr) found->second.mirror = mirrorDrawInput(found);
     return found->second.mirror != nullptr ? found->second.mirror : found->second.buffer;
 }
