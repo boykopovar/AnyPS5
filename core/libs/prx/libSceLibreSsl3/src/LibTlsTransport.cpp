@@ -570,6 +570,7 @@ std::int64_t TlsTransportWrite_nid_no_patch(TlsContext* context, const void* buf
         TlsTransportSetError_nid_no_patch(context, "write failed: bad write retry");
         return -1;
     }
+    if (session->queuedWrite && !session->pendingOutput) return static_cast<std::int64_t>(std::exchange(session->queuedWrite, 0));
     const std::size_t chunk = session->queuedWrite ? session->queuedWrite : std::min(length, TransferChunkSize);
     std::vector<unsigned char> input(chunk);
     if (!GuestCopyIn_nid_no_patch(input.data(), buffer, chunk)) {
