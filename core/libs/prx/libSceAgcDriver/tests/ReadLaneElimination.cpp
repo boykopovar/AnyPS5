@@ -103,7 +103,7 @@ struct LoopSpill {
     IrValue* read = nullptr;
 };
 
-LoopSpill SpillWrittenInSomeIterations(bool maskedWrite) {
+LoopSpill SpillWrittenInSomeIterations(bool maskedWrite, bool loadedFromUserData = false) {
     LoopSpill spill;
     auto& b = spill.b;
     spill.entry = b.block;
@@ -119,7 +119,8 @@ LoopSpill SpillWrittenInSomeIterations(bool maskedWrite) {
     spill.merge->AddBranch(&exit);
     b.block = spill.loop;
     auto& carried = b.emit(IrOpcode::Phi, IrType::U32, {});
-    spill.stored = &b.unknown();
+    if (loadedFromUserData) spill.stored = &b.emit(IrOpcode::LoadAddressU32, IrType::U32, {&b.emit(IrOpcode::GetUserData, IrType::U32, {&b.constant(0u)}), &b.constant(0u), &b.constant(0u)});
+    else spill.stored = &b.unknown();
     b.block = spill.then;
     IrValue* written = &b.emit(IrOpcode::WriteLane, IrType::U32, {spill.stored, &b.constant(5u), &carried});
     if (maskedWrite) {
@@ -293,6 +294,12 @@ int main() {
 
     passed &= run("a lane value computed before the branch replaces the read after the merge", [] {
         auto spill = SpillWrittenInBranch(true);
+        const auto stats = ReadLaneEliminator{}.Eliminate(spill.b.program, 64u, 64u);
+        return stats.rewrittenReads == 1u && spill.read->Opcode() == IrOpcode::Identity && spill.read->Argument(0) == spill.stored;
+    });
+
+    passed &= run("a value loaded from user data in every loop iteration replaces the read of its lane", [] {
+        auto spill = SpillWrittenInSomeIterations(false, true);
         const auto stats = ReadLaneEliminator{}.Eliminate(spill.b.program, 64u, 64u);
         return stats.rewrittenReads == 1u && spill.read->Opcode() == IrOpcode::Identity && spill.read->Argument(0) == spill.stored;
     });
