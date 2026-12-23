@@ -17,6 +17,12 @@
 
 using namespace VorbisDec;
 
+extern "C" {
+int anyps5_ov_test_open64(OggVorbis_File* vf, ogg_int64_t (*tell64)(void*));
+ogg_int64_t anyps5_ov_bitrate64(OggVorbis_File* vf, int link);
+ogg_int64_t anyps5_ov_bitrate_instant64(OggVorbis_File* vf);
+}
+
 static_assert(sizeof(vorbis_comment) == sizeof(GuestComment));
 static_assert(offsetof(vorbis_comment, user_comments) == offsetof(GuestComment, user_comments));
 static_assert(offsetof(vorbis_comment, comment_lengths) == offsetof(GuestComment, comment_lengths));
@@ -27,21 +33,24 @@ static_assert(SEEK_SET == 0 && SEEK_CUR == 1 && SEEK_END == 2);
 namespace {
 
 struct Handle {
+    std::recursive_mutex mutex;
+    bool cleared = false;
     OggVorbis_File file{};
     void* datasource = nullptr;
     GuestCallbacks callbacks{};
     std::vector<GuestInfo> infos;
-    bool tellOutOfRange = false;
 
     ~Handle() {
-        file.datasource = nullptr;
-        ov_clear(&file);
+        if (!cleared) {
+            file.datasource = nullptr;
+            ov_clear(&file);
+        }
     }
 };
 
 struct Table {
     std::mutex mutex;
-    std::unordered_map<const void*, std::unique_ptr<Handle>> handles;
+    std::unordered_map<const void*, std::shared_ptr<Handle>> handles;
 };
 
 Table& Handles() {
@@ -49,14 +58,14 @@ Table& Handles() {
     return *table;
 }
 
-Handle* Find(const void* vf) {
+std::shared_ptr<Handle> Find(const void* vf) {
     auto& table = Handles();
     const std::lock_guard lock(table.mutex);
     const auto found = table.handles.find(vf);
-    return found == table.handles.end() ? nullptr : found->second.get();
+    return found == table.handles.end() ? nullptr : found->second;
 }
 
-std::unique_ptr<Handle> Take(const void* vf) {
+std::shared_ptr<Handle> Take(const void* vf) {
     auto& table = Handles();
     const std::lock_guard lock(table.mutex);
     const auto found = table.handles.find(vf);
@@ -66,7 +75,7 @@ std::unique_ptr<Handle> Take(const void* vf) {
     return handle;
 }
 
-void Store(const void* vf, std::unique_ptr<Handle> handle) {
+void Store(const void* vf, std::shared_ptr<Handle> handle) {
     auto& table = Handles();
     const std::lock_guard lock(table.mutex);
     table.handles[vf] = std::move(handle);
@@ -86,10 +95,13 @@ void RequireFile(const void* vf, const char* function) {
 template <typename TCall>
 auto WithHandle(const void* vf, const char* function, TCall call) {
     RequireFile(vf, function);
-    if (Handle* handle = Find(vf)) {
-        const auto result = call(*handle);
-        SyncInfos(*handle);
-        return result;
+    if (const std::shared_ptr<Handle> handle = Find(vf)) {
+        const std::lock_guard handleLock(handle->mutex);
+        if (!handle->cleared) {
+            const auto result = call(*handle);
+            SyncInfos(*handle);
+            return result;
+        }
     }
     Handle closed;
     return call(closed);
@@ -110,14 +122,9 @@ int CloseSource(void* source) {
     return handle->callbacks.close_func(handle->datasource);
 }
 
-long TellSource(void* source) {
-    auto* handle = static_cast<Handle*>(source);
-    const std::int64_t position = handle->callbacks.tell_func(handle->datasource);
-    if (position < std::numeric_limits<long>::min() || position > std::numeric_limits<long>::max()) {
-        handle->tellOutOfRange = true;
-        return -1;
-    }
-    return static_cast<long>(position);
+ogg_int64_t TellSource(void* source) {
+    const auto* handle = static_cast<const Handle*>(source);
+    return handle->callbacks.tell_func(handle->datasource);
 }
 
 struct FilterContext {
@@ -140,19 +147,18 @@ int APS5_VABI sceVorbisDecOpenCallbacks(void* datasource, void* vf, const char* 
         throw std::runtime_error(std::string(__func__) + ": an initial byte count outside the host long range is not implemented");
     }
     Take(vf).reset();
-    auto handle = std::make_unique<Handle>();
+    auto handle = std::make_shared<Handle>();
     handle->datasource = datasource;
     handle->callbacks = callbacks;
     const ov_callbacks host{
         callbacks.read_func ? ReadSource : nullptr,
         callbacks.seek_func ? SeekSource : nullptr,
         callbacks.close_func ? CloseSource : nullptr,
-        callbacks.tell_func ? TellSource : nullptr,
+        nullptr,
     };
-    const int result = ov_open_callbacks(datasource ? handle.get() : nullptr, &handle->file, initial, initial ? static_cast<long>(ibytes) : 0, host);
-    if (handle->tellOutOfRange) {
-        throw std::runtime_error(std::string(__func__) + ": a stream length outside the host long range is not implemented");
-    }
+    const int headers = ov_test_callbacks(datasource ? handle.get() : nullptr, &handle->file, initial, initial ? static_cast<long>(ibytes) : 0, host);
+    if (headers != 0) return headers;
+    const int result = anyps5_ov_test_open64(&handle->file, callbacks.tell_func ? TellSource : nullptr);
     if (result != 0) return result;
     handle->infos.resize(static_cast<std::size_t>(handle->file.links));
     SyncInfos(*handle);
@@ -161,11 +167,17 @@ int APS5_VABI sceVorbisDecOpenCallbacks(void* datasource, void* vf, const char* 
 }
 
 int APS5_VABI sceVorbisDecClear(void* vf) {
-    const std::unique_ptr<Handle> handle = Take(vf);
+    const std::shared_ptr<Handle> handle = Take(vf);
     if (!handle) {
         Handle closed;
         return ov_clear(&closed.file);
     }
+    const std::lock_guard handleLock(handle->mutex);
+    if (handle->cleared) {
+        Handle closed;
+        return ov_clear(&closed.file);
+    }
+    handle->cleared = true;
     void* const source = handle->file.datasource;
     handle->file.datasource = nullptr;
     const int result = ov_clear(&handle->file);
@@ -174,11 +186,11 @@ int APS5_VABI sceVorbisDecClear(void* vf) {
 }
 
 std::int64_t APS5_VABI sceVorbisDecBitrate(void* vf, int link) {
-    return WithHandle(vf, __func__, [&](Handle& handle) -> std::int64_t { return ov_bitrate(&handle.file, link); });
+    return WithHandle(vf, __func__, [&](Handle& handle) -> std::int64_t { return anyps5_ov_bitrate64(&handle.file, link); });
 }
 
 std::int64_t APS5_VABI sceVorbisDecBitrateInstant(void* vf) {
-    return WithHandle(vf, __func__, [](Handle& handle) -> std::int64_t { return ov_bitrate_instant(&handle.file); });
+    return WithHandle(vf, __func__, [](Handle& handle) -> std::int64_t { return anyps5_ov_bitrate_instant64(&handle.file); });
 }
 
 GuestComment* APS5_VABI sceVorbisDecComment(void* vf, int link) {
@@ -187,16 +199,29 @@ GuestComment* APS5_VABI sceVorbisDecComment(void* vf, int link) {
 
 int APS5_VABI sceVorbisDecCrossLap(void* first, void* second) {
     if (first != second) RequireFile(first, __func__);
-    Handle* from = Find(first);
+    const std::shared_ptr<Handle> from = Find(first);
     if (first != second && from) RequireFile(second, __func__);
-    Handle* to = second == first ? from : Find(second);
+    const std::shared_ptr<Handle> to = second == first ? from : Find(second);
+    std::unique_lock<std::recursive_mutex> fromLock;
+    std::unique_lock<std::recursive_mutex> toLock;
+    if (from && to && from.get() != to.get()) {
+        fromLock = std::unique_lock<std::recursive_mutex>(from->mutex, std::defer_lock);
+        toLock = std::unique_lock<std::recursive_mutex>(to->mutex, std::defer_lock);
+        std::lock(fromLock, toLock);
+    } else if (from) {
+        fromLock = std::unique_lock<std::recursive_mutex>(from->mutex);
+    } else if (to) {
+        toLock = std::unique_lock<std::recursive_mutex>(to->mutex);
+    }
+    Handle* const activeFrom = from && !from->cleared ? from.get() : nullptr;
+    Handle* const activeTo = to && !to->cleared ? to.get() : nullptr;
     Handle closedFrom;
     Handle closedTo;
-    OggVorbis_File* fromFile = from ? &from->file : &closedFrom.file;
-    OggVorbis_File* toFile = second == first ? fromFile : to ? &to->file : &closedTo.file;
+    OggVorbis_File* fromFile = activeFrom ? &activeFrom->file : &closedFrom.file;
+    OggVorbis_File* toFile = second == first ? fromFile : activeTo ? &activeTo->file : &closedTo.file;
     const int result = ov_crosslap(fromFile, toFile);
-    if (from) SyncInfos(*from);
-    if (to) SyncInfos(*to);
+    if (activeFrom) SyncInfos(*activeFrom);
+    if (activeTo && activeTo != activeFrom) SyncInfos(*activeTo);
     return result;
 }
 

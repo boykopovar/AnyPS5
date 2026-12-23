@@ -1,4 +1,5 @@
 #include "prx/libharfbuzz/libharfbuzz.hpp"
+#include "tests/CommandLineArgument.hpp"
 
 #include <hb.h>
 
@@ -64,14 +65,16 @@ struct FontState {
 struct CallbackState {
     unsigned identity;
     unsigned destroyed = 0;
+    unsigned calls = 0;
 };
 
 static FontState& State(hb_font_t* font, void* fontData, void* callbackData, unsigned identity, unsigned index) {
     auto* state = static_cast<FontState*>(fontData);
-    const auto* callback = static_cast<CallbackState*>(callbackData);
+    auto* callback = static_cast<CallbackState*>(callbackData);
     Require(state && state->font == font && callback && callback->identity == identity);
     Require(state->destroyed == 0 && callback->destroyed == 0);
     ++state->calls[index];
+    ++callback->calls;
     return *state;
 }
 
@@ -183,6 +186,122 @@ static hb_blob_t* EmptyTable(hb_face_t*, hb_tag_t, void*) {
     return hb_blob_get_empty();
 }
 
+static int APS5_VABI NominalA(hb_font_t* font, void* fontData, std::uint32_t unicode, std::uint32_t* glyph, void* callbackData) {
+    State(font, fontData, callbackData, 10, 0);
+    *glyph = unicode + 100;
+    return unicode != 0x10FFFF;
+}
+
+static int APS5_VABI NominalB(hb_font_t* font, void* fontData, std::uint32_t unicode, std::uint32_t* glyph, void* callbackData) {
+    State(font, fontData, callbackData, 20, 0);
+    *glyph = unicode + 200;
+    return unicode != 0x10FFFF;
+}
+
+static void CheckCallbackSlotReplacement(const Api& api) {
+    auto* functions = api.createFunctions();
+    Require(functions != nullptr);
+    FontState font{api.create(nullptr)};
+    Require(font.font != nullptr);
+    api.setFunctions(font.font, functions, &font, DestroyFont);
+
+    CallbackState cbA{10}, cbB{20};
+    api.nominal(functions, NominalA, &cbA, DestroyCallback);
+    Require(cbA.destroyed == 0 && cbB.destroyed == 0);
+
+    std::uint32_t glyph = 0;
+    Require(hb_font_get_nominal_glyph(font.font, 'A', &glyph) && glyph == 'A' + 100);
+    Require(cbA.calls == 1 && cbB.calls == 0);
+    Require(cbA.destroyed == 0 && cbB.destroyed == 0);
+
+    api.nominal(functions, NominalB, &cbB, DestroyCallback);
+    Require(cbA.destroyed == 1 && cbB.destroyed == 0);
+
+    glyph = 0;
+    Require(hb_font_get_nominal_glyph(font.font, 'B', &glyph) && glyph == 'B' + 200);
+    Require(cbA.calls == 1 && cbB.calls == 1);
+    Require(cbA.destroyed == 1 && cbB.destroyed == 0);
+
+    api.destroy(font.font);
+    Require(font.destroyed == 1 && cbB.destroyed == 0);
+    hb_font_funcs_destroy(functions);
+    Require(cbA.destroyed == 1 && cbB.destroyed == 1);
+}
+
+static void CheckFuncTableReplacement(const Api& api) {
+    auto* funcsA = api.createFunctions();
+    Require(funcsA != nullptr);
+    CallbackState cbA{10};
+    api.nominal(funcsA, NominalA, &cbA, DestroyCallback);
+
+    auto* funcsB = api.createFunctions();
+    Require(funcsB != nullptr);
+    CallbackState cbB{20};
+    api.nominal(funcsB, NominalB, &cbB, DestroyCallback);
+
+    auto* face = hb_face_create_for_tables(EmptyTable, nullptr, nullptr);
+    hb_face_set_glyph_count(face, 0x10000);
+    FontState font1Old{api.create(face)};
+    FontState font2{api.create(face)};
+    hb_face_destroy(face);
+
+    Require(font1Old.font != nullptr && font2.font != nullptr && font1Old.font != font2.font);
+
+    api.setFunctions(font1Old.font, funcsA, &font1Old, DestroyFont);
+    api.setFunctions(font2.font, funcsA, &font2, DestroyFont);
+
+    Require(font1Old.destroyed == 0 && font2.destroyed == 0);
+    Require(cbA.destroyed == 0 && cbB.destroyed == 0);
+
+    std::uint32_t glyph = 0;
+    Require(hb_font_get_nominal_glyph(font1Old.font, 'A', &glyph) && glyph == 'A' + 100);
+    Require(font1Old.calls[0] == 1);
+
+    Require(hb_font_get_nominal_glyph(font2.font, 'A', &glyph) && glyph == 'A' + 100);
+    Require(font2.calls[0] == 1);
+
+    FontState font1New{font1Old.font};
+    api.setFunctions(font1Old.font, funcsB, &font1New, DestroyFont);
+
+    Require(font1Old.destroyed == 1);
+    Require(font1New.destroyed == 0);
+    Require(font2.destroyed == 0);
+    Require(cbA.destroyed == 0);
+    Require(cbB.destroyed == 0);
+
+    glyph = 0;
+    Require(hb_font_get_nominal_glyph(font1Old.font, 'B', &glyph) && glyph == 'B' + 200);
+    Require(font1New.calls[0] == 1);
+    Require(font1Old.calls[0] == 1);
+
+    Require(hb_font_get_nominal_glyph(font2.font, 'B', &glyph) && glyph == 'B' + 100);
+    Require(font2.calls[0] == 2);
+
+    hb_font_funcs_destroy(funcsA);
+    hb_font_funcs_destroy(funcsB);
+
+    Require(cbA.destroyed == 0);
+    Require(cbB.destroyed == 0);
+
+    glyph = 0;
+    Require(hb_font_get_nominal_glyph(font1Old.font, 'C', &glyph) && glyph == 'C' + 200);
+    Require(font1New.calls[0] == 2);
+    Require(hb_font_get_nominal_glyph(font2.font, 'C', &glyph) && glyph == 'C' + 100);
+    Require(font2.calls[0] == 3);
+    Require(cbA.destroyed == 0);
+    Require(cbB.destroyed == 0);
+
+    api.destroy(font2.font);
+    Require(font2.destroyed == 1);
+    Require(cbA.destroyed == 1);
+    Require(cbB.destroyed == 0);
+    Require(font1New.destroyed == 0);
+
+    api.destroy(font1Old.font);
+    Require(font1New.destroyed == 1);
+    Require(cbB.destroyed == 1);
+}
+
 static void CheckCallbacks(const Api& api) {
     auto* functions = api.createFunctions();
     Require(functions != nullptr && !hb_font_funcs_is_immutable(functions));
@@ -257,6 +376,65 @@ static void CheckLegacyAndReset(const Api& api) {
     hb_font_funcs_destroy(functions);
 }
 
+static int APS5_VABI OtherLegacyGlyph(hb_font_t* font, void* fontData, std::uint32_t unicode, std::uint32_t selector, std::uint32_t* glyph, void* callbackData) {
+    State(font, fontData, callbackData, 7, selector ? 1 : 0);
+    *glyph = unicode + selector + 300;
+    return 1;
+}
+
+static void CheckLegacyLifetime(const Api& api) {
+    auto* functions = api.createFunctions();
+    FontState font{api.create(nullptr)};
+    CallbackState first{6}, second{7}, variation{2}, nominal{1};
+    api.glyph(functions, LegacyGlyph, &first, DestroyCallback);
+    api.setFunctions(font.font, functions, &font, DestroyFont);
+    std::uint32_t glyph = 0;
+    Require(hb_font_get_nominal_glyph(font.font, 65, &glyph) && glyph == 165);
+    Require(first.calls == 1 && font.calls[0] == 1 && font.calls[1] == 0);
+    api.glyph(functions, OtherLegacyGlyph, &second, DestroyCallback);
+    Require(first.destroyed == 1 && second.destroyed == 0);
+    Require(hb_font_get_nominal_glyph(font.font, 66, &glyph) && glyph == 366);
+    Require(hb_font_get_variation_glyph(font.font, 66, 0xFE00, &glyph) && glyph == 66 + 0xFE00 + 300);
+    Require(second.calls == 2 && font.calls[0] == 2 && font.calls[1] == 1);
+    api.variation(functions, Variation, &variation, DestroyCallback);
+    Require(second.destroyed == 0);
+    Require(hb_font_get_nominal_glyph(font.font, 67, &glyph) && glyph == 367);
+    Require(hb_font_get_variation_glyph(font.font, 67, 0xFE01, &glyph) && glyph == 67 + 0xFE01);
+    api.nominal(functions, Nominal, &nominal, DestroyCallback);
+    Require(second.destroyed == 1 && variation.destroyed == 0 && nominal.destroyed == 0);
+    Require(hb_font_get_nominal_glyph(font.font, 65, &glyph) && glyph == 72);
+    api.destroy(font.font);
+    hb_font_funcs_destroy(functions);
+    Require(font.destroyed == 1 && variation.destroyed == 1 && nominal.destroyed == 1);
+    Require(first.destroyed == 1 && second.destroyed == 1);
+
+    functions = api.createFunctions();
+    CallbackState kept{6}, frozen{7};
+    api.glyph(functions, LegacyGlyph, &kept, DestroyCallback);
+    api.freezeFunctions(functions);
+    api.glyph(functions, OtherLegacyGlyph, &frozen, DestroyCallback);
+    Require(frozen.destroyed == 1 && kept.destroyed == 0);
+    FontState frozenFont{api.create(nullptr)};
+    api.setFunctions(frozenFont.font, functions, &frozenFont, DestroyFont);
+    Require(hb_font_get_nominal_glyph(frozenFont.font, 65, &glyph) && glyph == 165);
+    Require(hb_font_get_variation_glyph(frozenFont.font, 65, 0xFE0F, &glyph) && glyph == 65 + 0xFE0F + 100);
+    Require(frozen.calls == 0 && kept.calls == 2);
+    hb_font_funcs_destroy(functions);
+    Require(kept.destroyed == 0);
+    api.destroy(frozenFont.font);
+    Require(frozenFont.destroyed == 1 && kept.destroyed == 1 && frozen.destroyed == 1);
+
+    functions = api.createFunctions();
+    CallbackState unowned{6};
+    api.glyph(functions, LegacyGlyph, &unowned, nullptr);
+    FontState unownedFont{api.create(nullptr)};
+    api.setFunctions(unownedFont.font, functions, &unownedFont, DestroyFont);
+    Require(hb_font_get_variation_glyph(unownedFont.font, 65, 0xFE0E, &glyph) && glyph == 65 + 0xFE0E + 100);
+    api.destroy(unownedFont.font);
+    hb_font_funcs_destroy(functions);
+    Require(unowned.calls == 1 && unowned.destroyed == 0 && unownedFont.destroyed == 1);
+}
+
 static void CheckNullLegacy(const Api& api) {
     for (const bool immutable : {false, true}) {
         auto* functions = api.createFunctions();
@@ -315,7 +493,7 @@ int main(int argc, char** argv) {
     const bool patched = std::strcmp(argv[2], "patched") == 0;
     Require(patched || std::strcmp(argv[2], "unpatched") == 0);
 #ifdef _WIN32
-    auto module = LoadLibraryW(std::filesystem::path(argv[1]).c_str());
+    auto module = LoadLibraryW(ArgumentPath(argv, 1).c_str());
     if (!module) std::fprintf(stderr, "LoadLibraryW failed: %lu\n", GetLastError());
 #else
     auto module = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
@@ -342,8 +520,11 @@ int main(int argc, char** argv) {
 #undef LoadExport
     CheckIcuScripts(api);
     CheckCallbacks(api);
+    CheckFuncTableReplacement(api);
+    CheckCallbackSlotReplacement(api);
     CheckLegacyAndReset(api);
     CheckNullLegacy(api);
+    CheckLegacyLifetime(api);
     api.destroy(nullptr);
 #ifdef _WIN32
     Require(FreeLibrary(module) != 0);

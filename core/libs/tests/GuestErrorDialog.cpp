@@ -1,12 +1,19 @@
 #include "prx/libSceErrorDialog/include/Api.hpp"
+#include "prx/libSceErrorDialog/include/ErrorDialogRequest.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceIme/include/ModalDialog.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <chrono>
 #include <cstdlib>
 #include <thread>
 
 namespace {
+
+void ClobberErrno(std::uintptr_t, std::size_t) {
+    errno = 99;
+}
 
 void Require(bool value) { if (!value) std::abort(); }
 
@@ -124,9 +131,30 @@ void ShownDialog() {
     ModalDialogSetPresenter_nid_postfix(false);
 }
 
+void RequestOwnership() {
+    ModalDialogRequest request = ErrorDialog::BuildRequest(static_cast<std::int32_t>(0x80020001));
+    Require(request.owner == ModalDialogOwnerErrorDialog);
+    ModalDialogSetPresenter_nid_postfix(true);
+    Require(ModalDialogOpen_nid_postfix(request));
+    std::size_t chosen = 0;
+    Require(ModalDialogPoll_nid_postfix(chosen, ModalDialogOwnerErrorDialog) == ModalDialogState::Showing);
+    Require(ModalDialogPoll_nid_postfix(chosen, ModalDialogOwnerMsgDialog) == ModalDialogState::Idle);
+    ModalDialogClose_nid_postfix(ModalDialogOwnerMsgDialog);
+    Require(ModalDialogPoll_nid_postfix(chosen, ModalDialogOwnerErrorDialog) == ModalDialogState::Showing);
+    ModalDialogClose_nid_postfix(ModalDialogOwnerErrorDialog);
+    Require(ModalDialogPoll_nid_postfix(chosen, ModalDialogOwnerErrorDialog) == ModalDialogState::Closed);
+    ModalDialogReset_nid_postfix(ModalDialogOwnerMsgDialog);
+    Require(ModalDialogPoll_nid_postfix(chosen, ModalDialogOwnerErrorDialog) == ModalDialogState::Closed);
+    ModalDialogReset_nid_postfix(ModalDialogOwnerErrorDialog);
+    Require(ModalDialogPoll_nid_postfix(chosen, ModalDialogOwnerErrorDialog) == ModalDialogState::Idle);
+    ModalDialogSetPresenter_nid_postfix(false);
+}
+
 }
 
 int main() {
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
     ErrorDialogParam param{16, static_cast<std::int32_t>(0x80020001), 0, 0};
 
     Require(sceErrorDialogGetStatus() == 0);
@@ -144,7 +172,9 @@ int main() {
     Require(sceErrorDialogClose() == kErrInvalidState);
 
     Require(sceErrorDialogOpen(nullptr) == kErrParam);
+    errno = 71;
     Require(sceErrorDialogOpen(reinterpret_cast<const void*>(0x10)) == kErrParam);
+    Require(errno == 71);
     ErrorDialogParam bad{8, 0, 0, 0};
     Require(sceErrorDialogOpen(&bad) == kErrParam);
     ErrorDialogParam badZero{0, 0, 0, 0};
@@ -152,7 +182,9 @@ int main() {
     ErrorDialogParam badLarge{32, 0, 0, 0};
     Require(sceErrorDialogOpen(&badLarge) == kErrParam);
 
+    errno = 71;
     Require(sceErrorDialogOpen(&param) == 0);
+    Require(errno == 71);
     Require(sceErrorDialogGetStatus() == kStatusRunning);
     Require(sceErrorDialogOpen(nullptr) == kErrInvalidState);
     Require(sceErrorDialogOpen(&param) == kErrInvalidState);
@@ -179,4 +211,7 @@ int main() {
     CloseAndFallback();
     WithoutFlips();
     OtherLibraryDialog();
+    RequestOwnership();
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
 }
