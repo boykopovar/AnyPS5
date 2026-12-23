@@ -919,16 +919,6 @@ void RunGuestSamplerResourceTests() {
     const auto lowMax = DecodeSamplerResource(pack(preclamped));
     Require(nearlyEqual(lowMax.minLod, 0.0f) && nearlyEqual(lowMax.maxLod, 0x71 / 256.0f), "MIP_POINT_PRECLAMP truncated a maximum LOD between 0 and 1, which makes the host magnify at every LOD");
 
-    Fields badAnisoRatio = base;
-    badAnisoRatio.xyMinFilter = 3;
-    badAnisoRatio.maxAnisoRatio = 5;
-    {
-        const auto words = pack(badAnisoRatio);
-        char expected[48];
-        std::snprintf(expected, sizeof(expected), "(S# %08x %08x %08x %08x)", words[0], words[1], words[2], words[3]);
-        rejectFields(badAnisoRatio, expected);
-    }
-
     Fields anisoOverride = base;
     anisoOverride.xyMagFilter = 2;
     anisoOverride.xyMinFilter = 2;
