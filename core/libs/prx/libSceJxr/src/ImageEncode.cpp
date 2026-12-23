@@ -98,7 +98,7 @@ std::int64_t APS5_VABI PKImageEncode_Initialize_nid_postfix(Jxr::ImageEncode* en
     const auto getPosition = LoadValue<decltype(Jxr::Stream::getPosition)>(
         reinterpret_cast<const std::byte*>(stream) + offsetof(Jxr::Stream, getPosition), __func__);
     if (!getPosition) throw std::invalid_argument("PKImageEncode_Initialize requires a stream with GetPos");
-    std::size_t start = 0;
+    auto start = LoadValue<std::size_t>(reinterpret_cast<const std::byte*>(encoder) + offsetof(Jxr::ImageEncode, start), __func__);
     const std::int64_t result = getPosition(stream, &start);
     StoreField(encoder, offsetof(Jxr::ImageEncode, start), start, __func__);
     return result;
@@ -115,7 +115,12 @@ std::int64_t APS5_VABI PKImageEncode_Release_nid_postfix(Jxr::ImageEncode** enco
     Jxr::Stream* closing = stream;
     close(&closing);
     StoreField(current, offsetof(Jxr::ImageEncode, stream), closing, __func__);
-    return PKFree_nid_postfix(reinterpret_cast<void**>(encoder));
+    free_nid_postfix(current);
+    const int savedErrno = errno;
+    const bool cleared = GuestPtr<Jxr::ImageEncode*>(encoder).CopyOut(nullptr);
+    errno = savedErrno;
+    if (!cleared) throw std::invalid_argument("PKImageEncode_Release cannot write the output");
+    return Success;
 }
 
 std::int64_t APS5_VABI PKImageEncode_Create_nid_postfix(Jxr::ImageEncode** encoder) {
