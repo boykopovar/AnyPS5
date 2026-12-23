@@ -57,6 +57,47 @@ std::vector<std::uint32_t> recompile(std::span<const std::uint32_t> code) {
     return result.spirv.Copy();
 }
 
+void requirePixelLdsBufferDeclaresVariablesFirst() {
+    constexpr std::array<std::uint32_t, 14> code{
+        0x7e2202ffu, 32000u, 0x7e2402ffu, 0x11110000u, 0xd8340000u, 0x00001211u, 0xbf8cc07fu,
+        0xd8d80000u, 0x0a000011u, 0xbf8cc07fu, 0xf800180fu, 0x0a0a0a0au, 0xbf810000u, 0xbf9f0000u
+    };
+    const std::array<std::string_view, 1> extensions{"SPV_KHR_storage_buffer_storage_class"};
+    const std::array<std::uint32_t, 5> capabilities{spv::CapabilityShader, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformVote, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle};
+    for (const std::uint32_t subgroup : {32u, 64u}) {
+        ShaderPixelStageInfo pixel{};
+        pixel.targetOutputMode[0] = 9;
+        pixel.targetExportMapping.fill(0xe4u);
+        RecompileRequest request{};
+        request.shader = {ShaderStage::Fragment, 0x20000u, code, 0, {}};
+        request.context.waveSize = 64;
+        request.context.pixel = pixel;
+        request.target.vulkanVersion = 0x00403000u;
+        request.target.spirvVersion = 0x00010600u;
+        request.target.subgroupSize = subgroup;
+        request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
+        request.target.supportedCapabilities = capabilities;
+        request.target.supportedExtensions = extensions;
+        request.target.largePixelFunctionLdsBuffer = true;
+        request.target.pixelFunctionStorageDwords = 1u;
+        request.layout = {0, 0, 0, 128};
+        request.useCache = false;
+        const auto result = Recompile(request);
+        require(result.functionLdsBuffer, "a pixel shader's LDS array over the function storage limit was not backed by a buffer");
+        bool instructionSeen = false;
+        const auto words = result.spirv.Words();
+        for (std::size_t cursor = 5; cursor < words.size();) {
+            const auto length = words[cursor] >> spv::WordCountShift;
+            require(length != 0u && length <= words.size() - cursor, "truncated SPIR-V instruction");
+            const auto op = words[cursor] & spv::OpCodeMask;
+            if (op == spv::OpFunction) instructionSeen = false;
+            else if (op == spv::OpVariable) require(!instructionSeen, "a function variable follows another instruction");
+            else if (op == spv::OpLoad || op == spv::OpGroupNonUniformElect) instructionSeen = true;
+            cursor += length;
+        }
+    }
+}
+
 enum class SampleSelection { Plain, Entry, Arithmetic, EntryLoop, Loop };
 
 void requireUniformSampleSelection(SampleSelection shape) {
@@ -585,6 +626,7 @@ int main() {
         requireRegionSourceFromEarlierRegion();
         requireSpannedWorkgroupLimits();
         requireVertexClassesInModuleKey();
+        requirePixelLdsBufferDeclaresVariablesFirst();
         constexpr std::array<std::uint32_t, 2> zeroOffsetBranch{0xbf840000u, 0xbf810000u};
         requireDistinctTargets("s_cbranch_scc0 to the next instruction", zeroOffsetBranch);
         constexpr std::array<std::uint32_t, 4> unalignedStore{0x7e020281u, 0xe0700000u, 0x80020100u, 0xbf810000u};
