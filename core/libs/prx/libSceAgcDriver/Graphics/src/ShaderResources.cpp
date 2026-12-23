@@ -9275,14 +9275,20 @@ std::span<const std::byte> ShaderResources::AddressTableBytes() const {
 }
 
 bool ShaderResources::RetakeSpace() {
-    if (!guestMemory.RetakeSpace()) return false;
-    if (!guestMemory.OverlaysOnRetake() || bda == nullptr || tableDescriptors.empty() || (!tableOverlaid && !guestMemory.HasShadowOverlays())) return true;
-    auto* recorder = Recorder::Active();
-    if (recorder == nullptr) {
+    try {
+        if (!guestMemory.RetakeSpace()) return false;
+        if (!guestMemory.OverlaysOnRetake() || bda == nullptr || tableDescriptors.empty() || (!tableOverlaid && !guestMemory.HasShadowOverlays())) return true;
+        auto* recorder = Recorder::Active();
+        if (recorder == nullptr) {
+            static_cast<void>(guestMemory.ReleaseSpace());
+            return false;
+        }
+        spaceRebased = true;
+        bda->Retable(context, guestMemory, *recorder);
+    } catch (...) {
         static_cast<void>(guestMemory.ReleaseSpace());
-        return false;
+        throw;
     }
-    bda->Retable(context, guestMemory, *recorder);
     tableOverlaid = guestMemory.HasShadowOverlays();
     for (const auto position : tableDescriptors) descriptorBuffers[position] = bda->Table();
     rebound = true;
@@ -9301,6 +9307,7 @@ bool ShaderResources::RebaseSpace() {
         guestMemory.AbandonSpace();
         throw;
     }
+    tableOverlaid = guestMemory.HasShadowOverlays();
     for (const auto position : tableDescriptors) descriptorBuffers[position] = bda->Table();
     rebound = true;
     return true;
