@@ -2890,13 +2890,6 @@ SplitTableCallPrograms BuildSplitTableCallPrograms(const RdnaProgram& program, c
         shared.push_back(sharedSplitCallee(program, call, callee, split));
         if (!shared.back()) continue;
         sharedVectors = std::max(sharedVectors, shared.back()->vectors);
-        if (shared.back()->marker && marker && *marker != *shared.back()->marker) {
-            shared.assign(callees.size(), std::nullopt);
-            sharedVectors = 0;
-            marker.reset();
-            pickVector.reset();
-            break;
-        }
         if (shared.back()->marker) marker = shared.back()->marker;
         pickVector = shared.back()->pickVector;
     }
