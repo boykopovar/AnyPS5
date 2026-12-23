@@ -2179,6 +2179,7 @@ char LoadGuestJsonCharacter(const Text& text, std::size_t index, const char* fun
 void ClearGuestJsonText(String& string, const char* function) {
     if (!string.text) return;
     auto text = LoadGuestJsonText(string.text, function);
+    if (!GuestWritable_nid_no_patch(string.text, sizeof(Text))) FaultGuestJsonString(function);
     auto* previous = text.characters;
     text.characters = emptyCharacters;
     text.length = 0;
@@ -3373,6 +3374,7 @@ void APS5_VABI _ZN3sce4Json6String6resizeEm(String* self, std::size_t count) {
     auto text = LoadGuestJsonText(local.text, __func__);
     if (count == text.length) return;
     if (count < text.length) {
+        if (!GuestWritable_nid_no_patch(local.text, sizeof(Text))) FaultGuestJsonString(__func__);
         const char terminator = 0;
         if (text.characters != emptyCharacters) CopyGuestJsonBytesOut(text.characters + count, &terminator, 1, __func__);
         text.length = static_cast<std::uint32_t>(count);

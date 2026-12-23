@@ -317,6 +317,11 @@ int main() {
     CHECK(mprotect(textPage, pageSize, PROT_READ) == 0);
 #endif
     CHECK(_ZNK3sce4Json6String6lengthEv(&mutated) == 2);
+    CHECK_THROWS(_ZN3sce4Json6String6resizeEm(&mutated, 1));
+    CHECK(charPage[0] == 'a');
+    CHECK(charPage[1] == 'b');
+    CHECK(charPage[2] == 0);
+    CHECK(textPage->length == 2);
     CHECK_THROWS(_ZN3sce4Json6String5clearEv(&mutated));
     CHECK_THROWS(_ZN3sce4Json6String6appendEPKc(&mutated, "c"));
 #ifdef _WIN32
@@ -352,6 +357,7 @@ int main() {
     String growTarget{straddlingText};
     const auto beforeGrow = trace.live.size();
     CHECK_THROWS(_ZN3sce4Json6String7reserveEm(&growTarget, 64));
+    CHECK_THROWS(_ZN3sce4Json6String5clearEv(&growTarget));
     CHECK(trace.live.size() == beforeGrow);
 #ifdef _WIN32
     CHECK(VirtualProtect(growSpan + pageSize, pageSize, PAGE_READWRITE, &growProtect) != 0);
