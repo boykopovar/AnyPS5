@@ -585,12 +585,6 @@ void Run() {
         Require(ucal_openTimeZoneIDEnumeration_nid_postfix(-1, "", nullptr, &status) == nullptr);
         Require(status == incoming);
     }
-    for (const std::int32_t incoming : {0, -128, -124, -1}) {
-        std::int32_t status = incoming;
-        RequireThrows([&] { ucal_openTimeZoneIDEnumeration_nid_postfix(0, nullptr, nullptr, &status); });
-        RequireThrows([&] { ucal_openTimeZoneIDEnumeration_nid_postfix(1, "US", &offset, &status); });
-        Require(status == incoming);
-    }
     RequireThrows([&] { ucal_openTimeZoneIDEnumeration_nid_postfix(0, nullptr, nullptr, nullptr); });
 }
 
@@ -607,11 +601,6 @@ void Run() {
     for (const std::int32_t incoming : {1, 2, 7, 15, 16, 27, 0x7fffffff}) {
         std::int32_t status = incoming;
         Require(ucal_openTimeZones_nid_postfix(&status) == nullptr);
-        Require(status == incoming);
-    }
-    for (const std::int32_t incoming : {0, -128, -124, -1}) {
-        std::int32_t status = incoming;
-        RequireThrows([&] { ucal_openTimeZones_nid_postfix(&status); });
         Require(status == incoming);
     }
     RequireThrows([] { ucal_openTimeZones_nid_postfix(nullptr); });

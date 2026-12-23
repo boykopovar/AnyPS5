@@ -24,6 +24,7 @@ using IcuRecoveredTest::Require;
 using IcuRecoveredTest::RequireThrows;
 
 constexpr std::int32_t IllegalArgument = 1;
+constexpr std::int32_t BufferOverflow = 15;
 constexpr std::int32_t Unsupported = 16;
 constexpr std::int32_t FallbackWarning = -128;
 constexpr std::int32_t NotTerminated = -124;
@@ -43,6 +44,7 @@ constexpr std::int32_t HourMillis = 3600000;
 constexpr double November2023 = 1700000000000.0;
 constexpr double July2023 = 1689000000000.0;
 constexpr double DayBeforeCutover = -12219379200000.0;
+constexpr char16_t Canary = u'#';
 
 constexpr const char* CoreNames[] = {"en", "fr", "keyTypeData", "langInfo", "metaZones", "numberingSystems", "pool",
                                      "root", "supplementalData", "timezoneTypes", "windowsZones", "zone/en", "zone/fr",
@@ -125,12 +127,20 @@ bool HasBundledZones() {
 
 void MissingDataThrows() {
     if (HasBundledZones()) return;
+    const std::int32_t offset = HourMillis;
+    std::array<char16_t, 16> buffer{};
+    buffer.fill(Canary);
+    const auto untouched = buffer;
     for (const std::int32_t incoming : {0, FallbackWarning, NotTerminated}) {
         std::int32_t status = incoming;
         RequireThrows([&] { ucal_open_nid_postfix(nullptr, -1, nullptr, DefaultType, &status); });
         RequireThrows([&] { ucal_open_nid_postfix(u"UTC", 3, "en_US", GregorianType, &status); });
+        RequireThrows([&] { ucal_openTimeZones_nid_postfix(&status); });
+        RequireThrows([&] { ucal_openTimeZoneIDEnumeration_nid_postfix(1, "US", &offset, &status); });
         RequireThrows([&] { ucal_getKeywordValuesForLocale_nid_postfix("calendar", "en_US", 0, &status); });
-        Require(status == incoming);
+        RequireThrows([&] { ucal_getDefaultTimeZone_nid_postfix(buffer.data(), 16, &status); });
+        RequireThrows([&] { ucal_getCanonicalTimeZoneID_nid_postfix(u"UTC", 3, buffer.data(), 16, nullptr, &status); });
+        Require(status == incoming && buffer == untouched);
     }
 }
 
@@ -282,6 +292,116 @@ void GregorianChange() {
     ucal_close_nid_postfix(japanese);
 }
 
+template<class TAction>
+void CheckText(std::u16string_view expected, TAction action) {
+    const auto length = static_cast<std::int32_t>(expected.size());
+    std::vector<char16_t> buffer(expected.size() + 400, Canary);
+    const auto reset = [&] { std::fill(buffer.begin(), buffer.end(), Canary); };
+    const auto intactFrom = [&](std::size_t index) {
+        return std::all_of(buffer.begin() + static_cast<std::ptrdiff_t>(index), buffer.end(),
+                           [](char16_t unit) { return unit == Canary; });
+    };
+    const std::u16string_view text(buffer.data(), expected.size());
+
+    for (const std::int32_t capacity : {length + 1, length + 400}) {
+        reset();
+        std::int32_t status = 0;
+        Require(action(buffer.data(), capacity, &status) == length && status == 0);
+        Require(text == expected && buffer[expected.size()] == 0 && intactFrom(expected.size() + 1));
+    }
+    std::int32_t status = NotTerminated;
+    Require(action(buffer.data(), length + 1, &status) == length && status == 0);
+    status = FallbackWarning;
+    Require(action(buffer.data(), length + 1, &status) == length && status == FallbackWarning);
+
+    reset();
+    status = 0;
+    Require(action(buffer.data(), length, &status) == length && status == NotTerminated);
+    Require(text == expected && intactFrom(expected.size()));
+
+    reset();
+    status = 0;
+    Require(action(buffer.data(), length - 1, &status) == length && status == BufferOverflow);
+    Require(intactFrom(0));
+
+    status = 0;
+    RequireThrows([&] { action(reinterpret_cast<char16_t*>(std::uintptr_t{16}), length + 1, &status); });
+    Require(status == 0);
+}
+
+template<class TAction>
+void CheckPreflight(std::int32_t length, TAction action) {
+    std::int32_t status = 0;
+    Require(action(nullptr, 0, &status) == length && status == BufferOverflow);
+    status = 0;
+    action(nullptr, 8, &status);
+    Require(status == IllegalArgument);
+    char16_t unit = Canary;
+    status = 0;
+    action(&unit, -1, &status);
+    Require(status == IllegalArgument && unit == Canary);
+}
+
+void DisplayNames() {
+    auto* paris = Open(u"Europe/Paris", "en_US");
+    auto* newYork = Open(u"America/New_York", "en_US");
+    const auto name = [](const UCalendar* calendar, std::int32_t type, const char* locale) {
+        return [=](char16_t* result, std::int32_t capacity, std::int32_t* status) {
+            return ucal_getTimeZoneDisplayName_nid_postfix(calendar, type, locale, result, capacity, status);
+        };
+    };
+    CheckText(u"Central European Standard Time", name(paris, 0, "en_US"));
+    CheckText(u"GMT+1", name(paris, 1, "en_US"));
+    CheckText(u"Central European Summer Time", name(paris, 2, "en_US"));
+    CheckText(u"EST", name(newYork, 1, "en_US"));
+    CheckText(u"EDT", name(newYork, 3, "en_US"));
+    CheckText(u"heure normale d\u2019Europe centrale", name(paris, 0, "fr_FR"));
+    CheckPreflight(3, name(newYork, 1, "en_US"));
+
+    std::array<char16_t, 4> buffer{Canary, Canary, Canary, Canary};
+    std::int32_t status = 0;
+    Require(ucal_getTimeZoneDisplayName_nid_postfix(paris, 4, "en_US", buffer.data(), 4, &status) == 0);
+    Require(status == 0 && buffer[0] == 0 && buffer[1] == Canary);
+    ucal_close_nid_postfix(newYork);
+    ucal_close_nid_postfix(paris);
+}
+
+void CanonicalZones() {
+    const auto canonical = [](std::u16string_view id, std::int32_t length, std::int8_t* systemID) {
+        return [=](char16_t* result, std::int32_t capacity, std::int32_t* status) {
+            return ucal_getCanonicalTimeZoneID_nid_postfix(id.data(), length, result, capacity, systemID, status);
+        };
+    };
+    std::int8_t systemID = 42;
+    std::array<char16_t, 32> buffer{};
+    std::int32_t status = 0;
+    Require(canonical(u"US/Pacific", -1, &systemID)(buffer.data(), 32, &status) == 19 && status == 0 && systemID == 1);
+    systemID = 42;
+    Require(canonical(u"US/Pacific", -1, &systemID)(buffer.data(), 4, &status) == 19 && status == BufferOverflow);
+    Require(systemID == 1);
+    status = FallbackWarning;
+    Require(canonical(u"GMT+5", 5, &systemID)(buffer.data(), 32, &status) == 9 && status == 0 && systemID == 0);
+    Require(std::u16string_view(buffer.data()) == u"GMT+05:00");
+    CheckText(u"America/Los_Angeles", canonical(u"US/Pacific", -1, &systemID));
+    CheckText(u"America/Los_Angeles", canonical(u"US/Pacific", -7, nullptr));
+    CheckText(u"America/Los_Angeles", canonical(u"US/Pacific/More", 10, &systemID));
+    CheckText(u"Asia/Calcutta", canonical(u"Asia/Kolkata", 12, &systemID));
+    systemID = 42;
+    buffer.fill(Canary);
+    status = 0;
+    Require(ucal_getCanonicalTimeZoneID_nid_postfix(u"Nowhere/Unknown", -1, buffer.data(), 32, &systemID, &status) == 0);
+    Require(status == IllegalArgument && systemID == 0 && buffer[0] == Canary);
+}
+
+void DefaultZone() {
+    std::array<char16_t, 128> buffer{};
+    std::int32_t status = 0;
+    const auto length = ucal_getDefaultTimeZone_nid_postfix(buffer.data(), 128, &status);
+    Require(length > 1 && length < 128 && status == 0 && buffer[static_cast<std::size_t>(length)] == 0);
+    CheckText(std::u16string(buffer.data(), static_cast<std::size_t>(length)), ucal_getDefaultTimeZone_nid_postfix);
+    CheckPreflight(length, ucal_getDefaultTimeZone_nid_postfix);
+}
+
 std::vector<std::u16string> Drain(UEnumeration* enumeration) {
     std::int32_t status = 0;
     const auto count = uenum_count_nid_postfix(enumeration, &status);
@@ -295,6 +415,34 @@ std::vector<std::u16string> Drain(UEnumeration* enumeration) {
     return values;
 }
 
+bool Contains(const std::vector<std::u16string>& values, std::u16string_view expected) {
+    return std::find(values.begin(), values.end(), expected) != values.end();
+}
+
+void ZoneEnumerations() {
+    std::int32_t status = 0;
+    const auto all = Drain(ucal_openTimeZones_nid_postfix(&status));
+    Require(status == 0 && all.size() > 500);
+    Require(Contains(all, u"Europe/Paris") && Contains(all, u"US/Pacific"));
+    Require(Drain(ucal_openTimeZoneIDEnumeration_nid_postfix(0, nullptr, nullptr, &status)) == all);
+
+    const std::int32_t pacific = -8 * HourMillis;
+    const auto american = Drain(ucal_openTimeZoneIDEnumeration_nid_postfix(2, "US", &pacific, &status));
+    Require(status == 0 && Contains(american, u"America/Los_Angeles"));
+    Require(!Contains(american, u"US/Pacific") && !Contains(american, u"America/New_York"));
+
+    Require(ucal_openTimeZoneIDEnumeration_nid_postfix(99, nullptr, nullptr, &status) == nullptr);
+    Require(status == IllegalArgument);
+    status = 0;
+    RequireThrows([&] {
+        ucal_openTimeZoneIDEnumeration_nid_postfix(0, nullptr, reinterpret_cast<const std::int32_t*>(std::uintptr_t{16}), &status);
+    });
+    RequireThrows([&] {
+        ucal_openTimeZoneIDEnumeration_nid_postfix(0, reinterpret_cast<const char*>(std::uintptr_t{16}), nullptr, &status);
+    });
+    Require(status == 0);
+}
+
 void CalendarKeywords() {
     const auto values = [](const char* locale, std::int8_t commonlyUsed) {
         std::int32_t status = 0;
@@ -305,7 +453,7 @@ void CalendarKeywords() {
     Require(values("en_US", 1) == std::vector<std::u16string>{u"gregorian"});
     Require(values("th", 1) == std::vector<std::u16string>{u"buddhist", u"gregorian"});
     const auto all = values("th_TH", 0);
-    Require(all.size() == 18 && all[0] == u"buddhist" && std::find(all.begin(), all.end(), u"islamic-umalqura") != all.end());
+    Require(all.size() == 18 && all[0] == u"buddhist" && Contains(all, u"islamic-umalqura"));
     Require(!values(nullptr, 1).empty());
 }
 
@@ -337,6 +485,10 @@ int main(int argc, char** argv) {
         HandlesAreIndependent();
         LocaleSelectsWeekAndType();
         GregorianChange();
+        DisplayNames();
+        CanonicalZones();
+        DefaultZone();
+        ZoneEnumerations();
         CalendarKeywords();
         InaccessibleMemoryThrows();
         Require(liveAllocations == 0);

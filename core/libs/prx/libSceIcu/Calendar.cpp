@@ -14,6 +14,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -22,8 +23,10 @@ namespace Backend = Icu::CalendarBackend;
 constexpr std::int32_t AttributeCount = 5;
 constexpr std::int32_t FieldCount = 23;
 constexpr std::int32_t GregorianType = 1;
+constexpr std::int32_t AnyZoneType = 0;
 constexpr std::size_t LocaleCapacity = 258;
 constexpr std::size_t GregorianKeywordLength = sizeof("@calendar=gregorian") - 1;
+constexpr std::int32_t InitialTextCapacity = 256;
 
 struct CalendarSlot {
     void* handle;
@@ -133,6 +136,40 @@ UCalendar* Publish(void* calendar, std::int32_t* status, std::int32_t incoming, 
     return static_cast<UCalendar*>(calendar);
 }
 
+template<class TAction>
+std::int32_t WriteText(char16_t* result, std::int32_t capacity, std::int32_t incoming, std::int32_t& outgoing,
+                       const char* caller, TAction action) {
+    outgoing = incoming;
+    if (!result || capacity <= 0) {
+        char16_t unused = 0;
+        return action(result ? &unused : nullptr, capacity, &outgoing);
+    }
+    std::vector<char16_t> text(static_cast<std::size_t>(std::min(capacity, InitialTextCapacity)));
+    std::int32_t length = action(text.data(), static_cast<std::int32_t>(text.size()), &outgoing);
+    if (length >= static_cast<std::int32_t>(text.size()) && static_cast<std::int32_t>(text.size()) < capacity) {
+        text.resize(static_cast<std::size_t>(std::min<std::int64_t>(capacity, std::int64_t{length} + 1)));
+        outgoing = incoming;
+        length = action(text.data(), static_cast<std::int32_t>(text.size()), &outgoing);
+    }
+    if (outgoing <= 0 && length <= capacity) {
+        const auto units = static_cast<std::size_t>(length < capacity ? length + 1 : length);
+        CopyOut(result, text.data(), units * sizeof(char16_t), caller);
+    }
+    return length;
+}
+
+UEnumeration* OpenZoneEnumeration(std::int32_t zoneType, const char* region, const std::int32_t* rawOffset,
+                                  std::int32_t* status, const char* caller) {
+    if (ReadStatus(status, caller) > 0) return nullptr;
+    RequireResources({"zoneinfo64", "timezoneTypes"}, caller);
+    std::string regionText;
+    if (region) regionText = ReadText(region, -1, caller);
+    std::int32_t offset = 0;
+    if (rawOffset && !CopyIn(&offset, rawOffset, sizeof(offset))) GuestFault_nid_no_patch(caller);
+    return Backend::OpenTimeZoneIDEnumeration(zoneType, region ? regionText.c_str() : nullptr,
+                                              rawOffset ? &offset : nullptr, status, caller);
+}
+
 }
 
 extern "C" {
@@ -178,17 +215,26 @@ std::int32_t APS5_VABI ucal_getCanonicalTimeZoneID_nid_postfix(
     std::int32_t resultCapacity,
     std::int8_t* isSystemID,
     std::int32_t* status) {
-    if (!status || *status > 0) {
-        return 0;
-    }
-    if (isSystemID) {
-        *isSystemID = 0;
-    }
+    if (!status) return 0;
+    const auto incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return 0;
+    std::int8_t systemID = 0;
+    if (isSystemID) CopyOut(isSystemID, &systemID, sizeof(systemID), __func__);
     if (!id || len == 0 || !result || resultCapacity <= 0) {
-        *status = Icu::IllegalArgument;
+        WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return 0;
     }
-    NotImplemented_nid_no_patch(__func__);
+    RequireResources({"zoneinfo64", "timezoneTypes"}, __func__);
+    const auto text = ReadText(id, len, __func__);
+    std::int32_t outgoing = incoming;
+    const auto length = WriteText(result, resultCapacity, incoming, outgoing, __func__,
+                                  [&](char16_t* buffer, std::int32_t capacity, std::int32_t* local) {
+                                      return Backend::GetCanonicalTimeZoneID(text.c_str(), len < 0 ? -1 : len, buffer,
+                                                                             capacity, &systemID, local);
+                                  });
+    if (isSystemID && systemID) CopyOut(isSystemID, &systemID, sizeof(systemID), __func__);
+    WriteStatus(status, incoming, outgoing, __func__);
+    return length;
 }
 
 std::int32_t APS5_VABI ucal_getDayOfWeekType_nid_postfix(const UCalendar* cal, std::int32_t dayOfWeek, std::int32_t* status) {
@@ -201,9 +247,16 @@ std::int32_t APS5_VABI ucal_getDayOfWeekType_nid_postfix(const UCalendar* cal, s
     return type;
 }
 
-std::int32_t APS5_VABI ucal_getDefaultTimeZone_nid_postfix(char16_t*, std::int32_t, std::int32_t* ec) {
-    if (!ec || *ec > 0) return 0;
-    NotImplemented_nid_no_patch(__func__);
+std::int32_t APS5_VABI ucal_getDefaultTimeZone_nid_postfix(char16_t* result, std::int32_t resultCapacity, std::int32_t* ec) {
+    if (!ec) return 0;
+    const auto incoming = ReadStatus(ec, __func__);
+    if (incoming > 0) return 0;
+    RequireResources({"zoneinfo64"}, __func__);
+    RequireHostZoneResources(__func__);
+    std::int32_t outgoing = incoming;
+    const auto length = WriteText(result, resultCapacity, incoming, outgoing, __func__, Backend::GetDefaultTimeZone);
+    WriteStatus(ec, incoming, outgoing, __func__);
+    return length;
 }
 
 UEnumeration* APS5_VABI ucal_getKeywordValuesForLocale_nid_postfix(const char*, const char* locale, std::int8_t commonlyUsed, std::int32_t* status) {
@@ -212,10 +265,23 @@ UEnumeration* APS5_VABI ucal_getKeywordValuesForLocale_nid_postfix(const char*, 
     return Backend::GetKeywordValuesForLocale(ReadLocale(locale, __func__).c_str(), commonlyUsed, status, __func__);
 }
 
-std::int32_t APS5_VABI ucal_getTimeZoneDisplayName_nid_postfix(const void*, std::int32_t, const char*, char16_t*,
-                                                               std::int32_t, std::int32_t* status) {
-    if (Icu::Failure(status)) return -1;
-    NotImplemented_nid_no_patch(__func__);
+std::int32_t APS5_VABI ucal_getTimeZoneDisplayName_nid_postfix(const void* cal, std::int32_t type, const char* locale,
+                                                               char16_t* result, std::int32_t resultLength,
+                                                               std::int32_t* status) {
+    const auto incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return -1;
+    const auto calendar = Acquire(static_cast<const UCalendar*>(cal), __func__);
+    RequireResources({"root", "langInfo", "metaZones", "numberingSystems", "timezoneTypes", "zoneinfo64"}, __func__);
+    if (!Backend::HasZoneNames()) NotImplemented_nid_no_patch(__func__);
+    const auto localeText = ReadLocale(locale, __func__);
+    std::int32_t outgoing = incoming;
+    const auto length = WriteText(result, resultLength, incoming, outgoing, __func__,
+                                  [&](char16_t* buffer, std::int32_t capacity, std::int32_t* local) {
+                                      return Backend::GetTimeZoneDisplayName(calendar.slot->handle, type,
+                                                                             localeText.c_str(), buffer, capacity, local);
+                                  });
+    WriteStatus(status, incoming, outgoing, __func__);
+    return length;
 }
 
 UCalendar* APS5_VABI ucal_open_nid_postfix(const char16_t* zoneId, std::int32_t length, const char* locale, std::int32_t calendarType, std::int32_t* status) {
@@ -239,14 +305,12 @@ UCalendar* APS5_VABI ucal_open_nid_postfix(const char16_t* zoneId, std::int32_t 
     return Publish(calendar, status, incoming, outgoing, __func__);
 }
 
-UEnumeration* APS5_VABI ucal_openTimeZoneIDEnumeration_nid_postfix(std::int32_t, const char*, const std::int32_t*, std::int32_t* ec) {
-    if (Icu::Failure(ec)) return nullptr;
-    NotImplemented_nid_no_patch(__func__);
+UEnumeration* APS5_VABI ucal_openTimeZoneIDEnumeration_nid_postfix(std::int32_t zoneType, const char* region, const std::int32_t* rawOffset, std::int32_t* ec) {
+    return OpenZoneEnumeration(zoneType, region, rawOffset, ec, __func__);
 }
 
 UEnumeration* APS5_VABI ucal_openTimeZones_nid_postfix(std::int32_t* ec) {
-    if (Icu::Failure(ec)) return nullptr;
-    NotImplemented_nid_no_patch(__func__);
+    return OpenZoneEnumeration(AnyZoneType, nullptr, nullptr, ec, __func__);
 }
 
 void APS5_VABI ucal_setGregorianChange_nid_postfix(UCalendar* cal, UDate date, std::int32_t* status) {
