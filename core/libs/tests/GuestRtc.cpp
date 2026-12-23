@@ -544,7 +544,6 @@ int main(int argc, char** argv) {
         {"Thu, 01 Mar 2024 12:34:56  +0100", badParse, untouched, 0},
         {"Thu, 01 Mar 2024 12:34:56 (UTC)", badParse, untouched, 0},
         {"Thu, 01 Mar 2024 12:34:56\tEST", 0, march, 0},
-        {"Thu, 01 Mar 2024 12:34:56 ", 0, march, 0},
         {"Thu, 01 Mar 2024 12:34:567 EST", 0, march, 0},
         {"Thu, 01 Mar 2024 12:34 EST", 0, at(2024, 3, 1, 12, 34, 0), 0},
         {"Thu, 29 Feb 2024 12:34", badParse, untouched, 0},
@@ -592,6 +591,14 @@ int main(int argc, char** argv) {
         tick.tick = untouched;
         Require(sceRtcParseDateTime(&tick, dateTime.text) == dateTime.result);
         Require(tick.tick == dateTime.local - static_cast<std::uint64_t>(dateTime.minutes * 60000000));
+    }
+
+    for (const char next : {'\0', 't', 'T'}) {
+        char blankZone[] = "Thu, 01 Mar 2024 12:34:56 \0";
+        blankZone[sizeof(blankZone) - 1] = next;
+        tick.tick = untouched;
+        Require(sceRtcParseDateTime(&tick, blankZone) == (next == 'T' ? 0 : badParse));
+        Require(tick.tick == (next == 'T' ? march : untouched));
     }
 
     const struct {
