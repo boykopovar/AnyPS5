@@ -347,7 +347,10 @@ bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const 
         session.text = *filtered;
         NormalizeCaret(session);
     }
-    if (session.text == oldText) return true;
+    if (session.text == oldText) {
+        RestoreRefusedFilteredEdit(session, oldText, oldCaret, tentativeCaret, currentCaret);
+        return true;
+    }
     if (!SyncBuffers(session)) {
         RestoreRefusedFilteredEdit(session, oldText, oldCaret, tentativeCaret, currentCaret);
         return false;
