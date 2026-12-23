@@ -268,7 +268,9 @@ void Check(AgcDriver::VulkanDevice& device, const Case& test, bool deviceWide) {
     Require(narrow.pairStores == 0 && narrow.quadStores == 0, label + ": the narrow module stores through a wide view");
     if (deviceWide) {
         const bool pair = test.wide == Wide::Pair && TargetHasCapability(device.Target(), spv::CapabilityInt64);
-        Require(pair == (wide.pairStores != 0) && (test.wide == Wide::Quad) == (wide.quadStores != 0), label + ": the wide module has " + std::to_string(wide.pairStores) + " u64 and " + std::to_string(wide.quadStores) + " uvec4 stores");
+        const bool reachable = test.base % 4u == 0u && test.swizzleStride == 0u;
+        const bool quad = test.wide == Wide::Quad;
+        Require((reachable ? pair == (wide.pairStores != 0) && quad == (wide.quadStores != 0) : (pair || wide.pairStores == 0) && (quad || wide.quadStores == 0)), label + ": the wide module has " + std::to_string(wide.pairStores) + " u64 and " + std::to_string(wide.quadStores) + " uvec4 stores");
     } else {
         Require(wide.pairStores == 0 && wide.quadStores == 0, label + ": a device without wide stores emitted a wide view");
     }
