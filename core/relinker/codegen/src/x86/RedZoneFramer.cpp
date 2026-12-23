@@ -12,6 +12,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <tuple>
 
 namespace Codegen {
 
@@ -1607,13 +1608,17 @@ void frameSegment(
             if (tables && !opaque) {
                 bool referenced = false;
                 bool unbounded = false;
-                std::set<std::uint64_t> bounds;
-                for (std::size_t j = 1; j < body.size(); ++j) {
-                    const auto& info = body[j].Info;
-                    if (info.FlowKind != ControlFlowKind::ConditionalBranch) continue;
-                    const bool above = info.IsTwoByteOpcode ? (info.Opcode == 0x87 || info.Opcode == 0x83) : (info.Opcode == 0x77 || info.Opcode == 0x73);
-                    if (!above) continue;
-                    if (const auto compared = comparedWithImmediate(at(j - 1), body[j - 1]); compared && compared->second < 4096) bounds.insert(compared->second + ((info.Opcode & 0xf) == 7 ? 1 : 0));
+                std::vector<std::tuple<std::size_t, std::size_t, std::uint64_t>> bounds;
+                for (std::size_t k = 0; k < body.size(); ++k) {
+                    if (body[k].Info.FlowKind != ControlFlowKind::IndirectJump) continue;
+                    for (std::size_t j = k; j > 1; --j) {
+                        const auto& info = body[j - 1].Info;
+                        if (info.FlowKind == ControlFlowKind::Sequential) continue;
+                        const bool above = info.FlowKind == ControlFlowKind::ConditionalBranch && (info.IsTwoByteOpcode ? (info.Opcode == 0x87 || info.Opcode == 0x83) : (info.Opcode == 0x77 || info.Opcode == 0x73));
+                        if (!above) break;
+                        if (const auto compared = comparedWithImmediate(at(j - 2), body[j - 2]); compared && compared->second < 4096) bounds.emplace_back(j - 1, k, compared->second + ((info.Opcode & 0xf) == 7 ? 1 : 0));
+                        break;
+                    }
                 }
                 for (std::size_t j = 0; j < body.size(); ++j) {
                     const auto& info = body[j].Info;
@@ -1632,6 +1637,7 @@ void frameSegment(
                     }
                     if (address >= static_cast<std::int64_t>(ph.MappedAddress + start) && address < static_cast<std::int64_t>(ph.MappedAddress + fdeEnd)) { referenced = false; break; }
                     const bool dispatched = dispatchRegisters.contains(regRegister(info));
+                    const auto own = std::find_if(bounds.begin(), bounds.end(), [&](const auto& bound) { return std::get<0>(bound) < j && j < std::get<1>(bound); });
                     const auto readable = std::find_if(storeGuards->TableSegments.begin(), storeGuards->TableSegments.end(), [&](const Domain::ProgramHeader& header) {
                         return address >= static_cast<std::int64_t>(header.MappedAddress) && static_cast<std::uint64_t>(address) - header.MappedAddress < header.FileSize && header.Offset <= fileBytes.size() && header.FileSize <= fileBytes.size() - header.Offset;
                     });
@@ -1643,7 +1649,8 @@ void frameSegment(
                         std::memcpy(&relative, fileBytes.data() + from + entry * 4, sizeof(relative));
                         const auto target = address + relative;
                         if (!boundary(target)) {
-                            if (dispatched && !bounds.contains(entry) && target >= static_cast<std::int64_t>(ph.MappedAddress) && target < static_cast<std::int64_t>(ph.MappedAddress + ph.FileSize)) unbounded = true;
+                            const bool outside = target < static_cast<std::int64_t>(ph.MappedAddress + start) || target >= static_cast<std::int64_t>(ph.MappedAddress + fdeEnd);
+                            if ((dispatched || entry > 0) && outside && !(own != bounds.end() && std::get<2>(*own) == entry) && target >= static_cast<std::int64_t>(ph.MappedAddress) && target < static_cast<std::int64_t>(ph.MappedAddress + ph.FileSize)) unbounded = true;
                             break;
                         }
                         cases.insert(static_cast<std::size_t>(target - static_cast<std::int64_t>(ph.MappedAddress)));
