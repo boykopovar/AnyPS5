@@ -21,7 +21,7 @@ bool roundsProductSeparately(const RdnaInstruction& inst) {
 
 bool TranslationContext::flushesInHardware(const RdnaInstruction& inst) const {
     const std::uint32_t declaredRound = floatMode.has_value() ? floatMode->floatMode & 3u : 0u;
-    if (declaredRound != 0u || (rounding.value & 3u) != 0u || (rounding.unknown & 3u) != 0u || inst.family == RdnaInstructionFamily::VOP3P) return false;
+    if (declaredRound != 0u || (rounding.value & 3u) != 0u || (rounding.unknown & 3u) != 0u || (inst.family == RdnaInstructionFamily::VOP3P && inst.op != RdnaOpcode::VFmaF32)) return false;
     switch (inst.op) {
     case RdnaOpcode::VAddF32:
     case RdnaOpcode::VSubF32:

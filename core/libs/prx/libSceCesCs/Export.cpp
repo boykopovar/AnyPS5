@@ -3582,7 +3582,7 @@ void* APS5_VABI sceCesUcsProfileInitSJis2004X0213(void* sheet) {
 }
 
 int APS5_VABI sceCesJiscsToUcs(const void* profile, uint32_t jiscs, uint32_t* ucs) {
-    if (!isMeasuredJiscs(jiscs)) throw std::runtime_error("sceCesJiscsToUcs: code " + hexCode(jiscs) + " is neither a single byte, a native JIS sequence, nor a row and cell 0x21-0x7E of planes 0-2; its form is not implemented");
+    if (jiscs != 0x10000 && jiscs != 0x30000 && jiscs != 0x1002422 && !isMeasuredJiscs(jiscs)) throw std::runtime_error("sceCesJiscsToUcs: code " + hexCode(jiscs) + " is neither a single byte, a native JIS sequence, nor a row and cell 0x21-0x7E of planes 0-2; its form is not implemented");
     if (ucs) {
         const uint32_t zero = 0;
         const int savedErrno = errno;
