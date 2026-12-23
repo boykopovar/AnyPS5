@@ -1370,6 +1370,12 @@ if(NOT ANYPS5_USE_SYSTEM_DEPS)
                 "Install libxrandr-dev (Debian, Ubuntu) or libXrandr-devel (Fedora, openSUSE), "
                 "enable SDL_X11_XRANDR, then rerun configuration.")
         endif()
+        get_directory_property(ANYPS5_SDL_LIBUDEV DIRECTORY 3rdparty/SDL2 DEFINITION HAVE_LIBUDEV_H)
+        if(NOT ANYPS5_SDL_LIBUDEV)
+            message(FATAL_ERROR "SDL found no libudev development files, so it cannot open controllers through hidraw "
+                "and a DualSense or DualShock 4 gets no touchpad, light bar or trigger effects. "
+                "Install libudev-dev (Debian, Ubuntu) or systemd-devel (Fedora, openSUSE), then rerun configuration.")
+        endif()
         get_directory_property(ANYPS5_SDL_PIPEWIRE DIRECTORY 3rdparty/SDL2 DEFINITION HAVE_PIPEWIRE)
         get_directory_property(ANYPS5_SDL_PULSEAUDIO DIRECTORY 3rdparty/SDL2 DEFINITION HAVE_PULSEAUDIO)
         get_directory_property(ANYPS5_SDL_ALSA DIRECTORY 3rdparty/SDL2 DEFINITION HAVE_ALSA)

@@ -203,6 +203,10 @@ void PadInput::openStatus(int slot) {
     if (controller == nullptr || SDL_GameControllerGetType(controller) != SDL_CONTROLLER_TYPE_PS5) return;
     const char* path = SDL_GameControllerPath(controller);
     if (path == nullptr) return;
+    if (std::strncmp(path, "/dev/input/", 11) == 0) {
+        APS5_LOG_ERR("Pad: SDL reads the DualSense in slot %d through %s and not through hidraw, so it has no touchpad, light bar or trigger effects", slot, path);
+        return;
+    }
     slots[slot].statusHid = SDL_hid_open_path(path, 0);
     if (slots[slot].statusHid == nullptr) {
         APS5_LOG_ERR("Pad: could not open the DualSense trigger state report (slot %d): %s", slot, SDL_GetError());
