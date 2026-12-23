@@ -158,6 +158,7 @@ void CheckQueryRefusals() {
     const SdecRecord record = Record(1, 0);
     SdecMemory memory = Filled();
     Require(Query(Config(40, 120, 68, -1), record, &memory, nullptr) == Invalid && IsFilled(memory), "a query without a DPB output was accepted");
+    Require(sceSdecQueryMemorySw(reinterpret_cast<const SdecConfig*>(0x10), &record, &memory, nullptr) == Invalid, "a null DPB output read the configuration first");
 
     std::uint32_t dpbFrames = Untouched;
     SdecConfig reserved = Config(40, 120, 68, -1);
