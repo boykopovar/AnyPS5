@@ -204,13 +204,18 @@ class DiagnosticsTests(unittest.TestCase):
                       "?!sceUserServiceGetEvent", "Called libSceHttp2 sceHttp2SetCookieBox, which is not implemented."):
             self.assertEqual(engine.sanitize([value]), [value])
         for value in ("user_name", "libby_user_token", "libsecret_token.prx", "Zsecret_token", "sce_user_token",
-                      "sceUserServiceInitialize password=private"):
+                      "sceUserServiceInitialize password=private", "tools/user_alice.py"):
             self.assertEqual(engine.sanitize(value), "[redacted]")
-        self.assertEqual(engine.sanitize({"additional": {"file": "audio/alice.wav"}}), {"additional": {"file": "audio[redacted]"}})
+        self.assertEqual(engine.sanitize("core/libs/prx/libSceNet/Export.cpp:12"), "core/libs/prx/libSceNet/Export.cpp:12")
+        for value, clean in (({"file": "audio/alice.wav"}, {"file": "audio[redacted]"}),
+                             ({"comparability": "custom", "new": [1]}, {"comparability": "custom", "new": [1]}),
+                             ({"comparability": "custom", "new": ["audio/alice.wav"]}, {"comparability": "custom", "new": ["audio[redacted]"]})):
+            self.assertEqual(engine.sanitize({"additional": value}), {"additional": clean})
 
     def test_sanitize_splits_the_category_of_comparison_findings_only_once(self):
         def compared(finding):
-            return engine.sanitize({"comparability": "unverified", "new": [finding], "no_longer_observed": []})["new"][0]
+            return engine.sanitize({"kind": "report", "baseline": "a", "candidate": "b", "comparability": "unverified", "metrics": {},
+                                    "new": [finding], "no_longer_observed": []})["new"][0]
         for value in ("missing/?!sceUserServiceGetEvent", "loss/Dropped events"):
             self.assertEqual(compared(value), value)
         for value in ("missing//home/private/file", "stop/password=private", "audio//Users/private", "stop/C:\\Users\\private"):

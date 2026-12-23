@@ -502,8 +502,8 @@ GUEST_LIBRARY = r"libSce[A-Z]\w{0,63}(?:\.guest)?(?:\.s?prx)?"
 GUEST_FUNCTION = r"(?:_{0,2}sce[A-Z]|_{1,2}Z)\w{0,255}"
 PUBLIC = re.compile(
     rf"(?:lib\w{{1,64}}|\?)!{GUEST_FUNCTION}|{GUEST_FUNCTION}|{GUEST_LIBRARY}"
-    rf"|Called (?:lib\w{{1,64}} )?{GUEST_FUNCTION}, which is not implemented\."
-    r"|(?:core|relinker|tools)/(?:[\w-]+/)*[\w-]+\.(?:cpp|hpp|c|h|py)(?::[0-9]+)?", re.ASCII)
+    rf"|Called (?:lib\w{{1,64}} )?{GUEST_FUNCTION}, which is not implemented\.", re.ASCII)
+COMPARISON = {"kind", "baseline", "candidate", "comparability", "metrics", "new", "no_longer_observed"}
 
 
 def sanitize_finding(value):
@@ -516,13 +516,13 @@ def sanitize_finding(value):
 def sanitize(value):
     if isinstance(value, dict):
         result = {}
-        finding_lists = ("new", "no_longer_observed") if "comparability" in value else ()
+        finding_lists = ("new", "no_longer_observed") if COMPARISON <= value.keys() else ()
         for key, child in value.items():
             sensitive = SENSITIVE.search(key) or key == "id" and len(str(child)) == 32
             label = key if re.fullmatch(r"[a-zA-Z_]+", key) else sanitize(key)
             if label in result:
                 label = "redacted-" + identifier(key)
-            if key in finding_lists:
+            if key in finding_lists and isinstance(child, list) and all(isinstance(entry, str) for entry in child):
                 result[label] = [sanitize_finding(entry) for entry in child]
             else:
                 result[label] = "[redacted]" if sensitive else sanitize(child)
@@ -534,6 +534,8 @@ def sanitize(value):
             return value
         if SENSITIVE.search(value):
             return "[redacted]"
+        if re.fullmatch(r"(?:core|relinker|tools)/(?:[\w-]+/)*[\w-]+\.(?:cpp|hpp|c|h|py)(?::[0-9]+)?", value):
+            return value
         return PRIVATE.sub("[redacted]", value)
     return value
 
