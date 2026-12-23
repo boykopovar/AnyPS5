@@ -21,7 +21,9 @@ def main():
     try:
         same = same_input_output(args.header, args.output)
     except OSError as error:
-        parser.error(str(error))
+        if error.filename is not None:
+            parser.error(str(error))
+        parser.error(f"{args.header}, {args.output}: {error}")
     if same:
         parser.error("output must be separate from the ICU header")
     try:

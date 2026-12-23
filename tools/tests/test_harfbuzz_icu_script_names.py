@@ -96,6 +96,25 @@ class GeneratorTests(unittest.TestCase):
         self.assertIn("File name too long", errors.getvalue())
         self.assertNotIn("Traceback", errors.getvalue())
 
+    def test_path_error_without_filename_names_both_paths(self):
+        import contextlib
+        import io
+
+        source = self.root / "uscript.h"
+        output = self.root / "IcuScriptNames.hpp"
+        argv = ["harfbuzz_icu_script_names.py", str(source), str(output)]
+        errors = io.StringIO()
+        failure = OSError(2, "No such file or directory")
+        with mock.patch.object(Path, "exists", side_effect=failure), \
+                mock.patch.object(sys, "argv", argv), contextlib.redirect_stderr(errors), \
+                self.assertRaises(SystemExit) as refused:
+            generator.main()
+        self.assertEqual(refused.exception.code, 2)
+        self.assertIn(str(source), errors.getvalue())
+        self.assertIn(str(output), errors.getvalue())
+        self.assertIn("No such file or directory", errors.getvalue())
+        self.assertNotIn("Traceback", errors.getvalue())
+
     def test_input_header_is_not_overwritten_by_the_output(self):
         header = header_text(range(SCRIPT_COUNT))
         source = self.root / "uscript.h"
