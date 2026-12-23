@@ -16,9 +16,9 @@ extern "C" int APS5_VABI FT_Get_PS_Font_Private_nid_postfix(GuestFaceRec* face, 
     const int error = FT_Get_PS_Font_Private(owner ? owner->host : nullptr, output ? &native : nullptr);
     if (error != 0) return error;
     GuestPSPrivate value{};
-    if (!GuestCopyIn_nid_no_patch(&value, output, sizeof(value))) return FT_Err_Invalid_Argument;
     GuestArena::HostWrite write(output, sizeof(value));
     if (!write.Open() || !GuestWritable_nid_no_patch(output, sizeof(value))) return FT_Err_Invalid_Argument;
+    if (!GuestCopyIn_nid_no_patch(&value, output, sizeof(value))) return FT_Err_Invalid_Argument;
     value.uniqueId = native.unique_id;
     value.lenIV = native.lenIV;
     value.numBlueValues = native.num_blue_values;
