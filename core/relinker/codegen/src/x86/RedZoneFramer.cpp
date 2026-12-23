@@ -648,6 +648,10 @@ std::optional<TrampolineSite> relocateLeaf(
             refusal = "call in a leaf";
             return std::nullopt;
         }
+        if (info.SegmentPrefix != 0) {
+            refusal = "segment-prefixed operand, which a later pass rewrites in the original code";
+            return std::nullopt;
+        }
         if (flow == ControlFlowKind::IndirectJump) {
             if (info.HasRipRelativeDisp) {
                 refusal = "rip-relative indirect branch";
@@ -663,10 +667,6 @@ std::optional<TrampolineSite> relocateLeaf(
         }
         if (info.AddressSize32 && info.HasRipRelativeDisp) {
             refusal = "eip-relative operand";
-            return std::nullopt;
-        }
-        if (info.SegmentPrefix != 0) {
-            refusal = "segment-prefixed operand, which a later pass rewrites in the original code";
             return std::nullopt;
         }
         const bool assertTrap = !info.IsTwoByteOpcode && info.Opcode == 0xcd && insn.Length == 2 && code[0] == 0xcd && code[1] == 0x41;

@@ -592,6 +592,18 @@ void readsAhAsAByteRegisterNotRsp() {
     }
 }
 
+void refusesRelocatingSegmentJumps() {
+    for (const auto& jump : std::vector<std::vector<std::uint8_t>>{{0x64, 0xff, 0x20}, {0x65, 0xff, 0x67, 0x10}}) {
+        std::vector<std::uint8_t> body = StoreBelowRsp;
+        append(body, LoadBelowRsp);
+        const auto input = image({framelessLeaf({}, body, jump)});
+        Codegen::RedZoneFrameReport report;
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, true);
+        require(sites.empty() && report.Relocated == 0 && report.NotRelocated.at("segment-prefixed operand, which a later pass rewrites in the original code") == 1, "a leaf jumping through an fs or gs pointer was relocated out of reach of the pass that rewrites it");
+    }
+}
+
 void refusesRelocatingRipRelativeBranches() {
     std::vector<std::uint8_t> body = StoreBelowRsp;
     append(body, LoadBelowRsp);
@@ -1496,6 +1508,7 @@ int main() {
         skipsFragmentsThatPopWithoutPushing();
         refusesRelocatingPopsIntoRsp();
         refusesRelocatingSegmentOperands();
+        refusesRelocatingSegmentJumps();
         refusesRelocatingRipRelativeBranches();
         relocatesLeavesEndingInTheSdkAssertTrap();
         relocatesLeavesTailJumpingThroughARegister();
