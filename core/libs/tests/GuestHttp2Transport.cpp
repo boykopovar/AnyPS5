@@ -547,7 +547,7 @@ private:
         if (mode == Mode::Http11HeadersClose) {
             std::string cut = "HTTP/1.1 200 OK\r\n";
             for (const auto& cookie : responseCookies) cut += "Set-Cookie: " + cookie + "\r\n";
-            write(cut + "Content-");
+            write(cut + "Server: fixture\r\nContent-");
             return;
         }
         const int code = configured.status ? configured.status : mode == Mode::Http11Early ? 413 : mode == Mode::Http11Redirect ? redirectStatus : 200;
