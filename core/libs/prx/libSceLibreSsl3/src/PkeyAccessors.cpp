@@ -153,8 +153,8 @@ int APS5_VABI EVP_PKEY_assign_nid_postfix(LibreSsl3EvpPkey* key, int type, void*
     LibreSsl3EvpPkey value{};
     if (!PrepareAssign_nid_no_patch(key, data, baseType, value, __func__))
         return 0;
-    if (baseType != RsaType && baseType != RsaPssType && baseType != EcType && baseType != CmacType)
-        NotImplemented_nid_no_patch("EVP_PKEY_assign of a key type other than RSA, RSA-PSS, EC and CMAC");
+    if (baseType != RsaType && baseType != RsaPssType && baseType != EcType && baseType != CmacType && baseType != 855)
+        NotImplemented_nid_no_patch("EVP_PKEY_assign of a key type other than RSA, RSA-PSS, EC, CMAC and HMAC");
     value.type = baseType;
     value.method = AssignedMethod(baseType, data);
     value.key = data;
