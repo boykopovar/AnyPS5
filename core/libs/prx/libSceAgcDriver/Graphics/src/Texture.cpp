@@ -1071,10 +1071,18 @@ bool Texture::CanDepthCopyFrom(const StorageTexture& source, const GuestTextureR
 bool Texture::CanBlockCopyFrom(const StorageTexture& source, const GuestTextureResource& descriptor) {
     if (DecodeRdna2Bc1(descriptor.format)) return false;
     const auto& from = source.Descriptor();
+    if (descriptor.dimension == TextureDimension::k3D) {
+        if (IsBlockCompressed(descriptor.format) || IsBlockCompressed(from.format) || IsRepackedTextureFormat(descriptor.format) || BytesPerElement(from.format) != BytesPerElement(descriptor.format)) return false;
+        if (from.dimension != TextureDimension::k2DArray || descriptor.tileMode == TextureTileMode::kLinear) return false;
+        if (descriptor.baseAddress != from.baseAddress || descriptor.pipeBankXor != from.pipeBankXor || descriptor.tileMode != from.tileMode || descriptor.mipCount != 1u || from.mipCount != 1u || descriptor.width > from.width || descriptor.height > from.height) return false;
+        const auto geometry = DescribeSurface(descriptor);
+        return geometry.imageDepth > 1u && source.ImageDepth() == 1u && source.ImageLayers() == geometry.imageDepth;
+    }
     if (descriptor.gcnPitch != 0 && from.gcnPitch == descriptor.gcnPitch && (descriptor.width != from.width || descriptor.height != from.height)) {
         return !IsBlockCompressed(descriptor.format) && !IsBlockCompressed(from.format) && !IsSrgbTextureFormat(descriptor.format) && BytesPerElement(from.format) == BytesPerElement(descriptor.format)
             && descriptor.baseAddress == from.baseAddress && descriptor.tileMode == from.tileMode && descriptor.dimension == TextureDimension::k2D && from.dimension == TextureDimension::k2D
             && descriptor.mipCount == 1u && from.mipCount == 1u && descriptor.width <= from.width && descriptor.height <= from.height
+            && SameSurfaceLayout(descriptor, from)
             && source.ImageDepth() == 1 && DescribeSurface(descriptor).guestBytes == source.GuestBytes();
     }
     if (!IsBlockCompressed(descriptor.format) || IsBlockCompressed(from.format) || BytesPerElement(from.format) != BytesPerElement(descriptor.format)) return false;
@@ -1166,15 +1174,16 @@ Texture::Texture(const Context& context, const std::shared_ptr<StorageTexture>& 
         copyHeight = descriptor.height;
         copyLevels = geometry.imageLevels;
         copyLayers = geometry.imageLayers;
+        copyDepth = geometry.imageDepth;
         copyElementBytes = BytesPerElement(descriptor.format);
 #ifdef APS5_DEBUG_LOG
         AGC_LOG_DEFERRED(stdout, "Texture address=0x%llx %ux%u mips=%u layers=%u block copy of storage image (guest format %u -> vk %d)", static_cast<unsigned long long>(descriptor.baseAddress), descriptor.width, descriptor.height, descriptor.mipCount, copyLayers, source->Descriptor().format, static_cast<int>(blockFormat));
 #endif
 
         VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        imageInfo.imageType = VK_IMAGE_TYPE_2D;
+        imageInfo.imageType = copyDepth > 1u ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
         imageInfo.format = blockFormat;
-        imageInfo.extent = {descriptor.width, descriptor.height, 1u};
+        imageInfo.extent = {descriptor.width, descriptor.height, copyDepth};
         imageInfo.mipLevels = copyLevels;
         imageInfo.arrayLayers = copyLayers;
         imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -1453,9 +1462,9 @@ bool Texture::refreshBlockCopy() {
     std::vector<VkImageCopy> regions;
     for (std::uint32_t level = 0; level < copyLevels; ++level) {
         VkImageCopy region{};
-        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, copyLayers};
-        region.dstSubresource = region.srcSubresource;
-        region.extent = {std::max(copyWidth >> level, 1u) / copyTexelsPerElement, std::max(copyHeight >> level, 1u) / copyTexelsPerElement, 1u};
+        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, copyDepth > 1u ? copyDepth : copyLayers};
+        region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, copyLayers};
+        region.extent = {std::max(copyWidth >> level, 1u) / copyTexelsPerElement, std::max(copyHeight >> level, 1u) / copyTexelsPerElement, copyDepth};
         regions.push_back(region);
     }
     auto* recorder = Recorder::Active();
@@ -1514,7 +1523,7 @@ bool Texture::CanCopyFrom(const StorageTexture& source, const GuestTextureResour
     // Same memory, same layout, same texel size: the GPU copy reinterprets the texels exactly as a
     // guest read through the sampled descriptor would.
     if (IsRepackedTextureFormat(descriptor.format)) return false;
-    return descriptor.baseAddress == from.baseAddress && descriptor.pipeBankXor == from.pipeBankXor && descriptor.width == from.width && descriptor.height == from.height && descriptor.linearPitch == from.linearPitch && ArrayLayersServeView(from, descriptor) && descriptor.tileMode == from.tileMode && descriptor.mipCount <= from.mipCount && BytesPerElement(descriptor.format) == BytesPerElement(from.format) && BlockWidth(descriptor.format) == BlockWidth(from.format) && source.AllowsSampledFormat(descriptor.format);
+    return descriptor.baseAddress == from.baseAddress && descriptor.pipeBankXor == from.pipeBankXor && descriptor.width == from.width && descriptor.height == from.height && SameSurfaceLayout(descriptor, from) && ArrayLayersServeView(from, descriptor) && descriptor.tileMode == from.tileMode && descriptor.mipCount <= from.mipCount && BytesPerElement(descriptor.format) == BytesPerElement(from.format) && BlockWidth(descriptor.format) == BlockWidth(from.format) && source.AllowsSampledFormat(descriptor.format);
 }
 
 Texture::Texture(const Context& context, const std::shared_ptr<StorageTexture>& source, const GuestTextureResource& descriptor, VkComponentMapping components) : context(context), storageSource(source) {
@@ -5476,9 +5485,16 @@ bool StorageTexture::keysReplacedByClear() const {
     return IsDccClear(keys) && keys != uploadedKeys;
 }
 
+void StorageTexture::RequireDccKeysWritableForFirstWrite() const {
+    if (descriptor.dccAddress != 0 && (IsDccClear(uploadedKeys) || uploadedKeys == DccKeys::ClearSingle) && !IsDccClear(filledKeys) && !keysReplacedByClear()) {
+        RequireDccKeysWritable(descriptor.dccAddress, guestBytes, DccKeyCount(descriptor, guestBytes));
+    }
+}
+
 void StorageTexture::MarkDirty() {
     if (descriptor.dccAddress != 0 && (IsDccClear(uploadedKeys) || uploadedKeys == DccKeys::ClearSingle) && !IsDccClear(filledKeys)) {
         traceKeyStore("first write", descriptor, guestBytes);
+        RequireDccKeysWritableForFirstWrite();
         if (!keysReplacedByClear()) MarkDccUncompressed(context, descriptor.dccAddress, guestBytes, DccKeyCount(descriptor, guestBytes));
         uploadedKeys = DccKeys::Uncompressed;
     }
@@ -6231,6 +6247,7 @@ bool LabelTrapsEnabled() {
     static const bool enabled = [] {
         if (std::getenv("APS5_NO_LABEL_READ_TRAP") != nullptr || !GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(&ResolveLabelTrap)) return false;
         GuestWriteWatch::GuestWriteWatchSetReadTrapBypass_nid_postfix(&LabelTrapBypassed);
+        GuestWriteWatch::GuestWriteWatchSetReadTrapLock_nid_postfix(+[] { GuestMemory::GpuMutex().lock(); }, +[] { GuestMemory::GpuMutex().unlock(); });
         return true;
     }();
     return enabled;
@@ -7078,6 +7095,9 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
         }
         std::erase_if(imported, [](const std::shared_ptr<StorageTexture>& texture) { return !ReadTrappableHostImportCovers(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes), TrapPage()); });
         std::sort(imported.begin(), imported.end(), [](const std::shared_ptr<StorageTexture>& left, const std::shared_ptr<StorageTexture>& right) { return std::less<const StorageTexture*>{}(left.get(), right.get()); });
+#ifdef _WIN32
+        std::erase_if(imported, [](const std::shared_ptr<StorageTexture>& texture) { return !SettleOwnImports(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)); });
+#endif
     }
     const auto storesOverImport = [&](const StorageTexture* texture) {
         const auto found = std::lower_bound(imported.begin(), imported.end(), texture, [](const std::shared_ptr<StorageTexture>& stored, const StorageTexture* wanted) { return std::less<const StorageTexture*>{}(stored.get(), wanted); });
@@ -7203,7 +7223,7 @@ std::size_t StorageTexture::StoreDrawnLinear(const char* reason) {
 #if defined(__APPLE__)
         if (HostImportCovers(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes))) return false;
 #else
-        if (ReadTrappableHostImportCovers(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes), TrapPage())) return false;
+        if (ReadTrappableHostImportCovers(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes), TrapPage()) && SettleOwnImports(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes))) return false;
 #endif
         ranges.emplace_back(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes));
         return true;
@@ -8656,7 +8676,7 @@ std::pair<std::size_t, std::uint64_t> StorageTexture::LiveUncached(VkDevice devi
 bool StorageTexture::SameSurfaceShape(const StorageTexture& other) const {
     const auto& mine = descriptor;
     const auto& theirs = other.descriptor;
-    return guestBytes == other.guestBytes && mine.width == theirs.width && mine.height == theirs.height && mine.linearPitch == theirs.linearPitch && mine.depthOrLastArray == theirs.depthOrLastArray && mine.baseArray == theirs.baseArray && mine.mipCount == theirs.mipCount && mine.tileMode == theirs.tileMode && mine.dimension == theirs.dimension && mine.format == theirs.format && storageFormat == other.storageFormat && geometry.imageLayers == other.geometry.imageLayers && geometry.imageDepth == other.geometry.imageDepth;
+    return guestBytes == other.guestBytes && mine.width == theirs.width && mine.height == theirs.height && SameSurfaceLayout(mine, theirs) && mine.depthOrLastArray == theirs.depthOrLastArray && mine.baseArray == theirs.baseArray && mine.mipCount == theirs.mipCount && mine.tileMode == theirs.tileMode && mine.dimension == theirs.dimension && mine.format == theirs.format && storageFormat == other.storageFormat && geometry.imageLayers == other.geometry.imageLayers && geometry.imageDepth == other.geometry.imageDepth;
 }
 
 bool StorageTexture::ImageCoversGuestBytes() const {
@@ -9092,7 +9112,7 @@ std::shared_ptr<StorageTexture> StorageTexture::pendingAlias(std::uint32_t* laye
             // takes the store.
             const auto planar = [](const GuestTextureResource& resource) { return resource.dimension == TextureDimension::k2D || resource.dimension == TextureDimension::k2DArray; };
             const auto offset = theirs.baseAddress - mine.baseAddress;
-            const bool sameTexels = planar(mine) && planar(theirs) && mine.format == theirs.format && mine.width == theirs.width && mine.height == theirs.height && mine.mipCount == theirs.mipCount && mine.tileMode == theirs.tileMode && mine.samples == theirs.samples && theirs.baseArray == 0;
+            const bool sameTexels = planar(mine) && planar(theirs) && mine.format == theirs.format && mine.width == theirs.width && mine.height == theirs.height && mine.mipCount == theirs.mipCount && mine.tileMode == theirs.tileMode && mine.samples == theirs.samples && theirs.baseArray == 0 && SameSurfaceLayout(mine, theirs);
             const bool wholeLayers = candidate->trackedLayers == candidate->geometry.imageLayers && candidate->trackedLayerBytes == trackedLayerBytes && candidate->geometry.layerBytes == geometry.layerBytes && candidate->guestBytes == candidate->trackedLayers * trackedLayerBytes && candidate->geometry.imageDepth == 1 && offset % trackedLayerBytes == 0 && offset / trackedLayerBytes + candidate->trackedLayers <= trackedLayers;
             if (!sameTexels || !wholeLayers || !candidate->Cached() || candidate->uploadedKeys != DccKeys::Uncompressed) continue;
             *layerShift = static_cast<std::uint32_t>(offset / trackedLayerBytes);
@@ -9102,7 +9122,7 @@ std::shared_ptr<StorageTexture> StorageTexture::pendingAlias(std::uint32_t* laye
         // for bit, as the guest bytes would.
         const auto oneSlice = [](const GuestTextureResource& resource) { return resource.dimension == TextureDimension::k2D || (resource.dimension == TextureDimension::k2DArray && resource.depthOrLastArray == 0); };
         const bool sameDimension = mine.dimension == theirs.dimension || (oneSlice(mine) && oneSlice(theirs));
-        const bool sameShape = mine.width == theirs.width && mine.height == theirs.height && mine.depthOrLastArray == theirs.depthOrLastArray && mine.baseArray == theirs.baseArray && mine.mipCount == theirs.mipCount && mine.tileMode == theirs.tileMode && sameDimension && BytesPerElement(mine.format) == BytesPerElement(theirs.format) && geometry.imageLayers == candidate->geometry.imageLayers && geometry.imageDepth == candidate->geometry.imageDepth && trackedLayers == candidate->trackedLayers;
+        const bool sameShape = mine.width == theirs.width && mine.height == theirs.height && mine.depthOrLastArray == theirs.depthOrLastArray && mine.baseArray == theirs.baseArray && mine.mipCount == theirs.mipCount && mine.tileMode == theirs.tileMode && SameSurfaceLayout(mine, theirs) && sameDimension && BytesPerElement(mine.format) == BytesPerElement(theirs.format) && geometry.imageLayers == candidate->geometry.imageLayers && geometry.imageDepth == candidate->geometry.imageDepth && trackedLayers == candidate->trackedLayers;
         if (candidate->guestBytes == guestBytes) {
             if (sameShape && candidate->Cached() && candidate->uploadedKeys == DccKeys::Uncompressed) return candidate;
             continue;
@@ -9110,7 +9130,7 @@ std::shared_ptr<StorageTexture> StorageTexture::pendingAlias(std::uint32_t* laye
         const auto flat = [](const SurfaceGeometry& surface) { return surface.mips.size() == 1 && surface.layers == 1 && surface.imageLayers == 1 && surface.imageDepth == 1 && !surface.thick && !surface.levelMajor && !surface.mips[0].tail && surface.mips[0].tiledOffset == 0; };
         const auto& ownMip = geometry.mips.empty() ? TileMipLayout{} : geometry.mips[0];
         const auto& theirMip = candidate->geometry.mips.empty() ? TileMipLayout{} : candidate->geometry.mips[0];
-        const bool tallerPrefix = flat(geometry) && flat(candidate->geometry) && oneSlice(mine) && oneSlice(theirs) && mine.width == theirs.width && mine.height < theirs.height && mine.tileMode == theirs.tileMode && mine.pipeBankXor == theirs.pipeBankXor && BytesPerElement(mine.format) == BytesPerElement(theirs.format) && mine.samples == 1 && theirs.samples == 1 && ownMip.pitchBytes == theirMip.pitchBytes && ownMip.blocksPerRow == theirMip.blocksPerRow && ownMip.gcnMicroTiled == theirMip.gcnMicroTiled && candidate->trackedLayerBytes == trackedLayerBytes && candidate->trackedLayers > trackedLayers;
+        const bool tallerPrefix = flat(geometry) && flat(candidate->geometry) && oneSlice(mine) && oneSlice(theirs) && mine.width == theirs.width && mine.height < theirs.height && mine.tileMode == theirs.tileMode && mine.pipeBankXor == theirs.pipeBankXor && BytesPerElement(mine.format) == BytesPerElement(theirs.format) && mine.samples == 1 && theirs.samples == 1 && ownMip.pitchBytes == theirMip.pitchBytes && ownMip.blocksPerRow == theirMip.blocksPerRow && ownMip.gcnMicroTiled == theirMip.gcnMicroTiled && SameSurfaceLayout(mine, theirs) && candidate->trackedLayerBytes == trackedLayerBytes && candidate->trackedLayers > trackedLayers;
         if (tallerPrefix && candidate->Cached() && candidate->uploadedKeys == DccKeys::Uncompressed) return candidate;
     }
     return nullptr;
@@ -9735,8 +9755,8 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         const auto regions = CopyRegions(storedLayers);
         copyImageToBuffer(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, linear->Handle(), static_cast<std::uint32_t>(regions.size()), regions.data());
         const auto linearRead = WholeBufferBarrier(linear->Handle(), VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-        const VkMemoryBarrier importReady{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT};
-        context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &importReady, 1, &linearRead, 0, nullptr);
+        const VkMemoryBarrier importReady{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+        context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &importReady, 1, &linearRead, 0, nullptr);
         for (std::uint32_t layer = 0; layer < arrayLayers; ++layer) {
             if (storedLayers != nullptr && !(*storedLayers)[layer]) continue;
             for (std::uint32_t level = 0; level < descriptor.mipCount; ++level) {

@@ -882,5 +882,73 @@ class GraphicsEmptyTests(unittest.TestCase):
         self.assertTrue(all(value is None for value in metrics.values()))
 
 
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            before = Path(directory) / "before.jsonl"
+            after = Path(directory) / "after.jsonl"
+            line = json.dumps(SUMMARY) + "\n"
+            before.write_text(line, encoding="utf-8")
+            after.write_text(line, encoding="utf-8")
+            for options in ([], ["--json"]):
+                with self.subTest(options=options):
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        result = subprocess.run([sys.executable, str(Path(performance_compare.__file__)),
+                                                 str(before), str(after), *options],
+                                                stdout=write_fd, stderr=subprocess.PIPE)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = performance_compare.sys.stdout
+        try:
+            performance_compare.sys.stdout = None
+            performance_compare.write_stdout("output")
+        finally:
+            performance_compare.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = performance_compare.sys.stdout
+        try:
+            broken = BrokenPipe()
+            performance_compare.sys.stdout = broken
+            with patch.object(performance_compare.os, "open", side_effect=OSError(24, "too many open files")):
+                performance_compare.write_stdout("output")
+            self.assertIsNot(performance_compare.sys.stdout, broken)
+            performance_compare.sys.stdout.flush()
+        finally:
+            performance_compare.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = performance_compare.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            performance_compare.sys.stdout = broken
+            with patch.object(performance_compare.os, "open", return_value=devnull), \
+                    patch.object(performance_compare.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                performance_compare.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(performance_compare.sys.stdout, broken)
+            performance_compare.sys.stdout.flush()
+        finally:
+            performance_compare.sys.stdout = original
+
+
 if __name__ == "__main__":
     unittest.main()

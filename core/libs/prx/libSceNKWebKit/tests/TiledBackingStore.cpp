@@ -1,6 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -81,6 +82,17 @@ void TestNullArguments() {
     Require(Throws([&] { _ZNK7WebCore17TiledBackingStore13mapToContentsERKNS_7IntRectE(&store, nullptr); }));
 }
 
+void TestUnreadablePointers() {
+    const TiledBackingStore store = MakeStore(2.0f);
+    const WebCore::IntRect input{{1, 2}, {3, 4}};
+    Require(Throws([&] {
+        _ZNK7WebCore17TiledBackingStore13mapToContentsERKNS_7IntRectE(reinterpret_cast<const TiledBackingStore*>(std::uintptr_t{0x10}), &input);
+    }));
+    Require(Throws([&] {
+        _ZNK7WebCore17TiledBackingStore13mapToContentsERKNS_7IntRectE(&store, reinterpret_cast<const WebCore::IntRect*>(std::uintptr_t{0x10}));
+    }));
+}
+
 }
 
 int main() {
@@ -89,5 +101,6 @@ int main() {
     TestFractionalScale();
     TestSinglePrecision();
     TestNullArguments();
+    TestUnreadablePointers();
     return 0;
 }
