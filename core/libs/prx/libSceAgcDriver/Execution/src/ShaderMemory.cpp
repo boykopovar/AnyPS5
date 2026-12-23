@@ -693,7 +693,12 @@ std::size_t ShaderMemory::pageAtOrAfter(std::uint64_t base) const {
     return static_cast<std::size_t>(std::partition_point(pages.begin(), pages.end(), [base](const std::pair<std::uint64_t, Page*>& entry) { return entry.first < base; }) - pages.begin());
 }
 
+void ShaderMemory::LimitPages(std::function<bool(std::size_t bytes)> reserve) {
+    reservePage = std::move(reserve);
+}
+
 ShaderMemory::Page& ShaderMemory::addPage(std::size_t position, std::uint64_t base) {
+    if (reservePage && !reservePage(sizeof(Page))) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Budget);
     auto& pool = pagePool<Page>();
     if (pool.empty() && sharedPagePools()) {
         auto& shared = sharedPagePool<Page>();

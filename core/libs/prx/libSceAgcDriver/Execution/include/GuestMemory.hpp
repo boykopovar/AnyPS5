@@ -377,7 +377,7 @@ using ReadGuard = void (*)(std::uint64_t address, std::size_t bytes);
 using ReadMayWait = bool (*)(std::uint64_t address, std::size_t bytes);
 void SetReadGuard(ReadGuard guard, ReadMayWait mayWait = nullptr);
 void SetReadGuards(ReadGuard access, ReadGuard observation, ReadMayWait mayWait = nullptr);
-enum class WaitRefusal : std::uint8_t { None, Flush, ReadGuard, Drain, GpuMutex, PendingWrite, Preparation, Callees };
+enum class WaitRefusal : std::uint8_t { None, Flush, ReadGuard, Drain, GpuMutex, PendingWrite, Preparation, Callees, Budget };
 class WouldWait : public std::runtime_error {
 public:
     explicit WouldWait(WaitRefusal reason);

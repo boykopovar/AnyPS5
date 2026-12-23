@@ -16612,6 +16612,31 @@ void verifyTableKeep() {
     fill();
     {
         AgcDriver::ShaderMemory memory({}, pendingSpan, nullptr, nullptr, pendingSpan);
+        const auto empty = memory.Bytes();
+        std::size_t reserved = 0;
+        memory.LimitPages([&](std::size_t bytes) {
+            reserved += bytes;
+            return true;
+        });
+        require(holds(memory.Capture(request), oldT), "page limit: a capture within its limit did not read the table");
+        require(reserved != 0u && memory.Bytes() >= empty + reserved, "page limit: a capture did not reserve the pages it holds");
+    }
+    {
+        AgcDriver::ShaderMemory memory({}, pendingSpan, nullptr, nullptr, pendingSpan);
+        const auto empty = memory.Bytes();
+        memory.LimitPages([](std::size_t) { return false; });
+        const AgcDriver::GuestMemory::RefuseWaits refuse;
+        try {
+            static_cast<void>(memory.Capture(request));
+        } catch (const std::exception&) {
+        }
+        require(refuse.Refused() == AgcDriver::GuestMemory::WaitRefusal::Budget, "page limit: a capture past its limit was not refused");
+        require(memory.Bytes() == empty, "page limit: a refused page was allocated");
+    }
+
+    fill();
+    {
+        AgcDriver::ShaderMemory memory({}, pendingSpan, nullptr, nullptr, pendingSpan);
         require(memory.KeepTable(srtAddress), "table keep: a table with no GPU write over it was not kept");
         require(!memory.KeepTable(srtAddress + 64u), "table keep: a block that overlaps a kept block was kept");
         std::copy(newT.begin(), newT.end(), srt.begin());

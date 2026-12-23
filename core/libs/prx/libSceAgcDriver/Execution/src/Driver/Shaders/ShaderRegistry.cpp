@@ -2702,7 +2702,9 @@ public:
 
     bool SubmitIdle(std::function<void()> task) {
         {
-            std::lock_guard lock(mutex);
+            std::unique_lock lock(mutex, std::defer_lock);
+            if (!GuestMemory::RefusingWaits()) lock.lock();
+            else if (!lock.try_lock()) return false;
             if (closed || threads < budgetedLimit + 2u) return false;
             idleTasks.push_back({std::move(task)});
         }
