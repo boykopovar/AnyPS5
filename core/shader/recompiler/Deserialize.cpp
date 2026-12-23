@@ -134,6 +134,7 @@ int main(int argc, char** argv) {
             std::cout << "compute numThreads=" << compute.numThreads[0] << "," << compute.numThreads[1] << "," << compute.numThreads[2] << " ldsSizeDwords=" << compute.ldsSizeDwords << "\n";
         }
 
+        const std::optional<ScopedGcnGuestShadersOverride> gcnOverride = request.gcnGuestShaders ? std::optional<ScopedGcnGuestShadersOverride>(std::in_place, *request.gcnGuestShaders) : std::nullopt;
         RdnaInstructionDecoder decoder;
         const auto decoded = decoder.Decode(request.shader.code);
         const std::string disasm = RdnaProgramToString(decoded);
@@ -187,19 +188,17 @@ int main(int argc, char** argv) {
         DeadCodeEliminator deadCodeEliminator;
 
         constantFolder.Fold(program);
-        ResolveControlFlowIdentities(program);
         deadCodeEliminator.RemoveIdentities(program);
         deadCodeEliminator.Eliminate(program);
         std::cout << "Fold/DCE pass 1 OK\n";
 
         ReadLaneEliminator readLaneEliminator;
-        const auto readLaneStats = readLaneEliminator.Eliminate(program, translateOptions.waveSize);
+        const auto readLaneStats = readLaneEliminator.Eliminate(program, translateOptions.waveSize, request.target.subgroupSize);
 
         std::cout << "ReadLaneEliminator rewrote " << readLaneStats.rewrittenReads << "\n";
 
         if (readLaneStats.rewrittenReads != 0u) {
             constantFolder.Fold(program);
-            ResolveControlFlowIdentities(program);
             deadCodeEliminator.RemoveIdentities(program);
             deadCodeEliminator.Eliminate(program);
         }

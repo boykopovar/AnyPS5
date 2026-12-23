@@ -1,44 +1,167 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/WaitMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelWriters.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "prx/libc/include/general/LogMacros.hpp"
 #include <cstdlib>
+#include <cstring>
+#include <map>
 #include <mutex>
-#include <set>
 #ifdef _WIN32
 #include <windows.h>
 #endif
 #include "prx/libc/include/PreciseWait.hpp"
 #include <algorithm>
+#include <array>
+#include <limits>
+#include <optional>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
 namespace AgcDriver::DriverDetail {
 
+namespace {
+
+std::uint64_t AwaitedAddress(std::span<const std::uint32_t> packet) {
+    const auto bytes = Pm4::WaitAwaitedBytes(packet);
+    return (packet[2] & (bytes == 8 ? ~7u : ~3u)) | (static_cast<std::uint64_t>(packet[3]) << 32u);
+}
+
+bool Readable(std::span<const std::uint32_t> packet) {
+    return GuestMemory::Accessible(reinterpret_cast<const void*>(AwaitedAddress(packet)), Pm4::WaitAwaitedBytes(packet));
+}
+
+bool RememberedWaitSatisfied(std::span<const std::uint32_t> packet) {
+    return Readable(packet) && Pm4::WaitSatisfiedUnchecked(packet);
+}
+
+bool Wide(std::span<const std::uint32_t> packet) {
+    return ((packet[0] >> 8u) & 0xffu) == 0x93u;
+}
+
+constexpr std::size_t MaxPendingWaits = 64;
+
+struct WaitRange {
+    std::uint64_t mask, low, high;
+    bool notEqual;
+    std::uint64_t excluded;
+};
+
+std::optional<WaitRange> SatisfyingValues(std::span<const std::uint32_t> packet) {
+    const bool wide = Wide(packet);
+    const std::uint64_t reference = wide ? packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u) : packet[4];
+    const std::uint64_t mask = wide ? packet[6] | (static_cast<std::uint64_t>(packet[7]) << 32u) : packet[5];
+    constexpr auto top = std::numeric_limits<std::uint64_t>::max();
+    switch (packet[1] & 7u) {
+        case 1: if (reference == 0) return std::nullopt; return WaitRange{mask, 0, reference - 1, false, 0};
+        case 2: return WaitRange{mask, 0, reference, false, 0};
+        case 3: return WaitRange{mask, reference, reference, false, 0};
+        case 4: return WaitRange{mask, 0, top, true, reference};
+        case 5: return WaitRange{mask, reference, top, false, 0};
+        case 6: if (reference == top) return std::nullopt; return WaitRange{mask, reference + 1, top, false, 0};
+        default: return std::nullopt;
+    }
+}
+
+bool Implies(std::span<const std::uint32_t> later, std::span<const std::uint32_t> earlier) {
+    if (AwaitedAddress(later) != AwaitedAddress(earlier) || Pm4::WaitAwaitedBytes(later) != Pm4::WaitAwaitedBytes(earlier)) return false;
+    const auto inner = SatisfyingValues(later);
+    const auto outer = SatisfyingValues(earlier);
+    if (!inner || !outer || inner->mask != outer->mask) return false;
+    if (inner->low < outer->low || inner->high > outer->high) return false;
+    if (!outer->notEqual) return true;
+    if (inner->notEqual) return inner->excluded == outer->excluded;
+    return outer->excluded < inner->low || outer->excluded > inner->high;
+}
+
+bool& PendingWaitsOverflowed() {
+    struct OverflowTag {};
+    return HostThreadLocal<bool, OverflowTag>();
+}
+
+bool LandsWaits(std::uint32_t queue) {
+    static const bool allQueues = std::getenv("APS5_LAND_WAITS_ALL_QUEUES") != nullptr;
+    return allQueues || queue != 0;
+}
+
+using WaitExitNames = std::array<std::array<char, 24>, SubmissionQueueEnd>;
+
+constexpr WaitExitNames NameWaitExits(std::string_view prefix) {
+    constexpr std::string_view digits = "0123456789abcdef";
+    WaitExitNames names{};
+    for (std::uint32_t queue = 0; queue < SubmissionQueueEnd; ++queue) {
+        auto& name = names[queue];
+        std::size_t length = 0;
+        for (const char character : prefix) name[length++] = character;
+        name[length++] = '0';
+        name[length++] = 'x';
+        if (queue >= 16) name[length++] = digits[queue >> 4u];
+        name[length++] = digits[queue & 15u];
+    }
+    return names;
+}
+
+constexpr WaitExitNames RecorderWaitExits = NameWaitExits("recorder.queue_");
+constexpr WaitExitNames StoreWaitExits = NameWaitExits("store.queue_");
+
+const char* RecorderWaitExit(std::uint32_t writer) {
+    return writer < RecorderWaitExits.size() ? RecorderWaitExits[writer].data() : "recorder.queue_other";
+}
+
+const char* StoreWaitExit(std::uint32_t writer) {
+    return writer < StoreWaitExits.size() ? StoreWaitExits[writer].data() : "store.queue_other";
+}
+
+class WaitAttribution {
+public:
+    explicit WaitAttribution(bool landing) : trace(PerformanceTrace::Recording() ? PerformanceTrace::Thread() : nullptr), landing(landing) {
+        if (trace != nullptr) begin = std::chrono::steady_clock::now();
+    }
+
+    WaitAttribution(const WaitAttribution&) = delete;
+    WaitAttribution& operator=(const WaitAttribution&) = delete;
+
+    ~WaitAttribution() {
+        if (trace == nullptr || exit == nullptr) return;
+        const char* scope = landing ? (blocked ? "Driver.LandingWait.blocked" : "Driver.LandingWait.entry") : (blocked ? "Driver.MemoryWait.blocked" : "Driver.MemoryWait.entry");
+        trace->Add(scope, exit, begin, std::chrono::steady_clock::now());
+    }
+
+    void Blocked() { blocked = true; }
+    void Exit(const char* name) { exit = name; }
+
+private:
+    TraceThread* trace;
+    bool landing;
+    bool blocked = false;
+    const char* exit = nullptr;
+    std::chrono::steady_clock::time_point begin{};
+};
+
+}
+
 void PollSleep() {
 #ifdef _WIN32
-    thread_local HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    if (timer != nullptr) {
-        LARGE_INTEGER due{};
-        due.QuadPart = -2000;
-        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
-            WaitForSingleObject(timer, INFINITE);
-            return;
-        }
-    }
-#endif
+    PreciseSleepWaitableTimerWithHandle(PreciseWaitThreadTimer(), 2000);
+#else
     std::this_thread::sleep_for(std::chrono::microseconds(200));
+#endif
 }
 
 bool OwnStoreRejects(std::span<const std::uint32_t> packet, std::uint64_t awaited, std::size_t bytes, std::uint32_t queue) {
     const auto own = Graphics::Recorder::UnlandedOwnLabel(awaited, bytes, queue);
     if (own.mask == 0) return false;
-    const std::uint64_t memory = bytes == 8 ? *reinterpret_cast<const volatile std::uint64_t*>(awaited) : *reinterpret_cast<const volatile std::uint32_t*>(awaited);
+    const std::uint64_t memory = Pm4::LoadLabel(awaited, bytes);
     return !Pm4::WaitComparesValue(packet, (memory & ~own.mask) | own.value);
 }
 
@@ -67,14 +190,20 @@ std::vector<Driver::PendingWait>& Driver::pendingWaits() {
     return HostThreadLocal<std::vector<PendingWait>, WaitsTag>();
 }
 
-void Driver::notePendingWait(std::span<const std::uint32_t> packet, std::uint32_t queue, std::uint64_t received) {
+void Driver::notePendingWait(std::span<const std::uint32_t> packet, std::uint64_t received) {
     if (packet.size() > std::tuple_size_v<decltype(PendingWait::words)>) return;
-    static const bool allQueues = std::getenv("APS5_LAND_WAITS_ALL_QUEUES") != nullptr;
-    if (!allQueues && queue == 0) return;
     if (Pm4::WaitSatisfiedUnchecked(packet)) return;
     auto& waits = pendingWaits();
     for (const auto& wait : waits) {
-        if (wait.count == packet.size() && std::equal(packet.begin(), packet.end(), wait.words.begin())) return;
+        if (!wait.landed && wait.count == packet.size() && std::equal(packet.begin(), packet.end(), wait.words.begin())) return;
+    }
+    std::erase_if(waits, [packet](const PendingWait& wait) {
+        const auto earlier = std::span<const std::uint32_t>(wait.words).first(wait.count);
+        return AwaitedAddress(earlier) == AwaitedAddress(packet) && (RememberedWaitSatisfied(earlier) || Implies(packet, earlier));
+    });
+    if (waits.size() >= MaxPendingWaits) {
+        PendingWaitsOverflowed() = true;
+        return;
     }
     PendingWait wait{};
     std::copy(packet.begin(), packet.end(), wait.words.begin());
@@ -83,39 +212,93 @@ void Driver::notePendingWait(std::span<const std::uint32_t> packet, std::uint32_
     waits.push_back(wait);
 }
 
+void Driver::dropSatisfiedWaits(std::uint64_t awaited) {
+    auto& waits = pendingWaits();
+    if (waits.empty()) return;
+    std::erase_if(waits, [awaited](const PendingWait& wait) {
+        const auto packet = std::span<const std::uint32_t>(wait.words).first(wait.count);
+        return AwaitedAddress(packet) == awaited && RememberedWaitSatisfied(packet);
+    });
+}
+
+bool Driver::unsatisfiedWaitPending() {
+    auto& waits = pendingWaits();
+    std::erase_if(waits, [](const PendingWait& wait) { return RememberedWaitSatisfied(std::span<const std::uint32_t>(wait.words).first(wait.count)); });
+    return PendingWaitsOverflowed() || !waits.empty();
+}
+
+void Driver::NotePendingWaitForTest(std::span<const std::uint32_t> packet) {
+    notePendingWait(packet, 0);
+}
+
 void Driver::landPendingWaits(std::uint32_t queue) {
     auto& waits = pendingWaits();
     if (waits.empty()) return;
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     struct LandStats {
-        std::uint64_t lands = 0, waited = 0;
+        std::uint64_t lands = 0, waited = 0, dropped = 0;
         double waitedMs = 0, maxMs = 0;
         std::chrono::steady_clock::time_point reported = std::chrono::steady_clock::now();
     };
     static thread_local LandStats stats;
-    const PacketHistory none{};
-    for (const auto& wait : waits) {
-        const auto packet = std::span<const std::uint32_t>(wait.words).first(wait.count);
-        ++stats.lands;
-        if (Pm4::WaitSatisfiedUnchecked(packet)) continue;
-        const auto started = std::chrono::steady_clock::now();
-        waitMemory(packet, queue, none, wait.received, false, true);
-        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
-        ++stats.waited;
-        stats.waitedMs += ms;
-        stats.maxMs = std::max(stats.maxMs, ms);
+    if (LandsWaits(queue)) {
+        const PacketHistory none{};
+        for (std::size_t index = 0; index < waits.size(); ++index) {
+            auto& wait = waits[index];
+            if (wait.landed) continue;
+            const auto packet = std::span<const std::uint32_t>(wait.words).first(wait.count);
+            if (Wide(packet)) continue;
+            wait.landed = true;
+            ++stats.lands;
+            if (!Readable(packet) || Pm4::WaitSatisfiedUnchecked(packet)) continue;
+            const auto started = std::chrono::steady_clock::now();
+            waitMemory(packet, queue, none, wait.received, false, true);
+            const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+            ++stats.waited;
+            stats.waitedMs += ms;
+            stats.maxMs = std::max(stats.maxMs, ms);
+        }
     }
-    waits.clear();
+    stats.dropped += std::erase_if(waits, [](const PendingWait& wait) {
+        const auto packet = std::span<const std::uint32_t>(wait.words).first(wait.count);
+        return !Readable(packet) || Pm4::WaitSatisfiedUnchecked(packet);
+    });
     if (profile && std::chrono::steady_clock::now() - stats.reported > std::chrono::seconds(10)) {
-        AgcDriver::ProfilePrint_nid_no_patch("[landwait] queue 0x%x (10 s): %llu waits landed before a guest read, %llu had to wait for the GPU: %.1f ms in total, max %.2f ms\n", queue, static_cast<unsigned long long>(stats.lands), static_cast<unsigned long long>(stats.waited), stats.waitedMs, stats.maxMs);
+        AgcDriver::ProfilePrint_nid_no_patch("[landwait] queue 0x%x (10 s): %llu waits landed before a guest read, %llu had to wait for the GPU: %.1f ms in total, max %.2f ms; %llu dropped once memory satisfied them, %zu still pending\n", queue, static_cast<unsigned long long>(stats.lands), static_cast<unsigned long long>(stats.waited), stats.waitedMs, stats.maxMs, static_cast<unsigned long long>(stats.dropped), waits.size());
         stats = LandStats{};
     }
 }
 
-void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t queue, const PacketHistory& context, std::uint64_t received, bool heldAtSubmit, bool requireMemory) {
+namespace {
+
+void PrintLaterWrites(std::span<const std::uint32_t> following) {
+    constexpr std::size_t ShownLaterWrites = 8;
+    std::size_t laterWrites = 0;
+    for (std::size_t at = 0; at < following.size();) {
+        const auto words = Pm4::PacketWords(following[at]);
+        if (at + words > following.size()) break;
+        if (const auto label = Pm4::DecodeLabelWrite(following.subspan(at, words))) {
+            if (laterWrites < ShownLaterWrites) {
+                const auto bytes = label->Bytes();
+                std::uint64_t value = 0;
+                std::memcpy(&value, bytes.data(), std::min(bytes.size(), sizeof(value)));
+                WriteLogLine(stderr, "[gpu]   later in this submission: %s at 0x%llx+0x%zx value 0x%llx\n", Pm4::Name(following[at]).c_str(), static_cast<unsigned long long>(label->address), bytes.size(), static_cast<unsigned long long>(value));
+            }
+            ++laterWrites;
+        }
+        at += words;
+    }
+    if (laterWrites > ShownLaterWrites) WriteLogLine(stderr, "[gpu]   later in this submission: %zu more label writes\n", laterWrites - ShownLaterWrites);
+}
+
+}
+
+void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t queue, const PacketHistory& context, std::uint64_t received, bool heldAtSubmit, bool requireMemory, std::span<const std::uint32_t> following) {
     const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::Wait);
+    WaitAttribution attribution(requireMemory);
 
     auto start = std::chrono::steady_clock::now();
+    const auto entered = start;
     auto lastDone = packetsDone.load();
 
     GuestMemory::TagGpuLockThread(queue);
@@ -134,6 +317,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
         }
     } waitTrace{traceGpu, queue, awaited, std::chrono::steady_clock::now()};
     bool warned = false;
+    bool stuckReported = false;
 
     struct EpochPoint {
         Driver* driver;
@@ -162,24 +346,36 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
         ownStoreUnlanded = true;
         return false;
     };
+    const auto passedByMemory = [&] {
+        if (queue == 0 && !requireMemory) dropSatisfiedWaits(awaited);
+    };
     const auto orderByStore = [&] {
         std::uint32_t writer = queue;
-        if (!requireMemory && storedSince(packet, awaited, awaitedBytes, received, queue, &writer)) orderedBy(writer);
+        if (!requireMemory && storedSince(packet, awaited, awaitedBytes, received, queue, &writer)) {
+            attribution.Exit(StoreWaitExit(writer));
+            orderedBy(writer);
+        } else {
+            attribution.Exit("memory");
+        }
     };
     GuestMemory::CheckRange(reinterpret_cast<const void*>(awaited), awaitedBytes, awaitedBytes);
     if (traceGpu) std::fprintf(stderr, "[gpu] %.1f queue 0x%x waits 0x%llx == 0x%x (now 0x%x)\n", TraceMs(), queue, static_cast<unsigned long long>(awaited), packet[4],
-                               *reinterpret_cast<const volatile std::uint32_t*>(awaited));
+                               static_cast<std::uint32_t>(Pm4::LoadLabel(awaited, 4)));
     if (memorySatisfied()) {
         ++outcomes.atEntry;
         orderByStore();
+        passedByMemory();
         return;
     }
     if (heldAtSubmit) {
         epochPoint.inherit = false;
+        attribution.Exit("held_at_submit");
+        passedByMemory();
         return;
     }
     if (std::uint32_t writer = queue; !requireMemory && storedSince(packet, awaited, awaitedBytes, received, queue, &writer)) {
-        if (writer != queue) notePendingWait(packet, queue, received);
+        attribution.Exit(StoreWaitExit(writer));
+        if (writer != queue) notePendingWait(packet, received);
         orderedBy(writer);
         return;
     }
@@ -218,13 +414,14 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
             ++outcomes.fromRecorderLate;
             if (trace) traceLate("trusted", hit, refusal);
         }
+        attribution.Exit(RecorderWaitExit(hit->queue));
         ++(polling ? outcomes.fromRecorderPolling : outcomes.fromRecorder);
         if (unlockedHit) ++outcomes.fromRecorderUnlocked;
         if (hit->queue == queue) {
             ++outcomes.fromRecorderSameQueue;
             if (!hit->late) epochPoint.bump = false;
         } else {
-            notePendingWait(packet, queue, received);
+            notePendingWait(packet, received);
             if (!hit->late) epochPoint.since = storeOrderingSince(packet, awaited, awaitedBytes, received, queue);
         }
         return true;
@@ -262,7 +459,10 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
                 if (takeLabel(localDevice->PendingLabel(awaited, awaitedBytes, received, &refusal), refusal, false, false)) return;
             }
 
-            if (!overlapSubmit || localDevice->OpenWriteOverlaps(awaited, awaitedBytes)) localDevice->SubmitRecorded(false);
+            if (!overlapSubmit || localDevice->OpenWriteOverlaps(awaited, awaitedBytes)) {
+                const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GuestWait);
+                localDevice->SubmitRecorded(false);
+            }
         }
     }
 
@@ -334,11 +534,13 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
                 pollRefused(refusal);
             }
             if (localDevice->OpenWriteOverlaps(awaited, awaitedBytes)) {
+                const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GuestWait);
                 localDevice->SubmitRecorded(false);
                 submitted = true;
             }
         }
         if (labelDue && !submitted && Graphics::Recorder::PendingLabelSince().has_value()) {
+            const PerformanceTrace::SubmitCauseScope cause(SubmitCause::LabelDeadline);
             localDevice->SubmitRecorded(false);
             submitted = true;
         }
@@ -363,6 +565,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
 
     noteWaitFields(queue, packet);
     noteWaitBlocked(queue, awaited, true);
+    attribution.Blocked();
     struct BlockedWait {
         Driver& driver;
         std::uint32_t queue;
@@ -379,7 +582,8 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
     auto lastProducerScan = std::chrono::steady_clock::now() - std::chrono::milliseconds(100);
     while (!memorySatisfied()) {
         if (std::uint32_t writer = queue; !requireMemory && storedSince(packet, awaited, awaitedBytes, received, queue, &writer)) {
-            if (writer != queue) notePendingWait(packet, queue, received);
+            attribution.Exit(StoreWaitExit(writer));
+            if (writer != queue) notePendingWait(packet, received);
             orderedBy(writer);
             return;
         }
@@ -400,7 +604,10 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
         if (requireMemory && (polls & 15u) == 0) {
             std::unique_lock settleLock(GuestMemory::GpuMutex(), std::try_to_lock);
             if (settleLock.owns_lock()) {
-                if (const auto localDevice = device.Load(); localDevice != nullptr && localDevice->RecordedWritesSettled(awaited, awaitedBytes)) return;
+                if (const auto localDevice = device.Load(); localDevice != nullptr && localDevice->RecordedWritesSettled(awaited, awaitedBytes)) {
+                    attribution.Exit("settled");
+                    return;
+                }
             }
         }
         if (const auto done = packetsDone.load(); done != lastDone || (!requireMemory && packetsInFlight.load() != 0)) {
@@ -420,44 +627,97 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
         if (!warned && std::chrono::steady_clock::now() - start > std::chrono::milliseconds(waitTimeoutMs())) {
             warned = true;
             ++outcomes.timedOut;
+            const std::uint64_t reference = wide ? packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u) : packet[4];
+            bool fresh = false;
             {
                 static std::mutex reportedMutex;
-                static std::set<std::uint64_t> reported;
+                static auto& reported = *new std::map<std::pair<std::uint32_t, std::uint64_t>, std::uint64_t>;
                 static std::uint64_t timeouts = 0;
                 const std::lock_guard lock(reportedMutex);
-                if (++timeouts % 20 == 0) std::fprintf(stderr, "[gpu] %llu GPU waits have timed out\n", static_cast<unsigned long long>(timeouts));
-                if (!reported.insert(awaited).second) continue;
+                if (++timeouts % 20 == 0) WriteLogLine(stderr, "[gpu] %llu GPU waits have timed out\n", static_cast<unsigned long long>(timeouts));
+                const auto [entry, inserted] = reported.try_emplace({queue, awaited}, reference);
+                fresh = inserted || entry->second != reference;
+                entry->second = reference;
             }
-            const bool wide = ((packet[0] >> 8u) & 0xffu) == 0x93u;
-            const std::uint64_t reference = wide ? packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u) : packet[4];
-            const std::uint64_t mask = wide ? packet[6] | (static_cast<std::uint64_t>(packet[7]) << 32u) : packet[5];
-            const std::uint64_t current = awaitedBytes == 8 ? *reinterpret_cast<const volatile std::uint64_t*>(awaited) : *reinterpret_cast<const volatile std::uint32_t*>(awaited);
-            std::fprintf(stderr, "[gpu] queue 0x%x WAIT_REG_MEM%s%s at 0x%llx timed out after %dms (function %u ref 0x%llx mask 0x%llx value 0x%llx)\n", queue, wide ? "_64" : "", requireMemory ? " (landing)" : "",
-                         static_cast<unsigned long long>(awaited), waitTimeoutMs(), packet[1] & 7u, static_cast<unsigned long long>(reference), static_cast<unsigned long long>(mask), static_cast<unsigned long long>(current));
-            const auto address = awaited;
-            {
-                std::lock_guard historyLock(writeHistoryMutex());
-                for (const auto& record : writeHistory()) {
-                    if (record.length != 0 && record.target <= address && address < record.target + std::max<std::uint64_t>(record.length, 4))
-                        std::fprintf(stderr, "[gpu]   earlier write by queue 0x%x opcode 0x%x at 0x%llx+0x%llx\n", record.queue, record.opcode, static_cast<unsigned long long>(record.target), static_cast<unsigned long long>(record.length));
+            if (fresh) {
+                const std::uint64_t mask = wide ? packet[6] | (static_cast<std::uint64_t>(packet[7]) << 32u) : packet[5];
+                const std::uint64_t current = Pm4::LoadLabel(awaited, awaitedBytes);
+                WriteLogLine(stderr, "[gpu] queue 0x%x WAIT_REG_MEM%s%s at 0x%llx timed out after %dms (function %u ref 0x%llx mask 0x%llx value 0x%llx)\n", queue, wide ? "_64" : "", requireMemory ? " (landing)" : "",
+                             static_cast<unsigned long long>(awaited), waitTimeoutMs(), packet[1] & 7u, static_cast<unsigned long long>(reference), static_cast<unsigned long long>(mask), static_cast<unsigned long long>(current));
+                if (const auto* writers = TracedLabelWriters()) {
+                    for (std::size_t offset = 0; offset < awaitedBytes; offset += sizeof(std::uint32_t)) {
+                        const auto address = awaited + offset;
+                        if (const auto writer = writers->Find(address)) {
+                            const auto age = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - writer->time).count();
+                            std::fprintf(stderr, "[frame-waits] label 0x%llx: last recorded writer queue 0x%x value 0x%x %.1f ms ago\n", static_cast<unsigned long long>(address), writer->queue, writer->value, age);
+                        } else {
+                            std::fprintf(stderr, "[frame-waits] label 0x%llx: no recorded writer\n", static_cast<unsigned long long>(address));
+                        }
+                    }
+                    if (const auto evictions = writers->Evictions(); evictions != 0) {
+                        std::fprintf(stderr, "[frame-waits] label writer table evicted %llu older writers\n", static_cast<unsigned long long>(evictions));
+                    }
                 }
-            }
+                const auto address = awaited;
+                {
+                    std::lock_guard historyLock(writeHistoryMutex());
+                    std::vector<std::pair<WriteRecord, std::size_t>> writers;
+                    for (const auto& record : writeHistory()) {
+                        if (record.length == 0 || record.target > address || address >= record.target + std::max<std::uint64_t>(record.length, 4)) continue;
+                        const auto same = std::ranges::find_if(writers, [&](const auto& writer) {
+                            return writer.first.queue == record.queue && writer.first.opcode == record.opcode && writer.first.target == record.target && writer.first.length == record.length;
+                        });
+                        if (same == writers.end()) {
+                            writers.emplace_back(record, 1u);
+                        } else {
+                            ++same->second;
+                            if (record.order > same->first.order) same->first = record;
+                        }
+                    }
+                    for (const auto& [record, count] : writers) {
+                        char last[48] = "";
+                        if (record.valued) std::snprintf(last, sizeof(last), ", the last of value 0x%llx", static_cast<unsigned long long>(record.value));
+                        WriteLogLine(stderr, "[gpu]   earlier write by queue 0x%x opcode 0x%x at 0x%llx+0x%llx (%zu in the write history%s)\n", record.queue, record.opcode, static_cast<unsigned long long>(record.target), static_cast<unsigned long long>(record.length), count, last);
+                    }
+                }
+                PrintLaterWrites(following);
 
-            if (const auto reportDevice = device.Load(); reportDevice != nullptr) {
-                Graphics::Recorder::LabelRefusal refusal{};
-                const auto hit = reportDevice->PendingLabel(awaited, awaitedBytes, received, &refusal);
-                const auto since = Graphics::Recorder::PendingLabelSince();
-                const auto age = since.has_value() ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - *since).count() : -1.0;
-                std::fprintf(stderr, "[gpu]   recorder: table %s (refusal %u), open batch writes it %d, snapshot write overlaps %d, pending completion labels %llu, write-back completions %llu, pending label age %.1f ms, write generation %llu seen %llu, queue 0 dormant %d, completions pending %d, label due %d\n",
-                             hit.has_value() ? "hit" : "miss", static_cast<unsigned>(refusal), reportDevice->OpenWriteOverlaps(awaited, awaitedBytes) ? 1 : 0, Graphics::Recorder::SnapshotWriteOverlaps(awaited, awaitedBytes) ? 1 : 0,
-                             static_cast<unsigned long long>(Graphics::Recorder::PendingCompletionLabels()), static_cast<unsigned long long>(Graphics::Recorder::PendingWriteBackCompletions()), age,
-                             static_cast<unsigned long long>(Graphics::Recorder::WriteGeneration()), static_cast<unsigned long long>(seenGeneration), queue0Dormant.load(std::memory_order_relaxed) ? 1 : 0, completionsPending() ? 1 : 0, labelFlushDue() ? 1 : 0);
+                if (const auto reportDevice = device.Load(); reportDevice != nullptr) {
+                    Graphics::Recorder::LabelRefusal refusal{};
+                    const auto hit = reportDevice->PendingLabel(awaited, awaitedBytes, received, &refusal);
+                    const auto since = Graphics::Recorder::PendingLabelSince();
+                    const auto age = since.has_value() ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - *since).count() : -1.0;
+                    WriteLogLine(stderr, "[gpu]   recorder: table %s (refusal %u), open batch writes it %d, snapshot write overlaps %d, pending completion labels %llu, write-back completions %llu, pending label age %.1f ms, write generation %llu seen %llu, queue 0 dormant %d, completions pending %d, label due %d\n",
+                                 hit.has_value() ? "hit" : "miss", static_cast<unsigned>(refusal), reportDevice->OpenWriteOverlaps(awaited, awaitedBytes) ? 1 : 0, Graphics::Recorder::SnapshotWriteOverlaps(awaited, awaitedBytes) ? 1 : 0,
+                                 static_cast<unsigned long long>(Graphics::Recorder::PendingCompletionLabels()), static_cast<unsigned long long>(Graphics::Recorder::PendingWriteBackCompletions()), age,
+                                 static_cast<unsigned long long>(Graphics::Recorder::WriteGeneration()), static_cast<unsigned long long>(seenGeneration), queue0Dormant.load(std::memory_order_relaxed) ? 1 : 0, completionsPending() ? 1 : 0, labelFlushDue() ? 1 : 0);
+                }
+                const auto queuedLabel = DrawPipeline::Queue0().PendingLabel(awaited, awaitedBytes);
+                WriteLogLine(stderr, "[gpu]   draw pipeline: %zu outstanding, writes it %d, queued label %s 0x%llx; draw finisher busy %d; this worker holds %zu deferred labels\n", DrawPipeline::Queue0().Outstanding(),
+                             DrawPipeline::Queue0().Overlaps(awaited, awaitedBytes) ? 1 : 0, queuedLabel.has_value() ? "value" : "none", static_cast<unsigned long long>(queuedLabel.value_or(0)), DrawFinisher::Busy() ? 1 : 0, deferredLabels().labels.size());
+                std::array<UnacceptedSubmit, MaximumUnacceptedSubmits> unaccepted;
+                const auto waiting = UnacceptedSubmits(unaccepted);
+                for (std::size_t index = 0; index < waiting; ++index) {
+                    char text[200];
+                    DescribeUnacceptedSubmit(unaccepted[index], text);
+                    std::fprintf(stderr, "[gpu]   %s\n", text);
+                }
+                if (waiting == 0) std::fprintf(stderr, "[gpu]   %s\n", NoUnacceptedSubmitText);
+                context.Print(stderr, "[gpu]   preceding packet %s\n");
             }
-            context.Print(stderr, "[gpu]   preceding packet %s\n");
+        }
+        if (!stuckReported && std::chrono::steady_clock::now() - entered > std::chrono::milliseconds(10 * waitTimeoutMs())) {
+            stuckReported = true;
+            const std::uint64_t reference = wide ? packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u) : packet[4];
+            const std::uint64_t current = Pm4::LoadLabel(awaited, awaitedBytes);
+            WriteLogLine(stderr, "[gpu] queue 0x%x WAIT_REG_MEM%s at 0x%llx still waiting after %dms (function %u ref 0x%llx value 0x%llx)\n", queue, wide ? "_64" : "", static_cast<unsigned long long>(awaited), 10 * waitTimeoutMs(), packet[1] & 7u,
+                         static_cast<unsigned long long>(reference), static_cast<unsigned long long>(current));
+            PrintLaterWrites(following);
         }
     }
     ++outcomes.polled;
     orderByStore();
+    passedByMemory();
 }
 
 }
