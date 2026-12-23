@@ -972,6 +972,34 @@ void ReplacedPreparedJoinStaysUnwatched() {
     mutation.Remove(heap.base + 2 * RangeBytes);
 }
 
+void AdoptedImportsRewatchPreparedJoins() {
+    const RestoreBudget restore;
+    const RestorePreparer restorePreparer;
+    if (!HeapsWatched("adopted prepared join")) return;
+    const WatchHeaps watching;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heap;
+    heap.Grow();
+    SetHostImportWindow(Alignment);
+    SetHostImportBudget(8 * RangeBytes);
+    Expect(PrepareJoinAcross(context, heap) == heap.Address(), "the requested join was not prepared");
+    if (AgcDriver::GuestMemory::Watched(heap.Address(), RangeBytes)) {
+        std::printf("skipped the adopted prepared join case: the prepared import stays watched\n");
+        ClearHostImports(context.device);
+        return;
+    }
+    Heap other;
+    auto successor = context;
+    successor.device = reinterpret_cast<VkDevice>(&successor);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        static_cast<void>(HostImportFor(successor, other.Address(), RangeBytes));
+    }
+    Expect(AgcDriver::GuestMemory::Watched(heap.Address(), 2 * RangeBytes), "the ranges of a prepared join were left unwatched by a replacement device");
+    ClearHostImports(successor.device);
+}
+
 void SwitchedPendingJoinMadeInPlace() {
     const RestoreBudget restore;
     const RestorePreparer restorePreparer;
@@ -1030,6 +1058,7 @@ int main() {
         DroppedPreparedJoinRewatches(true);
         PreparedJoinOverALoweredBudgetIsDropped();
         ReplacedPreparedJoinStaysUnwatched();
+        AdoptedImportsRewatchPreparedJoins();
         SwitchedPendingJoinMadeInPlace();
 #endif
     } catch (const std::exception& error) {

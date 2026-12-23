@@ -3550,7 +3550,10 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         state.labelBytes = 0;
         state.failed.clear();
         state.failedJoins.clear();
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> joined;
+        for (const auto& [address, join] : state.prepared) noteRetiredUnwatched(joined, join->owner->entry, lease);
         forgetPreparedJoins(state);
+        rewatchRetired(state, std::move(joined));
         state.failedBlocks.clear();
         state.refusals.clear();
         state.evictingRefusals.clear();
