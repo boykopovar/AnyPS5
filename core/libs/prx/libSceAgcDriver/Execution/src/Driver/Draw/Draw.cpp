@@ -1348,17 +1348,6 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             require(programResults[0]->pushConstants.size() == pushBytes && programResults[0]->parameterExports == exports, "pairing the mesh program with its pixel shader changed the push constants or the parameter exports the pixel shader was built for");
         }
         require(programResults[0]->meshBarycentrics == meshBarycentrics, "the mesh program was compiled for a different barycentric layout than its pixel shader");
-    }
-    if (meshPair && programResults[0]->meshLayerLocation != meshLayerLocation) {
-        const auto pushBytes = programResults[0]->pushConstants.size();
-        const auto exports = programResults[0]->parameterExports;
-        compiledStages.push_back(materializeDrawStage(0, pushOffsets[0], queue, submission, packetOffset, traceToken, programs, graphics, pixel, vertexInfos, memory, linked, drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, meshLayerLocation));
-        if (!rejected.empty()) return DrawVerdict::Rejected;
-        programResults[0] = compiledStages.back().get();
-        stages[0].program = programResults[0];
-        stages[0].registeredImageViews = stageCaptures[0].registeredViews.get();
-        require(programResults[0]->pushConstants.size() == pushBytes && programResults[0]->parameterExports == exports, "pairing the mesh program with its pixel shader's Layer input changed the push constants or the parameter exports the pixel shader was built for");
-        require(programResults[0]->meshLayerLocation == meshLayerLocation, "the mesh program was not compiled to pass Layer at its pixel shader's location");
     } else if (!graphics.rectList && !programs.empty() && programResults.back() != nullptr && programResults.back()->barycentricEmulation.active) {
         require(graphics.stages.path == Graphics::ShaderPath::Vertex && programs.size() == 2 && programResults[0] != nullptr && stages.size() == 2, "a pixel shader that reads barycentrics without VK_KHR_fragment_shader_barycentric needs a vertex shader before it");
         const auto geometryLimits = localDevice->GeometryLimits();
@@ -1379,6 +1368,17 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                 if (EmptyIndirectSkip()) CpuIndirectPrograms()[programs.front().binary.codeAddress].classified = true;
             }
         }
+    }
+    if (meshPair && programResults[0]->meshLayerLocation != meshLayerLocation) {
+        const auto pushBytes = programResults[0]->pushConstants.size();
+        const auto exports = programResults[0]->parameterExports;
+        compiledStages.push_back(materializeDrawStage(0, pushOffsets[0], queue, submission, packetOffset, traceToken, programs, graphics, pixel, vertexInfos, memory, linked, drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, meshLayerLocation));
+        if (!rejected.empty()) return DrawVerdict::Rejected;
+        programResults[0] = compiledStages.back().get();
+        stages[0].program = programResults[0];
+        stages[0].registeredImageViews = stageCaptures[0].registeredViews.get();
+        require(programResults[0]->pushConstants.size() == pushBytes && programResults[0]->parameterExports == exports, "pairing the mesh program with its pixel shader's Layer input changed the push constants or the parameter exports the pixel shader was built for");
+        require(programResults[0]->meshLayerLocation == meshLayerLocation, "the mesh program was not compiled to pass Layer at its pixel shader's location");
     }
     if (tail.queue != nullptr && tail.queue->splitPrepare) return DrawVerdict::Nothing;
     std::vector<Graphics::GuestMemorySnapshot> snapshots;
