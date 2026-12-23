@@ -3,6 +3,8 @@
 
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/TracyZone.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
+#include "prx/libc/include/HostThreadSlot.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -172,7 +174,7 @@ public:
             output << " execute_to_flip_packet_ms=" << milliseconds(flipReached - executionStart);
             output << " flip_packet_to_complete_ms=" << milliseconds(finished - flipReached);
             auto accounted = Clock::duration::zero();
-            for (const auto scope : {"Driver.Packet", "Driver.Suspend", "Driver.WorkerWait", "Driver.Completion", "Driver.EndSubmission", "Driver.Rewind"}) {
+            for (const auto scope : {"Driver.Packet", "Driver.Suspend", "Driver.WorkerWait", "Driver.Completion", "Driver.EndSubmission", "Driver.Rewind", "Driver.FinisherDrain"}) {
                 const auto it = metrics.find({scope, "total"});
                 if (it != metrics.end()) accounted += it->second.total;
             }
@@ -206,7 +208,7 @@ private:
         return std::chrono::duration<double, std::milli>(elapsed).count();
     }
 
-    std::mutex mutex;
+    AgcDriver::Mutex mutex;
     bool localMetrics = false;
     std::map<std::pair<std::string_view, std::string_view>, Metric> metrics;
     std::map<std::pair<std::string_view, std::string_view>, Metric> asyncMetrics;
@@ -238,23 +240,25 @@ private:
 
 class PerformanceContext {
 public:
-    explicit PerformanceContext(FrameTiming* frame) : previous(current) {
-        current = frame;
+    explicit PerformanceContext(FrameTiming* frame) : previous(Current()) {
+        CurrentSlot::Set(frame);
     }
 
     PerformanceContext(const PerformanceContext&) = delete;
     PerformanceContext& operator=(const PerformanceContext&) = delete;
 
     ~PerformanceContext() {
-        current = previous;
+        CurrentSlot::Set(previous);
     }
 
     static FrameTiming* Current() {
-        return current;
+        return CurrentSlot::Get();
     }
 
 private:
-    inline static thread_local FrameTiming* current = nullptr;
+    struct CurrentTag {};
+    using CurrentSlot = HostThreadSlot<FrameTiming*, CurrentTag>;
+
     FrameTiming* previous;
 };
 

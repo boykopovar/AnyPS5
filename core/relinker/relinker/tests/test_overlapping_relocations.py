@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 
+from signal_run import run_without_core_dump
 from test_dynamic_segment import fixture as executable_fixture
 from test_guest_intel_trampolines import main_fixture, pe_sections
 from test_guest_none_relocations import change_tag, module
@@ -16,6 +17,7 @@ from test_linux_load_alignment import loads
 from test_macos_output import MachO
 
 
+DEFAULT_BASE = 0x400000
 SCE_TAGS = {2: 0x6100002D, 3: 0x61000027, 5: 0x61000035, 6: 0x61000039,
             7: 0x6100002F, 8: 0x61000031, 9: 0x61000033, 10: 0x61000037,
             11: 0x6100003B, 20: 0x6100002B, 23: 0x61000029}
@@ -73,6 +75,7 @@ def fixture(layout, sce, guest, misaligned=False, conflicting=False):
 
 def check_output(data, target, guest, local, plt):
     if target == "linux":
+        base = 0 if guest else DEFAULT_BASE
         assert data.startswith(b"\x7fELF")
         assert all(load[2] % 0x1000 == load[3] % 0x1000 for load in loads(data))
         tags = dynamic_tags(data)
@@ -83,7 +86,8 @@ def check_output(data, target, guest, local, plt):
                 actual = [struct.unpack_from("<QQq", data, offset)
                           for offset in range(start, start + tags[size], 24)]
             assert [(offset, info & 0xFFFFFFFF, addend) for offset, info, addend in actual] == [
-                (offset, info & 0xFFFFFFFF, addend) for offset, info, addend in expected], (actual, expected)
+                (offset + base, info & 0xFFFFFFFF, addend + base if info & 0xFFFFFFFF == 8 else addend)
+                for offset, info, addend in expected], (actual, expected)
             if address == 23:
                 assert all(info >> 32 for _, info, _ in actual)
         return
@@ -167,7 +171,7 @@ def main():
                                 assert run.returncode == 0, (layout, run.returncode, run.stderr)
                             else:
                                 output.chmod(0o755)
-                                run = subprocess.run([str(output)], capture_output=True, timeout=10)
+                                run = run_without_core_dump([str(output)], capture_output=True, timeout=10)
                                 assert run.returncode == -signal.SIGTRAP, (layout, run.returncode, run.stderr)
                 conflict = "Overlapping guest relocations" if guest else "JUMP_SLOT relocation lies before the original .rela.plt table"
                 failures = (("misaligned", fixture("suffix", sce, guest, misaligned=True)[0], "Unaligned overlapping relocation tables"),

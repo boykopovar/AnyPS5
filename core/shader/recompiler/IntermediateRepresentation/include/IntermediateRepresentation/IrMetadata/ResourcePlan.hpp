@@ -32,6 +32,28 @@ struct DescriptorValue {
     bool operator==(const DescriptorValue& other) const = default;
 };
 
+struct RegisteredImageView {
+    std::uint32_t resource = 0;
+    std::uint32_t record = 0;
+    DescriptorValue provenance;
+    DescriptorValue effective;
+    std::uint64_t generation = 0;
+    std::uint64_t address = 0;
+    std::uint64_t rangeAddress = 0;
+    std::uint64_t rangeBytes = 0;
+    std::uint64_t allocationAddress = 0;
+    std::uint64_t allocationBytes = 0;
+    std::uint64_t backingSerial = 0;
+    bool hasRange = false;
+    bool readable = false;
+    bool writable = false;
+    bool gpu = false;
+
+    bool operator==(const RegisteredImageView& other) const {
+        return resource == other.resource && record == other.record && provenance == other.provenance && effective == other.effective && address == other.address && rangeAddress == other.rangeAddress && rangeBytes == other.rangeBytes && allocationAddress == other.allocationAddress && allocationBytes == other.allocationBytes && backingSerial == other.backingSerial && hasRange == other.hasRange && readable == other.readable && writable == other.writable && gpu == other.gpu;
+    }
+};
+
 template <typename T>
 class SharedValues {
 public:
@@ -39,6 +61,7 @@ public:
     explicit SharedValues(std::vector<T> values) : block(values.empty() ? nullptr : std::make_shared<const Block>(std::move(values))) {}
 
     [[nodiscard]] std::size_t size() const { return block != nullptr ? block->values.size() : 0u; }
+    [[nodiscard]] std::size_t capacity() const { return block != nullptr ? block->values.capacity() : 0u; }
     [[nodiscard]] bool empty() const { return block == nullptr; }
     [[nodiscard]] const T* data() const { return block != nullptr ? block->values.data() : nullptr; }
     [[nodiscard]] const T* begin() const { return data(); }
@@ -109,17 +132,40 @@ struct ImageTableColumnSnapshot {
     std::uint32_t keys = 0;
     std::uint32_t fault = 0;
     bool outside = false;
+    bool nested = false;
+    bool pointerKeyed = false;
+    std::uint64_t recordStart = 0;
+    std::uint32_t recordStride = 0;
+    std::uint32_t recordBytes = 0;
+    SharedValues<std::uint64_t> pointers;
     SharedValues<std::uint32_t> codes;
     SharedValues<DescriptorValue> words;
     SharedValues<std::pair<std::uint64_t, std::uint64_t>> readRanges;
+    struct ResourceView {
+        std::uint32_t resource = 0;
+        SharedValues<DescriptorValue> words;
+        std::vector<RegisteredImageView> identities;
+
+        bool operator==(const ResourceView& other) const = default;
+    };
+    std::vector<ResourceView> resourceViews;
+    bool pointer = false;
+    bool indirect = false;
+    std::uint32_t addend = 0;
+    std::uint32_t stride = 0;
+    std::uint32_t offset = 0;
+    std::uint32_t dwords = 0;
+    std::vector<std::uint64_t> addresses;
 
     bool operator==(const ImageTableColumnSnapshot& other) const = default;
 };
 
 struct ImageTableSnapshot {
     std::vector<ImageTableColumnSnapshot> tables;
+    std::vector<ImageTableColumnSnapshot> nested;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     std::uint64_t shader = 0;
+    bool layoutOnly = false;
 
     bool operator==(const ImageTableSnapshot& other) const = default;
 };
@@ -134,6 +180,8 @@ struct ResourceSnapshot {
     std::vector<SrtReadPoison> srtPoison;
     std::uint32_t nullRootReads = 0;
     ImageTableSnapshot tables;
+    std::vector<RegisteredImageView> registeredImages;
+    std::uint64_t imageAllocationGeneration = 0;
 };
 
 struct UniformFillPlan {
@@ -200,9 +248,11 @@ struct CompactPlanValue {
     std::uint64_t flags = 0;
     std::uint32_t firstArgument = 0;
     std::uint32_t registerIndex = 0;
+    std::uint32_t firstPhiBlock = 0xffffffffu;
     IrType type = IrType::Void;
     IrOpcode opcode = IrOpcode::Void;
     std::uint8_t argumentCount = 0;
+    std::uint8_t registerBank = 0;
     bool hasImmediate = false;
 };
 
@@ -210,9 +260,12 @@ struct CompactResourcePlan {
     static constexpr std::uint32_t NoValue = 0xffffffffu;
     std::vector<CompactPlanValue> values;
     std::vector<std::uint32_t> arguments;
+    std::vector<std::uint32_t> phiBlockIds;
+    std::vector<std::uint32_t> phiBlocks;
     std::vector<std::uint32_t> sourceDwords;
     std::vector<std::uint32_t> srtReads;
     std::vector<std::uint32_t> conditions;
+    std::array<std::uint32_t, 4> uniformFillValues{NoValue, NoValue, NoValue, NoValue};
 };
 
 struct SrtTapeSlot {
@@ -227,6 +280,7 @@ struct IrResourcePlan {
     std::uint32_t userDataBase = 0;
     std::uint32_t userDataCount = 64;
     std::uint32_t srgbDecodeFormats = 0;
+    std::uint32_t maxImageArrayLayers = 0;
     IrValueArena valueStorage;
     std::vector<std::unique_ptr<IrBlock>> blockStorage;
     std::vector<MemoryInfo> memoryInfo;

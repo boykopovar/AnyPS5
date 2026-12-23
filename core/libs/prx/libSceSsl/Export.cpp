@@ -1,13 +1,17 @@
+#include "prx/libSceSsl/include/Ssl.hpp"
 #ifdef _WIN32
 #include <winsock2.h>
 #else
 #include <sys/socket.h>
-#include <cerrno>
 #endif
+#include <cerrno>
 
 #include "SslTypes.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
+#include "prx/libkernel/include/Api.hpp"
 
 #include <mbedtls/asn1.h>
 #include <mbedtls/base64.h>
@@ -24,7 +28,11 @@
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
 
+#include "prx/libSceSsl/MbedSocketIo.hpp"
+
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -33,7 +41,8 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -43,23 +52,60 @@ constexpr int ErrorNotFound = static_cast<int>(0x8095f004);
 constexpr int ErrorInvalidArg = static_cast<int>(0x8095177a);
 constexpr int ErrorInvalidId = static_cast<int>(0x8095f006);
 constexpr int ErrorInvalidCert = static_cast<int>(0x8095f00a);
+
+struct ErrnoGuard {
+    int saved{errno};
+    ~ErrnoGuard() { errno = saved; }
+};
+
+template <typename T>
+bool CopyGuestIn(T& dst, const void* src) {
+    const ErrnoGuard guard;
+    return GuestCopyIn_nid_no_patch(&dst, src, sizeof(T));
+}
+
+template <typename T>
+bool CopyGuestOut(void* dst, const T& src) {
+    const ErrnoGuard guard;
+    return GuestCopyOut_nid_no_patch(dst, &src, sizeof(T));
+}
+
+bool CopyGuestInBytes(void* dst, const void* src, std::size_t bytes) {
+    const ErrnoGuard guard;
+    return GuestCopyIn_nid_no_patch(dst, src, bytes);
+}
+
+bool CopyGuestOutBytes(void* dst, const void* src, std::size_t bytes) {
+    const ErrnoGuard guard;
+    return GuestCopyOut_nid_no_patch(dst, src, bytes);
+}
+
+bool CopyGuestCString(std::string& dst, const char* src, std::size_t maximum) {
+    const ErrnoGuard guard;
+    return CopyGuestString_nid_no_patch(src, maximum, dst) == 0;
+}
 constexpr int ErrorCnCheck = static_cast<int>(0x8095f00b);
 constexpr int ErrorUnknownCa = static_cast<int>(0x8095f00c);
 constexpr int ErrorNotAfterCheck = static_cast<int>(0x8095f00d);
 constexpr int ErrorNotBeforeCheck = static_cast<int>(0x8095f00e);
+constexpr int ErrorEagain = static_cast<int>(0x8095f00f);
 constexpr int ErrorFatalAlert = static_cast<int>(0x8095f010);
+constexpr int ErrorBusy = static_cast<int>(0x8095f012);
 constexpr int ErrorWantPollIn = static_cast<int>(0x8095f013);
 constexpr int ErrorWantPollOut = static_cast<int>(0x8095f014);
 constexpr int ErrorSocketClosed = static_cast<int>(0x8095170d);
+constexpr int ErrorOutOfMemory = static_cast<int>(0x809517d5);
 constexpr int ErrorCallbackCheck = static_cast<int>(0x8095f0fd);
 constexpr int ErrorInvalidValue = static_cast<int>(0x8095f007);
 constexpr int ErrorBadLength = static_cast<int>(0x80951773);
 constexpr int ErrorBadRecord = static_cast<int>(0x80951d55);
+constexpr int ErrorNotTls = static_cast<int>(0x80951d78);
 constexpr int ErrorNetBadDescriptor = static_cast<int>(0x80410109);
 constexpr int ErrorNetPipe = static_cast<int>(0x80410120);
 constexpr int ErrorNetReset = static_cast<int>(0x80410136);
 constexpr int ErrorKernelInvalid = static_cast<int>(0x80020016);
 constexpr std::uint32_t FlagServerVerify = 0x1;
+constexpr std::uint32_t DetailChain = 0x2;
 constexpr std::uint32_t FlagCnCheck = 0x4;
 constexpr std::uint32_t FlagNotAfterCheck = 0x8;
 constexpr std::uint32_t FlagNotBeforeCheck = 0x10;
@@ -183,6 +229,47 @@ struct CertificateChain {
     ~CertificateChain() { mbedtls_x509_crt_free(&root); }
 };
 
+Pool systemRootPool{std::numeric_limits<std::size_t>::max() / 2};
+
+std::string SystemCaListPath() {
+    const char* const word = sceKernelGetFsSandboxRandomWord();
+    if (word == nullptr) throw std::runtime_error("SSL: the sandbox word for the system CA list is not available");
+    return std::string("/") + word + "/common/cert/CA_LIST.cer";
+}
+
+std::string ReadSystemCaList(const std::string& path) {
+    const int descriptor = sceKernelOpen(path.c_str(), 0, 0);
+    if (descriptor < 0) throw std::runtime_error("SSL: cannot open the system CA list " + path);
+    std::string text;
+    std::array<char, 16384> buffer{};
+    for (;;) {
+        const auto count = sceKernelRead(descriptor, buffer.data(), buffer.size());
+        if (count < 0) {
+            sceKernelClose(descriptor);
+            throw std::runtime_error("SSL: reading the system CA list failed");
+        }
+        if (count == 0) break;
+        text.append(buffer.data(), static_cast<std::size_t>(count));
+    }
+    sceKernelClose(descriptor);
+    return text;
+}
+
+const mbedtls_x509_crt* SystemRoots() {
+    static const std::unique_ptr<CertificateChain> roots = [] {
+        const auto path = SystemCaListPath();
+        const auto text = ReadSystemCaList(path);
+        if (text.empty()) throw std::runtime_error("SSL: the system CA list " + path + " is empty");
+        auto chain = std::make_unique<CertificateChain>();
+        PoolScope scope(systemRootPool);
+        const int result = mbedtls_x509_crt_parse(&chain->root, reinterpret_cast<const unsigned char*>(text.c_str()), text.size() + 1);
+        if (result < 0 && currentPoolExhausted) throw std::bad_alloc();
+        if (result < 0 || !chain->root.raw.p) throw std::runtime_error("SSL: the system CA list " + path + " has no certificate");
+        return chain;
+    }();
+    return &roots->root;
+}
+
 struct PrivateKey {
     mbedtls_pk_context key;
     PrivateKey() { mbedtls_pk_init(&key); }
@@ -205,9 +292,14 @@ struct Random {
     }
 };
 
+struct EncodedPrivateKey {
+    Block bytes;
+    std::size_t size;
+};
+
 struct Identity {
     std::shared_ptr<CertificateChain> chain;
-    PrivateKey key;
+    std::shared_ptr<EncodedPrivateKey> key;
 };
 
 struct Snapshot {
@@ -222,6 +314,9 @@ struct CertNameEntry {
 };
 
 struct CertName {
+    void* certificate = nullptr;
+    bool subject = false;
+    std::weak_ptr<CertificateChain> owner;
     std::vector<CertNameEntry> entries;
 };
 
@@ -230,54 +325,101 @@ struct Context {
     std::vector<std::shared_ptr<CertificateChain>> authorities;
     std::shared_ptr<Identity> identity;
     std::vector<std::unique_ptr<CertificateHandle>> certificateHandles;
-    std::unordered_map<void*, Snapshot> caLists;
-    std::unordered_map<void*, Snapshot> caCerts;
-    std::unordered_map<void*, std::unique_ptr<CertName>> certNames;
+    std::vector<std::pair<void*, Snapshot>> caLists;
+    std::vector<std::pair<void*, Snapshot>> caCerts;
+    std::vector<std::pair<void*, std::unique_ptr<CertName>>> certNames;
     explicit Context(std::size_t size) : pool{size, 0, 0, {}} {}
 };
 
-int HostError() {
-#ifdef _WIN32
-    return WSAGetLastError();
-#else
-    return errno;
-#endif
+template <typename K, typename V>
+class FlatMap {
+public:
+    bool empty() const noexcept { return entries.empty(); }
+    std::size_t size() const noexcept { return entries.size(); }
+
+    V* find(const std::type_identity_t<K>& key) noexcept {
+        for (auto& entry : entries) {
+            if (entry.first == key) return &entry.second;
+        }
+        return nullptr;
+    }
+
+    const V* find(const std::type_identity_t<K>& key) const noexcept {
+        for (const auto& entry : entries) {
+            if (entry.first == key) return &entry.second;
+        }
+        return nullptr;
+    }
+
+    bool contains(const std::type_identity_t<K>& key) const noexcept {
+        return find(key) != nullptr;
+    }
+
+    V& at(const std::type_identity_t<K>& key) {
+        if (auto* found = find(key)) return *found;
+        throw std::out_of_range("FlatMap::at");
+    }
+
+    const V& at(const std::type_identity_t<K>& key) const {
+        if (const auto* found = find(key)) return *found;
+        throw std::out_of_range("FlatMap::at");
+    }
+
+    template <typename... Args>
+    void emplace(K key, Args&&... args) {
+        if (find(key) != nullptr) return;
+        entries.emplace_back(std::piecewise_construct, std::forward_as_tuple(std::move(key)),
+                             std::forward_as_tuple(std::forward<Args>(args)...));
+    }
+
+    bool erase(const std::type_identity_t<K>& key) noexcept {
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            if (entries[i].first == key) {
+                if (i + 1 != entries.size()) entries[i] = std::move(entries.back());
+                entries.pop_back();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    template <typename Pred>
+    void erase_if(Pred pred) {
+        std::erase_if(entries, pred);
+    }
+
+private:
+    std::vector<std::pair<K, V>> entries;
+};
+
+template <typename K, typename V>
+V* FindEntry(std::vector<std::pair<K, V>>& entries, const std::type_identity_t<K>& key) noexcept {
+    for (auto& entry : entries) {
+        if (entry.first == key) return &entry.second;
+    }
+    return nullptr;
 }
 
-bool HostWouldBlock(int error) {
-#ifdef _WIN32
-    return error == WSAEWOULDBLOCK;
-#else
-    return error == EAGAIN || error == EWOULDBLOCK;
-#endif
-}
-
-bool HostInterrupted(int error) {
-#ifdef _WIN32
-    return error == WSAEINTR;
-#else
-    return error == EINTR;
-#endif
-}
-
-bool HostReset(int error) {
-#ifdef _WIN32
-    return error == WSAECONNRESET || error == WSAECONNABORTED || error == WSAENETRESET;
-#else
-    return error == ECONNRESET || error == EPIPE;
-#endif
-}
-
-bool HostTimedOut(int error) {
-#ifdef _WIN32
-    return error == WSAETIMEDOUT;
-#else
-    (void)error;
+template <typename K, typename V>
+bool EraseEntry(std::vector<std::pair<K, V>>& entries, const std::type_identity_t<K>& key) noexcept {
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (entries[i].first == key) {
+            if (i + 1 != entries.size()) entries[i] = std::move(entries.back());
+            entries.pop_back();
+            return true;
+        }
+    }
     return false;
-#endif
 }
-
 enum class Operation { Connect, Read, Write, Close };
+
+struct SavedSession;
+
+struct VerifyRecord {
+    std::atomic<int> error{0};
+    std::atomic<std::uint32_t> detail{0};
+    std::atomic<bool> accepted{false};
+};
 
 struct Session {
     int contextHandle;
@@ -289,10 +431,14 @@ struct Session {
     std::uintptr_t socket;
     std::mutex mutex;
     int hostError = 0;
+    bool singleTransfer = false;
     std::uint32_t verifyOptions = 0;
     std::vector<std::string> alpnStrings;
     std::vector<const char*> alpnList;
     std::string alpnSelected;
+    Block peekBuffer;
+    std::size_t peekOffset = 0;
+    std::size_t peekSize = 0;
     bool handshaken = false;
     bool verifying = false;
     bool verified = false;
@@ -300,9 +446,14 @@ struct Session {
     bool reset = false;
     bool gone = false;
     int verifyResult = 0;
+    bool callbackRejected = false;
     unsigned int failedOptions = 0;
+    std::shared_ptr<SavedSession> offered;
+    std::shared_ptr<VerifyRecord> record = std::make_shared<VerifyRecord>();
     Random random;
+    PrivateKey privateKey;
     mbedtls_x509_crt authorities;
+    mbedtls_x509_crt* linkedSystemRoots = nullptr;
     mbedtls_ssl_config config;
     mbedtls_ssl_context ssl;
 
@@ -317,23 +468,42 @@ struct Session {
         PoolScope scope(context->pool);
         mbedtls_ssl_free(&ssl);
         mbedtls_ssl_config_free(&config);
+        if (linkedSystemRoots) linkedSystemRoots->next = nullptr;
         mbedtls_x509_crt_free(&authorities);
     }
 
-    void Configure(const std::string& host, const std::string& alpn, std::uint32_t options) {
+    void Configure(const std::string& host, const std::string& alpn, std::uint32_t options, const mbedtls_x509_crt* systemRoots = nullptr) {
         verifyOptions = options;
         random.Seed();
         for (const auto& chain : context->authorities)
             for (const auto* entry = &chain->root; entry; entry = entry->next)
                 CheckBackend(mbedtls_x509_crt_parse_der(&authorities, entry->raw.p, entry->raw.len), "SSL CA certificate copy failed");
+        auto* trusted = &authorities;
+        if (systemRoots && !authorities.raw.p) {
+            trusted = const_cast<mbedtls_x509_crt*>(systemRoots);
+        } else if (systemRoots) {
+            linkedSystemRoots = &authorities;
+            while (linkedSystemRoots->next) linkedSystemRoots = linkedSystemRoots->next;
+            linkedSystemRoots->next = const_cast<mbedtls_x509_crt*>(systemRoots);
+        }
         CheckBackend(mbedtls_ssl_config_defaults(&config, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT),
             "SSL client configuration failed");
         mbedtls_ssl_conf_authmode(&config, MBEDTLS_SSL_VERIFY_OPTIONAL);
         mbedtls_ssl_conf_min_tls_version(&config, MBEDTLS_SSL_VERSION_TLS1_2);
-        mbedtls_ssl_conf_ca_chain(&config, &authorities, nullptr);
+        mbedtls_ssl_conf_ca_chain(&config, trusted, nullptr);
         mbedtls_ssl_conf_rng(&config, mbedtls_ctr_drbg_random, &random.drbg);
-        if (identity)
-            CheckBackend(mbedtls_ssl_conf_own_cert(&config, &identity->chain->root, &identity->key.key), "SSL client certificate setup failed");
+        if (identity) {
+            if (!identity->chain || !identity->key) throw std::logic_error("Incomplete SSL client identity is not supported");
+            const auto& encoded = *identity->key;
+            auto bytes = Allocate(Add(encoded.size, 1));
+            std::memcpy(bytes.get(), encoded.bytes.get(), encoded.size);
+            std::size_t first = 0;
+            while (first < encoded.size && (bytes.get()[first] == ' ' || bytes.get()[first] == '\r' || bytes.get()[first] == '\n' || bytes.get()[first] == '\t')) ++first;
+            const auto size = first < encoded.size && bytes.get()[first] == '-' ? Add(encoded.size, 1) : encoded.size;
+            CheckBackend(mbedtls_pk_parse_key(&privateKey.key, bytes.get(), size, nullptr, 0, mbedtls_ctr_drbg_random, &random.drbg), "Invalid SSL private key");
+            CheckBackend(mbedtls_pk_check_pair(&identity->chain->root.pk, &privateKey.key, mbedtls_ctr_drbg_random, &random.drbg), "SSL client certificate and private key do not match");
+            CheckBackend(mbedtls_ssl_conf_own_cert(&config, &identity->chain->root, &privateKey.key), "SSL client certificate setup failed");
+        }
         for (std::size_t start = 0; start <= alpn.size();) {
             const auto end = alpn.find(',', start);
             const auto protocol = alpn.substr(start, end == std::string::npos ? std::string::npos : end - start);
@@ -353,76 +523,37 @@ struct Session {
 
     static int Send(void* argument, const unsigned char* buffer, std::size_t length) {
         auto& session = *static_cast<Session*>(argument);
-        const auto chunk = static_cast<int>(std::min<std::size_t>(length, INT_MAX));
-        for (;;) {
-#ifdef _WIN32
-            auto* owner = static_cast<KernelSocketPoll::NativeOwner*>(session.socketOwner.get());
-            const auto sent = owner && owner->transfer
-                ? owner->transfer(owner, true, const_cast<unsigned char*>(buffer), chunk)
-                : ::send(static_cast<SOCKET>(session.socket), reinterpret_cast<const char*>(buffer), chunk, 0);
-#else
-            const auto sent = ::send(static_cast<int>(session.socket), buffer, static_cast<std::size_t>(chunk), MSG_NOSIGNAL);
-#endif
-            if (sent >= 0) return static_cast<int>(sent);
-            const int error = HostError();
-            if (HostInterrupted(error)) continue;
-            if (HostWouldBlock(error) || HostTimedOut(error)) return MBEDTLS_ERR_SSL_WANT_WRITE;
-            if (HostReset(error)) return MBEDTLS_ERR_NET_CONN_RESET;
-            session.hostError = error;
-            return MBEDTLS_ERR_NET_SEND_FAILED;
-        }
+        return MbedSocketIo::Send(session.socketOwner, session.socket, session.hostError, buffer, length);
     }
 
     static int Receive(void* argument, unsigned char* buffer, std::size_t length) {
         auto& session = *static_cast<Session*>(argument);
-        const auto chunk = static_cast<int>(std::min<std::size_t>(length, INT_MAX));
-        for (;;) {
-#ifdef _WIN32
-            auto* owner = static_cast<KernelSocketPoll::NativeOwner*>(session.socketOwner.get());
-            const auto received = owner && owner->transfer
-                ? owner->transfer(owner, false, buffer, chunk)
-                : ::recv(static_cast<SOCKET>(session.socket), reinterpret_cast<char*>(buffer), chunk, 0);
-#else
-            const auto received = ::recv(static_cast<int>(session.socket), buffer, static_cast<std::size_t>(chunk), 0);
-#endif
-            if (received >= 0) return static_cast<int>(received);
-            const int error = HostError();
-            if (HostInterrupted(error)) continue;
-            if (HostWouldBlock(error) || HostTimedOut(error)) return MBEDTLS_ERR_SSL_WANT_READ;
-            if (HostReset(error)) return MBEDTLS_ERR_NET_CONN_RESET;
-            session.hostError = error;
-            return MBEDTLS_ERR_NET_RECV_FAILED;
-        }
+        return MbedSocketIo::Receive(session.socketOwner, session.socket, session.hostError, buffer, length);
     }
 
     void Verify() {
         const auto flags = mbedtls_ssl_get_verify_result(&ssl);
         failedOptions = 0;
-        verifyResult = 0;
         if (!(verifyOptions & FlagServerVerify)) return;
+        constexpr std::uint32_t optional =
+            MBEDTLS_X509_BADCERT_NOT_TRUSTED | MBEDTLS_X509_BADCERT_CN_MISMATCH | MBEDTLS_X509_BADCERT_EXPIRED | MBEDTLS_X509_BADCERT_FUTURE;
+        if ((verifyOptions & FlagKnownCaCheck) && (flags & ~optional)) failedOptions |= DetailChain;
         if ((verifyOptions & FlagKnownCaCheck) && (flags & MBEDTLS_X509_BADCERT_NOT_TRUSTED)) failedOptions |= FlagKnownCaCheck;
         if ((verifyOptions & FlagCnCheck) && (flags & MBEDTLS_X509_BADCERT_CN_MISMATCH)) failedOptions |= FlagCnCheck;
         if ((verifyOptions & FlagNotAfterCheck) && (flags & MBEDTLS_X509_BADCERT_EXPIRED)) failedOptions |= FlagNotAfterCheck;
         if ((verifyOptions & FlagNotBeforeCheck) && (flags & MBEDTLS_X509_BADCERT_FUTURE)) failedOptions |= FlagNotBeforeCheck;
-        constexpr std::uint32_t optional =
-            MBEDTLS_X509_BADCERT_NOT_TRUSTED | MBEDTLS_X509_BADCERT_CN_MISMATCH | MBEDTLS_X509_BADCERT_EXPIRED | MBEDTLS_X509_BADCERT_FUTURE;
-        if (failedOptions & FlagKnownCaCheck) verifyResult = ErrorUnknownCa;
-        else if (failedOptions & FlagCnCheck) verifyResult = ErrorCnCheck;
-        else if (failedOptions & FlagNotAfterCheck) verifyResult = ErrorNotAfterCheck;
-        else if (failedOptions & FlagNotBeforeCheck) verifyResult = ErrorNotBeforeCheck;
-        else if (flags & ~optional) verifyResult = ErrorInvalidCert;
     }
 
     int Code(int result, Operation operation) {
         switch (result) {
-            case MBEDTLS_ERR_SSL_WANT_READ: return ErrorWantPollIn;
-            case MBEDTLS_ERR_SSL_WANT_WRITE: return ErrorWantPollOut;
+            case MBEDTLS_ERR_SSL_WANT_READ: return singleTransfer ? ErrorEagain : ErrorWantPollIn;
+            case MBEDTLS_ERR_SSL_WANT_WRITE: return singleTransfer ? ErrorEagain : ErrorWantPollOut;
             case MBEDTLS_ERR_NET_CONN_RESET:
                 reset = true;
                 if (operation == Operation::Write) return ErrorNetPipe;
-                if (operation == Operation::Connect) return ErrorSocketClosed;
                 return ErrorNetReset;
             case MBEDTLS_ERR_SSL_CONN_EOF: return operation == Operation::Connect ? ErrorSocketClosed : 0;
+            case MBEDTLS_ERR_SSL_INVALID_RECORD: return operation == Operation::Connect ? ErrorNotTls : 0;
             case MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE: return ErrorFatalAlert;
             case MBEDTLS_ERR_SSL_INVALID_MAC: return operation == Operation::Read ? ErrorBadRecord : 0;
             default: return 0;
@@ -443,7 +574,15 @@ struct Session {
     }
 };
 
-using SslVerifyCallback = int (APS5_VABI *)(int, unsigned int, void**, int, void*);
+struct SavedSession {
+    std::shared_ptr<Context> context;
+    mbedtls_ssl_session data;
+    explicit SavedSession(std::shared_ptr<Context> owner) : context(std::move(owner)) { mbedtls_ssl_session_init(&data); }
+    ~SavedSession() {
+        PoolScope scope(context->pool);
+        mbedtls_ssl_session_free(&data);
+    }
+};
 
 constexpr int SslVersionSsl30 = 2;
 constexpr int SslVersionTls12 = 5;
@@ -458,12 +597,17 @@ struct SslConnection {
     int minimumVersion = SslVersionTls12;
     std::string alpn;
     std::shared_ptr<Session> session;
+    bool systemRoots = false;
+    std::shared_ptr<SavedSession> resume;
+    bool resumeOffered = false;
+    bool singleTransfer = false;
+    std::shared_ptr<VerifyRecord> record = std::make_shared<VerifyRecord>();
 };
 
 struct Runtime {
     std::mutex mutex;
-    std::unordered_map<int, std::shared_ptr<Context>> contexts;
-    std::unordered_map<int, SslConnection> connections;
+    FlatMap<int, std::shared_ptr<Context>> contexts;
+    FlatMap<int, SslConnection> connections;
     unsigned nextHandle = 1;
     Runtime() {
         if (mbedtls_platform_set_calloc_free(PoolCalloc, PoolFree) != 0)
@@ -477,16 +621,20 @@ Runtime& State() {
 }
 
 Context& GetContext(int handle) {
-    const auto found = State().contexts.find(handle);
-    if (found == State().contexts.end()) throw std::invalid_argument("Invalid SSL context");
-    return *found->second;
+    const auto* found = State().contexts.find(handle);
+    if (!found) throw std::invalid_argument("Invalid SSL context");
+    return *found->get();
+}
+
+SslConnection* FindConnectionEntry(int sslConnectionId) {
+    return State().connections.find(sslConnectionId);
 }
 
 SslConnection* FindConnection(int sslConnectionId) {
-    const auto connection = State().connections.find(sslConnectionId);
-    if (connection == State().connections.end()) return nullptr;
-    if (!State().contexts.contains(connection->second.context)) return nullptr;
-    return &connection->second;
+    auto* connection = FindConnectionEntry(sslConnectionId);
+    if (!connection) return nullptr;
+    if (!State().contexts.contains(connection->context)) return nullptr;
+    return connection;
 }
 
 SslConnection& RequireConnection(const char* function, int sslConnectionId) {
@@ -495,8 +643,15 @@ SslConnection& RequireConnection(const char* function, int sslConnectionId) {
     return *connection;
 }
 
+std::uint32_t CompiledSdkVersion() {
+    const auto* parameters = static_cast<const std::byte*>(ApplicationProcessParameters_nid_no_patch());
+    std::uint32_t sdkVersion;
+    std::memcpy(&sdkVersion, parameters + 16, sizeof(sdkVersion));
+    return sdkVersion;
+}
+
 void RequireUsable(const char* function, const Session& session) {
-    if (session.verifyResult != 0 && session.verifyResult != ErrorCallbackCheck)
+    if (session.verifyResult != 0 && !session.callbackRejected)
         throw std::logic_error(std::string(function) + ": the connection failed verification; the console's behaviour is unknown");
 }
 
@@ -507,12 +662,14 @@ void RegisterPeer(Session& session) {
     for (const auto* entry = certificate; entry && entry->raw.p; entry = entry->next)
         CheckBackend(mbedtls_x509_crt_parse_der(&chain->root, entry->raw.p, entry->raw.len), "SSL peer certificate copy failed");
     std::lock_guard lock(State().mutex);
+    std::vector<void*> peerHandles;
     for (const auto* entry = &chain->root; entry && entry->raw.p; entry = entry->next) {
         auto handle = std::make_unique<CertificateHandle>(CertificateHandle{chain, entry});
-        session.peerHandles.push_back(handle.get());
+        peerHandles.push_back(handle.get());
         chain->handles.push_back(handle.get());
         session.context->certificateHandles.push_back(std::move(handle));
     }
+    session.peerHandles = std::move(peerHandles);
     session.peer = std::move(chain);
 }
 
@@ -524,7 +681,7 @@ struct Input {
 Input CopyInput(const SceSsl::Data& data) {
     if (!data.ptr || !data.size) throw std::invalid_argument("Empty SSL certificate/key data");
     auto bytes = Allocate(Add(data.size, 1));
-    std::memcpy(bytes.get(), data.ptr, data.size);
+    if (!CopyGuestInBytes(bytes.get(), data.ptr, data.size)) throw std::invalid_argument("Invalid SSL certificate/key pointer");
     auto size = data.size;
     std::size_t first = 0;
     while (first < size && (bytes.get()[first] == ' ' || bytes.get()[first] == '\r' || bytes.get()[first] == '\n' || bytes.get()[first] == '\t')) ++first;
@@ -582,10 +739,17 @@ const char* LongAttributeName(const char* shortName) {
 
 void* ExtractCertName(const char* function, int sslCtxId, void* sslCert, bool subject) {
     std::lock_guard lock(State().mutex);
+    if (!sslCert || !State().contexts.contains(sslCtxId)) return nullptr;
     auto& context = GetContext(sslCtxId);
     const auto* crt = RequireCertificate(function, sslCtxId, sslCert);
+    for (const auto& [handle, stored] : context.certNames) {
+        if (stored->certificate == sslCert && stored->subject == subject) return handle;
+    }
     const auto* name = subject ? &crt->subject : &crt->issuer;
     auto certName = std::make_unique<CertName>();
+    certName->certificate = sslCert;
+    certName->subject = subject;
+    certName->owner = static_cast<CertificateHandle*>(sslCert)->owner;
     for (const auto* node = name; node; node = node->next) {
         if (!node->oid.p || node->oid.len == 0) continue;
         std::string oid;
@@ -605,7 +769,7 @@ void* ExtractCertName(const char* function, int sslCtxId, void* sslCert, bool su
         certName->entries.push_back({std::move(oid), std::move(value)});
     }
     auto* handle = certName.get();
-    context.certNames.emplace(handle, std::move(certName));
+    context.certNames.emplace_back(handle, std::move(certName));
     return handle;
 }
 
@@ -627,7 +791,9 @@ int APS5_VABI sceSslInit_nid_postfix(std::uint64_t poolSize) {
 int APS5_VABI sceSslTerm_nid_postfix(int sslCtxId) {
     auto& state = State();
     std::lock_guard lock(state.mutex);
-    if (!state.contexts.erase(sslCtxId)) return ErrorInvalidId;
+    if (!state.contexts.contains(sslCtxId)) return ErrorInvalidId;
+    state.connections.erase_if([sslCtxId](const auto& entry) { return entry.second.context == sslCtxId; });
+    state.contexts.erase(sslCtxId);
     return 0;
 }
 
@@ -635,29 +801,39 @@ int APS5_VABI sceSslGetMemoryPoolStats(int sslCtxId, SceSsl::MemoryPoolStats* st
     if (!stats) return ErrorInvalidValue;
     auto& state = State();
     std::lock_guard lock(state.mutex);
-    const auto found = state.contexts.find(sslCtxId);
-    if (found == state.contexts.end()) {
-        std::memset(stats, 0, sizeof(*stats));
+    const auto* found = state.contexts.find(sslCtxId);
+    if (!found) {
+        SceSsl::MemoryPoolStats zeroStats{};
+        std::memset(&zeroStats, 0, sizeof(zeroStats));
+        if (!CopyGuestOut(stats, zeroStats)) return ErrorInvalidValue;
         return ErrorInvalidId;
     }
-    auto& pool = found->second->pool;
+    auto& pool = (*found)->pool;
     std::lock_guard poolLock(pool.mutex);
-    *stats = {pool.size, pool.peak, pool.current, 0};
+    SceSsl::MemoryPoolStats localStats{};
+    std::memset(&localStats, 0, sizeof(localStats));
+    localStats.poolSize = pool.size;
+    localStats.maxInuseSize = pool.peak;
+    localStats.currentInuseSize = pool.current;
+    if (!CopyGuestOut(stats, localStats)) return ErrorInvalidValue;
     return 0;
 }
 
 int APS5_VABI sceSslLoadCert(int sslCtxId, int caCertNum, SceSsl::Data** caList, SceSsl::Data* cert, SceSsl::Data* privateKey) {
-    if (caCertNum < 0 || (caCertNum && !caList) || (!!cert != !!privateKey))
-        throw std::invalid_argument("Invalid SSL certificate load arguments");
     auto& state = State();
     std::lock_guard lock(state.mutex);
-    auto& context = GetContext(sslCtxId);
+    const auto* found = state.contexts.find(sslCtxId);
+    if (!found) return ErrorInvalidId;
+    auto& context = *(*found);
     PoolScope scope(context.pool);
     std::vector<std::shared_ptr<CertificateChain>> authorities;
     std::vector<std::unique_ptr<CertificateHandle>> handles;
-    for (int index = 0; index < caCertNum; ++index) {
-        if (!caList[index]) throw std::invalid_argument("Missing SSL certificate descriptor");
-        auto chain = ParseCertificate(*caList[index]);
+    for (int index = 0; caList && index < caCertNum; ++index) {
+        SceSsl::Data* entryPtr = nullptr;
+        if (!CopyGuestIn(entryPtr, caList + index) || !entryPtr) throw std::invalid_argument("Missing SSL certificate descriptor");
+        SceSsl::Data entryData{};
+        if (!CopyGuestIn(entryData, entryPtr)) throw std::invalid_argument("Invalid SSL certificate descriptor");
+        auto chain = ParseCertificate(entryData);
         for (auto* entry = &chain->root; entry; entry = entry->next) {
             auto handle = std::make_unique<CertificateHandle>(CertificateHandle{chain, entry});
             chain->handles.push_back(handle.get());
@@ -665,44 +841,58 @@ int APS5_VABI sceSslLoadCert(int sslCtxId, int caCertNum, SceSsl::Data** caList,
         }
         authorities.push_back(std::move(chain));
     }
-    std::shared_ptr<Identity> identity;
-    if (cert) {
-        identity = std::make_shared<Identity>();
-        identity->chain = ParseCertificate(*cert);
-        const auto key = CopyInput(*privateKey);
-        Random random;
-        random.Seed();
-        CheckBackend(mbedtls_pk_parse_key(&identity->key.key, key.bytes.get(), key.size, nullptr, 0,
-            mbedtls_ctr_drbg_random, &random.drbg), "Invalid SSL private key");
-        CheckBackend(mbedtls_pk_check_pair(&identity->chain->root.pk, &identity->key.key, mbedtls_ctr_drbg_random, &random.drbg),
-            "SSL client certificate and private key do not match");
-    }
     context.authorities.reserve(Add(context.authorities.size(), authorities.size()));
     context.certificateHandles.reserve(Add(context.certificateHandles.size(), handles.size()));
     for (auto& chain : authorities) context.authorities.push_back(std::move(chain));
     for (auto& handle : handles) context.certificateHandles.push_back(std::move(handle));
-    if (identity) context.identity = std::move(identity);
+    if (cert) {
+        SceSsl::Data localCert{};
+        if (!CopyGuestIn(localCert, cert)) return ErrorInvalidValue;
+        if (!localCert.ptr) return static_cast<int>(0x80951771);
+        context.identity = std::make_shared<Identity>();
+        context.identity->chain = ParseCertificate(localCert);
+    }
+    if (privateKey) {
+        SceSsl::Data localKey{};
+        if (!CopyGuestIn(localKey, privateKey)) return ErrorInvalidValue;
+        if (!localKey.ptr) return static_cast<int>(0x80951771);
+        if (!context.identity) context.identity = std::make_shared<Identity>();
+        auto identity = std::make_shared<Identity>(*context.identity);
+        context.identity = identity;
+        identity->key.reset();
+        auto bytes = Allocate(localKey.size);
+        if (localKey.size != 0 && !CopyGuestInBytes(bytes.get(), localKey.ptr, localKey.size)) return ErrorInvalidValue;
+        identity->key = std::make_shared<EncodedPrivateKey>(EncodedPrivateKey{std::move(bytes), localKey.size});
+    }
     return 0;
 }
 
 int APS5_VABI sceSslUnloadCert(int sslCtxId) {
     auto& state = State();
     std::lock_guard lock(state.mutex);
-    auto& context = GetContext(sslCtxId);
+    const auto* found = state.contexts.find(sslCtxId);
+    if (!found) {
+        return ApplicationCompiledSdkVersion() < 0x07500000 ? 0 : ErrorInvalidId;
+    }
+    auto& context = *(*found);
     context.authorities.clear();
     context.identity.reset();
     return 0;
 }
 
 int APS5_VABI sceSslGetCaList(int sslCtxId, SceSsl::CaList* output) {
-    if (!output) return ErrorInvalidArg;
+    if (!output) return ErrorInvalidValue;
     auto& state = State();
     std::lock_guard lock(state.mutex);
-    auto& context = GetContext(sslCtxId);
+    const auto* found = state.contexts.find(sslCtxId);
+    if (!found) return ErrorInvalidId;
+    auto& context = *(*found);
     PoolScope scope(context.pool);
     const auto count = CertificateCount(context);
     if (!count) {
-        *output = {};
+        SceSsl::CaList empty{};
+        std::memset(&empty, 0, sizeof(empty));
+        if (!CopyGuestOut(output, empty)) return ErrorInvalidValue;
         return ErrorNotFound;
     }
     if (count > static_cast<std::size_t>(std::numeric_limits<int>::max())) throw std::length_error("Too many SSL authorities");
@@ -710,39 +900,48 @@ int APS5_VABI sceSslGetCaList(int sslCtxId, SceSsl::CaList* output) {
     auto** pointers = reinterpret_cast<void**>(snapshot.data.get());
     std::size_t index = 0;
     for (const auto& chain : snapshot.certificates) for (auto* handle : chain->handles) pointers[index++] = handle;
-    context.caLists.emplace(pointers, std::move(snapshot));
-    *output = {pointers, static_cast<int>(count)};
+    context.caLists.emplace_back(pointers, std::move(snapshot));
+    SceSsl::CaList result{};
+    std::memset(&result, 0, sizeof(result));
+    result.certs = pointers;
+    result.num = static_cast<int>(count);
+    if (!CopyGuestOut(output, result)) {
+        EraseEntry(context.caLists, pointers);
+        return ErrorInvalidValue;
+    }
     return 0;
 }
 
 int APS5_VABI sceSslFreeCaList(int sslCtxId, SceSsl::CaList* list) {
     if (!list) return ErrorInvalidArg;
+    SceSsl::CaList local{};
+    if (!CopyGuestIn(local, list)) return ErrorInvalidArg;
     auto& state = State();
     std::lock_guard lock(state.mutex);
     auto& context = GetContext(sslCtxId);
-    if (!list->certs && list->num == 0) return 0;
-    const auto found = context.caLists.find(list->certs);
-    if (found == context.caLists.end() || list->num < 0 || static_cast<std::size_t>(list->num) != found->second.count)
+    if (!local.certs && local.num == 0) return 0;
+    const auto* found = FindEntry(context.caLists, local.certs);
+    if (!found || local.num < 0 || static_cast<std::size_t>(local.num) != found->count)
         throw std::invalid_argument("Invalid SSL CA list allocation");
-    context.caLists.erase(found);
-    *list = {};
+    EraseEntry(context.caLists, local.certs);
+    SceSsl::CaList empty{};
+    std::memset(&empty, 0, sizeof(empty));
+    if (!CopyGuestOut(list, empty)) return ErrorInvalidArg;
     return 0;
 }
 
 int APS5_VABI sceSslGetCaCerts(int sslCtxId, SceSsl::CaCerts* output) {
-    if (!output) return ErrorInvalidArg;
     auto& state = State();
     std::lock_guard lock(state.mutex);
-    const auto found = state.contexts.find(sslCtxId);
-    if (found == state.contexts.end()) {
-        *output = {};
-        return ErrorNotFound;
-    }
-    auto& context = *found->second;
+    const auto* found = state.contexts.find(sslCtxId);
+    if (!found) return ErrorInvalidId;
+    if (!output) return ErrorInvalidValue;
+    auto& context = *(*found);
     PoolScope scope(context.pool);
     const auto count = CertificateCount(context);
     if (!count) {
-        *output = {};
+        const SceSsl::CaCerts empty{};
+        if (!CopyGuestOut(output, empty)) return ErrorInvalidValue;
         return ErrorNotFound;
     }
     if (count > std::numeric_limits<std::size_t>::max() / sizeof(SceSsl::Data)) throw std::length_error("Too many SSL authorities");
@@ -760,39 +959,71 @@ int APS5_VABI sceSslGetCaCerts(int sslCtxId, SceSsl::CaCerts* output) {
             next += entry->raw.len;
         }
     }
-    context.caCerts.emplace(data, std::move(snapshot));
-    *output = {data, count, data};
+    context.caCerts.emplace_back(data, std::move(snapshot));
+    const SceSsl::CaCerts result{data, count, data};
+    if (!CopyGuestOut(output, result)) {
+        EraseEntry(context.caCerts, data);
+        return ErrorInvalidValue;
+    }
     return 0;
 }
 
 int APS5_VABI sceSslFreeCaCerts(int sslCtxId, SceSsl::CaCerts* certificates) {
     if (!certificates) return ErrorInvalidArg;
+    SceSsl::CaCerts local{};
+    if (!CopyGuestIn(local, certificates)) return ErrorInvalidArg;
     auto& state = State();
     std::lock_guard lock(state.mutex);
-    const auto found = state.contexts.find(sslCtxId);
-    if (found != state.contexts.end()) {
-        auto& snapshots = found->second->caCerts;
-        const auto allocation = snapshots.find(certificates->pool);
-        if (allocation != snapshots.end()) {
-            if (certificates->certs != certificates->pool || certificates->num != allocation->second.count)
+    const auto* found = state.contexts.find(sslCtxId);
+    if (found) {
+        auto& snapshots = (*found)->caCerts;
+        const auto* allocation = FindEntry(snapshots, local.pool);
+        if (allocation) {
+            if (local.certs != local.pool || local.num != allocation->count)
                 throw std::invalid_argument("Invalid SSL CA certificate allocation");
-            snapshots.erase(allocation);
+            EraseEntry(snapshots, local.pool);
         }
     }
-    *certificates = {};
+    const SceSsl::CaCerts empty{};
+    if (!CopyGuestOut(certificates, empty)) return ErrorInvalidArg;
     return 0;
 }
 
-int APS5_VABI sceSslCreateConnection(int sslCtxId, int sockId, const char* host) {
+}
+
+namespace {
+
+int CreateConnection(int sslCtxId, int sockId, const char* host, bool singleTransfer) {
     if (!host) return ErrorInvalidValue;
     std::lock_guard lock(State().mutex);
     if (!State().contexts.contains(sslCtxId)) return ErrorInvalidId;
+    std::string copiedHost;
+    if (!CopyGuestCString(copiedHost, host, 65536u)) return ErrorInvalidValue;
     auto& state = State();
     if (state.nextHandle > static_cast<unsigned>(std::numeric_limits<int>::max())) throw std::overflow_error("SSL connection handles exhausted");
     const auto id = static_cast<int>(state.nextHandle);
-    state.connections.emplace(id, SslConnection{sslCtxId, sockId, host, nullptr, nullptr});
+    state.connections.emplace(id, SslConnection{sslCtxId, sockId, std::move(copiedHost), nullptr, nullptr});
+    state.connections.at(id).singleTransfer = singleTransfer;
     ++state.nextHandle;
     return id;
+}
+
+}
+
+extern "C" {
+
+int APS5_VABI sceSslCreateConnection(int sslCtxId, int sockId, const char* host) {
+    return CreateConnection(sslCtxId, sockId, host, false);
+}
+
+int SslTrustSystemRoots_nid_no_patch(int sslConnectionId) {
+    SystemRoots();
+    std::lock_guard lock(State().mutex);
+    auto* connection = FindConnection(sslConnectionId);
+    if (!connection) return ErrorInvalidId;
+    if (connection->session) throw std::logic_error("SslTrustSystemRoots_nid_no_patch: the connection has already started");
+    connection->systemRoots = true;
+    return 0;
 }
 
 int APS5_VABI sceSslDeleteConnection(int sslConnectionId) {
@@ -818,14 +1049,50 @@ int APS5_VABI sceSslSetVerifyCallback(int sslConnectionId, SslVerifyCallback cbf
 
 namespace {
 
-int RunCallback(Session& session, std::unique_lock<std::mutex>& sessionLock, SslVerifyCallback callback, void* argument) {
-    session.verifying = true;
-    sessionLock.unlock();
-    const int decision = callback(session.contextHandle, session.failedOptions, session.peerHandles.data(),
-        static_cast<int>(session.peerHandles.size()), argument);
-    sessionLock.lock();
-    session.verifying = false;
-    return decision < 0 ? ErrorCallbackCheck : 0;
+int DetailCode(std::uint32_t detail) {
+    if (detail & DetailChain) return ErrorInvalidCert;
+    if (detail & FlagCnCheck) return ErrorCnCheck;
+    if (detail & FlagKnownCaCheck) return ErrorUnknownCa;
+    if (detail & FlagNotAfterCheck) return ErrorNotAfterCheck;
+    if (detail & FlagNotBeforeCheck) return ErrorNotBeforeCheck;
+    return ErrorCallbackCheck;
+}
+
+int Decide(Session& session, std::unique_lock<std::mutex>& sessionLock, SslVerifyCallback callback, void* argument) {
+    auto& record = *session.record;
+    const auto detail = record.detail.load();
+    session.callbackRejected = false;
+    if (callback && (session.verifyOptions & FlagServerVerify) && !(record.accepted && detail == 0)) {
+        session.verifying = true;
+        sessionLock.unlock();
+        int decision;
+        try {
+            decision = callback(session.contextHandle, detail, session.peerHandles.data(), static_cast<int>(session.peerHandles.size()), argument);
+        } catch (const std::bad_alloc&) {
+            sessionLock.lock();
+            session.verifying = false;
+            throw;
+        }
+        sessionLock.lock();
+        session.verifying = false;
+        if (decision >= 0) {
+            record.accepted = true;
+            return 0;
+        }
+        session.callbackRejected = true;
+        if (decision != -1 || CompiledSdkVersion() < 0x07500000) return decision;
+    } else if (detail == 0) {
+        return 0;
+    }
+    record.error = ErrorInvalidCert;
+    return DetailCode(detail);
+}
+
+bool Resumed(const Session& session) {
+    const auto* negotiated = session.ssl.MBEDTLS_PRIVATE(session);
+    if (!session.offered || !negotiated) return false;
+    const auto& master = session.offered->data.MBEDTLS_PRIVATE(master);
+    return std::memcmp(negotiated->MBEDTLS_PRIVATE(master), master, sizeof(master)) == 0;
 }
 
 int Establish(const char* function, int sslConnectionId, std::shared_ptr<Session>& session) {
@@ -843,7 +1110,14 @@ int Establish(const char* function, int sslConnectionId, std::shared_ptr<Session
             if (!KernelLookupSocketNative_nid_no_patch(connection->socket, &owner, &native)) return ErrorNetBadDescriptor;
             PoolScope scope(context->pool);
             session = std::make_shared<Session>(connection->context, std::move(context), std::move(owner), native);
-            session->Configure(connection->host, connection->alpn, connection->verifyOptions);
+            session->singleTransfer = connection->singleTransfer;
+            session->record = connection->record;
+            session->Configure(connection->host, connection->alpn, connection->verifyOptions, connection->systemRoots ? SystemRoots() : nullptr);
+            if (connection->resume) {
+                CheckBackend(mbedtls_ssl_set_session(&session->ssl, &connection->resume->data), "SSL session resumption setup failed");
+                session->offered = connection->resume;
+            }
+            connection->resumeOffered = true;
             connection->session = session;
         } else {
             session = connection->session;
@@ -854,7 +1128,7 @@ int Establish(const char* function, int sslConnectionId, std::shared_ptr<Session
     std::unique_lock sessionLock(session->mutex);
     if (session->verifying) throw std::logic_error(std::string(function) + ": the verify callback is running");
     if (session->verified) {
-        if (session->verifyResult == ErrorCallbackCheck && callback) session->verifyResult = RunCallback(*session, sessionLock, callback, callbackArgument);
+        if (session->callbackRejected && callback) session->verifyResult = Decide(*session, sessionLock, callback, callbackArgument);
         return session->verifyResult;
     }
     if (session->gone) return 0;
@@ -870,8 +1144,8 @@ int Establish(const char* function, int sslConnectionId, std::shared_ptr<Session
             if (result != 0) {
                 {
                     std::lock_guard lock(State().mutex);
-                    const auto found = State().connections.find(sslConnectionId);
-                    if (found != State().connections.end() && found->second.session == session) found->second.session.reset();
+                    auto* found = FindConnectionEntry(sslConnectionId);
+                    if (found && found->session == session) found->session.reset();
                 }
                 if (const int failure = session->Code(result, Operation::Connect)) return failure;
                 session->Fail(function, result);
@@ -879,15 +1153,18 @@ int Establish(const char* function, int sslConnectionId, std::shared_ptr<Session
             session->handshaken = true;
             const char* selected = mbedtls_ssl_get_alpn_protocol(&session->ssl);
             session->alpnSelected = selected ? selected : "";
+            if (Resumed(*session)) {
+                session->verified = true;
+                return 0;
+            }
         }
         session->Verify();
-        if (callback && session->verifyResult == ErrorInvalidCert)
-            throw std::runtime_error(std::string(function) + ": the chain failed a check no verify option names; what the console passes to the verify callback is unknown");
+        session->record->detail |= session->failedOptions;
         if (callback) RegisterPeer(*session);
     }
-    if (callback) session->verifyResult = RunCallback(*session, sessionLock, callback, callbackArgument);
+    session->verifyResult = Decide(*session, sessionLock, callback, callbackArgument);
     session->verified = true;
-    if (session->verifyResult != 0 && session->verifyResult != ErrorCallbackCheck) {
+    if (session->verifyResult != 0 && !session->callbackRejected) {
         PoolScope scope(session->context->pool);
         mbedtls_ssl_close_notify(&session->ssl);
         session->closed = true;
@@ -901,10 +1178,15 @@ extern "C" {
 
 int APS5_VABI sceSslConnect(int sslConnectionId) {
     std::shared_ptr<Session> session;
-    return Establish(__func__, sslConnectionId, session);
+    try {
+        return Establish(__func__, sslConnectionId, session);
+    } catch (const std::bad_alloc&) {
+        return ErrorOutOfMemory;
+    }
 }
 
 int APS5_VABI sceSslRead(int sslConnectionId, void* buf, size_t len, int flags) {
+    if (static_cast<unsigned int>(flags) > 3) return ErrorInvalidValue;
     if (!buf && len) throw std::invalid_argument("sceSslRead: null buffer");
     std::shared_ptr<Session> session;
     if (const int code = Establish(__func__, sslConnectionId, session)) {
@@ -922,10 +1204,31 @@ int APS5_VABI sceSslRead(int sslConnectionId, void* buf, size_t len, int flags) 
     const auto total = std::min<std::size_t>(len, INT_MAX);
     std::size_t received = 0;
     while (received < total) {
-        const int result = mbedtls_ssl_read(&session->ssl, bytes + received, total - received);
+        if (session->peekOffset < session->peekSize) {
+            const auto count = std::min(total - received, session->peekSize - session->peekOffset);
+            std::memcpy(bytes + received, session->peekBuffer.get() + session->peekOffset, count);
+            received += count;
+            if (flags == 3) break;
+            session->peekOffset += count;
+            if (session->peekOffset == session->peekSize) {
+                session->peekOffset = 0;
+                session->peekSize = 0;
+                session->peekBuffer.reset();
+            }
+            if (flags != 0 || session->singleTransfer) break;
+            continue;
+        }
+        if (flags == 3 && !session->peekBuffer) session->peekBuffer = Allocate(MBEDTLS_SSL_IN_CONTENT_LEN);
+        const int result = flags == 3
+            ? mbedtls_ssl_read(&session->ssl, session->peekBuffer.get(), MBEDTLS_SSL_IN_CONTENT_LEN)
+            : mbedtls_ssl_read(&session->ssl, bytes + received, total - received);
+        if (result > 0 && flags == 3) {
+            session->peekSize = static_cast<std::size_t>(result);
+            continue;
+        }
         if (result > 0) {
             received += static_cast<std::size_t>(result);
-            if (flags != 0) break;
+            if (flags != 0 || session->singleTransfer) break;
             continue;
         }
         if (result == 0 || result == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || result == MBEDTLS_ERR_SSL_CONN_EOF) break;
@@ -935,6 +1238,10 @@ int APS5_VABI sceSslRead(int sslConnectionId, void* buf, size_t len, int flags) 
         return code;
     }
     return static_cast<int>(received);
+}
+
+int SslRead_nid_no_patch(int sslConnectionId, void* buffer, std::size_t length, int flags) {
+    return sceSslRead(sslConnectionId, buffer, length, flags);
 }
 
 int APS5_VABI sceSslWrite(int sslConnectionId, void* buf, size_t len, int flags) {
@@ -965,6 +1272,7 @@ int APS5_VABI sceSslWrite(int sslConnectionId, void* buf, size_t len, int flags)
             return code;
         }
         written += static_cast<std::size_t>(result);
+        if (session->singleTransfer) break;
     }
     return static_cast<int>(written);
 }
@@ -991,31 +1299,26 @@ int APS5_VABI sceSslClose(int sslConnectionId) {
 }
 
 int APS5_VABI sceSslGetSerialNumber(int sslCtxId, void* sslCert, unsigned char* sboData, std::size_t* sboLen) {
-    if (!sboLen) return ErrorInvalidArg;
     std::lock_guard lock(State().mutex);
+    if (!State().contexts.contains(sslCtxId)) return ErrorInvalidId;
+    if (!sslCert) return ErrorInvalidValue;
     const auto* crt = RequireCertificate(__func__, sslCtxId, sslCert);
-    const auto reqLen = crt->serial.len;
-    if (!sboData || *sboLen == 0) {
-        *sboLen = reqLen;
+    if (!sboData) {
+        if (sboLen && !CopyGuestOut(sboLen, crt->serial.len)) return ErrorInvalidValue;
         return 0;
     }
-    if (*sboLen < reqLen) {
-        *sboLen = reqLen;
-        return ErrorInvalidArg;
-    }
-    std::memcpy(sboData, crt->serial.p, reqLen);
+    if (!sboLen) throw std::invalid_argument("sceSslGetSerialNumber: output buffer requires a length pointer");
+    std::size_t requestedLen = 0;
+    if (!CopyGuestIn(requestedLen, sboLen)) return ErrorInvalidValue;
+    const auto copyLength = std::min(requestedLen, crt->serial.len);
+    if (copyLength != 0 && !CopyGuestOutBytes(sboData, crt->serial.p, copyLength)) return ErrorInvalidValue;
     return 0;
 }
 
 int APS5_VABI sceSslFreeSslCertName(int sslCtxId, void* certName) {
-    if (!certName) return ErrorInvalidArg;
-    auto& state = State();
-    std::lock_guard lock(state.mutex);
-    auto& context = GetContext(sslCtxId);
-    const auto found = context.certNames.find(certName);
-    if (found == context.certNames.end()) throw std::invalid_argument("sceSslFreeSslCertName: unknown cert name");
-    context.certNames.erase(found);
-    return 0;
+    std::lock_guard lock(State().mutex);
+    if (!State().contexts.contains(sslCtxId)) return ErrorInvalidId;
+    return certName ? 0 : ErrorInvalidValue;
 }
 
 int APS5_VABI sceSslEnableVerifyOption(int sslConnectionId, std::uint32_t option) {
@@ -1040,7 +1343,9 @@ const char* APS5_VABI sceSslGetAlpnSelected(int sslConnectionId) {
     std::shared_ptr<Session> session;
     {
         std::lock_guard lock(State().mutex);
-        session = RequireConnection(__func__, sslConnectionId).session;
+        const auto* connection = FindConnection(sslConnectionId);
+        if (!connection) return nullptr;
+        session = connection->session;
     }
     if (!session) return nullptr;
     std::lock_guard sessionLock(session->mutex);
@@ -1049,12 +1354,24 @@ const char* APS5_VABI sceSslGetAlpnSelected(int sslConnectionId) {
 }
 
 int APS5_VABI sceSslSetAlpn(int sslConnectionId, const char* proto) {
-    if (!proto) throw std::invalid_argument("sceSslSetAlpn: null protocol list");
     std::lock_guard lock(State().mutex);
     auto* connection = FindConnection(sslConnectionId);
     if (!connection) return ErrorInvalidId;
-    if (!*proto) return ErrorBadLength;
-    connection->alpn = proto;
+    connection->alpn.clear();
+    if (!proto) return 0;
+    std::string copiedProto;
+    if (!CopyGuestCString(copiedProto, proto, 65535u) || copiedProto.size() >= 65535u) return ErrorBadLength;
+    const std::size_t length = copiedProto.size();
+    std::size_t tokenLength = 0;
+    for (std::size_t index = 0; index <= length; ++index) {
+        if (index == length || copiedProto[index] == ',') {
+            if (tokenLength == 0 || tokenLength > 255) return ErrorBadLength;
+            tokenLength = 0;
+        } else {
+            ++tokenLength;
+        }
+    }
+    connection->alpn = std::move(copiedProto);
     return 0;
 }
 
@@ -1072,58 +1389,70 @@ void* APS5_VABI sceSslGetIssuerName(int sslCtxId, void* sslCert) {
 }
 
 int APS5_VABI sceSslGetNameEntryCount(int sslCtxId, void* certName) {
-    if (!certName) return ErrorInvalidArg;
     auto& state = State();
     std::lock_guard lock(state.mutex);
+    if (!state.contexts.contains(sslCtxId)) return ErrorInvalidId;
+    if (!certName) return ErrorInvalidValue;
     auto& context = GetContext(sslCtxId);
-    const auto found = context.certNames.find(certName);
-    if (found == context.certNames.end()) throw std::invalid_argument("sceSslGetNameEntryCount: unknown cert name");
-    return static_cast<int>(found->second->entries.size());
+    const auto* found = FindEntry(context.certNames, certName);
+    if (!found || (*found)->owner.expired()) throw std::invalid_argument("sceSslGetNameEntryCount: unknown or expired cert name");
+    return static_cast<int>((*found)->entries.size());
 }
 
-int APS5_VABI sceSslGetNameEntryInfo(int sslCtxId, void* certName, int entryNum, char* oidname, std::size_t maxOidnameLen,
-    char* value, std::size_t maxValueLen, std::size_t* valueLen) {
-    if (!certName) return ErrorInvalidArg;
+int APS5_VABI sceSslGetNameEntryInfo(int sslCtxId, void* certName, int entryNum, char* oidname, std::size_t maxOidnameLen, char* value, std::size_t maxValueLen, std::size_t* valueLen) {
     auto& state = State();
     std::lock_guard lock(state.mutex);
+    if (!state.contexts.contains(sslCtxId)) return ErrorInvalidId;
+    if (!certName || !oidname || !value || !valueLen || maxOidnameLen > 65535u) return ErrorInvalidValue;
     auto& context = GetContext(sslCtxId);
-    const auto found = context.certNames.find(certName);
-    if (found == context.certNames.end()) throw std::invalid_argument("sceSslGetNameEntryInfo: unknown cert name");
-    const auto& entries = found->second->entries;
-    if (entryNum < 0 || static_cast<std::size_t>(entryNum) >= entries.size()) return ErrorInvalidArg;
+    const auto* found = FindEntry(context.certNames, certName);
+    if (!found || (*found)->owner.expired()) throw std::invalid_argument("sceSslGetNameEntryInfo: unknown or expired cert name");
+    const auto& entries = (*found)->entries;
+    if (entryNum < 0 || static_cast<std::size_t>(entryNum) >= entries.size()) return ErrorInvalidValue;
     const auto& entry = entries[static_cast<std::size_t>(entryNum)];
-    if (oidname && maxOidnameLen > 0) {
-        const auto copyLen = std::min<std::size_t>(entry.oid.size(), maxOidnameLen - 1);
-        std::memcpy(oidname, entry.oid.data(), copyLen);
-        oidname[copyLen] = '\0';
+    const auto copyLength = std::min(entry.value.size(), maxValueLen);
+    if (copyLength != 0 && !CopyGuestOutBytes(value, entry.value.data(), copyLength)) return ErrorInvalidValue;
+    if (!CopyGuestOut(valueLen, copyLength)) return ErrorInvalidValue;
+    if (maxOidnameLen != 0) {
+        std::vector<char> oidBuffer(maxOidnameLen, 0);
+        std::memcpy(oidBuffer.data(), entry.oid.data(), std::min(entry.oid.size(), maxOidnameLen));
+        if (!CopyGuestOutBytes(oidname, oidBuffer.data(), maxOidnameLen)) return ErrorInvalidValue;
     }
-    if (value && maxValueLen > 0) {
-        const auto copyLen = std::min<std::size_t>(entry.value.size(), maxValueLen - 1);
-        std::memcpy(value, entry.value.data(), copyLen);
-        value[copyLen] = '\0';
-    }
-    if (valueLen) *valueLen = entry.value.size();
     return 0;
 }
 
 int APS5_VABI sceSslGetNotBefore(int sslCtxId, void* sslCert, SceSsl::RtcTick* begin) {
-    if (!begin) return ErrorInvalidArg;
     std::lock_guard lock(State().mutex);
+    if (!State().contexts.contains(sslCtxId)) return ErrorInvalidId;
+    if (!sslCert || !begin) return ErrorInvalidValue;
     const auto* crt = RequireCertificate(__func__, sslCtxId, sslCert);
-    begin->tick = TimeToTick(crt->valid_from);
+    SceSsl::RtcTick localTick{};
+    localTick.tick = TimeToTick(crt->valid_from);
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(begin, &localTick, sizeof(localTick));
+    errno = savedErrno;
+    if (!copied) return ErrorInvalidValue;
     return 0;
 }
 
 int APS5_VABI sceSslGetNotAfter(int sslCtxId, void* sslCert, SceSsl::RtcTick* limit) {
-    if (!limit) return ErrorInvalidArg;
     std::lock_guard lock(State().mutex);
+    if (!State().contexts.contains(sslCtxId)) return ErrorInvalidId;
+    if (!sslCert || !limit) return ErrorInvalidValue;
     const auto* crt = RequireCertificate(__func__, sslCtxId, sslCert);
-    limit->tick = TimeToTick(crt->valid_to);
+    SceSsl::RtcTick localTick{};
+    localTick.tick = TimeToTick(crt->valid_to);
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(limit, &localTick, sizeof(localTick));
+    errno = savedErrno;
+    if (!copied) return ErrorInvalidValue;
     return 0;
 }
 
 int APS5_VABI sceSslGetFingerprint(int sslCtxId, void* sslCert, int hashType, unsigned char* fingerprint) {
-    if (!fingerprint) return ErrorInvalidArg;
+    std::lock_guard lock(State().mutex);
+    if (!State().contexts.contains(sslCtxId)) return ErrorInvalidId;
+    if (!sslCert || !fingerprint) return ErrorInvalidValue;
     mbedtls_md_type_t mdType;
     switch (hashType) {
     case 0: mdType = MBEDTLS_MD_MD5; break;
@@ -1136,32 +1465,44 @@ int APS5_VABI sceSslGetFingerprint(int sslCtxId, void* sslCert, int hashType, un
     }
     const auto* info = mbedtls_md_info_from_type(mdType);
     if (!info) return ErrorInvalidArg;
-    std::lock_guard lock(State().mutex);
     const auto* crt = RequireCertificate(__func__, sslCtxId, sslCert);
-    if (mbedtls_md(info, crt->raw.p, crt->raw.len, fingerprint) != 0) return ErrorInvalidArg;
+    std::array<unsigned char, MBEDTLS_MD_MAX_SIZE> localDigest{};
+    if (mbedtls_md(info, crt->raw.p, crt->raw.len, localDigest.data()) != 0) return ErrorInvalidArg;
+    if (!CopyGuestOutBytes(fingerprint, localDigest.data(), mbedtls_md_get_size(info))) return ErrorInvalidValue;
     return 0;
 }
 
 int APS5_VABI sceSslGetPem(int sslCtxId, void* sslCert, char* buf, std::size_t* bufLen) {
-    if (!bufLen) return ErrorInvalidArg;
+    if (!sslCert || !bufLen) return ErrorInvalidValue;
     std::lock_guard lock(State().mutex);
-    auto& context = GetContext(sslCtxId);
+    if (!State().contexts.contains(sslCtxId)) return ErrorInvalidId;
     const auto* crt = RequireCertificate(__func__, sslCtxId, sslCert);
-    PoolScope scope(context.pool);
-    std::size_t required = 0;
-    const auto encode = [&](unsigned char* output, std::size_t capacity, std::size_t* written) {
-        return mbedtls_pem_write_buffer("-----BEGIN CERTIFICATE-----\n", "-----END CERTIFICATE-----\n", crt->raw.p, crt->raw.len, output, capacity, written);
-    };
-    const int sizing = encode(nullptr, 0, &required);
-    if (sizing != MBEDTLS_ERR_BASE64_BUFFER_TOO_SMALL) CheckBackend(sizing, "SSL PEM sizing failed");
-    if (!buf) {
-        *bufLen = required;
-        return 0;
+    const std::size_t encodedLength = Add(crt->raw.len, 2) / 3 * 4;
+    const std::size_t lineCount = Add(encodedLength, 63) / 64;
+    const std::size_t required = Add(57, Add(encodedLength, lineCount * 2));
+    std::size_t capacity = 0;
+    if (!CopyGuestIn(capacity, bufLen)) return ErrorInvalidValue;
+    if (buf && capacity != 0) {
+        std::vector<char> zeros(capacity, 0);
+        if (!CopyGuestOutBytes(buf, zeros.data(), capacity)) return ErrorInvalidValue;
     }
-    if (*bufLen < required) throw std::length_error("SSL PEM buffer is too small");
-    std::size_t written = 0;
-    CheckBackend(encode(reinterpret_cast<unsigned char*>(buf), required, &written), "SSL PEM encoding failed");
-    *bufLen = written;
+    if (!CopyGuestOut(bufLen, required)) return ErrorInvalidValue;
+    if (!buf) return 0;
+    if (capacity < required) return static_cast<int>(0x8095f008);
+    constexpr char header[] = "-----BEGIN CERTIFICATE-----\r\n";
+    constexpr char footer[] = "-----END CERTIFICATE-----\r\n";
+    std::string pem(required, '\0');
+    std::memcpy(pem.data(), header, sizeof(header) - 1);
+    std::size_t offset = sizeof(header) - 1;
+    for (std::size_t position = 0; position < crt->raw.len; position += 48) {
+        std::size_t written = 0;
+        CheckBackend(mbedtls_base64_encode(reinterpret_cast<unsigned char*>(pem.data() + offset), required - offset, &written, crt->raw.p + position, std::min<std::size_t>(48, crt->raw.len - position)), "SSL PEM encoding failed");
+        offset += written;
+        pem[offset++] = '\r';
+        pem[offset++] = '\n';
+    }
+    std::memcpy(pem.data() + offset, footer, sizeof(footer));
+    if (!CopyGuestOutBytes(buf, pem.data(), required)) return ErrorInvalidValue;
     return 0;
 }
 
@@ -1169,8 +1510,9 @@ void* APS5_VABI sceSslGetSubjectName(int sslCtxId, void* sslCert) {
     return ExtractCertName(__func__, sslCtxId, sslCert, true);
 }
 
-int APS5_VABI CA_MGMT_extractKeyBlobEx() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI CA_MGMT_extractKeyBlobEx(int, const void* keyBlob, std::uint32_t, void* key) {
+    if (key == nullptr || keyBlob == nullptr) return ErrorInvalidArg;
+    if (!CopyGuestOut(static_cast<unsigned char*>(key) + 8, keyBlob)) return ErrorInvalidArg;
     return 0;
 }
 
@@ -1184,13 +1526,13 @@ int APS5_VABI CA_MGMT_freeKeyBlob() {
     return 0;
 }
 
-int APS5_VABI CRYPTO_initAsymmetricKey() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI CRYPTO_initAsymmetricKey(void* key) {
+    const std::uint32_t initialized = 1;
+    if (!CopyGuestOut(key, initialized)) return ErrorInvalidArg;
     return 0;
 }
 
 int APS5_VABI CRYPTO_uninitAsymmetricKey() {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -1200,23 +1542,26 @@ int APS5_VABI RSA_verifySignature() {
 }
 
 int APS5_VABI VLONG_freeVlongQueue() {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
-int APS5_VABI sceSslCheckRecvPending() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSslCheckRecvPending(int sslConnectionId, std::uint8_t* pending) {
+    if (!pending) return ErrorInvalidValue;
+    const std::uint8_t value = 1;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(pending, &value, sizeof(value));
+    errno = savedErrno;
+    if (!copied) return ErrorInvalidValue;
+    std::lock_guard lock(State().mutex);
+    return FindConnection(sslConnectionId) ? 0 : ErrorInvalidId;
 }
 
-int APS5_VABI sceSslCreateSslConnection() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSslCreateSslConnection(int sslCtxId, int sockId, const char* host) {
+    return CreateConnection(sslCtxId, sockId, host, true);
 }
 
-int APS5_VABI sceSslDeleteSslConnection() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSslDeleteSslConnection(int sslConnectionId) {
+    return sceSslDeleteConnection(sslConnectionId);
 }
 
 int APS5_VABI sceSslDisableOption() {
@@ -1244,8 +1589,8 @@ int APS5_VABI sceSslEnableOptionInternal() {
     return 0;
 }
 
-int APS5_VABI sceSslGetNanoSSLModuleId() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceSslGetNanoSSLModuleId(int sslCtxId, int* moduleId) {
+    if (moduleId != nullptr && !CopyGuestOut(moduleId, sslCtxId)) return ErrorInvalidArg;
     return 0;
 }
 
@@ -1254,9 +1599,21 @@ int APS5_VABI sceSslGetPeerCert() {
     return 0;
 }
 
-int APS5_VABI sceSslGetSslError() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSslGetSslError(int sslConnectionId, int* errNum, std::uint32_t* detail) {
+    if (!errNum || !detail) return ErrorInvalidValue;
+    int error;
+    std::uint32_t bits;
+    {
+        std::lock_guard lock(State().mutex);
+        const auto* connection = FindConnection(sslConnectionId);
+        if (!connection) return ErrorInvalidId;
+        error = connection->record->error;
+        bits = connection->record->detail;
+    }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(errNum, &error, sizeof(error)) && GuestCopyOut_nid_no_patch(detail, &bits, sizeof(bits));
+    errno = savedErrno;
+    return copied ? 0 : ErrorInvalidValue;
 }
 
 int APS5_VABI sceSslLoadRootCACert() {
@@ -1265,21 +1622,56 @@ int APS5_VABI sceSslLoadRootCACert() {
 }
 
 int APS5_VABI sceSslRecv(int sslConnectionId, void* buf, std::size_t fulllen) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceSslRead(sslConnectionId, buf, fulllen, 0);
 }
 
 int APS5_VABI sceSslReuseConnection(int sslConnectionId, int sockId) {
-    NotImplemented_nid_no_patch(__func__);
+    std::shared_ptr<Session> session;
+    std::shared_ptr<SavedSession> saved;
+    bool unverified = false;
+    {
+        std::lock_guard lock(State().mutex);
+        const auto* connection = FindConnection(sslConnectionId);
+        if (!connection) return ErrorInvalidId;
+        session = connection->session;
+        if (session) saved = std::make_shared<SavedSession>(State().contexts.at(connection->context));
+    }
+    std::unique_lock<std::mutex> sessionLock;
+    if (session) {
+        sessionLock = std::unique_lock(session->mutex, std::try_to_lock);
+        if (!sessionLock.owns_lock() || session->verifying) return ErrorBusy;
+        if (!session->handshaken) {
+            saved.reset();
+        } else if (session->verified && session->verifyResult == 0) {
+            PoolScope scope(session->context->pool);
+            CheckBackend(mbedtls_ssl_get_session(&session->ssl, &saved->data), "sceSslReuseConnection: the session could not be saved");
+        } else {
+            saved.reset();
+            unverified = true;
+        }
+    }
+    std::lock_guard lock(State().mutex);
+    auto* connection = FindConnection(sslConnectionId);
+    if (!connection) return ErrorInvalidId;
+    if (connection->session != session) return ErrorBusy;
+    if (saved) connection->resume = std::move(saved);
+    else if (unverified || !connection->resumeOffered) connection->resume.reset();
+    connection->resumeOffered = false;
+    connection->session.reset();
+    connection->socket = sockId;
     return 0;
 }
 
 int APS5_VABI sceSslSend(int sslConnectionId, void* msg, std::size_t fulllen) {
+    return sceSslWrite(sslConnectionId, msg, fulllen, 0);
+}
+
+int APS5_VABI sceSslSetSslVersion() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
-int APS5_VABI sceSslSetSslVersion() {
+int APS5_VABI sceSslSetServerName() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }

@@ -1,6 +1,8 @@
 #include <elfpatcher/linux/LinuxDesktopEntryWriter.hpp>
 #include <domain/Types.hpp>
+#include <io/FileWriter.hpp>
 #include <io/NativePath.hpp>
+#include <io/PngValidation.hpp>
 #include "prx/libkernel/AppMetadata/include/ParamJsonParser.hpp"
 #include <algorithm>
 #include <array>
@@ -26,8 +28,11 @@ std::vector<std::uint8_t> readPng(const std::filesystem::path& path) {
     std::ifstream stream(path, std::ios::binary);
     if (!stream) throw Domain::RelinkerException("Cannot open icon '" + Io::Utf8Path(path) + "'");
     std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
-    constexpr std::array<std::uint8_t, 16> header{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52};
-    if (bytes.size() < 33 || !std::equal(header.begin(), header.end(), bytes.begin())) throw Domain::RelinkerException("Invalid icon PNG '" + Io::Utf8Path(path) + "': missing PNG signature or IHDR");
+    try {
+        Io::Png::Validate(bytes);
+    } catch (const std::invalid_argument& error) {
+        throw Domain::RelinkerException("Invalid icon PNG '" + Io::Utf8Path(path) + "': " + error.what());
+    }
     return bytes;
 }
 
@@ -62,9 +67,12 @@ std::string title(const std::filesystem::path& paramJsonPath, const std::filesys
 
 std::string escapeValue(const std::string& value) {
     std::string result;
+    bool leading = true;
     for (const char c : value) {
         if (c == '\\') result += "\\\\";
+        else if (c == ' ' && leading) result += "\\s";
         else result += c;
+        leading = leading && c == ' ';
     }
     return result;
 }
@@ -113,15 +121,9 @@ std::optional<LinuxDesktopEntry> LinuxDesktopEntryWriter::Prepare(const std::fil
 }
 
 std::filesystem::path LinuxDesktopEntryWriter::Write(const LinuxDesktopEntry& entry) const {
-    std::ofstream icon(entry.IconPath, std::ios::binary);
-    icon.write(reinterpret_cast<const char*>(entry.Icon.data()), static_cast<std::streamsize>(entry.Icon.size()));
-    icon.close();
-    if (!icon) throw Domain::RelinkerException("Failed to write icon '" + Io::Utf8Path(entry.IconPath) + "'");
-
-    std::ofstream text(entry.EntryPath, std::ios::binary);
-    text << entry.Text;
-    text.close();
-    if (!text) throw Domain::RelinkerException("Failed to write desktop entry '" + Io::Utf8Path(entry.EntryPath) + "'");
+    Io::FileWriter writer;
+    writer.Write(Io::Utf8Path(entry.IconPath), entry.Icon);
+    writer.Write(Io::Utf8Path(entry.EntryPath), std::vector<std::uint8_t>(entry.Text.begin(), entry.Text.end()));
 
     std::error_code error;
     std::filesystem::permissions(entry.EntryPath, std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec | std::filesystem::perms::others_exec, std::filesystem::perm_options::add, error);

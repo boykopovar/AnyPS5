@@ -1,3 +1,4 @@
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
 #include <chrono>
@@ -13,23 +14,6 @@
 #endif
 #include <windows.h>
 #endif
-
-struct Xtime {
-    std::int64_t sec;
-    std::int64_t nsec;
-};
-
-extern "C" {
-int APS5_VABI _Mtx_init_nid_postfix(void** handle, int type);
-void APS5_VABI _Mtx_destroy_nid_postfix(void** handle);
-int APS5_VABI _Mtx_lock_nid_postfix(void** handle);
-int APS5_VABI _Mtx_unlock_nid_postfix(void** handle);
-int APS5_VABI _Cnd_init_nid_postfix(void** handle);
-void APS5_VABI _Cnd_destroy_nid_postfix(void** handle);
-int APS5_VABI _Cnd_wait_nid_postfix(void** condition, void** mutex);
-int APS5_VABI _Cnd_broadcast_nid_postfix(void** handle);
-int APS5_VABI _Cnd_timedwait_nid_postfix(void** condition, void** mutex, const Xtime* target);
-}
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -84,6 +68,10 @@ int main() {
 
     Xtime negativePastTime{nowSec, nowNsec - 2000000000};
     Require(_Cnd_timedwait_nid_postfix(&condition, &mutex, &negativePastTime) == timedout);
+    const auto* unreadableTime = reinterpret_cast<const Xtime*>(std::uintptr_t{0x10});
+    RequireThrows<std::invalid_argument>([&] { _Cnd_timedwait_nid_postfix(&condition, &mutex, unreadableTime); });
+    RequireThrows<std::invalid_argument>([&] { _Thrd_sleep_nid_postfix(unreadableTime, nullptr); });
+    Require(_Cnd_timedwait_nid_postfix(&condition, &mutex, &pastTime) == timedout);
 
     const auto timeoutDeadline = std::chrono::system_clock::now() + std::chrono::milliseconds(20);
     const auto timeoutSec = std::chrono::duration_cast<std::chrono::seconds>(timeoutDeadline.time_since_epoch()).count();
@@ -181,4 +169,5 @@ int main() {
     RequireThrows<std::overflow_error>([&] { _Cnd_timedwait_nid_postfix(&condition, &mutex, &overflowSecTime); });
     _Cnd_destroy_nid_postfix(&condition);
     _Mtx_destroy_nid_postfix(&mutex);
+
 }

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -13,6 +14,7 @@ inline constexpr std::uint32_t SectionAlignment = 0x1000;
 inline constexpr std::uint32_t FileAlignment = 0x200;
 inline constexpr std::uint32_t LoadRva = 0x10000;
 inline constexpr std::uint64_t ImageBase = 0x140000000;
+inline constexpr std::uint64_t ExecutableBase = 0x400000;
 inline constexpr std::uint32_t SectionRead = 0x40000000;
 inline constexpr std::uint32_t SectionWrite = 0x80000000;
 inline constexpr std::uint32_t SectionExecute = 0x20000000;
@@ -53,11 +55,20 @@ struct PeImport {
     std::string Library;
     bool Weak = false;
     bool Function = false;
+    bool Lazy = false;
+    bool LegacyQualified = false;
+    std::optional<std::uint32_t> TlsOffset;
+};
+
+struct WindowsTlsLayout {
+    std::uint32_t TemplateRva = 0;
+    std::uint32_t IndexRva = 0;
 };
 
 struct PeRelocations {
     std::vector<std::uint32_t> BaseRelocations;
     std::vector<PeImport> Imports;
+    std::vector<std::uint32_t> TlsModuleRelocations;
 };
 
 std::uint32_t CheckedRva(std::uint64_t value);
