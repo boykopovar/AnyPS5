@@ -3120,17 +3120,19 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         if (setup.layout.clamp == NoImageComponent) {
             readsBaseLevel = Binary(state, spv::OpLogicalOr, boolean, readsBaseLevel, any(VolumeFilter::HoldsBaseLevel | (HasFlag(mem, RdnaImageSampleFlagLevelZero) ? VolumeFilter::LevelZeroReadsBaseLevel : 0u)));
         }
-        const auto applies = Binary(state, spv::OpLogicalAnd, boolean, any(VolumeFilter::NearestSlice | VolumeFilter::BlendSlices), readsBaseLevel);
-        return EmitValueIfElse(state, applies, resultType, [&] {
-            auto sliceArguments = arguments;
-            auto sliceMask = mask;
+        const auto filters = any(VolumeFilter::NearestSlice | VolumeFilter::BlendSlices);
+        auto sliceArguments = arguments;
+        auto sliceMask = mask;
+        const auto takeDerivatives = [&] {
             if (sampleOpcode == spv::OpImageSampleImplicitLod) {
                 const auto gradientType = TypeF32Vector(state, 3);
                 auto gradientX = Unary(state, spv::OpDPdx, gradientType, coord);
                 auto gradientY = Unary(state, spv::OpDPdy, gradientType, coord);
                 if ((mask & spv::ImageOperandsBiasMask) != 0u) {
+                    const auto bias = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpExtInst, f32, bias, GlslStd450(state), GLSLstd450FClamp, sliceArguments.front(), ConstantF32(state, 0xc1800000u), ConstantF32(state, 0x417ff000u));
                     const auto scale = state.module.AllocateId();
-                    state.module.AddFunction(spv::OpExtInst, f32, scale, GlslStd450(state), GLSLstd450Exp2, sliceArguments.front());
+                    state.module.AddFunction(spv::OpExtInst, f32, scale, GlslStd450(state), GLSLstd450Exp2, bias);
                     gradientX = Binary(state, spv::OpVectorTimesScalar, gradientType, gradientX, scale);
                     gradientY = Binary(state, spv::OpVectorTimesScalar, gradientType, gradientY, scale);
                     sliceArguments.erase(sliceArguments.begin());
@@ -3139,6 +3141,8 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
                 sliceArguments.insert(sliceArguments.begin(), {gradientX, gradientY});
                 sliceMask |= spv::ImageOperandsGradMask;
             }
+        };
+        const auto sampleSlices = [&] {
             const auto component = state.module.AllocateId();
             state.module.AddFunction(spv::OpCompositeExtract, f32, component, coord, 2u);
             const auto blend = any(VolumeFilter::BlendSlices);
@@ -3172,9 +3176,20 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
             }, [&] {
                 return first;
             });
-        }, [&] {
-            return emitDirectSample(coord, mask, arguments, sampleOpcode);
-        });
+        };
+        const auto sampleDirectly = [&] { return emitDirectSample(coord, mask, arguments, sampleOpcode); };
+        if (access.image.table != NoTable && sampleOpcode == spv::OpImageSampleImplicitLod) {
+            return EmitValueIfElse(state, filters, resultType, [&] {
+                takeDerivatives();
+                return EmitValueIfElse(state, readsBaseLevel, resultType, sampleSlices, [&] {
+                    return emitDirectSample(coord, sliceMask, sliceArguments, spv::OpImageSampleExplicitLod);
+                });
+            }, sampleDirectly);
+        }
+        return EmitValueIfElse(state, Binary(state, spv::OpLogicalAnd, boolean, filters, readsBaseLevel), resultType, [&] {
+            takeDerivatives();
+            return sampleSlices();
+        }, sampleDirectly);
     };
     const bool mirrors = MirrorsSampleIfUnnormalized(ctx, access, setup);
     const auto emitSample = [&](std::uint32_t coord, std::uint32_t mask, const std::vector<std::uint32_t>& arguments, std::uint32_t sampleOpcode) {

@@ -35,11 +35,14 @@ constexpr std::uint32_t MipPoint = 1u << 26u;
 constexpr std::uint32_t FullLodRange = 0xfffu << 12u;
 constexpr std::uint32_t TargetWidth = 32;
 constexpr std::uint32_t TargetHeight = 16;
+constexpr float SecondLevelTexel = 200.0f;
 constexpr float Infinity = std::numeric_limits<float>::infinity();
 
 alignas(256) std::array<std::uint32_t, Threads * 4> Input{};
 alignas(256) std::array<float, Threads * 4> Output{};
 alignas(4096) std::array<std::uint8_t, 65536> Texels{};
+alignas(4096) std::array<std::uint8_t, 65536> MippedTexels{};
+alignas(256) std::array<std::uint32_t, 16> VolumeTable{};
 alignas(256) std::array<float, TargetWidth * TargetHeight * 4> Pixels{};
 
 alignas(256) constexpr std::array<std::uint32_t, 12> LevelZero{
@@ -58,11 +61,16 @@ alignas(256) constexpr std::array<std::uint32_t, 21> Derivatives{
 alignas(256) constexpr std::array<std::uint32_t, 6> VertexCode{
     0xe0382000, 0x80000005, 0xbf8c3f70, 0xf80008cf, 0x03020100, 0xbf810000,
 };
-alignas(256) constexpr std::array<std::uint32_t, 13> ImplicitPixel{
-    0x10040010, 0x10060211, 0x06080300, 0x10080813, 0x7e020212, 0xf0800f10, 0x00610402, 0xbf8c3f70, 0xf800180f, 0x07060504, 0xbf810000, 0xbf810000, 0xbf810000,
+alignas(256) constexpr std::array<std::uint32_t, 14> ImplicitPixel{
+    0xbefe0a7e, 0x10040010, 0x10060211, 0x06080300, 0x10080813, 0x7e020212, 0xf0800f10, 0x00610402, 0xbf8c3f70, 0xf800180f, 0x07060504, 0xbf810000, 0xbf810000, 0xbf810000,
 };
-alignas(256) constexpr std::array<std::uint32_t, 13> BiasPixel{
-    0x10040010, 0x10060211, 0x06080300, 0x10080813, 0x7e020212, 0xf0940f10, 0x00610401, 0xbf8c3f70, 0xf800180f, 0x07060504, 0xbf810000, 0xbf810000, 0xbf810000,
+alignas(256) constexpr std::array<std::uint32_t, 14> BiasPixel{
+    0xbefe0a7e, 0x10040010, 0x10060211, 0x06080300, 0x10080813, 0x7e020212, 0xf0940f10, 0x00610401, 0xbf8c3f70, 0xf800180f, 0x07060504, 0xbf810000, 0xbf810000, 0xbf810000,
+};
+alignas(256) constexpr std::array<std::uint32_t, 27> TablePixel{
+    0xbefe0a7e, 0x7e100f00, 0x36101081, 0x4a101004, 0x06080300, 0x10080813, 0x10040010, 0x10060211, 0x7e020212, 0xbea8047e,
+    0x7e280508, 0x7d841014, 0xbeaa246a, 0x8f158514, 0xf42c0600, 0x2a000000, 0xbf8cc07f, 0xf0940f10,
+    0x00660901, 0x8afe6a2a, 0xbf89fff5, 0xbefe0428, 0xbf8c3f70, 0xf800180f, 0x0c0b0a09, 0xbf810000, 0xbf810000,
 };
 alignas(16) constexpr std::array<std::array<float, 4>, 3> Triangle{{{-1.0f, -1.0f, 0.5f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f}}};
 
@@ -87,8 +95,8 @@ struct Case {
     std::uint32_t levels = 1;
 };
 
-std::array<std::uint32_t, 8> TextureDescriptor(std::uint32_t depth, std::uint32_t levels) {
-    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Texels.data()));
+std::array<std::uint32_t, 8> TextureDescriptor(std::uint32_t depth, std::uint32_t levels, const std::uint8_t* texels = Texels.data()) {
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texels));
     return {
         static_cast<std::uint32_t>(address >> 8u),
         static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Float << 20u) | (((Side - 1u) & 3u) << 30u),
@@ -109,7 +117,7 @@ float Texel(std::uint32_t x, std::uint32_t y, std::uint32_t z) {
     return static_cast<float>((x * 37u + y * 59u + z * 83u + x * y * z * 11u) % 127u + 1u);
 }
 
-void FillTexels(std::uint32_t depth, std::uint32_t levels) {
+void FillTexels(std::uint32_t depth, std::uint32_t levels, float secondLevel = -500.0f) {
     const auto geometry = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(depth, levels)));
     Require(geometry.guestBytes <= Texels.size(), "volume slice filter: the volume does not fit the texel storage");
     Texels.fill(0);
@@ -118,7 +126,7 @@ void FillTexels(std::uint32_t depth, std::uint32_t levels) {
         for (std::uint32_t z = 0; z < std::max(depth >> level, 1u); ++z) {
             for (std::uint32_t y = 0; y < mip.height; ++y) {
                 for (std::uint32_t x = 0; x < mip.width; ++x) {
-                    const auto value = std::bit_cast<std::array<std::uint8_t, 4>>(level == 0u ? Texel(x, y, z) : -500.0f);
+                    const auto value = std::bit_cast<std::array<std::uint8_t, 4>>(level == 0u ? Texel(x, y, z) : secondLevel);
                     std::copy(value.begin(), value.end(), &Texels[geometry.GuestLayerOffset(z) + mip.tiledOffset + static_cast<std::uint64_t>(y) * mip.pitchBytes + x * 4u]);
                 }
             }
@@ -231,12 +239,24 @@ void Run(AgcDriver::VulkanDevice& device, const Case& test) {
     }
 }
 
+void FillVolumeTable(std::uint32_t depth) {
+    FillTexels(depth, 2, SecondLevelTexel);
+    MippedTexels = Texels;
+    const auto mipped = TextureDescriptor(depth, 2, MippedTexels.data());
+    FillTexels(depth, 1);
+    const auto single = TextureDescriptor(depth, 1);
+    std::copy(single.begin(), single.end(), VolumeTable.begin());
+    std::copy(mipped.begin(), mipped.end(), VolumeTable.begin() + 8);
+}
+
 void DrawPixels(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const Sampler& sampler, float bias, bool magnified, const std::string& name) {
     constexpr std::uint32_t Depth = 8;
     constexpr float ScaleU = 5.0f / 128.0f;
     constexpr float ScaleV = 3.0f / 128.0f;
     constexpr float ScaleR = 3.0f / 256.0f;
-    FillTexels(Depth, 1);
+    const bool table = code.data() == TablePixel.data();
+    if (table) FillVolumeTable(Depth);
+    else FillTexels(Depth, 1);
     Pixels.fill(-1.0f);
     const auto& target = device.Target();
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -263,13 +283,18 @@ void DrawPixels(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
     std::vector<std::uint32_t> pixelUserData(20, 0u);
     const auto texture = TextureDescriptor(Depth, 1);
     const auto samplerWords = SamplerDescriptor(sampler);
-    std::copy(texture.begin(), texture.end(), pixelUserData.begin() + 4);
+    if (table) {
+        const auto tableBuffer = BufferDescriptor(VolumeTable.data(), static_cast<std::uint32_t>(sizeof(VolumeTable)));
+        std::copy(tableBuffer.begin(), tableBuffer.end(), pixelUserData.begin());
+    } else {
+        std::copy(texture.begin(), texture.end(), pixelUserData.begin() + 4);
+    }
     std::copy(samplerWords.begin(), samplerWords.end(), pixelUserData.begin() + 12);
     pixelUserData[16] = std::bit_cast<std::uint32_t>(ScaleU);
     pixelUserData[17] = std::bit_cast<std::uint32_t>(ScaleV);
     pixelUserData[18] = std::bit_cast<std::uint32_t>(bias);
     pixelUserData[19] = std::bit_cast<std::uint32_t>(ScaleR);
-    const std::array<ShaderRecompiler::MemoryRegion, 1> pixelMemory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    const std::array<ShaderRecompiler::MemoryRegion, 2> pixelMemory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}, {reinterpret_cast<std::uintptr_t>(VolumeTable.data()), std::as_bytes(std::span(VolumeTable))}}};
     ShaderRecompiler::RecompileRequest fragment{
         {ShaderStage::Fragment, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {64, 0, pixelUserData, std::nullopt, pixel, std::nullopt, pixelMemory},
@@ -299,7 +324,7 @@ void DrawPixels(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
         for (std::uint32_t x = 0; x < TargetWidth; ++x) {
             const auto px = static_cast<float>(x) + 0.5f;
             const auto py = static_cast<float>(y) + 0.5f;
-            const auto expected = Expected(px * ScaleU, py * ScaleV, (px + py) * ScaleR, sampler, Depth, magnified, 0u);
+            const auto expected = table && (x & 1u) != 0u ? SecondLevelTexel : Expected(px * ScaleU, py * ScaleV, (px + py) * ScaleR, sampler, Depth, magnified, 0u);
             const auto sampled = Pixels[(y * TargetWidth + x) * 4u];
             Require(std::fabs(sampled - expected) <= 2e-3, name + ": pixel " + std::to_string(x) + "," + std::to_string(y) + " sampled " + std::to_string(sampled) + ", expected " + std::to_string(expected));
         }
@@ -355,6 +380,10 @@ int main() {
                     const auto side = magnified ? ", magnified" : ", minified";
                     check([&] { Run(*device, {ExplicitLod, mixed, 8, "image_sample_l, " + suffix + side, std::bit_cast<std::uint32_t>(magnified ? -1.0f : 1.0f), magnified}); });
                     check([&] { Run(*device, {Derivatives, mixed, 8, "image_sample_d, " + suffix + side, std::bit_cast<std::uint32_t>(magnified ? 0.01f : 1.0f), magnified}); });
+                    if (!magnified) check([&] { DrawPixels(*device, TablePixel, mixed, 4.0f, false, "pixel image_sample_b through a table, " + suffix); });
+                    auto biased = mixed;
+                    if (magnified) biased.extra2 = MipPoint | (0x4000u - 14u * 256u);
+                    check([&] { DrawPixels(*device, BiasPixel, biased, magnified ? 20.0f : 8.0f, magnified, "pixel image_sample_b with a bias past its range, " + suffix + side); });
                     check([&] { DrawPixels(*device, BiasPixel, mixed, magnified ? -8.0f : 8.0f, magnified, "pixel image_sample_b, " + suffix + side); });
                 }
             }
