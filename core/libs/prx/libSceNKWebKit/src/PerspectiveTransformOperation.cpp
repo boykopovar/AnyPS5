@@ -61,6 +61,7 @@
 #include <cstddef>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -71,7 +72,7 @@ template<typename T>
 T ReadGuestValue(const T* pointer, const char* function) {
     T value{};
     if (!GuestCopyIn_nid_no_patch(&value, pointer, sizeof(T)))
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        throw std::invalid_argument(std::string(function) + ": unreadable guest value");
     return value;
 }
 
@@ -82,7 +83,7 @@ void RequireWritableGuestBytes(void* pointer, std::size_t size, const char* func
         const GuestArena::HostWrite guard(pointer, size);
         ok = guard.Open() && GuestWritable_nid_no_patch(pointer, size);
     }
-    if (!ok) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if (!ok) throw std::invalid_argument(std::string(function) + ": unwritable guest value");
 }
 
 template<typename T>
@@ -214,7 +215,7 @@ WebCore::PerspectiveTransformOperation** APS5_VABI _ZN7WebCore29PerspectiveTrans
     WebCore::PerspectiveTransformOperation* created = Allocate(length);
     FastMallocGuard createdGuard{created};
     if (!TryPublishGuestValue(result, created, previous, canRestore))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        throw std::invalid_argument(std::string(__func__) + ": unwritable guest value");
     createdGuard.ptr = nullptr;
     return result;
 }
@@ -231,7 +232,7 @@ void APS5_VABI _ZN7WebCore29PerspectiveTransformOperationC1ERKNS_6LengthE(WebCor
     WebCore::PerspectiveTransformOperation constructed{};
     ConstructHost(&constructed, length);
     if (!TryPublishGuestValue(self, constructed, previous, canRestore))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        throw std::invalid_argument(std::string(__func__) + ": unwritable guest value");
 }
 
 void APS5_VABI _ZN7WebCore29PerspectiveTransformOperationC2ERKNS_6LengthE(WebCore::PerspectiveTransformOperation* self,
@@ -265,7 +266,7 @@ WebCore::LegacyTransformOperation** APS5_VABI _ZNK7WebCore29PerspectiveTransform
     FastMallocGuard copyGuard{copy};
     WebCore::LegacyTransformOperation* value = &copy->m_base;
     if (!TryPublishGuestValue(result, value, previous, canRestore))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        throw std::invalid_argument(std::string(__func__) + ": unwritable guest value");
     copyGuard.ptr = nullptr;
     return result;
 }
@@ -295,7 +296,7 @@ WebCore::LegacyLength* APS5_VABI _ZNK7WebCore29PerspectiveTransformOperation11pe
     const bool canRestore = TrySnapshotGuestValue(result, previous);
     RequireWritableGuestValue(result, __func__);
     if (!TryPublishGuestValue(result, local.m_p, previous, canRestore))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        throw std::invalid_argument(std::string(__func__) + ": unwritable guest value");
     return result;
 }
 
@@ -310,7 +311,7 @@ bool APS5_VABI _ZNK7WebCore29PerspectiveTransformOperation5applyERNS_20Transform
     RequireWritableGuestValue(&transform, __func__);
     _ZN7WebCore20TransformationMatrix16applyPerspectiveEd(&localTransform, perspective);
     if (!TryPublishGuestValue(&transform, localTransform, previousTransform, true))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        throw std::invalid_argument(std::string(__func__) + ": unwritable guest value");
     return false;
 }
 
