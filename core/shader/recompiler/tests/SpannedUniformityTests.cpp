@@ -5,6 +5,7 @@
 #include <functional>
 #include <initializer_list>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,8 @@ enum Id : std::uint32_t {
     PrivatePointer,
     Parity,
     Selector,
+    UintFunctionType,
+    Outlined,
     First = 100u,
 };
 
@@ -98,10 +101,22 @@ public:
 
 bool failed = false;
 
-void expect(const char* name, const Module& module, bool rejected, std::span<const std::uint32_t> snapshots = {}, bool unreachableExits = true) {
-    const auto reason = ShaderRecompiler::SpannedBarrierInDivergentFlow(module.words, snapshots, unreachableExits);
+void expect(const char* name, const Module& module, bool rejected, std::span<const std::uint32_t> snapshots = {}, bool unreachableExits = true, std::span<const std::uint32_t> inlined = {}) {
+    const auto reason = ShaderRecompiler::SpannedBarrierInDivergentFlow(module.words, snapshots, unreachableExits, inlined);
     if (reason.has_value() == rejected) return;
     std::fprintf(stderr, "%s: expected %s, got %s\n", name, rejected ? "a rejection" : "no rejection", reason ? reason->c_str() : "none");
+    failed = true;
+}
+
+void expectMalformedInstruction(std::uint32_t count) {
+    Module module;
+    module.words.push_back((count << 16u) | spv::OpNop);
+    try {
+        static_cast<void>(ShaderRecompiler::SpannedBarrierInDivergentFlow(module.words, {}));
+    } catch (const std::runtime_error&) {
+        return;
+    }
+    std::fprintf(stderr, "expected the barrier pre-scan to reject an instruction with word count %u\n", count);
     failed = true;
 }
 
@@ -291,9 +306,79 @@ void laneSplit(Module& module, std::uint32_t merge) {
     module.emit(spv::OpLabel, {First + 3u});
 }
 
+enum class Region { Add, Switch };
+enum class After { GuardOnResult, GuardOnWorkgroupLoad, Barrier };
+
+void region(Module& module, Region kind, std::uint32_t value, std::uint32_t result, std::uint32_t blocks) {
+    if (kind == Region::Add) {
+        module.emit(spv::OpIAdd, {Uint, result, value, Three});
+        return;
+    }
+    module.emit(spv::OpSelectionMerge, {blocks + 2u, spv::SelectionControlMaskNone});
+    module.emit(spv::OpSwitch, {value, blocks, 0u, blocks + 1u});
+    module.emit(spv::OpLabel, {blocks});
+    module.emit(spv::OpUnreachable, {});
+    module.emit(spv::OpLabel, {blocks + 1u});
+    module.emit(spv::OpBranch, {blocks + 2u});
+    module.emit(spv::OpLabel, {blocks + 2u});
+    module.emit(spv::OpPhi, {Uint, result, Three, blocks + 1u});
+}
+
+Module outlining(bool outlined, bool perLane, Region kind, After after) {
+    Module module;
+    if (outlined) {
+        module.emit(spv::OpTypeFunction, {UintFunctionType, Uint, Uint});
+        module.emit(spv::OpFunction, {Uint, Outlined, spv::FunctionControlDontInlineMask, UintFunctionType});
+        module.emit(spv::OpFunctionParameter, {Uint, First + 50u});
+        module.emit(spv::OpLabel, {First + 51u});
+        region(module, kind, First + 50u, First + 55u, First + 52u);
+        module.emit(spv::OpReturnValue, {First + 55u});
+        module.emit(spv::OpFunctionEnd, {});
+    }
+    module.function(Main);
+    module.emit(spv::OpLabel, {First});
+    module.lane(First + 1u);
+    module.emit(spv::OpIAdd, {Uint, First + 30u, Two, Three});
+    if (after == After::GuardOnWorkgroupLoad) {
+        module.emit(spv::OpAccessChain, {WorkgroupPointer, First + 70u, Exchange, Two});
+        module.emit(spv::OpStore, {First + 70u, Three});
+        module.barrier();
+    }
+    const auto value = perLane ? First + 1u : First + 30u;
+    if (outlined) module.emit(spv::OpFunctionCall, {Uint, First + 40u, Outlined, value});
+    else region(module, kind, value, First + 40u, First + 41u);
+    if (after == After::Barrier) {
+        module.barrier();
+        module.end();
+        return module;
+    }
+    auto guard = First + 40u;
+    if (after == After::GuardOnWorkgroupLoad) {
+        module.emit(spv::OpLoad, {Uint, First + 71u, First + 70u});
+        guard = First + 71u;
+    }
+    module.emit(spv::OpULessThan, {Bool, First + 60u, guard, Three});
+    module.emit(spv::OpSelectionMerge, {First + 62u, spv::SelectionControlMaskNone});
+    module.emit(spv::OpBranchConditional, {First + 60u, First + 61u, First + 62u});
+    module.emit(spv::OpLabel, {First + 61u});
+    module.barrier();
+    module.emit(spv::OpBranch, {First + 62u});
+    module.emit(spv::OpLabel, {First + 62u});
+    module.end();
+    return module;
+}
+
+void expectOutlined(const std::string& name, bool perLane, Region kind, After after, bool rejected, bool unreachableExits = true) {
+    const std::uint32_t inlined[] = {Outlined};
+    expect((name + ", inline").c_str(), outlining(false, perLane, kind, after), rejected, {}, unreachableExits);
+    expect((name + ", outlined").c_str(), outlining(true, perLane, kind, after), rejected, {}, unreachableExits, inlined);
+}
+
 }
 
 int main() {
+    expectMalformedInstruction(0u);
+    expectMalformedInstruction(2u);
     expect("a barrier under a lane comparison", selection(true), true);
     expectReason("a barrier under a lane comparison names the built-in", selection(true), "the branch at the end of block %100 on %102 decides it, and %102 comes from a load of the LocalInvocationIndex built-in");
     expectReason("a barrier under a phi joining a per-lane selection names the phi", joined([](Module& module) {
@@ -435,5 +520,14 @@ int main() {
     expectStray("an OpUnreachable only reached as the default of a specialization-constant switch", guarded, false);
     expectStray("an OpUnreachable reached as the default of a constant switch", guardedUnreachable(spv::OpConstant, false), true);
     expectStray("an OpUnreachable also reached as a case of a specialization-constant switch", guardedUnreachable(spv::OpSpecConstant, true), true);
+    expectOutlined("a barrier under a uniform value computed by a region", false, Region::Add, After::GuardOnResult, false);
+    expectOutlined("a barrier under a per-lane value computed by a region", true, Region::Add, After::GuardOnResult, true);
+    expectOutlined("a barrier under a uniform switch region whose default is an OpUnreachable", false, Region::Switch, After::GuardOnResult, false);
+    expectOutlined("a barrier after a per-lane switch region whose default is an OpUnreachable, counted as an exit", true, Region::Switch, After::Barrier, true);
+    expectOutlined("a barrier after a per-lane switch region whose default is an OpUnreachable, not counted as an exit", true, Region::Switch, After::Barrier, false, false);
+    expectOutlined("a barrier under a workgroup word stored, fenced, and read after a region", false, Region::Add, After::GuardOnWorkgroupLoad, false);
+    expect("a barrier under a uniform value computed by a helper the check does not inline", outlining(true, false, Region::Add, After::GuardOnResult), true);
+    expect("a barrier after a per-lane switch helper the check does not inline", outlining(true, true, Region::Switch, After::Barrier), false);
+    expect("a barrier under a fenced workgroup word read after a helper the check does not inline", outlining(true, false, Region::Add, After::GuardOnWorkgroupLoad), true);
     return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

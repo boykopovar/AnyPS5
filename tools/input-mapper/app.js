@@ -11,9 +11,16 @@ let settings = [];
 let controllerRemaps = [];
 const configurationText = () => serialize(entries, settings, controllerRemaps);
 const settingValue = name => settings.find(setting => setting.name === name)?.value ?? '';
-const snapshot = () => JSON.stringify([
-    entries, settingDefinitions.map(({name}) => settingValue(name)), controllerRemaps
+const controllerRemapValue = button => controllerRemaps.find(remap => remap.button === button)?.destination ?? '';
+const mappingSnapshot = () => JSON.stringify([
+    actions.flatMap(action => entries.filter(entry => entry.action === action)),
+    settingDefinitions.map(({name}) => settingValue(name)),
+    sdlControllerButtons.map(controllerRemapValue)
 ]);
+const snapshot = () => ({
+    mapping: mappingSnapshot(),
+    titleId: byId('profile-title-id').value
+});
 let savedConfiguration = snapshot();
 let replacementRequest = 0;
 let captureTarget;
@@ -124,12 +131,13 @@ function element(tag, text, className) {
     return node;
 }
 
-function isDirty() {
-    return snapshot() !== savedConfiguration;
+function isDirty(includeTitleId = true) {
+    return mappingSnapshot() !== savedConfiguration.mapping ||
+        (includeTitleId && byId('profile-title-id').value !== savedConfiguration.titleId);
 }
 
-async function confirmReplacement() {
-    if (!isDirty()) return true;
+async function confirmReplacement(dirty) {
+    if (!dirty) return true;
     const confirmation = byId('replace-dialog');
     confirmation.returnValue = 'cancel';
     return new Promise(resolve => {
@@ -246,7 +254,11 @@ function renderBindingValue(entry, label) {
 function renderBinding(entry, position) {
     const row = element('div', undefined, 'binding');
     const label = t('bindingLabel', {action: entry.action, number: position + 1});
-    const type = selectControl(t('typeLabel', {binding: label}), typesForAction(entry.action), entry.type);
+    const types = typesForAction(entry.action);
+    const typeChoices = entry.mode === 'TURBO'
+        ? types.filter(type => type !== 'WHEEL').map(type => ({value: type, label: `TURBO ${type}`}))
+        : types;
+    const type = selectControl(t('typeLabel', {binding: label}), typeChoices, entry.type);
     const valueLabel = t('valueLabel', {binding: label});
     let value = renderBindingValue(entry, valueLabel);
     type.element.dir = 'ltr';
@@ -290,7 +302,7 @@ function renderControllerRemaps() {
             option.value = destination;
             select.append(option);
         }
-        select.value = controllerRemaps.find(remap => remap.button === button)?.destination || '';
+        select.value = controllerRemapValue(button);
         select.addEventListener('change', () => {
             const destination = select.value;
             const remap = controllerRemaps.find(item => item.button === button);
@@ -305,6 +317,10 @@ function renderControllerRemaps() {
 }
 
 function renderInputSettings() {
+    const numbers = new Intl.NumberFormat(locale, {useGrouping: false});
+    const decimalSeparator = numbers.formatToParts(1.5).find(part => part.type === 'decimal').value;
+    const localizedDigits = Array.from({length: 10}, (_, digit) => [numbers.format(digit), String(digit)])
+        .filter(([localized, ascii]) => localized !== ascii);
     settingControls.clear();
     byId('input-setting-values').replaceChildren(...settingDefinitions.map(({name, kind, minimum, minimumExclusive, maximum, builtin}) => {
         const choices = kind === 'stickTarget' ? mouseStickTargets : undefined;
@@ -338,7 +354,11 @@ function renderInputSettings() {
             control.value = value;
         }
         control.addEventListener(choices ? 'change' : 'input', () => {
-            const next = asciiTrim(control.value);
+            const text = asciiTrim(control.value);
+            let next = kind === undefined ? text.replaceAll(decimalSeparator, '.') : text;
+            if (!choices && kind !== 'padButtons') {
+                for (const [localized, ascii] of localizedDigits) next = next.replaceAll(localized, ascii);
+            }
             const current = settings.findIndex(setting => setting.name === name);
             if (current === -1) {
                 if (next) settings.push({name, value: next});
@@ -496,19 +516,26 @@ window.addEventListener('keydown', event => {
     setStatus('captured', {value: result.value, action: target.action});
 }, true);
 
+byId('skip-content').addEventListener('click', event => {
+    if (event.defaultPrevented || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    event.preventDefault();
+    const content = byId('content');
+    content.focus({preventScroll: true});
+    content.scrollIntoView();
+});
 byId('search').addEventListener('input', filterActions);
 byId('profile-title-id').addEventListener('input', updateOutput);
 byId('reset').addEventListener('click', async () => {
     const request = ++replacementRequest;
-    if (!await confirmReplacement() || request !== replacementRequest) return;
+    if (!await confirmReplacement(isDirty()) || request !== replacementRequest) return;
     entries = [];
     settings = [];
     controllerRemaps = [];
+    byId('profile-title-id').value = '';
     savedConfiguration = snapshot();
     importReport = undefined;
     saveRequest++;
     byId('import-report').hidden = true;
-    byId('profile-title-id').value = '';
     renderControllerRemaps();
     renderInputSettings();
     render();
@@ -530,26 +557,32 @@ byId('file').addEventListener('change', async event => {
         if (result.errors.length) {
             importReport = result;
             saveRequest++;
+            currentStatus = undefined;
+            byId('status').textContent = '';
             renderImportReport();
             report.focus();
             return;
         }
-        if (!await confirmReplacement() || request !== replacementRequest) return;
+        const titleId = inputTitleId(file.name);
+        const replacesTitleId = titleId !== undefined && titleId !== byId('profile-title-id').value;
+        if (!await confirmReplacement(isDirty(replacesTitleId)) || request !== replacementRequest) return;
         importReport = result;
         saveRequest++;
         renderImportReport();
-        const titleId = inputTitleId(file.name);
         if (titleId !== undefined) byId('profile-title-id').value = titleId;
         entries = result.entries;
         settings = result.settings;
         controllerRemaps = result.controllerRemaps;
-        savedConfiguration = snapshot();
+        savedConfiguration.mapping = mappingSnapshot();
+        if (titleId !== undefined) savedConfiguration.titleId = titleId;
         renderControllerRemaps();
         renderInputSettings();
         render();
         setStatus('imported', {name: file.name});
     } catch (error) {
         if (request !== replacementRequest) return;
+        importReport = undefined;
+        byId('import-report').hidden = true;
         saveRequest++;
         setStatus('importFailed', {message: error instanceof TypeError ? t('invalidUtf8') : diagnostic(locale, error.message)});
     }
@@ -577,10 +610,10 @@ byId('copy').addEventListener('click', async () => {
     const request = ++saveRequest;
     try {
         const content = configurationText();
-        const copiedConfiguration = snapshot();
+        const copiedMapping = mappingSnapshot();
         await navigator.clipboard.writeText(content);
         if (request !== saveRequest) return;
-        savedConfiguration = copiedConfiguration;
+        savedConfiguration.mapping = copiedMapping;
         setStatus('copied');
     } catch {
         if (request !== saveRequest) return;
@@ -600,6 +633,7 @@ byId('focus-search').addEventListener('click', () => {
 });
 for (const link of document.querySelectorAll('[data-view]')) {
     link.addEventListener('click', event => {
+        if (event.defaultPrevented || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
         event.preventDefault();
         showView(link.dataset.view);
     });

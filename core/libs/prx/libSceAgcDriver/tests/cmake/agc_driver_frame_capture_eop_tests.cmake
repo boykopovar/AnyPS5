@@ -41,7 +41,15 @@ if(BUILD_TESTING)
             set_tests_properties(agc_driver_frame_capture_waiting_log agc_driver_frame_capture_waiting_log_scheduled PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
-        foreach(mode IN ITEMS before_first before_trigger before_flip before_prior before_default)
+        add_test(NAME agc_driver_frame_capture_stall COMMAND agc_driver_frame_capture_eop_tests stall)
+        set_tests_properties(agc_driver_frame_capture_stall PROPERTIES
+                ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame-capture-stall;APS5_FRAME_CAPTURE_TRIGGER=${CMAKE_CURRENT_BINARY_DIR}/frame-capture-stall-trigger;APS5_FRAME_CAPTURE_FRAMES=1;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=0;APS5_FRAME_CAPTURE_STALL_MS=250"
+                TIMEOUT 120)
+        if(WIN32)
+            set_tests_properties(agc_driver_frame_capture_stall PROPERTIES ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+        foreach(mode IN ITEMS before_first before_trigger before_flip before_prior before_default before_failure)
             set(captureEnv "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame-capture-${mode};APS5_FRAME_CAPTURE_FRAMES=1;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=0")
             if(NOT mode STREQUAL "before_default")
                 list(APPEND captureEnv "APS5_FRAME_CAPTURE_BEFORE_FIRST_SUBMIT=1")

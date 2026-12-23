@@ -226,12 +226,17 @@ int main() {
     Require(sceMoveWriteCalibrationInfo(first, buffer.bytes) == kNoControllerConnected && buffer.Untouched());
     Require(sceMoveIsReproductionModel(first + 1) == kInvalidPort);
     Require(sceMoveIsReproductionModel(0) == kInvalidPort);
+    Require(sceMoveIsReproductionModel(first) == 0);
+    Require(sceMoveIsReproductionModel(second) == 0);
 
     Require(sceMoveClose(first) == kOk);
     RequireUnknownHandle(first);
+    Require(sceMoveIsReproductionModel(first) == kInvalidPort);
     const std::int32_t reopened = sceMoveOpen(kUserId, 0, 0);
     Require(reopened == kFirstHandle + 2 * kHandleStep);
+    Require(sceMoveIsReproductionModel(reopened) == 0);
     Require(sceMoveClose(reopened) == kOk);
+    Require(sceMoveIsReproductionModel(reopened) == kInvalidPort);
     Require(sceMoveSetVibration(second, 0) == kNoControllerConnected);
     Require(sceMoveTerm() == kOk);
 

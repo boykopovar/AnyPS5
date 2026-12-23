@@ -4,6 +4,7 @@
 #include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -1246,6 +1247,253 @@ void TestGuestOutput() {
     PKCS8_PRIV_KEY_INFO_free_nid_postfix(p8);
 }
 
+std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return static_cast<std::size_t>(info.dwPageSize);
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return static_cast<std::size_t>(size > 0 ? size : 4096);
+#endif
+}
+
+struct GuardedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 0;
+    std::size_t totalBytes = 0;
+
+    explicit GuardedPages(std::size_t count) : pageSize(HostPageSize()), totalBytes(pageSize * count) {
+#ifdef _WIN32
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, totalBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+#else
+        void* mapped = mmap(nullptr, totalBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        Require(VirtualFree(base, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(base, totalBytes) == 0);
+#endif
+    }
+
+    unsigned char* Page(std::size_t index) const { return base + index * pageSize; }
+
+    static void ProtectRange(void* address, std::size_t bytes, bool readable, bool writable) {
+#ifdef _WIN32
+        DWORD mode = PAGE_NOACCESS;
+        if (readable && writable) mode = PAGE_READWRITE;
+        else if (readable) mode = PAGE_READONLY;
+        DWORD previous = 0;
+        Require(VirtualProtect(address, bytes, mode, &previous) != 0);
+#else
+        int mode = PROT_NONE;
+        if (readable) mode |= PROT_READ;
+        if (writable) mode |= PROT_WRITE;
+        Require(mprotect(address, bytes, mode) == 0);
+#endif
+    }
+
+    void ProtectNoAccess(std::size_t index) const { ProtectRange(Page(index), pageSize, false, false); }
+    void ProtectReadOnly(std::size_t index) const { ProtectRange(Page(index), pageSize, true, false); }
+    void ProtectReadWrite(std::size_t index) const { ProtectRange(Page(index), pageSize, true, true); }
+};
+
+struct AccessHookState {
+    std::uintptr_t targetStart = 0;
+    std::uintptr_t targetEnd = 0;
+    void* page = nullptr;
+    std::size_t pageSize = 0;
+    unsigned hits = 0;
+};
+
+AccessHookState* activeReadHook = nullptr;
+AccessHookState* activeWriteHook = nullptr;
+
+void TestReadHook(std::uintptr_t address, std::size_t bytes) {
+    if (!activeReadHook || bytes == 0) return;
+    if (address < activeReadHook->targetEnd && address + bytes > activeReadHook->targetStart) {
+        ++activeReadHook->hits;
+        GuardedPages::ProtectRange(activeReadHook->page, activeReadHook->pageSize, true, true);
+    }
+}
+
+void TestWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (!activeWriteHook || bytes == 0) return;
+    if (address < activeWriteHook->targetEnd && address + bytes > activeWriteHook->targetStart) {
+        ++activeWriteHook->hits;
+        GuardedPages::ProtectRange(activeWriteHook->page, activeWriteHook->pageSize, true, true);
+    }
+}
+
+void TestGuestPointerHardening() {
+    GuardedPages pages(5);
+    const std::size_t pageSize = pages.pageSize;
+    pages.ProtectNoAccess(1);
+
+    const auto rejectsKeepingErrno = [](auto call) {
+        errno = 71;
+        bool caught = false;
+        try { call(); } catch (const std::invalid_argument&) { caught = true; }
+        return caught && errno == 71;
+    };
+
+    auto** guardInput = reinterpret_cast<const unsigned char**>(pages.Page(1));
+    Require(rejectsKeepingErrno([&] { d2i_PUBKEY_nid_postfix(nullptr, guardInput, 16); }));
+    Require(rejectsKeepingErrno([&] { d2i_RSA_PUBKEY_nid_disambig1_nid_postfix(nullptr, guardInput, 16); }));
+    Require(rejectsKeepingErrno([&] { d2i_PKCS8_PRIV_KEY_INFO_nid_postfix(nullptr, guardInput, 16); }));
+
+    const unsigned char* guardBytes = pages.Page(1);
+    Require(rejectsKeepingErrno([&] { d2i_PUBKEY_nid_postfix(nullptr, &guardBytes, 16); }));
+    Require(guardBytes == pages.Page(1));
+    Require(rejectsKeepingErrno([&] { d2i_RSA_PUBKEY_nid_disambig1_nid_postfix(nullptr, &guardBytes, 16); }));
+    Require(guardBytes == pages.Page(1));
+    Require(rejectsKeepingErrno([&] { d2i_PKCS8_PRIV_KEY_INFO_nid_postfix(nullptr, &guardBytes, 16); }));
+    Require(guardBytes == pages.Page(1));
+
+    const std::size_t prefixLen = 16;
+    std::memcpy(pages.Page(1) - prefixLen, RsaSpkiDer.data(), prefixLen);
+    const unsigned char* straddlingSpki = pages.Page(1) - prefixLen;
+    Require(rejectsKeepingErrno([&] {
+        d2i_PUBKEY_nid_postfix(nullptr, &straddlingSpki, static_cast<std::int64_t>(RsaSpkiDer.size()));
+    }));
+    Require(straddlingSpki == pages.Page(1) - prefixLen);
+
+    std::memcpy(pages.Page(1) - prefixLen, RsaPkcs8Der.data(), prefixLen);
+    const unsigned char* straddlingPkcs8 = pages.Page(1) - prefixLen;
+    Require(rejectsKeepingErrno([&] {
+        d2i_PKCS8_PRIV_KEY_INFO_nid_postfix(nullptr, &straddlingPkcs8, static_cast<std::int64_t>(RsaPkcs8Der.size()));
+    }));
+    Require(straddlingPkcs8 == pages.Page(1) - prefixLen);
+
+    const unsigned char* validSpkiCursor = RsaSpkiDer.data();
+    LibreSsl3EvpPkey* existingKey = d2i_PUBKEY_nid_postfix(
+        nullptr, &validSpkiCursor, static_cast<std::int64_t>(RsaSpkiDer.size()));
+    Require(existingKey != nullptr);
+
+    auto** roInput = reinterpret_cast<const unsigned char**>(pages.Page(2));
+    *roInput = RsaSpkiDer.data();
+    auto** roOutput = reinterpret_cast<LibreSsl3EvpPkey**>(pages.Page(2) + sizeof(void*));
+    *roOutput = existingKey;
+    pages.ProtectReadOnly(2);
+
+    LibreSsl3EvpPkey* writableOutput = existingKey;
+    Require(rejectsKeepingErrno([&] {
+        d2i_PUBKEY_nid_postfix(&writableOutput, roInput, static_cast<std::int64_t>(RsaSpkiDer.size()));
+    }));
+    Require(writableOutput == existingKey && *roInput == RsaSpkiDer.data());
+
+    const unsigned char* writableInput = RsaSpkiDer.data();
+    Require(rejectsKeepingErrno([&] {
+        d2i_PUBKEY_nid_postfix(roOutput, &writableInput, static_cast<std::int64_t>(RsaSpkiDer.size()));
+    }));
+    Require(writableInput == RsaSpkiDer.data() && *roOutput == existingKey);
+
+    auto** guardKeyOut = reinterpret_cast<LibreSsl3EvpPkey**>(pages.Page(1));
+    Require(rejectsKeepingErrno([&] {
+        d2i_PUBKEY_nid_postfix(guardKeyOut, &writableInput, static_cast<std::int64_t>(RsaSpkiDer.size()));
+    }));
+    Require(writableInput == RsaSpkiDer.data());
+
+    auto** guardRsaOut = reinterpret_cast<LibreSsl3Rsa**>(pages.Page(1));
+    Require(rejectsKeepingErrno([&] {
+        d2i_RSA_PUBKEY_nid_disambig1_nid_postfix(guardRsaOut, &writableInput, static_cast<std::int64_t>(RsaSpkiDer.size()));
+    }));
+    Require(writableInput == RsaSpkiDer.data());
+
+    const unsigned char* writablePkcs8Input = RsaPkcs8Der.data();
+    auto** guardPkcs8Out = reinterpret_cast<LibreSsl3Pkcs8PrivKeyInfo**>(pages.Page(1));
+    Require(rejectsKeepingErrno([&] {
+        d2i_PKCS8_PRIV_KEY_INFO_nid_postfix(guardPkcs8Out, &writablePkcs8Input, static_cast<std::int64_t>(RsaPkcs8Der.size()));
+    }));
+    Require(writablePkcs8Input == RsaPkcs8Der.data());
+
+    auto* guardBio = reinterpret_cast<LibreSsl::Bio*>(pages.Page(1));
+    Require(rejectsKeepingErrno([&] { d2i_PKCS8_PRIV_KEY_INFO_bio_nid_postfix(guardBio, nullptr); }));
+    Require(rejectsKeepingErrno([&] { d2i_PrivateKey_bio_nid_postfix(guardBio, nullptr); }));
+
+    auto* guardPkcs8 = reinterpret_cast<const LibreSsl3Pkcs8PrivKeyInfo*>(pages.Page(1));
+    Require(rejectsKeepingErrno([&] { EVP_PKCS82PKEY_nid_postfix(guardPkcs8); }));
+    Require(rejectsKeepingErrno([&] { i2d_PKCS8_PRIV_KEY_INFO_nid_postfix(guardPkcs8, nullptr); }));
+    Require(rejectsKeepingErrno([&] { PKCS8_PRIV_KEY_INFO_free_nid_postfix(const_cast<LibreSsl3Pkcs8PrivKeyInfo*>(guardPkcs8)); }));
+
+    LibreSsl3Pkcs8PrivKeyInfo badAlgorInfo{};
+    badAlgorInfo.algorithm = reinterpret_cast<LibreSsl3X509Algor*>(pages.Page(1));
+    badAlgorInfo.privateKey = reinterpret_cast<Asn1String*>(pages.Page(1));
+    Require(rejectsKeepingErrno([&] { EVP_PKCS82PKEY_nid_postfix(&badAlgorInfo); }));
+    badAlgorInfo.version = reinterpret_cast<Asn1String*>(pages.Page(1));
+    Require(rejectsKeepingErrno([&] { i2d_PKCS8_PRIV_KEY_INFO_nid_postfix(&badAlgorInfo, nullptr); }));
+
+    auto* guardPkey = reinterpret_cast<const LibreSsl3EvpPkey*>(pages.Page(1));
+    Require(rejectsKeepingErrno([&] { EVP_PKEY2PKCS8_nid_postfix(guardPkey); }));
+
+    pages.ProtectReadWrite(2);
+
+    unsigned char* const exactBeforeGuard = pages.Page(1) - RsaSpkiDer.size();
+    std::memcpy(exactBeforeGuard, RsaSpkiDer.data(), RsaSpkiDer.size());
+    const unsigned char* overLengthCursor = exactBeforeGuard;
+    LibreSsl3EvpPkey* overLengthKey = d2i_PUBKEY_nid_postfix(
+        nullptr, &overLengthCursor, static_cast<std::int64_t>(RsaSpkiDer.size() + pageSize));
+    Require(overLengthKey != nullptr && overLengthCursor == exactBeforeGuard + RsaSpkiDer.size());
+    EVP_PKEY_free_nid_disambig1_nid_postfix(overLengthKey);
+
+    unsigned char* const pkcs8BeforeGuard = pages.Page(1) - RsaPkcs8Der.size();
+    std::memcpy(pkcs8BeforeGuard, RsaPkcs8Der.data(), RsaPkcs8Der.size());
+    const unsigned char* overLengthPkcs8Cursor = pkcs8BeforeGuard;
+    LibreSsl3Pkcs8PrivKeyInfo* overLengthPkcs8 = d2i_PKCS8_PRIV_KEY_INFO_nid_postfix(
+        nullptr, &overLengthPkcs8Cursor, static_cast<std::int64_t>(RsaPkcs8Der.size() + pageSize));
+    Require(overLengthPkcs8 != nullptr && overLengthPkcs8Cursor == pkcs8BeforeGuard + RsaPkcs8Der.size());
+    PKCS8_PRIV_KEY_INFO_free_nid_postfix(overLengthPkcs8);
+
+    std::memcpy(pages.Page(3), RsaSpkiDer.data(), RsaSpkiDer.size());
+    pages.ProtectNoAccess(3);
+    AccessHookState readState{
+        reinterpret_cast<std::uintptr_t>(pages.Page(3)),
+        reinterpret_cast<std::uintptr_t>(pages.Page(3)) + RsaSpkiDer.size(),
+        pages.Page(3),
+        pageSize,
+        0,
+    };
+    activeReadHook = &readState;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&TestReadHook);
+    const unsigned char* trappedCursor = pages.Page(3);
+    LibreSsl3EvpPkey* trappedKey = d2i_PUBKEY_nid_postfix(
+        nullptr, &trappedCursor, static_cast<std::int64_t>(RsaSpkiDer.size()));
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    activeReadHook = nullptr;
+    Require(readState.hits >= 1);
+    Require(trappedKey != nullptr && trappedCursor == pages.Page(3) + RsaSpkiDer.size());
+    EVP_PKEY_free_nid_disambig1_nid_postfix(trappedKey);
+
+    auto** watchedInput = reinterpret_cast<const unsigned char**>(pages.Page(4));
+    auto** watchedOutput = reinterpret_cast<LibreSsl3EvpPkey**>(pages.Page(4) + sizeof(void*));
+    *watchedInput = RsaSpkiDer.data();
+    *watchedOutput = existingKey;
+    pages.ProtectReadOnly(4);
+    AccessHookState writeState{
+        reinterpret_cast<std::uintptr_t>(pages.Page(4)),
+        reinterpret_cast<std::uintptr_t>(pages.Page(4)) + 2 * sizeof(void*),
+        pages.Page(4),
+        pageSize,
+        0,
+    };
+    activeWriteHook = &writeState;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&TestWriteHook);
+    LibreSsl3EvpPkey* replacedKey = d2i_PUBKEY_nid_postfix(
+        watchedOutput, watchedInput, static_cast<std::int64_t>(RsaSpkiDer.size()));
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    activeWriteHook = nullptr;
+    Require(writeState.hits >= 1);
+    Require(replacedKey != nullptr && *watchedOutput == replacedKey && *watchedInput == RsaSpkiDer.data() + RsaSpkiDer.size());
+    EVP_PKEY_free_nid_disambig1_nid_postfix(replacedKey);
+}
+
 void* APS5_VABI HeapAllocate(std::size_t size) {
     ++heapAllocations;
     return std::malloc(size == 0 ? 1 : size);
@@ -1293,5 +1541,6 @@ int main() {
     TestBioMalformedAndMultiChunkObjects();
     TestNonMinimalLengths();
     TestGuestOutput();
+    TestGuestPointerHardening();
     return 0;
 }
