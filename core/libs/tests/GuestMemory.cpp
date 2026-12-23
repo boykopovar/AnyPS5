@@ -1630,6 +1630,9 @@ static void CheckMapDirectMemory2Type() {
     void* refused = nullptr;
     Require(sceKernelMapDirectMemory2(&refused, page, -2, 3, 0, phys, 0) == SCE_KERNEL_ERROR_EINVAL && refused == nullptr);
     Require(sceKernelMapDirectMemory2(&refused, page, 5, 3, 0, phys + 1, 0) == SCE_KERNEL_ERROR_EINVAL && refused == nullptr);
+    refused = kept;
+    constexpr int fixedNoOverwrite = 0x90;
+    Require(sceKernelMapDirectMemory2(&refused, page, 5, 3, fixedNoOverwrite, phys, 0) == SCE_KERNEL_ERROR_ENOMEM);
     expectBlock(0, 0, 0, 1);
 
     auto* whole = map(0, 3, 5);

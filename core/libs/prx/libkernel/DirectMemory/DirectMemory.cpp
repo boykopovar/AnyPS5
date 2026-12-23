@@ -1688,8 +1688,9 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
     RequireFixedTarget(*addr, len, flags, alignment, prot);
     const DirectMapHold hold(static_cast<std::uint64_t>(physStart), static_cast<std::uint64_t>(physStart) + len);
     if (!hold) return SCE_KERNEL_ERROR_ENOMEM;
+    auto spares = memoryType == KeepMemoryType ? DirectMemoryBlocks{} : DirectMemoryRetypeSpares();
     const int result = MapHeldDirect(addr, len, prot, flags, physStart, alignment);
-    if (result == 0 && memoryType != KeepMemoryType) DirectMemoryRetype(physStart, len, memoryType);
+    if (result == 0 && memoryType != KeepMemoryType) DirectMemoryRetypeWithSpares(physStart, len, memoryType, spares);
     return result;
 }
 
