@@ -164,56 +164,83 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(marker.read_text(encoding='utf-8').splitlines()), len(rejected))
 
-    def test_runtime_source_graph_off_and_on(self):
-        for enabled in (False, True):
-            with self.subTest(spirv_tools=enabled):
-                fixture = self.fixture(enabled)
-                generated = fixture.generated / 'ShaderCacheVersion.cpp'
-                selected = {Path(line) for line in (fixture.build / 'runtime-sources-Release.txt').read_text(encoding='utf-8').splitlines()}
-                self.assertEqual(set(fixture.compiled), selected)
-                self.assertNotIn(generated, fixture.sources())
-                self.assertEqual({path for path in fixture.sources() if path.suffix in ('.cpp', '.cc', '.cxx')}, selected - {generated})
-                self.assertIn(fixture.recompiler / 'tests/DummyShaders.cpp', fixture.sources())
-                self.assertEqual(fixture.recompiler / 'SpirvBackend/src/SpirvOptimizer.cpp' in fixture.sources(), enabled)
-                fixture.version()
 
-    def test_uncompiled_test_sources_do_not_change_version(self):
-        fixture = self.fixture()
+    def assertRuntimeSourceGraph(self, fixture, enabled):
+        generated = fixture.generated / 'ShaderCacheVersion.cpp'
+        selected = {Path(line) for line in (fixture.build / 'runtime-sources-Release.txt').read_text(encoding='utf-8').splitlines()}
+        self.assertEqual(set(fixture.compiled), selected)
+        self.assertNotIn(generated, fixture.sources())
+        self.assertEqual({path for path in fixture.sources() if path.suffix in ('.cpp', '.cc', '.cxx')}, selected - {generated})
+        self.assertIn(fixture.recompiler / 'tests/DummyShaders.cpp', fixture.sources())
+        self.assertEqual(fixture.recompiler / 'SpirvBackend/src/SpirvOptimizer.cpp' in fixture.sources(), enabled)
+
+    def assertEditsChangeVersion(self, fixture, edits):
         previous = fixture.version()
-        for name in ('CacheFileReadTests.cpp', 'RequestSerializerTests.cpp'):
-            path = fixture.recompiler / 'tests' / name
+        for name, final in edits:
+            with self.subTest(edit=name):
+                path = fixture.recompiler / name
+                before = path.read_bytes()
+                path.write_bytes(before + b'\n')
+                try:
+                    changed = fixture.version()
+                    self.assertEqual((changed[0] != previous[0], changed[1] != previous[1]), (final, not final), name)
+                finally:
+                    path.write_bytes(before)
+        self.assertEqual(fixture.version(), previous)
+        return previous
+
+    def assertRejected(self, fixture, path, text, message):
+        before = path.read_bytes()
+        path.write_text(text, encoding='utf-8')
+        try:
+            self.assertIn(message, fixture.version(False))
+        finally:
+            path.write_bytes(before)
+
+    def test_version_inputs_without_spirv_tools(self):
+        fixture = self.fixture()
+        self.assertRuntimeSourceGraph(fixture, False)
+        previous = self.assertEditsChangeVersion(fixture, (
+            ('Recompiler.cpp', False), ('tests/DummyShaders.cpp', False), ('tests/DummyShaders.hpp', False),
+            ('BdaAbi.hpp', False), ('CMakeLists.txt', False), ('ShaderCacheVersion.cmake', True)))
+        unhashed = [fixture.recompiler / name for name in ('tests/CacheFileReadTests.cpp', 'tests/RequestSerializerTests.cpp', 'SpirvBackend/src/SpirvOptimizer.cpp')]
+        for path in unhashed[:2]:
             self.assertNotIn(path, fixture.sources())
-            path.write_bytes(path.read_bytes() + b'\n')
-            self.assertEqual(fixture.version(), previous, name)
+        originals = [path.read_bytes() for path in unhashed]
+        for path, before in zip(unhashed, originals):
+            path.write_bytes(before + b'\n')
+        self.assertEqual(fixture.version(), previous)
+        for path, before in zip(unhashed, originals):
+            path.write_bytes(before)
+        source = fixture.recompiler / 'Recompiler.cpp'
+        text = source.read_text(encoding='utf-8')
+        with self.subTest(rejected='uncompiled internal include'):
+            self.assertRejected(fixture, source, '#include "tests/CacheFileReadTests.cpp"\n' + text, 'does not hash')
+        with self.subTest(rejected='unhashed external include'):
+            (fixture.root / 'external.hpp').write_text('int external_fixture;\n', encoding='utf-8')
+            self.assertRejected(fixture, source, '#include "../../../external.hpp"\n' + text, 'does not hash')
+        with self.subTest(rejected='unreviewed driver call'):
+            self.assertRejected(fixture, fixture.guard, 'ShaderRecompiler::UnreviewedFixtureCall();\n', 'has not been reviewed')
         (fixture.recompiler / 'tests/NewFixture.cpp').write_text('int new_fixture;\n', encoding='utf-8')
         fixture.configure()
         self.assertEqual(fixture.version(), previous)
+        fixture.configure('-DSHADER_CACHE_FIXTURE=1')
+        changed = fixture.version()
+        self.assertNotEqual(changed[0], previous[0])
+        self.assertNotEqual(changed[1], previous[1])
 
-    def assertEditChangesVersion(self, names, final=False, spirv_tools=False):
-        fixture = self.fixture(spirv_tools)
-        previous = fixture.version()
-        for name in (names,) if isinstance(names, str) else names:
-            path = fixture.recompiler / name
-            before = path.read_bytes()
-            path.write_bytes(before + b'\n')
-            changed = fixture.version()
-            self.assertEqual((changed[0] != previous[0], changed[1] != previous[1]), (final, not final), name)
-            path.write_bytes(before)
-        self.assertEqual(fixture.version(), previous)
-
-    def test_final_step_sources_change_only_the_final_version(self):
-        self.assertEditChangesVersion(('SpirvBackend/src/SpirvOptimizer.cpp', 'SpirvBackend/include/SpirvBackend/SpirvOptimizer.hpp', 'SpirvOptimizer.cmake', 'PatchSpirvTools.cmake'), final=True, spirv_tools=True)
-
-    def test_front_end_sources_change_only_the_front_version(self):
-        self.assertEditChangesVersion(('ShaderDiskCache.cpp', 'CacheKey.hpp', 'SpirvBackend/src/SpirvEmitter.cpp', 'Translation/src/InstructionTranslator.cpp'), spirv_tools=True)
-
-    def test_every_hashed_file_is_in_exactly_one_version(self):
+    def test_version_inputs_with_spirv_tools(self):
         fixture = self.fixture(True)
+        self.assertRuntimeSourceGraph(fixture, True)
+        previous = self.assertEditsChangeVersion(fixture, (
+            ('SpirvBackend/src/SpirvOptimizer.cpp', True), ('SpirvBackend/include/SpirvBackend/SpirvOptimizer.hpp', True),
+            ('SpirvOptimizer.cmake', True), ('PatchSpirvTools.cmake', True),
+            ('ShaderDiskCache.cpp', False), ('CacheKey.hpp', False), ('SpirvBackend/src/SpirvEmitter.cpp', False),
+            ('Translation/src/InstructionTranslator.cpp', False)))
         final = fixture.sources('final')
         sources = fixture.sources()
         self.assertTrue(final)
         self.assertLessEqual(final, sources)
-        previous = fixture.version()
         for path in final:
             path.write_bytes(path.read_bytes() + b'\n')
         changed = fixture.version()
@@ -269,56 +296,6 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
         fixture.listing.write_text(listing + f'sources {nested.as_posix()}\nfinal {nested.as_posix()}\n', encoding='utf-8')
         fixture.version()
 
-    def test_runtime_source_changes_version(self):
-        self.assertEditChangesVersion('Recompiler.cpp')
-
-    def test_compiled_test_source_changes_version(self):
-        self.assertEditChangesVersion('tests/DummyShaders.cpp')
-
-    def test_compiled_test_header_changes_version(self):
-        self.assertEditChangesVersion('tests/DummyShaders.hpp')
-
-    def test_runtime_header_changes_version(self):
-        self.assertEditChangesVersion('BdaAbi.hpp')
-
-    def test_cmake_list_changes_version(self):
-        self.assertEditChangesVersion('CMakeLists.txt')
-
-    def test_version_script_changes_version(self):
-        self.assertEditChangesVersion('ShaderCacheVersion.cmake', final=True)
-
-    def test_flags_change_version(self):
-        fixture = self.fixture()
-        previous = fixture.version()
-        fixture.configure('-DSHADER_CACHE_FIXTURE=1')
-        changed = fixture.version()
-        self.assertNotEqual(changed[0], previous[0])
-        self.assertNotEqual(changed[1], previous[1])
-
-    def test_optimizer_content_only_changes_enabled_version(self):
-        for enabled in (False, True):
-            with self.subTest(spirv_tools=enabled):
-                fixture = self.fixture(enabled)
-                previous = fixture.version()
-                optimizer = fixture.recompiler / 'SpirvBackend/src/SpirvOptimizer.cpp'
-                optimizer.write_bytes(optimizer.read_bytes() + b'\n')
-                changed = fixture.version()
-                self.assertEqual(changed[0] == previous[0], not enabled)
-                self.assertEqual(changed[1], previous[1])
-
-    def test_uncompiled_internal_include_is_rejected(self):
-        fixture = self.fixture()
-        source = fixture.recompiler / 'Recompiler.cpp'
-        source.write_text('#include "tests/CacheFileReadTests.cpp"\n' + source.read_text(encoding='utf-8'), encoding='utf-8')
-        self.assertIn('does not hash', fixture.version(False))
-
-    def test_unhashed_external_include_is_rejected(self):
-        fixture = self.fixture()
-        (fixture.root / 'external.hpp').write_text('int external_fixture;\n', encoding='utf-8')
-        source = fixture.recompiler / 'Recompiler.cpp'
-        source.write_text('#include "../../../external.hpp"\n' + source.read_text(encoding='utf-8'), encoding='utf-8')
-        self.assertIn('does not hash', fixture.version(False))
-
     def test_system_package_include_is_accepted(self):
         fixture = self.fixture(True)
         packages = tempfile.TemporaryDirectory(prefix='shader_cache_packages_')
@@ -334,11 +311,6 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
         source = fixture.recompiler / 'Recompiler.cpp'
         source.write_text('#include "../../../external.hpp"\n' + source.read_text(encoding='utf-8'), encoding='utf-8')
         self.assertIn('does not hash', fixture.version(False))
-
-    def test_unreviewed_driver_call_is_rejected(self):
-        fixture = self.fixture()
-        fixture.guard.write_text('ShaderRecompiler::UnreviewedFixtureCall();\n', encoding='utf-8')
-        self.assertIn('has not been reviewed', fixture.version(False))
 
     def test_multi_config_builds_separate_versions(self):
         fixture = self.fixture()
