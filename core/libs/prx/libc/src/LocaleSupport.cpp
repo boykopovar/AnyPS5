@@ -2284,9 +2284,9 @@ void APS5_VABI SetSceV2Precision_nid_no_patch(GuestLocale::SceV2IosBase* stream,
 }
 
 void APS5_VABI SetSceV2Width_nid_no_patch(GuestLocale::SceV2IosBase* stream, std::uint64_t width) {
-    if (stream == nullptr) throw std::invalid_argument("setw: null stream");
+    if (stream == nullptr) GuestFault_nid_no_patch(__func__);
     auto* field = reinterpret_cast<unsigned char*>(stream) + offsetof(GuestLocale::SceV2IosBase, width);
-    if (!GuestCopyOut_nid_no_patch(field, &width, sizeof(width))) throw std::invalid_argument("setw: unwritable stream width");
+    if (!GuestCopyOut_nid_no_patch(field, &width, sizeof(width))) GuestFault_nid_no_patch(__func__);
 }
 
 }
@@ -4853,10 +4853,12 @@ void APS5_VABI NumpunctDelete_nid_no_patch(GuestLocale::NumpunctFacet* self) {
 APS5_EXPORT("Lf6h5krl2fA", NumpunctDelete_nid_no_patch);
 
 void APS5_VABI _ZNSt8numpunctIcE5_InitERKSt8_Locinfob_nid_postfix(GuestLocale::NumpunctFacet* self, const GuestLocale::LocinfoStorage* locinfo, bool isDefault) {
+    if (self == nullptr) GuestFault_nid_no_patch(__func__);
     NumpunctInit_nid_no_patch(self, locinfo, isDefault);
 }
 
 void APS5_VABI _ZNSt8numpunctIcE5_TidyEv_nid_postfix(GuestLocale::NumpunctFacet* self) {
+    if (self == nullptr) GuestFault_nid_no_patch(__func__);
     NumpunctTidy_nid_no_patch(self);
 }
 

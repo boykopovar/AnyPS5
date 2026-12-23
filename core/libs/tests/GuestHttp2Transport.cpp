@@ -1151,14 +1151,14 @@ int APS5_VABI NullSslArgument(int context, unsigned int, void* const* certificat
 void SslCallbacks(int trusted) {
     const int untrusted = sceSslInit_nid_postfix(8 * 1024 * 1024);
     Require(untrusted > 0, "SSL untrusted test context");
-    for (int mode = 0; mode < 12; ++mode) {
+    for (int mode = 0; mode < 13; ++mode) {
         const bool noTrust = mode == 1 || mode == 5 || mode == 10;
         const int context = noTrust ? untrusted : trusted;
         Server server(Mode::Normal);
         Client client(context);
         SslObservation observed, changed;
         observed.context = changed.context = context;
-        observed.decision = mode == 2 ? -1 : mode == 3 ? 7 : 0;
+        observed.decision = mode == 2 ? -1 : mode == 3 ? 7 : mode == 12 ? -2 : 0;
         observed.abort = mode == 6;
         observed.remove = mode == 7;
         observed.fail = mode == 8;
@@ -1170,7 +1170,7 @@ void SslCallbacks(int trusted) {
         observed.request = changed.request = client.request;
         if (mode == 11) Require(sceHttp2SetSslCallback(client.request, SslCallback, &observed) == 0, "request SSL callback override");
         else Require(sceHttp2SetSslCallback(client.tmpl, SslCallback, &changed) == 0, "template mutation after request creation");
-        const bool failure = mode == 2 || mode == 3 || mode == 6 || mode == 7 || mode == 8;
+        const bool failure = mode == 2 || mode == 6 || mode == 7 || mode == 8 || mode == 12;
         if (mode == 5) Require(sceHttp2SendRequest(client.request, nullptr, 0) == static_cast<int>(0x8095f00c), "unverified chain without a callback returns the handshake code");
         else if (mode == 6) Require(sceHttp2SendRequest(client.request, nullptr, 0) == static_cast<int>(0x817b1080), "SSL callback cancellation aborts the request");
         else if (failure) Require(Throws([&] { sceHttp2SendRequest(client.request, nullptr, 0); }), "SSL callback refusal fails request");
@@ -2902,6 +2902,7 @@ int DelayedConnect(int, const void*, std::uint32_t) {
 
 std::string resetWriteHeaders;
 std::size_t resetWriteLimit = 16384;
+int resetWriteErrno = 54;
 unsigned resetWriteCalls = 0;
 unsigned resetWriteFailures = 0;
 
@@ -2913,8 +2914,8 @@ std::int64_t ResetWrite(int socket, const void* data, std::size_t size, int flag
         return count;
     }
     ++resetWriteFailures;
-    *sceNetErrnoLoc() = 54;
-    return static_cast<int>(0x80410136);
+    *sceNetErrnoLoc() = resetWriteErrno;
+    return static_cast<int>(0x80410100u | static_cast<unsigned>(resetWriteErrno));
 }
 
 unsigned pendingConnectCalls = 0;
@@ -2953,13 +2954,14 @@ void InjectedConnectTimeout(int ssl, bool overall, bool pending) {
     AfterFailedSend(client, expected);
 }
 
-void InjectedWriteReset(int ssl, std::size_t maximumWrite) {
+void InjectedWriteReset(int ssl, std::size_t maximumWrite, int error) {
     Server server(Mode::Http11StallRequest, "/another", 302, {}, false, true);
     Client client(ssl, 1, 0, 2);
     const std::string upload(65536, 'u');
     client.Create(server.Url(), "POST", upload.size());
     resetWriteHeaders.clear();
     resetWriteLimit = maximumWrite;
+    resetWriteErrno = error;
     resetWriteCalls = resetWriteFailures = 0;
     Http2SetWriteHook_nid_no_patch(ResetWrite);
     const int result = sceHttp2SendRequest(client.request, upload.data(), upload.size());
@@ -2976,7 +2978,9 @@ void Http1Cleartext(int ssl) {
         InjectedConnectTimeout(ssl, false, pending);
         InjectedConnectTimeout(ssl, true, pending);
     }
-    for (const std::size_t maximumWrite : {std::size_t{1}, std::size_t{16384}}) InjectedWriteReset(ssl, maximumWrite);
+    for (const std::size_t maximumWrite : {std::size_t{1}, std::size_t{16384}}) {
+        for (const int error : {54, 32}) InjectedWriteReset(ssl, maximumWrite, error);
+    }
     PlainFailedSend(ssl, Mode::Http11StallHeaders, static_cast<int>(0x817b1222), 1);
     PlainFailedSend(ssl, Mode::Http11StallHeaders, static_cast<int>(0x817b1068), 3);
     PlainFailedSend(ssl, Mode::Http11StallRequest, static_cast<int>(0x817b1223), 2);

@@ -3591,7 +3591,10 @@ int APS5_VABI sceCesJiscsToUcs(const void* profile, uint32_t jiscs, uint32_t* uc
             return CES_ERROR_INVALID_DST_BUFFER;
         }
     }
-    if (!profile) return CES_ERROR_INVALID_PROFILE;
+    if (!profile) {
+        if (jiscs == 0x8FA2AF) GuestFault_nid_no_patch(__func__);
+        return CES_ERROR_INVALID_PROFILE;
+    }
     if (!isJiscsProfile(profile)) throw std::runtime_error("sceCesJiscsToUcs: a profile other than the eight JIS profiles is not implemented");
     uint32_t code = 0;
     const int result = jiscsToUnicode(profile, jiscs, code);

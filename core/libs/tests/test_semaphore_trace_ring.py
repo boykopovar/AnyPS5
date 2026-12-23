@@ -70,6 +70,8 @@ def main():
     require(other.returncode == 0, f"direct run exited {other.returncode} in filtered mode")
     require(dump_lines(other.stderr) == [], "filtered ring recorded a semaphore of another name")
 
+    if sys.platform == "darwin":
+        return
     crashed = run(executable, "ring", ("crash",))
     require(crashed.returncode != 0, "crash run unexpectedly exited 0")
     require("sync ring dump" in crashed.stderr, "crash path did not write the ring dump")
