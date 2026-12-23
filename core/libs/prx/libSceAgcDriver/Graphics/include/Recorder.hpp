@@ -676,6 +676,7 @@ public:
     static void FailNextSubmitsForTest(unsigned count);
     static void FailNextOpensForTest(unsigned count);
     static void FailNextCopyBackSubmitsForTest(unsigned count);
+    static void ReleaseAbandonedOwnersForTest();
     static void FailNextDiscardRegistrationsForTest(unsigned count);
     static void FailNextSecondaryRetentionsForTest(unsigned count);
     // Whether the lock-free pending-write snapshot (open, in-flight and finishing batches) overlaps
