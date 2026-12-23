@@ -350,6 +350,7 @@ function(add_shader_recompiler target runtimeTarget)
             RuntimeAbi::RequireVersion
             GcnGuestShaders
             SetGcnGuestShaders
+            ExchangeThreadGcnGuestShadersOverride
             GcnImageTilingIndex
             GcnImagePitch
             GcnImagePow2Pad

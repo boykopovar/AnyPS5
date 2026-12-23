@@ -4,6 +4,7 @@
 #include "Recompiler.hpp"
 #include "PipelineSpecialization.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include <algorithm>
 #include <bit>
@@ -58,6 +59,7 @@ public:
         append(key, request.context.floatMode);
         append(key, request.context.convertedSamples);
         append(key, request.context.layerRowSamples);
+        append(key, request.gcnGuestShaders.value_or(GcnGuestShaders()));
         appendFallbacks(key, request);
         appendMesh(key, request);
         appendTessellation(key, request);
@@ -105,6 +107,7 @@ private:
         append(key, request.context.floatMode);
         append(key, request.context.convertedSamples);
         append(key, request.context.layerRowSamples);
+        append(key, request.gcnGuestShaders.value_or(GcnGuestShaders()));
         appendFallbacks(key, request);
         appendMesh(key, request);
         appendTessellation(key, request);
