@@ -38,7 +38,6 @@
 #include <memory>
 #include <mutex>
 #include <new>
-#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -1291,7 +1290,7 @@ bool parkedOn(const volatile void* address) {
     return std::any_of(waits.begin(), waits.begin() + static_cast<std::ptrdiff_t>(count), [&](const auto& wait) { return wait.address == at(address); });
 }
 
-std::filesystem::path checkCapture(std::optional<std::uint64_t> inFlight) {
+std::filesystem::path checkCapture(std::uint64_t inFlight) {
     const char* directory = std::getenv("APS5_FRAME_CAPTURE");
     check(directory != nullptr && *directory != '\0', "APS5_FRAME_CAPTURE is not set");
     const std::filesystem::path capture(directory);
@@ -1299,8 +1298,8 @@ std::filesystem::path checkCapture(std::optional<std::uint64_t> inFlight) {
     check(!reader.Truncated(), "the capture is truncated");
     check(reader.Header().find("stopped") == std::string::npos, "the capture stopped: " + reader.Header());
     check(reader.Header().find("\"frames\":2") != std::string::npos, "the capture header does not record two frames: " + reader.Header());
-    const bool parked = std::any_of(reader.Calls().begin(), reader.Calls().end(), [&](const auto& call) { return call.kind == FrameCallKind::Memory && (!inFlight || call.accepted - call.completed == *inFlight); });
-    check(parked, "no memory delta was read" + (inFlight ? " while " + std::to_string(*inFlight) + " submissions waited for the CPU" : std::string()));
+    const bool parked = std::any_of(reader.Calls().begin(), reader.Calls().end(), [&](const auto& call) { return call.kind == FrameCallKind::Memory && call.accepted - call.completed == inFlight; });
+    check(parked, "no memory delta was read while " + std::to_string(inFlight) + " submissions waited for the CPU");
     return capture;
 }
 
@@ -1517,7 +1516,7 @@ void testFilledRewindTail(const std::filesystem::path& tool) {
     flip();
     flip();
     AgcDriverWaitIdle_nid_postfix();
-    check(replayed(tool, checkCapture(std::nullopt), layout.label, 4) == std::vector<std::byte>{std::byte{Done}, std::byte{0}, std::byte{0}, std::byte{0}}, "the replay did not run the REWIND tail the title filled in the delta that released it");
+    check(replayed(tool, checkCapture(0), layout.label, 4) == std::vector<std::byte>{std::byte{Done}, std::byte{0}, std::byte{0}, std::byte{0}}, "the replay did not run the REWIND tail the title filled in the delta that released it");
 }
 
 void testRewindFilledAcrossChunks(const std::filesystem::path& tool) {
