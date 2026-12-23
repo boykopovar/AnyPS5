@@ -53,20 +53,6 @@ std::array<std::uintptr_t, 4>& State(Jxr::Stream* stream, const char* function) 
     return stream->state;
 }
 
-bool CopyIn(void* destination, const void* source, std::size_t bytes) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
-    errno = savedErrno;
-    return copied;
-}
-
-bool CopyOut(void* destination, const void* source, std::size_t bytes) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
-    errno = savedErrno;
-    return copied;
-}
-
 std::uint8_t* PacketAt(std::uintptr_t buffer, const char* function) {
     if (buffer <= sizeof(void*))
         throw std::invalid_argument(std::string(function) + ": the stream is past its last packet");
@@ -111,9 +97,18 @@ std::int64_t APS5_VABI WriteWS_List_nid_postfix(Jxr::Stream* stream, const void*
 std::int64_t APS5_VABI ReadWS_List_nid_postfix(Jxr::Stream* stream, void* data, std::size_t size) {
     auto& state = State(stream, __func__);
     if (state[Position] + size < state[Position]) return BufferOverflow;
-    if (state[Capacity] < state[Position] + PacketLength * state[Packets] + size)
-        size = state[Capacity] - state[Position] - PacketLength * state[Packets];
     if (state[Position] > PacketLength) throw std::invalid_argument("ReadWS_List: position beyond the packet");
+    if (state[Packets] > state[Capacity] / PacketLength) {
+        size = 0;
+    } else {
+        const std::size_t packetBytes = PacketLength * state[Packets];
+        if (state[Position] > state[Capacity] - packetBytes) {
+            size = 0;
+        } else {
+            const std::size_t remaining = state[Capacity] - packetBytes - state[Position];
+            if (size > remaining) size = remaining;
+        }
+    }
     if (size && !data) throw std::invalid_argument("ReadWS_List: null destination");
     auto* target = static_cast<std::uint8_t*>(data);
     while (size) {
@@ -155,9 +150,9 @@ std::int64_t APS5_VABI GetPosWS_List_nid_postfix(Jxr::Stream* stream, std::size_
 
 std::int64_t APS5_VABI CloseWS_List_nid_postfix(Jxr::Stream** stream) {
     Jxr::Stream* current = nullptr;
-    if (!stream || !CopyIn(&current, stream, sizeof(current)) || !current) throw std::invalid_argument("CloseWS_List requires a stream");
+    if (!stream || !GuestCopyIn_nid_no_patch(&current, stream, sizeof(current)) || !current) throw std::invalid_argument("CloseWS_List requires a stream");
     Jxr::Stream* const closed = nullptr;
-    if (!CopyOut(stream, &closed, sizeof(closed))) throw std::invalid_argument("CloseWS_List requires a writable stream");
+    if (!GuestCopyOut_nid_no_patch(stream, &closed, sizeof(closed))) throw std::invalid_argument("CloseWS_List requires a writable stream");
     for (auto* link = Next(reinterpret_cast<std::uint8_t*>(current + 1)); link;) {
         auto* next = Next(link);
         free_nid_postfix(link);
@@ -171,7 +166,7 @@ std::int64_t APS5_VABI CreateWS_List_nid_postfix(Jxr::Stream** stream) {
     if (!stream) throw std::invalid_argument("CreateWS_List requires an output");
     auto* block = static_cast<std::uint8_t*>(calloc_nid_postfix(1, sizeof(Jxr::Stream) + PacketLength + sizeof(void*)));
     auto* created = reinterpret_cast<Jxr::Stream*>(block);
-    if (!CopyOut(stream, &created, sizeof(created))) {
+    if (!GuestCopyOut_nid_no_patch(stream, &created, sizeof(created))) {
         if (block) free_nid_postfix(block);
         throw std::invalid_argument("CreateWS_List requires an output");
     }

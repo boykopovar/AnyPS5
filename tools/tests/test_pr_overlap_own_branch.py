@@ -72,6 +72,7 @@ class OwnBranchTests(unittest.TestCase):
                     8: {"branch": "published/topic", "head_repo": "other/project"},
                 }), \
                 patch.object(pr_overlap, "push_head", return_value=("published/topic", "mine/project")), \
+                patch.object(pr_overlap, "BASE_REF", "refs/pr/fixture"), \
                 patch.object(pr_overlap, "base_commit", return_value="refs/pr/base"), \
                 patch.object(pr_overlap, "fetch_heads"), \
                 patch.object(pr_overlap, "own", side_effect=lambda prs, sha: prs), \
@@ -94,6 +95,7 @@ class OwnBranchTests(unittest.TestCase):
         with patch.object(pr_overlap, "open_prs", return_value=prs), \
                 patch.object(pr_overlap, "resolve_branch", return_value="a" * 40), \
                 patch.object(pr_overlap, "push_head", side_effect=AssertionError("explicit identity must not be inferred")), \
+                patch.object(pr_overlap, "BASE_REF", "refs/pr/fixture"), \
                 patch.object(pr_overlap, "base_commit", return_value="refs/pr/base"), \
                 patch.object(pr_overlap, "fetch_heads"), \
                 patch.object(pr_overlap, "own", side_effect=lambda rows, sha: rows), \
@@ -108,6 +110,23 @@ class OwnBranchTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(set(seen), {0, 8, 9})
 
+    def test_the_branch_check_fetches_only_the_heads_the_repository_lacks(self):
+        with patch.object(pr_overlap, "open_prs", return_value={8: {"branch": "contrib/other", "head_repo": "other/project"}}), \
+                patch.object(pr_overlap, "resolve_branch", return_value="a" * 40), \
+                patch.object(pr_overlap, "base_commit", return_value="refs/pr/base"), \
+                patch.object(pr_overlap, "fetch_heads") as fetch, \
+                patch.object(pr_overlap, "own", side_effect=lambda rows, sha: rows), \
+                patch.object(pr_overlap, "scan_all"), \
+                patch.object(pr_overlap, "base_exports", return_value={}), \
+                patch.object(pr_overlap, "main_export_findings", return_value={}), \
+                patch.object(pr_overlap, "overlaps", return_value=None), \
+                patch.object(pr_overlap, "report", return_value=""), \
+                patch.object(pr_overlap, "progress"), \
+                patch("builtins.print"):
+            self.assertEqual(pr_overlap.main(["--repo", "owner/project", "--branch", "contrib/topic", "--head-repo", "mine/project"]), 0)
+        fetch.assert_called_once()
+        self.assertIs(fetch.call_args.kwargs["check_existing"], True)
+
     def test_explicit_head_repo_requires_branch_and_owner_repo(self):
         for args in (["--names", "a", "--head-repo", "mine/project"],
                      ["--out", "unused", "--head-repo", "mine/project"],
@@ -115,10 +134,11 @@ class OwnBranchTests(unittest.TestCase):
                      ["--branch", "topic", "--head-repo", "not-a-repo"],
                      ["--branch", "topic", "--head-repo", "mine/project/extra"]):
             with self.subTest(args=args), patch.object(pr_overlap, "open_prs") as network, \
-                    patch.object(sys, "stderr", new_callable=io.StringIO):
+                    patch.object(sys, "stderr", new_callable=io.StringIO) as stderr:
                 with self.assertRaises(SystemExit) as error:
                     pr_overlap.main(args)
                 self.assertEqual(error.exception.code, 2)
+                self.assertIn("--head-repo needs --branch and a GitHub owner/name", stderr.getvalue())
                 network.assert_not_called()
 
     def test_scans_all_pull_requests_with_a_bounded_worker_pool(self):
@@ -150,13 +170,17 @@ class BranchResolutionTests(unittest.TestCase):
         def unreachable(*args, **kwargs):
             raise AssertionError("a mistyped --branch must not fetch pull request heads")
 
+        base_ref_before = pr_overlap.BASE_REF
         with patch.object(pr_overlap, "open_prs", return_value={}), \
+                patch.object(pr_overlap, "BASE_REF", "refs/pr/fixture"), \
                 patch.object(pr_overlap, "base_commit", return_value="a" * 40), \
                 patch.object(pr_overlap, "fetch_heads", side_effect=unreachable), \
                 patch.object(pr_overlap, "upstream", return_value="boykopovar/AnyPS5"):
             with self.assertRaises(SystemExit) as raised:
                 pr_overlap.main(["--branch", "no-such-branch-in-this-repository"])
+            self.assertEqual(pr_overlap.BASE_REF, "a" * 40)
 
+        self.assertEqual(pr_overlap.BASE_REF, base_ref_before)
         self.assertIn("no-such-branch-in-this-repository", str(raised.exception))
 
     def test_resolves_the_head_commit_of_a_local_branch(self):

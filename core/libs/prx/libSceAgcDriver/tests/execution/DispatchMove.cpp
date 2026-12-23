@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -17,9 +18,12 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <chrono>
+#include <thread>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <span>
 #include <string>
@@ -52,6 +56,26 @@ alignas(256) constexpr std::array<std::uint32_t, 15> Code{
     0xbf8cc07fu,
     0xe0301000u, BufferOperands,
     0xbf8c3f70u,
+    0xf4080100u, 0xfa000010u,
+    0xbf8cc07fu,
+    Vop2(0x25u, 2u, 0xffu, 2u), Constant,
+    0xe0701000u, BufferOperands,
+    0xbf810000u,
+};
+
+alignas(256) constexpr auto UnsignedShortCode = [] {
+    auto code = Code;
+    code[4] = 0xe0281000u;
+    return code;
+}();
+
+alignas(256) constexpr std::array<std::uint32_t, 16> ScalarCode{
+    Vop2(0x1au, 1u, 0x82u, 0u),
+    0xf4080100u, 0xfa000000u,
+    0xbf8cc07fu,
+    0xf4200202u, 0xfa000000u,
+    0xbf8cc07fu,
+    0x7e040208u,
     0xf4080100u, 0xfa000010u,
     0xbf8cc07fu,
     Vop2(0x25u, 2u, 0xffu, 2u), Constant,
@@ -124,14 +148,13 @@ void Reset(std::uint32_t* output) {
     std::fill(output, output + Words, Sentinel);
 }
 
-ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const std::uint32_t* input, std::uint32_t inputBytes, const std::uint32_t* output) {
+ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const void* input, std::uint32_t inputBytes, const std::uint32_t* output, std::span<const std::uint32_t> code = Code) {
     const auto in = BufferDescriptor(input, inputBytes);
     const auto out = BufferDescriptor(output, Bytes);
     std::copy(in.begin(), in.end(), Table.begin());
     std::copy(out.begin(), out.end(), Table.begin() + 4);
     const auto table = reinterpret_cast<std::uintptr_t>(Table.data());
     const std::vector<std::uint32_t> userData{static_cast<std::uint32_t>(table), static_cast<std::uint32_t>(table >> 32u)};
-    const std::span<const std::uint32_t> code(Code);
     const std::span<const std::uint32_t> tableWords(Table);
     const std::array<ShaderRecompiler::MemoryRegion, 2> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}, {table, std::as_bytes(tableWords)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
@@ -145,10 +168,19 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const
     return ShaderRecompiler::Recompile(request);
 }
 
-void Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& compiled, const std::uint32_t* input, std::uint32_t inputBytes, const std::uint32_t* output, bool wait) {
+ShaderRecompiler::RecompileResult Relocate(const ShaderRecompiler::RecompileResult& compiled, const void* input, std::uint32_t inputBytes, const std::uint32_t* output) {
     auto result = compiled;
     std::size_t elements = 0;
+    std::size_t tables = 0;
     for (auto& binding : result.bindings) {
+        if (binding.role == ShaderRecompiler::DescriptorRole::FlattenedSrt) {
+            Require(binding.guestDescriptor.size() == Table.size(), "dispatch move: the program's table has another shape");
+            const auto in = BufferDescriptor(input, inputBytes);
+            const auto out = BufferDescriptor(output, Bytes);
+            std::copy(in.begin(), in.end(), binding.guestDescriptor.begin());
+            std::copy(out.begin(), out.end(), binding.guestDescriptor.begin() + 4);
+            ++tables;
+        }
         if (binding.role != ShaderRecompiler::DescriptorRole::GuestBuffers) continue;
         Require(binding.guestDescriptor.size() == static_cast<std::size_t>(binding.count) * 4u && binding.bufferWritten.size() == binding.count, "dispatch move: the program's buffer bindings have another shape");
         for (std::uint32_t element = 0; element < binding.count; ++element, ++elements) {
@@ -157,7 +189,13 @@ void Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResul
         }
     }
     Require(elements == 2, "dispatch move: the program does not bind an input and an output");
-    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(Code.data()));
+    Require(tables == 1, "dispatch move: the program does not bind its table once");
+    return result;
+}
+
+void Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& compiled, const void* input, std::uint32_t inputBytes, const std::uint32_t* output, bool wait, std::shared_ptr<AgcDriver::PreparedDispatch> prepared = nullptr, std::span<const std::uint32_t> code = Code) {
+    const auto result = Relocate(compiled, input, inputBytes, output);
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()), std::move(prepared));
     if (wait) device.WaitIdle();
 }
 
@@ -166,6 +204,141 @@ void Expect(const std::uint32_t* input, const std::uint32_t* output, std::uint32
         const auto expected = input[tid] + added;
         Require(output[tid] == expected, "dispatch move: " + what + ": lane " + std::to_string(tid) + " is " + Hex(output[tid]) + ", expected " + Hex(expected));
     }
+}
+
+void ExpectAll(const std::uint32_t* output, std::uint32_t expected, const std::string& what) {
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) Require(output[tid] == expected, "dispatch move: " + what + ": lane " + std::to_string(tid) + " is " + Hex(output[tid]) + ", expected " + Hex(expected));
+}
+
+void StoreOldInput(AgcDriver::VulkanDevice& device, std::uint32_t* target) {
+    alignas(256) static constexpr std::array<std::uint32_t, 5> code{
+        0x7e3c0300u, 0x7e3e0280u, 0xf0201108u, 0x0000001eu, 0xbf810000u,
+    };
+    const auto address = reinterpret_cast<std::uintptr_t>(target);
+    const std::vector<std::uint32_t> userData{
+        static_cast<std::uint32_t>(address >> 8u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (20u << 20u) | (((Threads - 1u) & 3u) << 30u),
+        (Threads - 1u) >> 2u, 0x900003acu, 0u, 0u, 0u, 0u,
+    };
+    const std::span<const std::uint32_t> words(code);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(words)}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {true, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), words, 0, {}},
+        {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    const auto compiled = ShaderRecompiler::Recompile(request);
+    device.Dispatch(compiled, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    device.WaitIdle();
+}
+
+enum class Preparation { None, BeforeStore, AfterStore };
+
+void ProbeOldInput(AgcDriver::VulkanDevice& device, GuestBlock& guest, Preparation preparation) {
+    Fill(guest.InputA(), 0x1000u);
+    Fill(guest.InputB(), 0x2000u);
+    Reset(guest.OutputO());
+    const auto compiled = Compile(device, guest.InputA(), Bytes, guest.OutputO());
+    Run(device, compiled, guest.InputA(), Bytes, guest.OutputO(), true);
+    Expect(guest.InputA(), guest.OutputO(), Constant, "old-input probe warmup");
+    const auto relocated = Relocate(compiled, guest.InputB(), Bytes, guest.OutputO());
+    const auto start = AgcDriver::VulkanDevice::DispatchMoveCounts();
+    auto prepared = preparation == Preparation::BeforeStore ? device.PrepareDispatch(relocated, {}, Threads, reinterpret_cast<std::uintptr_t>(Code.data())) : nullptr;
+    StoreOldInput(device, guest.InputA());
+    if (preparation == Preparation::AfterStore) prepared = device.PrepareDispatch(relocated, {}, Threads, reinterpret_cast<std::uintptr_t>(Code.data()));
+    Require(preparation == Preparation::None || prepared != nullptr, "old-input preparation did not exercise stage A");
+    const auto address = reinterpret_cast<std::uintptr_t>(guest.InputA());
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{address, address + Bytes}}};
+    Require(AgcDriver::Graphics::StorageTexture::AnyPendingOverlaps(range), "old-input probe has no pending storage result");
+    const auto before = AgcDriver::VulkanDevice::DispatchMoveCounts();
+    Run(device, compiled, guest.InputB(), Bytes, guest.OutputO(), true, std::move(prepared));
+    Expect(guest.InputB(), guest.OutputO(), Constant, "old-input probe relocated input");
+    const auto after = AgcDriver::VulkanDevice::DispatchMoveCounts();
+    std::printf("old-input probe: pending after moved dispatch=%u moved=%llu exact=%llu refused=%llu\n",
+        AgcDriver::Graphics::StorageTexture::AnyPendingOverlaps(range) ? 1u : 0u,
+        static_cast<unsigned long long>(after.moved - before.moved),
+        static_cast<unsigned long long>(after.exact - before.exact),
+        static_cast<unsigned long long>(after.refused - before.refused));
+    const bool retained = AgcDriver::Graphics::StorageTexture::AnyPendingOverlaps(range);
+    Run(device, compiled, guest.InputB(), Bytes, guest.OutputO(), true);
+    Expect(guest.InputB(), guest.OutputO(), Constant, "old-input repeated relocated input");
+    const bool retainedOnRepeat = AgcDriver::Graphics::StorageTexture::AnyPendingOverlaps(range);
+    Run(device, compiled, guest.InputA(), Bytes, guest.OutputO(), true);
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        Require(guest.OutputO()[tid] == tid + Constant, "old-input return read stale image values");
+        Require(guest.InputA()[tid] == tid, "old-input storage result changed");
+    }
+    Require(!AgcDriver::Graphics::StorageTexture::AnyPendingOverlaps(range), "old-input return did not publish the required image");
+    StoreOldInput(device, guest.InputA());
+    Require(AgcDriver::Graphics::StorageTexture::AnyPendingOverlaps(range), "old-input alias has no pending storage result");
+    Run(device, compiled, guest.InputA() + 1, (Threads - 1u) * sizeof(std::uint32_t), guest.OutputO(), true);
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        const auto expected = (tid + 1u < Threads ? tid + 1u : 0u) + Constant;
+        Require(guest.OutputO()[tid] == expected, "old-input live alias read stale image values");
+    }
+    Require(!AgcDriver::Graphics::StorageTexture::AnyPendingOverlaps(range), "old-input live alias did not publish the required image");
+    Require(retained && retainedOnRepeat, "moved dispatch published an unused old input image");
+    Require(after.moved == start.moved && after.refused + after.filtered == start.refused + start.filtered + 1, "old-input probe: the moved dispatch was not refused once");
+}
+
+void ProbeBoundedOldInput(AgcDriver::VulkanDevice& device, GuestBlock& guest) {
+    constexpr std::uint32_t declared = Bytes + 64u;
+    Fill(guest.InputA(), 0x5000u);
+    Reset(guest.OutputO());
+    auto compiled = Compile(device, guest.InputA(), declared, guest.OutputO());
+    for (auto& binding : compiled.bindings) {
+        if (binding.role != ShaderRecompiler::DescriptorRole::GuestBuffers) continue;
+        binding.bufferReadBound.assign(binding.count, 0u);
+        for (std::uint32_t element = 0; element < binding.count && element < binding.bufferWritten.size(); ++element) {
+            if (!binding.bufferWritten[element]) binding.bufferReadBound[element] = Bytes;
+        }
+    }
+    Run(device, compiled, guest.InputA(), declared, guest.OutputO(), true);
+    Expect(guest.InputA(), guest.OutputO(), Constant, "bounded old-input warmup");
+    StoreOldInput(device, guest.InputA());
+    const auto address = reinterpret_cast<std::uintptr_t>(guest.InputA());
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{address, address + Bytes}}};
+    Require(AgcDriver::Graphics::StorageTexture::AnyPendingOverlaps(range), "bounded old-input probe has no pending storage result");
+    const auto before = AgcDriver::VulkanDevice::DispatchMoveCounts();
+    Run(device, compiled, guest.InputA(), declared, guest.OutputO(), true);
+    const auto after = AgcDriver::VulkanDevice::DispatchMoveCounts();
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        Require(guest.OutputO()[tid] == tid + Constant, "bounded old-input probe read stale image values");
+    }
+    std::printf("bounded old-input probe: checked=%llu refused=%llu filtered=%llu\n",
+        static_cast<unsigned long long>(after.checked - before.checked),
+        static_cast<unsigned long long>(after.refused - before.refused),
+        static_cast<unsigned long long>(after.filtered - before.filtered));
+    Require(after.refused == before.refused && after.filtered == before.filtered, "bounded old-input probe: an input bound up to its read bound at its own address was refused as moved");
+}
+
+void ProbeRegionNeighbour(AgcDriver::VulkanDevice& device, GuestBlock& guest) {
+    auto* const input = guest.OutputP();
+    auto* const output = input + Threads;
+    auto* const neighbour = input + 2u * Threads;
+    Fill(input, 0x3000u);
+    Reset(output);
+    Fill(guest.InputB(), 0x4000u);
+    const auto compiled = Compile(device, input, Bytes, output);
+    Run(device, compiled, input, Bytes, output, true);
+    Expect(input, output, Constant, "region probe warmup");
+    StoreOldInput(device, neighbour);
+    const auto address = reinterpret_cast<std::uintptr_t>(input);
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> element{{{address, address + Bytes}}};
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> stored{{{address + Bytes, address + Bytes + Threads * 4u}}};
+    Require(AgcDriver::Graphics::StorageTexture::AnyPendingOverlaps(stored), "region probe has no pending storage result");
+    Require(!AgcDriver::Graphics::StorageTexture::AnyPendingOverlaps(element), "region probe stored into the moved input");
+    const auto before = AgcDriver::VulkanDevice::DispatchMoveCounts();
+    Run(device, compiled, guest.InputB(), Bytes, output, true);
+    Expect(guest.InputB(), output, Constant, "region probe relocated input");
+    const auto after = AgcDriver::VulkanDevice::DispatchMoveCounts();
+    Require(after.moved == before.moved + 1 && after.refused == before.refused && after.filtered == before.filtered, "region probe: a pending result beside the moved input refused the move");
+    AgcDriver::Graphics::StorageTexture::FlushPending(address + Bytes, Threads * 4u, nullptr, "probe cleanup");
+    device.WaitIdle();
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) Require(neighbour[tid] == tid, "region probe storage result changed");
 }
 
 struct Step {
@@ -179,6 +352,49 @@ Step Since(const AgcDriver::VulkanDevice::DispatchMoveCount& before) {
 
 void Print(const char* what, const Step& step) {
     std::printf("dispatch move: %s: checked %llu, exact %llu, moved %llu, refused %llu\n", what, static_cast<unsigned long long>(step.checked), static_cast<unsigned long long>(step.exact), static_cast<unsigned long long>(step.moved), static_cast<unsigned long long>(step.refused));
+}
+
+void RunScalarTests(AgcDriver::VulkanDevice& device, const GuestBlock& guest, bool templates) {
+    Fill(guest.InputB(), 0xb000u);
+    Fill(guest.InputC(), 0xc000u);
+    const auto* unaligned = reinterpret_cast<const std::uint8_t*>(guest.InputC()) + 2;
+    const auto compiled = Compile(device, unaligned, Bytes - 4u, guest.OutputO(), ScalarCode);
+    Reset(guest.OutputO());
+    Run(device, compiled, unaligned, Bytes - 4u, guest.OutputO(), true, nullptr, ScalarCode);
+    ExpectAll(guest.OutputO(), guest.InputC()[0] + Constant, "a scalar load through a V# two bytes past a DWORD");
+    const auto start = AgcDriver::VulkanDevice::DispatchMoveCounts();
+    Reset(guest.OutputO());
+    Run(device, compiled, guest.InputB(), Bytes, guest.OutputO(), true, nullptr, ScalarCode);
+    ExpectAll(guest.OutputO(), guest.InputB()[0] + Constant, "a scalar load after its buffer moved from a base two bytes past a DWORD to an aligned one");
+    const auto moved = Since(start);
+    Print("a scalar input moved to a base with other low bits", moved);
+    if (templates) Require(moved.checked == 1 && moved.moved == 0 && moved.refused == 1, "dispatch move: the copy of a template onto a base with other low two bits was not refused");
+}
+
+void RunUnalignedVectorTests(AgcDriver::VulkanDevice& device, const GuestBlock& guest, bool templates) {
+    for (std::uint32_t index = 0; index < Words; ++index) guest.InputC()[index] = 0x9e3779b9u * (index + 1u);
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(guest.InputC());
+    const auto expect = [&](std::uint32_t shift, const std::string& what) {
+        for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+            std::uint16_t value = 0;
+            std::memcpy(&value, bytes + shift + tid * 4u, sizeof(value));
+            Require(guest.OutputO()[tid] == value + Constant, "dispatch move: " + what + ": lane " + std::to_string(tid) + " is " + Hex(guest.OutputO()[tid]) + ", expected " + Hex(value + Constant));
+        }
+    };
+    const auto compiled = Compile(device, bytes + 2, Bytes - 4u, guest.OutputO(), UnsignedShortCode);
+    Reset(guest.OutputO());
+    Run(device, compiled, bytes + 2, Bytes - 4u, guest.OutputO(), true, nullptr, UnsignedShortCode);
+    expect(2, "a vector load through a V# two bytes past a DWORD");
+    const auto start = AgcDriver::VulkanDevice::DispatchMoveCounts();
+    Reset(guest.OutputO());
+    Run(device, compiled, bytes + 1, Bytes - 4u, guest.OutputO(), true, nullptr, UnsignedShortCode);
+    expect(1, "a vector load after its buffer moved from two bytes to one byte past a DWORD");
+    const auto moved = Since(start);
+    Print("a vector input moved between two unaligned bases", moved);
+    if (templates) Require(moved.checked == 1 && moved.moved == 0 && moved.refused == 1, "dispatch move: the copy of a template from a base two bytes past a DWORD onto one a byte past it was not refused");
+    Reset(guest.OutputO());
+    Run(device, compiled, bytes + 2, Bytes - 4u, guest.OutputO(), true, nullptr, UnsignedShortCode);
+    expect(2, "a vector load back at the base two bytes past a DWORD");
 }
 
 bool RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& guest) {
@@ -265,17 +481,29 @@ bool RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& guest) {
     }
     const auto total = AgcDriver::VulkanDevice::DispatchMoveCounts();
     std::printf("dispatch move: in total: checked %llu, exact %llu, moved %llu, refused %llu, dropped by stage A %llu\n", static_cast<unsigned long long>(total.checked), static_cast<unsigned long long>(total.exact), static_cast<unsigned long long>(total.moved), static_cast<unsigned long long>(total.refused), static_cast<unsigned long long>(total.filtered));
+    RunScalarTests(device, guest, templates);
+    RunUnalignedVectorTests(device, guest, templates);
     return templates;
 }
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
         GuestBlock guest;
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (argc == 2 && (std::string(argv[1]) == "--old-input-storage" || std::string(argv[1]) == "--old-input-storage-prepared" || std::string(argv[1]) == "--old-input-storage-late-prepared")) {
+            ProbeOldInput(*device, guest, std::string(argv[1]) == "--old-input-storage-prepared" ? Preparation::BeforeStore : std::string(argv[1]) == "--old-input-storage-late-prepared" ? Preparation::AfterStore : Preparation::None);
+            if (std::getenv("APS5_CAPTURE_TRACE") != nullptr) std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            return 0;
+        }
         if (!RunTests(*device, guest)) return VulkanTestSkipped;
+        ProbeOldInput(*device, guest, Preparation::None);
+        ProbeOldInput(*device, guest, Preparation::BeforeStore);
+        ProbeOldInput(*device, guest, Preparation::AfterStore);
+        ProbeRegionNeighbour(*device, guest);
+        ProbeBoundedOldInput(*device, guest);
         std::puts("dispatch move tests passed");
         return 0;
     } catch (const std::exception& error) {
