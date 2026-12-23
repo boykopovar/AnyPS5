@@ -21,6 +21,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GcnPackets.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Eq/include/Event.hpp"
@@ -49,14 +50,6 @@ constexpr std::uint32_t OpAcquireMem = 0x58;
 constexpr std::uint32_t OpSetContextReg = 0x69;
 constexpr std::uint32_t OpSetShReg = 0x76;
 constexpr std::uint32_t OpSetUconfigReg = 0x79;
-constexpr std::uint32_t OpSurfaceSync = 0x43;
-constexpr std::uint32_t OpDmaData = 0x50;
-constexpr std::uint32_t DmaRegisterDestination = 1u << 27;
-constexpr std::uint32_t DmaNoDestinationIncrement = 1u << 29;
-constexpr std::uint32_t CpDmaReadTagsBytes = 0xc08bu * 4;
-constexpr std::uint32_t OpEventWriteEop = 0x47;
-constexpr std::uint32_t OpEventWriteEos = 0x48;
-constexpr std::uint32_t OpReleaseMem = 0x49;
 constexpr std::uint32_t OpRewind = 0x59;
 constexpr std::uint32_t OpLoadConstRam = 0x80;
 constexpr std::uint32_t OpWriteConstRam = 0x81;
@@ -65,11 +58,6 @@ constexpr std::uint32_t OpIncrementCeCounter = 0x84;
 constexpr std::uint32_t OpIncrementDeCounter = 0x85;
 constexpr std::uint32_t OpWaitOnCeCounter = 0x86;
 constexpr std::uint32_t OpWaitOnDeCounterDiff = 0x88;
-constexpr std::uint32_t EventControlMask = 0xf3fu;
-constexpr std::uint32_t EosStoreData = 2;
-constexpr std::uint32_t ReleaseMemData32 = 1u << 29;
-constexpr std::uint32_t ReleaseMemControlMask = 0xe7000000u;
-constexpr std::uint32_t ReleaseMemDestinationMask = 3u << 16;
 constexpr std::uint32_t GfxEndOfPipeEvent = 0x40;
 
 constexpr std::uint32_t HwInitPacketWords = 0x100;
@@ -79,6 +67,8 @@ constexpr std::uint32_t MarkerPush = 0x68750001u;
 constexpr std::uint32_t MarkerPop = 0x68750002u;
 constexpr std::uint32_t MarkerSet = 0x68750003u;
 constexpr std::uint32_t MarkerColorPush = 0x6875000eu;
+constexpr std::uint32_t MarkerColorSet = 0x6875000fu;
+constexpr std::uint32_t HeaderOnlyNopCount = 0x3fffu;
 constexpr std::uint32_t PrepareFlip = 0x68750777u;
 constexpr std::uint32_t PrepareFlipLabel = 0x68750778u;
 constexpr std::uint32_t WriteDataToMemory = 0x500u;
@@ -153,6 +143,16 @@ std::uint32_t* DefaultState(std::uint32_t* at, std::uint32_t scModeCntl1) {
         {0x2f8, 0}, {0x2de, 0x1e9}});
     at = Emit(at, OpSetContextReg, {0x295, 0x100, 0x100, 4});
     return Emit(at, OpSetUconfigReg, {0x200, 0xe0000000u});
+}
+
+std::uint32_t WriteDrawDefaultHardwareState(std::uint32_t* cmd, std::uint32_t size, std::uint32_t scModeCntl1) {
+    if (size < HwInitPacketWords) return 0;
+    auto* at = Emit(cmd, OpContextControl, {0x80000000u, 0x80000000u});
+    at = Emit(at, OpClearState, {0});
+    at = Emit(at, OpAcquireMem, {0x2ec47fc0u, 0xffffffffu, 0, 0, 0, 10});
+    at = DefaultState(at, scModeCntl1);
+    Nop(at, static_cast<std::uint32_t>(cmd + HwInitPacketWords - at) - 1);
+    return HwInitPacketWords;
 }
 
 constexpr std::array<std::uint32_t, 124> BaseHardwareState350 = [] {
@@ -265,42 +265,12 @@ std::uint32_t Opcode(std::uint32_t header) {
     return (header >> 8) & 0xffu;
 }
 
-void Append(std::vector<std::uint32_t>& out, std::initializer_list<std::uint32_t> words) {
-    out.insert(out.end(), words);
-}
-
 void Lower(std::vector<std::uint32_t>& out, std::span<const std::uint32_t> packet) {
+    if (AgcDriver::GcnPackets::Lower(out, packet)) return;
     switch (Opcode(packet[0])) {
-        case OpEventWriteEop:
-            if (packet.size() != 6) throw std::runtime_error("GnmDriver: invalid EVENT_WRITE_EOP size");
-            Append(out, {Header(OpReleaseMem, 7), packet[1] & EventControlMask, packet[3] & 0xe3000000u, packet[2], packet[3] & 0xffffu, packet[4], packet[5], 0});
-            return;
-        case OpEventWriteEos:
-            if (packet.size() != 5) throw std::runtime_error("GnmDriver: invalid EVENT_WRITE_EOS size");
-            if ((packet[3] >> 29) != EosStoreData) NotImplemented_nid_no_patch("EVENT_WRITE_EOS GDS store");
-            Append(out, {Header(OpReleaseMem, 7), packet[1] & EventControlMask, ReleaseMemData32, packet[2], packet[3] & 0xffffu, packet[4], 0, 0});
-            return;
-        case OpReleaseMem:
-            if (packet.size() != 7) throw std::runtime_error("GnmDriver: invalid RELEASE_MEM size");
-            if ((packet[2] & ReleaseMemDestinationMask) != 0) NotImplemented_nid_no_patch("RELEASE_MEM to a destination other than memory");
-            Append(out, {Header(OpReleaseMem, 7), packet[1] & EventControlMask, packet[2] & ReleaseMemControlMask, packet[3], packet[4] & 0xffffu, packet[5], packet[6], 0});
-            return;
-        case OpSurfaceSync:
-            if (packet.size() != 5) throw std::runtime_error("GnmDriver: invalid SURFACE_SYNC size");
-            Append(out, {Header(OpAcquireMem, 6), packet[1], packet[2], 0, packet[3], 0, packet[4]});
-            return;
         case OpNop:
             out.insert(out.end(), packet.begin(), packet.end());
             if (packet.size() >= 2 && (packet[1] & 0xffff0000u) == 0x68750000u) out[out.size() - packet.size() + 1] = 0;
-            return;
-        case OpDmaData:
-            if (packet.size() == 7 && (packet[6] & DmaRegisterDestination) && (packet[6] & DmaNoDestinationIncrement) && packet[4] == CpDmaReadTagsBytes && packet[5] == 0) {
-                const auto at = out.size();
-                out.resize(at + packet.size());
-                Nop(&out[at], static_cast<std::uint32_t>(packet.size()) - 1);
-                return;
-            }
-            out.insert(out.end(), packet.begin(), packet.end());
             return;
         default:
             out.insert(out.end(), packet.begin(), packet.end());
@@ -415,7 +385,10 @@ void SubmitLocked(std::uint32_t count, std::uint32_t* const* dcbs, const std::ui
     static FrameStart frameStart;
     static const bool waitIdle = std::getenv("APS5_GNM_SUBMIT_WAIT_IDLE") != nullptr;
     static const bool orderCompute = std::getenv("APS5_GNM_ORDER_COMPUTE_GRAPHICS") != nullptr;
-    if (waitIdle && g_workQueued.load(std::memory_order_acquire)) AgcDriverWaitSubmissionPaced_nid_postfix(5000);
+    if (waitIdle && g_workQueued.load(std::memory_order_acquire)) {
+        if (orderCompute) AgcDriverWaitSubmissionPaced_nid_postfix(5000);
+        else AgcDriverWaitGnmSubmissionPaced_nid_postfix(5000);
+    }
     if (orderCompute && g_computeQueued.exchange(false, std::memory_order_acq_rel)) AgcDriverWaitSubmissionPaced_nid_postfix(5000);
     std::vector<std::vector<std::uint32_t>> merged;
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -455,19 +428,39 @@ void PatchFlip(std::uint32_t* reserve, std::uint32_t handle, std::uint32_t index
     Nop(at, static_cast<std::uint32_t>(reserve + FlipReserveWords - at) - 1);
 }
 
-std::uint32_t MarkerWords(const char* marker, std::size_t extra) {
-    const auto length = std::strlen(marker);
-    return static_cast<std::uint32_t>(((length + 8 + extra) >> 2) + ((length + 0xc + extra) >> 3) * 2);
+bool MarkerLength(const char* marker, std::size_t maximum, std::size_t& length) {
+    std::array<char, 256> chunk;
+    for (length = 0; length < maximum;) {
+        const auto offset = reinterpret_cast<std::uintptr_t>(marker + length) % chunk.size();
+        const auto count = std::min(chunk.size() - offset, maximum - length);
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), marker + length, count)) return false;
+        if (const auto* end = static_cast<const char*>(std::memchr(chunk.data(), 0, count))) {
+            length += static_cast<std::size_t>(end - chunk.data());
+            return true;
+        }
+        length += count;
+    }
+    return true;
 }
 
-void WriteMarker(std::uint32_t* at, std::uint32_t kind, const char* marker, std::uint32_t words, const std::uint32_t* color) {
-    const auto length = std::strlen(marker) + 1;
-    *at = Header(OpNop, words + 1);
-    at[1] = kind;
-    auto* text = reinterpret_cast<std::uint8_t*>(at + 2);
-    std::memset(text, 0, words * 4);
-    std::memcpy(text, marker, length);
-    if (color) std::memcpy(text + length + 8, color, sizeof(*color));
+int InsertMarker(std::uint32_t* cmd, std::uint32_t size, std::uint32_t kind, const char* marker, const std::uint32_t* color) {
+    if (!cmd || !marker || size < 2) return -1;
+    const std::size_t words = size - 2;
+    std::size_t length = 0;
+    if (!MarkerLength(marker, words * 4, length)) return -1;
+    const auto bytes = length + (color ? sizeof(*color) : 0);
+    if (((bytes + 8) >> 2) + ((bytes + 0xc) >> 3) * 2 != words) return -1;
+    if (words >= HeaderOnlyNopCount) NotImplemented_nid_no_patch("a marker too long for one NOP packet");
+    std::vector<std::uint32_t> packet(size);
+    packet[0] = Header(OpNop, size - 1);
+    packet[1] = kind;
+    auto* text = reinterpret_cast<std::uint8_t*>(packet.data() + 2);
+    if (!GuestCopyIn_nid_no_patch(text, marker, length)) return -1;
+    if (color) std::memcpy(text + length + 1, color, sizeof(*color));
+    const auto out = packet.size() * sizeof(std::uint32_t);
+    const GuestArena::HostWrite scope(cmd, out);
+    if (!scope.Open() || !GuestWritable_nid_no_patch(cmd, out)) return -1;
+    return GuestCopyOut_nid_no_patch(cmd, packet.data(), out) ? 0 : -1;
 }
 
 }
@@ -572,14 +565,12 @@ int APS5_VABI sceGnmSetLsShader(std::uint32_t* cmd, std::uint32_t size, const st
     });
 }
 
+std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState_nid_disambig1(std::uint32_t* cmd, std::uint32_t size) {
+    return WriteDrawDefaultHardwareState(cmd, size, 0x6000000);
+}
+
 std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState175(std::uint32_t* cmd, std::uint32_t size) {
-    if (size < HwInitPacketWords) return 0;
-    auto* at = Emit(cmd, OpContextControl, {0x80000000u, 0x80000000u});
-    at = Emit(at, OpClearState, {0});
-    at = Emit(at, OpAcquireMem, {0x2ec47fc0u, 0xffffffffu, 0, 0, 0, 10});
-    at = DefaultState(at, 0x6020000);
-    Nop(at, static_cast<std::uint32_t>(cmd + HwInitPacketWords - at) - 1);
-    return HwInitPacketWords;
+    return WriteDrawDefaultHardwareState(cmd, size, 0x6020000);
 }
 
 std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState200_nid_disambig1(std::uint32_t* cmd, std::uint32_t size) {
@@ -608,12 +599,16 @@ std::uint32_t APS5_VABI sceGnmDrawInitToDefaultContextState400_nid_disambig1(std
 
 std::uint32_t APS5_VABI sceGnmDispatchInitDefaultHardwareState(std::uint32_t* cmd, std::uint32_t size) {
     if (size < HwInitPacketWords) return 0;
-    auto* at = Emit(cmd, OpSetShReg, {0x216, 0xffffffffu}, true);
+    std::array<std::uint32_t, HwInitPacketWords> local{};
+    auto* at = Emit(local.data(), OpSetShReg, {0x216, 0xffffffffu}, true);
     at = Emit(at, OpSetShReg, {0x217, 0xffffffffu}, true);
     at = Emit(at, OpSetShReg, {0x215, 0x170}, true);
     at = Emit(at, OpAcquireMem, {0x28000000u, 0, 0, 0, 0, 10});
-    Nop(at, static_cast<std::uint32_t>(cmd + HwInitPacketWords - at) - 1);
-    return HwInitPacketWords;
+    Nop(at, static_cast<std::uint32_t>(local.data() + local.size() - at) - 1);
+    if (cmd == nullptr) return static_cast<std::uint32_t>(-1);
+    const GuestArena::HostWrite scope(cmd, sizeof(local));
+    if (!scope.Open() || !GuestWritable_nid_no_patch(cmd, sizeof(local))) return static_cast<std::uint32_t>(-1);
+    return GuestCopyOut_nid_no_patch(cmd, local.data(), sizeof(local)) ? HwInitPacketWords : static_cast<std::uint32_t>(-1);
 }
 
 int APS5_VABI sceGnmSetVgtControl_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint32_t primGroupSizeMinusOne, std::uint32_t partialVsWaveMode, std::uint32_t switchOnlyOnEop) {
@@ -635,51 +630,37 @@ int APS5_VABI sceGnmResetVgtControl_nid_disambig1(std::uint32_t* cmdbuf, std::ui
 }
 
 int APS5_VABI sceGnmInsertPushMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker) {
-    if (!cmd || !marker) return -1;
-    const auto words = MarkerWords(marker, 0);
-    if (words + 2 != size) return -1;
-    WriteMarker(cmd, MarkerPush, marker, words, nullptr);
-    return 0;
+    return InsertMarker(cmd, size, MarkerPush, marker, nullptr);
 }
 
 int APS5_VABI sceGnmInsertSetMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker) {
-    if (!cmd || !marker) return -1;
-    const auto words = MarkerWords(marker, 0);
-    if (words + 2 != size) return -1;
-    WriteMarker(cmd, MarkerSet, marker, words, nullptr);
-    return 0;
+    return InsertMarker(cmd, size, MarkerSet, marker, nullptr);
 }
 
 int APS5_VABI sceGnmInsertPushColorMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker, std::uint32_t color) {
-    if (!cmd || !marker) return -1;
-    const auto words = MarkerWords(marker, 4);
-    if (words + 2 != size) return -1;
-    WriteMarker(cmd, MarkerColorPush, marker, words, &color);
-    return 0;
+    return InsertMarker(cmd, size, MarkerColorPush, marker, &color);
 }
 
 int APS5_VABI sceGnmInsertPopMarker(std::uint32_t* cmd, std::uint32_t size) {
     if (!cmd || size != 6) return -1;
-    Emit(cmd, OpNop, {MarkerPop, 0, 0, 0, 0});
-    return 0;
+    return WriteShaderPacket<6>(cmd, [](std::uint32_t* at) { Emit(at, OpNop, {MarkerPop, 0, 0, 0, 0}); });
 }
 
 int APS5_VABI sceGnmInsertDingDongMarker_nid_disambig1(std::uint32_t* cmd, std::uint32_t size) {
     if (!cmd || size != 4) return -1;
-    Nop(cmd, 3);
-    return 0;
+    return WriteShaderPacket<4>(cmd, [](std::uint32_t* at) { Nop(at, 3); });
 }
 
-int APS5_VABI sceGnmInsertSetColorMarker() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceGnmInsertSetColorMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker, std::uint32_t color) {
+    return InsertMarker(cmd, size, MarkerColorSet, marker, &color);
 }
 
 int APS5_VABI sceGnmInsertWaitFlipDone(std::uint32_t* cmd, std::uint32_t size, std::uint32_t handle, std::uint32_t index) {
     if (size != 7) return -1;
     const auto label = BufferLabel(handle, index);
-    Emit(cmd, OpWaitRegMem, {WaitMemoryEqual, static_cast<std::uint32_t>(label), static_cast<std::uint32_t>(label >> 32), 0, 0xffffffffu, 10});
-    return 0;
+    return WriteShaderPacket<7>(cmd, [&](std::uint32_t* at) {
+        Emit(at, OpWaitRegMem, {WaitMemoryEqual, static_cast<std::uint32_t>(label), static_cast<std::uint32_t>(label >> 32), 0, 0xffffffffu, 10});
+    });
 }
 
 int APS5_VABI sceGnmSubmitCommandBuffers(std::uint32_t count, std::uint32_t* const* dcbs, const std::uint32_t* dcbBytes, std::uint32_t* const* ccbs, const std::uint32_t* ccbBytes) {
@@ -834,7 +815,6 @@ int APS5_VABI sceGnmDingDong(std::uint32_t id, std::uint32_t nextOffsetInDwords)
 }
 
 int APS5_VABI sceGnmDisableMipStatsReport() {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -873,9 +853,28 @@ int APS5_VABI sceGnmRequestFlipAndSubmitDone() {
     return 0;
 }
 
-int APS5_VABI sceGnmRequestMipStatsReportAndReset() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+namespace {
+
+constexpr int MipStatsReportUnaligned = static_cast<int>(0x80000001u);
+constexpr int MipStatsReportWrongSize = static_cast<int>(0x80000002u);
+constexpr std::uint32_t MipStatsReportBytes = 0x1040;
+constexpr std::uint32_t MipStatsShortReportBytes = 0x1000;
+
+std::atomic<bool> g_mipStatsReportSetUp{false};
+
+int MipStatsReport(const void* reportBuffer, std::uint32_t reportSize) {
+    if (!reportBuffer) NotImplemented_nid_no_patch("sceGnmSetupMipStatsReport and sceGnmRequestMipStatsReportAndReset for a report buffer that is missing");
+    const bool aligned = reinterpret_cast<std::uintptr_t>(reportBuffer) % 64 == 0;
+    if (reportSize == MipStatsReportBytes) return aligned ? 0 : MipStatsReportUnaligned;
+    if (aligned && reportSize == MipStatsShortReportBytes) return MipStatsReportWrongSize;
+    NotImplemented_nid_no_patch("sceGnmSetupMipStatsReport and sceGnmRequestMipStatsReportAndReset for a size other than 0x1040 and 0x1000, or an address that is not 64-byte aligned with a size other than 0x1040");
+}
+
+}
+
+int APS5_VABI sceGnmRequestMipStatsReportAndReset(void* reportBuffer, std::uint32_t reportSize) {
+    if (!g_mipStatsReportSetUp.load()) NotImplemented_nid_no_patch("sceGnmRequestMipStatsReportAndReset before a setup");
+    return MipStatsReport(reportBuffer, reportSize);
 }
 
 int APS5_VABI sceGnmSetGsRingSizes(std::uint32_t esgsRingSize, std::uint32_t gsvsRingSize) {
@@ -888,9 +887,10 @@ int APS5_VABI sceGnmSetGsRingSizes(std::uint32_t esgsRingSize, std::uint32_t gsv
     return 0;
 }
 
-int APS5_VABI sceGnmSetupMipStatsReport() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceGnmSetupMipStatsReport(void* reportBuffer, std::uint32_t reportSize) {
+    const int result = MipStatsReport(reportBuffer, reportSize);
+    if (result == 0) g_mipStatsReportSetUp.store(true);
+    return result;
 }
 
 int APS5_VABI sceGnmUnmapComputeQueue(std::uint32_t id) {
@@ -905,31 +905,33 @@ int APS5_VABI sceGnmSetEmbeddedPsShader_nid_disambig1(std::uint32_t* cmdbuf, std
     if (shaderId > 1) return Failure;
     const bool black = shaderId == 0;
     const auto* code = black ? GnmNeo::BlackPs.data() : GnmNeo::DepthOnlyPs.data();
-    auto* at = Emit(cmdbuf, OpSetShReg, {8, AddressLo(code), AddressHi(code)});
-    at = Emit(at, OpSetShReg, {10, black ? 0xc0000u : 0x2000u, black ? 4u : 0u});
-    at = Emit(at, OpSetContextReg, {0x1c4, 0, black ? 4u : 2u});
-    at = Emit(at, OpSetContextReg, {0x1b3, 2, 2});
-    at = Emit(at, OpSetContextReg, {0x1b6, 0});
-    at = Emit(at, OpSetContextReg, {0x1b8, 0});
-    at = Emit(at, OpSetContextReg, {0x203, 0x10});
-    at = Emit(at, OpSetContextReg, {0x8f, black ? 0xfu : 3u});
-    at[0] = 0xc00a1000u;
-    at[1] = 0;
-    return 0;
+    return WriteShaderPacket<30>(cmdbuf, [&](std::uint32_t* words) {
+        auto* at = Emit(words, OpSetShReg, {8, AddressLo(code), AddressHi(code)});
+        at = Emit(at, OpSetShReg, {10, black ? 0xc0000u : 0x2000u, black ? 4u : 0u});
+        at = Emit(at, OpSetContextReg, {0x1c4, 0, black ? 4u : 2u});
+        at = Emit(at, OpSetContextReg, {0x1b3, 2, 2});
+        at = Emit(at, OpSetContextReg, {0x1b6, 0});
+        at = Emit(at, OpSetContextReg, {0x1b8, 0});
+        at = Emit(at, OpSetContextReg, {0x203, 0x10});
+        at = Emit(at, OpSetContextReg, {0x8f, black ? 0xfu : 3u});
+        at[0] = 0xc00a1000u;
+        at[1] = 0;
+    });
 }
 
 int APS5_VABI sceGnmSetEmbeddedVsShader_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t, std::uint32_t shaderId, std::uint32_t) {
     if (!cmdbuf) return -1;
     if (shaderId != 0) return Failure;
     const auto* code = GnmNeo::FullscreenVs.data();
-    auto* at = Emit(cmdbuf, OpSetShReg, {0x48, AddressLo(code), AddressHi(code)});
-    at = Emit(at, OpSetShReg, {0x4a, 0xc0000, 4});
-    at = Emit(at, OpSetContextReg, {0x207, 0});
-    at = Emit(at, OpSetContextReg, {0x1b1, 0});
-    at = Emit(at, OpSetContextReg, {0x1c3, 4});
-    at[0] = 0xc00a1000u;
-    at[1] = 0;
-    return 0;
+    return WriteShaderPacket<19>(cmdbuf, [&](std::uint32_t* words) {
+        auto* at = Emit(words, OpSetShReg, {0x48, AddressLo(code), AddressHi(code)});
+        at = Emit(at, OpSetShReg, {0x4a, 0xc0000, 4});
+        at = Emit(at, OpSetContextReg, {0x207, 0});
+        at = Emit(at, OpSetContextReg, {0x1b1, 0});
+        at = Emit(at, OpSetContextReg, {0x1c3, 4});
+        at[0] = 0xc00a1000u;
+        at[1] = 0;
+    });
 }
 
 int APS5_VABI sceGnmDestroyWorkloadStream_nid_disambig1(std::uint32_t stream) {
@@ -939,16 +941,6 @@ int APS5_VABI sceGnmDestroyWorkloadStream_nid_disambig1(std::uint32_t stream) {
 int APS5_VABI sceGnmDingDongForWorkload_nid_disambig1(std::uint32_t vqueueId, std::uint32_t nextOffsetDw, std::uint64_t) {
     if (vqueueId == 0) return 0;
     return sceGnmDingDong(vqueueId, nextOffsetDw);
-}
-
-int APS5_VABI sceGnmDrawIndexMultiInstanced_nid_disambig1(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceGnmDrawOpaqueAuto_nid_disambig1(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 int APS5_VABI sceGnmGetGpuBlockStatus_nid_disambig1(void) {
