@@ -109,19 +109,26 @@ class RelinkerFuzzSeedsTests(unittest.TestCase):
                 self.assertGreaterEqual(len(data), 65)
 
     def test_guest_module_seeds_cover_every_module_and_configuration(self):
-        images = dict(relinker_fuzz_seeds.images(relinker_fuzz_seeds.MODULE_BUILDERS))
+        builders = relinker_fuzz_seeds.MODULE_BUILDERS
+        images = dict(relinker_fuzz_seeds.images(builders))
         self.assertTrue(images)
-        with tempfile.TemporaryDirectory() as directory:
-            for arguments, count in (((), 4), (("--all-configurations",), 24)):
-                output = Path(directory) / str(count)
+        selectors = relinker_fuzz_seeds.configurations(relinker_fuzz_seeds.guest_module_configuration)
+        self.assertEqual(len(selectors), 24)
+        self.assertEqual(len({(selector % 3, selector & 4, selector & 8, selector & 16) for selector in selectors}), 24)
+        self.assertEqual(dict(relinker_fuzz_seeds.selected_seeds(builders, selectors)),
+                         {f"{name}-{selector}": bytes([selector]) + image for name, image in images.items() for selector in selectors})
+
+    def test_guest_module_seeds_are_written_for_the_chosen_configurations(self):
+        selectors = relinker_fuzz_seeds.configurations(relinker_fuzz_seeds.guest_module_configuration)
+        for arguments, expected in (((), relinker_fuzz_seeds.SELECTORS), (("--all-configurations",), selectors)):
+            with self.subTest(arguments=arguments), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.object(relinker_fuzz_seeds, "images", return_value=[("module", b"A" * 64)]) as images:
+                output = Path(directory) / "seeds"
                 code, _, stderr = self.run_main(output, "--fuzzer", "guest-module", *arguments)
                 self.assertEqual((code, stderr), (0, ""))
-                self.assertEqual(len(list(output.iterdir())), len(images) * count)
-                for name, image in images.items():
-                    seeds = [path.read_bytes() for path in output.glob(name + "-*")]
-                    self.assertEqual({seed[1:] for seed in seeds}, {image})
-                    configurations = {(seed[0] % 3, seed[0] & 4, seed[0] & 8, seed[0] & 16) for seed in seeds}
-                    self.assertEqual(len(configurations), count)
+                images.assert_called_once_with(relinker_fuzz_seeds.MODULE_BUILDERS)
+                self.assertEqual({path.name: path.read_bytes() for path in output.iterdir()},
+                                 {f"module-{selector}": bytes([selector]) + b"A" * 64 for selector in expected})
 
     def test_self_reader_seeds_unwrap_to_their_image(self):
         images = dict(relinker_fuzz_seeds.images(relinker_fuzz_seeds.BUILDERS + relinker_fuzz_seeds.MODULE_BUILDERS))
