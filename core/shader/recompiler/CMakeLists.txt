@@ -277,11 +277,10 @@ function(add_shader_recompiler target runtimeTarget)
     set(shaderCacheReviewedNames
             BdaAbi::AssignWrittenBlocks
             BdaAbi::DecodeWrittenBlock
-            BdaAbi::EncodeWrittenBlock
             BdaAbi::OtherFaults
             BdaAbi::RangesOrdered
-            BdaAbi::WrittenBlockWords
-            BdaAbi::WrittenGranules
+            BdaAbi::WrittenBufferBytes
+            BdaAbi::WrittenPageCount
             BuildBarycentricGeometryShader
             BuildBarycentricTessellationShaders
             BuildPreparedShaderKey
