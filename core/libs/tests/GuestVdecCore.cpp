@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -479,6 +480,115 @@ void CheckAspectRatioAndFullRange() {
     Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the full range decoder");
 }
 
+struct BitWriter {
+    std::vector<std::uint8_t> bytes;
+    std::uint32_t used = 0;
+
+    void Bits(std::uint32_t value, std::uint32_t count) {
+        while (count-- != 0) {
+            if (used == 0) bytes.push_back(0);
+            bytes.back() |= static_cast<std::uint8_t>(((value >> count) & 1u) << (7u - used));
+            used = (used + 1) % 8;
+        }
+    }
+
+    void Golomb(std::uint32_t value) {
+        const auto width = static_cast<std::uint32_t>(std::bit_width(value + 1));
+        Bits(0, width - 1);
+        Bits(value + 1, width);
+    }
+
+    void AppendNal(std::vector<std::uint8_t>& stream, std::uint8_t header) {
+        Bits(1, 1);
+        stream.insert(stream.end(), {0, 0, 0, 1, header});
+        std::uint32_t zeros = 0;
+        for (const std::uint8_t byte : bytes) {
+            if (zeros == 2 && byte <= 3) {
+                stream.push_back(3);
+                zeros = 0;
+            }
+            stream.push_back(byte);
+            zeros = byte == 0 ? zeros + 1 : 0;
+        }
+    }
+};
+
+std::vector<std::uint8_t> FullRangePcmPicture(std::uint32_t chromaFormat, std::uint32_t macroblocks, std::uint8_t luma) {
+    std::vector<std::uint8_t> stream;
+    BitWriter sps;
+    sps.Bits(chromaFormat == 2 ? 122 : 244, 8);
+    sps.Bits(0, 8);
+    sps.Bits(10, 8);
+    sps.Golomb(0);
+    sps.Golomb(chromaFormat);
+    if (chromaFormat == 3) sps.Bits(0, 1);
+    sps.Golomb(0);
+    sps.Golomb(0);
+    sps.Bits(0, 2);
+    sps.Golomb(0);
+    sps.Golomb(2);
+    sps.Golomb(0);
+    sps.Bits(0, 1);
+    sps.Golomb(macroblocks - 1);
+    sps.Golomb(macroblocks - 1);
+    sps.Bits(0b1101, 4);
+    sps.Bits(0b001, 3);
+    sps.Bits(5, 3);
+    sps.Bits(0b10, 2);
+    sps.Bits(0, 6);
+    sps.AppendNal(stream, 0x67);
+
+    BitWriter pps;
+    pps.Golomb(0);
+    pps.Golomb(0);
+    pps.Bits(0, 2);
+    for (int field = 0; field < 3; ++field) pps.Golomb(0);
+    pps.Bits(0, 3);
+    for (int field = 0; field < 3; ++field) pps.Golomb(0);
+    pps.Bits(0, 3);
+    pps.AppendNal(stream, 0x68);
+
+    BitWriter slice;
+    slice.Golomb(0);
+    slice.Golomb(7);
+    slice.Golomb(0);
+    slice.Bits(0, 4);
+    slice.Golomb(0);
+    slice.Bits(0, 2);
+    slice.Golomb(0);
+    for (std::uint32_t block = 0; block < macroblocks * macroblocks; ++block) {
+        slice.Golomb(25);
+        slice.used = 0;
+        slice.bytes.insert(slice.bytes.end(), 256, luma);
+        slice.bytes.insert(slice.bytes.end(), chromaFormat == 2 ? 256 : 512, 128);
+    }
+    slice.AppendNal(stream, 0x65);
+    return stream;
+}
+
+void CheckFullRangeChromaFormats() {
+    constexpr std::uint32_t macroblocks = 4;
+    constexpr std::uint8_t luma = 16;
+    bool matches = true;
+    for (const std::uint32_t chromaFormat : {2u, 3u}) {
+        const auto stream = FullRangePcmPicture(chromaFormat, macroblocks, luma);
+        void* decoder = CreateAvc(macroblocks * 16);
+        const VdecCoreInputData input{stream.data(), stream.size(), 0, 0, 0, 0, 0};
+        Require(sceVdecCoreSetDecodeInput(decoder, &input, nullptr, nullptr) == 0, "set a full range PCM picture");
+        Require(Flush(decoder) == 1, "a flush holds the full range PCM picture");
+        const VdecCoreOutputInfo output = Output(decoder, nullptr);
+        const auto* samples = static_cast<const std::uint8_t*>(output.frameBuffer);
+        const bool sameSamples = std::all_of(samples, samples + macroblocks * 16, [](std::uint8_t sample) { return sample == luma; });
+        if (output.videoFullRangeFlag != 1 || !sameSamples) {
+            std::fprintf(stderr, "VdecCore: chroma format %u: full range %u, luma %u\n", chromaFormat,
+                         static_cast<unsigned>(output.videoFullRangeFlag), static_cast<unsigned>(samples[0]));
+            matches = false;
+        }
+        Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the full range PCM decoder");
+    }
+    Require(matches, "full range 4:2:2 and 4:4:4 pictures keep their samples");
+}
+
 void CheckDestinations() {
     void* decoder = CreateAvc(static_cast<std::int32_t>(H264Fixture::Width));
     FeedAll(decoder, 1000, 2000, 3000);
@@ -688,6 +798,7 @@ int main() {
     CheckDecodeIntoSlots();
     CheckInvalidPts();
     CheckAspectRatioAndFullRange();
+    CheckFullRangeChromaFormats();
     CheckDestinations();
     CheckOutputStaysInItsDestination();
     CheckFlushResetAndSync();
