@@ -4,6 +4,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -80,8 +81,9 @@ static void CheckRegionFailure(int descriptor, std::int64_t offset, int whence, 
 static bool HostKeepsHoles(const std::filesystem::path& file) {
 #ifdef _WIN32
     DWORD flags = 0;
-    const auto volume = std::filesystem::absolute(file).root_path();
-    Require(GetVolumeInformationW(volume.c_str(), nullptr, 0, nullptr, nullptr, &flags, nullptr, 0));
+    std::array<wchar_t, 1024> volume{};
+    Require(GetVolumePathNameW(std::filesystem::absolute(file).c_str(), volume.data(), static_cast<DWORD>(volume.size())));
+    Require(GetVolumeInformationW(volume.data(), nullptr, 0, nullptr, nullptr, &flags, nullptr, 0));
     return (flags & FILE_SUPPORTS_SPARSE_FILES) != 0;
 #else
     const int host = ::open(file.c_str(), O_RDONLY);
