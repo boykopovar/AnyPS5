@@ -22,6 +22,7 @@
 #include <nghttp2/nghttp2.h>
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
@@ -54,6 +55,7 @@ constexpr int ConnectTimedOut = static_cast<int>(0x817b1221);
 constexpr int ReceiveTimedOut = static_cast<int>(0x817b1222);
 constexpr int SendTimedOut = static_cast<int>(0x817b1223);
 constexpr int ConnectionReset = static_cast<int>(0x80410136);
+constexpr int BrokenPipe = static_cast<int>(0x80410120);
 constexpr int GoawayReceived = static_cast<int>(0x817b120a);
 constexpr int StreamReset = static_cast<int>(0x817b122a);
 constexpr std::uint32_t MeasuredStreamErrors = 13;
@@ -505,7 +507,7 @@ struct Request::State {
         const int decision = state.InvokeCallback(*state.callbackLock, [&] {
             return state.settings.sslCallback(context, errors, certificates, count, state.settings.sslArgument);
         });
-        return decision == 0 ? 0 : -1;
+        return decision;
     }
 
     void ReceiveCookie(std::string_view value) {
@@ -717,10 +719,15 @@ struct Request::State {
     }
 
     int TryRead(void* data, std::size_t size) {
+        const int savedErrno = errno;
         const auto read = ReadHookSlot().load(std::memory_order_acquire);
         const auto count = url.secure ? SslRead_nid_no_patch(ssl, data, size, 0) :
             read ? read(socket, data, size, 0) : sceNetRecv(socket, data, size, 0);
-        if (!url.secure && count < 0 && *sceNetErrnoLoc() == 35) return WantRead;
+        if (!url.secure && count < 0 && *sceNetErrnoLoc() == 35) {
+            errno = savedErrno;
+            return WantRead;
+        }
+        if (count == WantRead || count == WantWrite) errno = savedErrno;
         if (count == ConnectionReset) Raise(!url.secure ? ConnectionReset : ready ? 0 : ConnectionEnded, "sceHttp2: TLS reset after the response headers; console error mapping is unknown");
         Require((count >= 0 && count <= std::numeric_limits<int>::max()) || count == WantRead || count == WantWrite,
             "sceHttp2: read failed; console error mapping is unknown");
@@ -728,12 +735,17 @@ struct Request::State {
     }
 
     int TryWrite(const void* data, std::size_t size) {
+        const int savedErrno = errno;
         size = std::min<std::size_t>(size, 16384);
         const auto write = WriteHookSlot().load(std::memory_order_acquire);
         const auto count = url.secure ? sceSslWrite(ssl, const_cast<void*>(data), size, 0) :
             write ? write(socket, data, size, 0) : sceNetSend(socket, data, size, 0);
-        if (!url.secure && count < 0 && *sceNetErrnoLoc() == 35) return WantWrite;
-        if (!url.secure && count == ConnectionReset) Raise(ConnectionReset, "sceHttp2: connection reset during write");
+        if (!url.secure && count < 0 && *sceNetErrnoLoc() == 35) {
+            errno = savedErrno;
+            return WantWrite;
+        }
+        if (count == WantRead || count == WantWrite) errno = savedErrno;
+        if (!url.secure && (count == ConnectionReset || count == BrokenPipe)) Raise(ConnectionReset, "sceHttp2: connection reset during write");
         Require((count > 0 && static_cast<std::uint64_t>(count) <= size) || count == WantRead || count == WantWrite,
             "sceHttp2: write failed; console error mapping is unknown");
         return static_cast<int>(count);
