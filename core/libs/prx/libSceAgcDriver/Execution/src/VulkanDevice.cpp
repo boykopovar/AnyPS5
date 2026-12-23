@@ -3148,15 +3148,6 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     }
     state->context = buildContext();
     state->contextReady = true;
-    if (state->bindlessTable) {
-        auto options = Graphics::TextureService::OptionsFromEnvironment(Graphics::SampledTextureCacheBudget(state->context) / 2u);
-        const bool liveBudget = std::getenv("APS5_BINDLESS_BUDGET_MIB") == nullptr;
-        if (liveBudget) options.budgetSource = [context = &state->context] { return Graphics::SampledTextureCacheBudget(*context) / 2u; };
-        state->textureService = std::make_unique<Graphics::TextureService>(*state->bindlessTable, std::make_shared<Graphics::DriverBindlessResolver>(state->context), std::make_shared<Graphics::GuestBindlessMemory>(), options);
-        state->context.textureService = state->textureService.get();
-        const auto budget = liveBudget ? Graphics::SampledTextureCacheBudget(state->context) / 2u : options.budgetBytes;
-        std::fprintf(stderr, "[bindless] texture service: %s, budget %llu MiB%s, idle after %llu submits, commit chunk %u\n", options.lazy ? "lazy (entries resolved from misses only)" : "exact (tables primed before use)", static_cast<unsigned long long>(budget >> 20u), liveBudget ? " (half the sampled texture budget, read at each present)" : " (APS5_BINDLESS_BUDGET_MIB)", static_cast<unsigned long long>(options.idleSubmits), options.commitChunk);
-    }
     if (window != nullptr) {
         require(window->getDrawableSize != nullptr, "missing window drawable size query");
         std::uint32_t drawableWidth = 0;
@@ -3299,6 +3290,15 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count();
         if (!conclusive) std::fprintf(stderr, "[image-lod] T# MIN_LOD in the image view, the probe is inconclusive: %s (%.0f ms)\n", failure.empty() ? "its control without a clamp differs from the Vulkan levels" : failure.c_str(), elapsed);
         else std::fprintf(stderr, "[image-lod] T# MIN_LOD in the %s (%u of %u image_sample_d_cl probe results through the image view clamp differ from the Vulkan levels, %.0f ms)\n", shaderLane ? "shader" : "image view", probe.mismatches, probe.compared, elapsed);
+    }
+    if (state->bindlessTable) {
+        auto options = Graphics::TextureService::OptionsFromEnvironment(Graphics::SampledTextureCacheBudget(state->context) / 2u);
+        const bool liveBudget = std::getenv("APS5_BINDLESS_BUDGET_MIB") == nullptr;
+        if (liveBudget) options.budgetSource = [context = &state->context] { return Graphics::SampledTextureCacheBudget(*context) / 2u; };
+        state->textureService = std::make_unique<Graphics::TextureService>(*state->bindlessTable, std::make_shared<Graphics::DriverBindlessResolver>(state->context), std::make_shared<Graphics::GuestBindlessMemory>(), options);
+        state->context.textureService = state->textureService.get();
+        const auto budget = liveBudget ? Graphics::SampledTextureCacheBudget(state->context) / 2u : options.budgetBytes;
+        std::fprintf(stderr, "[bindless] texture service: %s, budget %llu MiB%s, idle after %llu submits, commit chunk %u\n", options.lazy ? "lazy (entries resolved from misses only)" : "exact (tables primed before use)", static_cast<unsigned long long>(budget >> 20u), liveBudget ? " (half the sampled texture budget, read at each present)" : " (APS5_BINDLESS_BUDGET_MIB)", static_cast<unsigned long long>(options.idleSubmits), options.commitChunk);
     }
     // A device without a window is usually replaced by the window's device before the title draws
     // (Driver::AttachWindow): its replay starts at its first draw or dispatch instead, so the
