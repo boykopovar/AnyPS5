@@ -1549,7 +1549,7 @@ struct WriteTracker {
 #ifdef _WIN32
     std::uintptr_t base = 0;
     std::size_t size = 0;
-    WriteWatchCoverage coverage;
+    WriteWatchSpans coverage;
 #else
     static constexpr std::size_t LeafCount = std::size_t{1} << 15;
 #endif
@@ -1609,8 +1609,18 @@ struct WriteTracker {
         GuestArena::GuestArenaRange_nid_postfix(&base, &size);
         watched = size != 0 && GuestArena::GuestArenaWriteWatched_nid_postfix();
         if (!watched) return;
+        const bool summarize = std::getenv("APS5_NO_COVERAGE_SUMMARY") == nullptr;
+        coverage.Initialize(base, size, summarize);
+        static_assert(GuestArena::MapperWindowStart % WriteBlockBytes == 0 && GuestArena::MapperWindowBytes % WriteBlockBytes == 0);
+        std::uintptr_t windowBase = 0;
+        std::size_t windowBytes = 0;
+        int windowError = 0;
+        GuestArena::GuestArenaMapperWindow_nid_no_patch(&windowBase, &windowBytes, &windowError);
+        if (windowBytes != 0) {
+            coverage.AddWindow(windowBase, windowBytes, summarize);
+            size = windowBase + windowBytes - base;
+        }
         leaves.resize((size / WriteBlockBytes + LeafBlocks) / LeafBlocks);
-        coverage.Initialize(base, size, std::getenv("APS5_NO_COVERAGE_SUMMARY") == nullptr);
         pages.resize(1u << 16);
         GuestArena::GuestArenaSetPrivateMappingObserver_nid_postfix(&watchPrivateMapping);
 #else
@@ -1687,6 +1697,7 @@ struct WriteTracker {
     void publishObserved(std::uint64_t first, std::uint64_t last, std::uint64_t tick, std::uint64_t walkStarted) {
         for (auto block = first; block <= last;) {
             const auto index = block / LeafBlocks;
+            if (index >= observationLeafCount) return;
             auto* leaf = observationLeaves[index].load(std::memory_order_relaxed);
             if (leaf == nullptr) {
                 leaf = new ObservationLeaf();
@@ -1860,7 +1871,7 @@ struct WriteTracker {
 #ifdef _WIN32
         address = std::max<std::uint64_t>(address, base);
         end = std::min<std::uint64_t>(end, base + size);
-        if (address >= end) return;
+        if (address >= end || !coverage.Overlaps(address, static_cast<std::size_t>(end - address))) return;
 #else
         end = std::min<std::uint64_t>(end, LeafCount * LeafBlocks * WriteBlockBytes);
         if (address >= end || !GuestWriteWatch::GuestWriteWatchOverlaps_nid_postfix(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(end - address))) return;
@@ -2214,7 +2225,7 @@ TrackerLock lockTracker(WriteTracker& tracker) {
 void watchPrivateMapping(std::uintptr_t address, std::size_t bytes, std::uint64_t generation) {
     auto& tracker = Tracker();
     const auto lock = lockTracker(tracker);
-    if (!tracker.watched || bytes == 0 || bytes > tracker.size || address < tracker.base || address - tracker.base > tracker.size - bytes) return;
+    if (!tracker.watched || !tracker.coverage.Contains(address, bytes)) return;
     tracker.coverage.Restore(address, bytes, generation);
     ++tracker.generation;
     tracker.noteCpuStore(address, address + bytes, tracker.generation);
@@ -2692,7 +2703,7 @@ std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std
     tracker.initialize();
     if (!tracker.watched) return 0;
 #ifdef _WIN32
-    if (address < tracker.base || bytes > tracker.size || address - tracker.base > tracker.size - bytes) return 0;
+    if (!tracker.coverage.Contains(address, bytes)) return 0;
 #endif
     const auto end = address + bytes;
     const auto first = tracker.blockOf(address);
@@ -3148,9 +3159,9 @@ void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     if (!tracker.watched) return;
     bool restored = false;
     for (const auto& [begin, end] : ranges) {
-        if (end <= begin || begin < tracker.base || end - tracker.base > tracker.size || (begin - tracker.base) % WritePageBytes != 0 || (end - tracker.base) % WritePageBytes != 0) continue;
+        if (end <= begin || (begin - tracker.base) % WritePageBytes != 0 || (end - tracker.base) % WritePageBytes != 0) continue;
         const auto bytes = static_cast<std::size_t>(end - begin);
-        if (tracker.coverage.Covers(begin, bytes)) continue;
+        if (!tracker.coverage.Contains(begin, bytes) || tracker.coverage.Covers(begin, bytes)) continue;
         GuestArena::GuestArenaCompareWhenShared_nid_no_patch(static_cast<std::uintptr_t>(begin), bytes);
         if (!walkWrites(tracker, begin, end, StampKind::Cpu) || !tracker.coverage.Restore(begin, bytes)) continue;
         ++tracker.generation;
@@ -5082,10 +5093,7 @@ Compare CompareMapped(std::uint64_t address, std::span<const std::byte> bytes) {
     if (bytes.empty()) return Compare::Equal;
     if (address == 0 || bytes.size() > std::numeric_limits<std::uintptr_t>::max() - address) return Compare::Unmapped;
 #ifdef _WIN32
-    std::uintptr_t arenaBase = 0;
-    std::size_t arenaBytes = 0;
-    GuestArena::GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
-    if (address >= arenaBase && bytes.size() <= arenaBytes && address - arenaBase <= arenaBytes - bytes.size() && !GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(static_cast<std::uintptr_t>(address), bytes.size())) {
+    if (GuestArena::GuestArenaOwned_nid_no_patch(static_cast<std::uintptr_t>(address), bytes.size())) {
         if (compareMappedHookArmed()) compareMappedHook(address, bytes.size());
         auto compared = Compare::Equal;
         const auto compare = [&](std::size_t at, std::size_t count) {
