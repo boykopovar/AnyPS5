@@ -834,6 +834,7 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
         if (policy == PendingWrite::KnownValue || policy == PendingWrite::VerifyKnownValue) {
             // The query stored the known dword in `word`.
             ++CaptureTotals().wordsKnown;
+            self.servedKnown = true;
             if (policy == PendingWrite::VerifyKnownValue) {
                 std::uint32_t verifiedWord = 0;
                 const auto waitsBefore = hookWaits();

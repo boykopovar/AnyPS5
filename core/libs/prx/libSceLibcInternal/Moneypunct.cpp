@@ -2,8 +2,11 @@
 #include "prx/libSceLibcInternal/include/Moneypunct.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "SceTypes.hpp"
 #include <atomic>
+#include <cerrno>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +18,37 @@ using GuestLocale::MoneyPattern;
 using GuestLocale::MpunctFacet;
 
 namespace {
+
+constexpr std::size_t MonetaryCategory = 3;
+
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() { errno = saved; }
+};
+
+struct GuestWriteScope {
+    ErrnoGuard savedErrno;
+    GuestArena::HostWrite write;
+    bool ok = false;
+
+    GuestWriteScope(void* address, std::size_t size) : write(address, size) {
+        ok = address != nullptr && write.Open() && GuestWritable_nid_no_patch(address, size);
+    }
+};
+
+template<typename T>
+bool CopyIn(const void* source, T& out) {
+    if (source == nullptr) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, sizeof(T));
+    return GuestReadable_nid_no_patch(source, sizeof(T)) && GuestCopyIn_nid_no_patch(&out, source, sizeof(T));
+}
+
+template<typename T>
+bool CopyOut(void* destination, const T& value) {
+    const GuestWriteScope scope(destination, sizeof(T));
+    return scope.ok && GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
+}
 
 template<typename Text> struct MpunctVtable {
     GuestLocale::FacetVtable facet;
@@ -169,9 +203,52 @@ template<typename Text> void ConstructNamed(MpunctFacet<Text>* self, const char*
     ConstructFromLocinfo(self, &locinfo.storage, refs, international, isDefault);
 }
 
+template<typename Text, bool International> std::size_t GetcatMpunct(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale, const char* nullLocaleMessage) {
+    if (facet != nullptr) {
+        GuestLocale::Facet* existing = nullptr;
+        if (!CopyIn(facet, existing)) throw std::invalid_argument("moneypunct::_Getcat: unreadable facet pointer");
+        if (existing == nullptr) {
+            if (locale == nullptr) throw std::invalid_argument(nullLocaleMessage);
+            const GuestLocale::Implementation* implementation = nullptr;
+            if (!CopyIn(locale, implementation)) throw std::invalid_argument("moneypunct::_Getcat: unreadable locale pointer");
+            const char* name = "";
+            if (implementation != nullptr) {
+                if (!CopyIn(&implementation->name, name)) throw std::invalid_argument("moneypunct::_Getcat: unreadable locale name");
+                if (name == nullptr) name = "";
+            }
+            const GuestWriteScope facetWrite(facet, sizeof(*facet));
+            if (!facetWrite.ok) throw std::invalid_argument("moneypunct::_Getcat: unwritable facet pointer");
+            auto* object = static_cast<MpunctFacet<Text>*>(_Znwm_nid_postfix(sizeof(MpunctFacet<Text>)));
+            try {
+                ConstructNamed(object, name, 0, International, true);
+            } catch (...) {
+                _ZdlPv_nid_postfix(object);
+                throw;
+            }
+            struct FacetGuard {
+                MpunctFacet<Text>* object;
+                ~FacetGuard() {
+                    if (object != nullptr) {
+                        TidyMpunct(object);
+                        _ZdlPv_nid_postfix(object);
+                    }
+                }
+            } guard{object};
+            GuestLocale::Facet* pointer = &object->base;
+            if (!CopyOut(facet, pointer)) throw std::invalid_argument("moneypunct::_Getcat: unwritable facet pointer");
+            guard.object = nullptr;
+        }
+    }
+    return MonetaryCategory;
+}
+
 }
 
 extern "C" {
+
+std::size_t APS5_VABI _ZNSt10moneypunctIcLb0EE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale) {
+    return GetcatMpunct<char, false>(facet, locale, "moneypunct<char, false>::_Getcat: null locale");
+}
 
 void APS5_VABI _ZNSt10moneypunctIcLb0EEC1EPKcm_nid_postfix(MpunctFacet<char>* self, const char* name, std::size_t refs) {
     ConstructNamed(self, name, refs, false, false);
@@ -207,6 +284,10 @@ void APS5_VABI _ZNSt10moneypunctIcLb0EED1Ev_nid_postfix(MpunctFacet<char>* self)
 
 void APS5_VABI _ZNSt10moneypunctIcLb0EED2Ev_nid_postfix(MpunctFacet<char>* self) {
     DestroyMpunct<char>(reinterpret_cast<GuestLocale::Facet*>(self));
+}
+
+std::size_t APS5_VABI _ZNSt10moneypunctIcLb1EE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale) {
+    return GetcatMpunct<char, true>(facet, locale, "moneypunct<char, true>::_Getcat: null locale");
 }
 
 void APS5_VABI _ZNSt10moneypunctIcLb1EEC1EPKcm_nid_postfix(MpunctFacet<char>* self, const char* name, std::size_t refs) {
@@ -245,6 +326,10 @@ void APS5_VABI _ZNSt10moneypunctIcLb1EED2Ev_nid_postfix(MpunctFacet<char>* self)
     DestroyMpunct<char>(reinterpret_cast<GuestLocale::Facet*>(self));
 }
 
+std::size_t APS5_VABI _ZNSt10moneypunctIwLb0EE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale) {
+    return GetcatMpunct<std::uint16_t, false>(facet, locale, "moneypunct<wchar_t, false>::_Getcat: null locale");
+}
+
 void APS5_VABI _ZNSt10moneypunctIwLb0EEC1EPKcm_nid_postfix(MpunctFacet<std::uint16_t>* self, const char* name, std::size_t refs) {
     ConstructNamed(self, name, refs, false, false);
 }
@@ -257,12 +342,76 @@ void APS5_VABI _ZNSt10moneypunctIwLb0EEC1Em_nid_postfix(MpunctFacet<std::uint16_
     ConstructNamed(self, "C", refs, false, false);
 }
 
+void APS5_VABI _ZNSt10moneypunctIwLb0EEC2EPKcm_nid_postfix(MpunctFacet<std::uint16_t>* self, const char* name, std::size_t refs) {
+    ConstructNamed(self, name, refs, false, false);
+}
+
+void APS5_VABI _ZNSt10moneypunctIwLb0EEC2ERKSt8_Locinfomb_nid_postfix(MpunctFacet<std::uint16_t>* self, const GuestLocale::LocinfoStorage* locinfo, std::size_t refs, bool isDefault) {
+    ConstructFromLocinfo(self, locinfo, refs, false, isDefault);
+}
+
+void APS5_VABI _ZNSt10moneypunctIwLb0EEC2Em_nid_postfix(MpunctFacet<std::uint16_t>* self, std::size_t refs) {
+    ConstructNamed(self, "C", refs, false, false);
+}
+
+void APS5_VABI _ZNSt10moneypunctIwLb0EED0Ev_nid_postfix(MpunctFacet<std::uint16_t>* self) {
+    DeleteMpunct<std::uint16_t>(reinterpret_cast<GuestLocale::Facet*>(self));
+}
+
+void APS5_VABI _ZNSt10moneypunctIwLb0EED1Ev_nid_postfix(MpunctFacet<std::uint16_t>* self) {
+    DestroyMpunct<std::uint16_t>(reinterpret_cast<GuestLocale::Facet*>(self));
+}
+
+void APS5_VABI _ZNSt10moneypunctIwLb0EED2Ev_nid_postfix(MpunctFacet<std::uint16_t>* self) {
+    DestroyMpunct<std::uint16_t>(reinterpret_cast<GuestLocale::Facet*>(self));
+}
+
+std::size_t APS5_VABI _ZNSt10moneypunctIwLb1EE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale) {
+    return GetcatMpunct<std::uint16_t, true>(facet, locale, "moneypunct<wchar_t, true>::_Getcat: null locale");
+}
+
+void APS5_VABI _ZNSt10moneypunctIwLb1EEC1EPKcm_nid_postfix(MpunctFacet<std::uint16_t>* self, const char* name, std::size_t refs) {
+    ConstructNamed(self, name, refs, true, false);
+}
+
+void APS5_VABI _ZNSt10moneypunctIwLb1EEC1ERKSt8_Locinfomb_nid_postfix(MpunctFacet<std::uint16_t>* self, const GuestLocale::LocinfoStorage* locinfo, std::size_t refs, bool isDefault) {
+    ConstructFromLocinfo(self, locinfo, refs, true, isDefault);
+}
+
+void APS5_VABI _ZNSt10moneypunctIwLb1EEC1Em_nid_postfix(MpunctFacet<std::uint16_t>* self, std::size_t refs) {
+    ConstructNamed(self, "C", refs, true, false);
+}
+
+void APS5_VABI _ZNSt10moneypunctIwLb1EEC2EPKcm_nid_postfix(MpunctFacet<std::uint16_t>* self, const char* name, std::size_t refs) {
+    ConstructNamed(self, name, refs, true, false);
+}
+
 void APS5_VABI _ZNSt10moneypunctIwLb1EEC2ERKSt8_Locinfomb_nid_postfix(MpunctFacet<std::uint16_t>* self, const GuestLocale::LocinfoStorage* locinfo, std::size_t refs, bool isDefault) {
     ConstructFromLocinfo(self, locinfo, refs, true, isDefault);
 }
 
+void APS5_VABI _ZNSt10moneypunctIwLb1EEC2Em_nid_postfix(MpunctFacet<std::uint16_t>* self, std::size_t refs) {
+    ConstructNamed(self, "C", refs, true, false);
+}
+
 void APS5_VABI _ZNSt10moneypunctIwLb1EED0Ev_nid_postfix(MpunctFacet<std::uint16_t>* self) {
     DeleteMpunct<std::uint16_t>(reinterpret_cast<GuestLocale::Facet*>(self));
+}
+
+void APS5_VABI _ZNSt10moneypunctIwLb1EED1Ev_nid_postfix(MpunctFacet<std::uint16_t>* self) {
+    DestroyMpunct<std::uint16_t>(reinterpret_cast<GuestLocale::Facet*>(self));
+}
+
+void APS5_VABI _ZNSt10moneypunctIwLb1EED2Ev_nid_postfix(MpunctFacet<std::uint16_t>* self) {
+    DestroyMpunct<std::uint16_t>(reinterpret_cast<GuestLocale::Facet*>(self));
+}
+
+void APS5_VABI _ZNSt7_MpunctIcE5_InitERKSt8_Locinfob_nid_postfix(MpunctFacet<char>* self, const GuestLocale::LocinfoStorage* locinfo, bool isDefault) {
+    InitMpunct(self, locinfo, isDefault);
+}
+
+void APS5_VABI _ZNSt7_MpunctIcEC2EPKcmbb_nid_postfix(MpunctFacet<char>* self, const char* name, std::size_t refs, bool international, bool isDefault) {
+    ConstructNamed(self, name, refs, international, isDefault);
 }
 
 void APS5_VABI _ZNSt7_MpunctIcEC2Emb_nid_postfix(MpunctFacet<char>* self, std::size_t refs, bool international) {
@@ -273,12 +422,28 @@ void APS5_VABI _ZNSt7_MpunctIcED0Ev_nid_postfix(MpunctFacet<char>* self) {
     DeleteMpunct<char>(reinterpret_cast<GuestLocale::Facet*>(self));
 }
 
+void APS5_VABI _ZNSt7_MpunctIcED1Ev_nid_postfix(MpunctFacet<char>* self) {
+    DestroyMpunct<char>(reinterpret_cast<GuestLocale::Facet*>(self));
+}
+
+void APS5_VABI _ZNSt7_MpunctIwE5_InitERKSt8_Locinfob_nid_postfix(MpunctFacet<std::uint16_t>* self, const GuestLocale::LocinfoStorage* locinfo, bool isDefault) {
+    InitMpunct(self, locinfo, isDefault);
+}
+
+void APS5_VABI _ZNSt7_MpunctIwEC2EPKcmbb_nid_postfix(MpunctFacet<std::uint16_t>* self, const char* name, std::size_t refs, bool international, bool isDefault) {
+    ConstructNamed(self, name, refs, international, isDefault);
+}
+
 void APS5_VABI _ZNSt7_MpunctIwEC2Emb_nid_postfix(MpunctFacet<std::uint16_t>* self, std::size_t refs, bool international) {
     ConstructNamed(self, "C", refs, international, false);
 }
 
 void APS5_VABI _ZNSt7_MpunctIwED0Ev_nid_postfix(MpunctFacet<std::uint16_t>* self) {
     DeleteMpunct<std::uint16_t>(reinterpret_cast<GuestLocale::Facet*>(self));
+}
+
+void APS5_VABI _ZNSt7_MpunctIwED1Ev_nid_postfix(MpunctFacet<std::uint16_t>* self) {
+    DestroyMpunct<std::uint16_t>(reinterpret_cast<GuestLocale::Facet*>(self));
 }
 
 }
