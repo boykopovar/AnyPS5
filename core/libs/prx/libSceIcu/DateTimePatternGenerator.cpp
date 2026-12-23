@@ -27,6 +27,7 @@ struct Generator {
     ~Generator() { Icu::DateTimePatternGeneratorBackend::Close(handle); }
 };
 
+std::mutex g_openMutex;
 std::mutex g_generatorsMutex;
 std::unordered_map<const void*, std::shared_ptr<Generator>> g_openGenerators;
 
@@ -194,12 +195,16 @@ std::int32_t APS5_VABI udatpg_getSkeleton_nid_postfix(UDateTimePatternGenerator*
 UDateTimePatternGenerator* APS5_VABI udatpg_open_nid_postfix(const char* locale, std::int32_t* status) {
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return nullptr;
-    const std::string name = locale ? ReadText(locale, -1, __func__) : std::string(Icu::DefaultLocaleName());
-    if (!Icu::DateTimePatternGeneratorBackend::SetDefaultLocale(Icu::DefaultLocaleName())) NotImplemented_nid_no_patch(__func__);
+    const std::string requested = locale ? ReadText(locale, -1, __func__) : std::string();
     const auto generator = std::make_shared<Generator>();
     auto outgoing = incoming;
-    void* opened = Icu::DateTimePatternGeneratorBackend::Open(name.c_str(), &outgoing);
-    generator->handle = opened;
+    {
+        std::lock_guard lock(g_openMutex);
+        const std::string guestDefault = Icu::DefaultLocaleName();
+        if (!Icu::DateTimePatternGeneratorBackend::SetDefaultLocale(guestDefault.c_str())) NotImplemented_nid_no_patch(__func__);
+        generator->handle = Icu::DateTimePatternGeneratorBackend::Open((locale ? requested : guestDefault).c_str(), &outgoing);
+    }
+    void* const opened = generator->handle;
     WriteStatus(status, incoming, outgoing, __func__);
     if (!opened) return nullptr;
     std::lock_guard lock(g_generatorsMutex);
