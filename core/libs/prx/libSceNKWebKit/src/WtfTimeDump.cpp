@@ -113,7 +113,21 @@ TFunction ReadSlot(PrintStream* out, std::size_t slot, const char* function) {
     if (!GuestCopyIn_nid_no_patch(&slotValue, slotAddress, sizeof(slotValue)))
         throw std::invalid_argument(std::string(function) + ": unreadable WTF::PrintStream vtable slot");
     if (!slotValue) throw std::invalid_argument(std::string(function) + ": empty WTF::PrintStream vtable slot");
+    if (!GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(slotValue)))
+        throw std::invalid_argument(std::string(function) + ": WTF::PrintStream vtable slot is not executable");
     return reinterpret_cast<TFunction>(slotValue);
+}
+
+std::string CopyGuestCString(const char* characters, const char* function) {
+    if (!characters) throw std::invalid_argument(std::string(function) + ": null WTF::ASCIILiteral string");
+    std::string result;
+    for (std::size_t offset = 0;; ++offset) {
+        char character = '\0';
+        if (!GuestCopyIn_nid_no_patch(&character, characters + offset, 1))
+            throw std::invalid_argument(std::string(function) + ": unreadable WTF::ASCIILiteral string");
+        if (character == '\0') return result;
+        result.push_back(character);
+    }
 }
 
 void APS5_VABI Printf_nid_no_patch(PrintStream* out, const char* format, ...) {
@@ -148,13 +162,22 @@ void PrintInternal(PrintStream* out, std::uint32_t value) {
 
 void PrintInternal(PrintStream* out, WTF::ClockType type);
 
+struct PrintStreamScope {
+    PrintStream* out{nullptr};
+    EndFunction endFn{nullptr};
+
+    ~PrintStreamScope() {
+        if (endFn) endFn(out);
+    }
+};
+
 template<typename... TValues>
 void Print(PrintStream* out, const TValues&... values) {
     const auto beginFn = ReadSlot<BeginFunction>(out, NKWebKit::WtfDumpAbi::PrintStreamBegin, "WTF::PrintStream::begin");
     const auto endFn = ReadSlot<EndFunction>(out, NKWebKit::WtfDumpAbi::PrintStreamEnd, "WTF::PrintStream::end");
     PrintStream* stream = beginFn(out);
+    const PrintStreamScope scope{out, endFn};
     (PrintInternal(stream, values), ...);
-    endFn(out);
 }
 
 const char* ClockTypeName(WTF::ClockType type) {
@@ -221,7 +244,7 @@ void APS5_VABI _ZNK3WTF9MediaTime4dumpERNS_11PrintStreamE(const WTF::MediaTime* 
         const std::uint32_t timeScale = value.m_timeScale;
         Print(out, timeValue, "/", timeScale, " = ");
     }
-    Print(out, _ZNK3WTF9MediaTime8toDoubleEv(self), "}");
+    Print(out, _ZNK3WTF9MediaTime8toDoubleEv(&value), "}");
 }
 
 void APS5_VABI _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(const NKWebKit::HttpAbi::ASCIILiteral* self, PrintStream* out) {
@@ -229,7 +252,8 @@ void APS5_VABI _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(const NKWebKit::Ht
     const char* characters = nullptr;
     if (!GuestCopyIn_nid_no_patch(&characters, &self->characters, sizeof(characters)))
         throw std::invalid_argument(std::string(__func__) + ": unreadable WTF::ASCIILiteral");
-    Print(out, characters);
+    const std::string text = CopyGuestCString(characters, __func__);
+    Print(out, text.c_str());
 }
 
 }

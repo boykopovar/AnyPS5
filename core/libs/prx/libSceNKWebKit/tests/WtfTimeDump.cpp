@@ -77,6 +77,33 @@ static void* const testVtable[] = {
     reinterpret_cast<void*>(&End),
 };
 
+static void* const badBeginVtable[] = {
+    reinterpret_cast<void*>(&Destroy),
+    reinterpret_cast<void*>(&Destroy),
+    reinterpret_cast<void*>(&Vprintf),
+    reinterpret_cast<void*>(&Flush),
+    reinterpret_cast<void*>(std::uintptr_t{0x10}),
+    reinterpret_cast<void*>(&End),
+};
+
+static void* const badEndVtable[] = {
+    reinterpret_cast<void*>(&Destroy),
+    reinterpret_cast<void*>(&Destroy),
+    reinterpret_cast<void*>(&Vprintf),
+    reinterpret_cast<void*>(&Flush),
+    reinterpret_cast<void*>(&Begin),
+    reinterpret_cast<void*>(std::uintptr_t{0x10}),
+};
+
+static void* const badVprintfVtable[] = {
+    reinterpret_cast<void*>(&Destroy),
+    reinterpret_cast<void*>(&Destroy),
+    reinterpret_cast<void*>(std::uintptr_t{0x10}),
+    reinterpret_cast<void*>(&Flush),
+    reinterpret_cast<void*>(&Begin),
+    reinterpret_cast<void*>(&End),
+};
+
 struct Streams {
     std::string log;
     TestStream inner{testVtable, &log, 'B', nullptr};
@@ -242,6 +269,38 @@ int main() {
         Require(Throws([&] { _ZNK3WTF24TimeWithDynamicClockType4dumpERNS_11PrintStreamE(&time, unmappedStream); }));
         Require(Throws([&] { _ZNK3WTF9MediaTime4dumpERNS_11PrintStreamE(&media, unmappedStream); }));
         Require(Throws([&] { _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(&literal, unmappedStream); }));
+        Require(streams.log.empty());
+    }
+
+    {
+        Streams streams;
+        WTF::Seconds seconds{1.0};
+        TestStream badBegin{badBeginVtable, &streams.log, 'C', &streams.inner};
+        TestStream badEnd{badEndVtable, &streams.log, 'C', &streams.inner};
+        auto* const beginStream = reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(&badBegin);
+        auto* const endStream = reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(&badEnd);
+        Require(Throws([&] { _ZNK3WTF7Seconds4dumpERNS_11PrintStreamE(&seconds, beginStream); }));
+        Require(Throws([&] { _ZNK3WTF7Seconds4dumpERNS_11PrintStreamE(&seconds, endStream); }));
+        Require(streams.log.empty());
+    }
+
+    {
+        std::string log;
+        TestStream badInner{badVprintfVtable, &log, 'B', nullptr};
+        badInner.target = &badInner;
+        TestStream outer{testVtable, &log, 'A', &badInner};
+        WTF::Seconds seconds{1.0};
+        auto* const stream = reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(&outer);
+        Require(Throws([&] { _ZNK3WTF7Seconds4dumpERNS_11PrintStreamE(&seconds, stream); }));
+        Require(log == "<AA>");
+    }
+
+    {
+        Streams streams;
+        NKWebKit::HttpAbi::ASCIILiteral unmapped{reinterpret_cast<const char*>(std::uintptr_t{0x10})};
+        NKWebKit::HttpAbi::ASCIILiteral nullString{nullptr};
+        Require(Throws([&] { _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(&unmapped, streams.Out()); }));
+        Require(Throws([&] { _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(&nullString, streams.Out()); }));
         Require(streams.log.empty());
     }
 
