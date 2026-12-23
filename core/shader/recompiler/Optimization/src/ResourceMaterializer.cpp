@@ -287,14 +287,14 @@ bool viewsPastLayerLimit(const DescriptorValue& descriptor, std::uint32_t limit)
     return limit != 0u && baseArray <= lastArray && lastArray - baseArray >= limit;
 }
 
-ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const ImageResource& base, std::uint32_t srgbDecodeFormats, bool gcn) {
+ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const ImageResource& base, std::uint32_t srgbDecodeFormats, bool gcn, bool asBound = false) {
     ImageDecode result;
     auto& decoded = result.decoded;
     decoded.mipCount = storageMipCount(base, descriptor);
     if (decoded.mipCount == 0u) {
         return rejectImage(PoisonReason::InvalidFormat, "storage image descriptor has an invalid mip range");
     }
-    if (nullImageDescriptor(base, descriptor)) {
+    if (!asBound && nullImageDescriptor(base, descriptor)) {
         decoded.numericClass = base.atomic ? IrTextureNumericClass::Uint : IrTextureNumericClass::Float;
         decoded.dimension = RdnaImageDimension::Dim2D;
         decoded.cube = false;
@@ -2411,7 +2411,7 @@ std::shared_ptr<ColumnDecode> columnDecode(const SharedValues<DescriptorValue>& 
     return chosen;
 }
 
-RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn);
+RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn, bool asBound = false);
 
 std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const ImageResource> modes, const DescriptorValue& words, std::uint64_t interfaceId, bool gcn, std::uint64_t& decodes, std::uint64_t& decodesShared) {
     if (interfaceId != 0u && words.dwordCount == 8u) {
@@ -3645,13 +3645,13 @@ const char* ResourceMaterializer::UnnormalizedSampleMismatch(const ImageResource
     return nullptr;
 }
 
-RuntimeImageModeMatch ResourceMaterializer::TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes) {
-    return tryRuntimeImageMode(image, descriptor, modes, GcnGuestShaders());
+RuntimeImageModeMatch ResourceMaterializer::TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool asBound) {
+    return tryRuntimeImageMode(image, descriptor, modes, GcnGuestShaders(), asBound);
 }
 
 namespace {
 
-RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn) {
+RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn, bool asBound) {
     RuntimeImageModeMatch result;
     const auto reject = [&](PoisonReason reason, std::string detail) {
         result.reason = reason;
@@ -3660,11 +3660,11 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
     };
     if (descriptor.dwordCount != 8u) throw std::runtime_error("runtime image descriptor must contain eight dwords");
     if (modes.empty()) throw std::runtime_error("prepared runtime image modes are missing");
-    if (nullImageDescriptor(image, descriptor)) {
+    if (!asBound && nullImageDescriptor(image, descriptor)) {
         result.mode = 0u;
         return result;
     }
-    const auto inspected = inspectImageDescriptor(descriptor, image, image.srgbDecodeFormats, gcn);
+    const auto inspected = inspectImageDescriptor(descriptor, image, image.srgbDecodeFormats, gcn, asBound);
     if (inspected.reason.has_value()) return reject(*inspected.reason, inspected.detail);
     const auto& decoded = inspected.decoded;
     const auto format = rawImageFormat(descriptor);
