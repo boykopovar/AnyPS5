@@ -231,6 +231,22 @@ void CheckTouchpad() {
     PadPublishInputForPort_nid_postfix(0, Touching(false, false, TouchPad, finger));
     PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, other));
     ExpectTouch("finger that moved after its click", TouchPad, 1, 1500, 300);
+
+    Begin();
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, other));
+    PadPublishInputForPort_nid_postfix(0, Touching(true, false, 0, other));
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, other));
+    ExpectTouch("half key with a finger on the other half", 0, 1, 1500, 300);
+
+    tap(Touching(true, false));
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, other));
+    ExpectTouch("finger that lands after a half key", 0, 1, 1500, 300);
+
+    Begin();
+    PadPublishInputForPort_nid_postfix(0, Touching(true, false, 0, other));
+    PadPublishInputForPort_nid_postfix(0, Touching(true, false, TouchPad, other));
+    PadPublishInputForPort_nid_postfix(0, Touching(true, false, 0, other));
+    ExpectTouch("click of a finger while a half key is held", TouchPad, 1, 1500, 300);
 }
 }
 
