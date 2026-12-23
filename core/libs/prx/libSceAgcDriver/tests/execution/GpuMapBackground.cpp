@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Presentation.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MapImportGate.hpp"
@@ -384,6 +385,31 @@ void Shutdown() {
 }
 
 
+void Released(std::shared_ptr<AgcDriver::VulkanDevice>& device) {
+    Memory memory(MappingBytes);
+    const std::weak_ptr<AgcDriver::VulkanDevice> released = device;
+    device.reset();
+    ArmHook();
+    Map(memory.At(0), MappingBytes);
+    Require(WaitForHook(), "window release during a map import: the import never started");
+    std::atomic<bool> done{false};
+    bool alive = true;
+    std::thread releasing([&] {
+        AgcDriverReleaseWindow_nid_postfix(nullptr);
+        alive = !released.expired();
+        done = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const bool early = done;
+    hookRelease = true;
+    releasing.join();
+    Driver::DrainMapImports();
+    Require(!hookTimedOut, "window release during a map import: the import was held past its limit");
+    Require(!early, "window release during a map import: the release returned while the map import thread still held the device");
+    Require(!alive, "window release during a map import: the device outlived the release");
+    Unmap(memory.At(0));
+}
+
 using AgcDriver::Graphics::PreparedJoinCounters;
 
 constexpr std::uint64_t DefaultImportWindow = 8ull << 20u;
@@ -635,7 +661,7 @@ int main(int argc, char** argv) {
                 }
             }
         } shutdown;
-        const auto device = DriverTestAccess::Device();
+        auto device = DriverTestAccess::Device();
         Require(device != nullptr, "GPU mapping on the map import thread: the driver has no device");
         Memory adopt(MappingBytes);
         Register(adopt.At(0), MappingBytes);
@@ -658,6 +684,7 @@ int main(int argc, char** argv) {
         else if (mode == "--prepared_budget") PreparedBudget(*device);
         else if (mode == "--prepared_reserved") PreparedReserved(*device);
         else if (mode == "--shutdown") Shutdown();
+        else if (mode == "--released") Released(device);
         else throw std::invalid_argument("unknown mode " + std::string(mode));
         Unmap(adopt.At(0));
         std::cout << "GPU mapping " << mode << " test passed\n";

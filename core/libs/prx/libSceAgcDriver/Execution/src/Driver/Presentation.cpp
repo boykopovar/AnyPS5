@@ -288,11 +288,18 @@ void Driver::reportPresents(double waitedMs, std::size_t inFlight) {
 
 void Driver::ReleaseWindow(void* window) {
     if (const auto current = device.Load(); current != nullptr && current->Window() == window) current->EndHeadsetSession();
+    std::shared_ptr<VulkanDevice> released;
+    {
+        std::lock_guard lock(GuestMemory::GpuMutex());
+        if (!device || device->Window() != window) return;
+        released = device.Load();
+        released->CloseHandoverRequests();
+        AwaitLibraryPrebuilds();
+        device.Reset();
+    }
+    DrainMapImports();
     std::lock_guard lock(GuestMemory::GpuMutex());
-    if (!device || device->Window() != window) return;
-    device->CloseHandoverRequests();
-    AwaitLibraryPrebuilds();
-    device.Reset();
+    released.reset();
 }
 
 void Driver::checkShaderHotReload() {
