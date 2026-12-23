@@ -88,7 +88,6 @@ constexpr int GuestEdeadlk = 11;
 constexpr int GuestEopnotsupp = 45;
 constexpr int GuestEagain = 35;
 constexpr int GuestEnosys = 78;
-std::atomic<int> g_gameCpumode{1};
 constexpr int GuestEloop = 62;
 constexpr int GuestEnametoolong = 63;
 constexpr int GuestEnotempty = 66;
@@ -499,15 +498,14 @@ int APS5_VABI sceKernelGetOpenPsIdForSystem(void* id) {
 }
 
 int APS5_VABI sceKernelGetCpumodeGame(int* mode) {
-    if (mode == nullptr) throw std::runtime_error("sceKernelGetCpumodeGame: a null output faults on the console");
-    const int val = g_gameCpumode.load(std::memory_order_relaxed);
-    if (!GuestCopyOut_nid_no_patch(mode, &val, sizeof(val))) return SCE_KERNEL_ERROR_EFAULT;
+    const int val = KernelGetCpumodeGame_nid_no_patch();
+    if (!GuestCopyOut_nid_no_patch(mode, &val, sizeof(val))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceKernelSetCpumodeGame(int mode) {
     if (static_cast<unsigned int>(mode) > 1) return SCE_KERNEL_ERROR_EINVAL;
-    g_gameCpumode.store(mode, std::memory_order_relaxed);
+    KernelSetCpumodeGame_nid_no_patch(mode);
     return 0;
 }
 
@@ -631,13 +629,14 @@ KernelModule APS5_VABI sceKernelLoadStartModuleForSysmodule(const char* moduleFi
 }
 
 int APS5_VABI sceKernelIsModuleLoaded(const char* name) {
-    if (!name) throw std::invalid_argument("sceKernelIsModuleLoaded: null name");
+    if (!name) GuestFault_nid_no_patch(__func__);
     KernelModule handles[0x300];
     std::size_t count = 0;
     if (const int result = sceKernelGetModuleListInternal(handles, std::size(handles), &count)) return result;
     std::string copy;
     const int copied = CopyGuestString_nid_no_patch(name, 256, copy);
     if (copied == 63) return SCE_KERNEL_ERROR_ESRCH;
+    if (copied == 14) GuestFault_nid_no_patch(__func__);
     if (copied != 0) return SCE_KERNEL_ERROR_EFAULT;
     for (std::size_t i = 0; i < count; ++i) {
         ModuleInfo info{};

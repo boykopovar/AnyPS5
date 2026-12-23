@@ -145,6 +145,15 @@ static int CheckedRackOption(std::uint32_t rackId, const Ngs2RackOption* option,
     if (rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) result = Ngs2CheckCustomRack(rackId, options.customSampler.custom_rack_option, 0);
     if (rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING) result = Ngs2CheckCustomRack(rackId, options.customSubmixer.custom_rack_option, options.customSubmixer.max_inputs);
     if (result != SCE_NGS2_OK) return result;
+    if (!PS4_LIBRARY && (rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) && operation == RackOperation::Create) {
+        const auto& custom = rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER ? options.customSampler.custom_rack_option : options.customSubmixer.custom_rack_option;
+        for (std::uint32_t m = 0; m < custom.num_modules; m++) {
+            const auto& module = custom.module[m];
+            if (module.module_id == SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION && module.state_size != 0 && module.state_offset == 0) {
+                return SCE_NGS2_ERROR_INVALID_STATE_OFFSET;
+            }
+        }
+    }
     if (rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER && options.customSampler.max_waveform_blocks == 0) return SCE_NGS2_ERROR_INVALID_NUM_WAVEFORM_BLOCKS;
     if (maxChannels > NGS2_MAX_CHANNELS && rackId != SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) {
         if (rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING) {
@@ -154,6 +163,16 @@ static int CheckedRackOption(std::uint32_t rackId, const Ngs2RackOption* option,
     }
     if (rackId == SCE_NGS2_RACK_ID_REVERB && options.reverb.reverb_size != 1) {
         throw std::runtime_error("NGS2: reverb rack size " + std::to_string(options.reverb.reverb_size) + " is not implemented");
+    }
+    if (!PS4_LIBRARY && operation == RackOperation::Create &&
+        (rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER || rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER)) {
+        const auto& custom = rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER ? options.customSampler.custom_rack_option : options.customSubmixer.custom_rack_option;
+        for (std::uint32_t m = 0; m < custom.num_modules; m++) {
+            const auto& module = custom.module[m];
+            if (module.module_id == SCE_NGS2_CUSTOM_MODULE_ID_PITCH_SHIFT && module.state_size != 0) {
+                return SCE_NGS2_ERROR_INVALID_STATE_SIZE;
+            }
+        }
     }
     return SCE_NGS2_OK;
 }
@@ -237,6 +256,7 @@ static int CreateRack(Ngs2Handle systemHandle, std::uint32_t rackId, const RackO
     if (system == nullptr || system->uid != systemUid) return SCE_NGS2_ERROR_INVALID_SYSTEM_HANDLE;
     rack->uid = system->nextRackUid++;
     system->racks.push_back(rack);
+    ++system->topologyGeneration;
     pending.release();
     *handle = reinterpret_cast<Ngs2Handle>(rack);
     return SCE_NGS2_OK;
@@ -246,6 +266,7 @@ int Ngs2DestroyRack(Ngs2Rack& rack, Ngs2ContextBufferInfo* outBufferInfo) {
     if (rack.lockDepth != 0) Ngs2LeaveExclusive(rack.lockDepth);
     rack.destroying = true;
     auto& racks = rack.system != nullptr ? rack.system->racks : Ngs2DetachedRacks();
+    if (rack.system != nullptr) ++rack.system->topologyGeneration;
     std::erase(racks, &rack);
     Ngs2NotifyWaiters();
     for (auto* other : racks) {

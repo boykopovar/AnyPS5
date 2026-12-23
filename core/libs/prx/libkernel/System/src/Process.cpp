@@ -92,6 +92,9 @@ constexpr int errnoNotDir = 20;
 constexpr int freebsdGroupsMax = 1023;
 std::mutex supplementaryGroupsMutex;
 std::vector<std::uint32_t> supplementaryGroups{0};
+constexpr int cpumodeForGameMode0 = 1;
+constexpr int cpumodeForGameMode1 = 5;
+std::atomic<int> gameCpumode{1};
 std::mutex processPropertiesMutex;
 std::map<std::array<char, 32>, std::array<std::int64_t, 4>> processProperties;
 constexpr unsigned freebsdWaitOptions = 0x8000003Fu;
@@ -1086,7 +1089,15 @@ int APS5_VABI sceKernelGetMainSocId(void) {
 }
 
 int APS5_VABI sceKernelGetCpumode(void) {
-    return 0;
+    return gameCpumode.load(std::memory_order_relaxed) == 0 ? cpumodeForGameMode0 : cpumodeForGameMode1;
+}
+
+int KernelGetCpumodeGame_nid_no_patch() {
+    return gameCpumode.load(std::memory_order_relaxed);
+}
+
+void KernelSetCpumodeGame_nid_no_patch(int mode) {
+    gameCpumode.store(mode, std::memory_order_relaxed);
 }
 
 std::uint64_t APS5_VABI sceKernelGetGPI(void) {
@@ -1158,7 +1169,7 @@ int APS5_VABI sceKernelCreateUuidV4(std::uint8_t* uuid) {
     HostEntropy_nid_no_patch(value.data(), value.size());
     value[6] = static_cast<std::uint8_t>((value[6] & 0x0fu) | 0x40u);
     value[8] = static_cast<std::uint8_t>((value[8] & 0x3fu) | 0x80u);
-    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), value.size())) return SCE_KERNEL_ERROR_EFAULT;
+    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), value.size())) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

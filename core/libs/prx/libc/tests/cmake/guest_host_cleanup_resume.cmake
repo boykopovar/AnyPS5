@@ -1,0 +1,10 @@
+add_test_executable(guest_host_cleanup_resume_tests ${LIBS_INCLUDE_DIR}/tests/GuestHostCleanupResume.cpp)
+target_include_directories(guest_host_cleanup_resume_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(guest_host_cleanup_resume_tests PRIVATE libc)
+configure_windows_unwind(guest_host_cleanup_resume_tests)
+add_test(NAME guest_host_cleanup_resume COMMAND guest_host_cleanup_resume_tests)
+set_tests_properties(guest_host_cleanup_resume PROPERTIES TIMEOUT 20)
+if(WIN32)
+    set_tests_properties(guest_host_cleanup_resume PROPERTIES ENVIRONMENT_MODIFICATION
+        "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+endif()

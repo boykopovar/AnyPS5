@@ -1,3 +1,4 @@
+#include "prx/libSceIcu/ConstrainedFieldPosition.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/include/Availability.hpp"
 #include "ucmndata.h"
@@ -36,8 +37,13 @@ constexpr std::int32_t InvalidFormat = 3;
 constexpr std::int32_t FallbackWarning = -128;
 constexpr std::int32_t NotTerminated = -124;
 constexpr std::int32_t LengthSentinel = 0x5a5a5a5a;
+constexpr std::int32_t InvalidState = 27;
 constexpr std::int32_t ListAnd = 0;
 constexpr std::int32_t ListWide = 0;
+constexpr std::int32_t ListCategory = 3;
+constexpr std::int32_t ListSpanCategory = 0x1003;
+constexpr std::int32_t LiteralField = 0;
+constexpr std::int32_t ElementField = 1;
 
 void Require(bool value, std::source_location location = std::source_location::current()) {
     if (value) return;
@@ -46,18 +52,24 @@ void Require(bool value, std::source_location location = std::source_location::c
 }
 
 template<typename TAction>
-void RequireFault(TAction action, std::source_location location = std::source_location::current()) {
+void RequireFaultIn(std::string_view function, TAction action, std::source_location location = std::source_location::current()) {
     errno = 61;
     try {
         action();
     } catch (const std::exception& error) {
-        Require(std::string_view(error.what())
-                    .starts_with("ufmtval_getString_nid_postfix called with an input the console module faults on"),
+        const std::string_view message(error.what());
+        Require(message.starts_with(function) &&
+                    message.substr(function.size()).starts_with(" called with an input the console module faults on"),
                 location);
         Require(errno == 61, location);
         return;
     }
     Require(false, location);
+}
+
+template<typename TAction>
+void RequireFault(TAction action, std::source_location location = std::source_location::current()) {
+    RequireFaultIn("ufmtval_getString_nid_postfix", action, location);
 }
 
 std::vector<char> LoadResource(const std::string& path) {
@@ -188,6 +200,132 @@ void CheckRejected(const UFormattedValue* value) {
     Require(*static_cast<const std::int32_t*>(page.base) == 0);
 }
 
+struct Span {
+    std::int32_t category;
+    std::int32_t field;
+    std::int32_t start;
+    std::int32_t limit;
+};
+
+void RequirePositions(const UFormattedValue* value, UConstrainedFieldPosition* position, std::initializer_list<Span> expected,
+                      std::int32_t end, std::int32_t endCategory, std::int32_t endField,
+                      std::source_location location = std::source_location::current()) {
+    for (const auto& span : expected) {
+        std::int32_t status = FallbackWarning;
+        errno = 29;
+        Require(ufmtval_nextPosition_nid_postfix(value, position, &status) == 1 && status == FallbackWarning, location);
+        Require(errno == 29, location);
+        std::int32_t start = -1;
+        std::int32_t limit = -1;
+        status = 0;
+        ucfpos_getIndexes_nid_postfix(position, &start, &limit, &status);
+        Require(ucfpos_getCategory_nid_postfix(position, &status) == span.category, location);
+        Require(ucfpos_getField_nid_postfix(position, &status) == span.field, location);
+        Require(start == span.start && limit == span.limit && status == 0, location);
+    }
+    std::int32_t status = 0;
+    Require(ufmtval_nextPosition_nid_postfix(value, position, &status) == 0 && status == 0, location);
+    std::int32_t start = -1;
+    std::int32_t limit = -1;
+    ucfpos_getIndexes_nid_postfix(position, &start, &limit, &status);
+    Require(start == end && limit == end, location);
+    Require(ucfpos_getCategory_nid_postfix(position, &status) == endCategory, location);
+    Require(ucfpos_getField_nid_postfix(position, &status) == endField && status == 0, location);
+    Require(ufmtval_nextPosition_nid_postfix(value, position, &status) == 0 && status == 0, location);
+}
+
+UConstrainedFieldPosition* OpenPosition() {
+    std::int32_t status = 0;
+    UConstrainedFieldPosition* position = ucfpos_open_nid_postfix(&status);
+    Require(position != nullptr && status == 0);
+    return position;
+}
+
+void CheckPositions(const UListFormatter* formatter, UFormattedList* result, const UFormattedValue* value) {
+    UConstrainedFieldPosition* position = OpenPosition();
+    Format(formatter, result, {u"a", u"b", u"c"});
+    RequirePositions(value, position,
+                     {{ListSpanCategory, 0, 0, 1}, {ListCategory, ElementField, 0, 1}, {ListCategory, LiteralField, 1, 3},
+                      {ListSpanCategory, 1, 3, 4}, {ListCategory, ElementField, 3, 4}, {ListCategory, LiteralField, 4, 10},
+                      {ListSpanCategory, 2, 10, 11}, {ListCategory, ElementField, 10, 11}},
+                     11, ListCategory, ElementField);
+    ucfpos_close_nid_postfix(position);
+
+    position = OpenPosition();
+    std::int32_t status = 0;
+    ucfpos_constrainCategory_nid_postfix(position, ListCategory, &status);
+    RequirePositions(value, position,
+                     {{ListCategory, ElementField, 0, 1}, {ListCategory, LiteralField, 1, 3}, {ListCategory, ElementField, 3, 4},
+                      {ListCategory, LiteralField, 4, 10}, {ListCategory, ElementField, 10, 11}},
+                     11, ListCategory, ElementField);
+    ucfpos_close_nid_postfix(position);
+
+    position = OpenPosition();
+    ucfpos_constrainField_nid_postfix(position, ListSpanCategory, 1, &status);
+    RequirePositions(value, position, {{ListSpanCategory, 1, 3, 4}}, 11, ListSpanCategory, 1);
+    ucfpos_close_nid_postfix(position);
+
+    position = OpenPosition();
+    ucfpos_constrainField_nid_postfix(position, ListCategory, ElementField, &status);
+    Format(formatter, result, {u"xy", u"z"});
+    RequirePositions(value, position, {{ListCategory, ElementField, 0, 2}, {ListCategory, ElementField, 7, 8}}, 8, ListCategory,
+                     ElementField);
+
+    std::array<std::uint32_t, 8> foreign{};
+    foreign.fill(0xa5a5a5a5);
+    auto* foreignPosition = reinterpret_cast<UConstrainedFieldPosition*>(foreign.data());
+    for (const std::int32_t incoming : {0, FallbackWarning}) {
+        status = incoming;
+        Require(ufmtval_nextPosition_nid_postfix(value, foreignPosition, &status) == 0 && status == InvalidFormat);
+        status = incoming;
+        Require(ufmtval_nextPosition_nid_postfix(value, nullptr, &status) == 0 && status == IllegalArgument);
+        status = incoming;
+        Require(ufmtval_nextPosition_nid_postfix(reinterpret_cast<const UFormattedValue*>(foreign.data()), nullptr, &status) == 0);
+        Require(status == InvalidFormat);
+        status = incoming;
+        Require(ufmtval_nextPosition_nid_postfix(nullptr, foreignPosition, &status) == 0 && status == IllegalArgument);
+    }
+    for (const auto word : foreign) Require(word == 0xa5a5a5a5);
+    status = 1;
+    Require(ufmtval_nextPosition_nid_postfix(reinterpret_cast<const UFormattedValue*>(std::uintptr_t{0x10}),
+                                             reinterpret_cast<UConstrainedFieldPosition*>(std::uintptr_t{0x10}), &status) == 0);
+    Require(status == 1);
+
+    std::array<std::uint32_t, 8> forged{};
+    forged[0] = 0x55465600;
+    status = 0;
+    RequireFaultIn("ufmtval_nextPosition_nid_postfix", [&] {
+        ufmtval_nextPosition_nid_postfix(reinterpret_cast<const UFormattedValue*>(forged.data()), position, &status);
+    });
+    RequireFaultIn("ufmtval_nextPosition_nid_postfix", [&] {
+        ufmtval_nextPosition_nid_postfix(reinterpret_cast<const UFormattedValue*>(std::uintptr_t{0x10}), position, &status);
+    });
+    RequireFaultIn("ufmtval_nextPosition_nid_postfix", [&] {
+        ufmtval_nextPosition_nid_postfix(value, reinterpret_cast<UConstrainedFieldPosition*>(std::uintptr_t{0x10}), &status);
+    });
+    Require(status == 0);
+    ucfpos_close_nid_postfix(position);
+
+    UFormattedList* empty = ulistfmt_openResult_nid_postfix(&status);
+    Require(empty != nullptr && status == 0);
+    const UFormattedValue* emptyValue = ulistfmt_resultAsValue_nid_postfix(empty, &status);
+    Require(emptyValue != nullptr && status == 0);
+    position = OpenPosition();
+    Require(ufmtval_nextPosition_nid_postfix(emptyValue, position, &status) == 0 && status == InvalidState);
+    std::int32_t start = -1;
+    std::int32_t limit = -1;
+    status = 0;
+    ucfpos_getIndexes_nid_postfix(position, &start, &limit, &status);
+    Require(start == 0 && limit == 0 && status == 0);
+    const GuardedPage page;
+    RequireFaultIn("ufmtval_nextPosition_nid_postfix", [&] {
+        ufmtval_nextPosition_nid_postfix(emptyValue, position, static_cast<std::int32_t*>(page.base));
+    });
+    Require(*static_cast<const std::int32_t*>(page.base) == 0);
+    ucfpos_close_nid_postfix(position);
+    ulistfmt_closeResult_nid_postfix(empty);
+}
+
 void CheckListValue(const char* core) {
     RegisterData(core);
     std::int32_t status = 0;
@@ -203,6 +341,7 @@ void CheckListValue(const char* core) {
     Format(formatter, result, {u"x", u"y"});
     RequireText(value, u"x and y");
     CheckRejected(value);
+    CheckPositions(formatter, result, value);
 
     ulistfmt_closeResult_nid_postfix(result);
     ulistfmt_close_nid_postfix(formatter);
