@@ -258,6 +258,17 @@ void RunWakeRelay(int reader) {
     }
 }
 
+struct RelaySignalMask {
+    sigset_t creator{};
+    RelaySignalMask() {
+        sigset_t blocked;
+        sigfillset(&blocked);
+        for (const int fault : {SIGILL, SIGTRAP, SIGABRT, SIGFPE, SIGBUS, SIGSEGV}) sigdelset(&blocked, fault);
+        pthread_sigmask(SIG_BLOCK, &blocked, &creator);
+    }
+    ~RelaySignalMask() { pthread_sigmask(SIG_SETMASK, &creator, nullptr); }
+};
+
 void EnsureWakeRelay() {
     auto& pending = Pending();
     if (pending.wakeWriter.load(std::memory_order_acquire) >= 0) return;
@@ -269,7 +280,10 @@ void EnsureWakeRelay() {
         ::close(ends[1]);
         throw std::runtime_error("signal: configuring the wake pipe failed with errno " + std::to_string(failure));
     }
-    Libc::StartHostThread(RunWakeRelay, ends[0]).detach();
+    {
+        const RelaySignalMask inherited;
+        Libc::StartHostThread(RunWakeRelay, ends[0]).detach();
+    }
     pending.wakeWriter.store(ends[1], std::memory_order_release);
 }
 
