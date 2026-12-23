@@ -152,6 +152,8 @@ def parse_replay_host_report(stderr, expected_commit=None):
                 key, value = line.split(": ", 1)
                 if section == "environment" and not key.startswith(HOST_ENVIRONMENT_PREFIXES):
                     break
+                if section == "memory" and key not in HOST_KEYS[section]:
+                    break
                 if section in HOST_KEYS and key not in HOST_KEYS[section]:
                     raise ValueError(f"unknown host report {section} field: {key}")
                 if not re.fullmatch(r"[A-Za-z0-9_]+", key) or (not value and section != "environment") or len(value) > 16384:

@@ -395,8 +395,14 @@ class FrameReplayReportTests(unittest.TestCase):
             self.assertNotIn("memory", report.parse_replay_host_report(HOST, COMMIT))
             with self.assertRaisesRegex(ValueError, "host report memory is incomplete"):
                 report.parse_replay_host_report(raw.replace("placed_maps: unsupported\n", ""), COMMIT)
-            with self.assertRaisesRegex(ValueError, "unknown host report memory field"):
+            with self.assertRaisesRegex(ValueError, "host report memory is incomplete"):
                 report.parse_replay_host_report(raw.replace("placed_maps", "resizable_bar"), COMMIT)
+
+        with self.subTest("a diagnostic after the memory facts ends the host report"):
+            raw = HOST + "[memory]\nhost_visible_device_local_mib: 256\nhost_import_alignment: 4096\nplaced_maps: unsupported\n"
+            parsed = report.parse_replay_host_report(raw + "[float-controls] f16 to f32 NaN results: preserved; f32 to f16 NaN results: preserved (3 ms)\n", COMMIT)
+            self.assertEqual(parsed["memory"], {"host_visible_device_local_mib": "256", "host_import_alignment": "4096", "placed_maps": "unsupported"})
+            self.assertEqual(parsed["raw"], raw)
 
         with self.subTest("a diagnostic after the environment ends the host report"):
             parsed = report.parse_replay_host_report(HOST + "agc_frame_replay: the GPU lacks shaderInt64\n", COMMIT)
