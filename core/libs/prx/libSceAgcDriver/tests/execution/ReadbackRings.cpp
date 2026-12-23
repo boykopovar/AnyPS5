@@ -743,7 +743,7 @@ int main() {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
             const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
-            if (context.hostImportAlignment == 0 || !context.readTrapsOverHostPointerImports || std::getenv("APS5_NO_LABEL_READ_TRAP") != nullptr) {
+            if (context.hostImportAlignment == 0 || !context.memoryPolicy.readTrapsOverHostPointerImports || std::getenv("APS5_NO_LABEL_READ_TRAP") != nullptr) {
                 std::puts("skipped, this driver keeps label read traps off host pointer imports");
                 return Skipped;
             }
