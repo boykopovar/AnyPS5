@@ -270,7 +270,7 @@ int main() {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
             const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
-            trappable = context.hostImportAlignment != 0 && context.readTrapsOverHostPointerImports;
+            trappable = context.hostImportAlignment != 0 && context.memoryPolicy.readTrapsOverHostPointerImports;
         }
         const bool off = std::getenv("APS5_NO_LABEL_READ_TRAP") != nullptr;
         if (!off && !trappable) {
