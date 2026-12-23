@@ -89,7 +89,6 @@ struct ParserState {
     void* coreBlock = nullptr;
     void* adapterBlock = nullptr;
     void* handler = nullptr;
-    bool handlerSet = false;
     void* userData = nullptr;
     bool skipWhiteSpace = true;
     bool resolveEntity = false;
@@ -366,15 +365,21 @@ bool CallReference(ParserState* state, int kind, std::string_view text) {
 bool CallStartElement(ParserState* state, const Tag& tag) {
     XmlHandle list{nullptr};
     const int status = XmlDom::ContainerInitialize(&list, state->initializer);
-    if (status == 0) {
-        for (const auto& attribute : tag.attributes) {
-            const XmlString name = Make(attribute.first);
-            const XmlString value = Make(attribute.second);
-            XmlDom::ContainerAddAttribute(&list, &name, &value);
+    int result;
+    try {
+        if (status == 0) {
+            for (const auto& attribute : tag.attributes) {
+                const XmlString name = Make(attribute.first);
+                const XmlString value = Make(attribute.second);
+                XmlDom::ContainerAddAttribute(&list, &name, &value);
+            }
         }
+        const XmlString name = Make(tag.name);
+        result = Vtable(state).startElement(state->handler, state->userData, &name, &list);
+    } catch (...) {
+        XmlDom::ContainerTerminate(&list);
+        throw;
     }
-    const XmlString name = Make(tag.name);
-    const int result = Vtable(state).startElement(state->handler, state->userData, &name, &list);
     XmlDom::ContainerTerminate(&list);
     return result != 0;
 }
@@ -403,13 +408,16 @@ int ParserInitialize(XmlHandle* self, const XmlHandle* initializer) {
     state->initializer = initializer;
     state->implBlock = Allocate(state.get(), ImplSize);
     if (state->implBlock == nullptr) return ErrorNoMemory;
-    state->engineBlock = Allocate(state.get(), EngineSize);
-    if (state->engineBlock == nullptr) {
+    try {
+        state->engineBlock = Allocate(state.get(), EngineSize);
+        if (state->engineBlock == nullptr) throw std::logic_error("sce::Xml::Sax::Parser::initialize: the 13.42 module leaves the object pointing at the released block when the second allocation fails");
+        state->coreBlock = Allocate(state.get(), CoreSize);
+        if (state->coreBlock == nullptr) throw std::logic_error("sce::Xml::Sax::Parser::initialize: a failure of the third allocation leaves a partial engine that is not measured");
+    } catch (...) {
+        if (state->engineBlock != nullptr) Deallocate(state.get(), state->engineBlock);
         Deallocate(state.get(), state->implBlock);
-        throw std::logic_error("sce::Xml::Sax::Parser::initialize: the 13.42 module leaves the object pointing at the released block when the second allocation fails");
+        throw;
     }
-    state->coreBlock = Allocate(state.get(), CoreSize);
-    if (state->coreBlock == nullptr) throw std::logic_error("sce::Xml::Sax::Parser::initialize: a failure of the third allocation leaves a partial engine that is not measured");
     ParserState* owned = state.release();
     std::memcpy(owned->implBlock, &owned, sizeof(owned));
     self->impl = owned->implBlock;
@@ -449,13 +457,12 @@ int ParserSetDocumentHandler(XmlHandle* self, void* handler) {
     if (self->impl == nullptr) return 0;
     ParserState* state = StateOf(self);
     if (state->adapterBlock != nullptr) {
-        Deallocate(state, state->adapterBlock);
-        state->adapterBlock = nullptr;
+        state->handler = nullptr;
+        Deallocate(state, std::exchange(state->adapterBlock, nullptr));
     }
     state->adapterBlock = Allocate(state, AdapterSize);
     if (state->adapterBlock == nullptr) throw std::logic_error("sce::Xml::Sax::Parser::setDocumentHandler: the 13.42 module keeps the released adapter when its allocation fails");
     state->handler = handler;
-    state->handlerSet = true;
     return 0;
 }
 
@@ -482,7 +489,7 @@ int ParserParse(XmlHandle* self, const XmlString* text, bool last) {
     if (text == nullptr || text->buffer == nullptr || text->size == 0) return ErrorInvalidParameter;
     ParserState* state = StateOf(self);
     if (!state->inProgress) state->document = DocumentState{};
-    if (!state->handlerSet) {
+    if (state->adapterBlock == nullptr) {
         state->inProgress = false;
         return ErrorHandlerNotSet;
     }
