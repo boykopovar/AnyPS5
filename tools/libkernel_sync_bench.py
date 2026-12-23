@@ -1,4 +1,7 @@
 import argparse
+import errno
+import io
+import os
 import statistics
 import subprocess
 import sys
@@ -28,6 +31,32 @@ def run(executable, affinity, scale, select):
 def spread(values):
     middle = statistics.median(values)
     return (max(values) - min(values)) / middle * 100 if middle else 0.0
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main():
@@ -60,7 +89,7 @@ def main():
             print(f"run {pair + 1}/{args.runs} {arm} done", file=sys.stderr, flush=True)
     names = list(samples["base"][0])
     cpu = next(key for key in samples["base"][0][names[0]] if key.startswith("cpu_"))
-    print(f"{'scenario':26} {'metric':12} {'base':>12} {'spread%':>8} {'change':>12} {'spread%':>8} {'change/base':>11}")
+    write_stdout(f"{'scenario':26} {'metric':12} {'base':>12} {'spread%':>8} {'change':>12} {'spread%':>8} {'change/base':>11}\n")
     for name in names:
         for metric in ("wall_ns", cpu, "late_us_p50", "late_us_p99", "early"):
             if metric not in samples["base"][0][name]:
@@ -69,8 +98,8 @@ def main():
             after = [run[name][metric] for run in samples["change"]]
             ratios = [a / b for a, b in zip(after, before) if b]
             ratio = f"{statistics.median(ratios):11.3f}" if ratios else f"{'-':>11}"
-            print(f"{name:26} {metric:12} {statistics.median(before):12.1f} {spread(before):8.1f} "
-                  f"{statistics.median(after):12.1f} {spread(after):8.1f} {ratio}")
+            write_stdout(f"{name:26} {metric:12} {statistics.median(before):12.1f} {spread(before):8.1f} "
+                         f"{statistics.median(after):12.1f} {spread(after):8.1f} {ratio}\n")
 
 
 if __name__ == "__main__":

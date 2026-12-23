@@ -685,5 +685,73 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(out, "# T\n\n### A\n\n- a\n\n### B\n\n- b\n")
 
 
+class ClosedPipeTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        subprocess.run(["git", "-C", str(self.root), "init", "-q", "-b", "main"], check=True, capture_output=True)
+        index = self.root / INDEX
+        index.parent.mkdir(parents=True, exist_ok=True)
+        index.write_text(ORIGINAL, encoding="utf-8")
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            result = subprocess.run([sys.executable, str(TOOL), "split"], cwd=self.root,
+                                    stdout=write_fd, stderr=subprocess.PIPE, timeout=20)
+        finally:
+            os.close(write_fd)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = debt_split.sys.stdout
+        try:
+            debt_split.sys.stdout = None
+            debt_split.write_stdout("output")
+        finally:
+            debt_split.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = debt_split.sys.stdout
+        try:
+            broken = BrokenPipe()
+            debt_split.sys.stdout = broken
+            with patch.object(debt_split.os, "open", side_effect=OSError(24, "too many open files")):
+                debt_split.write_stdout("output")
+            self.assertIsNot(debt_split.sys.stdout, broken)
+            debt_split.sys.stdout.flush()
+        finally:
+            debt_split.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = debt_split.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            debt_split.sys.stdout = broken
+            with patch.object(debt_split.os, "open", return_value=devnull), \
+                    patch.object(debt_split.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                debt_split.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(debt_split.sys.stdout, broken)
+            debt_split.sys.stdout.flush()
+        finally:
+            debt_split.sys.stdout = original
+
+
 if __name__ == "__main__":
     unittest.main()

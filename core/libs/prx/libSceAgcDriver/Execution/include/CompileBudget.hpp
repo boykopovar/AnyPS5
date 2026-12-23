@@ -351,7 +351,9 @@ public:
 
     class Background {
     public:
-        Background(CompileMemory& memory, std::uint64_t spirvBytes, std::stop_token stop = {}) : memory(memory), bytes(EstimateHostBytes(spirvBytes)), outer(current) {
+        Background(CompileMemory& memory, std::uint64_t spirvBytes, std::function<void()> blocked) : Background(memory, spirvBytes, std::stop_token{}, std::move(blocked)) {}
+
+        Background(CompileMemory& memory, std::uint64_t spirvBytes, std::stop_token stop = {}, std::function<void()> blocked = {}) : memory(memory), bytes(EstimateHostBytes(spirvBytes)), outer(current) {
             std::unique_lock lock(memory.mutex);
             bool fits = false;
             const auto decided = [&] {
@@ -371,6 +373,11 @@ public:
                 return true;
             };
             if (!decided()) {
+                if (blocked) {
+                    lock.unlock();
+                    std::exchange(blocked, {})();
+                    lock.lock();
+                }
                 struct Wait {
                     std::uint64_t& count;
                     explicit Wait(std::uint64_t& count) : count(count) { ++count; }

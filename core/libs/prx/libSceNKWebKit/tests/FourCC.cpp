@@ -1,6 +1,7 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -38,10 +39,13 @@ static void Check(const String& string, bool engaged, std::uint32_t value) {
     Require(storage.before == 0x12345678 && storage.after == 0x87654321);
     const auto* bytes = reinterpret_cast<const unsigned char*>(&storage.result);
     Require(bytes[0] == static_cast<unsigned char>(engaged));
+    for (std::size_t index = 1; index < 4; ++index) Require(bytes[index] == 0xa5);
     if (engaged) {
         std::uint32_t actual;
         std::memcpy(&actual, bytes + 4, sizeof(actual));
         Require(actual == value);
+    } else {
+        for (std::size_t index = 4; index < sizeof(storage.result); ++index) Require(bytes[index] == 0xa5);
     }
 }
 
@@ -62,6 +66,17 @@ static bool Rejected(const String* string) {
     bool rejected = false;
     try {
         _ZN7WebCore6FourCC10fromStringERKN3WTF6StringE(&result, string);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    return rejected && errno == 71;
+}
+
+static bool RejectedResult(OptionalFourCC* result, const String& string) {
+    errno = 71;
+    bool rejected = false;
+    try {
+        _ZN7WebCore6FourCC10fromStringERKN3WTF6StringE(result, &string);
     } catch (const std::invalid_argument&) {
         rejected = true;
     }
@@ -115,6 +130,7 @@ static void TestGuestPointers() {
     std::memcpy(pages + 4096 - 8, wide, 8);
     impl.data = pages + 4096 - 8;
     Check(string, true, 0x6d703461);
+    Require(RejectedResult(reinterpret_cast<OptionalFourCC*>(pages + 4096), string));
     UnmapGuardedPage(pages);
     string.impl = nullptr;
     std::puts("FourCC::fromString: unreadable strings throw and keep errno, reads stay within the four characters");
