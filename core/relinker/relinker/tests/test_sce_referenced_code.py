@@ -163,10 +163,10 @@ def adjacent_segment(kind):
     return extra_segment(image, 0x1100, TLS)
 
 
-def unreturned_call(kind, reached=False, body=TLS):
+def unreturned_call(kind, reached=False, body=TLS, size=16):
     entry = b"\x90\x90\xe8" + struct.pack("<i", 0x1000 - 0x1027) + bytes(9)
     following = bytes.fromhex("06 07 0e 06") if kind == "data" else bytes.fromhex("0f b6 05 49 0a 2d 00 84 c0 75 64 55 5d") + body
-    image = prefix_image([(0x1000, 16)], [(0x1000, bytes.fromhex("eb fe")), (0x1030, following)], 0x1020, entry)
+    image = prefix_image([(0x1000, size)], [(0x1000, bytes.fromhex("eb fe")), (0x1030, following)], 0x1020, entry)
     image[0x49F] = 0xC3
     if reached:
         struct.pack_into("<qQqQ", image, 0x650, 12, 0x1030, 0, 0)
@@ -529,10 +529,11 @@ def main():
                         run = subprocess.run([str(converted)], capture_output=True, timeout=10)
                         assert run.returncode == 42, (name, run.returncode, run.stderr)
                 for kind in ("function", "data"):
-                    name = f"{system}-{module}-unreturned-{kind}"
-                    image, following = unreturned_call(kind)
-                    converted = convert(relinker, work, name, image, system, module=module)
-                    assert output_bytes(converted.read_bytes(), system, 0x1030, len(following)) == following, name
+                    for size in (16, 7, 5):
+                        name = f"{system}-{module}-unreturned-{kind}-{size}"
+                        image, following = unreturned_call(kind, size=size)
+                        converted = convert(relinker, work, name, image, system, module=module)
+                        assert output_bytes(converted.read_bytes(), system, 0x1030, len(following)) == following, name
                 name = f"{system}-{module}-unreturned-reached"
                 convert(relinker, work, name + "-syscall", unreturned_call("function", True, SYSCALL)[0], system,
                         "Forbidden syscall instruction at code offset 0x103d", module)
