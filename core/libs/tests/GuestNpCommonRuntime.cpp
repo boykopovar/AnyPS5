@@ -2093,6 +2093,24 @@ void TestNumbers() {
     Require(sceNpStrToInt64("12", reinterpret_cast<std::int64_t*>(0x10), 10, nullptr) == NpInvalidArgument, "an unwritable 64-bit value is refused");
     Require(sceNpStrToUInt32("12", reinterpret_cast<std::uint32_t*>(0x10), 10, nullptr) == NpInvalidArgument, "an unwritable unsigned 32-bit value is refused");
     Require(sceNpStrToUInt64("12", reinterpret_cast<std::uint64_t*>(0x10), 10, nullptr) == NpInvalidArgument, "an unwritable unsigned 64-bit value is refused");
+    const auto* const unreadableText = reinterpret_cast<const char*>(std::uintptr_t{0x10});
+    errno = 71;
+    parsed = 99;
+    value32 = 0;
+    Require(sceNpStrToInt32(unreadableText, &value32, 10, &parsed) == NpInvalidArgument && value32 == 0 && parsed == 99 && errno == 71,
+        "an unreadable 32-bit source is refused and leaves its outputs and errno unchanged");
+    Require(sceNpStrToInt32(nullptr, &value32, 10, &parsed) == NpInvalidArgument && value32 == 0 && parsed == 99 && errno == 71,
+        "a null 32-bit source is refused and leaves its outputs and errno unchanged");
+    value64 = 0;
+    parsed = 99;
+    Require(sceNpStrToInt64(unreadableText, &value64, 10, &parsed) == NpInvalidArgument && value64 == 0 && parsed == 99 && errno == 71,
+        "an unreadable 64-bit source is refused and leaves its outputs and errno unchanged");
+    unsigned32 = 0;
+    Require(sceNpStrToUInt32(unreadableText, &unsigned32, 10, &parsed) == NpInvalidArgument && unsigned32 == 0 && parsed == 99 && errno == 71,
+        "an unreadable unsigned 32-bit source is refused and leaves its outputs and errno unchanged");
+    unsigned64 = 0;
+    Require(sceNpStrToUInt64(unreadableText, &unsigned64, 10, &parsed) == NpInvalidArgument && unsigned64 == 0 && parsed == 99 && errno == 71,
+        "an unreadable unsigned 64-bit source is refused and leaves its outputs and errno unchanged");
 }
 
 class GuardedPage {

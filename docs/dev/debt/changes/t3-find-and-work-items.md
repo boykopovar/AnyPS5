@@ -23,3 +23,5 @@
 ## add Functional
 
 - [sceNpBase64GetDecodeSize, sceNpBase64Decoder, sceNpBase64Encoder, sceNpBase64UrlGetDecodeSize, sceNpBase64UrlDecoder, sceNpBase64UrlEncoder, sceNpUtilNumChars and sceNpXmlParseInit](../../../core/libs/prx/libSceNpCommon/Strings.cpp) (libSceNpCommon) - the console behavior for unreadable or unwritable guest pointers is unmeasured. As a host-safety fallback the Base64 calls read their source and write their result through checked guest copies, returning `0x80558009` and leaving the caller's `errno` unchanged on failure. `sceNpUtilNumChars` reads the string through a checked copy and returns `0x80550601` on failure; `sceNpXmlParseInit` builds the 0x260-byte context locally, copies it out once, and returns `0x80550601` if unwritable.
+
+- [sceNpStrToInt32, sceNpStrToInt64, sceNpStrToUInt32 and sceNpStrToUInt64](../../../core/libs/prx/libSceNpCommon/Strings.cpp) (libSceNpCommon) - returning `0x80558009` for a null or unreadable source string is a host-safety fallback that preserves `errno` and leaves the value and parsed-length outputs unchanged; console behavior on those pointers is unmeasured. The source string is copied before parsing.
