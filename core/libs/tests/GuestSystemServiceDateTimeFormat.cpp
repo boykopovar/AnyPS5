@@ -43,7 +43,8 @@ int Query(int paramId, const char* variable) {
         const std::string text = error.what();
         Require(value == -12345, "a refused value leaves the output untouched");
         Require(text.find(variable) != std::string::npos, "the error names the variable");
-        Require(text.find("or auto, not") != std::string::npos, "the error says auto is accepted");
+        const char* accepted = std::strcmp(variable, "ANYPS5_TIME_FORMAT") == 0 ? "auto or host, not" : "or auto, not";
+        Require(text.find(accepted) != std::string::npos, "the error lists the accepted words");
         return Throws;
     }
     return value;
