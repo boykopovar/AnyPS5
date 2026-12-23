@@ -5674,20 +5674,32 @@ void StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
     const std::uint64_t unit = blockUnits ? trackedLayerBytes : 16u;
     const auto base = descriptor.baseAddress;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> guarded;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> written, unproven;
     std::vector<std::byte> now;
     std::uint64_t exact = 0, paged = 0;
     const auto guard = [&](std::uint64_t from, std::uint64_t to) {
         from = base + (from - base) / unit * unit;
         to = std::min(base + guestBytes, base + (to - base + unit - 1) / unit * unit);
-        if (!guarded.empty() && guarded.back().second >= from) guarded.back().second = std::max(guarded.back().second, to);
+        if (!guarded.empty() && guarded.back().first <= from && guarded.back().second >= from) guarded.back().second = std::max(guarded.back().second, to);
         else guarded.emplace_back(from, to);
     };
     const auto heldAt = [&](std::uint32_t layer) {
         return !blockUnits && pendingSnapshotHeld[layer] && pendingSnapshot.size() == guestBytes;
     };
     ForEachWriteQuerySpan({base, trackedLayerBytes, guestBytes}, layers, gpuWrittenAt, heldAt, [&](const WriteQuerySpan& span) {
-        GuestMemory::CollectWrittenBlocks(span.begin, static_cast<std::size_t>(span.end - span.begin), span.since, written, !span.held);
+        GuestMemory::CollectWrittenBlocks(span.begin, static_cast<std::size_t>(span.end - span.begin), span.since, written, !span.held, span.held ? nullptr : &unproven);
+        // Blocks only a failed walk stamped stay with the results while their bytes equal the saved ones.
+        for (const auto& [begin, end] : unproven) {
+            for (auto at = begin; at < end;) {
+                const auto stop = std::min(end, (at / 65536u + 1u) * 65536u);
+                std::array<std::uint8_t, 1> changed{GuestMemory::BlockWritten};
+                if (!compareUntracked(at, static_cast<std::size_t>(stop - at), changed) || changed[0] != GuestMemory::BlockUnchanged) {
+                    guard(at, stop);
+                    paged += stop - at;
+                }
+                at = stop;
+            }
+        }
         for (const auto& [begin, end] : written) {
             if (!span.held) {
                 guard(begin, end);

@@ -58,6 +58,10 @@ alignas(256) constexpr std::array<std::uint32_t, 7> StoreAgainCode{
     0x7e040300, 0x7e060280, 0x7e0202ff, StoredAgain, 0xf0200108, 0x00020102, 0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 11> StoreTwoBlocksCode{
+    0x7e040300, 0x7e060280, 0x7e0202ff, StoredAgain, 0xf0200108, 0x00020102, 0x7e0602ff, Side / 2, 0xf0200108, 0x00020102, 0xbf810000,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 9> ReadCode{
     0x7e020280, 0x7e04020c, 0xf0001108, 0x00010300, 0xbf8c3f70, 0x34080082, 0xe0701000, 0x80000304, 0xbf810000,
 };
@@ -255,7 +259,7 @@ private:
 
 enum class Outcome { Kept, Lost, Missed, NotRun };
 
-enum class Kind { Results, CpuWhilePending, CpuWhilePendingWriteBack, CpuBeforeMark, SameValueRefresh, SameValueWriteBack };
+enum class Kind { Results, CpuWhilePending, CpuWhilePendingWriteBack, CpuBeforeMark, SameValueRefresh, SameValueWriteBack, CpuBesideUnknownWriteBack };
 
 struct Case {
     const char* name;
@@ -339,6 +343,24 @@ Outcome Run(const Case& test) {
         const auto finalStored = Count(surface.Texels(), SurfaceBytes / 4u, Stored);
         if (guestResults == 0 && guestStored == StoreThreads && imageResults == 0 && imageStored == StoreThreads && finalResults == 0 && finalStored == StoreThreads) return Outcome::Kept;
         std::fprintf(stderr, "[pending untracked layer] %s: guest memory holds %zu results and %zu stored words, the image %zu results and %zu stored words, guest memory after the last flush %zu results and %zu stored words\n", test.name, guestResults, guestStored, imageResults, imageStored, finalResults, finalStored);
+        return Outcome::Lost;
+    }
+    if (test.kind == Kind::CpuBesideUnknownWriteBack) {
+        const auto* first = std::find(surface.Texels(), surface.Texels() + SurfaceBytes / 4u, Stored);
+        Require(static_cast<std::size_t>(first - surface.Texels()) * 4u < Block, "pending untracked layer: the first result is not in the surface's first block");
+        auto* result = static_cast<volatile std::uint32_t*>(surface.Texels()) + (first - surface.Texels());
+        Store(surface.Texels(), StoreTwoBlocksCode);
+        if (!heldPending(StoredAgain)) return Outcome::Missed;
+        *result = CpuWritten;
+        StorageTexture::FlushAllPending("pending untracked layer fixture");
+        hold.unlock();
+        readGuest();
+        const auto cpuKept = Count(surface.Texels(), Block / 4u, CpuWritten);
+        const auto cpuBlockStored = Count(surface.Texels(), Block / 4u, Stored);
+        const auto cpuBlockResults = Count(surface.Texels(), Block / 4u, StoredAgain);
+        const auto otherResults = Count(surface.Texels() + Block / 4u, (SurfaceBytes - Block) / 4u, StoredAgain);
+        if (cpuKept == 1 && cpuBlockStored == StoreThreads - 1 && cpuBlockResults == 0 && otherResults == StoreThreads) return Outcome::Kept;
+        std::fprintf(stderr, "[pending untracked layer] %s: the CPU's block holds %zu CPU words, %zu stored words and %zu results, the other blocks %zu of %u results\n", test.name, cpuKept, cpuBlockStored, cpuBlockResults, otherResults, StoreThreads);
         return Outcome::Lost;
     }
     if (test.kind == Kind::CpuBeforeMark) {
@@ -425,7 +447,7 @@ int main() {
             Surface probe;
             Require(AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(probe.Texels()))).guestBytes == SurfaceBytes, "pending untracked layer: unexpected surface size");
         }
-        constexpr std::array<Case, 7> cases{{
+        constexpr std::array<Case, 8> cases{{
             {"results over a surface whose walk fails", Kind::Results, true},
             {"results and a CPU store over a surface whose walk fails", Kind::CpuWhilePending, true},
             {"results and a CPU store over a surface whose walk fails, then a direct write-back", Kind::CpuWhilePendingWriteBack, true},
@@ -433,6 +455,7 @@ int main() {
             {"a CPU store between a refresh and the pending mark over a surface whose walk fails", Kind::CpuBeforeMark, true},
             {"a same-value CPU store in a block the walk reached before it failed, then a refresh", Kind::SameValueRefresh, true},
             {"a same-value CPU store in a block the walk reached before it failed, then a direct write-back", Kind::SameValueWriteBack, true},
+            {"results in two blocks and a CPU store in the one the walk reached before it failed, then a direct write-back", Kind::CpuBesideUnknownWriteBack, true},
         }};
         bool kept = true;
         bool notRun = false;

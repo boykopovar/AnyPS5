@@ -2741,8 +2741,9 @@ std::uint64_t ChangedSince(std::uint64_t address, std::size_t bytes, std::uint64
     return tracker.generation.load(std::memory_order_relaxed);
 }
 
-std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written, bool skipRewatch) {
+std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written, bool skipRewatch, std::vector<std::pair<std::uint64_t, std::uint64_t>>* unproven) {
     written.clear();
+    if (unproven != nullptr) unproven->clear();
     if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return 0;
     auto& tracker = Tracker();
     const auto lock = lockTracker(tracker);
@@ -2796,9 +2797,10 @@ std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std
         }
     }
     walkSpan();
+    auto* ranges = &written;
     const auto append = [&](std::uint64_t begin, std::uint64_t stop) {
-        if (!written.empty() && written.back().second == begin) written.back().second = stop;
-        else written.emplace_back(begin, stop);
+        if (!ranges->empty() && ranges->back().second == begin) ranges->back().second = stop;
+        else ranges->emplace_back(begin, stop);
     };
     for (auto block = first; block <= last; ++block) {
         const bool cpu = tracker.cpuStampOf(block) > since;
@@ -2809,6 +2811,11 @@ std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std
         const auto window = tracker.windowPages.find(block);
         const auto rewatch = skipRewatch ? tracker.rewatchPages.find(block) : tracker.rewatchPages.end();
         const bool rewatched = rewatch != tracker.rewatchPages.end();
+        if (unproven != nullptr) {
+            const auto newest = tracker.newestUnknownMark(block);
+            const bool windowStore = window != tracker.windowPages.end() && std::ranges::max(window->second.pages) > since;
+            ranges = newest > since && !windowStore && !tracker.provenCpuStore(block, since, newest) ? unproven : &written;
+        }
         std::array<bool, WritePagesPerBlock> listed{};
         bool any = false;
         for (std::size_t page = 0; page < WritePagesPerBlock; ++page) {
