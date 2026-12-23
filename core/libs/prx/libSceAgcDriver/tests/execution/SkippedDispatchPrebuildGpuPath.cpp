@@ -1,5 +1,6 @@
 #include "VulkanTestDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/SkippedPrebuildBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
@@ -12,6 +13,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -25,7 +27,7 @@ void Require(bool condition, const std::string& message) {
 }
 
 constexpr std::size_t ProgramWords = 64;
-constexpr std::size_t ProgramCount = 80;
+constexpr std::size_t ProgramCount = 65;
 
 alignas(256) std::array<std::uint32_t, 9> WriterCode{0xf4080200u, 0xfa000000u, 0xbf8cc07fu, 0x7e000202u, 0x7e020203u, 0x7e040204u, 0xe07c0000u, 0x80020000u, 0xbf810000u};
 alignas(256) std::array<std::array<std::uint32_t, ProgramWords>, ProgramCount> Programs{};
@@ -117,88 +119,149 @@ AgcDriver::SkippedDispatchPrebuilds Prebuilds() {
 }
 
 std::string Describe(const AgcDriver::SkippedDispatchPrebuilds& counts) {
-    return "submitted " + std::to_string(counts.submitted) + ", over budget " + std::to_string(counts.overBudget) + ", in flight " + std::to_string(counts.items) + " items / " + std::to_string(counts.bytes) + " bytes";
+    return std::to_string(counts.items) + " admitted / " + std::to_string(counts.bytes) + " bytes, over budget " + std::to_string(counts.overBudget);
 }
 
 void AwaitPrebuilds() {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (Prebuilds().items != 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    const auto counts = Prebuilds();
-    Require(counts.items == 0 && counts.bytes == 0, "the skipped dispatch prebuilds did not settle: " + Describe(counts));
+    while (AgcDriver::DriverDetail::RegistrationPreparationsPending() != std::optional<std::size_t>{0}) {
+        Require(std::chrono::steady_clock::now() < deadline, "the prebuild pool did not settle: " + Describe(Prebuilds()));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 }
 
-struct PoolGate {
-    struct State {
-        std::mutex mutex;
-        std::condition_variable changed;
-        bool running = false;
-        bool open = false;
-    };
-    std::shared_ptr<State> state = std::make_shared<State>();
-
-    PoolGate() {
-        AgcDriver::DriverDetail::SubmitComputePrebuild([state = state] {
-            std::unique_lock lock(state->mutex);
-            state->running = true;
-            state->changed.notify_all();
-            state->changed.wait(lock, [&] { return state->open; });
-        });
-        std::unique_lock lock(state->mutex);
-        Require(state->changed.wait_for(lock, std::chrono::seconds(10), [&] { return state->running; }), "the prebuild pool did not start the gate");
-    }
-    ~PoolGate() { Open(); }
-    PoolGate(const PoolGate&) = delete;
-    PoolGate& operator=(const PoolGate&) = delete;
-    void Open() {
-        {
-            std::lock_guard lock(state->mutex);
-            state->open = true;
-        }
-        state->changed.notify_all();
-    }
-};
-
 void CheckSkip(std::size_t slot, std::uint32_t initiator, const std::string& form, bool off) {
-    const auto submitted = Prebuilds().submitted;
+    const auto admitted = Prebuilds().items;
     const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts();
     RunIndirect(slot, Empty, "an empty indirect dispatch in " + form, initiator);
     AwaitPrebuilds();
     const auto skipped = AgcDriver::VulkanDevice::ComputePipelineCounts();
     const auto counts = Prebuilds();
     const std::uint64_t expected = off ? 0u : 1u;
-    Require(counts.submitted == submitted + expected && counts.overBudget == 0, "the empty dispatch in " + form + " did not submit " + std::to_string(expected) + " prebuilds: " + Describe(counts));
+    Require(counts.items == admitted + expected && counts.overBudget == 0, "the empty dispatch in " + form + " did not admit " + std::to_string(expected) + " prebuilds: " + Describe(counts));
     Require(skipped.created == before.created + expected && skipped.ahead == before.ahead + expected, "the empty dispatch in " + form + " created " + std::to_string(skipped.created - before.created) + " compute pipelines, " + std::to_string(skipped.ahead - before.ahead) + " ahead, expected " + std::to_string(expected) + " ahead");
     RunIndirect(slot, Counted, "the counted indirect dispatch in " + form, initiator);
     const auto counted = AgcDriver::VulkanDevice::ComputePipelineCounts();
     Require(counted.created == skipped.created + 1u - expected, "the counted dispatch in " + form + " created " + std::to_string(counted.created - skipped.created) + " compute pipelines, expected " + std::to_string(1u - expected));
 }
 
-void CheckFullBudget() {
+void CheckBudget() {
+    using Budget = AgcDriver::DriverDetail::SkippedPrebuildBudget;
+    Budget budget(3, 100);
+    Require(budget.Admit({1, 0}, 60) == Budget::Admission::Admitted, "an empty budget refused a pipeline");
+    Require(budget.Admit({1, 0}, 60) == Budget::Admission::Known && budget.Counts().bytes == 60, "a pipeline was charged twice");
+    Require(budget.Admit({2, 0}, 41) == Budget::Admission::Full, "the byte limit admitted a pipeline past it");
+    Require(budget.Admit({3, 0}, 30) == Budget::Admission::Admitted && budget.Admit({4, 0}, 10) == Budget::Admission::Admitted, "a pipeline within the byte limit was refused");
+    Require(budget.Admit({5, 0}, 0) == Budget::Admission::Full, "the item limit admitted a pipeline past it");
+    const auto counts = budget.Counts();
+    Require(counts.items == 3 && counts.bytes == 100 && counts.overBudget == 2, "the budget counted wrong: " + Describe(counts));
+}
+
+void CheckSessionLimit() {
+    CheckBudget();
     const auto limit = static_cast<std::size_t>(Prebuilds().itemLimit);
-    Require(limit != 0 && limit + 1u < ProgramCount, "the test has too few programs to fill " + std::to_string(limit) + " prebuilds");
-    const auto dropped = limit;
-    const auto later = limit + 1u;
+    Require(limit != 0 && limit < ProgramCount, "the test has too few programs to reach " + std::to_string(limit) + " prebuilds");
     const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts();
-    PoolGate gate;
     for (std::size_t slot = 0; slot < limit; ++slot) RunIndirect(slot, Empty, "empty dispatch " + std::to_string(slot));
-    const auto full = Prebuilds();
-    Require(full.submitted == limit && full.items == limit && full.overBudget == 0 && full.bytes != 0 && full.bytes <= full.byteLimit, "the empty dispatches did not fill the budget: " + Describe(full));
-    RunIndirect(dropped, Empty, "an empty dispatch past the full budget");
-    const auto refused = Prebuilds();
-    Require(refused.submitted == limit && refused.items == limit && refused.bytes == full.bytes && refused.overBudget == 1, "an empty dispatch past the full budget was not dropped: " + Describe(refused));
-    Require(AgcDriver::VulkanDevice::ComputePipelineCounts().created == before.created, "a compute pipeline was built while the prebuild pool was blocked");
-    RunIndirect(dropped, Counted, "the counted dispatch past the full budget");
-    const auto demanded = AgcDriver::VulkanDevice::ComputePipelineCounts();
-    Require(demanded.created == before.created + 1u && demanded.ahead == before.ahead, "the dropped pipeline was not built on demand by its counted dispatch");
-    gate.Open();
     AwaitPrebuilds();
     const auto built = AgcDriver::VulkanDevice::ComputePipelineCounts();
-    Require(built.created == demanded.created + limit && built.ahead == before.ahead + limit, "the released pool created " + std::to_string(built.created - demanded.created) + " compute pipelines, " + std::to_string(built.ahead - before.ahead) + " ahead, expected " + std::to_string(limit));
-    RunIndirect(0, Counted, "the counted dispatch of a prebuilt pipeline");
-    Require(AgcDriver::VulkanDevice::ComputePipelineCounts().created == built.created, "the counted dispatch did not reuse its prebuilt pipeline");
-    RunIndirect(later, Empty, "an empty dispatch after the budget was released");
+    Require(built.created == before.created + limit && built.ahead == before.ahead + limit && Prebuilds().items == limit && Prebuilds().overBudget == 0, "the session limit was not reached by " + std::to_string(limit) + " prebuilds: " + Describe(Prebuilds()));
+    RunIndirect(limit, Empty, "an empty dispatch past the session limit");
     AwaitPrebuilds();
-    Require(Prebuilds().submitted == limit + 1u && AgcDriver::VulkanDevice::ComputePipelineCounts().ahead == built.ahead + 1u, "the released budget did not admit another prebuild: " + Describe(Prebuilds()));
+    Require(AgcDriver::VulkanDevice::ComputePipelineCounts().created == built.created && Prebuilds().overBudget == 1, "an empty dispatch past the session limit still built its pipeline after every prebuild had finished: " + Describe(Prebuilds()));
+    RunIndirect(limit, Counted, "the counted dispatch past the session limit");
+    const auto demanded = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    Require(demanded.created == built.created + 1u && demanded.ahead == built.ahead, "the counted dispatch past the session limit did not build its pipeline on demand");
+}
+
+struct Builds {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::string order;
+    unsigned blocked = 0;
+    bool poolOpen = false;
+    bool skipsOpen = false;
+};
+
+Builds& Recorded() {
+    static auto* builds = new Builds();
+    return *builds;
+}
+
+void RecordCreate(bool background) {
+    if (!background) return;
+    auto& builds = Recorded();
+    std::unique_lock lock(builds.mutex);
+    builds.order += 'S';
+    builds.changed.notify_all();
+    builds.changed.wait(lock, [&] { return builds.skipsOpen; });
+}
+
+void SubmitLookahead() {
+    AgcDriver::DriverDetail::SubmitComputePrebuild([] {
+        auto& builds = Recorded();
+        std::lock_guard lock(builds.mutex);
+        builds.order += 'L';
+        builds.changed.notify_all();
+    });
+}
+
+void CheckPriority() {
+    constexpr unsigned Threads = 4;
+    auto& builds = Recorded();
+    struct Release {
+        ~Release() {
+            auto& builds = Recorded();
+            {
+                std::lock_guard lock(builds.mutex);
+                builds.poolOpen = builds.skipsOpen = true;
+            }
+            builds.changed.notify_all();
+        }
+    };
+    const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    const Release release;
+    AgcDriver::VulkanDevice::SetComputeCreateHookForTest(&RecordCreate);
+    for (unsigned thread = 0; thread < Threads; ++thread) {
+        AgcDriver::DriverDetail::SubmitLibraryPrebuild([] {
+            auto& builds = Recorded();
+            std::unique_lock lock(builds.mutex);
+            ++builds.blocked;
+            builds.changed.notify_all();
+            builds.changed.wait(lock, [&] { return builds.poolOpen; });
+        });
+    }
+    const auto await = [&](const std::string& what, auto done) {
+        std::unique_lock lock(builds.mutex);
+        const bool arrived = builds.changed.wait_for(lock, std::chrono::seconds(10), done);
+        Require(arrived, what + " (builds in order: " + builds.order + ")");
+    };
+    await("the prebuild pool did not block", [&] { return builds.blocked == Threads; });
+    for (const std::size_t slot : {0, 1, 2, 0}) RunIndirect(slot, Empty, "a queued empty dispatch");
+    Require(Prebuilds().items == 3, "three skipped pipelines were not admitted once each: " + Describe(Prebuilds()));
+    RunIndirect(2, Counted, "the counted dispatch of a queued skip");
+    const auto demanded = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    Require(demanded.created == before.created + 1u && demanded.ahead == before.ahead, "the counted dispatch did not build the pipeline of its queued skip on demand");
+    SubmitLookahead();
+    {
+        std::lock_guard lock(builds.mutex);
+        builds.poolOpen = true;
+    }
+    builds.changed.notify_all();
+    await("a look-ahead build did not overtake the queued skips", [&] { return builds.order.size() >= 2 && builds.order.starts_with("LS"); });
+    SubmitLookahead();
+    await("a look-ahead build waited for a running skip", [&] { return builds.order.find('L', 1) != std::string::npos; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    {
+        std::lock_guard lock(builds.mutex);
+        Require(builds.order == "LSL", "the skips did not build one at a time (builds in order: " + builds.order + ")");
+        builds.skipsOpen = true;
+    }
+    builds.changed.notify_all();
+    AwaitPrebuilds();
+    AgcDriver::VulkanDevice::SetComputeCreateHookForTest(nullptr);
+    const auto settled = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    Require(settled.created == demanded.created + 2u && settled.ahead == before.ahead + 2u, "the queued skips built " + std::to_string(settled.created - demanded.created) + " pipelines, expected the 2 that were still missing");
 }
 
 }
@@ -212,7 +275,8 @@ int main(int argc, char** argv) {
             if (!device) return VulkanTestSkipped;
         }
         Setup();
-        if (mode == "--full") CheckFullBudget();
+        if (mode == "--session-limit") CheckSessionLimit();
+        else if (mode == "--priority") CheckPriority();
         else {
             CheckSkip(0, GroupCounts, "group counts", mode == "--off");
             CheckSkip(1, ThreadDimensions, "thread dimensions", mode == "--off");

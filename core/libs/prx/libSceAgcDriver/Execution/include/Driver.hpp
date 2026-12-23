@@ -25,10 +25,9 @@ struct AwaitedWait {
 };
 
 struct SkippedDispatchPrebuilds {
-    std::uint64_t submitted = 0;
-    std::uint64_t overBudget = 0;
     std::uint64_t items = 0;
     std::uint64_t bytes = 0;
+    std::uint64_t overBudget = 0;
     std::uint64_t itemLimit = 0;
     std::uint64_t byteLimit = 0;
 };
