@@ -45,7 +45,7 @@ LIMITATIONS = [
     "skipped, host imports are compared, not watched: carried shadows not tested",
     "skipped, the surface's host import is compared, not write-watched",
     "skipped, the guest units' host import is compared, not write-watched: shadow overlays cover write-watched imports only",
-    "skipped, the device does not keep the write watch on host imports: 4 of 4 pages count as written after an import and a GPU read",
+    "skipped, the device does not keep the write watch on host imports: 4 of 4 pages count as written after a GPU read",
     "skipped, the device has no settle or sparse queue; nothing to check",
 ]
 
