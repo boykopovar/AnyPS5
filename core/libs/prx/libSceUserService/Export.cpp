@@ -24,9 +24,27 @@
 #include <condition_variable>
 #include <algorithm>
 #include <thread>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include "prx/libSceSystemService/LanguageLocale.hpp"
 #include "prx/libSceUserService/UserService.hpp"
 
 namespace {
+
+constexpr std::uint32_t GAME_PRESETS_SUBTITLES_UNSPECIFIED = 0;
+constexpr std::uint32_t GAME_PRESETS_SUBTITLES_OFF = 1;
+constexpr std::uint32_t GAME_PRESETS_SUBTITLES_ON = 2;
+
+std::uint32_t ConfiguredSubtitlesPreset() {
+    const char* configured = std::getenv("ANYPS5_SUBTITLES");
+    if (configured == nullptr || configured[0] == '\0') return GAME_PRESETS_SUBTITLES_UNSPECIFIED;
+    const std::string_view text(configured);
+    if (SystemServiceLocale::Detail::EqualsIgnoringCase(text, "on")) return GAME_PRESETS_SUBTITLES_ON;
+    if (SystemServiceLocale::Detail::EqualsIgnoringCase(text, "off")) return GAME_PRESETS_SUBTITLES_OFF;
+    throw std::runtime_error("sceUserServiceGetGamePresets: ANYPS5_SUBTITLES must be on or off, not \"" + std::string(text) + "\"");
+}
 
 std::atomic<bool> initialized{false};
 bool terminating{};
@@ -382,9 +400,7 @@ int APS5_VABI sceUserServiceGetAgeLevel(int user_id, uint32_t* age_level) {
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(age_level, &Unrestricted, sizeof(Unrestricted));
  errno = savedErrno;
- if (!copied) {
-  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
- }
+ if (!copied) GuestFault_nid_no_patch(__func__);
  return USER_SERVICE_OK;
 }
 
@@ -420,6 +436,7 @@ int APS5_VABI sceUserServiceGetGamePresets(int user_id, UserServiceGamePresets* 
   return USER_SERVICE_ERROR_NOT_LOGGED_IN;
  }
  UserServiceGamePresets localPresets{};
+ localPresets.display_sub_titles = ConfiguredSubtitlesPreset();
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(presets, &localPresets, sizeof(localPresets));
  errno = savedErrno;
@@ -589,11 +606,11 @@ int APS5_VABI sceUserServiceTerminate(void) {
 }
 
 int APS5_VABI sceUserServiceGetPlatformPrivacyWs1(int32_t user_id, int32_t* value) {
-    if (!IsUserLoggedIn(user_id)) {
-        return USER_SERVICE_ERROR_NOT_LOGGED_IN;
-    }
     if (value == nullptr) {
         return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+    }
+    if (!IsUserLoggedIn(user_id)) {
+        return USER_SERVICE_ERROR_NOT_LOGGED_IN;
     }
     const int32_t zero = 0;
     const int savedErrno = errno;

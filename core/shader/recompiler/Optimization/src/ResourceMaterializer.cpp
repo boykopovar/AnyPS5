@@ -8,6 +8,7 @@
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "RdnaDecoder/DiagnosticSink.hpp"
 #include "SpirvBackend/SpirvBufferFormat.hpp"
+#include "IntermediateRepresentation/IdMap.hpp"
 #include "ThreadOwned.hpp"
 #include "ImageTableAbi.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
@@ -287,14 +288,14 @@ bool viewsPastLayerLimit(const DescriptorValue& descriptor, std::uint32_t limit)
     return limit != 0u && baseArray <= lastArray && lastArray - baseArray >= limit;
 }
 
-ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const ImageResource& base, std::uint32_t srgbDecodeFormats, bool gcn) {
+ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const ImageResource& base, std::uint32_t srgbDecodeFormats, bool gcn, bool asBound = false) {
     ImageDecode result;
     auto& decoded = result.decoded;
     decoded.mipCount = storageMipCount(base, descriptor);
     if (decoded.mipCount == 0u) {
         return rejectImage(PoisonReason::InvalidFormat, "storage image descriptor has an invalid mip range");
     }
-    if (nullImageDescriptor(base, descriptor)) {
+    if (!asBound && nullImageDescriptor(base, descriptor)) {
         decoded.numericClass = base.atomic ? IrTextureNumericClass::Uint : IrTextureNumericClass::Float;
         decoded.dimension = RdnaImageDimension::Dim2D;
         decoded.cube = false;
@@ -874,7 +875,7 @@ public:
         bool completed = false;
         for (std::uint32_t attempt = 0; attempt < 3u; ++attempt) {
             parentKeysRemaining = ImageTableAbi::MaxParentKeys;
-            nestedKeysRemaining = ImageTableAbi::MaxNestedKeys;
+            nestedChildren.clear();
             parentScans.clear();
             if (attempt != 0u) {
                 columns.clear();
@@ -892,6 +893,7 @@ public:
             for (const auto& sampler : plan.info.samplers) {
                 if (sampler.table != NoTable) Snapshot(sampler.source, sampler.table);
             }
+            ReadNestedChildren();
             if (!checkEpoch || runtime.descriptorScope(runtime.userContext, 0u) == invalidationsBefore) {
                 completed = true;
                 break;
@@ -1919,26 +1921,71 @@ private:
                 records.words[key] = found->second;
                 continue;
             }
-            ColumnRecords child;
+            NestedChild child;
+            child.column = &column;
             const auto heap = decodeBufferDescriptor(value);
             if (heap.Type() != 0u) {
                 child.fault = ImageTableAbi::PoisonCode(static_cast<std::uint32_t>(PoisonReason::NotBuffer));
             } else {
                 child.base = heap.Base48();
                 child.size = heap.GetSize();
-                child.records = ImageTableAbi::ScalarBufferRecords(column.addend, column.stride, column.offset, child.size);
+                child.records = std::min(ImageTableAbi::ScalarBufferRecords(column.addend, column.stride, column.offset, child.size), ImageTableAbi::KeyRecords(column.maxKey, column.stride));
                 if (child.size != 0u) {
                     tables.ranges.emplace_back(child.base, child.size);
                     records.readRanges.emplace_back(child.base, child.size);
                 }
-                ReadColumn(column, child, nestedKeysRemaining, false);
-                nestedKeysRemaining -= child.keys;
             }
-            const auto index = static_cast<std::uint32_t>(tables.nested.size());
-            if (!child.sealed) Seal(child);
-            tables.nested.push_back(CopyRecords(child, false));
+            const auto index = static_cast<std::uint32_t>(nestedChildren.size());
+            nestedChildren.push_back(child);
             children.emplace(value.dwords, index);
             records.words[key] = index;
+        }
+    }
+
+    std::vector<std::uint32_t> NestedKeyLimits() const {
+        std::vector<std::uint32_t> limits;
+        limits.reserve(nestedChildren.size());
+        std::uint64_t wanted = 0;
+        for (const auto& child : nestedChildren) {
+            limits.push_back(child.records);
+            wanted += child.records;
+        }
+        if (wanted <= ImageTableAbi::MaxNestedKeys) return limits;
+        auto ascending = limits;
+        std::sort(ascending.begin(), ascending.end());
+        std::uint32_t remaining = ImageTableAbi::MaxNestedKeys;
+        auto unserved = static_cast<std::uint32_t>(ascending.size());
+        for (const auto records : ascending) {
+            if (records > remaining / unserved) break;
+            remaining -= records;
+            --unserved;
+        }
+        const auto share = remaining / unserved;
+        auto extra = remaining % unserved;
+        for (auto& limit : limits) {
+            if (limit <= share) continue;
+            limit = share;
+            if (extra != 0u) {
+                ++limit;
+                --extra;
+            }
+        }
+        return limits;
+    }
+
+    void ReadNestedChildren() {
+        const auto limits = NestedKeyLimits();
+        tables.nested.reserve(nestedChildren.size());
+        for (std::size_t index = 0; index < nestedChildren.size(); ++index) {
+            const auto& child = nestedChildren[index];
+            ColumnRecords records;
+            records.base = child.base;
+            records.size = child.size;
+            records.records = child.records;
+            records.fault = child.fault;
+            if (records.fault == 0u) ReadColumn(*child.column, records, limits[index], false);
+            if (!records.sealed) Seal(records);
+            tables.nested.push_back(CopyRecords(records, false));
         }
     }
 
@@ -1991,13 +2038,21 @@ private:
         std::uint32_t keys = 0;
     };
 
+    struct NestedChild {
+        const TableColumn* column = nullptr;
+        std::uint64_t base = 0;
+        std::uint64_t size = 0;
+        std::uint32_t records = 0;
+        std::uint32_t fault = 0;
+    };
+
     const IrResourcePlan& plan;
     const SrtRuntime& runtime;
     SrtWalker& walker;
     const std::vector<std::uint8_t>& activeSources;
     ImageTableSnapshot& tables;
     std::uint32_t parentKeysRemaining = ImageTableAbi::MaxParentKeys;
-    std::uint32_t nestedKeysRemaining = ImageTableAbi::MaxNestedKeys;
+    std::vector<NestedChild> nestedChildren;
     std::vector<ParentScan> parentScans;
     std::map<std::uint32_t, ColumnRecords> columns;
     HashScratchIndex wordsIndex{threadScratch<HashSlot, WordsIndexTag>()};
@@ -2500,7 +2555,7 @@ std::shared_ptr<ColumnDecode> columnDecode(const SharedValues<DescriptorValue>& 
     return chosen;
 }
 
-RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn);
+RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn, bool asBound = false);
 
 std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const ImageResource> modes, const DescriptorValue& words, std::uint64_t interfaceId, bool gcn, std::uint64_t& decodes, std::uint64_t& decodesShared) {
     if (interfaceId != 0u && words.dwordCount == 8u) {
@@ -3747,13 +3802,13 @@ const char* ResourceMaterializer::UnnormalizedSampleMismatch(const ImageResource
     return nullptr;
 }
 
-RuntimeImageModeMatch ResourceMaterializer::TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes) {
-    return tryRuntimeImageMode(image, descriptor, modes, GcnGuestShaders());
+RuntimeImageModeMatch ResourceMaterializer::TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool asBound) {
+    return tryRuntimeImageMode(image, descriptor, modes, GcnGuestShaders(), asBound);
 }
 
 namespace {
 
-RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn) {
+RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn, bool asBound) {
     RuntimeImageModeMatch result;
     const auto reject = [&](PoisonReason reason, std::string detail) {
         result.reason = reason;
@@ -3762,11 +3817,11 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
     };
     if (descriptor.dwordCount != 8u) throw std::runtime_error("runtime image descriptor must contain eight dwords");
     if (modes.empty()) throw std::runtime_error("prepared runtime image modes are missing");
-    if (nullImageDescriptor(image, descriptor)) {
+    if (!asBound && nullImageDescriptor(image, descriptor)) {
         result.mode = 0u;
         return result;
     }
-    const auto inspected = inspectImageDescriptor(descriptor, image, image.srgbDecodeFormats, gcn);
+    const auto inspected = inspectImageDescriptor(descriptor, image, image.srgbDecodeFormats, gcn, asBound);
     if (inspected.reason.has_value()) return reject(*inspected.reason, inspected.detail);
     const auto& decoded = inspected.decoded;
     const auto format = rawImageFormat(descriptor);
@@ -4062,6 +4117,13 @@ std::vector<const IrValue*> pathToMemoryRead(const IrValue& handle) {
     return {};
 }
 
+struct PlanValueCopy {
+    IrValue* clone = nullptr;
+    bool copied = false;
+    bool closed = false;
+    bool opened = false;
+};
+
 void ownPlanValues(IrResourcePlan& plan) {
     std::vector<IrValue**> roots;
     for (auto& source : plan.descriptorSources) {
@@ -4075,9 +4137,16 @@ void ownPlanValues(IrResourcePlan& plan) {
     std::unordered_set<const IrValue*> whole;
     std::unordered_set<const IrValue*> linked;
     for (;;) {
-        std::unordered_map<const IrValue*, IrValue*> clones;
-        std::unordered_set<const IrValue*> closed;
-        std::unordered_set<const IrValue*> opened;
+        IdMap<IrValue, PlanValueCopy> copies;
+        const auto copyOf = [&](const IrValue* value) -> PlanValueCopy& {
+            copies.Emplace(value, {});
+            return *copies.Find(value);
+        };
+        const auto cloneOf = [&](const IrValue* value) {
+            const auto& copy = copies.At(value);
+            if (!copy.copied) throw std::out_of_range("a resource plan value was not copied");
+            return copy.clone;
+        };
         std::unordered_set<const IrValue*> handles;
         std::vector<const IrValue*> phis;
         std::vector<const IrValue*> order;
@@ -4089,13 +4158,14 @@ void ownPlanValues(IrResourcePlan& plan) {
             const auto value = pending.back().first;
             const auto closure = pending.back().second || whole.contains(value);
             pending.pop_back();
-            if (clones.emplace(value, nullptr).second) order.push_back(value);
+            auto& copy = copyOf(value);
+            if (!std::exchange(copy.copied, true)) order.push_back(value);
             auto reads = closure ? Detail::EvaluatorReads::Closure : Detail::Evaluator::Reads(plan, *value);
             if (reads == Detail::EvaluatorReads::Nothing && linked.contains(value)) reads = Detail::EvaluatorReads::Arguments;
-            if (reads == Detail::EvaluatorReads::Nothing || closed.contains(value)) continue;
+            if (reads == Detail::EvaluatorReads::Nothing || copy.closed) continue;
             if (closure) {
-                closed.insert(value);
-            } else if (!opened.insert(value).second) {
+                copy.closed = true;
+            } else if (std::exchange(copy.opened, true)) {
                 continue;
             } else if (value->IsPhi()) {
                 phis.push_back(value);
@@ -4106,7 +4176,7 @@ void ownPlanValues(IrResourcePlan& plan) {
             if (!closure && reads == Detail::EvaluatorReads::Closure && value->ArgumentCount() != 0u && value->Argument(0) != nullptr) {
                 const auto* handle = value->Argument(0)->Resolve();
                 handles.insert(handle);
-                if (opened.insert(handle).second) {
+                if (!std::exchange(copyOf(handle).opened, true)) {
                     for (const auto* argument : handle->Arguments()) {
                         if (argument != nullptr) pending.emplace_back(argument, false);
                     }
@@ -4120,7 +4190,7 @@ void ownPlanValues(IrResourcePlan& plan) {
             clone->SetFlags(value->Flags<std::uint64_t>());
             if (value->HasImmediate()) clone->SetImmediateU64(value->ImmediateU64());
             clone->SetRegister(value->Register());
-            clones[value] = clone;
+            copies.Find(value)->clone = clone;
         }
         std::vector<std::unique_ptr<IrBlock>> blockStorage;
         std::unordered_map<const IrBlock*, IrBlock*> blocks;
@@ -4133,35 +4203,36 @@ void ownPlanValues(IrResourcePlan& plan) {
             return clone;
         };
         for (const auto* value : order) {
-            const auto count = closed.contains(value) || opened.contains(value) ? value->ArgumentCount() : 0u;
+            const auto& copy = copies.At(value);
+            const auto count = copy.closed || copy.opened ? value->ArgumentCount() : 0u;
             std::vector<IrValue*> arguments;
             std::vector<IrBlock*> phiBlocks;
             arguments.reserve(count);
             if (value->IsPhi()) phiBlocks.reserve(count);
             for (std::size_t index = 0; index < count; index++) {
                 const auto* argument = value->Argument(index);
-                arguments.push_back(argument == nullptr ? nullptr : clones.at(argument));
+                arguments.push_back(argument == nullptr ? nullptr : cloneOf(argument));
                 if (value->IsPhi()) phiBlocks.push_back(blockFor(value->PhiBlock(index)));
             }
-            clones.at(value)->SetDetachedOperands(std::move(arguments), std::move(phiBlocks));
+            copy.clone->SetDetachedOperands(std::move(arguments), std::move(phiBlocks));
         }
         const auto resolvesAlike = [&](const IrValue* phi) {
             try {
                 const auto* expected = ResolveInvariantPhi(plan, const_cast<IrValue*>(phi));
-                const auto* copied = ResolveInvariantPhi(plan, clones.at(phi));
+                const auto* copied = ResolveInvariantPhi(plan, cloneOf(phi));
                 if (expected == nullptr) return copied == nullptr;
-                const auto found = clones.find(expected);
-                return found != clones.end() && found->second == copied;
+                const auto* found = copies.Find(expected);
+                return found != nullptr && found->copied && found->clone == copied;
             } catch (const std::exception&) {
                 return false;
             }
         };
         bool grown = false;
         for (const auto* phi : phis) {
-            if (!closed.contains(phi) && !resolvesAlike(phi)) grown = whole.insert(phi).second || grown;
+            if (!copies.At(phi).closed && !resolvesAlike(phi)) grown = whole.insert(phi).second || grown;
         }
         for (const auto* handle : handles) {
-            if (closed.contains(handle) || Detail::LoadedFromMemory(*clones.at(handle))) continue;
+            if (copies.At(handle).closed || Detail::LoadedFromMemory(*cloneOf(handle))) continue;
             const auto path = pathToMemoryRead(*handle);
             bool linkedStep = false;
             for (const auto* step : path) linkedStep = linked.insert(step).second || linkedStep;
@@ -4171,7 +4242,7 @@ void ownPlanValues(IrResourcePlan& plan) {
         plan.valueStorage = std::move(storage);
         plan.blockStorage = std::move(blockStorage);
         for (auto* root : roots) {
-            if (*root != nullptr) *root = clones.at(*root);
+            if (*root != nullptr) *root = cloneOf(*root);
         }
         plan.denseValueIds = true;
         return;
