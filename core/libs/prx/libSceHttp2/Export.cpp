@@ -79,7 +79,7 @@ static std::unordered_map<int, Http2Handle> g_handles;
 static std::atomic<GuestSceHttp2Test::AsyncPublishHook> g_asyncPublishHook{nullptr};
 static std::atomic<void*> g_asyncPublishHookData{nullptr};
 
-static void PublishAsync(Http2AsyncState& state, const char* function, int req_id,
+static void PublishAsync(Http2AsyncState& state, int req_id,
     const Http2AsyncOption* option, int event_type, int result, std::exception_ptr failure) {
     Http2AsyncCompletion completion{};
     completion.result.event_type = event_type;
@@ -90,38 +90,31 @@ static void PublishAsync(Http2AsyncState& state, const char* function, int req_i
     if (const auto hook = g_asyncPublishHook.load(std::memory_order_acquire)) {
         hook(g_asyncPublishHookData.load(std::memory_order_acquire));
     }
-    if (option && sceKernelTriggerUserEvent(option->equeue, option->user_event_id, option->user_data) != 0 &&
-        !state.pending.back().failure) {
-        try {
-            NotImplemented_nid_no_patch(function);
-        } catch (...) {
-            state.pending.back().failure = std::current_exception();
-        }
-    }
+    if (option) sceKernelTriggerUserEvent(option->equeue, option->user_event_id, option->user_data);
     state.changed.notify_all();
 }
 
-static void CompleteAsync(const std::shared_ptr<Http2AsyncState>& state, const char* function, int req_id,
+static void CompleteAsync(const std::shared_ptr<Http2AsyncState>& state, int req_id,
     const Http2AsyncOption* option, int event_type, int result, std::exception_ptr failure) {
     std::lock_guard lock(state->mutex);
     const auto index = static_cast<std::size_t>(event_type);
     if (index < 2 && state->inFlight[index] != 0) --state->inFlight[index];
     if (state->deleted || state->retired) return;
     try {
-        PublishAsync(*state, function, req_id, option, event_type, result, std::move(failure));
+        PublishAsync(*state, req_id, option, event_type, result, std::move(failure));
     } catch (...) {
         state->changed.notify_all();
     }
 }
 
-static void CompleteAsyncRead(const std::shared_ptr<Http2AsyncState>& state, const char* function, int req_id,
+static void CompleteAsyncRead(const std::shared_ptr<Http2AsyncState>& state, int req_id,
     const Http2AsyncOption* option, void* data, const std::vector<std::uint8_t>& staged, int result, std::exception_ptr failure) {
     std::lock_guard lock(state->mutex);
     if (state->inFlight[1] != 0) --state->inFlight[1];
     if (state->deleted || state->retired) return;
     if (result > 0 && !Http2Guest::CopyOut(data, staged.data(), static_cast<std::size_t>(result))) result = ERROR_INVALID_VALUE;
     try {
-        PublishAsync(*state, function, req_id, option, 1, result, std::move(failure));
+        PublishAsync(*state, req_id, option, 1, result, std::move(failure));
     } catch (...) {
         state->changed.notify_all();
     }
@@ -440,7 +433,7 @@ int APS5_VABI sceHttp2ReadDataAsync(int req_id, void* data, size_t size, void* k
         } catch (...) {
             failure = std::current_exception();
         }
-        CompleteAsyncRead(state, "sceHttp2ReadDataAsync", req_id, async ? &*async : nullptr, data, staged, result, std::move(failure));
+        CompleteAsyncRead(state, req_id, async ? &*async : nullptr, data, staged, result, std::move(failure));
     }).detach();
     return 0;
 }
@@ -464,7 +457,7 @@ int APS5_VABI sceHttp2SendRequestAsync(int req_id, const void* post_data, size_t
             if (state->deleted || state->retired) return ERROR_INVALID_ID;
             ++state->inFlight[0];
         }
-        CompleteAsync(state, __func__, req_id, async ? &*async : nullptr, 0, request->Send(post_data, size), {});
+        CompleteAsync(state, req_id, async ? &*async : nullptr, 0, request->Send(post_data, size), {});
         return 0;
     }
     const auto request = Transport(req_id, true, &state, true);
@@ -484,7 +477,7 @@ int APS5_VABI sceHttp2SendRequestAsync(int req_id, const void* post_data, size_t
         } catch (...) {
             failure = std::current_exception();
         }
-        CompleteAsync(state, "sceHttp2SendRequestAsync", req_id, async ? &*async : nullptr, 0, result, std::move(failure));
+        CompleteAsync(state, req_id, async ? &*async : nullptr, 0, result, std::move(failure));
     }).detach();
     return 0;
 }
