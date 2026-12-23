@@ -187,7 +187,7 @@ void TestUntimedCommits() {
 
 void TestCommitterTimingContext() {
     using AgcDriver::DriverDetail::DrawPipeline;
-    auto* const expectedFrame = AgcDriver::FrameTiming::Async();
+    auto* const expectedFrame = DrawPipeline::BackgroundTiming();
     Check(expectedFrame != nullptr, "committer timing test requires APS5_ENABLE_TIMING_LOG");
     auto& pipeline = DrawPipeline::Queue0();
     const auto caller = std::this_thread::get_id();
@@ -195,7 +195,8 @@ void TestCommitterTimingContext() {
     AgcDriver::FrameTiming* context = nullptr;
     pipeline.Enqueue([&] {
         ranOn = std::this_thread::get_id();
-        context = AgcDriver::PerformanceContext::Current();
+        context = DrawPipeline::ThreadTiming();
+        const AgcDriver::PerformanceContext recorded(context);
         AgcDriver::PerformanceTimer timing("Test.Committer");
         timing.Mark("stage");
     }, {}, 0, {}, {}, true);

@@ -129,6 +129,14 @@ std::uint64_t DrawPipeline::CommitClockReads() {
     return commitClockReads.Sum();
 }
 
+FrameTiming* DrawPipeline::BackgroundTiming() {
+    return FrameTiming::Async();
+}
+
+FrameTiming* DrawPipeline::ThreadTiming() {
+    return PerformanceContext::Current();
+}
+
 void DrawPipeline::CountPipelinedMetadataPass() {
     pipelinedMetadataPasses.Add(1);
 }
@@ -692,7 +700,7 @@ void DrawPipeline::run() {
     } const committerScope{this};
     PerformanceTrace::BindThread("draw committer");
 #if APS5_ENABLE_TIMING_LOG
-    PerformanceContext timingContext(FrameTiming::Async());
+    PerformanceContext timingContext(BackgroundTiming());
 #endif
     ReserveCommitterCore();
     StartCommitterSampler();
