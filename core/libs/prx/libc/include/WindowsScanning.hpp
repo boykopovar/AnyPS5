@@ -101,13 +101,6 @@ inline int ScanWindowsArguments_nid_no_patch(const char* format, const void* sou
     return result;
 }
 
-inline int ScanWindows(const char* input, const char* format, const void* source) {
-    if (!input) { errno = 22; return EOF; }
-    return ScanWindowsArguments_nid_no_patch(format, source, [input](const char* translated, char* pointers) {
-        return std::vsscanf(input, translated, pointers);
-    });
-}
-
 inline int ScanFileWindows_nid_no_patch(std::FILE* stream, const char* format, const void* source) {
     if (!stream) { errno = 22; return EOF; }
     return ScanWindowsArguments_nid_no_patch(format, source, [stream](const char* translated, char* pointers) {

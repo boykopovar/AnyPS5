@@ -88,7 +88,6 @@ constexpr int GuestEdeadlk = 11;
 constexpr int GuestEopnotsupp = 45;
 constexpr int GuestEagain = 35;
 constexpr int GuestEnosys = 78;
-std::atomic<int> g_gameCpumode{1};
 constexpr int GuestEloop = 62;
 constexpr int GuestEnametoolong = 63;
 constexpr int GuestEnotempty = 66;
@@ -440,7 +439,14 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
 #endif
 
     error.clear();
+#ifdef __APPLE__
+    error = RenameNative_nid_no_patch(source, destination, destinationExists && !sameFile);
+#else
     fs::rename(source, destination, error);
+#endif
+#ifndef _WIN32
+    if (error == std::errc::file_exists) return GuestEnotempty;
+#endif
     return error ? FilesystemError(error) : 0;
 }
 }
@@ -474,6 +480,10 @@ int APS5_VABI profil_nid_postfix(void* samples, std::size_t size, std::size_t of
     return 0;
 }
 
+int APS5_VABI sigqueue_nid_postfix(int pid, int guest, void* value) {
+    return GuestSigqueue_nid_no_patch(pid, guest, value);
+}
+
 std::uint16_t APS5_VABI umask_nid_postfix(std::uint16_t mask) {
     return File::ExchangeCreationMask_nid_no_patch(mask);
 }
@@ -488,15 +498,14 @@ int APS5_VABI sceKernelGetOpenPsIdForSystem(void* id) {
 }
 
 int APS5_VABI sceKernelGetCpumodeGame(int* mode) {
-    if (mode == nullptr) throw std::runtime_error("sceKernelGetCpumodeGame: a null output faults on the console");
-    const int val = g_gameCpumode.load(std::memory_order_relaxed);
-    if (!GuestCopyOut_nid_no_patch(mode, &val, sizeof(val))) return SCE_KERNEL_ERROR_EFAULT;
+    const int val = KernelGetCpumodeGame_nid_no_patch();
+    if (!GuestCopyOut_nid_no_patch(mode, &val, sizeof(val))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceKernelSetCpumodeGame(int mode) {
     if (static_cast<unsigned int>(mode) > 1) return SCE_KERNEL_ERROR_EINVAL;
-    g_gameCpumode.store(mode, std::memory_order_relaxed);
+    KernelSetCpumodeGame_nid_no_patch(mode);
     return 0;
 }
 
@@ -620,13 +629,14 @@ KernelModule APS5_VABI sceKernelLoadStartModuleForSysmodule(const char* moduleFi
 }
 
 int APS5_VABI sceKernelIsModuleLoaded(const char* name) {
-    if (!name) throw std::invalid_argument("sceKernelIsModuleLoaded: null name");
+    if (!name) GuestFault_nid_no_patch(__func__);
     KernelModule handles[0x300];
     std::size_t count = 0;
     if (const int result = sceKernelGetModuleListInternal(handles, std::size(handles), &count)) return result;
     std::string copy;
     const int copied = CopyGuestString_nid_no_patch(name, 256, copy);
     if (copied == 63) return SCE_KERNEL_ERROR_ESRCH;
+    if (copied == 14) GuestFault_nid_no_patch(__func__);
     if (copied != 0) return SCE_KERNEL_ERROR_EFAULT;
     for (std::size_t i = 0; i < count; ++i) {
         ModuleInfo info{};
@@ -934,6 +944,23 @@ int APS5_VABI swapon_nid_postfix(const char* name) {
     return static_cast<int>(Fail(GuestEnotblk));
 }
 
+int APS5_VABI mount_nid_postfix(const char* type, const char* path, int flags, void* data) {
+    constexpr std::size_t MaxFileSystemName = 16;
+    (void)path;
+    (void)flags;
+    (void)data;
+    std::string copy;
+    if (const int error = CopyGuestString_nid_no_patch(type, MaxFileSystemName, copy)) return static_cast<int>(Fail(error));
+    if (copy.empty()) return static_cast<int>(Fail(GuestEnoent));
+    throw std::runtime_error("mount: mounting the file system " + copy + " is not supported");
+}
+
+int APS5_VABI unmount_nid_postfix(const char* path, int flags) {
+    (void)path;
+    (void)flags;
+    return static_cast<int>(Fail(GuestEperm));
+}
+
 static int CreateSymlinkAt(const char* target, int dirfd, const char* created) {
     std::string targetCopy, createdCopy;
     if (const int error = CopyPath(target, targetCopy)) return static_cast<int>(Fail(error));
@@ -1037,6 +1064,13 @@ int APS5_VABI _openat_nid_postfix(int fd, const char* path, int flags, ...) {
     return openat_nid_postfix(fd, path, flags, mode);
 }
 
+
+int APS5_VABI mkfifoat_nid_postfix(int fd, const char* path, std::uint16_t mode) {
+    std::string copy;
+    if (const int error = CopyPath(path, copy)) return static_cast<int>(Fail(error));
+    if (fd == GuestAtFdcwd || copy[0] == '/') return mkfifo_nid_postfix(copy.c_str(), mode);
+    NotImplemented_nid_no_patch(__func__);
+}
 
 int APS5_VABI mkdirat_nid_postfix(int fd, const char* path, std::uint16_t mode) {
     std::string copy;
@@ -1279,9 +1313,9 @@ int APS5_VABI scePthreadCondattrGetclock(const PthreadCondattr* attr, KernelCloc
     if (!attr) return SCE_KERNEL_ERROR_EINVAL;
     PthreadCondattr localAttr{};
     if (!GuestCopyIn_nid_no_patch(&localAttr, attr, sizeof(localAttr)) || !localAttr) return SCE_KERNEL_ERROR_EINVAL;
-    if (!clockId) throw std::invalid_argument("scePthreadCondattrGetclock: null clock id");
+    if (!clockId) GuestFault_nid_no_patch(__func__);
     const auto val = localAttr->_clockid;
-    if (!GuestCopyOut_nid_no_patch(clockId, &val, sizeof(val))) return SCE_KERNEL_ERROR_EFAULT;
+    if (!GuestCopyOut_nid_no_patch(clockId, &val, sizeof(val))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

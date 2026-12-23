@@ -377,6 +377,16 @@ class ReleaseBodyTests(unittest.TestCase):
                          prefix + "# Top\nkeep")
         self.assertEqual(prepare_release_notes.release_body(prefix + "## What's Changed\n* a\n"), prefix)
 
+    def test_over_limit_preserves_indented_and_tab_separated_heading(self):
+        changes = "## What's Changed\n* " + "x" * LIMIT + "\n"
+        suffix = "   ##\tNew Contributors ##\r\n* newcomer\n"
+        self.assertEqual(prepare_release_notes.release_body(changes + suffix), suffix)
+
+    def test_decorated_changes_heading_keeps_following_notes(self):
+        changes = "  ##\tWhat's Changed  ##\n* " + "x" * LIMIT + "\n"
+        suffix = "## Upgrade Notes\n* preserved\n"
+        self.assertEqual(prepare_release_notes.release_body(changes + suffix), suffix)
+
 
 class MainTests(ReleaseNotesCase):
     def run_main(self, argv):
@@ -432,6 +442,22 @@ class MainTests(ReleaseNotesCase):
         code, _, stderr = self.run_main(["--input", str(self.source)])
         self.assertEqual(code, 2)
         self.assertIn("--body", stderr)
+
+
+class PrepareOutputPathTests(unittest.TestCase):
+    def test_resolve_output_path_returns_a_regular_file_resolved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'notes.md'
+            path.write_text('x', encoding='utf-8')
+            self.assertEqual(prepare_release_notes.resolve_output_path(path), path.resolve())
+
+    @unittest.skipIf(os.name == 'nt', 'symbolic link loops need POSIX symlinks here')
+    def test_resolve_output_path_refuses_a_symbolic_link_loop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            loop = Path(directory) / 'notes.md'
+            os.symlink(loop, loop)
+            with self.assertRaisesRegex(ValueError, 'symbolic link loop'):
+                prepare_release_notes.resolve_output_path(loop)
 
 
 if __name__ == "__main__":

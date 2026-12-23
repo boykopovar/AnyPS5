@@ -4,8 +4,10 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/WtfMemoryTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -179,7 +181,13 @@ WTF::TryMallocReturnValue* APS5_VABI _ZN3WTF13tryFastCallocEmm(WTF::TryMallocRet
 }
 
 WTF::TryMallocReturnValue* APS5_VABI _ZN3WTF14tryFastReallocEPvm(WTF::TryMallocReturnValue* result, void* ptr, std::size_t size) {
-    if (!GuestWritable_nid_no_patch(result, sizeof(*result))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    {
+        const int savedErrno = errno;
+        const GuestArena::HostWrite guard(result, sizeof(*result));
+        const bool writable = guard.Open() && GuestWritable_nid_no_patch(result, sizeof(*result));
+        errno = savedErrno;
+        if (!writable) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    }
     void* data = NKWebKit::TryReallocate(ptr, size);
     if (!GuestCopyOut_nid_no_patch(result, &data, sizeof(data))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return result;

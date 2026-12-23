@@ -7,6 +7,7 @@
 #include <cstddef>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 
@@ -26,6 +27,17 @@ bool CopyIn(void* dst, const void* src, std::size_t size) {
 bool CopyOut(void* dst, const void* src, std::size_t size) {
     const int saved = errno;
     const bool ok = GuestCopyOut_nid_no_patch(dst, src, size);
+    errno = saved;
+    return ok;
+}
+
+bool CanWrite(void* dst, std::size_t size) {
+    const int saved = errno;
+    bool ok = false;
+    {
+        const GuestArena::HostWrite write(dst, size);
+        ok = write.Open() && GuestWritable_nid_no_patch(dst, size);
+    }
     errno = saved;
     return ok;
 }
@@ -174,12 +186,8 @@ int APS5_VABI sceVisionManagerGetStoreCameraImgYPtr() {
 
 int APS5_VABI sceVisionManagerGetWorkingMemorySize(std::uint32_t* first, std::uint32_t* second, std::uint32_t* third) {
     if (first == nullptr || second == nullptr || third == nullptr) return ErrorInvalidArgument;
-    const int savedErrno = errno;
-    const bool writable = GuestWritable_nid_no_patch(first, sizeof(*first))
-        && GuestWritable_nid_no_patch(second, sizeof(*second))
-        && GuestWritable_nid_no_patch(third, sizeof(*third));
-    errno = savedErrno;
-    if (!writable) return ErrorInvalidArgument;
+    if (!CanWrite(first, sizeof(*first)) || !CanWrite(second, sizeof(*second)) || !CanWrite(third, sizeof(*third)))
+        return ErrorInvalidArgument;
     const std::uint32_t valFirst = 0;
     const std::uint32_t valSecond = 0x1600000;
     const std::uint32_t valThird = 0x4200000;
@@ -346,10 +354,7 @@ extern "C" {
 
 int APS5_VABI libSceVisionManagerUnknown__minus_R5dI6KjYpY_nid_no_patch(const std::uint32_t* input, std::uint32_t* output) {
     if (input == nullptr || output == nullptr) return ErrorInvalidArgument;
-    const int savedErrno = errno;
-    const bool outputWritable = GuestWritable_nid_no_patch(output, sizeof(std::uint32_t) * 8);
-    errno = savedErrno;
-    if (!outputWritable) return ErrorInvalidArgument;
+    if (!CanWrite(output, sizeof(std::uint32_t) * 8)) return ErrorInvalidArgument;
     std::uint32_t localInput[2] = {};
     if (!CopyIn(localInput, input, sizeof(localInput))) return ErrorInvalidArgument;
     std::uint32_t localOutput[8] = {};

@@ -22,6 +22,7 @@ static_assert(sizeof(HmdAssemblyError) == 16);
 namespace {
 
 std::atomic<bool> initialized{false};
+std::atomic<bool> audio3dOpen{false};
 HmdEventCallback registeredEventCallback = nullptr;
 
 std::int32_t Initialize(const Hmd::InitializeParam* param) {
@@ -124,8 +125,9 @@ std::int32_t APS5_VABI sceHmdGetDeviceInformation(Hmd::DeviceInformation* info) 
     const int savedErrno = errno;
     if (!GuestCopyOut_nid_no_patch(info, &result, sizeof(result))) {
         errno = savedErrno;
-        return Hmd::ParameterNull;
+        GuestFault_nid_no_patch(__func__);
     }
+    errno = savedErrno;
     return 0;
 }
 
@@ -142,8 +144,9 @@ std::int32_t APS5_VABI sceHmdInternalGetDeviceStatus(Hmd::DeviceStatus* status) 
     const int savedErrno = errno;
     if (!GuestCopyOut_nid_no_patch(status, &deviceStatus, sizeof(deviceStatus))) {
         errno = savedErrno;
-        return Hmd::ParameterNull;
+        GuestFault_nid_no_patch(__func__);
     }
+    errno = savedErrno;
     return 0;
 }
 
@@ -842,7 +845,8 @@ int APS5_VABI sceHmdGetInertialSensorData(std::int32_t handle, HmdInertialSensor
 }
 
 int APS5_VABI sceHmdInternal3dAudioClose(std::int32_t port) {
-    NotImplemented_nid_no_patch(__func__);
+    if (port != 0) return Hmd::ParameterInvalid;
+    if (!audio3dOpen.exchange(false)) return Hmd::AudioNotOpened;
     return 0;
 }
 

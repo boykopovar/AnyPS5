@@ -54,14 +54,18 @@ def main():
         code += struct.pack('<i', 0x4a20 - (0x4000 + len(code) + 4)) + bytes.fromhex('0f 0b')
         image[0x4000:0x4000 + len(code)] = code
         source.write_bytes(image)
-        output = work / 'early-exit.exe'
+        folder = work / 'report ü日'
+        folder.mkdir()
+        for name in ('libgcc_s_seh-1.dll', 'libstdc++-6.dll', 'libwinpthread-1.dll'):
+            shutil.copyfile(work / name, folder / name)
+        output = folder / 'early-exit.exe'
         converted = subprocess.run([str(relinker), '--skip-sce-module', '--windows', '--rpath', str(runtime), str(source), str(output)],
                                    capture_output=True, text=True, timeout=20)
         assert converted.returncode == 0, (converted.stdout, converted.stderr)
         env = {**os.environ, 'PATH': str(runtime) + os.pathsep + os.environ['PATH'], 'APS5_REPORT': '1'}
-        run = subprocess.run([str(output)], env=env, capture_output=True, text=True, timeout=20)
+        run = subprocess.run([str(output)], env=env, capture_output=True, encoding='utf-8', timeout=20)
         assert run.returncode == 42, (run.returncode, run.stdout, run.stderr)
-        report_path = work / 'anyps5-report.json'
+        report_path = folder / 'anyps5-report.json'
         written = [line.removeprefix('[run-report] wrote ') for line in run.stderr.splitlines() if line.startswith('[run-report] wrote ')]
         assert len(written) == 1 and report_path.exists() and os.path.samefile(written[0], report_path), run.stderr
         report = json.loads(report_path.read_text(encoding='utf-8'))['run']
@@ -71,7 +75,7 @@ def main():
         assert 0 <= milestones['loaded'] <= milestones['started'] <= report['seconds'], report
 
         report_path.unlink()
-        run = subprocess.run([str(output), '--aps5-report=off'], env=env, capture_output=True, text=True, timeout=20)
+        run = subprocess.run([str(output), '--aps5-report=off'], env=env, capture_output=True, encoding='utf-8', timeout=20)
         assert run.returncode == 42 and not report_path.exists(), (run.returncode, run.stdout, run.stderr)
     print('Windows guest entry uses a nonzero stack region and retains its argument block')
     print('Windows guest exit before rendering reports only the two startup milestones')
