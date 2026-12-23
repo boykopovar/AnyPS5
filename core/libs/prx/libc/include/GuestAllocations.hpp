@@ -168,6 +168,7 @@ std::shared_ptr<const Range> GuestAllocationsPinReadable_nid_no_patch(std::uintp
 bool GuestAllocationsRetiring_nid_no_patch();
 std::uint64_t GuestAllocationsRetiringLapsesForTest_nid_no_patch();
 void GuestAllocationsLookupEach_nid_postfix(const std::uintptr_t* addresses, std::size_t count, std::shared_ptr<const Range>* ranges);
+std::uint64_t GuestAllocationsRegisteredReadableRunEnd_nid_postfix(std::uint64_t address, std::uint64_t bytes);
 // Changes whenever a mutation ends, so callers can cache facts about guest mappings between changes.
 std::uint64_t GuestAllocationsGeneration_nid_postfix();
 std::uint64_t GuestAllocationsMapGeneration_nid_postfix();
