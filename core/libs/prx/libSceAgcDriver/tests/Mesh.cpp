@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "Recompiler.hpp"
 #include "MeshGeometryFixture.hpp"
@@ -191,6 +192,10 @@ void DrawMesh(AgcDriver::VulkanDevice& device, const MeshDraw& setup) {
     };
     const auto meshResult = ShaderRecompiler::Recompile(geometry);
     Require(ReadsNumWorkgroups(meshResult.spirv), "the mesh program does not read NumWorkgroups, so RADV can keep a previous vertex pipeline's user SGPR count for its dispatch");
+    if (target.meshAsCompute) {
+        Require(meshResult.meshRecordLayout != 0u && AgcDriver::Graphics::SpirvStoresThroughAddresses(meshResult.spirv.Words()), "a mesh program run as compute does not store its output through an address");
+        Require(!AgcDriver::Graphics::ProgramStoresThroughAddresses(meshResult), "the output a mesh program run as compute stores for its readback was taken for a guest store");
+    }
     const auto meshPush = static_cast<std::uint32_t>(meshResult.pushConstants.size());
     Require((meshPush == 0) == (setup.geometryPushBytes == 0), "the geometry program's push data does not follow its layout");
 
