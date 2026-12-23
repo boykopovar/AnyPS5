@@ -164,6 +164,23 @@ void CheckFiltered(AgcDriver::VulkanDevice& device) {
     }
 }
 
+void CheckBorders(AgcDriver::VulkanDevice& device, const Swizzle& swizzle) {
+    for (std::uint32_t border = 0; border < 3u; ++border) {
+        Result.fill(0xdeadbeefu);
+        Run(device, SampleCode, Descriptor(Format8_24UNorm, swizzle.select), {0x1b6u, 0xfffu << 12u, 1u << 26u, border << 30u});
+        const std::uint32_t outside = border == 2u ? 0xffffffffu : 0u;
+        for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+            const auto x = tid % Size + 1u;
+            const auto texel = x < Size ? Texel(0u, 0u, x, tid / Size) : outside;
+            for (std::uint32_t component = 0; component < 4u; ++component) {
+                const auto expected = Expected(texel, swizzle.select, component);
+                const auto actual = Result[tid * 4u + component];
+                Require(actual == expected, "point image_sample_lz of 8_24_UNORM with border type " + std::to_string(border) + " and DST_SEL " + swizzle.name + ": lane " + std::to_string(tid) + " component " + std::to_string(component) + " is " + Hex(actual) + ", expected " + Hex(expected));
+            }
+        }
+    }
+}
+
 void CheckStoredThenLoaded(AgcDriver::VulkanDevice& device) {
     for (std::uint32_t layer = 0; layer < Layers; ++layer) Run(device, StoreCode, Descriptor(Format32Uint, 0xfacu), {layer, StoreBase + layer, StoreStep, 0u});
     Result.fill(0xdeadbeefu);
@@ -188,6 +205,7 @@ int main() {
         FillTexels();
         for (const auto& swizzle : Swizzles) CheckLoads(*device, swizzle, "image_load_mip of 8_24_UNORM");
         CheckFiltered(*device);
+        for (const auto& swizzle : Swizzles) CheckBorders(*device, swizzle);
         CheckStoredThenLoaded(*device);
         std::puts("image depth stencil channel tests passed");
         return 0;
