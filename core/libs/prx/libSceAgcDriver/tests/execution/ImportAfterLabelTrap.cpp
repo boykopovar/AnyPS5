@@ -189,6 +189,135 @@ bool Trapped(std::uint64_t address, std::size_t bytes) {
     return found;
 }
 
+GuestTextureResource ImageResource(std::uint64_t address, TextureTileMode tileMode) {
+    GuestTextureResource resource{};
+    resource.baseAddress = address;
+    resource.width = Side;
+    resource.height = Side;
+    resource.mipCount = 1;
+    resource.tileMode = tileMode;
+    resource.dimension = TextureDimension::k2D;
+    resource.format = 56;
+    resource.dstSelX = 4;
+    resource.dstSelY = 5;
+    resource.dstSelZ = 6;
+    resource.dstSelW = 7;
+    return resource;
+}
+
+void RecordClear(const Context& context, Recorder& recorder, const std::shared_ptr<StorageTexture>& image, std::uint8_t value) {
+    const auto commands = recorder.Commands();
+    recorder.Keep(image);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkClearColorValue color{};
+    std::fill(std::begin(color.float32), std::end(color.float32), static_cast<float>(value) / 255.0f);
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image->Image(), VK_IMAGE_LAYOUT_GENERAL, &color, 1, &range);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+}
+
+#ifdef _WIN32
+PFN_vkGetDeviceProcAddr resolveDeviceProc = nullptr;
+bool failFenceResets = false;
+
+VKAPI_ATTR VkResult VKAPI_CALL ResetFences(VkDevice device, std::uint32_t count, const VkFence* fences) {
+    if (failFenceResets) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    return reinterpret_cast<PFN_vkResetFences>(resolveDeviceProc(device, "vkResetFences"))(device, count, fences);
+}
+
+PFN_vkVoidFunction VKAPI_CALL FailingDeviceProc(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkResetFences") == 0) return reinterpret_cast<PFN_vkVoidFunction>(ResetFences);
+    return resolveDeviceProc(device, name);
+}
+
+bool RunFirstUse(AgcDriver::VulkanDevice& device) {
+    auto context = device.graphicsContext();
+    if (context.hostImportAlignment == 0) {
+        std::puts("skipped, host imports are unavailable");
+        return false;
+    }
+    GuestBlock block;
+    const auto runAt = [&](unsigned run) { return block.Address() + RunsOffset + 2 * run * Unit; };
+    for (unsigned run = 0; run <= RunsRemembered; ++run) block.AddRun(runAt(run) - block.Address());
+    TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    Recorder recorder(context);
+    recorder.Activate();
+    std::vector<std::shared_ptr<StorageTexture>> images;
+    struct Cleanup {
+        Recorder& recorder;
+        std::vector<std::shared_ptr<StorageTexture>>& images;
+        ~Cleanup() {
+            std::lock_guard gpu(Memory::GpuMutex());
+            recorder.Sync();
+            for (const auto& image : images) image->Flush("import after label trap cleanup");
+            recorder.Sync();
+            images.clear();
+        }
+    } cleanup{recorder, images};
+    std::lock_guard gpu(Memory::GpuMutex());
+    const auto probe = runAt(RunsRemembered);
+    const auto* probed = HostImportFor(context, probe, Unit);
+    if (probed == nullptr || !probed->unwatched || !WatchedAfterSettle(context, probe, Unit)) {
+        std::puts("skipped, this device does not put off the first read of a 64 KiB host import");
+        return false;
+    }
+    if (!ReadTrappableHostImportCovers(context, probe, Unit, 4096)) {
+        std::puts("skipped, read traps are unavailable: this driver keeps label read traps off host pointer imports");
+        return false;
+    }
+    const auto valueOf = [](unsigned run) { return static_cast<std::uint8_t>(0x21 + run); };
+    const auto bytesOf = [&](unsigned run) { return static_cast<std::size_t>(images[run]->GuestBytes()); };
+    const auto holds = [&](unsigned run, std::uint8_t value) {
+        const auto* first = block.Data() + (runAt(run) - block.Address());
+        return static_cast<std::size_t>(std::count(first, first + bytesOf(run), value)) >= TexelBytes;
+    };
+    auto imageContext = context;
+    resolveDeviceProc = context.deviceProc;
+    imageContext.deviceProc = FailingDeviceProc;
+    for (unsigned run = 0; run < RunsRemembered; ++run) {
+        const bool drawn = run % 2 != 0;
+        const auto* import = HostImportFor(context, runAt(run), Unit);
+        Require(import != nullptr && import->base == runAt(run) && import->bytes == Unit, Text("a 64 KiB run was not imported on its own"));
+        const bool failing = run < 2;
+        failFenceResets = failing;
+        Require(!failing || !SettleOwnImports(imageContext, runAt(run), Unit), Text("a failed read of a new import was reported as done"));
+        images.push_back(StorageTexture::Create(imageContext, detiler, ImageResource(runAt(run), drawn ? TextureTileMode::kLinear : TextureTileMode::kStandard4KB), 0));
+        Require(bytesOf(run) <= StorageTexture::SmallStoreBytes, Text("the image is not a small storage image"));
+        images[run]->Refresh();
+        const auto label = [&](std::uint8_t value) {
+            RecordClear(context, recorder, images[run], value);
+            if (drawn) {
+                static_cast<void>(images[run]->MarkDrawn(0, 1, {{0, 0}, {Side, Side}}));
+                return StorageTexture::StoreDrawnLinear("label");
+            }
+            images[run]->MarkDirty();
+            StorageTexture::StoreReadbackBeforeLabel("readback before label", context.device);
+            return std::size_t{0};
+        };
+        if (failing) {
+            const auto value = static_cast<std::uint8_t>(0x81 + run);
+            const auto stored = label(value);
+            failFenceResets = false;
+            Require(!Trapped(runAt(run), bytesOf(run)), Text("a label trapped the reads of an image though reading its new import failed"));
+            Require(stored == (drawn ? 1 : 0), Text("a label did not store the drawn linear image whose new import could not be read"));
+            recorder.Sync();
+            Require(holds(run, value), Text("a label did not store the image whose new import could not be read"));
+        }
+        Require(label(valueOf(run)) == 0, Text("a label stored a drawn linear image over a new import"));
+        Require(Trapped(runAt(run), bytesOf(run)), Text("a label did not trap the reads of an image over a new import"));
+        Require(!import->unwatched, Text("a label trapped the reads of an image before the GPU had read its new import"));
+    }
+    recorder.Sync();
+    for (unsigned run = 0; run < RunsRemembered; ++run) Require(StorageTexture::FlushPending(runAt(run), bytesOf(run), nullptr, "memory access", PublishScope::None), Text("storing a trapped image over a new import stored nothing"));
+    recorder.Sync();
+    for (unsigned run = 0; run < RunsRemembered; ++run) {
+        Require(!Trapped(runAt(run), bytesOf(run)) && holds(run, valueOf(run)), Text("storing a trapped image over a new import did not publish it"));
+    }
+    return true;
+}
+#endif
+
 bool Run(AgcDriver::VulkanDevice& device, bool mapTime) {
     auto context = device.graphicsContext();
     if (context.hostImportAlignment == 0) {
@@ -210,18 +339,7 @@ bool Run(AgcDriver::VulkanDevice& device, bool mapTime) {
     context.detiler = &detiler;
     Recorder recorder(context);
     recorder.Activate();
-    GuestTextureResource resource{};
-    resource.baseAddress = address + Unit;
-    resource.width = Side;
-    resource.height = Side;
-    resource.mipCount = 1;
-    resource.tileMode = TextureTileMode::kStandard4KB;
-    resource.dimension = TextureDimension::k2D;
-    resource.format = 56;
-    resource.dstSelX = 4;
-    resource.dstSelY = 5;
-    resource.dstSelZ = 6;
-    resource.dstSelW = 7;
+    const auto resource = ImageResource(address + Unit, TextureTileMode::kStandard4KB);
     const auto bytes = static_cast<std::size_t>(DescribeSurface(resource).guestBytes);
     Require(bytes <= StorageTexture::SmallStoreBytes && bytes <= Unit, Text("the image is not a small storage image"));
     std::shared_ptr<StorageTexture> image;
@@ -241,14 +359,7 @@ bool Run(AgcDriver::VulkanDevice& device, bool mapTime) {
     image->Refresh();
     recorder.Sync();
     const auto write = [&](std::uint8_t value) {
-        const auto commands = recorder.Commands();
-        recorder.Keep(image);
-        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-        VkClearColorValue color{};
-        std::fill(std::begin(color.float32), std::end(color.float32), static_cast<float>(value) / 255.0f);
-        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image->Image(), VK_IMAGE_LAYOUT_GENERAL, &color, 1, &range);
-        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        RecordClear(context, recorder, image, value);
         image->MarkDirty();
     };
     const auto label = [&] { StorageTexture::StoreReadbackBeforeLabel("readback before label", context.device); };
@@ -344,7 +455,15 @@ int main(int argc, char** argv) {
         }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        if (!Run(*device, argc > 1 && std::string(argv[1]) == "--map-time")) return VulkanTestSkipped;
+        const std::string mode = argc > 1 ? argv[1] : "";
+#ifdef _WIN32
+        if (mode == "--first-use") {
+            if (!RunFirstUse(*device)) return VulkanTestSkipped;
+            std::puts("import after label trap first use tests passed");
+            return 0;
+        }
+#endif
+        if (!Run(*device, mode == "--map-time")) return VulkanTestSkipped;
         std::puts("import after label trap tests passed");
         return 0;
     } catch (const std::exception& error) {

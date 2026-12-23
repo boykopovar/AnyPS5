@@ -1060,7 +1060,7 @@ std::vector<std::uint32_t> ReadUserDataCallee(std::uint64_t address, std::uint32
             words.resize(*length);
             if (record) RecordLinkDependency(address, std::as_bytes(std::span(words)), dependencies);
             std::lock_guard lock(knownMutex);
-            if (known.size() >= 4096u) known.clear();
+            if (known.size() >= 16384u) known.clear();
             known.insert_or_assign(key, std::make_shared<const std::vector<std::uint32_t>>(words));
         }
         return length.has_value();
@@ -1097,7 +1097,9 @@ std::vector<std::uint8_t> ReadGuestBytes(std::uint64_t address, std::uint64_t by
 
 constexpr std::size_t LinkedTableCallees = 64u;
 
-std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::TableCall& call, std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>>& dependencies, bool split = false) {
+std::uint64_t HashWords(std::uint64_t hash, std::span<const std::uint32_t> words);
+
+std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::TableCall& call, std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>>& dependencies, bool split = false, std::vector<std::uint64_t>* codeHashes = nullptr) {
     constexpr std::uint64_t limitBytes = 64u << 20u;
     constexpr std::size_t limitCallees = LinkedTableCallees;
     const auto slot = call.userDataRegister - request.context.userDataBaseRegister;
@@ -1136,6 +1138,42 @@ std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompil
         if (call.entryStride == 0u) break;
     }
     if (split && targets.size() > SplitTableCallMaxTargets) throw std::runtime_error("its call table holds " + std::to_string(targets.size()) + " distinct targets; at most " + std::to_string(SplitTableCallMaxTargets) + " are split");
+    struct CachedTable {
+        std::vector<std::uint8_t> table;
+        std::vector<ShaderRecompiler::TableCallee> callees;
+        std::vector<std::uint64_t> hashes;
+        std::size_t bytes = 0;
+    };
+    static const bool tableCache = std::getenv("APS5_NO_SPLIT_TABLE_CACHE") == nullptr;
+    constexpr std::size_t TableCacheBytes = 64u << 20u;
+    static std::mutex tableMutex;
+    static std::map<std::array<std::uint64_t, 4>, std::shared_ptr<const CachedTable>> tables;
+    static std::size_t tableBytes = 0;
+    const std::array<std::uint64_t, 4> tableKey{descriptor.Base48(), bytes, static_cast<std::uint64_t>(call.entryOffset) << 32u | call.entryStride, call.linkRegister};
+    if (split && tableCache) {
+        std::shared_ptr<const CachedTable> cached;
+        {
+            std::lock_guard lock(tableMutex);
+            if (const auto found = tables.find(tableKey); found != tables.end()) cached = found->second;
+        }
+        if (cached != nullptr && cached->table == table) {
+            bool same = true;
+            for (const auto& callee : cached->callees) {
+                const auto calleeBytes = callee.code.size() * sizeof(std::uint32_t);
+                DrainShaderWrites(callee.target, calleeBytes);
+                GuestMemory::GuardRead(callee.target, calleeBytes);
+                GuestMemory::FlushGpuWrites(callee.target, calleeBytes);
+                if (GuestMemory::CompareMapped(callee.target, std::as_bytes(std::span(callee.code))) != GuestMemory::Compare::Equal) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                if (codeHashes != nullptr) *codeHashes = cached->hashes;
+                return cached->callees;
+            }
+        }
+    }
     if (!split) {
         for (const auto& [address, count] : dependency->runs) {
             const auto offset = dependency->words.size();
@@ -1152,6 +1190,33 @@ std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompil
         calleeBytes += callees.back().code.size() * sizeof(std::uint32_t);
         if (split && calleeBytes > SplitTableCallMaxCalleeBytes) {
             throw std::runtime_error("its call table's " + std::to_string(targets.size()) + " distinct targets hold more than " + std::to_string(SplitTableCallMaxCalleeBytes) + " bytes of callee code; at most " + std::to_string(SplitTableCallMaxCalleeBytes) + " are split");
+        }
+    }
+    if (split && (tableCache || codeHashes != nullptr)) {
+        std::vector<std::uint64_t> hashes;
+        hashes.reserve(callees.size());
+        for (const auto& callee : callees) hashes.push_back(HashWords(0xcbf29ce484222325ull, callee.code));
+        if (codeHashes != nullptr) *codeHashes = hashes;
+        std::size_t entryBytes = table.size() + hashes.size() * sizeof(std::uint64_t);
+        for (const auto& callee : callees) entryBytes += callee.code.size() * sizeof(std::uint32_t);
+        if (tableCache && entryBytes <= TableCacheBytes / 4u) {
+            {
+                std::lock_guard lock(tableMutex);
+                if (const auto found = tables.find(tableKey); found != tables.end()) {
+                    tableBytes -= found->second->bytes;
+                    tables.erase(found);
+                }
+                if (tableBytes + entryBytes > TableCacheBytes) {
+                    tables.clear();
+                    tableBytes = 0;
+                }
+            }
+            auto entry = std::make_shared<CachedTable>(CachedTable{table, callees, std::move(hashes), entryBytes});
+            std::lock_guard lock(tableMutex);
+            if (tableBytes + entryBytes <= TableCacheBytes) {
+                tableBytes += entryBytes;
+                tables.insert_or_assign(tableKey, std::move(entry));
+            }
         }
     }
     return callees;
@@ -1467,17 +1532,18 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
     if (beforeRead) beforeRead();
     PerformanceTimer reading("Shader.SplitTableCallRead");
     std::vector<ShaderRecompiler::TableCallee> callees;
+    std::vector<std::uint64_t> calleeHashes;
     try {
         std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> dependencies;
-        callees = ReadTableCallees(request, call, dependencies, true);
+        callees = ReadTableCallees(request, call, dependencies, true, &calleeHashes);
     } catch (const std::exception& error) {
         throw std::runtime_error("AGC driver: compute shader " + hexText(request.shader.codeAddress) + " splits the call to a target loaded from a table at program counter " + hexText(call.programCounter) + ", but " + error.what());
     }
     ReportTableCallSplit(request.shader.codeAddress, program, call, callees, request.context.waveSize);
     std::vector<std::uint64_t> key{request.shader.codeAddress, codeHash, vectorCount, request.context.waveSize};
-    for (const auto& callee : callees) {
-        key.push_back(callee.target);
-        key.push_back(HashWords(0xcbf29ce484222325ull, callee.code));
+    for (std::size_t index = 0; index < callees.size(); ++index) {
+        key.push_back(callees[index].target);
+        key.push_back(calleeHashes[index]);
     }
     reading.Finish();
     static std::mutex mutex;

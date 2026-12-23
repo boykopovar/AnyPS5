@@ -604,10 +604,44 @@ void requireCmaskCodes(std::uint32_t codes) {
     Require((codes & 1u) == 0, "a CMASK fast clear of a DCC color target, whose clear belongs in its DCC keys, was recorded");
 }
 
+std::optional<std::vector<std::byte>> cmaskAfterPendingFills(const Recorder& recorder, std::uint64_t address, std::size_t bytes) {
+    if (address % 4u != 0 || bytes % 4u != 0) return std::nullopt;
+    auto writes = recorder.PendingWritesOver(address, bytes);
+    std::sort(writes.begin(), writes.end(), [](const Recorder::PendingWrite& a, const Recorder::PendingWrite& b) { return a.note > b.note; });
+    std::vector<std::uint32_t> words(bytes / 4u);
+    std::vector<bool> landed(words.size(), false);
+    for (const auto& write : writes) {
+        const auto from = std::max(write.begin, address) & ~std::uint64_t{3};
+        const auto to = std::min(write.end, address + bytes);
+        for (auto at = from; at < to; at += 4u) {
+            const auto index = static_cast<std::size_t>((at - address) / 4u);
+            if (landed[index]) continue;
+            if (write.word < 0 || at < write.begin || at + 4u > write.end) return std::nullopt;
+            words[index] = static_cast<std::uint32_t>(write.word);
+            landed[index] = true;
+        }
+    }
+    if (std::find(landed.begin(), landed.end(), false) != landed.end()) {
+        if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return std::nullopt;
+        GuestMemory::GuardRead(address, bytes);
+        const auto* guest = reinterpret_cast<const volatile std::uint32_t*>(address);
+        for (std::size_t index = 0; index < words.size(); ++index) {
+            if (!landed[index]) words[index] = guest[index];
+        }
+    }
+    std::vector<std::byte> mask(bytes);
+    std::memcpy(mask.data(), words.data(), bytes);
+    return mask;
+}
+
 std::vector<std::byte> readCmaskBytes(std::uint64_t address, std::size_t bytes, std::size_t alignment) {
+    static_cast<void>(Recorder::RecordQueuedLabelsOver(address, bytes));
     const bool locked = GuestMemory::GpuMutex().HeldByThisThread();
     auto* recorder = Recorder::Active();
     if (locked && recorder != nullptr && recorder->PendingWriteOverlaps(address, bytes)) {
+        if (address % alignment == 0 && !AnyShadowedOverlaps(address, bytes)) {
+            if (auto mask = cmaskAfterPendingFills(*recorder, address, bytes)) return std::move(*mask);
+        }
         Recorder::CountSync(2);
         recorder->SyncThrough(address, bytes);
     }
@@ -726,7 +760,39 @@ std::vector<std::byte> expandGcnCmaskTiles(const GcnCmaskLayout& layout, std::ve
     return mask;
 }
 
-bool materializeGcnCmaskClear(const ColorTarget& color, const std::shared_ptr<StorageTexture>& resident) {
+bool storeExpandedCmaskOnGpu(const Context& context, std::uint64_t address, std::span<const std::byte> mask, std::span<const std::byte> expanded) {
+    if (address % 4u != 0 || expanded.size() % 4u != 0 || mask.size() != expanded.size()) return false;
+    auto* recorder = Recorder::Active();
+    if (recorder == nullptr || !GuestMemory::GpuMutex().HeldByThisThread() || !recorder->PendingWriteOverlaps(address, expanded.size()) || AnyShadowedOverlaps(address, expanded.size())) return false;
+    std::vector<std::pair<std::size_t, std::size_t>> runs;
+    bool open = false;
+    for (std::size_t offset = 0; offset < expanded.size(); offset += 4u) {
+        const auto word = expanded.subspan(offset, 4u);
+        const bool same = std::equal(word.begin(), word.end(), mask.begin() + static_cast<std::ptrdiff_t>(offset));
+        const bool ones = std::all_of(word.begin(), word.end(), [](std::byte value) { return value == std::byte{0xff}; });
+        if (!ones) {
+            if (!same) return false;
+            open = false;
+            continue;
+        }
+        if (same) continue;
+        if (open) runs.back().second = offset + 4u;
+        else runs.emplace_back(offset, offset + 4u);
+        open = true;
+    }
+    if (runs.empty()) return true;
+    const auto* import = HostImportFor(context, address, expanded.size());
+    if (import == nullptr) return false;
+    const VkDeviceSize first = HostImportOffset(*import, address);
+    for (const auto& [begin, end] : runs) {
+        recorder->QueueKeyStore(import->buffer, first + begin, first + end, nullptr, address + begin, address + end);
+        recorder->NotePendingFill(address + begin, end - begin, 0xff);
+        GuestMemory::MarkWritten(address + begin, end - begin);
+    }
+    return true;
+}
+
+bool materializeGcnCmaskClear(const Context& context, const ColorTarget& color, const std::shared_ptr<StorageTexture>& resident) {
     constexpr std::size_t cmaskAlignment = 128;
     const GcnCmaskLayout layout(color.extent.width, color.extent.height);
     const bool ordered = gcnCmaskTileOrdered(color, layout);
@@ -776,14 +842,14 @@ bool materializeGcnCmaskClear(const ColorTarget& color, const std::shared_ptr<St
         GuestMemory::Write(color.address, texels, surface.Alignment());
         if (resident != nullptr) resident->Refresh();
     }
-    GuestMemory::Write(color.cmaskAddress, expanded, cmaskAlignment);
+    if (!storeExpandedCmaskOnGpu(context, color.cmaskAddress, mask, expanded)) GuestMemory::Write(color.cmaskAddress, expanded, cmaskAlignment);
     proveCmask(color.cmaskAddress, bytes, GuestMemory::CollectWrites(color.cmaskAddress, bytes), tileSet);
     return filled;
 }
 
 bool materializeCmaskClearOf(const Context& context, const ColorTarget& color, const std::shared_ptr<StorageTexture>& resident) {
     if (color.cmaskAddress == 0) return false;
-    if (ColorTileModeIsGcn(color.tileMode)) return materializeGcnCmaskClear(color, resident);
+    if (ColorTileModeIsGcn(color.tileMode)) return materializeGcnCmaskClear(context, color, resident);
     if (context.detiler != nullptr) requireCmaskCodes(context.detiler->CmaskErrors());
     const CmaskLayout layout(color.extent.width, color.extent.height);
     const auto bytes = layout.Bytes();

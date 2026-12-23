@@ -107,7 +107,11 @@ static void CompleteAsync(const std::shared_ptr<Http2AsyncState>& state, const c
     const auto index = static_cast<std::size_t>(event_type);
     if (index < 2 && state->inFlight[index] != 0) --state->inFlight[index];
     if (state->deleted || state->retired) return;
-    PublishAsync(*state, function, req_id, option, event_type, result, std::move(failure));
+    try {
+        PublishAsync(*state, function, req_id, option, event_type, result, std::move(failure));
+    } catch (...) {
+        state->changed.notify_all();
+    }
 }
 
 static void CompleteAsyncRead(const std::shared_ptr<Http2AsyncState>& state, const char* function, int req_id,
@@ -116,7 +120,11 @@ static void CompleteAsyncRead(const std::shared_ptr<Http2AsyncState>& state, con
     if (state->inFlight[1] != 0) --state->inFlight[1];
     if (state->deleted || state->retired) return;
     if (result > 0 && !Http2Guest::CopyOut(data, staged.data(), static_cast<std::size_t>(result))) result = ERROR_INVALID_VALUE;
-    PublishAsync(*state, function, req_id, option, 1, result, std::move(failure));
+    try {
+        PublishAsync(*state, function, req_id, option, 1, result, std::move(failure));
+    } catch (...) {
+        state->changed.notify_all();
+    }
 }
 
 static void RetireAsync(const std::shared_ptr<Http2AsyncState>& state) {
@@ -423,10 +431,11 @@ int APS5_VABI sceHttp2ReadDataAsync(int req_id, void* data, size_t size, void* k
         ++state->inFlight[1];
     }
     std::thread([request, state, async, data, size, req_id] {
-        std::vector<std::uint8_t> staged(size);
+        std::vector<std::uint8_t> staged;
         int result = 0;
         std::exception_ptr failure;
         try {
+            staged.resize(size);
             result = request->Read(size ? staged.data() : nullptr, size);
         } catch (...) {
             failure = std::current_exception();

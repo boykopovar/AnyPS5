@@ -518,6 +518,64 @@ void Glyphs() {
     Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release glyph libraries");
 }
 
+struct TrueTypeSizeExports {
+    decltype(&FT_Set_Pixel_Sizes_nid_postfix) pixelSizes;
+    decltype(&FT_Set_Char_Size_nid_postfix) charSize;
+    decltype(&FT_Request_Size_nid_postfix) requestSize;
+    decltype(&FT_Activate_Size_nid_postfix) activateSize;
+} sizeExports;
+
+std::vector<unsigned char> WithoutIntegerPpem(std::vector<unsigned char> font) {
+    for (std::size_t record = 12; record < 12 + 16 * std::size_t{font[5]}; record += 16) {
+        if (std::memcmp(font.data() + record, "head", 4) != 0) continue;
+        const std::size_t start = (std::size_t{font[record + 8]} << 24) | (std::size_t{font[record + 9]} << 16) |
+                                  (std::size_t{font[record + 10]} << 8) | font[record + 11];
+        font[start + 17] &= static_cast<unsigned char>(~8u);
+        return font;
+    }
+    Require(false, "size fixture has a head table");
+    return font;
+}
+
+void TrueTypeSizes() {
+    const std::vector<unsigned char> bytes = SquareGlyphFont('A', 700);
+    const std::vector<unsigned char> plainBytes = WithoutIntegerPpem(bytes);
+    FreeType::GuestLibrary* library = nullptr;
+    FreeType::GuestFaceRec* face = nullptr;
+    FreeType::GuestFaceRec* plain = nullptr;
+    Require(forwarded.init(&library) == 0 && forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 &&
+                forwarded.newMemoryFace(library, plainBytes.data(), static_cast<std::int64_t>(plainBytes.size()), 0, &plain) == 0 && face &&
+                face->size && plain && plain->size,
+            "open TrueType size faces");
+    const auto metrics = [](const FreeType::GuestFaceRec* target, const std::array<std::int64_t, 8>& expected) {
+        const auto& actual = target->size->metrics;
+        return std::array<std::int64_t, 8>{actual.x_ppem, actual.y_ppem, actual.x_scale, actual.y_scale, actual.ascender, actual.descender,
+                                           actual.height, actual.max_advance} == expected;
+    };
+    Require(sizeExports.pixelSizes(face, 18, 18) == 0 && metrics(face, {18, 18, 75497, 75497, 896, -256, 1152, 832}),
+            "FT_Set_Pixel_Sizes rounds the TrueType ascender to the nearest pixel");
+    Require(sizeExports.pixelSizes(face, 0, 17) == 0 && metrics(face, {17, 17, 71303, 71303, 896, -192, 1088, 768}),
+            "FT_Set_Pixel_Sizes rounds the TrueType descender to the nearest pixel");
+    Require(sizeExports.charSize(face, 0, 640, 96, 96) == 0 && metrics(face, {13, 13, 54526, 54526, 640, -192, 832, 576}),
+            "FT_Set_Char_Size scales a TrueType size by its integer ppem");
+    Require(sizeExports.charSize(face, 768, 576, 96, 0) == 0 && metrics(face, {16, 12, 67109, 50332, 640, -128, 768, 704}),
+            "FT_Set_Char_Size rounds each direction of a TrueType size");
+    Require(sizeExports.activateSize(face->size) == 0 && metrics(face, {16, 12, 67109, 50332, 640, -128, 768, 704}),
+            "the native size keeps the rounded TrueType metrics");
+    const FreeType::GuestSizeRequestRec realDimensions{FT_SIZE_REQUEST_TYPE_REAL_DIM, 0, 1100, 96, 96};
+    Require(sizeExports.requestSize(face, &realDimensions) == 0 && metrics(face, {23, 23, 96469, 96469, 1152, -320, 1472, 1024}),
+            "FT_Request_Size rounds a real-dimension TrueType request");
+    const FreeType::GuestSizeRequestRec scales{FT_SIZE_REQUEST_TYPE_SCALES, 50000, 60000, 0, 0};
+    Require(sizeExports.requestSize(face, &scales) == 0 && metrics(face, {12, 14, 50332, 58720, 704, -192, 896, 512}),
+            "FT_Request_Size rounds requested TrueType scales");
+    Require(sizeExports.pixelSizes(plain, 18, 18) == 0 && metrics(plain, {18, 18, 75497, 75497, 960, -256, 1152, 832}),
+            "a TrueType font without integer ppem scaling keeps the requested metrics");
+    Require(sizeExports.pixelSizes(nullptr, 18, 18) == FT_Err_Invalid_Face_Handle && sizeExports.charSize(nullptr, 0, 640, 96, 96) == FT_Err_Invalid_Face_Handle &&
+                sizeExports.requestSize(face, nullptr) == FT_Err_Invalid_Argument && metrics(face, {12, 14, 50332, 58720, 704, -192, 896, 512}),
+            "rejected size requests change nothing");
+    Require(forwarded.doneFace(plain) == 0 && forwarded.doneFace(face) == 0 && forwarded.finish(library) == 0, "release TrueType size faces");
+}
+
 void ClassicKern() {
     const auto kern = FontFixture::Words({0, 1, 0, 20, 1, 1, 6, 0, 0, 1, 2, -25});
     const std::vector<unsigned char> kernBytes = FontFixture::BuildFont(3, {{"kern", kern}});
@@ -1858,6 +1916,13 @@ int main(int argc, char** argv) {
     for (auto setter : {variations.mmBlend, variations.mmDesign, variations.varBlend, variations.varDesign})
         Require(setter(nullptr, 0, nullptr) == FT_Err_Invalid_Face_Handle, "reject missing variation face");
     if (forwards) Variations();
+    if (forwards) {
+        Resolve(sizeExports.pixelSizes, library, patched, "lJxMIwj81SQ", "sceFreeTypeOtSetPixelSizes_nid_no_patch");
+        Resolve(sizeExports.charSize, library, patched, "xuY99Qcb108", "sceFreeTypeOtSetCharSize_nid_no_patch");
+        Resolve(sizeExports.requestSize, library, patched, "PaDk9bdmdhU", "sceFreeTypeOtRequestSize_nid_no_patch");
+        Resolve(sizeExports.activateSize, library, patched, "EBvr2CZnjVo", "FT_Activate_Size_nid_postfix");
+        TrueTypeSizes();
+    }
     TrackKerningExports track{};
 #ifdef _WIN32
     constexpr const char* trackSymbol = "FT_Get_Track_KerningForward_nid_no_patch";

@@ -1,6 +1,6 @@
 #include "Optimization/DenormalFlushEliminator.hpp"
+#include "IntermediateRepresentation/IdMap.hpp"
 #include <cstdint>
-#include <unordered_map>
 
 namespace ShaderRecompiler {
 
@@ -116,10 +116,10 @@ class DenormalFreeValues {
 public:
     bool Contains(const IrValue* value) {
         value = value->Resolve();
-        if (const auto found = known.find(value); found != known.end()) return found->second;
-        known.emplace(value, false);
+        if (const auto* found = known.Find(value)) return *found;
+        known.Emplace(value, false);
         const bool result = compute(*value);
-        known[value] = result;
+        *known.Find(value) = result;
         return result;
     }
 
@@ -183,7 +183,7 @@ private:
         }
     }
 
-    std::unordered_map<const IrValue*, bool> known;
+    IdMap<IrValue, bool> known;
 };
 
 }

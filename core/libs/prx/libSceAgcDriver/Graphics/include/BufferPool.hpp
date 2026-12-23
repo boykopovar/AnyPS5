@@ -151,6 +151,7 @@ private:
         BufferAllocation allocation;
         std::uint64_t lastUse;
         std::list<Slot*>::iterator order;
+        std::chrono::steady_clock::time_point released{};
     };
     struct SlotKey {
         std::size_t bytes;
@@ -190,6 +191,9 @@ private:
     // caller destroys those after releasing the mutex, so builds taking buffers on other threads
     // do not wait behind the Vulkan destroy calls. Nothing changes when the vector cannot grow.
     void evictOldest(Tier& tier, std::vector<BufferAllocation>& evicted);
+    bool holdOverBudget(Tier& tier, VkDeviceSize bytes, std::uint32_t memoryType, std::chrono::steady_clock::time_point now);
+    static VkDeviceSize RetainedFloor();
+    static std::chrono::milliseconds ReleaseHysteresis();
     void evictImageSlot(std::list<Slot*>::iterator order, std::vector<BufferAllocation>& evicted);
     bool evictOldestImage(std::vector<BufferAllocation>& evicted);
     bool imagePooled(VkDeviceSize bytes, std::uint32_t memoryType) const;

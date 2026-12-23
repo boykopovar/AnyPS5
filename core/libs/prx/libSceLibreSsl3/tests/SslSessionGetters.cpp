@@ -103,9 +103,17 @@ void TestLibreSsl3Connection() {
     auto* session = NewGuest<LibreSsl3SslSession>();
     session->references = 1;
     ssl->session = session;
-    RequireNotImplemented([&] { SSL_get1_session_nid_disambig1_nid_postfix(ssl); });
-    RequireNotImplemented([&] { SSL_get_peer_certificate_nid_disambig1_nid_postfix(ssl); });
-    Require(session->references == 1);
+    Require(SSL_get1_session_nid_disambig1_nid_postfix(ssl) == session);
+    Require(session->references == 2);
+    Require(SSL_get_peer_certificate_nid_disambig1_nid_postfix(ssl) == nullptr);
+    auto* certificate = NewGuest<LibreSsl3X509>();
+    certificate->references = 1;
+    session->peerCert = certificate;
+    Require(SSL_get_peer_certificate_nid_disambig1_nid_postfix(ssl) == certificate);
+    Require(certificate->references == 2);
+    session->peerCert = nullptr;
+    certificate->references = 1;
+    free_nid_postfix(certificate);
     free_nid_postfix(session);
     free_nid_postfix(ssl);
 }

@@ -33,20 +33,24 @@ static_assert(SEEK_SET == 0 && SEEK_CUR == 1 && SEEK_END == 2);
 namespace {
 
 struct Handle {
+    std::recursive_mutex mutex;
+    bool cleared = false;
     OggVorbis_File file{};
     void* datasource = nullptr;
     GuestCallbacks callbacks{};
     std::vector<GuestInfo> infos;
 
     ~Handle() {
-        file.datasource = nullptr;
-        ov_clear(&file);
+        if (!cleared) {
+            file.datasource = nullptr;
+            ov_clear(&file);
+        }
     }
 };
 
 struct Table {
     std::mutex mutex;
-    std::unordered_map<const void*, std::unique_ptr<Handle>> handles;
+    std::unordered_map<const void*, std::shared_ptr<Handle>> handles;
 };
 
 Table& Handles() {
@@ -54,14 +58,14 @@ Table& Handles() {
     return *table;
 }
 
-Handle* Find(const void* vf) {
+std::shared_ptr<Handle> Find(const void* vf) {
     auto& table = Handles();
     const std::lock_guard lock(table.mutex);
     const auto found = table.handles.find(vf);
-    return found == table.handles.end() ? nullptr : found->second.get();
+    return found == table.handles.end() ? nullptr : found->second;
 }
 
-std::unique_ptr<Handle> Take(const void* vf) {
+std::shared_ptr<Handle> Take(const void* vf) {
     auto& table = Handles();
     const std::lock_guard lock(table.mutex);
     const auto found = table.handles.find(vf);
@@ -71,7 +75,7 @@ std::unique_ptr<Handle> Take(const void* vf) {
     return handle;
 }
 
-void Store(const void* vf, std::unique_ptr<Handle> handle) {
+void Store(const void* vf, std::shared_ptr<Handle> handle) {
     auto& table = Handles();
     const std::lock_guard lock(table.mutex);
     table.handles[vf] = std::move(handle);
@@ -91,10 +95,13 @@ void RequireFile(const void* vf, const char* function) {
 template <typename TCall>
 auto WithHandle(const void* vf, const char* function, TCall call) {
     RequireFile(vf, function);
-    if (Handle* handle = Find(vf)) {
-        const auto result = call(*handle);
-        SyncInfos(*handle);
-        return result;
+    if (const std::shared_ptr<Handle> handle = Find(vf)) {
+        const std::lock_guard handleLock(handle->mutex);
+        if (!handle->cleared) {
+            const auto result = call(*handle);
+            SyncInfos(*handle);
+            return result;
+        }
     }
     Handle closed;
     return call(closed);
@@ -140,7 +147,7 @@ int APS5_VABI sceVorbisDecOpenCallbacks(void* datasource, void* vf, const char* 
         throw std::runtime_error(std::string(__func__) + ": an initial byte count outside the host long range is not implemented");
     }
     Take(vf).reset();
-    auto handle = std::make_unique<Handle>();
+    auto handle = std::make_shared<Handle>();
     handle->datasource = datasource;
     handle->callbacks = callbacks;
     const ov_callbacks host{
@@ -160,11 +167,17 @@ int APS5_VABI sceVorbisDecOpenCallbacks(void* datasource, void* vf, const char* 
 }
 
 int APS5_VABI sceVorbisDecClear(void* vf) {
-    const std::unique_ptr<Handle> handle = Take(vf);
+    const std::shared_ptr<Handle> handle = Take(vf);
     if (!handle) {
         Handle closed;
         return ov_clear(&closed.file);
     }
+    const std::lock_guard handleLock(handle->mutex);
+    if (handle->cleared) {
+        Handle closed;
+        return ov_clear(&closed.file);
+    }
+    handle->cleared = true;
     void* const source = handle->file.datasource;
     handle->file.datasource = nullptr;
     const int result = ov_clear(&handle->file);
@@ -186,16 +199,29 @@ GuestComment* APS5_VABI sceVorbisDecComment(void* vf, int link) {
 
 int APS5_VABI sceVorbisDecCrossLap(void* first, void* second) {
     if (first != second) RequireFile(first, __func__);
-    Handle* from = Find(first);
+    const std::shared_ptr<Handle> from = Find(first);
     if (first != second && from) RequireFile(second, __func__);
-    Handle* to = second == first ? from : Find(second);
+    const std::shared_ptr<Handle> to = second == first ? from : Find(second);
+    std::unique_lock<std::recursive_mutex> fromLock;
+    std::unique_lock<std::recursive_mutex> toLock;
+    if (from && to && from.get() != to.get()) {
+        fromLock = std::unique_lock<std::recursive_mutex>(from->mutex, std::defer_lock);
+        toLock = std::unique_lock<std::recursive_mutex>(to->mutex, std::defer_lock);
+        std::lock(fromLock, toLock);
+    } else if (from) {
+        fromLock = std::unique_lock<std::recursive_mutex>(from->mutex);
+    } else if (to) {
+        toLock = std::unique_lock<std::recursive_mutex>(to->mutex);
+    }
+    Handle* const activeFrom = from && !from->cleared ? from.get() : nullptr;
+    Handle* const activeTo = to && !to->cleared ? to.get() : nullptr;
     Handle closedFrom;
     Handle closedTo;
-    OggVorbis_File* fromFile = from ? &from->file : &closedFrom.file;
-    OggVorbis_File* toFile = second == first ? fromFile : to ? &to->file : &closedTo.file;
+    OggVorbis_File* fromFile = activeFrom ? &activeFrom->file : &closedFrom.file;
+    OggVorbis_File* toFile = second == first ? fromFile : activeTo ? &activeTo->file : &closedTo.file;
     const int result = ov_crosslap(fromFile, toFile);
-    if (from) SyncInfos(*from);
-    if (to) SyncInfos(*to);
+    if (activeFrom) SyncInfos(*activeFrom);
+    if (activeTo && activeTo != activeFrom) SyncInfos(*activeTo);
     return result;
 }
 
