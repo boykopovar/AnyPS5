@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #ifdef __linux__
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -38,7 +39,10 @@ static inline bool GuestMemoryLifetimeHasHostImports(VkDevice device) {
 
 static inline bool GuestMemoryLifetimeLacksDmaBuf() {
 #ifdef __linux__
-    if (access("/dev/udmabuf", R_OK | W_OK) == 0) return false;
+    if (const int descriptor = open("/dev/udmabuf", O_RDWR | O_CLOEXEC); descriptor >= 0) {
+        close(descriptor);
+        return false;
+    }
     std::puts("skipped, host imports are unavailable: the device refused shared memory through a host pointer and /dev/udmabuf cannot be opened");
     return true;
 #else

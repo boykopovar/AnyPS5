@@ -322,8 +322,8 @@ void FaultBallotTests(AgcDriver::VulkanDevice& device) {
         if (failure.empty()) failure = deferred;
         Require(failure.find("BDA access failed:") != std::string::npos && failure.find("reason=1") != std::string::npos, std::string("gds append consume: no unmapped fault report for the ") + run.name + " control: " + failure);
         if (!GdsImported(device)) {
-            std::puts("fault append counts not tested: the GDS is copied, not imported, and a dispatch that faults does not write its copies back");
-            return;
+            std::printf("fault append %s count not tested: the GDS is copied, not imported, and a dispatch that faults does not write its copies back\n", run.name);
+            continue;
         }
         auto expected = Starts;
         expected[0] += run.healthyLanes;
