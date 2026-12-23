@@ -116,7 +116,7 @@ if(BUILD_TESTING)
     set_tests_properties(video_out_host_display_mode PROPERTIES TIMEOUT 20 PASS_REGULAR_EXPRESSION "video_out_host_display_mode: ok")
     add_test_executable(video_out_window_title_update_tests tests/WindowTitleUpdate.cpp)
     target_include_directories(video_out_window_title_update_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    configure_windows_unwind(video_out_window_title_update_tests)
+    configure_host_test_executable(video_out_window_title_update_tests)
     add_test(NAME video_out_window_title_update COMMAND video_out_window_title_update_tests)
     set_tests_properties(video_out_window_title_update PROPERTIES TIMEOUT 20)
     if(WIN32)
@@ -261,7 +261,7 @@ if(BUILD_TESTING)
     endforeach()
 
     set_target_properties(video_out_flip_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
-    foreach(flipMode IN ITEMS lifetime reopen decode controls overlay padstatus unopened ps4 ps4_initial_status resolution resolution_override fresh
+    foreach(flipMode IN ITEMS lifetime reopen decode controls overlay padstatus unopened ps4 ps4_initial_status resolution resolution_override fresh flipmaster
             present backtoback dcc pacing aftergpu onedevice deferred unregistered)
         if(flipMode STREQUAL "lifetime")
             add_test(NAME video_out_flip_${flipMode} COMMAND video_out_flip_tests)
