@@ -124,6 +124,19 @@ void TestInvalidArguments() {
     const std::uint64_t empty = Empty;
     _ZN3JSC9HandleSet12writeBarrierEPNS_7JSValueERKS1_(&set, &node.value, &empty);
     Require(!node.prev && !node.next);
+    Require(Throws([&] {
+        _ZN3JSC9HandleSet12writeBarrierEPNS_7JSValueERKS1_(&set, reinterpret_cast<std::uint64_t*>(std::uintptr_t{0x10}), &value);
+    }));
+    Require(Throws([&] {
+        _ZN3JSC9HandleSet12writeBarrierEPNS_7JSValueERKS1_(&set, &node.value, reinterpret_cast<const std::uint64_t*>(std::uintptr_t{0x10}));
+    }));
+    {
+        HandleNode pushed{Empty, nullptr, nullptr};
+        Push(set.immediateList, &pushed);
+        Require(Throws([&] {
+            _ZN3JSC9HandleSet12writeBarrierEPNS_7JSValueERKS1_(reinterpret_cast<HandleSet*>(std::uintptr_t{0x10}), &pushed.value, &value);
+        }));
+    }
 }
 
 } // namespace

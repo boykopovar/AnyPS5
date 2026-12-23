@@ -10,52 +10,51 @@
  *    notice, this list of conditions and the following disclaimer in the
  *    documentation and/or other materials provided with the distribution.
  *
- * THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS ``AS IS''
- * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
- * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
- * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR ITS CONTRIBUTORS
- * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
- * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
- * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
- * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
- * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
- * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
- * THE POSSIBILITY OF SUCH DAMAGE.
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. ``AS IS'' AND ANY
+ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE INC. OR
+ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  *
  * Derived from Source/JavaScriptCore/heap/HandleSet.cpp@c55364d53f971f63a709976f168d932d558b8909
  */
 
 #include "prx/libSceJsc/include/HandleSetExports.hpp"
+#include "prx/libc/include/General.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 
 namespace {
 
 using Jsc::HandleAbi::HandleNode;
 using Jsc::HandleAbi::HandleNodeList;
+using Jsc::HandleAbi::HandleSet;
 
 constexpr std::uint64_t NotCellMask = 0xfffe000000000000ull | 0x2;
+constexpr const char* HandleMemoryError = "JSC::HandleSet::writeBarrier: unreadable or unwritable handle memory";
 
 bool IsCell(std::uint64_t value) {
     return !(value & NotCellMask);
 }
 
-void Remove(HandleNode* node) {
-    HandleNode* prev = node->prev;
-    HandleNode* next = node->next;
-    prev->next = next;
-    next->prev = prev;
-    node->prev = nullptr;
-    node->next = nullptr;
+std::uintptr_t LoadWord(const unsigned char* address) {
+    std::uint64_t value = 0;
+    if (!GuestCopyIn_nid_no_patch(&value, address, sizeof(value))) throw std::invalid_argument(HandleMemoryError);
+    return static_cast<std::uintptr_t>(value);
 }
 
-void Push(HandleNodeList& list, HandleNode* node) {
-    HandleNode* prev = &list.headSentinel;
-    HandleNode* next = list.headSentinel.next;
-    node->prev = prev;
-    node->next = next;
-    prev->next = node;
-    next->prev = node;
+void StoreWord(unsigned char* address, std::uintptr_t value) {
+    const std::uint64_t raw = value;
+    if (!GuestWritable_nid_no_patch(address, sizeof(raw)) || !GuestCopyOut_nid_no_patch(address, &raw, sizeof(raw)))
+        throw std::invalid_argument(HandleMemoryError);
 }
 
 } // namespace
@@ -64,13 +63,24 @@ extern "C" {
 
 void APS5_VABI _ZN3JSC9HandleSet12writeBarrierEPNS_7JSValueERKS1_(Jsc::HandleAbi::HandleSet* self, std::uint64_t* slot, const std::uint64_t* value) {
     if (!self || !slot || !value) throw std::invalid_argument("JSC::HandleSet::writeBarrier requires a handle set, slot and value");
-    const std::uint64_t newValue = *value;
-    if (!newValue == !*slot && IsCell(*slot) == IsCell(newValue)) return;
+    const auto newValue = LoadWord(reinterpret_cast<const unsigned char*>(value));
+    const auto oldValue = LoadWord(reinterpret_cast<const unsigned char*>(slot));
+    if (!newValue == !oldValue && IsCell(oldValue) == IsCell(newValue)) return;
 
-    HandleNode* node = reinterpret_cast<HandleNode*>(slot);
-    if (!node->prev || !node->next) throw std::invalid_argument("JSC::HandleSet::writeBarrier: handle is not in a list");
-    Remove(node);
-    Push(!newValue || !IsCell(newValue) ? self->immediateList : self->strongList, node);
+    auto* node = reinterpret_cast<unsigned char*>(slot);
+    const auto prev = LoadWord(node + offsetof(HandleNode, prev));
+    const auto next = LoadWord(node + offsetof(HandleNode, next));
+    if (prev == 0 || next == 0) throw std::invalid_argument("JSC::HandleSet::writeBarrier: handle is not in a list");
+    StoreWord(reinterpret_cast<unsigned char*>(prev) + offsetof(HandleNode, next), next);
+    StoreWord(reinterpret_cast<unsigned char*>(next) + offsetof(HandleNode, prev), prev);
+
+    auto* list = reinterpret_cast<unsigned char*>(self) +
+        (newValue && IsCell(newValue) ? offsetof(HandleSet, strongList) : offsetof(HandleSet, immediateList));
+    const auto first = LoadWord(list + offsetof(HandleNodeList, headSentinel) + offsetof(HandleNode, next));
+    StoreWord(node + offsetof(HandleNode, prev), reinterpret_cast<std::uintptr_t>(list));
+    StoreWord(node + offsetof(HandleNode, next), first);
+    StoreWord(list + offsetof(HandleNodeList, headSentinel) + offsetof(HandleNode, next), reinterpret_cast<std::uintptr_t>(node));
+    StoreWord(reinterpret_cast<unsigned char*>(first) + offsetof(HandleNode, prev), reinterpret_cast<std::uintptr_t>(node));
 }
 
 }
