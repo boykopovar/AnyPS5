@@ -567,6 +567,10 @@ static void CheckFixedReplacementDropsRangeNames() {
         case 2: Require(sceKernelMapDirectMemory2(&mapped, length, 0, 3, fixed, physical, 0) == 0); break;
         case 3: Require(sceKernelMapNamedDirectMemory(&mapped, length, 3, fixed, physical, 0, nullptr) == SCE_KERNEL_ERROR_EFAULT); break;
         case 4: mapped = mmap_nid_postfix(target, length, 3, 0x1002 | fixed, -1, 0); break;
+        case 5:
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(target) + length / 2, length / 2) == 0);
+            Require(sceKernelMapFlexibleMemory(&mapped, length, 3, fixed) == 0);
+            break;
         default:
             Require(sceKernelReserveVirtualRange(&mapped, length, fixed, 0) == 0 && mapped == target);
             Require(sceKernelMapFlexibleMemory(&mapped, length, 3, fixed) == 0);
@@ -574,7 +578,7 @@ static void CheckFixedReplacementDropsRangeNames() {
         Require(mapped == target);
     };
     int stale = 0;
-    for (int method = 0; method < 6; ++method) {
+    for (int method = 0; method < 7; ++method) {
         void* base = nullptr;
         Require(sceKernelMapNamedFlexibleMemory(&base, length * 3, 3, 0, "replaced") == 0);
         auto* const middle = static_cast<unsigned char*>(base) + length;
