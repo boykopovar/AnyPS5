@@ -139,6 +139,20 @@ void TestAddEqEvent() {
     Require(deleteEqueue(eq) == 0, "event queue deletion failed");
 }
 
+void TestIndirectMultiDraws() {
+    const auto lowersTo = [](std::vector<std::uint32_t> packet, std::vector<std::uint32_t> expected, const std::string& name) {
+        for (const std::uint32_t predicate : {0u, 1u}) {
+            packet[0] = (packet[0] & ~1u) | predicate;
+            expected[0] = (expected[0] & ~1u) | predicate;
+            Require(GnmDriver::MergeEngines(packet, {}) == expected, name + " is not submitted as the multi-draw packet AGC runs");
+        }
+    };
+    lowersTo({Type3(0x2c, 6), 0x30, 0x4f, 0x50, 6, 0x10, 2}, {Type3(0x2c, 9), 0x30, 0x4f, 0x50, 0, 6, 0, 0, 0x10, 2}, "sceGnmDrawIndirectMulti");
+    lowersTo({Type3(0x38, 6), 0x30, 0xcf, 0xd0, 6, 0x14, 0}, {Type3(0x38, 9), 0x30, 0xcf, 0xd0, 0, 6, 0, 0, 0x14, 0}, "sceGnmDrawIndexIndirectMulti");
+    lowersTo({Type3(0x9c, 9), 0, 0x4d, 0x4d, 0x40000000u, 5, 0x40, 2, 0x10, 2}, {Type3(0x2c, 9), 0, 0x4d, 0x4d, 0x40000000u, 5, 0x40, 2, 0x10, 2}, "sceGnmDrawIndirectCountMulti");
+    lowersTo({Type3(0x9d, 9), 0x14, 0x14c, 0x14d, 0, 3, 0, 0, 0x14, 0}, {Type3(0x38, 9), 0x14, 0x14c, 0x14d, 0, 3, 0, 0, 0x14, 0}, "sceGnmDrawIndexIndirectCountMulti");
+}
+
 constexpr std::size_t BlockBytes = 65536;
 
 struct Labels {
@@ -330,6 +344,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--packets") {
             TestPackets();
             TestAddEqEvent();
+            TestIndirectMultiDraws();
             std::puts("GnmDriver packet tests passed");
             return 0;
         }
