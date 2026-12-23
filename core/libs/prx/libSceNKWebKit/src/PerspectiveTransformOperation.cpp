@@ -91,9 +91,9 @@ void RequireWritableGuestValue(T* pointer, const char* function) {
 }
 
 template<typename T>
-bool TryPublishGuestValue(T* pointer, const T& value, const T& previous) {
+bool TryPublishGuestValue(T* pointer, const T& value, const T& previous, bool canRestore) {
     if (GuestCopyOut_nid_no_patch(pointer, &value, sizeof(T))) return true;
-    static_cast<void>(GuestCopyOut_nid_no_patch(pointer, &previous, sizeof(T)));
+    if (canRestore) static_cast<void>(GuestCopyOut_nid_no_patch(pointer, &previous, sizeof(T)));
     return false;
 }
 
@@ -199,11 +199,12 @@ WebCore::PerspectiveTransformOperation** APS5_VABI _ZN7WebCore29PerspectiveTrans
     if (!p) throw std::invalid_argument("WebCore::PerspectiveTransformOperation: null length");
     const LegacyLength length = ReadGuestValue(p, __func__);
     if (length.m_type == LegacyLengthType::Calculated) throw std::invalid_argument("calculated WebCore length");
-    const auto previous = ReadGuestValue(result, __func__);
+    WebCore::PerspectiveTransformOperation* previous = nullptr;
+    const bool canRestore = GuestCopyIn_nid_no_patch(&previous, result, sizeof(previous));
     RequireWritableGuestValue(result, __func__);
     WebCore::PerspectiveTransformOperation* created = Allocate(length);
     FastMallocGuard createdGuard{created};
-    if (!TryPublishGuestValue(result, created, previous))
+    if (!TryPublishGuestValue(result, created, previous, canRestore))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     createdGuard.ptr = nullptr;
     return result;
@@ -215,11 +216,12 @@ void APS5_VABI _ZN7WebCore29PerspectiveTransformOperationC1ERKNS_6LengthE(WebCor
     if (!p) throw std::invalid_argument("WebCore::PerspectiveTransformOperation: null length");
     const LegacyLength length = ReadGuestValue(p, __func__);
     if (length.m_type == LegacyLengthType::Calculated) throw std::invalid_argument("calculated WebCore length");
-    const auto previous = ReadGuestValue(self, __func__);
+    WebCore::PerspectiveTransformOperation previous{};
+    const bool canRestore = GuestCopyIn_nid_no_patch(&previous, self, sizeof(previous));
     RequireWritableGuestValue(self, __func__);
     WebCore::PerspectiveTransformOperation constructed{};
     ConstructHost(&constructed, length);
-    if (!TryPublishGuestValue(self, constructed, previous))
+    if (!TryPublishGuestValue(self, constructed, previous, canRestore))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
@@ -247,12 +249,13 @@ WebCore::LegacyTransformOperation** APS5_VABI _ZNK7WebCore29PerspectiveTransform
     if (!self) throw std::invalid_argument("WebCore::PerspectiveTransformOperation::clone: null this");
     const auto local = ReadGuestValue(self, __func__);
     if (local.m_p.m_type == LegacyLengthType::Calculated) throw std::invalid_argument("calculated WebCore length");
-    const auto previous = ReadGuestValue(result, __func__);
+    WebCore::LegacyTransformOperation* previous = nullptr;
+    const bool canRestore = GuestCopyIn_nid_no_patch(&previous, result, sizeof(previous));
     RequireWritableGuestValue(result, __func__);
     WebCore::PerspectiveTransformOperation* copy = Allocate(local.m_p);
     FastMallocGuard copyGuard{copy};
     WebCore::LegacyTransformOperation* value = &copy->m_base;
-    if (!TryPublishGuestValue(result, value, previous))
+    if (!TryPublishGuestValue(result, value, previous, canRestore))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     copyGuard.ptr = nullptr;
     return result;
@@ -279,9 +282,10 @@ WebCore::LegacyLength* APS5_VABI _ZNK7WebCore29PerspectiveTransformOperation11pe
     const auto local = ReadGuestValue(self, __func__);
     if (local.m_p.m_type == LegacyLengthType::Calculated) NotImplemented_nid_no_patch(__func__);
     if (!result) throw std::invalid_argument("WebCore::PerspectiveTransformOperation::perspective: null result");
-    const auto previous = ReadGuestValue(result, __func__);
+    WebCore::LegacyLength previous{};
+    const bool canRestore = GuestCopyIn_nid_no_patch(&previous, result, sizeof(previous));
     RequireWritableGuestValue(result, __func__);
-    if (!TryPublishGuestValue(result, local.m_p, previous))
+    if (!TryPublishGuestValue(result, local.m_p, previous, canRestore))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return result;
 }
@@ -296,7 +300,7 @@ bool APS5_VABI _ZNK7WebCore29PerspectiveTransformOperation5applyERNS_20Transform
     const WebCore::TransformationMatrix previousTransform = localTransform;
     RequireWritableGuestValue(&transform, __func__);
     _ZN7WebCore20TransformationMatrix16applyPerspectiveEd(&localTransform, perspective);
-    if (!TryPublishGuestValue(&transform, localTransform, previousTransform))
+    if (!TryPublishGuestValue(&transform, localTransform, previousTransform, true))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return false;
 }
