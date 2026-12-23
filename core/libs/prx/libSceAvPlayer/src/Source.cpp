@@ -43,6 +43,7 @@ constexpr std::uint32_t AudioMaxChannels = 8;
 constexpr std::uint32_t VideoDecodeAheadFrames = 4;
 constexpr std::uint32_t UnsyncedVideoDecodeAheadFrames = 12;
 constexpr std::uint32_t VideoHeldFrames = 4;
+constexpr std::uint64_t LoopVideoTailToleranceMs = 100;
 constexpr std::size_t VideoPacketLimit = 30;
 constexpr std::size_t AudioPacketLimit = 8;
 constexpr std::size_t AudioOnlyPacketLimit = 30;
@@ -623,12 +624,16 @@ private:
 
     bool loopsBeforeVideoEnds(const Frame& next) const {
         if (!next.seamless || next.epoch <= clockEpoch || clockEpoch < minEpoch || video.stream < 0 || !followsClockLocked()) return false;
+        const auto endsLater = [&](std::uint64_t end) { return presentationClock.Now() + static_cast<double>(LoopVideoTailToleranceMs) < static_cast<double>(end); };
         const auto& frames = video.frames;
         const bool decoderAdvances = !video.free.empty() || (frames.size() > 1 && frames[0].epoch == clockEpoch && frames[1].epoch == clockEpoch);
-        if (video.epoch < next.epoch && decoderAdvances) return true;
+        if (video.epoch < next.epoch && decoderAdvances) {
+            const auto entry = std::ranges::find(streams, video.stream.load(), &StreamEntry::stream);
+            return entry == streams.end() || entry->info.duration == 0 || endsLater(entry->info.duration);
+        }
         const auto queued = std::find_if(frames.rbegin(), frames.rend(), [&](const Frame& frame) { return frame.epoch == clockEpoch; });
         const Frame* last = queued != frames.rend() ? &*queued : video.current ? &*video.current : nullptr;
-        return last && last->epoch == clockEpoch && presentationClock.Now() < static_cast<double>(last->info.timestamp + frameDuration());
+        return last && last->epoch == clockEpoch && endsLater(last->info.timestamp + frameDuration());
     }
 
     bool takeAudio(AvPlayerFrameInfoEx& info) {
