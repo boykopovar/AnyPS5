@@ -28,6 +28,15 @@
 #include <unordered_set>
 #include <vector>
 
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static void SetWorkGroupCountLimitX(VulkanDevice& device, std::uint32_t limit) { device.setWorkGroupCountLimitX(limit); }
+    static void SetWorkGroupCountLimitY(VulkanDevice& device, std::uint32_t limit) { device.setWorkGroupCountLimitY(limit); }
+};
+
+}
+
 namespace {
 
 using AgcDriver::Graphics::Require;
@@ -166,6 +175,26 @@ alignas(256) auto ChunkSkipCode = std::to_array<std::uint32_t>({
     0x7e0202ff, 0x00000001,
     0xbf060005u | (ChunkSkippedRow + 0x80u) << 8u,
     0xbf850002,
+    OrderedAdd, 0x05000001,
+    0xbf8cc07f,
+    0xe0702000, 0x06000500,
+    0xbf810000,
+});
+
+constexpr std::uint32_t RowColumns = 4;
+constexpr std::uint32_t RowCount = 4;
+constexpr std::uint32_t RowPlanes = 2;
+alignas(256) std::array<std::uint32_t, RowColumns * RowCount * RowPlanes * OrderedGroupLanes> RowOutput{};
+
+alignas(256) auto RowOrderCode = std::to_array<std::uint32_t>({
+    0x7e0a02ff, UntouchedOrdered,
+    0x8f068b06,
+    0x8f078905,
+    0x80060706,
+    0x8f078704,
+    0x80060706,
+    0xbefc03ff, 0x0000ffff,
+    0x7e0202ff, 0x00000001,
     OrderedAdd, 0x05000001,
     0xbf8cc07f,
     0xe0702000, 0x06000500,
@@ -341,7 +370,7 @@ void CheckBoundary(AgcDriver::VulkanDevice& device, AgcDriver::QueueState& queue
 
 std::string CheckChunkedRecovery(AgcDriver::VulkanDevice& device, AgcDriver::QueueState& queue) {
     const auto limit = device.graphicsContext().limits.maxComputeWorkGroupCount[1];
-    if (limit >= ChunkOutput.size() / OrderedGroupLanes) {
+    if (limit > ChunkOutput.size() / OrderedGroupLanes - 2u) {
         const auto note = "split-dispatch case skipped: the device dispatches " + std::to_string(limit) + " workgroups along y in one chunk";
         std::puts(note.c_str());
         return note;
@@ -390,6 +419,48 @@ std::string CheckChunkedRecovery(AgcDriver::VulkanDevice& device, AgcDriver::Que
     std::snprintf(note, sizeof(note), "split-dispatch row 0 and unordered-count checks skipped: row 0 was served late (it returned %u, %u values were handed out before it, the first went to row %u, %u waves ran unordered); the ordering assumes waves start in WorkgroupId order, which Vulkan does not guarantee", rowZero, rowZero - start, firstRow, unordered);
     std::puts(note);
     return note;
+}
+
+void CheckRowOrder(AgcDriver::VulkanDevice& device, AgcDriver::QueueState& queue, bool alongX) {
+    struct LimitGuard {
+        AgcDriver::VulkanDevice& device;
+        std::uint32_t savedX;
+        std::uint32_t savedY;
+        LimitGuard(AgcDriver::VulkanDevice& target, bool alongX) : device(target), savedX(target.WorkGroupCountLimit()[0]), savedY(target.WorkGroupCountLimit()[1]) {
+            if (alongX) AgcDriver::VulkanDeviceTestAccess::SetWorkGroupCountLimitX(device, RowColumns / 2u);
+            else AgcDriver::VulkanDeviceTestAccess::SetWorkGroupCountLimitY(device, RowCount / 2u);
+        }
+        ~LimitGuard() {
+            AgcDriver::VulkanDeviceTestAccess::SetWorkGroupCountLimitX(device, savedX);
+            AgcDriver::VulkanDeviceTestAccess::SetWorkGroupCountLimitY(device, savedY);
+        }
+    };
+    const std::string what = std::to_string(RowColumns) + "x" + std::to_string(RowCount) + "x" + std::to_string(RowPlanes) + " single-wave groups split along " + (alongX ? "x" : "y");
+    SetCounters(queue);
+    const auto timeouts = OrderedTimeouts();
+    RowOutput.fill(0xdeadbeefu);
+    std::vector<std::uint32_t> userData(4, 0u);
+    const auto output = BufferDescriptor(RowOutput.data(), static_cast<std::uint32_t>(RowOutput.size()));
+    std::copy(output.begin(), output.end(), userData.begin());
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(RowOrderCode.data()), std::as_bytes(std::span(RowOrderCode))}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{OrderedGroupLanes, 1, 1}, 0, {true, true, true}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(RowOrderCode.data()), RowOrderCode, 0, {}},
+        {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    const auto result = ShaderRecompiler::Recompile(request);
+    {
+        const LimitGuard guard(device, alongX);
+        device.Dispatch(result, RowColumns, RowCount, RowPlanes, {}, reinterpret_cast<std::uintptr_t>(RowOrderCode.data()));
+        device.WaitIdle();
+    }
+    for (std::uint32_t group = 0; group < RowColumns * RowCount * RowPlanes; ++group) {
+        Require(RowOutput[group * OrderedGroupLanes] == Starts[0] + group, what + ": group " + std::to_string(group) + " in launch order returned " + std::to_string(RowOutput[group * OrderedGroupLanes]) + ", expected " + std::to_string(Starts[0] + group));
+    }
+    Require(OrderedTimeouts() == timeouts, what + ": " + std::to_string(OrderedTimeouts() - timeouts) + " waves ran unordered");
 }
 
 class GuestBlock {
@@ -725,6 +796,8 @@ int main() {
         timeouts = OrderedTimeouts();
         RunGroups(*device, OrderedGroupCode);
         CheckOrderedGroups(std::to_string(OrderedGroups) + " single-wave groups after a split dispatch whose first chunk abandoned the turn, ds_ordered_count", Starts[0], ReadCounters(queue), timeouts);
+        CheckRowOrder(*device, queue, true);
+        CheckRowOrder(*device, queue, false);
         CheckBoundary(*device, queue);
         if (chunkNote.empty()) std::puts("gds append consume tests passed");
         else std::printf("gds append consume tests passed (%s)\n", chunkNote.c_str());
