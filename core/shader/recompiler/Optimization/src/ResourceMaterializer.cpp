@@ -344,8 +344,8 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     }
     const bool storage = base.resourceClass == ImageResourceClass::Storage;
     const bool table = base.table != NoTable;
-    if (decoded.cube && (storage || !base.sampledOnly) && descriptorIsShortCube(descriptor) && (storage || table || !base.shortCubeCompatible)) {
-        return rejectImage(PoisonReason::Dimension, "a cube descriptor with fewer than six slices is implemented only for sampling, mip-0 loads and dimension queries; stores, atomics and loads at a mip level through it are not implemented");
+    if (decoded.cube && (storage || !base.sampledOnly) && descriptorIsShortCube(descriptor) && (table || !base.shortCubeCompatible)) {
+        return rejectImage(PoisonReason::Dimension, "a cube descriptor with fewer than six slices is not implemented for BY2 and BY4 accesses, or for loads, stores, atomics and dimension queries through an image table");
     }
     decoded.fmask = IsFmaskTextureFormat(format);
     if (decoded.fmask && !base.fmaskCompatible) return rejectImage(PoisonReason::Fmask, "FMASK requires a direct 32-bit image load");
