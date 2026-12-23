@@ -11,6 +11,9 @@
 #include <memory>
 #include <stdexcept>
 #include <vector>
+#if defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
 
 namespace {
 
@@ -112,6 +115,14 @@ void ripRelocations() {
 
 #if LOWERING_EXECUTION_AVAILABLE
 
+std::uint32_t HostMxcsrAfterLoading(const std::uint32_t value) {
+    const std::uint32_t saved = _mm_getcsr();
+    _mm_setcsr(value);
+    const std::uint32_t kept = _mm_getcsr();
+    _mm_setcsr(saved);
+    return kept;
+}
+
 struct alignas(64) Frame {
     VectorExecution::Machine Machine;
     std::uint64_t FlagsIn;
@@ -198,7 +209,7 @@ public:
         require(after.Machine.Memory == before.Machine.Memory, "Reciprocal stub wrote its memory operand");
         for (const auto slot : after.Machine.RedZone) require(slot == LoweringExecution::kSentinel, "Reciprocal stub wrote the red zone");
         require((after.FlagsOut & kStatusFlags) == (before.FlagsIn & kStatusFlags), "Reciprocal stub changed RFLAGS");
-        require(after.MxcsrOut == before.TestMxcsr, "Reciprocal stub changed MXCSR");
+        require(after.MxcsrOut == HostMxcsrAfterLoading(before.TestMxcsr), "Reciprocal stub changed MXCSR");
         require(after.RaxOut == reinterpret_cast<std::uint64_t>(after.Machine.Memory.data()) && after.RdxOut == after.RdxIn, "Reciprocal stub did not restore RAX or RDX");
         return after;
     }
