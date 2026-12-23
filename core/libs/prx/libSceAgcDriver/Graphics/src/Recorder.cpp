@@ -7430,6 +7430,7 @@ void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
         resetPendingLabels();
         LabelDemand::ReleaseSubmitted(*this);
     }
+    if (batch->transferSignal != 0 && !transferIdle(waitTransfer(batch->transferSignal, "upload"))) strandedKept.push_back(std::move(batch->kept));
     release(*batch);
     try {
         publishPendingWrites();
