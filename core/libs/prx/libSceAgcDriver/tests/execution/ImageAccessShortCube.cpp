@@ -31,7 +31,7 @@ constexpr std::uint32_t TypeCube = 11;
 constexpr std::uint32_t FirstTexel = 0x01000000u;
 constexpr std::uint32_t FirstValue = 0x40000000u;
 alignas(256) std::array<std::uint32_t, Threads> Result{};
-alignas(65536) std::array<std::uint32_t, 16384> Texels{};
+alignas(4096) std::array<std::uint32_t, 16384> Texels{};
 
 alignas(256) constexpr std::array<std::uint32_t, 13> LoadCode{
     0x36020083, 0xd5480002, 0x02090500, 0x2c060084, 0x7e08020c, 0x4a0a000d, 0x340c0082, 0xf0001118, 0x00010501, 0xbf8c3f70, 0xe0701000, 0x80000506, 0xbf810000,
