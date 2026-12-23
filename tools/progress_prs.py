@@ -1,13 +1,15 @@
 import argparse
-import importlib.util
+import heapq
 import json
 import os
 import subprocess
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 import pr_overlap
+import progress
 
 ROOT = Path(__file__).resolve().parent.parent
 REMOTE = "https://github.com"
@@ -25,21 +27,21 @@ def timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def collect_open_prs(repo, root):
+def collect_open_prs(repo, root, namespace=REFS, base="main"):
     pr_overlap.REPO = repo
     remote = f"{REMOTE}/{repo}.git"
-    pull_requests = pr_overlap.open_prs("main")
-    git(root, "fetch", "--no-tags", "-q", remote, f"+refs/heads/main:{REFS}/base")
+    pull_requests = pr_overlap.open_prs(base)
+    git(root, "fetch", "--no-tags", "--no-write-fetch-head", "-q", remote, f"+refs/heads/{base}:{namespace}/base")
     numbers = sorted(pull_requests)
     for number in numbers:
-        pull_requests[number]["ref"] = f"{REFS}/{number}"
+        pull_requests[number]["ref"] = f"{namespace}/{number}"
     for start in range(0, len(numbers), pr_overlap.FETCH_REFS):
         batch = numbers[start:start + pr_overlap.FETCH_REFS]
         refspecs = [head_refspec(pull_requests[number]) for number in batch]
-        if git(root, "fetch", "--no-tags", "-q", remote, *refspecs, check=False).returncode:
+        if git(root, "fetch", "--no-tags", "--no-write-fetch-head", "-q", remote, *refspecs, check=False).returncode:
             for number in batch:
                 fetch_head(root, remote, number, pull_requests[number])
-    return pull_requests, git(root, "rev-parse", f"{REFS}/base").stdout.strip()
+    return pull_requests, git(root, "rev-parse", f"{namespace}/base").stdout.strip()
 
 
 def head_refspec(pr):
@@ -47,7 +49,7 @@ def head_refspec(pr):
 
 
 def fetch_head(root, remote, number, pr):
-    result = git(root, "fetch", "--no-tags", "-q", remote, head_refspec(pr), check=False)
+    result = git(root, "fetch", "--no-tags", "--no-write-fetch-head", "-q", remote, head_refspec(pr), check=False)
     if result.returncode and "not our ref" not in result.stderr:
         raise RuntimeError(result.stderr.strip() or f"could not fetch the head of pull request #{number}")
     if result.returncode:
@@ -58,7 +60,10 @@ def closed_dependency_status(repo, number):
     out = subprocess.run(["gh", "api", f"repos/{repo}/pulls/{number}"], capture_output=True, text=True,
                          encoding="utf-8")
     if out.returncode:
-        raise RuntimeError(f"could not inspect dependency pull request #{number}: {out.stderr.strip()}")
+        error = out.stderr.strip()
+        if error.endswith("(HTTP 404)"):
+            return None
+        raise RuntimeError(f"could not inspect dependency pull request #{number}: {error}")
     try:
         data = json.loads(out.stdout)
     except json.JSONDecodeError:
@@ -96,9 +101,15 @@ def dependency_order(pull_requests, root, base_sha, repo):
                 break
             dependencies[number].discard(dependency)
     pending = set(pull_requests) - excluded.keys()
+    dependents = {number: [] for number in pending}
+    for number in pending:
+        dependencies[number].intersection_update(pending)
+        for required in dependencies[number]:
+            dependents[required].append(number)
+    ready = [number for number in pending if not dependencies[number]]
+    heapq.heapify(ready)
     order = []
     while pending:
-        ready = sorted(number for number in pending if dependencies[number] <= (set(order) | excluded.keys()))
         if not ready:
             cycles = set()
             for start in pending:
@@ -115,11 +126,18 @@ def dependency_order(pull_requests, root, base_sha, repo):
                     reachable.extend(dependencies[number] & pending)
             for number in cycles:
                 excluded[number] = "dependency_cycle"
-            pending -= cycles
-            continue
-        number = ready[0]
-        pending.remove(number)
-        order.append(number)
+            completed = cycles
+        else:
+            number = heapq.heappop(ready)
+            order.append(number)
+            completed = {number}
+        pending.difference_update(completed)
+        for number in completed:
+            for dependent in dependents[number]:
+                if dependent in pending:
+                    dependencies[dependent].remove(number)
+                    if not dependencies[dependent]:
+                        heapq.heappush(ready, dependent)
     return order, excluded
 
 
@@ -156,10 +174,6 @@ def dependencies_blocked(pr, excluded):
 
 
 def measure(root, commit):
-    progress_path = ROOT / "tools" / "progress.py"
-    spec = importlib.util.spec_from_file_location("anyps5_progress", progress_path)
-    progress = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(progress)
     with tempfile.TemporaryDirectory(prefix="anyps5-open-pr-progress-") as directory:
         tree = Path(directory) / "tree"
         git(root, "worktree", "add", "--detach", str(tree), commit)
@@ -171,9 +185,11 @@ def measure(root, commit):
     return {key: libraries[key] for key in ("done", "total", "percent")}
 
 
-def estimate(repo, root):
+def estimate(repo, root, base="main"):
+    namespace = f"{REFS}/{uuid4().hex}"
     try:
-        pull_requests, base_sha = collect_open_prs(repo, root)
+        pull_requests, base_sha = (collect_open_prs(repo, root, namespace) if base == "main"
+                                   else collect_open_prs(repo, root, namespace, base))
         baseline = measure(root, base_sha)
         combined_sha, included, excluded = integrate_pull_requests(root, pull_requests, base_sha, repo)
         potential = measure(root, combined_sha)
@@ -186,7 +202,7 @@ def estimate(repo, root):
         return {"available": False, "generated_at": timestamp(), "reason": str(error)}
     finally:
         try:
-            refs = git(root, "for-each-ref", "--format=%(refname)", REFS, check=False)
+            refs = git(root, "for-each-ref", "--format=%(refname)", namespace, check=False)
         except OSError:
             refs = None
         if refs is not None and refs.returncode == 0:
@@ -200,10 +216,13 @@ def estimate(repo, root):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="estimate PRX library progress after combining open pull requests")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "boykopovar/AnyPS5"))
+    parser.add_argument("--base", default="main", help="target base branch for open pull requests")
     parser.add_argument("--root", type=Path, default=ROOT, help="Git checkout used for fetching and scanning")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
-    result = estimate(args.repo, args.root)
+    if args.output.is_dir():
+        parser.error(f"--output must be a file, not a directory: {args.output}")
+    result = estimate(args.repo, args.root, args.base)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result, indent=2))

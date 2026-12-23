@@ -85,37 +85,37 @@ VKAPI_ATTR void VKAPI_CALL MockTokenCheckpointData(VkQueue, std::uint32_t* count
 }
 
 void ClaimBracketToken(AgcDriver::FaultTokenRing& ring, AgcDriver::FaultToken token, std::uint64_t serial, std::uint64_t program, std::uint64_t variant, const char* desc) {
-    AgcDriver::FaultTokenEntry* slot = ring.Mutable(token);
-    Require(slot != nullptr, "the claimed token has no slot");
-    slot->submitSerial = serial;
-    slot->programAddress = program;
-    slot->variantId = variant;
-    std::snprintf(slot->desc, sizeof(slot->desc), "%s", desc);
-    slot->stage = 0;
-    slot->argBuffer = 0;
-    slot->argOffset = 0;
-    slot->argStride = 0;
-    for (std::uint32_t i = 0; i < 4; ++i) slot->argWords[i] = 0;
-    slot->argCount = 0;
-    std::atomic_ref<AgcDriver::FaultToken>(slot->token).store(token, std::memory_order_release);
+    AgcDriver::FaultTokenEntry slot;
+    slot.submitSerial = serial;
+    slot.programAddress = program;
+    slot.variantId = variant;
+    std::snprintf(slot.desc, sizeof(slot.desc), "%s", desc);
+    slot.stage = 0;
+    slot.argBuffer = 0;
+    slot.argOffset = 0;
+    slot.argStride = 0;
+    for (std::uint32_t i = 0; i < 4; ++i) slot.argWords[i] = 0;
+    slot.argCount = 0;
+    Require(ring.Publish(token, slot), "the claimed token has no slot");
 }
 
-void ClaimBracketTokenWithArgs(AgcDriver::FaultTokenRing& ring, AgcDriver::FaultToken token, std::uint64_t serial, std::uint64_t program, std::uint64_t variant, const char* desc, std::uint32_t stage, std::uint64_t argBuffer, std::uint32_t argOffset, std::uint32_t argStride, const std::uint32_t* argWords, std::uint32_t argCount) {
-    AgcDriver::FaultTokenEntry* slot = ring.Mutable(token);
-    Require(slot != nullptr, "the claimed token has no slot");
-    slot->submitSerial = serial;
-    slot->programAddress = program;
-    slot->variantId = variant;
-    std::snprintf(slot->desc, sizeof(slot->desc), "%s", desc);
-    slot->stage = stage;
-    slot->argBuffer = argBuffer;
-    slot->argOffset = argOffset;
-    slot->argStride = argStride;
-    for (std::uint32_t i = 0; i < 4; ++i) slot->argWords[i] = 0;
+void ClaimBracketTokenWithArgs(AgcDriver::FaultTokenRing& ring, AgcDriver::FaultToken token, std::uint64_t serial, std::uint64_t program, std::uint64_t variant, const char* desc, std::uint32_t stage, std::uint64_t argBuffer, std::uint32_t argOffset, std::uint32_t argStride, const std::uint32_t* argWords, std::uint32_t argCount, std::uint32_t queue = 0, std::uint64_t recorderId = 0) {
+    AgcDriver::FaultTokenEntry slot;
+    slot.submitSerial = serial;
+    slot.programAddress = program;
+    slot.variantId = variant;
+    std::snprintf(slot.desc, sizeof(slot.desc), "%s", desc);
+    slot.stage = stage;
+    slot.argBuffer = argBuffer;
+    slot.argOffset = argOffset;
+    slot.argStride = argStride;
+    for (std::uint32_t i = 0; i < 4; ++i) slot.argWords[i] = 0;
     const std::uint32_t words = argCount < 4 ? argCount : 4;
-    for (std::uint32_t i = 0; i < words; ++i) slot->argWords[i] = argWords[i];
-    slot->argCount = words;
-    std::atomic_ref<AgcDriver::FaultToken>(slot->token).store(token, std::memory_order_release);
+    for (std::uint32_t i = 0; i < words; ++i) slot.argWords[i] = argWords[i];
+    slot.argCount = words;
+    slot.queue = queue;
+    slot.recorderId = recorderId;
+    Require(ring.Publish(token, slot), "the claimed token has no slot");
 }
 
 AgcDriver::DeviceFaultResidencyProbe ResidencyProbeUnboundNow(std::uint64_t va) {
@@ -384,12 +384,12 @@ void BatchBeginCheckpoint() {
     AgcDriver::FaultTokenRing& ring = AgcDriver::FaultTokenRing::Instance();
     const AgcDriver::FaultToken stale = ring.Claim();
     Require(stale != 0, "the stale token is invalid");
-    ClaimBracketToken(ring, stale, 3, 0x9000ull, 4, "stale text of an earlier draw");
-    AgcDriver::FaultTokenEntry* staleSlot = ring.Mutable(stale);
-    staleSlot->argCount = 4;
+    const std::uint32_t words[4] = {1, 2, 3, 4};
+    ClaimBracketTokenWithArgs(ring, stale, 3, 0x9000ull, 4, "stale text of an earlier draw", 0, 0x9000ull, 0, 16, words, 4);
     for (std::size_t i = 1; i < AgcDriver::FaultTokenRing::Capacity; ++i) ring.Claim();
     const AgcDriver::FaultToken token = AgcDriver::ClaimBatchBeginToken(ring, 7);
     Require(token != 0, "the batch-begin token is invalid");
+    Require(!ring.Publish(stale, {}), "an earlier writer can overwrite a reused token slot");
     Require(static_cast<std::size_t>(token) % AgcDriver::FaultTokenRing::Capacity == static_cast<std::size_t>(stale) % AgcDriver::FaultTokenRing::Capacity, "the batch-begin token did not reuse the stale slot");
     const auto found = ring.Find(token);
     Require(found.has_value(), "the batch-begin token was not published");
@@ -691,6 +691,92 @@ void IndirectRoundTrip() {
     Require(lines[2] == expectedIndirect, "the indirect args line changed");
 }
 
+std::uint64_t nowGuestAddress = 0;
+bool nowGuestReadable = true;
+AgcDriver::FaultToken nowCheckedToken = 0;
+AgcDriver::DeviceFaultCheckedWords nowChecked = AgcDriver::DeviceFaultCheckedWords::none;
+
+bool FakeGuestWords(std::uint64_t address, std::uint32_t* words, std::uint32_t count) noexcept {
+    nowGuestAddress = address;
+    if (!nowGuestReadable) return false;
+    const std::uint32_t guest[3] = {0x400, 1, 1};
+    for (std::uint32_t i = 0; i < count && i < 3; ++i) words[i] = guest[i];
+    return true;
+}
+
+AgcDriver::DeviceFaultCheckedWords FakeCheckedWords(AgcDriver::FaultToken token, std::uint32_t* words, std::uint32_t count) noexcept {
+    nowCheckedToken = token;
+    if (nowChecked == AgcDriver::DeviceFaultCheckedWords::read) {
+        const std::uint32_t stored[3] = {0x40, 1, 1};
+        for (std::uint32_t i = 0; i < count && i < 3; ++i) words[i] = stored[i];
+    }
+    return nowChecked;
+}
+
+void IndirectNowLine() {
+    AgcDriver::FaultTokenRing& ring = AgcDriver::FaultTokenRing::Instance();
+    const AgcDriver::FaultToken token = ring.Claim();
+    Require(token != 0, "the indirect-now token is invalid");
+    const std::uint32_t words[4] = {3, 1, 1, 0};
+    ClaimBracketTokenWithArgs(ring, token, 7, 0x12000ull, 9, "dispatch indirect", static_cast<std::uint32_t>(AgcDriver::FaultStage::compute), 0x80000ull, 16, 12, words, 3);
+    const AgcDriver::SubmitBracket bracket{7, 5, token, token};
+    const auto report = [&] { return AgcDriver::DeviceFaultBracketLines(bracket, ring, VK_NULL_HANDLE, AgcDriver::DeviceFaultStageLinesTag{}); };
+    char recordTime[192];
+    std::snprintf(recordTime, sizeof(recordTime), "[device-fault] indirect token %u args 3 words from 0x80000+16 stride 12: 00000003 00000001 00000001 (record-time)", static_cast<unsigned>(token));
+    char expected[224];
+
+    Require(report().size() == 3, "an indirect bracket printed a fault-time line with no reader installed");
+
+    AgcDriver::deviceFaultGuestWords.store(&FakeGuestWords);
+    nowGuestReadable = true;
+    auto lines = report();
+    Require(lines.size() == 4 && lines[2] == recordTime, "the fault-time line displaced the record-time line");
+    std::snprintf(expected, sizeof(expected), "[device-fault] indirect token %u now: guest 0x80010 00000400 00000001 00000001", static_cast<unsigned>(token));
+    Require(lines[3] == expected, "the guest-only fault-time line changed");
+    Require(nowGuestAddress == 0x80010ull, "the guest words were not read at the argument address plus its offset");
+
+    AgcDriver::deviceFaultCheckedWords.store(&FakeCheckedWords);
+    nowChecked = AgcDriver::DeviceFaultCheckedWords::read;
+    lines = report();
+    std::snprintf(expected, sizeof(expected), "[device-fault] indirect token %u now: guest 0x80010 00000400 00000001 00000001; checked 00000040 00000001 00000001", static_cast<unsigned>(token));
+    Require(lines.size() == 4 && lines[3] == expected, "the guest and checked fault-time line changed");
+    Require(nowCheckedToken == token, "the checked words were asked for another token");
+
+    nowChecked = AgcDriver::DeviceFaultCheckedWords::deviceLocal;
+    nowGuestReadable = false;
+    lines = report();
+    std::snprintf(expected, sizeof(expected), "[device-fault] indirect token %u now: guest 0x80010 unreadable; checked: unavailable (device-local)", static_cast<unsigned>(token));
+    Require(lines.size() == 4 && lines[3] == expected, "the unreadable and device-local fault-time line changed");
+
+    nowChecked = AgcDriver::DeviceFaultCheckedWords::released;
+    lines = report();
+    std::snprintf(expected, sizeof(expected), "[device-fault] indirect token %u now: guest 0x80010 unreadable; checked: unavailable (released)", static_cast<unsigned>(token));
+    Require(lines.size() == 4 && lines[3] == expected, "the released fault-time line changed");
+
+    nowChecked = AgcDriver::DeviceFaultCheckedWords::none;
+    lines = report();
+    std::snprintf(expected, sizeof(expected), "[device-fault] indirect token %u now: guest 0x80010 unreadable", static_cast<unsigned>(token));
+    Require(lines.size() == 4 && lines[3] == expected, "a dispatch with no checked buffer printed one");
+
+    nowGuestReadable = true;
+    nowChecked = AgcDriver::DeviceFaultCheckedWords::read;
+    checkpointToken = token;
+    const auto checkpointLines = AgcDriver::DeviceFaultReport(VK_NULL_HANDLE, nullptr, FakeQueue(), MockTokenCheckpointData, 0, nullptr, AgcDriver::SubmitBracket{7, 5, 0, 0}, ring, nullptr);
+    checkpointToken = 0;
+    std::snprintf(expected, sizeof(expected), "[device-fault] indirect token %u now: guest 0x80010 00000400 00000001 00000001; checked 00000040 00000001 00000001", static_cast<unsigned>(token));
+    bool afterRecordTime = false;
+    for (std::size_t i = 0; i + 1 < checkpointLines.size(); ++i) afterRecordTime = afterRecordTime || (checkpointLines[i] == recordTime && checkpointLines[i + 1] == expected);
+    Require(afterRecordTime, "the checkpoint report does not follow the record-time args with the fault-time ones");
+
+    const AgcDriver::FaultToken draw = ring.Claim();
+    ClaimBracketTokenWithArgs(ring, draw, 7, 0x12000ull, 9, "draw indirect", static_cast<std::uint32_t>(AgcDriver::FaultStage::graphics), 0x80000ull, 0, 16, words, 4);
+    const AgcDriver::SubmitBracket drawBracket{7, 5, draw, draw};
+    Require(AgcDriver::DeviceFaultBracketLines(drawBracket, ring, VK_NULL_HANDLE, AgcDriver::DeviceFaultStageLinesTag{}).size() == 3, "an indirect draw printed fault-time dispatch words");
+
+    AgcDriver::deviceFaultGuestWords.store(nullptr);
+    AgcDriver::deviceFaultCheckedWords.store(nullptr);
+}
+
 void MeshStageLine() {
     AgcDriver::FaultTokenRing& ring = AgcDriver::FaultTokenRing::Instance();
     const AgcDriver::FaultToken token = ring.Claim();
@@ -772,6 +858,130 @@ void ResidencyUnknown() {
     Require(lines.size() == 1 && lines[0] == "[device-fault] residency 0x50000 unknown", "an unknown address missed its verdict");
 }
 
+std::vector<VkDeviceFaultAddressInfoEXT> typedFaultAddresses;
+std::vector<std::uint64_t> probedAddresses;
+
+VKAPI_ATTR VkResult VKAPI_CALL MockTypedFaultInfo(VkDevice, VkDeviceFaultCountsEXT* counts, VkDeviceFaultInfoEXT* info) {
+    if (info == nullptr) {
+        counts->addressInfoCount = static_cast<std::uint32_t>(typedFaultAddresses.size());
+        counts->vendorInfoCount = 0;
+        counts->vendorBinarySize = 0;
+        return VK_SUCCESS;
+    }
+    Require(counts->addressInfoCount == typedFaultAddresses.size(), "the typed address array has the wrong size");
+    std::memset(info->description, 0, sizeof(info->description));
+    std::memcpy(info->description, "page fault", 10);
+    for (std::size_t i = 0; i < typedFaultAddresses.size(); ++i) info->pAddressInfos[i] = typedFaultAddresses[i];
+    return VK_SUCCESS;
+}
+
+AgcDriver::DeviceFaultResidencyProbe ResidencyProbeRecorded(std::uint64_t va) {
+    probedAddresses.push_back(va);
+    return AgcDriver::DeviceFaultResidencyProbe{};
+}
+
+std::string FaultEntryHeader(const VkDeviceFaultAddressInfoEXT& entry) {
+    char header[128];
+    std::snprintf(header, sizeof(header), "[device-fault] %s at 0x%llx (precision 0x%llx)", AgcDriver::DeviceFaultAddressKind(entry.addressType), static_cast<unsigned long long>(entry.reportedAddress), static_cast<unsigned long long>(entry.addressPrecision));
+    return header;
+}
+
+std::vector<std::vector<std::string>> FaultEntryLines(const std::vector<std::string>& lines) {
+    std::vector<std::vector<std::string>> entries;
+    std::size_t at = 0;
+    for (std::size_t k = 0; k < typedFaultAddresses.size(); ++k) {
+        const std::string header = FaultEntryHeader(typedFaultAddresses[k]);
+        while (at < lines.size() && lines[at] != header) ++at;
+        Require(at < lines.size(), "a fault entry lost its header line or its order");
+        ++at;
+        const std::string next = k + 1 < typedFaultAddresses.size() ? FaultEntryHeader(typedFaultAddresses[k + 1]) : std::string();
+        std::vector<std::string> entry;
+        while (at < lines.size() && lines[at] != next) entry.push_back(lines[at++]);
+        entries.push_back(entry);
+    }
+    return entries;
+}
+
+void MemoryAddressKinds() {
+    Require(AgcDriver::DeviceFaultIsMemoryAddress(VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT), "a read fault is not a memory address");
+    Require(AgcDriver::DeviceFaultIsMemoryAddress(VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT), "a write fault is not a memory address");
+    Require(AgcDriver::DeviceFaultIsMemoryAddress(VK_DEVICE_FAULT_ADDRESS_TYPE_EXECUTE_INVALID_EXT), "an execute fault is not a memory address");
+    Require(!AgcDriver::DeviceFaultIsMemoryAddress(VK_DEVICE_FAULT_ADDRESS_TYPE_NONE_EXT), "an entry without an address is a memory address");
+    Require(!AgcDriver::DeviceFaultIsMemoryAddress(VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_UNKNOWN_EXT), "an unknown instruction pointer is a memory address");
+    Require(!AgcDriver::DeviceFaultIsMemoryAddress(VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_INVALID_EXT), "an invalid instruction pointer is a memory address");
+    Require(!AgcDriver::DeviceFaultIsMemoryAddress(VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_FAULT_EXT), "a faulting instruction pointer is a memory address");
+    Require(!AgcDriver::DeviceFaultIsMemoryAddress(VK_DEVICE_FAULT_ADDRESS_TYPE_MAX_ENUM_EXT), "an unknown address type is a memory address");
+}
+
+void InstructionPointerEntriesSkipLookups() {
+    AgcDriver::LiveResourceRing::Instance().Note(0x12000ull, 0x1000ull, "buffer");
+    AgcDriver::SubmissionSnapshots snapshots;
+    snapshots.NoteSubmit(9, 3, std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(SnapshotRanges()));
+    typedFaultAddresses = {
+        {VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_FAULT_EXT, 0x12abcull, 0x4ull},
+        {VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT, 0x12abcull, 0x100ull},
+        {VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_UNKNOWN_EXT, 0x50000ull, 0},
+        {VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT, 0x50000ull, 0},
+        {VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_INVALID_EXT, 0x10800ull, 0},
+        {VK_DEVICE_FAULT_ADDRESS_TYPE_NONE_EXT, 0x10800ull, 0},
+        {VK_DEVICE_FAULT_ADDRESS_TYPE_EXECUTE_INVALID_EXT, 0x10800ull, 0},
+    };
+    const bool memory[] = {false, true, false, true, false, false, true};
+    AgcDriver::FaultTokenRing& ring = AgcDriver::FaultTokenRing::Instance();
+    const AgcDriver::SubmitBracket bracket{};
+    using Probe = AgcDriver::DeviceFaultResidencyProbe (*)(std::uint64_t);
+    probedAddresses.clear();
+    const auto probed = FaultEntryLines(AgcDriver::DeviceFaultReport(FakeDevice(), MockTypedFaultInfo, VK_NULL_HANDLE, nullptr, 9, &snapshots, bracket, ring, ResidencyProbeRecorded));
+    Require(probedAddresses == std::vector<std::uint64_t>{0x12abcull, 0x50000ull, 0x10800ull}, "the residency probe did not run for exactly the memory-address entries");
+    const auto unprobed = FaultEntryLines(AgcDriver::DeviceFaultReport(FakeDevice(), MockTypedFaultInfo, VK_NULL_HANDLE, nullptr, 9, &snapshots, bracket, ring, static_cast<Probe>(nullptr)));
+    const auto withoutResidency = FaultEntryLines(AgcDriver::DeviceFaultReport(FakeDevice(), MockTypedFaultInfo, VK_NULL_HANDLE, nullptr, 9, &snapshots, bracket, ring));
+    const auto plain = FaultEntryLines(AgcDriver::DeviceFaultReport(FakeDevice(), MockTypedFaultInfo, VK_NULL_HANDLE, nullptr, 9, &snapshots));
+    for (std::size_t k = 0; k < typedFaultAddresses.size(); ++k) {
+        const auto& entry = typedFaultAddresses[k];
+        if (!memory[k]) {
+            Require(probed[k].empty(), "an instruction-pointer entry got guest-range, live-resource or residency lines");
+            Require(unprobed[k].empty(), "an instruction-pointer entry got lines without a residency probe");
+            Require(withoutResidency[k].empty(), "an instruction-pointer entry got lines in the report without residency");
+            Require(plain[k].empty(), "an instruction-pointer entry got lines in the plain report");
+            continue;
+        }
+        const auto batch = AgcDriver::DeviceFaultBatchLines(entry.addressType, entry.reportedAddress, entry.addressPrecision, 9, snapshots);
+        const auto live = AgcDriver::LiveResourceRing::Instance().LinesFor(entry.reportedAddress);
+        const auto verdict = AgcDriver::DeviceFaultResidencyLines(entry.reportedAddress, 9, &snapshots, AgcDriver::DeviceFaultResidencyProbe{});
+        Require(!batch.empty() && !live.empty() && !verdict.empty(), "a memory-address entry has nothing to look up");
+        std::vector<std::string> expected = batch;
+        expected.insert(expected.end(), live.begin(), live.end());
+        Require(plain[k] == batch, "a memory-address entry lost its guest-range lines in the plain report");
+        Require(withoutResidency[k] == expected, "a memory-address entry lost its guest-range or live-resource lines");
+        char unknown[128];
+        std::snprintf(unknown, sizeof(unknown), "[device-fault] residency 0x%llx unknown", static_cast<unsigned long long>(entry.reportedAddress));
+        std::vector<std::string> expectedUnknown = expected;
+        expectedUnknown.emplace_back(unknown);
+        Require(unprobed[k] == expectedUnknown, "a memory-address entry lost its lookups without a residency probe");
+        expected.insert(expected.end(), verdict.begin(), verdict.end());
+        Require(probed[k] == expected, "a memory-address entry lost its guest-range, live-resource or residency lines");
+    }
+    Require(probed[3].back() == "[device-fault] residency 0x50000 never bound", "the unbound write fault lost its never-bound verdict");
+    typedFaultAddresses.clear();
+    probedAddresses.clear();
+}
+
+void InstructionPointerOnlyReport() {
+    AgcDriver::SubmissionSnapshots snapshots;
+    snapshots.NoteSubmit(9, 3, std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(SnapshotRanges()));
+    typedFaultAddresses = {{VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_FAULT_EXT, 0x12abcull, 0x4ull}};
+    probedAddresses.clear();
+    AgcDriver::FaultTokenRing& ring = AgcDriver::FaultTokenRing::Instance();
+    const auto lines = AgcDriver::DeviceFaultReport(FakeDevice(), MockTypedFaultInfo, VK_NULL_HANDLE, nullptr, 9, &snapshots, AgcDriver::SubmitBracket{}, ring, ResidencyProbeRecorded);
+    Require(probedAddresses.empty(), "an instruction-pointer-only report probed residency");
+    Require(!lines.empty() && lines.back() == "[device-fault] instruction pointer fault at 0x12abc (precision 0x4)", "an instruction-pointer-only report does not end with its entry");
+    for (const auto& line : lines) {
+        Require(line.find("guest") == std::string::npos && line.find("live resource") == std::string::npos && line.find("residency") == std::string::npos, "an instruction-pointer-only report printed a memory lookup");
+        Require(line != "[device-fault] no device-side fault data; CPU-side bracket only", "an instruction-pointer-only report claimed no device-side fault data");
+    }
+    typedFaultAddresses.clear();
+}
+
 void ReportResidencyIntegration() {
     faultCalls = 0;
     faultFails = false;
@@ -787,7 +997,7 @@ void ReportResidencyIntegration() {
         if (line == "[device-fault] residency 0x1234000 unknown") first = true;
         if (line == "[device-fault] residency 0xabcd unknown") second = true;
     }
-    Require(first && second, "a residency report missed one verdict per fault address");
+    Require(first && !second, "a residency report missed the memory-address verdict or gave the instruction pointer one");
     const auto routed = AgcDriver::DeviceFaultReport(FakeDevice(), MockFaultInfo, VK_NULL_HANDLE, nullptr, 0, nullptr, bracket, ring, ResidencyProbeUnboundNow);
     bool routedFirst = false;
     bool routedSecond = false;
@@ -795,7 +1005,7 @@ void ReportResidencyIntegration() {
         if (line == "[device-fault] residency 0x1234000 unknown") routedFirst = true;
         if (line == "[device-fault] residency 0xabcd unknown") routedSecond = true;
     }
-    Require(routedFirst && routedSecond, "a snapshot-less residency report missed its unknown verdicts");
+    Require(routedFirst && !routedSecond, "a snapshot-less residency report missed its unknown verdict or gave the instruction pointer one");
     AgcDriver::SubmissionSnapshots boundSnapshots;
     boundSnapshots.NoteSubmit(9, 3, std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(SnapshotRanges()));
     const auto found = AgcDriver::DeviceFaultReport(FakeDevice(), MockFaultInfo, VK_NULL_HANDLE, nullptr, 9, &boundSnapshots, bracket, ring, ResidencyProbeUnboundNow);
@@ -805,10 +1015,297 @@ void ReportResidencyIntegration() {
         if (line == "[device-fault] residency 0x1234000 never bound") foundFirst = true;
         if (line == "[device-fault] residency 0xabcd never bound") foundSecond = true;
     }
-    Require(foundFirst && foundSecond, "a found-but-uncovering snapshot missed its never-bound verdicts");
+    Require(foundFirst && !foundSecond, "a found-but-uncovering snapshot missed its never-bound verdict or gave the instruction pointer one");
     faultDataAddressCount = 2;
 }
 
+}
+
+AgcDriver::FaultToken ClaimWork(AgcDriver::FaultTokenRing& ring, std::uint64_t serial, std::uint32_t queue, std::uint64_t program, AgcDriver::FaultStage stage, const char* desc, std::uint64_t argBuffer, std::uint64_t recorderId = 0) {
+    const AgcDriver::FaultToken token = ring.Claim();
+    const std::uint32_t words[3] = {4, 2, 1};
+    ClaimBracketTokenWithArgs(ring, token, serial, program, program + 1, desc, static_cast<std::uint32_t>(stage), argBuffer, 0, argBuffer != 0 ? 12 : 0, words, argBuffer != 0 ? 3 : 0, queue, recorderId);
+    return token;
+}
+
+constexpr std::size_t BatchWorkLines = 256;
+
+std::string WorkLine(std::uint32_t queue, std::uint64_t serial, AgcDriver::FaultToken token, std::uint64_t program, const char* stage, const char* desc, const char* prefix = "last work") {
+    char line[256];
+    std::snprintf(line, sizeof(line), "[device-fault] %s queue 0x%x batch %llu token %u: program 0x%llx variant %llu stage %s %s", prefix, static_cast<unsigned>(queue), static_cast<unsigned long long>(serial), static_cast<unsigned>(token), static_cast<unsigned long long>(program), static_cast<unsigned long long>(program + 1), stage, desc);
+    return line;
+}
+
+std::string IndirectLine(AgcDriver::FaultToken token, std::uint64_t argBuffer) {
+    char line[256];
+    std::snprintf(line, sizeof(line), "[device-fault] indirect token %u args 3 words from 0x%llx+0 stride 12: 00000004 00000002 00000001 (record-time)", static_cast<unsigned>(token), static_cast<unsigned long long>(argBuffer));
+    return line;
+}
+
+void LastWorkFirstUnfinishedBatch() {
+    const auto ring = std::make_unique<AgcDriver::FaultTokenRing>();
+    AgcDriver::StalledBatches stalled;
+    ClaimWork(*ring, 5, 0, 0x5000, AgcDriver::FaultStage::graphics, "draw c=3 i=1", 0);
+    AgcDriver::ClaimBatchBeginToken(*ring, 6);
+    AgcDriver::FaultToken tokens[6]{};
+    for (int i = 0; i < 6; ++i) tokens[i] = ClaimWork(*ring, 6, 0, 0x6000 + static_cast<std::uint64_t>(i), AgcDriver::FaultStage::compute, "dispatch 8x1x1", 0);
+    const AgcDriver::FaultToken indirect = ClaimWork(*ring, 6, 0x40, 0x7000, AgcDriver::FaultStage::compute, "dispatch indirect", 0x9000);
+    ClaimWork(*ring, 7, 0, 0x8000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+    ClaimWork(*ring, 8, 0, 0x8800, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+    ClaimWork(*ring, 6, 0, 0x6900, AgcDriver::FaultStage::compute, "dispatch from an earlier recorder", 0, 2);
+    stalled.NoteSubmitted(7);
+    stalled.NoteTimeout(7, 6);
+    const auto lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    Require(lines.size() == 17, "the first unfinished batch does not report the header, the trim, four queue-0 tokens, the indirect token and all seven tokens in recorded order");
+    Require(lines[0] == "[device-fault] last recorded work in batch 6 (the first batch the GPU had not finished; waited on 7, first unfinished 6, last submitted 7): 7 tokens on 2 queues, 2 tokens in later batches", "the first unfinished batch header changed");
+    Require(lines[1] == "[device-fault] queue 0x0: 2 earlier tokens in batch 6", "the first unfinished batch trim line changed");
+    for (int i = 0; i < 4; ++i) Require(lines[2 + i] == WorkLine(0, 6, tokens[2 + i], 0x6002 + static_cast<std::uint64_t>(i), "compute", "dispatch 8x1x1"), "the first unfinished batch does not list queue 0's last four tokens oldest first");
+    Require(lines[6] == WorkLine(0x40, 6, indirect, 0x7000, "compute", "dispatch indirect"), "the first unfinished batch missed queue 0x40's dispatch");
+    char expected[256];
+    std::snprintf(expected, sizeof(expected), "[device-fault] indirect token %u args 3 words from 0x9000+0 stride 12: 00000004 00000002 00000001 (record-time)", static_cast<unsigned>(indirect));
+    Require(lines[7] == expected, "the first unfinished batch missed the indirect arguments");
+    Require(lines[8] == "[device-fault] all recorded work in batch 6 in recorded order: 7 tokens", "the full batch header changed");
+    for (int i = 0; i < 6; ++i) Require(lines[9 + i] == WorkLine(0, 6, tokens[i], 0x6000 + static_cast<std::uint64_t>(i), "compute", "dispatch 8x1x1", "batch work"), "the full batch does not list every queue-0 token in recorded order");
+    Require(lines[15] == WorkLine(0x40, 6, indirect, 0x7000, "compute", "dispatch indirect", "batch work"), "the full batch missed queue 0x40's dispatch");
+    Require(lines[16] == expected, "the full batch missed the indirect arguments");
+}
+
+void LastWorkWaitedBatch() {
+    const auto ring = std::make_unique<AgcDriver::FaultTokenRing>();
+    AgcDriver::StalledBatches stalled;
+    const AgcDriver::FaultToken token = ClaimWork(*ring, 4, 0x20, 0x4000, AgcDriver::FaultStage::compute, "dispatch 2x2x1", 0);
+    stalled.NoteSubmitted(4);
+    stalled.NoteTimeout(4, 0);
+    const auto lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    Require(lines.size() == 2, "a wait without a counter does not report the waited batch");
+    Require(lines[0] == "[device-fault] last recorded work in batch 4 (the batch a timed-out wait was for; waited on 4, first unfinished 0, last submitted 4): 1 tokens on 1 queues, 0 tokens in later batches", "the waited batch header changed");
+    Require(lines[1] == WorkLine(0x20, 4, token, 0x4000, "compute", "dispatch 2x2x1"), "the waited batch line changed");
+}
+
+void LastWorkNewestSubmittedBatch() {
+    const auto ring = std::make_unique<AgcDriver::FaultTokenRing>();
+    AgcDriver::StalledBatches stalled;
+    ClaimWork(*ring, 3, 0, 0x3000, AgcDriver::FaultStage::graphics, "draw c=3 i=1", 0);
+    const AgcDriver::FaultToken token = ClaimWork(*ring, 4, 0, 0x4000, AgcDriver::FaultStage::compute, "dispatch 2x2x1", 0);
+    ClaimWork(*ring, 5, 0, 0x5000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+    stalled.NoteSubmitted(4);
+    const auto lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    Require(lines.size() == 2, "no stall does not report the newest submitted batch");
+    Require(lines[0] == "[device-fault] last recorded work in batch 4 (the newest submitted batch in the ring; waited on 0, first unfinished 0, last submitted 4): 1 tokens on 1 queues, 1 tokens in later batches", "the newest submitted batch header changed");
+    Require(lines[1] == WorkLine(0, 4, token, 0x4000, "compute", "dispatch 2x2x1"), "the open batch was reported instead of the newest submitted one");
+}
+
+void LastWorkMissingBatch() {
+    const auto ring = std::make_unique<AgcDriver::FaultTokenRing>();
+    AgcDriver::StalledBatches stalled;
+    const AgcDriver::FaultToken token = ClaimWork(*ring, 9, 0, 0x9000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+    stalled.NoteSubmitted(9);
+    stalled.NoteTimeout(9, 8);
+    const auto lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    Require(lines.size() == 3, "a stalled batch without tokens does not say so and fall back");
+    Require(lines[0] == "[device-fault] no recorded work for batch 8 (the first batch the GPU had not finished) in the fault-token ring", "the missing batch line changed");
+    Require(lines[1] == "[device-fault] last recorded work in batch 9 (the newest submitted batch in the ring; waited on 9, first unfinished 8, last submitted 9): 1 tokens on 1 queues, 0 tokens in later batches", "the missing batch fallback header changed");
+    Require(lines[2] == WorkLine(0, 9, token, 0x9000, "compute", "dispatch 1x1x1"), "the missing batch fallback line changed");
+}
+
+void LastWorkEmpty() {
+    const auto ring = std::make_unique<AgcDriver::FaultTokenRing>();
+    AgcDriver::StalledBatches stalled;
+    AgcDriver::ClaimBatchBeginToken(*ring, 2);
+    stalled.NoteTimeout(2, 1);
+    const auto lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    Require(lines.size() == 1 && lines[0].starts_with("[device-fault] last recorded work: none in the fault-token ring"), "a ring with only batch-begin tokens reported work");
+}
+
+void LastWorkBoundsQueues() {
+    const auto ring = std::make_unique<AgcDriver::FaultTokenRing>();
+    AgcDriver::StalledBatches stalled;
+    for (std::uint32_t queue = 0; queue < 10; ++queue) {
+        for (int i = 0; i < 6; ++i) ClaimWork(*ring, 9, queue * 8, 0x1000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0x2000);
+    }
+    stalled.NoteTimeout(9, 0);
+    const auto lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    constexpr std::size_t summary = 1 + 8 * (1 + 4 * 2) + 1;
+    Require(lines.size() == summary + 1 + 60 * 2, "ten busy queues are not bounded to eight queues of four tokens, then listed in full");
+    Require(lines[summary - 1] == "[device-fault] 2 more queues in batch 9", "the queue bound line changed");
+    Require(lines[summary] == "[device-fault] all recorded work in batch 9 in recorded order: 60 tokens", "ten busy queues have no full batch header");
+}
+
+void LastWorkAfterRingWrap() {
+    const auto ring = std::make_unique<AgcDriver::FaultTokenRing>();
+    AgcDriver::StalledBatches stalled;
+    AgcDriver::FaultToken last[3]{};
+    const std::size_t total = AgcDriver::FaultTokenRing::Capacity + 100;
+    for (std::size_t i = 0; i < total; ++i) {
+        const AgcDriver::FaultToken token = ClaimWork(*ring, i < 50 ? 2 : 3, 0, 0x1000 + i, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+        if (i + 3 >= total) last[i + 3 - total] = token;
+    }
+    stalled.NoteTimeout(3, 3);
+    const auto lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    Require(lines.size() == 6 + 1 + BatchWorkLines + 1, "a wrapped ring does not report the header, the trim, four tokens and the bounded full batch");
+    char expected[256];
+    std::snprintf(expected, sizeof(expected), "[device-fault] last recorded work in batch 3 (the first batch the GPU had not finished; waited on 3, first unfinished 3, last submitted 0): %zu tokens on 1 queues, 0 tokens in later batches", static_cast<std::size_t>(AgcDriver::FaultTokenRing::Capacity));
+    Require(lines[0] == expected, "a wrapped ring reported overwritten tokens");
+    for (int i = 0; i < 3; ++i) Require(lines[3 + i] == WorkLine(0, 3, last[i], 0x1000 + total - 3 + static_cast<std::size_t>(i), "compute", "dispatch 1x1x1"), "a wrapped ring did not list its newest tokens last");
+    Require(lines[7] == WorkLine(0, 3, static_cast<AgcDriver::FaultToken>(total - AgcDriver::FaultTokenRing::Capacity + 1), 0x1000 + total - AgcDriver::FaultTokenRing::Capacity, "compute", "dispatch 1x1x1", "batch work"), "a wrapped ring's full batch does not start at its oldest kept token");
+    std::snprintf(expected, sizeof(expected), "[device-fault] %zu later tokens in batch 3 not listed (%zu lines at most)", static_cast<std::size_t>(AgcDriver::FaultTokenRing::Capacity) - BatchWorkLines, BatchWorkLines);
+    Require(lines.back() == expected, "a wrapped ring's full batch bound line changed");
+}
+
+void LastWorkAcrossTokenWrap() {
+    constexpr AgcDriver::FaultToken first = static_cast<AgcDriver::FaultToken>(0u - AgcDriver::FaultTokenRing::Capacity);
+    const auto ring = std::make_unique<AgcDriver::FaultTokenRing>(first);
+    AgcDriver::StalledBatches stalled;
+    const std::size_t total = AgcDriver::FaultTokenRing::Capacity + 1;
+    std::vector<AgcDriver::FaultToken> tokens;
+    for (std::size_t i = 0; i < total; ++i) tokens.push_back(ClaimWork(*ring, 3, 0, 0x1000 + i, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0));
+    Require(tokens.front() == first && tokens[total - 2] == 0xffffffffu && tokens.back() == 1u, "the token counter did not wrap past zero to 1");
+    const auto recorded = ring->Recorded();
+    Require(recorded.size() == AgcDriver::FaultTokenRing::Capacity && recorded.front().token == first && recorded[recorded.size() - 2].token == 0xffffffffu && recorded.back().token == 1u, "the ring did not list the tokens kept across the counter wrap in claim order");
+    for (std::size_t i = 1; i + 1 < recorded.size(); ++i) Require(recorded[i].token == first + 1 + static_cast<AgcDriver::FaultToken>(i), "the ring listed a token kept across the counter wrap out of claim order");
+    stalled.NoteTimeout(3, 3);
+    const auto lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    Require(lines.size() == 6 + 1 + BatchWorkLines + 1, "a ring wrapped past token zero does not report the header, the trim, four tokens and the bounded full batch");
+    for (std::size_t i = 0; i < 4; ++i) Require(lines[2 + i] == WorkLine(0, 3, tokens[total - 4 + i], 0x1000 + total - 4 + i, "compute", "dispatch 1x1x1"), "the newest four tokens of a ring wrapped past token zero are not its last four claims");
+    Require(lines[7] == WorkLine(0, 3, first, 0x1000, "compute", "dispatch 1x1x1", "batch work"), "the full batch of a ring wrapped past token zero does not start at its oldest kept token");
+}
+
+void LastWorkFullBatchBound() {
+    const auto ring = std::make_unique<AgcDriver::FaultTokenRing>();
+    AgcDriver::StalledBatches stalled;
+    std::vector<AgcDriver::FaultToken> tokens;
+    for (std::uint64_t i = 0; i < 200; ++i) tokens.push_back(ClaimWork(*ring, 5, 0x30, 0xa000 + i, AgcDriver::FaultStage::compute, "dispatch indirect", 0xb000 + i * 16));
+    ClaimWork(*ring, 6, 0x30, 0xc000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+    stalled.NoteSubmitted(6);
+    stalled.NoteTimeout(6, 5);
+    const auto lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    constexpr std::size_t summary = 1 + 1 + 4 * 2;
+    constexpr std::size_t listed = BatchWorkLines / 2;
+    Require(lines.size() == summary + 1 + listed * 2 + 1, "a batch of 200 indirect dispatches is not listed in full up to the line bound");
+    Require(lines[1] == "[device-fault] queue 0x30: 196 earlier tokens in batch 5", "the long batch trim line changed");
+    Require(lines[summary] == "[device-fault] all recorded work in batch 5 in recorded order: 200 tokens", "the long batch full header changed");
+    for (std::size_t i = 0; i < listed; ++i) {
+        Require(lines[summary + 1 + 2 * i] == WorkLine(0x30, 5, tokens[i], 0xa000 + i, "compute", "dispatch indirect", "batch work"), ("the long batch does not list token " + std::to_string(i) + " in recorded order").c_str());
+        Require(lines[summary + 2 + 2 * i] == IndirectLine(tokens[i], 0xb000 + i * 16), ("the long batch does not list token " + std::to_string(i) + "'s indirect arguments").c_str());
+    }
+    Require(lines.back() == "[device-fault] 72 later tokens in batch 5 not listed (256 lines at most)", "the long batch bound line changed");
+}
+
+void StalledBatchLifecycle() {
+    AgcDriver::StalledBatches stalled;
+    stalled.NoteTimeout(12, 9);
+    stalled.NoteTimeout(10, 8);
+    Require(stalled.Progress().waited == 10 && stalled.Progress().firstUnfinished == 9, "two timed-out waits do not keep the lowest wait and the newest first unfinished serial");
+    stalled.NoteReached(9);
+    Require(stalled.Progress().waited == 10, "an earlier batch finishing cleared the stall");
+    stalled.NoteReached(12);
+    Require(stalled.Progress().waited == 0 && stalled.Progress().firstUnfinished == 13, "a completed wait did not advance past its batch");
+    stalled.NoteTimeout(12, 9);
+    Require(stalled.Progress().waited == 0, "a delayed timeout restored a cleared wait");
+    stalled.NoteTimeout(14, 14);
+    Require(stalled.Progress().waited == 14, "a timeout for an unfinished batch was discarded");
+    stalled.NoteReached(13);
+    Require(stalled.Progress().firstUnfinished == 14, "a reached serial did not advance the first unfinished batch");
+    stalled.NoteTimeout(0, 20);
+    Require(stalled.Progress().waited == 14 && stalled.Progress().firstUnfinished == 14, "a wait for serial 0 changed the active stall");
+}
+
+void LastWorkDiscardedBatch() {
+    const auto ring = std::make_unique<AgcDriver::FaultTokenRing>();
+    AgcDriver::StalledBatches stalled;
+    const auto first = AgcDriver::ClaimBatchBeginToken(*ring, 4, 1);
+    const auto other = ClaimWork(*ring, 4, 0, 0x3000, AgcDriver::FaultStage::compute, "other recorder", 0, 2);
+    const auto last = ClaimWork(*ring, 4, 0, 0x4000, AgcDriver::FaultStage::compute, "discarded dispatch", 0, 1);
+    ring->Discard(first, last, 1);
+    Require(!ring->Find(first) && !ring->Find(last) && ring->Find(other), "discard did not remove precisely the abandoned batch");
+    ClaimWork(*ring, 4, 0, 0x5000, AgcDriver::FaultStage::compute, "replacement dispatch", 0, 1);
+    stalled.NoteSubmitted(4);
+    const auto lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled, 1);
+    Require(lines.size() == 2 && lines.back().find("replacement dispatch") != std::string::npos, "reused batch serial reported discarded work");
+}
+
+void LastWorkFirstBatchPending() {
+    const auto ring = std::make_unique<AgcDriver::FaultTokenRing>();
+    AgcDriver::StalledBatches stalled;
+    const AgcDriver::FaultToken token = ClaimWork(*ring, 1, 0, 0x1000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+    ClaimWork(*ring, 4, 0, 0x4000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+    stalled.NoteSubmitted(4);
+    stalled.NoteTimeout(4, 1);
+    const auto lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    Require(lines.size() == 2, "a stall before any batch completed does not report batch 1");
+    Require(lines[0] == "[device-fault] last recorded work in batch 1 (the first batch the GPU had not finished; waited on 4, first unfinished 1, last submitted 4): 1 tokens on 1 queues, 1 tokens in later batches", "a counter of zero was taken as unknown");
+    Require(lines[1] == WorkLine(0, 1, token, 0x1000, "compute", "dispatch 1x1x1"), "the first batch line changed");
+}
+
+void LastWorkLossBeforeTimeout() {
+    const auto ring = std::make_unique<AgcDriver::FaultTokenRing>();
+    AgcDriver::StalledBatches stalled;
+    ClaimWork(*ring, 5, 0, 0x5000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+    const AgcDriver::FaultToken token = ClaimWork(*ring, 6, 0x30, 0x6000, AgcDriver::FaultStage::compute, "dispatch indirect", 0);
+    ClaimWork(*ring, 7, 0, 0x7000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+    stalled.NoteSubmitted(7);
+    stalled.NoteReached(5);
+    const auto lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    Require(lines.size() == 2, "a loss before any timeout does not report the first batch not seen finished");
+    Require(lines[0] == "[device-fault] last recorded work in batch 6 (the first batch not yet seen finished; waited on 0, first unfinished 6, last submitted 7): 1 tokens on 1 queues, 1 tokens in later batches", "the batch not seen finished header changed");
+    Require(lines[1] == WorkLine(0x30, 6, token, 0x6000, "compute", "dispatch indirect"), "the batch not seen finished line changed");
+}
+
+void LastWorkInferredFirstUnfinished() {
+    const auto ring = std::make_unique<AgcDriver::FaultTokenRing>();
+    AgcDriver::StalledBatches stalled;
+    const AgcDriver::FaultToken token = ClaimWork(*ring, 6, 0, 0x6000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+    ClaimWork(*ring, 7, 0, 0x7000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+    stalled.NoteSubmitted(7);
+    stalled.NoteReached(5);
+    stalled.NoteTimeout(7, 0);
+    Require(!stalled.Progress().sampled, "a timeout without a counter sample was taken as a sample");
+    const auto lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    Require(lines.size() == 2, "an inferred first unfinished batch is not reported");
+    Require(lines[0] == "[device-fault] last recorded work in batch 6 (the first batch not seen finished before a timed-out wait, inferred without a completion sample; waited on 7, first unfinished 6, last submitted 7): 1 tokens on 1 queues, 1 tokens in later batches", "an inferred first unfinished batch was reported as sampled");
+    Require(lines[1] == WorkLine(0, 6, token, 0x6000, "compute", "dispatch 1x1x1"), "the inferred batch line changed");
+    stalled.NoteTimeout(7, 6);
+    Require(stalled.Progress().sampled, "a counter sample at the first unfinished batch was not kept");
+    stalled.NoteReached(6);
+    Require(!stalled.Progress().sampled && stalled.Progress().firstUnfinished == 7, "a sample survived its batch finishing");
+}
+
+void LastWorkSubmitAttempt() {
+    const auto ring = std::make_unique<AgcDriver::FaultTokenRing>();
+    AgcDriver::StalledBatches stalled;
+    ClaimWork(*ring, 3, 0, 0x3000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+    const AgcDriver::FaultToken token = ClaimWork(*ring, 4, 0, 0x4000, AgcDriver::FaultStage::compute, "dispatch 2x1x1", 0);
+    ClaimWork(*ring, 5, 0, 0x5000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+    stalled.NoteSubmitted(3);
+    stalled.NoteAttempted(4);
+    const auto lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    Require(lines.size() == 2, "the batch whose submit reported the loss is not reported");
+    Require(lines[0] == "[device-fault] last recorded work in batch 4 (the batch being submitted when the loss was reported, submit outcome unknown; waited on 0, first unfinished 0, last submitted 3): 1 tokens on 1 queues, 1 tokens in later batches", "the submit attempt header changed");
+    Require(lines[1] == WorkLine(0, 4, token, 0x4000, "compute", "dispatch 2x1x1"), "the submit attempt line changed");
+    stalled.NoteSubmitted(4);
+    const auto submitted = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    Require(submitted.size() == 2 && submitted[0].find("(the newest submitted batch in the ring;") != std::string::npos, "a completed submit was still reported as an attempt");
+    stalled.NoteAttempted(0);
+    stalled.NoteSubmitted(3);
+    const auto cleared = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    Require(cleared.size() == 2 && cleared[0].starts_with("[device-fault] last recorded work in batch 3 (the newest submitted batch in the ring;"), "a cleared attempt still selected its batch");
+}
+
+void EffectiveBracketFromCheckpoint() {
+    AgcDriver::SubmissionSnapshots snapshots;
+    AgcDriver::FaultTokenRing& ring = AgcDriver::FaultTokenRing::Instance();
+    const AgcDriver::FaultToken token = ring.Claim();
+    ClaimBracketToken(ring, token, 11, 0x13000ull, 4, "draw checkpoint");
+    checkpointToken = token;
+    const AgcDriver::SubmitBracket empty{};
+    Require(AgcDriver::DeviceFaultEffectiveBracket(FakeQueue(), MockTokenCheckpointData, 0, &snapshots, empty, ring).submitSerial == 0, "a checkpoint serial without a saved bracket gave a bracket");
+    const auto ranges = std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(SnapshotRanges());
+    snapshots.NoteSubmit(11, 3, ranges, AgcDriver::SubmitBracket{11, 9, 0, 0});
+    const auto found = AgcDriver::DeviceFaultEffectiveBracket(FakeQueue(), MockTokenCheckpointData, 0, &snapshots, empty, ring);
+    Require(found.submitSerial == 11 && found.lastCompleted == 9, "a checkpoint token did not find its saved bracket");
+    Require(AgcDriver::DeviceFaultEffectiveBracket(FakeQueue(), nullptr, 0, &snapshots, empty, ring).submitSerial == 0, "a bracket was found without checkpoint data or a marker serial");
+    Require(AgcDriver::DeviceFaultEffectiveBracket(VK_NULL_HANDLE, nullptr, 11, &snapshots, empty, ring).submitSerial == 11, "the marker serial did not find its saved bracket");
+    checkpointToken = 0;
 }
 
 int main() {
@@ -845,6 +1342,7 @@ int main() {
         TokenReuse();
         TokenEmission();
         IndirectRoundTrip();
+        IndirectNowLine();
         MeshStageLine();
         ResidencyNeverBound();
         ResidencyNoHistory();
@@ -856,7 +1354,26 @@ int main() {
         ReportResidencyIntegration();
         LiveResourceEmpty();
         LiveResourceHit();
+        MemoryAddressKinds();
+        InstructionPointerEntriesSkipLookups();
+        InstructionPointerOnlyReport();
         LiveResourceInReport();
+        LastWorkFirstUnfinishedBatch();
+        LastWorkWaitedBatch();
+        LastWorkNewestSubmittedBatch();
+        LastWorkMissingBatch();
+        LastWorkEmpty();
+        LastWorkBoundsQueues();
+        LastWorkAfterRingWrap();
+        LastWorkAcrossTokenWrap();
+        StalledBatchLifecycle();
+        LastWorkDiscardedBatch();
+        LastWorkFirstBatchPending();
+        LastWorkLossBeforeTimeout();
+        LastWorkFullBatchBound();
+        LastWorkInferredFirstUnfinished();
+        LastWorkSubmitAttempt();
+        EffectiveBracketFromCheckpoint();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "agc_device_fault: %s\n", error.what());
         return 1;

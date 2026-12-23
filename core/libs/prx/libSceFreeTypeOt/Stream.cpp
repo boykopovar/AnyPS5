@@ -505,6 +505,9 @@ int APS5_VABI FT_Stream_ReadFields_nid_postfix(GuestStreamRec* stream, const Gue
             return finish();
         }
         if (!cursor) refuse("null frame cursor");
+        if (Address(cursor) > Address(record.limit) || bytes > Address(record.limit) - Address(cursor)) {
+            refuse("numeric field exceeds frame");
+        }
         std::uint8_t raw[4]{};
         copyIn(raw, cursor, bytes);
         std::uint64_t value = little ? LittleEndian(raw, bytes) : BigEndian(raw, bytes);
