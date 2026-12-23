@@ -1,4 +1,5 @@
 #include "prx/libSceXml/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <cerrno>
 #include <condition_variable>
@@ -10,6 +11,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -87,13 +89,17 @@ void TestMemAllocatorBase() {
     Require(allocator.vtable->allocate != nullptr && allocator.vtable->deallocate != nullptr, "the base vtable fills the allocation slots");
     allocator.vtable->destroy(&allocator);
     _ZN3sce3Xml12MemAllocatorD1Ev(&allocator);
-    bool threw = false;
-    try {
-        _ZN3sce3Xml12MemAllocatorD0Ev(&allocator);
-    } catch (const std::logic_error&) {
-        threw = true;
+    const auto missing = NotImplementedCalls_nid_no_patch();
+    for (auto destroy : {_ZN3sce3Xml12MemAllocatorD0Ev, allocator.vtable->deleteObject}) {
+        bool faulted = false;
+        try {
+            destroy(&allocator);
+        } catch (const GuestFaultError& error) {
+            faulted = std::string_view(error.what()).starts_with("_ZN3sce3Xml12MemAllocatorD0Ev ");
+        }
+        Require(faulted, "the base deleting destructor raises a guest fault through both entry points");
     }
-    Require(threw, "the base deleting destructor does not return");
+    Require(NotImplementedCalls_nid_no_patch() == missing, "the deleting destructor is not a missing export");
 }
 
 void TestInitializer() {

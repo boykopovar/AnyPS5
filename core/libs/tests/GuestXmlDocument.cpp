@@ -1,5 +1,6 @@
 #include "prx/libSceXml/include/Api.hpp"
 #include "prx/libSceXml/include/InventoryExports.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <exception>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -843,6 +845,34 @@ std::string SerializedText(const char* text, bool declaration) {
     return result;
 }
 
+void TestSerializePointers() {
+    Fixture f;
+    Require(f.Parse("<r/>") == 0, "parse for serializer pointer checks");
+    XmlHandle document{};
+    _ZN3sce3Xml3Dom15DocumentBuilder11getDocumentEv(&document, &f.builder);
+    GuardedPage page;
+    auto* const unreadable = reinterpret_cast<const XmlSerializeParameter*>(page.data + page.size);
+    auto* const unwritable = reinterpret_cast<XmlString*>(page.data + page.size);
+    const auto missing = NotImplementedCalls_nid_no_patch();
+    const auto faults = [&](const XmlSerializeParameter* parameter, XmlString* result) {
+        try {
+            Serialize(&document, parameter, result);
+        } catch (const GuestFaultError& error) {
+            return std::string_view(error.what()).starts_with("_ZN3sce3Xml3Dom8Document9serializeEPKNS0_18SerializeParameterEPNS0_6StringE ");
+        }
+        return false;
+    };
+    XmlString result{"unchanged", 9};
+    Require(Serialize(&document, unreadable, nullptr) == static_cast<int>(0x80850003), "a null result precedes reading flags");
+    Require(faults(unreadable, &result), "unreadable flags fault at the serializer export");
+    Require(result.size == 9 && std::string_view(result.buffer, result.size) == "unchanged", "unreadable flags leave the result untouched");
+    Require(faults(nullptr, unwritable), "an unwritable result faults at the serializer export");
+    Require(NotImplementedCalls_nid_no_patch() == missing, "serializer faults are not missing exports");
+    auto* const flags = reinterpret_cast<const XmlSerializeParameter*>(page.End("\0", 1));
+    Require(Serialize(&document, flags, &result) == 0 && std::string_view(result.buffer, result.size) == "<r/>", "the serializer reads just the first byte of flags");
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&document);
+}
+
 void TestDeepDocument() {
     Fixture f;
     constexpr std::size_t depth = 32768;
@@ -967,6 +997,7 @@ int main() {
     TestSetWritableFromParsedDocument();
     TestWritableErrorsAndSafety();
     TestSerialize();
+    TestSerializePointers();
     TestDeepDocument();
     std::puts("guest_xml_document: all checks passed");
     return 0;
