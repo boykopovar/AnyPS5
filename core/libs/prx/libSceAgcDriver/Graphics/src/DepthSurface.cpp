@@ -542,10 +542,7 @@ bool importsStencilSamples(const Context& context, const DepthTarget& target) {
     return context.imageFormatProperties(context.physical, TextureDetiler::ImageElementFormat(1u), VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, importedSampleUsage, 0u, &properties) == VK_SUCCESS && (properties.sampleCounts & target.samples) != 0u && target.extent.width <= properties.maxExtent.width && target.extent.height <= properties.maxExtent.height;
 }
 
-const char* readStencilPlane(const Context& context, const DepthTarget& target, const MultisampleTextureLayout& layout, DepthSamplingState& state) {
-    const auto& plane = state.initial[1];
-    std::vector<std::byte> tiled(plane.bytes);
-    GuestMemory::Read(plane.address, std::span(tiled));
+const char* detileStencilPlane(const Context& context, const DepthTarget& target, const MultisampleTextureLayout& layout, std::span<const std::byte> tiled, DepthSamplingState& state) {
     const auto linearBytes = static_cast<std::size_t>(layout.LinearBytes());
     auto samples = std::make_shared<Buffer>(context, (linearBytes + 3u) & ~std::size_t{3}, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     const auto linear = samples->Bytes().first(linearBytes);
@@ -558,6 +555,29 @@ const char* readStencilPlane(const Context& context, const DepthTarget& target, 
     state.importedStencil = std::move(samples);
     state.initialStencil = std::uint8_t{0};
     return nullptr;
+}
+
+const char* readStencilPlane(const Context& context, const DepthTarget& target, const MultisampleTextureLayout& layout, DepthSamplingState& state) {
+    const auto& plane = state.initial[1];
+    std::vector<std::byte> tiled(plane.bytes);
+    GuestMemory::Read(plane.address, std::span(tiled));
+    return detileStencilPlane(context, target, layout, tiled, state);
+}
+
+bool uniformBytes(std::span<const std::byte> bytes) {
+    return std::ranges::all_of(bytes, [&](std::byte value) { return value == bytes.front(); });
+}
+
+const char* importSeparateStencil(const Context& context, const DepthTarget& target, std::span<const std::byte> tiled, DepthSamplingState& state) {
+    if (uniformBytes(tiled)) {
+        state.initialStencil = std::to_integer<std::uint8_t>(tiled.front());
+        return nullptr;
+    }
+    if (target.gcn) return "importing an uneven PS4 native multisample stencil plane is not implemented";
+    if (HostDepthFormat(context, target.format) != target.format) return "importing an uneven native multisample stencil plane requires a host image of the guest format";
+    const MultisampleTextureLayout layout(TextureTileMode::kZ64KBX, 1u, target.samples, target.extent.width, target.extent.height, 1u, target.pipeBankXor);
+    if (layout.Bytes() != tiled.size()) return "native multisample stencil plane layout differs from its guarded range";
+    return detileStencilPlane(context, target, layout, tiled, state);
 }
 
 const char* readDepthPlane(const Context& context, const DepthTarget& target, const MultisampleTextureLayout& layout, DepthSamplingState& state) {
@@ -736,26 +756,27 @@ DepthSamplingState prepareDepthSampling(const Context& context, const DepthTarge
         if (!rawDepth && !htileProvesClear(word, target.htileDepthOnly, depthClear)) return refuse("native multisample depth initial HTILE does not prove its clear value");
         if (stencil && !stencilPlane && !htileProvesStencilClear(word)) return refuse("native multisample stencil initial HTILE does not prove its clear value");
     }
-    const bool provedPlane = stencilPlane && !state.aliasStencil && !state.unprovenStencil;
-    if (provedPlane) {
-        std::vector<std::uint8_t> plane(state.initial[2].bytes);
-        GuestMemory::Read(target.stencilAddress, std::as_writable_bytes(std::span(plane)));
+    const bool readPlane = stencilPlane && !state.aliasStencil && !state.unprovenStencil;
+    std::vector<std::byte> stencilBytes;
+    if (readPlane) {
+        stencilBytes.resize(state.initial[2].bytes);
+        GuestMemory::Read(target.stencilAddress, std::span(stencilBytes));
         if (const auto hook = depthPublicationHook.load(std::memory_order_acquire)) hook(DepthPublicationStage::StencilPlaneRead);
-        if (std::any_of(plane.begin(), plane.end(), [&](std::uint8_t value) { return value != target.clearStencil; })) return refuse("native multisample stencil plane does not hold its clear value");
     }
     for (const auto& range : state.initial) GuestMemory::CollectWritesUncached(range.address, range.bytes);
     std::vector<GuestMemory::UnchangedQuery> unchanged;
     for (std::size_t index = 0u; index < state.initial.size(); ++index) {
-        if (!provedPlane || index != 2u) unchanged.push_back(state.initial[index]);
+        if (!readPlane || index != 2u) unchanged.push_back(state.initial[index]);
     }
     if (!GuestMemory::UnchangedSinceAll(unchanged)) return refuse("guest writes raced native multisample depth import");
-    if (provedPlane) {
+    if (readPlane) {
         auto& range = state.initial[2];
         range.generation = GuestMemory::CollectWritesUncached(range.address, range.bytes);
         if (range.generation == 0u) return refuse("native multisample depth import requires tracked generations");
-        std::vector<std::uint8_t> plane(range.bytes);
-        GuestMemory::Read(target.stencilAddress, std::as_writable_bytes(std::span(plane)));
-        if (std::any_of(plane.begin(), plane.end(), [&](std::uint8_t value) { return value != target.clearStencil; })) return refuse("guest writes raced native multisample depth import");
+        std::vector<std::byte> plane(range.bytes);
+        GuestMemory::Read(target.stencilAddress, std::span(plane));
+        if (plane != stencilBytes) return refuse("guest writes raced native multisample depth import");
+        if (const auto* reason = importSeparateStencil(context, target, stencilBytes, state)) return refuse(reason);
     }
     if (state.aliasDepth) state.initialDepth = *state.aliasDepth;
     return state;
@@ -4067,12 +4088,14 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
             const auto value = std::bit_cast<float>(first);
             return (uniform && value >= 0.0f && value <= 1.0f) || (exact && context.detiler != nullptr && (importsDepthSamples(context, target) || copiesDepthSamples(context, target)));
         };
-        const auto stencilImportable = [&] {
+        const auto stencilImportable = [&](std::span<const std::byte> plane) {
+            if (uniformBytes(plane)) return true;
+            if (target.gcn) return false;
             const MultisampleTextureLayout layout(TextureTileMode::kZ64KBX, 1u, target.samples, target.extent.width, target.extent.height, 1u, target.pipeBankXor);
-            if (result[1].size() != static_cast<std::size_t>(layout.Bytes())) return false;
+            if (plane.size() != static_cast<std::size_t>(layout.Bytes())) return false;
             std::vector<std::byte> linear(static_cast<std::size_t>(layout.LinearBytes()));
-            layout.Detile(result[1], linear);
-            return std::ranges::all_of(linear, [&](std::byte value) { return value == linear.front(); }) || importsStencilSamples(context, target);
+            layout.Detile(plane, linear);
+            return uniformBytes(linear) || importsStencilSamples(context, target);
         };
         const bool separateStencil = target.format == VK_FORMAT_D32_SFLOAT_S8_UINT && !target.htileStencil && target.htileDepthOnly;
         const bool htileStencil = target.format == VK_FORMAT_D32_SFLOAT_S8_UINT && target.htileStencil;
@@ -4087,9 +4110,9 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
             return true;
         };
         bool importable = true;
-        if (uniformPlaneTarget(target)) importable = depthImportable() && stencilImportable();
+        if (uniformPlaneTarget(target)) importable = depthImportable() && stencilImportable(result[1]);
         else if (bareDepthTarget(target)) importable = depthImportable();
-        else if (target.htileAddress != 0u) importable = htileProven() && (!separateStencil || std::all_of(result[2].begin(), result[2].end(), [&](std::byte value) { return value == static_cast<std::byte>(this->clearStencil); }));
+        else if (target.htileAddress != 0u) importable = htileProven() && (!separateStencil || stencilImportable(result[2]));
         else importable = false;
         if (!importable) {
             for (std::size_t index = 0u; index < undecided.size(); ++index) {
@@ -4338,9 +4361,122 @@ std::mutex& copyDestinationsMutex() {
     return mutex;
 }
 
-std::vector<std::pair<std::uint64_t, std::uint64_t>>& copyDestinations() {
-    static auto* ranges = new std::vector<std::pair<std::uint64_t, std::uint64_t>>();
+struct CopyDestination {
+    std::uint64_t first = 0u;
+    std::uint64_t second = 0u;
+    std::uint64_t serial = 0u;
+};
+
+std::vector<CopyDestination>& copyDestinations() {
+    static auto* ranges = new std::vector<CopyDestination>();
     return *ranges;
+}
+
+std::uint64_t& copyDestinationSerial() {
+    static std::uint64_t serial = 0u;
+    return serial;
+}
+
+std::uint64_t newestCopyDestination() {
+    std::lock_guard lock(copyDestinationsMutex());
+    return copyDestinationSerial();
+}
+
+std::vector<CopyDestination>& evictedCopyDestinations() {
+    static auto* ranges = new std::vector<CopyDestination>();
+    return *ranges;
+}
+
+struct CopyHole {
+    std::uint64_t first = 0u;
+    std::uint64_t second = 0u;
+    std::uint64_t age = 0u;
+};
+
+std::vector<CopyHole>& copyHoles() {
+    static auto* holes = new std::vector<CopyHole>();
+    return *holes;
+}
+
+void trimCopyHoles() {
+    auto& holes = copyHoles();
+    while (holes.size() > 64u) {
+        std::size_t closest = 0u;
+        for (std::size_t index = 1u; index + 1u < holes.size(); ++index) {
+            if (holes[index + 1u].first - holes[index].second < holes[closest + 1u].first - holes[closest].second) closest = index;
+        }
+        holes[closest].second = holes[closest + 1u].second;
+        holes[closest].age = std::max(holes[closest].age, holes[closest + 1u].age);
+        holes.erase(holes.begin() + static_cast<std::ptrdiff_t>(closest + 1u));
+    }
+}
+
+void addCopyHole(std::uint64_t first, std::uint64_t end) {
+    if (first >= end) return;
+    static std::uint64_t age = 0u;
+    auto& holes = copyHoles();
+    holes.push_back({first, end, ++age});
+    std::ranges::sort(holes, {}, &CopyHole::first);
+    std::size_t kept = 0u;
+    for (std::size_t index = 1u; index < holes.size(); ++index) {
+        if (holes[index].first <= holes[kept].second) {
+            holes[kept].second = std::max(holes[kept].second, holes[index].second);
+            holes[kept].age = std::max(holes[kept].age, holes[index].age);
+        } else {
+            holes[++kept] = holes[index];
+        }
+    }
+    holes.resize(kept + 1u);
+    trimCopyHoles();
+}
+
+void coverCopyHoles(std::uint64_t first, std::uint64_t end) {
+    auto& holes = copyHoles();
+    std::vector<CopyHole> kept;
+    for (const auto& hole : holes) {
+        if (hole.second <= first || end <= hole.first) {
+            kept.push_back(hole);
+            continue;
+        }
+        if (hole.first < first) kept.push_back({hole.first, first, hole.age});
+        if (end < hole.second) kept.push_back({end, hole.second, hole.age});
+    }
+    holes = std::move(kept);
+    trimCopyHoles();
+}
+
+void compactEvictedCopies(std::vector<CopyDestination>& ranges) {
+    while (ranges.size() > 64u) {
+        std::size_t closest = 0u;
+        auto gap = std::numeric_limits<std::uint64_t>::max();
+        auto crossed = std::numeric_limits<std::uint64_t>::max();
+        for (std::size_t index = 0u; index + 1u < ranges.size(); ++index) {
+            const auto hullEnd = std::max(ranges[index].second, ranges[index + 1u].second);
+            std::uint64_t newest = 0u;
+            for (const auto& hole : copyHoles()) {
+                if (ranges[index].first < hole.second && hole.first < hullEnd) newest = std::max(newest, hole.age);
+            }
+            const auto next = ranges[index + 1u].first;
+            const auto between = next > ranges[index].second ? next - ranges[index].second : 0u;
+            if (newest < crossed || (newest == crossed && between < gap)) {
+                crossed = newest;
+                gap = between;
+                closest = index;
+            }
+        }
+        auto& kept = ranges[closest];
+        const auto& merged = ranges[closest + 1u];
+        kept.second = std::max(kept.second, merged.second);
+        kept.serial = std::max(kept.serial, merged.serial);
+        coverCopyHoles(kept.first, kept.second);
+        ranges.erase(ranges.begin() + static_cast<std::ptrdiff_t>(closest + 1u));
+    }
+}
+
+void keepEvictedCopy(const CopyDestination& evicted) {
+    auto& ranges = evictedCopyDestinations();
+    ranges.insert(std::ranges::upper_bound(ranges, evicted.first, {}, &CopyDestination::first), evicted);
+    compactEvictedCopies(ranges);
 }
 
 bool copiedOver(std::uint64_t address, std::size_t bytes) {
@@ -4348,25 +4484,78 @@ bool copiedOver(std::uint64_t address, std::size_t bytes) {
     return std::any_of(copyDestinations().begin(), copyDestinations().end(), [&](const auto& range) { return address < range.second && range.first < address + bytes; });
 }
 
-void forgetCopiesInside(std::uint64_t address, std::size_t bytes) {
+bool copiedOverOrEvicted(std::uint64_t address, std::size_t bytes) {
+    const auto overlaps = [&](const auto& range) { return address < range.second && range.first < address + bytes; };
     std::lock_guard lock(copyDestinationsMutex());
-    std::erase_if(copyDestinations(), [&](const auto& range) { return address <= range.first && range.second <= address + bytes; });
+    return std::ranges::any_of(copyDestinations(), overlaps) || std::ranges::any_of(evictedCopyDestinations(), overlaps);
+}
+
+void forgetCopiesInside(std::uint64_t address, std::size_t bytes, std::uint64_t notAfter = std::numeric_limits<std::uint64_t>::max()) {
+    const auto inside = [&](const auto& range) { return range.serial <= notAfter && address <= range.first && range.second <= address + bytes; };
+    std::lock_guard lock(copyDestinationsMutex());
+    std::erase_if(copyDestinations(), inside);
+    const auto end = address + bytes;
+    std::vector<CopyDestination> kept;
+    for (const auto& range : evictedCopyDestinations()) {
+        if (range.serial > notAfter || range.second <= address || end <= range.first) {
+            kept.push_back(range);
+            continue;
+        }
+        addCopyHole(std::max(range.first, address), std::min(range.second, end));
+        if (range.first < address) kept.push_back({range.first, address, range.serial});
+        if (end < range.second) kept.push_back({end, range.second, range.serial});
+    }
+    std::ranges::sort(kept, {}, &CopyDestination::first);
+    compactEvictedCopies(kept);
+    evictedCopyDestinations() = std::move(kept);
+}
+
+struct PendingFillSpan {
+    std::uint64_t id = 0u;
+    std::uint64_t first = 0u;
+    std::uint64_t second = 0u;
+};
+
+std::vector<PendingFillSpan>& pendingFillSpans() {
+    static auto* spans = new std::vector<PendingFillSpan>();
+    return *spans;
+}
+
+std::uint64_t notePendingFillSpan(std::uint64_t address, std::size_t bytes) {
+    static std::uint64_t serial = 0u;
+    std::lock_guard lock(copyDestinationsMutex());
+    pendingFillSpans().push_back({++serial, address, address + bytes});
+    return serial;
+}
+
+void forgetPendingFillSpan(std::uint64_t id) {
+    if (id == 0u) return;
+    std::lock_guard lock(copyDestinationsMutex());
+    std::erase_if(pendingFillSpans(), [&](const PendingFillSpan& span) { return span.id == id; });
+}
+
+std::vector<CopyDestination> cutCopies(const std::vector<CopyDestination>& ranges, std::uint64_t address, std::uint64_t end, bool markHoles) {
+    std::vector<CopyDestination> kept;
+    kept.reserve(ranges.size() + 1u);
+    for (const auto& range : ranges) {
+        if (range.second <= address || end <= range.first) {
+            kept.push_back(range);
+            continue;
+        }
+        if (markHoles) addCopyHole(std::max(range.first, address), std::min(range.second, end));
+        if (range.first < address) kept.push_back({range.first, address, range.serial});
+        if (end < range.second) kept.push_back({end, range.second, range.serial});
+    }
+    return kept;
 }
 
 void forgetReplacedCopies(std::uint64_t address, std::uint64_t end) {
     std::lock_guard lock(copyDestinationsMutex());
-    auto& ranges = copyDestinations();
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> kept;
-    kept.reserve(ranges.size());
-    for (const auto& [first, last] : ranges) {
-        if (last <= address || end <= first) {
-            kept.emplace_back(first, last);
-            continue;
-        }
-        if (first < address) kept.emplace_back(first, address);
-        if (end < last) kept.emplace_back(end, last);
-    }
-    ranges.swap(kept);
+    copyDestinations() = cutCopies(copyDestinations(), address, end, false);
+    auto evicted = cutCopies(evictedCopyDestinations(), address, end, true);
+    std::ranges::sort(evicted, {}, &CopyDestination::first);
+    compactEvictedCopies(evicted);
+    evictedCopyDestinations() = std::move(evicted);
 }
 
 VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarget& target) {
@@ -5712,14 +5901,32 @@ void NoteCopyDestination(std::uint64_t address, std::size_t bytes) {
     std::lock_guard lock(copyDestinationsMutex());
     auto& ranges = copyDestinations();
     std::erase_if(ranges, [&](const auto& range) { return address <= range.first && range.second <= address + bytes; });
-    ranges.emplace_back(address, address + bytes);
-    if (ranges.size() > 256u) ranges.erase(ranges.begin());
+    ranges.push_back({address, address + bytes, ++copyDestinationSerial()});
+    coverCopyHoles(address, address + bytes);
+    std::erase_if(evictedCopyDestinations(), [&](const auto& range) { return address <= range.first && range.second <= address + bytes; });
+    if (ranges.size() > 256u) {
+        keepEvictedCopy(ranges.front());
+        ranges.erase(ranges.begin());
+    }
+}
+
+bool HtileFillPendingOver(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0u) return false;
+    std::lock_guard lock(copyDestinationsMutex());
+    return std::ranges::any_of(pendingFillSpans(), [&](const PendingFillSpan& span) { return address < span.second && span.first < address + bytes; });
+}
+
+std::size_t EvictedCopyRangeCount() {
+    std::lock_guard lock(copyDestinationsMutex());
+    return evictedCopyDestinations().size();
 }
 
 namespace {
 
 bool noteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::size_t nativeBytes, HtileFillNote* pending) {
-    forgetCopiesInside(htileAddress, bytes);
+    if (pending == nullptr) forgetCopiesInside(htileAddress, bytes);
+    const auto copiesBefore = pending != nullptr ? newestCopyDestination() : 0u;
+    const auto spanId = pending != nullptr && bytes != 0u ? notePendingFillSpan(htileAddress, bytes) : 0u;
     std::lock_guard lock(surfacesMutex());
     forgetHtileReads(htileAddress, bytes);
     bool existing = false;
@@ -5763,6 +5970,12 @@ bool noteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
         cleared[htileAddress] = bytes;
         publishRegisteredHtileFills();
     }
+    if (pending != nullptr) {
+        pending->copyAddress = htileAddress;
+        pending->copyBytes = bytes;
+        pending->copiesBefore = copiesBefore;
+        pending->spanId = spanId;
+    }
     return completionCandidate;
 }
 
@@ -5778,17 +5991,22 @@ bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
 }
 
 void CommitHtileFill(HtileFillNote& note) {
-    if (note.serial == 0u) return;
-    {
+    if (note.serial != 0u) {
         std::lock_guard lock(surfacesMutex());
         auto& states = htileFillStates();
         if (const auto found = states.find(note.address); found != states.end() && found->second.serial == note.serial) found->second.pending = false;
     }
+    if (note.copyBytes != 0u) forgetCopiesInside(note.copyAddress, note.copyBytes, note.copiesBefore);
+    forgetPendingFillSpan(note.spanId);
     note = {};
 }
 
 void DropHtileFill(HtileFillNote& note) noexcept {
-    if (note.serial == 0u) return;
+    forgetPendingFillSpan(note.spanId);
+    if (note.serial == 0u) {
+        note = {};
+        return;
+    }
     {
         std::lock_guard lock(surfacesMutex());
         auto& states = htileFillStates();
@@ -5813,30 +6031,40 @@ HtileSample SampledHtileClear(const GuestTextureResource& resource) {
     const auto depthFormat = ResolveTextureFormat(resource.format);
     if (resource.dccAddress == 0u || (depthFormat != VK_FORMAT_R32_SFLOAT && depthFormat != VK_FORMAT_R16_UNORM)) return HtileSample::Unknown;
     const auto bytes = static_cast<std::size_t>(HtileMetadataBytes({resource.width, resource.height}));
-    if (registeredHtileFills.load(std::memory_order_acquire) == 0u) return HtileSample::Unknown;
+    if (bytes == 0u) return HtileSample::Unknown;
+    const bool descriptorHtile = resource.tileMode == TextureTileMode::kZ64KBX && resource.dccPipeAligned &&
+        resource.dimension == TextureDimension::k2D && resource.depthOrLastArray == 0u &&
+        resource.baseLevel == 0u && resource.mipCount == 1u && resource.allocatedMipCount <= 1u;
     const auto covered = [&] {
         std::lock_guard lock(surfacesMutex());
         const auto& cleared = clearedHtiles();
         return std::any_of(cleared.begin(), cleared.end(), [&](const auto& entry) { return !pendingHtileFill(entry.first) && HtileFillCovers(resource.dccAddress, {resource.width, resource.height}, entry.first, entry.second); });
     };
-    if (!covered()) return HtileSample::Unknown;
+    if (!descriptorHtile && (registeredHtileFills.load(std::memory_order_acquire) == 0u || !covered())) return HtileSample::Unknown;
     if (resource.dimension == TextureDimension::kCube || resource.dimension == TextureDimension::k3D || resource.baseArray != 0u || resource.samples != 1u || ((resource.dimension == TextureDimension::k2DArray || resource.dimension == TextureDimension::k1DArray) && resource.depthOrLastArray > resource.baseArray)) return HtileSample::Unknown;
     if (resource.mipCount > 1u || resource.lastLevel > resource.baseLevel) return HtileSample::Unknown;
+    const auto guarded = [&] { return descriptorHtile && (HtileFillPendingOver(resource.dccAddress, bytes) || Recorder::SnapshotWriteOverlaps(resource.dccAddress, bytes) || copiedOverOrEvicted(resource.dccAddress, bytes)); };
+    const auto notProved = [&] { return descriptorHtile && !guarded() && (registeredHtileFills.load(std::memory_order_acquire) == 0u || !covered()) ? HtileSample::Unknown : HtileSample::Stored; };
     if (AnyShadowedOverlaps(resource.dccAddress, bytes)) {
-        if (!GuestMemory::GpuMutex().HeldByThisThread()) return HtileSample::Stored;
+        if (!GuestMemory::GpuMutex().HeldByThisThread()) return notProved();
         PublishShadow(resource.dccAddress, bytes, PublishScope::Whole, PublishReason::Keys);
     }
     if (GuestMemory::GpuMutex().HeldByThisThread()) {
         if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(resource.dccAddress, bytes)) recorder->SyncThrough(resource.dccAddress, bytes);
     }
-    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(resource.dccAddress), bytes)) return HtileSample::Stored;
-    if (!GuestMemory::GpuMutex().HeldByThisThread()) return HtileSample::Stored;
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(resource.dccAddress), bytes)) return notProved();
+    if (!GuestMemory::GpuMutex().HeldByThisThread()) return notProved();
     const std::span words(reinterpret_cast<const std::uint32_t*>(resource.dccAddress), bytes / sizeof(std::uint32_t));
     const auto proves = [&](float depth) { return std::ranges::any_of(std::array{true, false}, [&](bool depthOnly) { return std::ranges::all_of(words, [&](std::uint32_t word) { return htileProvesClear(word, depthOnly, depth); }); }); };
     const bool zero = proves(0.0f);
     const bool one = !zero && proves(1.0f);
-    if (!zero && !one) return HtileSample::Stored;
-    if (!covered()) return HtileSample::Unknown;
+    if (!zero && !one) {
+        if (!descriptorHtile) return HtileSample::Stored;
+        const bool htileOwned = HtileFillPendingOver(resource.dccAddress, bytes) || (registeredHtileFills.load(std::memory_order_acquire) != 0u && covered());
+        return htileOwned ? HtileSample::Stored : HtileSample::Unknown;
+    }
+    if (guarded()) return HtileSample::Stored;
+    if (!descriptorHtile && !covered()) return HtileSample::Unknown;
     return zero ? HtileSample::ClearZero : HtileSample::ClearOne;
 }
 
