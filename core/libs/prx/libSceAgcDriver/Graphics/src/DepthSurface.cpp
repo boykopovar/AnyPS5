@@ -1662,6 +1662,7 @@ public:
     std::shared_ptr<std::atomic<bool>> hostWritten = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<std::atomic<bool>> hostEverWritten = std::make_shared<std::atomic<bool>>(false);
     bool retired = false;
+    std::uint64_t incarnation = 0;
     std::optional<RenderedSampleLocations> rendered;
     bool replacedHtile = false;
     VkImageAspectFlags replacementClear = 0;
@@ -3913,7 +3914,7 @@ struct UnclaimedAddresses {
     }
 };
 
-void retire(DepthSurface& surface);
+void retire(DepthSurface& surface, bool advanceSerial = true);
 
 void releaseRetired(const Context& context) {
     auto* recorder = Recorder::Active();
@@ -3926,7 +3927,7 @@ void releaseRetired(const Context& context) {
             ++it;
             continue;
         }
-        if (!surface.retired) retire(surface);
+        if (!surface.retired) retire(surface, false);
         if (drawnDepth == &surface) drawnDepth = nullptr;
         std::shared_ptr<DepthSurface> released = std::move(*it);
         it = list.erase(it);
@@ -4802,8 +4803,9 @@ void storeStaleStencil(DepthSurface& surface) {
     surface.NoteStencilStored(GuestMemory::TrackerGeneration());
 }
 
-void retire(DepthSurface& surface) {
+void retire(DepthSurface& surface, bool advanceSerial) {
     surface.retired = true;
+    if (advanceSerial) surfacesSerial.fetch_add(1, std::memory_order_release);
     for (auto* owners : {&depthOwners(), &stencilOwners()}) {
         std::erase_if(*owners, [&](const auto& entry) { return entry.second.surface == &surface; });
     }
@@ -5315,10 +5317,11 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         creationLease = target.samples == 1u || !sampling.refusal.empty() ? GuestAllocations::Lease{} : GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
         lock.lock();
         releaseRetired(context);
-        surfacesSerial.fetch_add(1, std::memory_order_release);
+        const auto incarnation = surfacesSerial.fetch_add(1, std::memory_order_release) + 1u;
         surfaces().push_back(std::make_unique<DepthSurface>(context, target, std::move(sampling)));
         ++mirrorEpoch;
         auto& fresh = *surfaces().back();
+        fresh.incarnation = incarnation;
         if (target.samples != 1u && fresh.sampleable && fresh.sampling.refusal.empty()) {
             std::unique_lock guardLock(depthGuardMutex());
             for (const auto& range : fresh.sampling.initial) depthGuards().push_back({context.device, range.address, range.bytes, fresh.active, {{range.address, range.bytes, 0u}}, fresh.hostWritten, fresh.hostEverWritten});
@@ -5328,7 +5331,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         }
         surface = surfaces().back().get();
     }
-    if (surface->retired) surfacesSerial.fetch_add(1, std::memory_order_release);
+    if (surface->retired) surface->incarnation = surfacesSerial.fetch_add(1, std::memory_order_release) + 1u;
     surface->retired = false;
     const auto owner = depthOwners().find({context.device, target.address});
     const bool inherits = owner != depthOwners().end() && owner->second.surface->active->load(std::memory_order_acquire) && !owner->second.surface->retired;
@@ -6671,6 +6674,15 @@ bool DepthSurfaceStoreBack(const Context& context, const StorageTexture& storage
 bool DepthSurfaceAt(std::uint64_t address) {
     std::lock_guard lock(surfacesMutex());
     return std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) { return surface->active->load(std::memory_order_acquire) && !surface->retired && (surface->target.address == address || surface->target.stencilAddress == address); });
+}
+
+std::uint64_t DepthSurfaceIncarnationAt(std::uint64_t address) {
+    std::lock_guard lock(surfacesMutex());
+    std::uint64_t found = 0;
+    for (const auto& surface : surfaces()) {
+        if (surface->active->load(std::memory_order_acquire) && !surface->retired && (surface->target.address == address || surface->target.stencilAddress == address)) found = std::max(found, surface->incarnation);
+    }
+    return found;
 }
 
 bool Depth16SurfaceAt(std::uint64_t address) {

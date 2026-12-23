@@ -580,8 +580,10 @@ public:
         prepared.generation = memory.Collect(prepared.address, static_cast<std::size_t>(prepared.bytes));
         return true;
     }
+    std::uint64_t RetrySerial() override { return retrySerial.load(); }
     std::uint64_t Surface(std::uint32_t image) const { return surfaces + static_cast<std::uint64_t>(image) * TextureService::PageBytes; }
 
+    std::atomic<std::uint64_t> retrySerial{0};
     std::atomic<std::uint64_t> prepares{0};
     std::atomic<std::uint64_t> commits{0};
     std::atomic<std::uint64_t> refreshes{0};
@@ -864,6 +866,22 @@ void serviceTests(const Device& device) {
     recorder.Sync();
     Require(fixture.Check("remapped surface", all) == 0u, "entries over a remapped surface were not resolved again");
     std::cout << "unmap/remap: " << usingSix << " entries retired on unmap, refused while unmapped, served again after the remap\n";
+
+    const auto beforeRetry = service.Totals();
+    const auto preparesBeforeRetry = fixture.resolver->prepares.load();
+    fixture.resolver->retrySerial.fetch_add(1u);
+    service.Revalidate(recorder);
+    const auto afterRetry = service.Totals();
+    Require(!service.Find(fixture.Key(Refused)).has_value(), "a refusal that may depend on the resolver's retry inputs was not retried after they changed");
+    Require(afterRetry.keptRefusals - beforeRetry.keptRefusals == 4u && service.Find(fixture.Key(Refused + 4u)).value_or(DeviceImageValue{}).fault != 0u, "a refusal fixed by its T# was retired when the resolver's retry inputs changed: kept " + std::to_string(afterRetry.keptRefusals - beforeRetry.keptRefusals));
+    service.Serve(served, recorder);
+    fixture.Dispatch(recorder, 0x502u);
+    recorder.Submit();
+    recorder.Sync();
+    Present(service, recorder);
+    Require(fixture.Check("refusals retried after the retry inputs changed", all) == 0u, "entries read wrong texels after refusals were retried");
+    Require(fixture.resolver->prepares.load() - preparesBeforeRetry >= 4u && service.Find(fixture.Key(Refused)).value_or(DeviceImageValue{}).fault != 0u, "a refusal retried after the retry inputs changed was not prepared again");
+    std::cout << "retry inputs: 4 refusals retried and prepared again, 4 refusals fixed by their T# kept\n";
     recorder.Sync();
     recorder.FlushDeferredReleases();
 }

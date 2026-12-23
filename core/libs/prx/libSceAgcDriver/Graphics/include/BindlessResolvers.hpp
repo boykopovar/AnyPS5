@@ -30,6 +30,7 @@ public:
     BindlessResolution Commit(const BindlessPrepared& prepared) override;
     bool Current(const BindlessResolution& resolution) override;
     bool RefreshGeneration(BindlessPrepared& prepared) override;
+    std::uint64_t RetrySerial() override;
 
 private:
     Context context;
