@@ -468,7 +468,7 @@ void PadInput::showMouseModeStatus() const {
     AgcDriverPadStatusMouseMode_nid_postfix(shortcut, keyboardMouse.MouseMode());
 }
 
-PadInputState PadInput::sampleController(int slot) const {
+PadInputState PadInput::sampleController(int slot) {
     PadInputState result;
     if (slot < 0 || slot >= PAD_MAX_CONTROLLERS) return result;
     SDL_GameController* controller = slots[slot].controller;
@@ -529,7 +529,8 @@ PadInputState PadInput::sampleController(int slot) const {
             result.touch[finger].y = static_cast<std::uint16_t>(std::clamp(y, 0.0f, 1.0f) * (kTouchPadHeight - 1));
         }
     }
-    if (touchpadButtonPressed && !result.touch[0].active && !result.touch[1].active) {
+    slots[slot].touchFromButton = touchpadButtonPressed && !result.touch[0].active && !result.touch[1].active;
+    if (slots[slot].touchFromButton) {
         result.touch[0] = {true, kTouchPadWidth / 2, kTouchPadHeight / 2, 0};
     }
     return result;
@@ -703,19 +704,19 @@ PadInputState PadInput::handOff(int slot, PadInputState state) {
     state.buttons &= ~held;
     if ((held & static_cast<std::uint32_t>(Pad::PadButton::L2)) != 0) state.analogButtonsL2 = 0;
     if ((held & static_cast<std::uint32_t>(Pad::PadButton::R2)) != 0) state.analogButtonsR2 = 0;
-    if ((held & static_cast<std::uint32_t>(Pad::PadButton::TouchPad)) != 0 && slots[slot].controller != nullptr &&
-        SDL_GameControllerGetNumTouchpads(slots[slot].controller) <= 0) state.touch = {};
     return state;
 }
 
 void PadInput::publish(std::uint64_t frame, int slot) {
     if (slot < 0 || slot >= PAD_MAX_CONTROLLERS) return;
+    auto controller = slots[slot].state;
+    if (slots[slot].touchFromButton && (slots[slot].heldThroughCapture & static_cast<std::uint32_t>(Pad::PadButton::TouchPad)) != 0) controller.touch = {};
     if (slot == 0) {
-        const auto composed = port0.Connected() ? keyboardMouse.Compose(slots[0].state) : PadInputState{};
+        const auto composed = port0.Connected() ? keyboardMouse.Compose(controller) : PadInputState{};
         const auto state = handOff(0, composed);
         PadPublishInput_nid_postfix(state);
         if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr) VideoOutTelemetry::EmitPadIfChanged(*telemetry, telemetryFilter, frame, state);
     } else {
-        PadPublishInputForPort_nid_postfix(slot, handOff(slot, slots[slot].state));
+        PadPublishInputForPort_nid_postfix(slot, handOff(slot, controller));
     }
 }
