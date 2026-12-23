@@ -106,10 +106,12 @@ file(GENERATE OUTPUT "${{CMAKE_CURRENT_BINARY_DIR}}/runtime-sources-$<CONFIG>.tx
             if match:
                 self.compiled.append(Path(match.group(1).replace('$:', ':').replace('$ ', ' ')))
 
-    def version(self, success=True):
+    def version(self, success=True, trace=False):
         self.calls += 1
         output = self.build / f'probe-version-{self.calls}.cpp'
-        result = subprocess.run([CMAKE, f'-DROOT={self.root.as_posix()}',
+        traced = self.build / f'probe-version-{self.calls}.trace'
+        tracing = ['--trace-expand', f'--trace-redirect={traced}'] if trace else []
+        result = subprocess.run([CMAKE, *tracing, f'-DROOT={self.root.as_posix()}',
                                  f'-DRECOMPILER_DIR={self.recompiler.as_posix()}',
                                  f'-DLIST_FILE={self.listing.as_posix()}', f'-DOUTPUT={output.as_posix()}',
                                  f'-DEXTRA={self.extra}', '-P', str(self.recompiler / 'ShaderCacheVersion.cmake')],
@@ -121,7 +123,14 @@ file(GENERATE OUTPUT "${{CMAKE_CURRENT_BINARY_DIR}}/runtime-sources-$<CONFIG>.tx
         if result.returncode:
             raise AssertionError(result.stdout + result.stderr)
         text = output.read_text(encoding='utf-8')
-        return (re.search(r'FinalStepVersion = 0x([0-9a-f]+)ull', text).group(1), re.search(r'FrontVersion = 0x([0-9a-f]+)ull', text).group(1))
+        versions = (re.search(r'FinalStepVersion = 0x([0-9a-f]+)ull', text).group(1), re.search(r'FrontVersion = 0x([0-9a-f]+)ull', text).group(1))
+        if not trace:
+            return versions
+        digests = {}
+        for manifest, relative, digest in re.findall(r'string\(APPEND (manifest|finalManifest) (\S+) ([0-9a-f]{64})', traced.read_text(encoding='utf-8', errors='replace')):
+            digests[self.root / relative] = (manifest == 'finalManifest', digest)
+        traced.unlink()
+        return versions, digests
 
     def sources(self, section='sources'):
         return {Path(line.split(' ', 1)[1]) for line in self.listing.read_text(encoding='utf-8').splitlines() if line.startswith(section + ' ')}
@@ -238,19 +247,28 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
             ('ShaderDiskCache.cpp', False), ('CacheKey.hpp', False), ('SpirvBackend/src/SpirvEmitter.cpp', False),
             ('Translation/src/InstructionTranslator.cpp', False)))
         final = fixture.sources('final')
-        sources = fixture.sources()
+        sources = {path for path in fixture.sources() if path.exists()}
         self.assertTrue(final)
         self.assertLessEqual(final, sources)
+        _, hashed = fixture.version(trace=True)
+        for path in sorted(sources):
+            with self.subTest(hashed=path.relative_to(fixture.root).as_posix()):
+                self.assertIn(path, hashed)
+                self.assertEqual(hashed[path][0], path in final)
         for path in final:
             path.write_bytes(path.read_bytes() + b'\n')
-        changed = fixture.version()
+        changed, finalEdited = fixture.version(trace=True)
         self.assertNotEqual(changed[0], previous[0])
         self.assertEqual(changed[1], previous[1])
         for path in sources - final:
             path.write_bytes(path.read_bytes() + b'\n')
-        both = fixture.version()
+        both, allEdited = fixture.version(trace=True)
         self.assertEqual(both[0], changed[0])
         self.assertNotEqual(both[1], changed[1])
+        for path in sorted(sources):
+            with self.subTest(edited=path.relative_to(fixture.root).as_posix()):
+                self.assertNotEqual(allEdited[path][1], hashed[path][1])
+                self.assertEqual(finalEdited[path][1] != hashed[path][1], path in final)
 
     def test_final_step_dependencies_outside_its_list_are_rejected(self):
         fixture = self.fixture(True)
