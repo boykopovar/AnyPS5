@@ -599,6 +599,18 @@ void TestWritableBuildAndEdit() {
     Require(SameId(Sibling(&doc, t2), t1), "t1 follows t2");
     Require(IsNullId(Sibling(&doc, t1)) && SameId(LastChild(&doc, root), t1), "t1 is last child");
 
+    const XmlNodeId attribute = FirstAttr(&doc, root);
+    XmlNodeId rejected{};
+    for (const XmlNodeId moving : {child, childText}) {
+        _ZN3sce3Xml3Dom8Document10insertNodeENS1_6NodeIdES3_S3_(&rejected, &doc, root, attribute, moving);
+        Require(IsNullId(rejected) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&doc) == static_cast<int>(0x80850201), "an attribute cannot be an insertion position");
+        Require(SameId(Sibling(&doc, t3), child) && SameId(Sibling(&doc, child), t2), "rejected insertion preserves sibling order");
+        Require(SameId(FirstChild(&doc, child), childText) && SameId(Parent(&doc, childText), child), "rejected insertion preserves the source parent");
+    }
+    _ZN3sce3Xml3Dom8Document11removeChildENS1_6NodeIdES3_(&rejected, &doc, attribute, root);
+    Require(IsNullId(rejected) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&doc) == static_cast<int>(0x80850201), "removeChild rejects an attribute");
+    Require(SameId(FirstAttr(&doc, root), attribute) && Attribute(&doc, root, "k", 1) == "v", "failed removal leaves the attribute attached");
+
     XmlNode nodeObj{};
     _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&nodeObj, root);
     Require(_ZNK3sce3Xml3Dom4Node11getNodeTypeEv(&nodeObj) == 5, "Dom::Node works on writable node");

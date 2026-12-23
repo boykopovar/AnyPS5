@@ -316,7 +316,7 @@ bool WritableTree::InsertAfter(DomNode* parent, DomNode* refChild, DomNode* chil
             status = ErrorInvalidParameter;
             return false;
         }
-        if (refChild->parent != parent) {
+        if (refChild->parent != parent || std::find(parent->children.begin(), parent->children.end(), refChild) == parent->children.end()) {
             status = StatusNodeNotFound;
             return false;
         }
@@ -326,10 +326,6 @@ bool WritableTree::InsertAfter(DomNode* parent, DomNode* refChild, DomNode* chil
         parent->children.insert(parent->children.begin(), child);
     } else {
         const auto it = std::find(parent->children.begin(), parent->children.end(), refChild);
-        if (it == parent->children.end()) {
-            status = StatusNodeNotFound;
-            return false;
-        }
         parent->children.insert(it + 1, child);
     }
     child->parent = parent;
@@ -358,7 +354,7 @@ bool WritableTree::RemoveChild(DomNode* child, DomNode* parent, int& status) {
         status = ErrorInvalidParameter;
         return false;
     }
-    if (child->parent != parent) {
+    if (child->parent != parent || child->type == NodeTypeAttribute) {
         status = StatusNodeNotFound;
         return false;
     }

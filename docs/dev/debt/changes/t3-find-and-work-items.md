@@ -2,6 +2,8 @@
 
 ## add Functional
 
+- [Document::insertNode, Document::removeChild and Node::removeChild](../../../core/libs/prx/libSceXml/src/WritableTree.cpp) (libSceXml) - the result for an attribute supplied as the reference child or the child to remove is unmeasured. The host leaves both lists intact and reports `0x80850201`, as for other nodes outside the child list.
+
 - [AttributeList and Attr string inputs](../../../core/libs/prx/libSceXml/src/AttributeList.cpp) and [Document::getElementsByTagName](../../../core/libs/prx/libSceXml/src/Document.cpp) (libSceXml) - guest faults for unreadable non-null buffers follow the existing 13.42 fault descriptions, unverified on console. They cover either string in `addAttribute`, the name in `getAttribute` and `getElementsByTagName`, and the input to `setName` and `setValue`. An unreadable string descriptor throws a logic error. The module's handling of that input is unknown.
 
 - [DocumentBuilder::parse](../../../core/libs/prx/libSceXml/src/DocumentBuilder.cpp) and [Sax::Parser::parse](../../../core/libs/prx/libSceXml/src/SaxParser.cpp) (libSceXml) - unreadable non-null string descriptors and input buffers are unmeasured. The host throws without consuming the chunk. SAX snapshots each chunk before dispatching its events. A callback changing the original input cannot change the remaining events from that chunk.
