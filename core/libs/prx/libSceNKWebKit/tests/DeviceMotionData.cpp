@@ -6,6 +6,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using NKWebKit::WebCoreAbi::LegacyDeviceMotionData;
 using NKWebKit::WebCoreAbi::LegacyDeviceMotionVector;
@@ -48,6 +55,55 @@ static LegacyDeviceMotionVector* Vector(double x) {
     auto* vector = static_cast<LegacyDeviceMotionVector*>(_ZN3WTF10fastMallocEm(sizeof(LegacyDeviceMotionVector)));
     *vector = LegacyDeviceMotionVector{1, Some(x), None(), None()};
     return vector;
+}
+
+struct StraddlingSlot {
+    unsigned char* pages = nullptr;
+    unsigned char* address = nullptr;
+};
+
+static std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
+
+static StraddlingSlot MapStraddlingSlot(LegacyDeviceMotionVector* value) {
+    const std::size_t pageSize = HostPageSize();
+    unsigned char* pages = nullptr;
+#ifdef _WIN32
+    pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (pages == nullptr) return {};
+    std::memcpy(pages + pageSize - sizeof(value) / 2, &value, sizeof(value));
+    DWORD previous = 0;
+    if (VirtualProtect(pages + pageSize, pageSize, PAGE_READONLY, &previous) == 0) {
+        VirtualFree(pages, 0, MEM_RELEASE);
+        return {};
+    }
+#else
+    void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapped == MAP_FAILED) return {};
+    pages = static_cast<unsigned char*>(mapped);
+    std::memcpy(pages + pageSize - sizeof(value) / 2, &value, sizeof(value));
+    if (mprotect(pages + pageSize, pageSize, PROT_READ) != 0) {
+        munmap(pages, pageSize * 2);
+        return {};
+    }
+#endif
+    return {pages, pages + pageSize - sizeof(value) / 2};
+}
+
+static void UnmapStraddlingSlot(StraddlingSlot slot) {
+#ifdef _WIN32
+    VirtualFree(slot.pages, 0, MEM_RELEASE);
+#else
+    munmap(slot.pages, HostPageSize() * 2);
+#endif
 }
 
 static void TestOrientation() {
@@ -145,6 +201,22 @@ static void TestMotion() {
         LegacyDeviceMotionVector* rotation = nullptr;
         Require(Throws([&] { create(&acceleration, reinterpret_cast<LegacyDeviceMotionVector**>(std::uintptr_t{0x10}), &rotation, &interval); }));
         Require(acceleration == nullptr && kept->refCount == 1);
+        kept->deref();
+    }
+    {
+        LegacyDeviceMotionVector* vector = Vector(7);
+        LegacyDeviceMotionVector* const kept = vector;
+        ++kept->refCount;
+        const StraddlingSlot mapping = MapStraddlingSlot(kept);
+        Require(mapping.pages != nullptr);
+        auto* slot = reinterpret_cast<LegacyDeviceMotionVector**>(mapping.address);
+        LegacyDeviceMotionVector* rotation = nullptr;
+        Require(Throws([&] { create(slot, &rotation, &rotation, &interval); }));
+        LegacyDeviceMotionVector* after = nullptr;
+        std::memcpy(&after, mapping.address, sizeof(after));
+        Require(after == kept && kept->refCount == 2);
+        UnmapStraddlingSlot(mapping);
+        kept->deref();
         kept->deref();
     }
     LegacyDeviceMotionVector* kept = Vector(5);
