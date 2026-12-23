@@ -157,6 +157,30 @@ int main() {
 #else
         Check(scalarOne.arrayLengths == 1u && scalarThree.arrayLengths == 3u, "scalar buffer reads across generated labels emitted " + std::to_string(scalarThree.arrayLengths) + " OpArrayLength instructions for 3 reads (expected one per label)");
         Check(atomicThenLoad.arrayLengths > 1u, "a buffer query inside the 64-bit atomic path was reused after its merge (expected at least 2 OpArrayLength instructions, got " + std::to_string(atomicThenLoad.arrayLengths) + ")");
+        const auto compileStores = [](std::span<const std::uint32_t> code) {
+            const std::array<std::uint32_t, 8> userData{0x10000000u, 0u, 4096u, 0x31016facu, 0x20000000u, 0u, 4096u, 0x31016facu};
+            const auto address = reinterpret_cast<std::uintptr_t>(code.data());
+            const std::array<MemoryRegion, 1> memory{{{address, std::as_bytes(code)}}};
+            const ShaderComputeStageInfo compute{{64u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+            RecompileRequest request{
+                {ShaderStage::Compute, address, code, 0, {}},
+                {32u, 0u, userData, compute, {}, {}, memory},
+                Target(),
+                {0, 0, 0, 128}
+            };
+            request.useCache = false;
+            return Count(Recompile(request).spirv.Words()).arrayLengths;
+        };
+        constexpr std::array<std::uint32_t, 11> guardedStores{
+            0x34040082u, 0x7d8800ffu, 32u, 0xbf8a0000u, 0xe0701000u, 0x80010002u, 0xbf860003u, 0xbf8a0000u, 0xe0701100u, 0x80010002u, 0xbf810000u,
+        };
+        constexpr std::array<std::uint32_t, 11> scalarSum{
+            0x34020082u, 0xf4200200u, 0xfa000000u, 0xf4200240u, 0xfa000004u, 0xbf8cc07fu, 0x7e040208u, 0x4a040409u, 0xe0701000u, 0x80010201u, 0xbf810000u,
+        };
+        const auto guarded = compileStores(guardedStores);
+        const auto scalar = compileStores(scalarSum);
+        Check(guarded == 2u, "two stores across an ended-wave branch emitted " + std::to_string(guarded) + " OpArrayLength instructions (expected 2)");
+        Check(scalar == 3u, "two scalar reads and a store of their sum emitted " + std::to_string(scalar) + " OpArrayLength instructions (expected 3)");
 #endif
         const auto gpuThree = Compile(3, false, true);
         Check(gpuThree.functions == gpuOne.functions && gpuThree.calls > gpuOne.calls, "formatted buffer once: two more formatted loads from a GPU-selected descriptor emitted " + std::to_string(gpuThree.functions - gpuOne.functions) + " more functions, expected calls to the shared one");

@@ -308,7 +308,7 @@ int APS5_VABI sceFontRendererGetOutlineBufferSize(FontRenderer fontRenderer, std
     auto* renderer = static_cast<RendererNative*>(fontRenderer);
     if (!renderer) return SCE_FONT_ERROR_INVALID_RENDERER;
     std::uint16_t magic = 0;
-    if (!CopyInGuest(magic, &renderer->magic)) GuestFault_nid_no_patch(__func__);
+    if (!CopyInGuest(magic, static_cast<const std::uint16_t*>(fontRenderer))) GuestFault_nid_no_patch(__func__);
     if (magic != RENDERER_MAGIC) return SCE_FONT_ERROR_INVALID_RENDERER;
     const auto workspaceSize = static_cast<std::uint32_t>(renderer->workspace_size);
     if (!size) return SCE_FONT_ERROR_INVALID_PARAMETER;
@@ -320,7 +320,7 @@ int APS5_VABI sceFontRendererResetOutlineBuffer(FontRenderer fontRenderer) {
     auto* renderer = static_cast<RendererNative*>(fontRenderer);
     if (!renderer) return SCE_FONT_ERROR_INVALID_RENDERER;
     std::uint16_t magic = 0;
-    if (!CopyInGuest(magic, &renderer->magic)) GuestFault_nid_no_patch(__func__);
+    if (!CopyInGuest(magic, static_cast<const std::uint16_t*>(fontRenderer))) GuestFault_nid_no_patch(__func__);
     if (magic != RENDERER_MAGIC) return SCE_FONT_ERROR_INVALID_RENDERER;
     if (renderer->workspace && renderer->workspace_size) std::memset(renderer->workspace, 0, static_cast<std::size_t>(renderer->workspace_size));
     return SCE_FONT_OK;
@@ -331,7 +331,7 @@ int APS5_VABI sceFontRendererSetOutlineBufferPolicy(FontRenderer fontRenderer, s
     auto* renderer = static_cast<RendererNative*>(fontRenderer);
     if (!renderer) return SCE_FONT_ERROR_INVALID_RENDERER;
     std::uint16_t magic = 0;
-    if (!CopyInGuest(magic, &renderer->magic) || magic != RENDERER_MAGIC) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!CopyInGuest(magic, static_cast<const std::uint16_t*>(fontRenderer)) || magic != RENDERER_MAGIC) return SCE_FONT_ERROR_INVALID_PARAMETER;
     if (limitSize != 0 && basalSize > limitSize) return SCE_FONT_ERROR_INVALID_PARAMETER;
     if (!renderer->alloc_fn || !renderer->free_fn || !renderer->alloc_ctx) return SCE_FONT_ERROR_INVALID_MEMORY;
     auto desiredSize = std::max(static_cast<std::uint64_t>(renderer->workspace_size), static_cast<std::uint64_t>(basalSize));
@@ -490,10 +490,9 @@ int APS5_VABI sceFontSupportSystemFonts(FontLibrary library) {
 }
 
 int APS5_VABI sceFontSetFontsOpenMode(FontLibrary library, std::uint32_t openMode) {
-    auto* lib = static_cast<FontLibNative*>(library);
-    if (!lib) return SCE_FONT_ERROR_INVALID_LIBRARY;
+    if (!library) return SCE_FONT_ERROR_INVALID_LIBRARY;
     std::uint16_t magic = 0;
-    if (!CopyInGuest(magic, &lib->magic)) GuestFault_nid_no_patch(__func__);
+    if (!CopyInGuest(magic, static_cast<const std::uint16_t*>(library))) GuestFault_nid_no_patch(__func__);
     if (magic != LIBRARY_MAGIC) return SCE_FONT_ERROR_INVALID_LIBRARY;
     if (openMode > 2) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return SCE_FONT_OK;

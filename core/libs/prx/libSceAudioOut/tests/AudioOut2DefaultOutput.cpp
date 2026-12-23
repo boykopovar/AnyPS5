@@ -1,6 +1,7 @@
 #include "prx/libSceAudioOut/libSceAudioOut.hpp"
 #include "SDL.h"
 #include "prx/libSceAudioOut/include/AudioOutSdl.hpp"
+#include "prx/libSceAudioOut/src/AudioOut2Internal.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -8,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -32,6 +34,38 @@ void Require(bool value, const char* message) {
 
 bool SecondPassedSince(std::chrono::steady_clock::time_point stamp) {
     return std::chrono::steady_clock::now() - stamp >= std::chrono::seconds(1);
+}
+
+void CheckOutputThatAppearsLater() {
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
+    params.queue_depth = 64;
+    AudioOut2ContextHandle context = 0;
+    failNextOpens = 1000;
+    Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &context) == 0 && failedOpens == 1 && opened == 0, "a context without an output was not created");
+    const auto failedAt = lastFailedOpen;
+    auto& state = *reinterpret_cast<AudioOut2Context*>(context);
+    {
+        std::lock_guard lock(state.lock);
+        state.playHead = std::chrono::steady_clock::now();
+        state.clockForTest = state.playHead;
+    }
+    for (int push = 0; push < 32; ++push) Require(sceAudioOut2ContextPush(context, 0) == 0, "a push without an output failed");
+    std::uint32_t level = 0;
+    std::uint32_t available = 0;
+    Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level == 32 && available == 32,
+            "a context without an output did not report the grains it was pushed");
+    Require(failedOpens == 1 || SecondPassedSince(failedAt), "the first open was retried within a second");
+    {
+        std::lock_guard lock(state.lock);
+        state.clockForTest.reset();
+    }
+    failNextOpens = 0;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    Require(sceAudioOut2ContextPush(context, 0) == 0, "a push after an output appeared failed");
+    Require(opened == 1 && openedName == "Main speakers", "a context created without an output did not open one that appeared later");
+    Require(sceAudioOut2ContextDestroy(context) == 0 && closed == 1, "the output that appeared later was not closed with its context");
+    opened = closed = failedOpens = 0;
 }
 
 struct PendingPush {
@@ -166,6 +200,7 @@ extern "C" void SDLCALL SDL_ClearQueuedAudio(SDL_AudioDeviceID) {}
 int main() {
     try {
         Require(sceAudioOut2Initialize() == 0, "AudioOut2 did not initialize");
+        CheckOutputThatAppearsLater();
         AudioOut2ContextParam params{};
         Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
         params.queue_depth = 64;
