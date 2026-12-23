@@ -425,7 +425,10 @@ int APS5_VABI sceAudioOut2ContextCreate(const AudioOut2ContextParam* params, voi
     if (!GuestCopyIn_nid_no_patch(&guestParams, params, sizeof(guestParams))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
     if (guestParams.num_grains > MAX_GRAIN) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
     const float padSpeakerFallbackGain = AudioPadSpeakerFallbackGain();
-    const auto context = std::make_shared<AudioOut2Context>();
+    const std::shared_ptr<AudioOut2Context> context(new AudioOut2Context(), [](AudioOut2Context* unused) {
+        CloseDevice(unused->device);
+        delete unused;
+    });
     context->padSpeakerFallbackGain = padSpeakerFallbackGain;
     context->grain = guestParams.num_grains ? guestParams.num_grains : AUDIO_OUT2_DEFAULT_GRAIN;
     context->queueDepth = guestParams.queue_depth ? guestParams.queue_depth : 1;

@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace {
 
@@ -69,6 +70,17 @@ void WaitForContext(AudioOut2ContextHandle handle, Predicate predicate, const ch
     }
 }
 
+std::future<int> StartBlockingPush(AudioOut2ContextHandle handle) {
+    std::promise<void> started;
+    auto running = started.get_future();
+    auto push = std::async(std::launch::async, [handle, started = std::move(started)]() mutable {
+        started.set_value();
+        return sceAudioOut2ContextPush(handle, 1);
+    });
+    running.wait();
+    return push;
+}
+
 void DestroyUnderPush(AudioOut2ContextHandle handle, std::future<int>& push, const char* name) {
     std::this_thread::sleep_for(settle);
     Require(push.wait_for(std::chrono::seconds(0)) == std::future_status::timeout, "the push did not block");
@@ -93,7 +105,7 @@ void PushWaitsForRoomAfterItsGrain() {
     const auto handle = CreateContext();
     StopClock(handle);
     Require(sceAudioOut2ContextPush(handle, 0) == 0, "the first push failed");
-    auto push = std::async(std::launch::async, [handle] { return sceAudioOut2ContextPush(handle, 1); });
+    auto push = StartBlockingPush(handle);
     WaitForContext(handle, [](const AudioOut2Context& context) { return context.queued == queueDepth; }, "the blocking push did not queue its grain");
     DestroyUnderPush(handle, push, "room after the grain");
 }
@@ -102,7 +114,7 @@ void PushWaitsForRoomBeforeItsGrain() {
     const auto handle = CreateContext();
     StopClock(handle);
     for (std::uint32_t grain = 0; grain < queueDepth; ++grain) Require(sceAudioOut2ContextPush(handle, 0) == 0, "a push into a free slot failed");
-    auto push = std::async(std::launch::async, [handle] { return sceAudioOut2ContextPush(handle, 1); });
+    auto push = StartBlockingPush(handle);
     DestroyUnderPush(handle, push, "room before the grain");
 }
 
@@ -110,7 +122,7 @@ void PushWaitsForAnAdvancedGrain() {
     const auto handle = CreateContext();
     Require(sceAudioOut2ContextAdvance(handle) == 0, "the advance failed");
     Require(sceAudioOut2ContextPush(handle, 1) == 0, "the push of the advanced grain failed");
-    auto push = std::async(std::launch::async, [handle] { return sceAudioOut2ContextPush(handle, 1); });
+    auto push = StartBlockingPush(handle);
     DestroyUnderPush(handle, push, "advanced grain");
 }
 
