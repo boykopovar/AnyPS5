@@ -62,7 +62,7 @@ def window_bound(value):
         bound = Decimal(value)
     except InvalidOperation:
         raise argparse.ArgumentTypeError('expected a decimal number of seconds') from None
-    if bound.is_nan():
+    if not bound.is_finite():
         raise argparse.ArgumentTypeError('expected a decimal number of seconds')
     return bound
 
