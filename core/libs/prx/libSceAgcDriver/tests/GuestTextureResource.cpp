@@ -14,7 +14,15 @@
 #include <string_view>
 #include <utility>
 #include <vector>
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <sys/mman.h>
 #endif
 
@@ -324,8 +332,16 @@ static void RunUnmappedArrayViewTests() {
         GuestAllocations::Mutation mutation;
         mutation.Add(registered, registeredBytes, true, false, true);
     }
+    constexpr std::size_t reservedBytes = std::size_t{1} << 37u;
+#ifdef _WIN32
+    void* const reserved = VirtualAlloc(nullptr, reservedBytes, MEM_RESERVE, PAGE_NOACCESS);
+    Require(reserved != nullptr, "the unmapped view test could not reserve its address range");
+#else
+    void* const reserved = mmap(nullptr, reservedBytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    Require(reserved != MAP_FAILED, "the unmapped view test could not reserve its address range");
+#endif
     GuestTextureResource view{};
-    view.baseAddress = 0x7e0000000000ull;
+    view.baseAddress = (reinterpret_cast<std::uintptr_t>(reserved) + 65535u) & ~std::uintptr_t{65535u};
     view.width = 2560;
     view.height = 1440;
     view.format = 20;
@@ -349,6 +365,7 @@ static void RunUnmappedArrayViewTests() {
     Require(UnmappedArrayViewSlice(keyed).dccAddress == keyed.dccAddress + 64u * alignedKeys, "a huge pipe-aligned DCC array view read as one slice did not keep the keys of that slice");
     auto mipped = keyed;
     mipped.mipCount = 2;
+    Require(SurfaceGuestBytes(mipped) <= reservedBytes - 65536u, "the unmapped view test reserved less than its largest view");
     const auto mippedSlice = UnmappedArrayViewSlice(mipped);
     Require(mippedSlice.baseAddress == mipped.baseAddress && mippedSlice.baseArray == 64u && mippedSlice.dccAddress == mipped.dccAddress, "a huge DCC array view with mip levels was rebased");
     auto small = view;
@@ -387,6 +404,11 @@ static void RunUnmappedArrayViewTests() {
     plain.baseArray = 0;
     plain.depthOrLastArray = 0;
     Require(UnmappedArrayViewSlice(plain).depthOrLastArray == 0u, "a 2D view was changed by the unmapped array view clamp");
+#ifdef _WIN32
+    VirtualFree(reserved, 0, MEM_RELEASE);
+#else
+    munmap(reserved, reservedBytes);
+#endif
     GuestAllocations::Mutation mutation;
     mutation.Remove(registered);
 }
