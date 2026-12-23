@@ -201,19 +201,19 @@ void VerifyTessellationInstancePatches() {
 }
 
 std::vector<std::uint8_t> Version68Bytes(std::vector<std::uint8_t> bytes) {
-    Require(bytes.size() > 33u && bytes[4] == 69u);
+    Require(bytes.size() > 34u && bytes[4] == 70u);
     const auto replay = ShaderRecompiler::RequestSerializer{}.Deserialize(EncodeBase64(bytes));
-    Require(!replay.request.context.pixel.has_value() || replay.request.context.pixel->pointSpriteControl == 0u);
+    Require(!replay.request.gcnGuestShaders.has_value() && (!replay.request.context.pixel.has_value() || replay.request.context.pixel->pointSpriteControl == 0u));
     const std::size_t barycentrics = replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics ? 1u : 0u;
-    const auto at = bytes.end() - static_cast<std::ptrdiff_t>(4u + barycentrics);
-    Require(std::all_of(at, at + 4, [](std::uint8_t value) { return value == 0u; }));
-    bytes.erase(at, at + 4);
+    const auto at = bytes.end() - static_cast<std::ptrdiff_t>(5u + barycentrics);
+    Require(std::all_of(at, at + 5, [](std::uint8_t value) { return value == 0u; }));
+    bytes.erase(at, at + 5);
     bytes[4] = 68u;
     return bytes;
 }
 
 std::vector<std::uint8_t> Version67Bytes(std::vector<std::uint8_t> bytes) {
-    if (bytes.size() > 4u && bytes[4] == 69u) bytes = Version68Bytes(std::move(bytes));
+    if (bytes.size() > 4u && bytes[4] == 70u) bytes = Version68Bytes(std::move(bytes));
     Require(bytes.size() > 29u && bytes[4] == 68u);
     const auto replay = ShaderRecompiler::RequestSerializer{}.Deserialize(EncodeBase64(bytes));
     const std::size_t barycentrics = replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics ? 1u : 0u;
@@ -369,11 +369,13 @@ void VerifyPointSpriteControl() {
     Require(replay.request.context.pixel.has_value() && replay.request.context.pixel->pointSpriteControl == 0x486au);
     Require(serializer.Serialize(replay.request) == encoded);
     auto bytes = DecodeBase64(encoded);
-    Require(bytes[4] == 69u);
+    Require(bytes[4] == 70u);
     bytes.resize(bytes.size() - 4u);
+    bytes[4] = 69u;
+    const auto version69 = serializer.Deserialize(EncodeBase64(bytes));
+    Require(version69.request.context.pixel.has_value() && version69.request.context.pixel->pointSpriteControl == 0u);
+    bytes.pop_back();
     bytes[4] = 68u;
-    const auto version68 = serializer.Deserialize(EncodeBase64(bytes));
-    Require(version68.request.context.pixel.has_value() && version68.request.context.pixel->pointSpriteControl == 0u);
     bytes = Version63Bytes(std::move(bytes));
     bytes.pop_back();
     bytes[4] = 57u;
@@ -957,7 +959,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 71u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1432,7 +1434,7 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{70u, 3u}}) {
+    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{71u, 3u}}) {
         auto invalid = first;
         invalid[4] = version;
         invalid[ditherByte] = dither;
@@ -1478,7 +1480,68 @@ void VerifySplitState() {
     Require(serializer.Deserialize(EncodeBase64(bytes)).request.context.splitState.empty());
 }
 
+void VerifyGcnGuestShadersOption() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    {
+        ShaderRecompiler::RecompileRequest request{};
+        const auto encoded = serializer.Serialize(request);
+        const auto bytes = DecodeBase64(encoded);
+        Require(bytes[4] == 70u && bytes[bytes.size() - 5u] == 0u);
+        const auto replay = serializer.Deserialize(encoded);
+        Require(!replay.request.gcnGuestShaders.has_value());
+        Require(serializer.Serialize(replay.request) == encoded);
+    }
+    for (const bool value : {false, true}) {
+        ShaderRecompiler::RecompileRequest request{};
+        request.gcnGuestShaders = value;
+        const auto encoded = serializer.Serialize(request);
+        const auto bytes = DecodeBase64(encoded);
+        const auto gcn = bytes.size() - 5u;
+        Require(bytes[4] == 70u);
+        Require(bytes[gcn] == (value ? 2u : 1u));
+        const auto replay = serializer.Deserialize(encoded);
+        Require(replay.request.gcnGuestShaders == value);
+        Require(serializer.Serialize(replay.request) == encoded);
+        auto v69 = bytes;
+        v69.resize(v69.size() - 4u);
+        v69[4] = 69u;
+        Require(serializer.Deserialize(EncodeBase64(v69)).request.gcnGuestShaders == value);
+        auto v68 = v69;
+        v68.pop_back();
+        v68[4] = 68u;
+        const auto legacy = serializer.Deserialize(EncodeBase64(v68));
+        Require(!legacy.request.gcnGuestShaders.has_value());
+        auto absent = bytes;
+        absent[gcn] = 0u;
+        const auto replayAbsent = serializer.Deserialize(EncodeBase64(absent));
+        Require(!replayAbsent.request.gcnGuestShaders.has_value());
+        Require(serializer.Serialize(replayAbsent.request) == EncodeBase64(absent));
+        auto invalid = bytes;
+        invalid[gcn] = 3u;
+        bool rejected = false;
+        try {
+            static_cast<void>(serializer.Deserialize(EncodeBase64(invalid)));
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        Require(rejected);
+    }
+    {
+        ShaderRecompiler::RecompileRequest request{};
+        request.graphics.emplace();
+        request.graphics->emulateBarycentrics = true;
+        request.gcnGuestShaders = true;
+        const auto encoded = serializer.Serialize(request);
+        const auto bytes = DecodeBase64(encoded);
+        Require(bytes[4] == 70u && bytes[bytes.size() - 6u] == 2u && bytes.back() == 1u);
+        const auto replay = serializer.Deserialize(encoded);
+        Require(replay.request.gcnGuestShaders == true && replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics);
+        Require(serializer.Serialize(replay.request) == encoded);
+    }
+}
+
 int main() {
+    VerifyGcnGuestShadersOption();
     VerifySplitState();
     VerifySampleContexts();
     VerifyReplayOptions();

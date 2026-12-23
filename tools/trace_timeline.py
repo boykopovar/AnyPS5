@@ -43,8 +43,11 @@ def iter_window_slices(trace, start_us, end_us, threads=None):
                     upper = middle
             slices = islice(slices, lower)
         for ts, dur, slice_name, depth, _ in slices:
+            finish = ts + dur
+            if finish <= start_us:
+                continue
             begin = max(ts, start_us)
-            end = min(ts + dur, end_us)
+            end = min(finish, end_us)
             if end > begin:
                 yield {"thread": name, "tid": tid, "ts": begin, "dur": end - begin,
                        "name": slice_name, "depth": depth}
@@ -159,7 +162,7 @@ def main(arguments=None):
     parser.add_argument("--max-slices", type=positive_integer, default=5000, help="bars to draw, longest first (default 5000)")
     parser.add_argument("--width", type=pixel_width, default=1000, help="width of the time axis in pixels (default 1000)")
     options = parser.parse_args(arguments)
-    trace = trace_digest.load_trace(options.trace)
+    trace = trace_digest.load_trace(options.trace, include_batches=False)
     start_us = options.from_ms * 1000.0
     if options.to_ms is None:
         end_us = max(chain(

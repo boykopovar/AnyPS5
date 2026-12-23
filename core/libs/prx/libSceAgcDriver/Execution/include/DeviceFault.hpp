@@ -502,6 +502,154 @@ inline std::string DeviceFaultIndirectLine(FaultToken token, const FaultTokenEnt
     }
 }
 
+inline constexpr std::size_t DeviceFaultLastWorkPerQueue = 4;
+inline constexpr std::size_t DeviceFaultLastWorkQueues = 8;
+inline constexpr std::size_t DeviceFaultBatchWorkLines = 256;
+
+inline std::string DeviceFaultWorkLine(const char* prefix, const FaultTokenEntry& entry) {
+    const std::size_t descLength = strnlen(entry.desc, sizeof(entry.desc));
+    char line[400];
+    std::snprintf(line, sizeof(line), "[device-fault] %s queue 0x%x batch %llu token %u: program 0x%llx variant %llu stage %s %.*s", prefix, static_cast<unsigned>(entry.queue), static_cast<unsigned long long>(entry.submitSerial), static_cast<unsigned>(entry.token), static_cast<unsigned long long>(entry.programAddress), static_cast<unsigned long long>(entry.variantId), DeviceFaultStageName(entry.stage), static_cast<int>(descLength), entry.desc);
+    return line;
+}
+
+inline void DeviceFaultAppendBatchWork(std::vector<std::string>& lines, const std::vector<FaultTokenEntry>& work, std::uint64_t serial, const char* why, const StalledProgress& progress) {
+    std::vector<FaultTokenEntry> batch;
+    std::size_t later = 0;
+    for (const FaultTokenEntry& entry : work) {
+        if (entry.submitSerial == serial) batch.push_back(entry);
+        else if (entry.submitSerial > serial) ++later;
+    }
+    const std::vector<FaultTokenEntry> recorded = batch;
+    std::size_t summarized = 0;
+    std::stable_sort(batch.begin(), batch.end(), [](const FaultTokenEntry& left, const FaultTokenEntry& right) { return left.queue < right.queue; });
+    std::size_t queues = 0;
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+        if (i == 0 || batch[i].queue != batch[i - 1].queue) ++queues;
+    }
+    char line[400];
+    std::snprintf(line, sizeof(line), "[device-fault] last recorded work in batch %llu (%s; waited on %llu, first unfinished %llu, last submitted %llu): %zu tokens on %zu queues, %zu tokens in later batches", static_cast<unsigned long long>(serial), why, static_cast<unsigned long long>(progress.waited), static_cast<unsigned long long>(progress.firstUnfinished), static_cast<unsigned long long>(progress.submitted), batch.size(), queues, later);
+    lines.emplace_back(line);
+    std::size_t listedQueues = 0;
+    for (std::size_t begin = 0; begin < batch.size() && listedQueues < DeviceFaultLastWorkQueues; ++listedQueues) {
+        std::size_t end = begin;
+        while (end < batch.size() && batch[end].queue == batch[begin].queue) ++end;
+        const std::size_t listed = std::min(end - begin, DeviceFaultLastWorkPerQueue);
+        if (end - begin > listed) {
+            std::snprintf(line, sizeof(line), "[device-fault] queue 0x%x: %zu earlier tokens in batch %llu", static_cast<unsigned>(batch[begin].queue), end - begin - listed, static_cast<unsigned long long>(serial));
+            lines.emplace_back(line);
+        }
+        for (std::size_t i = end - listed; i < end; ++i) {
+            const FaultTokenEntry& entry = batch[i];
+            lines.emplace_back(DeviceFaultWorkLine("last work", entry));
+            if (entry.argBuffer != 0) lines.emplace_back(DeviceFaultIndirectLine(entry.token, entry));
+        }
+        summarized += listed;
+        begin = end;
+    }
+    if (queues > listedQueues) {
+        std::snprintf(line, sizeof(line), "[device-fault] %zu more queues in batch %llu", queues - listedQueues, static_cast<unsigned long long>(serial));
+        lines.emplace_back(line);
+    }
+    if (summarized == recorded.size()) return;
+    std::snprintf(line, sizeof(line), "[device-fault] all recorded work in batch %llu in recorded order: %zu tokens", static_cast<unsigned long long>(serial), recorded.size());
+    lines.emplace_back(line);
+    std::size_t printed = 0;
+    std::size_t used = 0;
+    for (const FaultTokenEntry& entry : recorded) {
+        const std::size_t needed = entry.argBuffer != 0 ? 2 : 1;
+        if (used + needed > DeviceFaultBatchWorkLines) break;
+        lines.emplace_back(DeviceFaultWorkLine("batch work", entry));
+        if (entry.argBuffer != 0) lines.emplace_back(DeviceFaultIndirectLine(entry.token, entry));
+        used += needed;
+        ++printed;
+    }
+    if (printed < recorded.size()) {
+        std::snprintf(line, sizeof(line), "[device-fault] %zu later tokens in batch %llu not listed (%zu lines at most)", recorded.size() - printed, static_cast<unsigned long long>(serial), DeviceFaultBatchWorkLines);
+        lines.emplace_back(line);
+    }
+}
+
+inline SubmitBracket DeviceFaultEffectiveBracket(VkQueue queue, PFN_vkGetQueueCheckpointDataNV checkpointData, std::uint64_t submitSerial, const SubmissionSnapshots* snapshots, const SubmitBracket& bracket, const FaultTokenRing& ring) noexcept {
+    try {
+        if (bracket.submitSerial != 0 || snapshots == nullptr) return bracket;
+        std::uint64_t serial = submitSerial;
+        if (serial == 0 && checkpointData != nullptr && queue != VK_NULL_HANDLE) {
+            std::uint32_t count = 0;
+            checkpointData(queue, &count, nullptr);
+            if (count > DeviceFaultMaxInfos) count = DeviceFaultMaxInfos;
+            std::vector<VkCheckpointDataNV> points(count, VkCheckpointDataNV{VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV});
+            if (count != 0) checkpointData(queue, &count, points.data());
+            points.resize(count);
+            for (const auto& point : points) {
+                const auto found = ring.Find(static_cast<FaultToken>(reinterpret_cast<std::uintptr_t>(point.pCheckpointMarker)));
+                if (found.has_value() && found->submitSerial != 0) serial = found->submitSerial;
+            }
+        }
+        if (serial != 0) {
+            if (const auto found = snapshots->FindBracket(serial)) return *found;
+        }
+    } catch (...) {
+    }
+    return bracket;
+}
+
+inline std::vector<std::string> DeviceFaultLastWorkLines(const FaultTokenRing& ring, const StalledBatches& stalled, std::uint64_t recorderId = 0) noexcept {
+    std::vector<std::string> lines;
+    try {
+        std::vector<FaultTokenEntry> work;
+        for (const FaultTokenEntry& entry : ring.Recorded()) {
+            if (entry.recorderId == recorderId && entry.stage != static_cast<std::uint32_t>(FaultStage::unknown)) work.push_back(entry);
+        }
+        if (work.empty()) {
+            lines.emplace_back("[device-fault] last recorded work: none in the fault-token ring (draw and dispatch tokens need APS5_GPU_CHECKPOINTS; draws are tracked on queue 0 only)");
+            return lines;
+        }
+        const auto holds = [&work](std::uint64_t serial) {
+            return std::any_of(work.begin(), work.end(), [serial](const FaultTokenEntry& entry) { return entry.submitSerial == serial; });
+        };
+        const StalledProgress progress = stalled.Progress();
+        const std::uint64_t waited = progress.waited;
+        const std::uint64_t firstUnfinished = progress.firstUnfinished;
+        const std::uint64_t submitted = progress.submitted;
+        std::uint64_t serial = 0;
+        const char* why = "";
+        if (waited != 0 && firstUnfinished != 0 && firstUnfinished <= waited) {
+            serial = firstUnfinished;
+            why = progress.sampled ? "the first batch the GPU had not finished" : "the first batch not seen finished before a timed-out wait, inferred without a completion sample";
+        } else if (waited != 0) {
+            serial = waited;
+            why = "the batch a timed-out wait was for";
+        } else if (firstUnfinished != 0 && (submitted == 0 || firstUnfinished <= submitted)) {
+            serial = firstUnfinished;
+            why = "the first batch not yet seen finished";
+        }
+        if (serial != 0 && holds(serial)) {
+            DeviceFaultAppendBatchWork(lines, work, serial, why, progress);
+            return lines;
+        }
+        if (serial != 0) {
+            char line[160];
+            std::snprintf(line, sizeof(line), "[device-fault] no recorded work for batch %llu (%s) in the fault-token ring", static_cast<unsigned long long>(serial), why);
+            lines.emplace_back(line);
+        }
+        const std::uint64_t attempted = progress.attempted > submitted ? progress.attempted : 0;
+        const std::uint64_t limit = attempted != 0 ? attempted : submitted;
+        std::uint64_t newest = 0;
+        for (const FaultTokenEntry& entry : work) {
+            if ((limit == 0 || entry.submitSerial <= limit) && entry.submitSerial > newest) newest = entry.submitSerial;
+        }
+        if (newest == 0) {
+            lines.emplace_back("[device-fault] last recorded work: no submitted batch in the fault-token ring");
+            return lines;
+        }
+        const char* newestWhy = attempted != 0 && newest == attempted ? "the batch being submitted when the loss was reported, submit outcome unknown" : submitted != 0 ? "the newest submitted batch in the ring" : "the newest batch in the ring";
+        DeviceFaultAppendBatchWork(lines, work, newest, newestWhy, progress);
+    } catch (...) {
+    }
+    return lines;
+}
+
 inline std::vector<std::string> DeviceFaultResidencyLines(std::uint64_t va, std::uint64_t submitSerial, const SubmissionSnapshots* snapshots, const DeviceFaultResidencyProbe& probe) noexcept {
     std::vector<std::string> lines;
     try {
