@@ -715,6 +715,104 @@ void testFullMasksAreFolded() {
     }
 }
 
+void testDominatingValuesAreReused() {
+    SpecializerFixture fixture;
+    auto& module = fixture.module;
+    const auto three = fixture.Word(3u);
+    const auto loaded = fixture.Value(spv::OpLoad, fixture.wordType, fixture.input);
+    const auto emit = [&](spv::Op op) {
+        const auto value = fixture.Value(op, fixture.wordType, loaded, three);
+        fixture.Store(value);
+        return value;
+    };
+    static_cast<void>(emit(spv::OpIMul));
+    static_cast<void>(emit(spv::OpIMul));
+    module.AddAnnotation(spv::OpDecorate, emit(spv::OpIAdd), spv::DecorationRelaxedPrecision);
+    static_cast<void>(emit(spv::OpIAdd));
+    fixture.Store(fixture.Value(spv::OpLoad, fixture.wordType, fixture.output));
+    fixture.Store(fixture.Value(spv::OpLoad, fixture.wordType, fixture.output));
+    const auto condition = fixture.Value(spv::OpULessThan, fixture.boolType, loaded, three);
+    const std::array arms{module.AllocateId(), module.AllocateId()};
+    const auto merge = module.AllocateId();
+    module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+    module.AddFunction(spv::OpBranchConditional, condition, arms[0], arms[1]);
+    for (const auto arm : arms) {
+        module.AddFunction(spv::OpLabel, arm);
+        static_cast<void>(emit(spv::OpIMul));
+        static_cast<void>(emit(spv::OpISub));
+        module.AddFunction(spv::OpBranch, merge);
+    }
+    module.AddFunction(spv::OpLabel, merge);
+    static_cast<void>(emit(spv::OpIMul));
+    static_cast<void>(emit(spv::OpISub));
+    const auto header = module.AllocateId();
+    const auto body = module.AllocateId();
+    const auto next = module.AllocateId();
+    const auto exit = module.AllocateId();
+    module.AddFunction(spv::OpBranch, header);
+    module.AddFunction(spv::OpLabel, header);
+    const auto current = fixture.Value(spv::OpLoad, fixture.wordType, fixture.output);
+    const auto again = fixture.Value(spv::OpUGreaterThan, fixture.boolType, current, three);
+    module.AddFunction(spv::OpLoopMerge, exit, next, spv::LoopControlMaskNone);
+    module.AddFunction(spv::OpBranchConditional, again, body, exit);
+    module.AddFunction(spv::OpLabel, body);
+    static_cast<void>(emit(spv::OpIMul));
+    static_cast<void>(emit(spv::OpUDiv));
+    module.AddFunction(spv::OpBranch, next);
+    module.AddFunction(spv::OpLabel, next);
+    static_cast<void>(emit(spv::OpUDiv));
+    module.AddFunction(spv::OpBranch, header);
+    module.AddFunction(spv::OpLabel, exit);
+    static_cast<void>(emit(spv::OpIMul));
+    static_cast<void>(emit(spv::OpUDiv));
+    auto counts = fixture.Specialize();
+    check(counts[spv::OpIMul] == 1u, "a value was computed again in its own block, a branch, a merge block or a loop it dominates");
+    check(counts[spv::OpISub] == 3u, "a value of one branch was reused in the other branch or after the merge");
+    check(counts[spv::OpUDiv] == 2u, "a loop value was not reused in the loop, or was reused after it");
+    check(counts[spv::OpIAdd] == 2u, "a decorated value was merged with an undecorated one");
+    check(counts[spv::OpLoad] == 4u, "loads around stores were merged");
+}
+
+void testUnreachableMergeBlockBeforeItsHeader() {
+    SpecializerFixture fixture;
+    auto& module = fixture.module;
+    const auto loaded = fixture.Value(spv::OpLoad, fixture.wordType, fixture.input);
+    const auto condition = fixture.Value(spv::OpULessThan, fixture.boolType, loaded, fixture.Word(3u));
+    const auto emit = [&] { fixture.Store(fixture.Value(spv::OpIMul, fixture.wordType, loaded, fixture.Word(3u))); };
+    const auto select = [&](std::uint32_t merge, std::uint32_t taken, std::uint32_t other) {
+        module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+        module.AddFunction(spv::OpBranchConditional, condition, taken, other);
+    };
+    const auto left = module.AllocateId();
+    const auto right = module.AllocateId();
+    const auto end = module.AllocateId();
+    const auto closed = module.AllocateId();
+    const auto open = module.AllocateId();
+    const auto joined = module.AllocateId();
+    const auto unreachable = module.AllocateId();
+    const std::array returns{module.AllocateId(), module.AllocateId()};
+    select(end, left, right);
+    module.AddFunction(spv::OpLabel, left);
+    select(joined, closed, open);
+    module.AddFunction(spv::OpLabel, unreachable);
+    module.AddFunction(spv::OpUnreachable);
+    module.AddFunction(spv::OpLabel, closed);
+    select(unreachable, returns[0], returns[1]);
+    for (const auto label : returns) {
+        module.AddFunction(spv::OpLabel, label);
+        module.AddFunction(spv::OpReturn);
+    }
+    module.AddFunction(spv::OpLabel, open);
+    module.AddFunction(spv::OpBranch, joined);
+    module.AddFunction(spv::OpLabel, joined);
+    emit();
+    module.AddFunction(spv::OpBranch, end);
+    module.AddFunction(spv::OpLabel, right);
+    emit();
+    module.AddFunction(spv::OpBranch, end);
+    module.AddFunction(spv::OpLabel, end);
+    check(fixture.Specialize()[spv::OpIMul] == 2u, "an unreachable merge block before its header let a value of one branch reach the other branch");
+}
 
 std::vector<std::uint32_t> foldedBitcasts(bool separateBlocks, bool differentInput, bool differentType, std::uint32_t nanOpcode, std::uint32_t decorationMask = 0u) {
     SpirvModule module;
@@ -887,8 +985,7 @@ void testFoldedBitNanTests() {
     check(tests(foldedBitNanTests(false, false)) == Counts{1u, 1u, 1u}, "folding left a repeated NaN bit test or NaN source select of one value in a block");
     check(tests(foldedBitNanTests(false, true)) == Counts{2u, 2u, 2u}, "folding merged NaN bit tests of different input values");
     check(tests(foldedBitNanTests(true, false)) == Counts{2u, 2u, 2u}, "folding reused a NaN bit test from a sibling branch");
-    check(tests(foldedBitNanTests(false, false, 0x7ffffffeu, 0x7f800001u)) == Counts{2u, 2u, 2u}, "folding merged a mask and compare that are not the NaN bit test");
-    check(tests(foldedBitNanTests(false, false, 0x7fffffffu, 0x7f800000u, 0u)) == Counts{1u, 1u, 2u}, "folding merged selects whose other value is not the default NaN");
+    check(tests(foldedBitNanTests(false, false, 0x7ffffffeu, 0x7f800001u)) == Counts{1u, 1u, 1u}, "folding left a repeated mask, compare or select of one value in a block");
 }
 
 void testInstructionLengthBounds() {
@@ -1532,6 +1629,8 @@ int main() {
     testFoldedBitcastsAndNanTests();
     testUnusedExtendedInstructionsAreRemoved();
     testFullMasksAreFolded();
+    testDominatingValuesAreReused();
+    testUnreachableMergeBlockBeforeItsHeader();
     testFoldedBitNanTests();
     testFoldingLeavesNoDeadBlocksOrConstants();
     testEarlyReturnNestedSelectionKeepsOuterMerge();

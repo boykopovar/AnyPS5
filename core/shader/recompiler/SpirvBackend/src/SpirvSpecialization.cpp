@@ -5,7 +5,6 @@
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include "SpirvInstructionOperands.hpp"
 #include <algorithm>
-#include <array>
 #include <initializer_list>
 #include <map>
 #include <memory>
@@ -13,6 +12,7 @@
 #include <set>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 namespace ShaderRecompiler {
@@ -213,6 +213,38 @@ bool PureInstruction(const Instruction& instruction, const IdOnlyExtInstImports&
     }
 }
 
+bool ReusableValue(const Instruction& instruction, const IdOnlyExtInstImports& extInstImports) {
+    switch (Opcode(instruction)) {
+    case spv::OpCopyObject:
+    case spv::OpDPdx:
+    case spv::OpDPdy:
+    case spv::OpFwidth:
+    case spv::OpDPdxFine:
+    case spv::OpDPdyFine:
+    case spv::OpFwidthFine:
+    case spv::OpDPdxCoarse:
+    case spv::OpDPdyCoarse:
+    case spv::OpFwidthCoarse:
+    case spv::OpPhi:
+    case spv::OpLoad:
+        return false;
+    default:
+        return PureInstruction(instruction, extInstImports);
+    }
+}
+
+struct BlockScope {
+    std::uint32_t parent = 0u;
+    std::uint32_t lastPredecessor = 0u;
+    std::uint32_t earlierPredecessors = 0u;
+    std::uint32_t laterPredecessors = 0u;
+    std::size_t first = 0u;
+    std::size_t size = 1u;
+    std::size_t nextChild = 0u;
+
+    bool Contains(const BlockScope& other) const { return other.first - first < size; }
+};
+
 struct ScalarType {
     std::uint32_t width;
     bool boolean;
@@ -374,8 +406,11 @@ public:
                 removeUnreachableBlocks();
                 changed = mergeSinglePredecessorBlocks();
             }
+            if (!changed) {
+                shareConstants();
+                changed = reuseValues();
+            }
         }
-        shareConstants();
         removeDeadComputations();
         removeUnreachableBlocks();
         removeUnusedConstants();
@@ -519,17 +554,11 @@ private:
         extracts.Reset(bound);
         IdTable<std::uint32_t> bitcasts;
         bitcasts.Reset(bound);
-        std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> blockBitcasts;
-        std::map<std::array<std::uint32_t, 4>, std::uint32_t> blockNanTests;
         IdTable<std::pair<std::uint32_t, std::uint32_t>> constPointers;
         constPointers.Reset(bound);
         for (auto& instruction : instructions) {
             if (instruction.empty()) continue;
             auto op = Opcode(instruction);
-            if (op == spv::OpFunction || op == spv::OpLabel) {
-                blockBitcasts.clear();
-                blockNanTests.clear();
-            }
             if (op == spv::OpFunction) function = true;
             if (op == spv::OpFunctionEnd) function = false;
             if (!function) continue;
@@ -582,25 +611,7 @@ private:
                     instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], source});
                     changed = true;
                 } else {
-                    const auto [found, inserted] = decoratedResults.contains(instruction[2])
-                        ? std::pair{blockBitcasts.end(), true}
-                        : blockBitcasts.try_emplace(std::pair{instruction[1], instruction[3]}, instruction[2]);
-                    if (inserted) {
-                        bitcasts.emplace(instruction[2], instruction[3]);
-                    } else {
-                        instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], found->second});
-                        changed = true;
-                    }
-                }
-            }
-            const bool nanTest = (op == spv::OpIsNan && instruction.size() == 4u) || (op == spv::OpFUnordNotEqual && instruction.size() == 5u && instruction[3] == instruction[4]);
-            const bool nanBits = instruction.size() == 5u && ((op == spv::OpBitwiseAnd && value(instruction[4]) == 0x7fffffffu) || (op == spv::OpUGreaterThan && value(instruction[4]) == 0x7f800000u));
-            const bool nanSelect = op == spv::OpSelect && instruction.size() == 6u && value(instruction[5]) == 0xffc00000u;
-            if ((nanTest || nanBits || nanSelect) && !decoratedResults.contains(instruction[2])) {
-                const auto [found, inserted] = blockNanTests.try_emplace(std::array<std::uint32_t, 4>{op, instruction[1], instruction[3], nanSelect ? instruction[4] : 0u}, instruction[2]);
-                if (!inserted) {
-                    instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], found->second});
-                    changed = true;
+                    bitcasts.emplace(instruction[2], instruction[3]);
                 }
             }
             op = Opcode(instruction);
@@ -1093,6 +1104,101 @@ private:
                 if (found != nullptr) instruction[index] = *found;
             });
         }
+    }
+
+    IdTable<BlockScope> blockScopes() const {
+        IdTable<BlockScope> scopes;
+        scopes.Reset(bound);
+        IdTable<std::uint32_t> headers;
+        headers.Reset(bound);
+        IdSet loopHeaders;
+        loopHeaders.Reset(bound);
+        IdSet placed;
+        placed.Reset(bound);
+        std::vector<std::uint32_t> order;
+        std::vector<std::uint32_t> targets;
+        for (const auto& instruction : instructions) {
+            const auto op = Opcode(instruction);
+            if (op == spv::OpLabel) {
+                order.push_back(instruction.at(1));
+                placed.insert(order.back());
+                static_cast<void>(scopes[order.back()]);
+            }
+            if ((op == spv::OpSelectionMerge || op == spv::OpLoopMerge) && !placed.contains(instruction.at(1))) headers.emplace(instruction.at(1), order.back());
+            if (op == spv::OpLoopMerge) loopHeaders.insert(order.back());
+            targets.clear();
+            appendBranchTargets(instruction, targets);
+            for (const auto target : targets) {
+                auto& scope = scopes[target];
+                if (scope.lastPredecessor == order.back()) continue;
+                scope.lastPredecessor = order.back();
+                if (placed.contains(target)) {
+                    ++scope.laterPredecessors;
+                } else {
+                    ++scope.earlierPredecessors;
+                    scope.parent = order.back();
+                }
+            }
+        }
+        for (const auto label : order) {
+            auto& scope = scopes.at(label);
+            if (const auto* header = headers.find(label)) scope.parent = *header;
+            else if (scope.earlierPredecessors != 1u || scope.laterPredecessors != (loopHeaders.contains(label) ? 1u : 0u)) scope.parent = 0u;
+        }
+        for (auto label = order.rbegin(); label != order.rend(); ++label) {
+            const auto& scope = scopes.at(*label);
+            if (scope.parent != 0u) scopes.at(scope.parent).size += scope.size;
+        }
+        std::size_t nextRoot = 0u;
+        for (const auto label : order) {
+            auto& scope = scopes.at(label);
+            auto& next = scope.parent != 0u ? scopes.at(scope.parent).nextChild : nextRoot;
+            scope.first = next;
+            scope.nextChild = next + 1u;
+            next += scope.size;
+        }
+        return scopes;
+    }
+
+    bool reuseValues() {
+        struct Available {
+            const Instruction* instruction;
+            const BlockScope* scope;
+        };
+        constexpr std::size_t hashFactor = 0x9e3779b97f4a7c15ull;
+        const auto scopes = blockScopes();
+        std::unordered_multimap<std::size_t, Available> available;
+        IdTable<std::uint32_t> reused;
+        reused.Reset(bound);
+        const BlockScope* scope = nullptr;
+        for (auto& instruction : instructions) {
+            if (instruction.empty()) continue;
+            const auto op = Opcode(instruction);
+            if (op == spv::OpFunctionEnd) scope = nullptr;
+            if (op == spv::OpLabel) scope = scopes.find(instruction.at(1));
+            if (scope == nullptr) continue;
+            visitInputs(instruction, [&](std::size_t index) {
+                if (const auto* earlier = reused.find(instruction[index])) instruction[index] = *earlier;
+            });
+            if (!ReusableValue(instruction, extInstImports) || decoratedResults.contains(instruction.at(2))) continue;
+            std::size_t hash = instruction[0];
+            for (std::size_t index = 1; index < instruction.size(); ++index) {
+                if (index != 2u) hash = (hash ^ instruction[index]) * hashFactor;
+            }
+            const auto [first, last] = available.equal_range(hash);
+            const auto found = std::find_if(first, last, [&](const auto& entry) {
+                const auto& earlier = *entry.second.instruction;
+                return entry.second.scope->Contains(*scope) && earlier[0] == instruction[0] && earlier[1] == instruction[1] && std::equal(earlier.begin() + 3, earlier.end(), instruction.begin() + 3, instruction.end());
+            });
+            if (found == last) {
+                available.emplace(hash, Available{&instruction, scope});
+                continue;
+            }
+            const auto earlier = (*found->second.instruction)[2];
+            reused.emplace(instruction[2], earlier);
+            instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], earlier});
+        }
+        return !reused.empty();
     }
 
     bool propagateCopies() {
