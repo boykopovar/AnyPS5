@@ -1976,16 +1976,22 @@ void EcKeyComparison() {
     auto* same = NewEcPkey(NewEcKey(PrivateA, P256));
     auto* other = NewEcPkey(NewEcKey(PrivateB, P256));
     auto* otherCurve = NewEcPkey(NewEcKey(PrivateA, P384));
+    auto* noPublic = NewEcPkey(EC_KEY_new_by_curve_name_nid_postfix(P256));
+    auto* noPublicOtherCurve = NewEcPkey(EC_KEY_new_by_curve_name_nid_postfix(P384));
     Require(EVP_PKEY_cmp_nid_postfix(first, first) == 1);
     Require(EVP_PKEY_cmp_nid_postfix(first, same) == 1 && EVP_PKEY_cmp_nid_postfix(same, first) == 1);
     Require(EVP_PKEY_cmp_nid_postfix(first, other) == 0 && EVP_PKEY_cmp_nid_postfix(other, first) == 0);
     Require(EVP_PKEY_cmp_nid_postfix(first, otherCurve) == 0 && EVP_PKEY_cmp_nid_postfix(otherCurve, first) == 0);
+    Require(EVP_PKEY_cmp_nid_postfix(first, noPublic) == -2 && EVP_PKEY_cmp_nid_postfix(noPublic, first) == -2);
+    Require(EVP_PKEY_cmp_nid_postfix(first, noPublicOtherCurve) == -2 && EVP_PKEY_cmp_nid_postfix(noPublicOtherCurve, first) == -2);
     LibreSsl3EvpPkey empty{408, 1, nullptr, nullptr, 0};
     Require(EVP_PKEY_cmp_nid_postfix(first, &empty) == -2 && EVP_PKEY_cmp_nid_postfix(&empty, first) == -2);
     ReleaseKey(first);
     ReleaseKey(same);
     ReleaseKey(other);
     ReleaseKey(otherCurve);
+    ReleaseKey(noPublic);
+    ReleaseKey(noPublicOtherCurve);
 }
 
 void PartialRsaInCheck() {
