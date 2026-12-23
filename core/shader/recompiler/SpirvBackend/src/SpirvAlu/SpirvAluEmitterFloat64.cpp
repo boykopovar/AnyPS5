@@ -524,30 +524,33 @@ std::uint32_t InterpolateInteger(SpirvEmitterState& state, std::uint32_t delta, 
     const std::int32_t smallestStep = halfResult ? -24 : -149;
     const auto top = op(spv::OpIAdd, i32, msb64(magnitude), exponent);
     const auto step = Glsl(state, i32, GLSLstd450SMax, op(spv::OpISub, i32, top, ci(precision - 1)), ci(smallestStep));
-    const auto drop = op(spv::OpISub, i32, step, exponent);
-    const auto kept = op(spv::OpSLessThanEqual, boolean, drop, ci(0));
-    const auto beyond = op(spv::OpSGreaterThan, boolean, drop, ci(64));
-    const auto dropped = Glsl(state, i32, GLSLstd450SClamp, drop, ci(1), ci(64));
-    const auto whole = op(spv::OpIEqual, boolean, dropped, ci(64));
-    const auto shift = Glsl(state, i32, GLSLstd450SMin, dropped, ci(63));
-    const auto widened = op(spv::OpShiftLeftLogical, u64, magnitude, Glsl(state, i32, GLSLstd450SClamp, Unary(state, spv::OpSNegate, i32, drop), ci(0), ci(63)));
-    const auto truncated = pick(u64, whole, c64(0u), op(spv::OpShiftRightLogical, u64, magnitude, shift));
-    const auto remainder = pick(u64, whole, magnitude, op(spv::OpBitwiseAnd, u64, magnitude, op(spv::OpISub, u64, op(spv::OpShiftLeftLogical, u64, c64(1u), shift), c64(1u))));
-    const auto halfway = op(spv::OpShiftLeftLogical, u64, c64(1u), op(spv::OpISub, i32, dropped, ci(1)));
-    const auto inexact = all(not_(kept), op(spv::OpINotEqual, boolean, remainder, c64(0u)));
-    std::uint32_t increment = 0;
-    if (rounding == 0u) {
-        const auto above = all(not_(beyond), op(spv::OpUGreaterThan, boolean, remainder, halfway));
-        const auto tie = all(not_(beyond), op(spv::OpIEqual, boolean, remainder, halfway));
-        increment = all(not_(kept), any(above, all(tie, op(spv::OpINotEqual, boolean, op(spv::OpBitwiseAnd, u64, truncated, c64(1u)), c64(0u)))));
-    } else if (rounding == 1u) {
-        increment = all(inexact, op(spv::OpIEqual, boolean, sign, c32(0u)));
-    } else if (rounding == 2u) {
-        increment = all(inexact, op(spv::OpIEqual, boolean, sign, c32(1u)));
-    } else {
-        increment = ConstantBool(state, false);
-    }
-    const auto rounded = Unary(state, spv::OpUConvert, u32, pick(u64, kept, widened, op(spv::OpIAdd, u64, truncated, pick(u64, increment, c64(1u), c64(0u)))));
+    const auto roundSignificand = [&](std::uint32_t gridStep) {
+        const auto drop = op(spv::OpISub, i32, gridStep, exponent);
+        const auto kept = op(spv::OpSLessThanEqual, boolean, drop, ci(0));
+        const auto beyond = op(spv::OpSGreaterThan, boolean, drop, ci(64));
+        const auto dropped = Glsl(state, i32, GLSLstd450SClamp, drop, ci(1), ci(64));
+        const auto whole = op(spv::OpIEqual, boolean, dropped, ci(64));
+        const auto shift = Glsl(state, i32, GLSLstd450SMin, dropped, ci(63));
+        const auto widened = op(spv::OpShiftLeftLogical, u64, magnitude, Glsl(state, i32, GLSLstd450SClamp, Unary(state, spv::OpSNegate, i32, drop), ci(0), ci(63)));
+        const auto truncated = pick(u64, whole, c64(0u), op(spv::OpShiftRightLogical, u64, magnitude, shift));
+        const auto remainder = pick(u64, whole, magnitude, op(spv::OpBitwiseAnd, u64, magnitude, op(spv::OpISub, u64, op(spv::OpShiftLeftLogical, u64, c64(1u), shift), c64(1u))));
+        const auto halfway = op(spv::OpShiftLeftLogical, u64, c64(1u), op(spv::OpISub, i32, dropped, ci(1)));
+        const auto inexact = all(not_(kept), op(spv::OpINotEqual, boolean, remainder, c64(0u)));
+        std::uint32_t increment = 0;
+        if (rounding == 0u) {
+            const auto above = all(not_(beyond), op(spv::OpUGreaterThan, boolean, remainder, halfway));
+            const auto tie = all(not_(beyond), op(spv::OpIEqual, boolean, remainder, halfway));
+            increment = all(not_(kept), any(above, all(tie, op(spv::OpINotEqual, boolean, op(spv::OpBitwiseAnd, u64, truncated, c64(1u)), c64(0u)))));
+        } else if (rounding == 1u) {
+            increment = all(inexact, op(spv::OpIEqual, boolean, sign, c32(0u)));
+        } else if (rounding == 2u) {
+            increment = all(inexact, op(spv::OpIEqual, boolean, sign, c32(1u)));
+        } else {
+            increment = ConstantBool(state, false);
+        }
+        return Unary(state, spv::OpUConvert, u32, pick(u64, kept, widened, op(spv::OpIAdd, u64, truncated, pick(u64, increment, c64(1u), c64(0u)))));
+    };
+    const auto rounded = roundSignificand(step);
     const auto roundedTop = Glsl(state, i32, GLSLstd450FindUMsb, rounded);
     const auto biased = op(spv::OpIAdd, i32, op(spv::OpIAdd, i32, roundedTop, step), ci(127));
     const auto normalFraction = pick(u32, op(spv::OpSGreaterThan, boolean, roundedTop, ci(23)),
@@ -578,7 +581,15 @@ std::uint32_t InterpolateInteger(SpirvEmitterState& state, std::uint32_t delta, 
     const auto bothZero = all(productZero, b.zero);
     const auto zeroSign = rounding == 2u ? pick(u32, bothZero, op(spv::OpBitwiseOr, u32, productSign, b.sign), c32(1u)) : pick(u32, bothZero, op(spv::OpBitwiseAnd, u32, productSign, b.sign), c32(0u));
     const auto exactZero = op(spv::OpIEqual, boolean, magnitude, c64(0u));
-    const auto finite = op(spv::OpBitwiseOr, u32, pick(u32, exactZero, c32(0u), unsignedBits), op(spv::OpShiftLeftLogical, u32, pick(u32, exactZero, zeroSign, sign), c32(31u)));
+    auto finite = op(spv::OpBitwiseOr, u32, pick(u32, exactZero, c32(0u), unsignedBits), op(spv::OpShiftLeftLogical, u32, pick(u32, exactZero, zeroSign, sign), c32(31u)));
+    if (!halfResult && (mode & InterpolationFlushResult32) != 0u) {
+        const auto ustep = op(spv::OpISub, i32, top, ci(precision - 1));
+        const auto urounded = roundSignificand(ustep);
+        const auto uroundedTop = Glsl(state, i32, GLSLstd450FindUMsb, urounded);
+        const auto ubiased = op(spv::OpIAdd, i32, op(spv::OpIAdd, i32, uroundedTop, ustep), ci(127));
+        const auto tinyUnbounded = all(not_(exactZero), op(spv::OpSGreaterThan, boolean, ci(1), ubiased));
+        finite = op(spv::OpBitwiseAnd, u32, finite, pick(u32, tinyUnbounded, c32(0x80000000u), c32(0xffffffffu)));
+    }
     const auto infinite = [&](std::uint32_t bits) { return op(spv::OpIEqual, boolean, op(spv::OpBitwiseAnd, u32, bits, c32(0x7fffffffu)), c32(0x7f800000u)); };
     const auto invalidProduct = any(all(infinite(inputs[0]), c.zero), all(d.zero, infinite(inputs[1])));
     const auto productNan = any(any(Nan32(state, inputs[0]), Nan32(state, inputs[1])), invalidProduct);
