@@ -498,6 +498,11 @@ static void PollsAHungUpSocketWithoutPollout() {
 }
 
 static void PollsAPipeClosedDuringTheWait() {
+#ifdef _WIN32
+    constexpr int Timeout = 10000;
+#else
+    constexpr int Timeout = 20;
+#endif
     for (int attempt = 0; attempt < 200; ++attempt) {
         int pair[2]{-1, -1};
         Require(pipe_nid_postfix(pair) == 0);
@@ -507,7 +512,7 @@ static void PollsAPipeClosedDuringTheWait() {
         std::thread waiter([&] {
             GuestPollDescriptor entry{pair[0], In, 0};
             started = true;
-            result = poll_nid_postfix(&entry, 1, 20);
+            result = poll_nid_postfix(&entry, 1, Timeout);
             revents = entry.revents;
         });
         while (!started) std::this_thread::yield();
@@ -515,9 +520,41 @@ static void PollsAPipeClosedDuringTheWait() {
         Require(close_nid_postfix(pair[0]) == 0);
         waiter.join();
         Require(close_nid_postfix(pair[1]) == 0);
+#ifdef _WIN32
+        Require(result == 1 && revents == Invalid);
+#else
         Require(result == 0 || (result == 1 && (revents & Invalid) != 0));
+#endif
     }
 }
+
+#ifdef _WIN32
+static void PollsAPipeReplacedDuringTheWait() {
+    const int null = open_nid_postfix("/dev/null", 2, 0);
+    Require(null >= 0);
+    int polledAgain = 0;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        int pair[2]{-1, -1};
+        Require(pipe_nid_postfix(pair) == 0);
+        GuestPollDescriptor entry{pair[0], In, 0};
+        int result = 0;
+        std::atomic<bool> started{false};
+        std::thread waiter([&] {
+            started = true;
+            result = poll_nid_postfix(&entry, 1, 10000);
+        });
+        while (!started) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        Require(dup2_nid_postfix(null, pair[0]) == pair[0]);
+        waiter.join();
+        Require(result == 1 && (entry.revents == In || entry.revents == Invalid));
+        if (entry.revents == In) ++polledAgain;
+        Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0);
+    }
+    Require(polledAgain > 0);
+    Require(close_nid_postfix(null) == 0);
+}
+#endif
 
 #ifdef __linux__
 static void PollsAPipeClosedBeforeItsStatusQuery() {
@@ -800,6 +837,9 @@ int main() {
     PollsAStreamWhosePeerClosed();
     PollsAResetStream();
     PollsAPipeClosedDuringTheWait();
+#ifdef _WIN32
+    PollsAPipeReplacedDuringTheWait();
+#endif
 #ifdef __linux__
     PollsAPipeClosedBeforeItsStatusQuery();
 #endif

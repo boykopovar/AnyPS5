@@ -4009,6 +4009,7 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
 #endif
 #ifdef _WIN32
     const bool fastSlices = !pipes.empty() || !kqueues.empty();
+    bool pipeReplaced = false;
 #else
     const bool fastSlices = !kqueues.empty() || waitsForUrgent;
 #endif
@@ -4036,7 +4037,11 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
 #ifdef _WIN32
         for (const auto index : pipes) {
             auto& entry = descriptors[index];
-            PipeReadiness(entry.descriptor, entry.events, entry.revents);
+            if (!PipeReadiness(entry.descriptor, entry.events, entry.revents)) {
+                if (!DescriptorIsOpen_nid_no_patch(entry.descriptor)) entry.revents = GuestPollInvalid;
+                else if (pipeReplaced) return repollAfterReuse();
+                else pipeReplaced = true;
+            }
             if (entry.revents) ++checkedReady;
         }
 #endif
