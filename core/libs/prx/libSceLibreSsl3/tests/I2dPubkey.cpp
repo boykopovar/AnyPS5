@@ -4,6 +4,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -464,7 +465,23 @@ void TestUnsupportedKeyTypes() {
     key->type = DsaType;
     RequireNotImplemented(key);
     key->type = RsaPssType;
+    {
+        const int size = i2d_PUBKEY_nid_postfix(key, nullptr);
+        Require(size == static_cast<int>(RsaSpkiDer.size()) - 2);
+        std::vector<unsigned char> encoded(RsaSpkiDer.size() - 2);
+        unsigned char* cursor = encoded.data();
+        Require(i2d_PUBKEY_nid_postfix(key, &cursor) == size && cursor == encoded.data() + encoded.size());
+        const std::array<unsigned char, 13> expectedAlgorithm{
+            0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a};
+        Require(encoded[0] == 0x30 && encoded[1] == 0x82 && encoded[2] == 0x01 && encoded[3] == 0x20);
+        Require(std::equal(expectedAlgorithm.begin(), expectedAlgorithm.end(), encoded.begin() + 4));
+        Require(std::equal(RsaSpkiDer.begin() + 19, RsaSpkiDer.end(), encoded.begin() + 17));
+    }
+    auto* rsa = static_cast<LibreSsl3Rsa*>(key->key);
+    void* const savedPss = rsa->pss;
+    rsa->pss = reinterpret_cast<void*>(std::uintptr_t{1});
     RequireNotImplemented(key);
+    rsa->pss = savedPss;
     key->type = savedType;
     EVP_PKEY_free_nid_disambig1_nid_postfix(key);
 
