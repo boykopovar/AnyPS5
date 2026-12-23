@@ -197,6 +197,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.known and not args.sanitizer:
         parser.error("--known needs at least one --sanitizer")
+    if args.sanitizer and not args.known:
+        parser.error("--sanitizer needs --known")
     try:
         if args.summary:
             for source in (args.junit, args.known):

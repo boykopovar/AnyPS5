@@ -226,6 +226,8 @@ def main():
     mode.add_argument("--cases", action="store_true")
     mode.add_argument("--generate", type=Path)
     args = parser.parse_args()
+    if args.generate and args.atol != 0:
+        parser.error("--atol is only used when comparing captures")
     try:
         if args.generate and not args.actual:
             code = generate_regression(calls(args.reference))

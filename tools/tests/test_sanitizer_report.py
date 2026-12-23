@@ -41,6 +41,15 @@ class SanitizerReportTests(unittest.TestCase):
             code = sanitizer_report.main([str(arg) for arg in args])
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def test_sanitizer_requires_known(self):
+        path = self.write(suite(case("ok")))
+        with contextlib.redirect_stdout(io.StringIO()) as output, \
+                contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
+            sanitizer_report.main([str(path), "--sanitizer", "address"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(output.getvalue(), "")
+        self.assertIn("--sanitizer needs --known", errors.getvalue())
+
     def test_stdout_and_stderr_have_separate_diagnostic_lines(self):
         split = "<system-out>ERROR: Address</system-out><system-err>Sanitizer: overflow</system-err>"
         whole = "<system-out>progress</system-out><system-err>ERROR: AddressSanitizer: overflow</system-err>"
