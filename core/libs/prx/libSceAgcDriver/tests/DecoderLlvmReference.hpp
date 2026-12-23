@@ -771,6 +771,7 @@ inline constexpr LlvmReading LlvmReadings[] = {
     {Op::SVersion, 1u, {0xb0c9f7e1u}, "s_version 0xf7e1"},
     {Op::SWaitIdle, 1u, {0xbfa20000u}, "s_wait_idle"},
     {Op::SWaitcnt, 1u, {0xbf8cc6f7u}, "s_waitcnt vmcnt(55) lgkmcnt(6)"},
+    {Op::SWaitcntDepctr, 1u, {0xbfa3fffeu}, "s_waitcnt_depctr 0xfffe"},
     {Op::SWaitcnt, 1u, {0xbcfd0a55u}, "s_waitcnt_expcnt null, 0xa55"},
     {Op::SWaitcnt, 1u, {0xbd7d0070u}, "s_waitcnt_lgkmcnt null, 0x70"},
     {Op::SWaitcnt, 1u, {0xbc7d4859u}, "s_waitcnt_vmcnt null, 0x4859"},
