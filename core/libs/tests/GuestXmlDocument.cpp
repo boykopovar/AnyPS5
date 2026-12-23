@@ -703,6 +703,49 @@ void TestWritableBuildAndEdit() {
     _ZN3sce3Xml3Dom8DocumentD1Ev(&doc);
 }
 
+void TestDeletedNodeIds() {
+    Fixture f;
+    Require(f.Parse("<root k='old'><a>text</a><b/></root>") == 0, "parse nodes to replace");
+    XmlHandle doc{};
+    _ZN3sce3Xml3Dom15DocumentBuilder11getDocumentEv(&doc, &f.builder);
+    XmlNodeId docRoot{};
+    _ZN3sce3Xml3Dom8Document11setWritableEv(&docRoot, &doc);
+    const XmlNodeId root = Root(&doc);
+    const XmlNodeId oldAttribute = FirstAttr(&doc, root);
+    const XmlString key = Str("k");
+    const XmlString replacement = Str("replacement");
+    Require(_ZN3sce3Xml3Dom8Document15removeAttributeENS1_6NodeIdEPKNS0_6StringE(&doc, root, &key) == 0, "remove an attribute");
+    Require(_ZN3sce3Xml3Dom8Document12setAttributeENS1_6NodeIdEPKNS0_6StringES6_(&doc, root, &key, &replacement) == 0, "replace the attribute");
+    Require(!SameId(oldAttribute, FirstAttr(&doc, root)) && AttrValueOf(&doc, oldAttribute) == "<null>", "the deleted attribute id cannot refer to its replacement");
+
+    const XmlNodeId element = FirstChild(&doc, root);
+    const XmlNodeId text = FirstChild(&doc, element);
+    const XmlNodeId survivor = Sibling(&doc, element);
+    XmlNodeId detached{};
+    _ZN3sce3Xml3Dom8Document11removeChildENS1_6NodeIdES3_(&detached, &doc, element, root);
+    Require(SameId(detached, element), "detaching preserves the id");
+    Require(_ZN3sce3Xml3Dom8Document13recurseDeleteENS1_6NodeIdE(&doc, detached) == 0, "delete the subtree");
+    std::vector<XmlNodeId> nodes;
+    for (int i = 0; i < 256; ++i) {
+        XmlNodeId node{};
+        _ZN3sce3Xml3Dom8Document14createTextNodeEPKNS0_6StringE(&node, &doc, &replacement);
+        Require(!IsNullId(node), "create a replacement node");
+        nodes.push_back(node);
+    }
+    for (std::size_t i = 0; i < nodes.size(); i += 2) {
+        Require(_ZN3sce3Xml3Dom8Document13recurseDeleteENS1_6NodeIdE(&doc, nodes[i]) == 0, "delete alternate nodes");
+    }
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        Require(TextOf(&doc, nodes[i]) == (i % 2 ? "replacement" : "<null>"), "lookup after owner table growth and deletions");
+    }
+    for (const XmlNodeId deleted : {element, text, oldAttribute}) {
+        Require(_ZNK3sce3Xml3Dom8Document11getNodeTypeENS1_6NodeIdE(&doc, deleted) == -1, "a deleted id stays invalid");
+        Require(_ZN3sce3Xml3Dom8Document7setTextENS1_6NodeIdEPKNS0_6StringE(&doc, deleted, &key) == static_cast<int>(0x80850003), "a deleted id cannot edit a new node");
+    }
+    Require(SameId(FirstChild(&doc, root), survivor) && Name(&doc, survivor) == "b", "surviving identities remain stable");
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&doc);
+}
+
 void TestSetWritableFromParsedDocument() {
     Fixture f;
     Require(f.Parse("<root a=\"1\"><x>one</x><y b=\"2\"/><?pi proc?><![CDATA[raw]]>tail</root>") == 0, "parse");
@@ -1045,6 +1088,7 @@ int main() {
     TestAllocationFailures();
     TestWritableInitializeAndLifecycle();
     TestWritableBuildAndEdit();
+    TestDeletedNodeIds();
     TestSetWritableFromParsedDocument();
     TestWritableErrorsAndSafety();
     TestSerialize();

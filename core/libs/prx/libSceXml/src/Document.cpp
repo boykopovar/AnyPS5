@@ -86,12 +86,13 @@ void WriteGuestInvalid(XmlNodeId* result, const char* function) {
     WriteGuestNodeId(result, XmlNodeId{nullptr, nullptr, 0}, function);
 }
 
+XmlNodeId MakeWritableNode(const Generation* generation, const DomNode* node) {
+    if (node == nullptr) return {};
+    return XmlNodeId{const_cast<Generation*>(generation), reinterpret_cast<void*>(node->id), 0};
+}
+
 void WriteGuestWritableNode(XmlNodeId* result, const Generation* generation, const DomNode* node, const char* function) {
-    if (node == nullptr) {
-        WriteGuestInvalid(result, function);
-        return;
-    }
-    WriteGuestNodeId(result, XmlNodeId{const_cast<Generation*>(generation), const_cast<DomNode*>(node), 0}, function);
+    WriteGuestNodeId(result, MakeWritableNode(generation, node), function);
 }
 
 enum class GuestStringState { Null, Empty, Value };
@@ -157,27 +158,9 @@ void SetNode(XmlNodeId* result, const Generation* generation, std::uint64_t offs
     result->flag = 0;
 }
 
-void SetWritableNode(XmlNodeId* result, const Generation* generation, const DomNode* node) {
-    if (node == nullptr) {
-        result->first = nullptr;
-        result->second = nullptr;
-        result->flag = 0;
-        return;
-    }
-    result->first = const_cast<Generation*>(generation);
-    result->second = const_cast<DomNode*>(node);
-    result->flag = 0;
-}
-
 XmlNodeId MakeNode(const Generation* generation, std::uint64_t offset) {
     XmlNodeId id{};
     SetNode(&id, generation, offset);
-    return id;
-}
-
-XmlNodeId MakeWritableNode(const Generation* generation, const DomNode* node) {
-    XmlNodeId id{};
-    SetWritableNode(&id, generation, node);
     return id;
 }
 
@@ -194,7 +177,7 @@ std::uint64_t OffsetOf(XmlNodeId node) {
 DomNode* ResolveWritable(const Generation& generation, XmlNodeId node) {
     if (!generation.writable || generation.tree == nullptr) return nullptr;
     if (node.first != &generation || node.flag != 0) return nullptr;
-    return generation.tree->Resolve(node.second);
+    return generation.tree->Resolve(OffsetOf(node));
 }
 
 int SetAttributeImpl(XmlHandle* document, XmlNodeId node, const XmlString* name, const XmlString* value, bool create, const char* function) {

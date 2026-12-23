@@ -2,6 +2,8 @@
 
 ## add Functional
 
+- [Writable node ids](../../../core/libs/prx/libSceXml/src/WritableTree.cpp) (libSceXml) - the console representation of a writable node position and its behaviour after deletion are unmeasured. The host uses an opaque, nonzero position unique within the document generation. Detaching preserves it and deletion invalidates it even if a later node occupies the same host address.
+
 - [Document::insertNode, Document::removeChild and Node::removeChild](../../../core/libs/prx/libSceXml/src/WritableTree.cpp) (libSceXml) - the result for an attribute supplied as the reference child or the child to remove is unmeasured. The host leaves both lists intact and reports `0x80850201`, as for other nodes outside the child list.
 
 - [AttributeList and Attr string inputs](../../../core/libs/prx/libSceXml/src/AttributeList.cpp) and [Document::getElementsByTagName](../../../core/libs/prx/libSceXml/src/Document.cpp) (libSceXml) - guest faults for unreadable non-null buffers follow the existing 13.42 fault descriptions, unverified on console. They cover either string in `addAttribute`, the name in `getAttribute` and `getElementsByTagName`, and the input to `setName` and `setValue`. An unreadable string descriptor throws a logic error. The module's handling of that input is unknown.
