@@ -106,6 +106,11 @@ public:
     bool SettledHeld();
     bool Settled();
     AgcDriver::UnsettledState Unsettled();
+    std::vector<NativeDepthSnapshot> CaptureNativeDepth();
+    void RestoreNativeDepth(std::span<const NativeDepthSnapshot> snapshots);
+    void PreflightNativeDepthForReplay(std::span<const NativeDepthSnapshot> snapshots);
+    RetiredOwners DiscardNativeDepthForReplay();
+    void RestoreNativeDepthForReplay(std::span<const NativeDepthSnapshot> snapshots);
     void RegisterVideoOutput(std::uint32_t handle, const std::shared_ptr<IVideoOutput>& output);
     void UnregisterVideoOutput(std::uint32_t handle, const std::shared_ptr<IVideoOutput>& output);
     bool VideoOutputRegistered(std::uint32_t handle);
@@ -181,6 +186,7 @@ private:
     void checkShaderHotReload();
     void stop();
     Driver();
+    void waitIdle(bool allowHeldCapture);
     void rethrowFailure() const;
     void raiseIndirectFault();
     void checkStopping() const;

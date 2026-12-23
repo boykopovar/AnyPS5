@@ -207,6 +207,12 @@ FrameCaptureWriter::FrameCaptureWriter(const std::filesystem::path& directory, i
     std::error_code error;
     std::filesystem::create_directories(directory, error);
     requireCapture(!error && std::filesystem::is_directory(directory), "cannot create the directory " + directory.string());
+    const auto depth = directory / DepthName;
+    const auto depthStatus = std::filesystem::symlink_status(depth);
+    if (std::filesystem::exists(depthStatus)) {
+        requireCapture(std::filesystem::is_regular_file(depthStatus) || std::filesystem::is_symlink(depthStatus), "cannot replace " + depth.string());
+        std::filesystem::remove(depth);
+    }
     for (const auto name : {CallsName, MemoryName, HeaderName}) std::filesystem::remove(directory / name, error);
     calls.open(directory / CallsName, std::ios::binary | std::ios::trunc);
     memory.open(directory / MemoryName, std::ios::binary | std::ios::trunc);
