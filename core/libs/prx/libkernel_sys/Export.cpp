@@ -498,9 +498,8 @@ int APS5_VABI sceKernelGetOpenPsIdForSystem(void* id) {
 }
 
 int APS5_VABI sceKernelGetCpumodeGame(int* mode) {
-    if (mode == nullptr) throw std::runtime_error("sceKernelGetCpumodeGame: a null output faults on the console");
     const int val = KernelGetCpumodeGame_nid_no_patch();
-    if (!GuestCopyOut_nid_no_patch(mode, &val, sizeof(val))) return SCE_KERNEL_ERROR_EFAULT;
+    if (!GuestCopyOut_nid_no_patch(mode, &val, sizeof(val))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -630,13 +629,14 @@ KernelModule APS5_VABI sceKernelLoadStartModuleForSysmodule(const char* moduleFi
 }
 
 int APS5_VABI sceKernelIsModuleLoaded(const char* name) {
-    if (!name) throw std::invalid_argument("sceKernelIsModuleLoaded: null name");
+    if (!name) GuestFault_nid_no_patch(__func__);
     KernelModule handles[0x300];
     std::size_t count = 0;
     if (const int result = sceKernelGetModuleListInternal(handles, std::size(handles), &count)) return result;
     std::string copy;
     const int copied = CopyGuestString_nid_no_patch(name, 256, copy);
     if (copied == 63) return SCE_KERNEL_ERROR_ESRCH;
+    if (copied == 14) GuestFault_nid_no_patch(__func__);
     if (copied != 0) return SCE_KERNEL_ERROR_EFAULT;
     for (std::size_t i = 0; i < count; ++i) {
         ModuleInfo info{};

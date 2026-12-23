@@ -28,7 +28,9 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -36,6 +38,21 @@
 namespace {
 
 using namespace NKWebKit::DisplayListAbi;
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+bool ReadBytes(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (source == nullptr) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(source);
+    if (bytes - 1 > std::numeric_limits<std::uintptr_t>::max() - address) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    return GuestReadable_nid_no_patch(source, bytes) && GuestCopyIn_nid_no_patch(destination, source, bytes);
+}
 
 void APS5_VABI ItemCompleteDestructor(void* self) {
     _ZN7WebCore11DisplayList4ItemD1Ev(static_cast<Item*>(self));
@@ -161,7 +178,10 @@ bool APS5_VABI IsNotDrawingItem(const void*) {
 }
 
 void APS5_VABI ApplyWithoutGraphicsContext(const void* self, void*) {
-    const std::uint8_t type = static_cast<const Item*>(self)->type;
+    if (!self) throw std::invalid_argument("WebCore::DisplayList::Item::apply: null item");
+    std::uint8_t type = 0;
+    if (!ReadBytes(&type, reinterpret_cast<const std::uint8_t*>(self) + offsetof(Item, type), sizeof(type)))
+        throw std::invalid_argument("WebCore::DisplayList::Item::apply: unreadable item");
     NotImplemented_nid_no_patch(type < std::size(ApplyNames) ? ApplyNames[type] : "WebCore::DisplayList::Item::apply");
 }
 
