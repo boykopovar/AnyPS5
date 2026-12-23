@@ -389,8 +389,10 @@ int main(int argc, char** argv) {
         }
 #ifdef _WIN32
         _putenv_s("APS5_WRITTEN_SHADOW_MIN_KIB", "0");
+        _putenv_s("APS5_NO_DISPATCH_RELOCATION", "1");
 #else
         setenv("APS5_WRITTEN_SHADOW_MIN_KIB", "0", 1);
+        setenv("APS5_NO_DISPATCH_RELOCATION", "1", 1);
 #endif
         {
             const auto device = OpenVulkanTestDevice();
