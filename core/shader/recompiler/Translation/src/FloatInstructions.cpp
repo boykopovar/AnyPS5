@@ -821,7 +821,8 @@ bool TranslationContext::floatUnaryClampInfinity(const RdnaInstruction& inst, Ir
 
 IrValue* TranslationContext::directedF32(IrValue& delta, IrValue& coordinate, IrValue& base, bool productZeroSign) {
     const std::uint32_t rounding = floatMode.has_value() ? floatMode->floatMode & 3u : 0u;
-    const std::uint32_t mode = (ieeeMode ? InterpolationQuiet : 0u) | (rounding << InterpolationRound32Shift);
+    const std::uint32_t flushResult = (f32DenormalFlush & 2u) != 0u ? InterpolationFlushResult32 : 0u;
+    const std::uint32_t mode = (ieeeMode ? InterpolationQuiet : 0u) | (rounding << InterpolationRound32Shift) | flushResult;
     IrValue* result = &ir.Emit(IrOpcode::FPInterpolateF32, IrType::F32, {&delta, &coordinate, &base, &ir.Constant(mode)});
     if (productZeroSign) {
         const IrU32 magnitude(ir.BitwiseAnd(ir.BitCastU32(*result), ir.Constant(0x7fffffffu)));
