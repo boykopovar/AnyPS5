@@ -164,19 +164,19 @@ void CommonOptParams() {
     alignas(8) std::uint8_t poolArea[4096];
     alignas(8) std::uint8_t dataArea[4096];
     Object pool{};
-    Object dataPool{};
-    Object queue{};
+    alignas(8) std::uint8_t dataPool[512]{};
+    alignas(8) std::uint8_t queue[512]{};
     Object semaphore{};
     CHECK(_sceUltWaitingQueueResourcePoolOptParamInitialize(&options, 0x12400000) == Ok);
     CHECK(_sceUltWaitingQueueResourcePoolCreate(&pool, "pool", 4, 4, poolArea, &options) == Ok);
     CHECK(_sceUltSemaphoreOptParamInitialize(&options, 0x12400000) == Ok);
     CHECK(_sceUltSemaphoreCreate(&semaphore, "semaphore", 1, &pool, &options) == Ok);
     CHECK(_sceUltQueueDataResourcePoolOptParamInitialize(&options, 0x12400000) == Ok);
-    CHECK(_sceUltQueueDataResourcePoolCreate(&dataPool, "data", 4, 8, 2, &pool, dataArea, &options) == Ok);
+    CHECK(_sceUltQueueDataResourcePoolCreate(dataPool, "data", 4, 8, 2, &pool, dataArea, &options) == Ok);
     CHECK(_sceUltQueueOptParamInitialize(&options, 0x12400000) == Ok);
-    CHECK(_sceUltQueueCreate(&queue, "queue", 8, &pool, &dataPool, &options) == Ok);
-    CHECK(sceUltQueueDestroy(&queue) == Ok);
-    CHECK(sceUltQueueDataResourcePoolDestroy(&dataPool) == Ok);
+    CHECK(_sceUltQueueCreate(queue, "queue", 8, &pool, dataPool, &options) == Ok);
+    CHECK(sceUltQueueDestroy(queue) == Ok);
+    CHECK(sceUltQueueDataResourcePoolDestroy(dataPool) == Ok);
     CHECK(sceUltSemaphoreDestroy(&semaphore) == Ok);
     CHECK(sceUltWaitingQueueResourcePoolDestroy(&pool) == Ok);
 }
