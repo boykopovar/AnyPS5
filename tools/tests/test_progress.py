@@ -1040,6 +1040,24 @@ class ProgressTests(unittest.TestCase):
             self.assertIn(str(blocked), stderr.getvalue())
             self.assertNotIn("Traceback", stderr.getvalue())
 
+    def test_file_output_is_rejected_before_collection(self):
+        libraries, shaders = self.library_snapshot()
+        with tempfile.TemporaryDirectory() as directory:
+            blocked = Path(directory) / "blocked output"
+            blocked.write_text("a file, not a directory", encoding="utf-8")
+            stderr = io.StringIO()
+            with patch.object(progress, "collect_libraries", side_effect=AssertionError("libraries collected")) as load_libraries, \
+                    patch.object(progress, "collect_shaders", side_effect=AssertionError("shaders collected")) as load_shaders, \
+                    patch("sys.stderr", stderr), self.assertRaises(SystemExit) as raised:
+                progress.main([str(blocked)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(str(blocked), stderr.getvalue())
+            self.assertIn("report output must be a directory", stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+            self.assertFalse(load_libraries.called)
+            self.assertFalse(load_shaders.called)
+            self.assertEqual(blocked.read_text(encoding="utf-8"), "a file, not a directory")
+
     def test_non_file_site_destination_preserves_existing_reports(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "source"

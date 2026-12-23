@@ -1896,6 +1896,8 @@ def main(argv=None):
                 validate_open_pr_progress(open_pr_progress)
             except (OSError, ValueError, RecursionError) as error:
                 parser.error(f"{args.open_pr_estimate}: {error}")
+        if args.output and (args.output.is_symlink() or args.output.exists()) and not args.output.is_dir():
+            parser.error(f"{args.output}: report output must be a directory")
         try:
             libraries, shaders = collect_libraries(), collect_shaders()
         except FileNotFoundError as error:
