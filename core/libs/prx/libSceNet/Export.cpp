@@ -2851,7 +2851,8 @@ int APS5_VABI sceNetSetsockopt(int s, int level, int optname, const void* optval
     const bool huge = static_cast<std::int32_t>(optlen) < 0;
     const bool unknown = (level == NET_SOL_SOCKET && absent_socket_option_error(optname, true) == NET_ENOPROTOOPT) ||
         (level == NET_IPPROTO_TCP && optname != NET_TCP_NODELAY && optname != NET_TCP_MAXSEG &&
-            optname != NET_TCP_KEEPIDLE && optname != NET_TCP_KEEPINTVL && optname != NET_TCP_KEEPCNT) ||
+            optname != NET_TCP_KEEPIDLE && optname != NET_TCP_KEEPINTVL && optname != NET_TCP_KEEPCNT &&
+            optname != NET_TCP_NOPUSH && optname != NET_TCP_NOOPT && optname != NET_TCP_OPTION_80) ||
         (level == NET_IPPROTO_IPV6 && optname != 27) || level == NET_IPPROTO_UDP;
     if (huge && !unknown) return fail(NET_EINVAL);
     if (!huge && optval == nullptr && optlen != 0) return fail(NET_EFAULT);
@@ -3027,7 +3028,8 @@ int APS5_VABI sceNetGetsockopt(int s, int level, int optname, void* optval, uint
     if (optlen == nullptr || !GuestCopyIn_nid_no_patch(&supplied, optlen, sizeof(supplied))) return fail(NET_EFAULT);
     const bool unknown = (level == NET_SOL_SOCKET && absent_socket_option_error(optname, false) == NET_ENOPROTOOPT) ||
         (level == NET_IPPROTO_TCP && optname != NET_TCP_NODELAY && optname != NET_TCP_MAXSEG &&
-            optname != NET_TCP_KEEPIDLE && optname != NET_TCP_KEEPINTVL && optname != NET_TCP_KEEPCNT) ||
+            optname != NET_TCP_KEEPIDLE && optname != NET_TCP_KEEPINTVL && optname != NET_TCP_KEEPCNT &&
+            optname != NET_TCP_NOPUSH && optname != NET_TCP_NOOPT && optname != NET_TCP_OPTION_80) ||
         (level == NET_IPPROTO_IPV6 && optname != 27) || level == NET_IPPROTO_UDP;
     if (static_cast<std::int32_t>(supplied) < 0 && !unknown) return fail(NET_EINVAL);
     const std::uint32_t capacity = optval == nullptr ? 0 : supplied;
