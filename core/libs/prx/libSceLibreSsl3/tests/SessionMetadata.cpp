@@ -12,6 +12,7 @@
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
+#include <string_view>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -164,8 +165,8 @@ void RejectsRuntime(TCall call, const char* message) {
     bool rejected = false;
     try {
         call();
-    } catch (const std::runtime_error&) {
-        rejected = errno == 71;
+    } catch (const std::runtime_error& error) {
+        rejected = errno == 71 && std::string_view(error.what()).find("faults on") != std::string_view::npos;
     }
     Check(rejected, message);
 }

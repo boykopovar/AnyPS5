@@ -245,7 +245,7 @@ ConservativeZExport readConservativeZExport(Reader& reader) {
 
 ColorExportPacking readColorExportPacking(Reader& reader) {
     const auto value = reader.ReadU8();
-    if (value > static_cast<std::uint8_t>(ColorExportPacking::UintMask10_10_10_2)) {
+    if (value > static_cast<std::uint8_t>(ColorExportPacking::Sint)) {
         throw std::runtime_error("RequestSerializer: invalid ColorExportPacking value");
     }
     return static_cast<ColorExportPacking>(value);
@@ -636,6 +636,7 @@ void writeMeshConfiguration(Writer& writer, const MeshConfiguration& configurati
     writer.WriteU32(configuration.provokingVertex);
     writer.WriteU32(configuration.esgsItemSize);
     writer.WriteU32(configuration.outputPrimitiveSize);
+    writer.WriteU32(configuration.verticesPerPrimitive);
 }
 
 MeshConfiguration readMeshConfiguration(Reader& reader, std::uint32_t version) {
@@ -650,6 +651,7 @@ MeshConfiguration readMeshConfiguration(Reader& reader, std::uint32_t version) {
     configuration.provokingVertex = reader.ReadU32();
     configuration.esgsItemSize = version >= 4u ? reader.ReadU32() : 4u;
     if (version >= 31u) configuration.outputPrimitiveSize = reader.ReadU32();
+    if (version >= 67u) configuration.verticesPerPrimitive = reader.ReadU32();
     return configuration;
 }
 
@@ -926,7 +928,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     std::string buffer;
     Writer writer(buffer);
     writer.WriteU32(0x41505335u);
-    writer.WriteU32(65u);
+    writer.WriteU32(request.gcnGuestShaders.has_value() ? 69u : 68u);
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -982,6 +984,19 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.spannedAnySubgroup);
     writer.WriteU32Span(request.context.splitState);
     writer.WriteBool(request.target.windowSelects);
+    writer.WriteBool(request.context.convertedSamples);
+    writer.WriteBool(request.context.layerRowSamples);
+    writer.WriteBool(request.target.robustBufferAccess2);
+    writer.WriteBool(request.target.exactRobustLoads);
+    writer.WriteBool(request.target.waveLdsMemoryBarriers);
+    writer.WriteBool(request.target.deviceScopeLdsMemoryBarriers);
+    writer.WriteBool(request.target.ldsLockFences);
+    writer.WriteBool(request.target.deviceAtomicWorkgroupMemoryBarriers);
+    writer.WriteBool(request.target.meshWindowBuffer);
+    writer.WriteBool(request.target.float16HostNans);
+    writer.WriteBool(request.target.meshInlineFunctions);
+    writer.WriteBool(request.target.splitWaveGroups);
+    if (request.gcnGuestShaders.has_value()) writer.WriteU8(*request.gcnGuestShaders ? 2u : 1u);
     if (request.graphics.has_value() && request.graphics->emulateBarycentrics) writer.WriteBool(true);
     return base64Encode(buffer);
 }
@@ -991,7 +1006,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || version > 65u || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || version > 69u || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
@@ -1072,6 +1087,25 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.context.splitState = result.splitState;
     }
     if (version >= 65u) result.request.target.windowSelects = reader.ReadBool();
+    if (version >= 66u) {
+        result.request.context.convertedSamples = reader.ReadBool();
+        result.request.context.layerRowSamples = reader.ReadBool();
+        result.request.target.robustBufferAccess2 = reader.ReadBool();
+        result.request.target.exactRobustLoads = reader.ReadBool();
+        result.request.target.waveLdsMemoryBarriers = reader.ReadBool();
+        result.request.target.deviceScopeLdsMemoryBarriers = reader.ReadBool();
+        result.request.target.ldsLockFences = reader.ReadBool();
+        result.request.target.deviceAtomicWorkgroupMemoryBarriers = reader.ReadBool();
+        result.request.target.meshWindowBuffer = reader.ReadBool();
+        result.request.target.float16HostNans = reader.ReadBool();
+        result.request.target.meshInlineFunctions = reader.ReadBool();
+    }
+    if (version >= 68u) result.request.target.splitWaveGroups = reader.ReadBool();
+    if (version >= 69u) {
+        const auto gcnGuestShaders = reader.ReadU8();
+        if (gcnGuestShaders > 2u) throw std::runtime_error("RequestSerializer: invalid gcnGuestShaders value");
+        if (gcnGuestShaders != 0u) result.request.gcnGuestShaders = gcnGuestShaders == 2u;
+    }
     if (version >= 63u && reader.Remaining() != 0u) {
         if (!reader.ReadBool()) throw std::runtime_error("RequestSerializer: a written emulated barycentrics flag is clear");
         if (!result.request.graphics.has_value()) throw std::runtime_error("RequestSerializer: emulated barycentrics without a graphics context");
