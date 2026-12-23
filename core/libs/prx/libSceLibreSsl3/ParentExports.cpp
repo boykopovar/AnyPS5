@@ -270,7 +270,6 @@ APS5_EXPORT("J-JL-TLqlrI", libreSsl3Forward_EC_POINT_free_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("EVP_aes_256_cbc_nid_no_patch") "jmp *__imp_EVP_aes_256_cbc_nid_postfix(%rip)\n");
 APS5_EXPORT("J44dsZUcK4I", EVP_aes_256_cbc_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("EVP_MD_CTX_cleanup_nid_no_patch") "jmp *__imp_EVP_MD_CTX_cleanup_nid_postfix(%rip)\n");
 APS5_EXPORT("J8oy-Lxf1jg", EVP_MD_CTX_cleanup_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("CRYPTO_set_locking_callback_nid_no_patch") "jmp *__imp_CRYPTO_set_locking_callback_nid_postfix(%rip)\n");

@@ -2461,6 +2461,8 @@ void DigestVerifyErrors() {
         AsDigestMethod(EVP_sha256_nid_postfix()), nullptr, rsaKey) == 0);
     Require(hmacMd->keyContext != nullptr);
     ExpectErrors({EvpCode(150)});
+    Require(EVP_MD_CTX_cleanup_nid_no_patch(hmacMd) == 1);
+    Require(hmacMd->digest == nullptr && hmacMd->data == nullptr && hmacMd->keyContext == nullptr);
     EVP_MD_CTX_free_nid_postfix(hmacMd);
     EVP_PKEY_free_nid_disambig1_nid_postfix(hmacKey);
 
