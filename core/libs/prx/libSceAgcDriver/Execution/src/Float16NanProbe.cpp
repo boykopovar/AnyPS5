@@ -110,6 +110,7 @@ ShaderRecompiler::RecompileResult Compile(ShaderRecompiler::SpirvTarget target, 
         {0, 0, 0, 128}
     };
     request.useCache = false;
+    request.gcnGuestShaders = false;
     request.context.floatMode = floatMode;
     return ShaderRecompiler::Recompile(request);
 }
