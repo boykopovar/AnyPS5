@@ -4825,7 +4825,7 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
         if (textures[i]->Released()) return fail(FastFail::Replaced);
         const auto address = surface.resource.baseAddress;
         const auto bytes = static_cast<std::size_t>(surface.bytes);
-        if (depthMoved && DepthSurfaceAt(address)) return fail(FastFail::Depth);
+        if (depthMoved && DepthSurfaceMayServeSampled(context, surface.resource, surface.source != nullptr)) return fail(FastFail::Depth);
         if (!FlushDepthPlanes(address, bytes).empty()) return fail(FastFail::Changed);
         surface.collected = GuestMemory::CollectWrites(address, bytes);
         if (surface.collected == 0 && surface.generation == 0 && surface.committedGeneration != 0 && surface.source == nullptr && !RuntimeSwitches::Set(RuntimeSwitch::NoExtendedFastProofs)) {
@@ -4935,7 +4935,7 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
             }
             const auto lookupAccepts = [&](const PendingOverlap& entry) {
                 const auto& surface = validatedTextures[entry.element];
-                if (surface.resource.dccAddress != 0) return false;
+                if (scannedKeys[entry.element] != DccKeys::Uncompressed) return false;
                 const auto viewed = pendingLookupSource(context, surface.resource, surface.bytes, entry.depthCompare).source;
                 return viewed.get() == pending[k].except || (viewed == nullptr && entry.sourceEligible && entry.sourceRefreshed);
             };
@@ -6731,7 +6731,11 @@ std::uint64_t ShaderResources::guestBufferBytes(const ShaderRecompiler::Descript
     const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1] & ~0x40000000u, words[2], words[3]}};
     const auto address = descriptor.Base48();
     auto byteSize = descriptor.Type() == 3u ? static_cast<std::uint64_t>(descriptor.NumRecords()) : GuestBufferBytes(binding, element);
-    if (byteSize > context.limits.maxStorageBufferRange) {
+    std::uint64_t runEnd = 0;
+    if (ShaderRecompiler::GcnGuestShaders() && byteSize >= context.limits.maxStorageBufferRange) {
+        runEnd = RegisteredReadableRunEnd(address, context.limits.maxStorageBufferRange);
+        byteSize = runEnd <= address ? 0 : std::min({byteSize, runEnd - address, static_cast<std::uint64_t>(context.limits.maxStorageBufferRange)});
+    } else if (byteSize > context.limits.maxStorageBufferRange) {
         const auto mappedEnd = RegisteredReadableEnd(address);
         if (mappedEnd <= address) byteSize = 0;
         else if (mappedEnd - address < context.limits.maxStorageBufferRange) byteSize = mappedEnd - address;
@@ -6742,7 +6746,7 @@ std::uint64_t ShaderResources::guestBufferBytes(const ShaderRecompiler::Descript
         const auto end = address + byteSize;
         const auto overhang = end % GuestPageBytes;
         if (overhang != 0 && overhang < stride) {
-            const auto allocationEnd = RegisteredReadableEnd(address);
+            const auto allocationEnd = runEnd != 0 ? runEnd : RegisteredReadableEnd(address);
             if (allocationEnd > address && allocationEnd < end && end - allocationEnd < stride) byteSize = allocationEnd - address;
         }
     }
