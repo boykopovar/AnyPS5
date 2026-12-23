@@ -441,8 +441,8 @@ private:
             if (equals(right, 1u)) return kept(3u);
             return std::nullopt;
         case spv::OpBitwiseAnd:
-            if (equals(left, 0u)) return kept(3u);
-            if (equals(right, 0u)) return kept(4u);
+            if (equals(left, 0u) || equals(right, UINT32_MAX)) return kept(3u);
+            if (equals(right, 0u) || equals(left, UINT32_MAX)) return kept(4u);
             return std::nullopt;
         case spv::OpIAdd:
         case spv::OpBitwiseOr:

@@ -703,6 +703,17 @@ void testUnusedExtendedInstructionsAreRemoved() {
     check(counts[spv::OpConvertUToF] == 1u, "specialization removed the operand of a GLSL instruction that writes through a pointer");
 }
 
+void testFullMasksAreFolded() {
+    for (const bool maskFirst : {false, true}) {
+        for (const auto mask : {0xffffffffu, 0x7fffffffu}) {
+            SpecializerFixture fixture;
+            const auto loaded = fixture.Value(spv::OpLoad, fixture.wordType, fixture.input);
+            const auto maskValue = fixture.Word(mask);
+            fixture.Store(fixture.Value(spv::OpBitwiseAnd, fixture.wordType, maskFirst ? maskValue : loaded, maskFirst ? loaded : maskValue));
+            check(fixture.Specialize()[spv::OpBitwiseAnd] == (mask == 0xffffffffu ? 0u : 1u), "a mask of all bits was kept, or a narrower mask was removed");
+        }
+    }
+}
 
 
 std::vector<std::uint32_t> foldedBitcasts(bool separateBlocks, bool differentInput, bool differentType, std::uint32_t nanOpcode, std::uint32_t decorationMask = 0u) {
@@ -1520,6 +1531,7 @@ int main() {
     testUntypedResultsAtTheBoundAreRejected();
     testFoldedBitcastsAndNanTests();
     testUnusedExtendedInstructionsAreRemoved();
+    testFullMasksAreFolded();
     testFoldedBitNanTests();
     testFoldingLeavesNoDeadBlocksOrConstants();
     testEarlyReturnNestedSelectionKeepsOuterMerge();
