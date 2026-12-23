@@ -2451,10 +2451,17 @@ void DigestVerifyErrors() {
     auto* hmacKey = EVP_PKEY_new_mac_key_nid_postfix(LibreSsl3PkeyHmac, nullptr,
         reinterpret_cast<const unsigned char*>("secret"), 6);
     Require(hmacKey != nullptr);
-    Require(EVP_DigestVerifyInit_nid_disambig1_nid_postfix(md, nullptr,
+    auto* hmacMd = EVP_MD_CTX_new_nid_postfix();
+    Require(hmacMd != nullptr);
+    Require(EVP_DigestVerifyInit_nid_disambig1_nid_postfix(hmacMd, nullptr,
         AsDigestMethod(EVP_sha256_nid_postfix()), nullptr, hmacKey) == 0);
-    Require(md->keyContext == nullptr);
+    Require(hmacMd->keyContext != nullptr);
     ExpectErrors({EvpCode(150)});
+    Require(EVP_DigestVerifyInit_nid_disambig1_nid_postfix(hmacMd, nullptr,
+        AsDigestMethod(EVP_sha256_nid_postfix()), nullptr, rsaKey) == 0);
+    Require(hmacMd->keyContext != nullptr);
+    ExpectErrors({EvpCode(150)});
+    EVP_MD_CTX_free_nid_postfix(hmacMd);
     EVP_PKEY_free_nid_disambig1_nid_postfix(hmacKey);
 
     LibreSsl3PkeyMethod foreignMethod {};

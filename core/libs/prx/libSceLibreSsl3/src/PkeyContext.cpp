@@ -1836,7 +1836,15 @@ int DoSigVerInitialize(LibreSsl3::DigestContext* ctx, LibreSsl3PkeyContext** pct
     if (verify) {
         if (method->digestVerification)
             NotImplemented_nid_no_patch("EVP_DigestVerifyInit with a digestverify method");
-        if (EVP_PKEY_verify_init_nid_postfix(keyContext) <= 0) return 0;
+        if (EVP_PKEY_verify_init_nid_postfix(keyContext) <= 0) {
+            if (createdGuard.created) {
+                void* const rawKeyContext = keyContext;
+                ctxWrite.WriteAtOrReject(offsetof(LibreSsl3::DigestContext, keyContext), &rawKeyContext,
+                    sizeof(rawKeyContext), std::string(function) + " with an unwritable digest context");
+                createdGuard.created = nullptr;
+            }
+            return 0;
+        }
     } else if (method->signatureContextInitialize) {
         if (method->signatureContextInitialize(keyContext, ctx) <= 0) return 0;
         SetOperation(keyContext, LibreSsl3PkeyOperationSignContext, function);
