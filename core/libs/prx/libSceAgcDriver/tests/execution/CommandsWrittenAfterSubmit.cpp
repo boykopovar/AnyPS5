@@ -474,6 +474,39 @@ void RunRenderingWait(StoreProgram& program, const GuestBlock& memory, const std
     std::printf("%s: correct\n", name.c_str());
 }
 
+void RunRewrittenFlip(StoreProgram& program, const GuestBlock& memory, const std::shared_ptr<TicketOutput>& output, bool truncated) {
+    const std::string name = truncated ? "a truncated rendering wait a dispatch wrote behind a flip" : "a rendering wait for an unregistered buffer a dispatch wrote behind a flip";
+    constexpr std::uint32_t buffer = 3;
+    constexpr std::uint32_t unregistered = 99;
+    std::atomic_ref<std::uint32_t>(*memory.Dwords(LabelOffset)).store(0);
+    std::uint64_t flipped = 0;
+    {
+        std::lock_guard lock(output->tickets->mutex);
+        output->tickets->waited.clear();
+        flipped = output->tickets->completed.at(buffer);
+    }
+    Words gate;
+    Append(gate, 0x59, {0u});
+    memory.Put(GateOffset, gate);
+    Words root{AgcDriver::FlipPacketHeader, OutputHandle, buffer, 1u, 0u, 0u};
+    const auto after = WriteWord(memory.At(LabelOffset), After);
+    root.insert(root.end(), after.begin(), after.end());
+    const auto storeAt = root.size();
+    root.resize(root.size() + 4, 0x80000000u);
+    memory.Put(RootOffset, root);
+    if (truncated) BuildStore(program, {0x80000000u, 0x80000000u, 0x80000000u, AgcDriver::RenderingWaitPacketHeader});
+    else BuildStore(program, {AgcDriver::RenderingWaitPacketHeader, OutputHandle, unregistered, 0u});
+    SubmitGraphics(memory.Dwords(GateOffset), gate.size());
+    SubmitGraphics(memory.Dwords(RootOffset), root.size());
+    SubmitStoreThenRelease(program, memory.At(RootOffset) + storeAt * sizeof(std::uint32_t), memory.At(GateOffset) + sizeof(std::uint32_t));
+    const auto seen = AwaitLabel(memory.Dwords(LabelOffset));
+    AgcDriverWaitIdle_nid_postfix();
+    std::lock_guard lock(output->tickets->mutex);
+    if (seen != After || output->tickets->completed.at(buffer) != flipped + 1) throw std::runtime_error(name + ": the copied commands did not run");
+    if (!output->tickets->waited.empty()) throw std::runtime_error(name + ": the wait ran");
+    std::printf("%s: correct\n", name.c_str());
+}
+
 std::string FailureOf(void (*call)()) {
     try {
         call();
@@ -513,10 +546,31 @@ int RunUnorderedWait(std::string& failure) {
     return 0;
 }
 
+int RunTruncatedWait(std::string& failure) {
+    if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+    const GuestBlock memory;
+    static StoreProgram program;
+    const std::string name = "a truncated rendering wait a dispatch wrote";
+    AgcDriverRegisterVideoOutput_nid_postfix(OutputHandle, std::make_shared<TicketOutput>());
+    Words gate;
+    Append(gate, 0x59, {0u});
+    memory.Put(GateOffset, gate);
+    const Words root(4, 0x80000000u);
+    memory.Put(RootOffset, root);
+    BuildStore(program, {0x80000000u, 0x80000000u, 0x80000000u, AgcDriver::RenderingWaitPacketHeader});
+    SubmitGraphics(memory.Dwords(GateOffset), gate.size());
+    SubmitGraphics(memory.Dwords(RootOffset), root.size());
+    SubmitStoreThenRelease(program, memory.At(RootOffset), memory.At(GateOffset) + sizeof(std::uint32_t));
+    failure = FailureOf([] { AgcDriverWaitIdle_nid_postfix(); });
+    if (failure.find("truncated PM4 packet") == std::string::npos) throw std::runtime_error(name + ": the driver reported '" + failure + "'");
+    std::printf("%s: correct\n", name.c_str());
+    return 0;
+}
+
 int RunAll(std::string& failure) {
     if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
     const GuestBlock memory;
-    static std::array<StoreProgram, 16> programs;
+    static std::array<StoreProgram, 18> programs;
     const auto label = memory.At(LabelOffset);
     const auto before = WriteWord(label, Before);
     const auto after = WriteWord(label, After);
@@ -554,7 +608,7 @@ int RunAll(std::string& failure) {
         {"a first rendering wait a dispatch wrote for a buffer a later submission flips", 2, false, true, true, {}},
         {"the next rendering wait a dispatch wrote for that buffer", 2, false, true, true, {1}},
     }};
-    const std::array<std::function<void()>, 15> waits{
+    const std::array<std::function<void()>, 17> waits{
         [&] { RunComputeWait(programs[cases.size()], memory); },
         [&] { RunLaterWait(&programs[cases.size() + 1], memory, false); },
         [&] { RunLaterWait(&programs[cases.size() + 2], memory, true); },
@@ -569,6 +623,8 @@ int RunAll(std::string& failure) {
         [&] { RunRenderingWait(programs[cases.size() + 8], memory, output, renderingWaits[3]); },
         [&] { RunRenderingWait(programs[cases.size() + 9], memory, output, renderingWaits[4]); },
         [&] { RunRenderingWait(programs[cases.size() + 10], memory, output, renderingWaits[5]); },
+        [&] { RunRewrittenFlip(programs[cases.size() + 11], memory, output, true); },
+        [&] { RunRewrittenFlip(programs[cases.size() + 12], memory, output, false); },
         [&] { RunUnmappedRoot(memory, failure); },
     };
     for (const auto& run : waits) {
@@ -588,7 +644,8 @@ int RunAll(std::string& failure) {
 int main(int argc, char** argv) {
     try {
         std::string failure;
-        const auto result = argc > 1 && std::string(argv[1]) == "unordered-wait" ? RunUnorderedWait(failure) : RunAll(failure);
+        const std::string mode = argc > 1 ? argv[1] : "";
+        const auto result = mode == "unordered-wait" ? RunUnorderedWait(failure) : mode == "truncated-wait" ? RunTruncatedWait(failure) : RunAll(failure);
         const auto shutdown = FailureOf([] { AgcDriverShutdown_nid_postfix(); });
         if (shutdown != failure) throw std::runtime_error("the shutdown reported '" + shutdown + "', not '" + failure + "'");
         return result;

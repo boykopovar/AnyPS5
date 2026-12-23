@@ -994,6 +994,12 @@ bool Driver::rootRewritten(Submission& submission) {
     }
     const auto compared = static_cast<std::ptrdiff_t>(current.commands.size() - (current.rewindTail != nullptr ? 1u : 0u));
     if (current.rewindTail == submission.rewindTail && current.commands.size() == submission.commands.size() && std::equal(current.commands.begin(), current.commands.begin() + compared, submission.commands.begin())) return false;
+    if (!submission.flips.empty()) return true;
+    try {
+        validate(current, submission.root, false);
+    } catch (const std::exception&) {
+        return true;
+    }
     return prepareRootWaits(submission, current);
 }
 
