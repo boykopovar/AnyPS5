@@ -189,15 +189,19 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t by
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
 }
 
-std::array<std::uint32_t, 4> SamplerDescriptor(bool bordered) {
-    return {bordered ? 6u << 3u | 6u << 6u : 0u, 0xfffu << 12u, 1u << 26u, bordered ? 2u << 30u : 0u};
+enum class Border { None, White, Table, TableAlongX };
+
+std::array<std::uint32_t, 4> SamplerDescriptor(Border border) {
+    const auto clamp = border == Border::None ? 0u : 6u << 3u | 6u << 6u | (border == Border::TableAlongX ? 6u : 0u);
+    const auto type = border == Border::None ? 0u : border == Border::White ? 2u : 3u;
+    return {clamp, 0xfffu << 12u, 1u << 26u, type << 30u};
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, bool bordered) {
+void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, Border border) {
     std::vector<std::uint32_t> userData(16, 0u);
     const auto buffer = BufferDescriptor(Buffer.data(), static_cast<std::uint32_t>(Buffer.size() * 4u));
     const auto texture = LineDescriptor();
-    const auto sampler = SamplerDescriptor(bordered);
+    const auto sampler = SamplerDescriptor(border);
     std::copy(buffer.begin(), buffer.end(), userData.begin());
     std::copy(texture.begin(), texture.end(), userData.begin() + 4);
     std::copy(sampler.begin(), sampler.end(), userData.begin() + 12);
@@ -227,6 +231,16 @@ void Check(const Access& access, std::uint32_t level, std::uint32_t result = Res
     }
 }
 
+void RequireTableRead(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::string& name) {
+    try {
+        Run(device, code, Border::TableAlongX);
+    } catch (const std::exception& error) {
+        Require(std::string(error.what()).find("table base register was never written") != std::string::npos, name + " with a table border along x: unexpected error: " + error.what());
+        return;
+    }
+    Require(false, name + " with a table border along x ran without a table base");
+}
+
 }
 
 int main() {
@@ -237,18 +251,22 @@ int main() {
         for (std::size_t index = 0; index < Accesses.size(); ++index) {
             const auto& access = Accesses[index];
             for (std::uint32_t level = 0; level < (access.leveled ? Levels : 1u); ++level) {
-                for (const bool bordered : {false, true}) {
+                for (const auto border : {Border::None, Border::White, Border::Table}) {
                     FillInput(access, level);
-                    Run(*device, Codes[index].words, bordered);
+                    Run(*device, Codes[index].words, border);
                     Check(access, level);
                 }
             }
         }
         const auto& gather = Accesses.back();
         FillInput(gather, 0u);
-        Run(*device, PairCode, false);
+        Run(*device, PairCode, Border::None);
         Check(gather, 0u);
         Check(gather, 0u, Result + 4u);
+        for (const auto& access : Accesses) {
+            FillInput(access, 0u);
+            RequireTableRead(*device, Codes[static_cast<std::size_t>(&access - Accesses.data())].words, access.name);
+        }
         std::puts("image volume clamp and gather on line tests passed");
         return 0;
     } catch (const std::exception& error) {
