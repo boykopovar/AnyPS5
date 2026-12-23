@@ -2733,8 +2733,8 @@ RdnaInstruction DecodeRdnaVop3(std::uint32_t programCounter, std::span<const std
         applyNativeVop3I16TernarySelectors(instruction, opSel);
     } else if (isNativeVop3AlignOpcode(instruction.op)) {
         applyNativeVop3AlignSelectors(instruction, opSel);
-    } else if (isNativeVop3ShiftAddOpcode(instruction.op)) {
         applyNativeVop3SourceModifiers(instruction, abs, neg);
+    } else if (isNativeVop3ShiftAddOpcode(instruction.op)) {
         applyNativeVop3SourceModifiers(instruction, abs, neg);
     } else if (isNativeVop3B16BinaryOpcode(instruction.op)) {
         applyNativeVop3B16BinaryModifiers(instruction, opSel);
