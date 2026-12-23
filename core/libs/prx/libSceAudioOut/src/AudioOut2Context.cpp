@@ -440,7 +440,11 @@ int APS5_VABI sceAudioOut2ContextCreate(const AudioOut2ContextParam* params, voi
     {
         std::lock_guard lock(context->lock);
         context->device = device;
-        context->deviceBacked = device != 0;
+        context->deviceBacked = true;
+        if (device == 0) {
+            context->nextDeviceRetry = Clock::now() + DEFAULT_OUTPUT_CHECK;
+            context->publishedQueueLevel.store(UNPUBLISHED_QUEUE_LEVEL, std::memory_order_release);
+        }
     }
     {
         std::lock_guard lock(g_contextsLock);
