@@ -179,6 +179,30 @@ void CheckRequestedOutput(const char* requested, const char* first, const char* 
     Require(openedName == afterDefaultChange && opened == openedBefore + (openedName == first ? 1 : 2), "the context did not keep to the output ANYPS5_AUDIO_DEVICE selects");
     Require(sceAudioOut2ContextDestroy(context) == 0, "the context for a requested output was not destroyed");
 }
+
+void CheckRequestedOutputRetriesItsFirstOpen() {
+    SetRequestedOutput(outputs[1]);
+    defaultName = outputs[0];
+    unplugged = false;
+    failNextOpens = 1;
+    failDelay = std::chrono::milliseconds(0);
+    const int openedBefore = opened;
+    const int failedBefore = failedOpens;
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
+    params.queue_depth = 64;
+    AudioOut2ContextHandle context = 0;
+    Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &context) == 0, "the context for a busy requested output was not created");
+    Require(failedOpens == failedBefore + 1 && opened == openedBefore, "the context did not try the requested output first");
+    for (std::uint32_t push = 0; push < params.queue_depth; ++push) Require(sceAudioOut2ContextPush(context, 0) == 0, "a push without the requested output failed");
+    std::uint32_t level = 0;
+    std::uint32_t available = 0;
+    Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level > 0, "a context waiting for the requested output reported an empty queue");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    Require(sceAudioOut2ContextPush(context, 0) == 0, "a push a second after the failed first open failed");
+    Require(opened == openedBefore + 1 && openedName == outputs[1], "the context did not retry the requested output after its first open failed");
+    Require(sceAudioOut2ContextDestroy(context) == 0, "the context for a busy requested output was not destroyed");
+}
 }
 
 int InitializeSdlAudio_nid_no_patch() { return 0; }
@@ -272,6 +296,7 @@ int main() {
         CheckAdvancesWithoutOutputStayBounded();
         CheckRequestedOutput("USB headset", "USB headset", "USB headset");
         CheckRequestedOutput("Not connected", "Main speakers", "TV");
+        CheckRequestedOutputRetriesItsFirstOpen();
         std::puts("AudioOut2 default output tests passed");
         return 0;
     } catch (const std::exception& error) {
