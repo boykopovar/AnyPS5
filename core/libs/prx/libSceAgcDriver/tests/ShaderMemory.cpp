@@ -4806,6 +4806,90 @@ void verifyNestedParentScanBudget() {
             std::string("nested parent scans: parent records of another heap were not charged to the shared budget (" + std::to_string(tables[2].keys) + " keys)").c_str());
 }
 
+void verifyNestedKeyShares() {
+    using namespace ShaderRecompiler;
+    constexpr std::uint32_t Budget = ImageTableAbi::MaxNestedKeys;
+    constexpr std::uint32_t Small = 4u;
+    constexpr std::uint32_t Last = 3u;
+    const auto texture = TableT(reinterpret_cast<const void*>(0x100000000ull), TableFormat8888UNorm, TableType2D, 1u);
+    const auto leaves = [&](std::uint32_t count) {
+        std::vector<std::uint32_t> words;
+        words.reserve(static_cast<std::size_t>(count) * 8u);
+        for (std::uint32_t leaf = 0; leaf < count; ++leaf) words.insert(words.end(), texture.begin(), texture.end());
+        return words;
+    };
+    const auto large = leaves(Budget + 1u);
+    const auto small = leaves(Small);
+    const auto last = leaves(Last);
+    const std::array children{TableV(large.data(), 32u, Budget), TableV(large.data() + 8u, 32u, Budget), TableV(small.data(), 32u, Small), TableV(last.data(), 32u, Last)};
+    const auto pointer = [&](std::size_t child) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(children[child].data())); };
+    const std::array<std::uint64_t, 4> firstParents{pointer(0), pointer(1), pointer(2), pointer(0)};
+    const std::array<std::uint64_t, 1> secondParents{pointer(3)};
+    std::vector<std::unique_ptr<IrValue>> values;
+    IrResourcePlan plan;
+    plan.srtPlanComplete = true;
+    plan.resourceTrackingComplete = true;
+    plan.userDataCount = 0u;
+    const auto table = [&](const std::uint64_t* parents, std::uint32_t count) {
+        const auto root = TableV(parents, 8u, count);
+        const auto source = static_cast<std::uint32_t>(plan.descriptorSources.size());
+        plan.descriptorSources.resize(source + 3u);
+        for (std::uint32_t word = 0; word < 4u; ++word) {
+            auto value = std::make_unique<IrValue>(IrOpcode::Void, IrType::U32, word);
+            value->SetImmediateU32(root[word]);
+            plan.descriptorSources[source].dwords[word] = value.get();
+            values.push_back(std::move(value));
+        }
+        plan.descriptorSources[source].dwordCount = 4u;
+        TableColumn parent;
+        parent.heapSource = source;
+        parent.stride = 8u;
+        parent.dwordCount = 4u;
+        parent.indirect = true;
+        parent.buffer = true;
+        plan.descriptorSources[source + 1u].tableColumn = parent;
+        TableColumn nested;
+        nested.heapSource = source + 1u;
+        nested.stride = 32u;
+        nested.dwordCount = 8u;
+        plan.descriptorSources[source + 2u].tableColumn = nested;
+        ImageResource image;
+        image.source = source + 2u;
+        image.table = static_cast<std::uint32_t>(plan.info.images.size());
+        image.resourceClass = ImageResourceClass::Sampled;
+        image.dimension = RdnaImageDimension::Dim2D;
+        image.read = true;
+        plan.info.images.push_back(image);
+        plan.info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(image));
+        plan.materializationSources.push_back(image.source);
+    };
+    table(firstParents.data(), static_cast<std::uint32_t>(firstParents.size()));
+    table(secondParents.data(), static_cast<std::uint32_t>(secondParents.size()));
+    SrtRuntime runtime{};
+    runtime.readMemory = +[](void*, std::uint64_t address, std::uint32_t* value) {
+        std::memcpy(value, reinterpret_cast<const void*>(address), sizeof(*value));
+        return true;
+    };
+    ResourceSnapshot snapshot;
+    ResourceMaterializer{}.Materialize(plan, runtime, snapshot);
+    const auto& tables = snapshot.tables.tables;
+    const auto& nested = snapshot.tables.nested;
+    require(tables.size() == 2u && nested.size() == children.size(), "nested key shares: equal V#s did not share one child table");
+    constexpr std::uint32_t Rest = Budget - Small - Last;
+    const std::array<std::uint32_t, 4> expected{Rest / 2u + Rest % 2u, Rest / 2u, Small, Last};
+    const std::array<std::uint64_t, 4> bases{reinterpret_cast<std::uintptr_t>(large.data()), reinterpret_cast<std::uintptr_t>(large.data() + 8u), reinterpret_cast<std::uintptr_t>(small.data()), reinterpret_cast<std::uintptr_t>(last.data())};
+    for (std::size_t child = 0; child < expected.size(); ++child) {
+        const auto code = child < 3u ? tables[0].codes.at(child) : tables[1].codes.at(0);
+        const auto& column = nested.at(code);
+        require(column.base == bases[child], "nested key shares: a parent record names another V#'s child table");
+        require(column.keys == expected[child] && column.codes.size() == expected[child],
+                std::string("nested key shares: child " + std::to_string(child) + " holds " + std::to_string(column.keys) + " keys instead of " + std::to_string(expected[child])).c_str());
+        require(column.outside == (child < 2u), "nested key shares: a child table misreports whether keys were left out");
+        require((column.codes.at(column.keys - 1u) & ImageTableAbi::PoisonFlag) == 0u, "nested key shares: the last held key was not captured");
+    }
+    require(tables[0].codes.at(3) == tables[0].codes.at(0), "nested key shares: a repeated V# was given a second child table");
+}
+
 void verifyTableSnapshotReuse() {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
@@ -16832,6 +16916,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--nested-parent-scan-budget") {
             verifyNestedParentScanBudget();
             std::cout << "Nested parent records are charged once per scan, other heaps still share the budget\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--nested-key-shares") {
+            verifyNestedKeyShares();
+            std::cout << "Nested child tables share the key budget without starving later ones\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-snapshot-reuse") {
