@@ -2,10 +2,12 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <string>
 #include "prx/libSceLibreSsl/include/Api.hpp"
+#include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
@@ -23,17 +25,31 @@ struct Pkey {
     void* attributes;
 };
 static_assert(sizeof(int) == 4 && sizeof(void*) == 8, "layout assumes LP64");
+static_assert(sizeof(Pkey) == 56);
+static_assert(offsetof(Pkey, type) == 0);
+static_assert(offsetof(Pkey, saveType) == 4);
+static_assert(offsetof(Pkey, references) == 8);
+static_assert(offsetof(Pkey, ameth) == 16);
+static_assert(offsetof(Pkey, engine) == 24);
+static_assert(offsetof(Pkey, key) == 32);
+static_assert(offsetof(Pkey, saveParameters) == 40);
+static_assert(offsetof(Pkey, attributes) == 48);
 
 constexpr int PkeyRsa = 6;
 constexpr int PkeyEc = 408;
 constexpr int LibraryEvp = 6;
 constexpr int FunctionUnknown = 0xfff;
 constexpr int ReasonDifferentKeyTypes = 101;
+constexpr int ReasonMallocFailure = 65;
 constexpr int ReasonMissingParameters = 103;
 constexpr int ReasonExpectingAnRsaKey = 127;
 constexpr int ReasonExpectingAnEcKey = 142;
 
 const int RsaMethod = PkeyRsa;
+
+bool IsLocalEcKey(const Pkey& pkey) {
+    return pkey.type == PkeyEc && !pkey.ameth;
+}
 
 struct Asn1Method {
     int pkeyId;
@@ -68,10 +84,14 @@ Asn1Method ReadAsn1Method(const void* method, const char* function) {
 
 void FreeKey(Pkey& pkey) {
     if (pkey.engine) NotImplemented_nid_no_patch("EVP_PKEY_free_it of a key with an ENGINE");
-    if (pkey.ameth == &RsaMethod) {
+    if (pkey.ameth == &RsaMethod || (pkey.type == PkeyRsa && !pkey.ameth)) {
         auto* rsa = static_cast<LibreSslRsa*>(pkey.key);
         pkey.key = nullptr;
-        RSA_free_nid_postfix(rsa);
+        if (rsa) RSA_free_nid_postfix(rsa);
+    } else if (IsLocalEcKey(pkey)) {
+        auto* ec = static_cast<EcKey*>(pkey.key);
+        pkey.key = nullptr;
+        if (ec) EC_KEY_free_nid_postfix(ec);
     } else if (pkey.ameth) {
         NotImplemented_nid_no_patch("EVP_PKEY_free_it of a key with an unknown algorithm method");
     }
@@ -81,12 +101,19 @@ void FreeKey(Pkey& pkey) {
 extern "C" {
 
 void* APS5_VABI EVP_PKEY_new_nid_postfix(void) {
-    auto* pkey = static_cast<Pkey*>(malloc_nid_postfix(sizeof(Pkey)));
-    if (!pkey) return nullptr;
-    std::memset(pkey, 0, sizeof(Pkey));
-    pkey->references = 1;
-    pkey->saveParameters = 1;
-    return pkey;
+    const auto freeKey = [](Pkey* key) { free_nid_postfix(key); };
+    std::unique_ptr<Pkey, decltype(freeKey)> pkey(static_cast<Pkey*>(malloc_nid_postfix(sizeof(Pkey))), freeKey);
+    if (!pkey) {
+        LibreSslPutError_nid_no_patch(LibraryEvp, FunctionUnknown, ReasonMallocFailure);
+        return nullptr;
+    }
+    Pkey initial{};
+    std::memset(&initial, 0, sizeof(initial));
+    initial.references = 1;
+    initial.saveParameters = 1;
+    if (!GuestCopyOut_nid_no_patch(pkey.get(), &initial, sizeof(initial)))
+        throw std::invalid_argument(std::string(__func__) + ": unwritable key");
+    return pkey.release();
 }
 
 void APS5_VABI EVP_PKEY_free_nid_postfix(void* value) {
@@ -94,10 +121,11 @@ void APS5_VABI EVP_PKEY_free_nid_postfix(void* value) {
     auto* pkey = static_cast<Pkey*>(value);
     auto references = std::atomic_ref<int>(pkey->references);
     if (references.fetch_sub(1, std::memory_order_acq_rel) - 1 > 0) return;
-    const bool rsaKey = pkey->ameth == &RsaMethod;
-    if ((!rsaKey && (pkey->ameth || pkey->key)) || pkey->engine || pkey->attributes) {
+    const bool knownMethod = pkey->ameth == &RsaMethod || IsLocalEcKey(*pkey) ||
+        (pkey->ameth == nullptr && ((pkey->type == 0 && !pkey->key) || pkey->type == PkeyRsa));
+    if (!knownMethod || pkey->engine || pkey->attributes) {
         references.fetch_add(1, std::memory_order_relaxed);
-        NotImplemented_nid_no_patch("EVP_PKEY_free of a key that holds non-RSA algorithm data, an engine or attributes");
+        NotImplemented_nid_no_patch("EVP_PKEY_free of a key that holds non-RSA/EC algorithm data, an engine or attributes");
     }
     FreeKey(*pkey);
     free_nid_postfix(pkey);
@@ -135,13 +163,16 @@ LibreSslRsa* APS5_VABI EVP_PKEY_get1_RSA_nid_postfix(void* value) {
 }
 
 EcKey* APS5_VABI EVP_PKEY_get1_EC_KEY_nid_postfix(void* value) {
-    if (!value) NotImplemented_nid_no_patch(__func__);
+    if (!value) throw std::invalid_argument(std::string(__func__) + ": null key");
     const auto& pkey = *static_cast<const Pkey*>(value);
     if (pkey.type != PkeyEc) {
         LibreSslPutError_nid_no_patch(LibraryEvp, FunctionUnknown, ReasonExpectingAnEcKey);
         return nullptr;
     }
-    NotImplemented_nid_no_patch(__func__);
+    auto* ec = static_cast<EcKey*>(pkey.key);
+    if (!ec) throw std::invalid_argument(std::string(__func__) + ": EC key without an EC_KEY object");
+    std::atomic_ref<std::int32_t>(ec->references).fetch_add(1);
+    return ec;
 }
 
 int APS5_VABI EVP_PKEY_copy_parameters_nid_postfix(void* to, const void* from) {

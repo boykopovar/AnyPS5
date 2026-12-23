@@ -2,6 +2,7 @@
 #include "prx/libSceLibreSsl3/include/Pkcs7.hpp"
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
+#include "prx/libSceLibreSsl/include/SslInternal.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/FileStream.hpp"
@@ -361,10 +362,7 @@ void FreeStack(const LibreSsl3Stack* stack, void (*release)(void*)) {
 void FreeExtension(void* element);
 
 void FreeName(LibreSslX509Name* name) {
-    if (!name) return;
-    FreeStack(reinterpret_cast<const LibreSsl3Stack*>(reinterpret_cast<const LibreSslStack*>(name->entries)), FreeNameEntry);
-    free_nid_postfix(name->canonEnc);
-    free_nid_postfix(name);
+    X509_NAME_free_nid_no_patch(name);
 }
 
 void FreeValidity(LibreSsl3X509Validity* validity) {
@@ -415,6 +413,10 @@ void FreeCertificate(CertificateObject* certificate) {
 
 void APS5_VABI FreeCertificate_nid_no_patch(LibreSsl3X509* certificate) {
     FreeCertificate(reinterpret_cast<CertificateObject*>(certificate));
+}
+
+void X509_PUBKEY_free_nid_no_patch(LibreSsl3X509Pubkey* pubkey) {
+    FreePubkey(pubkey);
 }
 
 namespace {
@@ -1304,7 +1306,7 @@ bool ReadFile(const char* path, std::string& contents, LoadReport& report) {
 void AddCertificate(LibreSslX509Store* store, CertificateObject* certificate) {
     int added = 0;
     try {
-        added = X509_STORE_add_cert_nid_postfix(
+        added = LibreSslX509StoreAddCertificateStrict_nid_no_patch(
             store, reinterpret_cast<LibreSslX509*>(reinterpret_cast<LibreSsl3X509*>(certificate)));
     } catch (...) {
         FreeCertificate(certificate);
