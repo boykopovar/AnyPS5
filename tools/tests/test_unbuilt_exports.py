@@ -204,6 +204,42 @@ class UnbuiltExportTests(unittest.TestCase):
                         else:
                             self.assertIn(f"error: {export} defines APS5_VABI functions but no target compiles it", output.getvalue())
 
+    def test_an_export_of_a_function_another_source_defines_is_reported(self):
+        root = self.tree({
+            "core/libs/prx/libSceExample/Export.cpp": 'APS5_EXPORT("AAAAAAAAAAA", sceExampleMoved);\nint APS5_VABI sceExampleHere(void) { return 0; }\nAPS5_EXPORT("BBBBBBBBBBB", sceExampleHere);\n',
+            "core/libs/prx/libSceExample/src/Moved.cpp": "int APS5_VABI sceExampleMoved(int value,\n        int other) {\n    return value;\n}\n",
+        })
+        self.assertEqual(check_test_registration.displaced_exports(root),
+                         [(Path("core/libs/prx/libSceExample/Export.cpp"), "sceExampleMoved", Path("core/libs/prx/libSceExample/src/Moved.cpp"))])
+
+    def test_exports_of_assembly_data_and_other_libraries_are_not_reported(self):
+        root = self.tree({
+            "core/libs/prx/libSceExample/Forward.cpp": '__asm__(APS5_ASM_FUNCTION("sceExampleForward") "jmp *__imp_target(%rip)\\n");\nAPS5_EXPORT("AAAAAAAAAAA", sceExampleForward);\n'
+                                                       'int sceExampleData = 1;\nAPS5_EXPORT("BBBBBBBBBBB", sceExampleData);\n// APS5_EXPORT("CCCCCCCCCCC", sceExampleOther);\n',
+            "core/libs/prx/libSceExample/Other.cpp": "int APS5_VABI sceExampleForward(void) { return 0; }\nint APS5_VABI sceExampleOther(void) { return 0; }\n",
+            "core/libs/prx/libSceExample/tests/Guest.cpp": 'APS5_EXPORT("DDDDDDDDDDD", sceExampleOther);\n',
+            "core/libs/prx/libSceSecond/Export.cpp": "int APS5_VABI sceExampleData(void) { return 0; }\n",
+        })
+        self.assertEqual(check_test_registration.displaced_exports(root), [])
+
+    def test_main_fails_and_names_each_displaced_export(self):
+        displaced = [(Path("core/libs/prx/libSceExample/Export.cpp"), "sceExampleMoved", Path("core/libs/prx/libSceExample/src/Moved.cpp"))]
+        for arguments in (["build"], ["build", "--json"]):
+            with self.subTest(arguments=arguments), patch.object(check_test_registration, "built", return_value={"example_tests"}), \
+                    patch.object(check_test_registration, "registered", return_value={"example_tests"}), \
+                    patch.object(check_test_registration, "compiled", return_value=set()), \
+                    patch.object(check_test_registration, "skipped_libraries", return_value=set()), \
+                    patch.object(check_test_registration, "source_directory", return_value=Path.cwd()), \
+                    patch.object(check_test_registration, "unbuilt_exports", return_value=[]), \
+                    patch.object(check_test_registration, "displaced_exports", return_value=displaced), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(check_test_registration.main(arguments), 1)
+            if "--json" in arguments:
+                self.assertEqual(json.loads(output.getvalue())["displaced_exports"],
+                                 [["core/libs/prx/libSceExample/Export.cpp", "sceExampleMoved", "core/libs/prx/libSceExample/src/Moved.cpp"]])
+            else:
+                self.assertIn("error: core/libs/prx/libSceExample/Export.cpp exports sceExampleMoved, which core/libs/prx/libSceExample/src/Moved.cpp defines", output.getvalue())
+
     def test_compiled_sources_come_from_the_compile_commands_of_ninja(self):
         root = self.tree({"core/libs/prx/libSceExample/Export.cpp": "", "core/libs/prx/libSceExample/Other.cpp": ""})
         database = [

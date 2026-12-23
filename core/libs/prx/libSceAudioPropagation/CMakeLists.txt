@@ -1,4 +1,4 @@
-add_library(libSceAudioPropagation SHARED EXCLUDE_FROM_ALL Export.cpp InventoryExports.cpp)
+add_library(libSceAudioPropagation SHARED EXCLUDE_FROM_ALL Export.cpp)
 target_include_directories(libSceAudioPropagation PRIVATE ${LIBS_INCLUDE_DIR})
 configure_windows_unwind(libSceAudioPropagation)
 if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
