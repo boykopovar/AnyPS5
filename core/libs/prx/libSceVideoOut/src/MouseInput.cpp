@@ -106,16 +106,16 @@ void MouseInput::SetPadOwnsMouse(bool owns) {
     MousePublishInput_nid_no_patch(release);
 }
 
-bool MouseInput::CaptureWanted(bool allowed) const {
-    return allowed && focused && MouseIsOpen_nid_no_patch();
+bool MouseInput::CaptureWanted(bool allowed, bool windowFocused) const {
+    return allowed && windowFocused && focused && MouseIsOpen_nid_no_patch();
 }
 
-void MouseInput::UpdateCapture(bool allowed) {
+void MouseInput::UpdateCapture(bool allowed, bool windowFocused) {
     if (!allowed) {
         captured = false;
         return;
     }
-    const bool wanted = CaptureWanted(allowed);
+    const bool wanted = CaptureWanted(allowed, windowFocused);
     if (wanted == captured && (SDL_GetRelativeMouseMode() == SDL_TRUE) == wanted) return;
     if (SDL_SetRelativeMouseMode(wanted ? SDL_TRUE : SDL_FALSE) != 0) {
         static bool warned = false;

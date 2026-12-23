@@ -310,6 +310,15 @@ void CheckWideMoneyGetConstruction() {
     Require(getcat(&slot, nullptr) == 3 && slot != nullptr, "_Getcat constructs a facet into an empty slot");
     Require(slot->vtable == facet.vtable && slot->references == 0, "_Getcat constructs the facet with a zero reference count");
     slot->vtable->deleteObject(slot);
+    {
+        bool threwInvalid = false;
+        try {
+            getcat(reinterpret_cast<GuestLocale::Facet**>(std::uintptr_t{0x10}), nullptr);
+        } catch (const std::invalid_argument&) {
+            threwInvalid = true;
+        }
+        Require(threwInvalid, "_Getcat rejects an unreadable facet slot");
+    }
     bool threw = false;
     try {
         construct(nullptr, 0);

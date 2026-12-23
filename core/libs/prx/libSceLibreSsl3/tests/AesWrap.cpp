@@ -133,16 +133,16 @@ int main() {
     bool threw = false;
     try {
         AES_wrap_key_nid_postfix(&key, nullptr, nullptr, plain, sizeof(plain));
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        threw = std::string(error.what()).find("faults on") != std::string::npos;
     }
     Require(threw);
     const auto* const unreadable = reinterpret_cast<const unsigned char*>(0x10);
     const auto wrapThrows = [](auto call) {
         try {
             call();
-        } catch (const std::invalid_argument&) {
-            return true;
+        } catch (const std::runtime_error& error) {
+            return std::string(error.what()).find("faults on") != std::string::npos;
         }
         return false;
     };

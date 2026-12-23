@@ -404,6 +404,15 @@ void CheckGetcat() {
     Require(Throws([&] { _ZNSt8messagesIcE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(&empty, nullptr); }) && empty == nullptr, "messages<char>::_Getcat without a locale throws");
     GuestLocale::Implementation* nullLocale = nullptr;
     Require(Throws([&] { _ZNSt8messagesIwE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(&empty, &nullLocale); }) && empty == nullptr && live == before, "messages<wchar_t>::_Getcat with a null locale throws and allocates nothing");
+    Require(Throws([&] {
+        _ZNSt8messagesIcE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(
+            reinterpret_cast<GuestLocale::Facet**>(std::uintptr_t{0x10}), &classicPointer);
+    }), "messages<char>::_Getcat rejects an unreadable facet slot");
+    const GuestLocale::Implementation* unreadableLocale =
+        reinterpret_cast<const GuestLocale::Implementation*>(std::uintptr_t{0x10});
+    Require(Throws([&] {
+        _ZNSt8messagesIwE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(&empty, &unreadableLocale);
+    }) && empty == nullptr && live == before, "messages<wchar_t>::_Getcat rejects an unreadable locale implementation");
 }
 
 int main() {

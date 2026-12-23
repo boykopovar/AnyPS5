@@ -382,9 +382,33 @@ void TestUnwritablePointers() {
     Require(sceUserServiceTerminate() == USER_SERVICE_OK);
 }
 
+void TestInitialEventPublication() {
+    RequireNotInitialized();
+    UserServiceSetUserConnected_nid_postfix(0, true);
+    std::unique_lock gate(userMutex);
+    int result = USER_SERVICE_ERROR_NOT_INITIALIZED;
+    std::thread starter([&] { result = sceUserServiceInitialize(nullptr); });
+    WaitUntil([&] {
+        if (!eventCallbacksMutex.try_lock_shared()) return true;
+        eventCallbacksMutex.unlock_shared();
+        return false;
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    while (!initialized.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    const bool publishedEarly = initialized.load();
+    gate.unlock();
+    starter.join();
+    Require(!publishedEarly);
+    Require(result == USER_SERVICE_OK);
+    RequireLoginOnce();
+    Require(sceUserServiceTerminate() == USER_SERVICE_OK);
+    RequireNotInitialized();
+}
+
 }
 
 int main() {
+    TestInitialEventPublication();
     RequireNotInitialized();
     Require(sceUserServiceTerminate() == USER_SERVICE_ERROR_NOT_INITIALIZED);
 

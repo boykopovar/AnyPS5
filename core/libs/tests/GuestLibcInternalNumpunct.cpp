@@ -36,6 +36,17 @@ void RequireThrows(Fn fn, const char* message) {
     Require(thrown, message);
 }
 
+template<class Fn>
+void RequireGuestFault(Fn fn, const char* name, const char* message) {
+    bool faulted = false;
+    try {
+        fn();
+    } catch (const std::runtime_error& error) {
+        faulted = std::strncmp(error.what(), name, std::strlen(name)) == 0 && std::strstr(error.what(), "faults on") != nullptr;
+    }
+    Require(faulted, message);
+}
+
 std::string Text(const GuestLocale::String& string) {
     return {string.capacity > 15 ? string.pointer : string.buffer, string.size};
 }
@@ -167,7 +178,7 @@ void CheckConstructorsAndDeletingDestructor() {
     GuestLocale::NumpunctFacet untouched{};
     RequireThrows<std::invalid_argument>([&] { _ZNSt8numpunctIcEC2ERKSt8_Locinfomb_nid_postfix(&untouched, nullptr, 1, false); }, "_Locinfo constructor rejects null _Locinfo");
     Require(untouched.base.vtable == nullptr && untouched.base.references == 0, "failed _Locinfo constructor leaves facet untouched");
-    RequireThrows<std::invalid_argument>([] { _ZNSt8numpunctIcED0Ev_nid_postfix(nullptr); }, "deleting destructor rejects null facet");
+    RequireGuestFault([] { _ZNSt8numpunctIcED0Ev_nid_postfix(nullptr); }, "_ZNSt8numpunctIcED0Ev_nid_postfix", "deleting destructor faults on a null facet");
     _ZNSt8_LocinfoD1Ev_nid_postfix(&locinfo);
 }
 

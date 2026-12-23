@@ -9,6 +9,12 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 using NKWebKit::ProxyAbi::ProxyServer;
 using NKWebKit::ProxyAbi::ProxyServerVector;
@@ -66,6 +72,31 @@ template<typename TAction> bool ThrowsInvalidArgument(TAction action) {
         return false;
     }
     return false;
+}
+
+unsigned char* MapReadOnlyPage() {
+#ifdef _WIN32
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr);
+    std::memset(page, 0xa5, 4096);
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+    void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* page = static_cast<unsigned char*>(mapped);
+    std::memset(page, 0xa5, 4096);
+    Require(mprotect(page, 4096, PROT_READ) == 0);
+#endif
+    return page;
+}
+
+void UnmapPage(unsigned char* page) {
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(page, 4096) == 0);
+#endif
 }
 
 void TestEmpty() {
@@ -206,6 +237,10 @@ void TestProxyServersForURL() {
     const String text = ToString(&result);
     Require(Text(text) == u"DIRECT");
     Require(ThrowsInvalidArgument([&] { ForURL(nullptr, &url); }));
+    unsigned char* page = MapReadOnlyPage();
+    auto* readOnly = reinterpret_cast<ProxyServerVector*>(page);
+    Require(ThrowsInvalidArgument([&] { ForURL(readOnly, &url); }));
+    UnmapPage(page);
 }
 
 }

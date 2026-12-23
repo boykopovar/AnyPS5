@@ -556,9 +556,9 @@ VkDeviceSize BufferPool::DeviceBudget(const VkPhysicalDeviceMemoryProperties& me
 
 VkDeviceSize BufferPool::deviceBudget(const Context& context) {
     if (!DeviceTierEnabled()) return 0;
-    if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return DeviceBudget(context.BudgetMemory(), nullptr, context.integratedGpu);
+    if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return DeviceBudget(context.BudgetMemory(), nullptr, context.memoryPolicy.stagingPoolInSystemMemory);
     const auto reported = context.ReportedBudget();
-    return DeviceBudget(context.BudgetMemory(), &reported, context.integratedGpu);
+    return DeviceBudget(context.BudgetMemory(), &reported, context.memoryPolicy.stagingPoolInSystemMemory);
 }
 
 VkDeviceSize BufferPool::destroy(const BufferAllocation& allocation, bool retained) noexcept {

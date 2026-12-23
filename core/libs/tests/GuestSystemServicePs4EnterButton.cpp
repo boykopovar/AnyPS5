@@ -11,7 +11,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -19,6 +21,16 @@ namespace {
 alignas(16) std::array<std::byte, 0x40> process{};
 
 void Require(bool value) { if (!value) std::abort(); }
+
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 void Put32(std::vector<std::uint8_t>& bytes, std::size_t at, std::uint32_t value) {
     std::memcpy(bytes.data() + at, &value, sizeof(value));
@@ -78,9 +90,7 @@ int main() {
     Require(sceSystemServiceParamGetInt(SYSTEM_SERVICE_PARAM_ID_ENTER_BUTTON_ASSIGN, &value) == SYSTEM_SERVICE_OK);
     Require(value == SYSTEM_SERVICE_PARAM_ENTER_BUTTON_ASSIGN_CROSS);
     Require(sceSystemServiceParamGetInt(SYSTEM_SERVICE_PARAM_ID_ENTER_BUTTON_ASSIGN, nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
-    errno = 71;
-    Require(sceSystemServiceParamGetInt(SYSTEM_SERVICE_PARAM_ID_ENTER_BUTTON_ASSIGN, reinterpret_cast<int*>(0x10)) == SYSTEM_SERVICE_ERROR_PARAMETER);
-    Require(errno == 71);
+    Require(Faults([] { sceSystemServiceParamGetInt(SYSTEM_SERVICE_PARAM_ID_ENTER_BUTTON_ASSIGN, reinterpret_cast<int*>(0x10)); }));
     for (const int paramId : {999, 1001}) {
         int unknown = -1;
         Require(sceSystemServiceParamGetInt(paramId, &unknown) == SYSTEM_SERVICE_ERROR_PARAMETER);

@@ -14,9 +14,13 @@ Recording links use batch IDs. Timestamps alone never establish ownership.
 """
 
 import argparse
+import errno
+import io
 import json
 import math
+import os
 import re
+import sys
 from collections import defaultdict
 from pathlib import Path
 
@@ -163,6 +167,32 @@ def hotspots(lines):
     return sorted(rows, key=lambda row: -row["max_ms"])
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
@@ -182,7 +212,7 @@ def main():
         if args.dot:
             with args.dot.open("x", encoding="utf-8") as output:
                 output.write(dot(result))
-        print(json.dumps(result, indent=2))
+        write_stdout(json.dumps(result, indent=2) + "\n")
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
         parser.error(str(error))
 

@@ -128,6 +128,13 @@ void EraseRangeNames(uintptr_t start, uintptr_t end) {
  }
 }
 
+constexpr uintptr_t RangeNameLowest = 0x4000;
+constexpr uint64_t RangeNameEnd = 1ULL << 47;
+
+bool RangeNameBoundsValid(uintptr_t start, uint64_t len) {
+ return start >= RangeNameLowest && start < RangeNameEnd && len <= RangeNameEnd - start;
+}
+
 int CopyRangeName(const char* name, std::size_t maximum, std::string& copy) {
  const int savedErrno = errno;
  const int error = CopyGuestString_nid_no_patch(name, maximum, copy);
@@ -748,13 +755,15 @@ int APS5_VABI sceKernelSetVirtualRangeName(const void* addr, uint64_t len, const
  if (!name) return SCE_KERNEL_ERROR_EFAULT;
  std::string copy;
  if (const int error = CopyRangeName(name, 32, copy)) return error == 63 ? SCE_KERNEL_ERROR_ENAMETOOLONG : SCE_KERNEL_ERROR_EFAULT;
- if (addr && len == 0) return 0;
+ if (!RangeNameBoundsValid(reinterpret_cast<uintptr_t>(addr), len)) return SCE_KERNEL_ERROR_EINVAL;
+ if (len == 0) return 0;
  return NameVirtualRange(addr, len, std::move(copy));
 }
 
 int APS5_VABI sceKernelClearVirtualRangeName(const void* addr, uint64_t len) {
  const auto start = reinterpret_cast<uintptr_t>(addr);
- if (!addr || len == 0 || len > UINTPTR_MAX - start) return SCE_KERNEL_ERROR_EINVAL;
+ if (!RangeNameBoundsValid(start, len)) return SCE_KERNEL_ERROR_EINVAL;
+ if (len == 0) return 0;
  GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
  std::lock_guard lock(g_rangeNameLock);
  EraseRangeNames(start, start + len);

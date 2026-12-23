@@ -143,8 +143,8 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
         minLod = static_cast<float>(minLodRaw) / 256.0f;
         maxLod = static_cast<float>(maxLodRaw) / 256.0f;
     } else {
-        minLod = static_cast<float>(std::min(minLodRaw, 1u)) / 256.0f;
-        maxLod = static_cast<float>(std::min(maxLodRaw, 1u)) / 256.0f;
+        minLod = minLodRaw != 0u ? 0.25f : 0.0f;
+        maxLod = maxLodRaw != 0u ? 0.25f : 0.0f;
     }
 
     VkBorderColor border;

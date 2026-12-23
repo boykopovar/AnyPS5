@@ -423,7 +423,7 @@ void TextureDetiler::Dispatch(VkCommandBuffer commands, TextureTileMode tileMode
 
 void TextureDetiler::DispatchRepack(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, std::uint64_t bytes, TextureRepack repack) {
     Require(commands != VK_NULL_HANDLE && source != VK_NULL_HANDLE && destination != VK_NULL_HANDLE, "a texel repack needs a command buffer and its buffers");
-    const std::uint64_t texelBytes = repack == TextureRepack::Rotate1_5_5_5 ? 2u : 4u;
+    const std::uint64_t texelBytes = repack == TextureRepack::Rotate1_5_5_5 ? 2u : repack == TextureRepack::Depth32Stride ? 8u : 4u;
     Require(bytes != 0 && bytes % texelBytes == 0 && sourceOffset % texelBytes == 0 && destinationOffset % 4u == sourceOffset % 4u, "a texel repack needs whole aligned texels");
     const std::uint32_t skipLow = sourceOffset % 4u != 0u ? 1u : 0u;
     const std::uint32_t skipHigh = (sourceOffset + bytes) % 4u != 0u ? 1u : 0u;
@@ -448,7 +448,7 @@ void TextureDetiler::DispatchRepack(VkCommandBuffer commands, VkBuffer source, s
     const auto sourceRange = sourceOffset - sourceDescriptorOffset + bytes;
     const auto destinationRange = destinationOffset - destinationDescriptorOffset + bytes;
     Require(sourceRange <= context.limits.maxStorageBufferRange && destinationRange <= context.limits.maxStorageBufferRange, "a texel repack exceeds the device's storage buffer range");
-    const auto words = bytes / 4u;
+    const auto words = repack == TextureRepack::Depth32Stride ? bytes / 8u : bytes / 4u;
     if (skipLow != 0u || skipHigh != 0u) RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     constexpr std::uint64_t rowWords = 64u * 1024u;
     const auto rows = (words + rowWords - 1u) / rowWords;

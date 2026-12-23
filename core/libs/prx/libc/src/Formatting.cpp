@@ -129,21 +129,34 @@ bool HasGuestWideScan(const char* format) {
 }
 
 
-bool HasNarrowScan(const char* format, const char* conversions) {
+#ifndef _WIN32
+bool RequiresGuestStreamScan(const char* format) {
     if (format == nullptr) return false;
+    bool assignment = false;
+    bool leadingSuppression = false;
+    bool supported = true;
     while ((format = std::strchr(format, '%')) != nullptr) {
         ++format;
         if (*format == '%') { ++format; continue; }
         const char* digits = format;
         while (std::isdigit(static_cast<unsigned char>(*format))) ++format;
-        if (*format == '$') ++format;
-        else format = digits;
-        if (*format == '*') ++format;
+        if (*format == '$') {
+            supported = false;
+            ++format;
+        } else {
+            format = digits;
+        }
+        const bool suppressed = *format == '*';
+        if (suppressed) ++format;
         while (std::isdigit(static_cast<unsigned char>(*format))) ++format;
         const char* length = format;
         while (*format && std::strchr("hljztL", *format)) ++format;
-        if (*format != '\0' && std::strchr(conversions, *format) != nullptr &&
-                (*format != 'c' || !(format - length == 1 && *length == 'l'))) return true;
+        if (*format == 'c' && !(format - length == 1 && *length == 'l')) return true;
+        if (*format != 'n') {
+            leadingSuppression |= !assignment && suppressed;
+            assignment |= !suppressed;
+        }
+        supported &= *format && std::strchr("diouxXaAeEfFgGcspn[", *format);
         if (*format == '[') {
             ++format;
             if (*format == '^') ++format;
@@ -152,12 +165,13 @@ bool HasNarrowScan(const char* format, const char* conversions) {
         }
         if (*format) ++format;
     }
+#if defined(__GLIBC__)
+    return supported && leadingSuppression;
+#else
+    (void)leadingSuppression;
+    (void)supported;
     return false;
-}
-
-#ifndef _WIN32
-bool HasNarrowCharacterScan(const char* format) {
-    return HasNarrowScan(format, "c");
+#endif
 }
 #endif
 
@@ -381,13 +395,14 @@ public:
 };
 
 class StreamSource {
+    FileStream* const stream;
     std::FILE* const file;
     std::ptrdiff_t consumed = 0;
 
 public:
     static constexpr bool Contiguous = false;
 
-    explicit StreamSource(std::FILE* native) : file(native) {}
+    StreamSource(FileStream* guest, std::FILE* native) : stream(guest), file(native) {}
 
     int Peek() const {
         const int next = ReadHost([this] { return std::fgetc(file); });
@@ -402,7 +417,7 @@ public:
 
     void PutBack(int byte) {
         if (byte == EOF) return;
-        if (std::ungetc(byte, file) == EOF) throw std::runtime_error("wide scan character pushback failed");
+        if (stream->PushBack(byte) == EOF) throw std::runtime_error("wide scan character pushback failed");
         --consumed;
     }
 
@@ -437,7 +452,7 @@ public:
             }
         }
         for (unsigned long index = read; index > 0; --index) {
-            if (std::ungetc(static_cast<unsigned char>(ahead[index - 1]), file) == EOF) throw std::runtime_error("float scan prefix pushback failed");
+            if (stream->PushBack(static_cast<unsigned char>(ahead[index - 1])) == EOF) throw std::runtime_error("float scan prefix pushback failed");
         }
         return malformed;
     }
@@ -758,7 +773,7 @@ int ScanGuestStream(FileStream* stream, const char* format, NextPointer nextPoin
     auto* native = GetNativeStream(stream);
     stream->Orientation(-1);
     if (!stream->SwitchToReading()) return EOF;
-    const int result = ScanSource(StreamSource(native), format, secure, nextPointer, nextCapacity);
+    const int result = ScanSource(StreamSource(stream, native), format, secure, nextPointer, nextCapacity);
     stream->SyncStatus();
     stream->KeepDirectoryReadError(result == -1);
     return result;
@@ -885,7 +900,7 @@ int APS5_VABI fscanf_nid_postfix(FileStream* stream, const char* format, ...) {
     std::string quadHead;
     format = CutAtQuadScanDirective(format, quadHead);
 #ifndef _WIN32
-    if (HasNarrowCharacterScan(format)) {
+    if (RequiresGuestStreamScan(format)) {
         std::va_list args;
         va_start(args, format);
         const int result = ScanGuestStream(stream, format, [&] { return va_arg(args, void*); }, [] { return 0u; }, false);
@@ -901,13 +916,13 @@ int APS5_VABI fscanf_nid_postfix(FileStream* stream, const char* format, ...) {
 #ifdef _WIN32
     __builtin_sysv_va_list args;
     __builtin_sysv_va_start(args, format);
-    const int result = HasGuestWideScan(format) ? ScanSource(StreamSource(native), format, false, [&] { return __builtin_va_arg(args, void*); }, [] { return 0u; })
+    const int result = HasGuestWideScan(format) ? ScanSource(StreamSource(stream, native), format, false, [&] { return __builtin_va_arg(args, void*); }, [] { return 0u; })
                                                 : ReadHost([&] { return LibcDetail::ScanFileWindows_nid_no_patch(native, format, args); });
     __builtin_sysv_va_end(args);
 #else
     std::va_list args;
     va_start(args, format);
-    const int result = HasGuestWideScan(format) ? ScanSource(StreamSource(native), format, false, [&] { return va_arg(args, void*); }, [] { return 0u; })
+    const int result = HasGuestWideScan(format) ? ScanSource(StreamSource(stream, native), format, false, [&] { return va_arg(args, void*); }, [] { return 0u; })
                                                 : ReadHost([&] { return HostVfscanf(native, format, args); });
     va_end(args);
 #endif
@@ -1277,7 +1292,7 @@ int APS5_VABI vfscanf_nid_postfix(FileStream* stream, const char* format, VaList
     std::string quadHead;
     format = CutAtQuadScanDirective(format, quadHead);
 #ifndef _WIN32
-    if (HasNarrowCharacterScan(format)) {
+    if (RequiresGuestStreamScan(format)) {
         LibcDetail::FormatArguments arguments(args);
         return ScanGuestStream(stream, format, [&] { return arguments.Next<void*>(); }, [] { return 0u; }, false);
     }
@@ -1290,7 +1305,7 @@ int APS5_VABI vfscanf_nid_postfix(FileStream* stream, const char* format, VaList
     int result = 0;
     if (HasGuestWideScan(format)) {
         LibcDetail::FormatArguments arguments(args);
-        result = ScanSource(StreamSource(native), format, false, [&] { return arguments.Next<void*>(); }, [] { return 0u; });
+        result = ScanSource(StreamSource(stream, native), format, false, [&] { return arguments.Next<void*>(); }, [] { return 0u; });
     } else {
 #ifdef _WIN32
         result = ReadHost([&] { return LibcDetail::ScanFileWindows_nid_no_patch(native, format, args); });

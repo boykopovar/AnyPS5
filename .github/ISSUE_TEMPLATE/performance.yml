@@ -12,7 +12,7 @@ body:
         - Set no other `APS5_TRACE_*` or `APS5_PROFILE_*` switch and do not redirect the log; they cost time.
         - Capture the base and the change on the same machine in the same session.
 
-        A trace holds timings, scope and thread names and counts, no game data. The summary line names the GPU, driver and OS.
+        A trace holds timings, scope and thread names and counts, no app data. The summary line names the GPU, driver and OS.
   - type: input
     id: scene
     attributes:

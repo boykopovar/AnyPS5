@@ -358,9 +358,13 @@ static bool ValidContentRecord(const std::uint8_t* record) {
 
 int APS5_VABI sceVideoOutSetContentType(std::uint32_t type, void* record) {
     if (!record) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
-    auto* bytes = static_cast<std::uint8_t*>(record);
+    std::uint8_t bytes[0x40];
+    if (!GuestBytes(record).CopyIn(bytes, sizeof(bytes))) GuestFault_nid_no_patch(__func__);
     if (type > 4 || !ValidContentRecord(bytes)) return VIDEO_OUT_ERROR_INVALID_VALUE;
-    bytes[2] = static_cast<std::uint8_t>(type);
+    auto* field = static_cast<std::uint8_t*>(record) + 2;
+    if (!GuestWritable_nid_no_patch(field, 1)) GuestFault_nid_no_patch(__func__);
+    const std::uint8_t value = static_cast<std::uint8_t>(type);
+    if (!GuestBytes(field).CopyOut(&value, 1)) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -994,9 +998,13 @@ int APS5_VABI sceVideoOutPostProcessorRemoveCallback() {
 
 int APS5_VABI sceVideoOutSetContentDynamicRange(std::uint32_t range, void* record) {
     if (!record) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
-    auto* bytes = static_cast<std::uint8_t*>(record);
+    std::uint8_t bytes[0x40];
+    if (!GuestBytes(record).CopyIn(bytes, sizeof(bytes))) GuestFault_nid_no_patch(__func__);
     if (range > 1 || !ValidContentRecord(bytes)) return VIDEO_OUT_ERROR_INVALID_VALUE;
-    bytes[4] = static_cast<std::uint8_t>(range);
+    auto* field = static_cast<std::uint8_t*>(record) + 4;
+    if (!GuestWritable_nid_no_patch(field, 1)) GuestFault_nid_no_patch(__func__);
+    const std::uint8_t value = static_cast<std::uint8_t>(range);
+    if (!GuestBytes(field).CopyOut(&value, 1)) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

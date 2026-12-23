@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +18,12 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 using NKWebKit::WebCoreAbi::AsyncFileStream;
 using NKWebKit::WebCoreAbi::FileStreamClient;
@@ -367,6 +374,7 @@ static void TestGetSize() {
 
     const OptionalWallTime notANumber(std::numeric_limits<double>::quiet_NaN());
     Require(ThrowsInvalidArgument([&] { getSize(&stream.stream, &path, &notANumber); }));
+    Require(ThrowsInvalidArgument([&] { getSize(&stream.stream, &path, reinterpret_cast<const OptionalWallTime*>(std::uintptr_t{0x10})); }));
     Drain();
     Require(stream.client.events.size() == 13);
 }
@@ -442,6 +450,27 @@ static void TestPerform() {
     Require(ThrowsInvalidArgument([&] { perform(&stream.stream, nullptr); }));
     FileStreamOperationFunction none{nullptr};
     Require(ThrowsInvalidArgument([&] { perform(&stream.stream, &none); }));
+    Require(ThrowsInvalidArgument([&] { perform(&stream.stream, reinterpret_cast<FileStreamOperationFunction*>(std::uintptr_t{0x10})); }));
+#ifdef _WIN32
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr);
+    std::memset(page, 0xA5, 4096);
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+    void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* page = static_cast<unsigned char*>(mapped);
+    std::memset(page, 0xA5, 4096);
+    Require(mprotect(page, 4096, PROT_READ) == 0);
+#endif
+    Require(ThrowsInvalidArgument([&] { perform(&stream.stream, reinterpret_cast<FileStreamOperationFunction*>(page)); }));
+    Require(page[0] == 0xA5);
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(page, 4096) == 0);
+#endif
     Drain();
     Require(stream.client.events.empty());
 }

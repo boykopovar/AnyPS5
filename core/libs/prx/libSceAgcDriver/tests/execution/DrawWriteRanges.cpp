@@ -178,6 +178,17 @@ int main() {
         Require(Contains(exact, depth.address, depth.address + depthBytes) && !Touches(exact, depth.address + depthBytes, depth.address + depthBytes + 1), "the exact depth range is not DepthSliceBytes");
         Require(Contains(exact, depth.stencilAddress, depth.stencilAddress + stencilBytes) && !Touches(exact, depth.stencilAddress + stencilBytes, depth.stencilAddress + stencilBytes + 1), "the exact stencil range is not DepthSliceBytes");
         for (const auto& [begin, end] : exact) Require(Contains(estimated, begin, end), "an exact range is not inside the estimates");
+        auto layeredTargets = targets;
+        auto& layered = layeredTargets.color;
+        layered.surfaceExtent = {1920, 1080};
+        layered.mipCount = 5;
+        layered.layers = 3;
+        layered.dccAddress = 0;
+        layered.cmaskAddress = 0;
+        const auto chainBytes = AgcDriver::Graphics::ComputeSurfaceSize(AgcDriver::Graphics::ComputeElementMipLayout(AgcDriver::Graphics::ColorTextureTileMode(layered.tileMode), 4, 1920, 1080, 5), 1);
+        const auto layeredEnd = layered.address + 2u * chainBytes + layered.bytes;
+        const auto layeredExact = DrawWriteRanges(layeredTargets, none, true);
+        Require(chainBytes > layered.bytes && Contains(layeredExact, layered.address, layeredEnd) && !Touches(layeredExact, layeredEnd, layeredEnd + 1), "the exact color range of a layered view of a mipmapped array does not step layers by the whole mip chain");
         const auto drawRanges = [&](const ShaderRecompiler::RecompileResult& result, bool exactWrites) {
             const std::array<AgcDriver::Graphics::CompiledShader, 1> only{{{ShaderRecompiler::ShaderStage::Fragment, &result, 0}}};
             return DrawWriteRanges(state, only, exactWrites);

@@ -602,6 +602,20 @@ int main() {
     std::uint32_t context2 = 0;
     Require(sceAcmContextCreate(&context2) == 0 && context2 != 0 && context2 != context1);
 
+    constexpr std::uint32_t noBatch = 0xFFFFFFFFu;
+    Require(sceAcmBatchWait(0, noBatch, noBatch) == BadContext);
+    Require(sceAcmBatchWait(999999, noBatch, noBatch) == BadContext);
+    Require(sceAcmBatchWait(context2, noBatch, noBatch) == 0);
+    for (const std::uint32_t unknown : {0u, 1u, noBatch - 1}) {
+        bool refused = false;
+        try {
+            static_cast<void>(sceAcmBatchWait(context2, unknown, noBatch));
+        } catch (const std::exception&) {
+            refused = true;
+        }
+        Require(refused);
+    }
+
     std::uint32_t batch1 = 0;
     AcmBatchError validError{};
     Require(sceAcmBatchStartBuffer(0, nullptr, 0, nullptr, &batch1) == BadContext);
@@ -642,6 +656,7 @@ int main() {
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, reinterpret_cast<AcmBatchError*>(0x10), &batch2) == BadPointer);
     Require(errno == 0);
     Require(sceAcmBatchWait(context2, batch2, 0) == 0);
+    Require(sceAcmBatchWait(context2, noBatch, noBatch) == 0);
     std::uint32_t nextBatch = 0;
     Require(sceAcmBatchStartBuffer(context1, nullptr, 8, nullptr, &nextBatch) == BadPointer && nextBatch == 0);
     Require(sceAcmBatchStartBuffer(context1, nullptr, 0, nullptr, &nextBatch) == 0 && nextBatch == batch1 + 1);

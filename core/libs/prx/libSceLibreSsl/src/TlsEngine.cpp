@@ -94,6 +94,12 @@ constexpr int GuestSendTimeout = 0x1005;
 constexpr int GuestReceiveTimeout = 0x1006;
 constexpr int GuestGetStatusFlags = 3;
 constexpr int GuestNonBlockingFlag = 4;
+constexpr unsigned char HandshakeRecord = 22;
+constexpr unsigned char ClientHelloMessage = 1;
+constexpr unsigned char ServerHelloMessage = 2;
+constexpr std::size_t RecordHeaderBytes = 5;
+constexpr std::size_t HelloRandomOffset = RecordHeaderBytes + 4 + 2;
+constexpr std::size_t HelloPrefixBytes = HelloRandomOffset + 32;
 
 struct GuestTimeval {
     std::int64_t seconds;
@@ -272,6 +278,9 @@ struct Connection::State {
     std::size_t heldOffset = 0;
     std::vector<unsigned char> scratch;
     PendingWrite pendingWrite;
+    HelloRandoms randoms;
+    std::array<unsigned char, HelloPrefixBytes> receivedPrefix{};
+    std::size_t receivedPrefixLength = 0;
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context drbg;
     mbedtls_x509_crt trusted;
@@ -335,6 +344,7 @@ struct Connection::State {
             if (int result = mbedtls_ssl_set_hostname(&ssl, hostnameSet ? hostname.c_str() : nullptr)) Fail("host name setup failed", result);
         }
         mbedtls_ssl_set_bio(&ssl, this, Send, Receive, nullptr);
+        mbedtls_ssl_set_export_keys_cb(&ssl, ExportKeys, this);
         prepared = true;
     }
 
@@ -352,6 +362,7 @@ struct Connection::State {
 
     static int Send(void* argument, const unsigned char* buffer, std::size_t length) {
         auto& self = *static_cast<State*>(argument);
+        if (self.sentTotal == 0 && length >= HelloPrefixBytes) self.NoteHello(buffer, !self.server);
         const auto chunk = static_cast<int>(std::min<std::size_t>(length, INT_MAX));
         self.hostError = 0;
         const auto sent = self.Transfer(true, const_cast<unsigned char*>(buffer), chunk);
@@ -375,6 +386,29 @@ struct Connection::State {
         return 0;
     }
 
+    static void ExportKeys(void* argument, mbedtls_ssl_key_export_type, const unsigned char*, std::size_t, const unsigned char clientRandom[32],
+                           const unsigned char serverRandom[32], mbedtls_tls_prf_types) {
+        auto& self = *static_cast<State*>(argument);
+        std::memcpy(self.randoms.client.data(), clientRandom, self.randoms.client.size());
+        std::memcpy(self.randoms.server.data(), serverRandom, self.randoms.server.size());
+    }
+
+    void NoteHello(const unsigned char* record, bool clientHello) {
+        const std::size_t body = (static_cast<std::size_t>(record[3]) << 8) | record[4];
+        if (record[0] != HandshakeRecord || body < HelloPrefixBytes - RecordHeaderBytes) return;
+        if (record[RecordHeaderBytes] != (clientHello ? ClientHelloMessage : ServerHelloMessage)) return;
+        auto& random = clientHello ? randoms.client : randoms.server;
+        std::memcpy(random.data(), record + HelloRandomOffset, random.size());
+    }
+
+    void NoteReceived(const unsigned char* buffer, std::size_t count) {
+        if (receivedPrefixLength == receivedPrefix.size()) return;
+        const auto take = std::min(count, receivedPrefix.size() - receivedPrefixLength);
+        std::memcpy(receivedPrefix.data() + receivedPrefixLength, buffer, take);
+        receivedPrefixLength += take;
+        if (receivedPrefixLength == receivedPrefix.size()) NoteHello(receivedPrefix.data(), server);
+    }
+
     static int ServerName(void* argument, mbedtls_ssl_context*, const unsigned char* name, std::size_t length) {
         static_cast<State*>(argument)->peerServerName.assign(reinterpret_cast<const char*>(name), length);
         return 0;
@@ -387,6 +421,7 @@ struct Connection::State {
         const auto received = self.Transfer(false, buffer, chunk);
         if (received > 0) {
             self.receivedTotal += static_cast<std::uint64_t>(received);
+            self.NoteReceived(buffer, static_cast<std::size_t>(received));
             return static_cast<int>(received);
         }
         self.direction = Direction::Read;
@@ -709,5 +744,7 @@ const char* Connection::Cipher() const {
     if (!state->handshaken) throw std::logic_error("LibreSSL TLS engine: the cipher is read before the handshake finished");
     return mbedtls_ssl_get_ciphersuite(&state->ssl);
 }
+
+const HelloRandoms& Connection::Randoms() const { return state->randoms; }
 
 }

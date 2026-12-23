@@ -862,14 +862,7 @@ static void TestMissingPathListsDirectoryOnce() {
     close(watch);
     { std::ofstream file(root / "plugin.prx.guest.prx"); file << "lower"; }
     { std::ofstream file(root / "Plugin.prx.guest.prx"); file << "upper"; }
-    bool ambiguous = false;
-    try {
-        sceKernelStat((root / "PLUGIN.prx").generic_string().c_str(), &status);
-
-    } catch (const std::runtime_error&) {
-        ambiguous = true;
-    }
-    Require(ambiguous);
+    Require(sceKernelStat((root / "PLUGIN.prx").generic_string().c_str(), &status) == static_cast<int>(0x80020002u));
     std::filesystem::remove_all(root);
 }
 #endif

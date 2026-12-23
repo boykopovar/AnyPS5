@@ -21,6 +21,18 @@ namespace {
 
 void Require(bool value) { if (!value) std::abort(); }
 
+template <typename Callable>
+bool Faults(const char* function, Callable&& callable) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t length = std::strlen(function);
+        return std::strncmp(message, function, length) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 alignas(16) std::array<std::byte, 64> process{};
 
 constexpr int statusNone = 0;
@@ -32,7 +44,7 @@ constexpr std::int32_t resultUserCanceled = 1;
 void RequireCanceledResult(std::uint64_t userData, bool clearsReserved) {
     NpCommerceDialogResult result;
     std::memset(&result, 0x33, sizeof(result));
-    Require(sceNpCommerceDialogGetResult(reinterpret_cast<NpCommerceDialogResult*>(0x10)) == static_cast<int>(0x80B8000Au));
+    Require(Faults("sceNpCommerceDialogGetResult", [] { sceNpCommerceDialogGetResult(reinterpret_cast<NpCommerceDialogResult*>(0x10)); }));
     Require(sceNpCommerceDialogGetResult(&result) == resultUserCanceled);
     Require(result.result == resultUserCanceled);
     Require(result.authorized == 0);
