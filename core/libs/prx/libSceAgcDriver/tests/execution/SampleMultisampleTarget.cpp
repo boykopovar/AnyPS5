@@ -2608,6 +2608,7 @@ void BufferPublication(std::unique_ptr<AgcDriver::VulkanDevice>& device) {
     NoteColorMetadataFill(movedSource.Address(), static_cast<std::size_t>(MultisampledColorBytes(movedColor)), FillOnes);
     CheckUniform(LoadSamples(*device, movedSource), Ones, "before moved dispatch publication");
     const auto beforeMoves = AgcDriver::VulkanDevice::DispatchMoveCounts();
+    const auto beforeCache = AgcDriver::VulkanDevice::DispatchCacheCounts();
     auto movedProgram = warm;
     std::size_t movedBindings = 0u;
     for (auto& binding : movedProgram.bindings) {
@@ -2624,7 +2625,8 @@ void BufferPublication(std::unique_ptr<AgcDriver::VulkanDevice>& device) {
     Require(movedBindings == 1u, "the moved dispatch does not have one read-only buffer");
     check([&] { dispatch(movedProgram); }, false, FillOnes);
     const auto afterMoves = AgcDriver::VulkanDevice::DispatchMoveCounts();
-    Require(afterMoves.moved == beforeMoves.moved + 1u, "the moved native buffer rebuilt instead of reusing its template (checked=" + std::to_string(afterMoves.checked - beforeMoves.checked) + ", exact=" + std::to_string(afterMoves.exact - beforeMoves.exact) + ", moved=" + std::to_string(afterMoves.moved - beforeMoves.moved) + ", refused=" + std::to_string(afterMoves.refused - beforeMoves.refused) + ", filtered=" + std::to_string(afterMoves.filtered - beforeMoves.filtered) + ", rebuilt=" + std::to_string(afterMoves.rebuilt - beforeMoves.rebuilt) + ", served=" + std::to_string(afterMoves.served - beforeMoves.served) + ", in-place=" + std::to_string(afterMoves.inPlace - beforeMoves.inPlace) + ")");
+    const auto afterCache = AgcDriver::VulkanDevice::DispatchCacheCounts();
+    Require(afterMoves.moved == beforeMoves.moved + 1u, "the moved native buffer did not record template reuse (cache-misses=" + std::to_string(afterCache.misses - beforeCache.misses) + ", cache-invalidated=" + std::to_string(afterCache.invalidated - beforeCache.invalidated) + ", checked=" + std::to_string(afterMoves.checked - beforeMoves.checked) + ", exact=" + std::to_string(afterMoves.exact - beforeMoves.exact) + ", moved=" + std::to_string(afterMoves.moved - beforeMoves.moved) + ", refused=" + std::to_string(afterMoves.refused - beforeMoves.refused) + ", filtered=" + std::to_string(afterMoves.filtered - beforeMoves.filtered) + ", rebuilt=" + std::to_string(afterMoves.rebuilt - beforeMoves.rebuilt) + ", served=" + std::to_string(afterMoves.served - beforeMoves.served) + ", in-place=" + std::to_string(afterMoves.inPlace - beforeMoves.inPlace) + ")");
     Require(Refused(block.Address(), Threads * 4u, "the unused original dispatch buffer"), "the moved dispatch consumed or retired its unused original range");
     RequireNoMultisampleTarget(movedSource.Address(), static_cast<std::size_t>(MultisampledColorBytes(movedColor)), "after moved dispatch publication");
     std::puts("native moved dispatch: current source published and unused old guard retained");

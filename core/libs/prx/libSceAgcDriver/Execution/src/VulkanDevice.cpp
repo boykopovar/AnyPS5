@@ -6573,6 +6573,12 @@ VulkanDevice::DispatchMoveCount VulkanDevice::DispatchMoveCounts() {
     return count;
 }
 
+VulkanDevice::DispatchCacheCount VulkanDevice::DispatchCacheCounts() {
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    const auto& counters = Dispatches();
+    return {counters.cacheMisses, counters.cacheInvalidated};
+}
+
 bool VulkanDevice::DispatchRecipes() {
     static const bool noDispatchRecipe = std::getenv("APS5_NO_DISPATCH_RECIPE") != nullptr;
     return !noDispatchRecipe;
