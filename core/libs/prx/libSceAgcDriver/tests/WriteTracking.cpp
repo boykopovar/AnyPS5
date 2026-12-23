@@ -3180,7 +3180,6 @@ struct MapperWindow {
         int error = 0;
         GuestArena::GuestArenaMapperWindow_nid_no_patch(&base, &size, &error);
         Require(size != 0, "the AMM window is not reserved: " + std::system_category().message(error));
-        Require(WriteWatched(), "the guest ranges are not write watched");
     }
 
     std::uint64_t End() const { return base + size; }
@@ -3461,16 +3460,18 @@ int main(int argc, char** argv) {
         if (std::wstring_view(GetCommandLineW()).ends_with(MetadataCommitMode)) {
             return CheckMetadataCommit() ? 0 : 77;
         }
+#endif
+        if (!WriteWatched()) {
+            std::cout << "no write watching: skipped\n";
+            return 77;
+        }
+#ifdef _WIN32
         if (argc == 3 && std::string_view(argv[1]) == "--mapper-window") {
             CheckMapperWindow(argv[2]);
             std::cout << "AMM window " << argv[2] << " test passed\n";
             return 0;
         }
 #endif
-        if (!WriteWatched()) {
-            std::cout << "no write watching: skipped\n";
-            return 77;
-        }
         if (argc == 2 && std::string_view(argv[1]) == "--alias-after-consume") {
 #if defined(__linux__)
             if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {

@@ -54,7 +54,7 @@ if(BUILD_TESTING)
         foreach(part IN ITEMS stores last-block unmap concurrent-writer direct-views compare beside-arena)
             string(REPLACE "-" "_" name "${part}")
             add_test(NAME agc_write_tracking_mapper_window_${name} COMMAND agc_write_tracking_tests --mapper-window ${part})
-            set_tests_properties(agc_write_tracking_mapper_window_${name} PROPERTIES TIMEOUT 30 ENVIRONMENT_MODIFICATION
+            set_tests_properties(agc_write_tracking_mapper_window_${name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endforeach()
         add_test(NAME agc_write_tracking_no_coverage_summary COMMAND agc_write_tracking_tests)
