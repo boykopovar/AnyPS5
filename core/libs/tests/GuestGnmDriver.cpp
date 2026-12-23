@@ -380,6 +380,23 @@ void TestQueries() {
     check(sceGnmLogicalCuIndexToPhysicalCuIndex(0xffffffffu, 0xffffffffu) == 0, "the CU index with engine and cuIndex 0xffffffff was not 0");
 }
 
+void TestCaptureState() {
+    constexpr int ValidationNotEnabled = static_cast<int>(0x80d13fffu);
+    constexpr int RazorNotLoaded = static_cast<int>(0x80d15001u);
+    constexpr int CaptureFailedInternal = static_cast<int>(0x80d1500fu);
+    check(sceGnmAreSubmitsAllowed() == 1, "submits are not allowed by default");
+    check(!sceGnmIsUserPaEnabled(), "user PA is enabled by default");
+    check(!sceGnmDriverCaptureInProgress(), "capture is in progress by default");
+    sceGnmFlushGarlic();
+    check(sceGnmDriverTriggerCapture() == RazorNotLoaded, "capture trigger without Razor");
+    check(sceGnmValidateCommandBuffers() == ValidationNotEnabled, "validation without the debug toggle");
+    check(!sceRazorIsLoaded(), "Razor is loaded by default");
+    for (const auto call : {sceRazorCaptureImmediate, sceRazorCaptureSinceLastFlip,
+            sceRazorCaptureCommandBuffersOnlyImmediate, sceRazorCaptureCommandBuffersOnlySinceLastFlip}) {
+        check(call() == CaptureFailedInternal, "Razor capture without Razor");
+    }
+}
+
 void TestResourceRegistration() {
     constexpr int Failure = static_cast<int>(0x8EEE00FFu);
     check(sceGnmRegisterOwner_nid_disambig1(nullptr, "owner") == Failure, "a resource owner was registered on retail firmware");
@@ -430,6 +447,7 @@ void TestUnwritableBuffers() {
 int main() {
     try {
         TestQueries();
+        TestCaptureState();
         TestWriters();
         TestEmbeddedShaders();
         TestUnwritableBuffers();
