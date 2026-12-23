@@ -518,6 +518,69 @@ void CheckBackgroundWaitsForForeground() {
     Require(admitted.load(), "a background compile that fits once the foreground compile ended was not admitted");
 }
 
+void CheckOnlyABlockedCompileReportsTheWait() {
+    unsigned reads = 0;
+    unsigned blocked = 0;
+    CompileMemory roomy([&] {
+        ++reads;
+        return std::optional<std::uint64_t>{ModuleCost};
+    }, 1ms);
+    {
+        const CompileMemory::Background admission(roomy, Module, [&] { ++blocked; });
+        Require(admission.Admitted() && reads == 1 && blocked == 0, "a background compile with enough memory reported that it was blocked");
+    }
+    CompileMemory tight([] { return std::optional<std::uint64_t>{ModuleCost - 1}; }, 1ms);
+    const CompileMemory::Background skipped(tight, Module, [&] { ++blocked; });
+    Require(!skipped.Admitted() && blocked == 0, "a background compile that is skipped without waiting reported that it was blocked");
+}
+
+void CheckReleaseBeforeTheWaitIsNotLost() {
+    CompileMemory memory([] { return std::optional<std::uint64_t>{ModuleCost * 3 / 2}; }, 10s);
+    std::atomic<bool> foregroundRunning{false};
+    std::atomic<bool> releaseForeground{false};
+    std::thread foreground([&] {
+        static_cast<void>(memory.Compile(Module, "test", [&] {
+            foregroundRunning = true;
+            while (!releaseForeground) std::this_thread::sleep_for(1ms);
+            return VK_SUCCESS;
+        }));
+    });
+    WaitForGatedWorker([&] { return foregroundRunning.load(); }, releaseForeground, foreground, "the foreground compile never started");
+    unsigned blocked = 0;
+    const auto start = std::chrono::steady_clock::now();
+    const CompileMemory::Background admission(memory, Module, [&] {
+        ++blocked;
+        releaseForeground = true;
+        foreground.join();
+    });
+    const auto waited = std::chrono::steady_clock::now() - start;
+    if (foreground.joinable()) {
+        releaseForeground = true;
+        foreground.join();
+    }
+    Require(blocked == 1, "a background compile held by a foreground compile reported the wait " + std::to_string(blocked) + " times");
+    Require(admission.Admitted() && waited < 5s, "a background compile slept through memory released between its check and its wait");
+}
+
+void CheckBlockedCompileReportsTheWaitOnce() {
+    std::atomic<std::uint64_t> headroom{ModuleCost};
+    CompileMemory memory([&] { return std::optional<std::uint64_t>{headroom.load()}; }, 1ms);
+    const CompileMemory::Background first(memory, Module);
+    std::atomic<unsigned> blocked{0};
+    std::atomic<bool> admitted{false};
+    std::thread second([&] {
+        const CompileMemory::Background admission(memory, Module, [&] { ++blocked; });
+        admitted = admission.Admitted();
+    });
+    const bool waiting = Eventually([&] { return memory.BackgroundWaiting() == 1; });
+    const auto reported = blocked.load();
+    std::this_thread::sleep_for(20ms);
+    headroom = ModuleCost * 2;
+    second.join();
+    Require(waiting && reported == 1, "a background compile waited for memory without reporting it first");
+    Require(admitted.load() && blocked == 1, "a background compile reported one wait " + std::to_string(blocked.load()) + " times");
+}
+
 void CheckBackgroundWaitsForHeadroom() {
     std::atomic<std::uint64_t> headroom{ModuleCost};
     CompileMemory memory([&] { return std::optional<std::uint64_t>{headroom.load()}; }, 1ms);
@@ -707,6 +770,9 @@ int main() {
         CheckBackgroundBesideForegroundLeavesTheReserve();
         CheckForegroundIsNeverHeld();
         CheckBackgroundWaitsForForeground();
+        CheckOnlyABlockedCompileReportsTheWait();
+        CheckReleaseBeforeTheWaitIsNotLost();
+        CheckBlockedCompileReportsTheWaitOnce();
         CheckBackgroundWaitsForHeadroom();
         CheckRetryWaitsForBackground();
         CheckRetryAfterDrainTimeout();
