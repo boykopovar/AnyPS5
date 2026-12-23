@@ -2737,6 +2737,39 @@ void TestTrailingVideoAfterShortAudio() {
     Check(allocations.blocks.empty(), "trailing video allocations leaked");
 }
 
+void TestLoopKeepsBufferedAudioGapless() {
+    Events events;
+    AvPlayerInitData init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "gapless loop init failed");
+    Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "gapless loop source failed");
+    Check(WaitFor([&] { return events.Seen(EventReady); }), "gapless loop ready missing");
+    Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "gapless loop video failed");
+    Check(sceAvPlayerEnableStream(player, EnglishAudioStream) == 0, "gapless loop audio failed");
+    Check(sceAvPlayerSetLooping(player, 1) == 0, "gapless loop looping failed");
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 0.0);
+    Check(sceAvPlayerStart(player) == 0, "gapless loop start failed");
+    Check(WaitFor([&] { return events.Seen(EventPlay); }), "gapless loop play missing");
+    AvPlayerFrameInfoEx frame{};
+    AvPlayerFrameInfo sound{};
+    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "gapless loop first video missing");
+    std::uint64_t lastAudio = 0;
+    std::uint64_t clock = 0;
+    const bool wrapped = WaitFor([&] {
+        sceAvPlayerGetVideoDataEx(player, &frame);
+        if (!sceAvPlayerGetAudioData(player, &sound)) return false;
+        if (sound.timestamp < lastAudio) return true;
+        lastAudio = sound.timestamp;
+        clock = sceAvPlayerCurrentTime(player);
+        return false;
+    });
+    Check(lastAudio >= 900 && clock <= lastAudio && clock + 50 >= lastAudio, "gapless loop did not buffer the pass ahead of the clock");
+    Check(wrapped, "the loop withheld the next pass's audio from a buffering title: audio " + std::to_string(lastAudio) + ", clock " + std::to_string(clock));
+    Check(sceAvPlayerClose(player) == 0, "gapless loop close failed");
+    std::lock_guard lock(allocations.mutex);
+    Check(allocations.blocks.empty(), "gapless loop allocations leaked");
+}
+
 void TestLoopKeepsTrailingVideoAfterShortAudio() {
     WriteShortAudioMovie();
     Events events;
@@ -3100,6 +3133,7 @@ int main(int argc, char** argv) {
         TestAudioEofClockRebase();
         TestAudioClockAdvancesAfterEof();
         TestTrailingVideoAfterShortAudio();
+        TestLoopKeepsBufferedAudioGapless();
         TestLoopKeepsTrailingVideoAfterShortAudio();
         {
             errno = 71;
