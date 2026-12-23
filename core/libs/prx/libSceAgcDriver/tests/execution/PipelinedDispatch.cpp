@@ -595,7 +595,6 @@ int main(int argc, char** argv) {
         AgcDriverRegisterShader_nid_postfix(&keyFillShader);
         Shader planeClearShader = ComputeShader(PlaneClearCode.data(), sizeof(PlaneClearCode));
         AgcDriverRegisterShader_nid_postfix(&planeClearShader);
-        const auto expectInline = [&](std::size_t round) { return round == 0 || dispatchMisses || !pipelinedDispatch; };
 
         auto* htile = NewBlock();
         constexpr std::uint32_t htileRecords = 64;
@@ -655,7 +654,7 @@ int main(int argc, char** argv) {
                 check(keys[word] == expected, "key fill round " + std::to_string(round) + ": dword " + std::to_string(word) + " is " + std::to_string(keys[word]) + ", expected " + std::to_string(expected));
             }
             std::printf("pipelined dispatch: key fill round %zu: %s\n", round, Describe(handling).c_str());
-            if (expectInline(round)) check(!handling.queued && handling.drains >= 1, "a key fill dispatch did not keep the inline path in round " + std::to_string(round) + ": " + Describe(handling));
+            check(!handling.queued && handling.drains >= 1, "a key fill dispatch did not keep the inline path in round " + std::to_string(round) + ": " + Describe(handling));
         }
 
         auto* plane = NewBlock(true);
@@ -685,10 +684,7 @@ int main(int argc, char** argv) {
             const auto matched = AgcDriver::Graphics::DepthClearCounts().matched - before.matched;
             std::printf("pipelined dispatch: depth plane clear round %zu: %s, %llu depth plane clears matched\n", round, Describe(handling).c_str(), static_cast<unsigned long long>(matched));
             check(matched == 1u, "depth plane round " + std::to_string(round) + ": " + (handling.queued ? "the queued" : "the inline") + " dispatch matched " + std::to_string(matched) + " depth plane clears, expected 1");
-            if (expectInline(round)) {
-                check(!handling.queued && handling.drains >= 1, "a depth plane clear dispatch did not keep the inline path in round " + std::to_string(round) + ": " + Describe(handling));
-                check(matched == 1u, "depth plane round " + std::to_string(round) + ": the inline path matched " + std::to_string(matched) + " depth plane clears, expected 1");
-            }
+            check(!handling.queued && handling.drains >= 1, "a depth plane clear dispatch did not keep the inline path in round " + std::to_string(round) + ": " + Describe(handling));
         }
         alignas(256) static constexpr std::array<std::uint32_t, 17> nativeHtileCode{0xd7460000u, 0x04010c06u, 0x34000084u, 0xdc388000u, 0x04020000u, 0xbf8c3f70u, 0xd7710008u, 0x00120805u, 0xd7710009u, 0x00120a05u, 0xd771000au, 0x00120c05u, 0xd771000bu, 0x00120e05u, 0xdc788000u, 0x00020800u, 0xbf810000u};
         Shader nativeHtileShader = ComputeShader(nativeHtileCode.data(), sizeof(nativeHtileCode));
