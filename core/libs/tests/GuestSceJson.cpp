@@ -610,6 +610,39 @@ static void ScalarConstructors() {
     Require(liveAllocations == allocations);
 }
 
+static void ScalarReferences() {
+    Value value {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&value);
+    _ZN3sce4Json5Value3setEb_nid_no_patch(&value, true);
+    Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&value) == TypeBoolean);
+    auto* boolean = _ZN3sce4Json5Value12referBooleanEv_nid_no_patch(&value);
+    Require(boolean && *boolean);
+    *boolean = false;
+    Require(Serialize(value) == "false");
+
+    _ZN3sce4Json5Value3setEl_nid_no_patch(&value, -4294967297ll);
+    Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&value) == TypeInteger);
+    auto* integer = _ZN3sce4Json5Value12referIntegerEv_nid_no_patch(&value);
+    Require(integer && *integer == -4294967297ll);
+    *integer = -9223372036854775807ll - 1;
+    Require(Serialize(value) == "-9223372036854775808");
+
+    _ZN3sce4Json5Value3setEm_nid_no_patch(&value, 0x8000000000000001ull);
+    Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&value) == TypeUInteger);
+    auto* uinteger = _ZN3sce4Json5Value13referUIntegerEv_nid_no_patch(&value);
+    Require(uinteger && *uinteger == 0x8000000000000001ull);
+    *uinteger = 18446744073709551615ull;
+    Require(Serialize(value) == "18446744073709551615");
+
+    _ZN3sce4Json5Value3setEd_nid_no_patch(&value, 0.25);
+    Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&value) == TypeReal);
+    auto* real = _ZN3sce4Json5Value9referRealEv_nid_no_patch(&value);
+    Require(real && *real == 0.25);
+    *real = -1.5;
+    Require(Serialize(value) == "-1.500000");
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&value);
+}
+
 int main() {
     Uninitialized();
     Initializer initializer {};
@@ -626,6 +659,7 @@ int main() {
     Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKc_nid_no_patch(&value, "missing.json") == ErrorFileBufferSize);
     Document();
     ScalarConstructors();
+    ScalarReferences();
     NullAccess();
     Errors();
     Tree();

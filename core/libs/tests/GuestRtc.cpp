@@ -640,6 +640,10 @@ int main(int argc, char** argv) {
     result.tick = 123;
     Require(sceRtcTickAddMicroseconds(&result, &source, 1500) == 0 && result.tick == leapDayTick + 1500);
     Require(sceRtcTickAddMinutes(&result, &source, 90) == 0 && result.tick == leapDayTick + 5400000000ull);
+    const RtcTick zeroTick{};
+    constexpr std::int64_t wideAmount = 0x100000001ll;
+    Require(sceRtcTickAddSeconds(&result, &zeroTick, wideAmount) == 0 && result.tick == 4294967297000000ull);
+    Require(sceRtcTickAddMinutes(&result, &zeroTick, wideAmount) == 0 && result.tick == 257698037820000000ull);
     Require(sceRtcTickAddHours(&result, &source, -2) == 0 && result.tick == leapDayTick - 7200000000ull);
     Require(sceRtcTickAddWeeks(&result, &source, 1) == 0 && result.tick == leapDayTick + 604800000000ull);
     Require(sceRtcSetTick(&converted, &result) == 0 && converted.month == 3 && converted.day == 7);

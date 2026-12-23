@@ -80,8 +80,17 @@ inline SonyHostTimeZone SonyHostZoneAt_nid_no_patch(std::int64_t utcTime) {
         t = static_cast<std::time_t>(offset < 0 ? offset + cycleSeconds : offset);
         if (localtime_r(&t, &local) == nullptr) throw std::runtime_error(std::string(__func__) + ": no host local time for " + std::to_string(utcTime));
     }
-    const std::int64_t daylight = local.tm_isdst > 0 ? static_cast<std::int64_t>(local.tm_gmtoff) + ::timezone : 0;
-    return {static_cast<std::int64_t>(local.tm_gmtoff) - daylight, daylight};
+    const std::int64_t totalOffset = local.tm_gmtoff;
+    if (local.tm_isdst <= 0) return {totalOffset, 0};
+
+    local.tm_isdst = 0;
+    const int savedErrno = errno;
+    errno = 0;
+    const std::time_t standard = std::mktime(&local);
+    const bool converted = standard != static_cast<std::time_t>(-1) || errno == 0;
+    errno = savedErrno;
+    const std::int64_t daylight = converted ? static_cast<std::int64_t>(standard) - t : totalOffset + ::timezone;
+    return {totalOffset - daylight, daylight};
 #endif
 }
 

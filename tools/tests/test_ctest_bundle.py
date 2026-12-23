@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -417,6 +418,20 @@ class CTestBundleCliTests(BundleFixture, unittest.TestCase):
         self.assertIn("Expecting property name", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        output = self.root / "closed-pipe-output"
+        environment = dict(os.environ, **self.environment)
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            result = subprocess.run([sys.executable, str(TOOL), "prepare", "--directory", str(self.directory),
+                                     "--github-output", str(output)], cwd=self.source, env=environment,
+                                    stdout=write_fd, stderr=subprocess.PIPE)
+        finally:
+            os.close(write_fd)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b"")
+
     def test_cli_rejects_malformed_preparation_manifest(self):
         for index, value in enumerate(([], None, {"format": "wrong"},
                                        {"format": "anyps5-ctest-bundle/1", "phase": "prepared",
@@ -575,6 +590,54 @@ class CTestBundleRepeatTests(CTestFixture, unittest.TestCase):
                 self.assertEqual(collected["test"]["repeat"], repeat)
                 self.assertNotIn("attempts", collected["test"])
                 self.assertEqual((directory / "published/ctest.xml").read_bytes(), report.read_bytes())
+
+
+class WriteStdoutTests(unittest.TestCase):
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = ctest_bundle.sys.stdout
+        try:
+            ctest_bundle.sys.stdout = None
+            ctest_bundle.write_stdout("output")
+        finally:
+            ctest_bundle.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = ctest_bundle.sys.stdout
+        try:
+            broken = BrokenPipe()
+            ctest_bundle.sys.stdout = broken
+            with patch.object(ctest_bundle.os, "open", side_effect=OSError(24, "too many open files")):
+                ctest_bundle.write_stdout("output")
+            self.assertIsNot(ctest_bundle.sys.stdout, broken)
+            ctest_bundle.sys.stdout.flush()
+        finally:
+            ctest_bundle.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = ctest_bundle.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            ctest_bundle.sys.stdout = broken
+            with patch.object(ctest_bundle.os, "open", return_value=devnull), \
+                    patch.object(ctest_bundle.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                ctest_bundle.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(ctest_bundle.sys.stdout, broken)
+            ctest_bundle.sys.stdout.flush()
+        finally:
+            ctest_bundle.sys.stdout = original
 
 
 if __name__ == "__main__":

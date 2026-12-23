@@ -122,6 +122,8 @@ inline int ResolvePathError_nid_no_patch(const char* path, std::filesystem::path
     try {
         resolved = archived ? ResolveArchivedPath_nid_no_patch(path, module) : module ? ResolvePathOrRelinkedModule_nid_no_patch(path) : ResolvePath_nid_no_patch(path);
         return 0;
+    } catch (const GuestPathAmbiguityError&) {
+        return 2;
     } catch (const std::filesystem::filesystem_error& error) {
         if (error.code() == std::errc::illegal_byte_sequence) return 2;
         return FilesystemError(error.code());

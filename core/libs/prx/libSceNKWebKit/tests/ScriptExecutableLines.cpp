@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 
 using namespace NKWebKit::JscAbi;
 
@@ -126,23 +127,23 @@ static void TestFunctionSourceSwitch() {
 }
 
 template <typename F>
-static bool Throws(F function) {
+static bool Faults(F function) {
     try {
         function();
-    } catch (const std::invalid_argument&) {
-        return true;
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
     }
     return false;
 }
 
 static void TestNull() {
-    Require(Throws([] { _ZNK3JSC16ScriptExecutable8lastLineEv(nullptr); }));
-    Require(Throws([] { _ZNK3JSC16ScriptExecutable9endColumnEv(nullptr); }));
+    Require(Faults([] { _ZNK3JSC16ScriptExecutable8lastLineEv(nullptr); }));
+    Require(Faults([] { _ZNK3JSC16ScriptExecutable9endColumnEv(nullptr); }));
 
     Cell cell;
     Prepare(cell, kFunctionExecutableType, 0, 0);
-    Require(Throws([&] { _ZNK3JSC16ScriptExecutable8lastLineEv(&cell); }));
-    Require(Throws([&] { _ZNK3JSC16ScriptExecutable9endColumnEv(&cell); }));
+    Require(Faults([&] { _ZNK3JSC16ScriptExecutable8lastLineEv(&cell); }));
+    Require(Faults([&] { _ZNK3JSC16ScriptExecutable9endColumnEv(&cell); }));
 }
 
 int main() {

@@ -119,12 +119,11 @@ Region MapAbutting() {
 }
 
 template <typename TCall>
-bool ThrowsInvalid(TCall&& call) {
-    errno = 76;
+bool Faults(TCall&& call) {
     try {
         call();
-    } catch (const std::invalid_argument&) {
-        return errno == 76;
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).find("faults on") != std::string::npos;
     }
     return false;
 }
@@ -158,14 +157,14 @@ void AbuttingChecks() {
     Require(region.table->primary[7] == 0x5038);
 
     auto* guard = static_cast<unsigned char*>(region.memory) + region.pageSize;
-    Require(ThrowsInvalid([&] { _new_setup_nid_postfix(guard); }));
+    Require(Faults([&] { _new_setup_nid_postfix(guard); }));
     const auto nearMax = std::numeric_limits<std::uintptr_t>::max() - 4;
-    Require(ThrowsInvalid([&] { _new_setup_nid_postfix(reinterpret_cast<const void*>(nearMax)); }));
+    Require(Faults([&] { _new_setup_nid_postfix(reinterpret_cast<const void*>(nearMax)); }));
 
     auto* straddlingPrimary = reinterpret_cast<Table*>(guard - 0x40);
     std::memset(straddlingPrimary, 0, 0x40);
     straddlingPrimary->size = 0x50;
-    Require(ThrowsInvalid([&] { _new_setup_nid_postfix(straddlingPrimary); }));
+    Require(Faults([&] { _new_setup_nid_postfix(straddlingPrimary); }));
 
     std::memset(region.table, 0, 0x50);
     region.table->size = 0x70;
@@ -176,13 +175,13 @@ void AbuttingChecks() {
     std::memset(region.table, 0, 0x50);
     region.table->size = 0x70;
     Fill(region.table->primary, 8, 0x5000);
-    Require(ThrowsInvalid([&] { _new_setup_nid_postfix(region.table); }));
+    Require(Faults([&] { _new_setup_nid_postfix(region.table); }));
 
     auto* straddlingTrailing = reinterpret_cast<Table*>(guard - 0x70);
     std::memset(straddlingTrailing, 0, 0x70);
     straddlingTrailing->size = 0xc0;
     Fill(straddlingTrailing->primary, 8, 0x6000);
-    Require(ThrowsInvalid([&] { _new_setup_nid_postfix(straddlingTrailing); }));
+    Require(Faults([&] { _new_setup_nid_postfix(straddlingTrailing); }));
 
     auto* trapped = static_cast<Table*>(region.memory);
     std::memset(trapped, 0, sizeof(*trapped));

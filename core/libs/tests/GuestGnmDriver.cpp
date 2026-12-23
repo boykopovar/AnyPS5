@@ -380,6 +380,23 @@ void TestQueries() {
     check(sceGnmLogicalCuIndexToPhysicalCuIndex(0xffffffffu, 0xffffffffu) == 0, "the CU index with engine and cuIndex 0xffffffff was not 0");
 }
 
+void TestCaptureState() {
+    constexpr int ValidationNotEnabled = static_cast<int>(0x80d13fffu);
+    constexpr int RazorNotLoaded = static_cast<int>(0x80d15001u);
+    constexpr int CaptureFailedInternal = static_cast<int>(0x80d1500fu);
+    check(sceGnmAreSubmitsAllowed() == 1, "submits are not allowed by default");
+    check(!sceGnmIsUserPaEnabled(), "user PA is enabled by default");
+    check(!sceGnmDriverCaptureInProgress(), "capture is in progress by default");
+    sceGnmFlushGarlic();
+    check(sceGnmDriverTriggerCapture() == RazorNotLoaded, "capture trigger without Razor");
+    check(sceGnmValidateCommandBuffers() == ValidationNotEnabled, "validation without the debug toggle");
+    check(!sceRazorIsLoaded(), "Razor is loaded by default");
+    for (const auto call : {sceRazorCaptureImmediate, sceRazorCaptureSinceLastFlip,
+            sceRazorCaptureCommandBuffersOnlyImmediate, sceRazorCaptureCommandBuffersOnlySinceLastFlip}) {
+        check(call() == CaptureFailedInternal, "Razor capture without Razor");
+    }
+}
+
 void TestResourceRegistration() {
     constexpr int Failure = static_cast<int>(0x8EEE00FFu);
     check(sceGnmRegisterOwner_nid_disambig1(nullptr, "owner") == Failure, "a resource owner was registered on retail firmware");
@@ -414,13 +431,26 @@ void TestEmbeddedShaders() {
     check(words[17] == 0xc00a1000u && words[18] == 0, "the fullscreen embedded vertex shader does not end with the NOP packet");
 }
 
+void TestUnwritableBuffers() {
+    static constexpr std::array<std::uint32_t, 0x100> readOnly{0xdeadbeefu};
+    for (auto* cmd : {reinterpret_cast<std::uint32_t*>(0x10), const_cast<std::uint32_t*>(readOnly.data())}) {
+        check(sceGnmInsertPopMarker(cmd, 6) == -1, "an unwritable pop marker buffer was accepted");
+        check(sceGnmInsertDingDongMarker_nid_disambig1(cmd, 4) == -1, "an unwritable ding dong marker buffer was accepted");
+        check(sceGnmSetEmbeddedPsShader_nid_disambig1(cmd, 0x100, 0, 0) == -1, "an unwritable embedded pixel shader buffer was accepted");
+        check(sceGnmSetEmbeddedVsShader_nid_disambig1(cmd, 0x100, 0, 0) == -1, "an unwritable embedded vertex shader buffer was accepted");
+    }
+    check(readOnly[0] == 0xdeadbeefu, "a read-only command buffer was written");
+}
+
 }
 
 int main() {
     try {
         TestQueries();
+        TestCaptureState();
         TestWriters();
         TestEmbeddedShaders();
+        TestUnwritableBuffers();
         TestResourceRegistration();
         TestSubmitValidation();
         TestWorkloads();

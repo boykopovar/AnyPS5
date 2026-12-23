@@ -25,13 +25,21 @@
  */
 
 #include "prx/libSceNKWebKit/include/ProxyServerExports.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
 #include <stdexcept>
 
 extern "C" {
 
 NKWebKit::ProxyAbi::ProxyServerVector* APS5_VABI _ZN7WebCore18proxyServersForURLERKN3WTF3URLE(NKWebKit::ProxyAbi::ProxyServerVector* result, const NKWebKit::WtfAbi::URL*) {
     if (!result) throw std::invalid_argument("WebCore::proxyServersForURL: null result");
+    const int savedErrno = errno;
+    const GuestArena::HostWrite guard(result, sizeof(*result));
+    const bool writable = guard.Open() && GuestWritable_nid_no_patch(result, sizeof(*result));
+    errno = savedErrno;
+    if (!writable) throw std::invalid_argument("WebCore::proxyServersForURL: unwritable result");
     result->buffer = nullptr;
     result->capacity = 0;
     result->size = 0;

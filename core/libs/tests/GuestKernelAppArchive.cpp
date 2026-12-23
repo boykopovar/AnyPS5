@@ -14,6 +14,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/AppArchive.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1360,15 +1361,73 @@ void Mappings(const std::filesystem::path& root) {
 
 }
 
+void ArchivedDirectoryDescriptorResolution() {
+    const int directory = sceKernelOpen("/app0/Data", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Check(directory >= 0);
+    const int dot = OpenInDirectory_nid_no_patch(directory, ".", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Check(dot >= 0 && sceKernelClose(dot) == 0);
+    FileStat status{};
+    Check(StatInDirectory_nid_no_patch(directory, ".", &status, true) == 0 && (status.st_mode & TypeMask) == DirectoryType);
+    const int parentRelative = OpenInDirectory_nid_no_patch(directory, "../Data/Small.txt", SCE_KERNEL_O_RDONLY, 0);
+    Check(parentRelative >= 0);
+    char text[3]{};
+    Check(sceKernelRead(parentRelative, text, sizeof(text)) == sizeof(text) && std::memcmp(text, "zar", 3) == 0);
+    Check(sceKernelClose(parentRelative) == 0);
+    const int parent = OpenInDirectory_nid_no_patch(directory, "..", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Check(parent >= 0);
+    Check(StatInDirectory_nid_no_patch(directory, "..", &status, true) == 0 && (status.st_mode & TypeMask) == DirectoryType);
+    const int parentFile = OpenInDirectory_nid_no_patch(parent, "Data/Small.txt", SCE_KERNEL_O_RDONLY, 0);
+    Check(parentFile >= 0);
+    char parentText[3]{};
+    Check(sceKernelRead(parentFile, parentText, sizeof(parentText)) == sizeof(parentText) && std::memcmp(parentText, "zar", 3) == 0);
+    Check(sceKernelClose(parentFile) == 0);
+    Check(sceKernelClose(parent) == 0);
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path shadow = std::filesystem::current_path() / ("shadow-app0-" + stamp);
+    Check(std::filesystem::create_directory(shadow));
+    AddPathAlias_nid_no_patch("/app0", std::filesystem::canonical(shadow).string().c_str());
+    const int shadowedParent = OpenInDirectory_nid_no_patch(directory, "..", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Check(shadowedParent >= 0);
+    Check(StatInDirectory_nid_no_patch(directory, "..", &status, true) == 0 && (status.st_mode & TypeMask) == DirectoryType);
+    const int shadowedFile = OpenInDirectory_nid_no_patch(shadowedParent, "Data/Small.txt", SCE_KERNEL_O_RDONLY, 0);
+    Check(shadowedFile >= 0);
+    char shadowedText[3]{};
+    Check(sceKernelRead(shadowedFile, shadowedText, sizeof(shadowedText)) == sizeof(shadowedText) && std::memcmp(shadowedText, "zar", 3) == 0);
+    Check(sceKernelClose(shadowedFile) == 0);
+    const int shadowedDirectory = OpenInDirectory_nid_no_patch(shadowedParent, "Data\\", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Check(shadowedDirectory >= 0);
+    Check(sceKernelClose(shadowedDirectory) == 0);
+    Check(OpenInDirectory_nid_no_patch(directory, "Small.txt\\", SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOTDIR);
+    Check(StatInDirectory_nid_no_patch(directory, "Small.txt\\", &status, true) == SCE_KERNEL_ERROR_ENOTDIR);
+    Check(sceKernelClose(shadowedParent) == 0);
+    RemovePathAlias_nid_no_patch("/app0");
+    Check(std::filesystem::remove(shadow));
+    Check(sceKernelClose(directory) == 0);
+}
+
+#ifdef _WIN32
+std::optional<std::filesystem::path> ShortHostRoot(const std::filesystem::path& root) {
+    std::wstring buffer(root.native().size() + 1, L'\0');
+    for (;;) {
+        const DWORD requested = static_cast<DWORD>(buffer.size());
+        const DWORD length = ::GetShortPathNameW(root.c_str(), buffer.data(), requested);
+        if (length == 0) return std::nullopt;
+        buffer.resize(length);
+        if (length < requested) return std::filesystem::path(buffer);
+    }
+}
+#endif
+
 int main(int argc, char** argv) {
     if (argc != 2) {
-        std::fprintf(stderr, "usage: guest_kernel_app_archive_tests archive|plain|mmap|mmap-failure|mmap-damaged\n");
+        std::fprintf(stderr, "usage: guest_kernel_app_archive_tests archive|plain|mmap|mmap-failure|mmap-damaged|short\n");
         return 2;
     }
     const std::string mode = argv[1];
     const auto root = AppArchiveFixture::EnterFreshRoot("anyps5-kernel-app-archive");
     if (mode == "archive") {
         Archive(root);
+        ArchivedDirectoryDescriptorResolution();
         FileNumbers();
         ConcurrentArchiveDirectoryEntries();
         DirectoryClosedThroughStream(root);
@@ -1378,6 +1437,21 @@ int main(int argc, char** argv) {
         CheckArchiveStatfs();
         Refusals();
         Locks();
+#ifdef _WIN32
+    } else if (mode == "short") {
+        if (const auto shortRoot = ShortHostRoot(root)) std::filesystem::current_path(*shortRoot);
+        Archive(root);
+        ArchivedDirectoryDescriptorResolution();
+        FileNumbers();
+        ConcurrentArchiveDirectoryEntries();
+        DirectoryClosedThroughStream(root);
+        ArchivedDirectoryStream();
+        Reads();
+        Status();
+        CheckArchiveStatfs();
+        Refusals();
+        Locks();
+#endif
     } else if (mode == "mmap") {
         Mappings(root);
     } else if (mode == "mmap-failure" || mode == "mmap-damaged") {

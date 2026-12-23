@@ -87,6 +87,39 @@ constexpr std::array<std::uint32_t, 4> GameNullTwin{0x00000000u, 0x00100000u, 0x
 constexpr std::array<std::uint32_t, 4> FloatNull{0x00000000u, 0x00080050u, 0x00000000u, (Format32Float << 12u) | (1u << 9u) | 4u};
 constexpr std::array<std::uint32_t, 4> ZeroNull{0u, 0u, 0u, 0u};
 
+bool RuntimeRawField(const char* group) {
+    return std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv(group) == nullptr;
+}
+
+struct RuntimeFields {
+    bool word1;
+    bool word3;
+    bool alignment;
+};
+
+RuntimeFields FormattedReadOnlyFields() {
+    return {RuntimeRawField("APS5_NO_RUNTIME_BUFFER_STRIDE"), RuntimeRawField("APS5_NO_RUNTIME_BUFFER_FORMAT") && std::getenv("APS5_RUNTIME_FORMATTED_BUFFER_FORMAT") != nullptr, RuntimeRawField("APS5_NO_RUNTIME_BUFFER_ALIGNMENT")};
+}
+
+RuntimeFields FormattedWrittenFields() {
+    return {RuntimeRawField("APS5_NO_RUNTIME_BUFFER_STRIDE"), false, RuntimeRawField("APS5_NO_RUNTIME_BUFFER_ALIGNMENT") && std::getenv("APS5_RUNTIME_WRITTEN_BUFFER_ALIGNMENT") != nullptr};
+}
+
+bool SameKeyedFields(const std::array<std::uint32_t, 4>& left, const std::array<std::uint32_t, 4>& right, const RuntimeFields& runtime) {
+    const auto fields = [](const std::array<std::uint32_t, 4>& words) {
+        const auto stride = (words[1] >> 16u) & 0x3fffu;
+        const auto tail = (stride == 0u ? words[2] : stride * words[2]) & 3u;
+        return std::array<std::uint32_t, 4>{words[1] & 0xffff0000u, words[3], words[0] & 3u, tail != 0u ? 1u : 0u};
+    };
+    const auto a = fields(left);
+    const auto b = fields(right);
+    return (runtime.word1 || a[0] == b[0]) && (runtime.word3 || a[1] == b[1]) && (runtime.alignment || (a[2] == b[2] && a[3] == b[3]));
+}
+
+std::string KeyedFieldsName(bool shared) {
+    return shared ? "the same keyed fields in every V# field it specializes" : "keyed fields that differ in a V# field it specializes";
+}
+
 std::uint32_t Pattern(std::uint32_t lane) {
     return 0x9e3779b9u * (lane + 1u) ^ 0x01234567u;
 }
@@ -148,10 +181,14 @@ void BoundThenNull(AgcDriver::VulkanDevice& device, Mode mode) {
     const auto& code = Codes[marker];
     const auto bound = Run(device, code, marker, Descriptor(Input.data(), InputBytes, Format32UInt), "bound", 0xffffffffu, mode);
     const auto absent = Run(device, code, marker, GameNull, "null V#", 0xffffffffu, mode);
-    for (const auto& [descriptor, name] : {std::pair{GameNullTwin, std::string("null V# with other words")}, std::pair{FloatNull, std::string("32_FLOAT null V#")}, std::pair{ZeroNull, std::string("zero V#")}, std::pair{Descriptor(nullptr, InputBytes, Format32UInt), std::string("zero address with records")}, std::pair{Descriptor(Input.data(), 0u, Format16UInt, InputBytes), std::string("zero records with backing memory")}}) {
+    const auto runtime = FormattedWrittenFields();
+    for (const auto& [descriptor, name] : {std::pair{GameNullTwin, std::string("null V# with other words")}, std::pair{FloatNull, std::string("32_FLOAT null V#")}, std::pair{ZeroNull, std::string("zero V#")}, std::pair{Descriptor(Input.data(), 0u, Format16UInt, InputBytes), std::string("zero records with backing memory")}}) {
         const auto other = Run(device, code, marker, descriptor, name, 0xffffffffu, mode);
-        Require(other.pipeline == absent.pipeline && other.spirv == absent.spirv, name + " did not specialize as the first null V#");
+        const bool shared = SameKeyedFields(descriptor, GameNull, runtime);
+        Require((other.pipeline == absent.pipeline && other.spirv == absent.spirv) == shared, name + (shared ? " did not specialize as" : " specialized as") + " the first null V#, with " + KeyedFieldsName(shared));
     }
+    const auto boundFields = Run(device, code, marker, Descriptor(nullptr, InputBytes, Format32UInt), "zero address with records", 0xffffffffu, mode);
+    Require(boundFields.pipeline == bound.pipeline && boundFields.spirv == bound.spirv, "a null V# with the bound V#'s fields did not specialize as the bound V#");
     const auto again = Run(device, code, marker, Descriptor(Input.data(), InputBytes, Format32UInt), "bound again", 0xffffffffu, mode);
     Require(again.pipeline == bound.pipeline, "the bound slot changed modules after a null V#");
     const auto reformatted = Run(device, code, marker, Descriptor(Input.data(), 1u, Format16UInt, InputBytes), "bound 16_UINT structured stride 128", 0xffffu, mode);
@@ -168,7 +205,8 @@ void NullThenBound(AgcDriver::VulkanDevice& device, Mode mode) {
     const auto repeated = Run(device, code, marker, GameNull, "same null V# after the slot was bound", 0xffffffffu, mode);
     Require(repeated.pipeline == first.pipeline && repeated.spirv == first.spirv, "a null V# changed modules after a dispatch bound the slot");
     const auto zero = Run(device, code, marker, ZeroNull, "zero V# after the slot was bound", 0xffffffffu, mode);
-    Require(zero.pipeline == first.pipeline && zero.spirv == first.spirv, "a zero V# did not specialize as the first null V#");
+    const bool shared = SameKeyedFields(ZeroNull, GameNull, FormattedWrittenFields());
+    Require((zero.pipeline == first.pipeline && zero.spirv == first.spirv) == shared, std::string("a zero V# ") + (shared ? "did not specialize as" : "specialized as") + " the first null V#, with " + KeyedFieldsName(shared));
 }
 
 void NullFormattedVector(AgcDriver::VulkanDevice& device, Mode mode) {
@@ -184,15 +222,18 @@ void NullFormattedVector(AgcDriver::VulkanDevice& device, Mode mode) {
             }
         }
     };
+    const std::array<std::array<std::uint32_t, 4>, 3> others{GameNullTwin, FloatNull, ZeroNull};
     expect(GameNull, "8_UINT null V# with DST_SEL X,0,0,1", {0u, 0u, 0u, 0u});
     expect(GameNullTwin, "32_UINT null V# with DST_SEL Y,0,0,1", {0u, 0u, 0u, 0u});
     expect(FloatNull, "32_FLOAT null V# with DST_SEL X,0,0,1", {0u, 0u, 0u, 0u});
     expect(ZeroNull, "zero V#", {0u, 0u, 0u, 0u});
-    for (const auto& outcome : outcomes) Require(outcome.pipeline == outcomes.front().pipeline && outcome.spirv == outcomes.front().spirv, "null V#s with other DST_SELs or formats made different xyzw modules");
-}
-
-bool RuntimeRawField(const char* group) {
-    return std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv(group) == nullptr;
+    expect(GameNull, "8_UINT null V# with DST_SEL X,0,0,1 again", {0u, 0u, 0u, 0u});
+    Require(outcomes.back().pipeline == outcomes.front().pipeline && outcomes.back().spirv == outcomes.front().spirv, "the same null V# made two xyzw modules");
+    const auto runtime = FormattedReadOnlyFields();
+    for (std::size_t index = 0; index < others.size(); ++index) {
+        const bool shared = SameKeyedFields(others[index], GameNull, runtime);
+        Require((outcomes[index + 1u].pipeline == outcomes.front().pipeline) == shared, std::string("a null V# with other DST_SELs or another format ") + (shared ? "did not share" : "shared") + " the first null V#'s xyzw module, with " + KeyedFieldsName(shared));
+    }
 }
 
 std::array<std::uint32_t, 4> StridedRawDescriptor() {
@@ -217,13 +258,17 @@ void NullRawReadOnly(AgcDriver::VulkanDevice& device, Mode mode) {
         return outcome;
     };
     const auto same = [](const Outcome& left, const Outcome& right) { return left.pipeline == right.pipeline && left.spirv == right.spirv; };
-    const auto plain = expect(Descriptor(RawInput.data(), Lanes * RawStride, Format32UInt), "raw read-only bound V# without a stride");
+    const RuntimeFields runtime{word1, word3, RuntimeRawField("APS5_NO_RUNTIME_BUFFER_ALIGNMENT")};
+    const auto plainWords = Descriptor(RawInput.data(), Lanes * RawStride, Format32UInt);
+    const auto plain = expect(plainWords, "raw read-only bound V# without a stride");
     const auto strided = expect(StridedRawDescriptor(), "raw read-only bound V# with a stride of 16 and dword 3 0x5204");
     Require(same(strided, plain) == (word1 && word3), std::string("raw read-only: the two bound V#s ") + (word1 && word3 ? "got different modules although the slot's dword 1 and dword 3 are read at run time" : "shared a module although dword 1 or dword 3 is a specialization constant"));
     for (const auto& [descriptor, name] : {std::pair{GameNull, std::string("raw read-only null V#")}, std::pair{ZeroNull, std::string("raw read-only zero V#")}, std::pair{Descriptor(nullptr, InputBytes, Format32UInt), std::string("raw read-only zero address with records")}, std::pair{Descriptor(RawInput.data(), 0u, Format32UInt), std::string("raw read-only zero records with backing memory")}}) {
         const auto absent = expect(descriptor, name);
-        Require(same(absent, plain) == word3, name + (word3 ? " did not get the module of the bound V# without a stride although the slot's dword 3 is read at run time and its dword 1 fields are 0 in both" : " got the module of the bound V# without a stride although the slot's dword 3 is a specialization constant"));
-        Require(same(absent, strided) == (word1 && word3), name + (word1 && word3 ? " did not get the module of the strided bound V# although the slot's dword 1 and dword 3 are read at run time" : " got the module of the strided bound V# although dword 1 or dword 3 is a specialization constant"));
+        const bool plainKey = SameKeyedFields(descriptor, plainWords, runtime);
+        Require(same(absent, plain) == plainKey, name + (plainKey ? " did not get" : " got") + " the module of the bound V# without a stride, with " + KeyedFieldsName(plainKey));
+        const bool stridedKey = SameKeyedFields(descriptor, StridedRawDescriptor(), runtime);
+        Require(same(absent, strided) == stridedKey, name + (stridedKey ? " did not get" : " got") + " the module of the strided bound V#, with " + KeyedFieldsName(stridedKey));
     }
     const auto again = expect(StridedRawDescriptor(), "raw read-only strided bound V# after the null ones");
     Require(same(again, strided), "raw read-only: the strided bound slot changed modules after a null V#");
@@ -270,10 +315,13 @@ void NullTypedReadOnly(AgcDriver::VulkanDevice& device, Mode mode) {
     const auto bound = Descriptor(Input.data(), InputBytes, Format32UInt);
     const auto absent = expect(GameNull, "tbuffer-only read-only null V# before any bound one");
     const auto first = expect(bound, "tbuffer-only read-only bound V#");
-    Require(Same(first, absent) == word3, std::string("tbuffer-only read-only: the bound V# after the null one ") + (word3 ? "got another module although the slot's dword 3 is read at run time" : "shared its module although dword 3 is a specialization constant"));
+    const RuntimeFields runtime{RuntimeRawField("APS5_NO_RUNTIME_BUFFER_STRIDE"), word3, RuntimeRawField("APS5_NO_RUNTIME_BUFFER_ALIGNMENT")};
+    const bool boundKey = SameKeyedFields(bound, GameNull, runtime);
+    Require(Same(first, absent) == boundKey, std::string("tbuffer-only read-only: the bound V# after the null one ") + (boundKey ? "got another module" : "shared its module") + ", with " + KeyedFieldsName(boundKey));
     for (const auto& [descriptor, kind] : OtherNulls) {
         const auto name = std::string("tbuffer-only read-only ") + kind;
-        Require(Same(expect(descriptor, name), absent), name + " did not specialize as the first null V#");
+        const bool shared = SameKeyedFields(descriptor, GameNull, runtime);
+        Require(Same(expect(descriptor, name), absent) == shared, name + (shared ? " did not specialize as" : " specialized as") + " the first null V#, with " + KeyedFieldsName(shared));
     }
     const auto records = expect(WithBoundsMode(bound, 2u), "tbuffer-only read-only bound V# with the records-only bounds mode");
     Require(Same(records, first) == word3, std::string("tbuffer-only read-only: the bound V# with another bounds mode ") + (word3 ? "got another module although the slot's dword 3 is read at run time" : "shared its module although dword 3 is a specialization constant"));
@@ -298,10 +346,13 @@ void NullTypedWritten(AgcDriver::VulkanDevice& device, Mode mode) {
     const auto bound = Descriptor(Input.data(), InputBytes, Format32UInt);
     const auto absent = expect(GameNull, "tbuffer-only written null V# before any bound one");
     const auto first = expect(bound, "tbuffer-only written bound V#");
-    Require(Same(first, absent) == word3, std::string("tbuffer-only written: the bound V# after the null one ") + (word3 ? "got another module although the slot's dword 3 is read at run time" : "shared its module although dword 3 is a specialization constant"));
+    const RuntimeFields runtime{RuntimeRawField("APS5_NO_RUNTIME_BUFFER_STRIDE"), word3, RuntimeRawField("APS5_NO_RUNTIME_BUFFER_ALIGNMENT") && std::getenv("APS5_RUNTIME_WRITTEN_BUFFER_ALIGNMENT") != nullptr};
+    const bool boundKey = SameKeyedFields(bound, GameNull, runtime);
+    Require(Same(first, absent) == boundKey, std::string("tbuffer-only written: the bound V# after the null one ") + (boundKey ? "got another module" : "shared its module") + ", with " + KeyedFieldsName(boundKey));
     for (const auto& [descriptor, kind] : OtherNulls) {
         const auto name = std::string("tbuffer-only written ") + kind;
-        Require(Same(expect(descriptor, name), absent), name + " did not specialize as the first null V#");
+        const bool shared = SameKeyedFields(descriptor, GameNull, runtime);
+        Require(Same(expect(descriptor, name), absent) == shared, name + (shared ? " did not specialize as" : " specialized as") + " the first null V#, with " + KeyedFieldsName(shared));
     }
     const auto records = expect(WithBoundsMode(bound, 2u), "tbuffer-only written bound V# with the records-only bounds mode");
     Require(Same(records, first) == word3, std::string("tbuffer-only written: the bound V# with another bounds mode ") + (word3 ? "got another module although the slot's dword 3 is read at run time" : "shared its module although dword 3 is a specialization constant"));
@@ -335,13 +386,16 @@ void FormattedReadOnly(AgcDriver::VulkanDevice& device, Mode mode) {
     };
     const auto absent = expect(GameNull, "buffer_load_format read-only null V# before any bound one", 0u, 0u);
     const auto bound = expect(VectorDescriptor(Format32UInt), "buffer_load_format read-only bound V# 32_UINT with DST_SEL X,0,0,1", 0xffffffffu, 1u);
-    Require(Same(bound, absent) == word3, std::string("buffer_load_format read-only: the bound V# after the null one ") + (word3 ? "got another module although the slot's dword 3 is read at run time" : "shared its module although dword 3 is a specialization constant"));
+    const auto runtime = FormattedReadOnlyFields();
+    const bool boundKey = SameKeyedFields(VectorDescriptor(Format32UInt), GameNull, runtime);
+    Require(Same(bound, absent) == boundKey, std::string("buffer_load_format read-only: the bound V# after the null one ") + (boundKey ? "got another module" : "shared its module") + ", with " + KeyedFieldsName(boundKey));
     const auto narrow = expect(VectorDescriptor(Format16UInt), "buffer_load_format read-only bound V# 16_UINT with DST_SEL X,0,0,1", 0xffffu, 1u);
     Require(Same(narrow, bound) == word3, std::string("buffer_load_format read-only: the 16_UINT V# ") + (word3 ? "got another module than the 32_UINT V# although the slot's dword 3 is read at run time" : "shared the 32_UINT V#'s module although dword 3 is a specialization constant"));
     const auto floating = expect(VectorDescriptor(Format32Float), "buffer_load_format read-only bound V# 32_FLOAT with DST_SEL X,0,0,1", 0xffffffffu, 0x3f800000u);
     Require(Same(floating, bound) == word3, std::string("buffer_load_format read-only: the 32_FLOAT V# ") + (word3 ? "got another module than the 32_UINT V# although the slot's dword 3 is read at run time" : "shared the 32_UINT V#'s module although dword 3 is a specialization constant"));
     const auto again = expect(ZeroNull, "buffer_load_format read-only zero V# after the bound ones", 0u, 0u);
-    Require(Same(again, absent), "buffer_load_format read-only: a zero V# did not specialize as the first null V# after the slot was bound");
+    const bool zeroKey = SameKeyedFields(ZeroNull, GameNull, runtime);
+    Require(Same(again, absent) == zeroKey, std::string("buffer_load_format read-only: a zero V# after the slot was bound ") + (zeroKey ? "did not specialize as" : "specialized as") + " the first null V#, with " + KeyedFieldsName(zeroKey));
     std::printf("null buffer specialization: a read-only slot with buffer_load_format, null and bound with three formats (dword 3 %s): %s\n", word3 ? "at run time" : "a constant", word3 ? "one module" : "more than one module");
 }
 
@@ -383,7 +437,9 @@ void NullBoundNullAtomicOr(AgcDriver::VulkanDevice& device, Mode mode) {
     }
     const auto last = absent("atomic OR null V# after the slot was bound");
     Require(same(last, first), "atomic OR: the null V# changed modules after a dispatch bound the slot");
-    Require(same(written, first) == word3, std::string("atomic OR: the bound V# ") + (word3 ? "did not get the null V#'s module although the slot's dword 3 is read at run time and its stride, size tail and base misalignment are 0 in both" : "got the null V#'s module although the slot's dword 3 is a specialization constant"));
+    const RuntimeFields runtime{RuntimeRawField("APS5_NO_RUNTIME_BUFFER_STRIDE"), word3, RuntimeRawField("APS5_NO_RUNTIME_BUFFER_ALIGNMENT") && std::getenv("APS5_RUNTIME_WRITTEN_BUFFER_ALIGNMENT") != nullptr};
+    const bool boundKey = SameKeyedFields(bound, GameNull, runtime);
+    Require(same(written, first) == boundKey, std::string("atomic OR: the bound V# ") + (boundKey ? "did not get" : "got") + " the null V#'s module, with " + KeyedFieldsName(boundKey));
     std::printf("null buffer specialization: an atomic OR slot, null, bound and null (dword 3 %s): %s\n", word3 ? "at run time" : "a constant", same(written, first) ? "one module" : "two modules");
 }
 

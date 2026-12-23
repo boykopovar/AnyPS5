@@ -64,9 +64,7 @@ int main() {
         { std::ofstream file(directory / "Data" / "SETTINGS.INI"); file << 'z'; }
         CheckRead("Data/Settings.ini", 'x');
         CheckRead("Data/SETTINGS.INI", 'z');
-        bool ambiguous = false;
-        try { CheckRead("data/settings.ini", 'x'); } catch (const std::runtime_error&) { ambiguous = true; }
-        Require(ambiguous);
+        Require(sceKernelOpen("data/settings.ini", SCE_KERNEL_O_RDONLY, 0) == static_cast<int>(0x80020002u));
         std::filesystem::remove(directory / "Data" / "SETTINGS.INI");
     }
     std::filesystem::remove(directory / "Data" / "Settings.ini");

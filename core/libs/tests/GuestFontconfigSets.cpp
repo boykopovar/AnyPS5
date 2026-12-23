@@ -78,6 +78,20 @@ void CheckFonts() {
     assert(originalDestroyed == 1025);
     const int invalidAdd = FcFontSetAdd(nullptr, nullptr);
     assert(invalidAdd == 0);
+    {
+        auto* extra = reinterpret_cast<FcPattern*>(new PatternState{42, false});
+        FcFontSet nullFonts{16, 0, nullptr};
+        assert(FcFontSetAdd(&nullFonts, extra) == 0);
+        FcPattern** smallBacking = static_cast<FcPattern**>(std::calloc(16, sizeof(FcPattern*)));
+        assert(smallBacking != nullptr);
+        FcFontSet undersized{16, 0, smallBacking};
+        assert(FcFontSetAdd(&undersized, extra) == 1);
+        assert(undersized.nfont == 17 && undersized.sfont == 256 && undersized.fonts != nullptr);
+        assert(Inspect(undersized.fonts[16])->value == 42 && Inspect(undersized.fonts[16])->isDuplicate);
+        FcPatternDestroy_nid_postfix(undersized.fonts[16]);
+        std::free(undersized.fonts);
+        FcPatternDestroy_nid_postfix(extra);
+    }
 }
 
 void CheckObjects() {
@@ -280,7 +294,7 @@ void CheckGrowthCommitFailure() {
     assert(array[0] == existing);
     assert(Inspect(array[0])->value == 7);
 
-    delete existing;
+    delete reinterpret_cast<PatternState*>(existing);
     delete reinterpret_cast<PatternState*>(pattern);
     std::free(array);
     std::free(neighbour);

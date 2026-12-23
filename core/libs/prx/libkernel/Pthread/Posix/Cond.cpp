@@ -24,22 +24,22 @@ int toPosix(int result) {
 extern "C" {
 
 int APS5_VABI pthread_cond_destroy_nid_postfix(PthreadCond* cond) {
-    if (!cond) return PosixThread::GUEST_EINVAL;
+    if (!cond) GuestFault_nid_no_patch(__func__);
     return toPosix(scePthreadCondDestroy(cond));
 }
 
 int APS5_VABI pthread_cond_broadcast_nid_postfix(PthreadCond* cond) {
-    if (!cond) return PosixThread::GUEST_EINVAL;
+    if (!cond) GuestFault_nid_no_patch(__func__);
     return toPosix(scePthreadCondBroadcast(cond));
 }
 
 int APS5_VABI pthread_cond_init_nid_postfix(PthreadCond* cond, const PthreadCondattr* attr) {
-    if (!cond) return PosixThread::GUEST_EINVAL;
+    if (!cond) GuestFault_nid_no_patch(__func__);
     return toPosix(scePthreadCondInit(cond, attr, nullptr));
 }
 
 int APS5_VABI pthread_cond_signal_nid_postfix(PthreadCond* cond) {
-    if (!cond) return PosixThread::GUEST_EINVAL;
+    if (!cond) GuestFault_nid_no_patch(__func__);
     return toPosix(scePthreadCondSignal(cond));
 }
 
@@ -82,7 +82,7 @@ int APS5_VABI pthread_condattr_getclock_nid_postfix(const PthreadCondattr* attr,
     PthreadCondattr handle = nullptr;
     if (const int error = CondOperations::LoadAttribute(attr, handle)) return toPosix(error);
     const KernelClockid value = handle->_clockid;
-    if (!GuestCopyOut_nid_no_patch(clockId, &value, sizeof(value))) return PosixThread::GUEST_EFAULT;
+    if (!GuestCopyOut_nid_no_patch(clockId, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

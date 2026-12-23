@@ -29,3 +29,14 @@ if(WIN32)
     set_tests_properties(gnm_dispatch_init PROPERTIES ENVIRONMENT_MODIFICATION
         "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceGnmDriver>")
 endif()
+
+add_test_executable(gnm_mip_stats_report_tests MipStats.cpp)
+target_include_directories(gnm_mip_stats_report_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(gnm_mip_stats_report_tests PRIVATE libSceGnmDriver libc)
+configure_windows_unwind(gnm_mip_stats_report_tests)
+add_test(NAME gnm_mip_stats_report COMMAND gnm_mip_stats_report_tests)
+set_tests_properties(gnm_mip_stats_report PROPERTIES TIMEOUT 20)
+if(WIN32)
+    set_tests_properties(gnm_mip_stats_report PROPERTIES ENVIRONMENT_MODIFICATION
+        "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceGnmDriver>")
+endif()

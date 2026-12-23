@@ -1,12 +1,22 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceJsc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string_view>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 using NKWebKit::WtfAbi::String;
+using NKWebKit::WtfAbi::StringImpl;
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -24,6 +34,49 @@ static String UTF16(std::u16string_view text) {
     return _ZN3WTF10StringImpl6createEPKDsj(text.data(), static_cast<unsigned>(text.size()));
 }
 
+static unsigned char* MapReadOnlyPage(const String& value) {
+#ifdef _WIN32
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr);
+    std::memcpy(page, &value, sizeof(value));
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+    void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* page = static_cast<unsigned char*>(mapped);
+    std::memcpy(page, &value, sizeof(value));
+    Require(mprotect(page, 4096, PROT_READ) == 0);
+#endif
+    return page;
+}
+
+static void UnmapPage(unsigned char* page) {
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(page, 4096) == 0);
+#endif
+}
+
+static unsigned char* MapReadOnlyBytes(const void* data, std::size_t size) {
+    Require(size <= 4096);
+#ifdef _WIN32
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr);
+    std::memcpy(page, data, size);
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+    void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* page = static_cast<unsigned char*>(mapped);
+    std::memcpy(page, data, size);
+    Require(mprotect(page, 4096, PROT_READ) == 0);
+#endif
+    return page;
+}
+
 static void Expect(const GuestJSString* string, std::u16string_view expected) {
     Require(string);
     Require(!string->nullString);
@@ -31,6 +84,15 @@ static void Expect(const GuestJSString* string, std::u16string_view expected) {
     Require(JSStringGetLength_nid_postfix(string) == expected.size());
     const auto* characters = JSStringGetCharactersPtr_nid_postfix(string);
     for (std::size_t i = 0; i < expected.size(); ++i) Require(characters[i] == expected[i]);
+}
+
+static StringImpl g_mutatedImpl{};
+static bool g_mutateImpl = false;
+
+static void MutatingReadHook(std::uintptr_t address, std::size_t) {
+    if (!g_mutateImpl || address != reinterpret_cast<std::uintptr_t>(g_mutatedImpl.data)) return;
+    g_mutateImpl = false;
+    g_mutatedImpl.data = reinterpret_cast<const void*>(std::uintptr_t{0x10});
 }
 
 int main() {
@@ -66,5 +128,121 @@ int main() {
         threw = true;
     }
     Require(threw);
+    {
+        String source = Latin1("abc");
+        StringImpl* const impl = source.impl;
+        const unsigned before = impl->refCount;
+        bool constThrew = false;
+        try {
+            _ZN14OpaqueJSString9tryCreateERKN3WTF6StringE(reinterpret_cast<const String*>(std::uintptr_t{0x10}));
+        } catch (const std::invalid_argument&) {
+            constThrew = true;
+        }
+        Require(constThrew);
+        bool moveThrew = false;
+        try {
+            _ZN14OpaqueJSString9tryCreateEON3WTF6StringE(reinterpret_cast<String*>(std::uintptr_t{0x10}));
+        } catch (const std::invalid_argument&) {
+            moveThrew = true;
+        }
+        Require(moveThrew);
+        unsigned char* page = MapReadOnlyPage(source);
+        auto* readOnly = reinterpret_cast<const String*>(page);
+        auto result = _ZN14OpaqueJSString9tryCreateERKN3WTF6StringE(readOnly);
+        Expect(result.ptr, u"abc");
+        bool unwritableThrew = false;
+        try {
+            _ZN14OpaqueJSString9tryCreateEON3WTF6StringE(const_cast<String*>(readOnly));
+        } catch (const std::invalid_argument&) {
+            unwritableThrew = true;
+        }
+        Require(unwritableThrew);
+        StringImpl* stored = nullptr;
+        std::memcpy(&stored, page, sizeof(stored));
+        Require(stored == impl);
+        UnmapPage(page);
+        Require(source.impl == impl && impl->refCount == before);
+    }
+    {
+        StringImpl* const badImpl = reinterpret_cast<StringImpl*>(std::uintptr_t{0x10});
+        alignas(String) unsigned char raw[sizeof(String)];
+        std::memcpy(raw, &badImpl, sizeof(badImpl));
+        auto* badString = reinterpret_cast<const String*>(raw);
+        bool implThrew = false;
+        try {
+            _ZN14OpaqueJSString9tryCreateERKN3WTF6StringE(badString);
+        } catch (const std::invalid_argument&) {
+            implThrew = true;
+        }
+        Require(implThrew);
+        bool implMoveThrew = false;
+        try {
+            _ZN14OpaqueJSString9tryCreateEON3WTF6StringE(const_cast<String*>(badString));
+        } catch (const std::invalid_argument&) {
+            implMoveThrew = true;
+        }
+        Require(implMoveThrew);
+        StringImpl fake{};
+        fake.refCount = 4;
+        fake.length = 3;
+        fake.data = reinterpret_cast<const void*>(std::uintptr_t{0x10});
+        fake.hashAndFlags = 4;
+        String badCharacters{&fake};
+        bool charactersThrew = false;
+        try {
+            _ZN14OpaqueJSString9tryCreateERKN3WTF6StringE(&badCharacters);
+        } catch (const std::invalid_argument&) {
+            charactersThrew = true;
+        }
+        Require(charactersThrew);
+    }
+    {
+        g_mutatedImpl = StringImpl{};
+        g_mutatedImpl.refCount = 4;
+        g_mutatedImpl.length = 3;
+        g_mutatedImpl.data = "abc";
+        g_mutatedImpl.hashAndFlags = 4;
+        String mutableString{&g_mutatedImpl};
+        g_mutateImpl = true;
+        GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&MutatingReadHook);
+        auto result = _ZN14OpaqueJSString9tryCreateERKN3WTF6StringE(&mutableString);
+        GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+        g_mutateImpl = false;
+        Expect(result.ptr, u"abc");
+    }
+    {
+        StringImpl huge{};
+        huge.refCount = 4;
+        huge.length = 0x7ffffff3;
+        huge.data = reinterpret_cast<const void*>(std::uintptr_t{0x10});
+        huge.hashAndFlags = 0;
+        String hugeString{&huge};
+        bool hugeThrew = false;
+        try {
+            _ZN14OpaqueJSString9tryCreateERKN3WTF6StringE(&hugeString);
+        } catch (const std::invalid_argument&) {
+            hugeThrew = true;
+        }
+        Require(hugeThrew);
+    }
+    {
+        StringImpl readOnlyHeader{};
+        readOnlyHeader.refCount = 4;
+        readOnlyHeader.length = 3;
+        readOnlyHeader.data = "abc";
+        readOnlyHeader.hashAndFlags = 4;
+        unsigned char* page = MapReadOnlyBytes(&readOnlyHeader, sizeof(readOnlyHeader));
+        String readOnlyImpl{reinterpret_cast<StringImpl*>(page)};
+        bool headerThrew = false;
+        try {
+            _ZN14OpaqueJSString9tryCreateEON3WTF6StringE(&readOnlyImpl);
+        } catch (const std::invalid_argument&) {
+            headerThrew = true;
+        }
+        Require(headerThrew);
+        Require(readOnlyImpl.impl == reinterpret_cast<StringImpl*>(page));
+        readOnlyImpl.impl = nullptr;
+        UnmapPage(page);
+    }
     return 0;
 }

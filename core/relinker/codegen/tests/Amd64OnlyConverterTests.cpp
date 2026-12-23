@@ -1613,6 +1613,19 @@ void cacheFlushSubstitutions() {
 
 void flushOnlySubstitutions() {
     using Codegen::Amd64OnlyLowering;
+    Bytes file(0x200, 0xCC);
+    file.insert(file.end(), {0x0F, 0xAE, 0x38, 0x0F, 0xAE, 0x38, 0x66, 0x0F, 0xAE, 0x38, 0xC3});
+    auto expected = file;
+    expected[0x201] = 0x1F;
+    expected[0x202] = 0;
+    const Bytes nop{0x0F, 0x1F, 0x40, 0};
+    std::copy(nop.begin(), nop.end(), expected.begin() + 0x206);
+    for (auto target : {Codegen::Amd64OnlyTarget::FlushOnly, Codegen::Amd64OnlyTarget::Intel}) {
+        const auto result = Codegen::MakeAmd64OnlyConverter(target)->Convert(file, {segmentHeader(11)}, {{0x1003, 0x1006}});
+        require(result.Bytes == expected && result.ReplacedCount == 2, "Cache flush conversion changed embedded data");
+        require(result.Reports.size() == 2 && result.Reports[0].Offset == 0x200 && result.Reports[1].Offset == 0x206,
+                "Cache flush reports lost file offsets across embedded data");
+    }
     const auto match = [](const auto& matcher, const Bytes& bytes) { return matcher->Match(bytes.data(), bytes.size()); };
     const auto matcher = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::FlushOnly);
     const auto expect = [&](const Bytes& bytes, const char* name, const Bytes& replacement) {

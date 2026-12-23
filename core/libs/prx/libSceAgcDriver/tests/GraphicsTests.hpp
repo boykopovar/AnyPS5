@@ -35,6 +35,7 @@ struct TextureDetilerTestAccess {
 void RunTextureFormatTests();
 void RunSampledFormatMessageTests();
 void RunTextureTilingTests();
+void RunTextureTilingMessageTests();
 void RunGuestTextureResourceTests();
 void RunGuestTextureResourceMessageTests();
 void RunDepthSurfaceReuseTests(std::string_view mode = {});

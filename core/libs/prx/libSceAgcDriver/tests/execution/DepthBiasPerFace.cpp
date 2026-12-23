@@ -11,6 +11,7 @@
 #endif
 #include <windows.h>
 #endif
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -104,6 +105,7 @@ struct DepthCase {
     float viewportFar = 1.0f;
     VkCompareOp compare = VK_COMPARE_OP_LESS;
     bool clampBias = false;
+    VkPolygonMode polygonMode = VK_POLYGON_MODE_FILL;
 };
 
 void CheckClampSelection() {
@@ -192,6 +194,7 @@ void Draw(AgcDriver::VulkanDevice& device, float frontBias, float backBias, Dept
     state.depthTest = true;
     state.depthWrite = false;
     state.depthCompare = depth.compare;
+    state.polygonMode = depth.polygonMode;
     state.depthClamp = depth.clampBias ? RasterDepthClamp::WithClip : RasterDepthClamp::Disabled;
     state.depthBias = true;
     state.depthBiasConstant = frontBias;
@@ -385,6 +388,18 @@ int main() {
         Check(true, false, "only front faces biased");
         CheckClampSelection();
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+        if (context.fillModeNonSolid) {
+            DepthCase wireframe{.compare = VK_COMPARE_OP_ALWAYS, .polygonMode = VK_POLYGON_MODE_LINE};
+            Draw(*device, 0.0f, 0.0f, wireframe);
+            const auto edges = Pixels;
+            Require(std::ranges::find(edges, std::byte{255}) != edges.end(), "wireframe reference drew no edges");
+            Check(false, false, "wireframe interiors");
+            wireframe.compare = VK_COMPARE_OP_LESS;
+            Draw(*device, -Bias, -Bias, wireframe);
+            Require(Pixels == edges, "negative depth bias did not expose the triangle edges");
+            Draw(*device, Bias, Bias, wireframe);
+            Require(std::ranges::all_of(Pixels, [](auto byte) { return byte == Kept; }), "positive depth bias did not reject the triangle edges");
+        }
         if (context.depthClamp && context.depthClipEnable) {
             const float farBias = 134217728.0f;
             Draw(*device, farBias, farBias, {1.0f, SurfaceDepth, VK_COMPARE_OP_EQUAL, false});

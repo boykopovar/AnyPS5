@@ -597,6 +597,16 @@ int APS5_VABI JscRegularExpressionMatch_nid_no_patch(const RegularExpression* se
     return _ZNK3JSC4Yarr17RegularExpression5matchERKN3WTF6StringEiPi(self, string, startFrom, matchLength);
 }
 
+bool APS5_VABI JscRegularExpressionValidate_nid_no_patch(RegularExpressionPrivate* d) {
+    if (!d) return true;
+    RegularExpressionPrivate state{};
+    if (!CopyIn(d, state) || !Writable(d, sizeof(*d)) || state.refCount == 0) return false;
+    auto& registry = Registry();
+    std::lock_guard lock(registry.lock);
+    const auto found = registry.entries.find(d);
+    return found != registry.entries.end() && found->second == state.regExpByteCode;
+}
+
 void APS5_VABI JscRegularExpressionRelease_nid_no_patch(RegularExpressionPrivate* d) {
     if (!d) return;
     RegularExpressionPrivate state{};
