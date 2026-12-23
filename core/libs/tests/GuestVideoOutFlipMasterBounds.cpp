@@ -88,12 +88,12 @@ void TestSubmitChangeBufferAttributeUnopened() {
 
 int main() {
     TestBufferAttributeBounds();
-    TestSubmitChangeBufferAttributeUnopened();
 
     VideoOutTestEnvironment environment;
 
     int handle = 0;
     try {
+        TestSubmitChangeBufferAttributeUnopened();
         const int unopenedHandles[] = {-1, 0, 1, 2, 42, 9999, -9999, 0x7FFFFFFF};
         for (const int unopened : unopenedHandles) {
             for (const int master : {-1, 0, 1, 2, 3, 42, 0x7FFFFFFF}) {
