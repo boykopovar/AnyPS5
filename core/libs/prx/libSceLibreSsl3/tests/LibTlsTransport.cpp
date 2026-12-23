@@ -57,7 +57,7 @@ constexpr int GuestNonBlocking = 0x1200;
 constexpr short PollIn = 1;
 constexpr short PollOut = 4;
 
-enum class ServerMode { Exchange, DelayedExchange, HandshakeOnly, Reset, PendingWrite };
+enum class ServerMode { Exchange, DelayedExchange, HandshakeOnly, Reset, PendingWrite, RenegotiatePendingWrite };
 
 void Require(bool condition, int line) {
     if (condition) return;
@@ -77,6 +77,7 @@ struct Server {
     std::uint16_t port = 0;
     std::atomic<bool> sawCloseNotify{false};
     std::atomic<std::size_t> receivedBytes{0};
+    std::atomic<std::size_t> acceptedBytes{0};
     std::atomic<bool> clientStalled{false};
     std::atomic<bool> clientWriteRejected{false};
 
@@ -144,6 +145,8 @@ struct Server {
         receivedBytes = 0;
         clientStalled = false;
         clientWriteRejected = false;
+        mbedtls_ssl_conf_renegotiation(&config, mode == ServerMode::RenegotiatePendingWrite
+            ? MBEDTLS_SSL_RENEGOTIATION_ENABLED : MBEDTLS_SSL_RENEGOTIATION_DISABLED);
         return std::thread([this, mode]() {
             mbedtls_net_context client;
             mbedtls_ssl_context ssl;
@@ -173,6 +176,15 @@ struct Server {
                     } else if (mode == ServerMode::PendingWrite) {
                         Await(clientStalled);
                         Await(clientWriteRejected);
+                    } else if (mode == ServerMode::RenegotiatePendingWrite) {
+                        Await(clientStalled);
+                        std::array<unsigned char, 4096> buffer{};
+                        while (receivedBytes < acceptedBytes) {
+                            const int count = mbedtls_ssl_read(&ssl, buffer.data(), buffer.size());
+                            if (count <= 0) break;
+                            receivedBytes += static_cast<std::size_t>(count);
+                        }
+                        Check(mbedtls_ssl_renegotiate(&ssl) == 0);
                     } else {
                         std::array<unsigned char, 4> request{};
                         std::size_t received = 0;
@@ -414,15 +426,16 @@ void TestCloseWithPendingWrite(Server& server) {
     Check(close_nid_postfix(sock) == 0);
 }
 
-void TestResumedWriteLength(Server& server, std::size_t retryLength) {
+void TestResumedWriteLength(Server& server, std::size_t retryLength, ServerMode mode = ServerMode::PendingWrite) {
     constexpr std::size_t queuedLength = 4096;
-    auto thread = server.Spawn(ServerMode::PendingWrite);
+    auto thread = server.Spawn(mode);
     const int sock = OpenGuestSocket(server.port);
     const int nonBlocking = 1;
     Check(setsockopt_nid_postfix(sock, GuestSocketLevel, GuestNonBlocking,
         &nonBlocking, sizeof(nonBlocking)) == 0);
 
     TlsConfig* config = MakeConfig(RootPem, sizeof(RootPem) - 1);
+    if (mode == ServerMode::RenegotiatePendingWrite) Check(tls_config_set_protocols_nid_postfix(config, 0x08) == 0);
     TlsContext* client = tls_client_nid_postfix();
     Check(client != nullptr);
     Check(tls_configure_nid_postfix(client, config) == 0);
@@ -455,8 +468,14 @@ void TestResumedWriteLength(Server& server, std::size_t retryLength) {
         Check(tls_write_nid_postfix(client, payload.data(), retryLength) == -1);
         Check(tls_error_nid_postfix(client) != nullptr);
     }
+    server.acceptedBytes = accepted;
     server.clientStalled = true;
     server.clientWriteRejected = true;
+    if (mode == ServerMode::RenegotiatePendingWrite) {
+        char byte = 0;
+        WaitSocket(sock, WantPollIn);
+        Check(tls_read_nid_postfix(client, &byte, 1) == WantPollIn);
+    }
 
     const std::size_t total = std::max(retryLength, queuedLength);
     std::size_t sent = 0;
@@ -799,6 +818,8 @@ int main() {
     TestCloseWithPendingWrite(server);
     TestResumedWriteLength(server, 16384);
     TestResumedWriteLength(server, 1024);
+    TestResumedWriteLength(server, 4096, ServerMode::RenegotiatePendingWrite);
+    TestResumedWriteLength(server, 0);
     TestErrors(server);
     TestSystemCaFallback(server);
     TestReset(server);
