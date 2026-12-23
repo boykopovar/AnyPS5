@@ -226,6 +226,20 @@ bool validImageDescriptor(const DescriptorValue& descriptor, bool r128) {
     return true;
 }
 
+bool queryableImageDescriptor(const DescriptorValue& descriptor, bool r128) {
+    if (!validImageDescriptor(descriptor, r128)) return false;
+    const auto type = rawImageType(descriptor);
+    const bool layered = type == ImageType::Cube || type == ImageType::Color1DArray || type == ImageType::Color2DArray || type == ImageType::Color2DMsaaArray;
+    if (layered && (descriptor.dwords[4] & 0x1fffu) < ((descriptor.dwords[4] >> 16u) & 0x1fffu)) return false;
+    return ((descriptor.dwords[3] >> 12u) & 0xfu) <= ((descriptor.dwords[3] >> 16u) & 0xfu);
+}
+
+bool minLodHidesLevel(const DescriptorValue& descriptor) {
+    const auto type = rawImageType(descriptor);
+    const auto firstLevel = type == ImageType::Color2DMsaa || type == ImageType::Color2DMsaaArray ? 0u : (descriptor.dwords[3] >> 12u) & 0xfu;
+    return ((descriptor.dwords[1] >> 16u) & 0xfu) > firstLevel;
+}
+
 std::uint32_t storageMipCount(const ImageResource& base, const DescriptorValue& descriptor) {
     if (base.mipMode != ImageMipMode::DynamicStorage || nullImageDescriptor(base, descriptor)) {
         return 1u;
@@ -3614,6 +3628,14 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
         }
         modes = std::move(split);
     }
+    if (!gcn && image.dimension != RdnaImageDimension::Dim2DMsaaArray) {
+        auto query = image;
+        query.dimension = RdnaImageDimension::Dim2DMsaaArray;
+        query.numericClass = IrTextureNumericClass::Float;
+        query.mipCount = 1u;
+        query.shaderSwizzle = ShaderImageIdentitySwizzle;
+        if (ResourceMaterializer::DescriptorOnlyQuery(query)) modes.push_back(query);
+    }
     if (modes.empty() && !table) throw std::runtime_error("image instruction has no supported runtime modes");
     const auto unnormalized = [](const ImageResource& mode) { return ResourceMaterializer::UnnormalizedSampleMismatch(mode) == nullptr; };
     const auto takesOffsets = [&](const ImageResource& mode) { return mode.cube || (!image.cubeTexelOffsetsOnly && unnormalized(mode)); };
@@ -3665,6 +3687,13 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
         return result;
     }
     const auto inspected = inspectImageDescriptor(descriptor, image, image.srgbDecodeFormats, gcn, asBound);
+    const auto query = std::ranges::find_if(modes, ResourceMaterializer::DescriptorOnlyQuery);
+    const bool answerable = query != modes.end() && queryableImageDescriptor(descriptor, image.r128);
+    const auto answerFromDescriptor = [&] {
+        result.mode = static_cast<std::uint32_t>(query - modes.begin());
+        return result;
+    };
+    if (answerable && (inspected.reason.has_value() || rawImageType(descriptor) == ImageType::Color2DMsaaArray || minLodHidesLevel(descriptor))) return answerFromDescriptor();
     if (inspected.reason.has_value()) return reject(*inspected.reason, inspected.detail);
     const auto& decoded = inspected.decoded;
     const auto format = rawImageFormat(descriptor);
@@ -3702,6 +3731,7 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
             return result;
         }
     }
+    if (answerable) return answerFromDescriptor();
     if (image.dimension == RdnaImageDimension::Dim1D && decoded.dimension != RdnaImageDimension::Dim1D) return reject(PoisonReason::Dimension, "image address has too few coordinate components");
     if (image.cubeTexelOffsetsOnly) return reject(PoisonReason::UnsupportedOperation, "image sample or gather with a texel offset that is not a constant takes only cube images, whose texel offsets RDNA2 ignores, without VK_KHR_maintenance8 and shaderImageGatherExtended");
     if (image.foldTexelOffsetsOnly) return reject(PoisonReason::UnsupportedOperation, "image sample with a texel offset that is not a constant takes only images an unnormalized S# can sample or cube images without VK_KHR_maintenance8 and shaderImageGatherExtended");
@@ -3785,7 +3815,7 @@ std::uint32_t ResourceMaterializer::EmulatedCompareState(const ShaderInfo& info,
     return emulatedCompareState(info, snapshot, index);
 }
 
-bool ResourceMaterializer::DescriptorOnlyMsaaArray(const ImageResource& image) {
+bool ResourceMaterializer::DescriptorOnlyQuery(const ImageResource& image) {
     return !GcnGuestShaders() && image.dimension == RdnaImageDimension::Dim2DMsaaArray && image.dimensionQueryOnly && image.table == NoTable && image.resourceClass == ImageResourceClass::Sampled && !image.written && !image.atomic && !image.depthCompare;
 }
 
