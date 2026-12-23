@@ -263,6 +263,12 @@ void failedCopyBackSubmitKeepsBatch(AgcDriver::VulkanDevice& device, Recorder& r
 struct DeviceFaults {
     static inline PFN_vkGetDeviceProcAddr real = nullptr;
     static inline bool failWaits = false;
+    static inline bool oversize = false;
+
+    static VKAPI_ATTR void VKAPI_CALL requirements(VkDevice device, VkBuffer buffer, VkMemoryRequirements* result) {
+        reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(real(device, "vkGetBufferMemoryRequirements"))(device, buffer, result);
+        result->size += 1ull << 30u;
+    }
 
     static VKAPI_ATTR VkResult VKAPI_CALL wait(VkDevice, const VkSemaphoreWaitInfo*, std::uint64_t) { return VK_ERROR_OUT_OF_HOST_MEMORY; }
 
@@ -271,6 +277,7 @@ struct DeviceFaults {
     static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL resolve(VkDevice device, const char* name) {
         if (failWaits && std::string_view(name) == "vkWaitSemaphoresKHR") return reinterpret_cast<PFN_vkVoidFunction>(&wait);
         if (failWaits && std::string_view(name) == "vkDeviceWaitIdle") return reinterpret_cast<PFN_vkVoidFunction>(&idle);
+        if (oversize && std::string_view(name) == "vkGetBufferMemoryRequirements") return reinterpret_cast<PFN_vkVoidFunction>(&requirements);
         return real(device, name);
     }
 
@@ -314,6 +321,20 @@ void failedCopyBackWaitKeepsOwners(AgcDriver::VulkanDevice& device) {
         Require(gate.Release() == VK_SUCCESS, "cannot release the transfer hold");
     }
     Require(source.expired(), "the copy-back source was still kept after its recorder was destroyed");
+}
+
+void oversizedAliasRefused(AgcDriver::VulkanDevice& device) {
+    const auto context = device.graphicsContext();
+    constexpr std::size_t bytes = 65536;
+    auto host = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    auto mirror = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    Recorder recorder(DeviceFaults::Wrap(context), true);
+    const auto before = Recorder::TransferCounts();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    DeviceFaults::oversize = true;
+    const bool recorded = recorder.CopyOnTransferQueue(*host, *mirror, bytes, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    DeviceFaults::oversize = false;
+    Require(!recorded && Recorder::TransferCounts().refused == before.refused + 1, "an alias larger than its allocation was bound");
 }
 
 void noCopyBackLane(AgcDriver::VulkanDevice& device, Recorder& recorder) {
@@ -420,6 +441,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
         landedCopyBackStillImported(*device, *recorder);
         failedCopyBackSubmitKeepsBatch(*device, *recorder);
         failedCopyBackWaitKeepsOwners(*device);
+        oversizedAliasRefused(*device);
         RuntimeSwitches::Assign(RuntimeSwitch::TransferQueue, false);
         Require(!recorder->TransferLane(), "turning the switch off left the transfer lane on");
         mirroredInputs(*device, *recorder, false);
