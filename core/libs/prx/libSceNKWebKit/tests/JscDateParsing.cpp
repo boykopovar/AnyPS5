@@ -5,10 +5,14 @@
 #include "prx/libc/include/general/ExportMacros.hpp"
 #include "prx/libSceJsc/include/Api.hpp"
 #include "prx/libSceJsc/include/ApiBridgeExports.hpp"
+#include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestTime.hpp"
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <iterator>
 #include <limits>
 #include <source_location>
 #include <string>
@@ -69,6 +73,23 @@ bool Same(double a, double b) {
 
 bool ParsesTo(JSContextRef ctx, const char* text, double expected) {
     return Same(CallWithText(ctx, "(function (s) { return Date.parse(s); })", text), expected) && Same(CallWithText(ctx, "(function (s) { return new Date(s).getTime(); })", text), expected);
+}
+
+double LocalWallToUtc(double wall) {
+    const double value = wall - _ZN3WTF24calculateLocalTimeOffsetEdNS_8TimeTypeE(wall, WTF::TimeType::LocalTime).offset;
+    if (!(std::fabs(value) <= 8.64e15)) return kNaN;
+    return std::trunc(value) + 0.0;
+}
+
+double LocalFieldsToUtc(JSContextRef ctx, const char* fields) {
+    const std::string arguments(fields);
+    const std::size_t comma = arguments.find(',');
+    Require(comma != std::string::npos);
+    const std::string year = arguments.substr(0, comma);
+    const std::string source = "(function () { var d = new Date(Date.UTC(2000" + arguments.substr(comma) +
+        ")); d.setUTCFullYear(" + year + "); return d.getTime(); })()";
+    const double wall = JSValueToNumber(ctx, Eval(ctx, source.c_str()), nullptr);
+    return LocalWallToUtc(wall);
 }
 
 struct Absolute {
@@ -184,13 +205,6 @@ const Local kLocal[] = {
     {"1/1/0001", "2001, 0, 1"},
     {"Thu, 01 Jan 1970 00:00:00", "1970, 0, 1"},
     {"Mar 26 2021 02:30", "2021, 2, 26, 2, 30"},
-    {"Mar 28 2021 02:30", "2021, 2, 28, 2, 30"},
-    {"Mar 14 2021 02:30", "2021, 2, 14, 2, 30"},
-    {"2021-03-14T02:30:00", "2021, 2, 14, 2, 30"},
-    {"2021-03-28T02:30:00", "2021, 2, 28, 2, 30"},
-    {"Mar 14 2021 03:30", "2021, 2, 14, 3, 30"},
-    {"Mar 28 2021 03:30", "2021, 2, 28, 3, 30"},
-    {"Nov 7 2021 01:30", "2021, 10, 7, 1, 30"},
     {"Jul 4 2021 02:30:15", "2021, 6, 4, 2, 30, 15"},
     {"Oct 31 2021 02:30", "2021, 9, 31, 2, 30"},
     {"2021-07-04T23:59:59.999", "2021, 6, 4, 23, 59, 59, 999"},
@@ -230,22 +244,79 @@ void TestStringsThatDoNotDependOnTheTimeZone(JSContextRef ctx) {
 
 void TestStringsInLocalTime(JSContextRef ctx) {
     for (const Local& entry : kLocal) {
-        const std::string expected = std::string("new Date(") + entry.fields + ").getTime()";
-        const double time = JSValueToNumber(ctx, Eval(ctx, expected.c_str()), nullptr);
+        const double time = LocalFieldsToUtc(ctx, entry.fields);
         RequireFor(!std::isnan(time) && ParsesTo(ctx, entry.text, time), entry.text);
     }
-    Require(EvalBool(ctx, "var early = new Date(2000, 5, 15, 12); early.setFullYear(50); Date.parse('0050-06-15T12:00:00') === early.getTime() && new Date('0050-06-15T12:00:00').getFullYear() === 50"));
-    Require(EvalBool(ctx, "var first = new Date(2000, 0, 1); first.setFullYear(0); Date.parse('0000-01-01T00:00:00') === first.getTime()"));
-    Require(EvalBool(ctx, "var last = new Date(2000, 11, 31, 23, 59, 59); last.setFullYear(99); Date.parse('0099-12-31T23:59:59') === last.getTime()"));
-    Require(EvalBool(ctx, "Date.parse('0100-01-01T00:00:00') === new Date(100, 0, 1).getTime()"));
+    Require(EvalBool(ctx, "new Date('0050-06-15T12:00:00').getFullYear() === 50"));
+    Require(ParsesTo(ctx, "0000-01-01T00:00:00", LocalFieldsToUtc(ctx, "0, 0, 1")));
+    Require(ParsesTo(ctx, "0099-12-31T23:59:59", LocalFieldsToUtc(ctx, "99, 11, 31, 23, 59, 59")));
+    Require(ParsesTo(ctx, "0100-01-01T00:00:00", LocalFieldsToUtc(ctx, "100, 0, 1")));
     for (const EarlyLocal& entry : kEarlyLocal) {
-        const std::string expected = std::string("var wall = new Date(2000, 5, 15, ") + entry.clock + "); wall.setFullYear(" + entry.day + ")";
-        const double time = JSValueToNumber(ctx, Eval(ctx, expected.c_str()), nullptr);
+        const std::string fields = std::string(entry.day) + ", " + entry.clock;
+        const double time = LocalFieldsToUtc(ctx, fields.c_str());
         RequireFor(!std::isnan(time) && ParsesTo(ctx, entry.text, time), entry.text);
     }
-    Require(EvalBool(ctx, "Date.parse('1969-12-31T23:59:59.9995') === Math.trunc(new Date(1970, 0, 1).getTime() - 0.5)"));
-    Require(EvalBool(ctx, "Date.parse('1970-01-01T00:00:05.0005') === Math.trunc(new Date(1970, 0, 1, 0, 0, 5).getTime() + 0.5)"));
+    Require(ParsesTo(ctx, "1969-12-31T23:59:59.9995", LocalWallToUtc(-0.5)));
+    Require(ParsesTo(ctx, "1970-01-01T00:00:05.0005", LocalWallToUtc(5000.5)));
+    Require(ParsesTo(ctx, "+275760-09-16T00:00:00", kNaN));
+    Require(ParsesTo(ctx, "-271821-04-17T00:00:00", kNaN));
     Require(EvalBool(ctx, "var d = new Date('Jan 2 2021 10:07:09 PM'); d.getFullYear() === 2021 && d.getMonth() === 0 && d.getDate() === 2 && d.getHours() === 22 && d.getMinutes() === 7 && d.getSeconds() === 9"));
+}
+
+struct LocalTimeExpected {
+    const char* text;
+    double utcMilliseconds;
+};
+
+void TestLocalTimeTransitions(JSContextRef ctx, const char* zone) {
+    const LocalTimeExpected* cases = nullptr;
+    std::size_t caseCount = 0;
+    double springGap = 0.0;
+    if (zone != nullptr && std::strcmp(zone, "America/New_York") == 0) {
+        static constexpr LocalTimeExpected newYork[] = {
+            {"2021-01-15T12:34:56.789", 1610732096789.0},
+            {"2021-07-15T12:34:56.789", 1626366896789.0},
+            {"2021-03-14T01:30:00", 1615703400000.0},
+            {"2021-03-14T02:30:00", 1615703400000.0},
+            {"Mar 14 2021 02:30", 1615703400000.0},
+            {"2021-03-14T03:30:00", 1615707000000.0},
+            {"2021-11-07T01:30:00", 1636266600000.0},
+            {"2021-11-07T02:30:00", 1636270200000.0},
+            {"2021-07-04T23:59:59.9995", 1625457599999.0},
+            {"1969-12-31T23:59:59.9995", 17999999.0},
+        };
+        cases = newYork;
+        caseCount = std::size(newYork);
+        springGap = 1615703400000.0;
+    } else if (zone != nullptr && std::strcmp(zone, "Europe/Rome") == 0) {
+        static constexpr LocalTimeExpected rome[] = {
+            {"2021-01-15T12:34:56.789", 1610710496789.0},
+            {"2021-07-15T12:34:56.789", 1626345296789.0},
+            {"2021-03-28T01:30:00", 1616891400000.0},
+            {"2021-03-28T02:30:00", 1616891400000.0},
+            {"Mar 28 2021 02:30", 1616891400000.0},
+            {"2021-03-28T03:30:00", 1616895000000.0},
+            {"2021-10-31T02:30:00", 1635643800000.0},
+            {"2021-10-31T03:30:00", 1635647400000.0},
+            {"2021-07-04T23:59:59.9995", 1625435999999.0},
+            {"1969-12-31T23:59:59.9995", -3600000.0},
+        };
+        cases = rome;
+        caseCount = std::size(rome);
+        springGap = 1616891400000.0;
+    } else {
+        return;
+    }
+    for (std::size_t i = 0; i < caseCount; ++i) {
+        RequireFor(ParsesTo(ctx, cases[i].text, cases[i].utcMilliseconds), cases[i].text);
+    }
+    Require(ParsesTo(ctx, "2021-03-14T03:30:00-04:00", 1615707000000.0));
+    const char* localGap = std::strcmp(zone, "America/New_York") == 0 ? "2021-03-14T02:30:00" : "2021-03-28T02:30:00";
+    ScopedJsString gapString(localGap);
+    JSValueRef argument = static_cast<JSValueRef>(JSValueMakeString(ctx, gapString));
+    JSValueRef exception = nullptr;
+    JSObjectRef date = JSObjectMakeDate(ctx, 1, &argument, &exception);
+    Require(date != nullptr && exception == nullptr && JSValueToNumber(ctx, date, nullptr) == springGap);
 }
 
 void TestWhatTheConstructorDoesWithItsArgument(JSContextRef ctx) {
@@ -285,14 +356,17 @@ void TestTheConstructorObject(JSContextRef ctx) {
 
     Require(EvalBool(ctx, "isNaN(Date.parse()) && Date.parse({ toString: function () { return 'Jan 1 0099 GMT'; } }) === 915148800000 && Date.parse(915148800000) !== 915148800000"));
     Require(EvalBool(ctx, "thrown = null; try { Date.parse(Symbol()); } catch (e) { thrown = e; } thrown instanceof TypeError"));
-    Require(EvalBool(ctx, "var parse = Date.parse; parse('Jan 1 0099 GMT') === 915148800000 && Date.parse.call(null, '1/1/0001') === new Date(2001, 0, 1).getTime()"));
-    Require(EvalBool(ctx, "Date.parse('1/2/2021, 10:00:00\\u202FPM') === new Date(2021, 0, 2, 22).getTime() && Date.parse('2021-01-02\\u0000garbage') === 1609545600000"));
+    Require(EvalBool(ctx, "var parse = Date.parse; parse('Jan 1 0099 GMT') === 915148800000"));
+    Require(Same(CallWithText(ctx, "(function (s) { return Date.parse.call(null, s); })", "1/1/0001"), LocalFieldsToUtc(ctx, "2001, 0, 1")));
+    Require(Same(CallWithText(ctx, "(function (s) { return Date.parse(s); })", "1/2/2021, 10:00:00\xE2\x80\xAFPM"), LocalFieldsToUtc(ctx, "2021, 0, 2, 22")));
+    Require(EvalBool(ctx, "Date.parse('2021-01-02\\u0000garbage') === 1609545600000"));
 
     Require(EvalBool(ctx, "var kept = Date.parse('1/1/0001'); var realSetFullYear = Date.prototype.setFullYear; Date.prototype.setFullYear = function () { throw new Error('replaced'); };"
                           "var same = Date.parse('1/1/0001') === kept && new Date('0050-06-15T12:00:00').getFullYear() === 50; Date.prototype.setFullYear = realSetFullYear; same"));
-    Require(EvalBool(ctx, "var keptEarly = Date.parse('0050-06-15T12:00:00'); var realSetHours = Date.prototype.setHours; var realGetTime = Date.prototype.getTime;"
+    Require(EvalBool(ctx, "var keptEarly = Date.parse('0050-06-15T12:00:00'); var localKept = Date.parse('Mar 15 2021 02:30');"
+                          "var realSetHours = Date.prototype.setHours; var realGetTime = Date.prototype.getTime;"
                           "Date.prototype.setHours = function () { throw new Error('replaced'); }; Date.prototype.getTime = function () { throw new Error('replaced'); };"
-                          "var unchanged = Date.parse('1/1/0001') === kept && Date.parse('0050-06-15T12:00:00') === keptEarly && Date.parse('Mar 14 2021 02:30') === realGetTime.call(new Date(2021, 2, 14, 2, 30));"
+                          "var unchanged = Date.parse('1/1/0001') === kept && Date.parse('0050-06-15T12:00:00') === keptEarly && Date.parse('Mar 15 2021 02:30') === localKept;"
                           "Date.prototype.setHours = realSetHours; Date.prototype.getTime = realGetTime; unchanged"));
     Require(EvalBool(ctx, "var RealDate = Date; Date = function () { throw new Error('replaced'); }; var still = RealDate.parse('1/1/0001') === kept; Date = RealDate; still && new Date('1/1/0001').getTime() === kept"));
 }
@@ -303,7 +377,7 @@ void TestTheApi(JSContextRef ctx) {
     JSValueRef exception = nullptr;
     JSObjectRef date = JSObjectMakeDate(ctx, 1, &argument, &exception);
     Require(date != nullptr && exception == nullptr && JSValueIsDate(ctx, date));
-    Require(JSValueToNumber(ctx, date, nullptr) == JSValueToNumber(ctx, Eval(ctx, "new Date(2001, 0, 1).getTime()"), nullptr));
+    Require(JSValueToNumber(ctx, date, nullptr) == LocalFieldsToUtc(ctx, "2001, 0, 1"));
 
     ScopedJsString refused("Jan 32 2021");
     JSValueRef refusedArgument = static_cast<JSValueRef>(JSValueMakeString(ctx, refused));
@@ -328,10 +402,23 @@ void TestTheApi(JSContextRef ctx) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 2) return 77;
+    const char* zone = argc == 2 ? argv[1] : nullptr;
+    if (zone != nullptr) {
+        if (setenv_nid_postfix("TZ", zone, 1) != 0) return 77;
+        tzset_nid_postfix();
+        const std::int64_t sample = 1610712000;
+        GuestTm local{};
+        if (localtime_r_nid_postfix(&sample, &local) == nullptr) return 77;
+        const std::int64_t expectedOffset = std::strcmp(zone, "America/New_York") == 0 ? -18000
+            : std::strcmp(zone, "Europe/Rome") == 0 ? 3600 : std::numeric_limits<std::int64_t>::min();
+        if (local.tm_gmtoff != expectedOffset) return 77;
+    }
     JSGlobalContextRef ctx = JSGlobalContextCreate(nullptr);
     Eval(ctx, "var thrown = null; 0");
     TestStringsThatDoNotDependOnTheTimeZone(ctx);
+    TestLocalTimeTransitions(ctx, zone);
     TestStringsInLocalTime(ctx);
     TestWhatTheConstructorDoesWithItsArgument(ctx);
     TestTheConstructorObject(ctx);

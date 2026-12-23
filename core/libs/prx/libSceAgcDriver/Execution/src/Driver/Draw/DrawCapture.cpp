@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
@@ -89,6 +90,7 @@ PendingMaterializes& pendingMaterializes() {
 }
 
 std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeInBackground(const ShaderRecompiler::PreparedShaderInvocation& invocation, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, ShaderRecompiler::MemoryRegionView memory, std::uint64_t address) {
+    const HostStall::Scope stall;
     if (!AsyncDrawCompile()) return invocation.Materialize(*capture);
     bool contended = false;
     if (auto memoized = invocation.MaterializeIfMemoized(*capture, &contended)) return memoized;
@@ -126,30 +128,43 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeInBackground
         job = slot;
     }
     if (started) {
-        const auto owned = OwnRecompileRequest(invocation.Request(), memory);
-        const auto rebound = std::make_shared<const ShaderRecompiler::PreparedShaderInvocation>(invocation.Rebound(owned->request));
-        SubmitLibraryPrebuild([job, owned, rebound, capture, address] {
-            std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
-            std::exception_ptr failure;
-            const auto started = std::chrono::steady_clock::now();
-            try {
-                result = rebound->Materialize(*capture);
-            } catch (...) {
-                failure = std::current_exception();
-            }
-            {
-                const auto ms = ElapsedMs(started);
-                auto& registry = pendingMaterializes();
-                std::lock_guard lock(registry.mutex);
-                registry.lastMs[address] = ms;
-            }
+        try {
+            const auto owned = OwnRecompileRequest(invocation.Request(), memory);
+            const auto rebound = std::make_shared<const ShaderRecompiler::PreparedShaderInvocation>(invocation.Rebound(owned->request));
+            SubmitLibraryPrebuild([job, owned, rebound, capture, address] {
+                std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
+                std::exception_ptr failure;
+                const auto started = std::chrono::steady_clock::now();
+                try {
+                    result = rebound->Materialize(*capture);
+                } catch (...) {
+                    failure = std::current_exception();
+                }
+                {
+                    const auto ms = ElapsedMs(started);
+                    auto& registry = pendingMaterializes();
+                    std::lock_guard lock(registry.mutex);
+                    registry.lastMs[address] = ms;
+                }
+                {
+                    std::lock_guard lock(job->mutex);
+                    job->result = std::move(result);
+                    job->failure = failure;
+                    job->finished = true;
+                }
+            });
+        } catch (...) {
             {
                 std::lock_guard lock(job->mutex);
-                job->result = std::move(result);
-                job->failure = failure;
+                job->failure = std::current_exception();
                 job->finished = true;
             }
-        });
+            {
+                std::lock_guard lock(pending.mutex);
+                if (const auto found = pending.byKey.find(key); found != pending.byKey.end() && found->second == job) pending.byKey.erase(found);
+            }
+            throw;
+        }
     }
     AwaitBackgroundJob(job->mutex, job->finished, job->waited);
     {
@@ -364,16 +379,34 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
             std::vector<ShaderRecompiler::MemoryRegion> regions(stageCapture.regions.begin(), stageCapture.regions.end());
             for (const auto& read : decodeReads[i]) regions.push_back({read.address, read.Bytes()});
             std::stable_sort(regions.begin(), regions.end(), [](const ShaderRecompiler::MemoryRegion& a, const ShaderRecompiler::MemoryRegion& b) { return a.guestAddress < b.guestAddress; });
-            const bool relocatable = decodeReads[i].empty() && (!vertexInfos[i] || vertexInfos[i]->resourcesNum == 0);
-            tagVariantRuns(*variant, regions, stageCapture.userDataUse, relocatable, programs[i].hiddenUserWords, stageCapture.supplied);
+            std::uint64_t decodePointerWords = 0;
+            bool readsContained = !decodeReads[i].empty();
+            for (const auto& read : decodeReads[i]) {
+                if (read.word < 0 || read.word >= 64) {
+                    readsContained = false;
+                    break;
+                }
+                decodePointerWords |= std::uint64_t {1} << read.word;
+            }
+            const bool relocatable = decodeReads[i].empty() || readsContained;
+            auto use = stageCapture.userDataUse;
+            if (readsContained) {
+                use.asBase |= decodePointerWords & ~use.asValue;
+                for (const auto& read : decodeReads[i]) {
+                    for (std::uint32_t offset = 0; offset < read.size; offset += sizeof(std::uint32_t)) use.reads.emplace_back(read.address + offset, read.word);
+                }
+            }
+            tagVariantRuns(*variant, regions, use, relocatable && drawRelocationEnabled(), programs[i].hiddenUserWords, stageCapture.supplied);
+            variant->decodePointerWords = decodePointerWords & variant->relocatableWords;
             if (relocatable) tagUserValueWords(*variant, programs[i]);
             if (drawStageDataHits() && stageCapture.capture != nullptr && !stageCapture.capture->readTrace.leaves.empty()) recordStageDataPositions(*variant, *stageCapture.capture, decodeReads[i]);
             if (traceDrawCache() && entry != nullptr && matched[i] == nullptr && i < entry->stages.size()) {
                 const auto& variants = entry->stages[i];
                 const auto front = std::find_if(variants.begin(), variants.end(), [&](const std::shared_ptr<DispatchVariant>& kept) { return kept->pushOffset == variant->pushOffset; });
-                if (front != variants.end() && (*front)->runs == variant->runs && (*front)->words.size() == variant->words.size()) {
+                if (front != variants.end() && (*front)->runs == variant->runs && CapturedWordCount(**front) == variant->words.size()) {
                     ++differingSameRuns;
-                    for (std::size_t w = 0; w < variant->words.size(); ++w) differingWords += (*front)->words[w] != variant->words[w] ? 1u : 0u;
+                    const auto keptWords = CapturedWords(**front);
+                    for (std::size_t w = 0; w < variant->words.size(); ++w) differingWords += keptWords[w] != variant->words[w] ? 1u : 0u;
                 } else if (front != variants.end()) {
                     ++differingRunsChanged;
                 }
@@ -398,7 +431,7 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
                 return true;
             };
             if (verifyHit && matched[i] != nullptr) {
-                const auto& words = stageData[i].compiled != nullptr ? stageData[i].words : matched[i]->words;
+                const auto words = stageData[i].compiled != nullptr ? stageData[i].words : CapturedWords(*matched[i]);
                 const auto& compiled = stageData[i].compiled != nullptr ? *stageData[i].compiled : *matched[i]->compiled;
                 if (!sameContent(*matched[i], words, *variant) || !sameForwardedWords(compiled, *variant->compiled, programs[i].hiddenUserWords)) {
                     ++mismatches;
@@ -413,11 +446,12 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
                     continue;
                 }
             }
+            if (DrawCacheSharedPages() && variant->linking == nullptr) ShareCapturedWords(*variant);
             fresh[i] = std::move(variant);
         }
-        insertDrawEntry(drawKey, fresh, registerKey ? decode : nullptr, registerKey && drawDataHits() ? shapeKey : 0, replaceShape);
+        const bool admitted = insertDrawEntry(drawKey, fresh, registerKey ? decode : nullptr, registerKey && drawDataHits() ? shapeKey : 0, replaceShape);
         std::uint64_t dataInserts = 0, dataPositions = 0;
-        for (std::size_t i = 0; i < programs.size(); ++i) {
+        for (std::size_t i = 0; admitted && i < programs.size(); ++i) {
             if (fresh[i] == nullptr || reused[i] || fresh[i]->dataPositions.empty()) continue;
             ++dataInserts;
             dataPositions += fresh[i]->dataPositions.size();
@@ -433,6 +467,9 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
             drawEntryCounters.differingRunsChanged += differingRunsChanged;
         }
         phaseTiming.Phase(DrawRowKeyLookupValidate);
+    } else {
+        std::lock_guard cacheLock(drawCacheMutex);
+        learnPendingRelocation(drawKey);
     }
 }
 

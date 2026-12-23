@@ -24,16 +24,8 @@ constexpr std::size_t CHUNK_OVERHEAD = 12;
 constexpr std::size_t IHDR_SIZE = 13;
 constexpr std::uint32_t MAX_DIMENSION = 0x7FFFFFFF;
 constexpr std::uint8_t FILTER_TYPE_COUNT = 5;
+constexpr std::size_t FILTER_COST_BLOCK = 128;
 constexpr std::array<std::uint8_t, 5> COLOR_TYPE_BY_CHANNELS = {0, 0, 4, 2, 6};
-constexpr std::array<std::uint32_t, 256> CRC_TABLE = [] {
-    std::array<std::uint32_t, 256> table{};
-    for (std::uint32_t index = 0; index < table.size(); ++index) {
-        std::uint32_t value = index;
-        for (int bit = 0; bit < 8; ++bit) value = (value >> 1) ^ ((value & 1) != 0 ? 0xEDB88320u : 0u);
-        table[index] = value;
-    }
-    return table;
-}();
 
 std::uint32_t readBigEndian32(const std::uint8_t* bytes) {
     return static_cast<std::uint32_t>(bytes[0]) << 24 | static_cast<std::uint32_t>(bytes[1]) << 16
@@ -91,13 +83,17 @@ bool isValidFormat(std::uint8_t bitDepth, std::uint8_t colorType) {
 }
 
 void appendBigEndian32(std::vector<std::uint8_t>& output, std::uint32_t value) {
-    for (int shift = 24; shift >= 0; shift -= 8) output.push_back(static_cast<std::uint8_t>(value >> shift));
+    const std::array<std::uint8_t, 4> bytes = {
+        static_cast<std::uint8_t>(value >> 24),
+        static_cast<std::uint8_t>(value >> 16),
+        static_cast<std::uint8_t>(value >> 8),
+        static_cast<std::uint8_t>(value),
+    };
+    output.insert(output.end(), bytes.begin(), bytes.end());
 }
 
 std::uint32_t chunkCrc(std::span<const std::uint8_t> typeAndData) {
-    std::uint32_t crc = 0xFFFFFFFFu;
-    for (const auto byte : typeAndData) crc = (crc >> 8) ^ CRC_TABLE[(crc ^ byte) & 0xFF];
-    return ~crc;
+    return static_cast<std::uint32_t>(crc32_z(0u, typeAndData.data(), typeAndData.size()));
 }
 
 void appendChunk(std::vector<std::uint8_t>& output, const char* type, std::span<const std::uint8_t> data) {
@@ -109,43 +105,183 @@ void appendChunk(std::vector<std::uint8_t>& output, const char* type, std::span<
     appendBigEndian32(output, crc);
 }
 
-int paethPredictor(int left, int up, int upLeft) {
-    const int estimate = left + up - upLeft;
-    const int leftDistance = std::abs(estimate - left);
-    const int upDistance = std::abs(estimate - up);
-    const int upLeftDistance = std::abs(estimate - upLeft);
-    if (leftDistance <= upDistance && leftDistance <= upLeftDistance) return left;
-    return upDistance <= upLeftDistance ? up : upLeft;
+std::uint8_t byteCost(std::uint8_t value) {
+    const auto negated = static_cast<std::uint8_t>(0u - value);
+    return value < negated ? value : negated;
 }
 
-std::uint64_t filterRow(const std::uint8_t* row, const std::uint8_t* previousRow, std::size_t rowSize, std::size_t pixelSize,
-                        std::uint8_t filterType, std::uint8_t* filtered) {
-    std::uint64_t cost = 0;
-    for (std::size_t i = 0; i < rowSize; ++i) {
-        const int left = i >= pixelSize ? row[i - pixelSize] : 0;
-        const int up = previousRow ? previousRow[i] : 0;
-        const int upLeft = previousRow && i >= pixelSize ? previousRow[i - pixelSize] : 0;
-        int prediction = 0;
-        switch (filterType) {
-        case 1:
-            prediction = left;
-            break;
-        case 2:
-            prediction = up;
-            break;
-        case 3:
-            prediction = (left + up) >> 1;
-            break;
-        case 4:
-            prediction = paethPredictor(left, up, upLeft);
-            break;
-        default:
-            break;
+int paethPredictor(int left, int up, int upLeft) {
+    const int dLeft = up - upLeft;
+    const int dUp = left - upLeft;
+    const int pa = std::abs(dLeft);
+    const int pb = std::abs(dUp);
+    const int pc = std::abs(dLeft + dUp);
+    if (pa <= pb && pa <= pc) return left;
+    return pb <= pc ? up : upLeft;
+}
+
+std::uint8_t singleFilterType(std::uint8_t filters) {
+    for (std::uint8_t filterType = 0; filterType < FILTER_TYPE_COUNT; ++filterType) {
+        if ((filters & (1u << filterType)) != 0) return filterType;
+    }
+    return 0;
+}
+
+void writeFilterRow(const std::uint8_t* row, const std::uint8_t* previousRow, std::size_t rowSize, std::size_t pixelSize,
+                    std::uint8_t filterType, std::uint8_t* dst) {
+    const std::size_t prefix = std::min<std::size_t>(pixelSize, rowSize);
+    switch (filterType) {
+    case 0:
+        std::copy_n(row, rowSize, dst);
+        return;
+    case 1:
+        std::copy_n(row, prefix, dst);
+        for (std::size_t i = prefix; i < rowSize; ++i) {
+            dst[i] = static_cast<std::uint8_t>(row[i] - row[i - pixelSize]);
         }
-        filtered[i] = static_cast<std::uint8_t>(row[i] - prediction);
-        cost += filtered[i] < 0x80 ? filtered[i] : 0x100u - filtered[i];
+        return;
+    case 2:
+        if (!previousRow) {
+            std::copy_n(row, rowSize, dst);
+            return;
+        }
+        for (std::size_t i = 0; i < rowSize; ++i) {
+            dst[i] = static_cast<std::uint8_t>(row[i] - previousRow[i]);
+        }
+        return;
+    case 3:
+        if (!previousRow) {
+            std::copy_n(row, prefix, dst);
+            for (std::size_t i = prefix; i < rowSize; ++i) {
+                dst[i] = static_cast<std::uint8_t>(row[i] - (row[i - pixelSize] >> 1));
+            }
+            return;
+        }
+        for (std::size_t i = 0; i < prefix; ++i) {
+            dst[i] = static_cast<std::uint8_t>(row[i] - (previousRow[i] >> 1));
+        }
+        for (std::size_t i = prefix; i < rowSize; ++i) {
+            dst[i] = static_cast<std::uint8_t>(row[i] - ((static_cast<unsigned>(row[i - pixelSize]) + previousRow[i]) >> 1));
+        }
+        return;
+    case 4:
+        if (!previousRow) {
+            std::copy_n(row, prefix, dst);
+            for (std::size_t i = prefix; i < rowSize; ++i) {
+                dst[i] = static_cast<std::uint8_t>(row[i] - row[i - pixelSize]);
+            }
+            return;
+        }
+        for (std::size_t i = 0; i < prefix; ++i) {
+            dst[i] = static_cast<std::uint8_t>(row[i] - previousRow[i]);
+        }
+        for (std::size_t i = prefix; i < rowSize; ++i) {
+            dst[i] = static_cast<std::uint8_t>(row[i] - paethPredictor(row[i - pixelSize], previousRow[i], previousRow[i - pixelSize]));
+        }
+        return;
+    default:
+        return;
+    }
+}
+
+template<typename ComputeRange>
+std::uint64_t accumulateBlocked(std::size_t start, std::size_t end, std::uint64_t initialCost, std::uint64_t bestCost,
+                                ComputeRange&& computeRange) {
+    std::uint64_t cost = initialCost;
+    if (cost >= bestCost) return UINT64_MAX;
+    for (std::size_t blockStart = start; blockStart < end; blockStart += FILTER_COST_BLOCK) {
+        const std::size_t blockEnd = std::min(blockStart + FILTER_COST_BLOCK, end);
+        cost += computeRange(blockStart, blockEnd);
+        if (cost >= bestCost) return UINT64_MAX;
     }
     return cost;
+}
+
+std::uint64_t filterRowWithCost(const std::uint8_t* row, const std::uint8_t* previousRow, std::size_t rowSize,
+                                std::size_t pixelSize, std::uint8_t filterType, std::uint8_t* dst,
+                                std::uint64_t bestCost) {
+    const std::size_t prefix = std::min<std::size_t>(pixelSize, rowSize);
+    auto scoreCopyRange = [&](std::size_t start, std::size_t end) {
+        std::uint64_t sum = 0;
+        for (std::size_t i = start; i < end; ++i) {
+            const std::uint8_t value = row[i];
+            dst[i] = value;
+            sum += byteCost(value);
+        }
+        return sum;
+    };
+    auto scoreSubTail = [&](std::size_t start, std::size_t end) {
+        std::uint64_t sum = 0;
+        for (std::size_t i = start; i < end; ++i) {
+            const auto value = static_cast<std::uint8_t>(row[i] - row[i - pixelSize]);
+            dst[i] = value;
+            sum += byteCost(value);
+        }
+        return sum;
+    };
+    auto scoreUpRange = [&](std::size_t start, std::size_t end) {
+        std::uint64_t sum = 0;
+        for (std::size_t i = start; i < end; ++i) {
+            const auto value = static_cast<std::uint8_t>(row[i] - previousRow[i]);
+            dst[i] = value;
+            sum += byteCost(value);
+        }
+        return sum;
+    };
+    switch (filterType) {
+    case 0:
+        return accumulateBlocked(0, rowSize, 0, bestCost, scoreCopyRange);
+    case 1:
+        return accumulateBlocked(prefix, rowSize, scoreCopyRange(0, prefix), bestCost, scoreSubTail);
+    case 2:
+        if (!previousRow) return accumulateBlocked(0, rowSize, 0, bestCost, scoreCopyRange);
+        return accumulateBlocked(0, rowSize, 0, bestCost, scoreUpRange);
+    case 3:
+        if (!previousRow) {
+            return accumulateBlocked(prefix, rowSize, scoreCopyRange(0, prefix), bestCost, [&](std::size_t start, std::size_t end) {
+                std::uint64_t sum = 0;
+                for (std::size_t i = start; i < end; ++i) {
+                    const auto value = static_cast<std::uint8_t>(row[i] - (row[i - pixelSize] >> 1));
+                    dst[i] = value;
+                    sum += byteCost(value);
+                }
+                return sum;
+            });
+        }
+        {
+            std::uint64_t prefixCost = 0;
+            for (std::size_t i = 0; i < prefix; ++i) {
+                const auto value = static_cast<std::uint8_t>(row[i] - (previousRow[i] >> 1));
+                dst[i] = value;
+                prefixCost += byteCost(value);
+            }
+            return accumulateBlocked(prefix, rowSize, prefixCost, bestCost, [&](std::size_t start, std::size_t end) {
+                std::uint64_t sum = 0;
+                for (std::size_t i = start; i < end; ++i) {
+                    const auto value = static_cast<std::uint8_t>(row[i] - ((static_cast<unsigned>(row[i - pixelSize]) + previousRow[i]) >> 1));
+                    dst[i] = value;
+                    sum += byteCost(value);
+                }
+                return sum;
+            });
+        }
+    case 4:
+        if (!previousRow) {
+            return accumulateBlocked(prefix, rowSize, scoreCopyRange(0, prefix), bestCost, scoreSubTail);
+        }
+        return accumulateBlocked(prefix, rowSize, scoreUpRange(0, prefix), bestCost, [&](std::size_t start, std::size_t end) {
+            std::uint64_t sum = 0;
+            for (std::size_t i = start; i < end; ++i) {
+                const auto value = static_cast<std::uint8_t>(
+                    row[i] - paethPredictor(row[i - pixelSize], previousRow[i], previousRow[i - pixelSize]));
+                dst[i] = value;
+                sum += byteCost(value);
+            }
+            return sum;
+        });
+    default:
+        return UINT64_MAX;
+    }
 }
 
 }  // namespace
@@ -229,38 +365,64 @@ std::vector<std::uint8_t> Encode(std::span<const std::uint8_t> pixels, std::uint
         throw std::invalid_argument("Png::Encode: pixel buffer is too small");
     }
 
-    std::vector<std::uint8_t> filtered((rowSize + 1) * height);
-    std::vector<std::uint8_t> candidate(rowSize);
-    for (std::uint32_t y = 0; y < height; ++y) {
-        const std::uint8_t* row = pixels.data() + rowSize * y;
-        const std::uint8_t* previousRow = y == 0 ? nullptr : row - rowSize;
-        std::uint8_t* filteredRow = filtered.data() + (rowSize + 1) * y;
-        std::uint64_t bestCost = UINT64_MAX;
-        for (std::uint8_t filterType = 0; filterType < FILTER_TYPE_COUNT; ++filterType) {
-            if ((options.filters & (1u << filterType)) == 0) continue;
-            const std::uint64_t cost = filterRow(row, previousRow, rowSize, pixelSize, filterType, candidate.data());
-            if (cost >= bestCost) continue;
-            bestCost = cost;
+    const std::size_t filteredSize = static_cast<std::size_t>((rowSize + 1) * height);
+    const auto filtered = std::make_unique_for_overwrite<std::uint8_t[]>(filteredSize);
+    if ((options.filters & (options.filters - 1u)) == 0) {
+        const std::uint8_t filterType = singleFilterType(options.filters);
+        for (std::uint32_t y = 0; y < height; ++y) {
+            const std::uint8_t* row = pixels.data() + rowSize * y;
+            const std::uint8_t* previousRow = y == 0 ? nullptr : row - rowSize;
+            std::uint8_t* filteredRow = filtered.get() + (rowSize + 1) * y;
             filteredRow[0] = filterType;
-            std::copy(candidate.begin(), candidate.end(), filteredRow + 1);
+            writeFilterRow(row, previousRow, rowSize, pixelSize, filterType, filteredRow + 1);
+        }
+    } else {
+        const auto candidate = std::make_unique_for_overwrite<std::uint8_t[]>(static_cast<std::size_t>(rowSize));
+        for (std::uint32_t y = 0; y < height; ++y) {
+            const std::uint8_t* row = pixels.data() + rowSize * y;
+            const std::uint8_t* previousRow = y == 0 ? nullptr : row - rowSize;
+            std::uint8_t* filteredRow = filtered.get() + (rowSize + 1) * y;
+            std::uint64_t bestCost = UINT64_MAX;
+            for (std::uint8_t filterType = 0; filterType < FILTER_TYPE_COUNT; ++filterType) {
+                if ((options.filters & (1u << filterType)) == 0) continue;
+                std::uint8_t* target = bestCost == UINT64_MAX ? filteredRow + 1 : candidate.get();
+                const std::uint64_t cost = filterRowWithCost(row, previousRow, rowSize, pixelSize, filterType, target, bestCost);
+                if (cost >= bestCost) continue;
+                bestCost = cost;
+                filteredRow[0] = filterType;
+                if (target != filteredRow + 1) std::copy_n(candidate.get(), static_cast<std::size_t>(rowSize), filteredRow + 1);
+            }
         }
     }
 
-    const auto inputSize = static_cast<uLong>(filtered.size());
+    const auto inputSize = static_cast<uLong>(filteredSize);
     uLongf compressedSize = compressBound(inputSize);
-    const auto compressed = std::make_unique<std::uint8_t[]>(compressedSize);
-    if (compress2(compressed.get(), &compressedSize, filtered.data(), inputSize, options.compressionLevel) != Z_OK) {
+    const auto compressed = std::make_unique_for_overwrite<std::uint8_t[]>(compressedSize);
+    if (compress2(compressed.get(), &compressedSize, filtered.get(), inputSize, options.compressionLevel) != Z_OK) {
         throw std::runtime_error("Png::Encode: encoding failed");
     }
     if (compressedSize > INT_MAX) throw std::runtime_error("Png::Encode: PNG chunk is too large");
 
-    std::vector<std::uint8_t> header;
-    appendBigEndian32(header, width);
-    appendBigEndian32(header, height);
-    header.insert(header.end(), {options.bitDepth, COLOR_TYPE_BY_CHANNELS[channels], 0, 0, 0});
+    const std::array<std::uint8_t, IHDR_SIZE> header = {
+        static_cast<std::uint8_t>(width >> 24),
+        static_cast<std::uint8_t>(width >> 16),
+        static_cast<std::uint8_t>(width >> 8),
+        static_cast<std::uint8_t>(width),
+        static_cast<std::uint8_t>(height >> 24),
+        static_cast<std::uint8_t>(height >> 16),
+        static_cast<std::uint8_t>(height >> 8),
+        static_cast<std::uint8_t>(height),
+        options.bitDepth,
+        COLOR_TYPE_BY_CHANNELS[channels],
+        0,
+        0,
+        0,
+    };
 
-    std::vector<std::uint8_t> output(SIGNATURE.begin(), SIGNATURE.end());
-    output.reserve(SIGNATURE.size() + 3 * CHUNK_OVERHEAD + IHDR_SIZE + static_cast<std::size_t>(compressedSize));
+    const std::size_t bkgdSize = options.whiteBackground ? (CHUNK_OVERHEAD + (channels < 3 ? 2u : 6u)) : 0u;
+    std::vector<std::uint8_t> output;
+    output.reserve(SIGNATURE.size() + 3 * CHUNK_OVERHEAD + IHDR_SIZE + bkgdSize + static_cast<std::size_t>(compressedSize));
+    output.insert(output.end(), SIGNATURE.begin(), SIGNATURE.end());
     appendChunk(output, "IHDR", header);
     if (options.whiteBackground) {
         const auto high = static_cast<std::uint8_t>(options.bitDepth == 16 ? 255 : 0);
