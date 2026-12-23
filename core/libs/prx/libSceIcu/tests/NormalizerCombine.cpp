@@ -12,6 +12,7 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -161,23 +162,36 @@ const std::int32_t TwoUnitExpected[] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 
 
 int failures = 0;
 
-unsigned char* MapReadOnly(const void* data, std::size_t bytes) {
+std::size_t HostPageSize() {
 #ifdef _WIN32
-    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
+
+unsigned char* MapReadOnly(const void* data, std::size_t bytes) {
+    const std::size_t pageSize = HostPageSize();
+    unsigned char* page = nullptr;
+#ifdef _WIN32
+    page = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (page == nullptr) return nullptr;
     std::memcpy(page, data, bytes);
     DWORD previous = 0;
-    if (VirtualProtect(page, 4096, PAGE_READONLY, &previous) == 0) {
+    if (VirtualProtect(page, pageSize, PAGE_READONLY, &previous) == 0) {
         VirtualFree(page, 0, MEM_RELEASE);
         return nullptr;
     }
 #else
-    void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* mapped = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mapped == MAP_FAILED) return nullptr;
-    auto* page = static_cast<unsigned char*>(mapped);
+    page = static_cast<unsigned char*>(mapped);
     std::memcpy(page, data, bytes);
-    if (mprotect(page, 4096, PROT_READ) != 0) {
-        munmap(page, 4096);
+    if (mprotect(page, pageSize, PROT_READ) != 0) {
+        munmap(page, pageSize);
         return nullptr;
     }
 #endif
@@ -185,10 +199,11 @@ unsigned char* MapReadOnly(const void* data, std::size_t bytes) {
 }
 
 void UnmapPage(unsigned char* page) {
+    const std::size_t pageSize = HostPageSize();
 #ifdef _WIN32
     VirtualFree(page, 0, MEM_RELEASE);
 #else
-    munmap(page, 4096);
+    munmap(page, pageSize);
 #endif
 }
 
@@ -198,34 +213,36 @@ struct PartialMapping {
 };
 
 PartialMapping MapTailAccessible(const void* bytes, std::size_t size, std::size_t readable) {
+    const std::size_t pageSize = HostPageSize();
     unsigned char* pages = nullptr;
 #ifdef _WIN32
-    pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (pages == nullptr) return {nullptr, nullptr};
-    std::memcpy(pages + 4096 - readable, bytes, size);
+    std::memcpy(pages + pageSize - readable, bytes, size);
     DWORD previous = 0;
-    if (VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &previous) == 0) {
+    if (VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &previous) == 0) {
         VirtualFree(pages, 0, MEM_RELEASE);
         return {nullptr, nullptr};
     }
 #else
-    void* mapped = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mapped == MAP_FAILED) return {nullptr, nullptr};
     pages = static_cast<unsigned char*>(mapped);
-    std::memcpy(pages + 4096 - readable, bytes, size);
-    if (mprotect(pages + 4096, 4096, PROT_NONE) != 0) {
-        munmap(pages, 8192);
+    std::memcpy(pages + pageSize - readable, bytes, size);
+    if (mprotect(pages + pageSize, pageSize, PROT_NONE) != 0) {
+        munmap(pages, pageSize * 2);
         return {nullptr, nullptr};
     }
 #endif
-    return {pages, pages + 4096 - readable};
+    return {pages, pages + pageSize - readable};
 }
 
 void UnmapTailAccessible(PartialMapping mapping) {
+    const std::size_t pageSize = HostPageSize();
 #ifdef _WIN32
     VirtualFree(mapping.base, 0, MEM_RELEASE);
 #else
-    munmap(mapping.base, 8192);
+    munmap(mapping.base, pageSize * 2);
 #endif
 }
 
