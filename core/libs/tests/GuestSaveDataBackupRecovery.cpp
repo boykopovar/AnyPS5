@@ -15,6 +15,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #ifdef _WIN32
@@ -38,7 +39,7 @@ const std::filesystem::path Staged = "_sd_backup_tmp/kept";
 const char* stopStep = nullptr;
 int stopCall = 1;
 int calls = 0;
-enum class StepMode { Stop, Fail, Obstruct };
+enum class StepMode { Stop, Fail, Obstruct, Hold };
 StepMode stepMode = StepMode::Stop;
 int planted = 0;
 int rollbackCall = 0;
@@ -81,6 +82,24 @@ SceSaveDataDirName Name() {
     return name;
 }
 
+#ifdef _WIN32
+std::jthread holder;
+
+void HoldFiles() {
+    std::vector<HANDLE> files;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(".")) {
+        if (!entry.is_regular_file()) continue;
+        const HANDLE file = CreateFileW(entry.path().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) files.push_back(file);
+    }
+    Require(!files.empty());
+    holder = std::jthread([files] {
+        Sleep(30);
+        for (const HANDLE file : files) CloseHandle(file);
+    });
+}
+#endif
+
 bool Step(const char* step, const char* path) {
     if (rollbackCall != 0 && std::strcmp(step, "backup.rollback") == 0 && ++rollbackCalls == rollbackCall) return false;
     if (stopStep == nullptr || (std::strcmp(stopStep, "any") != 0 && std::strcmp(stopStep, step) != 0) || ++calls != stopCall) return true;
@@ -90,6 +109,12 @@ bool Step(const char* step, const char* path) {
         ++planted;
         return true;
     }
+#ifdef _WIN32
+    if (stepMode == StepMode::Hold) {
+        HoldFiles();
+        return true;
+    }
+#endif
     std::_Exit(Interrupted);
 }
 
@@ -100,6 +125,7 @@ void SetStep(const char* step, const char* mode = nullptr, int call = 1) {
     if (mode == nullptr || std::strcmp(mode, "stop") == 0) stepMode = StepMode::Stop;
     else if (std::strcmp(mode, "fail") == 0) stepMode = StepMode::Fail;
     else if (std::strcmp(mode, "obstruct") == 0) stepMode = StepMode::Obstruct;
+    else if (std::strcmp(mode, "hold") == 0) stepMode = StepMode::Hold;
     else throw std::runtime_error("unknown step mode");
     SaveDataSetFileStepHook_nid_no_patch(Step);
 }
@@ -445,6 +471,20 @@ void InterruptedRestore(const std::filesystem::path& executable) {
     Require(call > 12);
 }
 
+#ifdef _WIN32
+void HeldFiles(const std::filesystem::path& executable) {
+    for (const char* step : {"backup.aside", "backup.place"}) {
+        Start(executable);
+        Require(Run(executable, {"backup", "new", step, "hold"}) == 0);
+        Require(Run(executable, {"check", "new"}) == 0);
+    }
+    for (const char* step : {"transaction.begin", "transaction.aside", "transaction.place", "transaction.complete"}) {
+        Start(executable);
+        Require(Run(executable, {"restore", "old", step, "hold"}) == 0);
+    }
+}
+#endif
+
 void Delete(const std::filesystem::path& executable) {
     Start(executable);
     Require(Run(executable, {"backup", "new", "backup.place"}) == Interrupted);
@@ -714,6 +754,8 @@ int main(int argc, char** argv) {
             else DeleteFailure(executable);
         }
         else if (operation == "looped") Looped(executable);
+#else
+        else if (operation == "held_files") HeldFiles(executable);
 #endif
         else if (operation == "rollback") Rollback(executable);
         else if (operation == "delete_sidecar_failure") DeleteSidecarFailure(executable);
