@@ -262,8 +262,8 @@ struct RelaySignalMask {
     sigset_t creator{};
     RelaySignalMask() {
         sigset_t blocked;
-        sigfillset(&blocked);
-        for (const int fault : {SIGILL, SIGTRAP, SIGABRT, SIGFPE, SIGBUS, SIGSEGV}) sigdelset(&blocked, fault);
+        sigemptyset(&blocked);
+        for (const int asynchronous : {SIGINT, SIGPIPE, SIGTERM}) sigaddset(&blocked, asynchronous);
         pthread_sigmask(SIG_BLOCK, &blocked, &creator);
     }
     ~RelaySignalMask() { pthread_sigmask(SIG_SETMASK, &creator, nullptr); }
