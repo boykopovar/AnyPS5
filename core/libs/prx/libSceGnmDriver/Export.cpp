@@ -883,7 +883,7 @@ int APS5_VABI sceGnmSetGsRingSizes(std::uint32_t esgsRingSize, std::uint32_t gsv
     constexpr std::uint32_t RingAlignment = 0x100000;
     for (const auto size : {esgsRingSize, gsvsRingSize})
         if (size < MinRingSize || size > MaxRingSize || size % RingAlignment != 0)
-            NotImplemented_nid_no_patch("sceGnmSetGsRingSizes for an ES-GS or GS-VS ring size below 4 MB, above 8 MB or not 1 MB aligned");
+            return 0x08000000;
     return 0;
 }
 
