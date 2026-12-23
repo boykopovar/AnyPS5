@@ -185,6 +185,14 @@ class RuntimeCallGraphTests(unittest.TestCase):
         self.assertEqual(invalid_limit.returncode, 2)
         self.assertIn("--limit must be non-negative", invalid_limit.stderr)
 
+    def test_runs_as_a_package_module(self):
+        self.write(document())
+        root = Path(runtime_call_graph.__file__).resolve().parents[1]
+        run = subprocess.run([sys.executable, "-m", "tools.runtime_call_graph", str(self.path)],
+                             cwd=root, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("# Runtime import provider graph", run.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
