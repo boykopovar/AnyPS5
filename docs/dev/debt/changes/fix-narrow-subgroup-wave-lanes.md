@@ -1,0 +1,5 @@
+# shader
+
+## change On a host subgroup narrower than 32 lanes, [`threadBit`]
+
+- On a host subgroup narrower than its wave, a compute program at one lane per invocation, without derivatives, [numbers its lanes](../../../core/shader/recompiler/SpirvBackend/src/SpirvMemory/SpirvSubgroup.cpp) by `LocalInvocationIndex` modulo the wave size, assuming subgroups hold consecutive invocations, and sees other subgroups' lanes only when its workgroup is that one wave: ballots and lane reads then pass through workgroup memory. In a workgroup of several waves, in a program that may fault, or where its barriers would sit in divergent flow, ballots (EXEC or VCC as a value, wave branches) hold only the own subgroup; DPP, `v_permlane16_b32`, `ds_swizzle_b32` and `ds_bpermute_b32` take other subgroups' lanes as inactive; `v_readlane_b32`, `ds_permute_b32` and fetch-inactive reads take the own subgroup's lane at the same position. If its `v_readfirstlane_b32` cannot use workgroup memory either, lanes past the subgroup size read a lower lane's bit of an EXEC written as a value.

@@ -74,9 +74,15 @@ class LibraryPublicationTests(unittest.TestCase):
             license_file = source / "3rdparty/vgmstream/COPYING"
             license_file.parent.mkdir(parents=True)
             license_file.write_bytes(b"decoder license")
+            atrac9_license = source / "3rdparty/LibAtrac9/LICENSE"
+            atrac9_license.parent.mkdir(parents=True)
+            atrac9_license.write_bytes(b"ATRAC9 license")
             allocator_license = source / "3rdparty/mimalloc/LICENSE"
             allocator_license.parent.mkdir(parents=True)
             allocator_license.write_bytes(b"allocator license")
+            compression_license = source / "3rdparty/zstd/LICENSE"
+            compression_license.parent.mkdir(parents=True)
+            compression_license.write_bytes(b"compression license")
             ffmpeg_notices = root / "prebuilt FFmpeg" / "share/ffmpeg"
             ffmpeg_notices.mkdir(parents=True)
             for name in ("copyright", "SOURCE.txt"):
@@ -114,7 +120,9 @@ class LibraryPublicationTests(unittest.TestCase):
                             modules,
                         )
                         self.assertEqual(packaged.read("libs/licenses/vgmstream.txt"), b"decoder license")
+                        self.assertEqual(packaged.read("libs/licenses/libatrac9.txt"), b"ATRAC9 license")
                         self.assertEqual(packaged.read("libs/licenses/mimalloc.txt"), b"allocator license")
+                        self.assertEqual(packaged.read("libs/licenses/zstd.txt"), b"compression license")
                         for name in ("copyright", "SOURCE.txt"):
                             self.assertEqual(packaged.read("libs/licenses/ffmpeg/" + name), name.encode())
                         if platform == "windows":
@@ -818,6 +826,33 @@ class MetadataAcceptTests(unittest.TestCase):
         self.assertEqual(build_web.asset_metadata(asset, 10), asset)
         release = {'tag_name': 'v1.0', 'html_url': 'https://example.invalid/r', 'assets': [asset]}
         self.assertEqual(build_web.release_metadata(release), release)
+
+
+class MetadataRefusalTests(unittest.TestCase):
+    def test_release_metadata_refuses_a_non_object(self):
+        with self.assertRaisesRegex(ValueError, 'must be a JSON object'):
+            build_web.release_metadata([])
+
+    def test_asset_metadata_refuses_a_bad_size_or_digest(self):
+        good = {'name': 'a.zip', 'size': 5, 'browser_download_url': 'https://example.invalid/a.zip', 'digest': 'sha256:' + '0' * 64}
+        with self.assertRaisesRegex(ValueError, 'archive size'):
+            build_web.asset_metadata(dict(good, size=0), 10)
+        with self.assertRaisesRegex(ValueError, 'archive size'):
+            build_web.asset_metadata(dict(good, size=11), 10)
+        with self.assertRaises(ValueError):
+            build_web.asset_metadata(dict(good, digest='md5:abc'), 10)
+class LoadReleaseTests(unittest.TestCase):
+    def test_load_release_parses_json_and_refuses_deep_nesting(self):
+        import io
+        self.assertEqual(build_web.load_release(io.StringIO('{"tag_name": "v1"}')), {'tag_name': 'v1'})
+        deep = '[' * 100000 + ']' * 100000
+        try:
+            json.loads(deep)
+        except RecursionError:
+            with self.assertRaisesRegex(ValueError, 'Invalid release metadata'):
+                build_web.load_release(io.StringIO(deep))
+        else:
+            self.assertNotIsInstance(build_web.load_release(io.StringIO(deep)), dict)
 
 
 if __name__ == "__main__":
