@@ -921,7 +921,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 71u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1396,7 +1396,7 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{70u, 3u}}) {
+    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{71u, 3u}}) {
         auto invalid = first;
         invalid[4] = version;
         invalid[ditherByte] = dither;
@@ -1497,7 +1497,36 @@ void VerifyGcnGuestShadersOption() {
     }
 }
 
+void VerifyPixelScratch() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    for (const auto gcn : {std::optional<bool>{}, std::optional<bool>{true}}) {
+        ShaderRecompiler::RecompileRequest request{};
+        request.context.pixel.emplace();
+        request.context.pixel->scratchOffsetSgpr = 5u;
+        request.context.pixel->scratchLaneDwords = 12u;
+        request.gcnGuestShaders = gcn;
+        request.graphics.emplace();
+        request.graphics->emulateBarycentrics = true;
+        const auto encoded = serializer.Serialize(request);
+        auto bytes = DecodeBase64(encoded);
+        Require(bytes[4] == 70u);
+        const auto replay = serializer.Deserialize(encoded);
+        Require(replay.request.context.pixel->scratchOffsetSgpr == 5u && replay.request.context.pixel->scratchLaneDwords == 12u);
+        Require(replay.request.gcnGuestShaders == gcn && replay.request.graphics->emulateBarycentrics);
+        Require(serializer.Serialize(replay.request) == encoded);
+        bytes[bytes.size() - 9u] = 0u;
+        bool rejected = false;
+        try {
+            static_cast<void>(serializer.Deserialize(EncodeBase64(bytes)));
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        Require(rejected);
+    }
+}
+
 int main() {
+    VerifyPixelScratch();
     VerifyGcnGuestShadersOption();
     VerifySplitState();
     VerifySampleContexts();

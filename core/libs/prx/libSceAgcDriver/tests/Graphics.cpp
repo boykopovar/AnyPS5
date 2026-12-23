@@ -723,6 +723,18 @@ void stateTests() {
         state = AgcDriver::Graphics::DecodeState(queue);
         Require(AgcDriver::Graphics::DrawRejection(queue, true).empty(), "precheck rejected the reference state");
         static_cast<void>(AgcDriver::Graphics::DecodePixelStageInfo(queue.context, AgcDriver::Graphics::ExportMappings(state)));
+        const auto scratch = [](std::uint32_t rsrc1, std::uint32_t rsrc2, bool wave32 = false) {
+            ShaderRecompiler::ShaderPixelStageInfo pixel{};
+            pixel.wave32 = wave32;
+            AgcDriver::Graphics::DecodePixelScratch(pixel, {{0x00au, rsrc1}, {0x00bu, rsrc2}}, {{0x1bau, (3u << 12u) | 0x40u}});
+            return std::array{pixel.scratchOffsetSgpr, pixel.scratchLaneDwords};
+        };
+        Require(scratch(0x002c0007u, 0x9u) == std::array{5u, 12u}, "pixel scratch wave offset does not follow PRIM_MASK");
+        Require(scratch(0x002c0007u, 0x9u, true) == std::array{5u, 24u}, "wave32 pixel scratch size is wrong");
+        Require(scratch(1u << 27u, 0x9u) == std::array{6u, 12u}, "pixel scratch ignores LOAD_PROVOKING_VTX");
+        Require(scratch(0u, 0x9u | (1u << 25u)) == std::array{6u, 12u}, "pixel scratch ignores LOAD_COLLISION_WAVEID");
+        Require(scratch(0u, 0x1u | (1u << 27u)) == std::array{33u, 12u}, "pixel scratch ignores USER_SGPR_MSB");
+        Require(scratch(0u, 0x8u) == std::array{0u, 0u} && scratch(0u, 0x9u | (1u << 7u)) == std::array{0u, 0u} && scratch(0u, 0x9u | (1u << 26u)) == std::array{0u, 0u}, "pixel scratch offset is placed without a known layout");
     }
     Require(!log.empty(), "the register facade recorded nothing");
     const auto recorded = log.size();
