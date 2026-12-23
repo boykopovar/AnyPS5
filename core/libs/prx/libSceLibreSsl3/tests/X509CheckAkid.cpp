@@ -201,6 +201,17 @@ void TestIssuerName() {
     id.issuer = &empty.stack;
     Require(X509_check_akid_nid_postfix(nullptr, &id) == 0);
 
+    std::vector<unsigned char> plainSame{0x30, 0x00};
+    std::vector<unsigned char> plainOther{0x30, 0x01, 0x00};
+    BufMem plainSameBuffer{plainSame.size(), reinterpret_cast<char*>(plainSame.data()), plainSame.size()};
+    BufMem plainOtherBuffer{plainOther.size(), reinterpret_cast<char*>(plainOther.data()), plainOther.size()};
+    LibreSslX509Name plainSameName{nullptr, 0, &plainSameBuffer, nullptr, 0};
+    LibreSslX509Name plainOtherName{nullptr, 0, &plainOtherBuffer, nullptr, 0};
+    fixture.issuerName = plainSameName;
+    Names plainMismatch({{DirectoryName, &plainOtherName}});
+    id.issuer = &plainMismatch.stack;
+    Require(fixture.Check(&id) == 31);
+
     LibreSslX509Name emptyCanon{nullptr, 0, &encoding, nullptr, 0};
     fixture.issuerName = emptyCanon;
     Names emptyMatch({{DirectoryName, &emptyCanon}});

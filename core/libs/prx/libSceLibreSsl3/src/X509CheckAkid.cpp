@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -80,6 +81,12 @@ struct CanonicalName {
     const unsigned char* bytes = nullptr;
 };
 
+struct NameBuffer {
+    std::size_t length;
+    const unsigned char* data;
+    std::size_t max;
+};
+
 CanonicalName Canonical(const LibreSslX509Name* name) {
     if (!name) Fail("null name");
     auto fields = Read<LibreSslX509Name>(name, "unreadable name");
@@ -90,9 +97,14 @@ CanonicalName Canonical(const LibreSslX509Name* name) {
         fields = Read<LibreSslX509Name>(name, "unreadable name");
     }
     CanonicalName canonical{false, fields.canonEnclen, fields.canonEnc};
-    if (!fields.canonEnc || modified) {
+    if (!fields.canonEnc) {
+        if (fields.canonEnclen != 0) Fail("null canonical encoding");
         if (!fields.bytes) Fail("null name encoding");
-        if (static_cast<int>(Read<std::size_t>(fields.bytes, "unreadable name encoding")) < 0) canonical.failed = true;
+        const auto buffer = Read<NameBuffer>(fields.bytes, "unreadable name encoding");
+        if (buffer.length > static_cast<std::size_t>(std::numeric_limits<int>::max())) return {true, 0, nullptr};
+        if (buffer.length != 0 && buffer.data == nullptr) return canonical;
+        canonical.length = static_cast<int>(buffer.length);
+        canonical.bytes = reinterpret_cast<const unsigned char*>(buffer.data);
     }
     return canonical;
 }
