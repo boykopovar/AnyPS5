@@ -292,7 +292,9 @@ int APS5_VABI libSceJpegParserUnknown_minus_0oLMyS3AcA_nid_no_patch(const void* 
 APS5_EXPORT("-0oLMyS3AcA", libSceJpegParserUnknown_minus_0oLMyS3AcA_nid_no_patch);
 
 int APS5_VABI libSceJpegParserUnknown_947b0wgy_plus_oo_nid_no_patch(const void* path, const void* metadata) {
-    NotImplemented_nid_no_patch(__func__);
+    return WithPath(path, [&](const char* text, const Config& config) {
+        return JpegParser::WriteFields_nid_no_patch(text, metadata, config.allocate, config.release);
+    });
 }
 APS5_EXPORT("947b0wgy+oo", libSceJpegParserUnknown_947b0wgy_plus_oo_nid_no_patch);
 
