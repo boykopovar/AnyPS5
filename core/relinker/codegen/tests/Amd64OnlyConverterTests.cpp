@@ -1581,6 +1581,11 @@ void converterDataRanges() {
     require(result.Trampolines[0].Offset == 0x200 && result.Trampolines[0].Length == 7, "A stub site covers a data range");
     const auto [insertqFile, insertq] = convert(Codegen::Amd64OnlyTarget::Intel, {0xF2, 0x44, 0x0F, 0x78, 0xCC, 0x10, 0x10, 0x90, 0x90, 0xC3}, {{0x1003, 0x1007}});
     require(insertq.Reports.empty() && insertq.Trampolines.empty() && insertq.Bytes == insertqFile, "An instruction that runs into a data range was converted");
+    const Bytes floatConstant = {0x00, 0x00, 0x0F, 0xAE, 0x38};
+    const auto [unmaskedFile, unmasked] = convert(Codegen::Amd64OnlyTarget::FlushOnly, floatConstant, {});
+    require(unmasked.ReplacedCount == 1 && unmasked.Bytes != unmaskedFile, "A FlushOnly conversion left a float constant whose middle bytes decode as CLFLUSH alone");
+    const auto [maskedFile, masked] = convert(Codegen::Amd64OnlyTarget::FlushOnly, floatConstant, {{0x1002, 0x1005}});
+    require(masked.ReplacedCount == 0 && masked.Reports.empty() && masked.Bytes == maskedFile, "A FlushOnly conversion substituted a CLFLUSH-shaped float inside a data range");
 }
 
 void converterAvxShortSites() {
