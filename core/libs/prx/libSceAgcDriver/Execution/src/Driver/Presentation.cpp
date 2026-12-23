@@ -215,9 +215,7 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
         }
         gpuReady(context);
         timing.Mark("release_and_callback");
-        std::uint32_t traceWidth = 0;
-        std::uint32_t traceHeight = 0;
-        if (presenting->TakePresentTrace(traceWidth, traceHeight, traceSerial)) PerformanceTrace::Present(traceWidth, traceHeight, presenting.get(), traceSerial);
+        if (PerformanceTrace::Configured() && presenting->TakePresentTrace(traceWidth, traceHeight, traceSerial)) PerformanceTrace::Present(traceWidth, traceHeight, presenting.get(), traceSerial);
         TracyZone::MarkFrame();
         if (profile) reportPresents(waitedMs, inFlight);
         CheckFailure();
