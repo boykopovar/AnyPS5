@@ -193,7 +193,8 @@ void CheckQueryRefusals() {
     SdecConfig negative = Config(40, -120, 68, -1);
     negative.reserved0 = 1;
     Require(Refused(negative, record, &dpbFrames) == Invalid && dpbFrames == 16, "a negative width did not give 16 frames");
-    Require(Refused(Config(40, -120, 0, -1), record, &dpbFrames) == Invalid, "a negative width with a zero height was accepted");
+    dpbFrames = Untouched;
+    Require(Refused(Config(40, -120, 0, -1), record, &dpbFrames) == Invalid && dpbFrames == 16, "a negative width with a zero height did not write 16 frames");
     Require(Refused(Config(52, 120, -68, -1), record, &dpbFrames) == Invalid, "a negative height with an unknown level was accepted");
 
     const SdecConfig config = Config(40, 120, 68, -1);
