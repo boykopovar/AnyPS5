@@ -2751,6 +2751,7 @@ std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, c
         if (instruction.op != RdnaOpcode::VCmpxNeU32 || instruction.family != RdnaInstructionFamily::VOPC || instruction.wordCount != 1u) return std::nullopt;
         const auto* vector = zero(instruction.source0) ? &instruction.source1 : zero(instruction.source1) ? &instruction.source0 : nullptr;
         if (vector != nullptr && vector->kind == RdnaOperandKind::VectorRegister && vector->reg < touched.size()) {
+            if (marker && *marker != vector->reg) return std::nullopt;
             if (!cleared[vector->reg] || (touched[vector->reg] && (!marker || *marker != vector->reg))) return std::nullopt;
             continue;
         }
@@ -2789,6 +2790,7 @@ std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, c
         cache.emplace(key, result);
         return result;
     }();
+    if (calleeLiveness.first[saved] || calleeLiveness.first[saved + 1u]) return std::nullopt;
     const auto calleeIn = [&](const SplitRegisters& leaving) {
         return calleeLiveness.first | (leaving & calleeLiveness.second);
     };
@@ -2826,6 +2828,7 @@ std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, c
     for (std::uint32_t reg = 106u; reg < need.size(); ++reg) {
         if (need[reg]) return std::nullopt;
     }
+    if (need[call.targetRegister] || need[call.targetRegister + 1u]) return std::nullopt;
     std::reverse(slice.begin(), slice.end());
     std::vector<std::uint32_t> code;
     const auto targetLow = static_cast<std::uint32_t>(callee.target);

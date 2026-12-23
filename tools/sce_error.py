@@ -391,7 +391,7 @@ def main(argv=None):
             parser.error(str(error))
 
     if not args.root.is_dir():
-        parser.error("scan root must be an existing directory")
+        parser.error(f"scan root must be an existing directory: {args.root}")
     repo_root = ROOT if args.root.resolve() == PRX_DIR.resolve() else args.root
     definitions = filter_definitions(
         scan_definitions(args.root, repo_root),

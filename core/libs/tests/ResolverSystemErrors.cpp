@@ -49,6 +49,14 @@ extern "C" bool GuestCopyIn_nid_no_patch(void* destination, const void* source, 
     return true;
 }
 
+extern "C" bool GuestWritable_nid_no_patch(void*, std::size_t) {
+    return true;
+}
+
+extern "C" [[noreturn]] void GuestFaultAt_nid_no_patch(const char*, const char*, int) {
+    std::abort();
+}
+
 extern "C" int CopyGuestString_nid_no_patch(const char* source, std::size_t maximum, std::string& destination) {
     if (copyError != 0) {
         errno = EINVAL;
