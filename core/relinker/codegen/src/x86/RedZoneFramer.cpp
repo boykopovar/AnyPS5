@@ -383,6 +383,28 @@ std::optional<RegisterMove> quadRegisterMove(const std::uint8_t* code, const Ins
     return info.Opcode == 0x89 ? RegisterMove{rm, reg} : RegisterMove{reg, rm};
 }
 
+bool switchDispatch(const std::vector<std::uint8_t>& seg, const std::vector<Insn>& body, const std::size_t k) {
+    const auto& jump = body[k].Info;
+    if (jump.IsTwoByteOpcode || jump.Opcode != 0xff || !jump.HasModRm || ((jump.ModRmByte >> 3) & 7) != 4) return false;
+    const auto mod = static_cast<std::uint8_t>(jump.ModRmByte >> 6);
+    if (mod != 3) return (jump.ModRmByte & 7) == 4;
+    const auto target = static_cast<std::uint8_t>((jump.ModRmByte & 7) | ((jump.RexPrefix & 1) << 3));
+    for (std::size_t j = k; j > 0 && k - j < 8; --j) {
+        const auto& insn = body[j - 1];
+        const auto& info = insn.Info;
+        if (info.FlowKind != ControlFlowKind::Sequential) return false;
+        if (!info.HasModRm || info.IsTwoByteOpcode || seg[insn.Offset + info.OpcodeOffset] != info.Opcode) continue;
+        const auto reg = static_cast<std::uint8_t>(((info.ModRmByte >> 3) & 7) | ((info.RexPrefix & 4) << 1));
+        const auto rm = static_cast<std::uint8_t>((info.ModRmByte & 7) | ((info.RexPrefix & 1) << 3));
+        const bool wide = (info.RexPrefix & 8) != 0;
+        const bool registers = (info.ModRmByte >> 6) == 3;
+        if (wide && registers && ((info.Opcode == 0x01 && (rm == target || reg == target)) || (info.Opcode == 0x03 && (reg == target || rm == target)))) return true;
+        const bool indexed = !registers && (info.ModRmByte & 7) == 4;
+        if (indexed && reg == target && (info.Opcode == 0x8b || info.Opcode == 0x63)) return true;
+    }
+    return false;
+}
+
 std::optional<TrampolineSite> relocateLeaf(
     const std::vector<std::uint8_t>& seg,
     const Domain::ProgramHeader& ph,
@@ -551,6 +573,10 @@ std::optional<TrampolineSite> relocateLeaf(
         }
         for (std::size_t k = 0; k < body.size(); ++k) {
             if (body[k].Info.FlowKind != ControlFlowKind::IndirectJump || !depthAt[k]) continue;
+            if (switchDispatch(seg, body, k)) {
+                refusal = "switch dispatch, whose cases would run in the original code unframed";
+                return std::nullopt;
+            }
             const auto depth = *depthAt[k];
             const auto pushed = pushedAt[k];
             if (depth != 0 && pushed != 0 && pushed != depth) {
@@ -1067,7 +1093,7 @@ void frameSegment(
                 }
                 std::fprintf(stderr, "\n");
             }
-            const char* refusal = nullptr;
+            const char* refusal = limit != fdeEnd ? "data inside the function, whose code after the data would run unframed" : nullptr;
             std::size_t operands = 0;
             if (!relocateRefused) {
                 skip(reason);
@@ -1085,12 +1111,14 @@ void frameSegment(
                     continue;
                 }
             }
-            if (auto site = relocateLeaf(seg, ph, start, body, targets, overlapsExisting, refusal, operands)) {
-                taken.emplace_back(start, site->Length + start);
-                sites.push_back(std::move(*site));
-                ++report.Relocated;
-                report.RelocatedOperands += operands;
-                continue;
+            if (refusal == nullptr) {
+                if (auto site = relocateLeaf(seg, ph, start, body, targets, overlapsExisting, refusal, operands)) {
+                    taken.emplace_back(start, site->Length + start);
+                    sites.push_back(std::move(*site));
+                    ++report.Relocated;
+                    report.RelocatedOperands += operands;
+                    continue;
+                }
             }
             ++report.NotRelocated[refusal];
             if (std::getenv("APS5_RELINK_REDZONE_SKIPS") != nullptr) std::fprintf(stderr, "red-zone not relocated 0x%llx-0x%llx (%zu instructions): %s\n", static_cast<unsigned long long>(ph.MappedAddress + start), static_cast<unsigned long long>(ph.MappedAddress + limit), body.size(), refusal);
