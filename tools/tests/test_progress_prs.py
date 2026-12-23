@@ -262,6 +262,34 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertEqual(excluded, {2: "head_unavailable", 3: "dependency_excluded"})
         self.assertEqual(progress_prs.measure(self.root, combined)["done"], 1)
 
+    def test_custom_base_branch_is_forwarded_to_open_prs_and_fetch(self):
+        custom_base = self.branch(1, {"first": "1"})["sha"]
+        self.git("branch", "AnyKyty", custom_base)
+        remote = Path(self.temp.name) / "fixture" / "repo.git"
+        subprocess.run(["git", "clone", "-q", "--mirror", str(self.root), str(remote)], check=True)
+        checkout = Path(self.temp.name) / "checkout"
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        with patch.object(progress_prs, "REMOTE", self.temp.name), \
+                patch.object(progress_prs.pr_overlap, "open_prs", return_value={}) as open_prs:
+            pulls, base = progress_prs.collect_open_prs("fixture/repo", checkout, base="AnyKyty")
+        open_prs.assert_called_once_with("AnyKyty")
+        self.assertEqual(pulls, {})
+        self.assertEqual(base, custom_base)
+
+    def test_cli_base_argument_defaults_to_main_and_accepts_override(self):
+        output = Path(self.temp.name) / "out.json"
+        with patch.object(progress_prs, "estimate", return_value={"available": True}) as estimate:
+            rc = progress_prs.main(["--repo", "simnJS/AnyPS5", "--base", "AnyKyty", "--root", str(self.root),
+                                    "--output", str(output)])
+        self.assertEqual(rc, 0)
+        estimate.assert_called_once_with("simnJS/AnyPS5", self.root, "AnyKyty")
+
+        with patch.dict(progress_prs.os.environ, {}, clear=True), \
+                patch.object(progress_prs, "estimate", return_value={"available": True}) as estimate:
+            rc = progress_prs.main(["--root", str(self.root), "--output", str(output)])
+        self.assertEqual(rc, 0)
+        estimate.assert_called_once_with("boykopovar/AnyPS5", self.root, "main")
+
     def test_unavailable_estimate_keeps_failure_reason(self):
         with patch.object(progress_prs, "collect_open_prs", side_effect=RuntimeError("API unavailable")):
             result = progress_prs.estimate("boykopovar/AnyPS5", self.root)
