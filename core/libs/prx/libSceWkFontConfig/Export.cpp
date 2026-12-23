@@ -100,7 +100,7 @@ int APS5_VABI sceWkFontConfigGetFontName(const void* font, char* fontName, std::
     if (namePointer == nullptr) GuestFault_nid_no_patch(__func__);
     const std::optional<std::string> name = ReadGuestString(namePointer);
     if (!name) GuestFault_nid_no_patch(__func__);
-    if (static_cast<std::uint32_t>(name->size()) + 1u > size) return SCE_WK_FONT_CONFIG_ERROR_BUFFER_TOO_SMALL;
+    if (name->size() >= static_cast<std::size_t>(size)) return SCE_WK_FONT_CONFIG_ERROR_BUFFER_TOO_SMALL;
     std::size_t copied = std::min<std::size_t>(size, name->size());
     if (!GuestCopyOut_nid_no_patch(fontName, name->data(), copied)) GuestFault_nid_no_patch(__func__);
     static constexpr char padding[4096]{};
