@@ -544,8 +544,8 @@ void GuestPointers() {
     Require(errno == 71 && !readOnlySlot.bitmap.buffer, "set_bitmap ignores a read-only slot without changing errno");
     Require(ft_glyphslot_alloc_bitmap_nid_postfix(reinterpret_cast<GuestGlyphSlotRec*>(0x10), 8) == 0x06 && errno == 71,
         "alloc_bitmap refuses an unreadable slot without changing errno");
-    Require(ft_glyphslot_alloc_bitmap_nid_postfix(const_cast<GuestGlyphSlotRec*>(&readOnlySlot), 8) == 0x06 && errno == 71 && !readOnlySlot.bitmap.buffer && roRecorder.allocs == roRecorder.frees,
-        "alloc_bitmap refuses a read-only slot without leaking or changing errno");
+    Require(ft_glyphslot_alloc_bitmap_nid_postfix(const_cast<GuestGlyphSlotRec*>(&readOnlySlot), 8) == 0x06 && errno == 71 && !readOnlySlot.bitmap.buffer && roRecorder.allocs == roRecorder.frees && (roInternal.flags & FreeType::GlyphOwnBitmap) == 0,
+        "alloc_bitmap refuses a read-only slot without leaking, mutating flags or changing errno");
 
     static unsigned char ownedDummy[4]{};
     static GuestSlotInternalRec roOwnedInternal{.flags = FreeType::GlyphOwnBitmap};

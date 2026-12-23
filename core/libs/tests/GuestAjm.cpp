@@ -1394,6 +1394,14 @@ void TestInstanceContextOwnership(std::uint32_t context) {
         Require(sceAjmInstanceCreate(context, 24, flags, nullptr) == invalidParameter);
     }
     Require(untouched == 0xfeedu);
+    for (const std::uint32_t codec : {32u, 0xffffffffu}) {
+        Require(sceAjmInstanceCreate(context, codec, 0x180, &untouched) == invalidFlags);
+        Require(sceAjmInstanceCreate(0, codec, 0x180, &untouched) == invalidFlags);
+        Require(sceAjmInstanceCreate(0, codec, 0, &untouched) == invalidContext);
+        Require(sceAjmInstanceCreate(0xffffffffu, codec, 0, &untouched) == invalidContext);
+        Require(sceAjmInstanceCreate(context, codec, 0x180, nullptr) == invalidParameter);
+    }
+    Require(untouched == 0xfeedu);
     errno = 71;
     Require(sceAjmInstanceCreate(context, 24, 0, reinterpret_cast<uint32_t*>(0x10)) == invalidParameter);
     Require(errno == 71);

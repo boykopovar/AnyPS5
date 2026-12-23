@@ -255,6 +255,8 @@ struct Ngs2VoiceCustomConvolution {
     std::vector<float> accumReal;
     std::vector<float> accumImag;
     std::size_t fdlCursor = 0;
+    std::size_t impulseTail = 0;
+    std::size_t pendingTail = 0;
 };
 
 struct Ngs2Voice {

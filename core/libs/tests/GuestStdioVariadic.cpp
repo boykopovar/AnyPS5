@@ -113,6 +113,39 @@ static int NextByte(FileStream* stream) {
     return std::fgetc(stream->GetHandle());
 }
 
+static void CheckSkippedStreamFields() {
+#if defined(__GLIBC__)
+    for (const auto scan : {fscanf_nid_postfix, ScanStream}) {
+        const struct {
+            const char* text;
+            const char* format;
+            int assignments;
+            int value;
+            int count;
+        } cases[]{
+            {"12", "%*d%d%n", 0, -7, -7},
+            {"12 ", "%*2d %d%n", 0, -7, -7},
+            {"abc", "%*[a-z]%d%n", 0, -7, -7},
+            {"", "%*d%d%n", EOF, -7, -7},
+            {"12 34", "%*d%d%n", 1, 34, 5},
+            {"%* 34", "%%*%d%n", 1, 34, 5},
+            {"12 34", "%*d%1$d%2$n", 1, 34, 5},
+        };
+        for (const auto& test : cases) {
+            FileStream stream(TemporaryFile::Open());
+            Require(std::fputs(test.text, stream.GetHandle()) >= 0, "seed skipped fields");
+            std::rewind(stream.GetHandle());
+            int value = -7;
+            int count = -7;
+            Require(scan(&stream, test.format, &value, &count) == test.assignments, "skipped fields and EOF assignment count");
+            Require(value == test.value && count == test.count, "skipped fields leave the destination untouched or count consumed characters");
+            Require(NextByte(&stream) == EOF, "scan consumes the record");
+            stream.Close();
+        }
+    }
+#endif
+}
+
 static int APS5_VABI PrintWide(FileStream* stream, const char16_t* format, ...) {
     APS5_VA_BEGIN(format);
     const int result = vfwprintf_nid_postfix(stream, format, reinterpret_cast<VaList*>(args));
@@ -193,12 +226,11 @@ static void VacopyWriteHook(std::uintptr_t address, std::size_t) {
 }
 
 template <typename TCall>
-static bool VacopyThrowsInvalid(TCall&& call) {
-    errno = 74;
+static bool VacopyFaults(TCall&& call) {
     try {
         call();
-    } catch (const std::invalid_argument&) {
-        return errno == 74;
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).find("faults on") != std::string::npos;
     }
     return false;
 }
@@ -239,19 +271,19 @@ static void CheckVacopy() {
         validDst[i] = 0xAA;
     }
 
-    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(nullptr, validSrc); }), "_Vacopy rejects null destination");
-    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(validDst, nullptr); }), "_Vacopy rejects null source");
-    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(validDst, guard); }), "_Vacopy rejects guard-page source");
-    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(guard, validSrc); }), "_Vacopy rejects guard-page destination");
+    Require(VacopyFaults([&] { _Vacopy_nid_postfix(nullptr, validSrc); }), "_Vacopy rejects null destination");
+    Require(VacopyFaults([&] { _Vacopy_nid_postfix(validDst, nullptr); }), "_Vacopy rejects null source");
+    Require(VacopyFaults([&] { _Vacopy_nid_postfix(validDst, guard); }), "_Vacopy rejects guard-page source");
+    Require(VacopyFaults([&] { _Vacopy_nid_postfix(guard, validSrc); }), "_Vacopy rejects guard-page destination");
     const auto nearMax = std::numeric_limits<std::uintptr_t>::max() - 8;
-    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(validDst, reinterpret_cast<const unsigned char*>(nearMax)); }), "_Vacopy rejects wrapping source");
-    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(reinterpret_cast<unsigned char*>(nearMax), validSrc); }), "_Vacopy rejects wrapping destination");
+    Require(VacopyFaults([&] { _Vacopy_nid_postfix(validDst, reinterpret_cast<const unsigned char*>(nearMax)); }), "_Vacopy rejects wrapping source");
+    Require(VacopyFaults([&] { _Vacopy_nid_postfix(reinterpret_cast<unsigned char*>(nearMax), validSrc); }), "_Vacopy rejects wrapping destination");
 
     auto* straddlingDst = guard - 12;
     std::memset(straddlingDst, 0x55, 12);
-    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(straddlingDst, validSrc); }), "_Vacopy rejects straddling destination");
+    Require(VacopyFaults([&] { _Vacopy_nid_postfix(straddlingDst, validSrc); }), "_Vacopy rejects straddling destination");
     for (int i = 0; i < 12; ++i) Require(straddlingDst[i] == 0x55, "_Vacopy leaves straddling destination untouched");
-    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(validDst, guard - 12); }), "_Vacopy rejects straddling source");
+    Require(VacopyFaults([&] { _Vacopy_nid_postfix(validDst, guard - 12); }), "_Vacopy rejects straddling source");
 
     std::memcpy(trappedSrc, validSrc, sizeof(validSrc));
     std::memset(watchedDst, 0x33, sizeof(validDst));
@@ -260,7 +292,7 @@ static void CheckVacopy() {
 #else
     Require(mprotect(watchedDst, page, PROT_READ) == 0, "protect readonly vacopy destination");
 #endif
-    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(watchedDst, validSrc); }), "_Vacopy rejects genuinely read-only destination");
+    Require(VacopyFaults([&] { _Vacopy_nid_postfix(watchedDst, validSrc); }), "_Vacopy rejects genuinely read-only destination");
     for (int i = 0; i < 24; ++i) Require(watchedDst[i] == 0x33, "_Vacopy leaves read-only destination untouched");
 
 #ifdef _WIN32
@@ -346,6 +378,7 @@ static void CheckVwprintf() {
 }
 
 int main() {
+    CheckSkippedStreamFields();
     FileStream scanned(TemporaryFile::Open());
     Require(std::fputs("42 answer 7", scanned.GetHandle()) >= 0, "seed the scanned stream");
     std::rewind(scanned.GetHandle());

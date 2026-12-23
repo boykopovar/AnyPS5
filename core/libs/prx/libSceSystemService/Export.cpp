@@ -433,10 +433,7 @@ int APS5_VABI sceSystemServiceGetDisplaySafeAreaInfo(SystemServiceDisplaySafeAre
   return SYSTEM_SERVICE_ERROR_PARAMETER;
  }
  const float ratio = 1.0f;
- const bool copied = GuestCopyOut_nid_no_patch(info, &ratio, sizeof(ratio));
- if (!copied) {
-  return SYSTEM_SERVICE_ERROR_PARAMETER;
- }
+ if (!GuestCopyOut_nid_no_patch(info, &ratio, sizeof(ratio))) GuestFault_nid_no_patch(__func__);
  return SYSTEM_SERVICE_OK;
 }
 
@@ -453,10 +450,7 @@ int APS5_VABI sceSystemServiceGetHdrToneMapLuminance(SystemServiceHdrToneMapLumi
  localLuminance.max_tone_map_luminance = AgcDriver::ToneMapPeakNits(hdr);
  localLuminance.max_full_frame_tone_map_luminance = hdr.available ? hdr.display.maxFullFrameLuminance : AgcDriver::SdrToneMapLuminanceNits;
  localLuminance.min_tone_map_luminance = hdr.available ? hdr.display.minLuminance : 0.0f;
- const bool copied = GuestCopyOut_nid_no_patch(luminance, &localLuminance, sizeof(localLuminance));
- if (!copied) {
-  return SYSTEM_SERVICE_ERROR_PARAMETER;
- }
+ if (!GuestCopyOut_nid_no_patch(luminance, &localLuminance, sizeof(localLuminance))) GuestFault_nid_no_patch(__func__);
  AgcDriverNoteReportedToneMapPeak_nid_postfix(localLuminance.max_tone_map_luminance);
  return SYSTEM_SERVICE_OK;
 }
@@ -630,10 +624,7 @@ int APS5_VABI sceSystemServiceParamGetInt(int paramId, int* value) {
    localValue = measured->value;
   }
  }
- const bool copied = GuestCopyOut_nid_no_patch(value, &localValue, sizeof(localValue));
- if (!copied) {
-  return SYSTEM_SERVICE_ERROR_PARAMETER;
- }
+ if (!GuestCopyOut_nid_no_patch(value, &localValue, sizeof(localValue))) GuestFault_nid_no_patch(__func__);
  return SYSTEM_SERVICE_OK;
 }
 

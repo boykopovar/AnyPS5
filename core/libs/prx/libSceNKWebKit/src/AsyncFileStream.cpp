@@ -118,6 +118,8 @@
 
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceNKWebKit/include/AsyncFileStreamExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
@@ -125,6 +127,7 @@
 #include "prx/libSceNKWebKit/src/WtfFunctionAbi.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
@@ -154,6 +157,21 @@ using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::VoidCallableWrapper;
 using NKWebKit::WtfAbi::VoidCallableWrapperVtable;
 using NKWebKit::WtfAbi::VoidFunction;
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+bool ReadBytes(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (source == nullptr) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(source);
+    if (bytes - 1 > std::numeric_limits<std::uintptr_t>::max() - address) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    return GuestReadable_nid_no_patch(source, bytes) && GuestCopyIn_nid_no_patch(destination, source, bytes);
+}
 
 constexpr int kInvalidHandle = -1;
 constexpr int kGuestEintr = 4;
@@ -443,8 +461,20 @@ void APS5_VABI _ZN7WebCore15AsyncFileStream7performEON3WTF8FunctionIFNS2_IFvRNS_
     AsyncFileStream* self, FileStreamOperationFunction* operation) {
     AsyncFileStreamInternals& internals = InternalsOf(self);
     if (!operation) throw std::invalid_argument("null WTF::Function reference for WebCore::AsyncFileStream::perform");
-    if (!operation->callable) throw std::invalid_argument("null WTF::Function for WebCore::AsyncFileStream::perform");
-    Perform(internals, GuestOperation(std::exchange(operation->callable, nullptr)));
+    FileStreamOperationCallable* callable = nullptr;
+    if (!ReadBytes(&callable, operation, sizeof(callable)))
+        throw std::invalid_argument("WebCore::AsyncFileStream::perform: unreadable WTF::Function reference");
+    if (!callable) throw std::invalid_argument("null WTF::Function for WebCore::AsyncFileStream::perform");
+    if (!GuestWritable_nid_no_patch(operation, sizeof(FileStreamOperationFunction)))
+        throw std::invalid_argument("WebCore::AsyncFileStream::perform: unwritable WTF::Function reference");
+    {
+        const ErrnoGuard savedErrno;
+        const GuestArena::HostWrite write(operation, sizeof(FileStreamOperationFunction));
+        const FileStreamOperationFunction cleared{nullptr};
+        if (!write.Open() || !GuestCopyOut_nid_no_patch(operation, &cleared, sizeof(cleared)))
+            throw std::invalid_argument("WebCore::AsyncFileStream::perform: unwritable WTF::Function reference");
+    }
+    Perform(internals, GuestOperation(callable));
 }
 
 void APS5_VABI _ZN7WebCore15AsyncFileStream4readEPci(AsyncFileStream* self, char* buffer, int length) {
@@ -459,11 +489,16 @@ void APS5_VABI _ZN7WebCore15AsyncFileStream7getSizeERKN3WTF6StringENS1_8Optional
     AsyncFileStream* self, const String* path, const OptionalWallTime* expectedModificationTime) {
     AsyncFileStreamInternals& internals = InternalsOf(self);
     if (!expectedModificationTime) throw std::invalid_argument("null WTF::Optional<WTF::WallTime> for WebCore::AsyncFileStream::getSize");
+    bool hasValue = false;
+    double value = 0.0;
+    if (!ReadBytes(&hasValue, expectedModificationTime, sizeof(hasValue))
+        || !ReadBytes(&value, reinterpret_cast<const std::uint8_t*>(expectedModificationTime) + offsetof(OptionalWallTime, value), sizeof(value)))
+        throw std::invalid_argument("WebCore::AsyncFileStream::getSize: unreadable WTF::Optional<WTF::WallTime>");
     std::optional<double> expected;
-    if (expectedModificationTime->hasValue) {
-        if (std::isnan(expectedModificationTime->value))
+    if (hasValue) {
+        if (std::isnan(value))
             throw std::invalid_argument("WebCore::AsyncFileStream::getSize: the expected modification time is not a number");
-        expected = expectedModificationTime->value;
+        expected = value;
     }
     Perform(internals, [path = _ZNKR3WTF6String12isolatedCopyEv(path), expected](FileStream&) {
         const long long size = GetSize(path, expected);

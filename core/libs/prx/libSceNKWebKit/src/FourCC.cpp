@@ -48,6 +48,7 @@
 
 #include "prx/libSceNKWebKit/include/FourCCExports.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
 #include <cstring>
 #include <stdexcept>
@@ -69,6 +70,10 @@ void RequireCopied(bool copied, int savedErrno, const char* what) {
 extern "C" OptionalFourCC* APS5_VABI _ZN7WebCore6FourCC10fromStringERKN3WTF6StringE(OptionalFourCC* result, const String* string) {
     if (!result || !string) throw std::invalid_argument("null FourCC result or String reference");
     const int savedErrno = errno;
+    const GuestArena::HostWrite guard(result, sizeof(*result));
+    const bool writable = guard.Open() && GuestWritable_nid_no_patch(result, sizeof(*result));
+    errno = savedErrno;
+    if (!writable) throw std::invalid_argument("FourCC::fromString: unwritable FourCC result");
     const StringImpl* guestImpl = nullptr;
     RequireCopied(GuestCopyIn_nid_no_patch(&guestImpl, &string->impl, sizeof(guestImpl)), savedErrno, "string");
     StringImpl impl{};

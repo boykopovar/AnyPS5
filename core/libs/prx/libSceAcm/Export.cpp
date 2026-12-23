@@ -29,6 +29,7 @@ constexpr int SCE_ACM_ERROR_BAD_POINTER = static_cast<int>(0x81940006);
 constexpr int SCE_ACM_ERROR_BATCH_FULL = static_cast<int>(0x81940009);
 constexpr int SCE_ACM_ERROR_ALIGNMENT = static_cast<int>(0x8194000A);
 constexpr std::size_t ReverbDescriptorSize = 0x280;
+constexpr AcmBatchId NoBatch = 0xFFFFFFFFu;
 
 struct AcmContext {
     std::mutex mutex;
@@ -107,7 +108,7 @@ public:
     const T& operator[](std::size_t index) const { return data_[index]; }
 
 private:
-    std::array<T, InlineCount> inline_;
+    std::array<T, InlineCount> inline_{};
     std::vector<T> heap_;
     T* data_;
 };
@@ -1033,6 +1034,7 @@ int APS5_VABI sceAcmBatchWait(AcmContextId context, AcmBatchId batch, uint32_t t
     if (state == nullptr) return SCE_ACM_ERROR_BAD_CONTEXT;
     std::lock_guard lock(state->mutex);
     if (state->destroyed) return SCE_ACM_ERROR_BAD_CONTEXT;
+    if (batch == NoBatch) return 0;
     if (batch == 0 || batch > state->completed) NotImplemented_nid_no_patch(__func__);
     return 0;
 }

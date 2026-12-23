@@ -56,6 +56,7 @@ constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t TileR64KBX = 0x1b;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type2DArray = 13;
+constexpr std::uint32_t Type3D = 10;
 constexpr std::uint32_t Color32FloatInfo = (4u << 2u) | (7u << 8u);
 constexpr std::uint32_t Color8888UnormInfo = 10u << 2u;
 constexpr std::uint32_t TiledAttrib3 = 0x4dc6c000u;
@@ -766,6 +767,39 @@ void TallerBorrowOtherTiling(AgcDriver::VulkanDevice& device, std::uint8_t* texe
     Require(inGuest(0.5f) == expected && inGuest(Drawn) == 0, "other tiling: the tall image's second results were not stored whole");
     AgcDriver::Graphics::ClearCachedTextures(device.Device());
 }
+
+void VolumeFromLayers(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
+    constexpr std::uint32_t slice = 1;
+    constexpr std::uint32_t volumeSide = Side / 2u;
+    const auto surface = AddressOf(texels);
+    std::fill_n(reinterpret_cast<std::uint32_t*>(texels), SurfaceBytes / 4u, Initial);
+    AgcDriver::GuestMemory::CollectWrites(surface, SurfaceBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    DrawSlice(device, surface, slice, TileR64KBX, false);
+    const auto pending = StorageTexture::FindPending(surface, SurfaceBytes);
+    Require(pending != nullptr && pending->Descriptor().dimension == TextureDimension::k2DArray && pending->ImageLayers() == Layers, "the draw into slice 1 did not render into the image of its array");
+    const auto volume = [&](std::uint32_t depth) {
+        auto words = SurfaceDescriptor(surface, TileR64KBX, Type3D, depth - 1u, volumeSide);
+        words[1] = (words[1] & ~(3u << 30u)) | (((volumeSide - 1u) & 3u) << 30u);
+        words[2] = ((volumeSide - 1u) >> 2u) | ((volumeSide - 1u) << 14u);
+        return words;
+    };
+    const auto resource = AgcDriver::Graphics::DecodeTextureResource(volume(Layers));
+    Require(resource.dimension == TextureDimension::k3D && resource.width == volumeSide && resource.height == volumeSide, "the volume descriptor did not decode as a 64x64x4 3D texture");
+    Require(AgcDriver::Graphics::Texture::CanBlockCopyFrom(*pending, resource), "a volume with one slice per array layer cannot copy the array image's layers");
+    Require(!AgcDriver::Graphics::Texture::CanBlockCopyFrom(*pending, AgcDriver::Graphics::DecodeTextureResource(volume(Layers - 1u))), "a volume with fewer slices than the array has layers took the array image's layers");
+    for (std::uint32_t depth = 0; depth < Layers; ++depth) {
+        auto& code = LoadCodes[depth];
+        code = {0x7e020280, 0x7e040280u | depth, 0xf0001110, 0x00010300, 0x34080082, 0xbf8c3f70, 0xe0701000, 0x80000304, 0xbf810000};
+        Load(device, code, volume(Layers));
+        if (depth == slice) RequireOutput(std::bit_cast<std::uint32_t>(Drawn), Initial, "volume slice 1 sampled after the draw into array layer 1");
+        else RequireOutput(Initial, Initial, "volume slice " + std::to_string(depth) + " after the draw into array layer 1");
+    }
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test");
+    device.WaitIdle();
+    AgcDriver::Graphics::ClearCachedTextures(device.Device());
+}
 }
 
 int main(int argc, char** argv) {
@@ -778,6 +812,11 @@ int main(int argc, char** argv) {
             TallerBorrowPartialBlock(*device, block.Data());
             TallerBorrowOtherTiling(*device, block.Data());
             std::puts("taller alias borrow tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::strcmp(argv[1], "--volume-from-layers") == 0) {
+            VolumeFromLayers(*device, block.Data());
+            std::puts("volume from array layers tests passed");
             return 0;
         }
         if (argc > 1 && std::strcmp(argv[1], "--layer-borrow") == 0) {

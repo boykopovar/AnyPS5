@@ -135,10 +135,7 @@ static int GetCharacter(FileStream* stream) {
 }
 int APS5_VABI fgetc_nid_postfix(FileStream* stream) { return GetCharacter(stream); }
 std::int32_t APS5_VABI fgetwc_nid_postfix(FileStream* stream) {
-    if (stream == nullptr) {
-        errno = 22;
-        return -1;
-    }
+    if (stream == nullptr) GuestFault_nid_no_patch(__func__);
     const FileStreamOperation_nid_no_patch operation(stream);
     if (!operation.Valid()) { errno = 9; return -1; }
     static_cast<void>(GetNativeStream(stream));
@@ -171,7 +168,7 @@ std::int32_t APS5_VABI fgetwc_nid_postfix(FileStream* stream) {
 }
 
 std::int32_t APS5_VABI ungetwc_nid_postfix(std::int32_t value, FileStream* stream) {
-    if (stream == nullptr) { errno = 22; return -1; }
+    if (stream == nullptr) GuestFault_nid_no_patch(__func__);
     const FileStreamOperation_nid_no_patch operation(stream);
     if (!operation.Open()) { errno = 9; return -1; }
     stream->Orientation(1);

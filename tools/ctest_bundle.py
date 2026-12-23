@@ -1,6 +1,8 @@
 import argparse
 import datetime
+import errno
 import hashlib
+import io
 import json
 import os
 import re
@@ -207,6 +209,32 @@ def finish(directory, outcome):
     return manifest
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Publish raw CTest reports with pinned CI provenance.")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -222,7 +250,7 @@ def main(argv=None):
             manifest = prepare(args.directory, github_output=args.github_output)
         else:
             manifest = finish(args.directory, args.outcome)
-        print(json.dumps(manifest, sort_keys=True, allow_nan=False))
+        write_stdout(json.dumps(manifest, sort_keys=True, allow_nan=False) + "\n")
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         print(f"CTest bundle: {args.directory}: {error}", file=sys.stderr)
         return 2

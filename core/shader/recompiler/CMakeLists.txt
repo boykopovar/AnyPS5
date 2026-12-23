@@ -1,12 +1,20 @@
 include("${CMAKE_CURRENT_LIST_DIR}/SpirvOptimizer.cmake")
 
+function(shader_recompiler_spirv_tools)
+    if(TARGET SPIRV-Tools-static)
+        return()
+    endif()
+    set(ANYPS5_ENABLE_SPIRV_TOOLS ON)
+    add_spirv_tools()
+endfunction()
+
 function(add_shader_recompiler target runtimeTarget)
     cmake_parse_arguments(PARSE_ARGV 2 shaderCache "" "" "GUARD_SOURCES")
     if(NOT TARGET "${runtimeTarget}")
         message(FATAL_ERROR "Shader recompiler requires an existing runtime target: ${runtimeTarget}")
     endif()
 
-    add_spirv_tools()
+    shader_recompiler_spirv_tools()
 
     if(NOT TARGET glslang)
         set(BUILD_SHARED_LIBS OFF)
@@ -228,8 +236,8 @@ function(add_shader_recompiler target runtimeTarget)
     if(NOT ANYPS5_USE_SYSTEM_DEPS)
         set(shaderCacheSubmodules "${ANYPS5_SPIRV_HEADERS_SOURCE_DIR}" "${ANYPS5_GLSLANG_SOURCE_DIR}")
         set(shaderCacheFinalStepSubmodules "${ANYPS5_SPIRV_HEADERS_SOURCE_DIR}")
+        list(APPEND shaderCacheSubmodules "${PROJECT_SOURCE_DIR}/3rdparty/SPIRV-Tools")
         if(ANYPS5_ENABLE_SPIRV_TOOLS)
-            list(APPEND shaderCacheSubmodules "${PROJECT_SOURCE_DIR}/3rdparty/SPIRV-Tools")
             list(APPEND shaderCacheFinalStepSubmodules "${PROJECT_SOURCE_DIR}/3rdparty/SPIRV-Tools")
         endif()
         foreach(submodule IN LISTS shaderCacheSubmodules)
@@ -349,6 +357,7 @@ function(add_shader_recompiler target runtimeTarget)
             RuntimeAbi::RequireVersion
             GcnGuestShaders
             SetGcnGuestShaders
+            ExchangeThreadGcnGuestShadersOverride
             GcnImageTilingIndex
             GcnImagePitch
             GcnImagePow2Pad
@@ -366,9 +375,12 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::EncodeResult
             ShaderDiskCache::EntryDirectory
             ShaderDiskCache::MappedBytes
+            ShaderDiskCache::PipelineCacheFileName
+            ShaderDiskCache::SeedMarker
             ShaderDiskCache::SourceVersion
             ShaderDiskCache::BuildVersion
             ShaderDiskCache::FrontVersion
+            ShaderDiskCache::ValidateCachedSpirv
             SrgbDecodeBit
             SrgbUnormFormat
             FindUserDataTail
@@ -443,10 +455,11 @@ function(add_shader_recompiler target runtimeTarget)
             ${runtimeTarget}
             glslang
             SPIRV
+            SPIRV-Tools-static
     )
 
     if(ANYPS5_ENABLE_SPIRV_TOOLS)
-        target_link_libraries(${target} PRIVATE SPIRV-Tools-opt SPIRV-Tools-static)
+        target_link_libraries(${target} PRIVATE SPIRV-Tools-opt)
     endif()
     target_compile_definitions(${target} PUBLIC ANYPS5_ENABLE_SPIRV_TOOLS=$<BOOL:${ANYPS5_ENABLE_SPIRV_TOOLS}>)
     if(BUILD_TESTING AND NOT TARGET spanned_uniformity_tests)

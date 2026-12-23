@@ -427,11 +427,24 @@ def collect_docs(source, output, revision=None):
     documents = sorted(document for document in source.rglob("*.md") if document.is_file())
     if not documents:
         raise RuntimeError(f"No Markdown documents found in {source}")
+    archives = {}
+    if source == ROOT / "docs/user":
+        documents.append(ROOT / "README.md")
+        translations = ROOT / "docs/translations"
+        members = set()
+        for document in sorted(translations.glob("*/*.md"), key=Path.as_posix):
+            member = document.relative_to(translations).as_posix()
+            if member.casefold() in members:
+                raise RuntimeError(f"Duplicate translation: {member}")
+            members.add(member.casefold())
+            guide = "USAGE" if document.name == "run-report.md" else document.stem
+            archives.setdefault(f"{guide}.translations.zip", []).append((member, document))
+    assets = [document.name for document in documents] + list(archives)
     names = {file.name.casefold() for file in output.iterdir()} if output.exists() else set()
-    for document in documents:
-        if document.name.casefold() in names:
-            raise RuntimeError(f"Duplicate release asset name: {document.name}")
-        names.add(document.name.casefold())
+    for name in assets:
+        if name.casefold() in names:
+            raise RuntimeError(f"Duplicate release asset name: {name}")
+        names.add(name.casefold())
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".docs-", dir=output) as temporary:
         staging = Path(temporary)
@@ -442,16 +455,22 @@ def collect_docs(source, output, revision=None):
             else:
                 target.write_bytes(release_document(document, repository, revision, directories, submodule_links))
                 shutil.copystat(document, target)
+        epoch = package_headers.source_date_epoch() if archives else None
+        for name, entries in archives.items():
+            with zipfile.ZipFile(staging / name, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+                for member, document in entries:
+                    content = document.read_bytes() if revision is None else release_document(document, repository, revision, directories, submodule_links)
+                    archive.writestr(dated_zip_info(member, epoch or 0), content)
         try:
-            for document in documents:
-                (staging / document.name).replace(output / document.name)
+            for name in assets:
+                (staging / name).replace(output / name)
         except BaseException as error:
             failures = []
-            for document in reversed(documents):
-                staged = staging / document.name
+            for name in reversed(assets):
+                staged = staging / name
                 if staged.exists():
                     continue
-                published = output / document.name
+                published = output / name
                 try:
                     published.replace(staged)
                 except OSError as recovery_error:
@@ -498,7 +517,7 @@ def main(argv=None):
     parser.add_argument("--version")
     parser.add_argument("--revision", help="full commit SHA for web bundles or standalone documentation links")
     parser.add_argument("--docs", type=Path,
-                        help="collect Markdown files from this directory. With --revision, use a clean checkout of "
+                        help="collect Markdown files from this directory. docs/user also includes the root README and translation archives. With --revision, use a clean checkout of "
                         "that commit and set GITHUB_REPOSITORY to its GitHub repository when packaging a fork")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args(argv)

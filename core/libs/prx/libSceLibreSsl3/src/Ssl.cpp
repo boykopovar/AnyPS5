@@ -418,7 +418,9 @@ std::size_t APS5_VABI SSL_get_client_random_nid_postfix(const LibreSsl3Ssl* ssl,
         throw std::invalid_argument("SSL_get_client_random requires an SSL");
     const auto length = std::min(randomSize, maxOut);
     if (length == 0) return 0;
-    const auto* state = ReadField(ssl, &LibreSsl3Ssl::s3, __func__);
+    const auto* state = ParentLayout(ssl, __func__)
+        ? static_cast<const LibreSsl3Ssl3State*>(ReadField(reinterpret_cast<const LibreSslSsl*>(ssl), &LibreSslSsl::s3, __func__))
+        : ReadField(ssl, &LibreSsl3Ssl::s3, __func__);
     if (!state)
         throw std::invalid_argument("SSL_get_client_random requires SSL3 state");
     std::array<unsigned char, randomSize> random;

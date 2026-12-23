@@ -74,12 +74,18 @@ void BuildKey(const RecompileRequest& request, std::uint32_t hostSubgroupSize, s
 
 [[nodiscard]] std::string EntryName(std::span<const std::byte> key);
 
+[[nodiscard]] std::string PipelineCacheFileName(std::uint32_t vendorID, std::uint32_t deviceID, std::uint32_t driverVersion, std::span<const std::uint8_t> uuid);
+[[nodiscard]] bool IsPipelineCacheFileName(const std::filesystem::path& name);
+[[nodiscard]] std::filesystem::path SeedMarker(const std::filesystem::path& pipelineCacheFile);
+
 void EncodeResult(const RecompileResult& result, std::vector<std::byte>& out);
 [[nodiscard]] bool DecodeResult(std::span<const std::byte> bytes, RecompileResult& result, std::shared_ptr<const void> owner = nullptr);
+[[nodiscard]] bool ValidateCachedSpirv(std::span<const std::uint32_t> words, bool nonConstantImageOffsets);
 
 [[nodiscard]] std::vector<std::byte> EncodeEntry(std::span<const std::byte> key, const CompiledVariant& variant, std::uint64_t frontVersion = FrontVersion());
 [[nodiscard]] std::vector<std::byte> EncodeEntryAt(std::span<const std::byte> key, const CompiledVariant& variant, std::uint64_t frontVersion, std::uint32_t format);
 [[nodiscard]] LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byte> key, CompiledVariant& variant, std::shared_ptr<const void> owner = nullptr);
+[[nodiscard]] LoadStatus DecodePrebuiltEntry(std::span<const std::byte> file, std::span<const std::byte> key, CompiledVariant& variant, bool nonConstantImageOffsets);
 
 void BuildPlanKey(const RecompileRequest& request, std::uint32_t hostSubgroupSize, std::vector<std::byte>& key);
 [[nodiscard]] bool EncodePlan(const IrResourcePlan& plan, std::vector<std::byte>& out);
@@ -90,8 +96,8 @@ void BuildPlanKey(const RecompileRequest& request, std::uint32_t hostSubgroupSiz
 [[nodiscard]] bool Enabled();
 [[nodiscard]] std::filesystem::path EntryDirectory();
 
-[[nodiscard]] bool Load(std::span<const std::byte> key, CompiledVariant& variant);
-[[nodiscard]] LoadStatus Find(std::span<const std::byte> key, CompiledVariant& variant);
+[[nodiscard]] bool Load(std::span<const std::byte> key, CompiledVariant& variant, bool nonConstantImageOffsets = false);
+[[nodiscard]] LoadStatus Find(std::span<const std::byte> key, CompiledVariant& variant, bool nonConstantImageOffsets = false);
 void NoteFrontEndChange(bool reused);
 void NoteReuseCheck(bool mismatch);
 void Store(std::vector<std::byte> key, std::shared_ptr<const CompiledVariant> variant);

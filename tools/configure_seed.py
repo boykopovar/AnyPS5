@@ -1,5 +1,7 @@
 import argparse
+import errno
 import fnmatch
+import io
 import os
 import re
 import secrets
@@ -84,6 +86,32 @@ def render(found):
                    for name, (value, doc) in sorted(found.items()))
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -106,7 +134,7 @@ def main(argv=None):
             parser.error(f"{args.cache}: {error}")
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(newline="\n")
-        sys.stdout.write(render(selected(results, args.include, args.exclude)))
+        write_stdout(render(selected(results, args.include, args.exclude)))
         return 0
     cache, seed = Path(args.cache), Path(args.seed)
     if os.path.realpath(cache) == os.path.realpath(seed) or (cache.exists() and seed.exists() and cache.samefile(seed)):
@@ -120,7 +148,7 @@ def main(argv=None):
         write_seed(seed, render(found))
     except OSError as error:
         parser.error(f"{seed}: {error}")
-    print(f"{len(found)} check results")
+    write_stdout(f"{len(found)} check results\n")
     return 0
 
 

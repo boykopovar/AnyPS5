@@ -28,6 +28,6 @@ int main() {
 
     std::cout << "journal fixture "
               << ShaderRecompiler::RuntimeAbi::Version << ' '
-              << ShaderRecompiler::ShaderDiskCache::SourceVersion() << ' '
+              << AgcDriver::Graphics::PipelineJournalSourceVersion() << ' '
               << device->PipelineJournalFingerprint() << '\n';
 }

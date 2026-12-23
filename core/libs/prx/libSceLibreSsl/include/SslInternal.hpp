@@ -121,6 +121,8 @@ inline constexpr std::size_t InternalReadState = 416;
 inline constexpr std::size_t InternalSize = 432;
 
 inline constexpr std::size_t Ssl3Size = 144;
+inline constexpr std::size_t Ssl3ServerRandom = 8;
+inline constexpr std::size_t Ssl3ClientRandom = 40;
 inline constexpr std::size_t Ssl3InternalPointer = 136;
 inline constexpr std::size_t Ssl3AlertDispatch = 120;
 inline constexpr std::size_t Ssl3InternalSize = 1040;

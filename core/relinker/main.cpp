@@ -1,6 +1,7 @@
 #include <ConsoleProgress.hpp>
 #include <RuntimeLayout.hpp>
 #include <NativeModules.hpp>
+#include <relinker/parsing/Self/SelfReader.hpp>
 #include <relinker/pipeline/Conversion.hpp>
 #include <Cli.hpp>
 #include <domain/ImportModule.hpp>
@@ -124,11 +125,18 @@ std::string DryRunJson(const Cli::Args& args, const std::vector<ConvertedExecuta
     return json.str();
 }
 
+std::vector<std::uint8_t> ReadGuestElf(const std::string& path) {
+    Io::FileReader reader;
+    auto prefix = reader.ReadPrefix(path, 0x40);
+    if (Relinker::SelfReader::IsSelf(prefix)) return Relinker::SelfReader::Unwrap(reader.Read(path));
+    Relinker::ElfReader(std::move(prefix)).ValidateMagic();
+    return reader.Read(path);
+}
+
 ConvertedExecutable Convert(const Cli::Args& args, const std::string& inputPath, const std::string& absPath, const bool mainExecutable, const std::string& targetName, const std::vector<Relinker::GamePatch::PatchEntry>& patches, Cli::ConsoleProgress& progress) {
     Io::FileReader fileReader;
     Relinker::ConversionInput input;
-    Relinker::ElfReader(fileReader.ReadPrefix(inputPath, 0x40)).ValidateMagic();
-    input.Executable = fileReader.Read(inputPath);
+    input.Executable = ReadGuestElf(inputPath);
     input.InputPath = Io::NormalizePath(Io::AbsolutePath(Io::NativePath(inputPath)));
     input.OutputPath = Io::NativePath(absPath);
     Cli::NativeModules modules;
@@ -136,6 +144,7 @@ ConvertedExecutable Convert(const Cli::Args& args, const std::string& inputPath,
         modules = Cli::ReadModules(Io::NormalizePath(Io::AbsolutePath(Io::NativePath(args.inputPath))), Io::NativePath(args.sceModulePath), args.excludedSceModules, args.moduleDirectories);
         input.ModuleRoot = modules.Root;
         input.Modules = std::move(modules.Modules);
+        input.UnavailableModules = std::move(modules.UnavailableModules);
         input.RuntimeDirectories = modules.RuntimeDirectories;
     }
     const auto iconPath = Io::NativePath(args.inputPath).parent_path() / "sce_sys" / "icon0.png";
@@ -330,7 +339,7 @@ int RunVerifyPatches(const Cli::Args& args) {
             executables.push_back({relative.generic_string(), reader.Read(Io::Utf8Path(output))});
         }
     } else {
-        executables.push_back({Io::Utf8Path(inputPath.filename()), reader.Read(args.inputPath)});
+        executables.push_back({Io::Utf8Path(inputPath.filename()), ReadGuestElf(args.inputPath)});
         std::filesystem::path moduleRoot = args.executables.empty() ? std::filesystem::path() : Io::NormalizePath(Io::AbsolutePath(Io::NativePath(args.sceModulePath)));
         if (!args.skipSceModule) {
             auto native = Cli::ReadModules(Io::NormalizePath(Io::AbsolutePath(inputPath)), Io::NativePath(args.sceModulePath), args.excludedSceModules, args.moduleDirectories);
@@ -340,7 +349,7 @@ int RunVerifyPatches(const Cli::Args& args) {
         for (const auto& executable : args.executables) {
             const auto relative = ExecutableRelative(executable);
             const auto input = ResolveExtraExecutable(moduleRoot, moduleDirectories, relative, executable);
-            executables.push_back({relative.generic_string(), reader.Read(Io::Utf8Path(input))});
+            executables.push_back({relative.generic_string(), ReadGuestElf(Io::Utf8Path(input))});
         }
     }
     const auto results = VerifyPatches(file, executables, modules, args.verifyOutput);

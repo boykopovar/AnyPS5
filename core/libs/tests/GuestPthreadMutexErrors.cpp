@@ -344,10 +344,12 @@ int main() {
     Require(scePthreadMutexattrSetprioceiling(nullptr, 300) == SCE_KERNEL_ERROR_EINVAL);
     Require(scePthreadMutexattrDestroy(nullptr) == SCE_KERNEL_ERROR_EINVAL);
 
-    Require(Throws([] { pthread_mutex_destroy_nid_postfix(nullptr); }));
+    Require(Faults("pthread_mutex_destroy_nid_postfix", [] { pthread_mutex_destroy_nid_postfix(nullptr); }));
     Require(Throws([] { scePthreadMutexDestroy(nullptr); }));
-    Require(Throws([] { pthread_mutex_unlock_nid_postfix(nullptr); }));
+    Require(Faults("pthread_mutex_unlock_nid_postfix", [] { pthread_mutex_unlock_nid_postfix(nullptr); }));
     Require(Throws([] { scePthreadMutexUnlock(nullptr); }));
+    Require(Faults("pthread_mutex_lock_nid_postfix", [] { pthread_mutex_lock_nid_postfix(nullptr); }));
+    Require(Faults("scePthreadMutexInit", [] { scePthreadMutexInit(nullptr, nullptr, nullptr); }));
     Require(Faults("scePthreadMutexSetspinloops", [] { scePthreadMutexSetspinloops(nullptr, 1); }));
 
     PthreadMutex unownedStatic = AdaptiveInitializer;

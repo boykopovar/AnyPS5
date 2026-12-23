@@ -124,15 +124,15 @@ int main() {
     ReadOnlySpan ro(0x04);
 
     Require(sceSystemServiceGetDisplaySafeAreaInfo(nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
-    Require(sceSystemServiceGetDisplaySafeAreaInfo(reinterpret_cast<SystemServiceDisplaySafeAreaInfo*>(span.end() - 2)) == SYSTEM_SERVICE_ERROR_PARAMETER);
-    Require(sceSystemServiceGetDisplaySafeAreaInfo(reinterpret_cast<SystemServiceDisplaySafeAreaInfo*>(ro.ptr())) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    Require(Faults([&] { sceSystemServiceGetDisplaySafeAreaInfo(reinterpret_cast<SystemServiceDisplaySafeAreaInfo*>(span.end() - 2)); }));
+    Require(Faults([&] { sceSystemServiceGetDisplaySafeAreaInfo(reinterpret_cast<SystemServiceDisplaySafeAreaInfo*>(ro.ptr())); }));
     SystemServiceDisplaySafeAreaInfo safeArea{};
     Require(sceSystemServiceGetDisplaySafeAreaInfo(&safeArea) == SYSTEM_SERVICE_OK);
     Require(safeArea.ratio == 1.0f);
 
     Require(sceSystemServiceGetHdrToneMapLuminance(nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
-    Require(sceSystemServiceGetHdrToneMapLuminance(reinterpret_cast<SystemServiceHdrToneMapLuminance*>(span.end() - 4)) == SYSTEM_SERVICE_ERROR_PARAMETER);
-    Require(sceSystemServiceGetHdrToneMapLuminance(reinterpret_cast<SystemServiceHdrToneMapLuminance*>(ro.ptr())) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    Require(Faults([&] { sceSystemServiceGetHdrToneMapLuminance(reinterpret_cast<SystemServiceHdrToneMapLuminance*>(span.end() - 4)); }));
+    Require(Faults([&] { sceSystemServiceGetHdrToneMapLuminance(reinterpret_cast<SystemServiceHdrToneMapLuminance*>(ro.ptr())); }));
     SystemServiceHdrToneMapLuminance hdr{};
     Require(sceSystemServiceGetHdrToneMapLuminance(&hdr) == SYSTEM_SERVICE_OK);
 
@@ -143,8 +143,8 @@ int main() {
     Require(sceSystemServiceGetStatus(&status) == SYSTEM_SERVICE_OK);
 
     Require(sceSystemServiceParamGetInt(103, nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
-    Require(sceSystemServiceParamGetInt(103, reinterpret_cast<int*>(span.end() - 2)) == SYSTEM_SERVICE_ERROR_PARAMETER);
-    Require(sceSystemServiceParamGetInt(103, reinterpret_cast<int*>(ro.ptr())) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    Require(Faults([&] { sceSystemServiceParamGetInt(103, reinterpret_cast<int*>(span.end() - 2)); }));
+    Require(Faults([&] { sceSystemServiceParamGetInt(103, reinterpret_cast<int*>(ro.ptr())); }));
     int paramVal = -1;
     Require(sceSystemServiceParamGetInt(103, &paramVal) == SYSTEM_SERVICE_OK);
     Require(paramVal == 100);

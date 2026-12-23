@@ -1,4 +1,10 @@
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/AsmMacros.hpp"
+#include "prx/libc/include/general/VabiMacros.hpp"
+
+extern "C" [[noreturn]] void APS5_VABI NKWebKitFrameFault_nid_no_patch(const char* function) {
+    GuestFault_nid_no_patch(function);
+}
 
 __asm__(".text\n" APS5_ASM_FUNCTION("_ZNK7WebCore5Frame6pageIDEv")
         "test %rdi, %rdi\n"
@@ -9,7 +15,7 @@ __asm__(".text\n" APS5_ASM_FUNCTION("_ZNK7WebCore5Frame6pageIDEv")
         "jmp " APS5_ASM_SYMBOL("_ZNK7WebCore11FrameLoader6pageIDEv") "\n"
         "1:\n"
         "lea 2f(%rip), %rdi\n"
-        "jmp " APS5_ASM_SYMBOL("NKWebKitNullDelegate_nid_no_patch") "\n"
+        "jmp " APS5_ASM_SYMBOL("NKWebKitFrameFault_nid_no_patch") "\n"
         "2:\n"
         ".asciz \"_ZNK7WebCore5Frame6pageIDEv\"\n"
         APS5_ASM_FUNCTION_END("_ZNK7WebCore5Frame6pageIDEv"));
@@ -23,7 +29,7 @@ __asm__(".text\n" APS5_ASM_FUNCTION("_ZNK7WebCore5Frame7frameIDEv")
         "jmp " APS5_ASM_SYMBOL("_ZNK7WebCore11FrameLoader7frameIDEv") "\n"
         "1:\n"
         "lea 2f(%rip), %rdi\n"
-        "jmp " APS5_ASM_SYMBOL("NKWebKitNullDelegate_nid_no_patch") "\n"
+        "jmp " APS5_ASM_SYMBOL("NKWebKitFrameFault_nid_no_patch") "\n"
         "2:\n"
         ".asciz \"_ZNK7WebCore5Frame7frameIDEv\"\n"
         APS5_ASM_FUNCTION_END("_ZNK7WebCore5Frame7frameIDEv"));
@@ -43,7 +49,7 @@ __asm__(".text\n" APS5_ASM_FUNCTION("_ZNK7WebCore8Document6pageIDEv")
         "jmp " APS5_ASM_SYMBOL("_ZNK7WebCore11FrameLoader6pageIDEv") "\n"
         "1:\n"
         "lea 2f(%rip), %rdi\n"
-        "jmp " APS5_ASM_SYMBOL("NKWebKitNullDelegate_nid_no_patch") "\n"
+        "jmp " APS5_ASM_SYMBOL("NKWebKitFrameFault_nid_no_patch") "\n"
         "2:\n"
         ".asciz \"_ZNK7WebCore8Document6pageIDEv\"\n"
         APS5_ASM_FUNCTION_END("_ZNK7WebCore8Document6pageIDEv"));
@@ -72,7 +78,7 @@ __asm__(".text\n" APS5_ASM_FUNCTION("_ZNK7WebCore9FrameView12tiledBackingEv")
         "ret\n"
         "1:\n"
         "lea 2f(%rip), %rdi\n"
-        "jmp " APS5_ASM_SYMBOL("NKWebKitNullDelegate_nid_no_patch") "\n"
+        "jmp " APS5_ASM_SYMBOL("NKWebKitFrameFault_nid_no_patch") "\n"
         "2:\n"
         ".asciz \"_ZNK7WebCore9FrameView12tiledBackingEv\"\n"
         APS5_ASM_FUNCTION_END("_ZNK7WebCore9FrameView12tiledBackingEv"));

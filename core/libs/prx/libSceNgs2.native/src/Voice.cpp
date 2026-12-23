@@ -29,6 +29,7 @@ static constexpr std::uint8_t COMMAND_TYPE_FLOAT = 1;
 static constexpr std::uint8_t COMMAND_TYPE_INT = 3;
 static constexpr std::uint8_t COMMAND_TYPE_FLOAT_ARRAY = 0x11;
 static constexpr float MAX_MATRIX_LEVEL = 4.0f;
+static constexpr int INVALID_MATRIX_LEVELS_ADDRESS = static_cast<int>(0x804A8030);
 static constexpr float MAX_MASTERING_GAIN = 32.0f;
 #ifdef APS5_NGS2_PS4_LIBRARY
 static constexpr bool PS4_LIBRARY = true;
@@ -150,6 +151,7 @@ void Ngs2Voice::SetEvent(std::uint32_t eventId) {
                     }
                     for (auto& overlap : conv.overlap) std::fill(overlap.begin(), overlap.end(), 0.0f);
                     conv.fdlCursor = 0;
+                    conv.pendingTail = 0;
                 }
                 if (IsSampler()) {
                     Ngs2ReplaySampler(*this);
@@ -297,6 +299,7 @@ static Ngs2Port& PortAt(Ngs2Voice& voice, std::uint32_t port) {
 
 static void SetMatrixLevels(Ngs2Voice& voice, std::uint32_t matrixId, const float* levels, std::uint32_t numLevels) {
     if (numLevels == 0 && voice.channels == 0 && matrixId < voice.matrices.size()) {
+        if (!PS4_LIBRARY && levels == nullptr) throw Ngs2ReturnCode{INVALID_MATRIX_LEVELS_ADDRESS};
         voice.matrices[matrixId].clear();
         return;
     }
@@ -586,7 +589,10 @@ static bool SetupPending(const Ngs2Voice& voice) {
 }
 
 static Ngs2MatrixControl CaptureMatrixControl(const Ngs2Voice& voice, std::uint32_t index, const float* levels, std::uint32_t count) {
-    if (count == 0 && index < voice.matrices.size() && PendingChannels(voice) == 0) return {index, {}};
+    if (count == 0 && index < voice.matrices.size() && PendingChannels(voice) == 0) {
+        if (!PS4_LIBRARY && levels == nullptr) throw Ngs2ReturnCode{INVALID_MATRIX_LEVELS_ADDRESS};
+        return {index, {}};
+    }
     if (index >= voice.matrices.size() || count == 0 || count > NGS2_MAX_RACK_CHANNELS * NGS2_MAX_RACK_CHANNELS || levels == nullptr) APS5_INVALID_ARG_EX;
     Ngs2MatrixControl result{index, std::vector<float>(count)};
     if (!ReadGuestBytes(result.levels.data(), levels, result.levels.size() * sizeof(float))) {

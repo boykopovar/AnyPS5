@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -13,6 +14,9 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 
 namespace {
 
@@ -309,6 +313,82 @@ void RunGuestTextureResourceMessageTests() {
     const auto allocations = EndAllocationCount_nid_no_patch();
     Require(allocations == 0, "a guest texture descriptor that decodes must build no failure message: 64 decodes allocated " + std::to_string(allocations) + " times");
 #endif
+}
+
+static void RunUnmappedArrayViewTests() {
+    constexpr std::size_t registeredBytes = 65536;
+    std::vector<std::uint8_t> backing(registeredBytes * 2);
+    const auto backingAddress = reinterpret_cast<std::uintptr_t>(backing.data());
+    auto* const registered = backing.data() + ((registeredBytes - backingAddress % registeredBytes) % registeredBytes);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(registered, registeredBytes, true, false, true);
+    }
+    GuestTextureResource view{};
+    view.baseAddress = 0x7e0000000000ull;
+    view.width = 2560;
+    view.height = 1440;
+    view.format = 20;
+    view.mipCount = 1;
+    view.dimension = TextureDimension::k2DArray;
+    view.tileMode = TextureTileMode::kR64KBX;
+    view.baseArray = 2;
+    view.depthOrLastArray = 5248;
+    Require(SurfaceGuestBytes(view) >= (1ull << 30u), "the unmapped view test needs a view of at least 1 GiB");
+    const auto slice = UnmappedArrayViewSlice(view);
+    Require(slice.baseAddress == view.baseAddress && slice.baseArray == 2u && slice.depthOrLastArray == 2u, "a huge array view starting in no registered allocation was not read as its first slice");
+    auto keyed = view;
+    keyed.dccAddress = 0x7f0000000000ull;
+    keyed.baseArray = 64;
+    const auto layerBytes = DescribeSurface(keyed).layerBytes;
+    const auto keyedSlice = UnmappedArrayViewSlice(keyed);
+    Require(keyedSlice.baseAddress == keyed.baseAddress + 64u * layerBytes && keyedSlice.baseArray == 0u && keyedSlice.depthOrLastArray == 0u, "a huge DCC array view in no registered allocation was not rebased to its viewed slice");
+    Require(keyedSlice.dccAddress == keyed.dccAddress + 64u * DccKeyBytes(layerBytes), "a huge DCC array view read as one slice did not keep the keys of that slice");
+    keyed.dccPipeAligned = true;
+    const auto alignedKeys = DccKeyCount(keyed.tileMode, BytesPerElement(keyed.format), keyed.width, keyed.height, layerBytes);
+    Require(UnmappedArrayViewSlice(keyed).dccAddress == keyed.dccAddress + 64u * alignedKeys, "a huge pipe-aligned DCC array view read as one slice did not keep the keys of that slice");
+    auto mipped = keyed;
+    mipped.mipCount = 2;
+    const auto mippedSlice = UnmappedArrayViewSlice(mipped);
+    Require(mippedSlice.baseAddress == mipped.baseAddress && mippedSlice.baseArray == 64u && mippedSlice.dccAddress == mipped.dccAddress, "a huge DCC array view with mip levels was rebased");
+    auto small = view;
+    small.depthOrLastArray = 3;
+    Require(UnmappedArrayViewSlice(small).depthOrLastArray == 3u, "an array view under 1 GiB in no registered allocation was clamped");
+    auto mapped = view;
+    mapped.baseAddress = reinterpret_cast<std::uintptr_t>(registered);
+    Require(UnmappedArrayViewSlice(mapped).depthOrLastArray == 5248u, "a huge array view starting in a registered allocation was clamped");
+#ifndef _WIN32
+    auto backed = view;
+    backed.depthOrLastArray = 80;
+    const auto backedBytes = static_cast<std::size_t>(SurfaceGuestBytes(backed));
+    Require(backedBytes >= (1ull << 30u), "the readable unregistered view test needs a view of at least 1 GiB");
+    void* const unregistered = mmap(nullptr, backedBytes, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    Require(unregistered != MAP_FAILED, "the unmapped view test could not map its unregistered backing");
+    backed.baseAddress = reinterpret_cast<std::uintptr_t>(unregistered);
+    const bool kept = UnmappedArrayViewSlice(backed).depthOrLastArray == 80u;
+    munmap(unregistered, backedBytes);
+    Require(kept, "a huge array view in readable memory with no registered allocation was clamped");
+    const auto layerOffset = [&](std::uint32_t layer) { return static_cast<std::size_t>(DescribeSurface(backed).GuestLayerOffset(layer)); };
+    const auto clampWithReadable = [&](std::size_t offset) {
+        void* const sparse = mmap(nullptr, backedBytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        Require(sparse != MAP_FAILED, "the unmapped view test could not map its sparse backing");
+        Require(mprotect(static_cast<std::uint8_t*>(sparse) + offset, 65536, PROT_READ) == 0, "the unmapped view test could not make one block readable");
+        auto sparseView = backed;
+        sparseView.baseAddress = reinterpret_cast<std::uintptr_t>(sparse);
+        const auto last = UnmappedArrayViewSlice(sparseView).depthOrLastArray;
+        munmap(sparse, backedBytes);
+        return last;
+    };
+    Require(clampWithReadable(layerOffset(2)) == 2u, "a huge array view readable only in its first slice was not read as that slice");
+    Require(clampWithReadable(layerOffset(40)) == 80u, "a huge array view readable only in a later slice was read as its first slice");
+#endif
+    auto plain = view;
+    plain.dimension = TextureDimension::k2D;
+    plain.baseArray = 0;
+    plain.depthOrLastArray = 0;
+    Require(UnmappedArrayViewSlice(plain).depthOrLastArray == 0u, "a 2D view was changed by the unmapped array view clamp");
+    GuestAllocations::Mutation mutation;
+    mutation.Remove(registered);
 }
 
 void RunGuestTextureResourceTests() {
@@ -1066,4 +1146,5 @@ void RunGuestTextureResourceTests() {
     }
 
     RunRememberedRejectionTests();
+    RunUnmappedArrayViewTests();
 }

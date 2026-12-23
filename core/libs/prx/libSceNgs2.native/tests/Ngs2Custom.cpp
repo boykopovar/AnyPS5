@@ -1124,6 +1124,96 @@ static void TestCustomConvolutionState() {
     }
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
 }
+static void TestNativeSamplerConvolution(bool gainBefore, bool shortSource) {
+    constexpr std::uint32_t grain = 512;
+    const auto system = CreateSystem();
+    Require(sceNgs2SystemSetGrainSamples(system, grain) == SCE_NGS2_OK);
+    const auto master = Mastering(system, 2);
+    Ngs2CustomSamplerRackOption option{};
+    auto& custom = option.custom_rack_option;
+    auto& common = custom.rack_option;
+    common.size = sizeof(option);
+    common.max_grain_samples = grain;
+    common.max_voices = 1;
+    common.max_ports = 1;
+    common.max_matrices = 1;
+    custom.num_buffers = 1;
+    custom.state_size = 8 + 64;
+    const std::uint32_t index = gainBefore ? 1u : 0u;
+    custom.num_modules = index + 1;
+    if (gainBefore) custom.module[0].module_id = SCE_NGS2_CUSTOM_MODULE_ID_GAIN;
+    const ModuleOptionWords convolution{64, {0x200, 0x0008012c}};
+    auto& module = custom.module[index];
+    module.module_id = SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION;
+    module.option = reinterpret_cast<const Ngs2CustomModuleOption*>(&convolution);
+    module.state_size = 64;
+    option.max_channel_works = 1;
+    option.max_waveform_blocks = 1;
+    const auto id = SCE_NGS2_RACK_ID_CUSTOM_SAMPLER;
+    Ngs2ContextBufferInfo query{};
+    Require(sceNgs2RackQueryBufferSize(id, &common, &query) == SCE_NGS2_OK && query.host_buffer_size != 0);
+    const auto buffer = Buffer(query);
+    const Ngs2BufferAllocator allocator{CountAlloc, CountFree, 0};
+    uintptr_t rack = 0x1234;
+    allocCalls = 0;
+    Require(sceNgs2RackCreate(system, id, &common, &buffer, &rack) == SCE_NGS2_ERROR_INVALID_STATE_OFFSET && rack == 0x1234);
+    Require(sceNgs2RackCreateWithAllocator(system, id, &common, &allocator, &rack) == SCE_NGS2_ERROR_INVALID_STATE_OFFSET && rack == 0x1234 && allocCalls == 0);
+    module.state_offset = 8;
+    Require(sceNgs2RackCreateWithAllocator(system, id, &common, &allocator, &rack) == SCE_NGS2_OK && allocCalls == 1);
+    Require(sceNgs2RackDestroy(rack, nullptr) == SCE_NGS2_OK);
+    Require(sceNgs2RackCreate(system, id, &common, &buffer, &rack) == SCE_NGS2_OK);
+    const auto voice = Voice(rack);
+    Control(voice, SCE_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_SETUP,
+        Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 2, 48000, 0, 0, 0}});
+    std::vector<std::int16_t> pcm(grain * 2 * (shortSource ? 1 : 3), 0);
+    const std::uint32_t impulseFrame = grain - 8;
+    pcm[impulseFrame * 2] = 16384;
+    pcm[impulseFrame * 2 + 1] = -8192;
+    const Ngs2WaveformBlock block{0, pcm.size() * sizeof(std::int16_t), 1, 0, static_cast<std::uint32_t>(pcm.size() / 2), 0, 0};
+    Control(voice, SCE_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS,
+        Ngs2SamplerVoiceWaveformBlocksParam{{}, pcm.data(), 0, 1, &block});
+    Patch(voice, master);
+    std::vector<float> ir(grain + 10, 0.0f);
+    ir[10] = 0.5f;
+    ir[grain + 9] = -0.25f;
+    Ngs2CustomVoiceConvolutionParam control{{sizeof(control), 0, SCE_NGS2_CUSTOM_VOICE_PARAM_CONVOLUTION}, ir.data(), static_cast<std::uint32_t>(ir.size()), 1.0f, 0.0f};
+    Require(sceNgs2VoiceControl(voice, &control.header) == SCE_NGS2_ERROR_INVALID_PARAM_ID);
+    control.header.id = SCE_NGS2_CUSTOM_VOICE_PARAM_CONVOLUTION | (index + 2);
+    Require(sceNgs2VoiceControl(voice, &control.header) == SCE_NGS2_ERROR_INVALID_PARAM_ID);
+    control.header.id = SCE_NGS2_CUSTOM_VOICE_PARAM_CONVOLUTION | (index + 1);
+    Require(sceNgs2VoiceControl(voice, &control.header) == SCE_NGS2_OK);
+    if (gainBefore) {
+        Ngs2CustomVoiceGainParam gain{};
+        gain.gain[0] = 1.0f;
+        gain.gain[1] = 1.0f;
+        Control(voice, SCE_NGS2_CUSTOM_VOICE_PARAM_GAIN | 1, gain);
+    }
+    Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+    bool refused = false;
+    for (std::uint32_t frame = 0; frame < 4; ++frame) {
+        std::vector<float> out;
+        try {
+            out = Render(system, grain);
+        } catch (const std::runtime_error& error) {
+            Require(shortSource && std::string(error.what()).find("Convolution tail after the source ends") != std::string::npos);
+            refused = true;
+            break;
+        }
+        if (shortSource) continue;
+        for (std::uint32_t sample = 0; sample < grain; ++sample) {
+            const auto absolute = frame * grain + sample;
+            float expected = 0.0f;
+            if (absolute == impulseFrame + 3 + 10) expected = 0.25f;
+            if (absolute == impulseFrame + 3 + grain + 9) expected = -0.125f;
+            if (gainBefore) expected *= static_cast<float>(impulseFrame + 3) / grain;
+            Require(std::fabs(out[sample * 2] - expected) < 1e-3f);
+            Require(std::fabs(out[sample * 2 + 1] + expected * 0.5f) < 1e-3f);
+        }
+    }
+    Require(refused == shortSource);
+    Require(sceNgs2RackDestroy(rack, nullptr) == SCE_NGS2_OK);
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
 #endif
 
 static void TestCustomConvolution(std::uint32_t grain, bool routed = false) {
@@ -1635,6 +1725,82 @@ static void TestCustomFilterCodes() {
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
     calls = {};
 }
+
+#ifndef APS5_NGS2_PS4_LIBRARY
+static void TestCustomPitchShiftState() {
+    const auto system = CreateSystem();
+    const Ngs2BufferAllocator allocator{CountAlloc, CountFree, 0};
+    const ModuleOptionWords pitchShift{SCE_NGS2_CUSTOM_PITCH_SHIFT_OPTION_SIZE, {0}};
+    const ModuleOptionWords pitchShiftSize{16, {0}};
+    const ModuleOptionWords pitchShiftWord{SCE_NGS2_CUSTOM_PITCH_SHIFT_OPTION_SIZE, {1}};
+    const auto check = [&](std::uint32_t rackId, Ngs2CustomRackOption& custom) {
+        for (const auto index : {0u, 1u}) {
+            custom.num_modules = index + 1;
+            if (index != 0) {
+                custom.module[0] = {};
+                custom.module[0].module_id = SCE_NGS2_CUSTOM_MODULE_ID_GAIN;
+            }
+            auto& module = custom.module[index];
+            module = {};
+            module.module_id = SCE_NGS2_CUSTOM_MODULE_ID_PITCH_SHIFT;
+            if (index != 0) module.option = reinterpret_cast<const Ngs2CustomModuleOption*>(&pitchShift);
+
+            Ngs2ContextBufferInfo query{};
+            Require(sceNgs2RackQueryBufferSize(rackId, &custom.rack_option, &query) == SCE_NGS2_OK && query.host_buffer_size != 0);
+            const auto info = Buffer(query);
+
+            for (const auto stateSize : {SCE_NGS2_CUSTOM_PITCH_SHIFT_STATE_SIZE, 16u, 32u, 64u}) {
+                module.state_size = stateSize;
+                if (stateSize == SCE_NGS2_CUSTOM_PITCH_SHIFT_STATE_SIZE) {
+                    Ngs2ContextBufferInfo sizedQuery{};
+                    Require(sceNgs2RackQueryBufferSize(rackId, &custom.rack_option, &sizedQuery) == SCE_NGS2_OK && sizedQuery.host_buffer_size != 0);
+                }
+                allocCalls = 0;
+                uintptr_t rack = 0x1234;
+                Require(sceNgs2RackCreate(system, rackId, &custom.rack_option, &info, &rack) == SCE_NGS2_ERROR_INVALID_STATE_SIZE);
+                Require(rack == 0x1234);
+                Require(sceNgs2RackCreateWithAllocator(system, rackId, &custom.rack_option, &allocator, &rack) == SCE_NGS2_ERROR_INVALID_STATE_SIZE);
+                Require(rack == 0x1234 && allocCalls == 0);
+            }
+
+            module.state_size = SCE_NGS2_CUSTOM_PITCH_SHIFT_STATE_SIZE;
+            for (const auto [badOption, expected] : {
+                     std::pair{&pitchShiftSize, SCE_NGS2_ERROR_INVALID_OPTION_SIZE},
+                     std::pair{&pitchShiftWord, SCE_NGS2_ERROR_INVALID_PITCH_SHIFT_OPTION},
+                 }) {
+                module.option = reinterpret_cast<const Ngs2CustomModuleOption*>(badOption);
+                allocCalls = 0;
+                uintptr_t rack = 0x1234;
+                Require(sceNgs2RackCreate(system, rackId, &custom.rack_option, &info, &rack) == expected);
+                Require(rack == 0x1234);
+                Require(sceNgs2RackCreateWithAllocator(system, rackId, &custom.rack_option, &allocator, &rack) == expected);
+                Require(rack == 0x1234 && allocCalls == 0);
+            }
+
+            module.option = index != 0 ? reinterpret_cast<const Ngs2CustomModuleOption*>(&pitchShift) : nullptr;
+            module.state_size = 0;
+            allocCalls = 0;
+            uintptr_t rack = 0;
+            Require(sceNgs2RackCreate(system, rackId, &custom.rack_option, &info, &rack) == SCE_NGS2_OK && rack != 0);
+            Require(sceNgs2RackDestroy(rack, nullptr) == SCE_NGS2_OK);
+            rack = 0;
+            Require(sceNgs2RackCreateWithAllocator(system, rackId, &custom.rack_option, &allocator, &rack) == SCE_NGS2_OK && rack != 0);
+            Require(allocCalls == 1);
+            Require(sceNgs2RackDestroy(rack, nullptr) == SCE_NGS2_OK);
+        }
+    };
+
+    auto submixer = RackOption(nullptr, 0);
+    submixer.custom_rack_option.rack_option.max_voices = 1;
+    check(SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER, submixer.custom_rack_option);
+
+    auto sampler = CustomSamplerOption(1, 1);
+    sampler.custom_rack_option.rack_option.max_voices = 1;
+    check(SCE_NGS2_RACK_ID_CUSTOM_SAMPLER, sampler.custom_rack_option);
+
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+#endif
 
 static void TestCustomMastering() {
     const auto system = CreateSystem();
@@ -2199,6 +2365,9 @@ int main() {
     TestCustomRackChecks();
 #ifndef APS5_NGS2_PS4_LIBRARY
     TestCustomConvolutionState();
+    TestNativeSamplerConvolution(false, false);
+    TestNativeSamplerConvolution(true, false);
+    TestNativeSamplerConvolution(false, true);
     TestCustomFilterResetIndex();
 #endif
     TestCustomSampler();
@@ -2230,6 +2399,7 @@ int main() {
 #ifndef APS5_NGS2_PS4_LIBRARY
     TestCustomModuleQuery();
     TestCustomFilterCodes();
+    TestCustomPitchShiftState();
 #endif
     TestCustomMastering();
 #ifdef APS5_NGS2_PS4_LIBRARY

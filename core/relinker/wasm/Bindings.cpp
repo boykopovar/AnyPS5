@@ -1,4 +1,5 @@
 #include <relinker/pipeline/Conversion.hpp>
+#include <relinker/parsing/Self/SelfReader.hpp>
 #include <io/NativePath.hpp>
 #include <emscripten/bind.h>
 #include <algorithm>
@@ -32,7 +33,7 @@ private:
 std::vector<std::uint8_t> ReadBytes(const emscripten::val& bytes, std::size_t& remaining) {
     if (!bytes.instanceof(emscripten::val::global("Uint8Array"))) throw std::invalid_argument("Expected Uint8Array input");
     const auto length = bytes["length"].as<std::size_t>();
-    if (length > remaining) throw std::invalid_argument("Executable, modules and icon exceed the 256 MiB conversion limit");
+    if (length > remaining) throw std::invalid_argument("Executable, modules and icon exceed the 512 MiB conversion limit");
     remaining -= length;
     std::vector<std::uint8_t> result(length);
     if (length != 0) emscripten::val(emscripten::typed_memory_view(length, result.data())).call<void>("set", bytes);
@@ -43,6 +44,37 @@ emscripten::val CopyBytes(const std::vector<std::uint8_t>& bytes) {
     return emscripten::val::global("Uint8Array").new_(emscripten::val(emscripten::typed_memory_view(bytes.size(), bytes.data())));
 }
 
+class SelfInputBuffer {
+public:
+    explicit SelfInputBuffer(std::size_t length) {
+        if (length && length <= 512u * 1024 * 1024) {
+            try {
+                data.resize(length);
+            } catch (const std::bad_alloc&) {
+                data.clear();
+            }
+        }
+    }
+
+    emscripten::val View() {
+        if (data.empty()) return emscripten::val::null();
+        return emscripten::val(emscripten::typed_memory_view(data.size(), data.data()));
+    }
+
+    emscripten::val Measure() const {
+        try {
+            return emscripten::val(Relinker::SelfReader::Measure(data));
+        } catch (const Domain::RelinkerException& error) {
+            return emscripten::val(std::string(error.what()));
+        } catch (const std::bad_alloc&) {
+            return emscripten::val::null();
+        }
+    }
+
+private:
+    std::vector<std::uint8_t> data;
+};
+
 emscripten::val Convert(const emscripten::val& request, const emscripten::val& callback) {
     auto result = emscripten::val::object();
     try {
@@ -50,14 +82,22 @@ emscripten::val Convert(const emscripten::val& request, const emscripten::val& c
         if (target != "windows" && target != "linux") throw std::invalid_argument("Unknown target system");
         const auto name = request["name"].as<std::string>();
         if (name.empty() || name.find_first_of("/\\") != std::string::npos || name == "." || name == "..") throw std::invalid_argument("Invalid executable name");
-        std::size_t remaining = 256 * 1024 * 1024;
+        std::size_t remaining = 512 * 1024 * 1024;
         Relinker::ConversionInput input;
         input.InputPath = Io::NativePath("/input/" + name);
         input.OutputPath = Io::NativePath("/output/" + request["outputName"].as<std::string>());
         if (input.OutputPath.parent_path() != "/output") throw std::invalid_argument("Invalid output name");
         input.ModuleRoot = "/input";
         input.RuntimeDirectories = {input.ModuleRoot / "Media/Modules", input.ModuleRoot / "Media/Plugins"};
-        input.Executable = ReadBytes(request["executable"], remaining);
+        auto expanded = remaining;
+        const auto readImage = [&](const emscripten::val& bytes) {
+            auto image = ReadBytes(bytes, remaining);
+            if (Relinker::SelfReader::IsSelf(image)) image = Relinker::SelfReader::Unwrap(image, expanded);
+            if (image.size() > expanded) throw std::invalid_argument("Unwrapped inputs exceed the 512 MiB conversion limit");
+            expanded -= image.size();
+            return image;
+        };
+        input.Executable = readImage(request["executable"]);
         const auto modules = request["modules"];
         const auto count = modules["length"].as<unsigned>();
         if (count > 4096) throw std::invalid_argument("Too many modules");
@@ -68,8 +108,12 @@ emscripten::val Convert(const emscripten::val& request, const emscripten::val& c
             if (path.is_absolute() || path.lexically_normal() != path || path.begin() == path.end() ||
                 (*path.begin() != "sce_module" && *path.begin() != "sce_modules" && *path.begin() != "prx" &&
                  std::ranges::find(input.RuntimeDirectories, parent) == input.RuntimeDirectories.end())) throw std::invalid_argument("Invalid module path");
-            input.Modules.push_back({Io::NativePath("/input") / path, ReadBytes(module["bytes"], remaining)});
+            input.Modules.push_back({Io::NativePath("/input") / path, readImage(module["bytes"])});
         }
+        const auto unavailable = request["unavailableModules"];
+        if (!unavailable.isUndefined())
+            input.UnavailableModules = emscripten::vecFromJSArray<std::string>(unavailable);
+        remaining = std::min(remaining, expanded);
         if (!request["icon"].isNull()) input.Icon = ReadBytes(request["icon"], remaining);
         Relinker::ConversionOptions options;
         options.Target = target == "windows" ? Relinker::TargetSystem::Windows : Relinker::TargetSystem::Linux;
@@ -113,5 +157,9 @@ emscripten::val Convert(const emscripten::val& request, const emscripten::val& c
 }
 
 EMSCRIPTEN_BINDINGS(relinker) {
+    emscripten::class_<SelfInputBuffer>("SelfInputBuffer")
+        .constructor<std::size_t>()
+        .function("View", &SelfInputBuffer::View)
+        .function("Measure", &SelfInputBuffer::Measure);
     emscripten::function("Convert", &Convert);
 }

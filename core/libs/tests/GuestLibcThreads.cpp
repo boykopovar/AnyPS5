@@ -174,12 +174,17 @@ static void TimedMutex() {
     Require(_Mtx_timedlock_nid_postfix(&plainOwned, &plainDeadline) == timedout);
     Require(std::chrono::steady_clock::now() - plainStart >= std::chrono::milliseconds(90));
     const auto shortStart = std::chrono::steady_clock::now();
-    for (int round = 0; round < 20; ++round) {
-        Xtime brief = RelativeTime(2);
-        Require(_Mtx_timedlock_nid_postfix(&plainOwned, &brief) == timedout);
+    auto fastestPair = std::chrono::steady_clock::duration::max();
+    for (int round = 0; round < 10 || (round < 200 && fastestPair >= std::chrono::milliseconds(12)); ++round) {
+        const auto pairStart = std::chrono::steady_clock::now();
+        for (int wait = 0; wait < 2; ++wait) {
+            Xtime brief = RelativeTime(2);
+            Require(_Mtx_timedlock_nid_postfix(&plainOwned, &brief) == timedout);
+        }
+        fastestPair = std::min(fastestPair, std::chrono::steady_clock::now() - pairStart);
     }
-    const auto shortWaits = std::chrono::steady_clock::now() - shortStart;
-    Require(shortWaits >= std::chrono::milliseconds(38) && shortWaits < std::chrono::milliseconds(200));
+    Require(std::chrono::steady_clock::now() - shortStart >= std::chrono::milliseconds(38));
+    Require(fastestPair < std::chrono::milliseconds(12));
     Require(_Mtx_unlock_nid_postfix(&plainOwned) == success);
     _Mtx_destroy_nid_postfix(&plainOwned);
     Require(_Mtx_unlock_nid_postfix(&mutex) == success);

@@ -207,8 +207,8 @@ static void CheckConsoleConversions() {
     try {
         char buffer[16];
         strftime_nid_postfix(buffer, sizeof(buffer), "ab%O", &guest);
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        threw = std::string(error.what()).find("faults on") != std::string::npos;
     }
     Require(threw, "strftime accepted a format ending after a modifier");
 

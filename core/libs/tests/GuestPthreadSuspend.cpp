@@ -326,6 +326,27 @@ static void SuspendsAdoptedThreadThatExits() {
     }
 }
 
+static void* APS5_VABI SleepInHostThenFinish(void* opaque) {
+    static_cast<std::atomic<bool>*>(opaque)->store(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    return FINISHED;
+}
+
+static void SuspendsThreadThatFinishes() {
+    for (int round = 0; round < ROUNDS; ++round) {
+        std::atomic<bool> running{false};
+        Pthread thread = nullptr;
+        Require(scePthreadCreate(&thread, nullptr, SleepInHostThenFinish, &running, "finishing") == SCE_OK, "scePthreadCreate failed");
+        while (!running.load()) std::this_thread::yield();
+        const int result = pthread_suspend_np_nid_postfix(thread);
+        Require(result == 0 || result == GUEST_ESRCH, "pthread_suspend_np of a finishing thread failed");
+        const int resumed = pthread_resume_np_nid_postfix(thread);
+        Require(resumed == 0 || resumed == GUEST_ESRCH, "pthread_resume_np of a finishing thread failed");
+        void* value = nullptr;
+        Require(scePthreadJoin(thread, &value) == SCE_OK && value == FINISHED, "joining a thread that finished during pthread_suspend_np failed");
+    }
+}
+
 int main() {
     ReportsErrors();
     KeepsCreatedSuspendedThreadParked();
@@ -341,6 +362,7 @@ int main() {
 #endif
     SuspendsAdoptedThread();
     SuspendsAdoptedThreadThatExits();
+    SuspendsThreadThatFinishes();
     std::puts("guest_pthread_suspend: ok");
     return 0;
 }

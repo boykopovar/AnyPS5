@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -14,6 +15,7 @@ constexpr int SystemUser = 255;
 constexpr int MainBus = 0;
 constexpr int InvalidHandle = -2144796661;
 constexpr int InvalidValue = -2144796671;
+constexpr int InvalidAddress = -2144796670;
 constexpr int MarginRefused = 4096;
 
 void Require(bool value) {
@@ -30,7 +32,18 @@ bool Throws(Fn&& fn) {
     return false;
 }
 
+template <typename Fn>
+bool ThrowsGuestFault(Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).find("faults on") != std::string::npos;
+    }
+    return false;
+}
+
 void TestUnopenedHandleBounds() {
+    std::uint8_t latencyInput = 0;
     for (const int badHandle : {-1000, -100, -1, 0, 1, 2, 8, 100, 9999, 0x7FFFFFFF}) {
         for (const int top : {-50, -1, 0, 10, 50, 100, 150, 1000}) {
             for (const int bottom : {-50, -1, 0, 10, 50, 100, 150, 1000}) {
@@ -38,8 +51,8 @@ void TestUnopenedHandleBounds() {
             }
         }
 
-        Require(Throws([badHandle] {
-            return sceVideoOutLatencyControlWaitBeforeInput(badHandle);
+        Require(Throws([badHandle, &latencyInput] {
+            return sceVideoOutLatencyControlWaitBeforeInput(badHandle, &latencyInput);
         }));
 
         for (const uint32_t point : {0u, 1u, 2u, 10u, 100u, 0xFFFFFFFFu}) {
@@ -58,7 +71,12 @@ void TestOpenHandleOperations(int handle) {
         }
     }
 
-    Require(sceVideoOutLatencyControlWaitBeforeInput(handle) == 0);
+    std::uint8_t latencyInput = 0;
+    Require(sceVideoOutLatencyControlWaitBeforeInput(handle, &latencyInput) == 0);
+    Require(sceVideoOutLatencyControlWaitBeforeInput(handle, nullptr) == InvalidAddress);
+    Require(ThrowsGuestFault([handle] {
+        return sceVideoOutLatencyControlWaitBeforeInput(handle, reinterpret_cast<const void*>(std::uintptr_t{0x10}));
+    }));
 
     for (const uint32_t point : {0u, 1u, 2u, 5u, 10u, 50u, 100u, 0x12345678u, 0xFFFFFFFFu}) {
         Require(sceVideoOutLatencyMeasureSetStartPoint(handle, point) == 0);
@@ -66,12 +84,13 @@ void TestOpenHandleOperations(int handle) {
 }
 
 void TestClosedHandleBounds(int handle) {
+    std::uint8_t latencyInput = 0;
     for (const int top : {0, 10, 50, 100}) {
         Require(sceVideoOutSetWindowModeMargins(handle, top, top) == InvalidHandle);
     }
 
-    Require(Throws([handle] {
-        return sceVideoOutLatencyControlWaitBeforeInput(handle);
+    Require(Throws([handle, &latencyInput] {
+        return sceVideoOutLatencyControlWaitBeforeInput(handle, &latencyInput);
     }));
 
     for (const uint32_t point : {0u, 1u, 10u, 100u}) {

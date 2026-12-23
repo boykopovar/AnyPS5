@@ -1,9 +1,12 @@
 """Inspect local AnyPS5 reports and optional native recipe/pad pairs without launching a title."""
 
 import argparse
+import errno
 import gzip
 import hashlib
+import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -156,6 +159,32 @@ def regression_plan(output):
                        "No intermediate commit selected. Verify both endpoints.")
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", type=Path, nargs="+", action="append", required=True,
@@ -168,7 +197,7 @@ def main():
         output = report_matrix(args.run)
         if args.plan:
             output["plan"] = regression_plan(output)
-        print(json.dumps(output, indent=2))
+        write_stdout(json.dumps(output, indent=2) + "\n")
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, EOFError,
             OverflowError, zlib.error, subprocess.SubprocessError):
         parser.error("invalid, mismatched or unreadable inputs, or no comparable local revision range")

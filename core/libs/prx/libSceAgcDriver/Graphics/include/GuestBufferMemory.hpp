@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -121,12 +122,15 @@ struct HostImportCounts {
     std::uint64_t credited = 0;
     std::uint64_t creditedBytes = 0;
     std::uint64_t labelBytes = 0;
+    std::uint64_t idleReleased = 0;
+    std::uint64_t idleReleasedBytes = 0;
 };
 
 const char* ImportRequesterName(ImportRequester requester);
 HostImportCounts HostImportCounters();
 std::string FormatHostImportCounts(const HostImportCounts& counts);
 void ReportHostImports();
+void SetHostImportIdle(std::chrono::steady_clock::duration idle);
 
 struct HostImportUse {
     bool measured = false;
@@ -337,6 +341,8 @@ struct AddressSpaceStats {
     std::uint64_t heapRetryImports = 0;
     std::uint64_t heapRetryOwed = 0;
     std::uint64_t heapRetryRetakes = 0;
+    std::uint64_t releasesWithoutRoom = 0;
+    std::uint64_t rebuiltGrowthRelease = 0;
 };
 AddressSpaceStats AddressSpaceCounters();
 
@@ -404,6 +410,11 @@ struct AddressCopy {
     bool overBudget = false;
 };
 std::string AddressCopyOverflow(std::vector<AddressCopy> copies, std::uint64_t limit);
+struct AddressCopyBudgetCounts {
+    std::uint64_t lastResortImports = 0;
+    std::uint64_t overflows = 0;
+};
+AddressCopyBudgetCounts AddressCopyBudgetCounters();
 
 class AddressCopyCounters {
 public:
@@ -478,7 +489,7 @@ public:
     // were confirmed unchanged): the previous use's copy-back left the shadow behind, and the next
     // RecordCopyBacks copies it back again. Nothing to do without staged regions.
     void RecordStagingCopies(Recorder& recorder);
-    bool StagingDecisionsCurrent() const;
+    bool StagingDecisionsCurrent();
     void AddSnapshot(const GuestMemorySnapshot& snapshot);
     // Upload is the two stages below back to back. UploadPrepare needs no device lock: it merges the
     // regions, binds the image mirrors and host imports that already serve them (an import pointer is
@@ -654,6 +665,7 @@ private:
         // path it would take without staging, in both upload stages.
         bool unstaged = false;
         bool resident = false;
+        bool residentOnly = false;
         bool overlay = false;
         bool adaptiveInPlace = false;
         bool sharedShadow = false;
@@ -704,8 +716,10 @@ private:
     // (see GuestBufferMemory.cpp): staging allowed, not address-based unless an overlay region, a
     // written element inside, and an atomic element or a size within the written-shadow window.
     // Independent of the import, so UploadPrepare and UploadFinish decide alike.
+    enum class StagingWindow { None, Shadow, ResidentOnly };
     bool stagingEligible(const Region& region, bool addressable) const;
     bool stagingWanted(const Region& region, bool addressable) const;
+    StagingWindow stagingWindow(const Region& region, bool addressable) const;
     bool adaptiveInPlace(const Region& region, bool use) const;
     bool overlayCandidate(const Region& inside, bool readOnly) const;
     void resolveOverlays();
@@ -716,6 +730,9 @@ private:
     void addAddressStoreSpans();
     bool joinPassShadows(Recorder& recorder, std::span<Region* const> copies);
     std::shared_ptr<Buffer> regionShadow(Region& region, bool addressable) const;
+    bool residentSnapshot(Region& region) const;
+    bool stageResident(Region& region, const HostImport* entry, bool addressable) const;
+    void unstageResident(Region& region) const;
     void takeHeapReferences();
     void recordHeapReferences();
     std::span<const std::byte> heapReference(std::uint64_t begin);
