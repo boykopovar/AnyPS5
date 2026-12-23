@@ -312,7 +312,7 @@ void CheckUserQueriesAndGroups(GuardedPage& guard) {
 
     Require(sceUserServiceGetUserColor(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "GetUserColor null");
     Require(sceUserServiceGetUserColor(USER_SERVICE_USER_ID_INVALID, &numOrColor) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "GetUserColor invalid user");
-    Require(RequireErrno(0x1502, [&] { return sceUserServiceGetUserColor(USER_SERVICE_INITIAL_USER_ID, guard.UnmappedPtr<int>()); }, "GetUserColor unmapped errno") == USER_SERVICE_ERROR_INVALID_ARGUMENT, "GetUserColor unmapped");
+    Require(Faults([&] { sceUserServiceGetUserColor(USER_SERVICE_INITIAL_USER_ID, guard.UnmappedPtr<int>()); }), "GetUserColor unmapped");
 
     Require(sceUserServiceGetForegroundUser(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "GetForegroundUser null");
     Require(RequireErrno(0x1503, [&] { return sceUserServiceGetForegroundUser(guard.UnmappedPtr<int>()); }, "GetForegroundUser unmapped errno") == USER_SERVICE_ERROR_INVALID_ARGUMENT, "GetForegroundUser unmapped");
@@ -321,7 +321,7 @@ void CheckUserQueriesAndGroups(GuardedPage& guard) {
 
     guard.SetFirstPageReadOnly(true);
     Require(sceUserServiceGetUserNumber(USER_SERVICE_INITIAL_USER_ID, guard.FirstPagePtr<std::int32_t>()) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "GetUserNumber ro");
-    Require(sceUserServiceGetUserColor(USER_SERVICE_INITIAL_USER_ID, guard.FirstPagePtr<int>()) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "GetUserColor ro");
+    Require(Faults([&] { sceUserServiceGetUserColor(USER_SERVICE_INITIAL_USER_ID, guard.FirstPagePtr<int>()); }), "GetUserColor ro");
     Require(sceUserServiceGetForegroundUser(guard.FirstPagePtr<int>()) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "GetForegroundUser ro");
     Require(sceUserServiceGetRegisteredUserIdList(guard.FirstPagePtr<UserServiceRegisteredUserIdList>()) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "GetRegisteredUserIdList ro");
     guard.SetFirstPageReadOnly(false);
