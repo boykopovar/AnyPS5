@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## change [Indices far past every vertex fetch]
+
+- [Indices far past every vertex fetch](../../../core/libs/prx/libSceAgcDriver/Graphics/src/Draw.cpp) (libSceAgcDriver) - when the highest index is 64Ki past the largest per-vertex record count, every index past that count moves to the zero record in a copy, so zero-padded copies are not sized to the original index (PPSA04159: 160 GiB). Vertex-index attributes read zero there (OOB_SELECT 0/1); other selects keep indices. All-base rule: a direct indexed draw whose base vertex puts every index at or past the largest count with all per-vertex attributes OOB_SELECT 0 moves all indices to the zero record and sets the vertex offset to it, also for restart-compacted and expanded quad-list/barycentric draws (not indexed restart), unless the index input is imported behind a pending GPU writer. Zero or above-INT32_MAX counts, indirect draws, live OOB_SELECT 1 fetches and other selects keep the old rule. Both rules change the shader-visible vertex index; no shader analysis proves it unobserved.

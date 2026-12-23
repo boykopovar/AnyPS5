@@ -454,7 +454,13 @@ inline std::optional<std::uint32_t> ZeroFetchVertex(std::span<const ShaderRecomp
 inline bool ZeroFetchAllZeroPadded(std::span<const ShaderRecompiler::VertexAttribute> attributes) {
     for (const auto& attribute : attributes) {
         if (NullVertexDescriptor(attribute) || attribute.fetchIndex != 0) continue;
-        if (VertexBufferOutOfBoundsSelect(attribute) != 0u) return false;
+        const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
+        const auto select = VertexBufferOutOfBoundsSelect(attribute);
+        if (stride == 0) {
+            if (select == 1u) return false;
+            continue;
+        }
+        if (select != 0u) return false;
     }
     return true;
 }
@@ -488,6 +494,11 @@ inline bool VertexFetchAliasesTarget(std::uint64_t address, std::uint64_t bytes,
     const auto begin = baseClamped ? address : address + firstByte;
     const auto end = address + (baseClamped ? validBytes : bytes);
     return end > targetAddress && targetAddress + targetBytes > begin;
+}
+
+inline bool IndexedVertexRangeFits(std::uint32_t lowest, std::uint32_t highest, std::uint32_t firstVertex) {
+    const auto offset = static_cast<std::int64_t>(static_cast<std::int32_t>(firstVertex));
+    return static_cast<std::int64_t>(lowest) + offset >= 0 && static_cast<std::int64_t>(highest) + offset <= static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max());
 }
 
 struct DrawIndexBounds {

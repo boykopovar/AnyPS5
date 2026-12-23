@@ -15130,6 +15130,10 @@ void validationTests() {
             auto zeroStrideLive = livePastRecords;
             zeroStrideLive.resource.fields[1] &= ~(0x3fffu << 16u);
             Require(!ZeroFetchAllZeroPadded(std::array{zeroPadded, zeroStrideLive}), "an OOB_SELECT 1 zero-stride attribute with records was taken as zero-padded");
+            auto zeroStrideSelect2 = zeroPadded;
+            zeroStrideSelect2.resource.fields[1] &= ~(0x3fffu << 16u);
+            zeroStrideSelect2.resource.fields[3] = (zeroStrideSelect2.resource.fields[3] & ~(3u << 28u)) | (2u << 28u);
+            Require(ZeroFetchAllZeroPadded(std::array{zeroPadded, zeroStrideSelect2}), "a zero-stride OOB_SELECT 2 attribute blocked the all-base clamp");
             using AgcDriver::Graphics::ZeroFetchBaseRecord;
             Require(ZeroFetchBaseRecord(9u, 0u, 10u) == 9u && ZeroFetchBaseRecord(9u, 3u, 6u) == 9u, "a base vertex past the zero record did not select the zero record");
             Require(!ZeroFetchBaseRecord(9u, 0u, 8u).has_value() && !ZeroFetchBaseRecord(9u, 3u, 5u).has_value() && !ZeroFetchBaseRecord(0u, 0u, 10u).has_value() && !ZeroFetchBaseRecord(9u, 0u, 0xffffffffu).has_value(), "a reachable index or no zero record was treated as past every record");
@@ -15147,6 +15151,10 @@ void validationTests() {
             Require(VertexFetchAliasesTarget(0x1000u, 0xa0u, 0x90u, 0x10u, false, true, 0x1090u, 0x10u), "a fetch reading its tail over a color target was accepted");
             Require(VertexFetchAliasesTarget(0x1000u, 0xa0u, 0x90u, 0x10u, true, true, 0x1000u, 0x10u), "zero-padded valid bytes over a color target were accepted");
             Require(!VertexFetchAliasesTarget(0x1000u, 0xa0u, 0x90u, 0x10u, true, false, 0x1000u, 0x10u), "a fetch without a color target aliased it");
+            using AgcDriver::Graphics::IndexedVertexRangeFits;
+            Require(IndexedVertexRangeFits(0u, 456u, 137585888u) && IndexedVertexRangeFits(100u, 0x80000000u, 0x7fffffffu), "a vertex range within 32 bits was refused");
+            Require(!IndexedVertexRangeFits(100u, 0x80000001u, 0x7fffffffu), "an expanded draw whose original vertex range overflowed was admitted for the all-base clamp");
+            Require(!IndexedVertexRangeFits(0u, 1u, 0xffffffffu), "a negative base vertex range was admitted");
             Require(!ZeroFetchClampFor(9u, 2u, 9u, 0u).has_value() && !ZeroFetchClampFor(std::nullopt, 0u, 0x30000u, 0u).has_value(), "a small index past the zero record or no zero record was clamped");
             Require(!ZeroFetchClampFor(0u, 0u, 200u, 0u).has_value() && !ZeroFetchClampFor(0x80000000u, 0x80000000u, 0x80000000u, 0u).has_value(), "a zero or unreachable zero record clamped every index");
             Require(!ZeroFetchClampFor(6776u, 0u, 456u, 137585888u, 0x10000u, false).has_value(), "an indirect draw whose base vertex puts every fetch past the zero record was clamped");
