@@ -32,6 +32,7 @@ public:
     void Invalidate();
     VkDeviceMemory Memory() const { return memory; }
     VkDeviceSize MemoryOffset() const { return offset; }
+    VkDeviceSize AllocationBytes() const { return allocationBytes; }
     std::uint32_t MemoryType() const { return memoryType; }
 
 private:

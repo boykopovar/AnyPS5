@@ -5717,7 +5717,7 @@ VkBuffer transferAlias(const Context& context, const Buffer& buffer, VkDeviceSiz
     if (context.Function<PFN_vkCreateBuffer>("vkCreateBuffer")(context.device, &info, nullptr, &alias) != VK_SUCCESS) return VK_NULL_HANDLE;
     VkMemoryRequirements requirements{};
     context.Function<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements")(context.device, alias, &requirements);
-    const bool fits = (requirements.memoryTypeBits & (1u << buffer.MemoryType())) != 0 && requirements.alignment != 0 && buffer.MemoryOffset() % requirements.alignment == 0;
+    const bool fits = (requirements.memoryTypeBits & (1u << buffer.MemoryType())) != 0 && requirements.alignment != 0 && buffer.MemoryOffset() % requirements.alignment == 0 && requirements.size <= buffer.AllocationBytes();
     if (!fits || context.Function<PFN_vkBindBufferMemory>("vkBindBufferMemory")(context.device, alias, buffer.Memory(), buffer.MemoryOffset()) != VK_SUCCESS) {
         context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, alias, nullptr);
         return VK_NULL_HANDLE;
