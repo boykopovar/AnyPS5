@@ -289,6 +289,20 @@ LibreSslX509Name* DuplicateName(const LibreSslX509Name* source) {
             return nullptr;
         }
     }
+    if (copy->modified != 0) {
+        if (!copy->bytes) {
+            const Buffer empty{};
+            copy->bytes = DuplicateBuffer(&empty);
+            if (!copy->bytes) {
+                X509_NAME_free_nid_no_patch(copy);
+                return nullptr;
+            }
+        }
+        if (!LibreSsl3ReencodeX509Name_nid_no_patch(copy)) {
+            X509_NAME_free_nid_no_patch(copy);
+            return nullptr;
+        }
+    }
     return copy;
     } catch (...) {
         X509_NAME_free_nid_no_patch(copy);
