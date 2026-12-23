@@ -117,6 +117,9 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
     static const std::size_t inFlight = VulkanDevice::FlipInFlight();
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     std::shared_ptr<VulkanDevice> presenting;
+    std::uint32_t traceWidth = 0;
+    std::uint32_t traceHeight = 0;
+    std::uint64_t traceSerial = 0;
     timing.Mark("validate");
     try {
         std::shared_lock use(deviceReplacement);
@@ -135,6 +138,7 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
             timing.Mark("gpu_mutex_wait");
             require(device != nullptr && device->Window() == window.context, "presentation window is not attached to the device");
             presenting = device;
+            presenting->TakePresentTrace(traceWidth, traceHeight, traceSerial);
             checkShaderHotReload();
             timing.Mark("device_setup");
             std::uint32_t drawableWidth = 0;
@@ -211,6 +215,9 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
         }
         gpuReady(context);
         timing.Mark("release_and_callback");
+        std::uint32_t traceWidth = 0;
+        std::uint32_t traceHeight = 0;
+        if (presenting->TakePresentTrace(traceWidth, traceHeight, traceSerial)) PerformanceTrace::Present(traceWidth, traceHeight, presenting.get(), traceSerial);
         TracyZone::MarkFrame();
         if (profile) reportPresents(waitedMs, inFlight);
         CheckFailure();

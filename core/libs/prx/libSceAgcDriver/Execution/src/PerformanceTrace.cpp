@@ -161,6 +161,7 @@ struct Session {
     Clock::time_point first{};
     std::uint64_t present = 0;
     std::uint64_t firstPresent = 0;
+    std::uint64_t openSerial = 0;
     double gpuBusyAtOpen = 0;
     std::optional<TraceClockSample> gpuClock;
     std::vector<Clock::time_point> presents;
@@ -472,7 +473,7 @@ Allocations PerformanceTrace::FlushInterval(Clock::time_point now, std::uint32_t
     return allocations;
 }
 
-void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const VulkanDevice* device) {
+void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const VulkanDevice* device, std::uint64_t queueSerial) {
     const auto now = Clock::now();
     BindThread("presenter");
     auto& state = session();
@@ -508,6 +509,7 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
         state.windowSubmitWaits = SubmitWaits();
         state.windowTransfers = TransferredBytes();
         state.firstPresent = present;
+        state.openSerial = Graphics::Recorder::Presents();
         state.gpuBusyAtOpen = VulkanDevice::PresentCounts().gpuBusyMs;
         TraceClockSample clock;
         if (device != nullptr && device->CalibrateClock(clock.gpuNs, clock.cpu)) state.gpuClock = clock;
@@ -519,7 +521,7 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
             gpuRanges.reserve(gpuCapacity);
         }
         state.presents.push_back(now);
-        state.presentMarks.push_back(Graphics::Recorder::PresentBatchMark());
+        state.presentMarks.push_back({queueSerial, Graphics::Recorder::PresentBatchMark().second});
         presentCount.fetch_add(1, std::memory_order_relaxed);
         buffering.store(true, std::memory_order_relaxed);
         recording.store(true, std::memory_order_relaxed);
@@ -533,7 +535,7 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
         return;
     }
     state.presents.push_back(now);
-    state.presentMarks.push_back(Graphics::Recorder::PresentBatchMark());
+    state.presentMarks.push_back({queueSerial, Graphics::Recorder::PresentBatchMark().second});
     presentCount.fetch_add(1, std::memory_order_relaxed);
     if (edge != TraceWindow::Edge::Close) return;
     state.windowOpen = false;
@@ -582,8 +584,9 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
     capture->summary = std::move(summary);
     capture->presents = state.presents;
     capture->firstBatches.assign(state.presentMarks.size(), 0);
-    for (std::size_t index = 0; index + 1 < state.presentMarks.size(); ++index) {
-        if (state.presentMarks[index + 1].first == state.presentMarks[index].first + 1) capture->firstBatches[index] = state.presentMarks[index + 1].second;
+    for (std::size_t index = 0; index < state.presentMarks.size(); ++index) {
+        const bool counted = state.presentMarks[index].first != 0 && (index == 0 ? state.presentMarks[index].first == state.openSerial : state.presentMarks[index].first == state.presentMarks[index - 1].first + 1);
+        if (counted) capture->firstBatches[index] = state.presentMarks[index].second;
     }
     capture->process = process;
     capture->presenter = presenter;
