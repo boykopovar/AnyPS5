@@ -48,6 +48,34 @@ constexpr std::uint32_t Type3(std::uint32_t opcode, std::uint32_t bodyWords) {
     return 0xc0000000u | ((bodyWords - 1u) << 16u) | (opcode << 8u);
 }
 
+template<typename TWrite>
+void CheckLongMarker(TWrite write, std::uint32_t kind, std::size_t colorBytes, const std::string& exportName) {
+    struct Case {
+        std::size_t payload;
+        std::uint32_t size;
+        std::uint32_t header;
+    };
+    const Case cases[] = {{32752, 16382, 0xfffc1000u}, {32756, 16385, 0xffff1000u}};
+    for (const auto& [payload, size, header] : cases) {
+        const std::string text(payload - colorBytes, 'x');
+        std::vector<std::uint32_t> words(size + 1, 0xdeadbeefu);
+        const auto what = " long " + exportName + " marker of size " + std::to_string(size);
+        Require(write(words.data(), size, text.c_str()) == 0, "a" + what + " was refused");
+        Require(words[0] == header, "a" + what + " has the wrong header");
+        Require(words[1] == kind, "a" + what + " has the wrong kind");
+        Require(words[size - 1] == 0, "a" + what + " did not write its whole buffer");
+        Require(words[size] == 0xdeadbeefu, "a" + what + " wrote past its buffer");
+        Require(std::memcmp(&words[2], text.c_str(), text.size() + 1) == 0, "a" + what + " has the wrong text");
+        Require(GnmDriver::PacketAt(std::span<const std::uint32_t>(words.data(), size), 0, "long marker").size() == size, "a" + what + " is not walked as one packet");
+    }
+    const std::string text(32760 - colorBytes, 'x');
+    std::vector<std::uint32_t> words(16387, 0xdeadbeefu);
+    const auto unchanged = words;
+    const auto refused = ExpectFailure([&] { write(words.data(), 16386, text.c_str()); });
+    Require(refused.find(exportName) != std::string::npos, "the long " + exportName + " refusal did not name the export: " + refused);
+    Require(words == unchanged, "the refused long " + exportName + " marker wrote its buffer");
+}
+
 void TestPackets() {
     using GnmDriver::MergeEngines;
     using GnmDriver::PacketAt;
@@ -63,6 +91,14 @@ void TestPackets() {
     Require(ExpectFailure([&] { MergeEngines(truncated, {}); }).find("truncated") != std::string::npos, "a truncated type-3 packet did not throw");
     const std::vector<std::uint32_t> rewind{Type3(OpNop, 1), 0u, Type3(OpRewind, 1), 0u, Type3(OpNop, 1), 0u};
     Require(ExpectFailure([&] { MergeEngines(rewind, {}); }).find("a REWIND packet in a submitted draw command buffer") != std::string::npos, "a REWIND packet in a submitted draw command buffer did not throw");
+    const auto push = [](std::uint32_t* cmd, std::uint32_t size, const char* marker) { return sceGnmInsertPushMarker(cmd, size, marker); };
+    const auto set = [](std::uint32_t* cmd, std::uint32_t size, const char* marker) { return sceGnmInsertSetMarker(cmd, size, marker); };
+    const auto pushColor = [](std::uint32_t* cmd, std::uint32_t size, const char* marker) { return sceGnmInsertPushColorMarker(cmd, size, marker, 0x11223344u); };
+    const auto setColor = [](std::uint32_t* cmd, std::uint32_t size, const char* marker) { return sceGnmInsertSetColorMarker(cmd, size, marker, 0x11223344u); };
+    CheckLongMarker(push, 0x68750001u, 0, "sceGnmInsertPushMarker");
+    CheckLongMarker(set, 0x68750003u, 0, "sceGnmInsertSetMarker");
+    CheckLongMarker(pushColor, 0x6875000eu, sizeof(std::uint32_t), "sceGnmInsertPushColorMarker");
+    CheckLongMarker(setColor, 0x6875000fu, sizeof(std::uint32_t), "sceGnmInsertSetColorMarker");
 }
 
 template <typename TFunction>
