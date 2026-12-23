@@ -99,11 +99,42 @@ int RunForeignShutdownRegression() {
     return failed ? 1 : 0;
 }
 
+int lateShutdownPort = 0;
+
+void RequireOutputCancelled() {
+    bool shutdownThrown = false;
+    try {
+        sceAudioOutOutput(lateShutdownPort, nullptr);
+    } catch (const ProcessShutdown&) {
+        shutdownThrown = true;
+    } catch (const std::runtime_error& error) {
+        std::fprintf(stderr, "unexpected exception: %s\n", error.what());
+    }
+    Require(shutdownThrown, "audio output throws ProcessShutdown during shutdown");
+    Require(AudioOutCall::ActiveCount() == 0, "cancelled audio output leaked active count");
+    Require(AudioOutCall::ThreadDepth() == 0, "cancelled audio output leaked thread depth");
+}
+
+int RunLateShutdownRegression() {
+    lateShutdownPort = sceAudioOutExOpen(SYSTEM_USER, 0);
+    Require(lateShutdownPort > 0, "opens a port before the first output");
+    if (failed) return 1;
+
+    LibcRegisterShutdown_nid_postfix(RequireOutputCancelled);
+    LibcRunShutdown_nid_postfix();
+    RequireOutputCancelled();
+    Require(sceAudioOutExClose(lateShutdownPort) == 0, "closes the unused port");
+    return failed ? 1 : 0;
+}
+
 }
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--foreign-shutdown") == 0) {
         return RunForeignShutdownRegression();
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--late-shutdown") == 0) {
+        return RunLateShutdownRegression();
     }
     Require(sceAudioOutExOpen(SYSTEM_USER, 5) == ERROR_EX_INVALID_MODE, "mode 5 (Linear PCM) is refused");
     Require(sceAudioOutExOpen(SYSTEM_USER, 7) == ERROR_EX_INVALID_MODE, "mode 7 is outside mask 0x61F");

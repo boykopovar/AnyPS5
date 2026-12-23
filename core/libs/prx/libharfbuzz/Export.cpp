@@ -126,8 +126,15 @@ hb_face_t* APS5_VABI hb_ft_face_create_cached_nid_postfix(FreeType::GuestFaceRec
 
 std::uint32_t APS5_VABI hb_icu_script_to_script_nid_postfix(std::int32_t scriptCode) {
     if (scriptCode < 0 || static_cast<std::size_t>(scriptCode) >= HarfBuzz::IcuScriptNames.size()) return HB_SCRIPT_INVALID;
-    const auto name = HarfBuzz::IcuScriptNames[static_cast<std::size_t>(scriptCode)];
-    return hb_script_from_string(name.data(), static_cast<int>(name.size()));
+    static const std::array<std::uint32_t, HarfBuzz::IcuScriptNames.size()> table = [] {
+        std::array<std::uint32_t, HarfBuzz::IcuScriptNames.size()> values{};
+        for (std::size_t i = 0; i < HarfBuzz::IcuScriptNames.size(); ++i) {
+            const auto name = HarfBuzz::IcuScriptNames[i];
+            values[i] = hb_script_from_string(name.data(), static_cast<int>(name.size()));
+        }
+        return values;
+    }();
+    return table[static_cast<std::size_t>(scriptCode)];
 }
 
 std::uint32_t APS5_VABI hb_ot_tag_to_script_nid_postfix(std::uint32_t tag) {

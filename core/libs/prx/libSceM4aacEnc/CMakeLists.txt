@@ -12,4 +12,13 @@ if(BUILD_TESTING)
         set_tests_properties(guest_m4aac_enc PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceM4aacEnc>")
     endif()
+    add_test_executable(guest_m4aac_enc_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestM4aacEncBounds.cpp)
+    target_include_directories(guest_m4aac_enc_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_m4aac_enc_bounds_tests PRIVATE libSceM4aacEnc libc)
+    configure_windows_unwind(guest_m4aac_enc_bounds_tests)
+    add_test(NAME guest_m4aac_enc_bounds COMMAND guest_m4aac_enc_bounds_tests)
+    if(WIN32)
+        set_tests_properties(guest_m4aac_enc_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceM4aacEnc>")
+    endif()
 endif()

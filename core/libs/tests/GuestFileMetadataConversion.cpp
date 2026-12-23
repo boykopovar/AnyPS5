@@ -79,9 +79,15 @@ bool CheckMetadata(const char* api, std::int64_t result, const FileStat& actual,
     }
     bool matches = CheckValue(api, "st_size", actual.st_size, FixtureSize);
     matches &= CheckValue(api, "st_mode type", actual.st_mode & 0170000, 0100000);
+#ifdef __APPLE__
+    matches &= CheckTime(api, "st_atim", actual.st_atim, expected.st_atimespec);
+    matches &= CheckTime(api, "st_mtim", actual.st_mtim, expected.st_mtimespec);
+    matches &= CheckTime(api, "st_ctim", actual.st_ctim, expected.st_ctimespec);
+#else
     matches &= CheckTime(api, "st_atim", actual.st_atim, expected.st_atim);
     matches &= CheckTime(api, "st_mtim", actual.st_mtim, expected.st_mtim);
     matches &= CheckTime(api, "st_ctim", actual.st_ctim, expected.st_ctim);
+#endif
     return matches;
 }
 
@@ -99,8 +105,13 @@ void CheckFileMetadataConversion() {
     Require(::fstat(fixture.nativeFd, &before) == 0, "native initial fstat failed");
     bool validFixture = CheckValue("native fixture", "st_size", before.st_size, FixtureSize);
     validFixture &= CheckValue("native fixture", "st_mode type", before.st_mode & S_IFMT, S_IFREG);
+#ifdef __APPLE__
+    validFixture &= CheckTime("native fixture", "st_atim", before.st_atimespec, FixtureTimes[0]);
+    validFixture &= CheckTime("native fixture", "st_mtim", before.st_mtimespec, FixtureTimes[1]);
+#else
     validFixture &= CheckTime("native fixture", "st_atim", before.st_atim, FixtureTimes[0]);
     validFixture &= CheckTime("native fixture", "st_mtim", before.st_mtim, FixtureTimes[1]);
+#endif
     Require(validFixture, "native filesystem does not retain the exact fixture metadata");
 
     FileStat byPath{}, byKernelPath{}, byFd{}, byAlias{}, byKernelFd{};
@@ -114,9 +125,15 @@ void CheckFileMetadataConversion() {
     Require(::fstat(fixture.nativeFd, &after) == 0, "native final fstat failed");
     matches &= CheckValue("native stability", "st_size", after.st_size, before.st_size);
     matches &= CheckValue("native stability", "st_mode type", after.st_mode & S_IFMT, before.st_mode & S_IFMT);
+#ifdef __APPLE__
+    matches &= CheckTime("native stability", "st_atim", after.st_atimespec, before.st_atimespec);
+    matches &= CheckTime("native stability", "st_mtim", after.st_mtimespec, before.st_mtimespec);
+    matches &= CheckTime("native stability", "st_ctim", after.st_ctimespec, before.st_ctimespec);
+#else
     matches &= CheckTime("native stability", "st_atim", after.st_atim, before.st_atim);
     matches &= CheckTime("native stability", "st_mtim", after.st_mtim, before.st_mtim);
     matches &= CheckTime("native stability", "st_ctim", after.st_ctim, before.st_ctim);
+#endif
     Require(matches, "guest metadata conversion or native stability check failed");
     Require(fixture.Cleanup(), "fixture cleanup failed");
 }
