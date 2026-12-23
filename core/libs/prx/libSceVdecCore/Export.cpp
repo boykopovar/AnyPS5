@@ -280,7 +280,10 @@ AVFrame* ConvertNv12(Decoder& decoder, const AVFrame& frame) {
         av_frame_free(&converted);
         throw std::runtime_error("VdecCore: cannot allocate an NV12 frame");
     }
-    const auto samples = frame.format == AV_PIX_FMT_YUVJ420P ? AV_PIX_FMT_YUV420P : static_cast<AVPixelFormat>(frame.format);
+    auto samples = static_cast<AVPixelFormat>(frame.format);
+    if (samples == AV_PIX_FMT_YUVJ420P) samples = AV_PIX_FMT_YUV420P;
+    else if (samples == AV_PIX_FMT_YUVJ422P) samples = AV_PIX_FMT_YUV422P;
+    else if (samples == AV_PIX_FMT_YUVJ444P) samples = AV_PIX_FMT_YUV444P;
     decoder.scaler = sws_getCachedContext(decoder.scaler, frame.width, frame.height, samples, frame.width, frame.height, AV_PIX_FMT_NV12, SWS_BILINEAR, nullptr, nullptr, nullptr);
     if (decoder.scaler == nullptr || sws_scale(decoder.scaler, frame.data, frame.linesize, 0, frame.height, converted->data, converted->linesize) != frame.height) {
         av_frame_free(&converted);
