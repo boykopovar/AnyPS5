@@ -94,6 +94,7 @@ struct alignas(256) Program {
 };
 
 std::array<Program, Programs> Code{};
+bool Int64Atomics = true;
 
 std::string Hex64(std::uint64_t value) {
     return Hex(static_cast<std::uint32_t>(value >> 32u)) + "'" + Hex(static_cast<std::uint32_t>(value));
@@ -112,6 +113,7 @@ std::span<const std::uint32_t> BuildCode(bool descriptor, std::uint32_t program)
     const std::uint32_t storeBase = descriptor ? BufferStoreBase : AddressStoreBase;
     const std::uint32_t firstOperation = std::min(program * OperationsPerProgram, Operations);
     for (std::uint32_t op = firstOperation; op < std::min(firstOperation + OperationsPerProgram, Operations); ++op) {
+        if (op % 2u != 0u && !Int64Atomics) continue;
         const std::uint32_t opcode = atomicBase + op / 2u + (op % 2u) * EncodingX2;
         smem(BufferLoadDwordx4, 16u, 4u, op * 16u);
         smem(BufferLoadDwordx4, 20u, 4u, op * 16u);
@@ -212,6 +214,7 @@ void Run(AgcDriver::VulkanDevice& device, std::uint8_t* target, bool descriptor,
 void Check(const std::uint8_t* target, const std::string& form, const Operands& operands) {
     for (std::uint32_t op = 0; op < Operations; ++op) {
         const bool wide = op % 2u != 0u;
+        if (wide && !Int64Atomics) continue;
         const std::uint32_t operation = op / 2u;
         const std::string name = form + "atomic_" + Names[operation] + (wide ? "_x2" : "") + " of " + Hex64(operands.memory) + " with " + Hex64(operands.data);
         const std::uint64_t before = Truncate(operands.memory, wide);
@@ -246,6 +249,7 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        Int64Atomics = TargetHasCapability(device->Target(), spv::CapabilityInt64Atomics);
         GuestBlock guest;
         for (const auto& operands : Cases) {
             Run(*device, guest.Data(), true, operands);
@@ -253,6 +257,7 @@ int main() {
             Run(*device, guest.Data(), false, operands);
             Check(guest.Data(), "s_", operands);
         }
+        if (!Int64Atomics) std::puts("skipped the _x2 atomics, the device has no shaderBufferInt64Atomics");
         std::puts("scalar memory form tests passed");
         return 0;
     } catch (const std::exception& error) {

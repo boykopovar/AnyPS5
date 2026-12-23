@@ -96,7 +96,7 @@ constexpr std::array<Instruction, 4> DescriptorFromMemory{{
     Pair(ReadFirstLane(2u, 4u), ReadFirstLane(3u, 5u)),
 }};
 
-constexpr std::array<Instruction, 35> Body{{
+constexpr std::array<Instruction, 35> Int64Body{{
     Move(8u, 0x11111111u), Move(9u, 5u), Move(10u, NewValue), Move(11u, Initial(0x70u)), Move(12u, 0x12121212u), Move(13u, 0x13131313u),
     Move(16u, 0x16161616u), Move(17u, 0x17171717u), Move(18u, 0x18181818u), Move(19u, 0x19191919u), Move(20u, 0x30u), Move(22u, 7u), Move(23u, 0u),
     Scalar(StoreDword, 8u, 0x04u),
@@ -123,13 +123,25 @@ constexpr std::array<Instruction, 35> Body{{
     Pair(0xbf800000u),
 }};
 
-alignas(256) constexpr auto DirectCode = Body;
-alignas(256) constexpr auto LoadedDescriptorCode = [] {
-    std::array<Instruction, DescriptorFromMemory.size() + Body.size()> code{};
-    std::copy(DescriptorFromMemory.begin(), DescriptorFromMemory.end(), code.begin());
-    std::copy(Body.begin(), Body.end(), code.begin() + DescriptorFromMemory.size());
-    return code;
+constexpr auto Body32 = [] {
+    auto body = Int64Body;
+    for (auto& instruction : body) {
+        if (((instruction[0] >> 18u) & 0xffu) == AtomicAddX2 && (instruction[0] >> 26u) == 0x3du) instruction = Pair(0xbf800000u);
+    }
+    return body;
 }();
+
+constexpr auto WithLoadedDescriptor(const std::array<Instruction, Int64Body.size()>& body) {
+    std::array<Instruction, DescriptorFromMemory.size() + Int64Body.size()> code{};
+    std::copy(DescriptorFromMemory.begin(), DescriptorFromMemory.end(), code.begin());
+    std::copy(body.begin(), body.end(), code.begin() + DescriptorFromMemory.size());
+    return code;
+}
+
+alignas(256) constexpr auto DirectCode = Int64Body;
+alignas(256) constexpr auto LoadedDescriptorCode = WithLoadedDescriptor(Int64Body);
+alignas(256) constexpr auto DirectCode32 = Body32;
+alignas(256) constexpr auto LoadedDescriptorCode32 = WithLoadedDescriptor(Body32);
 
 struct Layout {
     const char* name;
@@ -172,7 +184,7 @@ void Run(AgcDriver::VulkanDevice& device, std::span<std::uint32_t, DataWords> da
     device.WaitIdle();
 }
 
-std::array<std::uint32_t, DataWords> ExpectedData() {
+std::array<std::uint32_t, DataWords> ExpectedData(bool int64) {
     std::array<std::uint32_t, DataWords> expected{};
     for (std::uint32_t word = 0; word < DataWords; ++word) expected[word] = Initial(word * 4u);
     for (const std::uint32_t offset : {0x04u, 0x20u, 0x34u}) expected[offset / 4u] = 0x11111111u;
@@ -182,19 +194,20 @@ std::array<std::uint32_t, DataWords> ExpectedData() {
     std::copy(wide.begin(), wide.end(), expected.begin() + 0x50u / 4u);
     std::copy(wide.begin(), wide.begin() + 2, expected.begin() + BufferBytes / 4u - 2u);
     expected[0x44u / 4u] += 5u;
-    expected[0x68u / 4u] += 7u;
+    if (int64) expected[0x68u / 4u] += 7u;
     expected[0x70u / 4u] = NewValue;
     return expected;
 }
 
-void Check(std::span<const std::uint32_t, DataWords> data, const std::string& pass) {
-    const auto expected = ExpectedData();
+void Check(std::span<const std::uint32_t, DataWords> data, const std::string& pass, bool int64) {
+    const auto expected = ExpectedData(int64);
     for (std::uint32_t word = 0; word < DataWords; ++word) {
         Require(data[word] == expected[word], pass + ": byte " + Hex(word * 4u) + " is " + Hex(data[word]) + ", expected " + Hex(expected[word]));
     }
     constexpr std::array<const char*, Results> names{"s_buffer_atomic_add", "s_buffer_atomic_cmpswap", "s_buffer_atomic_add_x2 low", "s_buffer_atomic_add_x2 high", "s_buffer_load_dword"};
     constexpr std::array<std::uint32_t, Results> offsets{0x44u, 0x70u, 0x68u, 0x6cu, 0x60u};
     for (std::uint32_t index = 0; index < Results; ++index) {
+        if (!int64 && (index == 2u || index == 3u)) continue;
         Require(Output[index] == Initial(offsets[index]), pass + ": " + names[index] + " returned " + Hex(Output[index]) + ", expected " + Hex(Initial(offsets[index])));
     }
 }
@@ -205,13 +218,17 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        const bool int64 = TargetHasCapability(device->Target(), spv::CapabilityInt64Atomics);
+        const std::span<const Instruction> direct = int64 ? std::span<const Instruction>(DirectCode) : std::span<const Instruction>(DirectCode32);
+        const std::span<const Instruction> loaded = int64 ? std::span<const Instruction>(LoadedDescriptorCode) : std::span<const Instruction>(LoadedDescriptorCode32);
         GuestBlock guest;
         for (const auto& layout : Layouts) {
-            Run(*device, guest.Words(), DirectCode, layout);
-            Check(guest.Words(), std::string("scalar buffer writes, ") + layout.name);
-            Run(*device, guest.Words(), LoadedDescriptorCode, layout);
-            Check(guest.Words(), std::string("scalar buffer writes through a loaded V#, ") + layout.name);
+            Run(*device, guest.Words(), direct, layout);
+            Check(guest.Words(), std::string("scalar buffer writes, ") + layout.name, int64);
+            Run(*device, guest.Words(), loaded, layout);
+            Check(guest.Words(), std::string("scalar buffer writes through a loaded V#, ") + layout.name, int64);
         }
+        if (!int64) std::puts("skipped s_buffer_atomic_add_x2, the device has no shaderBufferInt64Atomics");
         std::puts("scalar buffer write tests passed");
         return 0;
     } catch (const std::exception& error) {
