@@ -4,6 +4,7 @@
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "prx/libSceFont/libSceFont.hpp"
 #include "prx/libSceFontGs/libSceFontGs.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -892,23 +893,24 @@ void WriteParamSfo(const std::filesystem::path& directory, std::uint32_t attribu
     Require(static_cast<bool>(file));
 }
 
-int RunSelf(const char* program, const char* mode, const std::filesystem::path& directory) {
-    const std::string arguments = "\"" + std::string(program) + "\" " + mode + " \"" + directory.string() + "\"";
+int RunSelf(const std::filesystem::path& program, const char* mode, const std::filesystem::path& directory) {
 #ifdef _WIN32
-    return std::system(("\"" + arguments + "\"").c_str());
+    const std::wstring arguments = L"\"" + program.native() + L"\" " + std::filesystem::path(mode).native() + L" \"" + directory.native() + L"\"";
+    return _wsystem((L"\"" + arguments + L"\"").c_str());
 #else
-    return std::system(arguments.c_str());
+    return std::system(("\"" + program.string() + "\" " + mode + " \"" + directory.string() + "\"").c_str());
 #endif
 }
 
 std::filesystem::path TestRoot(const char* name) {
-    const auto root = std::filesystem::temp_directory_path() / (name + std::to_string(getpid_nid_postfix()));
+    auto root = std::filesystem::temp_directory_path() / (name + std::to_string(getpid_nid_postfix()));
+    root += u8"_\u00e9\u6e2c";
     std::filesystem::remove_all(root);
     std::filesystem::create_directories(root);
     return root;
 }
 
-void GnmSurfaceModes(const char* program, const std::string& suffix) {
+void GnmSurfaceModes(const std::filesystem::path& program, const std::string& suffix) {
     const auto root = TestRoot("guest_font_gs_gnm_");
     WriteParamSfo(root / "base", 0);
     WriteParamSfo(root / "neo", 0x00800000);
@@ -918,7 +920,7 @@ void GnmSurfaceModes(const char* program, const std::string& suffix) {
     Require(base == 0 && neo == 0);
 }
 
-std::filesystem::path ModuleDirectory(const char* program) {
+std::filesystem::path ModuleDirectory(const std::filesystem::path& program) {
 #ifdef _WIN32
     const wchar_t* configured = _wgetenv(L"ANYPS5_SYSTEM_MODULES");
 #else
@@ -984,7 +986,7 @@ int GnmModuleError(const std::string& mode) {
     return 1;
 }
 
-void GnmModuleErrors(const char* program) {
+void GnmModuleErrors(const std::filesystem::path& program) {
     const auto root = TestRoot("guest_font_gs_gnm_module_");
     const std::vector<std::uint8_t> self = {0x4f, 0x15, 0x3d, 0x1d, 0, 0, 0, 0};
     const std::vector<std::uint8_t> text = {'n', 'o', 't', ' ', 'a', 'n', ' ', 'E', 'L', 'F'};
@@ -1015,14 +1017,14 @@ int main(int argc, char** argv) {
     if (argc == 3) {
         const std::string mode = argv[1];
         const bool neo = mode.starts_with("--surface-neo");
-        std::filesystem::current_path(argv[2]);
+        std::filesystem::current_path(ArgumentPath(argv, 2));
         GnmSurfaceInitCases(neo);
         if (mode.ends_with("-service")) GnmServiceCreate(neo);
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--module") {
-        if (!std::filesystem::is_regular_file(ModuleDirectory(argv[0]) / "libSceFontGs.sprx")) return 77;
-        GnmSurfaceModes(argv[0], "-service");
+        if (!std::filesystem::is_regular_file(ModuleDirectory(ArgumentPath(argv, 0)) / "libSceFontGs.sprx")) return 77;
+        GnmSurfaceModes(ArgumentPath(argv, 0), "-service");
         return 0;
     }
     ReportError();
@@ -1033,8 +1035,8 @@ int main(int argc, char** argv) {
     GnmDrawStateCases();
     GnmSurfaceValidation();
     GnmStructureTextureCases();
-    GnmSurfaceModes(argv[0], "");
+    GnmSurfaceModes(ArgumentPath(argv, 0), "");
     GnmService();
-    GnmModuleErrors(argv[0]);
+    GnmModuleErrors(ArgumentPath(argv, 0));
     sceFontSetGraphicsErrorCallback(nullptr);
 }

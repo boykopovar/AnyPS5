@@ -1,6 +1,7 @@
 #pragma once
 
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestDirectory.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
@@ -56,13 +57,15 @@ inline int StatType(const char* path, int* perms, int* error) {
     int type;
     if (stat_nid_postfix(path, &status) == 0) {
         GuestErrno() = 0;
-        if (perms) *perms = status.st_mode & PermissionBits;
+        const int permissions = status.st_mode & PermissionBits;
+        if (perms) GuestCopyOut_nid_no_patch(perms, &permissions, sizeof(permissions));
         type = TypeOfMode(status.st_mode);
     } else {
         const int code = GuestErrno();
         type = code == NoSuchFile || code == NotDirectory || code == Invalid || code == NameTooLong ? TypeNotFound : TypeNone;
     }
-    if (error) *error = GuestErrno();
+    const int failure = GuestErrno();
+    if (error) GuestCopyOut_nid_no_patch(error, &failure, sizeof(failure));
     return type;
 }
 
@@ -82,20 +85,22 @@ inline bool IsDotEntry(const char* name) {
 inline bool CurrentGet(char* target) {
     char current[CurrentCapacity];
     const bool found = getcwd_nid_postfix(current, sizeof(current)) != nullptr;
-    if (found) CopyName(target, current);
-    else target[0] = '\0';
-    return found;
+    const char* result = found ? current : "";
+    const bool written = GuestCopyOut_nid_no_patch(target, result, std::strlen(result) + 1);
+    return found && written;
 }
 
-inline char* ReadDir(char* target, void* handle, int* type) {
+inline char* ReadDir(char* target, void* handle, int* type, int* error = nullptr) {
     *type = TypeUnknown;
     GuestDirectoryEntry entry{};
     GuestDirectoryEntry* result = nullptr;
-    while (readdir_r_nid_postfix(handle, &entry, &result) == 0 && result) {
+    int status;
+    while ((status = readdir_r_nid_postfix(handle, &entry, &result)) == 0 && result) {
         if (IsDotEntry(entry.name)) continue;
         CopyName(target, entry.name);
         return target;
     }
+    if (error) *error = status;
     target[0] = '\0';
     return target;
 }
@@ -108,7 +113,7 @@ inline void* OpenDir(char* target, const char* path, int* error, int* type) {
         return nullptr;
     }
     *error = 0;
-    ReadDir(target, handle, type);
+    ReadDir(target, handle, type, error);
     if (target[0] != '\0') return handle;
     closedir_nid_postfix(handle);
     return nullptr;

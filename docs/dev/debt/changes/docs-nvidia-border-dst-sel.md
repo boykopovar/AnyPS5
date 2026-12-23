@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Opaque black borders under a T# DST_SEL that moves alpha](../../../core/libs/prx/libSceAgcDriver/Graphics/src/Sampler.cpp) (libSceAgcDriver) - RDNA2 (gfx1036, [hardware oracle](../HW_ORACLE.md)) swizzles an opaque black border by the T# DST_SEL like a texel on 25 formats: 8_8_8_8, 16_16_16_16 (no SNORM), 32_32_32_32, 1_5_5_5, 4_4_4_4, 2_10_10_10 UNORM/UINT: (0,0,0,1) (identity/Y,X,Z,W), (1,0,0,0) (W,Z,Y,X); 5_6_5, 4_4, 11_11_10/10_11_11 (no SNORM): 0. Without `borderColorSwizzleFromImage` (NVIDIA) an S# takes one view's border map, so a moving DST_SEL keeps the host's border when the S# samples another swizzle or sRGB, a 5_6_5, 1_5_5_5 or 4_4_4_4 host channel order changes it, or VK_EXT_border_color_swizzle is missing; a disagreeing image-table texture gets its S#'s border. Border-keeping DST_SELs stay unswizzled; NVIDIA (RTX 5080, 610.74) returns them like RDNA2. With `borderColorSwizzleFromImage` those orders swizzle it too: a 1_5_5_5 texture with X,Y,Z,W returns (1, 0, 0, 0).

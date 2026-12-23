@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 
 namespace {
 
@@ -33,6 +34,16 @@ void Require(bool value, const char* name, const char* what) {
     if (value) return;
     std::fprintf(stderr, "%s: %s\n", name, what);
     ++failures;
+}
+
+template <typename TCall>
+bool Throws(TCall&& call) {
+    try {
+        call();
+    } catch (const std::exception&) {
+        return true;
+    }
+    return false;
 }
 
 SignalingNpId MakeNpId(const char* handle) {
@@ -79,9 +90,20 @@ int main() {
             "sceNpSignalingGetLocalNetInfo", "output was modified before initialization");
     Require(sceNpSignalingTerminate() == NotInitialized, "sceNpSignalingTerminate", "terminating before initialization did not return NOT_INITIALIZED");
     NpSignalingAccountPlatformPair account{0x1234, 1, 0};
+    std::uint32_t connectionStatus = 0xA5A5A5A5u;
+    std::uint32_t peerAddr = 0xA5A5A5A5u;
+    std::uint16_t peerPort = 0xA5A5;
+    std::uint32_t peerReqId = 0;
+    NpSignalingConnectionStatistics statistics{};
+    Require(sceNpSignalingGetConnectionStatus(1, 1, nullptr, nullptr, nullptr) == NotInitialized, "sceNpSignalingGetConnectionStatus", "a call before initialization did not return NOT_INITIALIZED first");
+    Require(sceNpSignalingGetConnectionStatus(1, 1, &connectionStatus, &peerAddr, &peerPort) == NotInitialized && connectionStatus == 0xA5A5A5A5u, "sceNpSignalingGetConnectionStatus", "a call before initialization did not return NOT_INITIALIZED or wrote the status");
+    Require(sceNpSignalingGetConnectionStatistics(nullptr) == NotInitialized, "sceNpSignalingGetConnectionStatistics", "a call before initialization did not return NOT_INITIALIZED first");
+    Require(sceNpSignalingGetConnectionStatistics(&statistics) == NotInitialized, "sceNpSignalingGetConnectionStatistics", "a call before initialization did not return NOT_INITIALIZED");
+    Require(sceNpSignalingGetConnectionFromPeerAddressA(1, nullptr, nullptr) == NotInitialized, "sceNpSignalingGetConnectionFromPeerAddressA", "a call before initialization did not return NOT_INITIALIZED first");
+    Require(sceNpSignalingGetPeerNetInfoA(1, nullptr, nullptr) == NotInitialized, "sceNpSignalingGetPeerNetInfoA", "a call before initialization did not return NOT_INITIALIZED first");
     NpSignalingNetInfo netInfo{};
     netInfo.size = sizeof(netInfo);
-    NpSignalingMemoryInfo memoryInfo{0x1234, 0x5678, 0x9ABC};
+    NpSignalingMemoryInfo memoryInfo{0x9ABC, 0x1234, 0x5678};
     int option = -7;
     Require(sceNpSignalingCreateContextA(-1, nullptr, nullptr, nullptr) == NotInitialized, "sceNpSignalingCreateContextA", "a call before initialization did not return NOT_INITIALIZED first");
     Require(sceNpSignalingActivateConnectionA(1, nullptr, nullptr) == NotInitialized, "sceNpSignalingActivateConnectionA", "a call before initialization did not return NOT_INITIALIZED first");
@@ -92,12 +114,13 @@ int main() {
     Require(sceNpSignalingCancelPeerNetInfo(1, 1) == NotInitialized, "sceNpSignalingCancelPeerNetInfo", "a call before initialization did not return NOT_INITIALIZED");
     Require(sceNpSignalingGetPeerNetInfoResult(1, 1, nullptr) == NotInitialized, "sceNpSignalingGetPeerNetInfoResult", "a call before initialization did not return NOT_INITIALIZED first");
     Require(sceNpSignalingGetMemoryInfo(nullptr) == NotInitialized, "sceNpSignalingGetMemoryInfo", "initialization was not checked before the output");
-    Require(sceNpSignalingGetMemoryInfo(&memoryInfo) == NotInitialized && memoryInfo.currentInUse == 0x1234 && memoryInfo.peakInUse == 0x5678 && memoryInfo.maxSystemSize == 0x9ABC, "sceNpSignalingGetMemoryInfo", "a call before initialization did not return NOT_INITIALIZED");
+    Require(sceNpSignalingGetMemoryInfo(&memoryInfo) == NotInitialized && memoryInfo.maxSystemSize == 0x9ABC && memoryInfo.currentInUse == 0x1234 && memoryInfo.peakInUse == 0x5678, "sceNpSignalingGetMemoryInfo", "a call before initialization did not return NOT_INITIALIZED");
     std::uint32_t reqId = 0;
     Require(sceNpSignalingGetPeerNetInfo(1, nullptr, &reqId) == NotInitialized, "sceNpSignalingGetPeerNetInfo", "a call before initialization did not return NOT_INITIALIZED");
 
     Require(sceNpSignalingInitialize(0, 0, 0, 0) == 0, "sceNpSignalingInitialize", "initialization failed");
     Require(sceNpSignalingInitialize(0, 0, 0, 0) == AlreadyInitialized, "sceNpSignalingInitialize", "a second initialization did not return ALREADY_INITIALIZED");
+    Require(sceNpSignalingGetMemoryInfo(&memoryInfo) == 0 && memoryInfo.maxSystemSize == 0x20000 && memoryInfo.currentInUse == 0 && memoryInfo.peakInUse == 0, "sceNpSignalingGetMemoryInfo", "a fresh initialization did not report the default heap size and an empty use");
 
     Require(sceNpSignalingCreateContext(nullptr, nullptr, nullptr, &context) == InvalidArgument, "sceNpSignalingCreateContext", "a null SignalingNpId was taken");
     Require(sceNpSignalingCreateContext(&owner, nullptr, nullptr, nullptr) == InvalidArgument, "sceNpSignalingCreateContext", "a null output was taken");
@@ -116,6 +139,19 @@ int main() {
     Require(errno == 71 && context == -7, "sceNpSignalingCreateContext", "errno was modified by a refused call with an unwritable output");
 
     Require(sceNpSignalingCreateContext(&owner, nullptr, nullptr, &context) == 0 && context == 1, "sceNpSignalingCreateContext", "the first context is not id 1");
+    Require(sceNpSignalingGetConnectionStatus(context, 1, nullptr, &peerAddr, &peerPort) == InvalidArgument, "sceNpSignalingGetConnectionStatus", "a null status was taken");
+    Require(sceNpSignalingGetConnectionStatus(99, 1, nullptr, nullptr, nullptr) == InvalidArgument, "sceNpSignalingGetConnectionStatus", "the status was not checked before the context");
+    Require(sceNpSignalingGetConnectionStatus(context, 1, &connectionStatus, &peerAddr, &peerPort) == 0 && connectionStatus == 0, "sceNpSignalingGetConnectionStatus", "an unknown connection was not reported inactive");
+    Require(peerAddr == 0xA5A5A5A5u && peerPort == 0xA5A5, "sceNpSignalingGetConnectionStatus", "an unknown connection wrote the peer address or port");
+    connectionStatus = 0xA5A5A5A5u;
+    Require(sceNpSignalingGetConnectionStatus(context, 7, &connectionStatus, nullptr, nullptr) == 0 && connectionStatus == 0, "sceNpSignalingGetConnectionStatus", "null peer outputs were refused");
+    Require(sceNpSignalingGetConnectionStatistics(nullptr) == InvalidArgument, "sceNpSignalingGetConnectionStatistics", "a null output was taken");
+    Require(sceNpSignalingGetConnectionFromPeerAddressA(context, nullptr, &connection) == InvalidArgument, "sceNpSignalingGetConnectionFromPeerAddressA", "a null peer was taken");
+    Require(sceNpSignalingGetConnectionFromPeerAddressA(context, &account, nullptr) == InvalidArgument, "sceNpSignalingGetConnectionFromPeerAddressA", "a null output was taken");
+    Require(sceNpSignalingGetConnectionFromPeerAddressA(99, nullptr, &connection) == InvalidArgument, "sceNpSignalingGetConnectionFromPeerAddressA", "the pointers were not checked before the context");
+    Require(sceNpSignalingGetConnectionFromPeerAddressA(99, &account, &connection) == CtxNotFound, "sceNpSignalingGetConnectionFromPeerAddressA", "an unknown context was not refused");
+    Require(sceNpSignalingGetPeerNetInfoA(context, nullptr, &peerReqId) == InvalidArgument, "sceNpSignalingGetPeerNetInfoA", "a null peer was taken");
+    Require(sceNpSignalingGetPeerNetInfoA(99, &account, nullptr) == InvalidArgument, "sceNpSignalingGetPeerNetInfoA", "a null request id was taken");
     Require(sceNpSignalingActivateConnection(context, &upper, &connection) == SignedOut, "sceNpSignalingActivateConnection", "an online ID with upper-case letters and digits was refused");
     int created = 0;
     Require(sceNpSignalingCreateContext(&maximum, nullptr, nullptr, &created) == 0 && created == 2, "sceNpSignalingCreateContext", "the second context is not id 2");
@@ -135,6 +171,9 @@ int main() {
 
     Require(sceNpSignalingActivateConnection(context, nullptr, &connection) == InvalidArgument, "sceNpSignalingActivateConnection", "a null peer was taken");
     Require(sceNpSignalingActivateConnection(context, &peer, nullptr) == InvalidArgument, "sceNpSignalingActivateConnection", "a null output was taken");
+    errno = 71;
+    Require(sceNpSignalingActivateConnection(context, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x10)), &connection) == InvalidArgument, "sceNpSignalingActivateConnection", "an unreadable peerNpId was taken");
+    Require(errno == 71 && connection == -7, "sceNpSignalingActivateConnection", "errno was modified or output changed on unreadable peerNpId");
     Require(sceNpSignalingActivateConnection(99, &tooShort, &connection) == InvalidArgument, "sceNpSignalingActivateConnection", "an invalid peer was not refused before the context");
     Require(sceNpSignalingActivateConnection(99, &peer, &connection) == CtxNotFound, "sceNpSignalingActivateConnection", "an unknown context was taken");
     Require(sceNpSignalingActivateConnection(context, &owner, &connection) == OwnNpId, "sceNpSignalingActivateConnection", "the context's own SignalingNpId did not return OWN_NP_ID");
@@ -187,6 +226,9 @@ int main() {
     Require(sceNpSignalingGetPeerNetInfo(context, nullptr, &reqId) == InvalidArgument, "sceNpSignalingGetPeerNetInfo", "a null peer was taken");
     Require(sceNpSignalingGetPeerNetInfo(context, &peer, nullptr) == InvalidArgument, "sceNpSignalingGetPeerNetInfo", "a null output was taken");
     reqId = 0xA5A5A5A5u;
+    errno = 71;
+    Require(sceNpSignalingGetPeerNetInfo(context, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x10)), &reqId) == InvalidArgument, "sceNpSignalingGetPeerNetInfo", "an unreadable peerNpId was taken");
+    Require(errno == 71 && reqId == 0xA5A5A5A5u, "sceNpSignalingGetPeerNetInfo", "errno was modified or reqId changed on unreadable peerNpId");
     Require(sceNpSignalingGetPeerNetInfo(99, &tooShort, &reqId) == InvalidArgument, "sceNpSignalingGetPeerNetInfo", "an invalid peer was not refused before the context");
     Require(reqId == 0xA5A5A5A5u, "sceNpSignalingGetPeerNetInfo", "the request id was written on invalid peer");
     reqId = 0xA5A5A5A5u;
@@ -217,6 +259,9 @@ int main() {
 
     Require(sceNpSignalingGetConnectionFromNpId(context, nullptr, &connection) == InvalidArgument, "sceNpSignalingGetConnectionFromNpId", "a null peer was taken");
     Require(sceNpSignalingGetConnectionFromNpId(context, &peer, nullptr) == InvalidArgument, "sceNpSignalingGetConnectionFromNpId", "a null output was taken");
+    errno = 71;
+    Require(sceNpSignalingGetConnectionFromNpId(context, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x10)), &connection) == InvalidArgument, "sceNpSignalingGetConnectionFromNpId", "an unreadable peerNpId was taken");
+    Require(errno == 71 && connection == -7, "sceNpSignalingGetConnectionFromNpId", "errno was modified or output changed on unreadable peerNpId");
     Require(sceNpSignalingGetConnectionFromNpId(99, &tooShort, &connection) == InvalidArgument, "sceNpSignalingGetConnectionFromNpId", "an invalid peer was not refused before the context");
     Require(sceNpSignalingGetConnectionFromNpId(99, &peer, &connection) == CtxNotFound, "sceNpSignalingGetConnectionFromNpId", "an unknown context was taken");
     Require(sceNpSignalingGetConnectionFromNpId(context, &peer, &connection) == ConnNotFound && connection == -7, "sceNpSignalingGetConnectionFromNpId", "a connection that was never created was found");
@@ -279,6 +324,15 @@ int main() {
             "sceNpSignalingGetLocalNetInfo", "output was modified post-termination");
     Require(sceNpSignalingGetMemoryInfo(&memoryInfo) == NotInitialized, "sceNpSignalingGetMemoryInfo", "getting memory info post-termination did not return NOT_INITIALIZED");
     Require(sceNpSignalingGetPeerNetInfo(1, nullptr, &reqId) == NotInitialized, "sceNpSignalingGetPeerNetInfo", "a call after termination did not return NOT_INITIALIZED");
+
+    Require(Throws([] { sceNpSignalingInitialize(-1, 0, 0, 0); }), "sceNpSignalingInitialize", "a negative heap size was accepted");
+    Require(sceNpSignalingGetMemoryInfo(&memoryInfo) == NotInitialized, "sceNpSignalingGetMemoryInfo", "a rejected initialization left the library initialized");
+    Require(sceNpSignalingInitialize(0x1234, 0, 0, 0) == 0, "sceNpSignalingInitialize", "initializing with a size failed");
+    Require(sceNpSignalingGetMemoryInfo(&memoryInfo) == 0 && memoryInfo.maxSystemSize == 0x4000 && memoryInfo.currentInUse == 0 && memoryInfo.peakInUse == 0, "sceNpSignalingGetMemoryInfo", "the heap size was not rounded up to the 0x4000 granule");
+    Require(sceNpSignalingTerminate() == 0, "sceNpSignalingTerminate", "terminating after a sized initialization failed");
+    Require(sceNpSignalingInitialize(0x8000, 0, 0, 0) == 0, "sceNpSignalingInitialize", "initializing with an aligned size failed");
+    Require(sceNpSignalingGetMemoryInfo(&memoryInfo) == 0 && memoryInfo.maxSystemSize == 0x8000, "sceNpSignalingGetMemoryInfo", "an aligned heap size was rounded");
+    Require(sceNpSignalingTerminate() == 0, "sceNpSignalingTerminate", "the final termination failed");
 
     if (failures != 0) return 1;
     std::puts("NpSignaling offline tests passed");

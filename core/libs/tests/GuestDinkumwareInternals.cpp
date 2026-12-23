@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <bit>
 #include <cerrno>
 #include <cfenv>
 #include <cmath>
@@ -9,8 +10,19 @@
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <xmmintrin.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -30,6 +42,44 @@ void Require(bool condition, const char* message) {
         std::exit(1);
     }
 }
+
+template<typename TValue>
+struct ReadOnlyScalar {
+    void* page = nullptr;
+    std::size_t bytes = 0;
+
+    explicit ReadOnlyScalar(TValue initial) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        bytes = info.dwPageSize;
+        page = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(page != nullptr, "VirtualAlloc failed");
+        std::memcpy(page, &initial, sizeof(initial));
+        DWORD previous = 0;
+        Require(VirtualProtect(page, bytes, PAGE_READONLY, &previous) != 0, "VirtualProtect failed");
+#else
+        const long pageSize = sysconf(_SC_PAGESIZE);
+        Require(pageSize > 0, "sysconf(_SC_PAGESIZE) failed");
+        bytes = static_cast<std::size_t>(pageSize);
+        page = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(page != MAP_FAILED, "mmap failed");
+        std::memcpy(page, &initial, sizeof(initial));
+        Require(mprotect(page, bytes, PROT_READ) == 0, "mprotect failed");
+#endif
+    }
+
+    ~ReadOnlyScalar() {
+        if (!page) return;
+#ifdef _WIN32
+        VirtualFree(page, 0, MEM_RELEASE);
+#else
+        munmap(page, bytes);
+#endif
+    }
+
+    TValue* Data() const { return static_cast<TValue*>(page); }
+};
 
 void CheckStod(const char* text, std::int64_t pten, double expected, long consumed, int error, const char* message) {
     *__error_nid_postfix() = 0;
@@ -58,11 +108,80 @@ void CheckHexRange(TFloat (APS5_VABI *parse)(const char*, char**, std::int64_t, 
     }
 }
 
+void TestDecimalFloat() {
+    const auto saved = _mm_getcsr();
+    struct Example {
+        const char* text;
+        int consumed;
+        std::uint32_t bits[4];
+        unsigned flags;
+    };
+    const Example examples[] = {
+        {"1e-40", 5, {0x116c3, 0x116c1, 0x116ca, 0x116c1}, 0x32},
+        {"  -1.5tail", 6, {0xbfc00000, 0xbfbfffff, 0xbfc00000, 0xbfbfffff}, 0x20},
+        {"0.999999999999999", 17, {0x3f800000, 0x3f7fffff, 0x3f800000, 0x3f7fffff}, 0x20},
+        {"-1.000049948", 12, {0xbf8001a3, 0xbf8001a3, 0xbf8001a4, 0xbf8001a3}, 0x20},
+        {"1e-46", 5, {0, 0, 9, 0}, 0x32},
+        {"1e39", 4, {0x7f800000, 0x7f7fffff, 0x7f800000, 0x7f7fffff}, 0x28},
+    };
+    for (const auto& example : examples) {
+        for (unsigned mode = 0; mode < 4; ++mode) {
+            _mm_setcsr(0x1f80 | (mode << 13));
+            char* end = nullptr;
+            int error = -1;
+            *__error_nid_postfix() = 97;
+            const auto bits = std::bit_cast<std::uint32_t>(_Stofx_nid_postfix(example.text, &end, 0, &error));
+            const auto flags = _mm_getcsr() & 0x3f;
+            const bool rangeLost = bits == 0 || bits == 0x7f800000;
+            Require(bits == example.bits[mode], "decimal _Stofx follows the selected rounding mode");
+            Require(flags == example.flags, "decimal _Stofx status flags");
+            Require(end == example.text + example.consumed, "decimal _Stofx end pointer");
+            Require(error == (rangeLost ? 1 : 0) && *__error_nid_postfix() == (rangeLost ? RangeError : 97), "decimal _Stofx range reporting");
+        }
+    }
+    _mm_setcsr(0x1f80);
+    Require(std::bit_cast<std::uint32_t>(_Stof_nid_postfix("1e-34", nullptr, -6)) == 0x116c3, "_Stof applies the external decimal scale");
+    Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(u"1e-34", nullptr, -6)) == 0x116c3, "_WStof applies the external decimal scale");
+    _mm_setcsr(saved);
+}
+
+void TestDecimalScaleLimits() {
+    struct Case {
+        const char* text;
+        std::int64_t scale;
+        std::uint32_t bits;
+        unsigned flags;
+    };
+    constexpr Case cases[] = {
+        {"1e999999999", -999999999, 0x3f800000, 0},
+        {"1e-999999999", 999999999, 0x3f800000, 0},
+        {"1e1000000000", -1000000000, 0, 0x32},
+        {"1e-1000000000", 1000000000, 0x7f800000, 0x28},
+        {"1e1", INT64_MAX, 0, 0x32},
+        {"1e-1", INT64_MIN, 0x7f800000, 0x28}
+    };
+    const auto saved = _mm_getcsr();
+    for (const auto& item : cases) {
+        _mm_setcsr(0x1f80);
+        char* end = nullptr;
+        int error = -1;
+        *__error_nid_postfix() = 97;
+        const auto actual = std::bit_cast<std::uint32_t>(_Stofx_nid_postfix(item.text, &end, item.scale, &error));
+        const auto flags = _mm_getcsr() & 0x3f;
+        Require(actual == item.bits && flags == item.flags, "_Stofx decimal scale limits");
+        Require(end == item.text + std::strlen(item.text), "_Stofx consumes the complete exponent");
+        const bool range = item.flags != 0;
+        Require(error == (range ? 1 : 0) && *__error_nid_postfix() == (range ? RangeError : 97), "_Stofx scale limit range reporting");
+    }
+    _mm_setcsr(saved);
+}
+
 void TestHexRange() {
     std::fenv_t saved;
     Require(std::fegetenv(&saved) == 0 && std::fesetround(FE_TONEAREST) == 0, "save hexadecimal range test environment");
     CheckHexRange(_Stofx_nid_postfix, _Stof_nid_postfix, "0X1p128", "0X1p-150");
     CheckHexRange(_Stodx_nid_postfix, _Stod_nid_postfix, "0x1p1024", "0x1p-1075");
+    CheckHexRange(_Stodx_nid_postfix, _Stod_nid_postfix, "0x1.00000000000001p1024", "0x1.00000000000001p-1075");
     CheckHexRange(_Stoldx_nid_postfix, _Stold_nid_postfix, "0x1p16384", "0x1p-16446");
     Require(std::fesetenv(&saved) == 0, "restore hexadecimal range test environment");
 }
@@ -171,7 +290,7 @@ void CheckExp(double x, double y, short offset, double expected, short expectedK
     double result = x;
     const short kind = _Exp_nid_postfix(&result, y, offset);
     const bool same = std::isnan(expected) ? std::isnan(result) : result == expected && std::signbit(result) == std::signbit(expected);
-    Require(kind == expectedKind && same && errno == expectedErrno && (std::fetestexcept(FE_ALL_EXCEPT) & FloatingExceptions) == expectedFlags, message);
+    Require(kind == expectedKind && same && errno == expectedErrno && (std::fetestexcept(FloatingExceptions) & FloatingExceptions) == expectedFlags, message);
 }
 
 void CheckFExp(float x, float y, short offset, float expected, short expectedKind, int expectedErrno, int expectedFlags, const char* message) {
@@ -180,7 +299,7 @@ void CheckFExp(float x, float y, short offset, float expected, short expectedKin
     float result = x;
     const short kind = _FExp_nid_postfix(&result, y, offset);
     const bool same = std::isnan(expected) ? std::isnan(result) : result == expected && std::signbit(result) == std::signbit(expected);
-    Require(kind == expectedKind && same && errno == expectedErrno && (std::fetestexcept(FE_ALL_EXCEPT) & FloatingExceptions) == expectedFlags, message);
+    Require(kind == expectedKind && same && errno == expectedErrno && (std::fetestexcept(FloatingExceptions) & FloatingExceptions) == expectedFlags, message);
 }
 
 void TestStod() {
@@ -332,6 +451,103 @@ void TestFloatErrors() {
     Require(std::isnan(_Stodx_nid_postfix("nan", &end, 2, &error)) && error == 0 && end[0] == '\0', "_Stodx NaN");
 }
 
+template<typename TFloat>
+void CheckScaledHexadecimal(TFloat (APS5_VABI *parse)(const char*, char**, std::int64_t, int*), const char* text, std::int64_t pten, TFloat expected, long consumed, bool rangeLost) {
+    constexpr std::size_t Bytes = std::numeric_limits<TFloat>::digits == 64 ? 10 : sizeof(TFloat);
+    for (const bool nullError : {false, true}) {
+        *__error_nid_postfix() = 97;
+        int error = 123;
+        char* end = nullptr;
+        const TFloat value = parse(text, &end, pten, nullError ? nullptr : &error);
+        if (std::memcmp(&value, &expected, Bytes) != 0 || end - text != consumed || error != (nullError ? 123 : rangeLost ? 1 : 0) || *__error_nid_postfix() != (rangeLost ? RangeError : 97)) {
+            std::fprintf(stderr, "Dinkumware internals: scaled hexadecimal %s with scale %lld\n", text, static_cast<long long>(pten));
+            std::exit(1);
+        }
+    }
+}
+
+void TestScaledHexadecimal() {
+    static const char* const Texts[9] = {"0x3", "0x1.8p+2rest", "-0x3", "0x0", "-0x0", "0x1p-149", "0x1p-1074", "0x1p+1023", "0x1.fffffffffffffp1023"};
+    static const long Consumed[9] = {3, 8, 4, 3, 4, 8, 9, 9, 22};
+    static const std::int64_t Scales[7] = {-400, -30, -1, 1, 10, 30, 400};
+    static const float Float[9][7] = {
+        {0.0f, 0x1.e6c72p-99f, 0x1.333334p-2f, 0x1.ep4f, 0x1.bf08ecp34f, 0x1.2eec2ep101f, HUGE_VALF},
+        {0.0f, 0x1.e6c72p-98f, 0x1.333334p-1f, 0x1.ep5f, 0x1.bf08ecp35f, 0x1.2eec2ep102f, HUGE_VALF},
+        {-0.0f, -0x1.e6c72p-99f, -0x1.333334p-2f, -0x1.ep4f, -0x1.bf08ecp34f, -0x1.2eec2ep101f, -HUGE_VALF},
+        {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+        {-0.0f, -0.0f, -0.0f, -0.0f, -0.0f, -0.0f, -0.0f},
+        {0.0f, 0.0f, 0.0f, 0x1.4p-146f, 0x1.2a05f2p-116f, 0x1.93e594p-50f, HUGE_VALF},
+        {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, HUGE_VALF},
+        {0.0f, HUGE_VALF, HUGE_VALF, HUGE_VALF, HUGE_VALF, HUGE_VALF, HUGE_VALF},
+        {0.0f, HUGE_VALF, HUGE_VALF, HUGE_VALF, HUGE_VALF, HUGE_VALF, HUGE_VALF},
+    };
+    static const double Double[9][7] = {
+        {0.0, 0x1.e6c71fe61a3efp-99, 0x1.3333333333333p-2, 0x1.ep4, 0x1.bf08ebp34, 0x1.2eec2eb3869afp101, HUGE_VAL},
+        {0.0, 0x1.e6c71fe61a3efp-98, 0x1.3333333333333p-1, 0x1.ep5, 0x1.bf08ebp35, 0x1.2eec2eb3869afp102, HUGE_VAL},
+        {-0.0, -0x1.e6c71fe61a3efp-99, -0x1.3333333333333p-2, -0x1.ep4, -0x1.bf08ebp34, -0x1.2eec2eb3869afp101, -HUGE_VAL},
+        {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
+        {-0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0},
+        {0.0, 0x1.4484bfeebc2ap-249, 0x1.999999999999ap-153, 0x1.4p-146, 0x1.2a05f2p-116, 0x1.93e5939a08ceap-50, HUGE_VAL},
+        {0.0, 0.0, 0.0, 0xap-1074, 0x2540be400p-1074, 0x1.93e5939a08ceap-975, HUGE_VAL},
+        {0.0, 0x1.4484bfeebc2ap923, 0x1.999999999999ap1019, HUGE_VAL, HUGE_VAL, HUGE_VAL, HUGE_VAL},
+        {0.0, 0x1.4484bfeebc29fp924, 0x1.9999999999999p1020, HUGE_VAL, HUGE_VAL, HUGE_VAL, HUGE_VAL},
+    };
+    static const long double LongDouble[9][7] = {
+        {0xe0fdbd0badae7877p-1391L, 0xf3638ff30d1f7a4ap-162L, 0x999999999999999ap-65L, 0xf000000000000000p-59L, 0xdf84758000000000p-29L, 0x97761759c34d7b27p38L, 0xa3d8afd698b7fb6cp1267L},
+        {0xe0fdbd0badae7877p-1390L, 0xf3638ff30d1f7a4ap-161L, 0x999999999999999ap-64L, 0xf000000000000000p-58L, 0xdf84758000000000p-28L, 0x97761759c34d7b27p39L, 0xa3d8afd698b7fb6cp1268L},
+        {-0xe0fdbd0badae7877p-1391L, -0xf3638ff30d1f7a4ap-162L, -0x999999999999999ap-65L, -0xf000000000000000p-59L, -0xdf84758000000000p-29L, -0x97761759c34d7b27p38L, -0xa3d8afd698b7fb6cp1267L},
+        {0.0L, 0.0L, 0.0L, 0.0L, 0.0L, 0.0L, 0.0L},
+        {-0.0L, -0.0L, -0.0L, -0.0L, -0.0L, -0.0L, -0.0L},
+        {0x95fe7e07c91efafap-1541L, 0xa2425ff75e14fc32p-312L, 0xcccccccccccccccdp-216L, 0xa000000000000000p-209L, 0x9502f90000000000p-179L, 0xc9f2c9cd04674edfp-113L, 0xda763fc8cb9ff9e6p1116L},
+        {0x95fe7e07c91efafap-2466L, 0xa2425ff75e14fc32p-1237L, 0xcccccccccccccccdp-1141L, 0xa000000000000000p-1134L, 0x9502f90000000000p-1104L, 0xc9f2c9cd04674edfp-1038L, 0xda763fc8cb9ff9e6p191L},
+        {0x95fe7e07c91efafap-369L, 0xa2425ff75e14fc32p860L, 0xcccccccccccccccdp956L, 0xa000000000000000p963L, 0x9502f90000000000p993L, 0xc9f2c9cd04674edfp1059L, 0xda763fc8cb9ff9e6p2288L},
+        {0x95fe7e07c91ef64ap-368L, 0xa2425ff75e14f720p861L, 0xccccccccccccc666p957L, 0x9ffffffffffffb00p964L, 0x9502f8fffffffb58p994L, 0xc9f2c9cd0467488fp1060L, 0xda763fc8cb9ff312p2289L},
+    };
+    for (int index = 0; index < 9; ++index) for (int column = 0; column < 7; ++column) {
+        const bool rangeLost = (column == 0 || column == 6) && index != 3 && index != 4;
+        CheckScaledHexadecimal(_Stofx_nid_postfix, Texts[index], Scales[column], Float[index][column], Consumed[index], rangeLost);
+        CheckScaledHexadecimal(_Stodx_nid_postfix, Texts[index], Scales[column], Double[index][column], Consumed[index], rangeLost);
+        CheckScaledHexadecimal(_Stoldx_nid_postfix, Texts[index], Scales[column], LongDouble[index][column], Consumed[index], false);
+    }
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x1p-1075", 1, 0x5p-1074, 9, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "-0x1p-1075", 1, -0x5p-1074, 10, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x1p0", 30, 1e30, 5, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x1p0", -30, 1e-30, 5, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x1p-1022", 400, HUGE_VAL, 9, true);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x1p1024", -1, 0x1.999999999999ap1020, 8, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, " \t-0X0001.800000p+2tail", 1, -60.0, 19, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x0.3p0", 1, 1.875, 7, false);
+    CheckScaledHexadecimal(_Stofx_nid_postfix, "-0x0.3p0", 1, -1.875f, 8, false);
+    CheckScaledHexadecimal(_Stoldx_nid_postfix, "0x0.3p0", -1, 0x999999999999999ap-69L, 7, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x.p1", 5, 0.0, 1, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "-0xg", -5, -0.0, 2, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x1p0", std::numeric_limits<std::int64_t>::max(), HUGE_VAL, 5, true);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "-0x1p0", std::numeric_limits<std::int64_t>::min(), -0.0, 6, true);
+    CheckScaledHexadecimal(_Stofx_nid_postfix, "0x1p999999999999999999999", std::numeric_limits<std::int64_t>::min(), 0.0f, 25, true);
+    CheckScaledHexadecimal(_Stofx_nid_postfix, "0x1p-999999999999999999999", std::numeric_limits<std::int64_t>::max(), HUGE_VALF, 26, true);
+    CheckScaledHexadecimal(_Stofx_nid_postfix, "0x1p999999999999999999999", 1, HUGE_VALF, 25, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x1p9223372036854775807", 1, HUGE_VAL, 23, false);
+    CheckScaledHexadecimal(_Stoldx_nid_postfix, "0x1p9223372036854775807", 1, HUGE_VALL, 23, false);
+    CheckScaledHexadecimal(_Stofx_nid_postfix, "-0x1p-999999999999999999999", 1, -0.0f, 27, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "-0x1p-9223372036854775808", 1, -0.0, 25, false);
+    CheckScaledHexadecimal(_Stoldx_nid_postfix, "-0x1p-9223372036854775808", 1, -0.0L, 25, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x1p-9223372036854775808", -320, 0.0, 24, false);
+    CheckScaledHexadecimal(_Stofx_nid_postfix, "0x1p-9223372036854775808", -40, 0.0f, 24, false);
+    {
+        const std::string fraction = "0x1." + std::string(4096, '0') + "1p9223372036854775807";
+        CheckScaledHexadecimal(_Stodx_nid_postfix, fraction.c_str(), -1, HUGE_VAL, static_cast<long>(fraction.size()), false);
+        const std::string integer = "0x1" + std::string(4096, '0') + "p-9223372036854775808";
+        CheckScaledHexadecimal(_Stodx_nid_postfix, integer.c_str(), 1, 0.0, static_cast<long>(integer.size()), false);
+    }
+    CheckScaledHexadecimal(_Stofx_nid_postfix, "0xC000.p-455g", 36, 0.0f, 12, false);
+    CheckScaledHexadecimal(_Stofx_nid_postfix, "0x1p455", -45, HUGE_VALF, 7, false);
+    CheckScaledHexadecimal(_Stofx_nid_postfix, "0x1p4", -40, 0x116c2p-145f, 5, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x1p10", -320, 0x7e8p-1064, 6, false);
+    CheckScaledHexadecimal(_Stoldx_nid_postfix, "0x1p70", -4940, 0x663278e62p-16375L, 6, false);
+    CheckStod("0x3", -1, 0x1.3333333333333p-2, 3, 0, "scaled hexadecimal through _Stod");
+    CheckStod("0x1p-1074", 400, HUGE_VAL, 9, RangeError, "scaled hexadecimal range loss through _Stod");
+}
+
 void TestScaledNan() {
     struct Case { const char* text; std::size_t consumed; };
     const Case cases[] = {{"nan", 3}, {"  -NaNtail", 6}, {"-nan(0x123)", 11}, {"nan(a_b9)", 9}, {"nan()", 5}, {"nan(abc", 3}, {"nan(1.0)", 3}, {"nan(a b)", 3}, {"nan((a))", 3}, {"\t+NAN(Az_0)", 11}};
@@ -393,6 +609,67 @@ void TestIntegerErrors() {
     Require(_Stoulx_nid_postfix("-1", &end, 0, &error) == 18446744073709551615ull && error == 0, "_Stoulx wraps a negative value");
     Require(_Stoullx_nid_postfix("-18446744073709551615", &end, 10, &error) == 1 && error == 0 && *__error_nid_postfix() == 0, "_Stoullx wraps a negated maximum");
     Require(_Stoullx_nid_postfix("18446744073709551616", &end, 10, &error) == 18446744073709551615ull && error == RangeError && *__error_nid_postfix() == RangeError, "_Stoullx overflow");
+    const struct {
+        const char* text;
+        int base;
+        unsigned long long value;
+        std::size_t consumed;
+        int error;
+    } unsignedCases[] = {
+        {"-18446744073709551616!", 10, UINT64_MAX, 21, RangeError},
+        {"18446744073709551616!", 10, UINT64_MAX, 20, RangeError},
+        {"-0x10000000000000000!", 0, UINT64_MAX, 20, RangeError},
+        {"-0x10000000000000000!", 16, UINT64_MAX, 20, RangeError},
+        {"-18446744073709551615!", 10, 1, 21, 0},
+        {"42!", 10, 42, 2, 0},
+        {"", 10, 0, 0, 0},
+        {" \t-!", 10, 0, 0, 0}
+    };
+    const auto checkUnsigned = [&](auto parse) {
+        for (const auto& test : unsignedCases) {
+            for (const int saved : {0, 5, RangeError}) {
+                const int expectedError = test.error != 0 ? test.error : saved;
+                char* parsedEnd = nullptr;
+                int parseError = 99;
+                *__error_nid_postfix() = saved;
+                Require(parse(test.text, &parsedEnd, test.base, &parseError) == test.value, "unsigned integer value before sign on overflow");
+                Require(parsedEnd == test.text + test.consumed, "unsigned integer end pointer");
+                Require(parseError == test.error, "unsigned integer error output reports only this parse");
+                Require(*__error_nid_postfix() == expectedError, "unsigned integer errno preserves incoming errors on success");
+                *__error_nid_postfix() = saved;
+                Require(parse(test.text, nullptr, test.base, nullptr) == test.value && *__error_nid_postfix() == expectedError, "unsigned integer null outputs preserve value and errno");
+            }
+        }
+    };
+    checkUnsigned(_Stoulx_nid_postfix);
+    checkUnsigned(_Stoullx_nid_postfix);
+}
+
+void TestIntegerOutputsUnmapped() {
+    const auto throws = [](auto call) {
+        try {
+            call();
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    auto* const unmappedError = reinterpret_cast<int*>(std::uintptr_t{0x10});
+    auto** const unmappedEnd = reinterpret_cast<char**>(std::uintptr_t{0x10});
+    char* end = nullptr;
+    int error = 7;
+    Require(throws([&] { _Stollx_nid_postfix("12", &end, 10, unmappedError); }), "_Stollx with an unwritable error output throws");
+    Require(throws([&] { _Stoullx_nid_postfix("12", &end, 10, unmappedError); }), "_Stoullx with an unwritable error output throws");
+    Require(throws([&] { _Stoulx_nid_postfix("12", &end, 10, unmappedError); }), "_Stoulx with an unwritable error output throws");
+    Require(throws([&] { _Stolx_nid_postfix("12", &end, 10, unmappedError); }), "_Stolx with an unwritable error output throws");
+    Require(throws([&] { _Stollx_nid_postfix("12", unmappedEnd, 1, &error); }), "_Stollx with an invalid base and an unwritable end throws");
+    Require(throws([&] { _Stolx_nid_postfix("12", unmappedEnd, 37, &error); }), "_Stolx with an invalid base and an unwritable end throws");
+    *__error_nid_postfix() = 77;
+    Require(throws([&] { _Stollx_nid_postfix("12", &end, 10, unmappedError); }) && *__error_nid_postfix() == 77, "an unwritable error output keeps errno");
+    *__error_nid_postfix() = 77;
+    Require(throws([&] { _Stoullx_nid_postfix("12", unmappedEnd, 1, &error); }) && *__error_nid_postfix() == 77, "an unwritable end keeps errno");
+    error = 7;
+    Require(_Stolx_nid_postfix("12", &end, 10, &error) == 12 && error == 0, "_Stolx still converts after the failures");
 }
 
 void TestFloatingRounds() {
@@ -491,31 +768,31 @@ void TestDoubleHelpers() {
     errno = 0;
     std::feclearexcept(FE_ALL_EXCEPT);
     result = 1.0;
-    Require(_Exp_nid_postfix(&result, std::numeric_limits<double>::denorm_min(), 0) == Finite && std::fpclassify(result) == FP_SUBNORMAL && errno == 0 && std::fetestexcept(FE_ALL_EXCEPT) == 0, "_Exp subnormal result classification");
+    Require(_Exp_nid_postfix(&result, std::numeric_limits<double>::denorm_min(), 0) == Finite && std::fpclassify(result) == FP_SUBNORMAL && errno == 0 && std::fetestexcept(FloatingExceptions) == 0, "_Exp subnormal result classification");
     errno = 0;
     std::feclearexcept(FE_ALL_EXCEPT);
     result = -740.0;
-    Require(_Exp_nid_postfix(&result, 1.0, 0) == Finite && std::fpclassify(result) == FP_SUBNORMAL && errno == 0 && std::fetestexcept(FE_ALL_EXCEPT) == 0, "_Exp negative exponent subnormal result");
+    Require(_Exp_nid_postfix(&result, 1.0, 0) == Finite && std::fpclassify(result) == FP_SUBNORMAL && errno == 0 && std::fetestexcept(FloatingExceptions) == 0, "_Exp negative exponent subnormal result");
     errno = 0;
     std::feclearexcept(FE_ALL_EXCEPT);
     result = 1.0;
-    Require(_Exp_nid_postfix(&result, std::numeric_limits<double>::max(), 0) == Infinite && std::isinf(result) && errno == ERANGE && (std::fetestexcept(FE_ALL_EXCEPT) & (FE_OVERFLOW | FE_INEXACT)) == (FE_OVERFLOW | FE_INEXACT), "_Exp finite multiplier overflow");
+    Require(_Exp_nid_postfix(&result, std::numeric_limits<double>::max(), 0) == Infinite && std::isinf(result) && errno == ERANGE && (std::fetestexcept(FloatingExceptions) & (FE_OVERFLOW | FE_INEXACT)) == (FE_OVERFLOW | FE_INEXACT), "_Exp finite multiplier overflow");
 
     const double largeExpected = std::scalbn(std::exp(710.0 - 1024.0 * std::log(2.0)) * 1e-100, 1024);
     errno = 0;
     std::feclearexcept(FE_ALL_EXCEPT);
     result = 710.0;
-    Require(_Exp_nid_postfix(&result, 1e-100, 0) == Finite && std::isfinite(result) && std::fabs(result - largeExpected) <= largeExpected * 1e-13 && errno == 0 && (std::fetestexcept(FE_ALL_EXCEPT) & (FE_OVERFLOW | FE_UNDERFLOW)) == 0, "_Exp large exponent stays finite");
+    Require(_Exp_nid_postfix(&result, 1e-100, 0) == Finite && std::isfinite(result) && std::fabs(result - largeExpected) <= largeExpected * 1e-13 && errno == 0 && (std::fetestexcept(FloatingExceptions) & (FE_OVERFLOW | FE_UNDERFLOW)) == 0, "_Exp large exponent stays finite");
     const double smallExpected = std::scalbn(std::exp(-710.0 + 1024.0 * std::log(2.0)) * 1e300, -1024);
     errno = 0;
     std::feclearexcept(FE_ALL_EXCEPT);
     result = -710.0;
-    Require(_Exp_nid_postfix(&result, 1e300, 0) == Finite && std::isfinite(result) && std::fabs(result - smallExpected) <= smallExpected * 1e-13 && errno == 0 && (std::fetestexcept(FE_ALL_EXCEPT) & (FE_OVERFLOW | FE_UNDERFLOW)) == 0, "_Exp small exponent stays finite");
+    Require(_Exp_nid_postfix(&result, 1e300, 0) == Finite && std::isfinite(result) && std::fabs(result - smallExpected) <= smallExpected * 1e-13 && errno == 0 && (std::fetestexcept(FloatingExceptions) & (FE_OVERFLOW | FE_UNDERFLOW)) == 0, "_Exp small exponent stays finite");
     const double multiplierExpected = std::exp(-0.5) * std::numeric_limits<double>::max();
     errno = 0;
     std::feclearexcept(FE_ALL_EXCEPT);
     result = -0.5;
-    Require(_Exp_nid_postfix(&result, std::numeric_limits<double>::max(), 0) == Finite && std::isfinite(result) && std::fabs(result - multiplierExpected) <= multiplierExpected * 1e-13 && errno == 0 && (std::fetestexcept(FE_ALL_EXCEPT) & (FE_OVERFLOW | FE_UNDERFLOW)) == 0, "_Exp large multiplier stays finite");
+    Require(_Exp_nid_postfix(&result, std::numeric_limits<double>::max(), 0) == Finite && std::isfinite(result) && std::fabs(result - multiplierExpected) <= multiplierExpected * 1e-13 && errno == 0 && (std::fetestexcept(FloatingExceptions) & (FE_OVERFLOW | FE_UNDERFLOW)) == 0, "_Exp large multiplier stays finite");
 
     const float ef = 0x1.5bf0a8p+1f;
     CheckFExp(1.0f, 1.0f, 0, ef, Finite, 0, 0, "_FExp e");
@@ -564,6 +841,23 @@ void TestDoubleHelpers() {
     CheckFExp(-0x1.fd4b92p+5f, 1.0f, -3, 0x1.1d1806p-95f, Finite, 0, FE_INEXACT, "_FExp rounds a scaled small result as titles do");
     CheckFExp(0x1.5e147ap+4f, 2.0f, 3, 0x1.7b078cp+35f, Finite, 0, FE_INEXACT, "_FExp rounds a large product as titles do");
     CheckFExp(0x1.0644b8p-24f, 0.25f, 2, 0x1.000002p+0f, Finite, 0, FE_INEXACT, "_FExp evaluates arguments above half an epsilon");
+    const auto requireInvalidArgument = [](auto&& action, std::string_view expectedMessage, const char* label) {
+        bool threw = false;
+        try { action(); } catch (const std::invalid_argument& error) { threw = std::string_view(error.what()) == expectedMessage; }
+        Require(threw, label);
+    };
+    requireInvalidArgument([] { _Exp_nid_postfix(nullptr, 1.0, 0); }, "_Exp: null value", "_Exp rejects null value");
+    requireInvalidArgument([] { _Exp_nid_postfix(reinterpret_cast<double*>(0x10), 1.0, 0); }, "_Exp: unreadable value", "_Exp rejects unreadable value");
+    {
+        ReadOnlyScalar<double> readOnlyDouble(1.0);
+        requireInvalidArgument([&] { _Exp_nid_postfix(readOnlyDouble.Data(), 1.0, 0); }, "_Exp: unwritable value", "_Exp rejects unwritable value");
+    }
+    requireInvalidArgument([] { _FExp_nid_postfix(nullptr, 1.0f, 0); }, "_FExp: null value", "_FExp rejects null value");
+    requireInvalidArgument([] { _FExp_nid_postfix(reinterpret_cast<float*>(0x10), 1.0f, 0); }, "_FExp: unreadable value", "_FExp rejects unreadable value");
+    {
+        ReadOnlyScalar<float> readOnlyFloat(1.0f);
+        requireInvalidArgument([&] { _FExp_nid_postfix(readOnlyFloat.Data(), 1.0f, 0); }, "_FExp: unwritable value", "_FExp rejects unwritable value");
+    }
 
     errno = 0;
     std::feclearexcept(FE_ALL_EXCEPT);
@@ -582,31 +876,31 @@ void TestDoubleHelpers() {
     errno = 0;
     std::feclearexcept(FE_ALL_EXCEPT);
     resultf = 1.0f;
-    Require(_FExp_nid_postfix(&resultf, std::numeric_limits<float>::denorm_min(), 0) == Finite && std::fpclassify(resultf) == FP_SUBNORMAL && errno == 0 && std::fetestexcept(FE_ALL_EXCEPT) == 0, "_FExp subnormal result classification");
+    Require(_FExp_nid_postfix(&resultf, std::numeric_limits<float>::denorm_min(), 0) == Finite && std::fpclassify(resultf) == FP_SUBNORMAL && errno == 0 && std::fetestexcept(FloatingExceptions) == 0, "_FExp subnormal result classification");
     errno = 0;
     std::feclearexcept(FE_ALL_EXCEPT);
     resultf = -100.0f;
-    Require(_FExp_nid_postfix(&resultf, 1.0f, 0) == Finite && std::fpclassify(resultf) == FP_SUBNORMAL && errno == 0 && std::fetestexcept(FE_ALL_EXCEPT) == 0, "_FExp negative exponent subnormal result");
+    Require(_FExp_nid_postfix(&resultf, 1.0f, 0) == Finite && std::fpclassify(resultf) == FP_SUBNORMAL && errno == 0 && std::fetestexcept(FloatingExceptions) == 0, "_FExp negative exponent subnormal result");
     errno = 0;
     std::feclearexcept(FE_ALL_EXCEPT);
     resultf = 1.0f;
-    Require(_FExp_nid_postfix(&resultf, std::numeric_limits<float>::max(), 0) == Infinite && std::isinf(resultf) && errno == ERANGE && (std::fetestexcept(FE_ALL_EXCEPT) & (FE_OVERFLOW | FE_INEXACT)) == (FE_OVERFLOW | FE_INEXACT), "_FExp finite multiplier overflow");
+    Require(_FExp_nid_postfix(&resultf, std::numeric_limits<float>::max(), 0) == Infinite && std::isinf(resultf) && errno == ERANGE && (std::fetestexcept(FloatingExceptions) & (FE_OVERFLOW | FE_INEXACT)) == (FE_OVERFLOW | FE_INEXACT), "_FExp finite multiplier overflow");
 
     const float largeExpectedf = static_cast<float>(std::exp(100.0) * 1e-35);
     errno = 0;
     std::feclearexcept(FE_ALL_EXCEPT);
     resultf = 100.0f;
-    Require(_FExp_nid_postfix(&resultf, 1e-35f, 0) == Finite && std::isfinite(resultf) && std::fabs(resultf - largeExpectedf) <= largeExpectedf * 1e-6f && errno == 0 && (std::fetestexcept(FE_ALL_EXCEPT) & (FE_OVERFLOW | FE_UNDERFLOW)) == 0, "_FExp large exponent stays finite");
+    Require(_FExp_nid_postfix(&resultf, 1e-35f, 0) == Finite && std::isfinite(resultf) && std::fabs(resultf - largeExpectedf) <= largeExpectedf * 1e-6f && errno == 0 && (std::fetestexcept(FloatingExceptions) & (FE_OVERFLOW | FE_UNDERFLOW)) == 0, "_FExp large exponent stays finite");
     const float smallExpectedf = static_cast<float>(std::exp(-100.0) * 1e30);
     errno = 0;
     std::feclearexcept(FE_ALL_EXCEPT);
     resultf = -100.0f;
-    Require(_FExp_nid_postfix(&resultf, 1e30f, 0) == Finite && std::isfinite(resultf) && std::fabs(resultf - smallExpectedf) <= smallExpectedf * 1e-6f && errno == 0 && (std::fetestexcept(FE_ALL_EXCEPT) & (FE_OVERFLOW | FE_UNDERFLOW)) == 0, "_FExp small exponent stays finite");
+    Require(_FExp_nid_postfix(&resultf, 1e30f, 0) == Finite && std::isfinite(resultf) && std::fabs(resultf - smallExpectedf) <= smallExpectedf * 1e-6f && errno == 0 && (std::fetestexcept(FloatingExceptions) & (FE_OVERFLOW | FE_UNDERFLOW)) == 0, "_FExp small exponent stays finite");
     const float multiplierExpectedf = static_cast<float>(std::exp(-0.5) * std::numeric_limits<float>::max());
     errno = 0;
     std::feclearexcept(FE_ALL_EXCEPT);
     resultf = -0.5f;
-    Require(_FExp_nid_postfix(&resultf, std::numeric_limits<float>::max(), 0) == Finite && std::isfinite(resultf) && std::fabs(resultf - multiplierExpectedf) <= multiplierExpectedf * 1e-6f && errno == 0 && (std::fetestexcept(FE_ALL_EXCEPT) & (FE_OVERFLOW | FE_UNDERFLOW)) == 0, "_FExp large multiplier stays finite");
+    Require(_FExp_nid_postfix(&resultf, std::numeric_limits<float>::max(), 0) == Finite && std::isfinite(resultf) && std::fabs(resultf - multiplierExpectedf) <= multiplierExpectedf * 1e-6f && errno == 0 && (std::fetestexcept(FloatingExceptions) & (FE_OVERFLOW | FE_UNDERFLOW)) == 0, "_FExp large multiplier stays finite");
 }
 
 void TestDispatch() {
@@ -632,6 +926,9 @@ long double Extended(std::uint64_t mantissa, std::uint16_t signExponent) {
     unsigned char bytes[sizeof(long double)]{};
     std::memcpy(bytes, &mantissa, sizeof(mantissa));
     std::memcpy(bytes + sizeof(mantissa), &signExponent, sizeof(signExponent));
+    volatile unsigned char opaque[sizeof(long double)]{};
+    for (std::size_t index = 0; index < sizeof(bytes); ++index) opaque[index] = bytes[index];
+    for (std::size_t index = 0; index < sizeof(bytes); ++index) bytes[index] = opaque[index];
     long double value;
     std::memcpy(&value, bytes, sizeof(value));
     return value;
@@ -711,6 +1008,94 @@ void TestLongLogAt53Bits() {
     }
 }
 
+
+struct InverseHyperbolicCase {
+    std::uint64_t inputMantissa;
+    std::uint16_t inputSignExponent;
+    std::uint64_t outputMantissa;
+    std::uint16_t outputSignExponent;
+    int error;
+    int flags;
+};
+
+void CheckInverseHyperbolic(const char* name, long double (APS5_VABI *function)(long double), std::initializer_list<InverseHyperbolicCase> cases, std::uint16_t precision) {
+    const std::uint16_t saved = X87ControlWord();
+    const auto control = static_cast<std::uint16_t>((saved & ~0x0300u) | precision);
+    for (const auto& test : cases) {
+        const long double input = Extended(test.inputMantissa, test.inputSignExponent);
+        std::feclearexcept(FE_ALL_EXCEPT);
+        *__error_nid_postfix() = 0;
+        asm volatile("fldcw %0" : : "m"(control) : "memory");
+        const long double result = function(input);
+        const std::uint16_t after = X87ControlWord();
+        asm volatile("fldcw %0" : : "m"(saved) : "memory");
+        const int flags = std::fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW);
+        if (!SameBits(result, test.outputMantissa, test.outputSignExponent) || *__error_nid_postfix() != test.error || flags != test.flags || after != control) {
+            std::fprintf(stderr, "Dinkumware internals: %s failed for %016llx:%04x at control %04x\n", name, static_cast<unsigned long long>(test.inputMantissa), test.inputSignExponent, control);
+            std::exit(1);
+        }
+    }
+    *__error_nid_postfix() = 0;
+}
+
+void TestLongInverseHyperbolic() {
+    constexpr std::uint16_t Extended64 = 0x0300;
+    constexpr std::uint16_t Double53 = 0x0200;
+    constexpr std::uint64_t QuietNan = 0xc000000000000000ull;
+    constexpr std::uint64_t Infinity = 0x8000000000000000ull;
+    CheckInverseHyperbolic("log1pl", log1pl_nid_postfix, {
+        {0x8000000000000000ull, 0x3fbd, 0x8000000000000000ull, 0x3fbd, 0, 0}, {0xffffffffffffffffull, 0x3fbc, 0xffffffffffffffffull, 0x3fbc, 0, 0},
+        {0x8000000000000000ull, 0xbfbd, 0x8000000000000000ull, 0xbfbd, 0, 0}, {0xffffffffffffffffull, 0xbfbc, 0xffffffffffffffffull, 0xbfbc, 0, 0},
+        {0x8000000000000000ull, 0x3ffd, 0xe47fbe3cd4d10d61ull, 0x3ffc, 0, 0}, {0xc000000000000000ull, 0xbffe, 0xb17217f7d1cf79acull, 0xbfff, 0, 0},
+        {0xc000000000000000ull, 0x3fff, 0xea9207870703bd04ull, 0x3ffe, 0, 0}, {0xc800000000000000ull, 0x4005, 0x93af1138ddd185f2ull, 0x4001, 0, 0},
+        {0xa3b1c2d3e4f50617ull, 0x3fd4, 0xa3b1c2d3e4e7f09cull, 0x3fd4, 0, 0}, {0xfffffffffffffff0ull, 0xbffe, 0xa65af67854b28211ull, 0xc004, 0, 0},
+        {0x8000000000000000ull, 0x4040, 0xb437e057b116b792ull, 0x4004, 0, 0}, {0x8000000000000000ull, 0x3fff, 0xb17217f7d1cf79acull, 0x3ffe, 0, 0},
+        {0x8000000000000000ull, 0xbfff, Infinity, 0xffff, RangeError, FE_DIVBYZERO}, {0x8000000000000001ull, 0xbfff, QuietNan, 0x7fff, DomainError, FE_INVALID},
+        {Infinity, 0x7fff, Infinity, 0x7fff, 0, 0}, {Infinity, 0xffff, QuietNan, 0x7fff, DomainError, FE_INVALID},
+    }, Extended64);
+    CheckInverseHyperbolic("acoshl", acoshl_nid_postfix, {
+        {0x8000000000000000ull, 0x3fff, 0, 0x0000, 0, 0}, {0x8000000000000001ull, 0x3fff, 0xffffffffffffffffull, 0x3fdf, 0, 0},
+        {0xc000000000000000ull, 0x3fff, 0xf661657628b04ca6ull, 0x3ffe, 0, 0}, {0x8000000000000000ull, 0x4000, 0xa892138cc021a4dfull, 0x3fff, 0, 0},
+        {0xa000000000000000ull, 0x4003, 0xec0c59f2ea62f9ceull, 0x4000, 0, 0}, {0x8000000000000000ull, 0x4042, 0xbc8939774eec7147ull, 0x4004, 0, 0},
+        {0xffffffffffffffffull, 0x4041, 0xbc8939774eec7147ull, 0x4004, 0, 0}, {0x9a3b5c7d0e1f2031ull, 0x401e, 0xb2efe55d83d44a79ull, 0x4003, 0, 0},
+        {0xffffffffffffffffull, 0x3ffe, QuietNan, 0x7fff, DomainError, FE_INVALID}, {0, 0x0000, QuietNan, 0x7fff, DomainError, FE_INVALID},
+        {Infinity, 0x7fff, Infinity, 0x7fff, 0, 0}, {Infinity, 0xffff, QuietNan, 0x7fff, DomainError, FE_INVALID},
+        {0, 0xffff, QuietNan, 0x7fff, DomainError, FE_INVALID},
+    }, Extended64);
+    CheckInverseHyperbolic("asinhl", asinhl_nid_postfix, {
+        {0x8000000000000000ull, 0x3fbd, 0x8000000000000000ull, 0x3fbd, 0, 0}, {0xffffffffffffffffull, 0x3fbc, 0xffffffffffffffffull, 0x3fbc, 0, 0},
+        {0x8000000000000000ull, 0xbfbd, 0x8000000000000000ull, 0xbfbd, 0, 0}, {0x8000000000000000ull, 0x3ffe, 0xf661657628b04ca6ull, 0x3ffd, 0, 0},
+        {0x8000000000000000ull, 0xbfff, 0xe1a1b30bcea13660ull, 0xbffe, 0, 0}, {0xc000000000000000ull, 0x4002, 0xcb819ac7cdf41f3cull, 0x4000, 0, 0},
+        {0x8000000000000000ull, 0x4042, 0xbc8939774eec7147ull, 0x4004, 0, 0}, {0xffffffffffffffffull, 0xc041, 0xbc8939774eec7147ull, 0xc004, 0, 0},
+        {0xb5a1c3e5f7091b2dull, 0x3fe8, 0xb5a1c3e5f708275bull, 0x3fe8, 0, 0}, {0, 0x8000, 0, 0x8000, 0, 0},
+        {Infinity, 0xffff, Infinity, 0xffff, 0, 0},
+    }, Extended64);
+    CheckInverseHyperbolic("atanhl", atanhl_nid_postfix, {
+        {0x8000000000000000ull, 0x3fde, 0x8000000000000000ull, 0x3fde, 0, 0}, {0xffffffffffffffffull, 0x3fdd, 0xffffffffffffffffull, 0x3fdd, 0, 0},
+        {0x8000000000000000ull, 0xbfde, 0x8000000000000000ull, 0xbfde, 0, 0}, {0x8000000000000000ull, 0x3ffe, 0x8c9f53d5681854bbull, 0x3ffe, 0, 0},
+        {0xc000000000000000ull, 0xbffe, 0xf913957192d2baa4ull, 0xbffe, 0, 0}, {0xffffffffffffffffull, 0x3ffe, 0xb437e057b116b792ull, 0x4003, 0, 0},
+        {0xabcdef0123456789ull, 0x3ff2, 0xabcdef1aee478b4dull, 0x3ff2, 0, 0},
+        {0x8000000000000000ull, 0x3fff, Infinity, 0x7fff, RangeError, FE_DIVBYZERO}, {0x8000000000000000ull, 0xbfff, Infinity, 0xffff, RangeError, FE_DIVBYZERO},
+        {0x8000000000000001ull, 0x3fff, QuietNan, 0x7fff, DomainError, FE_INVALID}, {Infinity, 0x7fff, QuietNan, 0x7fff, DomainError, FE_INVALID},
+    }, Extended64);
+    CheckInverseHyperbolic("log1pl at 53 bits", log1pl_nid_postfix, {
+        {0x8000000000000000ull, 0x3ffd, 0xe47fbe3cd4d11000ull, 0x3ffc, 0, 0}, {0xc000000000000000ull, 0x3fff, 0xea9207870703c000ull, 0x3ffe, 0, 0},
+        {0xc800000000000000ull, 0x4005, 0x93af1138ddd18800ull, 0x4001, 0, 0},
+    }, Double53);
+    CheckInverseHyperbolic("acoshl at 53 bits", acoshl_nid_postfix, {
+        {0xc000000000000000ull, 0x3fff, 0xf661657628b05000ull, 0x3ffe, 0, 0}, {0xa000000000000000ull, 0x4003, 0xec0c59f2ea62f800ull, 0x4000, 0, 0},
+        {0x9a3b5c7d0e1f2031ull, 0x401e, 0xb2efe55d83d44800ull, 0x4003, 0, 0},
+    }, Double53);
+    CheckInverseHyperbolic("asinhl at 53 bits", asinhl_nid_postfix, {
+        {0x8000000000000000ull, 0x3ffe, 0xf661657628b05000ull, 0x3ffd, 0, 0}, {0xc000000000000000ull, 0x4002, 0xcb819ac7cdf42000ull, 0x4000, 0, 0},
+        {0x8000000000000000ull, 0xbfff, 0xe1a1b30bcea13800ull, 0xbffe, 0, 0},
+    }, Double53);
+    CheckInverseHyperbolic("atanhl at 53 bits", atanhl_nid_postfix, {
+        {0x8000000000000000ull, 0x3ffe, 0x8c9f53d568185000ull, 0x3ffe, 0, 0}, {0xc000000000000000ull, 0xbffe, 0xf913957192d2b800ull, 0xbffe, 0, 0},
+        {0xabcdef0123456789ull, 0x3ff2, 0xabcdef1aee479800ull, 0x3ff2, 0, 0},
+    }, Double53);
+}
+
 void TestLongLogExports() {
     Require(SameBits(log10l_nid_postfix(1000.0L), 0xc000000000000000ull, 0x4000), "log10l of 1000 is exactly 3");
     Require(SameBits(log2l_nid_postfix(8.0L), 0xc000000000000000ull, 0x4000), "log2l of 8 is exactly 3");
@@ -728,10 +1113,12 @@ void TestLongLogExports() {
 }
 
 int main() {
+    TestDecimalFloat();
     TestStod();
     CheckNoConversion(_Stodx_nid_postfix);
     CheckNoConversion(_Stofx_nid_postfix);
     CheckNoConversion(_Stoldx_nid_postfix);
+    TestDecimalScaleLimits();
     TestHexRange();
     TestUnscaledHexadecimal();
     TestLongDoubleHexadecimalPrecision();
@@ -739,12 +1126,15 @@ int main() {
     TestDoubleHelpers();
     TestFloatingRounds();
     TestFloatErrors();
+    TestScaledHexadecimal();
     TestScaledNan();
     TestIntegerErrors();
+    TestIntegerOutputsUnmapped();
     TestArithmetic();
     TestDispatch();
     TestLongDoubleHelpers();
     TestLongLog();
     TestLongLogAt53Bits();
+    TestLongInverseHyperbolic();
     TestLongLogExports();
 }

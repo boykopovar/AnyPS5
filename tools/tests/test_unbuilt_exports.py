@@ -33,6 +33,16 @@ class UnbuiltExportTests(unittest.TestCase):
         })
         self.assertEqual(self.unbuilt(root, ["core/libs/prx/libSceExample/src/Built.cpp"]), [Path("core/libs/prx/libSceExample/Export.cpp")])
 
+    def test_a_trailing_return_type_still_counts_as_a_definition(self):
+        root = self.tree({
+            "core/libs/prx/libSceExample/Built.cpp": "",
+            "core/libs/prx/libSceExample/Trailing.cpp": "auto APS5_VABI sceExampleTrailing(int value) -> int {\n    return value;\n}\n",
+            "core/libs/prx/libSceExample/Noexcept.cpp": "auto APS5_VABI sceExampleQuiet(int value) noexcept -> const int* try {\n    return nullptr;\n} catch (...) {\n    return nullptr;\n}\n",
+            "core/libs/prx/libSceExample/Declared.cpp": "auto APS5_VABI sceExampleDeclared(int value) -> int;\n",
+        })
+        self.assertEqual(self.unbuilt(root, ["core/libs/prx/libSceExample/Built.cpp"]),
+                         [Path("core/libs/prx/libSceExample/Noexcept.cpp"), Path("core/libs/prx/libSceExample/Trailing.cpp")])
+
     def test_a_sanitizer_build_skips_the_address_sanitizer_library(self):
         for flag in ("ANYPS5_ENABLE_ASAN", "ANYPS5_ENABLE_TSAN"):
             with self.subTest(flag=flag):
@@ -129,16 +139,16 @@ class UnbuiltExportTests(unittest.TestCase):
 
     def test_main_reports_exports_hidden_behind_documentation_includes(self):
         root = self.tree({
+            "build/CMakeCache.txt": "",
             "core/libs/prx/libSceExample/Built.cpp": '/* example\n#include "Forgotten.cpp"\n*/\n',
             "core/libs/prx/libSceExample/Forgotten.cpp": "int APS5_VABI forgotten() { return 7; }\n",
         })
-        for arguments in (["build"], ["build", "--json"]):
+        (root / "build/CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:INTERNAL={root.as_posix()}\n", encoding="utf-8")
+        for arguments in ([str(root / "build")], [str(root / "build"), "--json"]):
             with self.subTest(arguments=arguments), \
-                    patch.object(check_test_registration, "__file__", str(root / "tools/check_test_registration.py")), \
                     patch.object(check_test_registration, "built", return_value={"covered_tests"}), \
                     patch.object(check_test_registration, "registered", return_value={"covered_tests"}), \
                     patch.object(check_test_registration, "compiled", return_value={(root / "core/libs/prx/libSceExample/Built.cpp").resolve()}), \
-                    patch.object(check_test_registration, "skipped_libraries", return_value=set()), \
                     contextlib.redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(check_test_registration.main(arguments), 1)
             if "--json" in arguments:
@@ -178,9 +188,10 @@ class UnbuiltExportTests(unittest.TestCase):
                     compiled[0]: "int parse() { return 0; }\n",
                     compiled[1]: "int input() { return 0; }\n",
                 })
+                with (root / "build/CMakeCache.txt").open("a", encoding="utf-8") as cache:
+                    cache.write(f"CMAKE_HOME_DIRECTORY:INTERNAL={root.as_posix()}\n")
                 for arguments in ([str(root / "build")], [str(root / "build"), "--json"]):
                     with self.subTest(flag=flag, value=value, arguments=arguments[1:]), \
-                            patch.object(check_test_registration, "__file__", str(root / "tools/check_test_registration.py")), \
                             patch.object(check_test_registration, "built", return_value={"example_tests"}), \
                             patch.object(check_test_registration, "registered", return_value={"example_tests"}), \
                             patch.object(check_test_registration, "compiled", return_value={(root / name).resolve() for name in compiled}), \
@@ -209,7 +220,7 @@ class UnbuiltExportTests(unittest.TestCase):
             self.assertEqual(command, ["ninja", "-C", "build", "-t", "compdb"])
             return subprocess.CompletedProcess(command, 0, json.dumps(database), "")
 
-        with patch.object(check_test_registration, "ninja", return_value=("ninja", "utf-8")), \
+        with patch.object(check_test_registration, "ninja", return_value=("ninja", "utf-8", [])), \
                 patch.object(check_test_registration.subprocess, "run", side_effect=run):
             sources = check_test_registration.compiled("build")
         self.assertEqual(sources, {(root / "core/libs/prx/libSceExample/Export.cpp").resolve(),
@@ -224,6 +235,7 @@ class UnbuiltExportTests(unittest.TestCase):
                     patch.object(check_test_registration, "registered", return_value={"example_tests"}), \
                     patch.object(check_test_registration, "compiled", return_value=set()), \
                     patch.object(check_test_registration, "skipped_libraries", return_value=set()), \
+                    patch.object(check_test_registration, "source_directory", return_value=Path.cwd()), \
                     patch.object(check_test_registration, "unbuilt_exports", return_value=result), \
                     contextlib.redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(check_test_registration.main(["build"]), expected)
@@ -234,6 +246,7 @@ class UnbuiltExportTests(unittest.TestCase):
                 patch.object(check_test_registration, "registered", return_value={"example_tests"}), \
                 patch.object(check_test_registration, "compiled", return_value=set()), \
                 patch.object(check_test_registration, "skipped_libraries", return_value={"libSceAddressSanitizer"}), \
+                patch.object(check_test_registration, "source_directory", return_value=Path.cwd()), \
                 patch.object(check_test_registration, "unbuilt_exports", return_value=[]), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(check_test_registration.main(["build"]), 0)

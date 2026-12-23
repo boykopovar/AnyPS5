@@ -10,6 +10,7 @@
 #include "prx/libSceAgc/Cb/include/Dispatch.hpp"
 #include "prx/libSceAgc/Acb/include/Sync.hpp"
 #include "prx/libSceAgc/Acb/include/Memory.hpp"
+#include "prx/libSceAgc/DcbState/include/Marker.hpp"
 #include "prx/libSceAgc/Acb/include/Dispatch.hpp"
 #include "prx/libSceAgc/Acb/include/Control.hpp"
 #include <atomic>
@@ -93,7 +94,7 @@ ComputeCommandSizes MeasureComputeCommands() {
     bool encoded = sceAgcAcbAcquireMem(&buffer, 0x20380, nullptr, 0, 0x190) != nullptr;
     encoded = encoded && sceAgcCbSetShRegistersDirect(&buffer, &shaderRegister, 1) != nullptr;
     encoded = encoded && sceAgcCbSetShRegisterRangeDirect(&buffer, UserDataRegister, userData.data(), 2) != nullptr;
-    encoded = encoded && sceAgcAcbPushMarker(&buffer, "1234567890123456789012345678901", 0) != nullptr;
+    encoded = encoded && AgcPushNopMarker_nid_no_patch(&buffer, "1234567890123456789012345678901", "sceAgcAcbPushMarker") != nullptr;
     encoded = encoded && sceAgcCbDispatch(&buffer, 1, 1, 1, 0) != nullptr;
     encoded = encoded && sceAgcAcbPopMarker(&buffer) != nullptr;
     const auto dispatchBytes = static_cast<std::uint64_t>(buffer.cursor_up - words.data()) * 4;
@@ -536,7 +537,7 @@ void Sequence::SubmitCompute(const Item& item) {
         bool encoded = sceAgcAcbAcquireMem(&buffer, 0x20380u | (batchStarted ? 0u : 1u), nullptr, 0, 0x190) != nullptr;
         encoded = encoded && sceAgcCbSetShRegistersDirect(&buffer, registers, registerCount) != nullptr;
         encoded = encoded && sceAgcCbSetShRegisterRangeDirect(&buffer, UserDataRegister, userDataWords.data(), 2) != nullptr;
-        if (item.name != nullptr) encoded = encoded && sceAgcAcbPushMarker(&buffer, item.name, 0) != nullptr;
+        if (item.name != nullptr) encoded = encoded && AgcPushNopMarker_nid_no_patch(&buffer, item.name, "sceAgcAcbPushMarker") != nullptr;
         if (item.type == ItemType::Compute) {
             encoded = encoded && sceAgcCbDispatch(&buffer, item.gpu.groups[0], item.gpu.groups[1], item.gpu.groups[2], modifier) != nullptr;
         } else {
@@ -756,6 +757,7 @@ int CreateIn(Manager* manager, TSequences& sequences, std::uint32_t& free, std::
         sequence.Abandon();
         return SequenceNullArgument;
     }
+    errno = savedErrno;
     free &= ~(std::uint32_t{1} << index);
     return 0;
 }
@@ -1037,6 +1039,7 @@ int Initialize(void* self, void* memory, std::uint64_t size, std::uint32_t worke
             errno = savedErrno;
             return ManagerInvalidArgument;
         }
+        errno = savedErrno;
         if (localConfig.version > 1) return ManagerInvalidArgument;
     }
     const ConfigParams& settings = config != nullptr ? localConfig : DefaultConfig;
@@ -1143,6 +1146,7 @@ std::uint64_t APS5_VABI _ZN3sce3Job10JobManager27calculateRequiredMemorySizeEPKN
         errno = savedErrno;
         return 0;
     }
+    errno = savedErrno;
     if (localParams.version > 1 || localParams.workers == 0 || localParams.workers > MaxWorkers || localParams.sequences > MaxSequences) return 0;
     const bool unified = localParams.version == 1;
     const std::uint32_t computeSequences = unified ? localParams.computeSequences : 0;
