@@ -12,7 +12,7 @@ namespace AgcDriver::Graphics {
 
 struct Context;
 
-enum class TextureRepack : std::uint32_t { Float10_11_11, DepthToFloat, Rotate1_5_5_5, Depth32Stride };
+enum class TextureRepack : std::uint32_t { Float10_11_11, DepthToFloat, Rotate1_5_5_5, Depth32Stride, DepthStencilToFloat };
 
 VkFormat ResolveTextureFormat(std::uint32_t guestFormat);
 VkFormat DccClearTextureFormat(std::uint32_t guestFormat);
@@ -21,6 +21,7 @@ std::uint32_t SrgbDecodeFormats(PFN_vkGetPhysicalDeviceFormatProperties formatPr
 std::uint32_t ScaledSampledFormats(PFN_vkGetPhysicalDeviceFormatProperties formatProperties, VkPhysicalDevice physical);
 std::uint32_t OptionalSampledFormats(PFN_vkGetPhysicalDeviceFormatProperties formatProperties, VkPhysicalDevice physical);
 VkFormat SampledTextureFormat(const Context& context, std::uint32_t guestFormat);
+VkFormat ComparedTextureFormat(const Context& context, std::uint32_t guestFormat);
 std::uint32_t SrgbCopyFormats(PFN_vkGetPhysicalDeviceFormatProperties formatProperties, VkPhysicalDevice physical, std::uint32_t decodeFormats);
 bool SrgbExpandsToRgba8(const Context& context, std::uint32_t guestFormat);
 bool IsSrgbTextureFormat(std::uint32_t guestFormat);
@@ -32,6 +33,7 @@ VkFormat Uint16ExportAlias(VkFormat format);
 std::uint32_t BytesPerElement(std::uint32_t guestFormat);
 bool IsConvertedTextureFormat(std::uint32_t guestFormat);
 bool IsRepackedTextureFormat(std::uint32_t guestFormat);
+bool IsUnpackedDepthStencilFormat(std::uint32_t guestFormat);
 TextureRepack TextureRepackFor(std::uint32_t guestFormat);
 std::uint32_t RepackTextureWord(std::uint32_t word);
 std::uint32_t RotateTextureWord(std::uint32_t word);

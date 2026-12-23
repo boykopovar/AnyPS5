@@ -241,10 +241,15 @@ VkFormat SampledTextureFormat(const Context& context, std::uint32_t guestFormat)
     if (guestFormat == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format10_11_11Float) || guestFormat == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format11_11_10Float)) return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
     if (guestFormat == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format1_5_5_5UNorm)) return VK_FORMAT_A1R5G5B5_UNORM_PACK16;
     const auto format = static_cast<ShaderRecompiler::IrBufferFormat>(guestFormat);
-    if (format == ShaderRecompiler::IrBufferFormat::Format8_24UNorm && !SampledDepth24S8(context)) return VK_FORMAT_R32_SFLOAT;
+    if (IsUnpackedDepthStencilFormat(guestFormat)) return VK_FORMAT_R32G32_SFLOAT;
     if (format == ShaderRecompiler::IrBufferFormat::FormatX24_8_32Float && !SampledDepth32S8(context)) return VK_FORMAT_R32_SFLOAT;
     if ((context.srgbDecodeFormats & ShaderRecompiler::SrgbDecodeBit(format)) == 0u) return ResolveTextureFormat(guestFormat);
     return ResolveTextureFormat(static_cast<std::uint32_t>(ShaderRecompiler::SrgbUnormFormat(format)));
+}
+
+VkFormat ComparedTextureFormat(const Context& context, std::uint32_t guestFormat) {
+    if (!IsUnpackedDepthStencilFormat(guestFormat)) return SampledTextureFormat(context, guestFormat);
+    return SampledDepth24S8(context) ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_R32_SFLOAT;
 }
 
 std::uint32_t SrgbCopyFormats(PFN_vkGetPhysicalDeviceFormatProperties formatProperties, VkPhysicalDevice physical, std::uint32_t decodeFormats) {
@@ -321,6 +326,7 @@ VkComponentSwizzle TextureComponentChannel(std::uint32_t guestFormat, VkComponen
     constexpr std::array<VkComponentSwizzle, 4> bgra{VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A};
     constexpr std::array<VkComponentSwizzle, 4> abgr{VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R};
     constexpr std::array<VkComponentSwizzle, 4> argb{VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B};
+    constexpr std::array<VkComponentSwizzle, 4> rgrg{VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G};
     constexpr std::array<VkComponentSwizzle, 4> grba{VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
     switch (guestFormat) {
         case 133: return bgrb[index];
@@ -328,6 +334,7 @@ VkComponentSwizzle TextureComponentChannel(std::uint32_t guestFormat, VkComponen
         case 135: return abgr[index];
         case 136: return argb[index];
         case 137: return grba[index];
+        case 141: return rgrg[index];
         case 43: return bgra[index];
         default: return component;
     }
@@ -343,6 +350,10 @@ bool IsConvertedTextureFormat(std::uint32_t guestFormat) {
 
 bool IsRepackedTextureFormat(std::uint32_t guestFormat) {
     return guestFormat == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format10_11_11Float) || guestFormat == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format1_5_5_5UNorm);
+}
+
+bool IsUnpackedDepthStencilFormat(std::uint32_t guestFormat) {
+    return guestFormat == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format8_24UNorm);
 }
 
 TextureRepack TextureRepackFor(std::uint32_t guestFormat) {

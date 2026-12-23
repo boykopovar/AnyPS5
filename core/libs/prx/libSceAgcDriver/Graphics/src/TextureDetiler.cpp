@@ -446,7 +446,7 @@ void TextureDetiler::DispatchRepack(VkCommandBuffer commands, VkBuffer source, s
     const auto sourceDescriptorOffset = sourceOffset - sourceOffset % alignment;
     const auto destinationDescriptorOffset = destinationOffset - destinationOffset % alignment;
     const auto sourceRange = sourceOffset - sourceDescriptorOffset + bytes;
-    const auto destinationRange = destinationOffset - destinationDescriptorOffset + bytes;
+    const auto destinationRange = destinationOffset - destinationDescriptorOffset + (repack == TextureRepack::DepthStencilToFloat ? bytes * 2u : bytes);
     Require(sourceRange <= context.limits.maxStorageBufferRange && destinationRange <= context.limits.maxStorageBufferRange, "a texel repack exceeds the device's storage buffer range");
     const auto words = repack == TextureRepack::Depth32Stride ? bytes / 8u : bytes / 4u;
     if (skipLow != 0u || skipHigh != 0u) RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
