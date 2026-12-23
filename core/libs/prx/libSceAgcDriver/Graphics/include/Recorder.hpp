@@ -1327,6 +1327,7 @@ private:
     std::uint64_t passGeneration = 0;
     bool graphicsWritesPending = false;
     std::vector<std::shared_ptr<void>> holdKept;
+    std::vector<std::vector<std::shared_ptr<void>>> strandedKept;
     std::uint64_t holdKeptSerial = 0;
     std::deque<std::unique_ptr<Batch>> inFlight;
     std::exception_ptr validationFailure;

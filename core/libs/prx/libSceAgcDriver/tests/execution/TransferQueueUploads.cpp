@@ -260,6 +260,62 @@ void failedCopyBackSubmitKeepsBatch(AgcDriver::VulkanDevice& device, Recorder& r
     Require(unread(scene.destination, bytes), "a copy-back that was never submitted wrote its destination");
 }
 
+struct DeviceFaults {
+    static inline PFN_vkGetDeviceProcAddr real = nullptr;
+    static inline bool failWaits = false;
+
+    static VKAPI_ATTR VkResult VKAPI_CALL wait(VkDevice, const VkSemaphoreWaitInfo*, std::uint64_t) { return VK_ERROR_OUT_OF_HOST_MEMORY; }
+
+    static VKAPI_ATTR VkResult VKAPI_CALL idle(VkDevice) { return VK_ERROR_OUT_OF_HOST_MEMORY; }
+
+    static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL resolve(VkDevice device, const char* name) {
+        if (failWaits && std::string_view(name) == "vkWaitSemaphoresKHR") return reinterpret_cast<PFN_vkVoidFunction>(&wait);
+        if (failWaits && std::string_view(name) == "vkDeviceWaitIdle") return reinterpret_cast<PFN_vkVoidFunction>(&idle);
+        return real(device, name);
+    }
+
+    static Context Wrap(Context context) {
+        real = context.deviceProc;
+        context.deviceProc = &resolve;
+        return context;
+    }
+};
+
+void failedCopyBackWaitKeepsOwners(AgcDriver::VulkanDevice& device) {
+    const auto context = device.graphicsContext();
+    constexpr std::size_t bytes = 1u << 20u;
+    auto scene = copyBackScene(context, bytes, 0x66u);
+    const std::weak_ptr<Buffer> source = scene.written;
+    BatchHold gate(context.device);
+    {
+        Recorder recorder(DeviceFaults::Wrap(context), true);
+        std::uint64_t writer = 0;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            gate.ArmTransfer(recorder);
+            recordWriterAndCopyBack(context, recorder, scene);
+            writer = recorder.SubmitAndEpoch();
+        }
+        scene.written.reset();
+        Require(recorder.WaitSerialFor(writer, 10'000'000'000ull), "the main-queue writer did not finish while its copy-back was held");
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            DeviceFaults::failWaits = true;
+            bool failed = false;
+            try {
+                recorder.Sync();
+            } catch (const std::runtime_error&) {
+                failed = true;
+            }
+            DeviceFaults::failWaits = false;
+            Require(failed, "a failed copy-back wait did not reach the caller");
+        }
+        Require(!source.expired(), "the copy-back source was destroyed while the copy-back may still run");
+        Require(gate.Release() == VK_SUCCESS, "cannot release the transfer hold");
+    }
+    Require(source.expired(), "the copy-back source was still kept after its recorder was destroyed");
+}
+
 void noCopyBackLane(AgcDriver::VulkanDevice& device, Recorder& recorder) {
     const auto context = device.graphicsContext();
     Require(!recorder.CopyBackLane(), "a copy-back lane without a transfer lane");
@@ -363,6 +419,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
         laterUsersWaitForCopyBack(*device, *recorder);
         landedCopyBackStillImported(*device, *recorder);
         failedCopyBackSubmitKeepsBatch(*device, *recorder);
+        failedCopyBackWaitKeepsOwners(*device);
         RuntimeSwitches::Assign(RuntimeSwitch::TransferQueue, false);
         Require(!recorder->TransferLane(), "turning the switch off left the transfer lane on");
         mirroredInputs(*device, *recorder, false);
