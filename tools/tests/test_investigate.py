@@ -91,5 +91,84 @@ class InvestigationTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][:3], ["git", "merge-base", "--is-ancestor"])
 
 
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        import os
+        import subprocess
+        import tempfile
+
+        report = json.loads((Path(tool.__file__).resolve().parents[1] / "docs/run-report-fixtures/stop-none.json").read_bytes())
+        recipe = dict(format="anyps5-recipe", version=1, run=dict(id=report["run"]["id"]),
+                      anyps5=dict(commit=report["anyps5"]["commit"]), argv=["private"], configFiles=["private"],
+                      environment={"example": "private"},
+                      input=dict(live=False, recording="anyps5-pad.txt", keyboardIgnored=True, recordingTruncated=False,
+                                 script=None, record=None, replay=None, scriptLoopMs=None))
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            report_path = folder / "report.json.gz"
+            recipe_path = folder / "recipe.json"
+            pad_path = folder / "pad.txt"
+            report_path.write_bytes(gzip.compress(json.dumps(report).encode()))
+            recipe_path.write_text(json.dumps(recipe), encoding="utf-8")
+            pad_path.write_bytes(b"private")
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                result = subprocess.run([sys.executable, tool.__file__, "--run", str(report_path), str(recipe_path), str(pad_path)],
+                                        stdout=write_fd, stderr=subprocess.PIPE)
+            finally:
+                os.close(write_fd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = tool.sys.stdout
+        try:
+            tool.sys.stdout = None
+            tool.write_stdout("output")
+        finally:
+            tool.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = tool.sys.stdout
+        try:
+            broken = BrokenPipe()
+            tool.sys.stdout = broken
+            with patch.object(tool.os, "open", side_effect=OSError(24, "too many open files")):
+                tool.write_stdout("output")
+            self.assertIsNot(tool.sys.stdout, broken)
+            tool.sys.stdout.flush()
+        finally:
+            tool.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        import os
+
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = tool.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            tool.sys.stdout = broken
+            with patch.object(tool.os, "open", return_value=devnull), \
+                    patch.object(tool.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                tool.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(tool.sys.stdout, broken)
+            tool.sys.stdout.flush()
+        finally:
+            tool.sys.stdout = original
+
+
 if __name__ == "__main__":
     unittest.main()
