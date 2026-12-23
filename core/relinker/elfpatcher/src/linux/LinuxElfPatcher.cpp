@@ -121,17 +121,61 @@ void RequireZeroImportSlotAddends(const std::vector<std::uint8_t>& table) {
     }
 }
 
+void RequireRelativeAddendsInImage(const std::vector<Domain::ProgramHeader>& headers, const std::vector<std::uint8_t>& table) {
+    auto first = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t end = 0;
+    for (const auto& header : headers) {
+        if (header.Type != PT_LOAD || header.MemorySize == 0) continue;
+        first = std::min(first, header.MappedAddress);
+        end = std::max(end, header.MemorySize > std::numeric_limits<std::uint64_t>::max() - header.MappedAddress
+            ? std::numeric_limits<std::uint64_t>::max() : header.MappedAddress + header.MemorySize);
+    }
+    for (std::size_t entry = 0; entry < table.size(); entry += kRelaEntrySize) {
+        if (static_cast<std::uint32_t>(Io::ReadU64(table, entry + 8)) != R_X86_64_RELATIVE) continue;
+        const auto addend = Io::ReadU64(table, entry + 16);
+        if (addend < first || addend > end)
+            throw Domain::RelinkerException("Relative relocation addend is outside the ELF image", addend);
+    }
+}
+
 void RequireFileRange(const std::vector<std::uint8_t>& buf, const Domain::ProgramHeader& load) {
     if (load.Offset > buf.size() || load.FileSize > buf.size() - load.Offset)
         throw Domain::RelinkerException("PT_LOAD at " + Hex(load.MappedAddress) + " has file bytes outside the input");
 }
 
 void RequireLoaded(const std::vector<Domain::ProgramHeader>& headers, const std::uint64_t address, const std::uint64_t size, const std::uint32_t flags, const std::string& what) {
-    for (const auto& header : headers)
-        if (header.Type == PT_LOAD && (header.Flags == 0 || (header.Flags & flags) == flags) && address >= header.MappedAddress && address - header.MappedAddress < header.MemorySize && size <= header.MemorySize - (address - header.MappedAddress))
-            return;
-    const auto range = size > 1 ? " (" + std::to_string(size) + " bytes) does not fit inside " : std::string(" is not inside ");
-    throw Domain::RelinkerException(what + " " + Hex(address) + range + ((flags & PF_X) != 0 ? "an executable" : (flags & PF_W) != 0 ? "a writable" : "a") + " PT_LOAD segment");
+    const auto reject = [&]() {
+        const auto range = size > 1 ? " (" + std::to_string(size) + " bytes) does not fit inside " : std::string(" is not inside ");
+        throw Domain::RelinkerException(what + " " + Hex(address) + range + ((flags & PF_X) != 0 ? "an executable" : (flags & PF_W) != 0 ? "a writable" : "a") + " PT_LOAD segment");
+    };
+    const auto owner = [&](const std::uint64_t vaddr) -> const Domain::ProgramHeader* {
+        const Domain::ProgramHeader* found = nullptr;
+        for (const auto& header : headers) {
+            if (header.Type != PT_LOAD || header.MemorySize == 0 || vaddr < header.MappedAddress || vaddr - header.MappedAddress >= header.MemorySize) continue;
+            if (!found || header.MappedAddress > found->MappedAddress) found = &header;
+        }
+        return found;
+    };
+    const auto nextStart = [&](const std::uint64_t vaddr) {
+        auto next = std::numeric_limits<std::uint64_t>::max();
+        for (const auto& header : headers)
+            if (header.Type == PT_LOAD && header.MemorySize != 0 && header.MappedAddress > vaddr)
+                next = std::min(next, header.MappedAddress);
+        return next;
+    };
+    const auto coveredUntil = [&](const std::uint64_t vaddr) {
+        const auto* segment = owner(vaddr);
+        if (!segment || (segment->Flags != 0 && (segment->Flags & flags) != flags)) reject();
+        if (segment->MappedAddress > std::numeric_limits<std::uint64_t>::max() - segment->MemorySize)
+            throw Domain::RelinkerException("PT_LOAD at " + Hex(segment->MappedAddress) + " has a memory range beyond the address space");
+        return std::min(segment->MappedAddress + segment->MemorySize, nextStart(vaddr));
+    };
+    if (size == 0) {
+        coveredUntil(address);
+        return;
+    }
+    if (address > std::numeric_limits<std::uint64_t>::max() - size) reject();
+    for (std::uint64_t covered = address; covered < address + size; covered = coveredUntil(covered)) {}
 }
 
 std::uint64_t RelocationWidth(const std::vector<std::uint8_t>& relocations, const std::size_t entry) {
@@ -261,14 +305,18 @@ std::vector<TracedImport> TracedImports(const Domain::SysVDynamicSection& dynSec
             const auto type = static_cast<std::uint32_t>(info);
             const auto symbol = info >> 32;
             const auto target = Io::ReadU64(table, entry);
-            if ((type != R_X86_64_GLOB_DAT && type != R_X86_64_JUMP_SLOT) || symbol == 0)
+            if ((type != R_X86_64_GLOB_DAT && type != R_X86_64_JUMP_SLOT && type != R_X86_64_64) || symbol == 0)
                 continue;
-            if (type == R_X86_64_GLOB_DAT && !dynSection.FunctionImports.contains(target))
+            if (type != R_X86_64_JUMP_SLOT && !dynSection.FunctionImports.contains(target))
+                continue;
+            if (type == R_X86_64_64 && Io::ReadU64(table, entry + 16) != 0)
                 continue;
             if (symbol >= dynSection.DynSymData.size() / kSymEntrySize)
                 throw Domain::RelinkerException("Invalid import symbol index", target);
             const auto symbolOffset = static_cast<std::size_t>(symbol * kSymEntrySize);
-            if (Io::ReadU16(dynSection.DynSymData, symbolOffset + 6) != SHN_UNDEF || dynSection.DynSymData[symbolOffset + 4] >> 4 == STB_WEAK)
+            if (Io::ReadU16(dynSection.DynSymData, symbolOffset + 6) != SHN_UNDEF)
+                continue;
+            if ((dynSection.DynSymData[symbolOffset + 4] & 15) == STT_OBJECT)
                 continue;
             auto name = ReadDynamicString(dynSection.DynStrData, Io::ReadU32(dynSection.DynSymData, symbolOffset));
             if (name.empty())
@@ -345,9 +393,13 @@ std::vector<std::uint8_t> TracePrologue(const std::uint64_t vaddr, const std::ui
     const auto loop = code.size();
     code.insert(code.end(), {0x4c, 0x39, 0xe3, 0x73, 0x00});
     const auto exit = code.size();
-    code.insert(code.end(), {0x48, 0x8b, 0x03, 0x48, 0x8b, 0x3c, 0x03, 0x48, 0x8b, 0x73, 0x08, 0x48, 0x01, 0xde, 0x48, 0x8b, 0x53, 0x10, 0x48, 0x01, 0xda});
+    code.insert(code.end(), {0x48, 0x8b, 0x03, 0x48, 0x8b, 0x3c, 0x03, 0x48, 0x85, 0xff, 0x74, 0x00});
+    const auto nullSlot = code.size() - 1;
+    code.insert(code.end(), {0x48, 0x8b, 0x73, 0x08, 0x48, 0x01, 0xde, 0x48, 0x8b, 0x53, 0x10, 0x48, 0x01, 0xda});
     rip({0xff, 0x15}, function);
-    code.insert(code.end(), {0x48, 0x8b, 0x0b, 0x48, 0x89, 0x04, 0x0b, 0x48, 0x83, 0xc3, 0x18, 0xeb});
+    code.insert(code.end(), {0x48, 0x8b, 0x0b, 0x48, 0x89, 0x04, 0x0b});
+    code[nullSlot] = static_cast<std::uint8_t>(code.size() - (nullSlot + 1));
+    code.insert(code.end(), {0x48, 0x83, 0xc3, 0x18, 0xeb});
     code.push_back(static_cast<std::uint8_t>(static_cast<std::int8_t>(static_cast<std::int64_t>(loop) - static_cast<std::int64_t>(code.size() + 1))));
     code[exit - 1] = static_cast<std::uint8_t>(code.size() - exit);
     code.insert(code.end(), {0x48, 0x83, 0xc4, 0x08, 0x41, 0x5c, 0x5b, 0x5a});
@@ -359,12 +411,23 @@ void RequireBaseAlignment(const std::uint64_t base, const std::uint64_t alignmen
         throw Domain::RelinkerException("Fixed Linux base " + Hex(base) + " is not a multiple of the PT_LOAD alignment " + Hex(alignment));
 }
 
-void RebaseProgramHeaders(std::vector<std::uint8_t>& buf, const std::uint64_t tableOffset, const std::uint16_t entrySize, const std::uint16_t count, const std::uint64_t base) {
+void RebaseProgramHeaders(std::vector<std::uint8_t>& buf, const std::uint64_t tableOffset, const std::uint16_t entrySize, const std::uint16_t count, const std::uint64_t base, std::optional<Domain::ProgramHeader> pageZeroAlias) {
     for (std::uint16_t index = 0; index < count; ++index) {
         const auto header = static_cast<std::size_t>(tableOffset + static_cast<std::uint64_t>(index) * entrySize);
         const auto type = Io::ReadU32(buf, header + kPhdrTypeOffset);
         if (type == PT_NULL || type == PT_GNU_STACK)
             continue;
+        if (pageZeroAlias && type == PT_LOAD &&
+            Io::ReadU32(buf, header + kPhdrFlagsOffset) == pageZeroAlias->Flags &&
+            Io::ReadU64(buf, header + kPhdrOffsetOffset) == pageZeroAlias->Offset &&
+            Io::ReadU64(buf, header + kPhdrVaddrOffset) == pageZeroAlias->MappedAddress &&
+            Io::ReadU64(buf, header + kPhdrPaddrOffset) == pageZeroAlias->PhysicalAddress &&
+            Io::ReadU64(buf, header + kPhdrFileSizeOffset) == pageZeroAlias->FileSize &&
+            Io::ReadU64(buf, header + kPhdrMemSizeOffset) == pageZeroAlias->MemorySize &&
+            Io::ReadU64(buf, header + kPhdrAlignOffset) == pageZeroAlias->Alignment) {
+            pageZeroAlias = std::nullopt;
+            continue;
+        }
         const auto address = Rebased(base, Io::ReadU64(buf, header + kPhdrVaddrOffset), "Program header address");
         if (type == PT_LOAD) {
             RequireBaseAlignment(base, Io::ReadU64(buf, header + kPhdrAlignOffset));
@@ -384,7 +447,8 @@ LinuxElfPatcher::LinuxElfPatcher(
     std::shared_ptr<ISectionHeaderTableBuilder> sectionHeaderTableBuilder,
     std::shared_ptr<Io::IByteWriter> byteWriter,
     std::optional<std::uint64_t> fixedBase,
-    bool traceImports
+    bool traceImports,
+    bool pageZeroAlias
 )
     : _entryStubBuilder(std::move(entryStubBuilder))
     , _programHeaderLayoutBuilder(std::move(programHeaderLayoutBuilder))
@@ -392,6 +456,7 @@ LinuxElfPatcher::LinuxElfPatcher(
     , _byteWriter(std::move(byteWriter))
     , _fixedBase(fixedBase)
     , _traceImports(traceImports)
+    , _pageZeroAlias(pageZeroAlias)
 {
 }
 
@@ -445,6 +510,7 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
     const bool dependencyDiagnostics,
     const std::vector<Codegen::TrampolineSite>& trampolines)
 {
+    _importNames.clear();
     const auto dynSection = ImportsByNid(sourceDynSection);
     if (runPath.empty() || runPath.front() == ':' || runPath.back() == ':' || runPath.find("::") != std::string::npos)
         throw Domain::RelinkerException("Empty Linux run path component is not supported");
@@ -458,6 +524,7 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
         throw Domain::RelinkerException("--trace-imports requires libc.prx among the libraries");
     RequireZeroImportSlotAddends(dynSection.RelaData);
     RequireZeroImportSlotAddends(dynSection.RelaPltData);
+    RequireRelativeAddendsInImage(originalHeaders, dynSection.RelaData);
     if (_fixedBase)
         RequireOnlyDependencies(dynSection.DynamicSegmentData);
     RequireLoaded(originalHeaders, Io::ReadU64(sourceElf, kEhdrEntryOffset), 1, PF_X, "e_entry");
@@ -466,6 +533,13 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
             RequireLoaded(originalHeaders, Io::ReadU64(*relocationTable, entry), RelocationWidth(*relocationTable, entry), PF_W, name);
     if (!dynSection.RelaPltData.empty())
         RequireLoaded(originalHeaders, originalPltGotVaddr, lazyBinding ? kLazyPltGotBytes : kPltGotEntryBytes, lazyBinding ? PF_W : 0U, "DT_PLTGOT");
+    const auto& preinit = dynSection.PreinitArray;
+    if (preinit) {
+        if (preinit->Size % sizeof(std::uint64_t) != 0)
+            throw Domain::RelinkerException("DT_PREINIT_ARRAYSZ is not a whole number of pointers");
+        if (preinit->Size != 0)
+            RequireLoaded(originalHeaders, preinit->Address, preinit->Size, PF_R, "DT_PREINIT_ARRAY");
+    }
     const auto traced = _traceImports ? TracedImports(dynSection) : std::vector<TracedImport>{};
     const std::uint64_t base = _fixedBase.value_or(0);
     const auto address = [this, base](const std::uint64_t vaddr) {
@@ -557,6 +631,12 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
                 throw Domain::RelinkerException("Invalid import symbol index", Io::ReadU64(*relocationTable, entry));
             if (r_sym >= firstDefined && r_sym < firstDefined + numDefined)
                 throw Domain::RelinkerException("Relocation references a defined dynamic symbol");
+            if (r_sym == 0) continue;
+            const auto target = Io::ReadU64(*relocationTable, entry);
+            const auto offset = static_cast<std::size_t>(r_sym) * kSymEntrySize;
+            const auto original = ReadDynamicString(sourceDynSection.DynStrData, Io::ReadU32(sourceDynSection.DynSymData, offset));
+            if (!original.empty() && original.find('#') == std::string::npos)
+                _importNames.emplace(std::pair{target, original}, ReadDynamicString(dynSection.DynStrData, Io::ReadU32(dynSection.DynSymData, offset)));
         }
     }
     if (!definedSymbols.empty()) {
@@ -706,6 +786,10 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
     _appendDynEntry(dynSegBuf, DT_HASH, address(vaddrOfExtraBlockOffset(hashOff)));
     _appendDynEntry(dynSegBuf, DT_GNU_HASH, address(vaddrOfExtraBlockOffset(gnuHashOff)));
     _appendDynEntry(dynSegBuf, DT_DEBUG, 0);
+    if (preinit && preinit->Size != 0) {
+        _appendDynEntry(dynSegBuf, DT_PREINIT_ARRAY, address(preinit->Address));
+        _appendDynEntry(dynSegBuf, DT_PREINIT_ARRAYSZ, preinit->Size);
+    }
     if (!relocations.empty()) {
         _appendDynEntry(dynSegBuf, DT_RELA, address(vaddrOfExtraBlockOffset(relaOff)));
         _appendDynEntry(dynSegBuf, DT_RELASZ, relocations.size());
@@ -800,7 +884,9 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
 
     std::uint64_t tableOff = phOff;
     std::uint16_t tableSlots = phNum;
-    if (const auto required = _programHeaderLayoutBuilder->RequiredProgramHeaderCount(originalHeaders); required > phNum && required <= std::numeric_limits<std::uint16_t>::max()) {
+    const bool pageZeroLoadRequested = _pageZeroAlias && _fixedBase && *_fixedBase != 0 &&
+        std::any_of(originalHeaders.begin(), originalHeaders.end(), [](const Domain::ProgramHeader& ph) { return ph.Type == PT_LOAD && ph.MappedAddress == 0; });
+    if (const auto required = _programHeaderLayoutBuilder->RequiredProgramHeaderCount(originalHeaders) + (pageZeroLoadRequested ? std::size_t{1} : std::size_t{0}); required > phNum && required <= std::numeric_limits<std::uint16_t>::max()) {
         alignBuf(buf, kPhdrHeaderAlignment);
         tableOff = static_cast<std::uint64_t>(buf.size());
         tableSlots = static_cast<std::uint16_t>(required);
@@ -817,6 +903,23 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
                 RequireBaseAlignment(*_fixedBase, header.Alignment);
     const auto movedLoadAlignment = SeparateSharedLoadPages(buf, headers);
 
+    std::optional<Domain::ProgramHeader> pageZeroAlias;
+    if (pageZeroLoadRequested) {
+        for (const auto& header : headers) {
+            if (header.Type != PT_LOAD || header.MappedAddress != 0)
+                continue;
+            Domain::ProgramHeader alias{};
+            alias.Type = PT_LOAD;
+            alias.Flags = header.Flags | PF_R | PF_W;
+            alias.Offset = header.Offset;
+            alias.FileSize = std::min(header.FileSize, kDefaultLoadAlignment);
+            alias.MemorySize = kDefaultLoadAlignment;
+            alias.Alignment = header.Alignment > kDefaultLoadAlignment ? header.Alignment : kDefaultLoadAlignment;
+            pageZeroAlias = alias;
+            break;
+        }
+    }
+
     ProgramHeaderLayoutRequest layoutRequest{};
     layoutRequest.PhOff = tableOff;
     layoutRequest.PhEntSize = phEntSize;
@@ -830,11 +933,12 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
     layoutRequest.InterpOffset = interpOff;
     layoutRequest.InterpSize = interpSize;
     layoutRequest.MovedLoadAlignment = movedLoadAlignment;
+    layoutRequest.PageZeroAlias = pageZeroAlias;
 
     const std::uint16_t writtenPh = _programHeaderLayoutBuilder->WriteLayout(buf, layoutRequest);
     _byteWriter->WriteU16(buf, kEhdrPhNumOffset, writtenPh);
     if (_fixedBase)
-        RebaseProgramHeaders(buf, tableOff, phEntSize, writtenPh, base);
+        RebaseProgramHeaders(buf, tableOff, phEntSize, writtenPh, base, pageZeroAlias);
 
     std::uint64_t relroStart = 0;
     std::uint64_t relroEnd = 0;

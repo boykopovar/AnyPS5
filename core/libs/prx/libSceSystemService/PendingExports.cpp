@@ -141,41 +141,6 @@ static_assert(offsetof(AppMessagingMessage, timestamp) == 8208);
 
 extern "C" {
 
-int APS5_VABI sceAppMessagingClearEventFlag(std::int32_t appId, std::uint64_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingReceiveMsg(AppMessagingMessage* message) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingSendMsg(std::uint32_t appId, std::uint32_t messageId, const void* data, std::size_t size, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingSendMsgToShellCore(std::uint32_t messageId, const void* data, std::size_t size, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingSendMsgToShellUI(std::uint32_t messageId, const void* data, std::size_t size, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingSetEventFlag(std::int32_t appId, std::uint64_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingTryGetEventFlag(std::uint64_t mask, std::uint64_t* flags, std::uint8_t clear) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceLncUtilAcquireCpuBudgetOfExtraAudioDevices() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -1791,7 +1756,7 @@ int APS5_VABI sceSystemServiceGetPlatformPrivacySetting(std::uint32_t* setting) 
         sceKernelCloseEventFlag(flag);
         value = polled == 0 ? 1 : 0;
     }
-    if (!GuestCopyOut_nid_no_patch(setting, &value, sizeof(value))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(setting, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
     return SYSTEM_SERVICE_OK;
 }
 

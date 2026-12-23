@@ -21,6 +21,8 @@ When sources disagree, say so in the pull request and in the debt entry.
 
 [prosper](https://github.com/mattias800/prosper)'s console oracle has published such measurements for libSceRtc, libc, libSceHttp, libSceNet, libSceUserService, libkernel and libSceAgc's packet builders. `python3 tools/library-oracle/library_oracle.py` replays them against the built modules, after `cmake --build build --target library_oracle_replay libs`, which builds the replay executable and the unpatched modules it loads from `build/core/libs/libs/unpatched`: it downloads the measurements from a pinned commit, checks their digest and fails on a result that is not in [known.tsv](../../tools/library-oracle/known.tsv). A pull request that fixes a listed case removes its line, and one that adds a difference explains it there.
 
+To replay only libc with the [single-configuration Ninja build](BUILD.md#full-build), run `cmake --build build --target library_oracle_replay libc`. On Windows, copy the [MinGW runtime DLLs](BUILD.md#windows-setup-and-troubleshooting) from the compiler used for the build into `build/core/libs/libs/unpatched` beside `libc.prx`. Run `python tools/library-oracle/library_oracle.py libc` on Windows or `python3 tools/library-oracle/library_oracle.py libc` on Linux. If the module fails to load, its cases can report `MISSING` even when the file exists.
+
 `python3 tools/run_job_manager_reference.py` runs the CPU JobManager fixtures of [JobManagerReference.cpp](../../core/libs/tests/JobManagerReference.cpp) through native relinker startup on Windows and Linux, against an owned `libSceJobManager.prx` (`--module`, a decrypted SELF or ELF) or the host fallback (`--host`). Configure with `BUILD_TESTING=ON` and build both `libs` and `job_manager_reference` before running it; the default build does not produce `job_manager_reference.prx`. It needs `--build` (a build directory with `core/libs/libs`) and `--relinker`, and on Windows `--toolchain`, the directory with the compiler runtime DLLs. Every fixture runs by default; `--cases` runs the named ones instead, and `--suite parity` leaves out `node_pool` and `worker_wait`, which stall with the owned module on host kernel services. Each fixture gets `--timeout` seconds (20 by default, at most 30) and prints one JSON result line. The per-fixture logs and `results.json` go to `--output`, which must not exist yet, or to a temporary directory whose path is printed. The exit status is 0 when every fixture passes, 1 when one fails or times out, and 2 when the arguments, staging or relinking fail.
 
 ## Public source baselines
@@ -72,13 +74,12 @@ buffer did not, so the export still throws. A silent stub is allowed only when i
 
 ## Finding the call sites
 
-1. Unwrap the title's decrypted `eboot.bin` with `tools/unwrap_self.py`
-   ([GAME_TESTING](GAME_TESTING.md)).
-   Run `python3 tools/inspect_self.py eboot.bin` to read the original metadata. In the JSON, `inner_elf`
-   and `records[].offset` are byte offsets in the SELF. `program_headers[].offset` is the original ELF
+1. For an fSELF executable, run `python3 tools/inspect_self.py eboot.bin` to inspect the container metadata. Skip this step for a plain ELF.
+   In the JSON, `inner_elf`
+   and `records[].offset` are byte offsets in the fSELF container. `program_headers[].offset` is the original ELF
    `p_offset`, and `vaddr` is the virtual address. The program header's `size` and `memory` are its
    file and memory sizes in bytes.
-2. Relink it with `--registry` ([USAGE](../user/USAGE.md)). `app.registry.json` lists every import of the executable
+2. Pass the ELF or fSELF executable directly to [the relinker](../user/USAGE.md) with `--registry`. `app.registry.json` lists every import of the executable
    with its `nid`, `relocationType`, `targetOffset` (the GOT slot) and `callSites` (virtual addresses). Bundled modules'
    registries have no `callSites`. `tools/nid_names.py --name sceXxx` gives the NID of a name, and `--nid` the name of a
    NID (without the `#` suffix).
@@ -90,7 +91,8 @@ buffer did not, so the export still throws. A silent stub is allowed only when i
      registers at the instruction that later transfers control to it.
    - `R_X86_64_JUMP_SLOT`: the call site is the PLT stub (`jmp *slot(%rip)`); the callers are the `call <stub>`
      instructions.
-3. Disassemble around the site. The ELF has no section headers, so `objdump -d` prints nothing; take the executable
+3. For `readelf`, use the plain ELF as `eboot.elf` or extract it from fSELF with
+   `python3 tools/unwrap_self.py eboot.bin eboot.elf`. The ELF has no section headers, so `objdump -d` prints nothing; take the executable
    `LOAD` segment from `readelf -lW`, cut it out at its file offset and disassemble it at its virtual address:
 
    ```sh
@@ -138,6 +140,13 @@ buffer did not, so the export still throws. A silent stub is allowed only when i
    overlapping relocations, and targets without executable file backing are omitted. Existing function exports
    keep their names. This static map does not execute initializers or apply runtime symbol interposition.
 
+   The assembly listing also labels these functions and the TLS descriptor trampoline (`elf_tlsdesc_plt`).
+   Look for `; ===== elf_init_array_0` to find the first initializer and `; -> elf_init_array_0` to find
+   direct calls and jumps to it. Disassembly restarts at `DT_INIT`, `DT_FINI` and `DT_TLSDESC_PLT` so that
+   padding before an entry cannot hide its first instruction. Array targets get labels only at decoded
+   instruction starts. Existing exports, import slots and stubs keep their names. If the array metadata
+   is malformed, the listing skips array labels with a warning. The Ghidra export rejects malformed arrays.
+
    This mode reads only a local NID database or cache, prints to stdout and cannot be combined with `--symbols-json`
    or `--out`. Without a local database it uses NIDs; `--no-names` skips the database entirely.
 
@@ -154,6 +163,32 @@ buffer did not, so the export still throws. A silent stub is allowed only when i
 
 The same steps work on a module: the code of a firmware module or of one in `sce_module/` gives the library's side of
 the contract.
+
+## Comparing measured calls
+
+For two authorized measurements, save one JSON object per line in each capture. For example, a call that
+returns the same handle it received could look like this:
+
+```json
+{"function":"lookup","args":[{"$handle":7}],"result":{"$handle":7},"thread":"worker"}
+```
+
+Run `python3 tools/behavior_replay.py reference.jsonl actual.jsonl`. A consistent change from handle 7 to
+handle 12 in the second capture still matches. Give each lifetime a distinct identity. Use `$pointer` for
+pointers and JSON `null` for a null pointer.
+
+All comparison modes ignore the top-level `tid` and `time_us` fields. If elapsed time is part of the behavior
+you want to compare, record it in both captures in a field such as `elapsed_us`.
+
+The default comparison follows call order. Use `--per-thread` for stable logical thread names when interleaving
+can vary, or `--cases` for independent records with unique string `case` IDs. The report gives the first
+divergence in each mismatching track. Exit status 0 means the measurements match, 1 means they differ,
+and 2 indicates an input or usage error.
+
+For floating-point measurements, `python3 tools/behavior_replay.py reference.jsonl actual.jsonl --atol 0.125`
+accepts `1.0` versus `1.125` but reports `1.0` versus `1.25`. The limit is absolute and applies to every
+floating-point field, so check that the same tolerance makes sense for all recorded units. Integers still
+compare exactly. A change from `1` to `1.0` changes the parsed type and still counts as a divergence.
 
 ## Citing it
 
@@ -177,6 +212,26 @@ debt entry, never in code or test names.
   exists ([libSceIme](debt/libSceIme.md) rebuilds its codepage checks from Unicode's tables).
 - The goal is interoperability: what a title needs from a system library to run. Nothing here is for bypassing
   licence, entitlement or online checks.
+
+## Rechecking an import tracker
+
+To revisit a startup log after updating your checkout, put the observed symbols in a Markdown file such as
+`tracker.md`. Use one row per symbol and put any candidate AnyPS5 pull request URLs in the third column.
+
+```markdown
+| Symbol | Kind | PR links |
+| --- | --- | --- |
+| `sceAudioOutOpen` | Function | |
+| `example_global` | Data | |
+```
+
+Run `python3 tools/import_retest.py tracker.md` from the checkout to inspect its `HEAD`. Pass
+`--observed <full-lowercase-commit-id>` to record the revision that produced the log. To include candidate
+states, pass `--prs pulls.json` with a saved `gh pr list --state all --json number,state,mergeable,body`
+snapshot from the upstream repository. A linked PR absent from that snapshot has unknown status.
+
+Data rows need manual review. A function match describes the source and can still leave some inputs
+unimplemented. Rerun startup to confirm whether the original failure is gone.
 
 ## Export and NID tools
 

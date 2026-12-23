@@ -27,6 +27,14 @@
 #include <string>
 #include <vector>
 
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+
+}
+
 namespace {
 
 using AgcDriver::Graphics::ColorTargetLayout;
@@ -227,8 +235,9 @@ int main() {
         if (!device) return VulkanTestSkipped;
         const bool split = std::getenv("APS5_NO_ATOMIC_PASSES") != nullptr;
         const Block imported(BlockBytes);
-        const bool inPlace = device->DrawInputsInPlace();
-        CheckTwoDraws(*device, std::string("a host-imported counter") + (split ? " with APS5_NO_ATOMIC_PASSES=1" : ""), imported.Address(), inPlace && !split);
+        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+        const bool imports = context.hostPointerImport || context.dmaBufImport;
+        CheckTwoDraws(*device, std::string("a host-imported counter") + (split ? " with APS5_NO_ATOMIC_PASSES=1" : ""), imported.Address(), imports && !split);
         CheckTwoDraws(*device, std::string("a copied counter") + (split ? " with APS5_NO_ATOMIC_PASSES=1" : ""), reinterpret_cast<std::uintptr_t>(CopiedCounter.data()), false);
         std::puts("atomic passes: draws only adding into a host-imported counter share a render pass, and every add lands");
         return 0;
