@@ -10,7 +10,7 @@
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Использование](../../user/USAGE.md), [Инструкции по сборке](../../dev/BUILD.md), [Архитектура](../../dev/ARCHITECTURE.md), [Технический долг проекта](../../dev/TechnicalDebt.md), [соглашения о стиле кода](../../dev/CONVENTIONS.md), [участие в разработке](../../../CONTRIBUTING.md)
 
-[**Направления развития**](../../dev/ProjectDirection.md) - [Интеграция AnyKyty](https://github.com/boykopovar/AnyPS5/discussions/32077), тестирование
+[**Направления развития**](../../dev/ProjectDirection.md) - [Сравнение графических движков](https://github.com/boykopovar/AnyPS5/discussions/32098), тестирование
 
 ## Статус
 

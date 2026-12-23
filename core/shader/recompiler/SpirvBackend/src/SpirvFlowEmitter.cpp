@@ -900,27 +900,33 @@ void EmitUnlessInvocationFaulted(SpirvValueEmitContext& ctx, StructuredFunctionS
     ctx.definitions.Emplace(&inst, result);
 }
 
+const IrValue* NanTestSource(const IrValue* test) {
+    if (test->Flags<std::uint64_t>() != 0u || test->Opcode() != IrOpcode::UGreaterThan32) return nullptr;
+    const auto* limit = test->Argument(1)->Resolve();
+    if (!limit->HasImmediate() || limit->ImmediateU32() != 0x7f800000u) return nullptr;
+    const auto* magnitude = test->Argument(0)->Resolve();
+    if (magnitude->Opcode() != IrOpcode::BitwiseAnd32 || magnitude->Flags<std::uint64_t>() != 0u) return nullptr;
+    for (std::size_t index = 0u; index < 2u; ++index) {
+        const auto* mask = magnitude->Argument(index)->Resolve();
+        if (mask->HasImmediate() && mask->ImmediateU32() == 0x7fffffffu) return magnitude->Argument(1u - index)->Resolve();
+    }
+    return nullptr;
+}
+
 const IrValue* RegionNanCondition(const IrValue* test) {
+    test = test->Resolve();
+    if (test->Opcode() != IrOpcode::LogicalAnd) return NanTestSource(test);
     std::vector<const IrValue*> pending{test};
     std::unordered_set<const IrValue*> visited;
     while (!pending.empty()) {
         test = pending.back()->Resolve();
         pending.pop_back();
         if (!visited.insert(test).second) continue;
-        if (test->Flags<std::uint64_t>() != 0u) continue;
-        if (test->Opcode() == IrOpcode::LogicalAnd) {
+        if (test->Opcode() == IrOpcode::LogicalAnd && test->Flags<std::uint64_t>() == 0u) {
             for (std::size_t index = test->ArgumentCount(); index > 0u; --index) pending.push_back(test->Argument(index - 1u));
             continue;
         }
-        if (test->Opcode() != IrOpcode::UGreaterThan32) continue;
-        const auto* limit = test->Argument(1)->Resolve();
-        if (!limit->HasImmediate() || limit->ImmediateU32() != 0x7f800000u) continue;
-        const auto* magnitude = test->Argument(0)->Resolve();
-        if (magnitude->Opcode() != IrOpcode::BitwiseAnd32 || magnitude->Flags<std::uint64_t>() != 0u) continue;
-        for (std::size_t index = 0u; index < 2u; ++index) {
-            const auto* mask = magnitude->Argument(index)->Resolve();
-            if (mask->HasImmediate() && mask->ImmediateU32() == 0x7fffffffu) return magnitude->Argument(1u - index)->Resolve();
-        }
+        if (const auto* source = NanTestSource(test)) return source;
     }
     return nullptr;
 }
