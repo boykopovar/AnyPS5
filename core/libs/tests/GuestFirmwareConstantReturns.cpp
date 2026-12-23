@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 namespace {
 
@@ -88,7 +89,13 @@ void CheckAvSettingModeHelpers() {
     source = 0x12345678;
     sceAvSettingSetVideoOutSource(nullptr, 7);
     Require(source == 0x12345678);
-    sceAvSettingSetVideoOutSource(reinterpret_cast<std::int32_t*>(0x10), 7);
+    bool unreadableFaulted = false;
+    try {
+        sceAvSettingSetVideoOutSource(reinterpret_cast<std::int32_t*>(0x10), 7);
+    } catch (const std::runtime_error& error) {
+        unreadableFaulted = std::strstr(error.what(), "sceAvSettingSetVideoOutSource called with an input the console module faults on") != nullptr;
+    }
+    Require(unreadableFaulted);
 }
 
 void CheckComposite() {
@@ -99,6 +106,11 @@ void CheckComposite() {
     Require(sceCompositorSetIndirectCompositionCommand() == 0);
     Require(sceCompositorSetIndirectRenderTargetConfigCommand() == 0);
     Require(sceCompositorGetDummySize() == 0x400);
+    Require(sceCompositorGetMemoryPoolAddress() == 0);
+    Require(sceCompositorGetMemoryPoolSize() == 0);
+    Require(sceCompositorGetNullCanvasHandle() == 0);
+    Require(sceCompositorGetSecondaryMemoryAddress() == 0);
+    Require(sceCompositorGetSecondaryMemorySize() == 0);
     Require(libSceCompositeUnknown_NMGq0MJ2iGo_nid_no_patch() == 0);
     const std::uint32_t virtualHandles[] = {0xff00, 0xff01, 0xffff, 0xffffff00, 0x1234ff78, 0xffffffff, 0x8000ff00};
     const std::uint32_t otherHandles[] = {0, 0xfe00, 0x7f00, 0x12345678, 0x100, 0xff};

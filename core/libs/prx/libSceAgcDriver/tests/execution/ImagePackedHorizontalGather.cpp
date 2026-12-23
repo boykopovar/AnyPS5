@@ -12,6 +12,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -29,6 +30,8 @@ constexpr std::uint32_t Threads = 32;
 constexpr std::uint32_t Width = 16;
 constexpr std::uint32_t Height = 4;
 constexpr std::uint32_t Format8888UNorm = 56;
+constexpr std::uint32_t Format8UNorm = 1;
+constexpr std::uint32_t Format88UNorm = 14;
 constexpr std::uint32_t IdentitySwizzle = 0xfacu;
 
 struct Shape {
@@ -56,11 +59,11 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t by
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
 }
 
-std::array<std::uint32_t, 8> TextureDescriptor(const Shape& shape) {
+std::array<std::uint32_t, 8> TextureDescriptor(const Shape& shape, std::uint32_t format) {
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Texels.data()));
     return {
         static_cast<std::uint32_t>(address >> 8u),
-        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format8888UNorm << 20u) | (((Width - 1u) & 3u) << 30u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((Width - 1u) & 3u) << 30u),
         ((Width - 1u) >> 2u) | ((Height - 1u) << 14u),
         IdentitySwizzle | (shape.type << 28u),
         (shape.layers - 1u) | (shape.baseArray << 16u), 0u, 0u, 0u,
@@ -71,20 +74,21 @@ std::array<std::uint32_t, 4> SamplerDescriptor() {
     return {(2u << 3u) | (2u << 6u), 0u, 0u, 0u};
 }
 
-void FillTexels(const Shape& shape) {
+std::uint8_t TexelByte(std::uint32_t x, std::uint32_t y, std::uint32_t layer, std::uint32_t c) {
+    return static_cast<std::uint8_t>(((layer * Height + y) * Width + x + 1u + c * 85u) & 0xffu);
+}
+
+void FillTexels(const Shape& shape, std::uint32_t format, std::uint32_t bytes) {
     Texels.fill(0);
-    const auto descriptor = TextureDescriptor(shape);
+    const auto descriptor = TextureDescriptor(shape, format);
     const auto surface = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(descriptor));
     const auto& mip = surface.mips.at(0);
     for (std::uint32_t layer = 0; layer < shape.layers; ++layer) {
         Require(surface.GuestOffset(layer, mip) + Height * mip.pitchBytes <= Texels.size(), "packed horizontal gather texels do not fit their buffer");
         for (std::uint32_t y = 0; y < Height; ++y) {
             for (std::uint32_t x = 0; x < Width; ++x) {
-                auto* texel = Texels.data() + surface.GuestOffset(layer, mip) + static_cast<std::uint64_t>(y) * mip.pitchBytes + static_cast<std::uint64_t>(x) * 4u;
-                texel[0] = static_cast<std::uint8_t>(x + 1u);
-                texel[1] = static_cast<std::uint8_t>(y + 1u);
-                texel[2] = static_cast<std::uint8_t>(layer + 1u);
-                texel[3] = 0x5au;
+                auto* texel = Texels.data() + surface.GuestOffset(layer, mip) + static_cast<std::uint64_t>(y) * mip.pitchBytes + static_cast<std::uint64_t>(x) * bytes;
+                for (std::uint32_t c = 0; c < bytes; ++c) texel[c] = TexelByte(x, y, layer, c);
             }
         }
     }
@@ -115,12 +119,6 @@ void FillInput(const Shape& shape) {
     }
 }
 
-std::uint32_t TexelBits(std::int32_t x, std::int32_t y, std::uint32_t layer) {
-    const auto cx = static_cast<std::uint32_t>(std::clamp(x, 0, static_cast<int>(Width) - 1));
-    const auto cy = static_cast<std::uint32_t>(std::clamp(y, 0, static_cast<int>(Height) - 1));
-    return (cx + 1u) | ((cy + 1u) << 8u) | ((layer + 1u) << 16u) | (0x5au << 24u);
-}
-
 std::uint32_t Slice(const Shape& shape, float z) {
     const auto last = static_cast<std::int32_t>(shape.layers) - 1;
     if (shape.type == 10u) return static_cast<std::uint32_t>(std::clamp(static_cast<std::int32_t>(std::floor(z * static_cast<float>(shape.layers))), 0, last));
@@ -129,17 +127,20 @@ std::uint32_t Slice(const Shape& shape, float z) {
     return static_cast<std::uint32_t>(std::clamp(base + static_cast<std::int32_t>(std::nearbyint(z)), base, last));
 }
 
-std::array<std::uint32_t, 4> Expected(const Shape& shape, std::uint32_t tid, std::uint32_t dmask) {
+std::array<std::uint32_t, 4> Expected(const Shape& shape, std::uint32_t tid, std::uint32_t dmask, std::uint32_t bytes) {
     const float u = std::bit_cast<float>(Input[tid * 4u + 0u]);
     const float v = std::bit_cast<float>(Input[tid * 4u + 1u]);
     const float z = std::bit_cast<float>(Input[tid * 4u + 2u]);
     const auto anchor = static_cast<std::int32_t>(std::floor(u * static_cast<float>(Width) - 0.5f));
-    const auto row = static_cast<std::int32_t>(std::floor(v * static_cast<float>(Height)));
+    const auto row = static_cast<std::uint32_t>(std::clamp(static_cast<std::int32_t>(std::floor(v * static_cast<float>(Height))), 0, static_cast<int>(Height) - 1));
     const auto slice = Slice(shape, z);
-    std::uint32_t stream[8] = {};
+    std::uint32_t stream[4] = {};
     for (std::uint32_t element = 0; element < 4u; ++element) {
-        const auto bits = TexelBits(anchor + static_cast<std::int32_t>(element) - 1, row, slice);
-        stream[element] = bits;
+        const auto column = static_cast<std::uint32_t>(std::clamp(anchor + static_cast<std::int32_t>(element) - 1, 0, static_cast<int>(Width) - 1));
+        for (std::uint32_t c = 0; c < bytes; ++c) {
+            const auto bit = (element * bytes + c) * 8u;
+            stream[bit / 32u] |= static_cast<std::uint32_t>(TexelByte(column, row, slice, c)) << (bit % 32u);
+        }
     }
     std::array<std::uint32_t, 4> selected{};
     std::uint32_t next = 0;
@@ -149,11 +150,11 @@ std::array<std::uint32_t, 4> Expected(const Shape& shape, std::uint32_t tid, std
     return selected;
 }
 
-ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const Shape& shape, std::span<const std::uint32_t> program) {
+ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const Shape& shape, std::span<const std::uint32_t> program, std::uint32_t format = Format8888UNorm) {
     std::vector<std::uint32_t> userData(20, 0u);
     const auto input = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(sizeof(Input)));
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
-    const auto texture = TextureDescriptor(shape);
+    const auto texture = TextureDescriptor(shape, format);
     const auto sampler = SamplerDescriptor();
     std::copy(input.begin(), input.end(), userData.begin());
     std::copy(output.begin(), output.end(), userData.begin() + 4);
@@ -171,17 +172,17 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const
     return ShaderRecompiler::Recompile(request);
 }
 
-void RunGather4h(AgcDriver::VulkanDevice& device, const Shape& shape, std::uint32_t dmask) {
+void RunGather4h(AgcDriver::VulkanDevice& device, const Shape& shape, std::uint32_t dmask, std::uint32_t format, std::uint32_t bytes) {
     PckGather4h[4] = 0xf1880000u | (dmask << 8u) | (shape.dim << 3u);
     Output.fill(0xdeadbeefu);
-    const auto result = Compile(device, shape, PckGather4h);
+    const auto result = Compile(device, shape, PckGather4h, format);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(PckGather4h.data()));
     device.WaitIdle();
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
-        const auto expected = Expected(shape, tid, dmask);
+        const auto expected = Expected(shape, tid, dmask, bytes);
         for (std::uint32_t component = 0; component < static_cast<std::uint32_t>(std::popcount(dmask)); ++component) {
             const std::uint32_t actual = Output[tid * 4u + component];
-            Require(actual == expected[component], std::string("packed horizontal gather: ") + shape.name + " dmask " + std::to_string(dmask) + " thread " + std::to_string(tid) + " register " + std::to_string(component) + " is " + Hex(actual) + ", expected " + Hex(expected[component]));
+            Require(actual == expected[component], std::string("packed horizontal gather: ") + shape.name + " format " + std::to_string(format) + " dmask " + std::to_string(dmask) + " thread " + std::to_string(tid) + " register " + std::to_string(component) + " is " + Hex(actual) + ", expected " + Hex(expected[component]));
         }
     }
 }
@@ -216,11 +217,13 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         for (const auto& shape : Shapes) {
-            FillTexels(shape);
             FillInput(shape);
-            for (const std::uint32_t dmask : {0xfu, 0x1u, 0x5u, 0xau, 0x8u}) RunGather4h(*device, shape, dmask);
+            for (const auto [format, bytes] : {std::pair{Format8UNorm, 1u}, std::pair{Format88UNorm, 2u}, std::pair{Format8888UNorm, 4u}}) {
+                FillTexels(shape, format, bytes);
+                for (const std::uint32_t dmask : {0xfu, 0x1u, 0x5u, 0xau, 0x8u, 0x3u, 0x2u}) RunGather4h(*device, shape, dmask, format, bytes);
+            }
         }
-        FillTexels(Shape2D);
+        FillTexels(Shape2D, Format8888UNorm, 4u);
         FillInput(Shape2D);
         for (const std::uint32_t dmask : {0xfu, 0x1u, 0x5u, 0xau, 0x8u}) RunGather8h(*device, dmask);
         std::puts("image packed horizontal gather tests passed");
