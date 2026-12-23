@@ -30,6 +30,19 @@ class FoldTests(unittest.TestCase):
         self.root = Path(directory.name)
         self.write(DEBT, BASE)
 
+    def test_missing_or_file_root_is_a_usage_error(self):
+        not_a_directory = self.root / "not-a-directory"
+        not_a_directory.write_text("file", encoding="utf-8")
+        for root in (self.root / "missing", not_a_directory):
+            with self.subTest(root=root.name):
+                errors = io.StringIO()
+                with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+                    debt_fold.main(["--root", str(root), "--check"])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn(str(root), errors.getvalue())
+                self.assertIn("root must be an existing directory", errors.getvalue())
+                self.assertNotIn("Traceback", errors.getvalue())
+
     def test_unreadable_fragment_is_reported_cleanly_in_check_mode(self):
         name = "docs/dev/debt/changes/invalid-encoding.md"
         self.write(name, "")
