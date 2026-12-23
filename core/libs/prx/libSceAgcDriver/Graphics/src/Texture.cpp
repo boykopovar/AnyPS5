@@ -9452,7 +9452,10 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     std::vector<bool> readEarly(trackedLayers, false);
     for (std::uint32_t layer = 0; layer < trackedLayers && segments.empty(); ++layer) readEarly[layer] = layers[layer] && !layerOriginal[layer];
     const auto earlyRuns = unitRuns(readEarly);
-    if (!earlyRuns.empty()) original.resize(static_cast<std::size_t>(guestBytes));
+    if (!earlyRuns.empty()) {
+        releaseReadTraps(true);
+        original.resize(static_cast<std::size_t>(guestBytes));
+    }
     for (const auto& [begin, end] : earlyRuns) GuestMemory::ReadCommitted(descriptor.baseAddress + begin, std::span(original).subspan(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin)));
     if (const auto hook = storeSnapshotHookForTest.load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     // The keep-blocks decision must see every CPU write to the stored span up to now, so it
