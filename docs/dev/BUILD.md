@@ -28,6 +28,8 @@ Use a separate build directory for the full build.
 | `relinker_guest_module_fuzzer` | A guest module, converted next to a fixed executable. The first byte selects the target system and `--to-intel` as above, bit 3 `--function-symbol-roots` and bit 4 `--trap-sdk-syscall-stubs`. | `--fuzzer guest-module` |
 | `relinker_self_reader_fuzzer` | A SELF container, without a selector byte. It aborts when the measured and the unwrapped size differ, or when the unwrapped ELF has a loadable segment that is not congruent to its alignment. | `--fuzzer self-reader` |
 | `relinker_elf_reader_fuzzer` | An ELF file, without a selector byte, read through its headers, segments, dynamic tags and address translation. | `relinker_fuzz_seeds <directory>`, built with it |
+| `relinker_elf_parser_fuzzer` | As `relinker_elf_reader_fuzzer`, and translates an address taken from the input. Only a `RelinkerException` is a rejected input. | `relinker_fuzz_seeds <directory>` |
+| `relinker_unwind_descriptor_fuzzer` | An ignored byte, then an ELF file whose exception tables are read, or the bytes of the tables. Only a `RelinkerException` is a rejected input. | `--fuzzer conversion` |
 
 ```sh
 cmake -S . -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DANYPS5_RELINKER_ONLY=ON -DANYPS5_BUILD_FUZZERS=ON -DBUILD_TESTING=ON -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
@@ -36,7 +38,7 @@ python3 tools/relinker_fuzz_seeds.py build-fuzz/fuzz-corpus
 build-fuzz/tests/relinker_conversion_fuzzer build-fuzz/fuzz-corpus -fork=2 -max_total_time=1200 -timeout=20
 ```
 
-`relinker_fuzz_seeds.py` writes the executables and guest modules built by the relinker's Python tests as seeds: one per target system and one with `--to-intel`, or one per selector configuration with `--all-configurations`. SELF seeds wrap each of them in both container formats. With `BUILD_TESTING=ON`, CTest runs each target for 5000 to 20000 inputs, `relinker_conversion_fuzzer` from an empty corpus and the others from their seeds. Findings are written to the working directory as `crash-*`, `timeout-*` or `oom-*`; reproduce one by passing it to its target, such as `build-fuzz/tests/relinker_conversion_fuzzer <file>`.
+`relinker_fuzz_seeds.py` writes the executables and guest modules built by the relinker's Python tests as seeds: one per target system and one with `--to-intel`, or one per selector configuration with `--all-configurations`. SELF seeds wrap each of them in both container formats. With `BUILD_TESTING=ON`, CTest runs each target for 5000 to 20000 inputs, `relinker_guest_module_fuzzer`, `relinker_self_reader_fuzzer` and `relinker_elf_reader_fuzzer` from their seeds and the others from an empty corpus. Findings are written to the working directory as `crash-*`, `timeout-*` or `oom-*`; reproduce one by passing it to its target, such as `build-fuzz/tests/relinker_conversion_fuzzer <file>`.
 
 `tools/relinker_seed_manifest.py <corpus>` describes each file of a flat fuzz corpus as one JSON object: its name, its size, the SHA-256 of its content and its first byte, which selects the target system.
 The JSON has a `seeds` array in filename order. An empty seed has a null `selector`. The corpus must be a flat directory
