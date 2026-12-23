@@ -2915,15 +2915,30 @@ void dropPrepared(HostImports& state, std::map<std::uint64_t, std::shared_ptr<Pr
 
 bool dropPreparedJoinsOver(HostImports& state, std::uint64_t begin, std::uint64_t end) {
     bool dropped = false;
+    GuestAllocations::Lease lease;
+    bool leased = false;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
     for (auto it = state.prepared.begin(); it != state.prepared.end();) {
         const auto next = std::next(it);
-        if (holdsRangeOver(it->second->owner->entry, begin, end)) {
+        const auto& entry = it->second->owner->entry;
+        if (holdsRangeOver(entry, begin, end)) {
+            if (entry.unwatched && !leased) {
+                lease = GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix();
+                leased = true;
+            }
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+            noteRetiredUnwatched(spans, entry, lease);
+            for (const auto& [first, last] : spans) {
+                if (first < begin) unwatched.emplace_back(first, std::min(last, begin));
+                if (last > end) unwatched.emplace_back(std::max(first, end), last);
+            }
             forgetPrepared(state, it);
             ++state.joinCounts.dropped;
             dropped = true;
         }
         it = next;
     }
+    rewatchRetired(state, std::move(unwatched));
     return dropped;
 }
 

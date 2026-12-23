@@ -871,6 +871,49 @@ void RefusalEndsWithThePreparedJoin() {
     }
     ClearHostImports(context.device);
 }
+
+std::uint64_t PrepareJoinAcross(const Context& context, const Heap& heap) {
+    requestedJoin[0] = 0;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        SetJoinPreparer(RecordJoin);
+        Expect(HostImportJoinedFor(context, heap.Address(RangeBytes - 4096), 8192) == nullptr && requestedJoin[0] != 0, "the access across the two ranges was not handed to the join preparer");
+        SetJoinPreparer(nullptr);
+    }
+    return PrepareJoinedImport(context, requestedJoin[0], requestedJoin[1], requestedJoin[2], true);
+}
+
+void DroppedPreparedJoinRewatches(bool cleared) {
+    const std::string name = cleared ? "a clear of the imports" : "an unmap of its first range";
+    const RestoreBudget restore;
+    const RestorePreparer restorePreparer;
+    if (!HeapsWatched("dropped prepared join")) return;
+    const WatchHeaps watching;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heap;
+    heap.Grow();
+    SetHostImportWindow(Alignment);
+    SetHostImportBudget(4 * RangeBytes);
+    Expect(PrepareJoinAcross(context, heap) == heap.Address(), "the requested join was not prepared");
+    if (AgcDriver::GuestMemory::Watched(heap.Address(RangeBytes), RangeBytes)) {
+        std::printf("skipped the dropped prepared join case: the prepared import stays watched\n");
+        ClearHostImports(context.device);
+        return;
+    }
+    if (cleared) {
+        ClearHostImports(context.device);
+        Expect(AgcDriver::GuestMemory::Watched(heap.Address(), 2 * RangeBytes), "the ranges of a prepared join were left unwatched by " + name);
+        return;
+    }
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(heap.base);
+    }
+    heap.first = false;
+    Expect(AgcDriver::GuestMemory::Watched(heap.Address(RangeBytes), RangeBytes), "the range a prepared join leaves mapped was left unwatched after " + name);
+    ClearHostImports(context.device);
+}
 #endif
 
 }
@@ -903,6 +946,7 @@ int main() {
         ParkedImportsStayPinned();
 #ifdef _WIN32
         RefusalEndsWithThePreparedJoin();
+        DroppedPreparedJoinRewatches(false);
 #endif
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
