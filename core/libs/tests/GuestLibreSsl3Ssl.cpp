@@ -561,6 +561,7 @@ void CheckClientRandom() {
     std::memcpy(&state, stateBytes.data(), sizeof(state));
     LibreSsl3Ssl ssl;
     std::memset(&ssl, 0x5A, sizeof(ssl));
+    ssl.method = TLS_method_nid_postfix();
     ssl.s3 = &state;
     const std::size_t limits[] = {0, 1, 10, 31, 32, 33, 64, std::numeric_limits<std::size_t>::max()};
     for (std::size_t limit : limits) {
@@ -835,9 +836,9 @@ void CheckSessionOwnership() {
         }
         return false;
     };
-    Require(refuses([&] { SSL_SESSION_free_nid_disambig1_nid_postfix(&session); }), "SSL_SESSION_free refuses a libSceLibreSsl3 session");
+    Require(!refuses([&] { SSL_SESSION_free_nid_disambig1_nid_postfix(&session); }), "SSL_SESSION_free releases a libSceLibreSsl3 reference");
     Require(refuses([&] { SSL_set_session_nid_disambig1_nid_postfix(&ssl, &session); }), "SSL_set_session refuses a libSceLibreSsl3 session");
-    Require(session.references == 2 && ssl.session == nullptr, "a refused session is untouched");
+    Require(session.references == 1 && ssl.session == nullptr, "a refused set leaves the session untouched");
     SSL_SESSION_free_nid_disambig1_nid_postfix(nullptr);
     Require(SSL_set_session_nid_disambig1_nid_postfix(&ssl, nullptr) == 1 && ssl.session == nullptr, "SSL_set_session accepts a null session");
     LibreSsl3Ssl ssl3{};

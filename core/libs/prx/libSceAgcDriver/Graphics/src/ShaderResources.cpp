@@ -647,6 +647,7 @@ struct LookupRecord {
     bool depth = false;
     std::uint64_t committedGeneration = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> committed;
+    bool clamped = false;
 };
 
 thread_local std::vector<LookupRecord>* lookupLogSlot = nullptr;
@@ -1099,7 +1100,9 @@ PendingLookup pendingLookupSource(const Context& context, const GuestTextureReso
     lookup.source = StorageTexture::FindPending(resource.baseAddress, guestBytes);
     if (layerRows) lookup.source.reset();
     auto& source = lookup.source;
-    lookup.blockCopy = source != nullptr && !depthCompare && !lookup.srgbExpand && Texture::CanBlockCopyFrom(*source, resource);
+    const auto sampledFormat = resource.dimension == TextureDimension::k3D ? SampledTextureFormat(context, resource.format) : VK_FORMAT_UNDEFINED;
+    const bool depthVolume = sampledFormat == VK_FORMAT_D24_UNORM_S8_UINT || sampledFormat == VK_FORMAT_D32_SFLOAT_S8_UINT || (resource.format == 141u && sampledFormat == VK_FORMAT_R32_SFLOAT);
+    lookup.blockCopy = source != nullptr && !depthCompare && !lookup.srgbExpand && !depthVolume && Texture::CanBlockCopyFrom(*source, resource);
     lookup.repackCopy = source != nullptr && !depthCompare && Texture::CanRepackCopyFrom(*source, resource);
     if (source != nullptr && !lookup.blockCopy && !lookup.repackCopy && (depthCompare ? !lookup.depthCopy || !Texture::CanDepthCopyFrom(*source, resource) : lookup.srgbExpand ? !Texture::CanSrgbExpandFrom(context, *source, resource) : !Texture::CanCopyFrom(*source, resource))) source.reset();
     if (source != nullptr && !StorageImageServesMetadata(*source, resource)) source.reset();
@@ -1111,8 +1114,20 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
 
 std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes, bool depthCompare, VkImageViewType multisampleViewType, bool layerRows) {
     Require(!layerRows || (requested.dimension == TextureDimension::k1DArray && !depthCompare), "only a sampled 1D array is laid out as rows of a 2D image");
-    const auto resource = layerRows ? requested : ArrayLayerWindow(requested, context.limits.maxImageArrayLayers);
-    if (resource.baseAddress != requested.baseAddress) guestBytes = 0;
+    const auto windowed = layerRows ? requested : ArrayLayerWindow(requested, context.limits.maxImageArrayLayers);
+    const auto resource = UnmappedArrayViewSlice(windowed);
+    struct MarkClamped {
+        bool clamped;
+        std::uint64_t pushes;
+        ~MarkClamped() {
+            if (!clamped) return;
+            auto& log = lookupLog();
+            const auto marked = static_cast<std::ptrdiff_t>(std::min<std::uint64_t>(lookupLogPushes - pushes, log.size()));
+            for (auto it = log.end() - marked; it != log.end(); ++it) it->clamped = true;
+        }
+    } const markClamped{resource.baseAddress != windowed.baseAddress || resource.depthOrLastArray != windowed.depthOrLastArray, lookupLogPushes};
+    if (windowed.baseAddress != requested.baseAddress) guestBytes = 0;
+    else if (guestBytes != 0 && (resource.baseAddress != windowed.baseAddress || resource.depthOrLastArray != windowed.depthOrLastArray)) guestBytes = SurfaceGuestBytes(resource);
     if (resource.dimension == TextureDimension::k2DMsaa) {
         Require(!depthCompare, "native multisampled depth comparison sampling is not implemented");
         if (auto depth = DepthSurfaceTexture(context, words, resource, components, multisampleViewType)) {
@@ -1132,7 +1147,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         return native;
     }
     CaptureTrace::Log("sampled-lookup address=%llx width=%u height=%u dcc=%llx", static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, static_cast<unsigned long long>(resource.dccAddress));
-    RequireNoMultisampleTarget(resource.baseAddress, guestBytes != 0 ? static_cast<std::size_t>(guestBytes) : 1u, "a texture read");
+    RequireNoMultisampleTarget(resource.baseAddress, guestBytes != 0 ? static_cast<std::size_t>(guestBytes) : (markClamped.clamped ? static_cast<std::size_t>(SurfaceGuestBytes(resource)) : 1u), "a texture read");
     if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->BoundKeptBytes();
     Require(!layerRows || !DepthSurfaceAt(resource.baseAddress), "sampling a native depth surface as a 1D array past maxImageArrayLayers is not implemented");
     if (auto depth = layerRows ? nullptr : DepthSurfaceTexture(context, words, resource, components)) {
@@ -1308,7 +1323,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
             texture->RefreshDepthCopy();
             return texture;
         }
-        if (source != nullptr && blockCopy) {
+        if (source != nullptr && blockCopy && Texture::CanBlockCopyFrom(*source, resource)) {
             auto texture = std::make_shared<Texture>(context, source, resource, components, Texture::BlockCopyTag{});
             texture->RefreshDepthCopy();
             return texture;
@@ -1355,7 +1370,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
             // written meanwhile is taken in by refreshing the image. A fast clear the image cannot
             // see (keys, and no pending results to prefer) ends the view: a snapshot holds the clear.
             const bool aliasServed = !stagedFlushed && source != nullptr && source != it->source && *keys == DccKeys::Uncompressed && !RuntimeSwitches::Set(RuntimeSwitch::NoAliasViews) && it->source->IsPendingAlias(*source);
-            if (!stagedFlushed && (source == nullptr || source == it->source || aliasServed) && (source != nullptr || *keys == DccKeys::Uncompressed) && StorageImageServesMetadata(*it->source, resource)) {
+            if (!stagedFlushed && it->surfaceBytes == guestBytes && (source == nullptr || source == it->source || aliasServed) && (source != nullptr || *keys == DccKeys::Uncompressed) && StorageImageServesMetadata(*it->source, resource)) {
                 if (aliasServed || !GuestMemory::UnchangedSince(address, bytes, it->source->GenerationFor(address, bytes))) refreshForView(*it->source, resource);
                 if (aliasServed) counters.aliasViews.fetch_add(1, std::memory_order_relaxed);
                 if (it->texture->IsDepthCopy()) it->texture->RefreshDepthCopy();
@@ -1379,7 +1394,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
                 if (it->slabs.has_value()) return equalsCommittedSlabs(address, *it->slabs, it->bytes);
                 if (!digested) return GuestMemory::EqualsCommitted(address, it->bytes);
                 counters.digestCompares.fetch_add(1, std::memory_order_relaxed);
-                return GuestMemory::EqualsCommittedDigestsOnce(address, bytes, it->digestMemo, gpuWritePending, &Recorder::SnapshotWriteOverlaps);
+                return GuestMemory::EqualsCommittedDigestsOnce(address, bytes, it->digestMemo, gpuWritePending, &Recorder::SnapshotWriteOverlaps, !RuntimeSwitches::Set(RuntimeSwitch::NoDigestAliasMemo));
             };
             const auto unchanged = [&] {
                 if (it->committed != committed) return false;
@@ -1431,7 +1446,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         if (depthCompare) {
             entry.texture = createTexture(source, resource, components, Texture::DepthCopyTag{});
             entry.texture->RefreshDepthCopy();
-        } else if (blockCopy) {
+        } else if (blockCopy && Texture::CanBlockCopyFrom(*source, resource)) {
             entry.texture = createTexture(source, resource, components, Texture::BlockCopyTag{});
             entry.texture->RefreshDepthCopy();
         } else if (IsRepackedTextureFormat(resource.format)) {
@@ -1568,7 +1583,7 @@ constexpr std::size_t SampledLookupMemoEntries = 65536;
 thread_local SampledLookupMemo* sampledLookupMemoSlot = nullptr;
 
 bool MemoizableSampledLookup(const LookupRecord& record, const Texture& texture) {
-    return record.object == &texture && record.source == nullptr && !record.depth && record.generation != 0 && record.keys == DccKeys::Uncompressed && record.resource.dccAddress == 0 && record.committed.empty() && texture.SharedStorageSource() == nullptr;
+    return !record.clamped && record.object == &texture && record.source == nullptr && !record.depth && record.generation != 0 && record.keys == DccKeys::Uncompressed && record.resource.dccAddress == 0 && record.committed.empty() && texture.SharedStorageSource() == nullptr;
 }
 
 std::shared_ptr<Texture> provedSampledLookup(const Context& context, SampledLookupProof& proof) {
@@ -1667,7 +1682,7 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
 // last uploaded from or written back as, its next use skips the upload and detile.
 struct StorageKey {
     VkDevice device;
-    std::array<std::uint32_t, 8> words;
+    std::array<std::uint32_t, 11> words;
     bool operator==(const StorageKey&) const = default;
 };
 
@@ -1833,14 +1848,15 @@ std::shared_ptr<StorageTexture> evictStorage(StorageTextureCache& cache, std::li
 
 // Storage images are shared by every descriptor of one surface (address, extent, layers, format, tile
 // mode): the image holds the whole mip chain, and render targets in the same memory attach to it.
-std::array<std::uint32_t, 8> SurfaceKey(const Context& context, const GuestTextureResource& resource) {
+std::array<std::uint32_t, 11> SurfaceKey(const Context& context, const GuestTextureResource& resource) {
     // Guest formats that store in the same Vulkan format share the image (views carry the difference).
-    return {static_cast<std::uint32_t>(resource.baseAddress | resource.pipeBankXor), static_cast<std::uint32_t>(resource.baseAddress >> 32u), resource.width, resource.height, (resource.depthOrLastArray << 16u) | (resource.mipCount & 0xffffu), (static_cast<std::uint32_t>(resource.tileMode) << 12u) | (static_cast<std::uint32_t>(StorageDimension(resource)) << 20u), resource.baseArray, static_cast<std::uint32_t>(StorageFormatForGuest(context, resource.format))};
+    const std::uint32_t gcnFlags = (resource.mipCount > 1u && resource.gcnPow2Pad ? 1u : 0u) | (resource.gcnLinearGeneral ? 2u : 0u);
+    return {static_cast<std::uint32_t>(resource.baseAddress | resource.pipeBankXor), static_cast<std::uint32_t>(resource.baseAddress >> 32u), resource.width, resource.height, (resource.depthOrLastArray << 16u) | (resource.mipCount & 0xffffu), (static_cast<std::uint32_t>(resource.tileMode) << 12u) | (static_cast<std::uint32_t>(StorageDimension(resource)) << 20u), resource.baseArray, static_cast<std::uint32_t>(StorageFormatForGuest(context, resource.format)), resource.linearPitch, resource.gcnPitch, gcnFlags};
 }
 
 struct ExtendedSurfaces {
     AgcDriver::Mutex mutex;
-    std::map<std::array<std::uint32_t, 8>, std::uint32_t> levels;
+    std::map<std::array<std::uint32_t, 11>, std::uint32_t> levels;
     std::atomic<bool> any{false};
 };
 
@@ -2249,6 +2265,33 @@ std::uint64_t SampledTextureCacheBudget(const Context& context) {
     auto& cache = Textures();
     std::lock_guard lock(cache.mutex);
     return sampledBudget(context, cache);
+}
+
+GuestTextureResource UnmappedArrayViewSlice(const GuestTextureResource& resource) {
+    static const bool disabled = std::getenv("APS5_NO_UNMAPPED_VIEW_CLAMP") != nullptr;
+    if (disabled || resource.depthOrLastArray <= resource.baseArray || resource.fmaskCmaskAddress != 0u) return resource;
+    if (resource.dimension != TextureDimension::k2DArray && resource.dimension != TextureDimension::k1DArray) return resource;
+    const auto guestBytes = SurfaceGuestBytes(resource);
+    if (guestBytes < (1ull << 30u) || GuestAllocations::GuestAllocationsLookup_nid_postfix(resource.baseAddress, false) != nullptr) return resource;
+    if (DescribeSurface(resource).levelMajor) return resource;
+    auto slice = resource;
+    slice.depthOrLastArray = slice.baseArray;
+    const auto sliceEnd = resource.baseAddress + SurfaceGuestBytes(slice);
+    const std::array later{std::pair{sliceEnd, resource.baseAddress + guestBytes}};
+    if (StorageTexture::AnyPendingOverlaps(later)) return resource;
+    for (const auto& [begin, end] : GuestMemory::CommittedRanges(resource.baseAddress, static_cast<std::size_t>(guestBytes))) {
+        if (end > sliceEnd) return resource;
+    }
+    static std::atomic<std::uint64_t> clamped{0};
+    const auto count = clamped.fetch_add(1) + 1;
+    if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] array view 0x%llx (%ux%u format %u, slices %u..%u, %llu MiB) starts in no registered guest allocation; read as its first slice; %llu such views\n", static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, resource.format, resource.baseArray, resource.depthOrLastArray, static_cast<unsigned long long>(guestBytes >> 20u), static_cast<unsigned long long>(count));
+    if (slice.dccAddress == 0 || slice.mipCount != 1u || slice.baseArray == 0u) return slice;
+    auto window = ViewedArrayWindow(slice, true);
+    const auto layerBytes = DescribeSurface(slice).layerBytes;
+    if (window.baseArray != 0u || window.baseAddress != slice.baseAddress + static_cast<std::uint64_t>(slice.baseArray) * layerBytes) return slice;
+    const auto layerKeys = slice.dccPipeAligned ? DccKeyCount(slice.tileMode, BytesPerElement(slice.format), slice.width, slice.height, layerBytes) : DccKeyBytes(layerBytes);
+    window.dccAddress = slice.dccAddress + static_cast<std::uint64_t>(slice.baseArray) * layerKeys;
+    return window;
 }
 
 std::shared_ptr<Texture> CachedSampledTexture(const Context& context, std::span<const std::uint32_t> words, VkImageViewType multisampleViewType) {
@@ -2683,6 +2726,7 @@ bool SameAsPreviousStorageElement(const ShaderRecompiler::DescriptorBinding& bin
 ShaderResources::ShaderResources(const Context& context, const ShaderRecompiler::RecompileResult& vertex, const ShaderRecompiler::RecompileResult& fragment, const ColorTarget& target, std::uint64_t indexAddress, std::size_t indexBytes) : ShaderResources(context, std::array<CompiledShader, 2>{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, static_cast<std::uint32_t>(vertex.pushConstants.size())}}}, target, 1, indexAddress, indexBytes) {}
 
 void ShaderResources::KeepStorageImageBytes(Recorder& recorder) const {
+    if (bda != nullptr) bda->KeepBytes(recorder);
     const auto keep = [&](const std::shared_ptr<StorageTexture>& image) {
         if (image != nullptr && !image->Cached()) recorder.KeepBytes(image.get(), static_cast<std::size_t>(image->BudgetBytes()));
     };
@@ -4587,7 +4631,7 @@ void ShaderResources::captureValidation(bool spaceReusable) {
     LastRecordIndices(logged, objects, indices);
     validatedTextures.assign(textures.size(), {});
     for (std::size_t i = 0; i < textures.size(); ++i) {
-        if (indices[i] == log.size()) continue;
+        if (indices[i] == log.size() || log[indices[i]].clamped) continue;
         const auto& found = log[indices[i]];
         validatedTextures[i] = {found.resource, found.bytes, found.keys, found.generation, 0, found.source, found.depth, true, found.committedGeneration, found.committed};
     }
@@ -5267,7 +5311,7 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
     const auto& log = lookupLog();
     for (const auto i : elements) {
         const auto found = std::find_if(log.rbegin(), log.rend(), [&](const LookupRecord& record) { return record.object == textures[i].get(); });
-        if (found == log.rend()) {
+        if (found == log.rend() || found->clamped) {
             validatedTextures[i].valid = false;
             lookupLog().clear();
             return false;
@@ -6664,7 +6708,7 @@ std::size_t ShaderResources::addGuestBuffer(const ShaderRecompiler::DescriptorBi
     Require(!written || !overlap(address, size, indexAddress, indexBytes), "writable shader buffer aliases the index buffer");
     written = written || allWritten;
     const std::uint64_t recordBytes = descriptor.Stride() != 0 ? descriptor.Stride() : extent;
-    const bool swept = (read || (context.discreteGpu && descriptor.Stride() != 0)) && dispatchThreads != 0 && recordBytes != 0 && dispatchThreads * recordBytes * 2u >= byteSize;
+    const bool swept = (read || (context.memoryPolicy.stridedWritesSwept && descriptor.Stride() != 0)) && dispatchThreads != 0 && recordBytes != 0 && dispatchThreads * recordBytes * 2u >= byteSize;
     if (written) guestMemory.AddWritable(address, size, atomic, swept);
     else {
         guestMemory.AddReadable(address, size);
@@ -7100,7 +7144,7 @@ std::shared_ptr<Texture> ShaderResources::fastTexture(ImageRecord& record) {
     auto& cache = Textures();
     std::lock_guard lock(cache.mutex);
     const auto it = findSampledEntry(cache, context.device, record.words, record.components);
-    if (it == cache.entries.end() || it->texture != record.texture || it->committed.has_value()) return nullptr;
+    if (it == cache.entries.end() || it->texture != record.texture || it->committed.has_value() || it->surfaceBytes != record.guestBytes) return nullptr;
     if (it->source == nullptr) it->generation = record.generation;
     touchTexture(cache, it);
     logLookup({record.texture.get(), record.resource, record.guestBytes, keys, record.source != nullptr ? 0 : record.generation, record.source.get()});
@@ -8136,7 +8180,7 @@ void ShaderResources::resolveImageTables() {
             } else if (reusable) {
                 const auto& log = lookupLog();
                 const auto* looked = log.empty() ? nullptr : &log.back();
-                if (looked != nullptr && looked->object == texture.get() && looked->source == nullptr && looked->generation != 0 && looked->keys == DccKeys::Uncompressed && sampled.resource.dccAddress == 0) {
+                if (looked != nullptr && !looked->clamped && looked->object == texture.get() && looked->source == nullptr && looked->generation != 0 && looked->keys == DccKeys::Uncompressed && sampled.resource.dccAddress == 0) {
                     record(element) = ReusedTableElement{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}};
                     fresh.queries.push_back({sampled.resource.baseAddress, static_cast<std::size_t>(sampled.guestBytes), looked->generation});
                     fresh.ranges.emplace_back(sampled.resource.baseAddress, sampled.resource.baseAddress + sampled.guestBytes);
@@ -8233,7 +8277,7 @@ TableVramMiss StorageViewMiss(const TableVramImage& view, const TableVramImage& 
     if (other.residentLevels) return TableVramMiss::MinLod;
     if (IsBlockCompressed(sampled.format) || IsBlockCompressed(from.format) || IsRepackedTextureFormat(sampled.format) || BytesPerElement(sampled.format) != BytesPerElement(from.format) || BlockWidth(sampled.format) != BlockWidth(from.format)) return TableVramMiss::Format;
     if (sampled.width != from.width || sampled.height != from.height) return TableVramMiss::Extent;
-    if (sampled.linearPitch != from.linearPitch) return TableVramMiss::Pitch;
+    if (!SameSurfaceLayout(sampled, from)) return TableVramMiss::Pitch;
     if (sampled.tileMode != from.tileMode || sampled.pipeBankXor != from.pipeBankXor) return TableVramMiss::Tile;
     if (!ArrayLayersServeView(from, sampled)) return TableVramMiss::Layers;
     if (sampled.mipCount > from.mipCount) return TableVramMiss::Levels;
@@ -8865,17 +8909,23 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
         }
         if (buffer == nullptr) {
             const bool uploaded = bytes != 0 && bytes <= uploadLimit;
+            const auto whole = (bytes + 3) & ~std::size_t{3};
+            const auto readable = whole == bytes || GuestMemory::Accessible(reinterpret_cast<const void*>(begin), whole) ? whole : bytes;
+            const auto fill = [&](std::byte* target) {
+                std::memcpy(target, reinterpret_cast<const void*>(begin), readable);
+                std::memset(target + readable, 0, whole - readable);
+            };
             if (uploaded) {
-                auto slice = recorder.DrawUpload(bytes);
-                std::memcpy(slice.bytes, reinterpret_cast<const void*>(begin), bytes);
+                auto slice = recorder.DrawUpload(whole);
+                fill(slice.bytes);
                 buffer = std::move(slice.buffer);
                 offset = slice.offset;
             } else {
                 const auto generation = GuestMemory::CollectWrites(begin, bytes);
                 buffer = recorder.ReusableDrawSnapshot(begin, bytes, Recorder::SnapshotUse::Storage, nullptr, generation, &offset);
                 if (buffer == nullptr) {
-                    buffer = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-                    std::memcpy(buffer->Bytes().data(), reinterpret_cast<const void*>(begin), bytes);
+                    buffer = std::make_shared<Buffer>(context, whole, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+                    fill(buffer->Bytes().data());
                     recorder.KeepDrawSnapshot(begin, bytes, generation, registryGeneration, buffer);
                 }
             }
@@ -8989,6 +9039,7 @@ std::shared_ptr<ShaderResources::DrawUse> ShaderResources::BeginDrawUse(Recorder
         return use;
     }
     use->record = std::make_shared<BdaResources>(context, faultReportOnly);
+    use->record->KeepBytes(recorder);
     use->record->NoteUse(recorder.Device() == context.device ? recorder.OpenSerial() : std::numeric_limits<std::uint64_t>::max());
     if (separateBindings) {
         use->bindings = std::make_shared<DrawBindings>();
@@ -9109,8 +9160,17 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> ShaderResources::readsLeftI
     return reads;
 }
 
+void ShaderResources::RequireStorageDccKeysWritable() const {
+    for (std::size_t index = 0; index < storageTextures.size(); ++index) {
+        if (index < storageWritten.size() && storageWritten[index] && storageTextures[index] != nullptr) storageTextures[index]->RequireDccKeysWritableForFirstWrite();
+    }
+}
+
 void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* drawBindings, const CompiledShader* compute) {
-    if (bda != nullptr && recorder.Device() == context.device) bda->NoteUse(recorder.OpenSerial());
+    if (bda != nullptr && recorder.Device() == context.device) {
+        bda->KeepBytes(recorder);
+        bda->NoteUse(recorder.OpenSerial());
+    }
     // The ranges this use reads in place through their host imports (read-only and written elements
     // alike, and an address-based build's whole leased heaps), before the writes: a CPU store into
     // one of them (the copy HLE) must not land before the recorded work read it.
@@ -9192,10 +9252,10 @@ void ShaderResources::WriteBackBuffers() {
         } catch (const BdaUnalignedAccess&) {
             unaligned = std::current_exception();
         } catch (...) {
-            guestMemory.NoteAddressStores(bda->TakeWrittenPages(), bda->TakeCoarseWrittenPages(), bda->TakeWrittenPagesGeneration(), bda->TakeWrittenPagesComplete());
+            guestMemory.NoteAddressStores(bda->TakeWrittenPages(), bda->TakeWrittenPagesGeneration(), bda->TakeWrittenPagesComplete());
             throw;
         }
-        guestMemory.NoteAddressStores(bda->TakeWrittenPages(), bda->TakeCoarseWrittenPages(), bda->TakeWrittenPagesGeneration(), bda->TakeWrittenPagesComplete());
+        guestMemory.NoteAddressStores(bda->TakeWrittenPages(), bda->TakeWrittenPagesGeneration(), bda->TakeWrittenPagesComplete());
         guestMemory.NoteStorePages(bda->TakeStorePages());
     }
     if (!SkipWriteBack()) guestMemory.WriteBack();
@@ -9210,6 +9270,7 @@ bool ShaderResources::RebaseSpace() {
     auto* recorder = Recorder::Active();
     if (!spaceReuse || bda == nullptr || recorder == nullptr || (_set == VK_NULL_HANDLE && fragment.set == VK_NULL_HANDLE) || tableDescriptors.empty()) return false;
     try {
+        Require(bdaReadOnly, "a BDA space rebase needs a shader that does not store through addresses");
         if (!guestMemory.RebaseSpace()) return false;
         spaceRebased = true;
         bda->Retable(context, guestMemory, *recorder);

@@ -2524,7 +2524,7 @@ void Recorder::ensureOpen() {
             if (open->queue == 0) {
                 WriteCheckpointSerial(context, open->commands, open->predictedSerial, open->queue);
                 if (BatchBeginTokensEnabled()) {
-                    const AgcDriver::FaultToken beginToken = AgcDriver::ClaimBatchBeginToken(AgcDriver::FaultTokenRing::Instance(), open->predictedSerial);
+                    const AgcDriver::FaultToken beginToken = AgcDriver::ClaimBatchBeginToken(AgcDriver::FaultTokenRing::Instance(), open->predictedSerial, id);
                     NoteFaultToken(beginToken);
                     WriteCheckpointMarker(context, open->commands, beginToken, open->queue);
                     WriteNvCheckpointToken(context, open->commands, beginToken, open->queue);
@@ -3264,7 +3264,7 @@ void Recorder::RecordStorePageGather(VkCommandBuffer commands, const StorePageGa
         std::uint32_t writtenPageMapWord;
         std::uint32_t writtenPageMapWords;
         std::uint32_t overflowWord;
-        std::uint32_t writtenBlockBits;
+        std::uint32_t reserved;
         std::uint32_t padding;
     };
     static_assert(sizeof(Parameters) == 64);
@@ -3292,7 +3292,7 @@ void Recorder::RecordStorePageGather(VkCommandBuffer commands, const StorePageGa
     }
     recordBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     context.BindComputePipeline(commands, storePageGatherPipeline);
-    const Parameters parameters{gather.fault, gather.pages, gather.targets, gather.base, gather.count, gather.slots, Abi::WrittenDirtyWord, Abi::WrittenPageMapWord, Abi::WrittenPageMapWords, Abi::StorePageOverflowWord, Abi::WrittenBlockBits, 0};
+    const Parameters parameters{gather.fault, gather.pages, gather.targets, gather.base, gather.count, gather.slots, Abi::WrittenDirtyWord, Abi::WrittenPageMapWord, Abi::WrittenPageMapWords, Abi::StorePageOverflowWord, 0, 0};
     function(cmdPushConstants, "vkCmdPushConstants")(commands, storePageGatherLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(parameters), &parameters);
     function(cmdDispatch, "vkCmdDispatch")(commands, 64, 1, 1);
     recordBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -4342,9 +4342,15 @@ std::shared_ptr<Buffer> Recorder::mirrorDrawInput(std::map<DrawSnapshotKey, Draw
     if (bytes > DrawInputMirrorBudget || 2 * bytes > DrawInputBudget || !context.HostMemoryType(~0u)) return {};
     const auto host = entry->second.buffer;
     const auto copied = host->Bytes().size();
+    if (std::chrono::steady_clock::now() < mirrorsRefusedUntil && copied >= mirrorsRefusedFrom) {
+        InputMirrorTally().refused.fetch_add(1, std::memory_order_relaxed);
+        return {};
+    }
     auto mirror = Buffer::WithinDeviceLocalHeadroom(context, copied, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     if (mirror == nullptr) {
         InputMirrorTally().refused.fetch_add(1, std::memory_order_relaxed);
+        mirrorsRefusedFrom = copied;
+        mirrorsRefusedUntil = std::chrono::steady_clock::now() + RefusedMirrorPause;
         return {};
     }
     for (auto oldest = pool.recency.begin(); drawInputMirrorBytes + bytes > DrawInputMirrorBudget && oldest != pool.recency.end(); ++oldest) {
@@ -5027,7 +5033,10 @@ bool Recorder::signaled(const Batch& batch) const {
 
 std::uint64_t Recorder::readTimeline() const {
     std::uint64_t value = 0;
-    if (function(getSemaphoreCounterValue, "vkGetSemaphoreCounterValueKHR")(context.device, timeline, &value) == VK_SUCCESS && value > reachedSerial) reachedSerial = value;
+    if (function(getSemaphoreCounterValue, "vkGetSemaphoreCounterValueKHR")(context.device, timeline, &value) == VK_SUCCESS && value > reachedSerial) {
+        reachedSerial = value;
+        faultBatchProgress.NoteReached(value);
+    }
     return reachedSerial;
 }
 
@@ -5036,13 +5045,18 @@ bool Recorder::SubmittedWorkRunning() const {
     const auto newest = inFlight.back()->serial;
     if (fenceless && progressWatcher && progressWatcher->watching.load(std::memory_order_acquire) && newest > reachedSerial) {
         reachedSerial = std::max(reachedSerial, progressWatcher->reached.load(std::memory_order_acquire));
+        if (reachedSerial != 0) faultBatchProgress.NoteReached(reachedSerial);
         return newest > reachedSerial;
     }
     return !gpuDone(*inFlight.back());
 }
 
 bool Recorder::gpuDone(const Batch& batch) const {
-    if (!fenceless) return fenceStatus(batch.fence) == VK_SUCCESS;
+    if (!fenceless) {
+        if (fenceStatus(batch.fence) != VK_SUCCESS) return false;
+        if (batch.serial != 0) faultBatchProgress.NoteReached(batch.serial);
+        return true;
+    }
     const bool reached = batch.serial != 0 && (batch.serial <= reachedSerial || batch.serial <= readTimeline());
     return reached && (batch.fence == VK_NULL_HANDLE || fenceStatus(batch.fence) == VK_SUCCESS);
 }
@@ -5676,13 +5690,17 @@ void Recorder::Submit() {
         } catch (...) {
         }
     }
-    std::string tokensStr = "[";
-    for (std::size_t i = 0; i < batch->drawTraceTokens.size(); ++i) {
-        if (i > 0) tokensStr += ",";
-        tokensStr += std::to_string(batch->drawTraceTokens[i]);
+    const bool tracing = CaptureTrace::Enabled();
+    std::string tokensStr;
+    if (tracing) {
+        tokensStr = "[";
+        for (std::size_t i = 0; i < batch->drawTraceTokens.size(); ++i) {
+            if (i > 0) tokensStr += ",";
+            tokensStr += std::to_string(batch->drawTraceTokens[i]);
+        }
+        tokensStr += "]";
+        CaptureTrace::Log("submit batch=%llu tokens=%s", static_cast<unsigned long long>(serial), tokensStr.c_str());
     }
-    tokensStr += "]";
-    CaptureTrace::Log("submit batch=%llu tokens=%s", static_cast<unsigned long long>(serial), tokensStr.c_str());
     VkTimelineSemaphoreSubmitInfoKHR timelineInfo{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO_KHR};
     const VkSemaphore hold = std::exchange(submitHold, VK_NULL_HANDLE);
     const std::uint64_t holdValue = submitHoldValue;
@@ -5706,16 +5724,23 @@ void Recorder::Submit() {
     DestroyDeferredAtIdle(context);
     const auto submitStart = std::chrono::steady_clock::now();
     batch->submitStarted.store(true, std::memory_order_release);
+    faultBatchProgress.NoteAttempted(serial);
     const auto result = function(queueSubmit, "vkQueueSubmit")(context.queue, 1, &submission, batch->fence);
     const auto submitEnd = batchTrace != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (result == VK_ERROR_DEVICE_LOST) {
         const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
         if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
     }
-    Check(result, "vkQueueSubmit recorder");
+    try {
+        Check(result, "vkQueueSubmit recorder");
+    } catch (...) {
+        faultBatchProgress.NoteAttempted(0);
+        throw;
+    }
     if (batch->guestWork) LibcRunReportMilestone_nid_no_patch(2);
     batch->submitted = true;
     batch->serial = ++submissions;
+    faultBatchProgress.NoteSubmitted(batch->serial);
     AgcDriver::PerformanceTrace::Submitted();
     if (hold != VK_NULL_HANDLE) heldSerial = batch->serial;
     batch->submittedAt = std::chrono::steady_clock::now();
@@ -5723,7 +5748,7 @@ void Recorder::Submit() {
         batchTrace->AddBatchDetail("Recorder.Batch.seal", nullptr, sealStart, submitStart, batch->traceId);
         batchTrace->AddBatchDetail("Recorder.Batch.submit", hold == VK_NULL_HANDLE ? "queue_order" : "semaphore_wait", submitStart, submitEnd, batch->traceId);
     }
-    CaptureTrace::Log("submit-confirmed batch=%llu tokens=%s", static_cast<unsigned long long>(batch->serial), tokensStr.c_str());
+    if (tracing) CaptureTrace::Log("submit-confirmed batch=%llu tokens=%s", static_cast<unsigned long long>(batch->serial), tokensStr.c_str());
     if (DrawProfiled()) {
         const auto us = std::chrono::duration<double, std::micro>(batch->submittedAt - submitStart).count();
         ++submitCount;
@@ -5782,7 +5807,7 @@ struct RestoreSyncSite {
 // The timeline wait itself, on handles copied out of the recorder: the caller holds no mutex, and
 // the recorder may be torn down meanwhile (its destructor waits for the registered waiters to
 // leave after completing every batch, so the handles stay valid until this returns).
-VkResult WaitTimeline(VkDevice device, VkSemaphore timeline, PFN_vkWaitSemaphoresKHR waitSemaphores, std::uint64_t serial) {
+VkResult WaitTimeline(VkDevice device, VkSemaphore timeline, PFN_vkWaitSemaphoresKHR waitSemaphores, PFN_vkGetSemaphoreCounterValueKHR counterValue, StalledBatches& faultBatchProgress, std::uint64_t serial) {
     VkSemaphoreWaitInfoKHR wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO_KHR};
     wait.semaphoreCount = 1;
     wait.pSemaphores = &timeline;
@@ -5790,9 +5815,13 @@ VkResult WaitTimeline(VkDevice device, VkSemaphore timeline, PFN_vkWaitSemaphore
     auto result = waitSemaphores(device, &wait, 5'000'000'000ull);
     for (int waited = 5; result == VK_TIMEOUT; waited += 5) {
         // As for the fence wait in finish(): a hung batch is reported every 5 s.
+        std::uint64_t completed = 0;
+        const bool counted = counterValue != nullptr && counterValue(device, timeline, &completed) == VK_SUCCESS;
+        faultBatchProgress.NoteTimeout(serial, counted ? completed + 1 : 0);
         std::fprintf(stderr, "[gpu] recorded batch %llu still running on the GPU after %d s (timeline wait)\n", static_cast<unsigned long long>(serial), waited);
         result = waitSemaphores(device, &wait, 5'000'000'000ull);
     }
+    if (result == VK_SUCCESS) faultBatchProgress.NoteReached(serial);
     return result;
 }
 
@@ -5804,7 +5833,7 @@ void Recorder::WaitSerial(std::uint64_t serial) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const UnlockedWaiter waiter{id};
-    const auto result = WaitTimeline(context.device, timeline, context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR"), serial);
+    const auto result = WaitTimeline(context.device, timeline, context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR"), function(getSemaphoreCounterValue, "vkGetSemaphoreCounterValueKHR"), faultBatchProgress, serial);
     if (profile) {
         unlockedWaits.fetch_add(1, std::memory_order_relaxed);
         unlockedWaitedUs.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
@@ -5823,6 +5852,7 @@ bool Recorder::WaitSerialFor(std::uint64_t serial, std::uint64_t timeoutNanos) {
     const auto result = context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR")(context.device, &wait, timeoutNanos);
     if (result == VK_TIMEOUT) return false;
     Check(result, "vkWaitSemaphoresKHR submission progress");
+    faultBatchProgress.NoteReached(serial);
     return true;
 }
 
@@ -6059,6 +6089,8 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
     const auto device = context.device;
     const auto semaphore = timeline;
     const auto waitSemaphores = context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR");
+    const auto counterValue = function(getSemaphoreCounterValue, "vkGetSemaphoreCounterValueKHR");
+    auto& progress = faultBatchProgress;
     // The site entry is taken under the mutex (the table is only touched under it; entries are
     // appended, never removed, so the index stays valid across the release).
     const RestoreSyncSite restoreSite{BeginSyncSite(source, site)};
@@ -6106,7 +6138,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         // Registered before the release: a teardown can only start once the mutex is free.
         const UnlockedWaiter waiter{myId};
         mutex.unlock();
-        result = WaitTimeline(device, semaphore, waitSemaphores, targetSerial);
+        result = WaitTimeline(device, semaphore, waitSemaphores, counterValue, progress, targetSerial);
         // Read before the relock: the GPU wait, not the wait for the mutex behind it.
         if (measureWait) waited = std::chrono::steady_clock::now();
     }
@@ -6322,7 +6354,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
         } report{profile, source, waitStart, *this, signaledAtStart};
         const auto waitTimeline = [&] {
             VkResult reached = VK_SUCCESS;
-            if (batch->serial > reachedSerial && batch->serial > readTimeline()) reached = WaitTimeline(context.device, timeline, context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR"), batch->serial);
+            if (batch->serial > reachedSerial && batch->serial > readTimeline()) reached = WaitTimeline(context.device, timeline, context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR"), function(getSemaphoreCounterValue, "vkGetSemaphoreCounterValueKHR"), faultBatchProgress, batch->serial);
             if (reached == VK_SUCCESS) reachedSerial = std::max(reachedSerial, batch->serial);
             return reached;
         };
@@ -6338,9 +6370,11 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
         for (int waited = 5; result == VK_TIMEOUT; waited += 5) {
             // A batch still running after 5 s is reported (every 5 s) so a GPU-side hang is visible.
             std::fprintf(stderr, "[gpu] recorded batch still running on the GPU after %d s\n", waited);
+            faultBatchProgress.NoteTimeout(batch->serial, 0);
             result = waitFences(context.device, 1, &batch->fence, VK_TRUE, 5'000'000'000ull);
         }
         if (batchTrace != nullptr) batchTrace->AddBatchDetail("Recorder.Batch.wait", "locked", batchWaitStart, std::chrono::steady_clock::now(), batch->traceId);
+        if (result == VK_SUCCESS && !fenceless) faultBatchProgress.NoteReached(batch->serial);
         if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
             const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
             Check(idle, "vkDeviceWaitIdle after recorder fence failure");
@@ -6456,6 +6490,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
 }
 
 void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
+    AgcDriver::FaultTokenRing::Instance().Discard(batch->firstToken, batch->lastToken, id);
     std::erase_if(pendingSamples, [&](const SampleSegment& sample) { return sample.batch == batch->sampleBatch; });
     std::erase_if(batch->foldedSamples, [&](const SampleSegment& sample) { return sample.batch == batch->sampleBatch; });
     if (pendingSamples.size() + batch->foldedSamples.size() <= pendingSamples.capacity()) {

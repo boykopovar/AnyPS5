@@ -2419,7 +2419,7 @@ static int send_error(const Sock& socket) {
     if (socket.type == NET_SOCK_DGRAM && error == WSAENOTCONN) return NET_EDESTADDRREQ;
     if (socket.type == NET_SOCK_STREAM && (error == WSAECONNABORTED || error == WSAECONNRESET)) return NET_EPIPE;
 #else
-    static_cast<void>(socket);
+    if (socket.type == NET_SOCK_STREAM && (errno == ECONNABORTED || errno == ECONNRESET)) return NET_EPIPE;
 #endif
     return native_error();
 }
