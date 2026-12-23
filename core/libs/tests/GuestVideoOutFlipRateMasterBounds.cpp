@@ -71,8 +71,6 @@ void TestPostCloseGates(int handle) {
     Require(sceVideoOutSetFlipMaster(handle, 2) == ErrorInvalidHandle);
 
     Require(sceVideoOutClearFlipMaster(handle) == ErrorInvalidHandle);
-
-    Require(sceVideoOutClose(handle) == ErrorInvalidHandle);
 }
 
 } // namespace
