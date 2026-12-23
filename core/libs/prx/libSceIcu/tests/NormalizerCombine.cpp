@@ -192,6 +192,43 @@ void UnmapPage(unsigned char* page) {
 #endif
 }
 
+struct PartialMapping {
+    unsigned char* base;
+    unsigned char* data;
+};
+
+PartialMapping MapTailAccessible(const void* bytes, std::size_t size, std::size_t readable) {
+    unsigned char* pages = nullptr;
+#ifdef _WIN32
+    pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (pages == nullptr) return {nullptr, nullptr};
+    std::memcpy(pages + 4096 - readable, bytes, size);
+    DWORD previous = 0;
+    if (VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &previous) == 0) {
+        VirtualFree(pages, 0, MEM_RELEASE);
+        return {nullptr, nullptr};
+    }
+#else
+    void* mapped = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapped == MAP_FAILED) return {nullptr, nullptr};
+    pages = static_cast<unsigned char*>(mapped);
+    std::memcpy(pages + 4096 - readable, bytes, size);
+    if (mprotect(pages + 4096, 4096, PROT_NONE) != 0) {
+        munmap(pages, 8192);
+        return {nullptr, nullptr};
+    }
+#endif
+    return {pages, pages + 4096 - readable};
+}
+
+void UnmapTailAccessible(PartialMapping mapping) {
+#ifdef _WIN32
+    VirtualFree(mapping.base, 0, MEM_RELEASE);
+#else
+    munmap(mapping.base, 8192);
+#endif
+}
+
 std::int32_t ProjectCombine(const std::uint16_t* list, std::int32_t trail) {
     return _ZN6icu_6815Normalizer2Impl7combineEPKti_nid_postfix(list, trail);
 }
@@ -269,6 +306,42 @@ void TestUnreadableList() {
     }
 }
 
+void TestBoundaryReads() {
+    const struct {
+        std::uint16_t units[3];
+        std::size_t count;
+        std::size_t readable;
+        std::int32_t trail;
+        bool throws;
+        std::int32_t expected;
+    } cases[] = {
+        {{0x0082, 0, 0}, 1, 2, 0x0041, true, 0},
+        {{0x0083, 0x0001, 0}, 2, 4, 0x0041, true, 0},
+        {{0x0080, 0, 0}, 1, 2, 0x0041, true, 0},
+        {{0x0082, 0x00c4, 0}, 2, 4, 0x0041, false, 196},
+        {{0x3489, 0x49c1, 0x112e}, 3, 6, 0x11127, false, 69934},
+    };
+    for (const auto& item : cases) {
+        const PartialMapping mapping = MapTailAccessible(item.units, item.count * sizeof(std::uint16_t), item.readable);
+        if (mapping.base == nullptr) {
+            std::fprintf(stderr, "boundary list page: mapping failed\n");
+            ++failures;
+            return;
+        }
+        const auto* list = reinterpret_cast<const std::uint16_t*>(mapping.data);
+        bool threw = false;
+        std::int32_t result = 0;
+        try {
+            result = ProjectCombine(list, item.trail);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        ExpectEqual(threw, item.throws, "boundary list throws, trail", item.trail);
+        if (!threw) ExpectEqual(result, item.expected, "boundary list result, trail", item.trail);
+        UnmapTailAccessible(mapping);
+    }
+}
+
 void TestCorpus() {
     const struct {
         std::uint64_t seed;
@@ -293,6 +366,7 @@ int main() {
     TestNullList();
     TestReadOnlyList();
     TestUnreadableList();
+    TestBoundaryReads();
     TestCorpus();
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
