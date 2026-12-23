@@ -184,7 +184,7 @@ int main() {
         std::size_t ran = 0;
         for (std::size_t index = 0; index < cases.size(); ++index) {
             const auto& test = cases[index];
-            if (!StorageReadable(target, test.format)) {
+            if (!test.atomicAdd && !StorageReadable(target, test.format)) {
                 std::printf("skipped %s, the device does not read it through a storage image without a format\n", test.name);
                 continue;
             }
