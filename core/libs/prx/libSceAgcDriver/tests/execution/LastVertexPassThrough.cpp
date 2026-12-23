@@ -28,6 +28,7 @@ constexpr std::uint32_t SetUconfigReg = 0x79u;
 constexpr std::uint32_t LastProvokingVertex = 1u << 19u;
 constexpr std::uint32_t PassThroughInput = 0x420u;
 constexpr std::uint32_t FlatInput = 0x400u;
+constexpr std::uint32_t OneClipDistance = (1u << 22u) | 1u;
 constexpr std::uint32_t TriangleList = 4u;
 constexpr std::uint32_t TriangleFan = 5u;
 constexpr std::uint32_t TriangleStrip = 6u;
@@ -40,6 +41,10 @@ alignas(256) std::array<std::uint32_t, 5> IndirectRecord{};
 
 alignas(256) constexpr std::array<std::uint32_t, 12> VertexCode{
     0xe0382000, 0x80020005, 0xe0382010, 0x80020405, 0xbf8c3f70, 0xf80008cf, 0x03020100, 0xf800020f, 0x07060504, 0xf800021f, 0x07060504, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 14> ClipVertexCode{
+    0xe0382000, 0x80020005, 0xe0382010, 0x80020405, 0xbf8c3f70, 0xf80000cf, 0x03020100, 0xf80008d1, 0x01010101, 0xf800020f, 0x07060504, 0xf800021f, 0x07060504, 0xbf810000,
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 7> FirstVertexPixelCode{
@@ -68,6 +73,7 @@ struct RegisteredShader {
     ShaderUserData userData{};
 };
 RegisteredShader VertexShader{};
+RegisteredShader ClipVertexShader{};
 RegisteredShader FirstVertexPixelShader{};
 RegisteredShader FirstVertexAndFlatPixelShader{};
 
@@ -97,22 +103,23 @@ struct Case {
     Source source;
     std::array<unsigned, 4> expected;
     const char* refusal = nullptr;
+    bool clip = false;
 };
 
 void Submit(const Case& item) {
     const auto address = [](const void* pointer) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pointer)); };
     const auto color = address(Pixels.data());
-    const auto vertex = address(VertexCode.data());
+    const auto vertex = address(item.clip ? ClipVertexCode.data() : VertexCode.data());
     const auto pixel = address(item.flat ? FirstVertexAndFlatPixelCode.data() : FirstVertexPixelCode.data());
     const auto extent = (Height << 16u) | Width;
     const auto half = std::bit_cast<std::uint32_t>(32.0f);
     const auto one = std::bit_cast<std::uint32_t>(1.0f);
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
         {0x2d5, 0x2000}, {0x1b6, item.flat ? 2u : 1u}, {0x1b3, 2}, {0x1b4, 2}, {0x191, PassThroughInput}, {0x192, FlatInput | 1u},
-        {0x207, 0}, {0x200, 0}, {0x203, 0x800}, {0x2dc, 0xaa00}, {0x2f8, 0}, {0x292, 2}, {0x293, 0},
+        {0x207, item.clip ? OneClipDistance : 0u}, {0x200, 0}, {0x203, 0x800}, {0x2dc, 0xaa00}, {0x2f8, 0}, {0x292, 2}, {0x293, 0},
         {0x80, 0}, {0x8d, 0}, {0x83, 0xffff}, {0x8c, 0xa}, {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
         {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240u | (item.last ? LastProvokingVertex : 0u)},
-        {0x8e, 0xf}, {0x8f, 0xf}, {0x202, 0xcc0010}, {0x1c4, 0}, {0x1c5, 9}, {0x1c3, 4}, {0x31c, 0x28028},
+        {0x8e, 0xf}, {0x8f, 0xf}, {0x202, 0xcc0010}, {0x1c4, 0}, {0x1c5, 9}, {0x1c3, item.clip ? 0x44u : 4u}, {0x31c, 0x28028},
         {0x31b, 0}, {0x31d, 0}, {0x3b0, ((Height - 1u) << 14u) | (Width - 1u)}, {0x3b8, 0x9000000}, {0x1e0, 0}, {0xc, 0}, {0xd, extent},
         {0x81, 0x80000000}, {0x82, extent}, {0x90, 0x80000000}, {0x91, extent}, {0x94, 0x80000000}, {0x95, extent},
         {0x318, static_cast<std::uint32_t>(color >> 8u)}, {0x390, static_cast<std::uint32_t>(color >> 40u)},
@@ -170,7 +177,8 @@ std::string Run(const Case& item) {
     if (EndOfPipe != 1u) return what + ": the end-of-pipe label was not written";
     for (const auto& [x, y] : Inside) {
         for (std::uint32_t channel = 0; channel < 4u; ++channel) {
-            if (Channel(x, y, channel) != item.expected[channel]) return what + ": pixel (" + std::to_string(x) + ", " + std::to_string(y) + ") channel " + std::to_string(channel) + " is " + std::to_string(Channel(x, y, channel)) + ", expected " + std::to_string(item.expected[channel]);
+            const auto expected = item.clip && y < Height / 2u ? 0u : item.expected[channel];
+            if (Channel(x, y, channel) != expected) return what + ": pixel (" + std::to_string(x) + ", " + std::to_string(y) + ") channel " + std::to_string(channel) + " is " + std::to_string(Channel(x, y, channel)) + ", expected " + std::to_string(expected);
         }
     }
     if (Channel(48, 48, 3) != 0u) return what + ": the draw wrote outside its triangle";
@@ -206,6 +214,7 @@ int main() {
             strips = device->ProvokingVertexLast() && device->GeometryLimits().has_value();
         }
         Register(VertexShader, VertexCode.data(), sizeof(VertexCode), 2);
+        Register(ClipVertexShader, ClipVertexCode.data(), sizeof(ClipVertexCode), 2);
         Register(FirstVertexPixelShader, FirstVertexPixelCode.data(), sizeof(FirstVertexPixelCode), 1);
         Register(FirstVertexAndFlatPixelShader, FirstVertexAndFlatPixelCode.data(), sizeof(FirstVertexAndFlatPixelCode), 1);
         constexpr std::array<unsigned, 4> Red{255u, 0u, 0u, 255u};
@@ -218,8 +227,9 @@ int main() {
             cases.push_back({"a pass-through input read only at P0, indexed from vertex 2", TriangleList, 3u, false, last, Source::Indexed, Blue});
             cases.push_back({"a pass-through input read only at P0 beside a flat input", TriangleList, 3u, true, last, Source::Auto, last ? RedThenFlatBlue : RedThenFlatRed});
             cases.push_back({"a pass-through input read only at P0, drawn through DRAW_INDIRECT", TriangleList, 3u, false, last, Source::Indirect, Red});
+            cases.push_back({"a pass-through input read only at P0, clipped by the vertex shader's clip distance", TriangleList, 3u, false, last, Source::Auto, Red, nullptr, true});
         }
-        cases.push_back({"a triangle fan with a pass-through input read only at P0", TriangleFan, 3u, false, true, Source::Auto, Red});
+        if (strips) cases.push_back({"a triangle fan with a pass-through input read only at P0", TriangleFan, 3u, false, true, Source::Auto, Red});
         if (strips) cases.push_back({"a triangle strip with a pass-through input read only at P0", TriangleStrip, 3u, false, true, Source::Auto, {}, StripRefusal});
         for (const auto& item : cases) {
             if (const auto error = Run(item); !error.empty()) throw std::runtime_error(error);

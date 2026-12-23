@@ -11897,6 +11897,16 @@ void barycentricEmulationTests() {
     };
     Require(!memberBuiltIn(patches.control, spv::BuiltInClipDistance) && !memberBuiltIn(patches.evaluation, spv::BuiltInClipDistance), "a generated tessellation stage declares clip distances the vertex shader does not write");
     Require(variableBuiltIn(clippedPatches.control, spv::BuiltInClipDistance) && memberBuiltIn(clippedPatches.control, spv::BuiltInClipDistance), "the generated control stage does not read the vertex clip distances as a separate built-in variable and pass them on in its per-vertex block");
+    expectFailure([&] { static_cast<void>(BuildBarycentricGeometryShader(clipped, fragment, target, limits)); }, "need shaderClipDistance");
+    const std::array<std::uint32_t, 3> geometryClipCapabilities{spv::CapabilityShader, spv::CapabilityGeometry, spv::CapabilityClipDistance};
+    auto geometryClipTarget = target;
+    geometryClipTarget.supportedCapabilities = geometryClipCapabilities;
+    const auto clippedGeometry = BuildBarycentricGeometryShader(clipped, fragment, geometryClipTarget, limits);
+    Require(VariableBuiltIns(geometry, spv::BuiltInClipDistance) == 0u && !DeclaresCapability(geometry, spv::CapabilityClipDistance), "the generated geometry stage declares clip distances the vertex shader does not write");
+    Require(VariableBuiltIns(clippedGeometry, spv::BuiltInClipDistance) == 2u && DeclaresCapability(clippedGeometry, spv::CapabilityClipDistance), "the generated geometry stage does not take and forward the vertex clip distances");
+    const std::array<CompiledShader, 3> clippedGeometryShaders{{{ShaderStage::Vertex, &clipped, 0}, {ShaderStage::Geometry, &clippedGeometry, 0}, {ShaderStage::Fragment, &fragment, 0}}};
+    ValidateShaders(clippedGeometryShaders, state, subgroup, false, false, false, true, false, false, true);
+    expectFailure([&] { ValidateShaders(clippedGeometryShaders, state, subgroup, false, false, false, true); }, "needs shaderClipDistance");
     Require(memberBuiltIn(clippedPatches.evaluation, spv::BuiltInClipDistance) && !variableBuiltIn(clippedPatches.evaluation, spv::BuiltInClipDistance), "the generated evaluation stage does not keep the clip distances in its per-vertex blocks");
     const std::array<CompiledShader, 4> clippedShaders{{{ShaderStage::Vertex, &clipped, 0}, {ShaderStage::TessellationControl, &clippedPatches.control, 0}, {ShaderStage::TessellationEvaluation, &clippedPatches.evaluation, 0}, {ShaderStage::Fragment, &fragment, 0}}};
     ValidateShaders(clippedShaders, state, subgroup, false, false, false, false, false, false, true);
