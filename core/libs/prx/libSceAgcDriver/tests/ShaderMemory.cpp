@@ -9129,8 +9129,10 @@ void verifyHalfWaveReduction() {
     verifyEntryLaneProofRetry();
     static constexpr std::array<std::uint32_t, 5> capabilities{spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic, spv::CapabilityClipDistance};
     static constexpr std::array<std::uint32_t, 6> quadCapabilities{spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic, spv::CapabilityGroupNonUniformQuad, spv::CapabilityClipDistance};
-    const auto pixelWith = [](std::span<const std::uint32_t> code, std::uint32_t subgroupSize, std::span<const std::uint32_t> supported) {
+    static constexpr std::array<std::string_view, 1> demoteExtensions{"SPV_EXT_demote_to_helper_invocation"};
+    const auto pixelWith = [](std::span<const std::uint32_t> code, std::uint32_t subgroupSize, std::span<const std::uint32_t> supported, std::uint8_t quadPixelMask = 0xfu) {
         ShaderPixelStageInfo info{};
+        info.quadPixelMask = quadPixelMask;
         info.inputAddr = PixelInputBit(PixelInput::PositionX);
         info.posX = true;
         info.targetOutputMode[0] = 9u;
@@ -9143,6 +9145,7 @@ void verifyHalfWaveReduction() {
         request.target.spirvVersion = 0x00010300u;
         request.target.subgroupSize = subgroupSize;
         request.target.supportedCapabilities = supported;
+        if (quadPixelMask != 0xfu) request.target.supportedExtensions = demoteExtensions;
         request.layout.pushConstantSizeBytes = 128;
         request.useCache = false;
         return Recompile(request).spirv;
@@ -9386,6 +9389,30 @@ void verifyHalfWaveReduction() {
         return 0u;
     };
     require(definedBy(wqmIAdd, reduceValue(wqmIAdd, spv::OpGroupNonUniformIAdd), spv::OpSelect) != 0u, "half-wave reduction: an IAdd scan of keys under an s_wqm_b64 mask did not reduce one invocation's quad sum");
+    std::vector<std::uint32_t> demoteCapabilities(quadCapabilities.begin(), quadCapabilities.end());
+    demoteCapabilities.push_back(spv::CapabilityDemoteToHelperInvocation);
+    const auto maskedIAdd = pixelWith(underWqm(scan(0u, 0x4a000000u, 0x80000000u)), 32u, demoteCapabilities, 0x2u);
+    const auto electsCoveredLanes = [&definedBy](std::span<const std::uint32_t> spirv) {
+        std::uint32_t helperVariable = 0u;
+        std::uint32_t keepers = 0u;
+        for (std::size_t cursor = 5; cursor < spirv.size() && (spirv[cursor] >> 16u) != 0u; cursor += spirv[cursor] >> 16u) {
+            const auto op = spirv[cursor] & 0xffffu;
+            if (op == spv::OpDecorate && (spirv[cursor] >> 16u) >= 4u && spirv[cursor + 2u] == spv::DecorationBuiltIn && spirv[cursor + 3u] == spv::BuiltInHelperInvocation) helperVariable = spirv[cursor + 1u];
+            if (op != spv::OpGroupNonUniformQuadBroadcast) continue;
+            const auto keep = definedBy(spirv, spirv[cursor + 4u], spv::OpLogicalNot);
+            if (keep == 0u) continue;
+            const auto helper = definedBy(spirv, spirv[keep + 3u], spv::OpLogicalOr);
+            if (helper == 0u) return false;
+            const auto load = definedBy(spirv, spirv[helper + 3u], spv::OpLoad);
+            if (load == 0u || helperVariable == 0u || spirv[load + 3u] != helperVariable || definedBy(spirv, spirv[helper + 4u], spv::OpIEqual) == 0u) return false;
+            ++keepers;
+        }
+        return keepers == 4u;
+    };
+    require(reductions(maskedIAdd, spv::OpGroupNonUniformIAdd) == 1u && electsCoveredLanes(maskedIAdd), "half-wave reduction: an IAdd scan under a partial quad pixel mask could elect a demoted lane to add its quad's sum");
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+    static_cast<void>(ValidateAndOptimizeSpirv(maskedIAdd, 0x00401000u, 0x00010300u));
+#endif
     auto wqmUpperAll = underWqm(umin);
     wqmUpperAll.insert(wqmUpperAll.begin() + 7, 0xbe8703c1u);
     const auto wqmUpper = pixelWith(wqmUpperAll, 32u, quadCapabilities);

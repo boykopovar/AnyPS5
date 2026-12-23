@@ -1177,6 +1177,7 @@ std::uint32_t HelperInvocationValue(SpirvEmitterState& state) {
     }
     const auto value = state.module.AllocateId();
     state.module.AddFunction(spv::OpLoad, TypeBool(state), value, variable);
+    if (state.quadPixelUncovered != 0u) return Binary(state, spv::OpLogicalOr, TypeBool(state), value, state.quadPixelUncovered);
     return value;
 }
 
