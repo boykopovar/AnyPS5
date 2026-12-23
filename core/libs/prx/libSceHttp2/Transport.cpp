@@ -871,7 +871,6 @@ struct Request::State {
                     hasLocation = true;
                     location = value;
                 } else if (name == "set-cookie") {
-                    Check(deadline);
                     ReceiveCookie(value);
                 } else if (name == "www-authenticate") {
                     hasAuthChallenge = true;
