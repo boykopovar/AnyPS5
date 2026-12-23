@@ -2660,6 +2660,12 @@ public:
         return true;
     }
 
+    void DropIdle() {
+        std::deque<Task> dropped;
+        std::lock_guard lock(mutex);
+        dropped.swap(idleTasks);
+    }
+
     void Prioritize(const PreparedShaders& prepared) {
         std::lock_guard lock(mutex);
         moveToFront(prepared);
@@ -3006,6 +3012,10 @@ void SubmitComputePrebuild(std::function<void()> task) {
 
 bool SubmitIdleComputePrebuild(std::function<void()> task) {
     return RegistrationPreparePool::Prebuild().SubmitIdle(std::move(task));
+}
+
+void DropIdleComputePrebuilds() {
+    if (auto* pool = RegistrationPreparePool::ExistingPrebuild()) pool->DropIdle();
 }
 
 void AwaitLibraryPrebuilds() {
