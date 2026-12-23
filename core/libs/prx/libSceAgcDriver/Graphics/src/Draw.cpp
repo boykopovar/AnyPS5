@@ -62,6 +62,7 @@
 #include <unordered_map>
 #include <type_traits>
 #include <utility>
+#include <x86intrin.h>
 
 namespace AgcDriver::Graphics {
 
@@ -1597,15 +1598,23 @@ ResourceCache::Key DrawResourceKey(const Context& context, std::span<const Compi
 void CheckBufferAliases(const ShaderResources& resources, std::span<const CompiledShader> shaders, const ColorTarget& target, std::uint64_t indexAddress, std::uint64_t indexBytes) {
     const auto overlap = [](std::uint64_t first, std::uint64_t firstSize, std::uint64_t second, std::uint64_t secondSize) { return first < second + secondSize && second < first + firstSize; };
     const auto targetAddress = target.MemoryAddress();
-    for (const auto& shader : shaders) {
-        for (const auto& binding : shader.program->bindings) {
+    const auto* thin = ThinDrawWordsInUse();
+    for (std::size_t stageIndex = 0; stageIndex < shaders.size(); ++stageIndex) {
+        std::size_t bufferWord = 0;
+        for (const auto& binding : shaders[stageIndex].program->bindings) {
             if (binding.role != ShaderRecompiler::DescriptorRole::GuestBuffers) continue;
-            const auto& words = binding.guestDescriptor;
+            std::span<const std::uint32_t> words = binding.guestDescriptor;
+            if (thin != nullptr && stageIndex < thin->buffers.size()) {
+                const auto count = static_cast<std::size_t>(binding.count) * 4u;
+                const auto all = thin->buffers[stageIndex];
+                if (bufferWord + count <= all.size()) words = all.subspan(bufferWord, count);
+                bufferWord += count;
+            }
             for (std::size_t offset = 0; offset + 4 <= words.size(); offset += 4) {
                 const ShaderRecompiler::ShaderBufferResource descriptor{{words[offset], words[offset + 1], words[offset + 2], words[offset + 3]}};
                 const auto address = descriptor.Base48();
                 const bool indexed = descriptor.Type() == 3u;
-                auto size = resources.guestBufferBytes(binding, offset / 4u);
+                auto size = resources.guestBufferBytes(binding, offset / 4u, words.subspan(offset, 4));
                 if (size == 0 || address == 0) continue;
                 const auto element = offset / 4;
                 const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
@@ -3996,6 +4005,32 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     std::uint32_t subdraw = 0;
     auto* recorder = record.recorder;
     auto& resources = *record.resources;
+    if (static const bool leanStats = std::getenv("APS5_LEAN_STATS") != nullptr; leanStats && ThinDrawWordsInUse() != nullptr) {
+        static std::array<std::atomic<std::uint64_t>, 16> refused{};
+        static std::atomic<std::uint64_t> asked{0}, eligible{0};
+        std::uint32_t reasons = 0;
+        const auto note = [&](std::size_t reason, bool hit) { if (hit) { refused[reason].fetch_add(1, std::memory_order_relaxed); reasons |= 1u << reason; } };
+        note(0, record.indirect != nullptr);
+        note(1, state.stages.mesh.has_value() || state.tessellationCapture != nullptr);
+        note(2, !record.proxies.empty() || !record.multisampleTargets.empty() || !record.multisampleImages.empty());
+        note(3, !record.staged.empty() || !record.stencilReplay.empty() || !record.reordered.empty() || record.depthLocations.has_value());
+        note(4, record.pipeline->SplitsFaces() || record.pipeline->SplitsSecondChannel());
+        note(5, CaptureInputsEnabled());
+        note(6, resources.HoldsLease() || resources.UsesAddressTable());
+        note(7, resources.HasCopiedWrites());
+        note(8, std::any_of(record.targets.begin(), record.targets.end(), [](const std::shared_ptr<StorageTexture>& target) { return target != nullptr && target->Descriptor().tileMode == TextureTileMode::kLinear; }));
+        note(9, !resources.GpuWrites().empty());
+        note(10, record.spaceKeep != nullptr);
+        note(11, !inputs.restartTable.empty() || inputs.vertexInputBehindGpuWrite);
+        note(12, std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->functionLdsBuffer; }) || UsesMeshWindow(shaders) || PixelFunctionLdsSubgroup(shaders) != 0u);
+        if ((reasons & ~((1u << 9) | (1u << 10))) == 0) eligible.fetch_add(1, std::memory_order_relaxed);
+        if ((asked.fetch_add(1, std::memory_order_relaxed) & 0x3ffffu) == 0x3ffffu) {
+            static const char* names[] = {"indirect", "mesh/tess", "proxies/msaa", "staged/stencil/reorder/locations", "split", "capture", "address", "copied-writes", "linear-target", "gpu-writes", "space-keep", "restart/behind-gpu", "lds/mesh-window"};
+            std::fprintf(stderr, "[lean-stats] %llu thin records, %llu eligible (gpu writes and space keeps allowed):", static_cast<unsigned long long>(asked.load()), static_cast<unsigned long long>(eligible.load()));
+            for (std::size_t index = 0; index < 13; ++index) std::fprintf(stderr, " %s %llu", names[index], static_cast<unsigned long long>(refused[index].load()));
+            std::fprintf(stderr, "%c", 10);
+        }
+    }
     const auto* args = record.indirect != nullptr ? record.indirect->args : nullptr;
     const bool gpuIndirect = args != nullptr && record.indirect->path == IndirectDrawPath::Gpu;
     using CommandClass = Recorder::CommandClass;
@@ -6381,6 +6416,13 @@ std::shared_ptr<Pipeline> PrebuildDrawPipeline(const Context& context, const Sta
     }
 }
 
+namespace {
+std::vector<std::pair<std::uint64_t, std::uint32_t>>& shadowPreBlocks() {
+    thread_local std::vector<std::pair<std::uint64_t, std::uint32_t>> blocks;
+    return blocks;
+}
+}
+
 DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, const DrawRecipe& recipe, const DrawTraceContext* trace, const std::function<bool()>& deviceCurrent) {
     const DepthCopySourceScope depthCopySource(state.depthCopySource);
     if (context.recorder != nullptr) context.recorder->BoundKeptBytes();
@@ -6395,6 +6437,15 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     double ownWaitedMs = 0;
     const auto miss = [&](DrawRecipeMiss reason) {
         result.miss = reason;
+        if (static const bool leanStats = std::getenv("APS5_LEAN_STATS") != nullptr; leanStats && ThinDrawWordsInUse() != nullptr) {
+            static std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(DrawRecipeMiss::Count) + 1> thinMisses{};
+            thinMisses[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
+            if ((thinMisses.back().fetch_add(1, std::memory_order_relaxed) & 0x1fffu) == 0u) {
+                std::fprintf(stderr, "[thin-miss]");
+                for (std::size_t index = 1; index < static_cast<std::size_t>(DrawRecipeMiss::Count); ++index) std::fprintf(stderr, " %s %llu", DrawRecipeMissName(static_cast<DrawRecipeMiss>(index)), static_cast<unsigned long long>(thinMisses[index].load()));
+                std::fprintf(stderr, "\n");
+            }
+        }
         if (profile) {
             auto& stats = Profile();
             std::lock_guard lock(stats.mutex);
@@ -6429,7 +6480,19 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     auto& memo = ThreadTargetMemo();
     if (ownsTargetMemo(memo) && (memo.colors.valid || memo.depth.valid)) noteTargetMemo(TargetMemoEvent::RecipeInvalidated);
     memo.Invalidate();
-    const bool passAttachments = PassAttachmentMemoEnabled();
+    const auto proofStamp = [] { return std::array<std::uint64_t, 4>{GuestMemory::CollectEpoch(), GuestMemory::ProofSerial(), StorageTexture::PendingSerial(), RetiredImportSerial()}; };
+    auto* thinMemo = ThinDrawWordsInUse() != nullptr ? ThinDrawWordsInUse()->memo : nullptr;
+    const auto stampNow = thinMemo != nullptr ? proofStamp() : std::array<std::uint64_t, 4>{};
+    InlineList<std::shared_ptr<StorageTexture>, 8> memoTargets;
+    const bool memoized = !multisampled && thinMemo != nullptr && stampNow[0] != 0 && thinMemo->stamp == stampNow && thinMemo->targets.size() == recipe.targets.size() && [&] {
+        for (const auto& target : thinMemo->targets) {
+            auto held = target.lock();
+            if (held == nullptr) return false;
+            memoTargets.EmplaceBack(std::move(held));
+        }
+        return true;
+    }();
+    const bool passAttachments = !memoized && PassAttachmentMemoEnabled();
     std::vector<std::shared_ptr<void>> multisampleOwners;
     std::vector<VkImage> multisampleImages;
     if (multisampled) {
@@ -6442,7 +6505,22 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     }();
     InlineList<std::shared_ptr<StorageTexture>, 8> targets;
     const bool attachmentsFromMemo = passAttachments && !multisampled && !VerifyPassAttachments() && matchAttachmentMemo(context, state, targets, recipe.targetViews);
-    if (attachmentsFromMemo) {
+    if (memoized) {
+        for (const auto& target : memoTargets.Span()) targets.EmplaceBack(target);
+        for (std::size_t index = 0; index < state.colors.size(); ++index) {
+            if (state.colors[index].fmaskAddress != 0) GuardOneFragmentFmask(context, state.colors[index]);
+        }
+        if (recipe.hasDepth) {
+            const auto& am = attachmentMemo();
+            const bool depthFromMemo = am.valid && am.device == context.device && recorder->Id() == am.recorder && recorder->RenderPassOpen() && recorder->RenderPassGeneration() == am.generation && am.epoch == stampNow[0] && am.proof == stampNow[1] && am.pending == stampNow[2] && am.depth && !overwrittenStencil(state) && sameDepthTarget(*state.depth, *am.depth) && state.depthWrite == am.depthWrite && state.stencilTest == am.stencilTest && writesStencilTarget(state) == am.stencilWritten && DepthSurfacesSerial() == am.depthSerial && DepthSurfacesReleased() == am.depthReleased;
+            if (depthFromMemo) {
+                if (recipe.targetViews.back() != am.depthView) return miss(DrawRecipeMiss::TargetGone);
+            } else {
+                const auto depthView = DepthSurfaceViewWithStencilWriteIntent(context, *state.depth, state.depthWrite, state.stencilTest, writesStencilTarget(state), overwrittenStencil(state));
+                if (recipe.targetViews.back() != depthView) return miss(DrawRecipeMiss::TargetGone);
+            }
+        }
+    } else if (attachmentsFromMemo) {
         noteAttachments(AttachmentEvent::Hit);
         for (std::size_t index = 0; index < state.colors.size(); ++index) {
             if (state.colors[index].fmaskAddress != 0) GuardOneFragmentFmask(context, state.colors[index]);
@@ -6495,8 +6573,48 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         if (resources == nullptr || !resources->Reusable() || resources->SpaceReuse()) return miss(DrawRecipeMiss::TemplateGone);
     }
     Require(resources->Reusable(), "draw recipe over a non-reusable template");
+    static const bool cleanShadow = std::getenv("APS5_CLEAN_SHADOW") != nullptr && GuestMemory::BlockGenerationsEnabled();
+    const bool shadowed = cleanShadow && thinMemo != nullptr && !memoized;
+    bool wouldSkip = false;
+    bool hadBlocks = false;
+    if (shadowed) {
+        wouldSkip = resources->ProofBlocksUnchanged();
+        hadBlocks = wouldSkip || resources->ProofBlocksValid();
+        resources->SnapshotProofBlocks(shadowPreBlocks());
+    }
     const auto proofStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const bool proved = resources->ProveCurrent(shaders, &result.proof);
+    if (shadowed && !result.proof.epochHit) {
+        static std::array<std::atomic<std::uint64_t>, 6> shadow{};
+        shadow[0].fetch_add(1, std::memory_order_relaxed);
+        if (wouldSkip) shadow[1].fetch_add(1, std::memory_order_relaxed);
+        else if (hadBlocks) {
+            shadow[2].fetch_add(1, std::memory_order_relaxed);
+            static std::array<std::atomic<std::uint64_t>, 16> bySource{};
+            const auto source = resources->ChangedBlockSource();
+            bySource[source & 0xfu].fetch_add(1, std::memory_order_relaxed);
+            static std::atomic<std::uint64_t> printed{0};
+            if ((printed.fetch_add(1, std::memory_order_relaxed) & 0x1ffffu) == 0x1ffffu) {
+                std::fprintf(stderr, "[clean-sources]");
+                static const char* names[] = {"cpu-stamp", "driver-stamp", "pending", "unwatch", "forget", "release", "import", "s7", "registry", "gpu-mark", "gpu-possibly", "cpu-fault", "host-write", "s13", "s14", "other"};
+                for (std::size_t index = 0; index < 16; ++index) if (bySource[index].load() != 0) std::fprintf(stderr, " %s %llu", names[index], static_cast<unsigned long long>(bySource[index].load()));
+                std::fprintf(stderr, "%c", 10);
+            }
+        }
+        const bool trivial = proved && result.proof.path == ShaderResources::ProofPath::Fast;
+        if (wouldSkip && !trivial) shadow[3].fetch_add(1, std::memory_order_relaxed);
+        if (wouldSkip && !trivial && !proved) shadow[2].fetch_add(0, std::memory_order_relaxed);
+        static std::array<std::atomic<std::uint64_t>, 4> paths{};
+        paths[proved ? static_cast<std::size_t>(result.proof.path) : 3].fetch_add(1, std::memory_order_relaxed);
+        if ((shadow[5].fetch_add(1, std::memory_order_relaxed) & 0x3ffffu) == 0x3ffffu) std::fprintf(stderr, "[proof-paths] fast %llu own-refreshed %llu full %llu failed %llu%c", static_cast<unsigned long long>(paths[0].load()), static_cast<unsigned long long>(paths[1].load()), static_cast<unsigned long long>(paths[2].load()), static_cast<unsigned long long>(paths[3].load()), 10);
+        if (proved) resources->KeepProofBlocks(std::move(shadowPreBlocks()));
+        else resources->ForgetProofBlocks();
+        if ((shadow[4].fetch_add(1, std::memory_order_relaxed) & 0x3ffffu) == 0x3ffffu) std::fprintf(stderr, "[clean-shadow] %llu proofs: %llu would skip (blocks unchanged), %llu blocks changed, %llu unsound (skip but the proof failed or took a slow path); %llu block bumps\n", static_cast<unsigned long long>(shadow[0].load()), static_cast<unsigned long long>(shadow[1].load()), static_cast<unsigned long long>(shadow[2].load()), static_cast<unsigned long long>(shadow[3].load()), static_cast<unsigned long long>(GuestMemory::BlockBumps()));
+    }
+    if (thinMemo != nullptr && proved && !memoized) {
+        thinMemo->stamp = proofStamp();
+        thinMemo->targets.assign(targets.Span().begin(), targets.Span().end());
+    }
     if (profile) result.proofUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - proofStart).count();
     if (!proved) {
         SharedResourceCache().Remove(recipe.key, resources.get());
@@ -6517,7 +6635,7 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         if (state.depth) RequireNoNativeDepthFeedback_nid_no_patch(context, *state.depth, resources->SampledTextures());
     }
     CheckBufferAliases(*resources, shaders, state.color, draw.indexAddress, inputs.indexBytes);
-    SharedResourceCache().Touch(recipe.key);
+    if (ThinDrawWordsInUse() == nullptr) SharedResourceCache().Touch(recipe.key);
     countCache(&DrawProfile::cacheHits);
     timer.phase(PhaseLookup);
     outcome.completion = resources->ChecksFaults();
@@ -6558,13 +6676,25 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     if (recipe.pushStages != 0) {
         pushBytes = AssemblePushConstants(shaders);
         record.resources->PatchPushConstants(pushBytes);
+        if (const auto* thin = ThinDrawWordsInUse(); thin != nullptr) {
+            for (std::size_t stage = 0; stage < shaders.size() && stage < thin->userData.size(); ++stage) {
+                const auto& program = *shaders[stage].program;
+                const auto& forwarded = program.shaderDataUserWords;
+                const auto user = thin->userData[stage];
+                for (std::size_t slot = 0; slot < forwarded.size() && (slot + 1) * sizeof(std::uint32_t) <= program.pushConstants.size(); ++slot) {
+                    const auto at = shaders[stage].pushConstantOffset + slot * sizeof(std::uint32_t);
+                    if (forwarded[slot] >= user.size() || at + sizeof(std::uint32_t) > pushBytes.size()) continue;
+                    std::memcpy(pushBytes.data() + at, &user[forwarded[slot]], sizeof(std::uint32_t));
+                }
+            }
+        }
     }
     record.pushBytes = &pushBytes;
     record.pushStages = recipe.pushStages;
     record.depthLocations = passDepthLocations(context, state, *record.pipeline);
     noteDepthRendered(context, state, *record.pipeline);
     recordDraw(context, state, draw, shaders, inputs, record, outcome, timer, ownWaitedMs, trace);
-    if (passAttachments) rememberRecipeAttachments(context, state, recorder, targets.Span(), recipe.targetViews);
+    if (PassAttachmentMemoEnabled() && !attachmentsFromMemo) rememberRecipeAttachments(context, state, recorder, targets.Span(), recipe.targetViews);
     if (profile) {
         result.recordUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - recordStart).count();
         auto& stats = Profile();

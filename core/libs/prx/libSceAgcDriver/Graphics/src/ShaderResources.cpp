@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/ThinDraw.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "ThreadOwned.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
@@ -3854,6 +3855,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                         ValidateRuntimeResources(shader, std::as_bytes(std::span(binding.guestDescriptor)));
                     }
                     item.allocations.push_back(addDataBuffer(binding.guestDescriptor));
+                    if (AgcDriver::DriverDetail::ThinDrawEnabled()) thinDataSlots.push_back({static_cast<std::size_t>(&shader - shaders.data()), binding.role, item.allocations.back()});
                     if (binding.role == ShaderRecompiler::DescriptorRole::ShaderData) shaderData = static_cast<std::int64_t>(item.allocations.back());
                 }
                 bindings.push_back(std::move(item));
@@ -5197,8 +5199,7 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
     const auto cleanTick = cleanProofs ? GuestMemory::CleanTick() : 0;
     if (storageCleanTicks.size() != storageTextures.size()) storageCleanTicks.assign(storageTextures.size(), 0);
     struct StorageCollectedTag {};
-    auto& storageCollected = ThreadScratch<std::vector<std::size_t>, StorageCollectedTag>();
-    storageCollected.clear();
+    std::vector<std::size_t>* storageCollected = nullptr;
     const bool unchanged = pendingSerialSeen != 0 && pendingSerialSeen == serialBefore;
     const bool keyProofs = KeyFastPath();
     struct QueriesTag {};
@@ -5329,7 +5330,13 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
             countCollectRefusal(true, address, bytes);
             return fail(FastFail::Collect);
         }
-        if (!storageClean && (cleanTick != 0 || storageCleanTicks[i] != 0)) storageCollected.push_back(i);
+        if (!storageClean && (cleanTick != 0 || storageCleanTicks[i] != 0)) {
+            if (storageCollected == nullptr) {
+                storageCollected = &ThreadScratch<std::vector<std::size_t>, StorageCollectedTag>();
+                storageCollected->clear();
+            }
+            storageCollected->push_back(i);
+        }
         if (own.dccAddress != 0) {
             // Refresh's unchanged branch (its key compare against the keys the content was
             // uploaded under, through the image's proof; the memory query below), minus its
@@ -5400,7 +5407,7 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
         surface.cleanNow = false;
     }
     if (only == nullptr) depthSerialSeen = depthSerial;
-    for (const auto i : storageCollected) {
+    if (storageCollected != nullptr) for (const auto i : *storageCollected) {
         const auto* image = storageTextures[i].get();
         storageCleanTicks[i] = cleanTick != 0 && image != nullptr && GuestMemory::CleanTracked(image->Descriptor().baseAddress, static_cast<std::size_t>(image->GuestBytes())) ? cleanTick : 0;
     }
@@ -6304,7 +6311,7 @@ bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofR
                 noteEpochProof(true, true, !ok, stored, !stored && endSerial != stamp.proof, worked);
                 return ok;
             }
-            if (report != nullptr) *report = {ProofPath::Full, ProofFailure::None};
+            if (report != nullptr) *report = {ProofPath::Full, ProofFailure::None, false, true};
             noteEpochProof(true, false, false);
             return true;
         }
@@ -7602,7 +7609,10 @@ DescriptorCache::Stats DescriptorCache::Counters() const {
 
 std::uint64_t ShaderResources::GuestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) {
     Require(element < binding.count && binding.guestDescriptor.size() / 4u > element, "guest buffer element has no descriptor");
-    const auto* words = binding.guestDescriptor.data() + element * 4u;
+    return GuestBufferBytes(binding, element, std::span<const std::uint32_t>(binding.guestDescriptor).subspan(element * 4u, 4u));
+}
+
+std::uint64_t ShaderResources::GuestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element, std::span<const std::uint32_t> words) {
     const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1] & ~0x40000000u, words[2], words[3]}};
     const auto bytes = descriptor.GetSize();
     if (bytes == 0u || descriptor.Base48() == 0u || descriptor.Type() != 0u || descriptor.Stride() != 0u || descriptor.OutOfBounds() != 2u || (words[1] & 0x80000000u) != 0u) return bytes;
@@ -7615,10 +7625,13 @@ std::uint64_t ShaderResources::GuestBufferBytes(const ShaderRecompiler::Descript
 }
 
 std::uint64_t ShaderResources::guestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) const {
-    const auto* words = binding.guestDescriptor.data() + element * 4u;
+    return guestBufferBytes(binding, element, std::span<const std::uint32_t>(binding.guestDescriptor).subspan(element * 4u, 4u));
+}
+
+std::uint64_t ShaderResources::guestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element, std::span<const std::uint32_t> words) const {
     const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1] & ~0x40000000u, words[2], words[3]}};
     const auto address = descriptor.Base48();
-    auto byteSize = descriptor.Type() == 3u ? static_cast<std::uint64_t>(descriptor.NumRecords()) : GuestBufferBytes(binding, element);
+    auto byteSize = descriptor.Type() == 3u ? static_cast<std::uint64_t>(descriptor.NumRecords()) : GuestBufferBytes(binding, element, words);
     std::uint64_t runEnd = 0;
     if (ShaderRecompiler::GcnGuestShaders() && byteSize >= context.limits.maxStorageBufferRange) {
         runEnd = RegisteredReadableRunEnd(address, context.limits.maxStorageBufferRange);
@@ -9594,6 +9607,52 @@ std::vector<PresyncSurface> ShaderResources::PresyncSurfaces() const {
     return surfaces;
 }
 
+void ShaderResources::SnapshotProofBlocks(std::vector<std::pair<std::uint64_t, std::uint32_t>>& out) const {
+    out.clear();
+    const auto add = [&](std::uint64_t address, std::uint64_t bytes) {
+        if (bytes == 0) return;
+        for (auto block = address >> 16u; block <= (address + bytes - 1) >> 16u; ++block) out.emplace_back(block, 0u);
+    };
+    for (const auto& range : describedRanges) {
+        add(range.address, range.bytes);
+        if (range.dccAddress != 0) add(range.dccAddress, DccKeyBytes(range.bytes));
+    }
+    for (const auto& image : storageTextures) {
+        if (image == nullptr) continue;
+        add(image->Descriptor().baseAddress, image->GuestBytes());
+        if (image->Descriptor().dccAddress != 0) add(image->Descriptor().dccAddress, DccKeyBytes(image->GuestBytes()));
+    }
+    for (const auto& region : directRegions) add(region.begin, region.end - region.begin);
+    for (const auto& item : allocations) {
+        if (item.guest) add(item.address - item.adjustment, item.size + item.adjustment);
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    for (auto& [block, generation] : out) generation = GuestMemory::BlockGeneration(block);
+}
+
+bool ShaderResources::ProofBlocksUnchanged() const {
+    if (!proofBlocksValid) return false;
+    return std::all_of(proofBlocks.begin(), proofBlocks.end(), [](const auto& entry) { return GuestMemory::BlockGeneration(entry.first) == entry.second; });
+}
+
+void ShaderResources::KeepProofBlocks(std::vector<std::pair<std::uint64_t, std::uint32_t>>&& blocks) const {
+    proofBlocks = std::move(blocks);
+    proofBlocksValid = true;
+}
+
+std::uint32_t ShaderResources::ChangedBlockSource() const {
+    for (const auto& [block, generation] : proofBlocks) {
+        const auto now = GuestMemory::BlockGeneration(block);
+        if (now != generation) return now & 0xfu;
+    }
+    return 15u;
+}
+
+void ShaderResources::ForgetProofBlocks() const {
+    proofBlocksValid = false;
+}
+
 ShaderResources::~ShaderResources() {
     release();
 }
@@ -9673,16 +9732,39 @@ std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedR
     std::vector<MovedBuffer> moved;
     std::size_t movedBytes = 0;
     if ((_set == VK_NULL_HANDLE && fragment.set == VK_NULL_HANDLE) || (usesBda && !spaceReuse)) return moved;
-    for (const auto& shader : shaders) {
+    const auto* thin = ThinDrawWordsInUse();
+    for (std::size_t stageIndex = 0; stageIndex < shaders.size(); ++stageIndex) {
+        const auto& shader = shaders[stageIndex];
         if (shader.program == nullptr) return std::nullopt;
-        for (const auto& binding : shader.program->bindings) {
+        std::size_t bufferWord = 0;
+        for (const auto& programBinding : shader.program->bindings) {
+            const auto thinWords = [&]() -> std::optional<std::span<const std::uint32_t>> {
+                if (thin == nullptr) return std::nullopt;
+                if (programBinding.role == ShaderRecompiler::DescriptorRole::FlattenedSrt && stageIndex < thin->flat.size()) return thin->flat[stageIndex];
+                if (programBinding.role == ShaderRecompiler::DescriptorRole::ShaderData && stageIndex < thin->shaderData.size()) return thin->shaderData[stageIndex];
+                if (programBinding.role == ShaderRecompiler::DescriptorRole::GuestBuffers && stageIndex < thin->buffers.size()) {
+                    const auto words = static_cast<std::size_t>(programBinding.count) * 4u;
+                    const auto all = thin->buffers[stageIndex];
+                    const auto from = bufferWord;
+                    bufferWord += words;
+                    if (from + words <= all.size()) return all.subspan(from, words);
+                }
+                return std::nullopt;
+            }();
+            struct BindingView {
+                ShaderRecompiler::DescriptorRole role;
+                std::uint32_t binding;
+                std::uint32_t count;
+                std::span<const std::uint32_t> guestDescriptor;
+                const ShaderRecompiler::ElementFlags& bufferWritten;
+            } binding{programBinding.role, programBinding.binding, programBinding.count, thinWords.value_or(std::span<const std::uint32_t>(programBinding.guestDescriptor)), programBinding.bufferWritten};
             if (DataRole(binding.role)) {
                 const auto kept = std::find_if(bindings.begin(), bindings.end(), [&](const Binding& item) { return item.layout.binding == binding.binding; });
                 if (kept == bindings.end() || kept->allocations.size() != 1) return std::nullopt;
                 const auto index = kept->allocations.front();
                 const auto& item = allocations[index];
                 if (item.guest || item.buffer == nullptr || item.size != binding.guestDescriptor.size() * sizeof(std::uint32_t)) return std::nullopt;
-                const bool same = !item.dataWords.empty() ? item.dataWords == binding.guestDescriptor : dataBufferHolds(index, binding.guestDescriptor);
+                const bool same = !item.dataWords.empty() ? std::ranges::equal(item.dataWords, binding.guestDescriptor) : dataBufferHolds(index, binding.guestDescriptor);
                 if (same) continue;
                 if (moved.empty()) moved.reserve(allocations.size());
                 moved.push_back({index, 0, item.size, binding.guestDescriptor});
@@ -9696,7 +9778,7 @@ std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedR
                 const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
                 const auto address = descriptor.Base48();
                 const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
-                const auto size = ReadBoundBytes(binding, element, BytesUpToTarget(address, guestBufferBytes(binding, element), descriptor.Type() == 3u ? 0u : descriptor.Stride(), written ? nullptr : target), written);
+                const auto size = ReadBoundBytes(programBinding, element, BytesUpToTarget(address, guestBufferBytes(programBinding, element, std::span<const std::uint32_t>(words, 4)), descriptor.Type() == 3u ? 0u : descriptor.Stride(), written ? nullptr : target), written);
                 const auto index = kept->allocations[element];
                 const auto& item = allocations[index];
                 const bool empty = size == 0 || address == 0;
@@ -10222,6 +10304,61 @@ void ShaderResources::writeDrawSets(DrawBindings& result, std::span<const std::s
 
 ShaderResources::DrawUse::~DrawUse() {
     if (ownRecord != nullptr) ownRecord->store(false, std::memory_order_release);
+}
+
+namespace {
+
+thread_local const ThinDrawWords* thinDrawWords = nullptr;
+std::atomic<bool> thinDrawWordsEverSet{false};
+
+std::span<const std::uint32_t> thinSlotWords(const ThinDrawWords& words, std::size_t stage, ShaderRecompiler::DescriptorRole role) {
+    const auto& source = role == ShaderRecompiler::DescriptorRole::FlattenedSrt ? words.flat : words.shaderData;
+    return stage < source.size() ? source[stage] : std::span<const std::uint32_t>{};
+}
+
+}
+
+void SetThinDrawWords(const ThinDrawWords* words) {
+    if (words != nullptr && !thinDrawWordsEverSet.load(std::memory_order_relaxed)) thinDrawWordsEverSet.store(true, std::memory_order_relaxed);
+    if (words != nullptr || thinDrawWordsEverSet.load(std::memory_order_relaxed)) thinDrawWords = words;
+}
+
+const ThinDrawWords* ThinDrawWordsInUse() {
+    return thinDrawWordsEverSet.load(std::memory_order_relaxed) ? thinDrawWords : nullptr;
+}
+
+bool ShaderResources::ThinEligible(const ThinDrawWords& words, int* reason) const {
+    const auto refuse = [&](int why) {
+        if (reason != nullptr) *reason = why;
+        return false;
+    };
+    if (!dataPatches.empty()) return refuse(1);
+    for (const auto& slot : thinDataSlots) {
+        if (slot.allocation >= allocations.size()) return refuse(2);
+        if (slot.role != ShaderRecompiler::DescriptorRole::FlattenedSrt && slot.role != ShaderRecompiler::DescriptorRole::ShaderData) return refuse(3);
+        if (allocations[slot.allocation].size != thinSlotWords(words, slot.stage, slot.role).size() * sizeof(std::uint32_t)) return refuse(4);
+    }
+    return true;
+}
+
+std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::ThinBindings(Recorder& recorder, std::span<const std::span<const std::uint32_t>> words) const {
+    if (words.size() != thinDataSlots.size() || context.descriptorCache == nullptr) return {};
+    auto result = std::make_shared<DrawBindings>();
+    thread_local std::vector<std::size_t> selected;
+    selected.clear();
+    result->snapshots.reserve(thinDataSlots.size());
+    for (std::size_t slot = 0; slot < thinDataSlots.size(); ++slot) {
+        const auto allocation = thinDataSlots[slot].allocation;
+        const auto bytes = words[slot].size() * sizeof(std::uint32_t);
+        if (allocation >= allocations.size() || allocations[allocation].size != bytes) return {};
+        auto upload = recorder.DrawUpload(bytes);
+        std::memcpy(upload.bytes, words[slot].data(), bytes);
+        result->snapshots.push_back({allocation, 0, std::move(upload.buffer), upload.offset, bytes});
+        selected.push_back(allocation);
+    }
+    writeDrawSets(*result, selected, nullptr);
+    recorder.Keep(result);
+    return result;
 }
 
 std::shared_ptr<ShaderResources::DrawUse> ShaderResources::BeginDrawUse(Recorder& recorder, bool separateBindings) const {

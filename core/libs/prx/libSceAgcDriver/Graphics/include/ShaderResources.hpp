@@ -306,6 +306,21 @@ struct PresyncSurface {
     bool dccKeys;
 };
 
+class StorageTexture;
+struct ThinRecordMemo {
+    std::array<std::uint64_t, 4> stamp{};
+    std::vector<std::weak_ptr<StorageTexture>> targets;
+};
+struct ThinDrawWords {
+    std::span<const std::span<const std::uint32_t>> userData;
+    std::span<const std::span<const std::uint32_t>> shaderData;
+    std::span<const std::span<const std::uint32_t>> flat;
+    ThinRecordMemo* memo = nullptr;
+    std::span<const std::span<const std::uint32_t>> buffers;
+};
+void SetThinDrawWords(const ThinDrawWords* words);
+const ThinDrawWords* ThinDrawWordsInUse();
+
 class ShaderResources {
 public:
     struct ExitStamp {
@@ -397,7 +412,9 @@ public:
     std::shared_ptr<DrawBindings> PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved = {}, bool movedOnly = false, const BdaResources* faultRecord = nullptr) const;
     std::optional<std::vector<MovedBuffer>> MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target) const;
     static std::uint64_t GuestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element);
+    static std::uint64_t GuestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element, std::span<const std::uint32_t> words);
     std::uint64_t guestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) const;
+    std::uint64_t guestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element, std::span<const std::uint32_t> words) const;
     static std::uint64_t BytesUpToTarget(std::uint64_t address, std::uint64_t bytes, std::uint64_t stride, const ColorTarget* target);
     enum class MoveRefusal : std::size_t { None, Shape, NotGuest, Written, Limit, Inaccessible, Overlap, Bindings, OldInputPending, Count };
     struct MoveProof {
@@ -434,6 +451,16 @@ public:
     bool SpaceReuse() const { return spaceReuse; }
     static bool SpaceReuseDisabled();
     bool BdaReadOnly() const { return usesBda && bdaReadOnly; }
+    const Context& OwnerContext() const { return context; }
+    struct ThinDataSlot {
+        std::size_t stage;
+        ShaderRecompiler::DescriptorRole role;
+        std::size_t allocation;
+    };
+    const std::vector<ThinDataSlot>& ThinDataSlots() const { return thinDataSlots; }
+    std::shared_ptr<DrawBindings> ThinBindings(Recorder& recorder, std::span<const std::span<const std::uint32_t>> words) const;
+    bool ThinEligible(const ThinDrawWords& words, int* reason = nullptr) const;
+    std::vector<ThinDataSlot> thinDataSlots;
     bool RetakeSpace() { return guestMemory.RetakeSpace(); }
     bool RebaseSpace();
     bool TakeSpaceRebased() { return std::exchange(spaceRebased, false); }
@@ -520,6 +547,7 @@ public:
         ProofPath path = ProofPath::Fast;
         ProofFailure failure = ProofFailure::None;
         bool audited = false;
+        bool epochHit = false;
     };
     bool Revalidate(std::span<const CompiledShader> shaders, ProofReport* report = nullptr);
     static bool EpochProofs();
@@ -527,6 +555,12 @@ public:
     bool Revalidate(const CompiledShader& shader, ProofReport* report = nullptr) { return Revalidate(std::span<const CompiledShader>(&shader, 1), report); }
     // The proof a recipe hit runs on its template (design_cpu_final M4): Revalidate by that name.
     bool ProveCurrent(std::span<const CompiledShader> shaders, ProofReport* report = nullptr) { return Revalidate(shaders, report); }
+    void SnapshotProofBlocks(std::vector<std::pair<std::uint64_t, std::uint32_t>>& out) const;
+    bool ProofBlocksUnchanged() const;
+    void KeepProofBlocks(std::vector<std::pair<std::uint64_t, std::uint32_t>>&& blocks) const;
+    void ForgetProofBlocks() const;
+    std::uint32_t ChangedBlockSource() const;
+    bool ProofBlocksValid() const { return proofBlocksValid; }
     bool ProveCurrent(const CompiledShader& shader, ProofReport* report = nullptr) { return Revalidate(shader, report); }
     // FNV over the ShaderData/FlattenedSrt words, in binding order: of this object's data buffers
     // as the recorded work will find them (maintained by addDataBuffer and RefreshData), and of a

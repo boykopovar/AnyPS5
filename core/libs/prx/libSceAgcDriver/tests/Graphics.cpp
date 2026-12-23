@@ -8461,6 +8461,17 @@ void limitDescriptorRunTests() {
             inRun.address = reinterpret_cast<std::uint64_t>(second);
             inRun.bytes = 4096;
             expectFailure([&] { AgcDriver::Graphics::CheckBufferAliases(resources, stages, inRun, 0, 0); }, "aliases the render target");
+            if (type == 0u) {
+                const auto movedWords = vsharp(reinterpret_cast<const void*>(pastRun.address), 256);
+                const std::array<std::span<const std::uint32_t>, 2> thinBuffers{std::span<const std::uint32_t>(movedWords), {}};
+                AgcDriver::Graphics::ThinDrawWords thin{};
+                thin.buffers = thinBuffers;
+                AgcDriver::Graphics::SetThinDrawWords(&thin);
+                struct ClearThin {
+                    ~ClearThin() { AgcDriver::Graphics::SetThinDrawWords(nullptr); }
+                } clearThin;
+                expectFailure([&] { AgcDriver::Graphics::CheckBufferAliases(resources, stages, pastRun, 0, 0); }, "aliases the render target");
+            }
             recorder.Sync();
         }
         Require(mock.live == 0, "the cache checks of a PS4 V# of the range limit leaked Vulkan objects");

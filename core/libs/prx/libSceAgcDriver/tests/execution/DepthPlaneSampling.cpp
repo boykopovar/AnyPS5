@@ -1,4 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ColorTargetTransfer.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
@@ -76,7 +78,7 @@ constexpr std::uint32_t Type2DArray = 13;
 constexpr std::uint32_t Swizzle64KbS = 9;
 constexpr std::uint32_t Swizzle64KbZX = 24;
 constexpr std::uint64_t SliceBytes = 65536;
-constexpr std::size_t BlockBytes = 10u << 20u;
+constexpr std::size_t BlockBytes = 11u << 20u;
 constexpr std::size_t OutputOffset = 0;
 constexpr std::size_t ArrayOffset = 0x10000;
 constexpr std::size_t CubeOffset = 0x40000;
@@ -124,6 +126,9 @@ constexpr std::size_t EpochUnrelatedOffset = 0x900000;
 constexpr std::size_t EpochRetiredOffset = 0x910000;
 constexpr std::size_t EpochPerUseOffset = 0x940000;
 constexpr std::size_t AliasOffset = 0x980000;
+constexpr std::size_t ThinSliceOffset = 0xa00000;
+constexpr std::size_t ThinColorOffset = 0xa40000;
+constexpr std::size_t ThinVertexOffset = 0xa50000;
 constexpr float DrawnDepth = 0.25f;
 constexpr float DrawnD16Depth = 0.2f;
 constexpr std::uint32_t DrawnD16Bits = 13107;
@@ -1227,6 +1232,128 @@ void ParallelAtlasCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::
     Require(pooled == (parallel ? 8u : 0u), std::to_string(pooled) + " of the case's 8 depth-only draws were recorded on the recording pool, expected " + (parallel ? "all" : "none"));
 }
 
+alignas(256) constexpr std::array<std::uint32_t, 12> SampleSliceCode{
+    0x7e000280u, 0x7e020280u, 0x7e04020cu,
+    0xf0001128u, 0x00010300u,
+    0xbf8c3f70u,
+    0xf800180fu, 0x03030303u,
+    0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
+};
+
+std::uint8_t ThinSliceRed(const AgcDriver::Graphics::ColorTarget& target) {
+    std::vector<std::byte> pixels(target.bytes);
+    AgcDriver::Graphics::ReadColorTarget(target, pixels);
+    const auto red = std::to_integer<std::uint8_t>(pixels[0]);
+    for (std::size_t pixel = 0; pixel < std::size_t{target.extent.width} * target.extent.height; ++pixel) {
+        Require(std::to_integer<std::uint8_t>(pixels[pixel * 4u]) == red, "thin recipe depth slice: the sampling draw left pixel " + std::to_string(pixel) + " different from pixel 0");
+    }
+    return red;
+}
+
+int ThinRecipeSliceCase(AgcDriver::VulkanDevice& device, GuestBlock& block) {
+    AgcDriver::GuestMemory::MarkProofThread();
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto* base = block.At(ThinSliceOffset);
+    const Shape shape{Format32Float, 128, 128, Type2DArray, 2, Swizzle64KbZX};
+    DrawDepth(device, reinterpret_cast<std::uintptr_t>(base), {128, 128}, VK_FORMAT_D32_SFLOAT, 0.375f);
+    const auto target = device.Target();
+    const std::array<std::array<float, 4>, 3> corners{{{-1.0f, -1.0f, 0.5f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f}}};
+    const std::span<std::array<float, 4>> vertices(reinterpret_cast<std::array<float, 4>*>(block.At(ThinVertexOffset)), corners.size());
+    std::copy(corners.begin(), corners.end(), vertices.begin());
+    std::vector<std::uint32_t> vertexUserData(4, 0u);
+    const auto vertexBuffer = BufferDescriptor(vertices.data(), 16u, static_cast<std::uint32_t>(vertices.size()));
+    std::copy(vertexBuffer.begin(), vertexBuffer.end(), vertexUserData.begin());
+    const std::array<ShaderRecompiler::MemoryRegion, 1> vertexMemory{{{reinterpret_cast<std::uintptr_t>(VertexCode.data()), std::as_bytes(std::span(VertexCode))}}};
+    ShaderRecompiler::RecompileRequest vertexRequest{
+        {ShaderStage::Vertex, reinterpret_cast<std::uintptr_t>(VertexCode.data()), VertexCode, 0, {}},
+        {32, 0, vertexUserData, std::nullopt, std::nullopt, ShaderRecompiler::ShaderVertexStageInfo{}, vertexMemory},
+        target,
+        {0, 0, 0, 64}
+    };
+    vertexRequest.useCache = false;
+    const auto vertex = ShaderRecompiler::Recompile(vertexRequest);
+    const auto vertexPush = static_cast<std::uint32_t>(vertex.pushConstants.size());
+    ShaderRecompiler::ShaderPixelStageInfo pixelInfo{};
+    pixelInfo.wave32 = true;
+    pixelInfo.inputAddr = ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::PositionX) | ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::PositionY);
+    pixelInfo.posX = true;
+    pixelInfo.posY = true;
+    pixelInfo.targetOutputMode[0] = 9u;
+    pixelInfo.targetExportMapping.fill(0xe4u);
+    std::vector<std::uint32_t> pixelUserData(16, 0u);
+    const auto texture = TextureDescriptor(base, shape);
+    std::copy(texture.begin(), texture.end(), pixelUserData.begin() + 4);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> pixelMemory{{{reinterpret_cast<std::uintptr_t>(SampleSliceCode.data()), std::as_bytes(std::span(SampleSliceCode))}}};
+    ShaderRecompiler::RecompileRequest fragmentRequest{
+        {ShaderStage::Fragment, reinterpret_cast<std::uintptr_t>(SampleSliceCode.data()), SampleSliceCode, 0, {}},
+        {32, 0, pixelUserData, std::nullopt, pixelInfo, std::nullopt, pixelMemory},
+        target,
+        PixelPushLayout(vertexPush, target)
+    };
+    fragmentRequest.useCache = false;
+    const auto pixel = ShaderRecompiler::Recompile(fragmentRequest);
+    const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
+        {ShaderStage::Vertex, &vertex, 0},
+        {ShaderStage::Fragment, &pixel, PixelPushOffset(vertexPush, target)}
+    }};
+    constexpr VkExtent2D extent{64, 64};
+    AgcDriver::Graphics::State state{};
+    state.stages = {AgcDriver::Graphics::ShaderPath::Vertex, 0u, 32u, 32u, std::nullopt, std::nullopt};
+    state.color = {reinterpret_cast<std::uintptr_t>(block.At(ThinColorOffset)), extent, VK_FORMAT_R8G8B8A8_UNORM, AgcDriver::Graphics::ColorTargetLayout(extent.width, extent.height, AgcDriver::Graphics::ColorTileMode::Linear).Bytes(), 0xe4u};
+    state.colors = {state.color};
+    state.hasColorTarget = true;
+    state.renderExtent = extent;
+    state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    state.viewport = {0, static_cast<float>(extent.height), static_cast<float>(extent.width), -static_cast<float>(extent.height), 0, 1};
+    state.scissor = {{0, 0}, extent};
+    state.cullMode = VK_CULL_MODE_NONE;
+    state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    state.blend.colorWriteMask = 15;
+    state.blends = {state.blend};
+    const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(vertices.size()), 0, 1, 0, false};
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    std::shared_ptr<const AgcDriver::DrawRecipe> recipe;
+    const auto served = [&](const void* address, std::size_t bytes) { return AgcDriver::Graphics::HostImportSerial(context, reinterpret_cast<std::uintptr_t>(address), bytes, false) != 0; };
+    const auto imported = [&] { return served(block.At(ThinColorOffset), state.color.bytes) && served(vertices.data(), vertices.size_bytes()); };
+    const auto skipsBefore = AgcDriver::Graphics::DrawRecipeSkips();
+    const auto drawSampling = [&](const char* what) {
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            AgcDriver::Graphics::Draw(context, state, draw, shaders, {}, &recipe);
+        }
+        device.WaitIdle();
+        Require(ThinSliceRed(state.color) == 96u, what);
+    };
+    drawSampling("thin recipe depth slice: the first draw did not sample depth 0.375 from slice 0");
+    if (recipe == nullptr && imported()) drawSampling("thin recipe depth slice: the repeated draw did not sample depth 0.375 from slice 0");
+    if (recipe == nullptr) {
+        const auto skipsAfter = AgcDriver::Graphics::DrawRecipeSkips();
+        std::string reasons;
+        for (std::size_t i = 0; i < skipsAfter.size(); ++i) {
+            if (skipsAfter[i] != skipsBefore[i]) reasons += std::string(" ") + AgcDriver::Graphics::DrawRecipeSkipName(static_cast<AgcDriver::Graphics::DrawRecipeSkip>(i));
+        }
+        std::printf("thin recipe depth slice: no recipe (skip:%s), host-pointer import %s, color target and vertex ranges %s\n", reasons.empty() ? " not counted" : reasons.c_str(), context.hostPointerImport ? "on" : "off", imported() ? "imported" : "not imported");
+        if (!imported()) return VulkanTestSkipped;
+    }
+    Require(recipe != nullptr, "thin recipe depth slice: the draw sampling a depth plane copy made no recipe although its color target and vertices are host-imported");
+    AgcDriver::Graphics::ThinRecordMemo memo;
+    const AgcDriver::Graphics::ThinDrawWords words{{}, {}, {}, &memo, {}};
+    const auto thinDraw = [&](const char* what) {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::Graphics::SetThinDrawWords(&words);
+        const auto outcome = AgcDriver::Graphics::DrawWithRecipe(context, state, draw, shaders, {}, *recipe);
+        AgcDriver::Graphics::SetThinDrawWords(nullptr);
+        Require(outcome.recorded, std::string("thin recipe depth slice: the ") + what + " was not recorded from the recipe");
+    };
+    thinDraw("first thin draw");
+    thinDraw("thin draw that stores the memo");
+    DrawDepth(device, reinterpret_cast<std::uintptr_t>(base), {128, 128}, VK_FORMAT_D32_SFLOAT, 0.625f, 0, 0, std::nullopt, true, false);
+    thinDraw("thin draw after a depth-only draw of slice 0");
+    device.WaitIdle();
+    Require(ThinSliceRed(state.color) == 159u, "thin recipe depth slice: a thin draw after a depth-only draw of slice 0 sampled the old slice instead of depth 0.625");
+    return 0;
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     if (std::getenv("APS5_TEMPLATE_AUDIT_MS") == nullptr) _putenv_s("APS5_TEMPLATE_AUDIT_MS", "0");
@@ -1281,6 +1408,9 @@ int main(int argc, char** argv) {
             return 0;
         }
         const std::span<std::uint32_t> output(reinterpret_cast<std::uint32_t*>(block.At(OutputOffset)), Threads);
+        if (std::find(arguments.begin(), arguments.end(), "--thin-recipe-slice") != arguments.end()) {
+            return ThinRecipeSliceCase(*device, block);
+        }
         if (std::find(arguments.begin(), arguments.end(), "--sampled-metadata-only") != arguments.end()) {
             SampleExpandedDepthMetadata(*device, block, output);
             return 0;
