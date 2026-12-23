@@ -105,22 +105,19 @@ int APS5_VABI sceMsgDialogUpdateStatus(void) {
 int APS5_VABI sceMsgDialogProgressBarInc(int target, std::uint32_t delta) {
     (void)target;
     (void)delta;
-    std::lock_guard lock(g_mutex);
-    return g_status == COMMON_DIALOG_STATUS_RUNNING ? 0 : COMMON_DIALOG_ERROR_NOT_RUNNING;
+    return Status() == COMMON_DIALOG_STATUS_RUNNING ? 0 : COMMON_DIALOG_ERROR_NOT_RUNNING;
 }
 
 int APS5_VABI sceMsgDialogProgressBarSetMsg(int target, const char* msg) {
     (void)target;
     (void)msg;
-    std::lock_guard lock(g_mutex);
-    return g_status == COMMON_DIALOG_STATUS_RUNNING ? 0 : COMMON_DIALOG_ERROR_NOT_RUNNING;
+    return Status() == COMMON_DIALOG_STATUS_RUNNING ? 0 : COMMON_DIALOG_ERROR_NOT_RUNNING;
 }
 
 int APS5_VABI sceMsgDialogProgressBarSetValue(int target, std::uint32_t rate) {
     (void)target;
     (void)rate;
-    std::lock_guard lock(g_mutex);
-    return g_status == COMMON_DIALOG_STATUS_RUNNING ? 0 : COMMON_DIALOG_ERROR_NOT_RUNNING;
+    return Status() == COMMON_DIALOG_STATUS_RUNNING ? 0 : COMMON_DIALOG_ERROR_NOT_RUNNING;
 }
 
 int APS5_VABI sceMsgDialogGetStatus(void) {

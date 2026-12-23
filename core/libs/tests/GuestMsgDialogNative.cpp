@@ -121,6 +121,19 @@ void CloseAndTerminate() {
     Require(sceMsgDialogGetStatus() == kStatusFinished);
 
     Require(sceMsgDialogOpen(&param) == 0 && Session() == ModalDialogState::Showing);
+    Require(sceMsgDialogProgressBarInc(0, 10) == 0);
+    Require(sceMsgDialogProgressBarSetMsg(0, "progress") == 0);
+    Require(sceMsgDialogProgressBarSetValue(0, 50) == 0);
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Next);
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+    Require(sceMsgDialogProgressBarInc(0, 10) == kErrNotRunning);
+    Require(sceMsgDialogProgressBarSetMsg(0, "progress") == kErrNotRunning);
+    Require(sceMsgDialogProgressBarSetValue(0, 50) == kErrNotRunning);
+    Require(sceMsgDialogGetStatus() == kStatusFinished);
+    result = MsgDialogResult{};
+    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == kButtonIdNo);
+
+    Require(sceMsgDialogOpen(&param) == 0 && Session() == ModalDialogState::Showing);
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Next);
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
     Require(sceMsgDialogClose() == kErrNotRunning);
