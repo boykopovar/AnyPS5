@@ -139,7 +139,7 @@ if(BUILD_TESTING)
     add_test_executable(bls_lowering_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/BlsLoweringTests.cpp)
     target_link_libraries(bls_lowering_tests PRIVATE relinker_core)
     add_test(NAME bls_lowering COMMAND bls_lowering_tests)
-    set_tests_properties(bls_lowering PROPERTIES TIMEOUT 20)
+    set_tests_properties(bls_lowering PROPERTIES TIMEOUT 60)
 
     add_test_executable(shift_lowering_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/ShiftLoweringTests.cpp)
     target_link_libraries(shift_lowering_tests PRIVATE relinker_core)

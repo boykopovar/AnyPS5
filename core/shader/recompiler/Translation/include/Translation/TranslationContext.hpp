@@ -184,11 +184,11 @@ private:
     IrU32 widenSubdword(IrValue* value, std::uint32_t bits, bool sign);
     IrValue* narrowSubdword(IrU32 value, std::uint32_t bits);
     bool sLoad(const RdnaInstruction& inst, bool raw);
-    bool sScratchLoad(const RdnaInstruction& inst);
     bool sStore(const RdnaInstruction& inst, bool raw);
-    bool sAtomic(const RdnaInstruction& inst, IrOpcode opcode, bool raw);
-    MemoryInfo scalarWriteMemoryInfo(const RdnaInstruction& inst, bool raw);
-    IrValue* scalarWriteResource(const RdnaInstruction& inst, const MemoryInfo& memory, bool raw);
+    bool sAtomic(const RdnaInstruction& inst, bool raw, IrOpcode opcode);
+    bool sScratch(const RdnaInstruction& inst, bool store);
+    bool sScratchLoad(const RdnaInstruction& inst);
+    bool sScratchStore(const RdnaInstruction& inst);
     bool bufferLoad(const RdnaInstruction& inst);
     void bufferLoadToLds(const RdnaInstruction& inst, const MemoryInfo& memory, IrOpcode opcode, IrValue* resource, const BufferAddress& address);
     bool bufferLoadFormatD16(const RdnaInstruction& inst);
@@ -197,6 +197,7 @@ private:
     bool bufferAtomic(const RdnaInstruction& inst, IrOpcode opcode);
     bool imageAtomic(const RdnaInstruction& inst, IrOpcode opcode);
     bool dsAtomic(const RdnaInstruction& inst, IrOpcode opcode, bool returnsValue);
+    bool dsSrc264(const RdnaInstruction& inst, IrOpcode opcode);
     bool dsWrxchg2(const RdnaInstruction& inst);
     bool flatLoad(const RdnaInstruction& inst);
     bool flatStore(const RdnaInstruction& inst);

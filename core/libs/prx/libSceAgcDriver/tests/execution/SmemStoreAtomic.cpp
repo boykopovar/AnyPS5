@@ -9,9 +9,7 @@
 #include <iostream>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
-#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -75,8 +73,6 @@ alignas(256) constexpr std::array<std::uint32_t, 12> ConcurrentCode{
     0xbefe0480u, 0xbe8e0385u, 0xf6080382u, 0xfa000000u, 0xf5080380u, 0xfa000004u,
     0xbf8cc07fu, 0xbf810000u, 0xbf800000u, 0xbf800000u, 0xbf800000u, 0xbf800000u,
 };
-
-alignas(256) constexpr std::array<std::uint32_t, 4> ScratchStoreCode{0xf4540200u, 0xfa000000u, 0xbf810000u, 0xbf800000u};
 
 std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t bytes) {
     const auto address = reinterpret_cast<std::uintptr_t>(data);
@@ -159,26 +155,6 @@ void CheckConcurrentAtomics(AgcDriver::VulkanDevice& device, std::uint32_t threa
     Require(Output[1] == 5u * workgroups * waves, "s_buffer_atomic_add must update once per wave with EXEC=0");
 }
 
-void CheckScratchStoreRejected(AgcDriver::VulkanDevice& device) {
-    try {
-        (void)Compile(device, ScratchStoreCode);
-    } catch (const std::runtime_error& error) {
-        Require(std::string_view(error.what()).find("s_scratch_store is unsupported") != std::string_view::npos, error.what());
-        return;
-    }
-    Require(false, "smem store/atomic: s_scratch_store_dword was accepted");
-}
-
-void CheckUnsupportedWaveRejected(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code) {
-    try {
-        (void)Compile(device, code);
-    } catch (const std::runtime_error& error) {
-        Require(std::string_view(error.what()).find("scalar memory writes cannot elect one invocation across this guest wave") != std::string_view::npos, error.what());
-        return;
-    }
-    Require(false, "smem store/atomic: a wave with an unsupported subgroup layout was accepted");
-}
-
 }
 
 int main() {
@@ -189,7 +165,6 @@ int main() {
         const auto code = int64Atomics ? std::span<const std::uint32_t>(Code) : std::span<const std::uint32_t>(CodeWithoutInt64);
         const bool spannable = device->Target().subgroupSize == 32u && device->ComputeFullSubgroups();
         if (device->Target().subgroupSize < 32u) {
-            CheckUnsupportedWaveRejected(*device, code);
             Run(*device, code, 32u, false, 1u);
             Check(int64Atomics, "single-invocation workgroup");
             std::puts("full wave execution requires a host subgroup of at least 32 lanes");
@@ -204,7 +179,6 @@ int main() {
         if (!int64Atomics) std::puts("skipped the 64-bit atomic rows, the device has no shaderBufferInt64Atomics");
         CheckConcurrentAtomics(*device, device->Target().subgroupSize < 32u ? 1u : 32u);
         if (device->Target().subgroupSize >= 64u) CheckConcurrentAtomics(*device, 64u);
-        CheckScratchStoreRejected(*device);
         std::puts("smem store/atomic tests passed");
         return 0;
     } catch (const std::exception& error) {

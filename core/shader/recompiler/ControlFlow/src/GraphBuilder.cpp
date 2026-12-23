@@ -399,7 +399,7 @@ bool readsLinkRegister(const RdnaInstruction& instruction, std::uint32_t linkReg
         case RdnaInstructionFamily::SMEM:
             source0Count = IsScalarBufferMemoryOpcode(instruction.op) ? 4u : 2u;
             if ((IsScalarMemoryStoreOpcode(instruction.op) || IsScalarMemoryAtomicOpcode(instruction.op)) &&
-                pairOverlapsRegister(instruction.destination, linkRegister, instruction.dataDwordCount)) {
+                pairOverlapsRegister(instruction.destination, linkRegister, ScalarMemoryDataDwords(instruction.op))) {
                 return true;
             }
             break;
@@ -640,7 +640,7 @@ bool readsScalarDword(const RdnaInstruction& instruction, std::uint32_t reg, std
     switch (instruction.family) {
         case RdnaInstructionFamily::SMEM:
             source0Count = IsScalarBufferMemoryOpcode(instruction.op) ? 4u : 2u;
-            if ((IsScalarMemoryStoreOpcode(instruction.op) || IsScalarMemoryAtomicOpcode(instruction.op)) && overlaps(instruction.destination, instruction.dataDwordCount)) {
+            if ((IsScalarMemoryStoreOpcode(instruction.op) || IsScalarMemoryAtomicOpcode(instruction.op)) && overlaps(instruction.destination, ScalarMemoryDataDwords(instruction.op))) {
                 return true;
             }
             break;

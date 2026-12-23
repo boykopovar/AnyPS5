@@ -40,7 +40,7 @@ struct IrProgramMetadata {
     bool barycentricEmulation = false;
     bool barycentricBuiltinsUnnormalized = false;
     bool invalidatesCaches = false;
-    bool scalarMemoryWrites = false;
+    bool scalarMemoryAtomics = false;
     bool scalarMemoryAtomics64 = false;
     std::vector<IrValue*> dynamicReads;
     std::vector<NanSpeculationCheck> nanSpeculationChecks;

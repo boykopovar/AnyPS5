@@ -364,14 +364,14 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.narrowReadFirstLaneExchange = target.narrowReadFirstLaneExchange && state.requirements.readFirstLane && !faults &&
         program.Resources().stage == IrShaderStage::Compute && (program.WaveSize() == 32u || program.WaveSize() == 64u) &&
         target.subgroupSize > 0u && target.subgroupSize < 32u && workgroupThreads > target.subgroupSize;
-    if (program.Metadata().scalarMemoryWrites && !state.spannedWave) {
+    if (program.Metadata().scalarMemoryAtomics && !state.spannedWave) {
         std::uint32_t guestLanes = program.WaveSize();
         if (program.Resources().stage == IrShaderStage::Compute && workgroup != nullptr) {
             const auto threads = std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u);
             guestLanes = std::min(guestLanes, threads);
         }
         if (guestLanes > state.hostSubgroupSize * state.laneCount) {
-            FailProgram(program, "scalar memory writes cannot elect one invocation across this guest wave");
+            FailProgram(program, "scalar memory atomics cannot elect one invocation across this guest wave");
         }
     }
     state.narrowWave = program.Resources().stage == IrShaderStage::Compute && workgroup != nullptr && !state.spannedWave && state.laneCount == 1u && !state.requirements.computeDerivatives && !HostSubgroupSingleLane(state) && state.hostSubgroupSize < program.WaveSize() && (!state.requirements.readFirstLane || state.narrowReadFirstLaneExchange);
@@ -402,7 +402,8 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.splitState = program.Metadata().splitState && program.Resources().stage == IrShaderStage::Compute;
     if (state.splitState && state.loopGuardLimit == 0) state.loopGuardLimit = SplitLoopGuardLimit;
     const bool waveOperations = state.laneCount != 1u || state.requirements.subgroupBallot || state.requirements.subgroupShuffle;
-    state.bdaFaultMasksWrites = state.bdaStopsInvocations && faults && (waveOperations || state.spannedWave) && program.Resources().stage != IrShaderStage::Pixel;
+    const bool barrierCompute = !state.bdaStopsInvocations && program.Resources().stage == IrShaderStage::Compute;
+    state.bdaFaultMasksWrites = faults && (barrierCompute || (state.bdaStopsInvocations && (waveOperations || state.spannedWave) && program.Resources().stage != IrShaderStage::Pixel));
     if (program.Resources().stage == IrShaderStage::Compute && workgroup != nullptr && !state.spannedWave) {
         const auto threads = std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u);
         state.endedWavesStay = threads > program.WaveSize() && EndedWavesMayStay(program);
