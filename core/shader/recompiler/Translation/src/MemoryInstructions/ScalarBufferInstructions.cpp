@@ -147,7 +147,8 @@ bool TranslationContext::sAtomic(const RdnaInstruction& inst, bool raw, IrOpcode
     IrValue& candidate = scalarMemoryCandidate(ir, program.Resources().stage);
     const IrU32 lane(ir.Emit(IrOpcode::LaneId, IrType::U32, {}));
     const IrU32 first(ir.Emit(IrOpcode::ReadFirstLane, IrType::U32, {&lane.Value(), &candidate}));
-    IrValue& uniform = ir.LogicalAnd(candidate, ir.IEqual(lane.Value(), first.Value()));
+    IrValue& elected = ir.IEqual(lane.Value(), first.Value());
+    IrValue& uniform = program.Resources().stage == IrShaderStage::Pixel ? ir.LogicalAnd(candidate, elected) : elected;
     const MemoryFlags flags = addMemoryInfo(memory, inst.programCounter);
     IrValue* result = nullptr;
     if (raw) {
