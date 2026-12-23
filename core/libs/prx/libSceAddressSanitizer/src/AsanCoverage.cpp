@@ -90,8 +90,10 @@ void DumpCoverage(std::vector<uptr> pcs) {
     const auto attempt = [&failure](const auto& step) {
         try {
             step();
+            return true;
         } catch (...) {
             if (!failure) failure = std::current_exception();
+            return false;
         }
     };
     const auto writeModule = [&] { WriteModuleCoverage(moduleName, offsets); };
@@ -100,7 +102,7 @@ void DumpCoverage(std::vector<uptr> pcs) {
         std::string name;
         uptr offset = 0;
         bool resolved = false;
-        attempt([&] { resolved = ModuleAndOffsetForPc(pc, &name, &offset); });
+        if (!attempt([&] { resolved = ModuleAndOffsetForPc(pc, &name, &offset); })) continue;
         if (!resolved) {
             attempt([pc] { Emit(Format("ERROR: unknown pc 0x%zx (may happen if dlclose is used)\n", static_cast<std::size_t>(pc))); });
             continue;

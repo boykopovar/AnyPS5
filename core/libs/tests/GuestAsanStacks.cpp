@@ -375,6 +375,8 @@ int ReportPathInArchive() {
     files["Data/File.txt"] = {'x'};
     AppArchiveFixture::WriteArchive(root / "app0.zar", files);
     __asan_init();
+    __sanitizer_set_report_path("/kept/log");
+    const std::string kept = __sanitizer_get_report_path();
     int refused = 0;
     for (const char* path : {"/app0/Data/log", "/app0/Data/nested/log"}) {
         try {
@@ -383,7 +385,7 @@ int ReportPathInArchive() {
             ++refused;
         }
     }
-    const bool unchanged = std::strcmp(__sanitizer_get_report_path(), "") == 0 && !std::filesystem::exists(root / "app0" / "Data");
+    const bool unchanged = kept == "/kept/log." + std::to_string(::getpid()) && kept == __sanitizer_get_report_path() && !std::filesystem::exists(root / "app0" / "Data");
     std::error_code removed;
     std::filesystem::remove_all(root, removed);
     return refused == 2 && unchanged ? 0 : 1;
@@ -496,6 +498,7 @@ int main(int argc, char** argv) {
     std::fputs("skipped: the host AddressSanitizer shadow covers the PS guest shadow range at 1 << 40\n", stderr);
     return 77;
 #endif
+    if (argc == 2) SkipCrashHandler();
     if (argc == 2 && std::strcmp(argv[1], CoverageAtExitArgument) == 0) return CoverageAtExit(false);
     if (argc == 2 && std::strcmp(argv[1], CoverageAtExitBrokenArgument) == 0) return CoverageAtExit(true);
     if (argc == 2 && std::strcmp(argv[1], ReportPathInArchiveArgument) == 0) return ReportPathInArchive();
