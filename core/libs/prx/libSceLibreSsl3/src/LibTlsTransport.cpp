@@ -578,14 +578,18 @@ std::int64_t TlsTransportWrite_nid_no_patch(TlsContext* context, const void* buf
         return -1;
     }
     session->hostError = 0;
-    const int result = mbedtls_ssl_write(&session->ssl, input.data(), chunk);
+    int result = 0;
+    if (session->pendingOutput && !session->queuedWrite) result = mbedtls_ssl_write(&session->ssl, input.data(), 0);
+    if (result == 0) {
+        result = mbedtls_ssl_write(&session->ssl, input.data(), chunk);
+        if (result == MBEDTLS_ERR_SSL_WANT_WRITE)
+            session->queuedWrite = std::min(chunk, static_cast<std::size_t>(mbedtls_ssl_get_max_out_record_payload(&session->ssl)));
+    }
     if (result >= 0) {
         session->queuedWrite = 0;
         return result;
     }
     const auto mapped = session->Map(result);
-    if (mapped == WantPollOut)
-        session->queuedWrite = std::min(chunk, static_cast<std::size_t>(mbedtls_ssl_get_max_out_record_payload(&session->ssl)));
     if (mapped == WantPollIn || mapped == WantPollOut) return mapped;
     session->failed = true;
     SetError(context, *session, result, "write");
