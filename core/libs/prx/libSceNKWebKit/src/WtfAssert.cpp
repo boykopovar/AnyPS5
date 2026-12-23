@@ -78,6 +78,16 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
  */
 
+namespace {
+
+void PrintWindowsToStandardError(const char* format, const void* args) {
+    std::string buffer;
+    const int size = LibcDetail::FormatWindows(nullptr, 0, format, args, &buffer);
+    if (size > 0) std::fwrite(buffer.data(), 1, static_cast<std::size_t>(size), stderr);
+}
+
+}
+
 struct WTFLogChannel {
     std::uint8_t state;
     const char* name;
@@ -94,6 +104,16 @@ static_assert(offsetof(WTFLogChannel, subsystem) == 24);
 namespace {
 
 constexpr std::uint8_t LogChannelStateOn = 1;
+constexpr std::size_t ReportTextLimit = 65536;
+
+std::string GuestText(const char* text) {
+    std::string copied;
+    if (text == nullptr) return copied;
+    const int savedErrno = errno;
+    if (CopyGuestString_nid_no_patch(text, ReportTextLimit, copied) != 0) copied.clear();
+    errno = savedErrno;
+    return copied;
+}
 
 std::mutex& AccumulatorLock() {
     static auto* lock = new std::mutex;
@@ -105,27 +125,11 @@ std::string& Accumulator() {
     return *text;
 }
 
-#ifdef _WIN32
 std::string FormatText(const char* format, const void* args) {
     std::string text;
     LibcDetail::FormatWindows(nullptr, 0, format, args, &text);
     return text;
 }
-#else
-std::string FormatText(const char* format, std::va_list args) {
-    std::va_list copy;
-    va_copy(copy, args);
-    const int length = std::vsnprintf(nullptr, 0, format, copy);
-    va_end(copy);
-    if (length <= 0) {
-        return {};
-    }
-    std::string text(static_cast<std::size_t>(length) + 1, '\0');
-    std::vsnprintf(text.data(), text.size(), format, args);
-    text.resize(static_cast<std::size_t>(length));
-    return text;
-}
-#endif
 
 void AccumulateAndLog(std::string text) {
     if (text.empty() || text.back() != '\n') {
@@ -170,12 +174,12 @@ extern "C" {
 #ifdef _WIN32
         __builtin_sysv_va_list args;
         __builtin_sysv_va_start(args, format);
-        LibcDetail::PrintWindows(format, args);
+        PrintWindowsToStandardError(format, args);
         __builtin_sysv_va_end(args);
 #else
         std::va_list args;
         va_start(args, format);
-        std::vfprintf(stderr, format, args);
+        PrintWindowsToStandardError(format, args);
         va_end(args);
 #endif
         std::fprintf(stderr, "\n");
@@ -184,47 +188,47 @@ extern "C" {
 }
 
 [[noreturn]] void APS5_VABI _Z20WTFCrashWithInfoImpliPKcS0_im(int line, const char* file, const char* function, int counter, std::uint64_t reason) {
-    std::fprintf(stderr, "CRASH WITH INFO: %s:%d %s counter=%d reason=%llu\n", file ? file : "", line, function ? function : "", counter, static_cast<unsigned long long>(reason));
+    std::fprintf(stderr, "CRASH WITH INFO: %s:%d %s counter=%d reason=%llu\n", GuestText(file).c_str(), line, GuestText(function).c_str(), counter, static_cast<unsigned long long>(reason));
     std::abort();
 }
 
 [[noreturn]] void APS5_VABI _Z20WTFCrashWithInfoImpliPKcS0_imm(int line, const char* file, const char* function, int counter, std::uint64_t reason, std::uint64_t misc1) {
-    std::fprintf(stderr, "CRASH WITH INFO: %s:%d %s counter=%d reason=%llu misc1=%llu\n", file ? file : "", line, function ? function : "", counter, static_cast<unsigned long long>(reason), static_cast<unsigned long long>(misc1));
+    std::fprintf(stderr, "CRASH WITH INFO: %s:%d %s counter=%d reason=%llu misc1=%llu\n", GuestText(file).c_str(), line, GuestText(function).c_str(), counter, static_cast<unsigned long long>(reason), static_cast<unsigned long long>(misc1));
     std::abort();
 }
 
 [[noreturn]] void APS5_VABI _Z20WTFCrashWithInfoImpliPKcS0_immm(int line, const char* file, const char* function, int counter, std::uint64_t reason, std::uint64_t misc1, std::uint64_t misc2) {
-    std::fprintf(stderr, "CRASH WITH INFO: %s:%d %s counter=%d reason=%llu\n", file ? file : "", line, function ? function : "", counter, static_cast<unsigned long long>(reason));
+    std::fprintf(stderr, "CRASH WITH INFO: %s:%d %s counter=%d reason=%llu\n", GuestText(file).c_str(), line, GuestText(function).c_str(), counter, static_cast<unsigned long long>(reason));
     std::abort();
 }
 
 [[noreturn]] void APS5_VABI _Z20WTFCrashWithInfoImpliPKcS0_immmm(int line, const char* file, const char* function, int counter, std::uint64_t reason, std::uint64_t misc1, std::uint64_t misc2, std::uint64_t misc3) {
-    std::fprintf(stderr, "CRASH WITH INFO: %s:%d %s counter=%d reason=%llu\n", file ? file : "", line, function ? function : "", counter, static_cast<unsigned long long>(reason));
+    std::fprintf(stderr, "CRASH WITH INFO: %s:%d %s counter=%d reason=%llu\n", GuestText(file).c_str(), line, GuestText(function).c_str(), counter, static_cast<unsigned long long>(reason));
     std::abort();
 }
 
 [[noreturn]] void APS5_VABI _Z20WTFCrashWithInfoImpliPKcS0_immmmm(int line, const char* file, const char* function, int counter, std::uint64_t reason, std::uint64_t misc1, std::uint64_t misc2, std::uint64_t misc3, std::uint64_t misc4) {
-    std::fprintf(stderr, "CRASH WITH INFO: %s:%d %s counter=%d reason=%llu\n", file ? file : "", line, function ? function : "", counter, static_cast<unsigned long long>(reason));
+    std::fprintf(stderr, "CRASH WITH INFO: %s:%d %s counter=%d reason=%llu\n", GuestText(file).c_str(), line, GuestText(function).c_str(), counter, static_cast<unsigned long long>(reason));
     std::abort();
 }
 
 [[noreturn]] void APS5_VABI _Z20WTFCrashWithInfoImpliPKcS0_immmmmm(int line, const char* file, const char* function, int counter, std::uint64_t reason, std::uint64_t misc1, std::uint64_t misc2, std::uint64_t misc3, std::uint64_t misc4, std::uint64_t misc5) {
-    std::fprintf(stderr, "CRASH WITH INFO: %s:%d %s counter=%d reason=%llu\n", file ? file : "", line, function ? function : "", counter, static_cast<unsigned long long>(reason));
+    std::fprintf(stderr, "CRASH WITH INFO: %s:%d %s counter=%d reason=%llu\n", GuestText(file).c_str(), line, GuestText(function).c_str(), counter, static_cast<unsigned long long>(reason));
     std::abort();
 }
 
 [[noreturn]] void APS5_VABI _Z20WTFCrashWithInfoImpliPKcS0_immmmmmm(int line, const char* file, const char* function, int counter, std::uint64_t reason, std::uint64_t misc1, std::uint64_t misc2, std::uint64_t misc3, std::uint64_t misc4, std::uint64_t misc5, std::uint64_t misc6) {
-    std::fprintf(stderr, "CRASH WITH INFO: %s:%d %s counter=%d reason=%llu\n", file ? file : "", line, function ? function : "", counter, static_cast<unsigned long long>(reason));
+    std::fprintf(stderr, "CRASH WITH INFO: %s:%d %s counter=%d reason=%llu\n", GuestText(file).c_str(), line, GuestText(function).c_str(), counter, static_cast<unsigned long long>(reason));
     std::abort();
 }
 
 void APS5_VABI WTFReportAssertionFailure(const char* file, int line, const char* function, const char* assertion) {
     if (assertion) {
-        std::fprintf(stderr, "ASSERTION FAILED: %s\n", assertion);
+        std::fprintf(stderr, "ASSERTION FAILED: %s\n", GuestText(assertion).c_str());
     } else {
         std::fprintf(stderr, "SHOULD NEVER BE REACHED\n");
     }
-    std::fprintf(stderr, "(%s:%d %s)\n", file ? file : "", line, function ? function : "");
+    std::fprintf(stderr, "(%s:%d %s)\n", GuestText(file).c_str(), line, GuestText(function).c_str());
 }
 
 void APS5_VABI WTFReportAssertionFailureWithMessage(const char* file, int line, const char* function, const char* assertion, const char* format, ...) {
@@ -233,20 +237,20 @@ void APS5_VABI WTFReportAssertionFailureWithMessage(const char* file, int line, 
 #ifdef _WIN32
         __builtin_sysv_va_list args;
         __builtin_sysv_va_start(args, format);
-        LibcDetail::PrintWindows(format, args);
+        PrintWindowsToStandardError(format, args);
         __builtin_sysv_va_end(args);
 #else
         std::va_list args;
         va_start(args, format);
-        std::vfprintf(stderr, format, args);
+        PrintWindowsToStandardError(format, args);
         va_end(args);
 #endif
     }
-    std::fprintf(stderr, "\n%s\n(%s:%d %s)\n", assertion ? assertion : "", file ? file : "", line, function ? function : "");
+    std::fprintf(stderr, "\n%s\n(%s:%d %s)\n", GuestText(assertion).c_str(), GuestText(file).c_str(), line, GuestText(function).c_str());
 }
 
 void APS5_VABI WTFReportArgumentAssertionFailure(const char* file, int line, const char* function, const char* argName, const char* assertion) {
-    std::fprintf(stderr, "ARGUMENT BAD: %s, %s\n(%s:%d %s)\n", argName ? argName : "", assertion ? assertion : "", file ? file : "", line, function ? function : "");
+    std::fprintf(stderr, "ARGUMENT BAD: %s, %s\n(%s:%d %s)\n", GuestText(argName).c_str(), GuestText(assertion).c_str(), GuestText(file).c_str(), line, GuestText(function).c_str());
 }
 
 void APS5_VABI WTFReportFatalError(const char* file, int line, const char* function, const char* format, ...) {
@@ -255,16 +259,16 @@ void APS5_VABI WTFReportFatalError(const char* file, int line, const char* funct
 #ifdef _WIN32
         __builtin_sysv_va_list args;
         __builtin_sysv_va_start(args, format);
-        LibcDetail::PrintWindows(format, args);
+        PrintWindowsToStandardError(format, args);
         __builtin_sysv_va_end(args);
 #else
         std::va_list args;
         va_start(args, format);
-        std::vfprintf(stderr, format, args);
+        PrintWindowsToStandardError(format, args);
         va_end(args);
 #endif
     }
-    std::fprintf(stderr, "\n(%s:%d %s)\n", file ? file : "", line, function ? function : "");
+    std::fprintf(stderr, "\n(%s:%d %s)\n", GuestText(file).c_str(), line, GuestText(function).c_str());
 }
 
 void APS5_VABI WTFReportError(const char* file, int line, const char* function, const char* format, ...) {
@@ -273,20 +277,20 @@ void APS5_VABI WTFReportError(const char* file, int line, const char* function, 
 #ifdef _WIN32
         __builtin_sysv_va_list args;
         __builtin_sysv_va_start(args, format);
-        LibcDetail::PrintWindows(format, args);
+        PrintWindowsToStandardError(format, args);
         __builtin_sysv_va_end(args);
 #else
         std::va_list args;
         va_start(args, format);
-        std::vfprintf(stderr, format, args);
+        PrintWindowsToStandardError(format, args);
         va_end(args);
 #endif
     }
-    std::fprintf(stderr, "\n(%s:%d %s)\n", file ? file : "", line, function ? function : "");
+    std::fprintf(stderr, "\n(%s:%d %s)\n", GuestText(file).c_str(), line, GuestText(function).c_str());
 }
 
 void APS5_VABI WTFReportNotImplementedYet(const char* file, int line, const char* function) {
-    std::fprintf(stderr, "NOT IMPLEMENTED YET\n(%s:%d %s)\n", file ? file : "", line, function ? function : "");
+    std::fprintf(stderr, "NOT IMPLEMENTED YET\n(%s:%d %s)\n", GuestText(file).c_str(), line, GuestText(function).c_str());
 }
 
 void APS5_VABI WTFLogAlways(const char* format, ...) {
@@ -296,12 +300,12 @@ void APS5_VABI WTFLogAlways(const char* format, ...) {
 #ifdef _WIN32
     __builtin_sysv_va_list args;
     __builtin_sysv_va_start(args, format);
-    LibcDetail::PrintWindows(format, args);
+    PrintWindowsToStandardError(format, args);
     __builtin_sysv_va_end(args);
 #else
     std::va_list args;
     va_start(args, format);
-    std::vfprintf(stderr, format, args);
+    PrintWindowsToStandardError(format, args);
     va_end(args);
 #endif
     std::fprintf(stderr, "\n");
@@ -333,12 +337,12 @@ void APS5_VABI WTFLog(void* channel, const char* format, ...) {
 #ifdef _WIN32
     __builtin_sysv_va_list args;
     __builtin_sysv_va_start(args, format);
-    LibcDetail::PrintWindows(format, args);
+    PrintWindowsToStandardError(format, args);
     __builtin_sysv_va_end(args);
 #else
     std::va_list args;
     va_start(args, format);
-    std::vfprintf(stderr, format, args);
+    PrintWindowsToStandardError(format, args);
     va_end(args);
 #endif
     std::fprintf(stderr, "\n");
@@ -355,15 +359,15 @@ void APS5_VABI WTFLogVerbose(const char* file, int line, const char* function, v
 #ifdef _WIN32
     __builtin_sysv_va_list args;
     __builtin_sysv_va_start(args, format);
-    LibcDetail::PrintWindows(format, args);
+    PrintWindowsToStandardError(format, args);
     __builtin_sysv_va_end(args);
 #else
     std::va_list args;
     va_start(args, format);
-    std::vfprintf(stderr, format, args);
+    PrintWindowsToStandardError(format, args);
     va_end(args);
 #endif
-    std::fprintf(stderr, "\n(%s:%d %s)\n", file ? file : "", line, function ? function : "");
+    std::fprintf(stderr, "\n(%s:%d %s)\n", GuestText(file).c_str(), line, GuestText(function).c_str());
 }
 
 void APS5_VABI WTFLogWithLevel(void* channel, std::uint32_t level, const char* format, ...) {
@@ -377,12 +381,12 @@ void APS5_VABI WTFLogWithLevel(void* channel, std::uint32_t level, const char* f
 #ifdef _WIN32
     __builtin_sysv_va_list args;
     __builtin_sysv_va_start(args, format);
-    LibcDetail::PrintWindows(format, args);
+    PrintWindowsToStandardError(format, args);
     __builtin_sysv_va_end(args);
 #else
     std::va_list args;
     va_start(args, format);
-    std::vfprintf(stderr, format, args);
+    PrintWindowsToStandardError(format, args);
     va_end(args);
 #endif
     std::fprintf(stderr, "\n");
@@ -408,10 +412,12 @@ void* APS5_VABI WTFLogChannelByName(void** channels, std::size_t count, const ch
         return nullptr;
     }
     for (std::size_t i = 0; i < count; ++i) {
-        if (!channels[i]) {
+        void* channel = nullptr;
+        if (!GuestCopyIn_nid_no_patch(&channel, channels + i, sizeof(channel))) throw std::invalid_argument("WTFLogChannelByName: unreadable channels");
+        if (!channel) {
             continue;
         }
-        auto* ch = static_cast<WTFLogChannel*>(channels[i]);
+        auto* ch = static_cast<WTFLogChannel*>(channel);
         if (ch->name && StrCaseCmp(ch->name, name) == 0) {
             return ch;
         }
@@ -424,10 +430,12 @@ void APS5_VABI WTFInitializeLogChannelStatesFromString(void** channels, std::siz
         return;
     }
     for (std::size_t i = 0; i < count; ++i) {
-        if (!channels[i]) {
+        void* channel = nullptr;
+        if (!GuestCopyIn_nid_no_patch(&channel, channels + i, sizeof(channel))) throw std::invalid_argument("WTFInitializeLogChannelStatesFromString: unreadable channels");
+        if (!channel) {
             continue;
         }
-        auto* ch = static_cast<WTFLogChannel*>(channels[i]);
+        auto* ch = static_cast<WTFLogChannel*>(channel);
         if (StrCaseCmp(logLevel, "all") == 0 || (ch->name && StrCaseCmp(logLevel, ch->name) == 0)) {
             ch->state = 1;
         }
@@ -464,7 +472,9 @@ void APS5_VABI WTFPrintBacktrace(void** stack, int size) {
         return;
     }
     for (int i = 0; i < size; ++i) {
-        std::fprintf(stderr, "%-3d %p\n", i, stack[i]);
+        void* frame = nullptr;
+        if (!GuestCopyIn_nid_no_patch(&frame, stack + i, sizeof(frame))) throw std::invalid_argument("WTFPrintBacktrace: unreadable stack");
+        std::fprintf(stderr, "%-3d %p\n", i, frame);
     }
 }
 
@@ -486,12 +496,12 @@ void APS5_VABI _ZN3WTF8dataLogFEPKcz(const char* format, ...) {
 #ifdef _WIN32
     __builtin_sysv_va_list args;
     __builtin_sysv_va_start(args, format);
-    LibcDetail::PrintWindows(format, args);
+    PrintWindowsToStandardError(format, args);
     __builtin_sysv_va_end(args);
 #else
     std::va_list args;
     va_start(args, format);
-    std::vfprintf(stderr, format, args);
+    PrintWindowsToStandardError(format, args);
     va_end(args);
 #endif
 }
@@ -500,11 +510,7 @@ void APS5_VABI _ZN3WTF9dataLogFVEPKcP13__va_list_tag(const char* format, void* a
     if (!format || !argList) {
         return;
     }
-#ifdef _WIN32
-    LibcDetail::PrintWindows(format, argList);
-#else
-    std::vfprintf(stderr, format, *reinterpret_cast<std::va_list*>(argList));
-#endif
+    PrintWindowsToStandardError(format, argList);
 }
 
 void APS5_VABI _ZN3WTF14dataLogFStringEPKc(const char* str) {

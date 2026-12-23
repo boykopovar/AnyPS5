@@ -11,7 +11,7 @@ from check_conventions import DEBT as INDEX, debt_name
 
 DEBT_DIR = "docs/dev/debt"
 HEADING = re.compile(r"^(#{1,6}) (.+?)\s*$")
-LINK = re.compile(r"\]\((?:<((?:[^<>\n\\]|\\.)*)>|([^)\s<][^)\s]*))\)")
+LINK = re.compile(r"\]\((?:<((?:[^<>\n\\]|\\.)*)>|([^)\s<][^)\s]*))(\s+(?:\"(?:[^\"\n\\]|\\.)*\"|'(?:[^'\n\\]|\\.)*'|\((?:[^)\n\\]|\\.)*\))\s*)?\)")
 
 
 def parse(text):
@@ -60,7 +60,8 @@ def relink_unfenced(text, source, destination):
         path, _, anchor = target.partition("#")
         resolved = posixpath.normpath(posixpath.join(posixpath.dirname(source), path)) if path else source
         moved = posixpath.relpath(resolved, posixpath.dirname(destination)) + ("#" + anchor if anchor else "")
-        return "](<" + moved + ">)" if angled else "](" + moved + ")"
+        title = match.group(3) or ""
+        return "](<" + moved + ">" + title + ")" if angled else "](" + moved + title + ")"
 
     runs = list(re.finditer(r"`+", text))
     result = []
@@ -375,11 +376,13 @@ def main(argv=None):
                         help=f"split: move the entries of {INDEX} into {DEBT_DIR}/; resolve: during a rebase stopped on {INDEX}, apply the stopped commit's entry changes to {DEBT_DIR}/ and stage them")
     args = parser.parse_args(argv)
     try:
-        root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").strip())
+        root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").removesuffix("\n"))
         if os.name == "nt" and not root.is_dir():
             root = (Path.cwd() / git(Path.cwd(), "rev-parse", "--show-cdup").strip()).resolve()
     except subprocess.CalledProcessError as error:
         parser.error(f"not a git repository: {error}")
+    except OSError as error:
+        parser.error(f"cannot run git: {error}")
     command_split(root) if args.command == "split" else command_resolve(root)
 
 
