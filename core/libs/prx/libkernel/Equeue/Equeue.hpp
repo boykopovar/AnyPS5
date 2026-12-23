@@ -90,7 +90,7 @@ public:
     void SetName(std::string name) { m_name = std::move(name); }
     std::uint64_t DroppedPendingEvents() const { return m_droppedPendingEvents; }
 
-    int AddEvent(const KernelEqueueEvent& event);
+    int AddEvent(const KernelEqueueEvent& event, bool onlyNew = false);
     int TriggerEvent(uintptr_t ident, int16_t filter, void* triggerData);
     int DeleteEvent(uintptr_t ident, int16_t filter);
     bool HasEvent(uintptr_t ident, int16_t filter);

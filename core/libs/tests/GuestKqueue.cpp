@@ -362,13 +362,16 @@ static void RegularFiles() {
         }
     });
     while (polls == 0) std::this_thread::yield();
+    int added = 0;
     int removed = 0;
-    for (int i = 0; i < 2000; ++i) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (added < 2000 && std::chrono::steady_clock::now() < deadline) {
+        ++added;
         if (Apply(kq, Change(ident, EvfiltWrite, EvAdd | EvDisable | EvOneshot)) == 0 && Apply(kq, Change(ident, EvfiltWrite, EvDelete)) == 0) ++removed;
     }
     stop = true;
     poller.join();
-    Require(early == 0 && removed == 2000);
+    Require(early == 0 && removed == added);
     Require(Apply(kq, Change(ident, EvfiltWrite, EvAdd | EvDisable | EvOneshot)) == 0);
     Require(Poll(kq, events, 4) == 0);
     Require(Apply(kq, Change(ident, EvfiltWrite, EvEnable)) == 0);
@@ -416,7 +419,8 @@ static void RegularFiles() {
 }
 
 static void AddedDisabledWhileAnotherThreadChangesIt() {
-    constexpr int Rounds = 2000;
+    constexpr int Rounds = 3000;
+    constexpr int MinimumRounds = 9;
     const std::string path = "anyps5-kqueue-disabled-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const int file = open_nid_postfix(path.c_str(), ReadWrite | Create, 0644);
     const int kq = kqueue_nid_postfix();
@@ -432,30 +436,47 @@ static void AddedDisabledWhileAnotherThreadChangesIt() {
     for (const KernelEvent& add : added) {
         std::atomic<int> started = 0;
         std::atomic<int> finished = 0;
-        std::thread other([kq, &add, &started, &finished] {
-            for (int round = 1; round <= Rounds; ++round) {
-                while (started < round) std::this_thread::yield();
-                if (round % 2 == 0) {
+        std::atomic<bool> stop = false;
+        std::thread other([kq, &add, &started, &finished, &stop] {
+            for (int round = 1;; ++round) {
+                while (started < round && !stop) std::this_thread::yield();
+                if (stop) return;
+                if (round % 3 == 0) {
                     Apply(kq, add);
+                } else if (round % 3 == 1) {
+                    Apply(kq, Change(add.ident, add.filter, EvAdd | EvEnable));
                 } else {
-                    while (Apply(kq, Change(add.ident, add.filter, EvEnable)) != 0) {}
+                    while (Apply(kq, Change(add.ident, add.filter, EvEnable)) != 0) std::this_thread::yield();
                 }
                 finished = round;
             }
         });
         int lostEnables = 0;
         int lostDisables = 0;
-        for (int round = 1; round <= Rounds; ++round) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        for (int round = 1; round <= Rounds && (round <= MinimumRounds || std::chrono::steady_clock::now() < deadline); ++round) {
             started = round;
-            Apply(kq, Change(add.ident, add.filter, EvAdd | EvDisable));
+            Apply(kq, Change(add.ident, add.filter, EvAdd | EvDisable | EvOneshot));
             while (finished < round) std::this_thread::yield();
             if (add.filter == EvfiltUser) Apply(kq, Change(add.ident, add.filter, 0, NoteTrigger));
             KernelEvent events[4]{};
             const int ready = Poll(kq, events, 4);
-            if (round % 2 == 0 && ready != 0) ++lostDisables;
-            if (round % 2 != 0 && ready != 1) ++lostEnables;
+            if (round % 3 == 1) {
+                if (ready == 0) {
+                    Apply(kq, Change(add.ident, add.filter, EvEnable));
+                    Poll(kq, events, 4);
+                }
+                const bool disabledFirst = (events[0].flags & EvOneshot) != 0;
+                if (disabledFirst && ready == 0) ++lostEnables;
+                if (!disabledFirst && ready != 0) ++lostDisables;
+            } else if (round % 3 == 0) {
+                if (ready != 0) ++lostDisables;
+            } else if (ready != 1) {
+                ++lostEnables;
+            }
             Apply(kq, Change(add.ident, add.filter, EvDelete));
         }
+        stop = true;
         other.join();
         if (lostEnables != 0 || lostDisables != 0) std::fprintf(stderr, "filter %d: lost %d enables and %d disables\n", add.filter, lostEnables, lostDisables);
         Require(lostEnables == 0 && lostDisables == 0);

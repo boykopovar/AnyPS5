@@ -44,6 +44,7 @@ constexpr int GUEST_EPERM = 1;
 constexpr int GUEST_ENOENT = 2;
 constexpr int GUEST_EBADF = 9;
 constexpr int GUEST_EFAULT = 14;
+constexpr int GUEST_EEXIST = 17;
 constexpr int GUEST_ENODEV = 19;
 constexpr int GUEST_EINVAL = 22;
 constexpr int GUEST_ENFILE = 23;
@@ -199,7 +200,7 @@ bool LowWaterAlwaysMet(const KernelEvent& change) {
 
 int AddKnote(const KernelEqueueRef& queue, KernelEqueueEvent& event, const KernelEvent& change) {
     event.enabled = (change.flags & EV_DISABLE) == 0;
-    return GuestErrno(queue->AddEvent(event));
+    return GuestErrno(queue->AddEvent(event, true));
 }
 
 int AddStandardInputKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
@@ -661,7 +662,8 @@ int Register(const KernelEqueueRef& queue, int kqueueDescriptor, KernelEvent& ch
             return error;
         }
     }
-    if (!queue->HasEvent(change.ident, change.filter)) {
+    const KernelEvent requested = change;
+    while (!queue->HasEvent(change.ident, change.filter)) {
         if ((change.flags & EV_ADD) == 0) {
             return GUEST_ENOENT;
         }
@@ -685,7 +687,10 @@ int Register(const KernelEqueueRef& queue, int kqueueDescriptor, KernelEvent& ch
         } else {
             error = AddDescriptorKnote(queue, change, flags);
         }
-        return error;
+        if (error != GUEST_EEXIST) {
+            return error;
+        }
+        change = requested;
     }
     if ((change.flags & EV_DELETE) != 0) {
         return GuestErrno(queue->DeleteEvent(change.ident, change.filter));

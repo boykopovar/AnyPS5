@@ -530,7 +530,7 @@ void KernelEqueuePrivate::NoteDroppedPendingEvents(std::size_t dropped, const Ke
         kMaxPendingEvents, static_cast<unsigned long long>(m_droppedPendingEvents));
 }
 
-int KernelEqueuePrivate::AddEvent(const KernelEqueueEvent& event) {
+int KernelEqueuePrivate::AddEvent(const KernelEqueueEvent& event, bool onlyNew) {
     std::unique_lock lock(m_mutex);
     if (m_closed) {
         return SCE_KERNEL_ERROR_EBADF;
@@ -541,6 +541,9 @@ int KernelEqueuePrivate::AddEvent(const KernelEqueueEvent& event) {
         }
     );
     if (it != m_events.end()) {
+        if (onlyNew) {
+            return SCE_KERNEL_ERROR_EEXIST;
+        }
         if (event.event.filter == EVFILT_TIMER) {
             TriggerExpiredTimers(MonotonicNs());
         }
@@ -548,7 +551,6 @@ int KernelEqueuePrivate::AddEvent(const KernelEqueueEvent& event) {
         it->intervalNs = event.intervalNs;
         it->lowWater = event.lowWater;
         it->lowWaterAlwaysMet = event.lowWaterAlwaysMet;
-        it->enabled = it->enabled && event.enabled;
         it->event.udata = event.event.udata;
         for (auto& pending : it->pendingEvents) {
             pending.udata = event.event.udata;
