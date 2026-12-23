@@ -1,4 +1,8 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#if defined(__linux__) || defined(__APPLE__)
+#include <sys/resource.h>
+#endif
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -8,6 +12,20 @@
 #include <vector>
 
 namespace {
+
+long PeakKilobytes() {
+#if defined(__linux__) || defined(__APPLE__)
+    rusage usage{};
+    getrusage(RUSAGE_SELF, &usage);
+#ifdef __APPLE__
+    return usage.ru_maxrss / 1024;
+#else
+    return usage.ru_maxrss;
+#endif
+#else
+    return 0;
+#endif
+}
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (condition) return;
@@ -110,14 +128,33 @@ int main() {
 
     Require(AES_wrap_key_nid_postfix(&key, nullptr, wrapped, plain, 8) == -1);
     Require(AES_wrap_key_nid_postfix(&key, nullptr, wrapped, plain, 20) == -1);
+    for (const std::uint32_t length : {0u, 8u, 20u}) Require(AES_wrap_key_nid_postfix(nullptr, nullptr, nullptr, nullptr, length) == -1);
 
     bool threw = false;
     try {
         AES_wrap_key_nid_postfix(&key, nullptr, nullptr, plain, sizeof(plain));
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        threw = std::string(error.what()).find("faults on") != std::string::npos;
     }
     Require(threw);
+    const auto* const unreadable = reinterpret_cast<const unsigned char*>(0x10);
+    const auto wrapThrows = [](auto call) {
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            return std::string(error.what()).find("faults on") != std::string::npos;
+        }
+        return false;
+    };
+    errno = 71;
+    Require(wrapThrows([&] { AES_wrap_key_nid_postfix(reinterpret_cast<AesKey*>(0x10), nullptr, wrapped, plain, sizeof(plain)); }));
+    Require(wrapThrows([&] { AES_wrap_key_nid_postfix(&key, unreadable, wrapped, plain, sizeof(plain)); }));
+    Require(wrapThrows([&] { AES_wrap_key_nid_postfix(&key, nullptr, wrapped, unreadable, sizeof(plain)); }));
+    Require(wrapThrows([&] { AES_wrap_key_nid_postfix(&key, nullptr, reinterpret_cast<unsigned char*>(0x10), plain, sizeof(plain)); }));
+    Require(errno == 71);
+    const long peakBefore = PeakKilobytes();
+    Require(wrapThrows([&] { AES_wrap_key_nid_postfix(&key, nullptr, wrapped, unreadable, 0x7ffffff0u); }));
+    Require(errno == 71 && PeakKilobytes() - peakBefore < 64 * 1024);
     CheckRfc3394();
     CheckIv();
     CheckLong(336, "d293d9a1178a1c56", "9c7c803cf8f7ec53");

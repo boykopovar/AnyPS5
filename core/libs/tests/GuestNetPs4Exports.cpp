@@ -1,4 +1,6 @@
 #include "prx/libSceNet/include/Net.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include <array>
@@ -8,6 +10,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -186,6 +195,14 @@ void CheckDhcpOptionParser() {
 void CheckSync() {
     Require(sceNetSyncGet(5) == nullptr);
     Require(sceNetSyncGet(0xFFFFFFFFu) == nullptr);
+    Require(Failed(sceNetSyncCreate(nullptr, 0, "GuestNetPs4Exports"), kEinval));
+    Require(Failed(sceNetSyncCreate(reinterpret_cast<NetSyncObject*>(0x10), 0, "GuestNetPs4Exports"), kEfault));
+    Require(Failed(sceNetSyncDestroy(nullptr), kEinval));
+    Require(Failed(sceNetSyncDestroy(reinterpret_cast<NetSyncObject*>(0x10)), kEfault));
+    Require(Failed(sceNetSyncSignal(nullptr, 1), kEinval));
+    Require(Failed(sceNetSyncSignal(reinterpret_cast<NetSyncObject*>(0x10), 1), kEfault));
+    Require(Failed(sceNetSyncWait(nullptr, nullptr), kEinval));
+    Require(Failed(sceNetSyncWait(reinterpret_cast<NetSyncObject*>(0x10), nullptr), kEfault));
     for (std::uint32_t index = 0; index < 5; ++index) {
         NetSyncObject* sync = sceNetSyncGet(index);
         Require(sync != nullptr && sync != sceNetSyncGet((index + 1) % 5));
@@ -197,6 +214,7 @@ void CheckSync() {
     NetSyncObject sync{};
     Require(sceNetSyncCreate(&sync, 0, "GuestNetPs4Exports") == 0);
     Require(sync.mutex != nullptr && sync.condition != nullptr && sync.signals == 0);
+    Require(Failed(sceNetSyncWait(&sync, reinterpret_cast<std::uint32_t*>(0x10)), kEfault));
     std::uint32_t timeout = 2000;
     Require(sceNetSyncWait(&sync, &timeout) == 0 && timeout == 0xFFFFFFFFu);
     Require(sceNetSyncSignal(&sync, 2) == 0);
@@ -205,6 +223,167 @@ void CheckSync() {
     Require(sceNetSyncWait(&sync, &timeout) == 6 && timeout == 2000);
     Require(sync.signals == 0);
     Require(sceNetSyncDestroy(&sync) == 0);
+}
+
+struct SyncHostWriteHookState {
+    int calls = 0;
+    std::uintptr_t expectedAddress = 0;
+    std::size_t expectedSize = 0;
+    bool sawExpected = false;
+};
+
+SyncHostWriteHookState* g_syncHookState = nullptr;
+
+void SyncHostWriteHook(std::uintptr_t address, std::size_t size) {
+    errno = EACCES;
+    if (g_syncHookState == nullptr) return;
+    ++g_syncHookState->calls;
+    if (address == g_syncHookState->expectedAddress && size == g_syncHookState->expectedSize) {
+        g_syncHookState->sawExpected = true;
+    }
+}
+
+struct SyncHostWriteHookGuard {
+    SyncHostWriteHookGuard(SyncHostWriteHookState& state) {
+        g_syncHookState = &state;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(SyncHostWriteHook);
+    }
+    ~SyncHostWriteHookGuard() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        g_syncHookState = nullptr;
+    }
+};
+
+struct MappedPage {
+    void* address = nullptr;
+    std::size_t size = 0;
+
+    explicit MappedPage(bool writable) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+        address = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, writable ? PAGE_READWRITE : PAGE_READONLY);
+#else
+        const long page = sysconf(_SC_PAGESIZE);
+        size = page > 0 ? static_cast<std::size_t>(page) : 4096;
+        void* mapped = mmap(nullptr, size, writable ? (PROT_READ | PROT_WRITE) : PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapped != MAP_FAILED) address = mapped;
+#endif
+        Require(address != nullptr);
+    }
+
+    ~MappedPage() {
+        if (address == nullptr) return;
+#ifdef _WIN32
+        VirtualFree(address, 0, MEM_RELEASE);
+#else
+        munmap(address, size);
+#endif
+    }
+};
+
+void RecordWrittenRange(void* context, std::uintptr_t begin, std::uintptr_t end) {
+    if (end > begin) *static_cast<bool*>(context) = true;
+}
+
+void CheckSyncHostWrite() {
+    MappedPage writablePage(true);
+    MappedPage readonlyPage(false);
+    auto* sync = static_cast<NetSyncObject*>(writablePage.address);
+    auto* readonlySync = static_cast<NetSyncObject*>(readonlyPage.address);
+    std::memset(sync, 0, sizeof(*sync));
+
+    {
+        SyncHostWriteHookState state;
+        state.expectedAddress = reinterpret_cast<std::uintptr_t>(readonlySync);
+        state.expectedSize = sizeof(*readonlySync);
+        SyncHostWriteHookGuard hook(state);
+        errno = ENOENT;
+        Require(Failed(sceNetSyncCreate(readonlySync, 3, "GuestNetPs4Exports"), kEfault));
+        Require(errno == kEfault);
+        Require(state.calls == 1 && state.sawExpected);
+    }
+
+    {
+        SyncHostWriteHookState state;
+        state.expectedAddress = reinterpret_cast<std::uintptr_t>(readonlySync);
+        state.expectedSize = sizeof(*readonlySync);
+        SyncHostWriteHookGuard hook(state);
+        errno = ENOENT;
+        Require(Failed(sceNetSyncDestroy(readonlySync), kEfault));
+        Require(errno == kEfault);
+        Require(state.calls == 1 && state.sawExpected);
+    }
+
+    {
+        SyncHostWriteHookState state;
+        state.expectedAddress = reinterpret_cast<std::uintptr_t>(sync);
+        state.expectedSize = sizeof(*sync);
+        SyncHostWriteHookGuard hook(state);
+        errno = ENOENT;
+        Require(sceNetSyncCreate(sync, 5, "GuestNetPs4Exports") == 0);
+        Require(errno == ENOENT);
+        Require(state.calls >= 1 && state.sawExpected);
+        Require(sync->mutex != nullptr && sync->condition != nullptr && sync->signals == 5);
+    }
+
+    {
+        SyncHostWriteHookState state;
+        state.expectedAddress = reinterpret_cast<std::uintptr_t>(sync);
+        state.expectedSize = sizeof(*sync);
+        SyncHostWriteHookGuard hook(state);
+        errno = ENOENT;
+        Require(sceNetSyncDestroy(sync) == 0);
+        Require(errno == ENOENT);
+        Require(state.calls >= 1 && state.sawExpected);
+    }
+
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        MappedPage controlPage(true);
+        std::memset(sync, 0, sizeof(*sync));
+        std::memset(controlPage.address, 0, controlPage.size);
+        const auto base = reinterpret_cast<std::uintptr_t>(writablePage.address);
+        const auto controlBase = reinterpret_cast<std::uintptr_t>(controlPage.address);
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(writablePage.address, writablePage.size);
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(base, writablePage.size)) {
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(controlPage.address, controlPage.size);
+            const bool controlCovered = GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(controlBase, controlPage.size);
+            bool dirty = false;
+            Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(base, writablePage.size, RecordWrittenRange, &dirty));
+            dirty = false;
+            Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(base, writablePage.size, RecordWrittenRange, &dirty));
+            Require(!dirty);
+            if (controlCovered) {
+                bool controlDirty = false;
+                Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(controlBase, controlPage.size, RecordWrittenRange, &controlDirty));
+                controlDirty = false;
+                Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(controlBase, controlPage.size, RecordWrittenRange, &controlDirty));
+                Require(!controlDirty);
+            }
+            dirty = false;
+            Require(sceNetSyncCreate(sync, 7, "GuestNetPs4Exports") == 0);
+            Require(sync->mutex != nullptr && sync->condition != nullptr && sync->signals == 7);
+            Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(base, writablePage.size, RecordWrittenRange, &dirty));
+            Require(dirty);
+            if (controlCovered) {
+                bool controlDirty = false;
+                Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(controlBase, controlPage.size, RecordWrittenRange, &controlDirty));
+                Require(!controlDirty);
+            }
+            dirty = false;
+            Require(sceNetSyncDestroy(sync) == 0);
+            Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(base, writablePage.size, RecordWrittenRange, &dirty));
+            Require(dirty);
+            if (controlCovered) {
+                bool controlDirty = false;
+                Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(controlBase, controlPage.size, RecordWrittenRange, &controlDirty));
+                Require(!controlDirty);
+                Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(controlPage.address, controlPage.size));
+            }
+            Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(writablePage.address, writablePage.size));
+        }
+    }
 }
 
 void CheckValidation() {
@@ -280,6 +459,7 @@ void CheckValidation() {
     Require(Failed(sceNetResolverConnectCreate("test", 1, connection, 1), kEinval));
     Require(Failed(sceNetResolverConnect(nullptr, "localhost", 80, nullptr), kEinval));
     Require(Failed(sceNetResolverConnectDestroy(nullptr), kEinval));
+    Require(Failed(sceNetResolverConnectDestroy(reinterpret_cast<NetResolverConnection*>(0x10)), kEfault));
     g_record.fill(0);
     Require(Failed(sceNetResolverConnectDestroy(connection), kEbadf));
     g_record[0x1D8] = 2;
@@ -352,6 +532,7 @@ int main() {
     CheckDhcpOptionParser();
     Require(sceNetInit_nid_postfix() == 0);
     CheckSync();
+    CheckSyncHostWrite();
     CheckValidation();
     CheckGetIfList();
     CheckDaemonsNeverStarted();

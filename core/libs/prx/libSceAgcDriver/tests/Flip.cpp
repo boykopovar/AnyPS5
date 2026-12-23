@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentMode.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SwapchainImages.hpp"
 #include "prx/libc/include/Shutdown.hpp"
@@ -32,6 +33,16 @@
 #define APS5_CLOSE close
 #define APS5_FILENO fileno
 #endif
+
+namespace AgcDriver::DriverDetail {
+
+struct DriverTestAccess {
+    static bool FlipSubmissionHeld() {
+        return Driver::Get().flipHolders.load(std::memory_order_acquire) != 0;
+    }
+};
+
+}
 
 namespace {
 
@@ -123,6 +134,49 @@ public:
         state->last = info;
         return std::make_shared<Request>(state);
     }
+};
+
+struct FlipOrder {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool block = true;
+    bool entered = false;
+    std::vector<std::uint32_t> landed;
+};
+
+class OrderedRequest final : public AgcDriver::IFlipRequest {
+public:
+    OrderedRequest(std::shared_ptr<FlipOrder> value, std::uint32_t mark, bool held) : order(std::move(value)), mark(mark), held(held) {}
+    void GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>&) override {
+        std::unique_lock lock(order->mutex);
+        if (held) {
+            order->entered = true;
+            order->changed.notify_all();
+            if (!order->changed.wait_for(lock, std::chrono::seconds(10), [&] { return !order->block; })) throw std::runtime_error("the held flip was never released");
+        }
+        order->landed.push_back(mark);
+        order->changed.notify_all();
+    }
+    void Fail(std::exception_ptr error) noexcept override { if (!error) std::terminate(); }
+private:
+    std::shared_ptr<FlipOrder> order;
+    std::uint32_t mark;
+    bool held;
+};
+
+class OrderedOutput final : public AgcDriver::IVideoOutput {
+public:
+    OrderedOutput(std::shared_ptr<FlipOrder> value, std::uint32_t port, bool holdsFirst) : order(std::move(value)), port(port), holdsFirst(holdsFirst) {}
+    void Fail(std::exception_ptr error) noexcept override { if (!error) std::terminate(); }
+    std::shared_ptr<AgcDriver::IFlipRequest> Reserve(const AgcDriver::FlipInfo&) override {
+        const std::uint32_t serial = ++reserved;
+        return std::make_shared<OrderedRequest>(order, port * 10 + serial, holdsFirst && serial == 1);
+    }
+private:
+    std::shared_ptr<FlipOrder> order;
+    std::uint32_t port;
+    bool holdsFirst;
+    std::atomic<std::uint32_t> reserved = 0;
 };
 
 void submitFlip(std::uint32_t handle = 7) {
@@ -535,11 +589,80 @@ void testPresentMode() {
     check(!SelectPresentQueue(1, 1).has_value(), "a presentation queue was taken from a family with one queue");
 }
 
+void testCpuFlipBehindReadyingFlip() {
+    auto order = std::make_shared<FlipOrder>();
+    auto held = std::make_shared<OrderedOutput>(order, 7, true);
+    auto other = std::make_shared<OrderedOutput>(order, 8, false);
+    AgcDriverRegisterVideoOutput_nid_postfix(7, held);
+    AgcDriverRegisterVideoOutput_nid_postfix(8, other);
+    const auto landedWithin = [&](std::size_t count, std::chrono::seconds limit) {
+        std::unique_lock lock(order->mutex);
+        return order->changed.wait_for(lock, limit, [&] { return order->landed.size() >= count; });
+    };
+    const auto cpuFlip = [](std::uint32_t handle) {
+        std::thread thread([handle] { AgcDriverSubmitFlip_nid_postfix(AgcDriver::FlipInfo{handle, 0, 1, 0}); });
+        thread.join();
+    };
+    submitFlip(7);
+    {
+        std::unique_lock lock(order->mutex);
+        check(order->changed.wait_for(lock, std::chrono::seconds(5), [&] { return order->entered; }), "the GPU flip did not reach its output");
+    }
+    cpuFlip(8);
+    if (APS5_ENABLE_TIMING_LOG) {
+        std::thread samePort([&] { cpuFlip(7); });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!AgcDriver::DriverDetail::DriverTestAccess::FlipSubmissionHeld() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        const bool heldSubmission = AgcDriver::DriverDetail::DriverTestAccess::FlipSubmissionHeld();
+        bool noneLanded = false;
+        {
+            std::lock_guard lock(order->mutex);
+            noneLanded = order->landed.empty();
+            order->block = false;
+        }
+        order->changed.notify_all();
+        samePort.join();
+        check(heldSubmission, "the CPU flip did not wait for the preceding queued flip");
+        check(noneLanded, "a profiled CPU flip bypassed the held GPU flip");
+        check(landedWithin(3, std::chrono::seconds(5)), "the profiled flips did not all reach their outputs");
+        {
+            std::lock_guard lock(order->mutex);
+            check(order->landed == std::vector<std::uint32_t>({71, 81, 72}), "the profiled flips reached their outputs out of order");
+        }
+        AgcDriverWaitIdle_nid_postfix();
+        AgcDriverUnregisterVideoOutput_nid_postfix(7, held);
+        AgcDriverUnregisterVideoOutput_nid_postfix(8, other);
+        return;
+    }
+    check(landedWithin(1, std::chrono::seconds(5)), "a CPU flip waited for another port's flip that was still being readied");
+    cpuFlip(7);
+    {
+        std::lock_guard lock(order->mutex);
+        check(order->landed == std::vector<std::uint32_t>({81}), "a CPU flip reached its output before the earlier GPU flip of the same port");
+        order->block = false;
+    }
+    order->changed.notify_all();
+    check(landedWithin(3, std::chrono::seconds(5)), "the flips did not all reach their outputs");
+    {
+        std::lock_guard lock(order->mutex);
+        check(order->landed == std::vector<std::uint32_t>({81, 71, 72}), "the flips of one port reached their output out of order");
+    }
+    AgcDriverWaitIdle_nid_postfix();
+    AgcDriverUnregisterVideoOutput_nid_postfix(7, held);
+    AgcDriverUnregisterVideoOutput_nid_postfix(8, other);
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "present-mode") {
             testPresentMode();
             std::puts("present mode selection tests passed");
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "cpu-flip-ready-order") {
+            testCpuFlipBehindReadyingFlip();
+            LibcRunShutdown_nid_postfix();
+            std::puts("AGC CPU flip ready order test passed");
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "failure-log") {

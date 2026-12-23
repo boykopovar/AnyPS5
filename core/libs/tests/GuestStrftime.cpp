@@ -329,11 +329,11 @@ int main() {
     bool threw = false;
     try {
         strftime_nid_postfix(text, sizeof(text), "%E", &base);
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        threw = std::string(error.what()).find("faults on") != std::string::npos;
     }
     if (!threw) {
-        std::fprintf(stderr, "strftime does not throw for a format ending after a modifier\n");
+        std::fprintf(stderr, "strftime does not fault for a format ending after a modifier\n");
         correct = false;
     }
 
