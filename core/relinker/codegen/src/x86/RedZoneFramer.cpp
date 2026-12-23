@@ -1532,6 +1532,7 @@ void frameSegment(
             std::size_t resolved = 0;
             bool tables = false;
             bool opaque = false;
+            bool leaves = false;
             std::set<std::uint8_t> dispatchRegisters;
             const auto relativeDispatch = [&](const std::size_t k) {
                 const auto& jump = body[k].Info;
@@ -1562,12 +1563,24 @@ void frameSegment(
                     continue;
                 }
                 const auto pops = popsBefore(k);
-                if (!expected.empty() && pops && !(allocation > 0 && (*pops == p || !frees.contains(*pops - 1))) && !switchDispatch(seg, body, k)) continue;
+                if (!expected.empty() && pops && !(allocation > 0 && (*pops == p || !frees.contains(*pops - 1))) && !switchDispatch(seg, body, k)) {
+                    leaves = true;
+                    continue;
+                }
                 tables = true;
                 if (!relativeDispatch(k)) opaque = true;
             }
             if (tables && !opaque) {
                 bool referenced = false;
+                bool unbounded = false;
+                std::set<std::uint64_t> bounds;
+                for (std::size_t j = 1; j < body.size(); ++j) {
+                    const auto& info = body[j].Info;
+                    if (info.FlowKind != ControlFlowKind::ConditionalBranch) continue;
+                    const bool above = info.IsTwoByteOpcode ? (info.Opcode == 0x87 || info.Opcode == 0x83) : (info.Opcode == 0x77 || info.Opcode == 0x73);
+                    if (!above) continue;
+                    if (const auto compared = comparedWithImmediate(at(j - 1), body[j - 1]); compared && compared->second < 4096) bounds.insert(compared->second + ((info.Opcode & 0xf) == 7 ? 1 : 0));
+                }
                 for (std::size_t j = 0; j < body.size(); ++j) {
                     const auto& info = body[j].Info;
                     if (!info.HasModRm || (info.ModRmByte >> 6) != 0 || (info.ModRmByte & 7) != 5 || !legacyOneByte(at(j), body[j], 0x8d)) continue;
@@ -1594,13 +1607,18 @@ void frameSegment(
                     for (std::size_t entry = 0; entry < 4096 && (entry + 1) * 4 <= available; ++entry) {
                         std::int32_t relative = 0;
                         std::memcpy(&relative, fileBytes.data() + from + entry * 4, sizeof(relative));
-                        if (!boundary(address + relative)) break;
-                        cases.insert(static_cast<std::size_t>(address + relative - static_cast<std::int64_t>(ph.MappedAddress)));
+                        const auto target = address + relative;
+                        if (!boundary(target)) {
+                            if (dispatched && !bounds.contains(entry) && target >= static_cast<std::int64_t>(ph.MappedAddress) && target < static_cast<std::int64_t>(ph.MappedAddress + ph.FileSize)) unbounded = true;
+                            break;
+                        }
+                        cases.insert(static_cast<std::size_t>(target - static_cast<std::int64_t>(ph.MappedAddress)));
                         if (dispatched) referenced = true;
                     }
                 }
-                tables = !referenced;
+                tables = !referenced || unbounded;
             }
+            tables = tables || leaves;
             const auto store = [&](const std::size_t k) { return writesMemory(at(k), body[k]) && !memoryUse(at(k), body[k]).RspBased; };
             const auto lowered = [&](const std::size_t k) {
                 const auto& insn = body[k];
@@ -1638,7 +1656,7 @@ void frameSegment(
             };
             if (!tables)
                 for (const auto& [from, to] : deadNops)
-                    if (!targets.contains(from) && !cases.contains(from) && !targetInside(from, to) && entries.lower_bound(from) == entries.lower_bound(to)) spare.emplace_back(from, to);
+                    if (from >= start && to <= fdeEnd && !targets.contains(from) && !cases.contains(from) && !targetInside(from, to) && entries.lower_bound(from) == entries.lower_bound(to)) spare.emplace_back(from, to);
             spare.insert(spare.end(), padding.begin(), padding.end());
             std::size_t stores = 0;
             const auto reached = [&](const std::size_t offset) { return targets.contains(offset) || cases.contains(offset); };

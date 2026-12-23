@@ -1792,6 +1792,39 @@ void keepsGuardsOffCasesOfASwitchThatPopsBeforeItsJump() {
     for (const auto& site : sites) require(site.Address >= secondCase || site.Address + site.Length <= secondCase, "a guard covered a switch case because the jump after popping the pushed register was taken as a tail call");
 }
 
+void keepsGuardsOffCasesOfASwitchThatCopiesItsTargetBeforePopping() {
+    const std::vector<std::uint8_t> code{
+        0x53, 0x48, 0x89, 0x74, 0x24, 0xe0, 0x83, 0xe7, 0x01, 0x48, 0x8d, 0x0d, 0x18, 0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0xb9, 0x48, 0x01, 0xc8, 0x48, 0x89, 0xc2, 0x5b, 0xff, 0xe2,
+        0x89, 0x32, 0x89, 0x72, 0x04, 0x48, 0x8b, 0x44, 0x24, 0xd8, 0xc3,
+        0xf5, 0xff, 0xff, 0xff, 0xf7, 0xff, 0xff, 0xff,
+    };
+    auto input = image({code});
+    input.functions.front().End -= 8;
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, &guards);
+    const auto secondCase = input.functions.front().Begin + 31;
+    for (const auto& site : sites) require(site.Address >= secondCase || site.Address + site.Length <= secondCase, "a guard covered a switch case because the jump through a copy of the target after a pop was taken as a tail call");
+}
+
+void keepsGuardsOffCasesAfterATableEntryThatLeavesTheLeaf() {
+    const std::vector<std::uint8_t> code{
+        0x48, 0x89, 0x74, 0x24, 0xe0, 0x83, 0xe7, 0x03, 0x48, 0x8d, 0x0d, 0x14, 0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0xb9, 0x48, 0x01, 0xc8, 0xff, 0xe0,
+        0x89, 0x32, 0x89, 0x72, 0x04, 0x48, 0x8b, 0x44, 0x24, 0xe0, 0xc3,
+        0xf5, 0xff, 0xff, 0xff, 0xf5, 0xff, 0xff, 0xff, 0x10, 0x00, 0x00, 0x00, 0xf7, 0xff, 0xff, 0xff,
+        0xc3,
+    };
+    auto input = image({code});
+    input.functions.front().End -= 17;
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, &guards);
+    const auto lastCase = input.functions.front().Begin + 26;
+    for (const auto& site : sites) require(site.Address >= lastCase || site.Address + site.Length <= lastCase, "a guard covered a switch case listed after a table entry that leaves the leaf");
+}
+
 void keepsIslandsOffTheEntriesOfOtherFunctions() {
     const std::vector<std::uint8_t> leafCode{
         0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0x8b, 0x44, 0x24, 0xe0, 0x48, 0x85, 0xff, 0x74, 0x02, 0x53, 0x5b,
@@ -1815,6 +1848,35 @@ void keepsIslandsOffTheEntriesOfOtherFunctions() {
     const auto sites = Codegen::FrameRedZoneFunctions(caller, segments, functions, {}, report, displacements, {}, false, &guards);
     for (const auto& site : sites) require(site.Address + site.Length <= Base + nextAt || site.Address >= Base + nextAt + nextCode.size(), "a guard put its island over the nop at the entry of the next function");
     require(report.RedZoneFunctions == 1 && report.Guarded == 0 && report.Skipped.size() == 1, "the leaf whose short store has no room except the next function's entry was not left unframed");
+}
+
+void keepsIslandsOffCasesOfANeighbouringSwitch() {
+    const std::vector<std::uint8_t> leafCode{
+        0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0x8b, 0x44, 0x24, 0xe0, 0x48, 0x85, 0xff, 0x74, 0x02, 0x53, 0x5b,
+        0x89, 0x37, 0xc3,
+    };
+    const std::vector<std::uint8_t> switchCode{
+        0x48, 0x8d, 0x0d, 0x15, 0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0xb9, 0x48, 0x01, 0xc8, 0xff, 0xe0,
+        0x0f, 0x1f, 0x44, 0x00, 0x00, 0x0f, 0x1f, 0x00, 0x31, 0xc0, 0xc3,
+        0x00, 0xf4, 0xff, 0xff, 0xff,
+    };
+    const std::size_t leafAt = 0x40;
+    const auto switchAt = leafAt + leafCode.size();
+    const std::size_t switchEnd = switchAt + 27;
+    auto caller = callTo(0, leafAt);
+    append(caller, callTo(caller.size(), switchAt));
+    caller.push_back(0xc3);
+    caller.resize(leafAt, 0x00);
+    append(caller, leafCode);
+    append(caller, switchCode);
+    caller.resize(0xa0, 0x00);
+    const std::vector<Domain::ProgramHeader> segments{{1, 5, 0, Base, Base, caller.size(), caller.size(), 16}};
+    const std::vector<Codegen::RedZoneFunction> functions{{Base + leafAt, Base + switchAt}, {Base + switchAt, Base + switchEnd}};
+    const Codegen::RedZoneStoreGuards guards{segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(caller, segments, functions, {}, report, displacements, {}, false, &guards);
+    for (const auto& site : sites) require(site.Address + site.Length <= Base + switchAt || site.Address >= Base + switchEnd, "a guard put its island over the nops that start a case of the next function's switch");
 }
 
 void skipsSwitchesWhoseTableIsUnknownForWidening() {
@@ -1961,6 +2023,9 @@ int main() {
         keepsIslandsOffNopsWhileAJumpStaysOpaque();
         keepsIslandsOffCasesInsideANopRun();
         keepsGuardsOffCasesOfASwitchThatPopsBeforeItsJump();
+        keepsGuardsOffCasesOfASwitchThatCopiesItsTargetBeforePopping();
+        keepsGuardsOffCasesAfterATableEntryThatLeavesTheLeaf();
+        keepsIslandsOffCasesOfANeighbouringSwitch();
         keepsIslandsOffTheEntriesOfOtherFunctions();
         leavesSwitchesWhoseIndexChangesAfterItsBoundsCheckUnresolved();
         lowersRspAroundStubsOfOtherPatches();
