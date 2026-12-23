@@ -154,6 +154,12 @@ struct Image {
 
 enum class Beside { Written, NeighbourDispatched, Rewatched };
 
+#ifdef _WIN32
+constexpr bool RewatchSupported = true;
+#else
+constexpr bool RewatchSupported = false;
+#endif
+
 bool ResultsSurvive(const Image& image, Beside beside, const char* name, bool requireWatch) {
     GuestSurface reference;
     Dispatch(reference.Data(), image.height);
@@ -174,6 +180,11 @@ bool ResultsSurvive(const Image& image, Beside beside, const char* name, bool re
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> block{{{address, address + BlockBytes}}};
         AgcDriver::GuestMemory::Unwatch(address, BlockBytes);
         AgcDriver::GuestMemory::Rewatch(block);
+        if (!AgcDriver::GuestMemory::Rewatched(address, BlockBytes)) {
+            Require(!requireWatch || !RewatchSupported, "storage kept beside a CPU write: the image was not put back into the write watch");
+            std::cout << "storage kept beside a CPU write, " << image.name << ", " << name << ": not run, the image was not put back into the write watch\n";
+            return true;
+        }
     } else {
         std::memset(neighbour, CpuByte, BesideBytes);
         if (beside == Beside::NeighbourDispatched) Dispatch(neighbour, SmallHeight);
@@ -205,7 +216,11 @@ int main(int argc, char** argv) {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
         }
-        const bool requireWatch = argc > 1 && std::string_view(argv[1]) == "--require-write-watch" && AgcDriver::GuestMemory::WriteWatched();
+        const bool requireWatch = argc > 1 && std::string_view(argv[1]) == "--require-write-watch";
+        if (requireWatch && !AgcDriver::GuestMemory::WriteWatched()) {
+            std::puts("skipped, the device lacks a write watch for guest memory");
+            return VulkanTestSkipped;
+        }
         constexpr std::array<Image, 2> images{{
             {"an image smaller than its block", SmallHeight, 0},
             {"the last block of a larger image", OverhangingHeight, BlockBytes},
