@@ -2,6 +2,8 @@
 
 ## add Functional
 
+- [AttributeList and Attr string inputs](../../../core/libs/prx/libSceXml/src/AttributeList.cpp) and [Document::getElementsByTagName](../../../core/libs/prx/libSceXml/src/Document.cpp) (libSceXml) - guest faults for unreadable non-null buffers follow the existing 13.42 fault descriptions, unverified on console. They cover either string in `addAttribute`, the name in `getAttribute` and `getElementsByTagName`, and the input to `setName` and `setValue`. An unreadable string descriptor throws a logic error. The module's handling of that input is unknown.
+
 - [DocumentBuilder::parse](../../../core/libs/prx/libSceXml/src/DocumentBuilder.cpp) and [Sax::Parser::parse](../../../core/libs/prx/libSceXml/src/SaxParser.cpp) (libSceXml) - unreadable non-null string descriptors and input buffers are unmeasured. The host throws without consuming the chunk. SAX snapshots each chunk before dispatching its events. A callback changing the original input cannot change the remaining events from that chunk.
 
 - [Initializer::initialize callback exceptions](../../../core/libs/prx/libSceXml/Export.cpp) (libSceXml) - recovery from an allocator exception is unmeasured on console. A throwing wrapper or engine allocation clears the handle and releases the blocks already acquired. A deallocator that throws during cleanup can still leave blocks allocated.

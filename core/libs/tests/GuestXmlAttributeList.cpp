@@ -1,12 +1,15 @@
 #include "prx/libSceXml/include/Api.hpp"
 #include "prx/libSceXml/include/InventoryExports.hpp"
+#include "prx/libc/include/General.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -370,20 +373,44 @@ void TestUnreadableString() {
     Require(Read(result) == "one", "getAttribute from the last readable bytes");
 
     const XmlString past = XmlString{page.data + page.size - 2, 8};
+    const XmlString huge{page.data + page.size, std::size_t{1} << 40};
+    const auto missing = NotImplementedCalls_nid_no_patch();
+    const auto checkFault = [](auto call, const char* function) {
+        bool faulted = false;
+        errno = 71;
+        try {
+            call();
+        } catch (const GuestFaultError& error) {
+            faulted = std::string_view(error.what()).starts_with(function);
+        }
+        Require(faulted && errno == 71, "an unreadable attribute buffer faults at the export and preserves errno");
+    };
+    checkFault([&] { _ZN3sce3Xml13AttributeList12addAttributeEPKNS0_6StringES4_(&list, &past, &value); },
+            "_ZN3sce3Xml13AttributeList12addAttributeEPKNS0_6StringES4_ ");
+    checkFault([&] { _ZN3sce3Xml13AttributeList12addAttributeEPKNS0_6StringES4_(&list, &readable, &huge); },
+            "_ZN3sce3Xml13AttributeList12addAttributeEPKNS0_6StringES4_ ");
+    checkFault([&] { _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(&result, &list, &past); },
+            "_ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE ");
+    Require(Read(result) == "one" && _ZNK3sce3Xml13AttributeList9getLengthEv(&list) == 1, "failed reads leave the list and result unchanged");
+    XmlHandle attr{};
+    Require(_ZN3sce3Xml4Attr10initializeEPKNS0_11InitializerE(&attr, &f.initializer) == 0, "initialize attr");
+    Require(_ZN3sce3Xml4Attr7setNameEPKNS0_6StringE(&attr, &readable) == 0, "store a name");
+    Require(_ZN3sce3Xml4Attr8setValueEPKNS0_6StringE(&attr, &value) == 0, "store a value");
+    checkFault([&] { _ZN3sce3Xml4Attr7setNameEPKNS0_6StringE(&attr, &past); }, "_ZN3sce3Xml4Attr7setNameEPKNS0_6StringE ");
+    checkFault([&] { _ZN3sce3Xml4Attr8setValueEPKNS0_6StringE(&attr, &huge); }, "_ZN3sce3Xml4Attr8setValueEPKNS0_6StringE ");
+    Require(NotImplementedCalls_nid_no_patch() == missing, "attribute faults are not missing exports");
     bool threw = false;
     try {
-        _ZN3sce3Xml13AttributeList12addAttributeEPKNS0_6StringES4_(&list, &past, &value);
+        _ZN3sce3Xml4Attr8setValueEPKNS0_6StringE(&attr, reinterpret_cast<const XmlString*>(page.data + page.size));
     } catch (const std::logic_error&) {
         threw = true;
     }
-    Require(threw, "a name that runs past the readable page throws instead of faulting the host");
-    threw = false;
-    try {
-        _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(&result, &list, &past);
-    } catch (const std::logic_error&) {
-        threw = true;
-    }
-    Require(threw, "getAttribute on a name past the readable page throws");
+    Require(threw, "a descriptor in the guard page is rejected");
+    _ZNK3sce3Xml4Attr7getNameEv(&result, &attr);
+    Require(Read(result) == "alpha", "failed assignment preserves the name");
+    _ZNK3sce3Xml4Attr8getValueEv(&result, &attr);
+    Require(Read(result) == "one", "failed assignment preserves the value");
+    _ZN3sce3Xml4AttrD1Ev(&attr);
 
     const XmlString nullBuffer = XmlString{nullptr, 4};
     threw = false;
@@ -393,6 +420,7 @@ void TestUnreadableString() {
         threw = true;
     }
     Require(threw, "a null buffer with a non-zero size throws");
+    _ZN3sce3Xml13AttributeListD1Ev(&list);
 }
 
 template <typename Call>

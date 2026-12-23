@@ -379,7 +379,7 @@ int APS5_VABI _ZN3sce3Xml13AttributeList10initializeEPKNS0_11InitializerE(XmlHan
 }
 
 int APS5_VABI _ZN3sce3Xml13AttributeList12addAttributeEPKNS0_6StringES4_(XmlHandle* self, const XmlString* name, const XmlString* value) {
-    return XmlDom::ContainerAddAttribute(self, name, value);
+    return XmlDom::ContainerAddAttribute(self, name, value, __func__);
 }
 
 int APS5_VABI _ZN3sce3Xml13AttributeList5clearEv(XmlHandle* self) {
@@ -773,11 +773,11 @@ int APS5_VABI _ZN3sce3Xml4Attr10initializeEPKNS0_11InitializerE(XmlHandle* self,
 }
 
 int APS5_VABI _ZN3sce3Xml4Attr7setNameEPKNS0_6StringE(XmlHandle* self, const XmlString* name) {
-    return XmlDom::ContainerSetName(self, name);
+    return XmlDom::ContainerSetName(self, name, __func__);
 }
 
 int APS5_VABI _ZN3sce3Xml4Attr8setValueEPKNS0_6StringE(XmlHandle* self, const XmlString* value) {
-    return XmlDom::ContainerSetValue(self, value);
+    return XmlDom::ContainerSetValue(self, value, __func__);
 }
 
 int APS5_VABI _ZN3sce3Xml4Attr9terminateEv(XmlHandle* self) {
@@ -947,7 +947,7 @@ bool APS5_VABI _ZNK3sce3Xml13AttributeList11isAvailableEv(const XmlHandle* self)
 }
 
 XmlString* APS5_VABI _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(XmlString* result, const XmlHandle* self, const XmlString* name) {
-    return XmlDom::ContainerGetAttributeByName(result, self, name);
+    return XmlDom::ContainerGetAttributeByName(result, self, name, __func__);
 }
 
 XmlString* APS5_VABI _ZNK3sce3Xml13AttributeList12getAttributeEj(XmlString* result, const XmlHandle* self, std::uint32_t index) {
@@ -1121,7 +1121,7 @@ int APS5_VABI _ZNK3sce3Xml3Dom8Document13getChildNodesENS1_6NodeIdEPNS1_8NodeLis
 }
 
 int APS5_VABI _ZNK3sce3Xml3Dom8Document20getElementsByTagNameENS1_6NodeIdEPKNS0_6StringEPNS1_8NodeListE(const XmlHandle* self, XmlNodeId node, const XmlString* name, XmlHandle* list) {
-    return XmlDom::DocumentElementsByTagName(self, node, name, list);
+    return XmlDom::DocumentElementsByTagName(self, node, name, list, __func__);
 }
 
 XmlString* APS5_VABI _ZNK3sce3Xml4Attr7getNameEv(XmlString* result, const XmlHandle* self) {

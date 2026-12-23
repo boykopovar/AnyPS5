@@ -147,7 +147,7 @@ int Fail(ParserState* state, int status) {
 
 struct Tag {
     std::string name;
-    std::vector<std::pair<std::string, std::string>> attributes;
+    std::vector<XmlDom::Attribute> attributes;
     bool selfClosing = false;
 };
 
@@ -343,7 +343,7 @@ std::size_t ReadStartTag(std::string_view in, std::size_t at, bool resolveEntity
             decodedValue.assign(rawValue);
         }
         for (const auto& existing : tag.attributes) {
-            if (existing.first == attributeName) {
+            if (existing.name == attributeName) {
                 status = ErrorDuplicateAttribute;
                 return close + 1;
             }
@@ -363,18 +363,11 @@ bool CallReference(ParserState* state, int kind, std::string_view text) {
     return Vtable(state).reference(state->handler, state->userData, kind, &string) != 0;
 }
 
-bool CallStartElement(ParserState* state, const Tag& tag) {
+bool CallStartElement(ParserState* state, Tag& tag) {
     XmlHandle list{nullptr};
-    const int status = XmlDom::ContainerInitialize(&list, state->initializer);
+    XmlDom::ContainerInitialize(&list, state->initializer, std::move(tag.attributes));
     int result;
     try {
-        if (status == 0) {
-            for (const auto& attribute : tag.attributes) {
-                const XmlString name = Make(attribute.first);
-                const XmlString value = Make(attribute.second);
-                XmlDom::ContainerAddAttribute(&list, &name, &value);
-            }
-        }
         const XmlString name = Make(tag.name);
         result = Vtable(state).startElement(state->handler, state->userData, &name, &list);
     } catch (...) {
