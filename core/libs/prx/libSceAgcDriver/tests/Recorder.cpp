@@ -23159,6 +23159,24 @@ int main(int argc, char** argv) {
             }
             device.UsePushDescriptors();
         }
+        if (argc == 1) {
+            Recorder accounting(device.GetContext());
+            BdaResources first(device.GetContext());
+            BdaResources second(device.GetContext());
+            const auto before = accounting.OpenKeptBytes();
+            first.KeepBytes(accounting);
+            const auto held = accounting.OpenKeptBytes();
+            Require(held >= before + ShaderRecompiler::BdaAbi::FaultBufferBytes, "the accounting did not account for a BDA fault allocation");
+            first.KeepBytes(accounting);
+            Require(accounting.OpenKeptBytes() == held, "the accounting counted a retained BDA allocation twice");
+            second.KeepBytes(accounting);
+            if (first.Fault().buffer == second.Fault().buffer) {
+                Require(accounting.OpenKeptBytes() == held, "the accounting counted shared BDA fault memory twice");
+            } else {
+                Require(accounting.OpenKeptBytes() >= held + ShaderRecompiler::BdaAbi::FaultBufferBytes, "the accounting did not account for a second BDA fault allocation");
+            }
+            accounting.Submit();
+        }
         Recorder recorder(device.GetContext());
         recorder.Activate();
         if (argc == 2 && std::string_view(argv[1]) == "--unfinished-guest-touch-only") {
