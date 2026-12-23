@@ -77,7 +77,8 @@ int main(int argc, char** argv) {
         std::filesystem::remove_all("devlog");
     }
     Require(std::filesystem::exists("mnt") == (mode == "declared" || mode == "none" || mode == "sfo-child"));
-    if (mode == "missing") return 0;
+    Require(!std::filesystem::exists("out_000"));
+    if (mode == "missing" || mode == "outside") return 0;
     if (mode == "sfo") {
         std::filesystem::create_directories("app0/sce_sys");
         WriteParamSfo("app0/sce_sys/param.sfo");
@@ -86,7 +87,7 @@ int main(int argc, char** argv) {
 #else
         const int status = std::system(("\"" + std::string(argv[0]) + "\" sfo-child").c_str());
 #endif
-        std::filesystem::remove_all("app0");
+        for (const char* directory : {"app0", "data", "devlog", "download0", "mnt"}) std::filesystem::remove_all(directory);
         Require(status == 0);
         return 0;
     }
