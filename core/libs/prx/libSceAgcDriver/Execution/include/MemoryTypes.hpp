@@ -32,17 +32,19 @@ struct Summary {
     std::vector<TypeTotal> types;
     std::uint64_t outsideCpu = 0;
     std::uint64_t outsideGpu = 0;
+    bool incomplete = false;
 };
 
 using Lookup = std::function<std::vector<TypedPiece>(std::uint64_t address, std::size_t bytes)>;
 using Allocated = std::function<std::vector<std::pair<int, std::uint64_t>>()>;
 
 std::vector<std::pair<int, std::uint64_t>> AllocatedByType();
-void Note(GuestMemory::WriterSource source, std::uint64_t address, std::size_t bytes);
+void Note(GuestMemory::WriterSource source, std::uint64_t address, std::size_t bytes) noexcept;
 void Forget();
 Summary Summarize(const Lookup& lookup, const Allocated& allocated);
 Summary Summarize();
 std::string Format(const Summary& summary);
+bool Report(const Lookup& lookup, const Allocated& allocated) noexcept;
 bool Traced();
 void Install();
 void ReportPeriodically();

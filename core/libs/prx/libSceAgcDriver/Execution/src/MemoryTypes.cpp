@@ -6,8 +6,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <map>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 #include <utility>
 
@@ -34,6 +36,8 @@ Ledger& Pages() {
     static auto* ledger = new Ledger;
     return *ledger;
 }
+
+std::atomic<bool> incomplete{false};
 
 using Spans = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
 
@@ -142,7 +146,7 @@ std::vector<std::pair<int, std::uint64_t>> AllocatedByType() {
     return totals;
 }
 
-void Note(GuestMemory::WriterSource source, std::uint64_t address, std::size_t bytes) {
+void Note(GuestMemory::WriterSource source, std::uint64_t address, std::size_t bytes) noexcept try {
     if (bytes == 0 || bytes > UINT64_MAX - address) return;
     const auto first = address / PageBytes;
     const auto last = (address + bytes - 1) / PageBytes;
@@ -163,17 +167,21 @@ void Note(GuestMemory::WriterSource source, std::uint64_t address, std::size_t b
         }
         page += span;
     }
+} catch (const std::bad_alloc&) {
+    incomplete.store(true, std::memory_order_relaxed);
 }
 
 void Forget() {
     auto& ledger = Pages();
     std::lock_guard lock(ledger.mutex);
     ledger.blocks.clear();
+    incomplete.store(false, std::memory_order_relaxed);
 }
 
 Summary Summarize(const Lookup& lookup, const Allocated& allocated) {
     std::map<int, std::array<Spans, 3>> physical;
     Summary summary;
+    summary.incomplete = incomplete.load(std::memory_order_relaxed);
     for (const auto& run : snapshotRuns()) {
         std::uint64_t typed = 0;
         for (const auto& piece : lookup(run.begin, static_cast<std::size_t>(run.end - run.begin))) {
@@ -222,7 +230,18 @@ std::string Format(const Summary& summary) {
     }
     std::snprintf(part, sizeof(part), "%soutside direct memory: cpu %.1f MiB, gpu %.1f MiB", separator, mib(summary.outsideCpu), mib(summary.outsideGpu));
     text += part;
+    if (summary.incomplete) text += "; incomplete: out of memory while recording writes";
     return text;
+}
+
+bool Report(const Lookup& lookup, const Allocated& allocated) noexcept {
+    try {
+        std::fprintf(stderr, "%s\n", Format(Summarize(lookup, allocated)).c_str());
+        return true;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[memtype] report skipped: %s\n", error.what());
+        return false;
+    }
 }
 
 bool Traced() {
@@ -247,7 +266,7 @@ void ReportPeriodically() {
         return;
     }
     if (now - last < 10000 || !lastReport.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
-    std::fprintf(stderr, "%s\n", Format(Summarize()).c_str());
+    Report(&Of, &AllocatedByType);
 #endif
 }
 

@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include "../AllocationFailure.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <cstddef>
@@ -15,6 +16,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -272,6 +274,23 @@ int Ledger() {
     MemoryTypes::Forget();
     const auto empty = MemoryTypes::Summarize(&FakeLookup, &FakeAllocated);
     Require(empty.outsideCpu == 0 && empty.outsideGpu == 0 && TotalOf(empty, 0).cpu == 0 && TotalOf(empty, 0).gpu == 0, "Forget kept noted pages");
+    AgcDriver::Tests::SetAllocationFailureCountdown(0);
+    try {
+        MemoryTypes::Note(GuestMemory::WriterSource::Cpu, V1, LedgerPage);
+    } catch (const std::bad_alloc&) {
+        AgcDriver::Tests::SetAllocationFailureCountdown(-1);
+        Require(false, "a ledger allocation failure escaped Note");
+    }
+    AgcDriver::Tests::SetAllocationFailureCountdown(-1);
+    const auto partial = MemoryTypes::Format(MemoryTypes::Summarize(&FakeLookup, &FakeAllocated));
+    Require(partial.ends_with("; incomplete: out of memory while recording writes"), "a report over an unrecorded write formatted as " + partial);
+    MemoryTypes::Forget();
+    Require(!MemoryTypes::Summarize(&FakeLookup, &FakeAllocated).incomplete, "Forget kept the report marked incomplete");
+    MemoryTypes::Note(GuestMemory::WriterSource::Cpu, V1, LedgerPage);
+    const MemoryTypes::Lookup failing = [](std::uint64_t, std::size_t) -> std::vector<MemoryTypes::TypedPiece> { throw std::bad_alloc(); };
+    Require(!MemoryTypes::Report(failing, &FakeAllocated), "a report that could not be built was reported as printed");
+    Require(MemoryTypes::Report(&FakeLookup, &FakeAllocated), "a report that could be built was skipped");
+    MemoryTypes::Forget();
     std::puts("memory type ledger tests passed");
     return 0;
 }
@@ -375,6 +394,18 @@ int Hooks() {
     Require(GuestMemory::WriteChangedIfHeld(base + Page * 5, BytesOf(ends), BytesOf(before), 0) == 1, "a held write-back over a changed byte did not report it lost");
     const auto lost = SeenOver(base + Page * 5, LedgerPage * 3);
     Require(lost.gpu == LedgerPage, "a held write-back that loses the third page: " + Describe(lost));
+    MemoryTypes::Forget();
+    AgcDriver::Tests::SetAllocationFailureCountdown(0);
+    std::size_t refused = 0;
+    try {
+        refused = GuestMemory::WriteChangedIfHeld(base + Page, BytesOf(ends), BytesOf(before), 0);
+    } catch (const std::bad_alloc&) {
+        AgcDriver::Tests::SetAllocationFailureCountdown(-1);
+        Require(false, "a ledger allocation failure escaped a held write-back");
+    }
+    AgcDriver::Tests::SetAllocationFailureCountdown(-1);
+    Require(refused == 0 && mapping.Data()[Page] == 1 && mapping.Data()[Page + LedgerPage * 2] == 2, "a ledger allocation failure interrupted a held write-back");
+    Require(MemoryTypes::Summarize().incomplete, "a write the ledger could not record did not mark the report incomplete");
     GuestMemory::SetWriterHook(nullptr);
     MemoryTypes::Forget();
     std::puts("memory type hook tests passed");

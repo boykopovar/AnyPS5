@@ -1,3 +1,4 @@
+target_sources(agc_driver_memory_types_tests PRIVATE Execution/src/MemoryTypes.cpp tests/AllocationFailure.cpp)
 target_link_libraries(agc_driver_memory_types_tests PRIVATE libkernel)
 if(BUILD_TESTING AND WIN32)
     set_tests_properties(agc_driver_memory_types PROPERTIES TIMEOUT 30)
