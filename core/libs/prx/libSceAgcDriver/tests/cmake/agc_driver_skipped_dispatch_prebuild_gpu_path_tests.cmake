@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    set(tests agc_driver_skipped_dispatch_prebuild_gpu_path agc_driver_skipped_dispatch_prebuild_gpu_path_off agc_driver_skipped_dispatch_prebuild_gpu_path_full)
+    add_test(NAME agc_driver_skipped_dispatch_prebuild_gpu_path_off COMMAND agc_driver_skipped_dispatch_prebuild_gpu_path_tests --off)
+    add_test(NAME agc_driver_skipped_dispatch_prebuild_gpu_path_full COMMAND agc_driver_skipped_dispatch_prebuild_gpu_path_tests --full)
+    set_tests_properties(${tests} PROPERTIES
+        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_COLD_INDIRECT_CHECK_WORDS=0" SKIP_RETURN_CODE 77 TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    set_property(TEST agc_driver_skipped_dispatch_prebuild_gpu_path_off APPEND PROPERTY ENVIRONMENT "APS5_NO_SKIPPED_DISPATCH_PREBUILD=1")
+    set_property(TEST agc_driver_skipped_dispatch_prebuild_gpu_path_full APPEND PROPERTY ENVIRONMENT "APS5_PREBUILD_THREADS=1")
+    if(WIN32)
+        set_tests_properties(${tests} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
