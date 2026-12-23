@@ -135,6 +135,7 @@ public:
         DeliverDeferred();
         waitSignal(waiter);
         lock.lock();
+        retireWaiter(waiter);
 #endif
     }
 
@@ -163,6 +164,7 @@ public:
         DeliverDeferred();
         const bool signaled = waitSignalUntil(waiter, deadlineNanos);
         lock.lock();
+        retireWaiter(waiter);
         return signaled;
 #endif
     }
@@ -209,6 +211,7 @@ private:
     void abandon(Waiter* waiter);
     void waitSignal(Waiter* waiter);
     bool waitSignalUntil(Waiter* waiter, std::uint64_t deadlineNanos);
+    void retireWaiter(Waiter* waiter);
 
     std::mutex queueLock;
     Waiter* head = nullptr;

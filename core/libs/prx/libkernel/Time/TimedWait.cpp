@@ -588,7 +588,7 @@ struct Waiter {
     Waiter* next = nullptr;
     Waiter* nested = nullptr;
     Condition* condition = nullptr;
-    bool queued = false;
+    std::atomic<bool> queued{false};
     bool broadcast = false;
     bool signaled = false;
     bool busy = false;
@@ -603,7 +603,6 @@ struct Waiter {
     }
 
     ~Waiter() {
-        delete nested;
 #ifdef __APPLE__
         if (semaphore) dispatch_release(semaphore);
 #else
@@ -619,7 +618,13 @@ namespace {
 
 struct ThreadWaiterRoot {
     Waiter* root = nullptr;
-    ~ThreadWaiterRoot() { delete root; }
+    ~ThreadWaiterRoot() {
+        for (Waiter* waiter = root; waiter;) {
+            Waiter* const next = waiter->nested;
+            if (!waiter->queued.load(std::memory_order_acquire)) delete waiter;
+            waiter = next;
+        }
+    }
 };
 
 ThreadWaiterRoot& ThisThreadWaiterRoot() {
@@ -691,7 +696,7 @@ Waiter* Condition::enqueue() {
     waiter->condition = this;
     waiter->broadcast = false;
     waiter->signaled = false;
-    waiter->queued = true;
+    waiter->queued.store(true, std::memory_order_relaxed);
     waiter->next = nullptr;
     waiter->previous = tail;
     if (tail) tail->next = waiter;
@@ -707,21 +712,12 @@ void Condition::unlink(Waiter* waiter) {
     else tail = waiter->previous;
     waiter->previous = nullptr;
     waiter->next = nullptr;
-    waiter->queued = false;
 }
 
 void Condition::waitSignal(Waiter* waiter) {
     const int savedErrno = errno;
     WaitWaiter(waiter, nullptr);
     errno = savedErrno;
-    {
-        DeliveryDeferral deferral;
-        std::lock_guard lock(queueLock);
-        waiter->signaled = false;
-        waiter->broadcast = false;
-        waiter->condition = nullptr;
-        waiter->busy = false;
-    }
     DeliverDeferred();
 }
 
@@ -732,19 +728,28 @@ bool Condition::waitSignalUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
     {
         DeliveryDeferral deferral;
         std::lock_guard lock(queueLock);
-        if (waiter->queued) {
+        if (waiter->queued.load(std::memory_order_relaxed)) {
             unlink(waiter);
+            waiter->queued.store(false, std::memory_order_release);
         } else if (!signaled) {
             DrainWaiter(waiter);
             signaled = true;
         }
+    }
+    DeliverDeferred();
+    return signaled;
+}
+
+void Condition::retireWaiter(Waiter* waiter) {
+    {
+        DeliveryDeferral deferral;
+        std::lock_guard lock(queueLock);
         waiter->signaled = false;
         waiter->broadcast = false;
         waiter->condition = nullptr;
         waiter->busy = false;
     }
     DeliverDeferred();
-    return signaled;
 }
 
 void Condition::NotifyOne() {
@@ -755,6 +760,7 @@ void Condition::NotifyOne() {
             unlink(waiter);
             waiter->signaled = true;
             PostWaiter(waiter);
+            waiter->queued.store(false, std::memory_order_release);
         }
     }
     DeliverDeferred();
@@ -769,6 +775,7 @@ void Condition::NotifyAll() {
             waiter->signaled = true;
             unlink(waiter);
             PostWaiter(waiter);
+            waiter->queued.store(false, std::memory_order_release);
         }
     }
     DeliverDeferred();
@@ -779,8 +786,12 @@ void Condition::abandon(Waiter* waiter) {
     {
         DeliveryDeferral deferral;
         std::lock_guard lock(queueLock);
-        if (waiter->queued) {
+        if (waiter->queued.load(std::memory_order_relaxed)) {
             unlink(waiter);
+#ifdef __APPLE__
+            dispatch_semaphore_signal(waiter->semaphore);
+#endif
+            waiter->queued.store(false, std::memory_order_release);
         } else if (waiter->signaled) {
             passOn = !waiter->broadcast;
             DrainWaiter(waiter);
@@ -882,8 +893,10 @@ void DeliverDeferred() {
     if (deferralDepth.load() != 0) return;
     if (deferredSignalCount.load(std::memory_order_seq_cst) == 0) return;
     for (int signum = 1; signum < DeferredSignalLimit; ++signum) {
-        int count = deferredSignals[signum].exchange(0, std::memory_order_seq_cst);
-        while (count-- > 0) {
+        for (;;) {
+            int count = deferredSignals[signum].load(std::memory_order_seq_cst);
+            if (count == 0) break;
+            if (!deferredSignals[signum].compare_exchange_strong(count, count - 1, std::memory_order_seq_cst)) continue;
             deferredSignalCount.fetch_sub(1, std::memory_order_seq_cst);
             pthread_kill(pthread_self(), signum);
         }

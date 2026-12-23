@@ -1175,22 +1175,22 @@ void ThreadCancel::BeginWait(TimedWait::Condition* condition) {
     auto& state = CurrentGuestState();
     if (!state.current) return;
 #ifndef _WIN32
-    {
-        TimedWait::DeliveryDeferral deferral;
-        std::lock_guard lock(state.current->cancelLock);
-        state.current->cancelWait = condition;
-        state.current->cancelWaitExiting = condition && state.exiting;
-    }
-    TimedWait::DeliverDeferred();
-#else
+    TimedWait::DeliveryDeferral deferral;
+#endif
     std::lock_guard lock(state.current->cancelLock);
     state.current->cancelWait = condition;
     state.current->cancelWaitExiting = condition && state.exiting;
-#endif
 }
 
 void ThreadCancel::EndWait() {
+#ifndef _WIN32
+    if (CurrentGuestState().current) {
+        BeginWait(nullptr);
+        TimedWait::DeliverDeferred();
+    }
+#else
     BeginWait(nullptr);
+#endif
 }
 
 extern "C" void* APS5_VABI Aps5CallGuestEntry_nid_no_patch(PthreadEntry entry, void* arg);
@@ -1888,12 +1888,18 @@ void APS5_VABI scePthreadExit(void* retval) {
     if (!CurrentGuestState().current)
         throw std::runtime_error("scePthreadExit: current thread is not registered");
     auto* self = CurrentGuestState().current;
-#ifndef _WIN32
-    TimedWait::DeliveryDeferral exitingDeferral;
-#endif
     CurrentGuestState().exiting = true;
+#ifndef _WIN32
+    {
+        TimedWait::DeliveryDeferral deferral;
+        ThreadCancel::EndWait();
+        TimedWait::ReleaseAbandonedWaits();
+    }
+    TimedWait::DeliverDeferred();
+#else
     ThreadCancel::EndWait();
     TimedWait::ReleaseAbandonedWaits();
+#endif
     while (CurrentGuestState().cleanupHandlers) __pthread_cleanup_pop_imp_nid_postfix(1);
     finishThread(self, retval);
     CurrentGuestState().current = nullptr;
