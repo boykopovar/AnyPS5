@@ -176,7 +176,7 @@ static int TestOfflineRequest(bool asynchronous, bool queued) {
     }
     if (asynchronous) {
         auto* const unreadable = reinterpret_cast<Http2AsyncOption*>(std::uintptr_t{0x1000});
-        Require(sceHttp2SendRequestAsync(request, nullptr, 0, unreadable, nullptr) == NullPointer);
+        Require(sceHttp2SendRequestAsync(request, nullptr, 0, unreadable, nullptr) == InvalidValue);
         Require(sceHttp2SendRequestAsync(request, nullptr, 0, queued ? &option : nullptr, nullptr) == 0);
         if (queued) {
             KernelEvent event{};
@@ -187,7 +187,7 @@ static int TestOfflineRequest(bool asynchronous, bool queued) {
         Http2AsyncResult result{};
         Require(sceHttp2WaitAsync(request, &result, nullptr, nullptr) == 0);
         Require(result.req_id == request && result.event_type == 0 && result.result == networkError);
-        Require(sceHttp2ReadDataAsync(request, nullptr, 0, unreadable, nullptr) == NullPointer);
+        Require(sceHttp2ReadDataAsync(request, nullptr, 0, unreadable, nullptr) == InvalidValue);
     } else {
         Require(sceHttp2SendRequest(request, nullptr, 0) == networkError);
     }
@@ -240,7 +240,11 @@ static int TestOfflineDeclaredLength() {
     const std::array<char, 4> body{'b', 'o', 'd', 'y'};
     const int online = sceHttp2CreateRequestWithURL(tmpl, "POST", "https://example.invalid/online", 64);
     Require(context > 0 && tmpl > 0 && online > 0);
-    Require(Throws([&] { sceHttp2SendRequest(online, body.data(), 0); }));
+    Require(sceHttp2SendRequest(online, body.data(), 0) == 0);
+    const int excess = sceHttp2CreateRequestWithURL(tmpl, "POST", "https://example.invalid/excess", 2);
+    Require(excess > 0);
+    Require(Throws([&] { sceHttp2SendRequest(excess, body.data(), body.size()); }));
+    Require(sceHttp2DeleteRequest(excess) == 0);
     Require(sceHttp2DeleteRequest(online) == 0);
 #ifdef _WIN32
     _putenv("APS5_NET_DISCONNECTED=1");
@@ -288,6 +292,8 @@ int main(int argc, char** argv) {
     const int tmpl = sceHttp2CreateTemplate(context, "agent", 3, 0);
     const int proxyTemplate = sceHttp2CreateTemplate(context, "agent", 3, 1);
     Require(proxyTemplate > 0 && sceHttp2DeleteTemplate(proxyTemplate) == 0);
+    const int nullAgentTemplate = sceHttp2CreateTemplate(context, nullptr, 3, 0);
+    Require(nullAgentTemplate > 0 && sceHttp2DeleteTemplate(nullAgentTemplate) == 0);
     Require(Throws([&] { sceHttp2CreateTemplate(context, "agent", 3, 2); }));
     Require(Throws([&] { sceHttp2CreateTemplate(context, "agent", 3, -1); }));
     const int request = sceHttp2CreateRequestWithURL(tmpl, "GET", "https://localhost/", 0);

@@ -23,6 +23,7 @@ using ConnectHook = int (*)(int socket, const void* address, std::uint32_t size)
 using PollHook = int (*)(std::uintptr_t native, bool write, bool both);
 using CheckHook = void (*)(std::atomic<bool>& stopped, std::atomic<bool>& cancelled);
 using WriteHook = std::int64_t (*)(int socket, const void* data, std::size_t size, int flags);
+using ReadHook = std::int64_t (*)(int socket, void* data, std::size_t size, int flags);
 
 inline std::atomic<ConnectHook>& ConnectHookSlot() {
     static std::atomic<ConnectHook> hook{nullptr};
@@ -41,6 +42,11 @@ inline std::atomic<CheckHook>& CheckHookSlot() {
 
 inline std::atomic<WriteHook>& WriteHookSlot() {
     static std::atomic<WriteHook> hook{nullptr};
+    return hook;
+}
+
+inline std::atomic<ReadHook>& ReadHookSlot() {
+    static std::atomic<ReadHook> hook{nullptr};
     return hook;
 }
 
@@ -69,6 +75,10 @@ struct Settings {
     void* authInfoArgument = nullptr;
     void* preSendCallback = nullptr;
     void* preSendArgument = nullptr;
+    Http2CookieRecvCallback cookieRecvCallback = nullptr;
+    void* cookieRecvArgument = nullptr;
+    Http2CookieSendCallback cookieSendCallback = nullptr;
+    void* cookieSendArgument = nullptr;
     int cookieBox = 0;
 };
 
@@ -109,3 +119,4 @@ extern "C" void Http2SetConnectHook_nid_no_patch(Http2::ConnectHook hook);
 extern "C" void Http2SetPollHook_nid_no_patch(Http2::PollHook hook);
 extern "C" void Http2SetCheckHook_nid_no_patch(Http2::CheckHook hook);
 extern "C" void Http2SetWriteHook_nid_no_patch(Http2::WriteHook hook);
+extern "C" void Http2SetReadHook_nid_no_patch(Http2::ReadHook hook);

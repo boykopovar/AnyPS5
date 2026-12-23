@@ -7,6 +7,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -71,8 +72,12 @@ template<typename TAction> static void RequireThrows(TAction action, std::source
     Require(false, location);
 }
 
-template<typename TAction> static void RequireNotImplemented(TAction action, std::source_location location = std::source_location::current()) {
-    try { action(); } catch (const std::runtime_error&) { return; }
+template<typename TAction> static void RequireFault(TAction action, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()).find("faults on") != std::string_view::npos) return;
+    }
     Require(false, location);
 }
 
@@ -230,66 +235,66 @@ static void TestGuestPointers() {
     const void* third = Unset;
 
     errno = 73;
-    RequireNotImplemented([&] { RSA_get0_key_nid_postfix(reinterpret_cast<const LibreSsl3Rsa*>(0x10), &first, &second, &third); });
+    RequireFault([&] { RSA_get0_key_nid_postfix(reinterpret_cast<const LibreSsl3Rsa*>(0x10), &first, &second, &third); });
     Require(errno == 73 && first == Unset && second == Unset && third == Unset);
     errno = 73;
-    RequireNotImplemented([&] { RSA_get0_key_nid_postfix(&rsa, badPtr, &second, &third); });
+    RequireFault([&] { RSA_get0_key_nid_postfix(&rsa, badPtr, &second, &third); });
     Require(errno == 73 && second == Unset && third == Unset);
     errno = 73;
-    RequireNotImplemented([&] { RSA_get0_key_nid_postfix(&rsa, &first, badPtr, &third); });
+    RequireFault([&] { RSA_get0_key_nid_postfix(&rsa, &first, badPtr, &third); });
     Require(errno == 73 && first == Unset && third == Unset);
     errno = 73;
-    RequireNotImplemented([&] { RSA_get0_key_nid_postfix(&rsa, &first, &second, badPtr); });
+    RequireFault([&] { RSA_get0_key_nid_postfix(&rsa, &first, &second, badPtr); });
     Require(errno == 73 && first == Unset && second == Unset);
     const void* shared = Unset;
     errno = 73;
-    RequireNotImplemented([&] { RSA_get0_key_nid_postfix(&rsa, &shared, &shared, badPtr); });
+    RequireFault([&] { RSA_get0_key_nid_postfix(&rsa, &shared, &shared, badPtr); });
     Require(errno == 73 && shared == Unset);
 
     errno = 73;
-    RequireNotImplemented([&] { DH_get0_pqg_nid_postfix(reinterpret_cast<const LibreSsl3Dh*>(0x10), &first, &second, &third); });
+    RequireFault([&] { DH_get0_pqg_nid_postfix(reinterpret_cast<const LibreSsl3Dh*>(0x10), &first, &second, &third); });
     Require(errno == 73 && first == Unset && second == Unset && third == Unset);
     errno = 73;
-    RequireNotImplemented([&] { DH_get0_pqg_nid_postfix(&dh, badPtr, &second, &third); });
+    RequireFault([&] { DH_get0_pqg_nid_postfix(&dh, badPtr, &second, &third); });
     Require(errno == 73 && second == Unset && third == Unset);
     errno = 73;
-    RequireNotImplemented([&] { DH_get0_pqg_nid_postfix(&dh, &first, badPtr, &third); });
+    RequireFault([&] { DH_get0_pqg_nid_postfix(&dh, &first, badPtr, &third); });
     Require(errno == 73 && first == Unset && third == Unset);
     errno = 73;
-    RequireNotImplemented([&] { DH_get0_pqg_nid_postfix(&dh, &first, &second, badPtr); });
+    RequireFault([&] { DH_get0_pqg_nid_postfix(&dh, &first, &second, badPtr); });
     Require(errno == 73 && first == Unset && second == Unset);
 
     errno = 73;
-    RequireNotImplemented([&] { DH_get0_key_nid_postfix(reinterpret_cast<const LibreSsl3Dh*>(0x10), &first, &second); });
+    RequireFault([&] { DH_get0_key_nid_postfix(reinterpret_cast<const LibreSsl3Dh*>(0x10), &first, &second); });
     Require(errno == 73 && first == Unset && second == Unset);
     errno = 73;
-    RequireNotImplemented([&] { DH_get0_key_nid_postfix(&dh, badPtr, &second); });
+    RequireFault([&] { DH_get0_key_nid_postfix(&dh, badPtr, &second); });
     Require(errno == 73 && second == Unset);
     errno = 73;
-    RequireNotImplemented([&] { DH_get0_key_nid_postfix(&dh, &first, badPtr); });
+    RequireFault([&] { DH_get0_key_nid_postfix(&dh, &first, badPtr); });
     Require(errno == 73 && first == Unset);
 
     errno = 73;
-    RequireNotImplemented([&] { DSA_get0_pqg_nid_postfix(reinterpret_cast<const LibreSsl3Dsa*>(0x10), &first, &second, &third); });
+    RequireFault([&] { DSA_get0_pqg_nid_postfix(reinterpret_cast<const LibreSsl3Dsa*>(0x10), &first, &second, &third); });
     Require(errno == 73 && first == Unset && second == Unset && third == Unset);
     errno = 73;
-    RequireNotImplemented([&] { DSA_get0_pqg_nid_postfix(&dsa, badPtr, &second, &third); });
+    RequireFault([&] { DSA_get0_pqg_nid_postfix(&dsa, badPtr, &second, &third); });
     Require(errno == 73 && second == Unset && third == Unset);
     errno = 73;
-    RequireNotImplemented([&] { DSA_get0_pqg_nid_postfix(&dsa, &first, badPtr, &third); });
+    RequireFault([&] { DSA_get0_pqg_nid_postfix(&dsa, &first, badPtr, &third); });
     Require(errno == 73 && first == Unset && third == Unset);
     errno = 73;
-    RequireNotImplemented([&] { DSA_get0_pqg_nid_postfix(&dsa, &first, &second, badPtr); });
+    RequireFault([&] { DSA_get0_pqg_nid_postfix(&dsa, &first, &second, badPtr); });
     Require(errno == 73 && first == Unset && second == Unset);
 
     errno = 73;
-    RequireNotImplemented([&] { DSA_get0_key_nid_postfix(reinterpret_cast<const LibreSsl3Dsa*>(0x10), &first, &second); });
+    RequireFault([&] { DSA_get0_key_nid_postfix(reinterpret_cast<const LibreSsl3Dsa*>(0x10), &first, &second); });
     Require(errno == 73 && first == Unset && second == Unset);
     errno = 73;
-    RequireNotImplemented([&] { DSA_get0_key_nid_postfix(&dsa, badPtr, &second); });
+    RequireFault([&] { DSA_get0_key_nid_postfix(&dsa, badPtr, &second); });
     Require(errno == 73 && second == Unset);
     errno = 73;
-    RequireNotImplemented([&] { DSA_get0_key_nid_postfix(&dsa, &first, badPtr); });
+    RequireFault([&] { DSA_get0_key_nid_postfix(&dsa, &first, badPtr); });
     Require(errno == 73 && first == Unset);
 }
 
