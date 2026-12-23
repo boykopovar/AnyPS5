@@ -312,6 +312,7 @@ void failedCopyBackWaitKeepsOwners(AgcDriver::VulkanDevice& device) {
     BatchHold gate(context.device);
     {
         Recorder recorder(DeviceFaults::Wrap(context), true);
+        const ReleaseOnExit release{gate};
         std::uint64_t writer = 0;
         {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -324,14 +325,12 @@ void failedCopyBackWaitKeepsOwners(AgcDriver::VulkanDevice& device) {
         {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             DeviceFaults::failWaits = true;
-            bool failed = false;
-            try {
-                recorder.Sync();
-            } catch (const std::runtime_error&) {
-                failed = true;
-            }
+            const bool failed = throws([&] { recorder.Sync(); });
             DeviceFaults::failWaits = false;
             Require(failed, "a failed copy-back wait did not reach the caller");
+            Require(!recorder.PendingWriteSettled(scene.range.first, bytes), "the range of a stranded copy-back reads as settled");
+            Require(recorder.PendingWriteOverlaps(scene.range.first, bytes), "the range of a stranded copy-back is no longer tracked as pending");
+            Require(throws([&] { recorder.SyncThrough(scene.range.first, bytes); }), "a sync over a stranded copy-back reported success");
         }
         Require(!source.expired(), "the copy-back source was destroyed while the copy-back may still run");
         Require(gate.Release() == VK_SUCCESS, "cannot release the transfer hold");

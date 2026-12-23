@@ -5685,6 +5685,7 @@ void Recorder::publishPendingWrites(std::span<const std::pair<std::uint64_t, std
             if (open != nullptr) merged->insert(merged->end(), open->writes.begin(), open->writes.end());
             for (const auto& batch : inFlight) merged->insert(merged->end(), batch->writes.begin(), batch->writes.end());
             for (const auto* batch = finishing; batch != nullptr; batch = batch->nextFinishing) merged->insert(merged->end(), batch->writes.begin(), batch->writes.end());
+            merged->insert(merged->end(), strandedWrites.begin(), strandedWrites.end());
             publishSettleState();
         }
         std::sort(merged->begin(), merged->end());
@@ -5851,7 +5852,7 @@ bool Recorder::PendingWriteOverlaps(std::uint64_t address, std::size_t bytes) co
     for (const auto& batch : inFlight) {
         if (overlaps(*batch, address, end)) return true;
     }
-    return false;
+    return std::any_of(strandedWrites.begin(), strandedWrites.end(), [&](const auto& range) { return address < range.second && range.first < end; });
 }
 
 bool Recorder::PendingStoreOverlaps(std::uint64_t address, std::size_t bytes) const {
@@ -5960,6 +5961,9 @@ bool Recorder::PendingWriteSettled(std::uint64_t address, std::size_t bytes) con
     if (open != nullptr && overlaps(*open, address, end)) return false;
     for (const auto& batch : inFlight) {
         if (overlaps(*batch, address, end) && !signaled(*batch)) return false;
+    }
+    for (const auto& [begin, finish] : strandedWrites) {
+        if (address < finish && begin < end) return false;
     }
     return true;
 }
@@ -7672,6 +7676,12 @@ std::exception_ptr Recorder::ReapForSubmission() {
     return nullptr;
 }
 
+void Recorder::strand(Batch& batch) {
+    strandedWrites.insert(strandedWrites.end(), batch.writes.begin(), batch.writes.end());
+    strandedKept.push_back(std::move(batch.kept));
+    if (!validationFailure) validationFailure = std::make_exception_ptr(std::runtime_error("transfer queue work is still pending after vkDeviceWaitIdle failed"));
+}
+
 VkResult Recorder::awaitBatch(Batch& batch, int source, const char*& failedWait) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     static double waitedMs = 0;
@@ -7850,7 +7860,7 @@ void Recorder::finish(bool wait, int source, bool releaseNow, bool publishAction
     if (result != VK_SUCCESS) {
         const bool uploadPending = batch->transferSignal != 0 && !transferIdle(waitTransfer(batch->transferSignal, "upload"));
         const bool copyBackPending = batch->copyBackSignal != 0 && !transferIdle(waitCopyBack(*batch));
-        if (uploadPending || copyBackPending) strandedKept.push_back(std::move(batch->kept));
+        if (uploadPending || copyBackPending) strand(*batch);
         skipCompletions(*batch, !batch->completions.empty());
         Check(result, failedWait);
     }
