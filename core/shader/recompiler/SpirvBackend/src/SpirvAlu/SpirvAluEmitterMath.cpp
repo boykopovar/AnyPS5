@@ -2002,6 +2002,15 @@ std::uint32_t EmitReadFirstLane(SpirvValueEmitContext& ctx, const IrValue& inst)
         const auto result = state.module.AllocateId();
         if (EmitWaveSum(state, result, Select(state, TypeU32(state), own, ctx.Arg(inst, 0), ConstantU32(state, 0u)))) return result;
     }
+    if (ctx.otherHalf != nullptr && state.requirements.subgroupLocalInvocationId && WaveSumUsable(state)) {
+        const auto physical = Binary(state, spv::OpBitwiseAnd, TypeU32(state), lane, ConstantU32(state, 31u));
+        const auto host = Binary(state, spv::OpBitwiseAnd, TypeU32(state), EmitSubgroupLocalInvocationId(state), ConstantU32(state, 31u));
+        const auto own = Binary(state, spv::OpIEqual, TypeBool(state), host, physical);
+        const auto inHigh = Binary(state, spv::OpINotEqual, TypeBool(state), Binary(state, spv::OpBitwiseAnd, TypeU32(state), lane, ConstantU32(state, 32u)), ConstantU32(state, 0u));
+        const auto value = Select(state, TypeU32(state), inHigh, ctx.HalfArg(inst, 0, 1u), ctx.HalfArg(inst, 0, 0u));
+        const auto result = state.module.AllocateId();
+        if (EmitWaveSum(state, result, Select(state, TypeU32(state), own, value, ConstantU32(state, 0u)))) return result;
+    }
     return ctx.Shuffle(inst, 0, lane);
 }
 
@@ -2120,7 +2129,7 @@ std::uint32_t EmitHalfSwapU32(SpirvValueEmitContext& ctx, const IrValue& inst) {
     auto& state = ctx.state;
     if (state.program.WaveSize() != 64u) ctx.Fail(inst, "a half-wave exchange outside a wave64 program");
     if (ctx.otherHalf != nullptr) return ctx.HalfArg(inst, 0, ctx.half ^ 1u);
-    if (!state.spannedWave && (HostSubgroupSingleLane(state) || state.hostSubgroupSize < 64u)) ctx.Fail(inst, "a half-wave exchange without a 64-lane host subgroup");
+    if (!state.spannedWave && !state.narrowWaveExchange && (HostSubgroupSingleLane(state) || state.hostSubgroupSize < 64u)) ctx.Fail(inst, "a half-wave exchange without a 64-lane host subgroup");
     return ctx.Shuffle(inst, 0, Binary(state, spv::OpBitwiseXor, TypeU32(state), EmitLaneId(state), ConstantU32(state, 32u)));
 }
 

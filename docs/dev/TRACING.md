@@ -119,12 +119,18 @@ See [Build](BUILD.md#performance-trace) for the trace format, summary fields and
 | --- | --- |
 | `APS5_TRACE_FRAMES=<start>:<count>` | Records a window of presents by zero-based frame number. |
 | `APS5_TRACE_SECONDS=<start>:<length>` | Records a window of presents by elapsed seconds after the first present. Cannot be set with `APS5_TRACE_FRAMES`. |
+| `APS5_TRACE_GPU_BATCH_DETAIL` | Adds `Recorder.Batch` events for opening, sealing, submitting and waiting on each batch in an event trace. Match their `batch` IDs to the `gpu` track. With `APS5_PROFILE_GPU=1`, that track also includes individual recorded program timing ranges. |
 | `APS5_TRACE_SUMMARY_EVERY=<seconds>` | Writes periodic summary lines without recording trace events. Can be combined with either window switch. |
 | `APS5_TRACE_EVENTS=<count>` | Sets the per-thread event-buffer capacity for a frame or seconds window (1–4,194,304; default 262,144). |
 | `APS5_PROFILE_GPU_EVERY=<n>` | Times the recorder's command classes in one present of `<n>` (`[gputime]` on stderr); inside a window the `gpu` track holds the class slices of those presents' batches, and `python tools/trace_digest.py <trace>` lists their time per present with the mean batch time with and without class ranges. Not a capture switch for a performance report: the sampled presents run slower. |
 | `APS5_TRACE_DIR=<path>` | Writes performance capture and summary files to this directory instead of the working directory. |
 | `APS5_AB=<seconds>:<switch>[+<switch>...]` | Alternates phase A (the environment's settings) and phase B (the listed switches toggled) at flip packets within one run, each phase at least `<seconds>` long. Every phase change prints `[ab] phase A\|B <k> begins at present <n> (t <s> s)` and, `APS5_AB_SETTLE` seconds (default 2) later, `[ab] phase A\|B <k> settled at present <n> (t <s> s)`; `t` counts from the first flip. `APS5_AB_START=<n>` starts at flip `<n>`, `APS5_AB_START=<n>s` `<n>` seconds after the first flip. Only runtime switches (`RuntimeSwitch` in `core/libs/prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp`; their rows in `docs/dev/ENVIRONMENT.md` say that `APS5_AB` can toggle them) can be listed; any other name fails the first flip. `APS5_AB=<seconds>:<arm>\|<arm>[\|...]` runs more than two arms in turn (phase `k` uses arm `k` modulo the arm count; with `APS5_AB_ROTATE` set, cycle `c` of that many phases begins with arm `c` modulo the arm count, so no arm always comes first, and the `[ab]` header says so): `A` is the environment's settings, `<name>=<switch>[+<switch>...]` defines a group that is toggled, a name defined earlier is reused, and a bare switch list is an arm too; the `[ab]` lines then carry the arm's name in place of `A` or `B`, and `tools/ab_split.py` gives every arm other than `A` its own rows. `python tools/ab_split.py <log>` prints the mean of each periodic report (`[present]`, `[gputime]`, `[draw] pipelined`, `[syncwait]`) per phase, counting only reports that lie wholly inside a settled phase, and each B phase against its neighbouring A phases (with more than two arms or a rotation, each phase of an arm against the A phases of its own cycle). |
 | `APS5_VIDEOOUT_TELEMETRY_DIR=<path>` | Writes the presents and the pad changes of a run to `<path>/videoout.jsonl`; see [Usage](../user/USAGE.md#video-out-and-pad-telemetry). |
+
+`Recorder.Batch.submit` measures the CPU call to `vkQueueSubmit`. The `semaphore_wait` suffix
+marks a submission with a wait semaphore. `queue_order` marks a submission with no wait semaphore.
+The GPU track needs calibrated timestamps. A batch that crosses the capture boundary can have
+only some of its events in the trace.
 
 For an event trace, repeat `--thread <name>` with exact track names to focus the digest on selected threads.
 Quote a name that contains spaces. This option applies to `aps5-trace-*.json.gz` and uncompressed event traces.
@@ -223,7 +229,7 @@ Keep `--out` outside extracted packages and inputs, including configured `--cont
 
 If a title reads its packaged assets through `/hostapp`, set `"hostapp_from_app0": true` in its `--titles` entry. The runner links `hostapp` to the staged `app0` directory. Both paths see the same file overrides and writes. The extracted package stays unchanged. By default the runner leaves `hostapp` absent. On Windows, creating the directory symlink requires Developer Mode or permission to create symbolic links.
 
-A title's `files` in `tools/titles.json` adds files to its prepared folders before each run. Each key is a path under `app0/`, `data/` or `download0/`, and each value is either `{"text": ...}`, written as given, or `{"content": <path>}`, copied from the directory passed with `--content`. Content is data that cannot be committed, such as a game's own data files. A title whose content is missing still runs, and `summary.md` lists it under `Ran without content`. vkQuake (PPSA99010) reads `quake/pak0.pak`, which is `id1/pak0.pak` from id Software's shareware `quake106.zip` (MD5 `5906e5998fc3d896ddaf5e6a62e03abb`). Its entry also turns off ray-traced shadows: their first compute pipelines take longer to build than the title waits for the GPU (#6118). Afterglow (PPSA47770) runs with `APS5_ASYNC_PIPELINE_WORDS=1000000`: the pipeline of a 95,468-byte pixel shader, about 2.5 million SPIR-V words, takes longer to build on the draw than the title waits for the submission to retire, and the title then exits with `submission retirement failed` on every start. SudokuZen (PPSA50001) and Surround Sound Studio (PPSA99051) run with `APS5_ASYNC_PIPELINE_WORDS=100000` for the same reason: on the cold run the pipeline of their 21,652-byte pixel shader, about 337,000 SPIR-V words, is built on the draw, and both exit with `submission retirement failed` before their first present. VLC (PPSA85300) reads `vlc/testsrc2-720p.mp4`, made with `ffmpeg -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 20 -c:v libx264 -profile:v high -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart testsrc2-720p.mp4`, skips its first-run setup through `prefs.txt`, and plays the clip from its library with one Cross press. Ruffle Flash (PPSA68091) reads `ruffle/testsrc2.swf`, made with `ffmpeg -f lavfi -i testsrc2=size=640x360:rate=24 -t 20 -c:v flv1 -q:v 5 -an testsrc2.swf` (Sorenson H.263 frames; ffmpeg's JPEG-frame SWF stays on its first frame in Ruffle), and plays it from its library with one Cross press; its built-in demo is an empty 18-byte SWF.
+A title's `files` in `tools/titles.json` adds files to its prepared folders before each run. Each key is a path under `app0/`, `data/`, `download0/` or `_sd/`, and each value is either `{"text": ...}`, written as given, or `{"content": <path>}`, copied from the directory passed with `--content`. Content is data that cannot be committed, such as an app's own data files or a save. `_sd/` is the save-data directory beside the executable, which the work directory clearing removes before every run, so a save staged there lets a run start from a fixed point in the title instead of from its first-run menus; copy every file of the save directory, `.param` and `.blocks` included. A title whose content is missing still runs, and `summary.md` lists it under `Ran without content`. vkQuake (PPSA99010) reads `quake/pak0.pak`, which is `id1/pak0.pak` from id Software's shareware `quake106.zip` (MD5 `5906e5998fc3d896ddaf5e6a62e03abb`). Its entry also turns off ray-traced shadows: their first compute pipelines take longer to build than the title waits for the GPU (#6118). Afterglow (PPSA47770) runs with `APS5_ASYNC_PIPELINE_WORDS=1000000`: the pipeline of a 95,468-byte pixel shader, about 2.5 million SPIR-V words, takes longer to build on the draw than the title waits for the submission to retire, and the title then exits with `submission retirement failed` on every start. SudokuZen (PPSA50001) and Surround Sound Studio (PPSA99051) run with `APS5_ASYNC_PIPELINE_WORDS=100000` for the same reason: on the cold run the pipeline of their 21,652-byte pixel shader, about 337,000 SPIR-V words, is built on the draw, and both exit with `submission retirement failed` before their first present. VLC (PPSA85300) reads `vlc/testsrc2-720p.mp4`, made with `ffmpeg -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 20 -c:v libx264 -profile:v high -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart testsrc2-720p.mp4`, skips its first-run setup through `prefs.txt`, and plays the clip from its library with one Cross press. Ruffle Flash (PPSA68091) reads `ruffle/testsrc2.swf`, made with `ffmpeg -f lavfi -i testsrc2=size=640x360:rate=24 -t 20 -c:v flv1 -q:v 5 -an testsrc2.swf` (Sorenson H.263 frames; ffmpeg's JPEG-frame SWF stays on its first frame in Ruffle), and plays it from its library with one Cross press; its built-in demo is an empty 18-byte SWF.
 
 `SDL_AUDIODRIVER` is inherited and defaults to `dummy` (silent); set it to `wasapi` or another SDL driver to exercise a title's audio path.
 
@@ -263,7 +269,7 @@ both change fields are empty. Keep missing cells distinct from numeric zero when
 ### First run
 
 Use Python 3.10 or newer from the repository root. Substitute `python3` or `py -3` for `python`
-if needed. The [sample reports](../run-report-fixtures) work without a build, a game or network access.
+if needed. The [sample reports](../run-report-fixtures) work without a build, an app or network access.
 
 ```sh
 python tools/diagnostics.py summary docs/run-report-fixtures/stop-missing-function.json --json
@@ -272,7 +278,7 @@ python tools/diagnostics.py summary docs/run-report-fixtures/stop-missing-functi
 Look at `artifacts[0].outcome`. The sample aborted at `first-draw` with zero presented frames.
 The high-severity finding records the stop. The medium-severity finding counts one call to
 `libSceNpTrophy!sceNpTrophyCreateContext`. The top-level `status` is `complete` because the
-analysis succeeded. The game's exit is a separate field.
+analysis succeeded. The app's exit is a separate field.
 
 ### Desktop walkthrough
 
@@ -305,7 +311,7 @@ Each row gives arguments to append to `python tools/diagnostics.py`.
 
 | Question | Arguments | Evidence to check |
 |---|---|---|
-| Why did startup stop or the game crash? | `findings INPUT --severity high` | Stop reason and source, then the last log and stack |
+| Why did startup stop or the app crash? | `findings INPUT --severity high` | Stop reason and source, then the last log and stack |
 | Which functions were reached? | `analyze INPUT --section libraries` | Run report call counts or runtime graph providers |
 | Which frames were slow? | `analyze INPUT --section frames --top 5` | Frame intervals, spikes and optional budget data |
 | Which threads were active or waiting? | `analyze INPUT --section cpu` or `analyze INPUT --section waits` | Recorded scopes, folded time and longest waits |
@@ -425,8 +431,8 @@ cache, capture settings and duration. A missing finding is only an observation a
 ### Recording
 
 ```sh
-python tools/diagnostics.py capture --exe path/to/game.exe --profile performance --delay 5 --duration 30 --timeout 120 --output captures/run1 --json
-python tools/diagnostics.py capture --exe path/to/game.exe --profile frames --delay 600 --duration 120 --output captures/run2 --json
+python tools/diagnostics.py capture --exe path/to/app.exe --profile performance --delay 5 --duration 30 --timeout 120 --output captures/run1 --json
+python tools/diagnostics.py capture --exe path/to/app.exe --profile frames --delay 600 --duration 120 --output captures/run2 --json
 ```
 
 Use a trusted relinked executable with native trace support. The performance profile selects
@@ -436,7 +442,7 @@ Supply `--cwd` to override the executable directory and repeat `--arg=VALUE` for
 The GUI accepts a JSON string array. A new directory holds configuration, stdout, stderr and
 native artifacts. Redirected output differs from clean console benchmarking. Allow space for logs.
 The runtime closes the recording window on presents. Successful collection leaves a running
-game open. Stop, Ctrl+C, timeout or creating the specified `--cancel-file` terminates the direct
+app open. Stop, Ctrl+C, timeout or creating the specified `--cancel-file` terminates the direct
 child while recording. Launch the executable directly. Detached descendants are outside this control.
 
 ### Local tool discovery
