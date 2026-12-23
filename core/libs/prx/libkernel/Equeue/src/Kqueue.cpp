@@ -338,6 +338,7 @@ int AddFileKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_
     }
     auto event = EqueueFileEvent(static_cast<int>(change.ident), change.filter, flags, change.udata);
     event.lowWaterAlwaysMet = PollsFile(change);
+    event.enabled = (change.flags & EV_DISABLE) == 0;
     change.fflags = 0;
     change.data = 0;
     return GuestErrno(queue->AddEvent(event));

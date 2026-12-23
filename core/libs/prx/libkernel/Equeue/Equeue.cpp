@@ -547,6 +547,7 @@ int KernelEqueuePrivate::AddEvent(const KernelEqueueEvent& event) {
         it->deadlineNs = event.deadlineNs;
         it->intervalNs = event.intervalNs;
         it->lowWater = event.lowWater;
+        it->lowWaterAlwaysMet = event.lowWaterAlwaysMet;
         it->event.udata = event.event.udata;
         for (auto& pending : it->pendingEvents) {
             pending.udata = event.event.udata;
@@ -563,6 +564,7 @@ int KernelEqueuePrivate::AddEvent(const KernelEqueueEvent& event) {
         truncated.deadlineNs = event.deadlineNs;
         truncated.intervalNs = event.intervalNs;
         truncated.lowWater = event.lowWater;
+        truncated.lowWaterAlwaysMet = event.lowWaterAlwaysMet;
         truncated.event = event.event;
         truncated.filter = event.filter;
         truncated.pendingEvents.assign(event.pendingEvents.end() - static_cast<std::deque<KernelEvent>::difference_type>(kMaxPendingEvents), event.pendingEvents.end());

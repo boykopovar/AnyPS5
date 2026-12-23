@@ -2,6 +2,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <climits>
 #include <chrono>
@@ -349,6 +350,39 @@ static void RegularFiles() {
     Require(events[0].ident == ident && events[0].filter == EvfiltWrite && events[0].data == 0 && events[0].fflags == 0 && events[0].udata == &marker);
     Require(Poll(kq, events, 4) == 1 && events[0].filter == EvfiltWrite);
     Require(Apply(kq, Change(ident, EvfiltWrite, EvDelete)) == 0);
+
+    std::atomic<bool> stop = false;
+    std::atomic<int> polls = 0;
+    std::atomic<int> early = 0;
+    std::thread poller([kq, &stop, &polls, &early] {
+        KernelEvent seen[1]{};
+        while (!stop) {
+            if (Poll(kq, seen, 1) != 0) ++early;
+            ++polls;
+        }
+    });
+    while (polls == 0) std::this_thread::yield();
+    int removed = 0;
+    for (int i = 0; i < 2000; ++i) {
+        if (Apply(kq, Change(ident, EvfiltWrite, EvAdd | EvDisable | EvOneshot)) == 0 && Apply(kq, Change(ident, EvfiltWrite, EvDelete)) == 0) ++removed;
+    }
+    stop = true;
+    poller.join();
+    Require(early == 0 && removed == 2000);
+    Require(Apply(kq, Change(ident, EvfiltWrite, EvAdd | EvDisable | EvOneshot)) == 0);
+    Require(Poll(kq, events, 4) == 0);
+    Require(Apply(kq, Change(ident, EvfiltWrite, EvEnable)) == 0);
+    Require(Poll(kq, events, 4) == 1 && events[0].filter == EvfiltWrite);
+    RequireFailure(Apply(kq, Change(ident, EvfiltWrite, EvDelete)), GuestEnoent);
+
+    KernelEqueue eq = 0;
+    Require(sceKernelCreateEqueue(&eq, "re-added file") == SceOk);
+    const int shared = static_cast<int>(eq);
+    Require(Apply(shared, Change(ident, EvfiltRead, EvAdd, NoteFilePoll)) == 0);
+    Require(Poll(shared, events, 4) == 1 && events[0].data == 0);
+    Require(sceKernelAddReadEvent(eq, file, 0, &marker) == SceOk);
+    Require(Poll(shared, events, 4) == 0);
+    Require(sceKernelDeleteEqueue(eq) == SceOk);
 
     const int outer = kqueue_nid_postfix();
     const int cleared = kqueue_nid_postfix();
