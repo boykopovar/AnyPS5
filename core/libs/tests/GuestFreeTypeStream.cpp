@@ -490,7 +490,7 @@ void TestReadFields() {
                                        0xAA, 'A', 'B', 'C', 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70}};
     auto stream = MemoryStream(data.data(), data.size());
     const std::array<GuestFrameField, 11> fields{{
-        {4, 0, 17}, {8, 1, 0}, {9, 8, 8}, {12, 2, 16}, {15, 2, 18}, {17, 4, 20}, {21, 8, 24}, {25, 1, 0}, {24, 3, 32}, {13, 4, 36}, {0, 0, 0}}};
+        {4, 0, 19}, {8, 1, 0}, {9, 8, 8}, {12, 2, 16}, {15, 2, 18}, {17, 4, 20}, {21, 8, 24}, {25, 1, 0}, {24, 3, 32}, {13, 4, 36}, {0, 0, 0}}};
     std::array<std::uint8_t, 48> target{};
     target.fill(0xEE);
     Require(api.ReadFields(&stream, fields.data(), target.data()) == 0, "read fields");
@@ -506,8 +506,8 @@ void TestReadFields() {
     Require(load(20, 4) == 0x00000180u, "signed big-endian long field");
     Require(load(24, 8) == 0xFFFFFFFFFFFF8000u, "signed offset field widened to eight bytes");
     Require(target[32] == 'A' && target[33] == 'B' && target[34] == 'C' && target[35] == 0xEE, "byte sequence field");
-    Require(load(36, 4) == 0x00001020u, "signed short field read past the frame");
-    Require(!stream.cursor && !stream.limit && stream.pos == 17, "fields close their frame");
+    Require(load(36, 4) == 0x00001020u, "signed short field at the frame limit");
+    Require(!stream.cursor && !stream.limit && stream.pos == 19, "fields close their frame");
     const std::array<GuestFrameField, 3> tooLong{{{4, 0, 4}, {24, 5, 0}, {0, 0, 0}}};
     stream.pos = 0;
     Require(api.ReadFields(&stream, tooLong.data(), target.data()) == InvalidStreamOperation && !stream.cursor && stream.pos == 4, "byte sequence past the frame");
@@ -539,6 +539,41 @@ void TestReadFields() {
     const std::array<GuestFrameField, 3> memoryBytes{{{4, 0, 4}, {24, 2, 0}, {0, 0, 0}}};
     Require(Throws([&] { api.ReadFields(&stream, memoryBytes.data(), nullptr); }), "null structure in a memory frame is unsupported");
     Require(!stream.cursor && !stream.limit && stream.base == data.data() && stream.pos == 4, "refused fields leave no memory frame");
+}
+
+void TestNumericFieldBounds() {
+    const std::array<std::uint8_t, 14> operations{{8, 9, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23}};
+    for (const auto operation : operations) {
+        const unsigned width = operation < 12 ? 1 : operation < 16 ? 2 : operation < 20 ? 4 : 3;
+        for (unsigned available = 0; available <= width; ++available) {
+            for (const bool deviceFrame : {true, false}) {
+                std::array<std::uint8_t, 5> data{{1, 2, 3, 4, 5}};
+                auto stream = deviceFrame ? DeviceStream({1, 2, 3, 4, 5}, 5) : MemoryStream(data.data(), data.size());
+                const std::array<GuestFrameField, 4> fields{{
+                    {4, 0, static_cast<std::uint16_t>(available + 1)}, {25, 1, 0}, {operation, 8, 0}, {0, 0, 0}}};
+                std::array<std::uint8_t, 8> target;
+                target.fill(0xEE);
+                if (available < width) {
+                    Require(Throws([&] { api.ReadFields(&stream, fields.data(), target.data()); }), "truncated numeric field is unsupported");
+                    for (const auto byte : target) Require(byte == 0xEE, "truncated numeric field preserves its destination");
+                } else {
+                    Require(api.ReadFields(&stream, fields.data(), target.data()) == 0, "numeric field ending at the frame limit succeeds");
+                    std::uint64_t expected = 0;
+                    const bool little = operation == 14 || operation == 15 || operation == 18 || operation == 19 || operation == 22 || operation == 23;
+                    for (unsigned index = 0; index < width; ++index) {
+                        const unsigned shift = 8 * (little ? index : width - index - 1);
+                        expected |= static_cast<std::uint64_t>(data[index + 1]) << shift;
+                    }
+                    std::uint64_t actual = 0;
+                    std::memcpy(&actual, target.data(), sizeof(actual));
+                    Require(actual == expected, "numeric field at the frame limit keeps byte order");
+                }
+                Require(stream.pos == available + 1 && !stream.cursor && !stream.limit, "numeric fields close their owned frame");
+                if (deviceFrame) Require(device.allocations.size() == 1 && device.releases.size() == 1 && !stream.base, "numeric fields release the device frame once");
+                else Require(stream.base == data.data(), "numeric fields preserve the memory stream base");
+            }
+        }
+    }
 }
 
 void TestThrowingFrameRead() {
@@ -668,6 +703,7 @@ void Run() {
     TestThrowingClose();
     TestThrowingFrameRead();
     TestReadFields();
+    TestNumericFieldBounds();
     TestReadFieldsLongBytes();
     TestNullStream();
     TestGuestPointers();

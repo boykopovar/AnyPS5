@@ -542,7 +542,9 @@ class MainTests(unittest.TestCase):
         for message in ("stream error: stream ID 1; CANCEL; received from peer", "unexpected EOF",
                         "connectex: A connection attempt failed because the connected party "
                         "did not properly respond after a period of time",
-                        'Post "https://api.github.com/graphql": dial tcp 192.0.2.1:443: i/o timeout'):
+                        'Post "https://api.github.com/graphql": dial tcp 192.0.2.1:443: i/o timeout',
+                        'wsarecv: An existing connection was forcibly closed by the remote host.',
+                        'wsarecv: An established connection was aborted by the software in your host machine.'):
             with self.subTest(message=message):
                 failed = subprocess.CompletedProcess([], 1, stdout="", stderr=message)
                 success = subprocess.CompletedProcess([], 0, stdout="success\n", stderr="")
@@ -620,6 +622,113 @@ class PageDecodeTests(unittest.TestCase):
     def test_decode_pages_refuses_output_with_no_pages(self):
         with self.assertRaisesRegex(Exception, 'no JSON pages'):
             pr_labels.decode_pages('  ')
+
+
+class DefaultBaseBranchTests(unittest.TestCase):
+    def test_explicit_base_overrides_default_branch(self):
+        calls = []
+
+        def fake_gh(*args):
+            calls.append(args)
+            return "[]"
+
+        output = io.StringIO()
+        with patch.object(pr_labels, "repository", return_value="example/repo"), \
+                patch.object(pr_labels, "gh", side_effect=fake_gh), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(pr_labels.main(["--all", "--base", "release", "--dry-run", "--json"]), 0)
+        self.assertEqual(calls, [("api", "--paginate", "repos/example/repo/pulls?state=open&base=release&per_page=100")])
+
+    def test_default_base_branch_uses_env_or_remote_head(self):
+        with patch.dict(pr_labels.os.environ, {"PR_LABELS_BASE": "refs/heads/release"}, clear=False):
+            self.assertEqual(pr_labels.default_base_branch(), "release")
+        clean_env = {k: v for k, v in pr_labels.os.environ.items() if k not in ("PR_LABELS_BASE", "GITHUB_BASE_REF")}
+        with patch.dict(pr_labels.os.environ, clean_env, clear=True):
+            with patch.object(pr_labels.subprocess, "run", return_value=subprocess.CompletedProcess(["git"], 0, stdout="refs/remotes/origin/release\n", stderr="")):
+                self.assertEqual(pr_labels.default_base_branch(), "release")
+
+    def test_default_base_branch_falls_back_to_main(self):
+        clean_env = {k: v for k, v in pr_labels.os.environ.items() if k not in ("PR_LABELS_BASE", "GITHUB_BASE_REF")}
+        with patch.dict(pr_labels.os.environ, clean_env, clear=True):
+            with patch.object(pr_labels.subprocess, "run", return_value=subprocess.CompletedProcess(["git"], 1, stdout="", stderr="")):
+                self.assertEqual(pr_labels.default_base_branch(), "main")
+            with patch.object(pr_labels.subprocess, "run", side_effect=FileNotFoundError("git")):
+                self.assertEqual(pr_labels.default_base_branch(), "main")
+
+    def test_default_base_branch_matches_target_repository_remote(self):
+        clean_env = {k: v for k, v in pr_labels.os.environ.items() if k not in ("PR_LABELS_BASE", "GITHUB_BASE_REF")}
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ["git", "remote"] and len(cmd) == 2:
+                return subprocess.CompletedProcess(cmd, 0, stdout="origin\nupstream\n", stderr="")
+            if cmd[:3] == ["git", "remote", "get-url"]:
+                urls = {
+                    "origin": "https://github.com/owner/fork.git\n",
+                    "upstream": "git@github.com:other/repo.git\n",
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=urls[cmd[3]], stderr="")
+            if cmd[:3] == ["git", "ls-remote", "--symref"]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+            if cmd[:3] == ["git", "symbolic-ref", "--quiet"]:
+                refs = {
+                    "refs/remotes/origin/HEAD": "refs/remotes/origin/main\n",
+                    "refs/remotes/upstream/HEAD": "refs/remotes/upstream/release\n",
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=refs[cmd[3]], stderr="")
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        with patch.dict(pr_labels.os.environ, clean_env, clear=True), \
+                patch.object(pr_labels.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(pr_labels.default_base_branch("owner/fork"), "main")
+            self.assertEqual(pr_labels.default_base_branch("other/repo"), "release")
+            self.assertEqual(pr_labels.default_base_branch("unmatched/repo"), "main")
+
+    def test_default_base_branch_prefers_advertised_remote_head_and_handles_missing_git(self):
+        clean_env = {k: v for k, v in pr_labels.os.environ.items() if k not in ("PR_LABELS_BASE", "GITHUB_BASE_REF")}
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ["git", "remote"] and len(cmd) == 2:
+                return subprocess.CompletedProcess(cmd, 0, stdout="origin\n", stderr="")
+            if cmd[:3] == ["git", "remote", "get-url"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="ssh://git@github.com:22/owner/fork.git\n", stderr="")
+            if cmd[:3] == ["git", "ls-remote", "--symref"]:
+                self.assertEqual(kwargs.get("timeout"), pr_labels.REMOTE_HEAD_TIMEOUT)
+                return subprocess.CompletedProcess(cmd, 0, stdout="ref: refs/heads/trunk\tHEAD\nabcd\tHEAD\n", stderr="")
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        def timeout_run(cmd, **_kwargs):
+            if cmd[:2] == ["git", "remote"] and len(cmd) == 2:
+                return subprocess.CompletedProcess(cmd, 0, stdout="origin\n", stderr="")
+            if cmd[:3] == ["git", "remote", "get-url"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="ssh://git@github.com:22/owner/fork.git\n", stderr="")
+            if cmd[:3] == ["git", "ls-remote", "--symref"]:
+                raise subprocess.TimeoutExpired(cmd, pr_labels.REMOTE_HEAD_TIMEOUT)
+            if cmd[:3] == ["git", "symbolic-ref", "--quiet"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="refs/remotes/origin/cached\n", stderr="")
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        with patch.dict(pr_labels.os.environ, clean_env, clear=True):
+            with patch.object(pr_labels.subprocess, "run", side_effect=fake_run):
+                self.assertEqual(pr_labels.default_base_branch("owner/fork"), "trunk")
+            with patch.object(pr_labels.subprocess, "run", side_effect=timeout_run):
+                self.assertEqual(pr_labels.default_base_branch("owner/fork"), "cached")
+            with patch.object(pr_labels.subprocess, "run", side_effect=FileNotFoundError("git")):
+                self.assertEqual(pr_labels.default_base_branch("owner/fork"), "main")
+
+    def test_advertised_remote_head_uses_file_backed_stdout_without_pipes(self):
+        def fake_run(cmd, **kwargs):
+            self.assertNotIn("capture_output", kwargs)
+            self.assertIs(kwargs.get("stdin"), subprocess.DEVNULL)
+            self.assertIs(kwargs.get("stderr"), subprocess.DEVNULL)
+            stdout_file = kwargs.get("stdout")
+            self.assertIsNotNone(stdout_file)
+            self.assertNotEqual(stdout_file, subprocess.PIPE)
+            stdout_file.fileno()
+            stdout_file.write(b"ref: refs/heads/release\tHEAD\n1234\tHEAD\n")
+            return subprocess.CompletedProcess(cmd, 0, stdout=None, stderr=None)
+
+        with patch.object(pr_labels.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(pr_labels._advertised_remote_head_branch("origin"), "release")
 
 
 if __name__ == "__main__":
