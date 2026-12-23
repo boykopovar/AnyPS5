@@ -1087,6 +1087,33 @@ class ProgressTests(unittest.TestCase):
             self.assertFalse(load_libraries.called)
             self.assertFalse(load_shaders.called)
 
+    def test_dangling_symlink_ancestor_is_rejected_before_collection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            link = Path(directory) / "link"
+            try:
+                os.symlink(Path(directory) / "missing", link, target_is_directory=True)
+            except OSError as error:
+                if os.name != "nt":
+                    self.skipTest(f"symlinks are unavailable: {error}")
+                missing = Path(directory) / "missing"
+                missing.mkdir()
+                completed = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(missing)],
+                                           capture_output=True, text=True)
+                if completed.returncode != 0:
+                    self.skipTest(f"symlinks and junctions are unavailable: {error}")
+                missing.rmdir()
+            blocked = link / "child"
+            stderr = io.StringIO()
+            with patch.object(progress, "collect_libraries", side_effect=AssertionError("libraries collected")) as load_libraries, \
+                    patch.object(progress, "collect_shaders", side_effect=AssertionError("shaders collected")) as load_shaders, \
+                    patch("sys.stderr", stderr), self.assertRaises(SystemExit) as raised:
+                progress.main([str(blocked)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(str(blocked), stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+            self.assertFalse(load_libraries.called)
+            self.assertFalse(load_shaders.called)
+
     def test_non_file_site_destination_preserves_existing_reports(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "source"

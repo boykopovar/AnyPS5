@@ -1907,12 +1907,20 @@ def main(argv=None):
             if output_info is None:
                 try:
                     ancestor = args.output.parent
-                    while not ancestor.exists() and ancestor != ancestor.parent:
-                        ancestor = ancestor.parent
-                    ancestor_directory = ancestor.is_dir()
+                    while True:
+                        try:
+                            ancestor_info = ancestor.lstat()
+                            break
+                        except FileNotFoundError:
+                            if ancestor == ancestor.parent:
+                                ancestor_info = None
+                                break
+                            ancestor = ancestor.parent
+                    if ancestor_info is not None:
+                        ancestor_info = ancestor.stat()
                 except OSError as error:
                     parser.error(f"{args.output}: {error.strerror or error}")
-                if not ancestor_directory:
+                if ancestor_info is not None and not stat.S_ISDIR(ancestor_info.st_mode):
                     parser.error(f"{args.output}: {ancestor} is not a directory")
             else:
                 if stat.S_ISLNK(output_info.st_mode):
