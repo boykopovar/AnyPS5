@@ -738,7 +738,7 @@ void Counters(Scene& scene) {
     const auto plain = scene.snapshots;
     scene.snapshots.push_back({AddressOf(OutsideWords.data()), std::as_bytes(std::span(OutsideWords))});
     counted(AddressDrawReuse::SnapshotOutside, 1, "a draw with a snapshot outside the address space");
-    static const bool regionReuse = std::getenv("APS5_NO_SPACE_REGION_REUSE") == nullptr;
+    static const bool regionReuse = std::getenv("APS5_NO_SPACE_OVERLAY_REUSE") == nullptr && std::getenv("APS5_NO_SPACE_REGION_REUSE") == nullptr;
     counted(regionReuse ? AddressDrawReuse::Reused : AddressDrawReuse::NotSpaceOnly, 2, "draws whose build copies that snapshot");
     OutsideWords[1] ^= 1u;
     counted(regionReuse ? AddressDrawReuse::SnapshotChanged : AddressDrawReuse::NotSpaceOnly, 1, "a draw after the copied snapshot changed");

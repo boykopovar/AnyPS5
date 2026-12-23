@@ -7146,7 +7146,7 @@ bool GuestBufferMemory::SpaceOverlayReuse() {
 }
 
 bool GuestBufferMemory::SpaceRegionReuse() {
-    static const bool enabled = std::getenv("APS5_NO_SPACE_REGION_REUSE") == nullptr;
+    static const bool enabled = SpaceOverlayReuse() && std::getenv("APS5_NO_SPACE_REGION_REUSE") == nullptr;
     return enabled;
 }
 
