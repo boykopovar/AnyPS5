@@ -536,19 +536,26 @@ static void PollsAPipeReplacedDuringTheWait() {
     for (int attempt = 0; attempt < 20; ++attempt) {
         int pair[2]{-1, -1};
         Require(pipe_nid_postfix(pair) == 0);
-        GuestPollDescriptor entry{pair[0], In, 0};
+        GuestPollDescriptor entries[2]{{pair[0], In, 0}, {pair[0], In, 0}};
+        const std::uint32_t count = attempt % 2 == 0 ? 1 : 2;
         int result = 0;
         std::atomic<bool> started{false};
         std::thread waiter([&] {
             started = true;
-            result = poll_nid_postfix(&entry, 1, 10000);
+            result = poll_nid_postfix(entries, count, 10000);
         });
         while (!started) std::this_thread::yield();
         std::this_thread::sleep_for(std::chrono::milliseconds(3));
         Require(dup2_nid_postfix(null, pair[0]) == pair[0]);
         waiter.join();
-        Require(result == 1 && (entry.revents == In || entry.revents == Invalid));
-        if (entry.revents == In) ++polledAgain;
+        int reported = 0;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const short revents = entries[i].revents;
+            Require(revents == 0 || revents == In || revents == Invalid);
+            if (revents != 0) ++reported;
+        }
+        Require(result == reported && reported > 0);
+        if (reported == static_cast<int>(count) && entries[0].revents == In && entries[count - 1].revents == In) ++polledAgain;
         Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0);
     }
     Require(polledAgain > 0);

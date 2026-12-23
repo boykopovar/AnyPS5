@@ -3786,6 +3786,9 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
     std::vector<std::pair<std::size_t, std::shared_ptr<Socket>>> guestSockets;
     std::vector<std::size_t> forwardedSockets;
     int ready = 0;
+#ifdef _WIN32
+    std::optional<std::chrono::steady_clock::time_point> replacementLimit;
+#endif
     for (std::uint32_t i = 0; i < count; ++i) {
         auto& entry = descriptors[i];
         entry.revents = 0;
@@ -3844,6 +3847,15 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
                     ++ready;
                     continue;
                 }
+#ifdef _WIN32
+                const auto now = std::chrono::steady_clock::now();
+                if (!replacementLimit) replacementLimit = now + std::chrono::seconds(1);
+                if (now < *replacementLimit) {
+                    PreciseSleepUntil(now + std::chrono::milliseconds(1));
+                    --i;
+                    continue;
+                }
+#endif
                 throw std::runtime_error("poll: descriptor " + std::to_string(entry.descriptor) + " is neither a socket, a pipe, a file, a directory nor a kqueue");
             }
             pipes.push_back(i);
@@ -4009,7 +4021,6 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
 #endif
 #ifdef _WIN32
     const bool fastSlices = !pipes.empty() || !kqueues.empty();
-    bool pipeReplaced = false;
 #else
     const bool fastSlices = !kqueues.empty() || waitsForUrgent;
 #endif
@@ -4038,9 +4049,9 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
         for (const auto index : pipes) {
             auto& entry = descriptors[index];
             if (!PipeReadiness(entry.descriptor, entry.events, entry.revents)) {
-                if (!DescriptorIsOpen_nid_no_patch(entry.descriptor)) entry.revents = GuestPollInvalid;
-                else if (pipeReplaced) return repollAfterReuse();
-                else pipeReplaced = true;
+                const auto wake = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+                PreciseSleepUntil(timeout < 0 ? wake : std::min(deadline, wake));
+                return repollAfterReuse();
             }
             if (entry.revents) ++checkedReady;
         }
