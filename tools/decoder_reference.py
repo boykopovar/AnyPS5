@@ -109,7 +109,7 @@ def main():
     options = parser.parse_args()
     text = HEADER.read_text(encoding="utf-8")
     try:
-        version = re.search(r"LLVM version (\S+)", subprocess.run([options.llvm_mc, "--version"], capture_output=True, text=True, check=True).stdout).group(1)
+        version = re.search(r"LLVM version (\S+)", subprocess.run([options.llvm_mc, "--version"], capture_output=True, text=True, encoding="utf-8", check=True).stdout).group(1)
         source = f"llvm-mc {version} --disassemble {' '.join(TARGET)}"
         new = regenerate(text, opcode_names(OPCODES.read_text(encoding="utf-8")), source, lambda arguments, lines: run_llvm(options.llvm_mc, arguments, lines), options.add)
     except (OSError, TableError, subprocess.CalledProcessError) as error:
