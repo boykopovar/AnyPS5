@@ -156,6 +156,7 @@ struct MemoryValueFill {
     std::uint64_t address;
     std::size_t bytes;
     std::uint64_t valueAddress;
+    std::uint64_t countAddress = 0;
 };
 std::optional<MemoryValueFill> MatchMemoryValueFill(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const std::array<std::uint32_t, 3>& numThreads, const std::array<std::uint32_t, 3>& groups);
 void NoteMemoryValueFill(const MemoryValueFill& fill);
