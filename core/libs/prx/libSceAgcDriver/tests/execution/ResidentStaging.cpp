@@ -1402,7 +1402,7 @@ int main(int argc, char** argv) {
             if (!device) return VulkanTestSkipped;
             const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
             deferrable = (context.pushDescriptors || context.bufferDeviceAddress) && std::getenv("APS5_NO_CHANGED_COPY_BACK") == nullptr;
-            traps = context.readTrapsOverHostPointerImports && std::getenv("APS5_NO_LABEL_READ_TRAP") == nullptr && AgcDriver::GuestMemory::WriteWatched();
+            traps = context.memoryPolicy.readTrapsOverHostPointerImports && std::getenv("APS5_NO_LABEL_READ_TRAP") == nullptr && AgcDriver::GuestMemory::WriteWatched();
             if (context.hostImportAlignment == 0) {
                 std::puts("resident staging tests skipped, host imports are unavailable on this device, so no buffer is ever staged");
                 return VulkanTestSkipped;
