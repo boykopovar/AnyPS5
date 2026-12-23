@@ -39,7 +39,9 @@ std::string ExpectFailure(TAction action) {
 }
 
 constexpr std::uint32_t OpNop = 0x10;
+constexpr std::uint32_t OpCondExec = 0x22;
 constexpr std::uint32_t OpIndirectBuffer = 0x3f;
+constexpr std::uint32_t OpEventWriteEop = 0x47;
 constexpr std::uint32_t OpRewind = 0x59;
 constexpr std::uint32_t Type2Filler = 0x80000000u;
 constexpr std::uint32_t Type1Header = 0x40000000u;
@@ -151,6 +153,20 @@ void TestIndirectMultiDraws() {
     lowersTo({Type3(0x38, 6), 0x30, 0xcf, 0xd0, 6, 0x14, 0}, {Type3(0x38, 9), 0x30, 0xcf, 0xd0, 0, 6, 0, 0, 0x14, 0}, "sceGnmDrawIndexIndirectMulti");
     lowersTo({Type3(0x9c, 9), 0, 0x4d, 0x4d, 0x40000000u, 5, 0x40, 2, 0x10, 2}, {Type3(0x2c, 9), 0, 0x4d, 0x4d, 0x40000000u, 5, 0x40, 2, 0x10, 2}, "sceGnmDrawIndirectCountMulti");
     lowersTo({Type3(0x9d, 9), 0x14, 0x14c, 0x14d, 0, 3, 0, 0, 0x14, 0}, {Type3(0x38, 9), 0x14, 0x14c, 0x14d, 0, 3, 0, 0, 0x14, 0}, "sceGnmDrawIndexIndirectCountMulti");
+}
+
+void TestConditionalRanges() {
+    const auto merge = [](std::vector<std::uint32_t> words) { return GnmDriver::MergeEngines(words, {}); };
+    const std::vector<std::uint32_t> draws{
+        Type3(OpCondExec, 4), 0x1000, 0, 0, 10, Type3(0x2c, 6), 0x30, 0x4f, 0x50, 6, 0x10, 2, Type2Filler, Type3(OpNop, 1), 0x11111111u, Type3(OpNop, 1), 0x22222222u};
+    const std::vector<std::uint32_t> expected{
+        Type3(OpCondExec, 4), 0x1000, 0, 0, 12, Type3(0x2c, 9), 0x30, 0x4f, 0x50, 0, 6, 0, 0, 0x10, 2, Type3(OpNop, 1), 0x11111111u, Type3(OpNop, 1), 0x22222222u};
+    Require(merge(draws) == expected, "a conditional range does not end after the packets it held once a multi-draw in it grew");
+    const std::vector<std::uint32_t> label{Type3(OpCondExec, 4), 0x1000, 0, 0, 6, Type3(OpEventWriteEop, 5), 0x504, 0x2000, 0x20000000u, 7, 0, Type3(OpNop, 1), 0x33333333u};
+    const auto merged = merge(label);
+    Require(merged.size() == 15 && merged[4] == 8 && merged[13] == Type3(OpNop, 1), "a conditional range does not end after the label write it held");
+    const std::vector<std::uint32_t> unchanged{Type3(OpCondExec, 4), 0x1000, 0, 0, 2, Type3(OpNop, 1), 0x44444444u, Type3(OpNop, 1), 0x55555555u};
+    Require(merge(unchanged) == unchanged, "a conditional range over packets that keep their size changed");
 }
 
 constexpr std::size_t BlockBytes = 65536;
@@ -345,6 +361,7 @@ int main(int argc, char** argv) {
             TestPackets();
             TestAddEqEvent();
             TestIndirectMultiDraws();
+            TestConditionalRanges();
             std::puts("GnmDriver packet tests passed");
             return 0;
         }
