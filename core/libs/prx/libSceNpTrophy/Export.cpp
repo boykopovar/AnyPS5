@@ -185,8 +185,7 @@ void LoadState(Context& context) {
 void SaveState(const Context& context, const TrophyFlagArray& flags) {
     const auto directory = context.state.parent_path();
     if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
-    auto temporary = context.state;
-    temporary += ".tmp";
+    const auto temporary = ResolvePath_nid_no_patch(("/_trophy/" + context.state.filename().string() + ".tmp").c_str());
     {
         std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
         for (std::size_t word = 0; word < 4; ++word) {
@@ -320,7 +319,7 @@ int APS5_VABI sceNpTrophyRegisterContext(int contextId, int handle, std::uint64_
     context->trophies = entries->trophies;
     context->groups = entries->groups;
     std::snprintf(name, sizeof(name), "trophy%02u.%d", context->serviceLabel, context->userId);
-    context->state = ResolvePath_nid_no_patch("/_trophy") / name;
+    context->state = ResolvePath_nid_no_patch((std::string("/_trophy/") + name).c_str());
     LoadState(*context);
     context->registered = true;
     return 0;
