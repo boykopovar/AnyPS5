@@ -54,7 +54,7 @@ const SingleTypeInfo NullResourceType {TypeInfoVptr(_ZTVN10__cxxabiv120__si_clas
 void APS5_VABI DestroyPmrResource_nid_no_patch(MemoryResource*) {}
 
 void APS5_VABI DeletePmrResource_nid_no_patch(MemoryResource* self) {
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 bool APS5_VABI IsSamePmrResource_nid_no_patch(const MemoryResource* self, const MemoryResource* other) {
@@ -63,7 +63,7 @@ bool APS5_VABI IsSamePmrResource_nid_no_patch(const MemoryResource* self, const 
 
 void* APS5_VABI NewDeletePmrAllocate_nid_no_patch(MemoryResource*, std::size_t bytes, std::size_t alignment) {
     if (alignment > DefaultNewAlignment) return _ZnwmSt11align_val_t_nid_postfix(bytes, alignment);
-    return _Znwm_nid_postfix(bytes);
+    return _Znwm_nid_no_patch(bytes);
 }
 
 void APS5_VABI NewDeletePmrDeallocate_nid_no_patch(MemoryResource*, void* pointer, std::size_t bytes, std::size_t alignment) {
@@ -74,7 +74,7 @@ void APS5_VABI NewDeletePmrDeallocate_nid_no_patch(MemoryResource*, void* pointe
 }
 
 void* APS5_VABI NullPmrAllocate_nid_no_patch(MemoryResource*, std::size_t, std::size_t) {
-    _ZSt11_Xbad_allocv_nid_postfix();
+    _ZSt11_Xbad_allocv_nid_no_patch();
 }
 
 void APS5_VABI NullPmrDeallocate_nid_no_patch(MemoryResource*, void*, std::size_t, std::size_t) {}

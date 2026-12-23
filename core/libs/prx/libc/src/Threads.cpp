@@ -239,7 +239,7 @@ bool IsOwnedByCaller(const DinkumwareMutex* mutex) {
 
 extern "C" {
 
-int APS5_VABI _Mtx_init_nid_postfix(void** handle, int type) {
+int APS5_VABI _Mtx_init_nid_no_patch(void** handle, int type) {
     if (!handle)
         throw std::invalid_argument("_Mtx_init: null handle pointer");
     void* stored = nullptr;
@@ -257,15 +257,23 @@ int APS5_VABI _Mtx_init_nid_postfix(void** handle, int type) {
     return threadSuccess;
 }
 
-int APS5_VABI _Mtx_init_with_name_nid_postfix(void** handle, int type, const char*) {
+int APS5_VABI _Mtx_init_nid_postfix(void** handle, int type) {
+    return _Mtx_init_nid_no_patch(handle, type);
+}
+
+int APS5_VABI _Mtx_init_with_name_nid_no_patch(void** handle, int type, const char*) {
     return _Mtx_init_nid_postfix(handle, type);
+}
+
+int APS5_VABI _Mtx_init_with_name_nid_postfix(void** handle, int type, const char* a2) {
+    return _Mtx_init_with_name_nid_no_patch(handle, type, a2);
 }
 
 int APS5_VABI _Mtx_init_with_default_name_override_nid_postfix(void** handle, int type, const char* name) {
     return _Mtx_init_with_name_nid_postfix(handle, type, name);
 }
 
-void APS5_VABI _Mtx_destroy_nid_postfix(void** handle) {
+void APS5_VABI _Mtx_destroy_nid_no_patch(void** handle) {
     if (!handle)
         GuestFault_nid_no_patch(__func__);
     void* slot = nullptr;
@@ -288,7 +296,11 @@ void APS5_VABI _Mtx_destroy_nid_postfix(void** handle) {
     delete mutex;
 }
 
-int APS5_VABI _Mtx_lock_nid_postfix(void** handle) {
+void APS5_VABI _Mtx_destroy_nid_postfix(void** handle) {
+    _Mtx_destroy_nid_no_patch(handle);
+}
+
+int APS5_VABI _Mtx_lock_nid_no_patch(void** handle) {
     auto* mutex = ResolveMutex(handle, "_Mtx_lock");
     const auto self = std::this_thread::get_id();
     if (mutex->owner.load(std::memory_order_acquire) == self) {
@@ -309,7 +321,11 @@ int APS5_VABI _Mtx_lock_nid_postfix(void** handle) {
     return threadSuccess;
 }
 
-int APS5_VABI _Mtx_trylock_nid_postfix(void** handle) {
+int APS5_VABI _Mtx_lock_nid_postfix(void** handle) {
+    return _Mtx_lock_nid_no_patch(handle);
+}
+
+int APS5_VABI _Mtx_trylock_nid_no_patch(void** handle) {
     void* current = handle ? __atomic_load_n(handle, __ATOMIC_ACQUIRE) : nullptr;
     if (current == &destroyedMutexMarker)
         return threadError;
@@ -346,6 +362,10 @@ int APS5_VABI _Mtx_trylock_nid_postfix(void** handle) {
     return threadSuccess;
 }
 
+int APS5_VABI _Mtx_trylock_nid_postfix(void** handle) {
+    return _Mtx_trylock_nid_no_patch(handle);
+}
+
 int APS5_VABI _Mtx_timedlock_nid_postfix(void** handle, const Xtime* target) {
     if (!handle || !target)
         GuestFault_nid_no_patch(__func__);
@@ -379,7 +399,7 @@ int APS5_VABI _Mtx_timedlock_nid_postfix(void** handle, const Xtime* target) {
     return threadSuccess;
 }
 
-int APS5_VABI _Mtx_unlock_nid_postfix(void** handle) {
+int APS5_VABI _Mtx_unlock_nid_no_patch(void** handle) {
     auto* mutex = ResolveMutex(handle, "_Mtx_unlock");
     if (!IsOwnedByCaller(mutex))
         return threadSuccess;
@@ -390,7 +410,11 @@ int APS5_VABI _Mtx_unlock_nid_postfix(void** handle) {
     return threadSuccess;
 }
 
-int APS5_VABI _Cnd_init_nid_postfix(void** handle) {
+int APS5_VABI _Mtx_unlock_nid_postfix(void** handle) {
+    return _Mtx_unlock_nid_no_patch(handle);
+}
+
+int APS5_VABI _Cnd_init_nid_no_patch(void** handle) {
     if (!handle)
         throw std::invalid_argument("_Cnd_init: null handle pointer");
     void* stored = nullptr;
@@ -405,6 +429,10 @@ int APS5_VABI _Cnd_init_nid_postfix(void** handle) {
         throw std::invalid_argument("_Cnd_init: unwritable handle pointer");
     }
     return threadSuccess;
+}
+
+int APS5_VABI _Cnd_init_nid_postfix(void** handle) {
+    return _Cnd_init_nid_no_patch(handle);
 }
 
 int APS5_VABI _Cnd_init_with_default_name_override_nid_postfix(void** handle, const char*) {
@@ -423,7 +451,7 @@ int APS5_VABI _Cnd_init_with_name_nid_postfix(void** handle, const char* name) {
     return _Cnd_init_nid_postfix(handle);
 }
 
-void APS5_VABI _Cnd_destroy_nid_postfix(void** handle) {
+void APS5_VABI _Cnd_destroy_nid_no_patch(void** handle) {
     if (!handle)
         throw std::invalid_argument("_Cnd_destroy: null condition handle pointer");
     void* current = nullptr;
@@ -439,7 +467,11 @@ void APS5_VABI _Cnd_destroy_nid_postfix(void** handle) {
     delete condition;
 }
 
-int APS5_VABI _Cnd_wait_nid_postfix(void** conditionHandle, void** mutexHandle) {
+void APS5_VABI _Cnd_destroy_nid_postfix(void** handle) {
+    _Cnd_destroy_nid_no_patch(handle);
+}
+
+int APS5_VABI _Cnd_wait_nid_no_patch(void** conditionHandle, void** mutexHandle) {
     auto* condition = ResolveCondition(conditionHandle, "_Cnd_wait");
     auto* mutex = ResolveMutex(mutexHandle, "_Cnd_wait");
     if (!IsOwnedByCaller(mutex))
@@ -463,7 +495,11 @@ int APS5_VABI _Cnd_wait_nid_postfix(void** conditionHandle, void** mutexHandle) 
     return threadSuccess;
 }
 
-int APS5_VABI _Cnd_timedwait_nid_postfix(void** conditionHandle, void** mutexHandle, const Xtime* target) {
+int APS5_VABI _Cnd_wait_nid_postfix(void** conditionHandle, void** mutexHandle) {
+    return _Cnd_wait_nid_no_patch(conditionHandle, mutexHandle);
+}
+
+int APS5_VABI _Cnd_timedwait_nid_no_patch(void** conditionHandle, void** mutexHandle, const Xtime* target) {
     if (!target)
         APS5_INVALID_ARG_EX;
     const auto deadlineTime = XtimePoint(LoadXtime(target, __func__), "_Cnd_timedwait");
@@ -491,9 +527,17 @@ int APS5_VABI _Cnd_timedwait_nid_postfix(void** conditionHandle, void** mutexHan
     return timeout ? threadTimedout : threadSuccess;
 }
 
-int APS5_VABI _Cnd_broadcast_nid_postfix(void** handle) {
+int APS5_VABI _Cnd_timedwait_nid_postfix(void** conditionHandle, void** mutexHandle, const Xtime* target) {
+    return _Cnd_timedwait_nid_no_patch(conditionHandle, mutexHandle, target);
+}
+
+int APS5_VABI _Cnd_broadcast_nid_no_patch(void** handle) {
     ResolveCondition(handle, "_Cnd_broadcast")->native.notify_all();
     return threadSuccess;
+}
+
+int APS5_VABI _Cnd_broadcast_nid_postfix(void** handle) {
+    return _Cnd_broadcast_nid_no_patch(handle);
 }
 
 int SignalCondition_nid_no_patch(void** handle) {
@@ -507,10 +551,14 @@ void RegisterProcessorCount_nid_no_patch(unsigned count) {
     registeredProcessorCount.store(count, std::memory_order_release);
 }
 
-unsigned APS5_VABI _ZNSt6thread20hardware_concurrencyEv_nid_postfix() {
+unsigned APS5_VABI _ZNSt6thread20hardware_concurrencyEv_nid_no_patch() {
     const unsigned count = registeredProcessorCount.load(std::memory_order_acquire);
     if (count == 0) throw std::runtime_error("std::thread::hardware_concurrency: libkernel has not registered the processor count");
     return count;
+}
+
+unsigned APS5_VABI _ZNSt6thread20hardware_concurrencyEv_nid_postfix() {
+    return _ZNSt6thread20hardware_concurrencyEv_nid_no_patch();
 }
 
 unsigned APS5_VABI _ZNSt3__16thread20hardware_concurrencyEv_nid_postfix() {
@@ -521,7 +569,7 @@ unsigned APS5_VABI _ZNSt8__sce_v226_Thrd_hardware_concurrencyEv_nid_postfix() {
     return _ZNSt6thread20hardware_concurrencyEv_nid_postfix();
 }
 
-int APS5_VABI _Thrd_sleep_nid_postfix(const Xtime* target, Xtime*) {
+int APS5_VABI _Thrd_sleep_nid_no_patch(const Xtime* target, Xtime*) {
     if (!target)
         APS5_INVALID_ARG_EX;
     const auto deadline = XtimeDeadline(LoadXtime(target, __func__), "_Thrd_sleep");
@@ -550,9 +598,17 @@ int APS5_VABI _Thrd_sleep_nid_postfix(const Xtime* target, Xtime*) {
     }
 }
 
-int APS5_VABI _Thrd_yield_nid_postfix() {
+int APS5_VABI _Thrd_sleep_nid_postfix(const Xtime* target, Xtime* a1) {
+    return _Thrd_sleep_nid_no_patch(target, a1);
+}
+
+int APS5_VABI _Thrd_yield_nid_no_patch() {
     std::this_thread::yield();
     return threadSuccess;
+}
+
+int APS5_VABI _Thrd_yield_nid_postfix() {
+    return _Thrd_yield_nid_no_patch();
 }
 
 void APS5_VABI _ZNSt3__111this_thread9sleep_forERKNS_6chrono8durationIxNS_5ratioILl1ELl1000000000EEEEE_nid_postfix(const std::int64_t* nanoseconds) {
@@ -575,8 +631,12 @@ void APS5_VABI _ZNSt3__111this_thread9sleep_forERKNS_6chrono8durationIxNS_5ratio
     }
 }
 
-int APS5_VABI _Cnd_signal_nid_postfix(void** handle) {
+int APS5_VABI _Cnd_signal_nid_no_patch(void** handle) {
     return SignalCondition_nid_no_patch(handle);
+}
+
+int APS5_VABI _Cnd_signal_nid_postfix(void** handle) {
+    return _Cnd_signal_nid_no_patch(handle);
 }
 
 struct AtThreadExitEntry {
@@ -660,7 +720,7 @@ static void* APS5_VABI PadEntry_nid_no_patch(void* argument) {
     return reinterpret_cast<void*>(static_cast<std::uintptr_t>(result));
 }
 
-void APS5_VABI _ZNSt4_PadC2Ev_nid_postfix(GuestPad* pad) {
+void APS5_VABI _ZNSt4_PadC2Ev_nid_no_patch(GuestPad* pad) {
     if (!pad) APS5_INVALID_ARG_EX;
     RequireThrd(_Cnd_init_nid_postfix(&pad->condition), "_Pad::_Pad: _Cnd_init");
     const int created = _Mtx_init_nid_postfix(&pad->mutex, 1);
@@ -678,6 +738,10 @@ void APS5_VABI _ZNSt4_PadC2Ev_nid_postfix(GuestPad* pad) {
 
         RequireThrd(locked, "_Pad::_Pad: _Mtx_lock");
     }
+}
+
+void APS5_VABI _ZNSt4_PadC2Ev_nid_postfix(GuestPad* pad) {
+    _ZNSt4_PadC2Ev_nid_no_patch(pad);
 }
 
 void APS5_VABI PadConstructWithName_nid_no_patch(GuestPad* pad, const char* name) {
@@ -712,12 +776,16 @@ void APS5_VABI _ZNSt4_PadD2Ev_nid_postfix(GuestPad* pad) {
 
 }
 
-void APS5_VABI _ZNSt4_Pad8_ReleaseEv_nid_postfix(GuestPad* pad) {
+void APS5_VABI _ZNSt4_Pad8_ReleaseEv_nid_no_patch(GuestPad* pad) {
     if (!pad) APS5_INVALID_ARG_EX;
     RequireThrd(_Mtx_lock_nid_postfix(&pad->mutex), "_Pad::_Release: _Mtx_lock");
     pad->started = true;
     RequireThrd(_Cnd_signal_nid_postfix(&pad->condition), "_Pad::_Release: _Cnd_signal");
     RequireThrd(_Mtx_unlock_nid_postfix(&pad->mutex), "_Pad::_Release: _Mtx_unlock");
+}
+
+void APS5_VABI _ZNSt4_Pad8_ReleaseEv_nid_postfix(GuestPad* pad) {
+    _ZNSt4_Pad8_ReleaseEv_nid_no_patch(pad);
 }
 
 static void LaunchPad_nid_no_patch(GuestPad* pad, const char* name, void** attrSlot, void** thread) {
@@ -729,8 +797,12 @@ static void LaunchPad_nid_no_patch(GuestPad* pad, const char* name, void** attrS
     while (!pad->started) RequireThrd(_Cnd_wait_nid_postfix(&pad->condition, &pad->mutex), "_Pad::_Launch: _Cnd_wait");
 }
 
-void APS5_VABI _ZNSt4_Pad7_LaunchEPP7pthread_nid_postfix(GuestPad* pad, void** thread) {
+void APS5_VABI _ZNSt4_Pad7_LaunchEPP7pthread_nid_no_patch(GuestPad* pad, void** thread) {
     LaunchPad_nid_no_patch(pad, nullptr, nullptr, thread);
+}
+
+void APS5_VABI _ZNSt4_Pad7_LaunchEPP7pthread_nid_postfix(GuestPad* pad, void** thread) {
+    _ZNSt4_Pad7_LaunchEPP7pthread_nid_no_patch(pad, thread);
 }
 
 void APS5_VABI PadLaunchWithName_nid_no_patch(GuestPad* pad, const char* name, void** thread) {
@@ -753,7 +825,7 @@ void APS5_VABI _ZNSt4_Pad7_LaunchEPKcPP12pthread_attrPP7pthread_nid_postfix(Gues
     PadLaunchWithNameAttr_nid_no_patch(pad, name, attrSlot, thread);
 }
 
-int APS5_VABI _Thrd_join_nid_postfix(void* thread, int* code) {
+int APS5_VABI _Thrd_join_nid_no_patch(void* thread, int* code) {
     const auto join = registeredPthreadJoin.load(std::memory_order_acquire);
     if (!join) throw std::runtime_error("_Thrd_join: pthread_join is not registered");
     if (!JoinCodeWritable(code)) return threadError;
@@ -761,6 +833,10 @@ int APS5_VABI _Thrd_join_nid_postfix(void* thread, int* code) {
     if (join(thread, &result) != 0) return threadError;
     StoreJoinCode(code, result);
     return threadSuccess;
+}
+
+int APS5_VABI _Thrd_join_nid_postfix(void* thread, int* code) {
+    return _Thrd_join_nid_no_patch(thread, code);
 }
 
 int APS5_VABI _Thrd_detach_nid_postfix(void* thread) {
@@ -820,8 +896,12 @@ void APS5_VABI _ZNSt3__16threadD1Ev_nid_postfix(Pthread* thread) {
     if (CheckedLibcxxThread(thread, __func__)) std::terminate();
 }
 
-[[noreturn]] void APS5_VABI _ZSt16_Throw_Cpp_errori_nid_postfix(int code) {
+[[noreturn]] void APS5_VABI _ZSt16_Throw_Cpp_errori_nid_no_patch(int code) {
     ThrowCppError_nid_no_patch(code);
+}
+
+[[noreturn]] void APS5_VABI _ZSt16_Throw_Cpp_errori_nid_postfix(int code) {
+    _ZSt16_Throw_Cpp_errori_nid_no_patch(code);
 }
 
 static std::atomic<const ThreadForwards_nid_no_patch*> registeredThreadForwards{nullptr};
@@ -965,8 +1045,12 @@ void* APS5_VABI _Thrd_current_nid_postfix(void) {
     return ThreadForwards(__func__).self();
 }
 
-void* APS5_VABI _Thrd_id_nid_postfix(void) {
+void* APS5_VABI _Thrd_id_nid_no_patch(void) {
     return ThreadForwards(__func__).self();
+}
+
+void* APS5_VABI _Thrd_id_nid_postfix() {
+    return _Thrd_id_nid_no_patch();
 }
 
 [[noreturn]] void APS5_VABI _Thrd_exit_nid_postfix(int code) {

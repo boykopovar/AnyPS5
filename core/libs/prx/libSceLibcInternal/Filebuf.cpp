@@ -94,19 +94,19 @@ FileStream* FilebufStream_nid_no_patch(void* self) {
 extern "C" {
 
 void APS5_VABI _ZNSt13basic_filebufIcSt11char_traitsIcEE5_LockEv_nid_postfix(void* self) {
-    if (auto* stream = FilebufStream_nid_no_patch(self)) _Lockfilelock_nid_postfix(stream);
+    if (auto* stream = FilebufStream_nid_no_patch(self)) _Lockfilelock_nid_no_patch(stream);
 }
 
 void APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE5_LockEv_nid_postfix(void* self) {
-    if (auto* stream = FilebufStream_nid_no_patch(self)) _Lockfilelock_nid_postfix(stream);
+    if (auto* stream = FilebufStream_nid_no_patch(self)) _Lockfilelock_nid_no_patch(stream);
 }
 
 void APS5_VABI _ZNSt13basic_filebufIcSt11char_traitsIcEE7_UnlockEv_nid_postfix(void* self) {
-    if (auto* stream = FilebufStream_nid_no_patch(self)) _Unlockfilelock_nid_postfix(stream);
+    if (auto* stream = FilebufStream_nid_no_patch(self)) _Unlockfilelock_nid_no_patch(stream);
 }
 
 void APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE7_UnlockEv_nid_postfix(void* self) {
-    if (auto* stream = FilebufStream_nid_no_patch(self)) _Unlockfilelock_nid_postfix(stream);
+    if (auto* stream = FilebufStream_nid_no_patch(self)) _Unlockfilelock_nid_no_patch(stream);
 }
 
 int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE4syncEv_nid_postfix(void* self) {

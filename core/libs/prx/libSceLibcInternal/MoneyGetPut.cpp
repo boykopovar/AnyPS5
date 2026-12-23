@@ -36,7 +36,7 @@ void APS5_VABI DestroyMoneyFacet(GuestLocale::Facet*) {}
 
 void APS5_VABI DeleteMoneyFacet(GuestLocale::Facet* self) {
     if (self == nullptr) throw std::invalid_argument("money facet delete: null object");
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 void APS5_VABI RetainMoneyFacet(GuestLocale::Facet* self) {
@@ -150,7 +150,7 @@ void APS5_VABI _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2E
 
 std::size_t APS5_VABI _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const*) {
     if (facet != nullptr && *facet == nullptr) {
-        auto* object = static_cast<GuestLocale::Facet*>(_Znwm_nid_postfix(sizeof(GuestLocale::Facet)));
+        auto* object = static_cast<GuestLocale::Facet*>(_Znwm_nid_no_patch(sizeof(GuestLocale::Facet)));
         _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_postfix(object, 0);
         *facet = object;
     }

@@ -18,7 +18,7 @@
 
 extern "C" {
 
-float APS5_VABI expf_nid_postfix(float x) {
+float APS5_VABI expf_nid_no_patch(float x) {
     static constexpr float halF[2] = {0.5f, -0.5f};
     static constexpr float ln2HI[2] = {0x1.62e4000000000p-1f, -0x1.62e4000000000p-1f};
     static constexpr float ln2LO[2] = {0x1.7f7d1c0000000p-20f, -0x1.7f7d1c0000000p-20f};
@@ -80,6 +80,10 @@ float APS5_VABI expf_nid_postfix(float x) {
         return y * twopk;
     }
     return y * twopk * twom100;
+}
+
+float APS5_VABI expf_nid_postfix(float x) {
+    return expf_nid_no_patch(x);
 }
 
 }

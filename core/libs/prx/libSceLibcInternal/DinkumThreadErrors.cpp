@@ -77,7 +77,7 @@ void Destroy(DinkumThreadError* self) {
     try {
         _ZNSs6assignEPKcm_nid_postfix(&object->message, message, std::strlen(message));
     } catch (...) {
-        __cxa_free_exception_nid_postfix(object);
+        __cxa_free_exception_nid_no_patch(object);
         throw;
     }
     object->vtable = &table.destroy;
@@ -91,7 +91,7 @@ extern "C" {
 
 void APS5_VABI _ZN6Dinkum7threads10lock_errorD0Ev_nid_postfix(DinkumThreadError* self) {
     Destroy(self);
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 void APS5_VABI _ZN6Dinkum7threads10lock_errorD1Ev_nid_postfix(DinkumThreadError* self) {
@@ -108,7 +108,7 @@ void APS5_VABI _ZN6Dinkum7threads10lock_errorD1Ev_nid_postfix(DinkumThreadError*
 
 void APS5_VABI _ZN6Dinkum7threads21thread_resource_errorD0Ev_nid_postfix(DinkumThreadError* self) {
     Destroy(self);
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 void APS5_VABI _ZN6Dinkum7threads21thread_resource_errorD1Ev_nid_postfix(DinkumThreadError* self) {

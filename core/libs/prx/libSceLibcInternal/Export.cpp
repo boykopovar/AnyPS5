@@ -258,7 +258,7 @@ int APS5_VABI _ZNSt10moneypunctIcLb0EEC2Em_nid_postfix() {
 }
 
 void APS5_VABI _ZNSt10moneypunctIcLb0EED0Ev_nid_postfix(void* self) {
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 int APS5_VABI sceLibcInternalPending4_138_nid_no_patch() {
@@ -313,7 +313,7 @@ int APS5_VABI _ZNSt10moneypunctIcLb1EEC2Em_nid_postfix() {
 }
 
 void APS5_VABI _ZNSt10moneypunctIcLb1EED0Ev_nid_postfix(void* self) {
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 int APS5_VABI _ZNSt10moneypunctIcLb1EED1Ev_nid_postfix() {
@@ -618,7 +618,7 @@ int APS5_VABI _Atthreadexit_nid_postfix(void (APS5_VABI *func)()) {
 }
 
 size_t APS5_VABI _CStrftime_nid_postfix(char* destination, size_t count, const char* format, const GuestTm* time) {
-    return strftime_nid_postfix(destination, count, format, time);
+    return strftime_nid_no_patch(destination, count, format, time);
 }
 
 size_t APS5_VABI _CStrxfrm_nid_postfix(char* destination, const char* source, size_t count) {

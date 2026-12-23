@@ -425,16 +425,24 @@ int APS5_VABI wcstombs_s_nid_postfix(
     return WideToMultibyteChecked_nid_no_patch(result, destination, capacity, source, limit);
 }
 
-std::size_t APS5_VABI mbsrtowcs_nid_postfix(std::uint16_t* destination, const char** source, std::size_t capacity, void* state) {
+std::size_t APS5_VABI mbsrtowcs_nid_no_patch(std::uint16_t* destination, const char** source, std::size_t capacity, void* state) {
     thread_local unsigned char internal[StateSize]{};
     if (destination) *destination = 0;
     return LocaleStringToWide(destination, source, capacity, state ? static_cast<unsigned char*>(state) : internal);
 }
 
-std::size_t APS5_VABI mbstowcs_nid_postfix(std::uint16_t* dest, const char* src, std::size_t size) {
+std::size_t APS5_VABI mbsrtowcs_nid_postfix(std::uint16_t* destination, const char** source, std::size_t capacity, void* state) {
+    return mbsrtowcs_nid_no_patch(destination, source, capacity, state);
+}
+
+std::size_t APS5_VABI mbstowcs_nid_no_patch(std::uint16_t* dest, const char* src, std::size_t size) {
     if (!src) return 0;
     unsigned char state[StateSize]{};
     return LocaleStringToWide(dest, &src, size, state);
+}
+
+std::size_t APS5_VABI mbstowcs_nid_postfix(std::uint16_t* dest, const char* src, std::size_t size) {
+    return mbstowcs_nid_no_patch(dest, src, size);
 }
 
 }

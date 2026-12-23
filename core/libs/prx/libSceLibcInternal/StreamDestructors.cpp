@@ -27,7 +27,7 @@ void DestroyStream(void* stream, const char* name) {
 
 void DeleteStream(void* stream, const char* name) {
     DestroyStream(stream, name);
-    _ZdlPv_nid_postfix(stream);
+    _ZdlPv_nid_no_patch(stream);
 }
 
 }

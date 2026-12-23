@@ -500,7 +500,11 @@ std::int64_t APS5_VABI __fixsfdi_nid_postfix(float a) { return FixSigned<std::in
 Int128 APS5_VABI __fixsfti_nid_postfix(float a) { return FixSigned<Int128, Uint128>(a); }
 std::int32_t APS5_VABI __fixdfsi_nid_postfix(double a) { return FixSigned<std::int32_t, std::uint64_t>(a); }
 std::int64_t APS5_VABI __fixdfdi_nid_postfix(double a) { return FixSigned<std::int64_t, std::uint64_t>(a); }
-Int128 APS5_VABI __fixdfti_nid_postfix(double a) { return FixSigned<Int128, Uint128>(a); }
+Int128 APS5_VABI __fixdfti_nid_no_patch(double a) { return FixSigned<Int128, Uint128>(a); }
+
+Int128 APS5_VABI __fixdfti_nid_postfix(double a) {
+    return __fixdfti_nid_no_patch(a);
+}
 std::uint32_t APS5_VABI __fixunssfsi_nid_postfix(float a) { return FixUnsigned<std::uint32_t>(a); }
 std::uint64_t APS5_VABI __fixunssfdi_nid_postfix(float a) { return FixUnsigned<std::uint64_t>(a); }
 Uint128 APS5_VABI __fixunssfti_nid_postfix(float a) { return FixUnsigned<Uint128>(a); }

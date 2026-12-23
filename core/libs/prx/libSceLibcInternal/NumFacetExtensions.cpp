@@ -35,9 +35,9 @@ constexpr std::int32_t IosHexFloat = 0x1800;
 const GuestLocale::Facet* FindFacet(const GuestLocale::IosBase* stream, std::uint64_t& id, GuestLocale::GlobalLocaleHold& hold) {
     std::atomic_ref<std::uint64_t> slot(id);
     if (slot.load() == 0) {
-        _Locksyslock_nid_postfix();
+        _Locksyslock_nid_no_patch();
         if (slot.load() == 0) slot.store(static_cast<std::uint64_t>(++_ZNSt6locale2id7_Id_cntE_nid_postfix));
-        _Unlocksyslock_nid_postfix();
+        _Unlocksyslock_nid_no_patch();
     }
     const std::uint64_t index = slot.load();
     const GuestLocale::Implementation* locale = *stream->locale;
@@ -160,7 +160,7 @@ GuestLocale::OutputIterator PutScaledFloating(GuestLocale::OutputIterator out, G
     const bool hex = (stream->flags & IosHexFloat) == IosHexFloat;
     if (hex && prefix + 2 <= count && raw[prefix] == '0' && (raw[prefix + 1] == 'x' || raw[prefix + 1] == 'X')) prefix += 2;
     const std::size_t exponentOffset = std::strcspn(terminated.c_str(), hex ? "pP" : "eE");
-    const char point[2] = {localeconv_nid_postfix()->decimal_point[0], '\0'};
+    const char point[2] = {localeconv_nid_no_patch()->decimal_point[0], '\0'};
     const std::size_t pointOffset = std::strcspn(terminated.c_str(), point);
 
     std::basic_string<TChar> text = Facets<TChar>::Widen(stream, raw.data(), count);

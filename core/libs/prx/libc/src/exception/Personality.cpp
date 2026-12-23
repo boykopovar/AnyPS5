@@ -1,7 +1,7 @@
 #include "prx/libc/include/exceptions/Unwind.hpp"
 #include "prx/libc/include/exceptions/Runtime.hpp"
 
-extern "C" _Unwind_Reason_Code APS5_VABI __gxx_personality_v0_nid_postfix(
+extern "C" _Unwind_Reason_Code APS5_VABI __gxx_personality_v0_nid_no_patch(
     int version, _Unwind_Action actions, std::uint64_t exceptionClass,
     _Unwind_Exception* exception, _Unwind_Context* context
 ) {
@@ -92,6 +92,10 @@ extern "C" _Unwind_Reason_Code APS5_VABI __gxx_personality_v0_nid_postfix(
     if (actions & _UA_SEARCH_PHASE) return _URC_HANDLER_FOUND;
     if (actions & _UA_HANDLER_FRAME) LibcException::Terminate();
     return _URC_CONTINUE_UNWIND;
+}
+
+_Unwind_Reason_Code APS5_VABI __gxx_personality_v0_nid_postfix(int a0, _Unwind_Action a1, std::uint64_t a2, _Unwind_Exception* a3, _Unwind_Context* a4) {
+    return __gxx_personality_v0_nid_no_patch(a0, a1, a2, a3, a4);
 }
 
 extern "C" _Unwind_Reason_Code APS5_VABI __gcc_personality_v0_nid_postfix(
