@@ -1,0 +1,5 @@
+# libwebrtc
+
+## add Public source implementations
+
+- [webrtc::WavReader::WavReader(string_view) and webrtc::FileWrapper::OpenWriteOnly](../../../core/libs/prx/libwebrtc/src/WavReaderOpen.cpp) (libwebrtc) - follow [wav_file.cc](https://webrtc.googlesource.com/src/+/8d78f5de6c27b2c793039989ea381f1428fb0100/common_audio/wav_file.cc), [wav_header.cc](https://webrtc.googlesource.com/src/+/8d78f5de6c27b2c793039989ea381f1428fb0100/common_audio/wav_header.cc) and [file_wrapper.cc](https://webrtc.googlesource.com/src/+/8d78f5de6c27b2c793039989ea381f1428fb0100/rtc_base/system/file_wrapper.cc), the same at M127; files open through the guest libc. The reader's vtable is built here without type info. A failed `RTC_CHECK` throws `std::runtime_error` as in `WavReader.cpp`, and the three `RTC_LOG(LS_ERROR)` lines before one are not written. The `FileWrapper` result goes through the hidden return pointer and `string_view` is (data, size), not checked on the console. Closes when: compared with the console.

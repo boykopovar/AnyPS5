@@ -83,6 +83,13 @@ void CheckPrivacyDefinitions() {
     Require(Throws([] { static_cast<void>(sceSystemServiceGetPlatformPrivacyDefinitionVersion(reinterpret_cast<const char*>(0x10), reinterpret_cast<SystemServicePrivacyDefinitionVersion*>(0x1000))); }));
 }
 
+void CheckPlatformPrivacySetting() {
+    Buffer setting = Filled();
+    Require(sceSystemServiceGetPlatformPrivacySetting(reinterpret_cast<std::uint32_t*>(setting.data())) == 0);
+    Require(Untouched(setting));
+    Require(sceSystemServiceGetPlatformPrivacySetting(nullptr) == 0);
+}
+
 }
 
 int main() {
@@ -90,4 +97,5 @@ int main() {
     CheckFocusedAppStatus();
     CheckDbgExecutablePath();
     CheckPrivacyDefinitions();
+    CheckPlatformPrivacySetting();
 }

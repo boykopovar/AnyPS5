@@ -1,0 +1,10 @@
+if(BUILD_TESTING AND WIN32)
+    add_test_executable(windows_report_deadline_tests ${LIBS_INCLUDE_DIR}/tests/WindowsReportDeadline.cpp)
+    add_dependencies(windows_report_deadline_tests libc)
+    configure_host_test_executable(windows_report_deadline_tests)
+    foreach(report IN ITEMS abort abort_return timed_dump timed_dump_output overlapping_reports timed_dump_flush timed_dump_blocked_flush)
+        add_test(NAME windows_${report}_report_deadline
+            COMMAND windows_report_deadline_tests $<TARGET_FILE:libc> ${report})
+        set_tests_properties(windows_${report}_report_deadline PROPERTIES TIMEOUT 25)
+    endforeach()
+endif()
