@@ -539,8 +539,7 @@ int main(int argc, char** argv) {
             Require(!SharesCallees(Caller(), reads(21u), "a callee that reads a value derived from the call target registers"), "a callee whose input the caller derives from the launch value of the call target registers shares a split callee part");
             Require(!SharesCallees(Caller(), reads(40u), "a callee that reads the saved EXEC"), "a callee that reads the EXEC the caller saved for the waterfall shares a split callee part");
             Require(!SharesCallees(Caller(48u, 0u, {0x7e500280u}, {0x7daa5080u}), {RepeatCallees()[2]}, "a caller that also drops lanes on v40"), "a caller whose waterfall tail tests a second cleared register shares a split callee part that repeats on its marker");
-            const std::vector<ShaderRecompiler::TableCallee> twoMarkers{Callees()[0], RepeatCallees()[2], {0x40000u, {0x4a020281u, 0x36500281u, 0xbe80200eu}}};
-            Require(!SharesCallees(Caller(48u, 0u, {0x7e500280u}, {0x7daa5080u}), twoMarkers, "a caller whose callees repeat on different markers"), "callees that repeat on different markers share split callee parts");
+            Require(!SharesCallees(Caller(48u, 0u, {0x7e500280u}, {0x7daa5080u}), {RepeatCallees()[2], SiblingRepeatCallees()[2]}, "a caller whose callees repeat on different markers"), "callees that repeat on different markers share split callee parts");
             const auto loopCaller = LoopCaller();
             const auto loopProgram = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(loopCaller);
             const auto loopCalls = ShaderRecompiler::FindTableCalls(loopProgram, swappc);
