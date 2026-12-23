@@ -100,6 +100,15 @@ static void CheckDinkumwareConversions() {
     CheckConversion<double>(_WStod_nid_postfix, u"\u30001", 0, 0.0, 0, 0, "_WStod does not skip a non-ASCII space");
     CheckConversion<float>(_WStof_nid_postfix, u" 1.5", 2, 150.0f, 4, 0, "_WStof scales by a power of ten");
     CheckConversion<long double>(_WStold_nid_postfix, u"-2.5e1", 3, -25000.0L, 6, 0, "_WStold scales by a power of ten");
+    auto** const unmappedEnd = reinterpret_cast<char16_t**>(std::uintptr_t{0x10});
+    static char16_t* const readOnlyEndStorage = nullptr;
+    auto** const readOnlyEnd = const_cast<char16_t**>(&readOnlyEndStorage);
+    errno = 71;
+    Require(Throws([&] { _WStoll_nid_postfix(u"12", unmappedEnd, 10); }) && errno == 71, "_WStoll rejects an unwritable end pointer and keeps errno");
+    Require(Throws([&] { _WStoull_nid_postfix(u"12", unmappedEnd, 10); }), "_WStoull rejects an unwritable end pointer");
+    Require(Throws([&] { _WStoul_nid_postfix(u"12", unmappedEnd, 10); }), "_WStoul rejects an unwritable end pointer");
+    Require(Throws([&] { _WStoull_nid_postfix(u"12", unmappedEnd, 1); }), "_WStoull rejects an unwritable end pointer for an invalid base");
+    Require(Throws([&] { _WStoll_nid_postfix(u"12", readOnlyEnd, 10); }), "_WStoll rejects a read-only end pointer");
 }
 
 template<typename TFloat>
@@ -460,7 +469,22 @@ static void CheckSecureCharacterCapacities() {
             "suppressed character fields keep width and consume no capacity argument");
 }
 
+static void CheckPercentAtEnd() {
+    int value = -7;
+    int count = -7;
+    Require(swscanf_nid_postfix(u"%", u"%%%d", &value) == 0 && value == -7, "swscanf %% counts as a conversion before an input failure");
+    Require(swscanf_nid_postfix(u" %", u"%%%d", &value) == 0 && value == -7, "swscanf %% skips white space and counts as a conversion");
+    Require(swscanf_nid_postfix(u"", u"%5%%d", &value) == EOF, "swscanf %% with a width at end of input");
+    Require(swscanf_nid_postfix(u" ", u"%3%") == EOF, "swscanf %% with a width at end of white space");
+    for (const char16_t* format : {u"%5%%d", u"%*%%d", u"%l%%d", u"%*5%%d"}) {
+        value = -7;
+        Require(swscanf_nid_postfix(u"%5", format, &value) == 1 && value == 5, "swscanf %% with a width, * or length modifier");
+    }
+    Require(swscanf_nid_postfix(u"%", u"%%%n%d", &count, &value) == 0 && count == 1, "swscanf %n after %% before an input failure");
+}
+
 int main() {
+    CheckPercentAtEnd();
     CheckZeroCapacityCharacterFields();
     CheckSecureCharacterCapacities();
     CheckShortCharacterFields();

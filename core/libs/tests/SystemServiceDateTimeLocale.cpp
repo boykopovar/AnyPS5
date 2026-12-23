@@ -479,7 +479,25 @@ void RequireSettings() {
     RequireSetting("AUTO", 7, "AUTO");
     RequireSetting("Auto", 7, "Auto");
     RequireSetting("aUtO", 7, "aUtO");
-    for (const char* text : {"3", "-1", "+1", " 1", "1 ", "1x", "0x1", "1.0", "99999999999", "auto ", " auto", "autoo", "aut", "-auto", "au to", "yes", "\t", "\xC3\xA4uto", "x"}) RequireRefused(text);
+    for (const char* text : {"3", "-1", "+1", " 1", "1 ", "1x", "0x1", "1.0", "99999999999", "auto ", " auto", "autoo", "aut", "-auto", "au to", "host", "yes", "\t", "\xC3\xA4uto", "x"}) RequireRefused(text);
+    for (const char* text : {"host", "HOST", "Host", "auto", "AUTO"}) {
+        int hostCalls = 0;
+        const int value = SystemServiceDateTime::ParseSetting(text, "ANYPS5_TIME_FORMAT", "time format", 1, 1, [&hostCalls] {
+            ++hostCalls;
+            return 0;
+        }, "caller", true);
+        Require(value == 0 && hostCalls == 1, std::string("host alias accepted for time format: ") + text);
+    }
+    for (const char* text : {"2", "host ", " host", "hosts", "hos"}) {
+        bool refused = false;
+        try {
+            SystemServiceDateTime::ParseSetting(text, "ANYPS5_TIME_FORMAT", "time format", 1, 1, [] { return 0; }, "caller", true);
+        } catch (const std::runtime_error& error) {
+            const std::string expected = std::string("caller: ANYPS5_TIME_FORMAT must be a console time format number from 0 to 1, auto or host, not \"") + text + "\"";
+            refused = expected == error.what();
+        }
+        Require(refused, std::string("time format refused with variable name and host alias: ") + text);
+    }
 }
 
 }

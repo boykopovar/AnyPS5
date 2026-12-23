@@ -318,7 +318,7 @@ void FreeString(Asn1String* value) {
 void FreeObject(const LibreSslAsn1Object* object) {
     if (!object) return;
     if (object->flags & ObjectDynamicData) free_nid_postfix(const_cast<unsigned char*>(object->data));
-    free_nid_postfix(const_cast<LibreSslAsn1Object*>(object));
+    if (object->flags & ObjectDynamic) free_nid_postfix(const_cast<LibreSslAsn1Object*>(object));
 }
 
 void FreeParameter(LibreSsl3Asn1Type* parameter) {
@@ -361,10 +361,7 @@ void FreeStack(const LibreSsl3Stack* stack, void (*release)(void*)) {
 void FreeExtension(void* element);
 
 void FreeName(LibreSslX509Name* name) {
-    if (!name) return;
-    FreeStack(reinterpret_cast<const LibreSsl3Stack*>(reinterpret_cast<const LibreSslStack*>(name->entries)), FreeNameEntry);
-    free_nid_postfix(name->canonEnc);
-    free_nid_postfix(name);
+    X509_NAME_free_nid_no_patch(name);
 }
 
 void FreeValidity(LibreSsl3X509Validity* validity) {
@@ -415,6 +412,10 @@ void FreeCertificate(CertificateObject* certificate) {
 
 void APS5_VABI FreeCertificate_nid_no_patch(LibreSsl3X509* certificate) {
     FreeCertificate(reinterpret_cast<CertificateObject*>(certificate));
+}
+
+void X509_PUBKEY_free_nid_no_patch(LibreSsl3X509Pubkey* pubkey) {
+    FreePubkey(pubkey);
 }
 
 namespace {
@@ -1563,7 +1564,7 @@ extern "C" {
 
 int APS5_VABI X509_STORE_load_locations_nid_postfix(LibreSslX509Store* store, const char* file, const char* directory) {
     if (!file && !directory) return 0;
-    if (!store) throw std::invalid_argument(std::string(__func__) + ": null store");
+    if (!store) GuestFault_nid_no_patch(__func__);
     if (file) {
         if (!X509_STORE_add_lookup_nid_postfix(store, X509_LOOKUP_file_nid_postfix())) return 0;
         if (LoadCertificateFile(store, file) == 0) return 0;
