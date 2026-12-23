@@ -114,9 +114,10 @@ extern "C" void* APS5_VABI _ZNKSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9
     }
 
     checkOutputs();
-    std::memcpy(result, completed, sizeof(shortString));
-    if (advanceHighWater)
-        std::memcpy(highWater, &last, highWaterBytes);
+    if (!GuestCopyOut_nid_no_patch(result, completed, sizeof(shortString)))
+        throw std::invalid_argument("libc++ stringbuf: unwritable string result");
+    if (advanceHighWater && !GuestCopyOut_nid_no_patch(highWater, &last, highWaterBytes))
+        throw std::invalid_argument("libc++ stringbuf: unwritable high water mark");
     data.release();
     return result;
 }
