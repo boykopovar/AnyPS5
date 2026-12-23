@@ -1929,6 +1929,10 @@ std::uint64_t PipelineJournalSourceVersion() {
     return journalVersion();
 }
 
+std::uint32_t PipelineJournalFileFormat() {
+    return FileFormat;
+}
+
 std::filesystem::path PipelineJournalPath() {
     return Journal::Instance().Path();
 }

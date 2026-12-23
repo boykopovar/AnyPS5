@@ -84,6 +84,7 @@ struct PipelineJournalCounters {
 [[nodiscard]] bool PipelineJournalReplaying();
 [[nodiscard]] std::filesystem::path PipelineJournalPath();
 [[nodiscard]] std::uint64_t PipelineJournalSourceVersion();
+[[nodiscard]] std::uint32_t PipelineJournalFileFormat();
 [[nodiscard]] PipelineJournalCounters PipelineJournalTotals();
 
 struct PipelineJournalReplayProgress {
