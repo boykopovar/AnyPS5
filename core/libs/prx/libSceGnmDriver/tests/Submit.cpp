@@ -69,6 +69,8 @@ struct Labels {
     alignas(256) volatile std::uint32_t first = 0;
     alignas(256) volatile std::uint32_t second = 0;
     alignas(256) volatile std::uint32_t workload = 0;
+    alignas(256) std::uint32_t ring[16]{};
+    alignas(256) std::uint32_t readOffset = 0;
 };
 
 class GuestBlock {
@@ -125,25 +127,44 @@ int Submit(std::vector<std::uint32_t>& words) {
     return sceGnmSubmitCommandBuffers(1, buffers, bytes, nullptr, nullptr);
 }
 
+void TestWaitFreeFrameBoundaryWait() {
+    GuestBlock block;
+    auto& labels = block.Data();
+    std::vector<std::uint32_t> first;
+    for (std::uint32_t i = 1; i <= 256; ++i) WriteData(first, &labels.first, i);
+    Require(Submit(first) == 0, "the wait-free submission failed");
+    Require(sceGnmSubmitDone() == 0, "sceGnmSubmitDone failed");
+    std::vector<std::uint32_t> second;
+    WriteData(second, &labels.second, 1);
+    Require(Submit(second) == 0, "the next wait-free submission failed");
+    const bool paced = labels.first == 256;
+    AgcDriverWaitIdle_nid_postfix();
+    Require(paced, "a wait-free submission was accepted before the preceding frame finished");
+    Require(labels.second == 1, "the next wait-free submission did not finish");
+}
+
 void TestFrameBoundaryWait() {
     GuestBlock block;
     auto& labels = block.Data();
     std::vector<std::uint32_t> first;
     WaitEqual(first, &labels.gate, 1);
-    WriteData(first, &labels.first, 1);
+    WriteData(first, &labels.first, 0x1234);
+    const auto* original = first.data();
     Require(Submit(first) == 0, "the first frame's submission failed");
     Require(sceGnmSubmitDone() == 0, "sceGnmSubmitDone failed");
-    std::vector<std::uint32_t> second;
-    WriteData(second, &labels.second, 1);
-    auto pending = std::async(std::launch::async, [&] { return Submit(second); });
-    const bool waited = pending.wait_for(std::chrono::milliseconds(500)) == std::future_status::timeout;
+    first.clear();
+    WriteData(first, &labels.second, 0x5678);
+    Require(first.data() == original, "the test did not reuse the command buffer");
+    auto pending = std::async(std::launch::async, [&] { return Submit(first); });
+    const bool accepted = pending.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    const bool held = labels.first == 0 && labels.second == 0;
     labels.gate = 1;
-    Require(pending.wait_for(std::chrono::seconds(10)) == std::future_status::ready, "the second submission did not finish after the gate opened");
     Require(pending.get() == 0, "the second frame's submission failed");
-    Require(waited, "the first submission of the next frame did not wait for the work queued before sceGnmSubmitDone");
-    Require(labels.first == 1, "the second submission was queued before the first frame's work finished");
     AgcDriverWaitIdle_nid_postfix();
-    Require(labels.second == 1, "the second submission did not run");
+    Require(accepted, "the title could not submit while the first frame waited for its label");
+    Require(held, "frame markers ran before the title released the label");
+    Require(labels.first == 0x1234 && labels.second == 0x5678, "the two submissions did not preserve their command data");
+    TestWaitFreeFrameBoundaryWait();
 }
 
 void TestWorkloadSubmit() {
@@ -167,6 +188,34 @@ void TestWorkloadSubmit() {
     Require(sceGnmSubmitAndFlipCommandBuffersForWorkload_nid_disambig1(workload, 1, nullptr, bytes, nullptr, nullptr, 1, 0, 0, 0) == InvalidArgument, "a workload flip submission without draw buffers did not fail with the invalid-argument error");
     Require(sceGnmSubmitAndFlipCommandBuffersForWorkload_nid_disambig1(workload, 1, buffers, empty, nullptr, nullptr, 1, 0, 0, 0) == sceGnmSubmitAndFlipCommandBuffers(1, buffers, empty, nullptr, nullptr, 1, 0, 0, 0), "a workload flip submission of an empty draw buffer did not fail as sceGnmSubmitAndFlipCommandBuffers fails");
     Require(labels.workload == 7, "a refused workload submission ran");
+}
+
+void TestParkedComputeQueueWait() {
+    GuestBlock block;
+    auto& labels = block.Data();
+    std::vector<std::uint32_t> initWords;
+    WriteData(initWords, &labels.second, 1);
+    Require(Submit(initWords) == 0, "Submit init failed");
+    AgcDriverWaitIdle_nid_postfix();
+    const int queue = sceGnmMapComputeQueue(0, 0, labels.ring, 16, &labels.readOffset);
+    Require(queue > 0, "sceGnmMapComputeQueue failed");
+    std::vector<std::uint32_t> computeWords;
+    WaitEqual(computeWords, &labels.gate, 1);
+    WriteData(computeWords, &labels.first, 1);
+    for (std::size_t i = 0; i < computeWords.size(); ++i) labels.ring[i] = computeWords[i];
+    Require(sceGnmDingDong(queue, static_cast<std::uint32_t>(computeWords.size())) == 0, "sceGnmDingDong failed");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::vector<std::uint32_t> drawWords;
+    WriteData(drawWords, &labels.second, 2);
+    auto pending = std::async(std::launch::async, [&] { return Submit(drawWords); });
+    const bool ready = pending.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    labels.gate = 1;
+    Require(ready, "Submit hung while compute queue was parked on title");
+    Require(pending.get() == 0, "Submit failed");
+    AgcDriverWaitIdle_nid_postfix();
+    Require(labels.first == 1, "compute queue did not finish");
+    Require(labels.second == 2, "submitted draw did not finish");
+    Require(sceGnmUnmapComputeQueue(queue) == 0, "sceGnmUnmapComputeQueue failed");
 }
 
 void EnableSubmitWaitIdle() {
@@ -213,6 +262,7 @@ int main(int argc, char** argv) {
         TestCalledRewind();
         TestFrameBoundaryWait();
         TestWorkloadSubmit();
+        TestParkedComputeQueueWait();
         std::puts("GnmDriver submission wait and workload submission tests passed");
         return 0;
     } catch (const std::exception& error) {

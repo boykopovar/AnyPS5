@@ -1,9 +1,19 @@
+// Derived from icu4c/source/common/ucnv_err.cpp@049e0d6a420629ac7db77256987d083a563287b5 (ICU 78.1):
+// https://github.com/unicode-org/icu/blob/049e0d6a420629ac7db77256987d083a563287b5/icu4c/source/common/ucnv_err.cpp
+//
+// The upstream file's notice, verbatim:
+//   © 2016 and later: Unicode, Inc. and others.
+//   License & terms of use: http://www.unicode.org/copyright.html
+//   Copyright (C) 1998-2016, International Business Machines
+//   Corporation and others.  All Rights Reserved.
+
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "unicode/ucnv.h"
 #include "unicode/ucnv_cb.h"
 #include "unicode/ucnv_err.h"
+#include "ucnv_bld.h"
 #include "ucnv_bld.h"
 #include <algorithm>
 #include <array>
@@ -161,7 +171,7 @@ std::int32_t ReadStatus(std::int32_t* error, const char* caller) {
     const int savedErrno = errno;
     const bool read = GuestCopyIn_nid_no_patch(&status, error, sizeof(status));
     errno = savedErrno;
-    if (!read) NotImplemented_nid_no_patch(caller);
+    if (!read) GuestFault_nid_no_patch(caller);
     return status;
 }
 
@@ -170,14 +180,14 @@ void WriteStatus(std::int32_t* error, std::int32_t status, std::int32_t previous
     const int savedErrno = errno;
     const bool written = GuestCopyOut_nid_no_patch(error, &status, sizeof(status));
     errno = savedErrno;
-    if (!written) NotImplemented_nid_no_patch(caller);
+    if (!written) GuestFault_nid_no_patch(caller);
 }
 
 void WriteOutput(void* destination, const void* source, std::size_t bytes, const char* caller) {
     const int savedErrno = errno;
     const bool written = GuestCopyOut_nid_no_patch(destination, source, bytes);
     errno = savedErrno;
-    if (!written) NotImplemented_nid_no_patch(caller);
+    if (!written) GuestFault_nid_no_patch(caller);
 }
 
 void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
@@ -188,7 +198,7 @@ void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
         writable = guard.Open() && GuestWritable_nid_no_patch(destination, bytes);
     }
     errno = savedErrno;
-    if (!writable) NotImplemented_nid_no_patch(caller);
+    if (!writable) GuestFault_nid_no_patch(caller);
 }
 
 GuestFromU TranslateFromU(UConverterFromUCallback action, const void* context) {
@@ -224,6 +234,22 @@ GuestToU TranslateToU(UConverterToUCallback action, const void* context) {
     for (std::size_t index = 0; index < hostDefaults.size(); ++index)
         if (action == hostDefaults[index]) return {guestDefaults[index], context};
     return {nullptr, context};
+}
+
+void StoreCallback(void* action, const void* actionValue, std::size_t actionBytes, const void** context,
+                   const void* contextValue) {
+    const int savedErrno = errno;
+    bool stored = false;
+    {
+        const GuestArena::HostWrite actionAccess(action, actionBytes);
+        const GuestArena::HostWrite contextAccess(context, sizeof(*context));
+        stored = actionAccess.Open() && contextAccess.Open() && GuestWritable_nid_no_patch(action, actionBytes) &&
+                 GuestWritable_nid_no_patch(context, sizeof(*context)) &&
+                 GuestCopyOut_nid_no_patch(action, actionValue, actionBytes) &&
+                 GuestCopyOut_nid_no_patch(context, &contextValue, sizeof(contextValue));
+    }
+    errno = savedErrno;
+    if (!stored) APS5_INVALID_ARG_EX;
 }
 
 }
@@ -310,6 +336,65 @@ void APS5_VABI UCNV_TO_U_CALLBACK_ESCAPE_nid_postfix(const void* context, Icu::C
 
 void APS5_VABI ucnv_cbFromUWriteSub_nid_postfix(Icu::ConverterFromUnicodeArgs* arguments, std::int32_t offsetIndex, std::int32_t* error) {
     ucnv_cbFromUWriteSub(reinterpret_cast<UConverterFromUnicodeArgs*>(arguments), offsetIndex, reinterpret_cast<UErrorCode*>(error));
+}
+
+void APS5_VABI ucnv_cbFromUWriteUChars_nid_postfix(Icu::ConverterFromUnicodeArgs* arguments, const char16_t** source, const char16_t* sourceLimit, std::int32_t offsetIndex, std::int32_t* error) {
+    const RestoreCallbackErrno restore;
+    std::int32_t status = 0;
+    if (!GuestCopyIn_nid_no_patch(&status, error, sizeof(status))) APS5_INVALID_ARG_EX;
+    if (status > 0) return;
+    UConverterFromUnicodeArgs native{};
+    const char16_t* input = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&native, arguments, sizeof(native)) ||
+        !GuestCopyIn_nid_no_patch(&input, source, sizeof(input))) APS5_INVALID_ARG_EX;
+    const auto target = reinterpret_cast<std::uintptr_t>(native.target);
+    const auto targetLimit = reinterpret_cast<std::uintptr_t>(native.targetLimit);
+    const auto inputStart = reinterpret_cast<std::uintptr_t>(input);
+    const auto inputLimit = reinterpret_cast<std::uintptr_t>(sourceLimit);
+    if (targetLimit < target || inputLimit < inputStart ||
+        targetLimit - target > SIZE_MAX / sizeof(std::int32_t)) APS5_INVALID_ARG_EX;
+    const auto capacity = static_cast<std::size_t>(targetLimit - target);
+    if (inputStart == inputLimit && inputLimit != UINTPTR_MAX && capacity <= INT32_MAX && native.converter) {
+        UConverter state{};
+        if (!GuestCopyIn_nid_no_patch(&state, native.converter, sizeof(state))) APS5_INVALID_ARG_EX;
+        if (state.charErrorBufferLength <= 0 && state.preFromULength >= 0) return;
+    }
+    const GuestArena::HostWrite argumentAccess(arguments, sizeof(native));
+    const GuestArena::HostWrite sourceAccess(source, sizeof(*source));
+    const GuestArena::HostWrite targetAccess(native.target, capacity);
+    const GuestArena::HostWrite offsetAccess(native.offsets, native.offsets ? capacity * sizeof(std::int32_t) : 0);
+    const GuestArena::HostWrite converterAccess(native.converter, sizeof(UConverter));
+    const GuestArena::HostWrite errorAccess(error, sizeof(*error));
+    if (!argumentAccess.Open() || !sourceAccess.Open() || !targetAccess.Open() ||
+        !offsetAccess.Open() || !converterAccess.Open() || !errorAccess.Open() ||
+        !GuestWritable_nid_no_patch(arguments, sizeof(native)) ||
+        !GuestWritable_nid_no_patch(source, sizeof(*source)) ||
+        !GuestWritable_nid_no_patch(native.target, capacity) ||
+        (native.offsets && !GuestWritable_nid_no_patch(native.offsets, capacity * sizeof(std::int32_t))) ||
+        !GuestWritable_nid_no_patch(native.converter, sizeof(UConverter)) ||
+        !GuestWritable_nid_no_patch(error, sizeof(*error)) ||
+        !GuestReadable_nid_no_patch(input, inputLimit - inputStart)) APS5_INVALID_ARG_EX;
+    ucnv_cbFromUWriteUChars(reinterpret_cast<UConverterFromUnicodeArgs*>(arguments), reinterpret_cast<const UChar**>(source), reinterpret_cast<const UChar*>(sourceLimit), offsetIndex, reinterpret_cast<UErrorCode*>(error));
+}
+
+void APS5_VABI ucnv_getFromUCallBack_nid_postfix(const UConverter* converter, Icu::ConverterFromUCallback* action,
+                                                 const void** context) {
+    if (!converter || !action || !context) GuestFault_nid_no_patch(__func__);
+    UConverterFromUCallback hostAction = nullptr;
+    const void* hostContext = nullptr;
+    ucnv_getFromUCallBack(converter, &hostAction, &hostContext);
+    const GuestFromU current = TranslateFromU(hostAction, hostContext);
+    StoreCallback(action, &current.action, sizeof(current.action), context, current.context);
+}
+
+void APS5_VABI ucnv_getToUCallBack_nid_postfix(const UConverter* converter, Icu::ConverterToUCallback* action,
+                                               const void** context) {
+    if (!converter || !action || !context) GuestFault_nid_no_patch(__func__);
+    UConverterToUCallback hostAction = nullptr;
+    const void* hostContext = nullptr;
+    ucnv_getToUCallBack(converter, &hostAction, &hostContext);
+    const GuestToU current = TranslateToU(hostAction, hostContext);
+    StoreCallback(action, &current.action, sizeof(current.action), context, current.context);
 }
 
 void APS5_VABI ucnv_setFromUCallBack(UConverter* converter, Icu::ConverterFromUCallback newAction, const void* newContext,

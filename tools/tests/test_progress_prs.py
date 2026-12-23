@@ -13,6 +13,40 @@ except ModuleNotFoundError:
     progress_prs = None
 
 
+PROGRESS_PRS_TEST_SHARDS = 3
+
+
+def iter_test_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_test_cases(test)
+        else:
+            yield test
+
+
+def discovered_test_cases():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    return sorted(iter_test_cases(suite), key=lambda test: test.id())
+
+
+def progress_prs_test_shard(shard, shard_count=PROGRESS_PRS_TEST_SHARDS):
+    if shard_count <= 0 or shard < 0 or shard >= shard_count:
+        raise ValueError("shard index must be within the shard count")
+    tests = discovered_test_cases()
+    return unittest.TestSuite(test for index, test in enumerate(tests) if index % shard_count == shard)
+
+
+class TestShardTests(unittest.TestCase):
+    def test_shards_discover_each_case_once(self):
+        discovered = [test.id() for test in discovered_test_cases()]
+        sharded = [test.id() for shard in range(PROGRESS_PRS_TEST_SHARDS)
+                   for test in iter_test_cases(progress_prs_test_shard(shard))]
+        self.assertEqual(sorted(sharded), sorted(discovered))
+        self.assertEqual(len(sharded), len(set(sharded)))
+        self.assertTrue(all(len(list(iter_test_cases(progress_prs_test_shard(shard)))) > 0
+                            for shard in range(PROGRESS_PRS_TEST_SHARDS)))
+
+
 class OpenPrProgressTests(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(progress_prs, "open-PR progress estimator must be available")
@@ -82,6 +116,24 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertEqual(included, set())
         self.assertEqual(excluded, {})
         self.assertEqual(progress_prs.measure(self.root, combined), baseline)
+
+    def test_estimate_scans_many_libraries_in_parallel(self):
+        for name in ("libSceOther", "libSceThird"):
+            path = self.root / "core/libs/prx" / name / "Export.cpp"
+            path.parent.mkdir(parents=True)
+            path.write_text("int APS5_VABI other() { NotImplemented_nid_no_patch(__func__); return 0; }\n",
+                            encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-m", "more libraries")
+        self.base = self.git("rev-parse", "HEAD").stdout.strip()
+        first = self.branch(1, {"first": "1"})
+        with patch.object(progress_prs, "collect_open_prs", return_value=({1: first}, self.base)), \
+                patch("os.cpu_count", return_value=4):
+            result = progress_prs.estimate("boykopovar/AnyPS5", self.root)
+        self.assertTrue(result["available"], result.get("reason"))
+        self.assertEqual((result["baseline"]["done"], result["baseline"]["total"]), (0, 4))
+        self.assertEqual((result["potential"]["done"], result["potential"]["total"]), (1, 4))
+        self.assertEqual(result["pull_requests"], {"open": 1, "included": 1, "excluded": 0})
 
     def test_identical_implementation_is_only_counted_once(self):
         first = self.branch(1, {"first": "1"})
@@ -210,11 +262,58 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertEqual(excluded, {2: "head_unavailable", 3: "dependency_excluded"})
         self.assertEqual(progress_prs.measure(self.root, combined)["done"], 1)
 
+    def test_custom_base_branch_is_forwarded_to_open_prs_and_fetch(self):
+        custom_base = self.branch(1, {"first": "1"})["sha"]
+        self.git("branch", "AnyKyty", custom_base)
+        remote = Path(self.temp.name) / "fixture" / "repo.git"
+        subprocess.run(["git", "clone", "-q", "--mirror", str(self.root), str(remote)], check=True)
+        checkout = Path(self.temp.name) / "checkout"
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        with patch.object(progress_prs, "REMOTE", self.temp.name), \
+                patch.object(progress_prs.pr_overlap, "open_prs", return_value={}) as open_prs:
+            pulls, base = progress_prs.collect_open_prs("fixture/repo", checkout, base="AnyKyty")
+        open_prs.assert_called_once_with("AnyKyty")
+        self.assertEqual(pulls, {})
+        self.assertEqual(base, custom_base)
+
+    def test_cli_base_argument_defaults_to_main_and_accepts_override(self):
+        output = Path(self.temp.name) / "out.json"
+        with patch.object(progress_prs, "estimate", return_value={"available": True}) as estimate:
+            rc = progress_prs.main(["--repo", "simnJS/AnyPS5", "--base", "AnyKyty", "--root", str(self.root),
+                                    "--output", str(output)])
+        self.assertEqual(rc, 0)
+        estimate.assert_called_once_with("simnJS/AnyPS5", self.root, "AnyKyty")
+
+        with patch.dict(progress_prs.os.environ, {}, clear=True), \
+                patch.object(progress_prs, "estimate", return_value={"available": True}) as estimate:
+            rc = progress_prs.main(["--root", str(self.root), "--output", str(output)])
+        self.assertEqual(rc, 0)
+        estimate.assert_called_once_with("boykopovar/AnyPS5", self.root, "main")
+
     def test_unavailable_estimate_keeps_failure_reason(self):
         with patch.object(progress_prs, "collect_open_prs", side_effect=RuntimeError("API unavailable")):
             result = progress_prs.estimate("boykopovar/AnyPS5", self.root)
         self.assertFalse(result["available"])
         self.assertEqual(result["reason"], "API unavailable")
+
+    def test_estimate_cleanup_preserves_refs_owned_by_another_run(self):
+        other_ref = f"{progress_prs.REFS}/other-run/base"
+        self.git("update-ref", other_ref, self.base)
+        owned_refs = []
+
+        def collect(repo, root, namespace=progress_prs.REFS):
+            ref = f"{namespace}/base"
+            self.git("update-ref", ref, self.base)
+            owned_refs.append(ref)
+            raise RuntimeError("fetch stopped after base")
+
+        with patch.object(progress_prs, "collect_open_prs", side_effect=collect):
+            for _ in range(2):
+                result = progress_prs.estimate("owner/repo", self.root)
+                self.assertEqual(result["reason"], "fetch stopped after base")
+        self.assertEqual(self.git("rev-parse", other_ref).stdout.strip(), self.base)
+        self.assertNotEqual(*owned_refs)
+        self.assertEqual(self.git("for-each-ref", "--format=%(refname)", progress_prs.REFS).stdout.splitlines(), [other_ref])
 
     def test_unavailable_estimate_survives_missing_checkout_cleanup(self):
         missing = self.root / "missing-checkout"
@@ -239,6 +338,35 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
 class DependencyProbeFailureTests(unittest.TestCase):
+    def test_dependency_order(self):
+        requirements = {9: set(), 7: {8}, 8: {7}, 6: {7, 8}, 5: set(), 4: {3, 5}, 3: {5},
+                        2: {1}, 1: {99}, 10: {10}, 11: {6, 10}}
+        pulls = {n: {"depends": set(required), "sha": str(n)} for n, required in requirements.items()}
+        with patch.object(progress_prs, "is_ancestor", return_value=False), \
+                patch.object(progress_prs, "closed_dependency_status", return_value=None):
+            order, excluded = progress_prs.dependency_order(pulls, Path("fixture"), "base", "fixture/repo")
+        self.assertEqual(order, [2, 5, 3, 4, 9, 6, 11])
+        self.assertEqual(excluded, {1: "unresolved_dependency", 7: "dependency_cycle",
+                                    8: "dependency_cycle", 10: "dependency_cycle"})
+        self.assertEqual({n: pr["depends"] for n, pr in pulls.items()}, requirements)
+
+    def test_missing_dependency_excludes_only_its_dependency_chain(self):
+        pulls = {1: {"depends": {99}, "sha": "first"}, 2: {"depends": {1}, "sha": "second"},
+                 3: {"depends": set(), "sha": "third"}}
+        missing = subprocess.CompletedProcess([], 1, '{"message":"Not Found"}', "gh: Not Found (HTTP 404)\n")
+        merge = subprocess.CompletedProcess([], 0, "tree\0", "")
+
+        def fake_git(root, *args, **kwargs):
+            return subprocess.CompletedProcess([], 1, "", "") if args[0] == "merge-base" else merge
+
+        for number, request in pulls.items():
+            request["ref"] = f"refs/fixture/{number}"
+        with patch.object(progress_prs.subprocess, "run", return_value=missing), \
+                patch.object(progress_prs, "git", side_effect=fake_git), \
+                patch.object(progress_prs, "make_commit", return_value="combined"):
+            result = progress_prs.integrate_pull_requests(Path("fixture"), pulls, "base", "owner/repo")
+        self.assertEqual(result, ("combined", {3}, {1: "unresolved_dependency", 2: "dependency_excluded"}))
+
     def test_fatal_closed_dependency_probe_is_not_an_unresolved_dependency(self):
         pulls = {1: {"depends": {99}, "sha": "head"}}
         with patch.object(progress_prs, "closed_dependency_status", return_value="merged"), \
@@ -341,5 +469,27 @@ class TimestampTests(unittest.TestCase):
         self.assertRegex(progress_prs.timestamp(), r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
 
+class MainTests(unittest.TestCase):
+    def test_a_directory_output_is_rejected_before_the_estimate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(progress_prs, "estimate") as estimate, \
+                    patch("sys.stderr"), self.assertRaises(SystemExit) as raised:
+                progress_prs.main(["--output", directory])
+            self.assertEqual(raised.exception.code, 2)
+            estimate.assert_not_called()
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--shard":
+        if len(sys.argv) != 3 or "/" not in sys.argv[2]:
+            print("usage: test_progress_prs.py --shard INDEX/COUNT", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            shard_index, shard_count = (int(part) for part in sys.argv[2].split("/", 1))
+            suite = progress_prs_test_shard(shard_index, shard_count)
+        except ValueError as error:
+            print(f"invalid shard: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        result = unittest.TextTestRunner().run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main()

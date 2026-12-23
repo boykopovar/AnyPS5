@@ -1,4 +1,5 @@
 #include "TestProgress.hpp"
+#include <relinker/analysis/CodeInstructionCollector.hpp>
 #include <relinker/pipeline/Conversion.hpp>
 #include <relinker/patching/GamePatch.hpp>
 #include <relinker/parsing/ElfReader.hpp>
@@ -6,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <iostream>
+#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -490,6 +492,73 @@ std::vector<std::uint8_t> framedLeafFixture() {
     return bytes;
 }
 
+std::vector<std::uint8_t> unwindRangeFixture(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    auto bytes = conversionFixture();
+    Io::WriteU64(bytes, 64 + 32, 0x400);
+    Io::WriteU64(bytes, 64 + 40, 0x400);
+    std::fill(bytes.begin() + 0x1000, bytes.begin() + 0x1400, 0xcc);
+    std::fill(bytes.begin() + 0x1040, bytes.begin() + 0x1100, 0x90);
+    bytes[0x1100] = 0xc3;
+    const std::vector<std::uint8_t> caller{0xe8, 0xfb, 0x01, 0x00, 0x00, 0xc3};
+    std::copy(caller.begin(), caller.end(), bytes.begin() + 0x1000);
+    const std::vector<std::uint8_t> shape{0x49, 0x83, 0xc4, 0x18, 0xe9, 0x64, 0xfe, 0xff, 0xff, 0x45, 0x31, 0xe4, 0x31, 0xed, 0xc3};
+    std::copy(shape.begin(), shape.end(), bytes.begin() + 0x1200);
+    const auto ehFrameHeader = 64 + 7 * 56;
+    Io::WriteU32(bytes, ehFrameHeader, 0x6474e550);
+    Io::WriteU32(bytes, ehFrameHeader + 4, 4);
+    for (const auto field : {8, 16, 24}) Io::WriteU64(bytes, ehFrameHeader + field, 0x2900);
+    Io::WriteU64(bytes, ehFrameHeader + 32, 16 + 16 * ranges.size());
+    Io::WriteU64(bytes, ehFrameHeader + 40, 16 + 16 * ranges.size());
+    Io::WriteU64(bytes, ehFrameHeader + 48, 4);
+    Io::WriteU32(bytes, 0x2800, 9);
+    const std::vector<std::uint8_t> cie{1, 0, 1, 0x78, 16};
+    std::copy(cie.begin(), cie.end(), bytes.begin() + 0x2808);
+    bytes[0x2900] = 1;
+    bytes[0x2902] = 3;
+    Io::WriteU64(bytes, 0x2904, 0x2800);
+    Io::WriteU32(bytes, 0x290c, static_cast<std::uint32_t>(ranges.size()));
+    for (std::size_t index = 0; index < ranges.size(); ++index) {
+        const auto fde = 0x2840 + 0x30 * index;
+        Io::WriteU32(bytes, fde, 20);
+        Io::WriteU32(bytes, fde + 4, static_cast<std::uint32_t>(fde + 4 - 0x2800));
+        Io::WriteU64(bytes, fde + 8, ranges[index].first);
+        Io::WriteU64(bytes, fde + 16, ranges[index].second - ranges[index].first);
+        Io::WriteU64(bytes, 0x2910 + 16 * index, ranges[index].first);
+        Io::WriteU64(bytes, 0x2918 + 16 * index, fde);
+    }
+    return bytes;
+}
+
+std::vector<std::uint8_t> withInitializer(std::vector<std::uint8_t> bytes, std::uint64_t target) {
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 3> tags{{{25, 0x2a00}, {27, 8}, {0, 0}}};
+    for (std::size_t index = 0; index < tags.size(); ++index) {
+        Io::WriteU64(bytes, 0x2000 + (8 + index) * 16, tags[index].first);
+        Io::WriteU64(bytes, 0x2008 + (8 + index) * 16, tags[index].second);
+    }
+    for (const auto field : {32, 40}) Io::WriteU64(bytes, 64 + 2 * 56 + field, 11 * 16);
+    Io::WriteU64(bytes, 0x2a00, target);
+    return bytes;
+}
+
+void unwindRangeInsideInstruction() {
+    TestProgress progress;
+    const Conversion converter(progress);
+    ConversionOptions options;
+    options.TargetName = "custom-name.bin";
+    options.Target = TargetSystem::Windows;
+    using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    for (const auto& ranges : {Ranges{{0x1200, 0x120f}, {0x1205, 0x1206}}, Ranges{{0x1200, 0x1209}, {0x1205, 0x1206}}, Ranges{{0x1200, 0x1209}, {0x1209, 0x120f}}})
+        converter.Convert(conversionInput(unwindRangeFixture(ranges)), options);
+    rejects([&] { converter.Convert(conversionInput(unwindRangeFixture({{0x1205, 0x1206}})), options); }, "Instruction truncated after prefixes");
+    rejects([&] { converter.Convert(conversionInput(withInitializer(unwindRangeFixture({{0x1200, 0x120f}, {0x1205, 0x1206}}), 0x1205)), options); }, "Instruction truncated after prefixes");
+    converter.Convert(conversionInput(withInitializer(unwindRangeFixture({{0x1200, 0x120f}, {0x1205, 0x1206}}), 0x1200)), options);
+    const auto bytes = unwindRangeFixture({{0x1200, 0x120f}, {0x1205, 0x120f}, {0x1209, 0x120f}});
+    std::set<Domain::VirtualAddress> roots;
+    CodeInstructionCollector().Collect(bytes, ElfReader(bytes).ReadProgramHeaders(), {}, &roots);
+    require(!roots.contains(0x1205), "an unwind entry inside an instruction was kept");
+    require(roots.contains(0x1209), "a valid unwind entry was lost to a dropped enclosing range");
+}
+
 void framedLeafPatches() {
     TestProgress progress;
     const Conversion converter(progress);
@@ -690,6 +759,37 @@ void manifest() {
     require(based.find("main_target = \"main.elf\"\nlinux_base = 0x400000\n") != std::string::npos && ParsePatchFile(based).LinuxBase == 0x400000, "linux_base did not round-trip");
     rejectsText(header("linux_base = \"0x400000\"\n"), 2, "linux_base must be a non-negative integer");
     rejectsText(header("linux_base = -1\n"), 2, "linux_base must be a non-negative integer");
+    const auto entryWith = [&](const std::string& key, const std::string& value) {
+        std::string body = "[[patch]]\n" + key + " = " + value + "\n";
+        for (const std::string other : {"target = \"main.elf\"", "va = 0", "expected = \"00\"", "value = \"01\""})
+            if (!other.starts_with(key + " ")) body += other + "\n";
+        return header(body);
+    };
+    rejectsText(entryWith("name", "5"), 3, "name must be a nonempty string of [a-z0-9_]: `5`");
+    rejectsText(entryWith("target", "7"), 3, "target must be a nonempty string: `7`");
+    rejectsText(entryWith("va", "-16"), 3, "va must be a nonnegative integer: `-16`");
+    rejectsText(entryWith("output_rva", "0x100000000"), 3, "output_rva must be an integer from 0 to 0xffffffff: `0x100000000`");
+    rejectsText(entryWith("type", "32"), 3, "type must be a string: `32`");
+    rejectsText(entryWith("description", "12"), 3, "description must be a string: `12`");
+}
+
+void rejectedValues() {
+    rejectsText("format = 2\n", 1, "unsupported format: `2`");
+    rejectsText("format = \"1\"\n", 1, "format must be an integer: `1`");
+    rejectsText(header("main_target = 5\n"), 2, "main_target must be a nonempty string: `5`");
+    rejectsText(header("linux_base = -1\n"), 2, "linux_base must be a non-negative integer: `-1`");
+    const auto untyped = [](const std::string& expected, const std::string& value) {
+        return header("[[patch]]\ntarget = \"a\"\nva = 1\nexpected = " + expected + "\nvalue = " + value + "\n");
+    };
+    rejectsText(untyped("0x10", "\"01\""), 5, "expected must be a hex byte string without a type: `0x10`");
+    rejectsText(untyped("\"00\"", "17"), 6, "value must be a hex byte string without a type: `17`");
+    rejectsText(untyped("\"00\"", "\"0102\""), 6, "expected and value must have the same width: `0102`");
+    rejects([] { ParsePatchFile(typedEntry("u8", "256", "0")); }, "expected does not fit u8: `256`");
+    rejects([] { ParsePatchFile(typedEntry("i8", "0", "-129")); }, "value does not fit i8: `-129`");
+    rejects([] { ParsePatchFile(typedEntry("u32", "0", "7", "min = 8\n")); }, "value is below min: `7`");
+    rejects([] { ParsePatchFile(typedEntry("u32", "0", "0x9", "max = 8\n")); }, "value is above max: `0x9`");
+    rejects([] { ParsePatchFile(typedEntry("u32", "0", "8", "align = -4\n")); }, "align must be positive: `-4`");
+    rejects([] { ParsePatchFile(typedEntry("u32", "0", "12", "align = 8\n")); }, "value is not a multiple of align: `12`");
 }
 
 void reservedNames() {
@@ -786,11 +886,13 @@ int main() {
         overlapWithWriters();
         conversion();
         framedLeafPatches();
+        unwindRangeInsideInstruction();
         targets();
         verify();
         rangeFailureInVerify();
         verifyWindowsOutput();
         manifest();
+        rejectedValues();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

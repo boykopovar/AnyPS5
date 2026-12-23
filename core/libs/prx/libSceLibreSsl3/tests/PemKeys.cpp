@@ -5,7 +5,9 @@
 #include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +20,18 @@
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -1493,8 +1507,255 @@ void TestRsaPrivateFileSequential() {
     ExpectEmptyQueue();
 }
 
+struct GuardedPage {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 0;
+
+    GuardedPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info {};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        Require(base != nullptr);
+        DWORD previous = 0;
+        Require(VirtualProtect(base + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+        pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+        Require(mprotect(base + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPage() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 2);
+#endif
+    }
+
+    unsigned char* Guard() const { return base + pageSize; }
+
+    static void Protect(void* address, std::size_t bytes, bool readable, bool writable) {
+#ifdef _WIN32
+        DWORD mode = PAGE_NOACCESS;
+        if (readable && writable) mode = PAGE_READWRITE;
+        else if (readable) mode = PAGE_READONLY;
+        DWORD previous = 0;
+        Require(VirtualProtect(address, bytes, mode, &previous) != 0);
+#else
+        int mode = PROT_NONE;
+        if (readable) mode |= PROT_READ;
+        if (writable) mode |= PROT_WRITE;
+        Require(mprotect(address, bytes, mode) == 0);
+#endif
+    }
+};
+
+struct WriteHookState {
+    std::uintptr_t targetStart = 0;
+    std::uintptr_t targetEnd = 0;
+    unsigned char* page = nullptr;
+    std::size_t pageSize = 0;
+    unsigned hits = 0;
+};
+
+WriteHookState* activeWriteHook = nullptr;
+
+void TestWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (!activeWriteHook || bytes == 0) return;
+    if (address < activeWriteHook->targetEnd && address + bytes > activeWriteHook->targetStart) {
+        ++activeWriteHook->hits;
+        GuardedPage::Protect(activeWriteHook->page, activeWriteHook->pageSize, true, true);
+    }
+}
+
+LibreSsl::Bio* BioFromText(const char* text) {
+    auto* bio = BIO_new_mem_buf_nid_postfix(text, static_cast<int>(std::strlen(text)));
+    Require(bio != nullptr);
+    return bio;
+}
+
+void TestGuestPointers() {
+    GuardedPage guard;
+    GuardedPage scratch;
+    const auto rejectsKeepingErrno = [](auto call) {
+        errno = 73;
+        bool caught = false;
+        try {
+            call();
+        } catch (const std::invalid_argument&) {
+            caught = true;
+        }
+        return caught && errno == 73;
+    };
+
+    auto* guardBio = reinterpret_cast<LibreSsl::Bio*>(guard.Guard());
+    auto* guardPkeySlot = reinterpret_cast<LibreSsl3EvpPkey**>(guard.Guard());
+    auto* guardRsaSlot = reinterpret_cast<LibreSsl3Rsa**>(guard.Guard());
+    auto* guardPkey = reinterpret_cast<LibreSsl3EvpPkey*>(guard.Guard());
+
+    Require(rejectsKeepingErrno([&] {
+        PEM_read_bio_PrivateKey_nid_disambig1_nid_postfix(guardBio, nullptr, nullptr, nullptr);
+    }));
+    Require(rejectsKeepingErrno([&] {
+        PEM_read_bio_PUBKEY_nid_postfix(guardBio, nullptr, nullptr, nullptr);
+    }));
+
+    LibreSsl::Bio badMethodBio {};
+    badMethodBio.method = reinterpret_cast<LibreSsl::BioMethod*>(guard.Guard());
+    badMethodBio.initialized = 1;
+    Require(rejectsKeepingErrno([&] {
+        PEM_read_bio_PrivateKey_nid_disambig1_nid_postfix(&badMethodBio, nullptr, nullptr, nullptr);
+    }));
+    Require(rejectsKeepingErrno([&] {
+        PEM_read_bio_PUBKEY_nid_postfix(&badMethodBio, nullptr, nullptr, nullptr);
+    }));
+
+    {
+        auto* bio = BioFromText(RsaPkcs8Pem);
+        Require(rejectsKeepingErrno([&] {
+            PEM_read_bio_PrivateKey_nid_disambig1_nid_postfix(bio, guardPkeySlot, nullptr, nullptr);
+        }));
+        BIO_free_nid_postfix(bio);
+    }
+    {
+        auto* bio = BioFromText(RsaTraditionalPem);
+        Require(rejectsKeepingErrno([&] {
+            PEM_read_bio_PrivateKey_nid_disambig1_nid_postfix(bio, guardPkeySlot, nullptr, nullptr);
+        }));
+        BIO_free_nid_postfix(bio);
+    }
+    {
+        auto* bio = BioFromText(RsaPublicPem);
+        Require(rejectsKeepingErrno([&] {
+            PEM_read_bio_PUBKEY_nid_postfix(bio, guardPkeySlot, nullptr, nullptr);
+        }));
+        BIO_free_nid_postfix(bio);
+    }
+    {
+        GuestPemFileFixture file(RsaPkcs8Pem);
+        Require(rejectsKeepingErrno([&] {
+            PEM_read_RSAPrivateKey_nid_disambig1_nid_postfix(file.Get(), guardRsaSlot, nullptr, nullptr);
+        }));
+        file.CloseAndVerify();
+    }
+
+    auto* preservedPkey = KeyFromPkcs8Der(BodyBytes(BytesOf(RsaPkcs8Pem)));
+    Require(preservedPkey != nullptr);
+    Require(EVP_PKEY_up_ref_nid_postfix(preservedPkey) == 1);
+    Require(preservedPkey->references == 2);
+
+    auto* preservedRsa = EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(preservedPkey);
+    Require(preservedRsa != nullptr);
+    Require(RSA_up_ref_nid_postfix(preservedRsa) == 1);
+    const int initialRsaRefs = preservedRsa->references;
+
+    auto** roPkeySlot = reinterpret_cast<LibreSsl3EvpPkey**>(scratch.base);
+    *roPkeySlot = preservedPkey;
+    auto** roRsaSlot = reinterpret_cast<LibreSsl3Rsa**>(scratch.base + 64);
+    *roRsaSlot = preservedRsa;
+    GuardedPage::Protect(scratch.base, scratch.pageSize, true, false);
+
+    {
+        auto* bio = BioFromText(RsaPkcs8Pem);
+        Require(rejectsKeepingErrno([&] {
+            PEM_read_bio_PrivateKey_nid_disambig1_nid_postfix(bio, roPkeySlot, nullptr, nullptr);
+        }));
+        Require(*roPkeySlot == preservedPkey && preservedPkey->references == 2);
+        BIO_free_nid_postfix(bio);
+    }
+    {
+        auto* bio = BioFromText(RsaTraditionalPem);
+        Require(rejectsKeepingErrno([&] {
+            PEM_read_bio_PrivateKey_nid_disambig1_nid_postfix(bio, roPkeySlot, nullptr, nullptr);
+        }));
+        Require(*roPkeySlot == preservedPkey && preservedPkey->references == 2);
+        BIO_free_nid_postfix(bio);
+    }
+    {
+        auto* bio = BioFromText(RsaPublicPem);
+        Require(rejectsKeepingErrno([&] {
+            PEM_read_bio_PUBKEY_nid_postfix(bio, roPkeySlot, nullptr, nullptr);
+        }));
+        Require(*roPkeySlot == preservedPkey && preservedPkey->references == 2);
+        BIO_free_nid_postfix(bio);
+    }
+    {
+        GuestPemFileFixture file(RsaPkcs8Pem);
+        Require(rejectsKeepingErrno([&] {
+            PEM_read_RSAPrivateKey_nid_disambig1_nid_postfix(file.Get(), roRsaSlot, nullptr, nullptr);
+        }));
+        Require(*roRsaSlot == preservedRsa && preservedRsa->references == initialRsaRefs);
+        file.CloseAndVerify();
+    }
+
+    WriteHookState hookState {
+        reinterpret_cast<std::uintptr_t>(roPkeySlot),
+        reinterpret_cast<std::uintptr_t>(roPkeySlot) + sizeof(void*),
+        scratch.base,
+        scratch.pageSize,
+        0,
+    };
+    activeWriteHook = &hookState;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&TestWriteHook);
+    {
+        auto* bio = BioFromText(RsaPkcs8Pem);
+        auto* loaded = PEM_read_bio_PrivateKey_nid_disambig1_nid_postfix(bio, roPkeySlot, nullptr, nullptr);
+        Require(loaded != nullptr && *roPkeySlot == loaded && hookState.hits >= 1);
+        Require(preservedPkey->references == 1);
+        EVP_PKEY_free_nid_disambig1_nid_postfix(loaded);
+        BIO_free_nid_postfix(bio);
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    activeWriteHook = nullptr;
+
+    GuardedPage::Protect(scratch.base, scratch.pageSize, true, true);
+    *roRsaSlot = preservedRsa;
+    GuardedPage::Protect(scratch.base, scratch.pageSize, true, false);
+    WriteHookState rsaHookState {
+        reinterpret_cast<std::uintptr_t>(roRsaSlot),
+        reinterpret_cast<std::uintptr_t>(roRsaSlot) + sizeof(void*),
+        scratch.base,
+        scratch.pageSize,
+        0,
+    };
+    activeWriteHook = &rsaHookState;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&TestWriteHook);
+    {
+        GuestPemFileFixture file(RsaPkcs8Pem);
+        auto* loaded = PEM_read_RSAPrivateKey_nid_disambig1_nid_postfix(file.Get(), roRsaSlot, nullptr, nullptr);
+        Require(loaded != nullptr && *roRsaSlot == loaded && rsaHookState.hits >= 1);
+        Require(preservedRsa->references == initialRsaRefs - 1);
+        RSA_free_nid_disambig1_nid_postfix(loaded);
+        file.CloseAndVerify();
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    activeWriteHook = nullptr;
+
+    {
+        auto* outBio = BIO_new_nid_postfix(BIO_s_mem_nid_postfix());
+        Require(outBio != nullptr);
+        Require(rejectsKeepingErrno([&] {
+            PEM_write_bio_PrivateKey_nid_postfix(outBio, guardPkey, nullptr, nullptr, 0, nullptr, nullptr);
+        }));
+        BIO_free_nid_postfix(outBio);
+        Require(rejectsKeepingErrno([&] {
+            PEM_write_bio_PrivateKey_nid_postfix(guardBio, preservedPkey, nullptr, nullptr, 0, nullptr, nullptr);
+        }));
+    }
+
+    RSA_free_nid_disambig1_nid_postfix(preservedRsa);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(preservedPkey);
+    ExpectEmptyQueue();
+}
+
 void* APS5_VABI HeapAllocate(std::size_t size) { return std::malloc(size == 0 ? 1 : size); }
-void APS5_VABI HeapFree(void* pointer) { std::free(pointer); }
+void APS5_VABI TestHeapFree(void* pointer) { std::free(pointer); }
 void* APS5_VABI HeapCallocate(std::size_t count, std::size_t size) {
     return std::calloc(count == 0 ? 1 : count, size == 0 ? 1 : size);
 }
@@ -1510,7 +1771,7 @@ int APS5_VABI UnexpectedPosixAlign(void**, std::size_t, std::size_t) { std::abor
 int main() {
     std::array<void*, 10> heapApi{
         reinterpret_cast<void*>(HeapAllocate),
-        reinterpret_cast<void*>(HeapFree),
+        reinterpret_cast<void*>(TestHeapFree),
         reinterpret_cast<void*>(HeapCallocate),
         reinterpret_cast<void*>(HeapReallocate),
         reinterpret_cast<void*>(UnexpectedAlign),
@@ -1538,5 +1799,6 @@ int main() {
     TestTraditionalDerValidationAndContext();
     TestRsaPrivateFile();
     TestRsaPrivateFileSequential();
+    TestGuestPointers();
     return 0;
 }
