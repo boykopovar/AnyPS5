@@ -8,7 +8,9 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+#include <map>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -65,6 +67,7 @@ struct InstView {
     operator ConstInstView() const { return {ptr, len}; }
 };
 
+using SpirvInstructions::IdOnlyExtInstImports;
 using SpirvInstructions::Opcode;
 using SpirvInstructions::Result;
 using SpirvInstructions::VisitIdOperands;
@@ -310,10 +313,10 @@ struct PairKeyHash {
     }
 };
 
-struct TripleKeyHash {
-    std::size_t operator()(const std::array<std::uint32_t, 3>& key) const noexcept {
+struct QuadKeyHash {
+    std::size_t operator()(const std::array<std::uint32_t, 4>& key) const noexcept {
         std::uint64_t h = (static_cast<std::uint64_t>(key[0]) << 32u) | key[1];
-        h ^= static_cast<std::uint64_t>(key[2]) * 0x9e3779b97f4a7c15ULL;
+        h ^= ((static_cast<std::uint64_t>(key[3]) << 32u) | key[2]) * 0x9e3779b97f4a7c15ULL;
         h ^= h >> 33u;
         h *= 0xff51afd7ed558ccdULL;
         h ^= h >> 33u;
@@ -351,6 +354,9 @@ public:
             spv::HasResultAndType(op, &hasResult, &hasType);
             if (hasResult && hasType) emplaceResultType(instruction.at(2), instruction.at(1));
             switch (op) {
+            case spv::OpExtInstImport:
+                extInstImports.Add(instruction);
+                break;
             case spv::OpFunction:
                 if (firstFunctionInst == kInvalidIndex) firstFunctionInst = instIdx;
                 break;
@@ -434,11 +440,14 @@ public:
                 if (op == spv::OpVariable || op == spv::OpEntryPoint) continue;
                 std::uint32_t switchLiteralWords = 1u;
                 if (op == spv::OpSwitch && instruction.size() > 1u && is64BitSelector(instruction[1])) switchLiteralWords = 2u;
-                VisitIdOperands(instruction, switchLiteralWords, [&](std::size_t index) {
+                const auto escape = [&](std::size_t index) {
                     privateTables.erase(instruction[index]);
                     const auto found = tablePointers.find(instruction[index]);
                     if (found != tablePointers.end()) privateTables.erase(found->second);
-                });
+                };
+                if (!VisitIdOperands(instruction, switchLiteralWords, extInstImports, escape)) {
+                    for (std::size_t index = 1; index < instruction.size(); ++index) escape(index);
+                }
             }
         }
     }
@@ -450,6 +459,11 @@ public:
             changed = fold();
             changed |= prune();
             changed |= propagateCopies();
+            if (!changed) {
+                markReferencedIds();
+                removeUnreachableBlocks();
+                changed = mergeSinglePredecessorBlocks();
+            }
         }
         shareConstants();
         removeDeadComputations();
@@ -484,12 +498,16 @@ private:
         std::uint32_t firstInst = 0u;
         std::uint32_t endInst = 0u;
         std::uint32_t lastNonEmpty = 0u;
-        std::uint32_t nonEmptyCount = 0u;
+        std::uint32_t instCount = 0u;
+        std::uint32_t selectionMerge = 0u;
+        std::uint32_t loopMerge = 0u;
+        std::uint32_t loopContinue = 0u;
         std::uint32_t edgeOffset = 0u;
         std::uint32_t edgeCount = 0u;
         std::uint32_t continueHeader = 0u;
         bool isLoopHeader = false;
-        bool hasSelectionMerge = false;
+        bool isSelectionMergeTarget = false;
+        bool isLoopMergeTarget = false;
         bool hasPhi = false;
     };
 
@@ -595,6 +613,39 @@ private:
         return type != 0u && id < bound && resultTypes[id] == type;
     }
 
+    std::optional<std::uint32_t> identityOperand(spv::Op op, ConstInstView instruction) const {
+        const auto left = value(instruction[3]);
+        const auto right = value(instruction[4]);
+        if (left.has_value() == right.has_value()) return std::nullopt;
+        const auto equals = [](const std::optional<std::uint32_t>& operand, std::uint32_t number) { return operand.has_value() && *operand == number; };
+        const auto kept = [&](std::size_t index) { return sameType(instruction[index], instruction[1]) ? std::optional(instruction[index]) : std::nullopt; };
+        switch (op) {
+        case spv::OpIMul:
+            if (equals(left, 0u)) return kept(3u);
+            if (equals(right, 0u)) return kept(4u);
+            if (equals(left, 1u)) return kept(4u);
+            if (equals(right, 1u)) return kept(3u);
+            return std::nullopt;
+        case spv::OpBitwiseAnd:
+            if (equals(left, 0u)) return kept(3u);
+            if (equals(right, 0u)) return kept(4u);
+            return std::nullopt;
+        case spv::OpIAdd:
+        case spv::OpBitwiseOr:
+        case spv::OpBitwiseXor:
+            if (equals(left, 0u)) return kept(4u);
+            if (equals(right, 0u)) return kept(3u);
+            return std::nullopt;
+        case spv::OpISub:
+        case spv::OpShiftLeftLogical:
+        case spv::OpShiftRightLogical:
+            if (equals(right, 0u)) return kept(3u);
+            return std::nullopt;
+        default:
+            return std::nullopt;
+        }
+    }
+
     std::optional<std::uint32_t> evaluate(spv::Op op, ConstInstView instruction, const std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>>& constPointers, bool hasPrivateTables) const {
         if (instruction.size() < 4u) return std::nullopt;
         const auto typeId = instruction[1];
@@ -655,7 +706,7 @@ private:
         const bool hasPrivateTables = !privateTables.empty();
         std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> constPointers;
         SmallBlockMap<std::pair<std::uint32_t, std::uint32_t>, PairKeyHash> blockBitcasts;
-        SmallBlockMap<std::array<std::uint32_t, 3>, TripleKeyHash> blockNanTests;
+        SmallBlockMap<std::array<std::uint32_t, 4>, QuadKeyHash> blockNanTests;
         dirtyIds.clear();
         if (hasCompositeConstruct7) {
             if (extractIndex.size() != bound) extractIndex.assign(bound, kInvalidIndex);
@@ -677,6 +728,15 @@ private:
                 continue;
             }
             bool maybeEval = false;
+            const auto shareNanTest = [&](std::uint32_t selected) {
+                const auto [existingId, inserted] = blockNanTests.tryEmplace(std::array<std::uint32_t, 4>{static_cast<std::uint32_t>(op), instruction[1], instruction[3], selected}, instruction[2]);
+                if (inserted) return;
+                replaceInst(slice, spv::OpCopyObject, {instruction[1], instruction[2], existingId});
+                changed = true;
+                instruction = cview(slice);
+                op = spv::OpCopyObject;
+                maybeEval = true;
+            };
             switch (op) {
             case spv::OpFunction:
                 blockBitcasts.clear();
@@ -712,6 +772,8 @@ private:
                         instruction = cview(slice);
                         op = spv::OpCopyObject;
                         maybeEval = true;
+                    } else if (value(instruction[5]) == 0xffc00000u && !hasFlag(instruction[2], kFlagDecorated)) {
+                        shareNanTest(instruction[4]);
                     }
                 }
                 break;
@@ -804,16 +866,7 @@ private:
             case spv::OpIsNan:
             case spv::OpFUnordNotEqual: {
                 const bool nanTest = (op == spv::OpIsNan && instruction.size() == 4u) || (op == spv::OpFUnordNotEqual && instruction.size() == 5u && instruction[3] == instruction[4]);
-                if (nanTest && !hasFlag(instruction[2], kFlagDecorated)) {
-                    const auto [existingId, inserted] = blockNanTests.tryEmplace(std::array<std::uint32_t, 3>{static_cast<std::uint32_t>(op), instruction[1], instruction[3]}, instruction[2]);
-                    if (!inserted) {
-                        replaceInst(slice, spv::OpCopyObject, {instruction[1], instruction[2], existingId});
-                        changed = true;
-                        instruction = cview(slice);
-                        op = spv::OpCopyObject;
-                        maybeEval = true;
-                    }
-                }
+                if (nanTest && !hasFlag(instruction[2], kFlagDecorated)) shareNanTest(0u);
                 break;
             }
             case spv::OpCompositeExtract:
@@ -876,24 +929,39 @@ private:
             case spv::OpLoad:
                 maybeEval = hasPrivateTables;
                 break;
-            case spv::OpCopyObject:
-            case spv::OpLogicalNot:
-            case spv::OpNot:
             case spv::OpIAdd:
             case spv::OpISub:
             case spv::OpIMul:
-            case spv::OpUDiv:
-            case spv::OpUMod:
             case spv::OpBitwiseAnd:
             case spv::OpBitwiseOr:
             case spv::OpBitwiseXor:
             case spv::OpShiftRightLogical:
             case spv::OpShiftLeftLogical:
+                maybeEval = true;
+                if (instruction.size() == 5u && !hasFlag(instruction[2], kFlagDecorated)) {
+                    if (const auto kept = identityOperand(op, instruction)) {
+                        replaceInst(slice, spv::OpCopyObject, {instruction[1], instruction[2], *kept});
+                        changed = true;
+                        instruction = cview(slice);
+                        op = spv::OpCopyObject;
+                    } else if (op == spv::OpBitwiseAnd && value(instruction[4]) == 0x7fffffffu) {
+                        shareNanTest(0u);
+                    }
+                }
+                break;
+            case spv::OpUGreaterThan:
+                maybeEval = true;
+                if (instruction.size() == 5u && value(instruction[4]) == 0x7f800000u && !hasFlag(instruction[2], kFlagDecorated)) shareNanTest(0u);
+                break;
+            case spv::OpCopyObject:
+            case spv::OpLogicalNot:
+            case spv::OpNot:
+            case spv::OpUDiv:
+            case spv::OpUMod:
             case spv::OpIEqual:
             case spv::OpINotEqual:
             case spv::OpULessThan:
             case spv::OpULessThanEqual:
-            case spv::OpUGreaterThan:
             case spv::OpUGreaterThanEqual:
             case spv::OpLogicalEqual:
             case spv::OpLogicalNotEqual:
@@ -926,30 +994,29 @@ private:
         return changed;
     }
 
-    bool prune() {
+    void collectBlocks(std::vector<std::uint32_t>& entries) {
         blockList.clear();
-        edgePool.clear();
-        std::vector<std::uint32_t> entries;
         std::uint32_t currentBlock = kInvalidIndex;
         bool entry = false;
+        const auto close = [&](std::uint32_t end) {
+            if (currentBlock != kInvalidIndex) blockList[currentBlock].endInst = end;
+            currentBlock = kInvalidIndex;
+        };
         for (std::uint32_t index = firstFunctionInst; index < instructions.size(); ++index) {
             const auto slice = instructions[index];
             if (slice.empty()) continue;
-            const auto op = static_cast<spv::Op>(wordPool[slice.offset] & 0xffffu);
+            const auto instruction = cview(slice);
+            const auto op = Opcode(instruction);
             if (op == spv::OpFunction) {
                 entry = true;
                 continue;
             }
             if (op == spv::OpFunctionEnd) {
-                if (currentBlock != kInvalidIndex) {
-                    blockList[currentBlock].endInst = index;
-                    currentBlock = kInvalidIndex;
-                }
+                close(index);
                 continue;
             }
             if (op == spv::OpLabel) {
-                if (currentBlock != kInvalidIndex) blockList[currentBlock].endInst = index;
-                const auto instruction = cview(slice);
+                close(index);
                 const auto label = instruction.at(1);
                 checkBound(label);
                 currentBlock = static_cast<std::uint32_t>(blockList.size());
@@ -959,41 +1026,138 @@ private:
                     .firstInst = index,
                     .endInst = static_cast<std::uint32_t>(instructions.size()),
                     .lastNonEmpty = index,
-                    .nonEmptyCount = 1u,
+                    .instCount = 1u,
                 });
                 if (entry) entries.push_back(currentBlock);
                 entry = false;
                 continue;
             }
-            if (currentBlock != kInvalidIndex) {
-                auto& blk = blockList[currentBlock];
-                blk.lastNonEmpty = index;
-                ++blk.nonEmptyCount;
-                if (op == spv::OpLoopMerge) blk.isLoopHeader = true;
-                else if (op == spv::OpSelectionMerge) blk.hasSelectionMerge = true;
-                else if (op == spv::OpPhi) blk.hasPhi = true;
+            if (currentBlock == kInvalidIndex) continue;
+            auto& blk = blockList[currentBlock];
+            blk.lastNonEmpty = index;
+            ++blk.instCount;
+            if (op == spv::OpLoopMerge) {
+                blk.isLoopHeader = true;
+                blk.loopMerge = instruction.at(1);
+                blk.loopContinue = instruction.at(2);
+            } else if (op == spv::OpSelectionMerge) {
+                blk.selectionMerge = instruction.at(1);
+            } else if (op == spv::OpPhi) {
+                blk.hasPhi = true;
             }
         }
-        if (currentBlock != kInvalidIndex) blockList[currentBlock].endInst = static_cast<std::uint32_t>(instructions.size());
+        close(static_cast<std::uint32_t>(instructions.size()));
+        for (const auto& blk : blockList) {
+            if (auto* target = findBlock(blk.selectionMerge)) target->isSelectionMergeTarget = true;
+            if (!blk.isLoopHeader) continue;
+            if (auto* target = findBlock(blk.loopMerge)) target->isLoopMergeTarget = true;
+            if (auto* target = findBlock(blk.loopContinue); target != nullptr && target->continueHeader == 0u) target->continueHeader = blk.label;
+        }
+    }
 
-        const auto clearLabels = [&]() {
-            for (const auto& blk : blockList) scratchId[blk.label] = kInvalidIndex;
-        };
+    BlockInfo* findBlock(std::uint32_t label) {
+        return label != 0u && label < bound && scratchId[label] != kInvalidIndex ? &blockList[scratchId[label]] : nullptr;
+    }
+
+    void clearLabels() {
+        for (const auto& blk : blockList) scratchId[blk.label] = kInvalidIndex;
+    }
+
+    void appendBranchTargets(ConstInstView terminal, std::vector<std::uint32_t>& out) const {
+        const auto op = Opcode(terminal);
+        if (op == spv::OpBranch) {
+            out.push_back(terminal.at(1));
+        } else if (op == spv::OpBranchConditional) {
+            out.push_back(terminal.at(2));
+            out.push_back(terminal.at(3));
+        } else if (op == spv::OpSwitch) {
+            out.push_back(terminal.at(2));
+            const auto stride = is64BitSelector(terminal.at(1)) ? 3u : 2u;
+            for (std::size_t index = 3; index + stride <= terminal.size(); index += stride) out.push_back(terminal[index + stride - 1u]);
+        }
+    }
+
+    std::uint32_t nextEpoch() {
+        if (++blockEpoch == 0u) {
+            for (auto* stamps : {&pathStamp, &visitStamp, &mergeStamp}) std::fill(stamps->begin(), stamps->end(), 0u);
+            blockEpoch = 1u;
+        }
+        return blockEpoch;
+    }
+
+    bool chargeSelectionProof(std::size_t cost) {
+        if (cost > selectionProofBudget) return false;
+        selectionProofBudget -= cost;
+        return true;
+    }
+
+    bool closedSelection(std::uint32_t headerLabel, std::uint32_t innerMerge, std::uint32_t outerMerge) {
+        const auto* inner = findBlock(innerMerge);
+        if (innerMerge == outerMerge || innerMerge == headerLabel || inner == nullptr) return false;
+        const auto headerTerminal = cview(instructions[findBlock(headerLabel)->lastNonEmpty]);
+        const auto headerOp = Opcode(headerTerminal);
+        if (headerOp != spv::OpBranchConditional && headerOp != spv::OpSwitch) return false;
+        if (!chargeSelectionProof(headerTerminal.size())) return false;
+        const auto epoch = nextEpoch();
+        mergeStamp[scratchId[innerMerge]] = epoch;
+        proofQueue.clear();
+        appendBranchTargets(headerTerminal, proofQueue);
+        for (std::size_t cursor = 0; cursor < proofQueue.size(); ++cursor) {
+            const auto node = proofQueue[cursor];
+            if (node == innerMerge) continue;
+            const auto* blk = findBlock(node);
+            if (node == outerMerge || node == headerLabel || blk == nullptr) return false;
+            if (blk->isLoopHeader || blk->isLoopMergeTarget || blk->continueHeader != 0u) return false;
+            const auto index = scratchId[node];
+            if (blk->isSelectionMergeTarget && mergeStamp[index] != epoch) return false;
+            if (visitStamp[index] == epoch) continue;
+            visitStamp[index] = epoch;
+            const auto terminal = cview(instructions[blk->lastNonEmpty]);
+            if (!chargeSelectionProof(blk->instCount + terminal.size())) return false;
+            if (blk->selectionMerge != 0u) {
+                const auto nestedMerge = blk->selectionMerge;
+                if (nestedMerge == outerMerge || nestedMerge == node || findBlock(nestedMerge) == nullptr) return false;
+                mergeStamp[scratchId[nestedMerge]] = epoch;
+            }
+            const auto queued = proofQueue.size();
+            appendBranchTargets(terminal, proofQueue);
+            if (proofQueue.size() == queued) return false;
+        }
+        return true;
+    }
+
+    bool structuredLinearSelection(std::uint32_t target, std::uint32_t merge) {
+        const auto epoch = nextEpoch();
+        while (target != merge) {
+            const auto* blk = findBlock(target);
+            if (blk == nullptr || pathStamp[scratchId[target]] == epoch) return false;
+            pathStamp[scratchId[target]] = epoch;
+            if (!chargeSelectionProof(blk->instCount)) return false;
+            if (blk->isLoopHeader) return false;
+            if (blk->selectionMerge != 0u) {
+                if (!closedSelection(target, blk->selectionMerge, merge)) return false;
+                target = blk->selectionMerge;
+                continue;
+            }
+            const auto terminal = cview(instructions[blk->lastNonEmpty]);
+            const auto op = Opcode(terminal);
+            if (op == spv::OpBranchConditional || op == spv::OpSwitch) return false;
+            if (op != spv::OpBranch) return true;
+            target = terminal.at(1);
+        }
+        return true;
+    }
+
+    bool prune() {
+        edgePool.clear();
+        std::vector<std::uint32_t> entries;
+        collectBlocks(entries);
 
         try {
-            for (auto& blk : blockList) {
-                if (!blk.isLoopHeader) continue;
-                for (std::uint32_t idx = blk.firstInst; idx < blk.endInst; ++idx) {
-                    const auto slice = instructions[idx];
-                    if (slice.empty()) continue;
-                    const auto inst = cview(slice);
-                    if (Opcode(inst) != spv::OpLoopMerge) continue;
-                    const auto contLabel = inst.at(2);
-                    if (contLabel < bound && scratchId[contLabel] != kInvalidIndex) {
-                        auto& contBlk = blockList[scratchId[contLabel]];
-                        if (contBlk.continueHeader == 0u) contBlk.continueHeader = blk.label;
-                    }
-                }
+            selectionProofBudget = instructions.size();
+            for (const auto& blk : blockList) selectionProofBudget += instructions[blk.lastNonEmpty].count;
+            for (auto* stamps : {&pathStamp, &visitStamp, &mergeStamp}) {
+                if (stamps->size() < blockList.size()) stamps->resize(blockList.size(), 0u);
             }
 
             blockOrder.resize(blockList.size());
@@ -1006,30 +1170,6 @@ private:
                 std::sort(blockOrder.begin(), blockOrder.end(), [&](std::uint32_t a, std::uint32_t b) { return blockList[a].label < blockList[b].label; });
             }
 
-            if (linearStamp.size() < blockList.size()) linearStamp.assign(blockList.size(), 0u);
-            const auto linearSelection = [&](std::uint32_t targetLabel, std::uint32_t mergeLabel) {
-                ++linearEpoch;
-                if (linearEpoch == 0u) {
-                    std::fill(linearStamp.begin(), linearStamp.end(), 0u);
-                    linearEpoch = 1u;
-                }
-                std::uint32_t target = targetLabel;
-                while (target != mergeLabel) {
-                    if (target >= bound || scratchId[target] == kInvalidIndex) throw std::out_of_range("prepared SPIR-V id has no entry");
-                    const auto bi = scratchId[target];
-                    if (linearStamp[bi] == linearEpoch) return false;
-                    linearStamp[bi] = linearEpoch;
-                    const auto& blk = blockList[bi];
-                    if (blk.hasSelectionMerge || blk.isLoopHeader) return false;
-                    const auto terminal = cview(instructions[blk.lastNonEmpty]);
-                    const auto op = Opcode(terminal);
-                    if (op == spv::OpBranchConditional || op == spv::OpSwitch) return false;
-                    if (op != spv::OpBranch) return true;
-                    target = terminal.at(1);
-                }
-                return true;
-            };
-
             bool changed = false;
             for (const auto bi : blockOrder) {
                 auto& blk = blockList[bi];
@@ -1038,13 +1178,17 @@ private:
                 auto op = Opcode(terminal);
                 std::uint32_t target = 0u;
                 if (!blk.isLoopHeader && op == spv::OpBranchConditional) {
-                    if (const auto condition = value(terminal.at(1)); condition.has_value()) {
+                    if (terminal.at(2) == terminal.at(3)) {
+                        target = terminal.at(2);
+                    } else if (const auto condition = value(terminal.at(1)); condition.has_value()) {
                         const auto droppedLabel = terminal.at(*condition != 0u ? 3u : 2u);
                         const bool droppedIsLoop = droppedLabel < bound && scratchId[droppedLabel] != kInvalidIndex && blockList[scratchId[droppedLabel]].isLoopHeader;
                         if (!droppedIsLoop) target = terminal.at(*condition != 0u ? 2u : 3u);
                     }
                 } else if (!blk.isLoopHeader && op == spv::OpSwitch) {
-                    if (const auto selector = value(terminal.at(1))) {
+                    if (terminal.size() == 3u) {
+                        target = terminal.at(2);
+                    } else if (const auto selector = value(terminal.at(1))) {
                         target = terminal.at(2);
                         if ((terminal.size() - 3u) % 2u != 0u) throw std::runtime_error("invalid prepared 32-bit switch");
                         for (std::size_t index = 3; index < terminal.size(); index += 2u) if (terminal[index] == *selector) target = terminal[index + 1u];
@@ -1052,19 +1196,14 @@ private:
                 }
                 if (target != 0u) {
                     bool retainMerge = false;
-                    if (blk.hasSelectionMerge) {
-                        for (std::uint32_t idx = blk.firstInst; idx < blk.endInst; ++idx) {
-                            auto& instSlice = instructions[idx];
-                            if (instSlice.empty()) continue;
-                            const auto inst = cview(instSlice);
-                            if (Opcode(inst) != spv::OpSelectionMerge) continue;
-                            retainMerge = !linearSelection(target, inst.at(1));
-                            if (!retainMerge) {
-                                instSlice.clear();
-                                --blk.nonEmptyCount;
+                    if (blk.selectionMerge != 0u) {
+                        retainMerge = !structuredLinearSelection(target, blk.selectionMerge);
+                        if (!retainMerge) {
+                            for (std::uint32_t idx = blk.firstInst; idx < blk.endInst; ++idx) {
+                                if (Opcode(cview(instructions[idx])) == spv::OpSelectionMerge) instructions[idx].clear();
                             }
+                            blk.selectionMerge = 0u;
                         }
-                        if (!retainMerge) blk.hasSelectionMerge = false;
                     }
                     terminal = cview(terminalSlice);
                     if (!retainMerge) {
@@ -1089,15 +1228,7 @@ private:
                     op = Opcode(terminal);
                 }
                 blk.edgeOffset = static_cast<std::uint32_t>(edgePool.size());
-                if (op == spv::OpBranch) edgePool.push_back(terminal.at(1));
-                else if (op == spv::OpBranchConditional) {
-                    edgePool.push_back(terminal.at(2));
-                    edgePool.push_back(terminal.at(3));
-                } else if (op == spv::OpSwitch) {
-                    edgePool.push_back(terminal.at(2));
-                    const auto stride = is64BitSelector(terminal.at(1)) ? 3u : 2u;
-                    for (std::size_t index = 3; index + stride <= terminal.size(); index += stride) edgePool.push_back(terminal[index + stride - 1u]);
-                }
+                appendBranchTargets(terminal, edgePool);
                 blk.edgeCount = static_cast<std::uint32_t>(edgePool.size()) - blk.edgeOffset;
             }
 
@@ -1131,7 +1262,7 @@ private:
             for (std::uint32_t bi = 0u; bi < blockList.size(); ++bi) {
                 const auto& blk = blockList[bi];
                 if (const auto headerLabel = backEdge(blk.label)) {
-                    if (blk.nonEmptyCount == 2u && equalsInst(instructions[blk.lastNonEmpty], spv::OpBranch, {headerLabel})) continue;
+                    if (blk.instCount == 2u && equalsInst(instructions[blk.lastNonEmpty], spv::OpBranch, {headerLabel})) continue;
                     for (std::uint32_t idx = blk.firstInst + 1u; idx < blk.endInst; ++idx) {
                         auto& instSlice = instructions[idx];
                         if (instSlice.empty()) continue;
@@ -1143,7 +1274,7 @@ private:
                     continue;
                 }
                 if (liveBlocks[bi] == 0u) {
-                    if (blk.nonEmptyCount == 2u && Opcode(cview(instructions[blk.lastNonEmpty])) == spv::OpUnreachable) continue;
+                    if (blk.instCount == 2u && Opcode(cview(instructions[blk.lastNonEmpty])) == spv::OpUnreachable) continue;
                     for (std::uint32_t idx = blk.firstInst + 1u; idx < blk.endInst; ++idx) {
                         auto& instSlice = instructions[idx];
                         if (instSlice.empty()) continue;
@@ -1206,12 +1337,17 @@ private:
     }
 
     void markReferencedIds() {
+        for (auto& flags : idFlags) flags &= static_cast<std::uint8_t>(~kFlagReferenced);
         for (const auto slice : instructions) {
             if (slice.empty()) continue;
             const auto instruction = cview(slice);
             std::uint32_t switchLiteralWords = 1u;
             if (Opcode(instruction) == spv::OpSwitch && instruction.size() > 1u && is64BitSelector(instruction[1])) switchLiteralWords = 2u;
-            VisitIdOperands(instruction, switchLiteralWords, [&](std::size_t index) { markFlag(instruction[index], kFlagReferenced); });
+            if (!VisitIdOperands(instruction, switchLiteralWords, extInstImports, [&](std::size_t index) { markFlag(instruction[index], kFlagReferenced); })) {
+                for (std::size_t index = 1; index < instruction.size(); ++index) {
+                    if (instruction[index] < bound) markFlag(instruction[index], kFlagReferenced);
+                }
+            }
         }
     }
 
@@ -1238,6 +1374,106 @@ private:
             }
             previous = index;
         }
+    }
+
+    bool mergeSinglePredecessorBlocks() {
+        std::vector<std::uint32_t> entries;
+        collectBlocks(entries);
+        struct Chain {
+            std::uint32_t predecessors = 0u;
+            std::uint32_t next = kInvalidIndex;
+            std::uint32_t tail = 0u;
+            std::uint32_t head = 0u;
+            bool absorbed = false;
+            bool keepsLabel = false;
+        };
+        std::vector<Chain> chains(blockList.size());
+        for (const auto entry : entries) chains[entry].keepsLabel = true;
+        std::vector<std::uint32_t> targets;
+        for (std::uint32_t bi = 0u; bi < blockList.size(); ++bi) {
+            const auto& blk = blockList[bi];
+            auto& chain = chains[bi];
+            chain.tail = bi;
+            chain.head = bi;
+            if (blk.isLoopHeader || blk.continueHeader != 0u || blk.isSelectionMergeTarget || blk.isLoopMergeTarget) chain.keepsLabel = true;
+            if (blk.hasPhi) {
+                for (std::uint32_t idx = blk.firstInst; idx < blk.endInst; ++idx) {
+                    const auto instruction = cview(instructions[idx]);
+                    if (Opcode(instruction) == spv::OpPhi && instruction.size() != 5u) chain.keepsLabel = true;
+                }
+            }
+            targets.clear();
+            appendBranchTargets(cview(instructions[blk.lastNonEmpty]), targets);
+            for (const auto target : targets) {
+                if (findBlock(target) != nullptr) ++chains[scratchId[target]].predecessors;
+            }
+        }
+        bool merged = false;
+        for (std::uint32_t bi = 0u; bi < blockList.size(); ++bi) {
+            if (chains[bi].absorbed) continue;
+            while (true) {
+                const auto tail = chains[bi].tail;
+                const auto& blk = blockList[tail];
+                if (blk.selectionMerge != 0u || blk.isLoopHeader || blk.continueHeader != 0u) break;
+                const auto terminal = cview(instructions[blk.lastNonEmpty]);
+                if (Opcode(terminal) != spv::OpBranch || findBlock(terminal.at(1)) == nullptr) break;
+                const auto next = scratchId[terminal.at(1)];
+                if (next == bi || next == tail || chains[next].absorbed || chains[next].keepsLabel || chains[next].predecessors != 1u) break;
+                chains[next].absorbed = true;
+                chains[tail].next = next;
+                chains[bi].tail = chains[next].tail;
+                merged = true;
+            }
+        }
+        if (!merged) {
+            clearLabels();
+            return false;
+        }
+        std::vector<InstSlice> rebuilt;
+        rebuilt.reserve(instructions.size());
+        const auto keep = [&](std::size_t first, std::size_t end) {
+            for (auto index = first; index < end; ++index) {
+                if (!instructions[index].empty()) rebuilt.push_back(instructions[index]);
+            }
+        };
+        std::size_t cursor = 0u;
+        for (std::uint32_t bi = 0u; bi < blockList.size(); ++bi) {
+            const auto& blk = blockList[bi];
+            keep(cursor, blk.firstInst);
+            cursor = blk.endInst;
+            if (chains[bi].absorbed) continue;
+            keep(blk.firstInst, chains[bi].next == kInvalidIndex ? blk.endInst : blk.lastNonEmpty);
+            for (auto child = chains[bi].next; child != kInvalidIndex; child = chains[child].next) {
+                const auto& absorbed = blockList[child];
+                chains[child].head = bi;
+                markFlag(absorbed.label, kFlagRemoved);
+                if (absorbed.hasPhi) {
+                    for (std::uint32_t idx = absorbed.firstInst; idx < absorbed.endInst; ++idx) {
+                        const auto phi = cview(instructions[idx]);
+                        if (Opcode(phi) == spv::OpPhi) replaceInst(instructions[idx], spv::OpCopyObject, {phi.at(1), phi.at(2), phi.at(3)});
+                    }
+                }
+                keep(absorbed.firstInst + 1u, chains[child].next == kInvalidIndex ? absorbed.endInst : absorbed.lastNonEmpty);
+            }
+        }
+        keep(cursor, instructions.size());
+        const auto rename = [&](std::uint32_t& label) {
+            if (findBlock(label) != nullptr) label = blockList[chains[scratchId[label]].head].label;
+        };
+        for (const auto slice : rebuilt) {
+            const auto instruction = view(slice);
+            const auto op = Opcode(instruction);
+            if (op == spv::OpPhi) {
+                for (std::size_t operand = 4; operand < instruction.size(); operand += 2u) rename(instruction[operand]);
+            } else if (op == spv::OpSelectionMerge || op == spv::OpLoopMerge) {
+                rename(instruction.at(1));
+            }
+        }
+        clearLabels();
+        instructions = std::move(rebuilt);
+        firstFunctionInst = 0u;
+        while (firstFunctionInst < instructions.size() && Opcode(cview(instructions[firstFunctionInst])) != spv::OpFunction) ++firstFunctionInst;
+        return true;
     }
 
     void removeUnusedConstants() {
@@ -1471,6 +1707,7 @@ private:
     std::vector<std::uint32_t> wordPool;
     std::vector<InstSlice> instructions;
     std::vector<InstSlice> constants;
+    IdOnlyExtInstImports extInstImports;
     std::uint32_t bound = 0u;
     std::uint32_t firstFunctionInst = kInvalidIndex;
     bool maximallyReconverges = false;
@@ -1491,8 +1728,12 @@ private:
     std::vector<BlockInfo> blockList;
     std::vector<std::uint32_t> blockOrder;
     std::vector<std::uint32_t> edgePool;
-    std::vector<std::uint32_t> linearStamp;
-    std::uint32_t linearEpoch = 0u;
+    std::vector<std::uint32_t> pathStamp;
+    std::vector<std::uint32_t> visitStamp;
+    std::vector<std::uint32_t> mergeStamp;
+    std::vector<std::uint32_t> proofQueue;
+    std::uint32_t blockEpoch = 0u;
+    std::size_t selectionProofBudget = 0u;
     std::vector<std::uint8_t> liveBlocks;
 };
 
@@ -1500,6 +1741,180 @@ private:
 
 std::vector<std::uint32_t> SpecializeSpirv(std::span<const std::uint32_t> words) {
     return Specialization(words).Run();
+}
+
+std::vector<std::uint32_t> NormalizeSpirvConstants(std::span<const std::uint32_t> words) {
+    if (words.size() < 5u || words[0] != spv::MagicNumber) throw std::runtime_error("invalid specialized SPIR-V header");
+    const auto bound = words[3];
+    constexpr std::uint32_t none = UINT32_MAX;
+    struct Line {
+        std::size_t at;
+        std::uint32_t count;
+        spv::Op op;
+        bool function;
+        std::size_t result;
+    };
+    std::vector<Line> lines;
+    IdOnlyExtInstImports extInstImports;
+    std::vector<std::uint32_t> resultTypes(bound, 0u);
+    std::vector<std::uint32_t> intWidths(bound, 0u);
+    std::vector<bool> decorated(bound, false);
+    const auto checkId = [&](std::uint32_t id) {
+        if (id >= bound) throw std::runtime_error("a specialized SPIR-V id reaches its bound");
+        return id;
+    };
+    bool function = false;
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if (count == 0u || count > words.size() - cursor) throw std::runtime_error("truncated specialized SPIR-V instruction");
+        if (op == spv::OpFunction) function = true;
+        bool hasResult = false;
+        bool hasType = false;
+        spv::HasResultAndType(op, &hasResult, &hasType);
+        const std::size_t result = hasResult ? (hasType ? 2u : 1u) : 0u;
+        if (result != 0u && result >= count) throw std::runtime_error("truncated specialized SPIR-V instruction");
+        if ((op == spv::OpName || op == spv::OpMemberName || op == spv::OpDecorate || op == spv::OpDecorateId || op == spv::OpDecorateString) && count < 2u) throw std::runtime_error("truncated specialized SPIR-V instruction");
+        lines.push_back({cursor, count, op, function, result});
+        if (result != 0u) checkId(words[cursor + result]);
+        if (op == spv::OpExtInstImport) extInstImports.Add(words.subspan(cursor, count));
+        if (hasResult && hasType) resultTypes[words[cursor + 2u]] = words[cursor + 1u];
+        if (op == spv::OpTypeInt && count >= 3u) intWidths[checkId(words[cursor + 1u])] = words[cursor + 2u];
+        if (op == spv::OpDecorate || op == spv::OpDecorateId || op == spv::OpDecorateString) decorated[checkId(words[cursor + 1u])] = true;
+        if (op == spv::OpGroupDecorate) for (std::uint32_t index = 2u; index < count; ++index) decorated[checkId(words[cursor + index])] = true;
+        if (op == spv::OpFunctionEnd) function = false;
+        cursor += count;
+    }
+    const auto visit = [&](const Line& line, const auto& use) {
+        const std::span<const std::uint32_t> instruction(words.data() + line.at, line.count);
+        std::uint32_t switchLiteralWords = 1u;
+        if (line.op == spv::OpSwitch) {
+            if (line.count < 3u) return false;
+            const auto width = intWidths[checkId(resultTypes[checkId(instruction[1])])];
+            if (width == 64u) switchLiteralWords = 2u;
+            else if (width != 8u && width != 16u && width != 32u) return false;
+        }
+        return VisitIdOperands(instruction, switchLiteralWords, extInstImports, [&](std::size_t index) {
+            if (index != line.result) use(line.at + index);
+        });
+    };
+    const auto removable = [](spv::Op op) {
+        return op == spv::OpConstant || op == spv::OpConstantTrue || op == spv::OpConstantFalse || op == spv::OpConstantNull || op == spv::OpConstantComposite;
+    };
+    std::vector<std::uint32_t> uses(bound, 0u);
+    std::vector<std::uint32_t> definitions(bound, none);
+    for (std::size_t index = 0; index < lines.size(); ++index) {
+        const auto& line = lines[index];
+        if (!visit(line, [&](std::size_t at) { ++uses[checkId(words[at])]; })) return {words.begin(), words.end()};
+        if (!line.function && removable(line.op)) definitions[words[line.at + line.result]] = static_cast<std::uint32_t>(index);
+    }
+    std::vector<bool> dropped(lines.size(), false);
+    std::vector<std::uint32_t> dead;
+    const auto unused = [&](std::uint32_t id) {
+        return uses[id] == 0u && definitions[id] != none && !decorated[id] && !dropped[definitions[id]];
+    };
+    for (std::uint32_t id = 0; id < bound; ++id) {
+        if (unused(id)) dead.push_back(id);
+    }
+    while (!dead.empty()) {
+        const auto id = dead.back();
+        dead.pop_back();
+        if (!unused(id)) continue;
+        dropped[definitions[id]] = true;
+        visit(lines[definitions[id]], [&](std::size_t at) {
+            const auto operand = words[at];
+            if (--uses[operand] == 0u && unused(operand)) dead.push_back(operand);
+        });
+    }
+    std::vector<bool> pinned(bound, false);
+    std::vector<bool> usedInFunctions(bound, false);
+    for (std::size_t index = 0; index < lines.size(); ++index) {
+        const auto& line = lines[index];
+        if (dropped[index]) continue;
+        visit(line, [&](std::size_t at) {
+            if (line.function) usedInFunctions[words[at]] = true;
+            else pinned[words[at]] = true;
+        });
+    }
+    const auto scalar = [](spv::Op op) {
+        return op == spv::OpConstant || op == spv::OpConstantTrue || op == spv::OpConstantFalse;
+    };
+    const auto keyOf = [&](const Line& line) {
+        std::vector<std::uint32_t> key{words[line.at + 1u], static_cast<std::uint32_t>(line.op)};
+        key.insert(key.end(), words.begin() + static_cast<std::ptrdiff_t>(line.at + 3u), words.begin() + static_cast<std::ptrdiff_t>(line.at + line.count));
+        return key;
+    };
+    std::map<std::vector<std::uint32_t>, std::uint32_t> canonical;
+    for (std::size_t index = 0; index < lines.size(); ++index) {
+        const auto& line = lines[index];
+        if (dropped[index] || line.function || !scalar(line.op)) continue;
+        const auto id = words[line.at + line.result];
+        if (decorated[id] || !pinned[id]) continue;
+        const auto [found, created] = canonical.emplace(keyOf(line), id);
+        if (!created) found->second = std::min(found->second, id);
+    }
+    std::vector<bool> moved(lines.size(), false);
+    std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> remapped;
+    std::map<std::vector<std::uint32_t>, std::uint32_t> allocated;
+    for (std::size_t index = 0; index < lines.size(); ++index) {
+        const auto& line = lines[index];
+        if (dropped[index] || line.function || !scalar(line.op)) continue;
+        const auto id = words[line.at + line.result];
+        if (decorated[id] || !usedInFunctions[id]) continue;
+        auto key = keyOf(line);
+        if (!canonical.contains(key)) allocated.emplace(key, 0u);
+        remapped.emplace_back(id, std::move(key));
+        moved[index] = !pinned[id];
+    }
+    std::vector<bool> occupied(bound, false);
+    for (std::size_t index = 0; index < lines.size(); ++index) {
+        const auto& line = lines[index];
+        if (dropped[index]) continue;
+        if (!moved[index] && line.result != 0u) occupied[words[line.at + line.result]] = true;
+    }
+    std::uint32_t free = 1u;
+    for (auto& [key, id] : allocated) {
+        while (free < bound && occupied[free]) ++free;
+        if (free >= bound) throw std::runtime_error("normalized specialized SPIR-V has no free id for a constant");
+        id = free++;
+        canonical.emplace(key, id);
+    }
+    std::vector<std::uint32_t> remap(bound, 0u);
+    for (const auto& [id, key] : remapped) {
+        if (const auto target = canonical.at(key); target != id) remap[id] = target;
+    }
+    std::vector<bool> gone(bound, false);
+    for (std::size_t index = 0; index < lines.size(); ++index) {
+        if (dropped[index] || moved[index]) gone[words[lines[index].at + lines[index].result]] = true;
+    }
+    std::vector<std::uint32_t> normalized(words.begin(), words.begin() + 5);
+    normalized.reserve(words.size());
+    std::uint32_t highest = 0u;
+    bool inserted = false;
+    for (std::size_t index = 0; index < lines.size(); ++index) {
+        const auto& line = lines[index];
+        if (dropped[index] || moved[index]) continue;
+        if ((line.op == spv::OpName || line.op == spv::OpMemberName) && gone[checkId(words[line.at + 1u])]) continue;
+        if (!inserted && line.op == spv::OpFunction) {
+            for (const auto& [key, id] : allocated) {
+                normalized.push_back((static_cast<std::uint32_t>(key.size() + 1u) << 16u) | key[1]);
+                normalized.push_back(key[0]);
+                normalized.push_back(id);
+                normalized.insert(normalized.end(), key.begin() + 2, key.end());
+                highest = std::max(highest, id);
+            }
+            inserted = true;
+        }
+        if (line.result != 0u) highest = std::max(highest, words[line.at + line.result]);
+        const auto start = normalized.size();
+        normalized.insert(normalized.end(), words.begin() + static_cast<std::ptrdiff_t>(line.at), words.begin() + static_cast<std::ptrdiff_t>(line.at + line.count));
+        if (line.function) visit(line, [&](std::size_t at) {
+            if (remap[words[at]] != 0u) normalized[start + (at - line.at)] = remap[words[at]];
+        });
+    }
+    if (!inserted && !allocated.empty()) throw std::runtime_error("specialized SPIR-V uses constants outside a function");
+    normalized[3] = highest + 1u;
+    return normalized;
 }
 
 }

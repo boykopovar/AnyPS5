@@ -1,6 +1,7 @@
 #include "FreeTypeFontFixture.hpp"
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/CommandLineArgument.hpp"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -69,6 +70,28 @@ static void UnreadableLibrary(const Api& api) {
     Require(RefusesUnreadable([&] { api.get(misaligned, "truetype", "interpreter-version", &value); }));
     Require(value == 0xA5A5A5A5);
     Require(RefusesUnreadable([&] { api.set(misaligned, "truetype", "interpreter-version", &version); }));
+}
+
+static void UnreadableValue(const Api& api, GuestLibrary* library) {
+    auto* const unreadable = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    errno = 72;
+    Require(api.get(library, "truetype", "interpreter-version", unreadable) == FT_Err_Invalid_Argument);
+    Require(errno == 72);
+    errno = 73;
+    Require(api.set(library, "truetype", "interpreter-version", unreadable) == FT_Err_Invalid_Argument);
+    Require(errno == 73);
+    errno = 74;
+    Require(api.get(library, "autofitter", "increase-x-height", unreadable) == FT_Err_Invalid_Argument);
+    Require(errno == 74);
+    errno = 75;
+    Require(api.set(library, "autofitter", "increase-x-height", unreadable) == FT_Err_Invalid_Argument);
+    Require(errno == 75);
+    errno = 76;
+    Require(api.get(library, "autofitter", "glyph-to-script-map", unreadable) == FT_Err_Invalid_Argument);
+    Require(errno == 76);
+    errno = 77;
+    Require(api.set(library, "ot-svg", "svg-hooks", unreadable) == FT_Err_Invalid_Argument);
+    Require(errno == 77);
 }
 
 template <typename TValue>
@@ -225,6 +248,7 @@ static void Run(const Api& api) {
     Require(api.initialize(&library) == 0 && api.initialize(&other) == 0);
     Require(FT_Init_FreeType(&native) == 0 && FT_Init_FreeType(&nativeOther) == 0);
     UnreadableLibrary(api);
+    UnreadableValue(api, library);
     Query<std::uint32_t>(api, library, native, "truetype", "interpreter-version");
     for (const auto version : {35u, 40u, 38u, 0u, 0xFFFFFFFFu}) {
         Change(api, library, native, other, nativeOther, "truetype", "interpreter-version", version);
@@ -340,7 +364,7 @@ int main(int argc, char** argv) {
     const bool patched = std::strcmp(argv[2], "patched") == 0;
     Require(patched || std::strcmp(argv[2], "unpatched") == 0);
 #ifdef _WIN32
-    auto module = LoadLibraryW(std::filesystem::path(argv[1]).c_str());
+    auto module = LoadLibraryW(ArgumentPath(argv, 1).c_str());
     if (!module) std::fprintf(stderr, "LoadLibraryW failed: %lu\n", GetLastError());
 #else
     auto module = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);

@@ -58,6 +58,12 @@ int APS5_VABI cpuset_getaffinity_nid_postfix(int level, int which, std::int64_t 
     if (size < sizeof(KernelCpumask) || size > 16) return fail(GuestErange);
     auto* self = scePthreadSelf();
     KernelCpumask affinity = 0;
+    auto cpuset = GuestCpusetTarget::Process;
+    const auto cpusetAffinity = [&]() -> KernelCpumask {
+        if (cpuset == GuestCpusetTarget::Root) return RootCpumask;
+        if (cpuset == GuestCpusetTarget::Other) NotImplemented_nid_no_patch("cpuset_getaffinity of a set the process is not in");
+        return GuestProcessCpusetAffinity();
+    };
     switch (which) {
     case WhichThread: {
         const auto tid = id == -1 ? self->tid : id;
@@ -68,7 +74,8 @@ int APS5_VABI cpuset_getaffinity_nid_postfix(int level, int which, std::int64_t 
         if (id != -1 && id != getpid_nid_postfix()) return fail(GuestEsrch);
         break;
     case WhichCpuset:
-        if (id != -1) NotImplemented_nid_no_patch("cpuset_getaffinity of a numbered cpuset");
+        cpuset = FindGuestCpuset(id);
+        if (cpuset == GuestCpusetTarget::Missing) return fail(GuestEsrch);
         break;
     case WhichJail:
         return fail(GuestEsrch);
@@ -85,13 +92,13 @@ int APS5_VABI cpuset_getaffinity_nid_postfix(int level, int which, std::int64_t 
         break;
     case LevelCpuset:
         if (which == WhichIrq || which == WhichDomain) return fail(GuestEinval);
-        affinity = GuestProcessCpusetAffinity();
+        affinity = cpusetAffinity();
         break;
     case LevelWhich:
         if (which == WhichIrq) NotImplemented_nid_no_patch("cpuset_getaffinity of an interrupt");
         if (which == WhichDomain) NotImplemented_nid_no_patch("cpuset_getaffinity of a memory domain");
         if (which == WhichProcess) affinity = LiveGuestThreadsAffinity();
-        else if (which == WhichCpuset) affinity = GuestProcessCpusetAffinity();
+        else if (which == WhichCpuset) affinity = cpusetAffinity();
         break;
     default:
         return fail(GuestEinval);
@@ -122,6 +129,7 @@ int APS5_VABI cpuset_setaffinity_nid_postfix(int level, int which, std::int64_t 
     }
     auto* self = scePthreadSelf();
     const auto threadExists = [&] { return id == -1 || id == self->tid || LiveGuestThreadExists(id); };
+    auto cpuset = GuestCpusetTarget::Process;
     switch (level) {
     case LevelRoot:
     case LevelCpuset:
@@ -133,7 +141,8 @@ int APS5_VABI cpuset_setaffinity_nid_postfix(int level, int which, std::int64_t 
             if (id != -1 && id != getpid_nid_postfix()) return fail(GuestEsrch);
             break;
         case WhichCpuset:
-            if (id != -1) NotImplemented_nid_no_patch("cpuset_setaffinity of a numbered cpuset");
+            cpuset = FindGuestCpuset(id);
+            if (cpuset == GuestCpusetTarget::Missing) return fail(GuestEsrch);
             break;
         case WhichJail:
             return fail(GuestEsrch);
@@ -142,7 +151,8 @@ int APS5_VABI cpuset_setaffinity_nid_postfix(int level, int which, std::int64_t 
         default:
             return fail(GuestEinval);
         }
-        if (level == LevelRoot) return fail(GuestEperm);
+        if (level == LevelRoot || cpuset == GuestCpusetTarget::Root) return fail(GuestEperm);
+        if (cpuset == GuestCpusetTarget::Other) NotImplemented_nid_no_patch("cpuset_setaffinity of a set the process is not in");
         break;
     case LevelWhich:
         switch (which) {
@@ -153,7 +163,10 @@ int APS5_VABI cpuset_setaffinity_nid_postfix(int level, int which, std::int64_t 
             if (id != -1 && id != getpid_nid_postfix()) return fail(GuestEsrch);
             break;
         case WhichCpuset:
-            NotImplemented_nid_no_patch(id == -1 ? "cpuset_setaffinity of the calling thread's base cpuset" : "cpuset_setaffinity of a numbered cpuset");
+            cpuset = FindGuestCpuset(id);
+            if (cpuset == GuestCpusetTarget::Missing) return fail(GuestEsrch);
+            if (cpuset == GuestCpusetTarget::Root) return fail(GuestEperm);
+            if (cpuset == GuestCpusetTarget::Other) NotImplemented_nid_no_patch("cpuset_setaffinity of a set the process is not in");
             break;
         case WhichJail:
             return fail(GuestEsrch);
@@ -173,7 +186,7 @@ int APS5_VABI cpuset_setaffinity_nid_postfix(int level, int which, std::int64_t 
     std::memcpy(&requested, buffer.data(), sizeof(requested));
     const KernelCpumask affinity = requested & sceKernelGetAvailableCpumask();
     if (affinity == 0) return fail(GuestEdeadlk);
-    if (level == LevelCpuset) {
+    if (level == LevelCpuset || which == WhichCpuset) {
         if (!SetLiveGuestProcessCpuset(affinity)) return fail(GuestEdeadlk);
     } else if (which == WhichProcess) {
         if (!SetLiveGuestThreadsAffinity(affinity)) return fail(GuestEdeadlk);
@@ -196,10 +209,10 @@ int APS5_VABI rtprio_thread_nid_postfix(int function, int lwpid, GuestRtPrio* pr
     };
     if (function != Lookup && function != Set) return fail(function == 2 ? GuestEsrch : GuestEinval);
     auto* self = scePthreadSelf();
-    int policy = self->schedPolicy.load(std::memory_order_relaxed);
-    int schedPriority = self->priority.load(std::memory_order_relaxed);
-    const bool other = lwpid != 0 && static_cast<std::int64_t>(lwpid) != static_cast<std::int64_t>(self->tid);
-    if (other && !GetLiveGuestThreadSched_nid_no_patch(lwpid, policy, schedPriority)) return fail(GuestEsrch);
+    const std::int64_t targetTid = lwpid == 0 ? static_cast<std::int64_t>(self->tid) : lwpid;
+    int policy = 0;
+    int schedPriority = 0;
+    if (!GetLiveGuestThreadSched_nid_no_patch(targetTid, policy, schedPriority)) return fail(GuestEsrch);
     if (priority == nullptr) return fail(GuestEfault);
     GuestRtPrio requested{};
     if (function == Set && !GuestCopyIn_nid_no_patch(&requested, priority, sizeof(requested))) return fail(GuestEfault);
@@ -222,7 +235,10 @@ int APS5_VABI rtprio_thread_nid_postfix(int function, int lwpid, GuestRtPrio* pr
         NotImplemented_nid_no_patch("rtprio_thread: a normal-class set with the FIFO bit");
     }
     if (requestedClass != Realtime || value < 256 || value > 767) return fail(GuestEinval);
-    NotImplemented_nid_no_patch("rtprio_thread: a real-time priority change");
+    const int newPolicy = requested.type == Fifo ? GuestSchedFifo : GuestSchedRr;
+    const int newPriority = static_cast<int>(value);
+    if (!SetLiveGuestThreadSched_nid_no_patch(targetTid, newPolicy, newPriority)) return fail(GuestEsrch);
+    return 0;
 }
 
 int APS5_VABI pthread_setconcurrency_nid_postfix(int newLevel) {
@@ -255,10 +271,14 @@ void APS5_VABI pthread_exit_nid_postfix(void* value) {
 
 int APS5_VABI scePthreadGetschedparam(Pthread thread, int* policy, KernelSchedParam* param) {
     if (!policy || !param) return SCE_KERNEL_ERROR_EINVAL;
+    int currentPolicy = 0;
     KernelSchedParam current{};
-    const int result = scePthreadGetprio(thread, &current.sched_priority);
-    if (result != 0) return result;
-    const int currentPolicy = thread->schedPolicy.load(std::memory_order_relaxed);
+    {
+        const auto live = LockLiveGuestThread(thread);
+        if (!live) return SCE_KERNEL_ERROR_ESRCH;
+        currentPolicy = thread->schedPolicy.load(std::memory_order_relaxed);
+        current.sched_priority = thread->priority.load(std::memory_order_relaxed);
+    }
     if (!GuestCopyOut_nid_no_patch(param, &current, sizeof(current)) ||
         !GuestCopyOut_nid_no_patch(policy, &currentPolicy, sizeof(currentPolicy)))
         return SCE_KERNEL_ERROR_EFAULT;
@@ -270,19 +290,23 @@ int APS5_VABI scePthreadSetschedparam(Pthread thread, int policy, const KernelSc
     KernelSchedParam requested{};
     if (!GuestCopyIn_nid_no_patch(&requested, param, sizeof(requested))) return SCE_KERNEL_ERROR_EFAULT;
     if (!AcceptsSchedParam(policy, requested.sched_priority)) return SCE_KERNEL_ERROR_EINVAL;
-    const int result = scePthreadSetprio(thread, requested.sched_priority);
-    if (result == 0) thread->schedPolicy.store(policy, std::memory_order_relaxed);
-    return result;
+    if (!thread) return SCE_KERNEL_ERROR_EINVAL;
+    const auto live = LockLiveGuestThread(thread);
+    if (!live) return SCE_KERNEL_ERROR_ESRCH;
+    thread->schedPolicy.store(policy, std::memory_order_relaxed);
+    thread->priority.store(requested.sched_priority, std::memory_order_relaxed);
+    ApplyHostThreadPriority(thread, requested.sched_priority);
+    return 0;
 }
 
 int APS5_VABI pthread_getschedparam_nid_postfix(Pthread thread, int* policy, KernelSchedParam* param) {
-    if (!policy || !param) return PosixThread::GUEST_EINVAL;
+    if (!thread || !policy || !param) return PosixThread::GUEST_EINVAL;
     int currentPolicy = 0;
     KernelSchedParam currentParam{};
     if (const int error = PosixThread::ToErrno(scePthreadGetschedparam(thread, &currentPolicy, &currentParam))) return error;
     if (!GuestCopyOut_nid_no_patch(policy, &currentPolicy, sizeof(currentPolicy)) ||
         !GuestCopyOut_nid_no_patch(param, &currentParam, sizeof(currentParam)))
-        return PosixThread::GUEST_EFAULT;
+        GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -296,13 +320,9 @@ static std::unique_lock<std::mutex> SchedTarget(int pid, Pthread& thread, const 
         thread = scePthreadSelf();
         return LockLiveGuestThread(thread);
     }
-#ifndef __APPLE__
     auto lock = LockMainGuestThread_nid_no_patch(thread);
     if (lock.owns_lock()) return lock;
     throw std::runtime_error(std::string(function) + ": the own pid selects the main thread, which has not called scePthreadSelf or has exited");
-#else
-    throw std::runtime_error(std::string(function) + ": the own pid selects the guest main thread, which is not identified on macOS");
-#endif
 }
 
 static int SchedFailure(int error) {
@@ -345,6 +365,7 @@ int APS5_VABI sched_setparam_nid_postfix(int pid, const KernelSchedParam* param)
         throw std::runtime_error("sched_setparam: the thread's policy " + std::to_string(policy) + " is neither SCHED_FIFO nor SCHED_RR, for which the answer of a PS5 is unmeasured");
     if (!InSchedRange(policy, requested.sched_priority)) return SchedFailure(PosixThread::GUEST_EPERM);
     thread->priority.store(requested.sched_priority, std::memory_order_relaxed);
+    ApplyHostThreadPriority(thread, requested.sched_priority);
     return 0;
 }
 
@@ -401,7 +422,7 @@ int APS5_VABI pthread_join_nid_postfix(Pthread thread, void** value) {
 int APS5_VABI pthread_timedjoin_np_nid_postfix(Pthread thread, void** value, const KernelTimespec* abstime) {
     if (abstime == nullptr) return PosixThread::GUEST_EINVAL;
     KernelTimespec deadline{};
-    if (!GuestCopyIn_nid_no_patch(&deadline, abstime, sizeof(deadline))) return PosixThread::GUEST_EFAULT;
+    if (!GuestCopyIn_nid_no_patch(&deadline, abstime, sizeof(deadline))) GuestFault_nid_no_patch(__func__);
     if (deadline.tv_sec < 0 || deadline.tv_nsec < 0 || deadline.tv_nsec >= 1000000000)
         return PosixThread::GUEST_EINVAL;
     return PosixThread::ToErrno(JoinThread_nid_no_patch(thread, value, &deadline));
@@ -452,6 +473,10 @@ struct RegisterPthreadOnLoad {
             reinterpret_cast<decltype(sync.detach)>(scePthreadDetach),
             reinterpret_cast<decltype(sync.join)>(scePthreadJoin),
             scePthreadYield,
+            reinterpret_cast<decltype(sync.mutexTimedlock)>(scePthreadMutexTimedlock),
+            reinterpret_cast<decltype(sync.condTimedwait)>(scePthreadCondTimedwait),
+            __pthread_cleanup_push_imp_nid_postfix,
+            __pthread_cleanup_pop_imp_nid_postfix,
         };
         RegisterPthreadSyncForwards_nid_no_patch(&sync);
     }
@@ -460,18 +485,18 @@ const RegisterPthreadOnLoad gRegisterPthread;
 }
 
 int APS5_VABI pthread_rename_np_nid_postfix(Pthread thread, const char* name) {
-    if (!thread || !name) return PosixThread::ToErrno(scePthreadRename(thread, name));
-    std::string copy;
-    if (const int error = CopyGuestString_nid_no_patch(name, 32, copy)) return error;
-    return PosixThread::ToErrno(scePthreadRename(thread, copy.c_str()));
+    return PosixThread::ToErrno(scePthreadRename(thread, name));
 }
 
 int APS5_VABI pthread_getname_np_nid_postfix(Pthread thread, char* name) {
     if (!thread) return PosixThread::GUEST_ESRCH;
     if (!name) return PosixThread::GUEST_EFAULT;
+    auto registered = LockRegisteredGuestThread(thread);
+    if (!registered) return PosixThread::GUEST_ESRCH;
     // A joined thread answers ESRCH on the console (PS5 firmware 13.60); the object is retained
     // after scePthreadJoin, so _joined tells it apart from a live thread.
     if (thread->_joined.load(std::memory_order_acquire)) return PosixThread::GUEST_ESRCH;
+    registered.unlock();
     return PosixThread::ToErrno(scePthreadGetname(thread, name));
 }
 
@@ -496,6 +521,8 @@ int APS5_VABI pthread_getcpuclockid_nid_postfix(Pthread thread, int* clockId) {
     constexpr int guestFault = 14;
     if (!thread) return PosixThread::GUEST_EINVAL;
     if (!clockId) return guestFault;
+    const auto registered = LockRegisteredGuestThread(thread);
+    if (!registered) return PosixThread::GUEST_ESRCH;
     const int id = GuestThreadCpuClockId(thread);
     if (!GuestCopyOut_nid_no_patch(clockId, &id, sizeof(id))) return guestFault;
     return 0;
@@ -524,9 +551,12 @@ int APS5_VABI pthread_setprio_nid_postfix(Pthread thread, int prio) {
 }
 
 int APS5_VABI pthread_setschedparam_nid_postfix(Pthread thread, int policy, const KernelSchedParam* param) {
-    if (!param) return PosixThread::GUEST_EINVAL;
+    if (!thread) return PosixThread::GUEST_EINVAL;
     KernelSchedParam requested{};
-    if (!GuestCopyIn_nid_no_patch(&requested, param, sizeof(requested))) return PosixThread::GUEST_EFAULT;
+    if (!GuestCopyIn_nid_no_patch(&requested, param, sizeof(requested))) {
+        if (!LockLiveGuestThread(thread)) return PosixThread::GUEST_ESRCH;
+        GuestFault_nid_no_patch(__func__);
+    }
     return PosixThread::ToErrno(scePthreadSetschedparam(thread, policy, &requested));
 }
 
