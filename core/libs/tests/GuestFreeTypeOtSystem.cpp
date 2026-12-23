@@ -177,6 +177,10 @@ void OpenFile() {
     Require(!stream.descriptor && stream.size == 0 && !stream.base && stream.memory == memory, "closing releases the file and clears the size");
 }
 
+std::uint64_t APS5_VABI CountEmptyRead(GuestStreamRec*, std::uint64_t, std::uint8_t*, std::uint64_t count) {
+    return count ? count : 1;
+}
+
 void HugeOffsets() {
     const auto bytes = Pattern(300);
     Library owner;
@@ -194,7 +198,8 @@ void HugeOffsets() {
                 std::uint8_t buffer[4]{0x5A, 0x5A, 0x5A, 0x5A};
                 Require(stream.read(&stream, offset, buffer, 4) == 0, "a read beyond the offset limit returns no bytes");
                 Require(buffer[0] == 0x5A && buffer[3] == 0x5A, "a read beyond the offset limit leaves the buffer");
-                Require(stream.read(&stream, offset, nullptr, 0) == 1, "a seek beyond the offset limit fails");
+                const std::uint64_t seek = offset > size || offset != pos;
+                Require(stream.read(&stream, offset, nullptr, 0) == seek, "a seek beyond the offset limit fails unless the stream is already there");
                 Require(stream.pos == pos && stream.size == size, "a failed callback leaves the stream record");
             }
         }
@@ -208,6 +213,17 @@ void HugeOffsets() {
     Require(FT_Stream_Seek_nid_postfix(&stream, limit + 1) == InvalidStreamOperation && stream.pos == 8,
             "FT_Stream_Seek reports the failed seek and keeps the position");
     Require(FT_Stream_ReadAt_nid_postfix(&stream, limit + 1, buffer, 4) == InvalidStreamOperation, "FT_Stream_ReadAt reports the failed read");
+    stream.pos = 8;
+    for (std::uint8_t* target : {static_cast<std::uint8_t*>(nullptr), buffer}) {
+        Require(FT_Stream_ReadAt_nid_postfix(&stream, limit + 1, target, 0) == InvalidStreamOperation && stream.pos == 8,
+                "an empty FT_Stream_ReadAt reports the failed seek and keeps the position");
+    }
+    Require(FT_Stream_ReadAt_nid_postfix(&stream, 16, buffer, 0) == 0 && stream.pos == 16, "an empty FT_Stream_ReadAt moves to an ordinary offset");
+    stream.pos = limit + 1;
+    Require(FT_Stream_ReadAt_nid_postfix(&stream, limit + 1, buffer, 0) == 0 && stream.pos == limit + 1, "an empty FT_Stream_ReadAt at the position stays there");
+    Require(FT_Stream_TryRead_nid_postfix(&stream, buffer, 0) == 0 && stream.pos == limit + 1, "an empty FT_Stream_TryRead keeps the position");
+    Require(FT_Stream_EnterFrame_nid_postfix(&stream, 0) == 0 && stream.pos == limit + 1, "an empty frame keeps the position");
+    FT_Stream_ExitFrame_nid_postfix(&stream);
     Require(FT_Stream_TryRead_nid_postfix(&stream, buffer, 4) == 0 && stream.pos == limit + 1, "FT_Stream_TryRead reads nothing");
     int error = 0;
     Require(FT_Stream_ReadChar_nid_postfix(&stream, &error) == 0 && error == InvalidStreamOperation, "FT_Stream_ReadChar reports the failed read");
@@ -216,6 +232,11 @@ void HugeOffsets() {
     Require(FT_Stream_EnterFrame_nid_postfix(&stream, 4) == InvalidStreamOperation && !stream.base && !stream.cursor && !stream.limit,
             "FT_Stream_EnterFrame reports the failed read");
     Require(owner.recorder.allocs == 1 && owner.recorder.frees == 1, "a failed frame is released");
+
+    GuestStreamRec custom{};
+    custom.size = top;
+    custom.read = CountEmptyRead;
+    Require(FT_Stream_ReadAt_nid_postfix(&custom, limit + 1, buffer, 0) == 0 && custom.pos == limit + 2, "a guest callback result is added to the position");
 
     stream.size = 300;
     Require(FT_Stream_ReadAt_nid_postfix(&stream, 16, buffer, 4) == 0 && std::memcmp(buffer, bytes.data() + 16, 4) == 0 && stream.pos == 20,
