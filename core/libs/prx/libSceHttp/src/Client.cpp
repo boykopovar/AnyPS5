@@ -313,6 +313,17 @@ public:
         }
     }
 
+    std::string FieldLine() {
+        auto line = Line();
+        while (!line.empty()) {
+            if (pending.empty() && !Receive()) throw HttpFailure("truncated HTTP headers");
+            if (pending.front() != ' ' && pending.front() != '\t') break;
+            line += ' ';
+            line += Trim(Line());
+        }
+        return line;
+    }
+
     void Append(std::vector<std::uint8_t>& body, std::uint64_t size) {
         while (size != 0) {
             if (pending.empty() && !Receive()) throw HttpFailure("truncated HTTP body");
@@ -447,7 +458,7 @@ struct HttpClientState : Aps5HttpClient {
                 const auto responseTime = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
                 headers.clear();
                 for (;;) {
-                    const auto field = connection.Line();
+                    const auto field = connection.FieldLine();
                     if (field.empty()) break;
                     auto [name, value] = Field(field);
                     if (name != "content-range" && name != "content-length" && name != "content-encoding" && name != "transfer-encoding" && name != "location" && name != "etag" && name != "last-modified" && name != "date") continue;
@@ -495,7 +506,7 @@ struct HttpClientState : Aps5HttpClient {
                     const auto count = *parsedSize;
                     if (count == 0) {
                         for (;;) {
-                            const auto field = connection.Line();
+                            const auto field = connection.FieldLine();
                             if (field.empty()) break;
                             auto [name, value] = Field(field);
                             if (name != "etag") continue;

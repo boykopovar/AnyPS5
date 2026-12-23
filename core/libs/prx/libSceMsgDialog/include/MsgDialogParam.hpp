@@ -19,7 +19,8 @@ inline constexpr int ButtonTypeOk = 0;
 inline constexpr int ButtonTypeYesNo = 1;
 inline constexpr int ButtonTypeNone = 2;
 inline constexpr int ButtonTypeOkCancel = 3;
-inline constexpr int ButtonTypeYesNoFocusNo = 4;
+inline constexpr int ButtonTypeYesNoFocusNo = 7;
+inline constexpr int ButtonTypeOkCancelFocusCancel = 8;
 
 inline constexpr int ButtonIdOk = 1;
 inline constexpr int ButtonIdNo = 2;
