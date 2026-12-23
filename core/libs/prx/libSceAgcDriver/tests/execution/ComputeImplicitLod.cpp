@@ -20,6 +20,7 @@ using AgcDriver::Graphics::Require;
 using ShaderRecompiler::ShaderStage;
 
 constexpr std::uint32_t Invocations = 384;
+constexpr std::uint32_t PartialInvocations = Invocations - 6u;
 constexpr std::uint32_t Words = 8;
 constexpr std::uint32_t Size = 64;
 constexpr std::uint32_t Mips = 7;
@@ -137,12 +138,16 @@ void FillLineInput() {
     }
 }
 
-void Check(const std::string& run) {
+void Check(const std::string& run, bool baseLevel, std::uint32_t invocations) {
     constexpr std::array<const char*, 6> names{"image_sample", "image_sample_b +1", "image_sample_b -1", "image_sample_lz", "image_sample_l", "image_sample_c"};
-    for (std::uint32_t result = 0; result < names.size(); ++result) for (std::uint32_t tid = 0; tid < Invocations; ++tid) {
+    for (std::uint32_t tid = invocations; tid < Invocations; ++tid) for (std::uint32_t result = 0; result < names.size(); ++result) {
+        Require(Output[tid * Words + result] == 0xdeadbeefu, "compute implicit LOD " + run + ": invocation " + std::to_string(tid) + " is past the partial group but stored " + names[result]);
+    }
+    for (std::uint32_t result = 0; result < names.size(); ++result) for (std::uint32_t tid = 0; tid < invocations; ++tid) {
         const auto level = ImplicitLevel(tid);
-        const std::array<std::uint32_t, 6> levels{level, level + 1u, level == 0u ? 0u : level - 1u, 0u, (tid / 4u) % Mips, level};
-        const auto expected = result == 5u ? (CompareReference < LevelMark(level) ? 1.0f : 0.0f) : LevelMark(levels[result]);
+        const auto implicit = baseLevel ? 0u : level;
+        const std::array<std::uint32_t, 6> levels{implicit, baseLevel ? 0u : level + 1u, implicit == 0u ? 0u : level - 1u, 0u, (tid / 4u) % Mips, implicit};
+        const auto expected = result == 5u ? (CompareReference < LevelMark(levels[result]) ? 1.0f : 0.0f) : LevelMark(levels[result]);
         const auto actual = std::bit_cast<float>(Output[tid * Words + result]);
         Require(actual == expected, "compute implicit LOD " + run + ": invocation " + std::to_string(tid) + " " + names[result] + " is " + std::to_string(actual) + ", expected " + std::to_string(expected) + " at mip " + std::to_string(levels[result]));
     }
@@ -182,14 +187,15 @@ std::vector<std::uint32_t> UserData(std::uint32_t groupThreads, bool line = fals
     return userData;
 }
 
-bool Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::uint32_t groupThreads, const ShaderRecompiler::SpirvTarget& target, bool zeroUnusedDims = false, bool line = false, bool maskedQuad = false) {
+bool Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::uint32_t groupThreads, const ShaderRecompiler::SpirvTarget& target, bool zeroUnusedDims = false, bool line = false, bool maskedQuad = false, bool baseLevel = false, bool partialGroups = false) {
     if (maskedQuad) std::printf("compute implicit LOD masked quad coordinate: wave%u subgroup%u threads%u spanned requested %u\n", waveSize, target.subgroupSize, groupThreads, static_cast<unsigned>(target.spannedWaves));
     Output.fill(0xdeadbeefu);
     const auto userData = UserData(groupThreads, line);
     const auto code = maskedQuad ? std::span<const std::uint32_t>(MaskedQuadCode) : line ? std::span<const std::uint32_t>(CompareCode) : std::span<const std::uint32_t>(Code);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const auto unused = zeroUnusedDims ? 0u : 1u;
-    const ShaderRecompiler::ShaderComputeStageInfo compute{{groupThreads, unused, unused}, 0u, {true, false, false}, false, 1};
+    ShaderRecompiler::ShaderComputeStageInfo compute{{groupThreads, unused, unused}, 0u, {true, false, false}, false, 1};
+    if (partialGroups) compute.partialThreads = {PartialInvocations, 1u, 1u};
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {waveSize, 0, userData, compute, std::nullopt, std::nullopt, memory},
@@ -197,18 +203,7 @@ bool Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::uint32_t 
         {0, 0, 0, 128}
     };
     request.useCache = false;
-    ShaderRecompiler::RecompileResult compiled;
-    try {
-        compiled = ShaderRecompiler::Recompile(request);
-    } catch (const std::exception& error) {
-        const std::string refusal = error.what();
-        const bool derivatives = TargetHasCapability(target, spv::CapabilityComputeDerivativeGroupLinearKHR) && (std::ranges::find(target.supportedExtensions, "SPV_KHR_compute_shader_derivatives") != target.supportedExtensions.end() || std::ranges::find(target.supportedExtensions, "SPV_NV_compute_shader_derivatives") != target.supportedExtensions.end());
-        if (!derivatives && refusal.find("ComputeDerivativeGroupLinearKHR") != std::string::npos) {
-            std::printf("skipped, compute derivatives are unavailable: %s\n", error.what());
-            return false;
-        }
-        throw;
-    }
+    const auto compiled = ShaderRecompiler::Recompile(request);
     if (!maskedQuad) Require(std::ranges::any_of(compiled.bindings, [](const auto& binding) {
         return binding.kind == ShaderRecompiler::DescriptorKind::Sampler && std::ranges::find(binding.samplerDepthCompare, true) != binding.samplerDepthCompare.end();
     }), "compute implicit LOD: R32_FLOAT comparison did not select a native comparison sampler");
@@ -229,43 +224,29 @@ bool Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::uint32_t 
     const auto run = "wave" + std::to_string(waveSize) + " subgroup" + std::to_string(target.subgroupSize) + " threads" + std::to_string(groupThreads) + (zeroUnusedDims ? " zero unused dimensions" : "") + (target.spannedWaves ? " spanned requested" : "") + (line ? " native DIM2D comparison on 1D" : "") + (maskedQuad ? " masked quad coordinate" : "");
     if (maskedQuad) CheckMaskedQuad(run);
     else if (line) CheckLine(run);
-    else Check(run);
+    else Check(run, baseLevel, partialGroups ? PartialInvocations : Invocations);
     std::printf("compute implicit LOD %s passed\n", run.c_str());
     return true;
 }
 
-void CheckRefusals(const ShaderRecompiler::SpirvTarget& target) {
-    auto userData = UserData(128);
-    const std::span<const std::uint32_t> code(CompareCode);
-    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
-    const ShaderRecompiler::ShaderComputeStageInfo compute{{128, 1, 1}, 0u, {true, false, false}, false, 1};
-    ShaderRecompiler::RecompileRequest request{
-        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
-        {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
-        target,
-        {0, 0, 0, 128}
-    };
-    request.useCache = false;
-    const auto refused = [&](const char* name, std::string_view expected) {
-        std::string refusal;
-        try {
-            static_cast<void>(ShaderRecompiler::Recompile(request));
-        } catch (const std::exception& error) {
-            refusal = error.what();
-        }
-        Require(refusal.find(expected) != std::string::npos, std::string("compute implicit LOD ") + name + " was not refused as expected: " + refusal);
-        std::printf("compute implicit LOD %s refused as expected\n", name);
+void CheckBaseLevel(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target) {
+    const auto run = [&](const char* name, const ShaderRecompiler::SpirvTarget& without, std::uint32_t threads, bool partialGroups) {
+        static_cast<void>(Run(device, 32, threads, without, false, false, false, true, partialGroups));
+        std::printf("compute implicit LOD %s samples LOD 0\n", name);
     };
     std::vector<std::uint32_t> capabilities(target.supportedCapabilities.begin(), target.supportedCapabilities.end());
     std::erase(capabilities, static_cast<std::uint32_t>(spv::CapabilityComputeDerivativeGroupLinearKHR));
-    request.target.supportedCapabilities = capabilities;
-    refused("missing capability", "require enabled ComputeDerivativeGroupLinearKHR and SPV_KHR_compute_shader_derivatives");
-    request.target = target;
+    auto changed = target;
+    changed.supportedCapabilities = capabilities;
+    run("without the derivative capability", changed, 128u, false);
     std::vector<std::string_view> extensions(target.supportedExtensions.begin(), target.supportedExtensions.end());
     std::erase(extensions, std::string_view("SPV_KHR_compute_shader_derivatives"));
     std::erase(extensions, std::string_view("SPV_NV_compute_shader_derivatives"));
-    request.target.supportedExtensions = extensions;
-    refused("missing extension", "require enabled ComputeDerivativeGroupLinearKHR and SPV_KHR_compute_shader_derivatives");
+    changed = target;
+    changed.supportedExtensions = extensions;
+    run("without a derivative extension", changed, 128u, false);
+    run("with two threads per group", target, 2u, false);
+    run("with partial groups", target, 128u, true);
 }
 
 }
@@ -280,6 +261,10 @@ int main(int argc, char** argv) {
         const auto wave32 = device->ComputeTarget(32);
         const auto wave64 = device->ComputeTarget(64);
         if (maskedQuad) {
+            if (!TargetHasCapability(wave32, spv::CapabilityComputeDerivativeGroupLinearKHR)) {
+                std::puts("skipped, compute derivatives are unavailable");
+                return VulkanTestSkipped;
+            }
             FillMaskedQuadInput();
             if (!Run(*device, 32, 128, wave32, false, false, true)) return VulkanTestSkipped;
             if (!Run(*device, 64, 128, wave64, false, false, true)) return VulkanTestSkipped;
@@ -295,6 +280,11 @@ int main(int argc, char** argv) {
             return 0;
         }
         FillInput();
+        CheckBaseLevel(*device, wave32);
+        if (!TargetHasCapability(wave32, spv::CapabilityComputeDerivativeGroupLinearKHR)) {
+            std::puts("skipped, compute derivatives are unavailable for the implicit LOD cases");
+            return VulkanTestSkipped;
+        }
         if (!Run(*device, 32, 128, wave32)) return VulkanTestSkipped;
         if (!Run(*device, 64, 128, wave64)) return VulkanTestSkipped;
         if (wave32.subgroupSize == 32u) {
@@ -306,7 +296,6 @@ int main(int argc, char** argv) {
             std::puts("skipped, a 32-lane compute subgroup is unavailable for the wave64 spanned-request case");
         }
         if (!Run(*device, 32, 4, wave32, true)) return VulkanTestSkipped;
-        CheckRefusals(wave32);
         FillTexture(true);
         FillLineInput();
         if (!Run(*device, 32, 128, wave32, false, true)) return VulkanTestSkipped;

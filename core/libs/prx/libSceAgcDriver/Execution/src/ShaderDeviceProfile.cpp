@@ -107,6 +107,7 @@ ShaderDeviceProfile::ShaderDeviceProfile(const ShaderRecompiler::SpirvTarget& ta
     Require(std::ranges::find(extensionViews, "SPV_NV_compute_shader_derivatives") == extensionViews.end() || (linearDerivatives && nvDerivatives), "shader device profile requires enabled computeDerivativeGroupLinear and VK_NV_compute_shader_derivatives");
     this->target.supportedCapabilities = capabilities;
     this->target.supportedExtensions = extensionViews;
+    this->target.nullDescriptor = nullDescriptors;
     ShaderRecompiler::RecompileCacheKey::SealFeatureDigest(this->target);
 }
 

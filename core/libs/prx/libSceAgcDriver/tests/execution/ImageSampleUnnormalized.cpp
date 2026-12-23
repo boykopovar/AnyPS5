@@ -47,15 +47,6 @@ alignas(256) constexpr std::array<std::uint32_t, 40> Code{
     0x80001001, 0xe0701034, 0x80001101, 0xe0701038, 0x80001201, 0xe070103c, 0x80001301, 0xbf810000,
 };
 
-alignas(256) constexpr auto ExplicitCode = [] {
-    static_assert(Code[12] == 0xf0800f08u && Code[31] == 0xe0701030u);
-    std::array<std::uint32_t, Code.size() - 10u> code{};
-    std::copy_n(Code.begin(), 12u, code.begin());
-    std::copy(Code.begin() + 14u, Code.begin() + 31u, code.begin() + 12u);
-    code.back() = Code.back();
-    return code;
-}();
-
 alignas(256) constexpr std::array<std::uint32_t, 18> LevelZeroCode{
     0x34020086, 0xe0301000, 0x80000201, 0xe0301004, 0x80000301, 0xbf8c3f70, 0xf09c0f08, 0x00610802,
     0xbf8c3f70, 0xe0701010, 0x80000801, 0xe0701014, 0x80000901, 0xe0701018, 0x80000a01, 0xe070101c,
@@ -101,7 +92,6 @@ struct Program {
 };
 
 const Program Plain{Code, {"image_sample_lz", "image_sample_l 2.7", "image_sample"}, {Offset::None, Offset::None, Offset::None}};
-const Program Explicit{ExplicitCode, {"image_sample_lz", "image_sample_l 2.7", ""}, {Offset::None, Offset::None, Offset::None}, 2};
 const Program LevelZero{LevelZeroCode, {"image_sample_lz", "", ""}, {Offset::None, Offset::None, Offset::None}, 1};
 const Program Gradient{GradientCode, {"image_sample_d (4, 0, 0, 4)", "", ""}, {Offset::None, Offset::None, Offset::None}, 1};
 const Program Offsets{OffsetCode, {"image_sample_lz_o", "image_sample_l_o 2.7", "image_sample_lz_o (-3, 2) NSA"}, {Offset::Lane, Offset::Lane, Offset::Constant}};
@@ -122,7 +112,7 @@ struct SamplerCase {
     bool atBaseLevel;
 };
 
-constexpr std::array<SamplerCase, 12> Samplers{{
+constexpr std::array<SamplerCase, 20> Samplers{{
     {"bilinear clamp-to-last-texel, point mips, MAX_LOD 0xfff", {0x00008092u, 0x00fff000u, 0x05500000u, 0u}, true, true},
     {"point clamp-to-last-texel, point mips", {0x00008092u, 0x00fff000u, 0x04000000u, 0u}, false, true},
     {"bilinear clamp-to-last-texel, linear mips, MIN_LOD 1, LOD bias 1.5", {0x00008092u, 0x00fff100u, 0x09500180u, 0u}, true, false},
@@ -135,6 +125,14 @@ constexpr std::array<SamplerCase, 12> Samplers{{
     {"point mirror-once-border on X, clamp-to-last-texel on Y, opaque black", {0x00008097u, 0x00fff000u, 0x04000000u, 0x40000000u}, false, true},
     {"bilinear clamp-to-border on X, mirror-once-border on Y, transparent black", {0x000080beu, 0x00fff000u, 0x05500000u, 0u}, true, true},
     {"point mirror on X, mirror-once-border on Y, opaque white", {0x000080b9u, 0x00fff000u, 0x04000000u, 0x80000000u}, false, true},
+    {"bilinear clamp-half-border on X and Y, opaque white", {0x000080a4u, 0x00fff000u, 0x05500000u, 0x80000000u}, true, true},
+    {"point clamp-half-border on X, mirror-once-half-border on Y, opaque white", {0x000080acu, 0x00fff000u, 0x04000000u, 0x80000000u}, false, true},
+    {"bilinear mirror-once-half-border on X, clamp-half-border on Y, transparent black", {0x000080a5u, 0x00fff000u, 0x05500000u, 0u}, true, true},
+    {"point mirror-once-half-border on X, clamp-half-border on Y, opaque black", {0x000080a5u, 0x00fff000u, 0x04000000u, 0x40000000u}, false, true},
+    {"bilinear mirror on X, mirror-once-half-border on Y, opaque black", {0x000080a9u, 0x00fff000u, 0x05500000u, 0x40000000u}, true, true},
+    {"point magnification, bilinear minification, clamp-half-border on X and Y, opaque white", {0x000080a4u, 0x00fff000u, 0x04400000u, 0x80000000u}, false, true},
+    {"point magnification, bilinear minification, point mips, MIN_LOD 1/256, clamp-half-border on X and Y, opaque white", {0x000080a4u, 0x00fff001u, 0x04400000u, 0x80000000u}, true, false},
+    {"bilinear magnification, point minification, no mips, MIN_LOD 1, clamp-half-border on X and Y, opaque white", {0x000080a4u, 0x00fff100u, 0x00100000u, 0x80000000u}, false, true},
 }};
 
 struct Coordinate {
@@ -238,10 +236,6 @@ std::array<std::uint32_t, 8> TextureDescriptor(const void* data, std::uint32_t l
 
 using Samples = std::vector<std::array<std::uint32_t, Results>>;
 
-bool HasComputeDerivatives(const ShaderRecompiler::SpirvTarget& target) {
-    return TargetHasCapability(target, spv::CapabilityComputeDerivativeGroupLinearKHR) && (std::ranges::find(target.supportedExtensions, "SPV_KHR_compute_shader_derivatives") != target.supportedExtensions.end() || std::ranges::find(target.supportedExtensions, "SPV_NV_compute_shader_derivatives") != target.supportedExtensions.end());
-}
-
 Samples Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, const Program& program, const std::array<std::uint32_t, 8>& texture, const std::array<std::uint32_t, 4>& sampler, const std::vector<Coordinate>& coordinates) {
     Samples samples;
     for (std::size_t first = 0; first < coordinates.size(); first += Threads) {
@@ -296,17 +290,23 @@ std::array<double, 4> Fetch(const SamplerCase& sampler, std::uint32_t level, std
     std::array<std::int32_t, 2> texel{x, y};
     for (std::uint32_t axis = 0; axis < 2u; ++axis) {
         const auto clamp = ClampMode(sampler, axis);
-        if ((clamp == 1u || clamp == 3u || clamp == 7u) && texel[axis] < 0) texel[axis] = -texel[axis] - 1;
-        if ((clamp == 6u || clamp == 7u) && (texel[axis] < 0 || texel[axis] >= sizes[axis])) return BorderColor(sampler);
+        if (clamp % 2u == 1u && texel[axis] < 0) texel[axis] = -texel[axis] - 1;
+        if ((clamp >= 6u || (clamp >= 4u && sampler.linear)) && (texel[axis] < 0 || texel[axis] >= sizes[axis])) return BorderColor(sampler);
         texel[axis] = std::clamp(texel[axis], 0, sizes[axis] - 1);
     }
     return TexelOf(level, texel[0], texel[1]);
 }
 
+double HalfBorderCoordinate(const SamplerCase& sampler, std::uint32_t axis, double value, std::int32_t size) {
+    const auto clamp = ClampMode(sampler, axis);
+    if (!sampler.linear || (clamp != 4u && clamp != 5u)) return value;
+    return std::clamp(value, clamp == 5u ? -static_cast<double>(size) : 0.0, static_cast<double>(size));
+}
+
 std::array<double, 4> Reference(const SamplerCase& sampler, std::uint32_t level, const Coordinate& coordinate) {
     if (!sampler.linear) return Fetch(sampler, level, static_cast<std::int32_t>(std::floor(coordinate.u)), static_cast<std::int32_t>(std::floor(coordinate.v)));
-    const double u = static_cast<double>(coordinate.u) - 0.5;
-    const double v = static_cast<double>(coordinate.v) - 0.5;
+    const double u = HalfBorderCoordinate(sampler, 0u, coordinate.u, LevelWidth(level)) - 0.5;
+    const double v = HalfBorderCoordinate(sampler, 1u, coordinate.v, LevelHeight(level)) - 0.5;
     const auto i = static_cast<std::int32_t>(std::floor(u));
     const auto j = static_cast<std::int32_t>(std::floor(v));
     const double alpha = u - i;
@@ -370,7 +370,6 @@ int main(int argc, char** argv) {
                 else Require(false, "image sample unnormalized: unexpected argument");
             }
         }
-        Require(!implicitComputedOffset || !forced, "image sample unnormalized: implicit offsets require the device target");
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         auto target = device->Target();
@@ -387,11 +386,6 @@ int main(int argc, char** argv) {
         if (implicitComputedOffset) {
             target.nonConstantImageOffsets = false;
             const auto texture = TextureDescriptor(SingleLevel.data(), 0u, 0u);
-            if (!HasComputeDerivatives(target)) {
-                ExpectFailure(*device, target, ImplicitOffsets, texture, Samplers[0].words, "require enabled ComputeDerivativeGroupLinearKHR and SPV_KHR_compute_shader_derivatives", "an implicit computed-offset sample without compute derivatives");
-                std::puts("skipped, the device lacks compute derivatives for unnormalized implicit computed offsets");
-                return VulkanTestSkipped;
-            }
             const auto coordinates = OffsetCoordinates();
             for (const auto& sampler : Samplers) {
                 Check(ImplicitOffsets, sampler, 0u, "1-level image without native computed offsets", coordinates, Run(*device, target, ImplicitOffsets, texture, sampler.words, coordinates));
@@ -403,8 +397,6 @@ int main(int argc, char** argv) {
         const auto coordinates = Coordinates(0u);
         const auto levelOneCoordinates = Coordinates(1u);
         const auto single = TextureDescriptor(SingleLevel.data(), 0u, 0u);
-        if (!HasComputeDerivatives(target)) ExpectFailure(*device, target, Plain, single, Samplers[0].words, "require enabled ComputeDerivativeGroupLinearKHR and SPV_KHR_compute_shader_derivatives", "an implicit sample without compute derivatives");
-        const auto& plain = HasComputeDerivatives(target) ? Plain : Explicit;
         const auto multi = TextureDescriptor(MultiLevel.data(), 0u, StorageLevels - 1u);
         const auto chain = TextureDescriptor(MultiLevel.data(), StorageLevels - 1u, StorageLevels - 1u);
         auto fromLevelOne = chain;
@@ -414,10 +406,10 @@ int main(int argc, char** argv) {
         if (coverage != "descriptor-controls") for (const auto& sampler : Samplers) {
             const bool mirrored = ((ClampMode(sampler, 0u) | ClampMode(sampler, 1u)) & 1u) != 0u;
             if (coverage == "mirrored" ? !mirrored : mirrored || sampler.linear != (coverage == "bilinear")) continue;
-            const auto singleSamples = Run(*device, target, plain, single, sampler.words, coordinates);
-            Check(plain, sampler, 0u, "1-level image", coordinates, singleSamples);
-            const auto multiSamples = Run(*device, target, plain, multi, sampler.words, coordinates);
-            Check(plain, sampler, 0u, "first level of a 4-level image", coordinates, multiSamples);
+            const auto singleSamples = Run(*device, target, Plain, single, sampler.words, coordinates);
+            Check(Plain, sampler, 0u, "1-level image", coordinates, singleSamples);
+            const auto multiSamples = Run(*device, target, Plain, multi, sampler.words, coordinates);
+            Check(Plain, sampler, 0u, "first level of a 4-level image", coordinates, multiSamples);
             Require(multiSamples == singleSamples, std::string(sampler.name) + ": the first level of a 4-level image does not sample like a 1-level image");
             Check(Offsets, sampler, 0u, "1-level image", offsetCoordinates, Run(*device, target, Offsets, single, sampler.words, offsetCoordinates));
             Check(Gradient, sampler, 0u, "1-level image", coordinates, Run(*device, target, Gradient, single, sampler.words, coordinates));
@@ -430,23 +422,23 @@ int main(int argc, char** argv) {
             if (driverSamplesUnnormalizedAboveMipZero) Check(LevelZero, sampler, 1u, "3-level view starting at mip 1", levelOneCoordinates, Run(*device, target, LevelZero, fromLevelOne, sampler.words, levelOneCoordinates));
         }
         if (coverage == "descriptor-controls") {
-            ExpectFailure(*device, target, plain, TextureDescriptor(MultiLevel.data(), 2u, 2u), Samplers[0].words, "single-level", "a 3-level view read by a selected LOD");
-            ExpectFailure(*device, target, plain, chain, Samplers[0].words, "single-level", "a 4-level view read by image_sample_l and image_sample");
-            ExpectFailure(*device, target, plain, fromLevelOne, Samplers[0].words, "single-level", "a view starting at mip 1 read by image_sample_l and image_sample");
+            ExpectFailure(*device, target, Plain, TextureDescriptor(MultiLevel.data(), 2u, 2u), Samplers[0].words, "single-level", "a 3-level view read by a selected LOD");
+            ExpectFailure(*device, target, Plain, chain, Samplers[0].words, "single-level", "a 4-level view read by image_sample_l and image_sample");
+            ExpectFailure(*device, target, Plain, fromLevelOne, Samplers[0].words, "single-level", "a view starting at mip 1 read by image_sample_l and image_sample");
             ExpectFailure(*device, target, Offsets, chain, Samplers[0].words, "single-level", "a 4-level view read with texel offsets");
             ExpectFailure(*device, target, Gradient, chain, Samplers[0].words, "single-level", "a 4-level view read by image_sample_d");
             ExpectFailure(*device, target, LevelZero, chain, Samplers[2].words, "single-level", "a 4-level view through an S# with a minimum LOD and a LOD bias");
-            const auto magFilterReference = Run(*device, target, plain, single, {0x00008092u, 0x00fff000u, 0x05500000u, 0u}, coordinates);
-            const auto unequalFilterSamples = Run(*device, target, plain, single, {0x00008092u, 0x00fff000u, 0x05100000u, 0u}, coordinates);
+            const auto magFilterReference = Run(*device, target, Plain, single, {0x00008092u, 0x00fff000u, 0x05500000u, 0u}, coordinates);
+            const auto unequalFilterSamples = Run(*device, target, Plain, single, {0x00008092u, 0x00fff000u, 0x05100000u, 0u}, coordinates);
             Require(unequalFilterSamples == magFilterReference, "unnormalized sampler with unequal filters does not sample with its magnification filter");
-            const auto clampModeZeroSamples = Run(*device, target, plain, single, {0x00008090u, 0x00fff000u, 0x05500000u, 0u}, coordinates);
+            const auto clampModeZeroSamples = Run(*device, target, Plain, single, {0x00008090u, 0x00fff000u, 0x05500000u, 0u}, coordinates);
             Require(clampModeZeroSamples == magFilterReference, "unnormalized sampler with clamp mode 0 does not sample with clamp mode 2");
             for (const std::size_t index : {std::size_t{0}, std::size_t{1}, std::size_t{4}}) {
                 auto truncated = Samplers[index].words;
                 truncated[0] |= 1u << 27u;
-                const auto truncatedSamples = Run(*device, target, plain, single, truncated, coordinates);
-                Check(plain, Samplers[index], 0u, "1-level image through an S# with TRUNC_COORD", coordinates, truncatedSamples);
-                Require(truncatedSamples == Run(*device, target, plain, single, Samplers[index].words, coordinates), std::string(Samplers[index].name) + ": TRUNC_COORD changed the samples");
+                const auto truncatedSamples = Run(*device, target, Plain, single, truncated, coordinates);
+                Check(Plain, Samplers[index], 0u, "1-level image through an S# with TRUNC_COORD", coordinates, truncatedSamples);
+                Require(truncatedSamples == Run(*device, target, Plain, single, Samplers[index].words, coordinates), std::string(Samplers[index].name) + ": TRUNC_COORD changed the samples");
             }
             const auto constantView = [&](std::uint32_t type, std::uint32_t format, std::uint32_t swizzle) {
                 auto descriptor = TextureDescriptor(SingleLevel.data(), 0u, 0u);
@@ -455,8 +447,8 @@ int main(int argc, char** argv) {
                 return descriptor;
             };
             for (const auto& sampler : Samplers) {
-                for (const auto& sample : Run(*device, target, plain, constantView(Type3D, Format8888UNorm, OneZeroOneZero), sampler.words, coordinates)) {
-                    for (std::uint32_t index = 0; index < plain.count * 4u; ++index) {
+                for (const auto& sample : Run(*device, target, Plain, constantView(Type3D, Format8888UNorm, OneZeroOneZero), sampler.words, coordinates)) {
+                    for (std::uint32_t index = 0; index < Results; ++index) {
                         const std::uint32_t expected = index % 2u == 0u ? 0x3f800000u : 0u;
                         Require(sample[index] == expected, std::string(sampler.name) + ": a 3D view whose channels select (1, 0, 1, 0) returned " + Hex(sample[index]) + " for result " + std::to_string(index));
                     }
@@ -486,11 +478,6 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-        }
-        if (!HasComputeDerivatives(target)) {
-            std::puts("image sample unnormalized explicit samples and descriptor refusals passed; implicit sample refused without compute derivatives");
-            if (!forced) std::puts("skipped, the device lacks compute derivatives for implicit unnormalized samples");
-            return forced ? 0 : VulkanTestSkipped;
         }
         std::printf("image sample unnormalized %.*s tests passed\n", static_cast<int>(coverage.size()), coverage.data());
         return 0;

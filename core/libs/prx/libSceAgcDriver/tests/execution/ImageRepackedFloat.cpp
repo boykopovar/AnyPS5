@@ -46,15 +46,6 @@ alignas(256) constexpr std::array<std::uint32_t, 30> Code{
     0x80000d01, 0xe0701028, 0x80000e01, 0xe070102c, 0x80000f01, 0xbf810000,
 };
 
-alignas(256) constexpr auto ExplicitCode = [] {
-    static_assert(Code[16] == 0xf0800108u && Code[25] == 0xe0701028u);
-    std::array<std::uint32_t, Code.size() - 4u> code{};
-    std::copy_n(Code.begin(), 16u, code.begin());
-    std::copy(Code.begin() + 18u, Code.begin() + 25u, code.begin() + 16u);
-    std::copy(Code.begin() + 27u, Code.end(), code.begin() + 23u);
-    return code;
-}();
-
 std::uint32_t GuestWord(std::uint32_t seed) {
     seed ^= seed >> 16u;
     seed *= 0x7feb352du;
@@ -123,43 +114,24 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t by
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
 }
 
-bool HasComputeDerivatives(const ShaderRecompiler::SpirvTarget& target) {
-    return TargetHasCapability(target, spv::CapabilityComputeDerivativeGroupLinearKHR) && (std::ranges::find(target.supportedExtensions, "SPV_KHR_compute_shader_derivatives") != target.supportedExtensions.end() || std::ranges::find(target.supportedExtensions, "SPV_NV_compute_shader_derivatives") != target.supportedExtensions.end());
-}
-
 void Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, const std::array<std::uint32_t, 8>& texture, const std::array<std::uint32_t, 4>& sampler) {
     std::vector<std::uint32_t> userData(16, 0u);
     const auto buffer = BufferDescriptor(Buffer.data(), static_cast<std::uint32_t>(Buffer.size() * 4u));
     std::copy(buffer.begin(), buffer.end(), userData.begin());
     std::copy(texture.begin(), texture.end(), userData.begin() + 4);
     std::copy(sampler.begin(), sampler.end(), userData.begin() + 12);
-    const auto compile = [&](std::span<const std::uint32_t> code) {
-        const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
-        const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
-        ShaderRecompiler::RecompileRequest request{
-            {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
-            {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
-            target,
-            {0, 0, 0, 128}
-        };
-        request.useCache = false;
-        return ShaderRecompiler::Recompile(request);
+    const std::span<const std::uint32_t> code(Code);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(Code.data()), std::as_bytes(code)}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(Code.data()), code, 0, {}},
+        {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        target,
+        {0, 0, 0, 128}
     };
-    ShaderRecompiler::RecompileResult result;
-    const bool implicit = HasComputeDerivatives(target);
-    if (implicit) {
-        result = compile(Code);
-    } else {
-        std::string refusal;
-        try {
-            static_cast<void>(compile(Code));
-        } catch (const std::exception& error) {
-            refusal = error.what();
-        }
-        Require(refusal.find("require enabled ComputeDerivativeGroupLinearKHR and SPV_KHR_compute_shader_derivatives") != std::string::npos, "image repacked float: implicit sample was not refused without compute derivatives: " + refusal);
-        result = compile(ExplicitCode);
-    }
-    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(implicit ? Code.data() : ExplicitCode.data()));
+    request.useCache = false;
+    const auto result = ShaderRecompiler::Recompile(request);
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(Code.data()));
     device.WaitIdle();
 }
 
@@ -221,7 +193,6 @@ void CheckCubeFace(AgcDriver::VulkanDevice& device, const ShaderRecompiler::Spir
         Run(device, target, native, BilinearSampler);
         for (std::uint32_t tid = 0; tid < Threads; ++tid) {
             for (std::uint32_t op = 0; op < 4u; ++op) {
-                if (op == 2u && !HasComputeDerivatives(target)) continue;
                 const float actual = std::bit_cast<float>(repackedResults[tid * Words + Result + op]);
                 const float expected = std::bit_cast<float>(Buffer[tid * Words + Result + op]);
                 Require(Same(actual, expected), "image repacked float: cube face sample " + std::to_string(op) + ", thread " + std::to_string(tid) + " component " + std::to_string(component) + " is " + std::to_string(actual) + ", the native B10G11R11 cube gives " + std::to_string(expected));
@@ -252,10 +223,6 @@ int main(int argc, char** argv) {
         target.supportedExtensions = extensions;
         CheckMipLevels(*device, target);
         CheckCubeFace(*device, target);
-        if (!HasComputeDerivatives(target)) {
-            std::puts("image repacked float explicit samples and loads passed; implicit samples refused without compute derivatives");
-            return forced ? 0 : VulkanTestSkipped;
-        }
         std::puts("image repacked float tests passed");
         return 0;
     } catch (const std::exception& error) {

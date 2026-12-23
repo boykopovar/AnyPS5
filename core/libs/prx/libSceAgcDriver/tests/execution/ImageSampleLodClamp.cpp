@@ -1,5 +1,8 @@
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "IntermediateRepresentation/IrMetadata/ShaderInfo.hpp"
 #include "Optimization/ResourceProgram.hpp"
@@ -16,6 +19,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <span>
 #include <string>
@@ -44,8 +48,12 @@ constexpr std::uint32_t Gradients = 4;
 constexpr std::uint32_t Clamps = 4;
 constexpr std::uint32_t Format8888UNorm = 56;
 constexpr std::uint32_t Type2D = 9;
+constexpr std::uint32_t ForceDegamma = 1u << 20u;
+constexpr std::uint32_t LargeSize = 512;
+constexpr std::uint32_t LargeLevels = 10;
 alignas(256) std::array<std::uint32_t, Threads * Words> Buffer{};
 alignas(256) std::array<std::uint8_t, 16384> Texels{};
+alignas(256) std::array<std::uint8_t, 2u << 20u> LargeTexels{};
 
 alignas(256) constexpr std::array<std::uint32_t, 87> Code{
     0x34020087, 0xe0301000, 0x80000501, 0xe0301004, 0x80000601, 0xe0301008, 0x80000701, 0xe030100c,
@@ -61,14 +69,6 @@ alignas(256) constexpr std::array<std::uint32_t, 87> Code{
     0xe0701070, 0x80000c01, 0xe0701074, 0x80000d01, 0xe0701078, 0x80000e01, 0xe070107c, 0x80000f01,
     0xbf810000,
 };
-
-alignas(256) constexpr auto ExplicitCode = [] {
-    static_assert(Code[32] == 0xf0840f08u && Code[42] == 0x7e0802ffu);
-    std::array<std::uint32_t, Code.size() - 10u> code{};
-    std::copy_n(Code.begin(), 32u, code.begin());
-    std::copy(Code.begin() + 42u, Code.end(), code.begin() + 32u);
-    return code;
-}();
 
 alignas(256) constexpr std::array<std::uint32_t, 27> GradientCode{
     0x34020087, 0xe0301000, 0x80000501, 0xe0301004, 0x80000601, 0xe0301008, 0x80000701, 0xe030100c,
@@ -87,6 +87,26 @@ alignas(256) constexpr std::array<std::uint32_t, 55> PairedCode{
     0xe0701054u, 0x80000d01u, 0xe0701058u, 0x80000e01u, 0xe070105cu, 0x80000f01u, 0xbf810000u,
 };
 
+bool HasComputeDerivatives(const ShaderRecompiler::SpirvTarget& target) {
+    return TargetHasCapability(target, spv::CapabilityComputeDerivativeGroupLinearKHR) && (std::ranges::find(target.supportedExtensions, "SPV_KHR_compute_shader_derivatives") != target.supportedExtensions.end() || std::ranges::find(target.supportedExtensions, "SPV_NV_compute_shader_derivatives") != target.supportedExtensions.end());
+}
+
+struct TargetWithoutDerivatives {
+    explicit TargetWithoutDerivatives(const ShaderRecompiler::SpirvTarget& device)
+        : capabilities(device.supportedCapabilities.begin(), device.supportedCapabilities.end()), extensions(device.supportedExtensions.begin(), device.supportedExtensions.end()), target(device) {
+        std::erase(capabilities, static_cast<std::uint32_t>(spv::CapabilityComputeDerivativeGroupLinearKHR));
+        std::erase(extensions, std::string_view("SPV_KHR_compute_shader_derivatives"));
+        std::erase(extensions, std::string_view("SPV_NV_compute_shader_derivatives"));
+        target.supportedCapabilities = capabilities;
+        target.supportedExtensions = extensions;
+    }
+    TargetWithoutDerivatives(const TargetWithoutDerivatives&) = delete;
+
+    std::vector<std::uint32_t> capabilities;
+    std::vector<std::string_view> extensions;
+    ShaderRecompiler::SpirvTarget target;
+};
+
 struct Case {
     std::uint32_t minLod;
     std::uint32_t baseLevel;
@@ -94,6 +114,7 @@ struct Case {
     std::uint32_t mipFilter = 1u;
     std::int32_t bias = 0;
     std::uint32_t filters = 0;
+    std::uint32_t forced = 0;
 };
 
 struct Sample {
@@ -151,22 +172,22 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t by
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
 }
 
-std::array<std::uint32_t, 8> TextureDescriptor(const void* data, std::uint32_t minLod, std::uint32_t baseLevel, std::uint32_t lastLevel = Levels - 1u) {
+std::array<std::uint32_t, 8> TextureDescriptor(const void* data, std::uint32_t minLod, std::uint32_t baseLevel, std::uint32_t lastLevel = Levels - 1u, std::uint32_t size = Size, std::uint32_t levels = Levels) {
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data));
     return {
         static_cast<std::uint32_t>(address >> 8u),
-        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (minLod << 8u) | (Format8888UNorm << 20u) | (((Size - 1u) & 3u) << 30u),
-        ((Size - 1u) >> 2u) | ((Size - 1u) << 14u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (minLod << 8u) | (Format8888UNorm << 20u) | (((size - 1u) & 3u) << 30u),
+        ((size - 1u) >> 2u) | ((size - 1u) << 14u),
         0xfacu | (baseLevel << 12u) | (lastLevel << 16u) | (Type2D << 28u),
         0u,
-        (Levels - 1u) << 4u,
+        (levels - 1u) << 4u,
         0u,
         0u,
     };
 }
 
 std::array<std::uint32_t, 4> SamplerDescriptor(const Case& item) {
-    return {0u, item.maxLod << 12u, (static_cast<std::uint32_t>(item.bias) & 0x3fffu) | item.filters | (item.mipFilter << 26u), 0u};
+    return {item.forced, item.maxLod << 12u, (static_cast<std::uint32_t>(item.bias) & 0x3fffu) | item.filters | (item.mipFilter << 26u), 0u};
 }
 
 ShaderRecompiler::RecompileRequest Request(std::span<const std::uint32_t> code, const ShaderRecompiler::SpirvTarget& target, const std::vector<std::uint32_t>& userData, std::span<const ShaderRecompiler::MemoryRegion> memory, bool cached) {
@@ -192,10 +213,10 @@ std::vector<std::uint32_t> UserData(const Case& item) {
     return userData;
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const Case& item, bool cached) {
+void Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::span<const std::uint32_t> code, const Case& item, bool cached) {
     const auto userData = UserData(item);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
-    const auto result = ShaderRecompiler::Recompile(Request(code, device.Target(), userData, memory, cached));
+    const auto result = ShaderRecompiler::Recompile(Request(code, target, userData, memory, cached));
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
 }
@@ -212,18 +233,21 @@ std::uint32_t Level(float lambda, float floor, float maxLod, std::uint32_t last,
 }
 
 std::string Describe(const Case& item) {
-    return "T# MIN_LOD " + std::to_string(item.minLod) + " over BASE_LEVEL " + std::to_string(item.baseLevel) + " with S# MAX_LOD " + std::to_string(item.maxLod) + ", mip filter " + std::to_string(item.mipFilter) + " and LOD bias " + std::to_string(item.bias);
+    return "T# MIN_LOD " + std::to_string(item.minLod) + " over BASE_LEVEL " + std::to_string(item.baseLevel) + " with S# MAX_LOD " + std::to_string(item.maxLod) + ", mip filter " + std::to_string(item.mipFilter) + " and LOD bias " + std::to_string(item.bias) + (item.forced != 0u ? ", through FORCE_DEGAMMA" : "");
+}
+
+float LinearToSrgb(float value) {
+    return value <= 0.0031308f ? value * 12.92f : 1.055f * std::pow(value, 1.0f / 2.4f) - 0.055f;
 }
 
 enum class SampleChecks : std::uint32_t {
     Gradients = 0b001101u,
     ImplicitOnly = 0b000010u,
     ExplicitLod = 0b110000u,
-    ExplicitOnly = Gradients | ExplicitLod,
-    All = ExplicitOnly | ImplicitOnly,
+    All = Gradients | ImplicitOnly | ExplicitLod,
 };
 
-void Check(const Case& item, std::size_t results, SampleChecks checks) {
+void Check(const Case& item, std::size_t results, bool derivatives, SampleChecks checks) {
     constexpr std::array<const char*, 6> names{"image_sample_d_cl", "image_sample_cl", "image_sample_d_cl_o (1, 2)", "image_sample_d_cl_o (-1, -2)", "image_sample_l", "image_sample_lz"};
     constexpr std::array<std::array<std::int32_t, 2>, 6> offsets{{{0, 0}, {0, 0}, {1, 2}, {-1, -2}, {0, 0}, {0, 0}}};
     const std::uint32_t last = Levels - 1u - item.baseLevel;
@@ -241,7 +265,7 @@ void Check(const Case& item, std::size_t results, SampleChecks checks) {
         const auto none = -std::numeric_limits<float>::infinity();
         const auto levelOf = [&](std::size_t index) {
             switch (index) {
-                case 1: return Level(-static_cast<float>(item.baseLevel) + static_cast<float>(item.bias) / 256.0f, floor, maxLod, last, item.baseLevel);
+                case 1: return !derivatives ? explicitLevel(0.0f, static_cast<float>(sample.clamp)) : Level(-static_cast<float>(item.baseLevel) + static_cast<float>(item.bias) / 256.0f, floor, maxLod, last, item.baseLevel);
                 case 4: return explicitLevel(static_cast<float>(sample.lod), none);
                 case 5: return explicitLevel(0.0f, none);
                 default: return sampled;
@@ -253,17 +277,19 @@ void Check(const Case& item, std::size_t results, SampleChecks checks) {
             const std::uint32_t size = Size >> level;
             const std::array<std::uint32_t, 4> expected{level, Wrap(sample.x >> level, offsets[index][0], size), Wrap(sample.y >> level, offsets[index][1], size), 255u};
             for (std::uint32_t component = 0; component < 4u; ++component) {
-                const float value = std::bit_cast<float>(Buffer[tid * Words + ResultWord + index * 4u + component]) * 255.0f;
+                const float sampled = std::bit_cast<float>(Buffer[tid * Words + ResultWord + index * 4u + component]);
+                const float value = (item.forced != 0u && component < 3u ? LinearToSrgb(sampled) : sampled) * 255.0f;
                 Require(std::lround(value) == static_cast<long>(expected[component]), std::string(names[index]) + " with " + Describe(item) + ": thread " + std::to_string(tid) + " component " + std::to_string(component) + " is " + std::to_string(value) + ", expected " + std::to_string(expected[component]));
             }
         }
     }
 }
 
-void RunAndCheck(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::size_t results, const Case& item, bool cached, SampleChecks checks = SampleChecks::All) {
+void RunAndCheck(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::size_t results, const Case& item, bool cached) {
+    const auto target = device.Target();
     FillInput();
-    Run(device, code, item, cached);
-    Check(item, results, checks);
+    Run(device, target, code, item, cached);
+    Check(item, results, HasComputeDerivatives(target), SampleChecks::All);
 }
 
 struct Pairing {
@@ -347,10 +373,10 @@ void RequireRejected(AgcDriver::VulkanDevice& device, const Pairing& item, const
     Require(false, Describe(item) + " ran in the shader-clamp lane, which cannot apply its clamp as the view clamp does");
 }
 
-void RequireRejected(AgcDriver::VulkanDevice& device, const Case& item, const std::string& reason, std::span<const std::uint32_t> code = Code) {
+void RequireRejected(AgcDriver::VulkanDevice& device, const Case& item, const std::string& reason) {
     FillInput();
     try {
-        Run(device, code, item, false);
+        Run(device, device.Target(), Code, item, false);
     } catch (const std::exception& error) {
         Require(std::string(error.what()).find(reason) != std::string::npos, Describe(item) + " was rejected with \"" + error.what() + "\", expected \"" + reason + "\"");
         return;
@@ -375,9 +401,10 @@ std::set<std::uint32_t> MinLodSpecIds(std::span<const std::uint32_t> spirv) {
     return ids;
 }
 
-void CheckSpirvLanes(const ShaderRecompiler::SpirvTarget& deviceTarget, std::span<const std::uint32_t> code) {
+void CheckSpirvLanes(const ShaderRecompiler::SpirvTarget& deviceTarget) {
     const Case item{0x200u, 0u};
     const auto userData = UserData(item);
+    const std::span<const std::uint32_t> code(Code);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     auto target = deviceTarget;
     target.shaderImageMinLod = false;
@@ -386,6 +413,27 @@ void CheckSpirvLanes(const ShaderRecompiler::SpirvTarget& deviceTarget, std::spa
     target.shaderImageMinLod = true;
     const auto shader = ShaderRecompiler::PrepareShader(Request(code, target, userData, memory, true));
     Require(MinLodSpecIds(ShaderRecompiler::GetPreparedArtifact(*shader).spirv.Words()) == std::set<std::uint32_t>{ShaderRecompiler::PipelineSpecialization::MinLodBase}, "a target with the shader clamp does not declare exactly the image's minimum LOD specialization constant");
+}
+
+VkDeviceSize AllocationOf(const AgcDriver::Graphics::Context& context, std::uint32_t baseLevel) {
+    const auto words = TextureDescriptor(LargeTexels.data(), 0u, baseLevel, LargeLevels - 1u, LargeSize, LargeLevels);
+    const auto texture = AgcDriver::Graphics::CachedSampledTexture(context, words);
+    Require(texture != nullptr, "base level trim: the " + std::to_string(LargeSize) + "x" + std::to_string(LargeSize) + " T# with BASE_LEVEL " + std::to_string(baseLevel) + " was not sampled");
+    return texture->AllocationBytes();
+}
+
+void CheckBaseLevelAllocation(const AgcDriver::VulkanDevice& device, bool trimmed) {
+    const auto mips = AgcDriver::Graphics::ComputeMipLayout(AgcDriver::Graphics::TextureTileMode::kLinear, Format8888UNorm, LargeSize, LargeSize, LargeLevels);
+    Require(AgcDriver::Graphics::ComputeSurfaceSize(mips, 1) <= LargeTexels.size(), "base level trim: the mip chain does not fit the texel storage");
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto context = device.graphicsContext();
+    AgcDriver::Graphics::ClearCachedTextures(context.device);
+    const auto whole = AllocationOf(context, 0u);
+    const auto based = AllocationOf(context, 2u);
+    AgcDriver::Graphics::ClearCachedTextures(context.device);
+    const auto sizes = "the " + std::to_string(LargeSize) + "x" + std::to_string(LargeSize) + " T# with BASE_LEVEL 2 allocates " + std::to_string(based) + " bytes and the one with BASE_LEVEL 0 " + std::to_string(whole);
+    if (trimmed) Require(based * 4u <= whole, "base level trim: " + sizes + ", so levels 0 and 1, which the view cannot reach, were allocated");
+    else Require(based == whole, "base level trim with APS5_NO_BASE_LEVEL_TRIM=1: " + sizes + ", so the whole chain was not kept");
 }
 
 }
@@ -397,24 +445,23 @@ int main(int argc, char** argv) {
     try {
         const bool samplerBias = argc == 2 && std::string_view(argv[1]) == "--sampler-bias";
         const bool shaderLane = argc > 1 && std::strcmp(argv[1], "--shader-lane") == 0;
+        const bool untrimmed = argc > 1 && std::strcmp(argv[1], "--untrimmed") == 0;
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (!TargetHasCapability(device->Target(), spv::CapabilityMinLod)) {
             std::puts("skipped, the device has no shaderResourceMinLod");
             return VulkanTestSkipped;
         }
-        const bool implicit = TargetHasCapability(device->Target(), spv::CapabilityComputeDerivativeGroupLinearKHR);
         if (samplerBias) {
             FillTexture(Texels);
             const Case item{0u, 0u, 0xfffu, 1u, 256};
-            if (!implicit) {
-                RequireRejected(*device, item, "compute texture derivatives require enabled ComputeDerivativeGroupLinearKHR");
-                std::puts("skipped, the device lacks compute derivatives for the implicit sampler bias check");
-                return VulkanTestSkipped;
+            const auto target = device->Target();
+            const TargetWithoutDerivatives without(target);
+            for (const auto* tested : {&target, &without.target}) {
+                FillInput();
+                Run(*device, *tested, Code, item, false);
+                Check(item, 6u, HasComputeDerivatives(*tested), SampleChecks::ImplicitOnly);
             }
-            FillInput();
-            Run(*device, Code, item, false);
-            Check(item, 6u, SampleChecks::ImplicitOnly);
             std::puts("image sample clamp unit-quad sampler bias tests passed");
             return 0;
         }
@@ -427,46 +474,43 @@ int main(int argc, char** argv) {
             std::puts("skipped, the device has no VK_EXT_image_view_min_lod, and graphics pipeline libraries keep T# minimum LODs out of the shader");
             return VulkanTestSkipped;
         }
-        const auto code = implicit ? std::span<const std::uint32_t>(Code) : std::span<const std::uint32_t>(ExplicitCode);
-        const auto checks = implicit ? SampleChecks::All : SampleChecks::ExplicitOnly;
-        CheckSpirvLanes(device->Target(), code);
+        CheckSpirvLanes(device->Target());
+        CheckBaseLevelAllocation(*device, !untrimmed);
         FillTexture(Texels);
-        if (!implicit) {
-            RequireRejected(*device, Case{0u, 0u}, "compute texture derivatives require enabled ComputeDerivativeGroupLinearKHR");
-            std::puts("image sample LOD clamp: using explicit samples because the device lacks compute derivatives");
-        }
-        for (const auto& item : {Case{0u, 0u}, Case{0x200u, 0u}, Case{0x200u, 1u}, Case{0x200u, 0u, 0x300u}, Case{0u, 2u}, Case{0x300u, 2u}, Case{0u, 3u, 0x100u}, Case{0x400u, 3u}, Case{0u, 4u}}) RunAndCheck(*device, code, 6u, item, false, checks);
+        for (const auto& item : {Case{0u, 0u}, Case{0x200u, 0u}, Case{0x200u, 1u}, Case{0x200u, 0u, 0x300u}, Case{0u, 2u}, Case{0x300u, 2u}, Case{0u, 3u, 0x100u}, Case{0x400u, 3u}, Case{0u, 4u}, Case{0x200u, 0u, 0xfffu, 1u, 0, 0u, ForceDegamma}, Case{0x300u, 2u, 0xfffu, 1u, 0, 0u, ForceDegamma}}) RunAndCheck(*device, Code, 6u, item, false);
         if (!shaderClamp) RunAndCheck(*device, GradientCode, 1u, Case{0x100u, 1u, 0xfffu, 1u, -128}, false);
         if (!shaderClamp) RunAndCheck(*device, GradientCode, 1u, Case{0x200u, 0u, 0xfffu, 1u, -256}, false);
-        if (!shaderClamp) RunAndCheck(*device, code, 6u, Case{0u, 0u, 0xfffu, 1u, 256}, false, checks);
+        if (!shaderClamp) RunAndCheck(*device, Code, 6u, Case{0u, 0u, 0xfffu, 1u, 256}, false);
         const Case negativeBias{0x100u, 1u, 0xfffu, 1u, -192};
+        const auto target = device->Target();
+        const bool derivatives = HasComputeDerivatives(target);
         FillInput();
-        Run(*device, code, negativeBias, false);
-        Check(negativeBias, 6u, SampleChecks::ExplicitLod);
+        Run(*device, target, Code, negativeBias, false);
+        Check(negativeBias, 6u, derivatives, SampleChecks::ExplicitLod);
         try {
-            Check(negativeBias, 6u, SampleChecks::Gradients);
-            if (implicit) Check(negativeBias, 6u, SampleChecks::ImplicitOnly);
+            Check(negativeBias, 6u, derivatives, SampleChecks::Gradients);
+            Check(negativeBias, 6u, derivatives, SampleChecks::ImplicitOnly);
         } catch (const std::exception& error) {
             const auto remap = TextureLodFidelity::Find(*device, TextureLodFidelity::Path::Gradient);
             if (!remap) throw;
             std::printf("skipped the LOD bias -192 gradient and implicit sample checks, which need the fractional LOD 0.25 (%s): %s\n", error.what(), TextureLodFidelity::Reason(TextureLodFidelity::Path::Gradient, *remap).c_str());
         }
-        for (const auto& item : {Case{0x200u, 0u}, Case{0u, 0u}, Case{0x300u, 0u}, Case{0x200u, 1u}, Case{0x100u, 0u}}) RunAndCheck(*device, code, 6u, item, true, checks);
-        for (const auto& item : {Pairing{0x300u, 0u, {0u, 0u, 0u, 0u}}, Pairing{0x300u, 1u, {0u, 0u, 1u << 26u, 0u}}, Pairing{0x300u, 0u, {0u, 0u, (1u << 20u) | (1u << 22u), 0u}}, Pairing{0x300u, 0u, {0u, 0u, 0x3f00u, 0u}}, Pairing{0x300u, 0u, {0u, 0u, 0u, 0u}, 0x300u, 4u}}) {
+        for (const auto& item : {Case{0x200u, 0u}, Case{0u, 0u}, Case{0x300u, 0u}, Case{0x200u, 1u}, Case{0x100u, 0u}, Case{0x300u, 2u}}) RunAndCheck(*device, Code, 6u, item, true);
+        for (const auto& item : {Pairing{0x300u, 0u, {0u, 0u, 0u, 0u}}, Pairing{0x300u, 1u, {0u, 0u, 1u << 26u, 0u}}, Pairing{0x400u, 2u, {0u, 0u, 1u << 26u, 0u}}, Pairing{0x300u, 0u, {0u, 0u, (1u << 20u) | (1u << 22u), 0u}}, Pairing{0x300u, 0u, {0u, 0u, 0x3f00u, 0u}}, Pairing{0x300u, 0u, {0u, 0u, 0u, 0u}, 0x300u, 4u}}) {
             RunPairing(*device, item);
             CheckPairing(item);
         }
         if (shaderClamp) {
-            for (const auto& item : {Case{0x1c0u, 0u}, Case{0x2c0u, 1u}}) RunAndCheck(*device, code, 6u, item, false, checks);
+            for (const auto& item : {Case{0x1c0u, 0u}, Case{0x2c0u, 1u}, Case{0x3c0u, 2u}}) RunAndCheck(*device, Code, 6u, item, false);
             RunAndCheck(*device, GradientCode, 1u, Case{0x1c0u, 0u}, false);
-            for (const auto& item : {Case{0x1c0u, 0u}, Case{0u, 0u}, Case{0x2c0u, 1u}}) RunAndCheck(*device, code, 6u, item, true, checks);
-            RequireRejected(*device, Case{0x200u, 0u, 0x100u}, "above the maximum LOD of 256/256 of S# 0, which is not implemented", code);
+            for (const auto& item : {Case{0x1c0u, 0u}, Case{0u, 0u}, Case{0x2c0u, 1u}}) RunAndCheck(*device, Code, 6u, item, true);
+            RequireRejected(*device, Case{0x200u, 0u, 0x100u}, "above the maximum LOD of 256/256 of S# 0, which is not implemented");
             RunPairing(*device, Pairing{0x140u, 0u, {0u, 0u, 2u << 26u, 0u}});
             CheckPairing(Pairing{0x140u, 0u, {0u, 0u, 2u << 26u, 0u}});
             RequireRejected(*device, Pairing{0x300u, 0u, {0u, 0u, 0u, 0u}, 0x100u, 4u}, "which holds the LOD at 0, also samples image 1 with another minimum LOD, which is not implemented");
-            RequireRejected(*device, Case{0x200u, 0u, 0xfffu, 1u, -256}, "to an explicit LOD that S# 0 biases by -256/256, which is not implemented", code);
-            RequireRejected(*device, Case{0x200u, 0u, 0xfffu, 1u, 64}, "to an explicit LOD that S# 0 biases by 64/256, which is not implemented", code);
-            RequireRejected(*device, Case{0x200u, 0u, 0xfffu, 1u, 0, 1u << 20u}, "and S# 0 has different magnification and minification filters", code);
+            RequireRejected(*device, Case{0x200u, 0u, 0xfffu, 1u, -256}, "to an explicit LOD that S# 0 biases by -256/256, which is not implemented");
+            RequireRejected(*device, Case{0x200u, 0u, 0xfffu, 1u, 64}, "to an explicit LOD that S# 0 biases by 64/256, which is not implemented");
+            RequireRejected(*device, Case{0x200u, 0u, 0xfffu, 1u, 0, 1u << 20u}, "and S# 0 has different magnification and minification filters");
         }
         std::puts(shaderClamp ? "image sample LOD clamp tests passed in the shader-clamp lane" : "image sample LOD clamp tests passed in the image-view lane");
         return 0;
@@ -501,14 +545,6 @@ alignas(256) constexpr std::array<std::uint32_t, 61> Code{
     0x7e0802ff, 0x00003e3f, 0xf0cc0f08, 0x00610c04, 0xe0701050, 0x80000c01, 0xe0701054, 0x80000d01,
     0xe0701058, 0x80000e01, 0xe070105c, 0x80000f01, 0xbf810000,
 };
-
-alignas(256) constexpr auto ExplicitGradientCode = [] {
-    static_assert(Code[26] == 0xf0840f08u && Code[36] == 0x7e0802ffu);
-    std::array<std::uint32_t, Code.size() - 10u> code{};
-    std::copy_n(Code.begin(), 26u, code.begin());
-    std::copy(Code.begin() + 36u, Code.end(), code.begin() + 26u);
-    return code;
-}();
 
 constexpr auto BiasCode(std::uint32_t bias) {
     static_assert(Code[26] == 0xf0840f08u && Code[27] == 0x00610c09u);
@@ -585,7 +621,7 @@ std::array<std::uint32_t, 4> SamplerDescriptor(std::int32_t bias) {
     return {0u, 0xfffu << 12u, (1u << 26u) | ((static_cast<std::uint32_t>(bias) << 8u) & 0x3fffu), 0u};
 }
 
-bool Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::int32_t samplerBias = 0) {
+void Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::span<const std::uint32_t> code, std::int32_t samplerBias = 0) {
     std::vector<std::uint32_t> userData(16, 0u);
     const auto buffer = BufferDescriptor(Buffer.data(), static_cast<std::uint32_t>(Buffer.size() * 4u));
     const auto texture = TextureDescriptor(Texels.data());
@@ -598,25 +634,13 @@ bool Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, s
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
-        device.Target(),
+        target,
         {0, 0, 0, 128}
     };
     request.useCache = false;
-    ShaderRecompiler::RecompileResult result;
-    try {
-        result = ShaderRecompiler::Recompile(request);
-    } catch (const std::exception& error) {
-        const auto& target = device.Target();
-        const bool derivatives = TargetHasCapability(target, spv::CapabilityComputeDerivativeGroupLinearKHR) && (std::ranges::find(target.supportedExtensions, "SPV_KHR_compute_shader_derivatives") != target.supportedExtensions.end() || std::ranges::find(target.supportedExtensions, "SPV_NV_compute_shader_derivatives") != target.supportedExtensions.end());
-        if (!derivatives && std::string(error.what()).find("require enabled ComputeDerivativeGroupLinearKHR and SPV_KHR_compute_shader_derivatives") != std::string::npos) {
-            std::printf("skipped image_sample_cl, compute derivatives are unavailable: %s\n", error.what());
-            return false;
-        }
-        throw;
-    }
+    const auto result = ShaderRecompiler::Recompile(request);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
-    return true;
 }
 
 std::uint32_t Wrap(std::uint32_t coordinate, std::int32_t offset, std::uint32_t size) {
@@ -624,7 +648,7 @@ std::uint32_t Wrap(std::uint32_t coordinate, std::int32_t offset, std::uint32_t 
     return static_cast<std::uint32_t>(((static_cast<std::int32_t>(coordinate) + offset) % extent + extent) % extent);
 }
 
-void Check(bool implicit, bool affine, std::int32_t instructionBias = 0, std::int32_t samplerBias = 0) {
+void Check(bool derivatives, bool affine, std::int32_t instructionBias = 0, std::int32_t samplerBias = 0) {
     constexpr std::array<const char*, 4> names{"image_sample_d_cl", "image_sample_cl", "image_sample_d_cl_o (1, 2)", "image_sample_d_cl_o (-1, -2)"};
     constexpr std::array<std::array<std::int32_t, 2>, 4> offsets{{{0, 0}, {0, 0}, {1, 2}, {-1, -2}}};
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
@@ -633,16 +657,16 @@ void Check(bool implicit, bool affine, std::int32_t instructionBias = 0, std::in
             return static_cast<std::uint32_t>(std::clamp(lod + samplerBias, static_cast<std::int32_t>(sample.clamp), static_cast<std::int32_t>(Levels - 1u)));
         };
         const auto gradientLevel = biasedLevel(static_cast<std::int32_t>(sample.level));
-        const auto implicitLevel = biasedLevel((affine ? 2 : 0) + instructionBias);
+        const auto baseLevel = static_cast<std::uint32_t>(std::clamp(static_cast<std::int32_t>(sample.clamp) + samplerBias, 0, static_cast<std::int32_t>(Levels - 1u)));
+        const auto implicitLevel = derivatives ? biasedLevel((affine ? 2 : 0) + instructionBias) : baseLevel;
         const std::array<std::uint32_t, 4> levels{gradientLevel, implicitLevel, gradientLevel, gradientLevel};
         for (std::uint32_t index = 0; index < levels.size(); ++index) {
-            if (index == 1u && !implicit) continue;
             const std::uint32_t level = levels[index];
             const std::uint32_t size = Size >> level;
             const std::array<std::uint32_t, 4> expected{level, Wrap(sample.x >> level, offsets[index][0], size), Wrap(sample.y >> level, offsets[index][1], size), 255u};
             for (std::uint32_t component = 0; component < 4u; ++component) {
                 const float value = std::bit_cast<float>(Buffer[tid * Words + ResultWord + index * 4u + component]) * 255.0f;
-                Require(std::lround(value) == static_cast<long>(expected[component]), std::string(names[index]) + ": thread " + std::to_string(tid) + " component " + std::to_string(component) + " is " + std::to_string(value) + ", expected " + std::to_string(expected[component]));
+                Require(std::lround(value) == static_cast<long>(expected[component]), std::string(names[index]) + (derivatives ? "" : " without compute derivatives") + ": thread " + std::to_string(tid) + " component " + std::to_string(component) + " is " + std::to_string(value) + ", expected " + std::to_string(expected[component]));
             }
         }
     }
@@ -662,30 +686,21 @@ int Run(int argc, char** argv) {
             std::puts("skipped, the device has no shaderResourceMinLod");
             return VulkanTestSkipped;
         }
-        FillInput(affine);
         FillTexture(Texels);
-        const bool implicit = Run(*device, zeroBias ? std::span<const std::uint32_t>(ZeroBiasCode) : std::span<const std::uint32_t>(Code));
-        if (!implicit) {
-            Require(Run(*device, ExplicitGradientCode), "image sample explicit-gradient LOD clamp unexpectedly requires compute derivatives");
-        }
-        Check(implicit, affine);
-        if (!implicit) {
-            std::puts("image sample explicit-gradient LOD clamp tests passed");
-            return VulkanTestSkipped;
-        }
-        if (affine && !zeroBias) {
-            constexpr std::int32_t samplerBias = -1;
-            FillInput(true);
-            Require(Run(*device, Code, samplerBias), "image sample negative sampler bias unexpectedly requires compute derivatives");
-            Check(true, true, 0, samplerBias);
-        }
-        if (zeroBias && affine) {
-            FillInput(true);
-            Require(Run(*device, PositiveBiasCode), "image sample positive-bias LOD clamp unexpectedly requires compute derivatives");
-            Check(true, true, 1);
-            FillInput(true);
-            Require(Run(*device, NegativeBiasCode), "image sample negative-bias LOD clamp unexpectedly requires compute derivatives");
-            Check(true, true, -1);
+        const auto target = device->Target();
+        const TargetWithoutDerivatives without(target);
+        for (const auto* tested : {&target, &without.target}) {
+            const auto check = [&](std::span<const std::uint32_t> code, std::int32_t instructionBias = 0, std::int32_t samplerBias = 0) {
+                FillInput(affine);
+                Run(*device, *tested, code, samplerBias);
+                Check(HasComputeDerivatives(*tested), affine, instructionBias, samplerBias);
+            };
+            check(zeroBias ? std::span<const std::uint32_t>(ZeroBiasCode) : std::span<const std::uint32_t>(Code));
+            if (affine && !zeroBias) check(Code, 0, -1);
+            if (zeroBias && affine) {
+                check(PositiveBiasCode, 1);
+                check(NegativeBiasCode, -1);
+            }
         }
         std::puts("image sample LOD clamp tests passed");
         return 0;

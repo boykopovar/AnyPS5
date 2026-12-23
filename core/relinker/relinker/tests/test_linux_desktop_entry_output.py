@@ -51,7 +51,7 @@ def unquote(value):
 def entry(path):
     lines = path.read_text(encoding="utf-8").splitlines()
     assert lines[0] == "[Desktop Entry]", lines
-    return dict(line.split("=", 1) for line in lines[1:])
+    return {key: value.lstrip(" \t") for key, value in (line.split("=", 1) for line in lines[1:])}
 
 
 def main():
@@ -92,6 +92,34 @@ def main():
         if validator:
             checked = subprocess.run([validator, str(desktop)], capture_output=True, text=True)
             assert checked.returncode == 0 and not checked.stdout.strip(), checked.stdout
+
+        if os.name != "nt":
+            backups = []
+            for sidecar in (icon, desktop):
+                backup = sidecar.with_name(sidecar.name + ".backup")
+                os.link(sidecar, backup)
+                backups.append((sidecar, backup, sidecar.read_bytes()))
+
+            new_image = png(32, 32)
+            (app / "sce_sys" / "icon0.png").write_bytes(new_image)
+            (app / "sce_sys" / "param.json").write_text(json.dumps(
+                {"titleId": "PPSA00000", "defaultLanguage": "en-US",
+                 "localizedParameters": {"en-US": {"titleName": "Updated Title"}}}))
+            result, output, desktop, icon = relink("linux")
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            assert icon.read_bytes() == new_image
+            assert entry(desktop)["Name"] == "Updated Title"
+            assert desktop.stat().st_mode & 0o111
+            for sidecar, backup, previous in backups:
+                assert backup.read_bytes() == previous, f"Previous {sidecar.suffix} output was overwritten"
+                assert not os.path.samefile(sidecar, backup)
+
+        (app / "sce_sys" / "param.json").unlink()
+        result, output, desktop, icon = relink("  leading space")
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        fields = entry(desktop)
+        assert unescape(fields["Name"]) == output.stem, fields
+        assert unquote(unescape(fields["Exec"])) == str(output), fields
 
         for name, option in (("macos", "--macos"), ("windows.exe", "--windows")):
             result, output, desktop, icon = relink(name, option)

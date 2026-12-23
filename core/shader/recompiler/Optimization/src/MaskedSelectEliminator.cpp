@@ -177,7 +177,11 @@ bool isLaneLocal(IrOpcode opcode) {
         case IrOpcode::FPFract32:
         case IrOpcode::FPAdd64:
         case IrOpcode::FPMul64:
+        case IrOpcode::FPAddRound64:
+        case IrOpcode::FPMulRound64:
         case IrOpcode::FPFma64:
+        case IrOpcode::FPFmaRound64:
+        case IrOpcode::FPFmaScaleRound64:
         case IrOpcode::FPFmaScale32:
         case IrOpcode::FPMin64:
         case IrOpcode::FPMax64:
@@ -239,7 +243,7 @@ bool isExplicitLodSample(const IrProgram& program, const IrValue& value) {
     if (stage != IrShaderStage::Pixel && (stage != IrShaderStage::Compute || value.Opcode() == IrOpcode::ImageGatherRaw)) return true;
     const auto index = value.Flags<MemoryFlags>().index;
     if (index >= program.Resources().memoryInfo.size()) return false;
-    return ImageSampleExplicitLod(program.Resources().memoryInfo[index].imageSampleFlags, stage);
+    return SampleExplicitLod(program, program.Resources().memoryInfo[index]);
 }
 
 bool isImmediate(const IrValue* value, std::uint32_t immediate) {

@@ -104,7 +104,7 @@ std::array<std::uint32_t, 4> SamplerDescriptor() {
     return {CompareLess << 12u, 0xfffu << 12u, 1u << 26u, 0u};
 }
 
-bool Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, bool withoutComputeDerivatives, bool implicit) {
+void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, bool withoutComputeDerivatives) {
     auto target = device.Target();
     std::vector<std::uint32_t> capabilities(target.supportedCapabilities.begin(), target.supportedCapabilities.end());
     std::vector<std::string_view> extensions(target.supportedExtensions.begin(), target.supportedExtensions.end());
@@ -115,7 +115,6 @@ bool Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, b
         target.supportedCapabilities = capabilities;
         target.supportedExtensions = extensions;
     }
-    const bool derivatives = TargetHasCapability(target, spv::CapabilityComputeDerivativeGroupLinearKHR) && (std::ranges::find(target.supportedExtensions, "SPV_KHR_compute_shader_derivatives") != target.supportedExtensions.end() || std::ranges::find(target.supportedExtensions, "SPV_NV_compute_shader_derivatives") != target.supportedExtensions.end());
     std::vector<std::uint32_t> userData(16, 0u);
     const auto buffer = BufferDescriptor(Buffer.data(), static_cast<std::uint32_t>(Buffer.size() * 4u));
     const auto texture = LineDescriptor();
@@ -132,20 +131,9 @@ bool Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, b
         {0, 0, 0, 128}
     };
     request.useCache = false;
-    ShaderRecompiler::RecompileResult result;
-    try {
-        result = ShaderRecompiler::Recompile(request);
-    } catch (const std::exception& error) {
-        if (implicit && !derivatives && std::string_view(error.what()).find("require enabled ComputeDerivativeGroupLinearKHR and SPV_KHR_compute_shader_derivatives") != std::string_view::npos) {
-            std::printf("image plane compare on a line: observed missing compute derivative refusal: %s\n", error.what());
-            return false;
-        }
-        throw;
-    }
-    Require(!implicit || derivatives, "image plane compare on a line: implicit sampling compiled without compute derivative support");
+    const auto result = ShaderRecompiler::Recompile(request);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
-    return true;
 }
 
 void Check(const std::string& op) {
@@ -166,14 +154,10 @@ int main(int argc, char** argv) {
         if (!device) return VulkanTestSkipped;
         FillLine();
         FillInput();
-        Require(Run(*device, LevelZeroCode, withoutComputeDerivatives, false), "image plane compare on a line: level-zero control unexpectedly requires compute derivatives");
+        Run(*device, LevelZeroCode, withoutComputeDerivatives);
         Check("image_sample_c_lz");
         FillInput();
-        if (!Run(*device, ImplicitLodCode, withoutComputeDerivatives, true)) {
-            for (std::uint32_t tid = 0; tid < Threads; ++tid) Require(Buffer[tid * Words + Result] == 0xdeadbeefu, "image plane compare on a line: refused implicit sampling overwrote its sentinel");
-            std::puts("image plane compare on line level-zero control passed; implicit sampling skipped");
-            return withoutComputeDerivatives ? 0 : VulkanTestSkipped;
-        }
+        Run(*device, ImplicitLodCode, withoutComputeDerivatives);
         Check("image_sample_c");
         std::puts("image plane compare on line tests passed");
         return 0;

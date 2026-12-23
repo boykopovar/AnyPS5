@@ -247,11 +247,7 @@ std::array<std::uint32_t, 4> SamplerDescriptor() {
     return {CompareLess << 12u, 0xfffu << 12u, 1u << 26u, 0u};
 }
 
-bool HasComputeDerivatives(const ShaderRecompiler::SpirvTarget& target) {
-    return TargetHasCapability(target, spv::CapabilityComputeDerivativeGroupLinearKHR) && (std::ranges::find(target.supportedExtensions, "SPV_KHR_compute_shader_derivatives") != target.supportedExtensions.end() || std::ranges::find(target.supportedExtensions, "SPV_NV_compute_shader_derivatives") != target.supportedExtensions.end());
-}
-
-bool Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::span<const std::uint32_t> code, const std::array<std::uint32_t, 8>& textureDesc, bool implicit = false) {
+void Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::span<const std::uint32_t> code, const std::array<std::uint32_t, 8>& textureDesc) {
     std::vector<std::uint32_t> userData(16, 0u);
     const auto buffer = BufferDescriptor(Buffer.data(), static_cast<std::uint32_t>(Buffer.size() * 4u));
     const auto sampler = SamplerDescriptor();
@@ -267,21 +263,9 @@ bool Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& t
         {0, 0, 0, 128}
     };
     request.useCache = false;
-    ShaderRecompiler::RecompileResult result;
-    try {
-        result = ShaderRecompiler::Recompile(request);
-    } catch (const std::exception& error) {
-        if (implicit && !HasComputeDerivatives(target)) {
-            Require(std::string_view(error.what()).find("require enabled ComputeDerivativeGroupLinearKHR and SPV_KHR_compute_shader_derivatives") != std::string_view::npos, std::string("1D comparison: unexpected implicit sample refusal: ") + error.what());
-            std::puts("1D comparison: implicit sample refused without compute derivatives");
-            return false;
-        }
-        throw;
-    }
-    Require(!implicit || HasComputeDerivatives(target), "1D comparison: implicit sample was accepted without compute derivatives");
+    const auto result = ShaderRecompiler::Recompile(request);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
-    return true;
 }
 
 void Check(const std::string& op) {
@@ -343,7 +327,8 @@ int main(int argc, char** argv) {
         Check("1D image_sample_c_lz");
 
         FillInput1D();
-        if (Run(*device, target, Code1D_ImplicitLod, LineDescriptor(), true)) Check("1D image_sample_c");
+        Run(*device, target, Code1D_ImplicitLod, LineDescriptor());
+        Check("1D image_sample_c");
 
         FillInput1D();
         Run(*device, target, Code1D_ExplicitLod, LineDescriptor());
@@ -362,29 +347,28 @@ int main(int argc, char** argv) {
         Check("1D array image_sample_c_lz_o");
 
         FillInput1DArray();
-        if (Run(*device, target, Code1DArray_ImplicitLod, ArrayDescriptor(), true)) Check("1D array image_sample_c");
+        Run(*device, target, Code1DArray_ImplicitLod, ArrayDescriptor());
+        Check("1D array image_sample_c");
 
         FillInputArrayFirstLayer();
         Run(*device, target, Code1D_Lz, ArrayDescriptor());
         Check("1D image_sample_c_lz on 1D array first layer");
 
         FillInputArrayFirstLayer();
-        if (Run(*device, target, Code1D_ImplicitLod, ArrayDescriptor(), true)) Check("1D image_sample_c on 1D array first layer");
+        Run(*device, target, Code1D_ImplicitLod, ArrayDescriptor());
+        Check("1D image_sample_c on 1D array first layer");
 
         FillInput2D();
         Run(*device, target, Code2D_Lz, PlaneDescriptor());
         Check("2D image_sample_c_lz");
 
         FillInput2D();
-        if (Run(*device, target, Code2D_ImplicitLod, PlaneDescriptor(), true)) Check("2D image_sample_c");
+        Run(*device, target, Code2D_ImplicitLod, PlaneDescriptor());
+        Check("2D image_sample_c");
 
         ExpectGatherReject(*device, target, Code1D_Gather_C_Lz, LineDescriptor());
         ExpectGatherReject(*device, target, Code1DArray_Gather_C_Lz, ArrayDescriptor());
 
-        if (!HasComputeDerivatives(target)) {
-            std::puts("1D comparison explicit samples and gather refusals passed; implicit samples refused without compute derivatives");
-            return forced ? 0 : VulkanTestSkipped;
-        }
         std::puts("1D, 1D-array, and 2D comparison tests passed");
         return 0;
     } catch (const std::exception& error) {

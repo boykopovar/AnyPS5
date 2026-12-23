@@ -53,15 +53,6 @@ alignas(256) constexpr std::array<std::uint32_t, 54> SampleCode{
     0x80001103, 0xe0701220, 0x80001203, 0xe0701224, 0x80001303, 0xbf810000,
 };
 
-alignas(256) constexpr auto ExplicitSampleCode = [] {
-    static_assert(SampleCode[17] == 0xf0800188u && SampleCode[19] == 0xf2802188u && SampleCode[33] == 0xe0701200u && SampleCode[35] == 0xe0701204u);
-    std::array<std::uint32_t, SampleCode.size() - 8u> code{};
-    auto next = std::copy_n(SampleCode.begin(), 17u, code.begin());
-    next = std::copy(SampleCode.begin() + 21u, SampleCode.begin() + 33u, next);
-    std::copy(SampleCode.begin() + 37u, SampleCode.end(), next);
-    return code;
-}();
-
 alignas(256) constexpr std::array<std::array<std::uint32_t, 3>, 3> RefusedCode{{
     {0xf0442188u, 0x00020c08u, 0xbf810000u},
     {0xf03c0188u, 0x00020c08u, 0xbf810000u},
@@ -228,7 +219,7 @@ std::array<std::uint32_t, 4> SamplerDescriptor() {
     return {0u, 0xfffu << 12u, 1u << 26u, 0u};
 }
 
-bool Dispatch(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, bool withoutComputeDerivatives, bool implicit = false) {
+void Dispatch(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, bool withoutComputeDerivatives) {
     auto target = device.Target();
     std::vector<std::uint32_t> capabilities(target.supportedCapabilities.begin(), target.supportedCapabilities.end());
     std::vector<std::string_view> extensions(target.supportedExtensions.begin(), target.supportedExtensions.end());
@@ -239,7 +230,6 @@ bool Dispatch(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> co
         target.supportedCapabilities = capabilities;
         target.supportedExtensions = extensions;
     }
-    const bool derivatives = TargetHasCapability(target, spv::CapabilityComputeDerivativeGroupLinearKHR) && (std::ranges::find(target.supportedExtensions, "SPV_KHR_compute_shader_derivatives") != target.supportedExtensions.end() || std::ranges::find(target.supportedExtensions, "SPV_NV_compute_shader_derivatives") != target.supportedExtensions.end());
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -249,20 +239,9 @@ bool Dispatch(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> co
         {0, 0, 0, 128}
     };
     request.useCache = false;
-    ShaderRecompiler::RecompileResult result;
-    try {
-        result = ShaderRecompiler::Recompile(request);
-    } catch (const std::exception& error) {
-        if (implicit && !derivatives && std::string_view(error.what()).find("require enabled ComputeDerivativeGroupLinearKHR and SPV_KHR_compute_shader_derivatives") != std::string_view::npos) {
-            std::printf("image cache bits: observed missing compute derivative refusal: %s\n", error.what());
-            return false;
-        }
-        throw;
-    }
-    Require(!implicit || derivatives, "image cache bits: implicit sampling compiled without compute derivative support");
+    const auto result = ShaderRecompiler::Recompile(request);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
-    return true;
 }
 
 void FillBuffer(const std::array<std::array<std::uint32_t, 3>, Threads>& inputs) {
@@ -281,10 +260,10 @@ void RunStorage(AgcDriver::VulkanDevice& device, bool withoutComputeDerivatives)
     const auto texture = TextureDescriptor(StorageTexels.data(), Format32UInt, StorageWidth, StorageHeight);
     std::copy(buffer.begin(), buffer.end(), userData.begin());
     std::copy(texture.begin(), texture.end(), userData.begin() + 4);
-    Require(Dispatch(device, StorageCode, userData, withoutComputeDerivatives), "image cache bits: storage controls unexpectedly require compute derivatives");
+    Dispatch(device, StorageCode, userData, withoutComputeDerivatives);
 }
 
-bool RunSample(AgcDriver::VulkanDevice& device, bool withoutComputeDerivatives) {
+void RunSample(AgcDriver::VulkanDevice& device, bool withoutComputeDerivatives) {
     FillBuffer(SampleInputs);
     const auto mips = AgcDriver::Graphics::ComputeMipLayout(AgcDriver::Graphics::TextureTileMode::kLinear, Format32Float, SampleWidth, SampleHeight, 1);
     Require(AgcDriver::Graphics::ComputeSurfaceSize(mips, 1) <= SampleTexels.size() * 4u, "image cache bits: the texture does not fit the texel storage");
@@ -301,9 +280,7 @@ bool RunSample(AgcDriver::VulkanDevice& device, bool withoutComputeDerivatives) 
     std::copy(buffer.begin(), buffer.end(), userData.begin());
     std::copy(texture.begin(), texture.end(), userData.begin() + 4);
     std::copy(sampler.begin(), sampler.end(), userData.begin() + 12);
-    const bool implicit = Dispatch(device, SampleCode, userData, withoutComputeDerivatives, true);
-    if (!implicit) Require(Dispatch(device, ExplicitSampleCode, userData, withoutComputeDerivatives), "image cache bits: explicit controls unexpectedly require compute derivatives");
-    return implicit;
+    Dispatch(device, SampleCode, userData, withoutComputeDerivatives);
 }
 
 void CheckRefused(AgcDriver::VulkanDevice& device) {
@@ -345,11 +322,11 @@ void CheckStorage() {
     }
 }
 
-void CheckSample(bool implicit) {
+void CheckSample() {
     constexpr std::array<const char*, SampleResults> names{"image_sample dlc", "image_sample glc slc dlc", "image_gather4 dlc x", "image_gather4 dlc y", "image_gather4 dlc z", "image_gather4 dlc w", "image_get_resinfo dlc width", "image_get_resinfo dlc height", "image_sample_l dlc", "image_load dlc"};
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         for (std::uint32_t j = 0; j < SampleResults; ++j) {
-            Expect(names[j], tid, Buffer[Threads * Inputs + tid * Results + j], !implicit && j < 2u ? 0xdeadbeefu : SampleExpected[tid][j]);
+            Expect(names[j], tid, Buffer[Threads * Inputs + tid * Results + j], SampleExpected[tid][j]);
         }
     }
 }
@@ -364,13 +341,9 @@ int main(int argc, char** argv) {
         if (!device) return VulkanTestSkipped;
         RunStorage(*device, withoutComputeDerivatives);
         CheckStorage();
-        const bool implicit = RunSample(*device, withoutComputeDerivatives);
-        CheckSample(implicit);
+        RunSample(*device, withoutComputeDerivatives);
+        CheckSample();
         CheckRefused(*device);
-        if (!implicit) {
-            std::puts("image cache bits explicit, storage and refusal controls passed; implicit sampling skipped");
-            return withoutComputeDerivatives ? 0 : VulkanTestSkipped;
-        }
         std::puts("image cache bits tests passed");
         return 0;
     } catch (const std::exception& error) {

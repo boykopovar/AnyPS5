@@ -115,6 +115,7 @@ std::uint8_t Pad::StickByte(double deflection) {
 Pad::KeyboardMouse::KeyboardMouse(InputConfiguration configuration)
     : configuration(std::move(configuration)),
       pressed(this->configuration.bindings.size()),
+      pressedAt(this->configuration.bindings.size()),
       wheelReleaseTimes(this->configuration.bindings.size()),
       mouse(this->configuration.settings) {}
 
@@ -126,6 +127,7 @@ void Pad::KeyboardMouse::Replace(InputConfiguration next) {
     Release();
     configuration = std::move(next);
     pressed.assign(configuration.bindings.size(), false);
+    pressedAt.assign(configuration.bindings.size(), Clock::time_point{});
     wheelReleaseTimes.assign(configuration.bindings.size(), Clock::time_point{});
     mouse = MouseStick(configuration.settings);
 }
@@ -214,13 +216,21 @@ Pad::KeyboardMouse::StickInput Pad::KeyboardMouse::stickInput() const {
 
 bool Pad::KeyboardMouse::isToggleBinding(const InputBinding& binding) const {
     const bool keyOrMouse = binding.key != SDL_SCANCODE_UNKNOWN || binding.mouseButton != MouseButton::None;
-    return keyOrMouse && binding.control == InputControl::Button && (configuration.toggleButtons & static_cast<std::uint32_t>(binding.button)) != 0;
+    return keyOrMouse && binding.mode == InputMode::Hold && binding.control == InputControl::Button && (configuration.toggleButtons & static_cast<std::uint32_t>(binding.button)) != 0;
 }
 
 bool Pad::KeyboardMouse::bindingHeld(std::size_t index) const {
     const auto& binding = configuration.bindings[index];
+    if (binding.mode == InputMode::Turbo) return turboOn(index);
     if (isToggleBinding(binding)) return toggles.Held(static_cast<std::uint32_t>(binding.button));
     return pressed[index];
+}
+
+bool Pad::KeyboardMouse::turboOn(std::size_t index) const {
+    if (!pressed[index]) return false;
+    const double period = 1.0 / configuration.settings.turboRateHz;
+    const double elapsed = std::max(std::chrono::duration<double>(lastAdvance - pressedAt[index]).count(), 0.0);
+    return std::fmod(elapsed, period) < period / 2.0;
 }
 
 std::array<double, 2> Pad::KeyboardMouse::triggerTargets() const {
@@ -268,9 +278,11 @@ bool Pad::KeyboardMouse::Advance(Clock::time_point now) {
     }
     bool changed = advanceAxes(now);
     if (gyroRate[0] != 0.0 || gyroRate[1] != 0.0) changed = true;
+    if (std::exchange(mouseTouchChanged, false)) changed = true;
     for (std::size_t index = 0; index < configuration.bindings.size(); ++index) {
         const auto& binding = configuration.bindings[index];
         if (pressed[index] && binding.control == InputControl::Shake) changed = true;
+        if (pressed[index] && binding.mode == InputMode::Turbo) changed = true;
         if ((binding.wheelDirection == 0 && binding.wheelTilt == 0) || !pressed[index] || now < wheelReleaseTimes[index]) continue;
         pressed[index] = false;
         wheelReleaseTimes[index] = {};
@@ -280,7 +292,7 @@ bool Pad::KeyboardMouse::Advance(Clock::time_point now) {
 }
 
 void Pad::KeyboardMouse::SetMouseMode(bool enabled) {
-    if (enabled) mouseTouch.reset();
+    if (enabled) setMouseTouch(std::nullopt);
     if (mouseMode && !enabled && titleReadsMouse) {
         for (std::size_t index = 0; index < configuration.bindings.size(); ++index) {
             const auto& binding = configuration.bindings[index];
@@ -299,6 +311,7 @@ void Pad::KeyboardMouse::SetTitleReadsMouse(bool reads) {
 
 void Pad::KeyboardMouse::Release() {
     std::fill(pressed.begin(), pressed.end(), false);
+    std::fill(pressedAt.begin(), pressedAt.end(), Clock::time_point{});
     toggles.Clear();
     std::fill(wheelReleaseTimes.begin(), wheelReleaseTimes.end(), Clock::time_point{});
     stickAxes = {};
@@ -307,7 +320,7 @@ void Pad::KeyboardMouse::Release() {
 
 void Pad::KeyboardMouse::SetMouseTouchpad(bool enabled) {
     mouseTouchpad = enabled;
-    if (!enabled) mouseTouch.reset();
+    if (!enabled) setMouseTouch(std::nullopt);
 }
 
 void Pad::KeyboardMouse::SetMouseGyro(bool enabled) {
@@ -333,17 +346,22 @@ std::optional<PadTouchPoint> Pad::KeyboardMouse::touchAt(int x, int y) const {
     return PadTouchPoint{true, static_cast<std::uint16_t>(padX), static_cast<std::uint16_t>(padY), 0};
 }
 
+void Pad::KeyboardMouse::setMouseTouch(std::optional<PadTouchPoint> next) {
+    if (next != mouseTouch) mouseTouchChanged = true;
+    mouseTouch = next;
+}
+
 Pad::InputRequests Pad::KeyboardMouse::HandleEvent(const SDL_Event& event, Clock::time_point now) {
     InputRequests requests;
     if (event.type == SDL_WINDOWEVENT) {
         if (event.window.event != SDL_WINDOWEVENT_FOCUS_LOST && event.window.event != SDL_WINDOWEVENT_CLOSE) return requests;
         Release();
-        mouseTouch.reset();
+        setMouseTouch(std::nullopt);
         requests.releaseMouse = mouseMode;
         return requests;
     }
     if (event.type == SDL_MOUSEMOTION) {
-        if (mouseTouch) mouseTouch = touchAt(event.motion.x, event.motion.y);
+        if (mouseTouch) setMouseTouch(touchAt(event.motion.x, event.motion.y));
         if (mouseGyro && mouseMode) {
             gyroCountsX += event.motion.xrel;
             gyroCountsY += event.motion.yrel;
@@ -376,8 +394,8 @@ Pad::InputRequests Pad::KeyboardMouse::HandleEvent(const SDL_Event& event, Clock
     if (!keyboard && !mouseButton) return requests;
     if (keyboard && event.key.repeat != 0) return requests;
     if (event.type == SDL_MOUSEBUTTONDOWN && titleReadsMouse && !mouseMode) return requests;
-    if (event.type == SDL_MOUSEBUTTONUP && event.button.button == SDL_BUTTON_LEFT) mouseTouch.reset();
-    if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT && mouseTouchpad && !mouseMode) mouseTouch = touchAt(event.button.x, event.button.y);
+    if (event.type == SDL_MOUSEBUTTONUP && event.button.button == SDL_BUTTON_LEFT) setMouseTouch(std::nullopt);
+    if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT && mouseTouchpad && !mouseMode) setMouseTouch(touchAt(event.button.x, event.button.y));
     advanceAxes(now);
     const bool down = event.type == SDL_KEYDOWN || event.type == SDL_MOUSEBUTTONDOWN;
     for (std::size_t index = 0; index < configuration.bindings.size(); ++index) {
@@ -397,6 +415,7 @@ Pad::InputRequests Pad::KeyboardMouse::HandleEvent(const SDL_Event& event, Clock
         if (binding.control == InputControl::ToggleMute && keyboard && down && !pressed[index]) requests.toggleMute = true;
         if (binding.control == InputControl::ToggleMouse && down && !pressed[index]) requests.toggleMouse = true;
         if (binding.control == InputControl::ReloadInputMapping && keyboard && down && !pressed[index]) requests.reloadInputMapping = true;
+        if (down && !pressed[index]) pressedAt[index] = now;
         pressed[index] = down;
     }
     return requests;
@@ -482,8 +501,8 @@ PadInputState Pad::KeyboardMouse::Compose(const PadInputState& controller) const
     }
     if (mouseGyro && mouseMode && (gyroRate[0] != 0.0 || gyroRate[1] != 0.0)) {
         state.hasMotion = true;
-        state.gyro[1] += static_cast<float>(gyroRate[1] * MouseGyroRadiansPerCount);
-        state.gyro[2] += static_cast<float>(gyroRate[0] * MouseGyroRadiansPerCount);
+        state.gyro[0] -= static_cast<float>(gyroRate[1] * MouseGyroRadiansPerCount);
+        state.gyro[1] -= static_cast<float>(gyroRate[0] * MouseGyroRadiansPerCount);
     }
     if (mouseTouch) {
         if (!state.touch[0].active) state.touch[0] = *mouseTouch;
