@@ -236,6 +236,82 @@ class BundleValidationTests(BundleFixture, unittest.TestCase):
         self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, before)
 
 
+    def valid(self):
+        return self.manifest(self.bundle())
+
+    def reject(self, mutate, message):
+        manifest = self.valid()
+        mutate(manifest)
+        with self.assertRaisesRegex(ValueError, message):
+            subject._validate_manifest(manifest)
+
+    def test_a_collected_manifest_is_accepted(self):
+        self.assertIsNone(subject._validate_manifest(self.valid()))
+
+    def test_the_manifest_must_be_a_collected_bundle_of_this_format(self):
+        self.reject(lambda manifest: manifest.update(format="other"), "expected a collected")
+        self.reject(lambda manifest: manifest.update(phase="prepared"), "expected a collected")
+
+    def test_every_required_section_must_be_an_object(self):
+        for section in ("ci", "runner", "toolchain", "test", "reports"):
+            with self.subTest(section=section):
+                self.reject(lambda manifest, section=section: manifest.pop(section), f"{section}: expected an object")
+
+    def test_the_toolchain_identifier_flag_must_be_boolean(self):
+        self.reject(lambda manifest: manifest["toolchain"].update(winlibs_identifiers_are_configured="yes"),
+                    "toolchain.winlibs_identifiers_are_configured: expected a boolean")
+
+    def test_the_step_outcome_and_exit_code_are_validated(self):
+        self.reject(lambda manifest: manifest["test"].update(step_outcome="unknown"),
+                    "test.step_outcome: unsupported outcome")
+        self.reject(lambda manifest: manifest["test"].update(exit_code="0"),
+                    "test.exit_code: expected an integer or null")
+        self.reject(lambda manifest: manifest["test"].update(exit_code=True),
+                    "test.exit_code: expected an integer or null")
+
+    def test_pr_heads_and_numbers_must_align_and_be_well_formed(self):
+        self.reject(lambda manifest: manifest["test"].update(pr_numbers=["1"]),
+                    "test: ordered PR heads and numbers must be equally sized arrays")
+        self.reject(lambda manifest: manifest["test"].update(pr_heads=[None], pr_numbers=["1"]),
+                    "test.pr_heads: null head")
+        self.reject(lambda manifest: manifest["test"].update(pr_heads=["a" * 40], pr_numbers=["0"]),
+                    "test.pr_numbers: invalid PR number")
+
+    def test_the_report_descriptors_must_be_the_allowlisted_pair(self):
+        self.reject(lambda manifest: manifest["reports"].pop("log"),
+                    "reports must contain exactly junit and log descriptors")
+        self.reject(lambda manifest: manifest["reports"]["junit"].update(path="other.xml"),
+                    "reports.junit: expected allowlisted path ctest.xml")
+        self.reject(lambda manifest: manifest["reports"]["junit"].update(state="unexpected"),
+                    "reports.junit: unsupported report state")
+
+    def test_an_available_report_needs_a_size_and_a_hash(self):
+        self.reject(lambda manifest: manifest["reports"]["junit"].update(sha256=None),
+                    "reports.junit: available report needs a bounded size and SHA256")
+
+    def test_source_matches_preparation_must_be_boolean_and_consistent(self):
+        self.reject(lambda manifest: manifest.update(source_matches_preparation="yes"),
+                    "source_matches_preparation: expected a boolean or null")
+        self.reject(lambda manifest: manifest["source_at_collection"].update(head="e" * 40),
+                    "source_matches_preparation contradicts source evidence")
+        for field, value in (("tracked_dirty", True), ("error", "synthetic failure")):
+            with self.subTest(field=field):
+                self.reject(
+                    lambda manifest, field=field, value=value: (
+                        manifest["source"].update({field: value}),
+                        manifest["source_at_collection"].update({field: value})),
+                    "source_matches_preparation contradicts source evidence")
+
+    def test_a_declared_mismatch_is_not_a_contradiction(self):
+        manifest = self.valid()
+        manifest["source_at_collection"]["head"] = "e" * 40
+        manifest["source_matches_preparation"] = False
+        try:
+            subject._validate_manifest(manifest)
+        except ValueError as error:
+            self.fail(f"a declared mismatch was rejected: {error}")
+
+
 class OutcomeTests(BundleFixture, unittest.TestCase):
     def test_recognized_states_keep_skips_and_nonexecution_distinct(self):
         cases = [{"name": "passed"}, failure(),
@@ -274,6 +350,14 @@ class OutcomeTests(BundleFixture, unittest.TestCase):
                          {**dict.fromkeys(process_errors, "error"),
                           "ordinary": "failed", "mixed": "unknown", "unrecognized": "unknown",
                           "partial exception": "unknown", "extra text": "unknown"})
+
+    def test_ctest_posix_signal_terminations_are_errors(self):
+        emitted = ("Bus error", "Subprocess killed", "Subprocess terminated", "SIGHUP", "SIGPIPE", "Signal 34")
+        unknown = ("SIGUNKNOWN", "Signal 0", "Signal 34 extra")
+        cases = [failure(message, message=message) for message in (*emitted, *unknown)]
+        parsed = subject.parse_bundle_junit(junit(cases))
+        self.assertEqual({name: case["state"] for name, case in parsed["cases"].items()},
+                         {**dict.fromkeys(emitted, "error"), **dict.fromkeys(unknown, "unknown")})
 
     def test_duplicate_and_missing_case_names_are_invalid(self):
         for raw in (junit([{"name": "same"}, {"name": "same"}]),
@@ -368,6 +452,50 @@ class OutcomeTests(BundleFixture, unittest.TestCase):
                 self.assertIsNone(case["duration_s"])
         case = subject.parse_bundle_junit(junit([{"name": "case", "time": "0.125"}]))["cases"]["case"]
         self.assertEqual(case["duration_s"], 0.125)
+
+    def test_a_status_without_its_outcome_element_is_unknown(self):
+        for status in ("fail", "error", "skipped", "failed"):
+            with self.subTest(status=status):
+                self.assertEqual(subject._case_state(status, []),
+                                 ("unknown", "JUnit status lacks its outcome element"))
+        self.assertEqual(subject._case_state("disabled", []), ("disabled", None))
+
+    def test_every_compatible_status_spelling_keeps_the_outcome(self):
+        cases = (("failed", "failure", "failed"),
+                 ("failed", "error", "error"),
+                 ("fail", "error", "error"),
+                 ("run", "failure", "failed"),
+                 ("skipped", "skipped", "skipped"),
+                 ("run", "skipped", "skipped"),
+                 (None, "skipped", "skipped"))
+        for status, kind, expected in cases:
+            with self.subTest(status=status, kind=kind):
+                self.assertEqual(subject._case_state(status, [{"kind": kind, "message": None}]),
+                                 (expected, None))
+
+    def test_a_status_contradicting_the_outcome_element_is_unknown(self):
+        for status, kind in (("error", "failure"), ("passed", "skipped"), ("fail", "skipped"),
+                             ("failed", "skipped"), ("disabled", "failure"), ("disabled", "error")):
+            with self.subTest(status=status, kind=kind):
+                self.assertEqual(subject._case_state(status, [{"kind": kind, "message": None}]),
+                                 ("unknown", "JUnit status contradicts outcome element"))
+
+    def test_a_blank_failure_message_does_not_hide_the_failed_state(self):
+        for details in ([{"kind": "failure", "message": None}],
+                        [{"kind": "failure", "message": ""}],
+                        [{"kind": "failure", "message": "Failed"}, {"kind": "failure", "message": ""}]):
+            with self.subTest(details=details):
+                self.assertEqual(subject._case_state("fail", details), ("failed", None))
+
+    def test_a_bare_status_reaches_the_gap_through_the_junit_parser(self):
+        parsed = subject.parse_bundle_junit(junit([{"name": "bare", "status": "fail"},
+                                                    {"name": "bare-disabled", "status": "disabled"}]))
+        self.assertEqual(parsed["cases"]["bare"]["state"], "unknown")
+        self.assertEqual(parsed["cases"]["bare"]["reason"],
+                         "JUnit status lacks its outcome element")
+        self.assertEqual(parsed["cases"]["bare-disabled"]["state"], "disabled")
+        self.assertTrue(any(gap["code"] == "unknown_case_state" and gap["test"] == "bare"
+                            for gap in parsed["gaps"]))
 
 
 class ObservationTests(BundleFixture, unittest.TestCase):
@@ -550,6 +678,20 @@ class FingerprintTests(BundleFixture, unittest.TestCase):
 
 
 class CliTests(BundleFixture, unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        baseline, candidate = self.paired_bundles()
+        command = [sys.executable, str(TOOL), "--baseline", str(baseline), "--candidate", str(candidate)]
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run([*command, *options], stdout=write_fd, stderr=subprocess.PIPE)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b"")
+
     def test_failure_priority(self):
         existing = [failure(f"existing-{i:02}") for i in range(50)]
         baseline = self.bundle(existing + [{"name": "a-missing"}, {"name": "z-failure"}, {"name": "y-timeout"}])
@@ -586,6 +728,22 @@ class CliTests(BundleFixture, unittest.TestCase):
         code, out, err = self.cli(baseline, candidate)
         self.assertEqual(code, 2)
         self.assertTrue(err)
+
+    def test_comparison_errors_name_the_failing_bundle(self):
+        for side in ("baseline", "candidate"):
+            for kind in ("json", "schema"):
+                with self.subTest(side=side, kind=kind):
+                    baseline, candidate = self.paired_bundles()
+                    broken = baseline if side == "baseline" else candidate
+                    if kind == "json":
+                        (broken / "manifest.json").write_text("{not json", encoding="utf-8")
+                    else:
+                        self.change(broken, lambda value: value.update(phase="prepared"))
+                    code, out, err = self.cli(baseline, candidate)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(out, "")
+                    self.assertIn(str(broken), err)
+                    self.assertNotIn("Traceback", err)
 
     def test_expected_heads_are_an_optional_pair(self):
         baseline, candidate = self.paired_bundles()
@@ -686,6 +844,54 @@ class CTestIntegrationTests(BundleFixture, unittest.TestCase):
         self.assertEqual(report["cases"]["missing"]["baseline"]["state"], "notrun")
         self.assertFalse(report["summary"]["execution_coverage_complete"])
         self.assertEqual((baseline.read_bytes(), candidate.read_bytes()), original)
+
+
+class WriteStdoutTests(unittest.TestCase):
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = subject.sys.stdout
+        try:
+            subject.sys.stdout = None
+            subject.write_stdout("output")
+        finally:
+            subject.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = subject.sys.stdout
+        try:
+            broken = BrokenPipe()
+            subject.sys.stdout = broken
+            with mock.patch.object(subject.os, "open", side_effect=OSError(24, "too many open files")):
+                subject.write_stdout("output")
+            self.assertIsNot(subject.sys.stdout, broken)
+            subject.sys.stdout.flush()
+        finally:
+            subject.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = subject.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            subject.sys.stdout = broken
+            with mock.patch.object(subject.os, "open", return_value=devnull), \
+                    mock.patch.object(subject.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                subject.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(subject.sys.stdout, broken)
+            subject.sys.stdout.flush()
+        finally:
+            subject.sys.stdout = original
 
 
 if __name__ == "__main__":

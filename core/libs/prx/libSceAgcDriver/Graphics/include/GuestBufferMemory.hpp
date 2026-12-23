@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -121,12 +122,15 @@ struct HostImportCounts {
     std::uint64_t credited = 0;
     std::uint64_t creditedBytes = 0;
     std::uint64_t labelBytes = 0;
+    std::uint64_t idleReleased = 0;
+    std::uint64_t idleReleasedBytes = 0;
 };
 
 const char* ImportRequesterName(ImportRequester requester);
 HostImportCounts HostImportCounters();
 std::string FormatHostImportCounts(const HostImportCounts& counts);
 void ReportHostImports();
+void SetHostImportIdle(std::chrono::steady_clock::duration idle);
 
 struct HostImportUse {
     bool measured = false;
@@ -159,7 +163,7 @@ std::vector<HostImportCopy> ExistingHostImportCopies(const Context& context, std
 void RequireGpuLockBeforeImports(const char* where);
 bool ImportsHeldByThisThread();
 bool WatchedAfterSettle(const Context& context, std::uint64_t address, std::size_t bytes);
-void SettleOwnImports(const Context& context, std::uint64_t address, std::size_t bytes);
+bool SettleOwnImports(const Context& context, std::uint64_t address, std::size_t bytes);
 std::shared_ptr<HostImport> UnregisteredHostImport(const Context& context, std::uint64_t address, std::size_t bytes);
 void SetHostImportWindow(std::uint64_t bytes);
 // Tests: the window of one large registered range (64 MiB) and the import budget (0: the configured one).
@@ -293,6 +297,7 @@ void CountLeaseOutcome(bool synced, std::uint64_t batchSerial, bool writes);
 void FinishLeaseWork();
 void FinishLeaseWrites();
 bool LeaseWorkPending();
+bool LeaseWritesPending();
 bool LeaseWritesMayBePending();
 struct LeaseStats {
     std::uint64_t deferred = 0;
@@ -336,6 +341,8 @@ struct AddressSpaceStats {
     std::uint64_t heapRetryImports = 0;
     std::uint64_t heapRetryOwed = 0;
     std::uint64_t heapRetryRetakes = 0;
+    std::uint64_t releasesWithoutRoom = 0;
+    std::uint64_t rebuiltGrowthRelease = 0;
 };
 AddressSpaceStats AddressSpaceCounters();
 
@@ -374,6 +381,14 @@ void ClearSnapshotCopies(VkDevice device);
 std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own);
 void ClearImageMirrors(VkDevice device);
 void ClearHostImports(VkDevice device, bool retiringDevice = false);
+void ClearResidentRanges(VkDevice device);
+struct ResidentStatistics {
+    std::size_t resident = 0;
+    std::uint64_t promoted = 0, bound = 0, skipped = 0, copied = 0, invalidated = 0;
+};
+ResidentStatistics ResidentCounts();
+using ResidentCopyHook = void (*)(std::uint64_t begin, std::uint64_t end, bool copied);
+void SetResidentCopyHookForTests(ResidentCopyHook hook);
 
 struct RetainedAddressSpace {
     std::shared_ptr<const void> space;
@@ -395,6 +410,11 @@ struct AddressCopy {
     bool overBudget = false;
 };
 std::string AddressCopyOverflow(std::vector<AddressCopy> copies, std::uint64_t limit);
+struct AddressCopyBudgetCounts {
+    std::uint64_t lastResortImports = 0;
+    std::uint64_t overflows = 0;
+};
+AddressCopyBudgetCounts AddressCopyBudgetCounters();
 
 class AddressCopyCounters {
 public:
@@ -419,6 +439,7 @@ public:
     explicit GuestBufferMemory(const Context& context);
     ~GuestBufferMemory();
     void AcquireRegistered();
+    bool AcquireRegisteredCached();
     // APS5_PROFILE_DRAW: the parts of one address-based build ([address] line every 10 s): the
     // registry lease, the imports pass, the mirror preparation and the mirror compare (blocks and
     // copied blocks) are timed by AcquireRegistered on the calling thread; the caller adds the
@@ -446,6 +467,7 @@ public:
     bool WasEvicted(std::uint64_t address) const;
     void RecordEvicted(std::uint64_t address);
     void AllowAddressStores() { addressStores = true; }
+    bool AllowsAddressStores() const { return addressStores; }
     void AllowShadowOverlay() { shadowOverlayAllowed = true; }
     bool HasShadowOverlays() const { return !shadowOverlays.empty(); }
     void FilterShadowOverlayWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> pages) const;
@@ -468,7 +490,7 @@ public:
     // were confirmed unchanged): the previous use's copy-back left the shadow behind, and the next
     // RecordCopyBacks copies it back again. Nothing to do without staged regions.
     void RecordStagingCopies(Recorder& recorder);
-    bool StagingDecisionsCurrent() const;
+    bool StagingDecisionsCurrent();
     void AddSnapshot(const GuestMemorySnapshot& snapshot);
     // Upload is the two stages below back to back. UploadPrepare needs no device lock: it merges the
     // regions, binds the image mirrors and host imports that already serve them (an import pointer is
@@ -506,7 +528,7 @@ public:
     bool HasCopiedWrites() const;
     // Reports writes into host-imported memory (made by the GPU in place, or copied back into it by
     // RecordCopyBacks) to the write tracking now.
-    void MarkDirectWrites() const;
+    void MarkDirectWrites(const Recorder& recorder) const;
     // Records, into the recorder's open batch, the copy of every written sub-range of a region the
     // GPU copied out of a host import (see Region::gpuCopy) back into the import: what the shader
     // wrote lands in guest memory by the GPU, ordered after the recorded work, so the region needs
@@ -643,6 +665,8 @@ private:
         // The device refused the shadow (memory or allocations exhausted): the region takes the
         // path it would take without staging, in both upload stages.
         bool unstaged = false;
+        bool resident = false;
+        bool residentOnly = false;
         bool overlay = false;
         bool adaptiveInPlace = false;
         bool sharedShadow = false;
@@ -693,8 +717,10 @@ private:
     // (see GuestBufferMemory.cpp): staging allowed, not address-based unless an overlay region, a
     // written element inside, and an atomic element or a size within the written-shadow window.
     // Independent of the import, so UploadPrepare and UploadFinish decide alike.
+    enum class StagingWindow { None, Shadow, ResidentOnly };
     bool stagingEligible(const Region& region, bool addressable) const;
     bool stagingWanted(const Region& region, bool addressable) const;
+    StagingWindow stagingWindow(const Region& region, bool addressable) const;
     bool adaptiveInPlace(const Region& region, bool use) const;
     bool overlayCandidate(const Region& inside, bool readOnly) const;
     void resolveOverlays();
@@ -705,6 +731,9 @@ private:
     void addAddressStoreSpans();
     bool joinPassShadows(Recorder& recorder, std::span<Region* const> copies);
     std::shared_ptr<Buffer> regionShadow(Region& region, bool addressable) const;
+    bool residentSnapshot(Region& region) const;
+    bool stageResident(Region& region, const HostImport* entry, bool addressable) const;
+    void unstageResident(Region& region) const;
     void takeHeapReferences();
     void recordHeapReferences();
     std::span<const std::byte> heapReference(std::uint64_t begin);
@@ -759,6 +788,7 @@ private:
     // regions follow the registry's order), so AddSnapshot can search instead of scanning.
     bool regionsSorted = false;
     bool regionsOverlap = false;
+    bool offLockSpace = false;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> readsOverBase;

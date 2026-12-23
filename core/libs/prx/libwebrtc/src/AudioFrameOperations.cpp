@@ -41,7 +41,6 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
-#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
 #include <cstddef>
@@ -54,13 +53,6 @@ void APS5_VABI _ZN6webrtc20AudioFrameOperations4MuteEPNS_10AudioFrameE_nid_postf
     if (!frame)
         throw std::invalid_argument("AudioFrameOperations::Mute requires a frame");
     const auto base = reinterpret_cast<std::uintptr_t>(frame);
-    std::size_t channels = 0;
-    std::size_t samples = 0;
-    if (!GuestPtr<std::size_t>(reinterpret_cast<const void*>(base + offsetof(WebRtcAudioFrame, numChannels))).CopyIn(channels) ||
-        !GuestPtr<std::size_t>(reinterpret_cast<const void*>(base + offsetof(WebRtcAudioFrame, samplesPerChannel))).CopyIn(samples))
-        throw std::invalid_argument("AudioFrameOperations::Mute requires a readable frame");
-    if (channels != 0 && samples > WebRtcAudioFrameMaxDataSizeSamples / channels)
-        NotImplemented_nid_no_patch(__func__);
     const bool muted = true;
     if (!GuestPtr<bool>(reinterpret_cast<const void*>(base + offsetof(WebRtcAudioFrame, muted))).CopyOut(muted))
         throw std::invalid_argument("AudioFrameOperations::Mute requires a writable frame");

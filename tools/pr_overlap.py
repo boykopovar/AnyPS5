@@ -36,6 +36,7 @@ MARKER = "<!-- pr-overlap -->"
 FETCH_REFS = 100
 PR_PAGE_SIZE = 100
 MAX_PR_PAGES = 1000
+PR_PAGE_JOBS = 8
 BASE_REF = "refs/pr/base"
 PROGRESS_EVERY = 100
 PAIR_PROGRESS_EVERY = 1000
@@ -268,6 +269,11 @@ def numbered_pr_page(url, number):
     return head, pages[0]
 
 
+def numbered_pr_pages(url, numbers):
+    with ThreadPoolExecutor(max_workers=PR_PAGE_JOBS) as executor:
+        return list(executor.map(lambda number: numbered_pr_page(url, number), numbers))
+
+
 def open_pr_pages(url):
     head, first = read_pr_pages(url, 1)
     last_link = LAST_PAGE.search(head)
@@ -306,8 +312,8 @@ def open_pr_pages(url):
             descending = [extra]
             last += 1
 
-    for number in range(last - 1, 0, -1):
-        _, rows = numbered_pr_page(url, number)
+    numbers = range(last - 1, 0, -1)
+    for number, (_, rows) in zip(numbers, numbered_pr_pages(url, numbers)):
         if not rows or len(rows) > PR_PAGE_SIZE or (last_link and len(rows) != PR_PAGE_SIZE):
             raise PaginationChanged(f"unexpected length for pull request page {number}")
         if number in observed and [pr["number"] for pr in rows] != [pr["number"] for pr in observed[number]]:
@@ -318,8 +324,8 @@ def open_pr_pages(url):
 
 def verify_open_prs(url, rows, last):
     newest = max(rows, default=0)
-    for number in range(2, last + 1):
-        _, found = numbered_pr_page(url, number)
+    numbers = range(1, last + 1) if last > 1 else ()
+    for number, (_, found) in zip(numbers, numbered_pr_pages(url, numbers)):
         for pr in found:
             if pr["number"] not in rows and pr["number"] < newest:
                 raise PaginationChanged(f"pull request #{pr['number']} on page {number} was missing from the scan")

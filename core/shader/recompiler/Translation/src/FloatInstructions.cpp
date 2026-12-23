@@ -382,7 +382,26 @@ bool TranslationContext::float16Ternary(const RdnaInstruction& inst, IrOpcode op
             IrValue& tiny = ir.LogicalOr(ir.ULessThan(resultMagnitude, ir.Constant(0x38800000u)), boundary);
             result = IrF32(ir.BitCastF32(ir.Select(tiny, ir.BitwiseAnd(bits, ir.Constant(0x80000000u)), bits)));
         }
-        writeF16(inst.destination, result, {args[0], args[1], args[2]});
+        IrU32 bits = f16ResultBits(result, {args[0], args[1], args[2]});
+        const auto nan = [&](IrValue& value) -> IrValue& { return ir.UGreaterThan(ir.BitwiseAnd(ir.BitCastU32(value), ir.Constant(0x7fffffffu)), ir.Constant(0x7f800000u)); };
+        if (nanFast) {
+            noteNan(ir.UGreaterThan(ir.BitwiseAnd(bits.Value(), ir.Constant(0x7fffu)), ir.Constant(0x7c00u)), bits.Value(), NanCheckLowHalf);
+        } else {
+            IrValue* nanBits = nullptr;
+            IrValue* nanSource = &ir.ConstantBool(false);
+            for (std::uint32_t index = args.size(); index-- > 0u;) {
+                IrValue& source = mixNanSourceF32(sourceAt(inst, index), IrF32(*args[index])).Value();
+                IrValue& sourceBits = ir.BitCastU32(source);
+                IrValue& sign = ir.BitwiseAnd(ir.ShiftRightLogical(sourceBits, ir.Constant(16u)), ir.Constant(0x8000u));
+                IrValue& narrowed = ir.BitwiseOr(sign, ir.BitwiseOr(ir.Constant(0x7e00u), ir.BitwiseAnd(ir.ShiftRightLogical(sourceBits, ir.Constant(13u)), ir.Constant(0x3ffu))));
+                nanBits = nanBits == nullptr ? &narrowed : &ir.Select(nan(source), narrowed, *nanBits);
+                nanSource = &ir.LogicalOr(*nanSource, nan(source));
+            }
+            IrValue& chosen = ir.LogicalAnd(*nanSource, ir.LogicalNot(invalidProductF32(args[0], args[1])));
+            IrValue& nanResult = ir.UGreaterThan(ir.BitwiseAnd(bits.Value(), ir.Constant(0x7fffu)), ir.Constant(0x7c00u));
+            bits = IrU32(ir.Select(chosen, *nanBits, ir.Select(nanResult, ir.Constant(0xfe00u), bits.Value())));
+        }
+        write16Bits(inst.destination, clampF16Bits(inst.destination, bits));
         return true;
     }
     writeF16(inst.destination, IrF32(ir.Emit(opcode, IrType::F32, {args[0], args[1], args[2]})), {args[0], args[1], args[2]});
@@ -536,7 +555,7 @@ bool TranslationContext::vLdexpF16(const RdnaInstruction& inst) {
     const IrF16 half(ir.Emit(IrOpcode::BitCastF16U16, IrType::F16, {&ir.Emit(IrOpcode::ConvertU16U32, IrType::U16, {&bits.Value()})}));
     const IrF32 value(ir.Emit(IrOpcode::ConvertF32F16, IrType::F32, {&half.Value()}));
     const RdnaOperand& exponentSource = sourceAt(inst, 1u);
-    const IrU32 exponentBits = inst.family == RdnaInstructionFamily::VOP3 ? readF16SourceBits(exponentSource) : readU32(exponentSource);
+    const IrU32 exponentBits = inst.family == RdnaInstructionFamily::VOP3 ? readF16SourceBits(exponentSource) : readU16AsU32(exponentSource, false);
     const IrU32 exponent(ir.Emit(IrOpcode::BitFieldSExtract, IrType::U32, {&exponentBits.Value(), &ir.Constant(0u), &ir.Constant(16u)}));
     const IrU32 clamped(ir.Emit(IrOpcode::SMax32, IrType::U32, {&ir.Emit(IrOpcode::SMin32, IrType::U32, {&exponent.Value(), &ir.Constant(64u)}), &ir.Constant(static_cast<std::uint32_t>(-64))}));
     IrValue& power = ir.BitCastF32(ir.ShiftLeftLogical(ir.IAdd(clamped.Value(), ir.Constant(127u)), ir.Constant(23u)));
@@ -696,10 +715,14 @@ bool TranslationContext::vDivFmasF32(const RdnaInstruction& inst) {
         return IrU32(ir.Emit(IrOpcode::BitFieldUExtract, IrType::U32, {&ir.BitCastU32(value), &ir.Constant(23u), &ir.Constant(8u)}));
     };
     const IrU1 up(ir.Emit(IrOpcode::UGreaterThanEqual32, IrType::U1, {&exponent(*addend).Value(), &ir.Constant(128u)}));
+    const std::uint32_t rounding = floatRoundMode(0u);
     if (float64) {
         IrValue& power = ir.Select(scale.Value(), ir.Select(up.Value(), ir.Constant(64u), ir.Constant(static_cast<std::uint32_t>(-64))), ir.Constant(0u));
-        writeOperand(inst.destination, nanResultF32({lhs, rhs, addend}, &ir.Emit(IrOpcode::FPFmaScale32, IrType::F32, {lhs, rhs, addend, &power}), &invalidProductF32(lhs, rhs)));
+        writeOperand(inst.destination, nanResultF32({lhs, rhs, addend}, &ir.Emit(IrOpcode::FPFmaScale32, IrType::F32, {lhs, rhs, addend, &power, &ir.Constant(rounding), &ir.Constant((f32DenormalFlush & 2u) != 0u ? 1u : 0u)}), &invalidProductF32(lhs, rhs)));
         return true;
+    }
+    if (rounding != 0u) {
+        throw std::runtime_error("v_div_fmas_f32 at pc " + std::to_string(inst.programCounter) + " needs shaderFloat64 to round in a directed f32 round mode");
     }
     IrValue& power = ir.Emit(IrOpcode::SelectF32, IrType::F32, {&up.Value(), &ir.ConstantF32(18446744073709551616.0f), &ir.ConstantF32(5.42101086242752217e-20f)});
     IrValue& plain = ir.Emit(IrOpcode::FPFma32, IrType::F32, {lhs, rhs, addend});
@@ -780,8 +803,8 @@ bool TranslationContext::floatUnary(const RdnaInstruction& inst, IrOpcode opcode
     IrF32 value = floatUnaryValue(inst, opcode);
     RdnaOperand destination = inst.destination;
     const bool transcendental = opcode == IrOpcode::FPRecip32 || opcode == IrOpcode::FPRecipIFlag32 || opcode == IrOpcode::FPRecipSqrt32 || opcode == IrOpcode::FPSqrt || opcode == IrOpcode::FPLog2 || opcode == IrOpcode::FPExp2 || opcode == IrOpcode::FPCos;
-    if (transcendental && destination.omod != 0u && !ieeeMode && !outputModifierApplies(4u)) {
-        value = scaleF32Result(destination.omod, value);
+    if (transcendental && destination.omod != 0u && !ieeeMode) {
+        value = scaleF32Result(destination.omod, value, false);
         destination.omod = 0u;
     }
     writeOperand(destination, &value.Value());
@@ -849,7 +872,7 @@ bool TranslationContext::floatTernary(const RdnaInstruction& inst, IrOpcode opco
     }
     RdnaOperand destination = inst.destination;
     if (opcode == IrOpcode::FPMad32 && destination.omod != 0u && !ieeeMode) {
-        result = &scaleF32Result(destination.omod, IrF32(*result)).Value();
+        result = &scaleF32Result(destination.omod, IrF32(*result), true).Value();
         destination.omod = 0u;
     }
     writeOperand(destination, result);
@@ -999,7 +1022,7 @@ bool TranslationContext::vFmaLegacyF32(const RdnaInstruction& inst, bool accumul
     IrValue* value = nanResultF32({lhsFactor, rhsFactor, addend}, sum, &invalidProductF32(lhsFactor, rhsFactor));
     RdnaOperand destination = inst.destination;
     if (destination.omod != 0u && !ieeeMode) {
-        value = &scaleF32Result(destination.omod, IrF32(*value)).Value();
+        value = &scaleF32Result(destination.omod, IrF32(*value), true).Value();
     }
     destination.omod = 0u;
     writeOperand(destination, value);
@@ -1207,7 +1230,7 @@ bool TranslationContext::floatCube(const RdnaInstruction& inst, std::uint32_t re
     result = IrF32(ir.BitCastF32(ir.Select(nan.Value(), quietNan32(bits).Value(), bits.Value())));
     RdnaOperand destination = inst.destination;
     if (destination.omod != 0u && !ieeeMode) {
-        result = scaleF32Result(destination.omod, result);
+        result = scaleF32Result(destination.omod, result, true);
     }
     destination.omod = 0u;
     writeOperand(destination, &result.Value());
