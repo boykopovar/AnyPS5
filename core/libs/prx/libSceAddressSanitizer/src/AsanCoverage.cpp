@@ -99,7 +99,9 @@ void DumpCoverage(std::vector<uptr> pcs) {
         if (pc == 0) continue;
         std::string name;
         uptr offset = 0;
-        if (!ModuleAndOffsetForPc(pc, &name, &offset)) {
+        bool resolved = false;
+        attempt([&] { resolved = ModuleAndOffsetForPc(pc, &name, &offset); });
+        if (!resolved) {
             attempt([pc] { Emit(Format("ERROR: unknown pc 0x%zx (may happen if dlclose is used)\n", static_cast<std::size_t>(pc))); });
             continue;
         }

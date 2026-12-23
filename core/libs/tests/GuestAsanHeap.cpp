@@ -621,6 +621,8 @@ void Reports() {
         }
         Require(rejected && path == __sanitizer_get_report_path(), "a rejected report path keeps the previous one");
         __asan_describe_address(reinterpret_cast<std::uintptr_t>(storage));
+        __sanitizer_set_report_fd(reinterpret_cast<void*>(std::uintptr_t{2}));
+        Require(path == __sanitizer_get_report_path(), "a descriptor keeps the path of the last report file");
         __sanitizer_set_report_path("stderr");
         Require(std::strcmp(__sanitizer_get_report_path(), "") == 0, "stderr has no report path");
         __sanitizer_print_stack_trace();
@@ -633,6 +635,13 @@ void Reports() {
     std::filesystem::remove_all(ResolvePath_nid_no_patch(directory.c_str()), removed);
     Expect(outcome, 0, {"    #0 0x"}, "report path");
     ExpectAbsent(outcome, "wild memory access", "report path keeps stderr clean");
+    ExpectClean(Run(nullptr, [] {
+                    __sanitizer_set_report_path(prefix.c_str());
+                    __sanitizer_set_report_fd(reinterpret_cast<void*>(std::uintptr_t{2}));
+                    Require(std::strcmp(__sanitizer_get_report_path(), "") == 0, "a descriptor has no report path");
+                    Require(!std::filesystem::exists(ResolvePath_nid_no_patch(directory.c_str())), "asking for the path creates no file");
+                }),
+                "report path while a descriptor is selected");
     ExpectClean(Run(nullptr, [] {
                     __sanitizer_ptr_cmp(storage, storage + 1);
                     __sanitizer_ptr_sub(storage, nullptr);

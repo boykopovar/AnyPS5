@@ -1,3 +1,4 @@
+#include "AppArchiveFixture.hpp"
 #include "prx/libSceAddressSanitizer/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "SceTypes.hpp"
@@ -13,7 +14,9 @@
 #include <fstream>
 #include <functional>
 #include <initializer_list>
+#include <map>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <sys/resource.h>
@@ -352,6 +355,7 @@ std::uint64_t Word(const std::string& bytes, std::size_t index) {
 std::string coverageDirectory;
 constexpr char CoverageAtExitArgument[] = "coverage-at-exit";
 constexpr char CoverageAtExitBrokenArgument[] = "coverage-at-exit-broken-report";
+constexpr char ReportPathInArchiveArgument[] = "report-path-in-archive";
 
 void APS5_VABI BreakReportDescriptor() {
     __sanitizer_set_report_fd(reinterpret_cast<void*>(std::uintptr_t{1000}));
@@ -363,6 +367,34 @@ int CoverageAtExit(bool brokenReport) {
     __sanitizer_cov_trace_pc_guard_init(AsanStacksGuards, AsanStacksGuards + 3);
     AsanStacksCovered();
     return 0;
+}
+
+int ReportPathInArchive() {
+    const std::filesystem::path root = AppArchiveFixture::EnterFreshRoot("asan-report-archive");
+    std::map<std::string, std::vector<char>> files;
+    files["Data/File.txt"] = {'x'};
+    AppArchiveFixture::WriteArchive(root / "app0.zar", files);
+    __asan_init();
+    int refused = 0;
+    for (const char* path : {"/app0/Data/log", "/app0/Data/nested/log"}) {
+        try {
+            __sanitizer_set_report_path(path);
+        } catch (const std::invalid_argument&) {
+            ++refused;
+        }
+    }
+    const bool unchanged = std::strcmp(__sanitizer_get_report_path(), "") == 0 && !std::filesystem::exists(root / "app0" / "Data");
+    std::error_code removed;
+    std::filesystem::remove_all(root, removed);
+    return refused == 2 && unchanged ? 0 : 1;
+}
+
+Outcome RunSelf(const char* options, const char* argument) {
+    return Run(options, [argument] {
+        const std::string program = ProgramPath();
+        ::execl(program.c_str(), program.c_str(), argument, static_cast<char*>(nullptr));
+        ::_exit(71);
+    });
 }
 
 void Coverage() {
@@ -427,17 +459,9 @@ void Coverage() {
     });
     Expect(onDeath, 1, {"ABORTING\n", ".sancov: 1 PCs written\n"}, "a fatal report dumps coverage");
     ExpectOrder(onDeath, {"ABORTING\n", "SanitizerCoverage: "}, "coverage is written after the report");
-    const auto atExit = Run(options.c_str(), [] {
-        const std::string program = ProgramPath();
-        ::execl(program.c_str(), program.c_str(), CoverageAtExitArgument, static_cast<char*>(nullptr));
-        ::_exit(71);
-    });
+    const auto atExit = RunSelf(options.c_str(), CoverageAtExitArgument);
     Expect(atExit, 0, {"SanitizerCoverage: " + coverageDirectory + "/" + ProgramName() + ".", ".sancov: 1 PCs written\n"}, "a normal exit dumps coverage");
-    const auto brokenAtExit = Run(options.c_str(), [] {
-        const std::string program = ProgramPath();
-        ::execl(program.c_str(), program.c_str(), CoverageAtExitBrokenArgument, static_cast<char*>(nullptr));
-        ::_exit(71);
-    });
+    const auto brokenAtExit = RunSelf(options.c_str(), CoverageAtExitBrokenArgument);
     Expect(brokenAtExit, 0, {"SanitizerCoverage: the dump at exit failed: "}, "a failed dump keeps a normal exit status");
     const auto brokenOnDeath = Run(options.c_str(), [] {
         __sanitizer_cov_trace_pc_guard_init(AsanStacksGuards, AsanStacksGuards + 3);
@@ -474,6 +498,7 @@ int main(int argc, char** argv) {
 #endif
     if (argc == 2 && std::strcmp(argv[1], CoverageAtExitArgument) == 0) return CoverageAtExit(false);
     if (argc == 2 && std::strcmp(argv[1], CoverageAtExitBrokenArgument) == 0) return CoverageAtExit(true);
+    if (argc == 2 && std::strcmp(argv[1], ReportPathInArchiveArgument) == 0) return ReportPathInArchive();
     Unwinding();
     CraftedFrames();
     Formatting();
@@ -481,6 +506,7 @@ int main(int argc, char** argv) {
     PrintStack();
     Symbolize();
     Coverage();
+    ExpectClean(RunSelf(nullptr, ReportPathInArchiveArgument), "a report path inside app0.zar is refused");
     std::puts("guest_asan_stacks passed");
     return 0;
 }

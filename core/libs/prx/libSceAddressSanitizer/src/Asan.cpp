@@ -5,6 +5,7 @@
 #include "prx/libSceAddressSanitizer/src/Asan.hpp"
 #include "prx/libSceAddressSanitizer/src/AsanRuntime.hpp"
 #include "prx/libSceAddressSanitizer/include/Api.hpp"
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 
@@ -379,6 +380,8 @@ void SetReportPath(const char* path) {
     if (CopyGuestString_nid_no_patch(path, GuestStringMaximum, text) != 0) throw std::invalid_argument("guest AddressSanitizer: report path is not readable");
     const bool standard = text == "stdout" || text == "stderr";
     std::filesystem::path host = standard ? std::filesystem::path() : ResolvePath_nid_no_patch(text.c_str());
+    for (std::filesystem::path entry = host; entry.has_relative_path(); entry = entry.parent_path())
+        if (AppArchiveCreateError_nid_no_patch(entry) != 0) throw std::invalid_argument("guest AddressSanitizer: report path is inside app0.zar");
     std::lock_guard lock(reportPathMutex);
     reportFd = -1;
     if (reportFile != nullptr) std::fclose(reportFile);
@@ -391,7 +394,7 @@ void SetReportPath(const char* path) {
 
 const char* GetReportPath() {
     std::lock_guard lock(reportPathMutex);
-    ReportSinkLocked();
+    if (reportFd < 0) ReportSinkLocked();
     return reportFullPath.c_str();
 }
 
