@@ -89,6 +89,23 @@ T* Allocate() {
     return object;
 }
 
+struct ConsumedReference {
+    LegacyDeviceMotionVector* pointer;
+
+    explicit ConsumedReference(LegacyDeviceMotionVector* value) : pointer(value) {}
+    ConsumedReference(const ConsumedReference&) = delete;
+    ConsumedReference& operator=(const ConsumedReference&) = delete;
+    ~ConsumedReference() {
+        if (pointer != nullptr) pointer->deref();
+    }
+
+    LegacyDeviceMotionVector* Release() {
+        LegacyDeviceMotionVector* released = pointer;
+        pointer = nullptr;
+        return released;
+    }
+};
+
 }  // namespace
 
 extern "C" {
@@ -114,21 +131,27 @@ LegacyDeviceRef<LegacyDeviceMotionData> APS5_VABI _ZN7WebCore16DeviceMotionData6
     const LegacyOptionalDouble intervalValue = Copy(Checked(interval));
     const LegacyDeviceMotionVector* none = nullptr;
     LegacyDeviceMotionVector* accelerationValue = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&accelerationValue, acceleration, sizeof(accelerationValue)) ||
-        !GuestCopyOut_nid_no_patch(acceleration, &none, sizeof(none)))
+    if (!GuestCopyIn_nid_no_patch(&accelerationValue, acceleration, sizeof(accelerationValue)))
         throw std::invalid_argument("WTF::RefPtr cannot be moved");
+    if (!GuestCopyOut_nid_no_patch(acceleration, &none, sizeof(none)))
+        throw std::invalid_argument("WTF::RefPtr cannot be moved");
+    ConsumedReference accelerationReference(accelerationValue);
     LegacyDeviceMotionVector* accelerationIncludingGravityValue = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&accelerationIncludingGravityValue, accelerationIncludingGravity, sizeof(accelerationIncludingGravityValue)) ||
-        !GuestCopyOut_nid_no_patch(accelerationIncludingGravity, &none, sizeof(none)))
+    if (!GuestCopyIn_nid_no_patch(&accelerationIncludingGravityValue, accelerationIncludingGravity, sizeof(accelerationIncludingGravityValue)))
         throw std::invalid_argument("WTF::RefPtr cannot be moved");
+    if (!GuestCopyOut_nid_no_patch(accelerationIncludingGravity, &none, sizeof(none)))
+        throw std::invalid_argument("WTF::RefPtr cannot be moved");
+    ConsumedReference accelerationIncludingGravityReference(accelerationIncludingGravityValue);
     LegacyDeviceMotionVector* rotationRateValue = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&rotationRateValue, rotationRate, sizeof(rotationRateValue)) ||
-        !GuestCopyOut_nid_no_patch(rotationRate, &none, sizeof(none)))
+    if (!GuestCopyIn_nid_no_patch(&rotationRateValue, rotationRate, sizeof(rotationRateValue)))
         throw std::invalid_argument("WTF::RefPtr cannot be moved");
+    if (!GuestCopyOut_nid_no_patch(rotationRate, &none, sizeof(none)))
+        throw std::invalid_argument("WTF::RefPtr cannot be moved");
+    ConsumedReference rotationRateReference(rotationRateValue);
     auto* data = Allocate<LegacyDeviceMotionData>();
-    data->acceleration = accelerationValue;
-    data->accelerationIncludingGravity = accelerationIncludingGravityValue;
-    data->rotationRate = rotationRateValue;
+    data->acceleration = accelerationReference.Release();
+    data->accelerationIncludingGravity = accelerationIncludingGravityReference.Release();
+    data->rotationRate = rotationRateReference.Release();
     data->interval = intervalValue;
     return LegacyDeviceRef<LegacyDeviceMotionData>(data);
 }

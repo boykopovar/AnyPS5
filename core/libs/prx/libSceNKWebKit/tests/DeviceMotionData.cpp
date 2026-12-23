@@ -137,6 +137,16 @@ static void TestMotion() {
     Require(Throws([&] { create(reinterpret_cast<LegacyDeviceMotionVector**>(std::uintptr_t{0x10}), &vector, &vector, &interval); }));
     Require(Throws([&] { create(&vector, reinterpret_cast<LegacyDeviceMotionVector**>(std::uintptr_t{0x10}), &vector, &interval); }));
     Require(Throws([&] { create(&vector, &vector, reinterpret_cast<LegacyDeviceMotionVector**>(std::uintptr_t{0x10}), &interval); }));
+    {
+        LegacyDeviceMotionVector* vector = Vector(6);
+        LegacyDeviceMotionVector* const kept = vector;
+        ++kept->refCount;
+        LegacyDeviceMotionVector* acceleration = kept;
+        LegacyDeviceMotionVector* rotation = nullptr;
+        Require(Throws([&] { create(&acceleration, reinterpret_cast<LegacyDeviceMotionVector**>(std::uintptr_t{0x10}), &rotation, &interval); }));
+        Require(acceleration == nullptr && kept->refCount == 1);
+        kept->deref();
+    }
     LegacyDeviceMotionVector* kept = Vector(5);
     LegacyDeviceMotionVector* const original = kept;
     Require(Throws([&] { create(&kept, &vector, &vector, nullptr); }));
