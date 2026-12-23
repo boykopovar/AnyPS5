@@ -27,3 +27,9 @@
 - [sceNpStrToInt32, sceNpStrToInt64, sceNpStrToUInt32 and sceNpStrToUInt64](../../../core/libs/prx/libSceNpCommon/Strings.cpp) (libSceNpCommon) - returning `0x80558009` for a null or unreadable source string is a host-safety fallback that preserves `errno` and leaves the value and parsed-length outputs unchanged; console behavior on those pointers is unmeasured. The source string is copied before parsing.
 
 - [sce::np::RingBufMemory::Expand](../../../core/libs/prx/libSceNpCommon/RingBuf.cpp) (libSceNpCommon) - expanding a memory ring buffer with no storage throws `std::invalid_argument` on the host, and an unwritable object throws before the storage is reallocated; the module behavior on those invalid states was not measured. The allocator is not called in either case.
+
+# libSceVrTracker2
+
+## add Functional
+
+- [sceVrTracker2Initialize](../../../core/libs/prx/libSceVrTracker2/Export.cpp) (libSceVrTracker2) - tracker-mode work memory is cleared through checked guest copies; an unreadable or unwritable buffer returns `0x8A740006`, preserves `errno` and leaves the module uninitialized. Console behavior on inaccessible work memory is unmeasured.

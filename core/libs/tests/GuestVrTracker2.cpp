@@ -105,6 +105,12 @@ void CheckInitializeValidation(std::vector<std::uint8_t>& memory) {
     parameter.workMemorySize = TrackerMemory - 1;
     Require(InitializeFresh(memory, parameter) == InvalidArgument, "initialize work memory size");
     parameter = valid;
+    parameter.workMemory = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    errno = 70;
+    Require(InitializeFresh(memory, parameter) == InvalidArgument && errno == 70,
+        "initialize unmapped work memory is refused and keeps errno");
+    Require(WorkMemoryUntouched(memory), "initialize validation leaves work memory after unmapped pointer");
+    parameter = valid;
     parameter.workMemoryAlignment = 0xffff;
     Require(InitializeFresh(memory, parameter) == InvalidArgument, "initialize alignment");
     for (std::size_t index = 0; index < sizeof(parameter.reserved); ++index) {
