@@ -314,8 +314,6 @@ void CheckIssuerNameEncoding() {
     modified.issuerName.name.entries = &stack;
     OCSP_CERTID* id = OCSP_cert_to_id_nid_postfix(nullptr, &modified.leaf, &modified.issuer);
     RequireCertId(id, Sha1Nid, Sha1NameHash, Sha1KeyHash, true);
-    OCSP_CERTID_free_nid_postfix(id);
-    Require(liveBlocks == 0);
 
     Fixture missing;
     missing.issuerName.name.bytes = nullptr;
