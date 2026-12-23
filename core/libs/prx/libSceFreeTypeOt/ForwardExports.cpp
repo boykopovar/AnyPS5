@@ -401,11 +401,6 @@ int APS5_VABI FT_Render_GlyphForward_nid_no_patch(FreeType::GuestGlyphSlotRec* s
 }
 APS5_EXPORT("TCRmigbq7lc", FT_Render_GlyphForward_nid_no_patch);
 
-int APS5_VABI FT_Request_SizeForward_nid_no_patch(FreeType::GuestFaceRec* face, const FreeType::GuestSizeRequestRec* request) {
-    return FT_Request_Size_nid_postfix(face, request);
-}
-APS5_EXPORT("PaDk9bdmdhU", FT_Request_SizeForward_nid_no_patch);
-
 int APS5_VABI FT_Select_CharmapForward_nid_no_patch(FreeType::GuestFaceRec* face, std::int32_t encoding) {
     return FT_Select_Charmap_nid_postfix(face, encoding);
 }
@@ -416,20 +411,10 @@ int APS5_VABI FT_Select_SizeForward_nid_no_patch(FreeType::GuestFaceRec* face, s
 }
 APS5_EXPORT("LlM3ydj7W1s", FT_Select_SizeForward_nid_no_patch);
 
-int APS5_VABI FT_Set_Char_SizeForward_nid_no_patch(FreeType::GuestFaceRec* face, std::int64_t charWidth, std::int64_t charHeight, std::uint32_t horizontalResolution, std::uint32_t verticalResolution) {
-    return FT_Set_Char_Size_nid_postfix(face, charWidth, charHeight, horizontalResolution, verticalResolution);
-}
-APS5_EXPORT("xuY99Qcb108", FT_Set_Char_SizeForward_nid_no_patch);
-
 int APS5_VABI FT_Set_CharmapForward_nid_no_patch(FreeType::GuestFaceRec* face, FreeType::GuestCharMapRec* charmap) {
     return FT_Set_Charmap_nid_postfix(face, charmap);
 }
 APS5_EXPORT("Caez01BS2mE", FT_Set_CharmapForward_nid_no_patch);
-
-int APS5_VABI FT_Set_Pixel_SizesForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t pixelWidth, std::uint32_t pixelHeight) {
-    return FT_Set_Pixel_Sizes_nid_postfix(face, pixelWidth, pixelHeight);
-}
-APS5_EXPORT("lJxMIwj81SQ", FT_Set_Pixel_SizesForward_nid_no_patch);
 
 void APS5_VABI FT_Set_TransformForward_nid_no_patch(FreeType::GuestFaceRec* face, const FreeType::GuestMatrix* matrix, const FreeType::GuestVector* delta) {
     return FT_Set_Transform_nid_postfix(face, matrix, delta);

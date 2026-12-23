@@ -188,11 +188,12 @@ std::uint32_t DeviceMemoryLdsBytes(const RecompileRequest& request, std::uint32_
 }
 
 std::uint32_t NarrowReadFirstLaneExchangeBytes(const RecompileRequest& request, const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives) {
-    if (request.context.waveSize != 32u || request.target.subgroupSize == 0u || request.target.subgroupSize >= 32u) return 0u;
+    const auto waveSize = request.context.waveSize;
+    if ((waveSize != 32u && waveSize != 64u) || request.target.subgroupSize == 0u || request.target.subgroupSize >= 32u) return 0u;
     const auto size = WorkgroupLocalSize(workgroup, computeDerivatives, false, 1u);
     const std::uint64_t threads = static_cast<std::uint64_t>(size[0]) * size[1] * size[2];
     if (threads <= request.target.subgroupSize) return 0u;
-    const auto waves = (threads + 31u) / 32u;
+    const auto waves = (threads + waveSize - 1u) / waveSize;
     return static_cast<std::uint32_t>((threads + waves) * 4u);
 }
 
@@ -213,6 +214,20 @@ bool HardwareFloat32Flush(const RecompileRequest& request) {
     return request.target.float32FlushToZero && (!request.context.floatMode.has_value() || ((request.context.floatMode->floatMode >> 4u) & 3u) == 0u);
 }
 
+class ScopedRequestGcnOverride {
+public:
+    explicit ScopedRequestGcnOverride(std::optional<bool> enabled) : active(enabled.has_value()), previous(enabled ? ExchangeThreadGcnGuestShadersOverride(*enabled) : std::nullopt) {}
+    ~ScopedRequestGcnOverride() {
+        if (active) ExchangeThreadGcnGuestShadersOverride(previous);
+    }
+    ScopedRequestGcnOverride(const ScopedRequestGcnOverride&) = delete;
+    ScopedRequestGcnOverride& operator=(const ScopedRequestGcnOverride&) = delete;
+
+private:
+    bool active;
+    std::optional<bool> previous;
+};
+
 std::atomic<std::uint64_t> frontEndBuilds{0};
 
 }
@@ -227,7 +242,7 @@ SharedVectorRegisters GuestSharedVectorRegisters(const GuestContext& context) {
 
 struct PreparedControlFlow {
     PreparedControlFlow(const RecompileRequest& request, const SwappcInfo& swappcInfo)
-        : stage(request.shader.stage), mergedHull(MergedHullStage(request)), fallbacks(swappcInfo.linkedCallFallbacks.begin(), swappcInfo.linkedCallFallbacks.end()), swappc(WithFallbacks(swappcInfo, fallbacks)), code(request.shader.code.begin(), request.shader.code.end()),
+        : gcnGuestShaders(request.gcnGuestShaders.value_or(GcnGuestShaders())), stage(request.shader.stage), mergedHull(MergedHullStage(request)), fallbacks(swappcInfo.linkedCallFallbacks.begin(), swappcInfo.linkedCallFallbacks.end()), swappc(WithFallbacks(swappcInfo, fallbacks)), code(request.shader.code.begin(), request.shader.code.end()),
           vertexHalf(CapturesGeometryInput(request)), decoded(DecodeStageProgram(toShaderStageKind(request.shader.stage), code, mergedHull, vertexHalf)), cfg(GraphBuilder{}.Build(decoded, &swappc)) {
         Structurizer{}.Structurize(cfg);
     }
@@ -236,7 +251,7 @@ struct PreparedControlFlow {
     PreparedControlFlow& operator=(const PreparedControlFlow&) = delete;
 
     bool Matches(const RecompileRequest& request, const SwappcInfo& swappcInfo) const {
-        return stage == request.shader.stage && mergedHull == MergedHullStage(request) && vertexHalf == CapturesGeometryInput(request) && swappc.fetchCallAllowed == swappcInfo.fetchCallAllowed &&
+        return gcnGuestShaders == request.gcnGuestShaders.value_or(GcnGuestShaders()) && stage == request.shader.stage && mergedHull == MergedHullStage(request) && vertexHalf == CapturesGeometryInput(request) && swappc.fetchCallAllowed == swappcInfo.fetchCallAllowed &&
                swappc.userDataBaseRegister == swappcInfo.userDataBaseRegister && swappc.userDataCount == swappcInfo.userDataCount && swappc.waveSize == swappcInfo.waveSize &&
                std::ranges::equal(fallbacks, swappcInfo.linkedCallFallbacks) && std::ranges::equal(code, request.shader.code);
     }
@@ -246,6 +261,7 @@ struct PreparedControlFlow {
         return info;
     }
 
+    bool gcnGuestShaders;
     ShaderStage stage;
     bool mergedHull;
     std::vector<std::uint32_t> fallbacks;
@@ -257,6 +273,7 @@ struct PreparedControlFlow {
 };
 
 std::shared_ptr<const PreparedControlFlow> ShaderPreparationContext::AcquireFrontend(const RecompileRequest& request) {
+    const ScopedRequestGcnOverride gcnOverride(request.gcnGuestShaders);
     const auto inputInfo = RequestInputInfo(request);
     const SwappcInfo swappc{inputInfo.vertex != nullptr, request.context.userDataBaseRegister, static_cast<std::uint32_t>(request.context.userData.size()), request.context.waveSize, request.context.linkedCallFallbacks};
     static const bool reuse = std::getenv("APS5_NO_PERF_FRONTEND_PAIR") == nullptr;
@@ -283,6 +300,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request) {
 }
 
 IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparationContext* preparation) {
+    const ScopedRequestGcnOverride gcnOverride(request.gcnGuestShaders);
     frontEndBuilds.fetch_add(1, std::memory_order_relaxed);
     ShaderPreparationContext local;
     auto& context = preparation != nullptr ? *preparation : local;
@@ -402,6 +420,9 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
                 constantFolder.Fold(program);
                 deadCodeEliminator.RemoveIdentities(program);
                 deadCodeEliminator.Eliminate(program);
+            } else {
+                deadCodeEliminator.RemoveIdentities(program);
+                deadCodeEliminator.Eliminate(program);
             }
         }
         if (constantFolder.ComposePackedAncillary(program)) {
@@ -445,7 +466,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     }
 
     constexpr DenormalFlushEliminator denormalFlushEliminator;
-    if (denormalFlushEliminator.Eliminate(program).removedFlushes != 0u) {
+    if (denormalFlushEliminator.Eliminate(program, translateOptions.float32FlushToZero && translateOptions.float32FlushDeclared).removedFlushes != 0u) {
         deadCodeEliminator.Eliminate(program);
     }
 
@@ -842,7 +863,7 @@ std::shared_ptr<SourceEntry> getSource(const RecompileRequest& request, ShaderPr
                     ResourceProgram resource(request, preparation, reclaim);
                     source->plan = std::move(resource.plan);
                     if (!hasPreparedArtifact && std::ranges::none_of(source->variants, [&](const auto& variant) { return sameLayout(variant->layout, request.layout); })) {
-                        resource.program->ReleaseUseArena();
+                        resource.program->PackUseArena();
                         source->program = std::move(resource.program);
                     }
                 } catch (...) {
@@ -954,6 +975,9 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.fragmentDescriptorSet = request.target.registrationModules;
     targetOptions.float16DenormPreserve = request.target.float16DenormPreserve;
     targetOptions.spannedWaves = request.target.spannedWaves;
+    targetOptions.maxWorkgroupSize = request.target.maxWorkgroupSize;
+    targetOptions.maxWorkgroupInvocations = request.target.maxWorkgroupInvocations;
+    targetOptions.maxWorkgroupSharedMemoryBytes = request.target.maxWorkgroupSharedMemoryBytes;
     targetOptions.spannedAnySubgroup = request.target.spannedAnySubgroup;
     targetOptions.windowSelects = request.target.windowSelects;
     targetOptions.splitWaveGroups = request.target.splitWaveGroups;
@@ -980,7 +1004,8 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
         const auto& limits = *request.target.mesh;
         if (config.provokingVertex != 0u) throw std::runtime_error("barycentric emulation on the mesh path is only measured with the first provoking vertex");
         const std::uint64_t perVertexParameters = emulated.perVertex.size();
-        const std::uint64_t sharedBytes = 16ull * config.maxVertices * (1u + perVertexParameters) + DeviceMemoryLdsBytes(request);
+        const std::uint64_t stagedPositions = layout.positionsLocation != BarycentricEmulationLayout::NoLocation ? 1u : 0u;
+        const std::uint64_t sharedBytes = 16ull * config.maxVertices * (stagedPositions + perVertexParameters) + DeviceMemoryLdsBytes(request);
         if (sharedBytes > limits.maxSharedMemoryBytes) throw std::runtime_error("barycentric emulation on the mesh path needs " + std::to_string(sharedBytes) + " bytes of mesh shared memory for " + std::to_string(config.maxVertices) + " vertices, the device allows " + std::to_string(limits.maxSharedMemoryBytes));
         MeshOutputUse use;
         std::set<std::uint32_t> flatLocations;
@@ -1074,6 +1099,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     result.dispatchThreadLimit = bindings.layout.dispatchThreadLimit;
     result.splitStateLanes = emitted.splitStateLanes;
     result.scratchPoolSlotDwords = emitted.scratchPoolSlotDwords;
+    result.geometryItemDwords = program.Metadata().tessellationGeometryItemDwords;
     result.vertexOffsetSgpr = program.Info().vertexOffsetSgpr;
     result.instanceOffsetSgpr = program.Info().instanceOffsetSgpr;
     result.vertexOffsetShared = program.Info().vertexOffsetShared;
@@ -1273,6 +1299,39 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
     return materialized;
 }
 
+std::shared_ptr<const std::vector<std::uint32_t>> artifactDeclaredSpecIds(const CompiledShaderArtifact& artifact) {
+    static PrimedSharedMutex mutex;
+    static std::unordered_map<std::uint64_t, std::shared_ptr<const std::vector<std::uint32_t>>> cache;
+    if (artifact.variantId != 0u) {
+        std::shared_lock lock(mutex);
+        if (const auto found = cache.find(artifact.variantId); found != cache.end()) return found->second;
+    }
+    std::vector<std::uint32_t> ids;
+    const auto words = artifact.spirv.Words();
+    if (words.size() >= 5u && words[0] == spv::MagicNumber) {
+        for (std::size_t cursor = 5; cursor < words.size();) {
+            const auto count = SpirvInstructions::InstructionWordCount(words, cursor);
+            const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+            if (op == spv::OpFunction) break;
+            if (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationSpecId) ids.push_back(words[cursor + 3u]);
+            cursor += count;
+        }
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    auto entry = std::make_shared<const std::vector<std::uint32_t>>(std::move(ids));
+    if (artifact.variantId != 0u) {
+        std::unique_lock lock(mutex);
+        return cache.try_emplace(artifact.variantId, std::move(entry)).first->second;
+    }
+    return entry;
+}
+
+bool isRelevantSpecializationConstant(std::span<const std::uint32_t> declaredSpecIds, std::uint32_t id) {
+    if (id == PipelineSpecialization::DualSourceBlend || id == PipelineSpecialization::ReversedBlend || (id >= PipelineSpecialization::ExportPackingBase && id < PipelineSpecialization::ExportPackingBase + 8u)) return true;
+    return std::binary_search(declaredSpecIds.begin(), declaredSpecIds.end(), id);
+}
+
 std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
     constexpr std::string_view tag = "specialized-spirv";
     std::vector<std::byte> key(tag.size());
@@ -1298,8 +1357,14 @@ std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifac
     put(artifact.runtimeAbiVersion);
     put(classes.size());
     for (const auto value : classes) put(value);
-    put(constants.size());
-    for (const auto& constant : constants) put((static_cast<std::uint64_t>(constant.id) << 32u) | constant.value);
+    const auto declaredSpecIds = artifactDeclaredSpecIds(artifact);
+    std::vector<PipelineSpecializationConstant> relevant;
+    relevant.reserve(constants.size());
+    for (const auto& constant : constants) {
+        if (isRelevantSpecializationConstant(*declaredSpecIds, constant.id)) relevant.push_back(constant);
+    }
+    put(relevant.size());
+    for (const auto& constant : relevant) put((static_cast<std::uint64_t>(constant.id) << 32u) | constant.value);
     put(target.vulkanVersion);
     put(target.spirvVersion);
     put(target.subgroupSize);
@@ -1632,13 +1697,25 @@ void traceSpecializationVariant(std::span<const std::uint64_t> key, std::span<co
     std::fprintf(stderr, "[specialization-variant] compiled variant %016llx: a new specialization differs from the nearest one in %zu of %zu values (%s SPIR-V):%s\n", static_cast<unsigned long long>(key[0]), count, values.size(), sameSpirv, changes.c_str());
 }
 
+void fillSpecializedModuleKey(std::vector<std::uint64_t>& key, const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants) {
+    const auto declaredSpecIds = artifactDeclaredSpecIds(artifact);
+    key.clear();
+    key.push_back(artifact.variantId);
+    for (const auto& constant : constants) {
+        if (isRelevantSpecializationConstant(*declaredSpecIds, constant.id)) key.push_back((static_cast<std::uint64_t>(constant.id) << 32u) | constant.value);
+    }
+    for (std::size_t location = 0; location < classes.size(); ++location) {
+        if (classes[location] == 0u) continue;
+        const auto id = PipelineSpecialization::VertexBase + static_cast<std::uint32_t>(location) * PipelineSpecialization::VertexWords + 5u;
+        key.push_back((static_cast<std::uint64_t>(id) << 32u) | classes[location]);
+    }
+}
+
 SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
     static const bool trace = std::getenv("APS5_TRACE_SPECIALIZATION_VARIANTS") != nullptr;
     struct ModuleKeyStorage {};
     auto& key = HostThreadLocal<std::vector<std::uint64_t>, ModuleKeyStorage>();
-    key.clear();
-    key.push_back(artifact.variantId);
-    for (const auto& constant : constants) key.push_back((static_cast<std::uint64_t>(constant.id) << 32u) | constant.value);
+    fillSpecializedModuleKey(key, artifact, classes, constants);
     static PrimedSharedMutex mutex;
     static std::map<std::vector<std::uint64_t>, std::shared_ptr<SpecializedModuleEntry>> modules;
     std::shared_ptr<SpecializedModuleEntry> entry;
@@ -1783,6 +1860,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .dispatchThreadLimit = artifact.dispatchThreadLimit,
         .splitStateLanes = artifact.splitStateLanes,
         .scratchPoolSlotDwords = artifact.scratchPoolSlotDwords,
+        .geometryItemDwords = artifact.geometryItemDwords,
         .parameterExports = artifact.parameterExports,
         .fragmentParameters = artifact.fragmentParameters,
         .barycentricEmulation = artifact.barycentricEmulation,
@@ -1997,6 +2075,12 @@ bool sameLayout(const BindingLayout& left, const BindingLayout& right) {
 
 }
 
+std::vector<std::uint64_t> SpecializedModuleKey(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants) {
+    std::vector<std::uint64_t> key;
+    fillSpecializedModuleKey(key, artifact, classes, constants);
+    return key;
+}
+
 SharedSpirv InternSpirv(std::vector<std::uint32_t> words) {
     SharedSpirv spirv(std::move(words));
     const auto hash = spirv.ContentHash();
@@ -2018,7 +2102,7 @@ MeshOutputBudget MeshBarycentricOutputBudget(const MeshConfiguration& mesh, cons
     const auto alignUp = [](std::uint64_t value, std::uint64_t granularity) { return granularity <= 1u ? value : (value + granularity - 1u) / granularity * granularity; };
     MeshOutputBudget budget;
     budget.vertexLocations = 1u + use.flatParameters + use.clipVaryings + (use.clipDistances + 3u) / 4u + (use.cullDistances + 3u) / 4u;
-    budget.primitiveLocations = 3u + 3u * use.perVertexParameters + 1u + (use.layer ? 1u : 0u);
+    budget.primitiveLocations = (use.clipVaryings != 0u ? 3u : 0u) + 3u * use.perVertexParameters + 1u + (use.layer ? 1u : 0u);
     budget.components = 4ull * (budget.vertexLocations + budget.primitiveLocations);
     budget.bytes = 16ull * (budget.vertexLocations * alignUp(mesh.maxVertices, limits.outputPerVertexGranularity) + budget.primitiveLocations * alignUp(mesh.maxPrimitives, limits.outputPerPrimitiveGranularity));
     return budget;
@@ -2374,7 +2458,7 @@ std::uint64_t vectorBytes(const ElementFlags& values) {
 }
 
 std::uint64_t descriptorBindingBytes(const DescriptorBinding& binding) {
-    return vectorBytes(binding.guestDescriptor) + vectorBytes(binding.imageShapes) + vectorBytes(binding.imageSamplers) + vectorBytes(binding.bufferExtent) + vectorBytes(binding.bufferReadBound) + vectorBytes(binding.bufferReadExtent) + vectorBytes(binding.samplerDepthCompare) + vectorBytes(binding.imageWritten) + vectorBytes(binding.imageDepthCompare) + vectorBytes(binding.imageAtomic) + vectorBytes(binding.imageAtomic64) + vectorBytes(binding.imageUintStorage) + vectorBytes(binding.bufferAtomic) + vectorBytes(binding.bufferWritten) + vectorBytes(binding.samplerUnnormalized) + vectorBytes(binding.samplerIntegerBorder) + vectorBytes(binding.samplerCoordinatesIgnored) + vectorBytes(binding.imageUnnormalized) + vectorBytes(binding.imageUnnormalizedBaseLevel) + vectorBytes(binding.bufferRead) + vectorBytes(binding.imageOverwrites) + vectorBytes(binding.imageMips);
+    return vectorBytes(binding.guestDescriptor) + vectorBytes(binding.imageShapes) + vectorBytes(binding.imageSamplers) + vectorBytes(binding.bufferExtent) + vectorBytes(binding.bufferReadBound) + vectorBytes(binding.bufferReadExtent) + vectorBytes(binding.samplerDepthCompare) + vectorBytes(binding.imageWritten) + vectorBytes(binding.imageDepthCompare) + vectorBytes(binding.imageAtomic) + vectorBytes(binding.imageAtomic64) + vectorBytes(binding.imageUintStorage) + vectorBytes(binding.bufferAtomic) + vectorBytes(binding.bufferWritten) + vectorBytes(binding.samplerUnnormalized) + vectorBytes(binding.samplerScaledUnnormalized) + vectorBytes(binding.samplerIntegerBorder) + vectorBytes(binding.samplerCoordinatesIgnored) + vectorBytes(binding.imageUnnormalized) + vectorBytes(binding.imageUnnormalizedBaseLevel) + vectorBytes(binding.imageUnnormalizedScaled) + vectorBytes(binding.bufferRead) + vectorBytes(binding.imageOverwrites) + vectorBytes(binding.imageMips);
 }
 
 std::uint64_t resultBytes(const RecompileResult& result) {
@@ -3047,6 +3131,7 @@ std::uint64_t MetadataBytes(const RecompileResult& result) {
 }
 
 std::shared_ptr<const IrResourcePlan> GetResourcePlan(const RecompileRequest& request) {
+    const ScopedRequestGcnOverride gcnOverride(request.gcnGuestShaders);
     static_cast<void>(RequestInputInfo(request));
     if (request.useCache) {
         const auto source = getSource(request);
@@ -3088,6 +3173,7 @@ void materializeCapture(ResourceCapture& capture, const SrtRuntime& runtime, boo
 static std::shared_ptr<const ResourceCapture> captureResources(const RecompileRequest& request, const SrtRuntime& runtime);
 
 std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& request, const SrtRuntime& runtime) {
+    const ScopedRequestGcnOverride gcnOverride(request.gcnGuestShaders);
     return withNanSpeculationFallback(request, [&] { return captureResources(request, runtime); });
 }
 
@@ -3111,9 +3197,10 @@ static std::shared_ptr<const ResourceCapture> captureResources(const RecompileRe
 }
 
 std::shared_ptr<const SourceHandle> ResolveSource(const RecompileRequest& request) {
+    const ScopedRequestGcnOverride gcnOverride(request.gcnGuestShaders);
     if (!request.useCache) return nullptr;
     static_cast<void>(RequestInputInfo(request));
-    return std::make_shared<const SourceHandle>(SourceHandle{getSource(request)});
+    return std::make_shared<const SourceHandle>(SourceHandle{getSource(request), nullptr, {}, request.gcnGuestShaders.value_or(GcnGuestShaders())});
 }
 
 std::shared_ptr<const SourceHandle> PrepareShader(const RecompileRequest& request) {
@@ -3121,10 +3208,12 @@ std::shared_ptr<const SourceHandle> PrepareShader(const RecompileRequest& reques
 }
 
 std::shared_ptr<const SourceHandle> PrepareShader(const RecompileRequest& request, ShaderPreparationContext* preparation) {
+    const ScopedRequestGcnOverride gcnOverride(request.gcnGuestShaders);
     auto prepared = recompileReporting(request, [&] { return withNanSpeculationFallback(request, [&]() -> std::shared_ptr<const SourceHandle> {
         static_cast<void>(RequestInputInfo(request));
         auto handle = std::make_shared<SourceHandle>();
         handle->source = getSource(request, preparation, false);
+        handle->gcnGuestShaders = request.gcnGuestShaders.value_or(GcnGuestShaders());
         RecompileCacheKey::BuildInterface(request, handle->staticKey);
         handle->staticKey.push_back(HostSubgroupSize(request));
         bool cacheHit = false;
@@ -3188,6 +3277,7 @@ std::optional<PreparedShaderInvocation> PreparedShaderInvocation::TryCreate(cons
 }
 
 std::shared_ptr<const ResourceCapture> PreparedShaderInvocation::Capture(const SrtRuntime& runtime) const {
+    const ScopedGcnGuestShadersOverride gcnOverride(handle->gcnGuestShaders);
     return retryWithoutNanSpeculation(request, [&] {
         throwInjectedNanFailure(request);
         auto capture = std::make_shared<ResourceCapture>();
@@ -3201,6 +3291,7 @@ std::shared_ptr<const ResourceCapture> PreparedShaderInvocation::Capture(const S
 }
 
 std::shared_ptr<const RecompileResult> PreparedShaderInvocation::Materialize(const ResourceCapture& capture) const {
+    const ScopedGcnGuestShadersOverride gcnOverride(handle->gcnGuestShaders);
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
     validateCompressedSIntExportsUnlocked(*handle->source, request);
     requireCaptureLowering(request, capture);
@@ -3211,6 +3302,7 @@ std::shared_ptr<const RecompileResult> PreparedShaderInvocation::Materialize(con
 }
 
 std::shared_ptr<const RecompileResult> PreparedShaderInvocation::MaterializeIfMemoized(const ResourceCapture& capture, bool* contended) const {
+    const ScopedGcnGuestShadersOverride gcnOverride(handle->gcnGuestShaders);
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
     requireCaptureLowering(request, capture);
     if (!request.useCache || !ResultMemo()) return nullptr;
@@ -3238,6 +3330,7 @@ const CompiledShaderArtifact& GetPreparedArtifact(const SourceHandle& handle) {
 }
 
 std::shared_ptr<const RecompileResult> RegistrationResult(const RecompileRequest& request, const SourceHandle& handle) {
+    const ScopedRequestGcnOverride gcnOverride(request.gcnGuestShaders);
     if (handle.artifact == nullptr || !MatchesPreparedShader(request, handle)) throw std::runtime_error("ShaderRecompiler: prepared artifact does not match the static ABI");
     if (!request.target.registrationModules || !handle.artifact->artifact.registrationModule) return nullptr;
     const auto& info = handle.artifact->info.info;
@@ -3254,6 +3347,7 @@ std::shared_ptr<const RecompileResult> RegistrationResult(const RecompileRequest
 }
 
 std::shared_ptr<const RecompileResult> MaterializeShader(const RecompileRequest& request, const ResourceCapture& capture, const SourceHandle& handle) {
+    const ScopedRequestGcnOverride gcnOverride(request.gcnGuestShaders);
     if (!MatchesPreparedShader(request, handle)) throw std::runtime_error("ShaderRecompiler: prepared artifact does not match the static ABI");
     if (capture.source != handle.source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
     validateCompressedSIntExportsUnlocked(*handle.source, request);
@@ -3265,6 +3359,7 @@ std::shared_ptr<const RecompileResult> MaterializeShader(const RecompileRequest&
 }
 
 std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& request, const SrtRuntime& runtime, const SourceHandle& handle) {
+    const ScopedRequestGcnOverride gcnOverride(request.gcnGuestShaders);
     if (handle.source == nullptr) throw std::runtime_error("ShaderRecompiler: source handle is missing");
     if (handle.artifact != nullptr && !MatchesPreparedShader(request, handle)) throw std::runtime_error("ShaderRecompiler: prepared artifact does not match the static ABI");
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
@@ -3285,10 +3380,12 @@ std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& 
 }
 
 RecompileResult Recompile(const RecompileRequest& request) {
+    const ScopedRequestGcnOverride gcnOverride(request.gcnGuestShaders);
     return recompileReporting(request, [&] { return withNanSpeculationFallback(request, [&] { return RecompileImpl(request); }); });
 }
 
 std::shared_ptr<const RecompileResult> Recompile(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit) {
+    const ScopedRequestGcnOverride gcnOverride(request.gcnGuestShaders);
     if (memoHit != nullptr) *memoHit = false;
     requireCaptureLowering(request, capture);
     return recompileReporting(request, [&] {

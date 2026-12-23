@@ -10,7 +10,7 @@
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [שימוש](../../user/USAGE.md), [הוראות בנייה](../../dev/BUILD.md), [ארכיטקטורה](../../dev/ARCHITECTURE.md), [החוב הטכני של הפרויקט](../../dev/TechnicalDebt.md), [מוסכמות סגנון הקוד](../../dev/CONVENTIONS.md), [תרומה לפרויקט](../../../CONTRIBUTING.md)
 
-[**כיווני פיתוח**](../../dev/ProjectDirection.md) - [שילוב AnyKyty](https://github.com/boykopovar/AnyPS5/discussions/32077), בדיקות
+[**כיווני פיתוח**](../../dev/ProjectDirection.md) - [השוואת מנועים גרפיים](https://github.com/boykopovar/AnyPS5/discussions/32098), בדיקות
 
 ## מצב
 
