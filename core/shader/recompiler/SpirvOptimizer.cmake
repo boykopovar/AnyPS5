@@ -1,5 +1,5 @@
 function(add_spirv_tools)
-    if(NOT ANYPS5_ENABLE_SPIRV_TOOLS OR TARGET SPIRV-Tools-opt)
+    if(TARGET SPIRV-Tools-static)
         return()
     endif()
     set(SPIRV-Headers_SOURCE_DIR "${ANYPS5_SPIRV_HEADERS_SOURCE_DIR}")
