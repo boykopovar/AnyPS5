@@ -293,7 +293,7 @@ void CheckBasicConstraints() {
     Asn1String path = StringValue(2, pathBytes, 1);
     LibreSslBasicConstraints both{0, &path};
     Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, BasicConstraintsNid, &both, 0, AppendFlag) == 1);
-    Require(ValueBytes(ExtensionAt(certificate, 2)) == Expected({0x30, 0x06, 0x01, 0x01, 0x00, 0x02, 0x01, 0x03}));
+    Require(ValueBytes(ExtensionAt(certificate, 2)) == Expected({0x30, 0x03, 0x02, 0x01, 0x03}));
 
     const unsigned char zeroBytes[] = {0x00};
     Asn1String zero = StringValue(2, zeroBytes, 1);
