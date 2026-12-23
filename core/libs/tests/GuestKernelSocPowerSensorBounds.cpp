@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
+#include <stdexcept>
 
 namespace {
 
@@ -20,8 +21,20 @@ void Require(bool condition, const std::source_location location = std::source_l
     }
 }
 
+template <typename Callable>
+bool Faults(const char* function, Callable&& callable) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t length = std::strlen(function);
+        return std::strncmp(message, function, length) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 void AuditSocPowerConsumption() {
-    Require(sceKernelGetSocPowerConsumption(nullptr) == SCE_KERNEL_ERROR_EFAULT);
+    Require(Faults("sceKernelGetSocPowerConsumption", [] { sceKernelGetSocPowerConsumption(nullptr); }));
 
     std::array<std::uint8_t, 128> buffer{};
     buffer.fill(0xAA);
