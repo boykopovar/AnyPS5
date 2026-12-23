@@ -313,19 +313,22 @@ RdnaOperand HardwareRegister(const Expectation& expected, std::string_view text)
         fields[field] = Number(text.substr(0u, end));
         text.remove_prefix(std::min(end + 1u, text.size()));
     }
-    return Constant(expected.reading.mnemonic == "s_setreg_b32" ? Kind::LiteralConstant : Kind::IntegerInlineConstant, SignExtended(fields[0] | fields[1] << 6u | (fields[2] - 1u) << 11u));
+    const std::uint32_t encoded = fields[0] | fields[1] << 6u | (fields[2] - 1u) << 11u;
+    auto operand = Constant(expected.starts("s_setreg_b32") ? Kind::LiteralConstant : Kind::IntegerInlineConstant, SignExtended(encoded));
+    if (!expected.starts("s_setreg_imm32")) operand.value = encoded;
+    return operand;
 }
 
 RdnaOperand PlainOperand(const Expectation& expected, std::string_view text) {
     if (Unwrap(text, "hwreg(", ")")) return HardwareRegister(expected, text);
-    if (text == "off") return expected.starts("scratch") ? Constant(Kind::IntegerInlineConstant, 0u) : Register(Kind::VectorRegister, expected.bits(39u, 32u));
+    if (text == "off") return expected.starts("scratch") ? Constant(Kind::IntegerInlineConstant, 0u) : Register(Kind::VectorRegister, expected.bits(39u, 32u) + (expected.starts("global") ? 1u : 0u));
     if (const auto named = std::ranges::find(NamedRegisters, text, &std::pair<std::string_view, Kind>::first); named != NamedRegisters.end()) return Register(named->second);
     if (const auto parameter = std::ranges::find(InterpolationParameters, text); parameter != InterpolationParameters.end()) return Constant(Kind::IntegerInlineConstant, static_cast<std::uint32_t>(parameter - InterpolationParameters.begin()));
     if (text.starts_with('v') || text.starts_with('s')) return Register(text.front() == 'v' ? Kind::VectorRegister : Kind::ScalarRegister, Number(text.substr(text[1] == '[' ? 2u : 1u)));
     if (!IsNumber(text)) throw std::runtime_error("unknown operand: " + std::string(text));
     if (text.find('.') != std::string_view::npos) return Constant(Kind::FloatInlineConstant, std::bit_cast<std::uint32_t>(std::strtof(std::string(text).c_str(), nullptr)));
-    if (expected.instruction.family == Family::SOPK && expected.llvm.wordCount == 1u) return Constant(Kind::IntegerInlineConstant, expected.reading.mnemonic.ends_with("_u32") ? Number(text) : SignExtended(Number(text)));
-    if (text.starts_with("0x")) return Constant(Kind::LiteralConstant, expected.llvm.words.at(expected.llvm.wordCount - 1u));
+    if (expected.instruction.family == Family::SOPK && expected.llvm.wordCount == 1u) return Constant(Kind::IntegerInlineConstant, expected.reading.mnemonic.ends_with("_u32") || expected.starts("s_waitcnt") ? Number(text) : SignExtended(Number(text)));
+    if (text.starts_with("0x") || expected.starts("s_setreg_imm32")) return Constant(Kind::LiteralConstant, expected.llvm.words.at(expected.llvm.wordCount - 1u));
     return Constant(Kind::IntegerInlineConstant, Number(text));
 }
 
@@ -417,6 +420,10 @@ std::vector<RdnaOperand*> AluSlots(Expectation& expected) {
     return slots;
 }
 
+std::uint32_t NamedRegisterCount(std::string_view mnemonic) {
+    return mnemonic.find("64") < mnemonic.find("32") ? 2u : 1u;
+}
+
 void ExpectOperands(Expectation& expected) {
     auto& i = expected.instruction;
     const bool memory = i.family >= Family::SMEM;
@@ -429,7 +436,7 @@ void ExpectOperands(Expectation& expected) {
         *slots[at] = operands[at];
         if (slots[at] != &i.destination && slots[at] != &i.destination2) ++i.sourceCount;
     }
-    if (i.family <= Family::SOPK && !operands.empty() && slots.front() == &i.destination) i.dataDwordCount = RegisterCount(expected.reading.operands.front());
+    if (i.family <= Family::SOPK && !operands.empty() && slots.front() == &i.destination) i.dataDwordCount = expected.reading.operands.front() == "null" ? NamedRegisterCount(expected.reading.mnemonic) : RegisterCount(expected.reading.operands.front());
     if (i.family == Family::MIMG) i.sourceCount = 3u;
     if (expected.starts("flat")) ++i.sourceCount;
     if (expected.starts("s_addk") || expected.starts("s_mulk")) {
@@ -467,8 +474,9 @@ void ExpectProgramFlow(Expectation& expected) {
         immediate = Number(reading.operands.front()) & 0xffffu;
     }
     auto& instruction = expected.instruction;
-    instruction.source0 = Constant(Kind::LiteralConstant, immediate);
-    instruction.source0.signedVal = static_cast<std::int32_t>(SignExtended(immediate));
+    const std::uint32_t used = expected.starts("s_trap") ? immediate & 0xffu : immediate;
+    instruction.source0 = Constant(Kind::LiteralConstant, used);
+    instruction.source0.signedVal = static_cast<std::int32_t>(SignExtended(used));
     instruction.sourceCount = StartsWithAny(reading.mnemonic, UncountedImmediates) ? 0u : 1u;
     ExpectBranch(expected, immediate);
 }
@@ -635,7 +643,10 @@ std::uint32_t DataDwords(const Expectation& expected) {
     const auto name = expected.reading.mnemonic;
     const auto contains = [&](std::string_view part) { return expected.named(part); };
     if (operands.empty() || i.lds || StartsWithAny(name, CountedAsOneRegister)) return 1u;
-    if (i.family == Family::SMEM && operands.front() == "null") return name.find('x') == std::string_view::npos ? 1u : Number(name.substr(name.find_last_of('x') + 1u));
+    if (i.family == Family::SMEM && operands.front() == "null") {
+        const auto count = name.substr(name.find_last_of('x') + 1u);
+        return IsNumber(count) ? Number(count) : 1u;
+    }
     if (name == "image_msaa_load") return i.imageD16 ? 2u : 4u;
     if (i.formatted) return static_cast<std::uint32_t>(name.size() - name.find_last_of('_') - 1u);
     if (i.family == Family::DS) return (contains("128") ? 4u : contains("96") ? 3u : contains("64") && !contains("2st64_b32") && !contains("2st64_rtn_b32") ? 2u : 1u) * (contains("read2") || contains("write2") || contains("wrxchg2") ? 2u : 1u);
