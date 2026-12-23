@@ -28,6 +28,8 @@
 
 - [sce::np::RingBufMemory::Expand](../../../core/libs/prx/libSceNpCommon/RingBuf.cpp) (libSceNpCommon) - expanding a memory ring buffer with no storage throws `std::invalid_argument` on the host, and an unwritable object throws before the storage is reallocated; the module behavior on those invalid states was not measured. The allocator is not called in either case.
 
+- [sceNpServerErrorJsonGetErrorCode and sceNpServerErrorJsonMultiGetErrorCode](../../../core/libs/prx/libSceNpCommon/Json.cpp) (libSceNpCommon) - returning the HTTP status error for a null, unreadable or over-2 GiB JSON body and preserving `errno` is a host-safety fallback; console behavior on those pointers is unmeasured. The body is copied before parsing.
+
 # libSceVrTracker2
 
 ## add Functional
