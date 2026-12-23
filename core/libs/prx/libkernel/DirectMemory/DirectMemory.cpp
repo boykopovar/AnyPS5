@@ -1461,7 +1461,7 @@ void EraseReservations(const void* addr, size_t len) {
     TakeReservationRanges(g_poolCommits, start, start + len);
 }
 
-void ProtectReservations(const void* addr, size_t len, int prot, PoolCommitment commitment) {
+void MovePoolCommitment(const void* addr, size_t len, PoolCommitment commitment) {
     const auto start = reinterpret_cast<std::uintptr_t>(addr);
     const auto end = start + len;
     std::lock_guard lock(g_reservationLock);
@@ -1470,8 +1470,6 @@ void ProtectReservations(const void* addr, size_t len, int prot, PoolCommitment 
     } else if (commitment == PoolCommitment::Decommit) {
         auto taken = TakeReservationRanges(g_poolCommits, start, end);
         while (!taken.empty()) ReturnReservationRange(taken.extract(taken.begin()));
-    } else if (prot != 0) {
-        TakeReservationRanges(g_reservations, start, end);
     }
 }
 
@@ -2180,7 +2178,7 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart, 
 #endif
         });
         RecordProtection(span, spanBytes, prot);
-        ProtectReservations(span, spanBytes, prot, commitment);
+        MovePoolCommitment(span, spanBytes, commitment);
     }
     return 0;
 }

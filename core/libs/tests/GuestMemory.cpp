@@ -2287,26 +2287,19 @@ static void CheckCommittedPoolPagesLeaveTheReservation() {
     Require(sceKernelReleaseDirectMemory(phys, page * 4) == 0);
 }
 
-static void CheckProtectedReservedPagesLeaveTheReservation() {
+static void CheckProtectedReservedPagesStayReserved() {
     constexpr std::size_t page = 0x4000;
     void* reserved = nullptr;
     Require(sceKernelReserveVirtualRange(&reserved, page * 2, 0, 0) == 0 && reserved != nullptr);
     auto* base = static_cast<unsigned char*>(reserved);
     const auto start = reinterpret_cast<std::uintptr_t>(reserved);
-    Require(sceKernelMprotect(base, page, 3) == 0);
-    base[0] = 0x5a;
     VirtualQueryInfo info{};
+    Require(sceKernelMprotect(base, page, 1) == 0);
     Require(sceKernelVirtualQuery(base, 0, &info, sizeof(info)) == 0);
-    Require(info.protection == 3 && info.start == start && info.end == start + page);
-    Require(sceKernelVirtualQuery(base + page, 0, &info, sizeof(info)) == 0);
-    Require(!info.is_committed && info.start == start + page && info.end == start + page * 2);
+    Require(info.protection == 0 && !info.is_committed && info.start == start);
     Require(sceKernelMprotect(base, page, 0) == 0);
     Require(sceKernelVirtualQuery(base, 0, &info, sizeof(info)) == 0);
-    Require(info.protection == 0 && info.start == start && info.end == start + page);
-    void* hinted = base;
-    Require(sceKernelMapFlexibleMemory(&hinted, page, 3, 0) == 0 && hinted != base);
-    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(hinted), page) == 0);
-    Require(sceKernelMprotect(base, page, 3) == 0 && base[0] == 0x5a);
+    Require(info.protection == 0 && !info.is_committed && info.start == start && info.end == start + page * 2);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(reserved), page * 2) == 0);
 }
 
@@ -6689,7 +6682,7 @@ int main(int argc, char** argv) {
     CheckFixedReservationIgnoresAlignment();
     CheckReservedRangeIsNotCommitted();
     CheckCommittedPoolPagesLeaveTheReservation();
-    CheckProtectedReservedPagesLeaveTheReservation();
+    CheckProtectedReservedPagesStayReserved();
     CheckDecommitKeepsMappingsOutsideThePool();
     CheckHintInsideReservation();
     CheckAlignedHintInsideReservation();
