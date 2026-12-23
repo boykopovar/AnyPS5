@@ -55,8 +55,12 @@ extern "C" {
 [[noreturn]] void APS5_VABI Aps5MakecontextStart_nid_no_patch(UserUcontext* context, ContextFunction function, const std::uint64_t* arguments);
 
 [[noreturn]] void APS5_VABI Aps5MakecontextFinish_nid_no_patch(UserUcontext* context) {
-    if (context->link == nullptr) LibcExit_nid_no_patch(0);
-    setcontext_nid_postfix(context->link);
+    if (context == nullptr) GuestFault_nid_no_patch(__func__);
+    UserUcontext* link = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&link, reinterpret_cast<const std::uint8_t*>(context) + offsetof(UserUcontext, link), sizeof(link)))
+        GuestFault_nid_no_patch(__func__);
+    if (link == nullptr) LibcExit_nid_no_patch(0);
+    setcontext_nid_postfix(link);
 
     std::abort();
 }
@@ -91,9 +95,15 @@ Aps5MakecontextStart_nid_no_patch:
 )");
 #else
 [[noreturn]] void APS5_VABI Aps5MakecontextStart_nid_no_patch(UserUcontext* context, ContextFunction function, const std::uint64_t* arguments) {
-    function(arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], arguments[5]);
-    if (context->link == nullptr) LibcExit_nid_no_patch(0);
-    setcontext_nid_postfix(context->link);
+    std::uint64_t values[MaximumArguments]{};
+    if (arguments == nullptr || !GuestCopyIn_nid_no_patch(values, arguments, sizeof(values))) GuestFault_nid_no_patch(__func__);
+    function(values[0], values[1], values[2], values[3], values[4], values[5]);
+    if (context == nullptr) GuestFault_nid_no_patch(__func__);
+    UserUcontext* link = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&link, reinterpret_cast<const std::uint8_t*>(context) + offsetof(UserUcontext, link), sizeof(link)))
+        GuestFault_nid_no_patch(__func__);
+    if (link == nullptr) LibcExit_nid_no_patch(0);
+    setcontext_nid_postfix(link);
 
     std::abort();
 }

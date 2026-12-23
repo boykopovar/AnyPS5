@@ -85,11 +85,6 @@ void check(bool condition, const std::string& reason) {
     if (!condition) throw std::runtime_error(reason);
 }
 
-bool skipTimingTests() {
-    const char* skip = std::getenv("APS5_SKIP_TIMING_TESTS");
-    return skip != nullptr && skip[0] != '\0' && skip[0] != '0';
-}
-
 std::uint64_t at(const volatile void* pointer) {
     return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pointer));
 }
@@ -1499,8 +1494,10 @@ void testFilledRewindTail(const std::filesystem::path& tool) {
     AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
     auto called = commands(layout.secondCommands);
     writeDone(called, layout.label);
+    auto* const gate = layout.label + 1;
     const auto build = [&](const std::uint32_t* target, std::uint32_t words) {
         auto buffer = commands(layout.firstCommands);
+        sceAgcDcbWaitRegMem(&buffer, 0, 3, 0, 0, gate, Done, 0xffffffffu, 0);
         auto* const control = sceAgcDcbRewind(&buffer, 0) + 1;
         sceAgcDcbJump(&buffer, 0, 0, target, words);
         return std::pair{control, Packet{layout.firstCommands, static_cast<std::uint32_t>(buffer.cursor_up - layout.firstCommands), 0, {}}};
@@ -1509,8 +1506,10 @@ void testFilledRewindTail(const std::filesystem::path& tool) {
 
     flip();
     check(sceAgcDriverSubmitDcb(&packet) == 0, "submission failed");
+    waitUntil([&] { return parkedOn(gate); }, "the queue did not wait at the gate before the REWIND");
     build(layout.secondCommands, static_cast<std::uint32_t>(called.cursor_up - layout.secondCommands));
     release(control);
+    std::atomic_ref<std::uint32_t>(*gate).store(Done, std::memory_order_release);
     waitUntil([&] { return std::atomic_ref<std::uint32_t>(*layout.label).load() == Done; }, "the filled REWIND tail did not run");
     AgcDriverWaitIdle_nid_postfix();
     flip();
@@ -1887,7 +1886,6 @@ int main(int argc, char** argv) {
     int status = 0;
     try {
         if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
-        if (mode == "rewind_fill" && skipTimingTests()) throw Inconclusive("the capture shape depends on when the CPU reads a memory delta (APS5_SKIP_TIMING_TESTS)");
         if (const auto test = rewound.find(mode); test != rewound.end()) {
             try {
                 AgcDriver::DriverDetail::DriverTestAccess::OpenDevice();
