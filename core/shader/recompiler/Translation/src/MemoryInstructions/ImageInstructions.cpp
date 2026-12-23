@@ -1,5 +1,6 @@
 #include "Translation/TranslationContext.hpp"
 #include "Recompiler.hpp"
+#include <array>
 #include <stdexcept>
 
 namespace ShaderRecompiler {
@@ -173,14 +174,31 @@ bool TranslationContext::imageLoad(const RdnaInstruction& inst) {
 
 bool TranslationContext::imageMsaaLoad(const RdnaInstruction& inst) {
     MemoryInfo memory = imageMemoryInfoFromInstruction(inst);
+    memory.dmask = 1u;
     memory.dataDwords = 1u;
     memory.componentCount = 1u;
     IrValue* resource = getImageResource(memory);
     IrValue& exec = ir.GetExec();
+    std::array<IrValue*, 4> data{};
+    std::uint32_t count = 0u;
     for (std::uint32_t fragment = 0u; fragment < 4u; ++fragment) {
+        if (((inst.imageDmask >> fragment) & 1u) == 0u) {
+            continue;
+        }
         IrValue* address = makeImageAddress(inst, inst.source0, fragment);
         IrValue& result = ir.Emit(IrOpcode::ImageRead, IrOpcodeType(IrOpcode::ImageRead), {resource, address, &exec}, addMemoryInfo(memory, inst.programCounter));
-        writeImageComponents(offsetOperand(inst.destination, fragment), &result, memory, 4u);
+        IrValue& value = ir.CompositeExtract(result, 0u);
+        if (!inst.imageD16) {
+            data[count] = &value;
+        } else if (count % 2u == 0u) {
+            data[count / 2u] = &value;
+        } else {
+            data[count / 2u] = &ir.BitwiseOr(*data[count / 2u], ir.ShiftLeftLogical(value, ir.Constant(16u)));
+        }
+        ++count;
+    }
+    for (std::uint32_t index = 0u; index < inst.dataDwordCount; ++index) {
+        writeOperand(offsetOperand(inst.destination, index), data[index]);
     }
     return true;
 }
