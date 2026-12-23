@@ -4747,7 +4747,7 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
         if (textures[i]->Released()) return fail(FastFail::Replaced);
         const auto address = surface.resource.baseAddress;
         const auto bytes = static_cast<std::size_t>(surface.bytes);
-        if (depthMoved && DepthSurfaceAt(address)) return fail(FastFail::Depth);
+        if (depthMoved && DepthSurfaceMayServeSampled(context, surface.resource, surface.source != nullptr)) return fail(FastFail::Depth);
         if (!FlushDepthPlanes(address, bytes).empty()) return fail(FastFail::Changed);
         surface.collected = GuestMemory::CollectWrites(address, bytes);
         if (surface.collected == 0 && surface.generation == 0 && surface.committedGeneration != 0 && surface.source == nullptr && !RuntimeSwitches::Set(RuntimeSwitch::NoExtendedFastProofs)) {
@@ -4857,7 +4857,7 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
             }
             const auto lookupAccepts = [&](const PendingOverlap& entry) {
                 const auto& surface = validatedTextures[entry.element];
-                if (surface.resource.dccAddress != 0) return false;
+                if (scannedKeys[entry.element] != DccKeys::Uncompressed) return false;
                 const auto viewed = pendingLookupSource(context, surface.resource, surface.bytes, entry.depthCompare).source;
                 return viewed.get() == pending[k].except || (viewed == nullptr && entry.sourceEligible && entry.sourceRefreshed);
             };
