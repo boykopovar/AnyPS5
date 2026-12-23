@@ -5171,6 +5171,179 @@ void viewPastLastMipTests(const Device& device, Recorder& recorder) {
     Require(texel(*past, 3) == 0x77777777u, "the level past the last mip was not read from its addrlib tail slot");
 }
 
+void surfaceKeyPitchAndGcnTests(const Device& device, Recorder& recorder) {
+    const auto& base = device.GetContext();
+    if (base.hostImportAlignment == 0 || !AgcDriver::GuestMemory::WriteWatched()) {
+        std::cout << "host imports or write watching unavailable: SurfaceKey pitch and GCN layout tests skipped\n";
+        return;
+    }
+    constexpr std::uint32_t side = 64;
+    constexpr std::size_t bytes = 0x20000;
+    void* block = AllocateWatched(bytes, 65536);
+    Require(block != nullptr, "cannot allocate the SurfaceKey test block");
+    std::memset(block, 0x33, bytes);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    struct Unregister {
+        const Context& context;
+        void* block;
+        std::uint64_t address;
+        ~Unregister() {
+            ClearCachedTextures(context.device);
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            }
+            HostImportFor(context, address, bytes);
+            ReleaseWatched(block, bytes);
+        }
+    } unregister{base, block, address};
+    if (HostImportFor(base, address, bytes) == nullptr) {
+        std::cout << "host import refused: SurfaceKey pitch and GCN layout tests skipped\n";
+        return;
+    }
+    TextureDetiler detiler(base);
+    auto context = base;
+    context.detiler = &detiler;
+    const auto makeDesc = [&](std::uint32_t mips, std::uint32_t linearPitch, std::uint32_t gcnPitch, bool pow2Pad, bool linearGeneral) {
+        GuestTextureResource resource{};
+        resource.baseAddress = address;
+        resource.width = side;
+        resource.height = side;
+        resource.mipCount = mips;
+        resource.tileMode = TextureTileMode::kLinear;
+        resource.dimension = TextureDimension::k2D;
+        resource.format = 56;
+        resource.linearPitch = linearPitch;
+        resource.gcnPitch = gcnPitch;
+        resource.gcnPow2Pad = pow2Pad;
+        resource.gcnLinearGeneral = linearGeneral;
+        resource.dstSelX = 4;
+        resource.dstSelY = 5;
+        resource.dstSelZ = 6;
+        resource.dstSelW = 7;
+        return resource;
+    };
+    const auto defaultPitch = makeDesc(1u, 0u, 0u, false, false);
+    const auto widePitch = makeDesc(1u, 128u, 0u, false, false);
+    const auto defaultTex = CachedStorageSurface(context, defaultPitch);
+    const auto wideTex = CachedStorageSurface(context, widePitch);
+    Require(defaultTex != wideTex, "linearPitch collision reused a cached StorageTexture");
+    Require(defaultTex->GuestBytes() == 16384u && wideTex->GuestBytes() == 32768u, "pitched StorageTextures have unexpected guest byte sizes");
+    Require(!Texture::CanCopyFrom(*defaultTex, widePitch) && !defaultTex->SameSurfaceShape(*wideTex), "linearPitch mismatch passed copy/shape checks");
+    const auto gcnA = makeDesc(2u, 0u, 64u, false, false);
+    const auto gcnB = makeDesc(2u, 0u, 128u, false, false);
+    const auto gcnC = makeDesc(2u, 0u, 64u, true, false);
+    const auto gcnD = makeDesc(2u, 0u, 64u, false, true);
+    const auto texA = CachedStorageSurface(context, gcnA);
+    const auto texB = CachedStorageSurface(context, gcnB);
+    const auto texC = CachedStorageSurface(context, gcnC);
+    const auto texD = CachedStorageSurface(context, gcnD);
+    Require(texA != texB && texA != texC && texA != texD, "GCN pitch or layout flags reused a cached StorageTexture");
+    Require(!Texture::CanCopyFrom(*texA, gcnB) && !Texture::CanCopyFrom(*texA, gcnC) && !Texture::CanCopyFrom(*texA, gcnD), "GCN pitch or layout flags passed CanCopyFrom");
+    Require(!texA->SameSurfaceShape(*texB) && !texA->SameSurfaceShape(*texC) && !texA->SameSurfaceShape(*texD), "GCN pitch or layout flags passed SameSurfaceShape");
+    const auto makeTableImage = [](const GuestTextureResource& surface) {
+        TableVramImage image{};
+        image.kind = TableVramClass::StorageView;
+        image.surface = surface;
+        return image;
+    };
+    Require(StorageViewMiss(makeTableImage(gcnA), makeTableImage(gcnB)) == TableVramMiss::Pitch && StorageViewMiss(makeTableImage(gcnA), makeTableImage(gcnC)) == TableVramMiss::Pitch && StorageViewMiss(makeTableImage(gcnA), makeTableImage(gcnD)) == TableVramMiss::Pitch, "StorageViewMiss accepted mismatched 2-mip GCN pitch or layout flags");
+    ColorTarget singleTarget{};
+    singleTarget.address = address;
+    singleTarget.extent = {side, side};
+    singleTarget.surfaceExtent = {side, side};
+    singleTarget.format = VK_FORMAT_R8G8B8A8_UNORM;
+    singleTarget.elementBytes = 4u;
+    singleTarget.tileMode = ColorTileMode::GcnThin1D;
+    singleTarget.depth = 1u;
+    singleTarget.mipCount = 1u;
+    const auto targetSurface = SurfaceForTarget(singleTarget);
+    auto sampledPow2 = targetSurface;
+    sampledPow2.gcnPow2Pad = true;
+    const auto targetTex = CachedStorageSurface(context, targetSurface);
+    const auto sampledPow2Tex = CachedStorageSurface(context, sampledPow2);
+    Require(targetTex == sampledPow2Tex, "single-level PS4 target and POW2_PAD sampled descriptor did not share one image");
+    Require(Texture::CanCopyFrom(*targetTex, sampledPow2) && targetTex->SameSurfaceShape(*sampledPow2Tex), "single-level PS4 target and POW2_PAD sampled descriptor failed copy or shape checks");
+    Require(StorageViewMiss(makeTableImage(targetSurface), makeTableImage(sampledPow2)) == TableVramMiss::Fits, "StorageViewMiss rejected single-level POW2_PAD difference");
+    auto copySourceDesc = makeDesc(1u, 0u, 64u, false, false);
+    copySourceDesc.width = 64u;
+    copySourceDesc.height = 32u;
+    const auto copySource = CachedStorageSurface(context, copySourceDesc);
+    auto copyPow2Desc = copySourceDesc;
+    copyPow2Desc.width = 32u;
+    copyPow2Desc.gcnPow2Pad = true;
+    Require(Texture::CanBlockCopyFrom(*copySource, copyPow2Desc), "CanBlockCopyFrom rejected a single-level descriptor differing only in gcnPow2Pad");
+    auto copyLinearGeneralDesc = copySourceDesc;
+    copyLinearGeneralDesc.width = 32u;
+    copyLinearGeneralDesc.gcnLinearGeneral = true;
+    Require(!Texture::CanBlockCopyFrom(*copySource, copyLinearGeneralDesc), "CanBlockCopyFrom accepted a single-level descriptor with mismatched gcnLinearGeneral");
+    auto blockSourceDesc = makeDesc(1u, 0u, 16u, false, false);
+    blockSourceDesc.width = 16u;
+    blockSourceDesc.height = 16u;
+    blockSourceDesc.format = 75u;
+    const auto blockSource = CachedStorageSurface(context, blockSourceDesc);
+    auto blockTargetDesc = blockSourceDesc;
+    blockTargetDesc.width = 64u;
+    blockTargetDesc.height = 64u;
+    blockTargetDesc.format = 173u;
+    blockTargetDesc.gcnLinearGeneral = true;
+    Require(!Texture::CanBlockCopyFrom(*blockSource, blockTargetDesc), "CanBlockCopyFrom accepted a compressed descriptor with mismatched gcnLinearGeneral");
+    auto alias1Desc = makeDesc(2u, 0u, 448u, true, false);
+    alias1Desc.baseAddress = address + 0x10000u;
+    alias1Desc.width = 32u;
+    alias1Desc.height = 17u;
+    alias1Desc.tileMode = TextureTileMode::kGcnThin1D;
+    auto aliasCompatDesc = alias1Desc;
+    aliasCompatDesc.format = 60u;
+    auto alias2Desc = makeDesc(2u, 0u, 584u, false, false);
+    alias2Desc.baseAddress = address + 0x10000u;
+    alias2Desc.width = 32u;
+    alias2Desc.height = 17u;
+    alias2Desc.tileMode = TextureTileMode::kGcnThin1D;
+    const auto alias1 = CachedStorageSurface(context, alias1Desc);
+    const auto aliasCompat = CachedStorageSurface(context, aliasCompatDesc);
+    const auto alias2 = CachedStorageSurface(context, alias2Desc);
+    Require(alias1 != aliasCompat && alias1 != alias2 && alias1->GuestBytes() == 65536u && aliasCompat->GuestBytes() == 65536u && alias2->GuestBytes() == 65536u, "mismatched 2-mip GCN alias fixtures did not have distinct 65536-byte images");
+    const auto commands = recorder.Commands();
+    recorder.Keep(alias1);
+    recorder.Keep(aliasCompat);
+    const VkImageSubresourceRange aliasRange{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 2u, 0u, 1u};
+    const VkClearColorValue clearValue{{1.0f, 0.0f, 0.0f, 1.0f}};
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, alias1->Image(), VK_IMAGE_LAYOUT_GENERAL, &clearValue, 1u, &aliasRange);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    alias1->MarkDirty();
+    Require(StorageTexture::FindPending(alias1Desc.baseAddress, 65536u) == alias1, "pending GCN alias fixture was not marked pending");
+    aliasCompat->Refresh();
+    const bool compared = !AgcDriver::GuestMemory::Watched(alias1Desc.baseAddress, 65536u);
+    if (compared) std::cout << "host imports are compared, not watched: borrowing a pending GCN surface not tested\n";
+    const bool borrowDisabled = compared || std::getenv("APS5_NO_ALIAS_BORROW") != nullptr;
+    Require(borrowDisabled || StorageTexture::FindPending(alias1Desc.baseAddress, 65536u) == alias1, "compatible-layout control did not borrow the pending GCN surface");
+    Buffer aliasReadback(context, 8u, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    const auto readbackCommands = recorder.Commands();
+    RecordMemoryBarrier(context, readbackCommands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    VkBufferImageCopy aliasCopies[2]{};
+    aliasCopies[0].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+    aliasCopies[0].imageExtent = {1u, 1u, 1u};
+    aliasCopies[1].bufferOffset = 4u;
+    aliasCopies[1].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1u, 0u, 1u};
+    aliasCopies[1].imageExtent = {1u, 1u, 1u};
+    context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(readbackCommands, aliasCompat->Image(), VK_IMAGE_LAYOUT_GENERAL, aliasReadback.Handle(), 2u, aliasCopies);
+    RecordMemoryBarrier(context, readbackCommands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    alias2->Refresh();
+    Require(StorageTexture::FindPending(alias1Desc.baseAddress, 65536u) == nullptr, "Refresh borrowed a pending GCN surface with a different pitch and pow2Pad layout");
+    recorder.Submit();
+    device.WaitQueue();
+    recorder.Sync();
+    std::array<std::uint32_t, 2> aliasTexels{};
+    std::memcpy(aliasTexels.data(), aliasReadback.Bytes().data(), sizeof(aliasTexels));
+    Require(aliasTexels[0] == 0xff0000ffu && aliasTexels[1] == 0xff0000ffu, "compatible-layout control did not receive the pending GCN surface contents");
+}
+
 void resourceReadTests(const Device& device, Recorder& recorder) {
     const auto& context = device.GetContext();
     if (context.hostImportAlignment == 0) {
@@ -22986,6 +23159,24 @@ int main(int argc, char** argv) {
             }
             device.UsePushDescriptors();
         }
+        if (argc == 1) {
+            Recorder accounting(device.GetContext());
+            BdaResources first(device.GetContext());
+            BdaResources second(device.GetContext());
+            const auto before = accounting.OpenKeptBytes();
+            first.KeepBytes(accounting);
+            const auto held = accounting.OpenKeptBytes();
+            Require(held >= before + ShaderRecompiler::BdaAbi::FaultBufferBytes, "the accounting did not account for a BDA fault allocation");
+            first.KeepBytes(accounting);
+            Require(accounting.OpenKeptBytes() == held, "the accounting counted a retained BDA allocation twice");
+            second.KeepBytes(accounting);
+            if (first.Fault().buffer == second.Fault().buffer) {
+                Require(accounting.OpenKeptBytes() == held, "the accounting counted shared BDA fault memory twice");
+            } else {
+                Require(accounting.OpenKeptBytes() >= held + ShaderRecompiler::BdaAbi::FaultBufferBytes, "the accounting did not account for a second BDA fault allocation");
+            }
+            accounting.Submit();
+        }
         Recorder recorder(device.GetContext());
         recorder.Activate();
         if (argc == 2 && std::string_view(argv[1]) == "--unfinished-guest-touch-only") {
@@ -23642,6 +23833,7 @@ int main(int argc, char** argv) {
 #endif
         movedMetadataTests(device, recorder);
         viewPastLastMipTests(device, recorder);
+        surfaceKeyPitchAndGcnTests(device, recorder);
         keysFillTests(device, recorder);
         clearHandOverTests(device, recorder, false);
         clearHandOverTests(device, recorder, true);

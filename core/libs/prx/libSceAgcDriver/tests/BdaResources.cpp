@@ -544,6 +544,33 @@ void spaceWritableWritesTests(const Context& context) {
         if (range.begin == writableBegin) Require((range.permissions & ShaderRecompiler::BdaAbi::Write) != 0u, "the writable import lost its write permission");
         if (range.begin == readOnlyBegin) Require((range.permissions & ShaderRecompiler::BdaAbi::Write) == 0u, "the read-only import gained write permission");
     }
+    const auto bind = [&](bool stores) {
+        namespace Abi = ShaderRecompiler::BdaAbi;
+        GuestBufferMemory leased(importing);
+        if (stores) leased.AllowAddressStores();
+        leased.AcquireRegistered();
+        leased.Upload(true);
+        auto resources = std::make_unique<BdaResources>(importing, leased);
+        const auto bytes = resources->TableBytes();
+        bool found = false;
+        for (auto offset = sizeof(Abi::Header); offset + sizeof(Abi::Range) <= bytes.size(); offset += sizeof(Abi::Range)) {
+            Abi::Range range{};
+            std::memcpy(&range, bytes.data() + offset, sizeof(range));
+            if (range.begin != writableBegin) continue;
+            Require((range.permissions & Abi::Write) != 0, "BDA table dropped the writable import's permission");
+            Require((range.written != 0) == stores, "BDA write tracking does not match the shader's address stores");
+            found = true;
+        }
+        Require(found, "BDA table lost the writable import");
+        Require(resources->Fault().range >= Abi::FaultBufferBytes, "BDA fault slot lost its guard fields");
+        leased.WriteBack();
+        return resources;
+    };
+    {
+        const auto reader = bind(false);
+        const auto writer = bind(true);
+        bind(false);
+    }
     change(writable, false, true);
     change(readOnly, false, false);
     ::operator delete(writable, std::align_val_t{piece});
@@ -4152,6 +4179,31 @@ void heapMirrorTests(const Context& context, const BdaTestAccess& access) {
             const BdaResources keep(unpooled);
             const auto slotsBefore = BdaResources::FaultSlots(context.device);
             auto storing = std::make_unique<BdaResources>(unpooled, leased, false);
+            {
+                namespace Abi = ShaderRecompiler::BdaAbi;
+                const auto fault = storing->Fault();
+                auto* words = reinterpret_cast<std::uint32_t*>(access.bytes(fault.buffer).data() + fault.offset);
+                const auto poolAddress = std::uint64_t{words[Abi::StorePagesWord]} | (std::uint64_t{words[Abi::StorePagesWord + 1]} << 32u);
+                auto* pool = reinterpret_cast<std::uint32_t*>(access.addressBytes(poolAddress).data());
+                const auto slots = words[Abi::StorePageSlotsWord];
+                pool[0] = 1;
+                pool[Abi::StoreMaskWord(slots, 0)] = 1u << 16u;
+                auto* data = reinterpret_cast<std::byte*>(pool + Abi::StorePageWord(slots, 0));
+                data[16] = std::byte{0x6d};
+                storing->CheckFault();
+                storing->CheckFault();
+                auto collected = storing->TakeStorePages();
+                Require(collected.size() == 1 && collected[0].address == address && collected[0].data[16] == std::byte{0x6d} && collected[0].mask[0] == (1u << 16u), "repeated BDA fault checks discarded a stored page or its byte mask");
+                Require(storing->TakeStorePages().empty(), "a stored page was consumed twice");
+                storing->CheckFault();
+                Require(storing->TakeStorePages().empty(), "a repeated BDA fault check replayed a consumed page");
+                auto overflowed = std::make_unique<BdaResources>(unpooled, leased, false);
+                const auto overflowFault = overflowed->Fault();
+                auto* overflowWords = reinterpret_cast<std::uint32_t*>(access.bytes(overflowFault.buffer).data() + overflowFault.offset);
+                overflowWords[Abi::StorePageOverflowWord] = 1;
+                reject([&] { overflowed->CheckFault(); }, "more pages of resident heap mirrors");
+                reject([&] { overflowed->CheckFault(); }, "more pages of resident heap mirrors");
+            }
             const auto slotsHeld = BdaResources::FaultSlots(context.device);
             Require(storing->HoldsFaultSlot() && slotsHeld.slots == slotsBefore.slots + 1 && slotsHeld.chunks == slotsBefore.chunks + 1 && slotsHeld.held == slotsBefore.held + 1, "a build that stores through addresses into " + what + " did not take a fault chunk of its own");
             storing.reset();
