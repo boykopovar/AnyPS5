@@ -185,13 +185,19 @@ int main(int argc, char** argv) {
 #endif
     Require(!Contains(after, chosen), "another thread of the process kept the reserved processor");
 #ifdef _WIN32
+    const auto onCoreOf = [&](const std::vector<int>& ids, const CpuTopology::CpuSet& reservedSet) {
+        return std::ranges::any_of(sets, [&](const auto& set) { return set.group == reservedSet.group && set.core == reservedSet.core && Contains(ids, static_cast<int>(set.id)); });
+    };
+    Require(!onCoreOf(after, *committerCore), "another thread of the process kept a processor of the committer's core");
     const auto second = CpuTopology::ChooseReservedCore(Sets(), {*committerCore}, std::nullopt);
     if (second.has_value() || !finisher.empty()) {
-        Require(finisher.size() == 1, "the finisher does not select its reserved CPU set alone");
-        const int finisherChosen = finisher.front();
+        const auto own = std::ranges::find_if(finisher, [&](int id) { return !Contains(afterFinisher, id); });
+        Require(own != finisher.end(), "the finisher does not select a CPU set of its own");
+        const int finisherChosen = *own;
         const auto finisherCore = std::ranges::find(sets, static_cast<std::uint32_t>(finisherChosen), &CpuTopology::CpuSet::id);
         Require(finisherCore != sets.end(), "the finisher selects an unknown CPU set");
-        Require(finisherCore->group != committerCore->group || finisherCore->core != committerCore->core, "the finisher selected the committer's physical core");
+        Require(!onCoreOf(finisher, *committerCore), "the finisher selected the committer's physical core");
+        Require(!onCoreOf(afterFinisher, *finisherCore), "another thread of the process kept a processor of the finisher's core");
 #else
     const auto second = CpuTopology::ChooseReservedCore(sets, {expected->chosen}, std::nullopt);
     if (second.has_value()) {
