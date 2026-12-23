@@ -189,6 +189,26 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(len(self.cli("findings", path, "--severity", "high")["findings"]), 1)
         self.assertTrue(self.cli("compare", FIXTURES / "stop-none.json", path)["comparisons"][0]["new"])
 
+    def test_sanitized_comparison_names_its_findings(self):
+        for name, subject in (("stop-crash.json", "stop/crash"),
+                              ("stop-missing-function.json", "missing/libSceNpTrophy!sceNpTrophyCreateContext")):
+            pair = [FIXTURES / "stop-none.json", FIXTURES / name]
+            for files, key in ((pair, "new"), (pair[::-1], "no_longer_observed")):
+                plain, clean = (self.cli("compare", *files, *flags)["comparisons"][0][key] for flags in ((), ("--sanitize",)))
+                self.assertIn(subject, plain)
+                self.assertEqual(clean, plain)
+
+    def test_sanitize_keeps_guest_names_and_masks_private_text(self):
+        for value in ("sceUserServiceInitialize", "sceNpAuthGetIdTokenV3", "_sceKernelAddUserEvent", "libSceUserService",
+                      "libSceUserService.guest.prx", "libSceHttp2.sprx", "libSceHttp2!sceHttp2SetCookieBox",
+                      "?!sceUserServiceGetEvent", "Called libSceHttp2 sceHttp2SetCookieBox, which is not implemented.",
+                      "missing/?!sceUserServiceGetEvent", "loss/Dropped events"):
+            self.assertEqual(engine.sanitize([value]), [value])
+        for value in ("user_name", "libby_user_token", "libsecret_token.prx", "Zsecret_token", "sce_user_token",
+                      "sceUserServiceInitialize password=private", "missing//home/private/file", "stop/password=private",
+                      "audio//Users/private", "stop/C:\\Users\\private"):
+            self.assertRegex(engine.sanitize(value), r"^(?:(?:missing|stop|audio)/)?\[redacted\]$")
+
     def test_timeline_thread_filter_preserves_capture_window(self):
         events = [
             {"ph": "M", "tid": 1, "name": "thread_name", "args": {"name": "worker"}},

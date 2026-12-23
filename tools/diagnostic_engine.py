@@ -498,6 +498,12 @@ def timeline(options):
 
 SENSITIVE = re.compile(r"token|password|secret|authorization|credential|api.?key|cookie|^env|user|email|run.?id", re.I)
 PRIVATE = re.compile(r"(?i)(?:[a-z]:[\\/]|/|\\\\|bearer\s|[\w.+-]+@|gh[pousr]_|github_pat_|sk-)[^\n]*")
+GUEST_LIBRARY = r"libSce[A-Z]\w{0,63}(?:\.guest)?(?:\.s?prx)?"
+GUEST_FUNCTION = r"(?:_{0,2}sce[A-Z]|_{1,2}Z)\w{0,255}"
+PUBLIC = re.compile(
+    rf"(?:lib\w{{1,64}}|\?)!{GUEST_FUNCTION}|{GUEST_FUNCTION}|{GUEST_LIBRARY}"
+    rf"|Called (?:lib\w{{1,64}} )?{GUEST_FUNCTION}, which is not implemented\."
+    r"|(?:core|relinker|tools)/(?:[\w-]+/)*[\w-]+\.(?:cpp|hpp|c|h|py)(?::[0-9]+)?", re.ASCII)
 
 
 def sanitize(value):
@@ -513,10 +519,12 @@ def sanitize(value):
     if isinstance(value, list):
         return [sanitize(v) for v in value]
     if isinstance(value, str):
+        if match := re.match(r"(?:stop|missing|loss|budget|audio)/", value):
+            return match[0] + sanitize(value[match.end():])
+        if PUBLIC.fullmatch(value):
+            return value
         if SENSITIVE.search(value):
             return "[redacted]"
-        if re.fullmatch(r"(?:core|relinker|tools)/(?:[\w-]+/)*[\w-]+\.(?:cpp|hpp|c|h|py)(?::[0-9]+)?", value):
-            return value
         return PRIVATE.sub("[redacted]", value)
     return value
 
