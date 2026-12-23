@@ -32,6 +32,7 @@ struct SpirvTargetOptions {
     bool spannedWaves = false;
     bool spannedAnySubgroup = false;
     bool windowSelects = false;
+    bool splitWaveGroups = false;
     bool robustBufferAccess2 = false;
     bool exactRobustLoads = false;
     bool float32FlushToZero = false;
@@ -58,12 +59,16 @@ struct SpirvTargetOptions {
     bool spannedUnreachableStays = false;
     bool spannedUnreachableVerify = false;
     bool narrowReadFirstLaneExchange = true;
+    bool narrowWaveExchange = true;
     bool bindlessImages = false;
+    bool twoLaneSpanReadInline = false;
+    bool allowBdaLookupUnroll = false;
 };
 
 struct SpirvEmitInfo {
     bool fullSubgroups = false;
     bool windowSelects = false;
+    std::uint32_t groupMultiplier = 1;
     bool functionLdsBuffer = false;
     bool meshWindowBuffer = false;
     std::uint32_t splitStateLanes = 0;
@@ -77,6 +82,10 @@ struct SpannedWaveUnsupported : std::runtime_error {
 };
 
 struct NarrowReadFirstLaneUnsupported : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct NarrowWaveExchangeUnsupported : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 

@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
@@ -91,6 +92,8 @@ public:
     Device() {
 #ifdef _WIN32
         library = SDL_LoadObject("vulkan-1.dll");
+#elif defined(__APPLE__)
+        library = SDL_LoadObject("libvulkan.1.dylib");
 #else
         library = SDL_LoadObject("libvulkan.so.1");
 #endif
@@ -102,6 +105,12 @@ public:
             application.apiVersion = VK_API_VERSION_1_2;
             VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
             info.pApplicationInfo = &application;
+#ifdef __APPLE__
+            const char* portability = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+            info.flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+            info.enabledExtensionCount = 1;
+            info.ppEnabledExtensionNames = &portability;
+#endif
             Check(function<PFN_vkCreateInstance>("vkCreateInstance")(&info, nullptr, &instance), "vkCreateInstance");
             std::uint32_t count = 0;
             const auto enumerate = function<PFN_vkEnumeratePhysicalDevices>("vkEnumeratePhysicalDevices");
@@ -1109,6 +1118,100 @@ void liveBudgetTests(const Device& device) {
     std::cout << "live budget: nothing evicted under 64 surfaces, " << counts.evicted << " idle entries evicted when it fell to 16\n";
 }
 
+void sharedBudgetTests(const Device& device) {
+    Fixture fixture(device);
+    fixture.records[7].image = 0u;
+    fixture.write(7u, false);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    std::uint64_t live = 8u * TextureService::PageBytes;
+    TextureService::Options options;
+    options.lazy = true;
+    options.worker = false;
+    options.budgetSource = [&live] { return live; };
+    options.idleSubmits = 2u;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 8u))};
+    const auto draw = [&](std::uint32_t mask) {
+        fixture.mask = mask;
+        service.Serve(served, recorder);
+        fixture.Dispatch(recorder, 0xb10u);
+        Present(service, recorder);
+    };
+    draw(1u);
+    for (unsigned i = 0; i < 3u; ++i) Advance(recorder);
+    draw(7u);
+    const auto before = service.Totals();
+    Require(before.entries == 8u && before.pinnedBytes == 7u * TextureService::PageBytes, "the two keys did not share an image");
+    live = 6u * TextureService::PageBytes;
+    service.Revalidate(recorder);
+    const auto trimmed = service.Totals();
+    Require(trimmed.pinnedBytes == live, "budget pressure did not drop the separate idle image");
+    draw(0u);
+    const auto sampled = service.Totals();
+    const auto errors = fixture.Check("shared image after budget pressure", [](std::uint32_t) { return true; });
+    std::cout << "shared budget: " << trimmed.evicted << " keys evicted, " << trimmed.pinnedBytes / TextureService::PageBytes << " images pinned, " << sampled.misses - trimmed.misses << " repeat misses, " << errors << " wrong pixels\n";
+    Require(errors == 0u && trimmed.evicted == 1u && sampled.misses == trimmed.misses, "budget pressure retired a key whose image was still pinned");
+    for (unsigned i = 0; i < 3u; ++i) Advance(recorder);
+    live = TextureService::PageBytes;
+    service.Revalidate(recorder);
+    const auto empty = service.Totals();
+    Require(empty.pinnedBytes == 0u && empty.entries == 0u && empty.evicted == 8u, "an idle shared image could not be reclaimed with its last key");
+    recorder.Sync();
+    service.Publish(recorder);
+}
+
+void keepRecentTests(const Device& device) {
+    using AgcDriver::Graphics::RuntimeSwitch;
+    namespace RuntimeSwitches = AgcDriver::Graphics::RuntimeSwitches;
+    for (const bool keep : {false, true}) {
+        RuntimeSwitches::Assign(RuntimeSwitch::BindlessKeepRecent, keep);
+        Fixture fixture(device);
+        fixture.mask = 15u;
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.lazy = true;
+        options.worker = false;
+        options.budgetBytes = 8u * TextureService::PageBytes;
+        options.idleSubmits = 1u;
+        options.keepPresents = 2u;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration())};
+        const auto drawn = [&](std::uint32_t pc) {
+            service.Serve(served, recorder);
+            fixture.Dispatch(recorder, pc);
+            Present(service, recorder);
+        };
+        const auto idle = [&] {
+            Advance(recorder);
+            Advance(recorder);
+            Present(service, recorder);
+        };
+        drawn(0xb00u);
+        Require(service.Totals().created == 16u && service.Totals().pinnedBytes == 16u * TextureService::PageBytes, "the first frame did not create the 16 keys it missed");
+        idle();
+        if (keep) {
+            const auto kept = service.Totals();
+            Require(kept.evicted == 0u && kept.keptRecent == 16u && kept.pinnedBytes == 16u * TextureService::PageBytes, "APS5_BINDLESS_KEEP_RECENT evicted entries created at the previous present: " + std::to_string(kept.evicted) + " evicted, " + std::to_string(kept.keptRecent) + " kept");
+            idle();
+        }
+        const auto evicted = service.Totals();
+        Require(evicted.evicted == 10u && evicted.pinnedBytes == 6u * TextureService::PageBytes, std::string(keep ? "entries as old as APS5_BINDLESS_KEEP_PRESENTS" : "idle entries") + " were not evicted down to three quarters of the budget: " + std::to_string(evicted.evicted) + " evicted, " + std::to_string(evicted.pinnedBytes) + " bytes pinned");
+        drawn(0xb01u);
+        const auto missed = service.Totals();
+        Require(missed.misses - evicted.misses == 10u && missed.created == 26u, "the evicted keys were not missed and created again on the next frame: " + std::to_string(missed.misses - evicted.misses) + " misses, " + std::to_string(missed.created) + " created");
+        drawn(0xb02u);
+        Require(service.Totals().misses == missed.misses && fixture.Check("keep recent after the evicted keys were created again", [](std::uint32_t) { return true; }) == 0u, "the frame after the evicted keys were created again was not exact");
+        recorder.Sync();
+        service.Publish(recorder);
+    }
+    RuntimeSwitches::Assign(RuntimeSwitch::BindlessKeepRecent, false);
+    std::cout << "keep recent: 10 of 16 entries evicted over the budget at the first idle present without the switch and at the second with it, then missed once and exact again\n";
+}
+
 struct GuestBlock {
     static constexpr std::uint32_t Surfaces = 8u;
     static constexpr std::uint32_t SurfaceSide = 128u;
@@ -1642,6 +1745,8 @@ int main(int argc, char** argv) {
         perUseTests(*device);
         budgetTests(*device);
         liveBudgetTests(*device);
+        keepRecentTests(*device);
+        sharedBudgetTests(*device);
         rejectionCapTests(*device);
         stateConsistencyTests(*device);
         return 0;

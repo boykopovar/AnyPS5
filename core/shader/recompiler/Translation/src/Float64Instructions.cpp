@@ -28,9 +28,13 @@ bool TranslationContext::float64Operation(const RdnaInstruction& inst, IrOpcode 
         }
     }
     const IrType type = IrOpcodeType(opcode);
-    IrValue* result = count == 1u ? &ir.Emit(opcode, type, {args[0]}) : count == 2u ? &ir.Emit(opcode, type, {args[0], args[1]}) : &ir.Emit(opcode, type, {args[0], args[1], args[2]});
-    if (arithmetic) result = &nanResultF64(*args[0], *args[1], args[2], flushTinyF64Result(opcode, *args[0], *args[1], args[2], *result));
-    if (opcode == IrOpcode::FPTrigPreop64) result = &flushTinyF64Result(opcode, *args[0], *args[1], nullptr, *result);
+    const std::uint32_t rounding64 = floatMode.has_value() && arithmetic ? (floatMode->floatMode >> 2u) & 3u : 0u;
+    const bool roundedFma = rounding64 != 0u && opcode == IrOpcode::FPFma64;
+    IrValue* result = roundedFma ? &ir.Emit(IrOpcode::FPFmaRound64, type, {args[0], args[1], args[2], &ir.Constant(rounding64 | ((floatMode->floatMode & 0x80u) == 0u ? 4u : 0u))})
+        : rounding64 != 0u ? &ir.Emit(opcode == IrOpcode::FPAdd64 ? IrOpcode::FPAddRound64 : IrOpcode::FPMulRound64, type, {args[0], args[1], &ir.Constant(rounding64)})
+        : count == 1u ? &ir.Emit(opcode, type, {args[0]}) : count == 2u ? &ir.Emit(opcode, type, {args[0], args[1]}) : &ir.Emit(opcode, type, {args[0], args[1], args[2]});
+    if (arithmetic) result = &nanResultF64(*args[0], *args[1], args[2], roundedFma ? *result : flushTinyF64Result(opcode, *args[0], *args[1], args[2], *result, rounding64));
+    if (opcode == IrOpcode::FPTrigPreop64) result = &flushTinyF64Result(opcode, *args[0], *args[1], nullptr, *result, 0u);
     if (type == IrType::U64) {
         writeF64Result(inst.destination, *result);
         return true;
@@ -88,12 +92,13 @@ bool TranslationContext::float64Operation(const RdnaInstruction& inst, IrOpcode 
     return true;
 }
 
-IrValue& TranslationContext::flushTinyF64Result(IrOpcode opcode, IrValue& lhs, IrValue& rhs, IrValue* addend, IrValue& result) {
+IrValue& TranslationContext::flushTinyF64Result(IrOpcode opcode, IrValue& lhs, IrValue& rhs, IrValue* addend, IrValue& result, std::uint32_t rounding) {
     if (!floatMode.has_value() || (floatMode->floatMode & 0x80u) != 0u) return result;
     const bool product = opcode == IrOpcode::FPMul64;
     const bool fused = opcode == IrOpcode::FPFma64;
     IrValue& tested = fused
         ? ir.Emit(IrOpcode::FPFmaScale64, IrType::U64, {&lhs, &rhs, addend, &ir.Constant(64u)})
+        : product && rounding != 0u ? ir.Emit(IrOpcode::FPMulRound64, IrType::U64, {&ir.Emit(IrOpcode::FPMulRound64, IrType::U64, {&lhs, &ir.ConstantU64(0x43f0000000000000ull), &ir.Constant(rounding)}), &rhs, &ir.Constant(rounding)})
         : product ? ir.Emit(IrOpcode::FPMul64, IrType::U64, {&ir.Emit(IrOpcode::FPMul64, IrType::U64, {&lhs, &ir.ConstantU64(0x43f0000000000000ull)}), &rhs}) : result;
     IrValue& magnitude = ir.Emit(IrOpcode::BitwiseAnd64, IrType::U64, {&tested, &ir.ConstantU64(0x7fffffffffffffffull)});
     IrValue& below = ir.Emit(IrOpcode::ISub64, IrType::U64, {&magnitude, &ir.ConstantU64(1u)});
@@ -185,6 +190,27 @@ IrValue& TranslationContext::ldexpF64(const std::array<IrU32, 2>& argument, IrVa
     return ir.ConstructU64(ir.Select(passthrough, argument[0].Value(), ir.CompositeExtract(magnitude, 0u)), ir.Select(passthrough, argument[1].Value(), ir.BitwiseOr(ir.CompositeExtract(magnitude, 1u), sign)));
 }
 
+std::array<IrU32, 2> TranslationContext::flushTinyLdexpF64(const std::array<IrU32, 2>& argument, IrValue& exponent, std::array<IrU32, 2> result) {
+    if (!floatMode.has_value() || (floatMode->floatMode & 0x80u) != 0u) return result;
+    IrValue& field = ir.ShiftRightLogical(argument[1].Value(), ir.Constant(20u));
+    IrValue& biased = ir.BitwiseAnd(field, ir.Constant(0x7ffu));
+    IrValue& mantissaHigh = ir.BitwiseAnd(argument[1].Value(), ir.Constant(0x000fffffu));
+    IrValue& finite = ir.ULessThan(biased, ir.Constant(0x7ffu));
+    IrValue& nonzero = ir.INotEqual(ir.BitwiseOr(biased, ir.BitwiseOr(mantissaHigh, argument[0].Value())), ir.Constant(0u));
+    IrValue& denormal = ir.IEqual(biased, ir.Constant(0u));
+    IrValue& highMsb = ir.Emit(IrOpcode::FindUMsb32, IrType::U32, {&mantissaHigh});
+    IrValue& lowMsb = ir.Emit(IrOpcode::FindUMsb32, IrType::U32, {&argument[0].Value()});
+    IrValue& msb = ir.Select(ir.INotEqual(mantissaHigh, ir.Constant(0u)), ir.IAdd(highMsb, ir.Constant(32u)), lowMsb);
+    IrValue& trueExponent = ir.Select(denormal, ir.ISub(msb, ir.Constant(1074u)), ir.ISub(biased, ir.Constant(1023u)));
+    IrValue& clampLow = ir.Select(ir.Emit(IrOpcode::SLessThan32, IrType::U1, {&exponent, &ir.Constant(static_cast<std::uint32_t>(-2200))}), ir.Constant(static_cast<std::uint32_t>(-2200)), exponent);
+    IrValue& clamped = ir.Select(ir.Emit(IrOpcode::SGreaterThan32, IrType::U1, {&clampLow, &ir.Constant(2200u)}), ir.Constant(2200u), clampLow);
+    IrValue& sum = ir.IAdd(trueExponent, clamped);
+    IrValue& belowMin = ir.Emit(IrOpcode::SLessThan32, IrType::U1, {&sum, &ir.Constant(static_cast<std::uint32_t>(-1022))});
+    IrValue& tiny = ir.LogicalAnd(finite, ir.LogicalAnd(nonzero, belowMin));
+    IrValue& sign = ir.BitwiseAnd(argument[1].Value(), ir.Constant(0x80000000u));
+    return {IrU32(ir.Select(tiny, ir.Constant(0u), result[0].Value())), IrU32(ir.Select(tiny, sign, result[1].Value()))};
+}
+
 bool TranslationContext::float64Unary(const RdnaInstruction& inst, IrOpcode opcode) {
     const bool ldexp = opcode == IrOpcode::FPLdexp64;
     const bool transcendental = opcode == IrOpcode::FPRcp64 || opcode == IrOpcode::FPRsq64 || opcode == IrOpcode::FPSqrt64;
@@ -194,25 +220,7 @@ bool TranslationContext::float64Unary(const RdnaInstruction& inst, IrOpcode opco
     IrValue& result = ldexp ? ldexpF64(bits, *exponent) : ir.Emit(opcode, IrType::U64, {&ir.ConstructU64(bits[0].Value(), bits[1].Value())});
     std::array<IrU32, 2> words{IrU32(ir.CompositeExtract(result, 0u)), IrU32(ir.CompositeExtract(result, 1u))};
     if (opcode == IrOpcode::FPFract64 || transcendental) words = flushF64Bits(words, 0x80u);
-    if (ldexp && floatMode.has_value() && (floatMode->floatMode & 0x80u) == 0u) {
-        IrValue& field = ir.ShiftRightLogical(bits[1].Value(), ir.Constant(20u));
-        IrValue& biased = ir.BitwiseAnd(field, ir.Constant(0x7ffu));
-        IrValue& mantissaHigh = ir.BitwiseAnd(bits[1].Value(), ir.Constant(0x000fffffu));
-        IrValue& finite = ir.ULessThan(biased, ir.Constant(0x7ffu));
-        IrValue& nonzero = ir.INotEqual(ir.BitwiseOr(biased, ir.BitwiseOr(mantissaHigh, bits[0].Value())), ir.Constant(0u));
-        IrValue& denormal = ir.IEqual(biased, ir.Constant(0u));
-        IrValue& highMsb = ir.Emit(IrOpcode::FindUMsb32, IrType::U32, {&mantissaHigh});
-        IrValue& lowMsb = ir.Emit(IrOpcode::FindUMsb32, IrType::U32, {&bits[0].Value()});
-        IrValue& msb = ir.Select(ir.INotEqual(mantissaHigh, ir.Constant(0u)), ir.IAdd(highMsb, ir.Constant(32u)), lowMsb);
-        IrValue& trueExponent = ir.Select(denormal, ir.ISub(msb, ir.Constant(1074u)), ir.ISub(biased, ir.Constant(1023u)));
-        IrValue& clampLow = ir.Select(ir.Emit(IrOpcode::SLessThan32, IrType::U1, {exponent, &ir.Constant(static_cast<std::uint32_t>(-2200))}), ir.Constant(static_cast<std::uint32_t>(-2200)), *exponent);
-        IrValue& clamped = ir.Select(ir.Emit(IrOpcode::SGreaterThan32, IrType::U1, {&clampLow, &ir.Constant(2200u)}), ir.Constant(2200u), clampLow);
-        IrValue& sum = ir.IAdd(trueExponent, clamped);
-        IrValue& belowMin = ir.Emit(IrOpcode::SLessThan32, IrType::U1, {&sum, &ir.Constant(static_cast<std::uint32_t>(-1022))});
-        IrValue& tiny = ir.LogicalAnd(finite, ir.LogicalAnd(nonzero, belowMin));
-        IrValue& sign = ir.BitwiseAnd(bits[1].Value(), ir.Constant(0x80000000u));
-        words = {IrU32(ir.Select(tiny, ir.Constant(0u), words[0].Value())), IrU32(ir.Select(tiny, sign, words[1].Value()))};
-    }
+    if (ldexp) words = flushTinyLdexpF64(bits, *exponent, words);
     if (opcode == IrOpcode::FPFract64 && floatRoundMode(2u) != 0u) words = roundFractF64(bits, words, floatRoundMode(2u));
     const IrU32 magnitude(ir.BitwiseAnd(bits[1].Value(), ir.Constant(0x7fffffffu)));
     const IrU1 nan(ir.LogicalOr(ir.UGreaterThan(magnitude.Value(), ir.Constant(0x7ff00000u)),
@@ -269,9 +277,13 @@ IrValue& TranslationContext::scaleF64Result(std::uint32_t omod, IrValue& value) 
         scaledLow = &ir.Select(underflow, ir.Constant(0u), low);
     } else {
         const std::uint32_t exponentStep = omod == 1u ? 0x00100000u : 0x00200000u;
+        const std::uint32_t rounding = floatMode.has_value() ? (floatMode->floatMode >> 2u) & 3u : 0u;
         IrValue& inRange = ir.ULessThan(magnitude, ir.Constant(0x7ff00000u - exponentStep));
-        scaledHigh = &ir.Select(inRange, ir.IAdd(high, ir.Constant(exponentStep)), ir.BitwiseOr(sign, ir.Constant(0x7ff00000u)));
-        scaledLow = &ir.Select(inRange, low, ir.Constant(0u));
+        IrValue& negative = ir.INotEqual(sign, ir.Constant(0u));
+        IrValue& finite = rounding == 3u ? ir.ConstantBool(true) : rounding == 1u ? negative : rounding == 2u ? ir.LogicalNot(negative) : ir.ConstantBool(false);
+        IrValue& overflowHigh = ir.BitwiseOr(sign, ir.Select(finite, ir.Constant(0x7fefffffu), ir.Constant(0x7ff00000u)));
+        scaledHigh = &ir.Select(inRange, ir.IAdd(high, ir.Constant(exponentStep)), overflowHigh);
+        scaledLow = &ir.Select(inRange, low, ir.Select(finite, ir.Constant(0xffffffffu), ir.Constant(0u)));
     }
     IrValue& denormal = ir.ULessThan(magnitude, ir.Constant(0x00100000u));
     scaledHigh = &ir.Select(denormal, ir.Constant(0u), *scaledHigh);
@@ -328,10 +340,14 @@ bool TranslationContext::vDivScaleF64(const RdnaInstruction& inst) {
             ir.LogicalAnd(ir.LogicalNot(nearMin.Value()), numeratorTiny.Value())))));
     const IrU1 scaleDown(ir.LogicalAnd(ir.LogicalAnd(normalRange.Value(), denominatorHuge.Value()),
         ir.LogicalOr(ir.LogicalNot(nearMin.Value()), isDenominator.Value())));
-    IrValue& bits = ir.ConstructU64(value[0].Value(), value[1].Value());
     IrValue& power = ir.Select(scaleUp.Value(), ir.Constant(128u), ir.Constant(static_cast<std::uint32_t>(-128)));
-    IrValue& scaled = ir.Emit(IrOpcode::FPLdexp64, IrType::U64, {&bits, &power});
+    IrValue& scaled = ldexpF64(value, power);
     const auto magnitude = [&](IrU32 high) { return IrU32(ir.BitwiseAnd(high.Value(), ir.Constant(0x7fffffffu))); };
+    const std::uint32_t rounding = floatRoundMode(2u);
+    IrValue& valueSign = ir.BitwiseAnd(value[1].Value(), ir.Constant(0x80000000u));
+    IrValue& away = rounding == 0u ? ir.ConstantBool(true) : rounding == 3u ? ir.ConstantBool(false) : rounding == 1u ? ir.IEqual(valueSign, ir.Constant(0u)) : ir.INotEqual(valueSign, ir.Constant(0u));
+    const IrU1 valueNonzero(ir.INotEqual(ir.BitwiseOr(magnitude(value[1]).Value(), value[0].Value()), ir.Constant(0u)));
+    const IrU1 overflows(ir.LogicalAnd(scaleDown.Value(), ir.LogicalAnd(valueNonzero.Value(), ir.ULessThan(exponent(value[1]).Value(), ir.Constant(117u)))));
     const IrU1 valueNan(ir.LogicalOr(ir.UGreaterThan(magnitude(value[1]).Value(), ir.Constant(0x7ff00000u)),
         ir.LogicalAnd(ir.IEqual(magnitude(value[1]).Value(), ir.Constant(0x7ff00000u)), ir.INotEqual(value[0].Value(), ir.Constant(0u)))));
     const IrU1 rescale(ir.LogicalAnd(ir.LogicalOr(scaleUp.Value(), scaleDown.Value()), ir.LogicalNot(valueNan.Value())));
@@ -339,14 +355,16 @@ bool TranslationContext::vDivScaleF64(const RdnaInstruction& inst) {
         return IrU1(ir.IEqual(ir.BitwiseOr(magnitude(word[1]).Value(), word[0].Value()), ir.Constant(0u)));
     };
     const IrU1 zero(ir.LogicalOr(isZero(denominator).Value(), isZero(numerator).Value()));
-    std::array<IrU32, 2> result{IrU32(ir.CompositeExtract(scaled, 0u)), IrU32(ir.CompositeExtract(scaled, 1u))};
+    std::array<IrU32, 2> result = flushTinyLdexpF64(value, power, {IrU32(ir.CompositeExtract(scaled, 0u)), IrU32(ir.CompositeExtract(scaled, 1u))});
+    result[0] = IrU32(ir.Select(overflows.Value(), ir.Select(away, ir.Constant(0u), ir.Constant(0xffffffffu)), result[0].Value()));
+    result[1] = IrU32(ir.Select(overflows.Value(), ir.BitwiseOr(valueSign, ir.Select(away, ir.Constant(0x7ff00000u), ir.Constant(0x7fefffffu))), result[1].Value()));
     result[0] = IrU32(ir.Select(rescale.Value(), result[0].Value(), value[0].Value()));
     result[1] = IrU32(ir.Select(rescale.Value(), result[1].Value(), value[1].Value()));
     result[0] = IrU32(ir.Select(zero.Value(), ir.Constant(0u), result[0].Value()));
     result[1] = IrU32(ir.Select(zero.Value(), ir.Constant(0xfff80000u), result[1].Value()));
     result = flushF64Bits(result, 0x80u);
     writeF64Result(inst.destination, ir.ConstructU64(result[0].Value(), result[1].Value()));
-    writeMask(inst.destination2, IrU1(ir.LogicalOr(nearMax.Value(), ir.LogicalAnd(notDenormal.Value(), nearMin.Value()))));
+    writeCompareResult(inst.destination2, IrU1(ir.LogicalOr(nearMax.Value(), ir.LogicalAnd(notDenormal.Value(), nearMin.Value()))));
     return true;
 }
 
@@ -361,6 +379,12 @@ bool TranslationContext::vDivFmasF64(const RdnaInstruction& inst) {
     IrValue& a = readF64(sourceAt(inst, 0u)).Value();
     IrValue& b = readF64(sourceAt(inst, 1u)).Value();
     IrValue& c = ir.ConstructU64(addend[0].Value(), addend[1].Value());
+    const std::uint32_t rounding = floatRoundMode(2u);
+    if (rounding != 0u) {
+        const bool flush = floatMode.has_value() && (floatMode->floatMode & 0x80u) == 0u;
+        writeF64Result(inst.destination, nanResultF64(a, b, &c, ir.Emit(IrOpcode::FPFmaScaleRound64, IrType::U64, {&a, &b, &c, &power, &ir.Constant(rounding | (flush ? 4u : 0u))})));
+        return true;
+    }
     IrValue& result = nanResultF64(a, b, &c, ir.Emit(IrOpcode::FPFmaScale64, IrType::U64, {&a, &b, &c, &power}));
     if (floatMode.has_value() && (floatMode->floatMode & 0x80u) == 0u) {
         IrValue& probe = ir.Emit(IrOpcode::FPFmaScale64, IrType::U64, {&a, &b, &c, &ir.IAdd(power, ir.Constant(64u))});
