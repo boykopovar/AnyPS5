@@ -261,7 +261,26 @@ private:
 };
 
 int CompareIgnoringCase(std::string_view first, std::string_view second) {
-    CaseWalker left(first), right(second);
+    const std::size_t common = std::min(first.size(), second.size());
+    std::size_t i = 0;
+    while (i < common) {
+        const auto fc = static_cast<unsigned char>(first[i]);
+        const auto sc = static_cast<unsigned char>(second[i]);
+        if (fc >= 0xc0 || sc >= 0xc0) {
+            CaseWalker left(first.substr(i)), right(second.substr(i));
+            for (;;) {
+                const auto a = left.Next();
+                const auto b = right.Next();
+                if (!a || a != b) return static_cast<int>(a) - b;
+            }
+        }
+        const auto a = Lower(fc);
+        const auto b = Lower(sc);
+        if (!a || a != b) return static_cast<int>(a) - b;
+        ++i;
+    }
+    if (first.size() == second.size()) return 0;
+    CaseWalker left(first.substr(i)), right(second.substr(i));
     for (;;) {
         const auto a = left.Next();
         const auto b = right.Next();
@@ -447,11 +466,12 @@ void WriteGuestValue(T* destination, const T& value, const char* caller) {
 template <typename T, typename TExtract>
 FcResult GetPatternTyped(const FcPattern* pattern, const char* object, int id, T* destination, FcType expectedType,
                          TExtract extract, const char* caller) {
+    if (!object) GuestFault_nid_no_patch(caller);
     FcValue found{};
     const auto result = FcPatternGet_nid_postfix(pattern, object, id, &found);
     if (result != FcResultMatch) return result;
     if (found.type != expectedType) return FcResultTypeMismatch;
-    if (!destination) NotImplemented_nid_no_patch(caller);
+    if (!destination) GuestFault_nid_no_patch(caller);
     WriteGuestValue(destination, extract(found), caller);
     return FcResultMatch;
 }
@@ -890,7 +910,7 @@ FcPattern* APS5_VABI FcPatternCreate() {
 }
 
 void APS5_VABI FcPatternDestroy_nid_postfix(FcPattern* pattern) {
-    if (!pattern) return;
+    if (!pattern) GuestFault_nid_no_patch(__func__);
     FcPattern* victim = nullptr;
     {
         auto& registry = GetPatternRegistry();
@@ -905,7 +925,7 @@ void APS5_VABI FcPatternDestroy_nid_postfix(FcPattern* pattern) {
 }
 
 void APS5_VABI FcPatternReference(FcPattern* pattern) {
-    if (!pattern) NotImplemented_nid_no_patch(__func__);
+    if (!pattern) GuestFault_nid_no_patch(__func__);
     auto& registry = GetPatternRegistry();
     std::lock_guard lock(registry.mutex);
     if (!registry.live.Contains(pattern)) NotImplemented_nid_no_patch(__func__);
@@ -1039,6 +1059,7 @@ FcResult APS5_VABI FcPatternGetLangSet(const FcPattern* pattern, const char* obj
 }
 
 FcBool APS5_VABI FcPatternAddInteger_nid_postfix(FcPattern* pattern, const char* object, int value) {
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     try {
         PatternValue entry;
         entry.type = FcTypeInteger;
@@ -1048,6 +1069,7 @@ FcBool APS5_VABI FcPatternAddInteger_nid_postfix(FcPattern* pattern, const char*
 }
 
 FcBool APS5_VABI FcPatternAddBool_nid_postfix(FcPattern* pattern, const char* object, FcBool value) {
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     try {
         PatternValue entry;
         entry.type = FcTypeBool;
@@ -1057,6 +1079,7 @@ FcBool APS5_VABI FcPatternAddBool_nid_postfix(FcPattern* pattern, const char* ob
 }
 
 FcBool APS5_VABI FcPatternAddDouble(FcPattern* pattern, const char* object, double value) {
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     try {
         PatternValue entry;
         entry.type = FcTypeDouble;
@@ -1066,7 +1089,7 @@ FcBool APS5_VABI FcPatternAddDouble(FcPattern* pattern, const char* object, doub
 }
 
 FcBool APS5_VABI FcPatternAddString(FcPattern* pattern, const char* object, const FcChar8* value) {
-    if (!pattern || !object) NotImplemented_nid_no_patch(__func__);
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     if (!value) return 0;
     try {
         PatternValue entry;
@@ -1077,7 +1100,7 @@ FcBool APS5_VABI FcPatternAddString(FcPattern* pattern, const char* object, cons
 }
 
 FcBool APS5_VABI FcPatternAddCharSet(FcPattern* pattern, const char* object, const FcCharSet* value) {
-    if (!pattern || !object) NotImplemented_nid_no_patch(__func__);
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     RequirePattern(pattern, __func__);
     if (!value) return 0;
     try {
@@ -1089,7 +1112,7 @@ FcBool APS5_VABI FcPatternAddCharSet(FcPattern* pattern, const char* object, con
 }
 
 FcBool APS5_VABI FcPatternAddLangSet(FcPattern* pattern, const char* object, const FcLangSet* value) {
-    if (!pattern || !object) NotImplemented_nid_no_patch(__func__);
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     RequirePattern(pattern, __func__);
     if (!value) return 0;
     const auto& validated = RequireLangSet(value, __func__);
@@ -1102,7 +1125,7 @@ FcBool APS5_VABI FcPatternAddLangSet(FcPattern* pattern, const char* object, con
 }
 
 FcBool APS5_VABI FcPatternAddMatrix(FcPattern* pattern, const char* object, const FcMatrix* value) {
-    if (!pattern || !object) NotImplemented_nid_no_patch(__func__);
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     RequirePattern(pattern, __func__);
     if (!value) return 0;
     try {
@@ -1209,20 +1232,51 @@ std::string FontconfigReadGuestCString_nid_no_patch(const char* source, const ch
 std::vector<std::string> FontconfigLanguages_nid_no_patch(const FcLangSet* set, bool enumerate) {
     const auto& validated = RequireLangSet(set, __func__);
     std::vector<std::string> result;
-    const auto* order = enumerate ? fontconfig_data::Languages : fontconfig_data::FormatLanguages;
-    for (std::size_t i = 0; i < std::size(fontconfig_data::Languages); ++i) {
-        const auto language = order[i];
-        const auto found = std::lower_bound(std::begin(fontconfig_data::Languages), std::end(fontconfig_data::Languages), language);
-        if (found != std::end(fontconfig_data::Languages) && *found == language &&
-            validated.HasKnown(static_cast<std::size_t>(found - std::begin(fontconfig_data::Languages)))) result.emplace_back(language);
+    if (enumerate) {
+        for (std::size_t w = 0; w < validated.known.size(); ++w) {
+            std::uint64_t word = validated.known[w];
+            while (word != 0) {
+                const unsigned bit = static_cast<unsigned>(std::countr_zero(word));
+                const std::size_t idx = w * 64u + bit;
+                if (idx < std::size(fontconfig_data::Languages)) result.emplace_back(fontconfig_data::Languages[idx]);
+                word &= word - 1;
+            }
+        }
+    } else {
+        static constexpr std::uint16_t kMissing = std::numeric_limits<std::uint16_t>::max();
+        static_assert(std::size(fontconfig_data::Languages) < kMissing);
+        static const auto formatIndices = [] {
+            std::array<std::uint16_t, std::size(fontconfig_data::FormatLanguages)> map{};
+            for (std::size_t i = 0; i < std::size(fontconfig_data::FormatLanguages); ++i) {
+                const auto language = fontconfig_data::FormatLanguages[i];
+                const auto found = std::lower_bound(std::begin(fontconfig_data::Languages), std::end(fontconfig_data::Languages), language);
+                map[i] = (found != std::end(fontconfig_data::Languages) && *found == language)
+                    ? static_cast<std::uint16_t>(found - std::begin(fontconfig_data::Languages))
+                    : kMissing;
+            }
+            return map;
+        }();
+        for (std::size_t i = 0; i < std::size(fontconfig_data::FormatLanguages); ++i) {
+            const auto idx = formatIndices[i];
+            if (idx != kMissing && validated.HasKnown(idx)) result.emplace_back(fontconfig_data::FormatLanguages[i]);
+        }
     }
     for (const auto& extra : validated.extraOrder) result.push_back(extra);
     return result;
 }
 
 std::string FontconfigDowncase_nid_no_patch(std::string_view text) {
-    CaseWalker walker(text);
     std::string result;
-    while (const auto c = walker.Next()) result.push_back(static_cast<char>(c));
+    result.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        if (c == 0) return result;
+        if (c >= 0xc0) {
+            CaseWalker walker(text.substr(i));
+            while (const auto next = walker.Next()) result.push_back(static_cast<char>(next));
+            return result;
+        }
+        result.push_back(static_cast<char>(Lower(c)));
+    }
     return result;
 }

@@ -30,6 +30,19 @@ void requireRejected(TCall call) {
     require(false);
 }
 
+template<typename TCall>
+void requireGuestFault(TCall call, const char* name) {
+    *__error_nid_postfix() = 71;
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        require(message.starts_with(name) && message.find("faults on") != std::string::npos && *__error_nid_postfix() == 71);
+        return;
+    }
+    require(false);
+}
+
 bool same(const char16_t* left, const char16_t* right, std::size_t count) {
     for (std::size_t index = 0; index < count; ++index) {
         if (left[index] != right[index]) return false;
@@ -86,6 +99,13 @@ int main() {
         require(mbrtoc16_nid_postfix(&unit, nullptr, 0, state) == static_cast<std::size_t>(-3) && unit == 0xd83d);
         *__error_nid_postfix() = 0;
         require(mbrtoc16_nid_postfix(&unit, "\xf4\x90\x80\x80", 4, state) == static_cast<std::size_t>(-1) && *__error_nid_postfix() == 86);
+
+        requireGuestFault([&] { c16rtomb_nid_postfix(out, 0x41, nullptr); }, "c16rtomb_nid_postfix");
+        requireGuestFault([&] { c16rtomb_nid_postfix(nullptr, 0xd83d, nullptr); }, "c16rtomb_nid_postfix");
+        requireGuestFault([&] { mbrtoc32_nid_postfix(&wide, "A", 1, nullptr); }, "mbrtoc32_nid_postfix");
+        requireGuestFault([&] { mbrtoc32_nid_postfix(nullptr, nullptr, 0, nullptr); }, "mbrtoc32_nid_postfix");
+        requireGuestFault([&] { mbrtoc16_nid_postfix(&unit, "A", 1, nullptr); }, "mbrtoc16_nid_postfix");
+        requireGuestFault([&] { mbrtoc16_nid_postfix(nullptr, nullptr, 0, nullptr); }, "mbrtoc16_nid_postfix");
 
         require(mblen_nid_postfix(nullptr, 1) == 0 && mblen_nid_postfix("ab", 2) == 1 && mblen_nid_postfix("", 1) == 0);
         require(wctomb_nid_postfix(nullptr, 0x41) == 0);

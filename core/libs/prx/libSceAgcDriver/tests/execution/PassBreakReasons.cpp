@@ -170,6 +170,11 @@ int main() {
         Draw(context, *device, shaders, ColorA, depthA);
         after = Snapshot();
         ExpectBreak(before, after, PassBreak::Command, "a draw after a non-draw command");
+        recorder.Commands(PassBreak::Copy);
+        before = Snapshot();
+        Draw(context, *device, shaders, ColorA, depthA);
+        after = Snapshot();
+        ExpectBreak(before, after, PassBreak::Copy, "a draw after a copy command");
         before = after;
         Draw(context, *device, shaders, ColorA, depthB);
         after = Snapshot();
