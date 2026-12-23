@@ -1105,6 +1105,7 @@ public:
 
     static void BindThread(const char* name, std::size_t capacity = TraceThread::DefaultCapacity);
     static void Present(std::uint32_t width, std::uint32_t height, const VulkanDevice* device, std::uint64_t queueSerial = 0);
+    static bool SessionStarted();
 
     static void GpuRange(std::string_view name, double beginNs, double endNs, std::uint64_t batch = 0);
 

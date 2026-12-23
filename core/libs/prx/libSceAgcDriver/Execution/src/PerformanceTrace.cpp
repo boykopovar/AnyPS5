@@ -473,6 +473,12 @@ Allocations PerformanceTrace::FlushInterval(Clock::time_point now, std::uint32_t
     return allocations;
 }
 
+bool PerformanceTrace::SessionStarted() {
+    auto& state = session();
+    std::lock_guard lock(state.mutex);
+    return state.started;
+}
+
 void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const VulkanDevice* device, std::uint64_t queueSerial) {
     const auto now = Clock::now();
     BindThread("presenter");
