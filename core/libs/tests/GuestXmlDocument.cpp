@@ -843,6 +843,25 @@ std::string SerializedText(const char* text, bool declaration) {
     return result;
 }
 
+void TestDeepDocument() {
+    Fixture f;
+    constexpr std::size_t depth = 32768;
+    std::string xml = "<root><before/>";
+    for (std::size_t i = 0; i < depth; ++i) xml += "<n>";
+    xml += "<leaf key=\"value\">text</leaf><next/>";
+    for (std::size_t i = 0; i < depth; ++i) xml += "</n>";
+    xml += "<after/></root>";
+    Require(f.Parse(xml.c_str()) == 0, "parse deeply nested elements");
+    XmlHandle document{};
+    _ZN3sce3Xml3Dom15DocumentBuilder11getDocumentEv(&document, &f.builder);
+    Require(Serialized(&document, false) == xml, "serialize all levels and siblings of a parsed document");
+    XmlNodeId docRoot{};
+    _ZN3sce3Xml3Dom8Document11setWritableEv(&docRoot, &document);
+    Require(!IsNullId(docRoot), "convert deeply nested elements to writable nodes");
+    Require(Serialized(&document, false) == xml, "serialize all levels and siblings after conversion");
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&document);
+}
+
 void TestSerialize() {
     const std::string declaration = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n";
     const char* mixed = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!-- c --><root a=\"1\" b=\"t&amp;w\">x&lt;y<child>hello</child><e/><![CDATA[cd]]><?pi data?>tail</root>";
@@ -948,6 +967,7 @@ int main() {
     TestSetWritableFromParsedDocument();
     TestWritableErrorsAndSafety();
     TestSerialize();
+    TestDeepDocument();
     std::puts("guest_xml_document: all checks passed");
     return 0;
 }
