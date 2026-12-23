@@ -1,5 +1,6 @@
 import hashlib
 import io
+import re
 import subprocess
 import sys
 import tempfile
@@ -78,7 +79,7 @@ class ReplayTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             missing = Path(directory) / "library_oracle_replay"
             with patch.object(library_oracle, "fetch") as fetch, \
-                    self.assertRaisesRegex(SystemExit, f"no library_oracle_replay at {missing}; build it with: cmake --build "):
+                    self.assertRaisesRegex(SystemExit, f"no library_oracle_replay at {re.escape(str(missing))}; build it with: cmake --build "):
                 library_oracle.main(["rtc", "--build", directory, "--replay", str(missing)])
             fetch.assert_not_called()
 
@@ -121,13 +122,15 @@ class KnownTests(unittest.TestCase):
             path = Path(directory) / "known.tsv"
             path.write_text("libc-pass\tdiff\tnow matches\nlibc-change\tdiff\tkeep reason\nkernel-case\tcrash\tunrun reason\nskipped-case\tskip\tenvironment\n",
                             encoding="utf-8")
+            replay_binary = Path(directory) / "library_oracle_replay"
+            replay_binary.write_bytes(b"")
             golden = Path(directory) / "libc.golden.tsv"
             golden.write_text("libc-pass\tcase\nlibc-change\tcase\nlibc-new\tcase\nskipped-case\tcase\n", encoding="utf-8")
             findings = {"libc-change": ("throw", "new detail"), "libc-new": ("diff", "new finding")}
             with mock.patch.object(library_oracle, "fetch", return_value=golden) as fetch, \
                  mock.patch.object(library_oracle, "replay", return_value=(findings, "compared 3")) as replay, \
                  mock.patch("sys.stdout", new_callable=io.StringIO):
-                result = library_oracle.main(["libc", "--known", str(path), "--replay", "unused", "--write-known"])
+                result = library_oracle.main(["libc", "--known", str(path), "--replay", str(replay_binary), "--write-known"])
             self.assertEqual(result, 0)
             self.assertEqual(fetch.call_args.args[0], "libc")
             self.assertEqual(replay.call_args.args[3], {"skipped-case"})
