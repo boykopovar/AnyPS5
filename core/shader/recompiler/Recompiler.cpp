@@ -3305,7 +3305,7 @@ bool PreparedShaderInvocation::PlanReleased() const {
 
 void PreparedShaderInvocation::LoadPlan() const {
     const ScopedGcnGuestShadersOverride gcnOverride(handle->gcnGuestShaders);
-    static_cast<void>(acquirePlan(request, handle->source, false, handle.get()));
+    const auto plan = acquirePlan(request, handle->source, false, handle.get());
     trimResourcePlansOverBudget();
 }
 

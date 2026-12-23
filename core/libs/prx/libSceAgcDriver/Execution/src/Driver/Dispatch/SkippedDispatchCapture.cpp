@@ -60,9 +60,9 @@ struct SkippedCaptures {
     std::map<ProgramKey, std::uint32_t> programKeys;
     std::size_t active = 0;
     std::size_t items = 0;
-    std::uint64_t bytes = 0;
+    std::atomic<std::uint64_t> bytes{0};
     std::size_t peakItems = 0;
-    std::uint64_t peakBytes = 0;
+    std::atomic<std::uint64_t> peakBytes{0};
     std::atomic<bool> closed{false};
     std::atomic<void (*)(std::uint32_t)> hook{nullptr};
     Counter submitted, preparations, prebuilt, present, refused, failed, abandoned, noPipeline, pendingGpuWrite, wouldWait, preparing, calls, noDevice, overBudget, programKeyLimit, retriesExhausted, closedSkips, waitPointsOnSkip;
@@ -77,15 +77,25 @@ void RunHook(Stage stage) {
     if (const auto hook = Captures().hook.load(std::memory_order_acquire)) hook(stage);
 }
 
+bool ReserveBytes(SkippedCaptures& state, std::uint64_t amount) {
+    auto held = state.bytes.load(std::memory_order_relaxed);
+    do {
+        if (amount > ByteLimit - held) return false;
+    } while (!state.bytes.compare_exchange_weak(held, held + amount, std::memory_order_relaxed));
+    auto peak = state.peakBytes.load(std::memory_order_relaxed);
+    while (peak < held + amount && !state.peakBytes.compare_exchange_weak(peak, held + amount, std::memory_order_relaxed)) {}
+    return true;
+}
+
 class Ticket {
 public:
-    Ticket(std::uint64_t bytes, std::uint64_t gate, bool job) : bytes(bytes), gate(gate), job(job) {}
+    Ticket(std::uint64_t bytes, std::uint64_t gate) : bytes(bytes), gate(gate) {}
     ~Ticket() {
         auto& state = Captures();
         if (job && !finished) state.abandoned.Add();
         std::lock_guard lock(state.mutex);
         --state.items;
-        state.bytes -= bytes;
+        state.bytes.fetch_sub(bytes, std::memory_order_relaxed);
         if (const auto found = state.identities.find(gate); found != state.identities.end()) {
             auto& identity = found->second;
             if (--identity.tickets == 0 && !identity.capturing) --state.active;
@@ -94,6 +104,12 @@ public:
     }
     Ticket(const Ticket&) = delete;
     Ticket& operator=(const Ticket&) = delete;
+    bool Reserve(std::uint64_t amount) {
+        if (!ReserveBytes(Captures(), amount)) return false;
+        bytes += amount;
+        return true;
+    }
+    void BeginJob() { job = true; }
     void Settle(bool settled) {
         finished = true;
         auto& state = Captures();
@@ -104,22 +120,26 @@ public:
 private:
     std::uint64_t bytes;
     std::uint64_t gate;
-    bool job;
+    bool job = false;
     bool finished = false;
 };
 
-std::shared_ptr<Ticket> Admit(std::uint64_t bytes, std::uint64_t gate, bool job) {
+std::shared_ptr<Ticket> Admit(std::uint64_t bytes, std::uint64_t gate) {
     auto& state = Captures();
     std::unique_lock lock(state.mutex, std::try_to_lock);
-    if (!lock.owns_lock() || state.closed.load(std::memory_order_acquire) || state.items >= ItemLimit || bytes > ByteLimit - state.bytes) {
+    if (!lock.owns_lock() || state.closed.load(std::memory_order_acquire) || state.items >= ItemLimit || !ReserveBytes(state, bytes)) {
         state.overBudget.Add();
         return nullptr;
     }
-    auto ticket = std::make_shared<Ticket>(bytes, gate, job);
+    std::shared_ptr<Ticket> ticket;
+    try {
+        ticket = std::make_shared<Ticket>(bytes, gate);
+    } catch (...) {
+        state.bytes.fetch_sub(bytes, std::memory_order_relaxed);
+        throw;
+    }
     ++state.items;
-    state.bytes += bytes;
     state.peakItems = std::max(state.peakItems, state.items);
-    state.peakBytes = std::max(state.peakBytes, state.bytes);
     if (const auto found = state.identities.find(gate); found != state.identities.end()) ++found->second.tickets;
     return ticket;
 }
@@ -238,6 +258,7 @@ void CountRefusal(GuestMemory::WaitRefusal reason) {
         case GuestMemory::WaitRefusal::PendingWrite: state.pendingGpuWrite.Add(); break;
         case GuestMemory::WaitRefusal::Preparation: state.preparing.Add(); break;
         case GuestMemory::WaitRefusal::Callees: state.calls.Add(); break;
+        case GuestMemory::WaitRefusal::Budget: state.overBudget.Add(); break;
         default: state.wouldWait.Add(); break;
     }
 }
@@ -282,7 +303,7 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
             state.closedSkips.Add();
             return;
         }
-        if (state.active >= ItemLimit || state.bytes >= ByteLimit) {
+        if (state.active >= ItemLimit || state.bytes.load(std::memory_order_relaxed) >= ByteLimit) {
             state.overBudget.Add();
             return;
         }
@@ -320,7 +341,7 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
     try {
         RunHook(CaptureStarted);
         SpeculativePreparation preparation([gate](std::size_t bytes) -> std::shared_ptr<void> {
-            auto ticket = Admit(bytes, gate, false);
+            auto ticket = Admit(bytes, gate);
             if (ticket != nullptr) Captures().preparations.Add();
             return ticket;
         }, [] {
@@ -355,7 +376,13 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
         }
         std::shared_ptr<const PreparedShaderState::UserDataLink> linking;
         auto invocation = InvocationFor(snapshot, codeOffset, request, true, &linking);
+        auto ticket = Admit(code.size() * sizeof(std::uint32_t) + snapshot.header.size() + userData.size() * sizeof(std::uint32_t), gate);
+        if (ticket == nullptr) {
+            EndAttempt(gate, false);
+            return;
+        }
         auto shaderMemory = std::make_shared<ShaderMemory>(memory, &prebuildPendingWrite, &observePendingWrite, hookWaitCounter(), &prebuildPendingWrite);
+        shaderMemory->LimitPages([reserving = ticket.get()](std::size_t size) { return reserving->Reserve(size); });
         std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture;
         try {
             capture = CaptureInvocation(*shaderMemory, snapshot, codeOffset, request, invocation, &linking);
@@ -368,13 +395,14 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
             return;
         }
         const auto captured = shaderMemory->Regions();
-        std::uint64_t bytes = code.size() * sizeof(std::uint32_t) + snapshot.header.size() + userData.size() * sizeof(std::uint32_t);
-        for (const auto& region : captured) bytes += 2u * region.bytes.size();
-        auto ticket = Admit(bytes, gate, true);
-        if (ticket == nullptr) {
+        std::uint64_t copied = 0;
+        for (const auto& region : captured) copied += region.bytes.size();
+        if (!ticket->Reserve(copied)) {
+            state.overBudget.Add();
             EndAttempt(gate, false);
             return;
         }
+        ticket->BeginJob();
         const auto owned = std::shared_ptr<const OwnedRecompileRequest>(OwnRecompileRequest(invocation.Request(), captured));
         const auto rebound = std::make_shared<const ShaderRecompiler::PreparedShaderInvocation>(invocation.Rebound(owned->request));
         std::function<void()> job = [ticket, localDevice, owned, rebound, capture, shaderMemory, address] { RunPrebuild(ticket, localDevice, *rebound, capture, address); };
@@ -440,9 +468,9 @@ SkippedDispatchCaptures Driver::SkippedCaptureCounts() {
     counts.closed = state.closed.load(std::memory_order_acquire);
     std::lock_guard lock(state.mutex);
     counts.items = state.items;
-    counts.bytes = state.bytes;
+    counts.bytes = state.bytes.load(std::memory_order_relaxed);
     counts.peakItems = state.peakItems;
-    counts.peakBytes = state.peakBytes;
+    counts.peakBytes = state.peakBytes.load(std::memory_order_relaxed);
     counts.trackedKeys = state.identities.size();
     return counts;
 }
