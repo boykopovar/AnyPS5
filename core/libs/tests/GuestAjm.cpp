@@ -2107,6 +2107,12 @@ void TestOpusPacketDuration(std::uint32_t context) {
             Require(pcm == expected);
         }
     }
+    constexpr std::uint8_t overlong[] = {3, 0, 0x1f, 63, 0};
+    std::array<std::uint8_t, 4> room{};
+    DecodeSideband sideband{};
+    RunDecode(context, instance, overlong, sizeof(overlong), room.data(), room.size(), sideband);
+    if (sideband.result != 2 || sideband.inputConsumed != 0 || sideband.outputWritten != 0)
+        throw std::runtime_error("AJM Opus overlong packet: result " + std::to_string(sideband.result) + ", consumed " + std::to_string(sideband.inputConsumed));
     Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 void TestInstanceHandleLifetime(std::uint32_t context) {
