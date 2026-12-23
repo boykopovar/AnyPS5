@@ -411,6 +411,12 @@ void run() {
         Require(past.attributes[0].format == VK_FORMAT_R32G32B32A32_SFLOAT && past.zeroLayoutLocations.size() == 1, "an all-past draw did not acquire the zero layout");
         Require(cache.TryGet(1903, input) == inRange, "the all-past layout replaced the cached in-range layout");
         Require(ZeroFetchVertex(std::span(input)) == 8u, "a stride-0 select-1 attribute did not set the clamp limit to its record count");
+        std::array mixed{attribute(), input[0]};
+        mixed[0].resource.fields[2] = 100;
+        mixed[1].resource.fields[2] = 0xffffffffu;
+        Require(ZeroFetchVertex(std::span(mixed)) == 100u, "a stride-0 select-1 attribute raised the clamp limit past a strided attribute's record count");
+        std::swap(mixed[0], mixed[1]);
+        Require(ZeroFetchVertex(std::span(mixed)) == 100u, "the clamp limit depended on the attribute order");
         auto unaligned = input;
         unaligned[0].resource.fields[0] = 1;
         Require(cache.TryGet(1903, unaligned) == inRange, "an unaligned index-sensitive fetch was rejected before its bounds were known");

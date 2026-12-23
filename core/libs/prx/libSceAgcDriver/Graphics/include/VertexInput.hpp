@@ -459,20 +459,20 @@ inline VertexCopyPlan PlanVertexCopies(std::span<const VertexFetch> fetches) {
 }
 
 inline std::optional<std::uint32_t> ZeroFetchVertex(std::span<const ShaderRecompiler::VertexAttribute> attributes) {
-    std::uint32_t zeroFrom = 0;
+    std::optional<std::uint32_t> strided;
+    std::uint32_t constant = 0;
     for (const auto& attribute : attributes) {
         if (NullVertexDescriptor(attribute) || attribute.fetchIndex != 0) continue;
         const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
         const auto select = VertexBufferOutOfBoundsSelect(attribute);
         if (stride == 0) {
-            if (select != 1u) continue;
-            zeroFrom = std::max(zeroFrom, attribute.resource.fields[2]);
+            if (select == 1u) constant = std::max(constant, attribute.resource.fields[2]);
             continue;
         }
         if (select > 1u) return std::nullopt;
-        zeroFrom = std::max(zeroFrom, attribute.resource.fields[2]);
+        strided = std::max(strided.value_or(0u), attribute.resource.fields[2]);
     }
-    return zeroFrom;
+    return strided.value_or(constant);
 }
 
 struct DrawIndexBounds {
