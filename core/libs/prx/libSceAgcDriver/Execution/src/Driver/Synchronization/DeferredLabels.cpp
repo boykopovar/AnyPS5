@@ -148,7 +148,8 @@ void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue
     for (const auto& label : labels) {
         const auto bytes = std::span<const std::byte>(label.bytes).first(label.size);
         const auto stamp = ++eventSerial;
-        const int reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label.address, bytes, stamp, queue, first) : 4;
+        const auto kind = label.completion ? LabelWriteKind::Completion : LabelWriteKind::Store;
+        const int reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label.address, bytes, stamp, queue, first, kind) : 4;
         first = false;
         countLabelOutcome(reason);
         if (reason != 0 && reason != 5) {
@@ -226,6 +227,7 @@ bool Driver::recordQueuedLabelsAfterCapture(std::uint32_t queue, std::span<const
 namespace {
 
 std::atomic<void (*)()> captureCheckHook{nullptr};
+std::atomic<void (*)()> drawEntryHook{nullptr};
 
 struct RecapturingTag {};
 using Recapturing = HostThreadSlot<bool, RecapturingTag>;
@@ -240,8 +242,21 @@ void Driver::runCaptureCheckHook() {
     if (const auto hook = captureCheckHook.load(std::memory_order_acquire)) hook();
 }
 
-bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegion> regions, std::span<Graphics::GuestMemorySnapshot> compared, const PreparedShaderState::UserDataLink* linking) {
+void Driver::SetDrawEntryHook(void (*hook)()) {
+    drawEntryHook.store(hook, std::memory_order_release);
+}
+
+void Driver::runDrawEntryHook() {
+    if (const auto hook = drawEntryHook.load(std::memory_order_acquire)) hook();
+}
+
+bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegion> regions, std::span<Graphics::GuestMemorySnapshot> compared, const PreparedShaderState::UserDataLink* linking, bool required) {
     if (Recapturing::Get()) return false;
+    if (!required && !unsatisfiedWaitPending()) {
+        ++captureChecksSkipped;
+        return false;
+    }
+    ++captureChecks;
     const bool mark = compared.size() == regions.size();
     std::vector<VouchedRegions> vouched;
     if (linking != nullptr && vouchedValidation() && !validateLegacy()) linking->VouchRegions(regions, vouched);

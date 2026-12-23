@@ -27,7 +27,16 @@ void CopyOut(void* destination, const void* source, std::size_t bytes, const cha
 
 template <typename T>
 void WriteField(LibreSsl::BioMethod* method, std::size_t offset, const T& value, const char* function) {
-    CopyOut(reinterpret_cast<unsigned char*>(method) + offset, &value, sizeof(T), function);
+    if (!method) GuestFault_nid_no_patch(function);
+    void* const destination = reinterpret_cast<unsigned char*>(method) + offset;
+    bool written = false;
+    {
+        ErrnoGuard saved;
+        GuestArena::HostWrite guard(destination, sizeof(T));
+        written = guard.Open() && GuestWritable_nid_no_patch(destination, sizeof(T))
+            && GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
+    }
+    if (!written) GuestFault_nid_no_patch(function);
 }
 
 }
@@ -54,31 +63,26 @@ void APS5_VABI BIO_meth_free_nid_postfix(LibreSsl::BioMethod* method) {
 }
 
 int APS5_VABI BIO_meth_set_write_nid_postfix(LibreSsl::BioMethod* method, decltype(LibreSsl::BioMethod::write) write) {
-    if (!method) throw std::invalid_argument("BIO_meth_set_write requires a method");
     WriteField(method, offsetof(LibreSsl::BioMethod, write), write, "BIO_meth_set_write");
     return 1;
 }
 
 int APS5_VABI BIO_meth_set_read_nid_postfix(LibreSsl::BioMethod* method, decltype(LibreSsl::BioMethod::read) read) {
-    if (!method) throw std::invalid_argument("BIO_meth_set_read requires a method");
     WriteField(method, offsetof(LibreSsl::BioMethod, read), read, "BIO_meth_set_read");
     return 1;
 }
 
 int APS5_VABI BIO_meth_set_ctrl_nid_postfix(LibreSsl::BioMethod* method, decltype(LibreSsl::BioMethod::control) ctrl) {
-    if (!method) throw std::invalid_argument("BIO_meth_set_ctrl requires a method");
     WriteField(method, offsetof(LibreSsl::BioMethod, control), ctrl, "BIO_meth_set_ctrl");
     return 1;
 }
 
 int APS5_VABI BIO_meth_set_create_nid_postfix(LibreSsl::BioMethod* method, decltype(LibreSsl::BioMethod::create) create) {
-    if (!method) throw std::invalid_argument("BIO_meth_set_create requires a method");
     WriteField(method, offsetof(LibreSsl::BioMethod, create), create, "BIO_meth_set_create");
     return 1;
 }
 
 int APS5_VABI BIO_meth_set_destroy_nid_postfix(LibreSsl::BioMethod* method, decltype(LibreSsl::BioMethod::destroy) destroy) {
-    if (!method) throw std::invalid_argument("BIO_meth_set_destroy requires a method");
     WriteField(method, offsetof(LibreSsl::BioMethod, destroy), destroy, "BIO_meth_set_destroy");
     return 1;
 }

@@ -31,6 +31,23 @@ namespace {
 
 constexpr std::uint64_t BlockSize = ResidentBuffer::BlockBytes;
 constexpr VkDeviceSize StagingChunkBytes = VkDeviceSize{32} << 20u;
+constexpr VkDeviceSize StagingWaveBytes = VkDeviceSize{256} << 20u;
+
+std::atomic<std::uint64_t> stagingWaveForTests{0};
+std::atomic<std::uint64_t> stagingLive{0};
+std::atomic<std::uint64_t> stagingPeak{0};
+
+struct StagingChunk {
+    std::shared_ptr<Buffer> buffer;
+    StagingChunk(const Context& context, std::size_t bytes) : buffer(std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
+        const auto live = stagingLive.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+        auto peak = stagingPeak.load(std::memory_order_relaxed);
+        while (live > peak && !stagingPeak.compare_exchange_weak(peak, live, std::memory_order_relaxed)) {}
+    }
+    ~StagingChunk() { stagingLive.fetch_sub(buffer->Bytes().size(), std::memory_order_relaxed); }
+    StagingChunk(const StagingChunk&) = delete;
+    StagingChunk& operator=(const StagingChunk&) = delete;
+};
 constexpr std::uint64_t SlabBytes = std::uint64_t{16} << 20u;
 constexpr std::uint32_t SlabBlocks = static_cast<std::uint32_t>(SlabBytes / BlockSize);
 constexpr std::uint64_t ZeroBytes = SlabBytes;
@@ -345,6 +362,22 @@ GuestRuns GuestNonzeroBlocks(const GuestRuns& candidates) {
     return runs;
 }
 
+void SetHeapMirrorStagingWaveForTests(std::uint64_t bytes) {
+    stagingWaveForTests.store(bytes, std::memory_order_relaxed);
+    stagingPeak.store(stagingLive.load(std::memory_order_relaxed), std::memory_order_relaxed);
+}
+
+std::uint64_t HeapMirrorStagingPeak() {
+    return stagingPeak.load(std::memory_order_relaxed);
+}
+
+void HoldHeapMirrorStagingForTests(std::uint64_t bytes) {
+    static std::uint64_t held = 0;
+    stagingLive.fetch_add(bytes - held, std::memory_order_relaxed);
+    held = bytes;
+    stagingPeak.store(stagingLive.load(std::memory_order_relaxed), std::memory_order_relaxed);
+}
+
 void SetResidentAddressSpaceLimit(std::uint64_t bytes) {
     auto& devices = Devices();
     std::lock_guard lock(devices.mutex);
@@ -588,35 +621,49 @@ void ResidentBuffer::flush() {
         }
         if (regions.empty()) return;
         struct Chunk {
-            std::shared_ptr<Buffer> staging;
+            std::shared_ptr<StagingChunk> staging;
             std::vector<VkBufferCopy> copies;
         };
+        const auto forced = stagingWaveForTests.load(std::memory_order_relaxed);
+        const VkDeviceSize wave = forced != 0 ? forced : StagingWaveBytes;
         std::vector<Chunk> chunks;
         VkDeviceSize filled = StagingChunkBytes;
+        const auto record = [&] {
+            if (chunks.empty()) return;
+            recordTransfer(context, [&](VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept) {
+                for (const auto& chunk : chunks) {
+                    context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, chunk.staging->buffer->Handle(), buffer, static_cast<std::uint32_t>(chunk.copies.size()), chunk.copies.data());
+                    kept.push_back(chunk.staging);
+                }
+                kept.push_back(shared_from_this());
+            });
+            chunks.clear();
+        };
         for (const auto& region : regions) {
             for (VkDeviceSize done = 0; done < region.size;) {
                 if (filled == StagingChunkBytes) {
+                    if (stagingLive.load(std::memory_order_relaxed) >= wave) {
+                        record();
+                        if (auto* recorder = Recorder::Active(); recorder != nullptr && !Recorder::InCompletion()) {
+                            recorder->Sync();
+                            Recorder::ReleaseFinishedKeeps();
+                        }
+                    }
                     const auto remaining = total - (region.srcOffset + done);
-                    chunks.push_back({std::make_shared<Buffer>(context, static_cast<std::size_t>(std::min(StagingChunkBytes, remaining)), VK_BUFFER_USAGE_TRANSFER_SRC_BIT), {}});
+                    chunks.push_back({std::make_shared<StagingChunk>(context, static_cast<std::size_t>(std::min(StagingChunkBytes, remaining))), {}});
                     filled = 0;
                 }
                 auto& chunk = chunks.back();
                 const auto at = origin + region.dstOffset + done;
                 const auto length = std::min({region.size - done, BlockSize - (at - origin) % BlockSize, StagingChunkBytes - filled});
-                std::memcpy(chunk.staging->Bytes().data() + filled, Block(at), static_cast<std::size_t>(length));
+                std::memcpy(chunk.staging->buffer->Bytes().data() + filled, Block(at), static_cast<std::size_t>(length));
                 if (!chunk.copies.empty() && chunk.copies.back().srcOffset + chunk.copies.back().size == filled && chunk.copies.back().dstOffset + chunk.copies.back().size == region.dstOffset + done) chunk.copies.back().size += length;
                 else chunk.copies.push_back({filled, region.dstOffset + done, length});
                 filled += length;
                 done += length;
             }
         }
-        recordTransfer(context, [&](VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept) {
-            for (const auto& chunk : chunks) {
-                context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, chunk.staging->Handle(), buffer, static_cast<std::uint32_t>(chunk.copies.size()), chunk.copies.data());
-                kept.push_back(chunk.staging);
-            }
-            kept.push_back(shared_from_this());
-        });
+        record();
     } catch (...) {
         {
             std::lock_guard lock(changedMutex);

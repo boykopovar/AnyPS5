@@ -391,11 +391,20 @@ Encoded encodeGcn(std::span<const std::uint32_t> code, std::uint32_t index, std:
 
 }
 
+thread_local int t_gcnGuestShadersOverride = -1;
+
 void SetGcnGuestShaders(bool enabled) {
     g_gcnGuestShaders.store(enabled, std::memory_order_release);
 }
 
+std::optional<bool> ExchangeThreadGcnGuestShadersOverride(std::optional<bool> value) {
+    const std::optional<bool> previous = t_gcnGuestShadersOverride < 0 ? std::nullopt : std::optional<bool>(t_gcnGuestShadersOverride != 0);
+    t_gcnGuestShadersOverride = value ? (*value ? 1 : 0) : -1;
+    return previous;
+}
+
 bool GcnGuestShaders() {
+    if (t_gcnGuestShadersOverride >= 0) return t_gcnGuestShadersOverride != 0;
     return g_gcnGuestShaders.load(std::memory_order_acquire);
 }
 
