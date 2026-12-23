@@ -11,7 +11,10 @@ import urllib.request
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "core/relinker/relinker/tests"))
 from test_guest_intel_trampolines import main_fixture
+from test_game_patches import patch_site, patch_text
 from test_guest_module_directories import module_with_symbol
+from test_self_input import wrap
+import unwrap_self
 
 
 def main(argv=None):
@@ -33,8 +36,21 @@ def main(argv=None):
         ) + ("directory-writer.test.mjs",))], check=True)
         with tempfile.TemporaryDirectory(prefix="anyps5-web-") as directory:
             fixture = Path(directory)
-            (fixture / "main.elf").write_bytes(main_fixture())
-            (fixture / "module.elf").write_bytes(module_with_symbol(True))
+            executable = bytes(main_fixture())
+            (fixture / "main.elf").write_bytes(executable)
+            address, expected = patch_site(executable)
+            (fixture / "valid.toml").write_text(patch_text(address, expected, target="program.dat"), encoding="utf-8")
+            (fixture / "mismatch.toml").write_text(patch_text(address, expected ^ 1, target="program.dat"), encoding="utf-8")
+            module = bytes(module_with_symbol(True))
+            (fixture / "module.elf").write_bytes(module)
+            (fixture / "eboot.bin").write_bytes(wrap(executable))
+            (fixture / "module.self").write_bytes(wrap(module, unwrap_self.SELF_MAGIC_KERNEL))
+            unwrap_self.unwrap(fixture / "eboot.bin", fixture / "unwrapped.elf")
+            unwrap_self.unwrap(fixture / "module.self", fixture / "unwrapped.prx")
+            address, expected = patch_site(module)
+            (fixture / "module.toml").write_text(
+                patch_text(address, expected, target="sce_module/library.prx.esbak"), encoding="utf-8"
+            )
             source = archive.read_text(encoding="utf-8-sig")
             match = re.search(r'from "(https://cdn.jsdelivr.net/[^"\n]+)"', source)
             if not match:

@@ -4,6 +4,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <stdexcept>
 
 static constexpr int SCE_OK = 0;
 #ifdef ANYPS5_ENABLE_ASAN
@@ -14,6 +16,16 @@ static constexpr std::uintptr_t APPLICATION_AREA_END = 0x000000FC00000000ull;
 static int global = 0;
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template <typename Call>
+static bool Faults(Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
+    }
+    return false;
+}
 
 struct WorkerContext {
     std::atomic<bool> queried{false};
@@ -51,9 +63,9 @@ int main() {
     Require(start == nullptr && end == nullptr);
 
     auto* const badPointerStore = reinterpret_cast<void**>(0x10);
-    Require(sceKernelIsStack(&local, badPointerStore, &end) == SCE_KERNEL_ERROR_EFAULT);
+    Require(Faults([&] { sceKernelIsStack(&local, badPointerStore, &end); }));
     start = nullptr;
-    Require(sceKernelIsStack(&local, &start, badPointerStore) == SCE_KERNEL_ERROR_EFAULT);
+    Require(Faults([&] { sceKernelIsStack(&local, &start, badPointerStore); }));
     Require(start != nullptr);
     Require(sceKernelQueryMemoryProtection(&local, badPointerStore, &end, nullptr) == SCE_KERNEL_ERROR_EFAULT);
     Require(sceKernelQueryMemoryProtection(&local, &start, badPointerStore, nullptr) == SCE_KERNEL_ERROR_EFAULT);
@@ -68,7 +80,7 @@ int main() {
     Require(context.start <= context.local && context.local < context.end);
     Require(context.regionResult == SCE_OK);
     Require(context.region.start <= reinterpret_cast<std::uintptr_t>(context.local) && reinterpret_cast<std::uintptr_t>(context.local) < context.region.end);
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     Require(reinterpret_cast<std::uintptr_t>(context.local) < APPLICATION_AREA_END);
 #endif
     Require(sceKernelIsStack(&local, &start, &end) == SCE_OK);

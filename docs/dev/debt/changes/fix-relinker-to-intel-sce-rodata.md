@@ -1,0 +1,5 @@
+# relinker
+
+## add Functional
+
+- [Trailing data under Intel lowering](../../../core/relinker/relinker/src/analysis/SceCodeExtent.cpp) (relinker) - in executables and guest modules with a `PT_SCE_DYNLIBDATA` segment, `--to-intel` and `--to-rosetta` do not convert the bytes after the code end found past the PLT, because they hold `.rodata` (about 0x95000 bytes in MediEvil, CUSA12982, that do not decode as code). When the ELF entry point, an initializer or finalizer, an init, fini or preinit array entry or a function symbol lies there, the bytes up to the end of the code reached from it by falling through and by direct branches are still converted, as is the `DT_FINI` routine that follows the last unwind function in the `libSceAudioLatencyEstimation.prx` that CUSA12982 bundles; when those roots or that code cannot be read, the whole segment is converted as before. An AMD-only instruction after the code end reached any other way, such as by a call from the unwind functions or through a pointer, stays unconverted, and a branch from there into a converted instruction is not seen. A plain relink scans those bytes as before.

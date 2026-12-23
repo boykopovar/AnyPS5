@@ -1,5 +1,6 @@
 add_library(libSceSrcUtl SHARED EXCLUDE_FROM_ALL Export.cpp)
 target_include_directories(libSceSrcUtl PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(libSceSrcUtl PRIVATE libSceAjm.native libc)
 configure_windows_unwind(libSceSrcUtl)
 
 if(BUILD_TESTING)
