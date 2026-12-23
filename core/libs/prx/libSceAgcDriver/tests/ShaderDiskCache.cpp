@@ -3858,7 +3858,7 @@ void verifyEntryRefresh() {
     require(Refresh(key, variant) != nullptr, "an entry of another metadata format with other metadata was not refreshed in place");
     after = Totals();
     file = readEntry(path);
-    require(fixedRegion(file, key.size()) == oldFixed && after.bytesWritten - before.bytesWritten == HeaderBytes + (EncodeEntry(key, variant).size() - entryFixedOffset(key.size()) - oldFixed.size()), "a refresh across a format change rewrote the final SPIR-V or wrote more than the header and metadata");
+    require(fixedRegion(file, key.size()) == oldFixed && after.bytesWritten - before.bytesWritten == HeaderBytes + (EncodeEntry(key, variant).size() - payloadOffset), "a refresh across a format change rewrote the final SPIR-V or wrote more than the header and metadata");
     require(DecodeEntry(file, key, decoded) == LoadStatus::Loaded, "an entry refreshed across a format change with other metadata is not a plain hit");
     requireSameVariant(variant, decoded, "refresh across a format change with other metadata");
 
