@@ -686,7 +686,7 @@ static void BlockSenders() {
         }).detach();
     }
     int before[2] = {0, 0};
-    while (before[0] == 0 || before[1] == 0 || before[0] != sent[0] || before[1] != sent[1]) {
+    while (failed == 0 && (before[0] == 0 || before[1] == 0 || before[0] != sent[0] || before[1] != sent[1])) {
         before[0] = sent[0];
         before[1] = sent[1];
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
