@@ -8,6 +8,10 @@ namespace Icu::CalendarBackend {
 
 bool HasResources(std::initializer_list<const char*> names);
 bool HasZoneNames();
+bool HasLikelySubtags();
+bool UseHostZone();
+void UseDefaultLocale(const char* locale);
+bool SupportsGregorianChange(const void* calendar);
 void* Open(const char16_t* zone, std::int32_t zoneLength, const char* locale, std::int32_t type, std::int32_t* status);
 void* Clone(const void* calendar, std::int32_t* status);
 void Close(void* calendar);

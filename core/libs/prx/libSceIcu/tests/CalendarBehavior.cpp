@@ -1,5 +1,6 @@
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/include/Availability.hpp"
+#include "prx/libSceIcu/include/InventoryExports.hpp"
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "ucmndata.h"
@@ -11,12 +12,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <tuple>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 namespace {
 
@@ -144,6 +153,16 @@ void MissingDataThrows() {
     }
 }
 
+void LateDataThrows(const std::string& directory) {
+    if (HasBundledZones()) return;
+    std::int32_t status = 0;
+    Require(unum_open_nid_postfix(1, nullptr, 0, "fr_FR", nullptr, &status) == nullptr && status > 0);
+    RegisterData(directory);
+    status = 0;
+    RequireThrows([&] { ucal_open_nid_postfix(u"UTC", 3, "fr_FR", DefaultType, &status); });
+    Require(status == 0);
+}
+
 UCalendar* Open(const char16_t* zone, const char* locale, std::int32_t type = DefaultType) {
     std::int32_t status = 0;
     auto* calendar = ucal_open_nid_postfix(zone, -1, locale, type, &status);
@@ -257,13 +276,13 @@ void LocaleSelectsWeekAndType() {
     ucal_close_nid_postfix(thai);
 
     const std::string tooLong(258, 'a');
-    const std::string unfit(240, 'a');
+    const std::string unfit(239, 'a');
     status = 0;
     Require(ucal_open_nid_postfix(u"UTC", 3, tooLong.c_str(), GregorianType, &status) == nullptr);
     Require(status == IllegalArgument);
     status = 0;
-    RequireThrows([&] { ucal_open_nid_postfix(u"UTC", 3, unfit.c_str(), GregorianType, &status); });
-    Require(status == 0);
+    Require(ucal_open_nid_postfix(u"UTC", 3, unfit.c_str(), GregorianType, &status) == nullptr);
+    Require(status == BufferOverflow);
 }
 
 void GregorianChange() {
@@ -288,6 +307,9 @@ void GregorianChange() {
     SetMillis(japanese, November2023);
     Require(Get(japanese, Year) == 5);
     ucal_setGregorianChange_nid_postfix(japanese, 0.0, &status);
+    Require(status == Unsupported);
+    status = 0;
+    ucal_setGregorianChange_nid_postfix(japanese, std::numeric_limits<double>::quiet_NaN(), &status);
     Require(status == Unsupported);
     ucal_close_nid_postfix(japanese);
 }
@@ -358,6 +380,16 @@ void DisplayNames() {
     CheckText(u"heure normale d\u2019Europe centrale", name(paris, 0, "fr_FR"));
     CheckPreflight(3, name(newYork, 1, "en_US"));
 
+    std::int32_t localeStatus = 0;
+    for (const auto& [fallback, locale, expected] : {std::tuple{"fr_FR", "de_DE", u"heure normale d\u2019Europe centrale"},
+                                                     std::tuple{"en_US", "es_ES", u"Central European Standard Time"}}) {
+        uloc_setDefault_nid_postfix(fallback, &localeStatus);
+        std::array<char16_t, 64> text{};
+        std::int32_t status = 0;
+        name(paris, 0, locale)(text.data(), 64, &status);
+        Require(localeStatus == 0 && status <= 0 && std::u16string_view(text.data()) == expected);
+    }
+
     std::array<char16_t, 4> buffer{Canary, Canary, Canary, Canary};
     std::int32_t status = 0;
     Require(ucal_getTimeZoneDisplayName_nid_postfix(paris, 4, "en_US", buffer.data(), 4, &status) == 0);
@@ -393,12 +425,31 @@ void CanonicalZones() {
     Require(status == IllegalArgument && systemID == 0 && buffer[0] == Canary);
 }
 
+void SelectHostZone() {
+#ifndef _WIN32
+    const auto root = std::filesystem::temp_directory_path() / "anyps-icu-calendar";
+    std::filesystem::create_directories(root / "zoneinfo" / "Europe");
+    std::ofstream(root / "zoneinfo" / "Europe" / "Paris").put('x');
+    std::error_code ignored;
+    std::filesystem::create_symlink(root / "zoneinfo" / "Europe" / "Paris", root / "localtime", ignored);
+    Require(setenv("TZ", (":" + (root / "localtime").string()).c_str(), 1) == 0);
+#endif
+}
+
 void DefaultZone() {
     std::array<char16_t, 128> buffer{};
     std::int32_t status = 0;
     const auto length = ucal_getDefaultTimeZone_nid_postfix(buffer.data(), 128, &status);
     Require(length > 1 && length < 128 && status == 0 && buffer[static_cast<std::size_t>(length)] == 0);
-    CheckText(std::u16string(buffer.data(), static_cast<std::size_t>(length)), ucal_getDefaultTimeZone_nid_postfix);
+    const std::u16string zone(buffer.data(), static_cast<std::size_t>(length));
+#ifndef _WIN32
+    Require(zone == u"Europe/Paris");
+#endif
+    std::int8_t systemID = 0;
+    std::array<char16_t, 128> canonical{};
+    ucal_getCanonicalTimeZoneID_nid_postfix(zone.data(), length, canonical.data(), 128, &systemID, &status);
+    Require(status == 0 && systemID == 1);
+    CheckText(zone, ucal_getDefaultTimeZone_nid_postfix);
     CheckPreflight(length, ucal_getDefaultTimeZone_nid_postfix);
 }
 
@@ -457,6 +508,34 @@ void CalendarKeywords() {
     Require(!values(nullptr, 1).empty());
 }
 
+void PageBoundaries() {
+    constexpr std::size_t PageBytes = 0x4000;
+#ifdef _WIN32
+    auto* pages = static_cast<std::byte*>(VirtualAlloc(nullptr, PageBytes * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    DWORD previous = 0;
+    Require(pages && VirtualProtect(pages + PageBytes, PageBytes, PAGE_NOACCESS, &previous));
+#else
+    auto* pages = static_cast<std::byte*>(mmap(nullptr, PageBytes * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(pages != MAP_FAILED && mprotect(pages + PageBytes, PageBytes, PROT_NONE) == 0);
+#endif
+    auto* const end = reinterpret_cast<char16_t*>(pages + PageBytes);
+    auto* const id = std::copy_n(u"US/Pacific", 11, end - 11) - 11;
+    std::array<char16_t, 32> buffer{};
+    std::int32_t status = 0;
+    Require(ucal_getCanonicalTimeZoneID_nid_postfix(id, -1, buffer.data(), 32, nullptr, &status) == 19 && status == 0);
+    Require(ucal_getCanonicalTimeZoneID_nid_postfix(u"US/Pacific", -1, end - 20, 1000, nullptr, &status) == 19 && status == 0);
+    Require(std::u16string_view(end - 20) == u"America/Los_Angeles");
+    RequireThrows([&] { ucal_getCanonicalTimeZoneID_nid_postfix(u"US/Pacific", -1, end - 19, 1000, nullptr, &status); });
+    end[-1] = u'X';
+    RequireThrows([&] { ucal_getCanonicalTimeZoneID_nid_postfix(end - 11, -1, buffer.data(), 32, nullptr, &status); });
+    Require(status == 0);
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, PageBytes * 2);
+#endif
+}
+
 void InaccessibleMemoryThrows() {
     auto* calendar = Open(u"UTC", "en_US");
     auto* badStatus = reinterpret_cast<std::int32_t*>(std::uintptr_t{16});
@@ -473,12 +552,18 @@ void InaccessibleMemoryThrows() {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        std::fprintf(stderr, "usage: %s ICU4J_ICUDATA_DIRECTORY\n", argv[0]);
+    const bool late = argc == 3 && std::string_view(argv[2]) == "late";
+    if (argc != 2 && !late) {
+        std::fprintf(stderr, "usage: %s ICU4J_ICUDATA_DIRECTORY [late]\n", argv[0]);
         return 1;
     }
     try {
         RegisterHeap();
+        SelectHostZone();
+        if (late) {
+            LateDataThrows(argv[1]);
+            return 0;
+        }
         MissingDataThrows();
         RegisterData(argv[1]);
         FieldsFollowTheZone();
@@ -490,6 +575,7 @@ int main(int argc, char** argv) {
         DefaultZone();
         ZoneEnumerations();
         CalendarKeywords();
+        PageBoundaries();
         InaccessibleMemoryThrows();
         Require(liveAllocations == 0);
     } catch (const std::exception& error) {

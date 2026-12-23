@@ -22,10 +22,7 @@ namespace Backend = Icu::CalendarBackend;
 
 constexpr std::int32_t AttributeCount = 5;
 constexpr std::int32_t FieldCount = 23;
-constexpr std::int32_t GregorianType = 1;
 constexpr std::int32_t AnyZoneType = 0;
-constexpr std::size_t LocaleCapacity = 258;
-constexpr std::size_t GregorianKeywordLength = sizeof("@calendar=gregorian") - 1;
 constexpr std::int32_t InitialTextCapacity = 256;
 
 struct CalendarSlot {
@@ -93,10 +90,15 @@ void RequireResources(std::initializer_list<const char*> names, const char* call
     if (!Backend::HasResources(names)) NotImplemented_nid_no_patch(caller);
 }
 
-void RequireHostZoneResources([[maybe_unused]] const char* caller) {
+void RequireLikelySubtags(const char* caller) {
+    if (!Backend::HasLikelySubtags()) NotImplemented_nid_no_patch(caller);
+}
+
+void RequireHostZone(const char* caller) {
 #ifdef _WIN32
     RequireResources({"windowsZones"}, caller);
 #endif
+    if (!Backend::UseHostZone()) NotImplemented_nid_no_patch(caller);
 }
 
 LockedCalendar Acquire(const UCalendar* calendar, const char* caller) {
@@ -123,7 +125,9 @@ std::shared_ptr<CalendarSlot> Unregister(const void* calendar) {
 
 UCalendar* Publish(void* calendar, std::int32_t* status, std::int32_t incoming, std::int32_t outgoing, const char* caller) {
     if (calendar) {
+        std::unique_ptr<void, void (*)(void*)> owner(calendar, Backend::Close);
         auto slot = std::make_shared<CalendarSlot>(calendar);
+        owner.release();
         const std::lock_guard lock(g_calendarsMutex);
         g_calendars.emplace(calendar, std::move(slot));
     }
@@ -161,7 +165,8 @@ std::int32_t WriteText(char16_t* result, std::int32_t capacity, std::int32_t inc
 UEnumeration* OpenZoneEnumeration(std::int32_t zoneType, const char* region, const std::int32_t* rawOffset,
                                   std::int32_t* status, const char* caller) {
     if (ReadStatus(status, caller) > 0) return nullptr;
-    RequireResources({"zoneinfo64", "timezoneTypes"}, caller);
+    RequireResources({"zoneinfo64"}, caller);
+    if (zoneType != AnyZoneType) RequireResources({"timezoneTypes"}, caller);
     std::string regionText;
     if (region) regionText = ReadText(region, -1, caller);
     std::int32_t offset = 0;
@@ -252,7 +257,7 @@ std::int32_t APS5_VABI ucal_getDefaultTimeZone_nid_postfix(char16_t* result, std
     const auto incoming = ReadStatus(ec, __func__);
     if (incoming > 0) return 0;
     RequireResources({"zoneinfo64"}, __func__);
-    RequireHostZoneResources(__func__);
+    RequireHostZone(__func__);
     std::int32_t outgoing = incoming;
     const auto length = WriteText(result, resultCapacity, incoming, outgoing, __func__, Backend::GetDefaultTimeZone);
     WriteStatus(ec, incoming, outgoing, __func__);
@@ -262,6 +267,7 @@ std::int32_t APS5_VABI ucal_getDefaultTimeZone_nid_postfix(char16_t* result, std
 UEnumeration* APS5_VABI ucal_getKeywordValuesForLocale_nid_postfix(const char*, const char* locale, std::int8_t commonlyUsed, std::int32_t* status) {
     if (ReadStatus(status, __func__) > 0) return nullptr;
     RequireResources({"langInfo", "supplementalData"}, __func__);
+    RequireLikelySubtags(__func__);
     return Backend::GetKeywordValuesForLocale(ReadLocale(locale, __func__).c_str(), commonlyUsed, status, __func__);
 }
 
@@ -273,6 +279,8 @@ std::int32_t APS5_VABI ucal_getTimeZoneDisplayName_nid_postfix(const void* cal, 
     const auto calendar = Acquire(static_cast<const UCalendar*>(cal), __func__);
     RequireResources({"root", "langInfo", "metaZones", "numberingSystems", "timezoneTypes", "zoneinfo64"}, __func__);
     if (!Backend::HasZoneNames()) NotImplemented_nid_no_patch(__func__);
+    RequireLikelySubtags(__func__);
+    Backend::UseDefaultLocale(Icu::DefaultLocaleName());
     const auto localeText = ReadLocale(locale, __func__);
     std::int32_t outgoing = incoming;
     const auto length = WriteText(result, resultLength, incoming, outgoing, __func__,
@@ -288,17 +296,12 @@ UCalendar* APS5_VABI ucal_open_nid_postfix(const char16_t* zoneId, std::int32_t 
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return nullptr;
     RequireResources({"root", "keyTypeData", "langInfo", "supplementalData", "zoneinfo64"}, __func__);
-    if (!zoneId) RequireHostZoneResources(__func__);
+    RequireLikelySubtags(__func__);
+    if (!zoneId) RequireHostZone(__func__);
+    Backend::UseDefaultLocale(Icu::DefaultLocaleName());
     std::u16string zone;
     if (zoneId) zone = ReadText(zoneId, length, __func__);
     const auto localeText = ReadLocale(locale, __func__);
-    if (calendarType == GregorianType) {
-        if (localeText.size() >= LocaleCapacity) {
-            WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
-            return nullptr;
-        }
-        if (localeText.size() + GregorianKeywordLength >= LocaleCapacity) NotImplemented_nid_no_patch(__func__);
-    }
     auto outgoing = incoming;
     void* calendar = Backend::Open(zoneId ? zone.c_str() : nullptr, static_cast<std::int32_t>(zone.size()),
                                    localeText.c_str(), calendarType, &outgoing);
@@ -321,7 +324,8 @@ void APS5_VABI ucal_setGregorianChange_nid_postfix(UCalendar* cal, UDate date, s
         return;
     }
     const auto calendar = Acquire(cal, __func__);
-    if (std::isnan(date)) NotImplemented_nid_no_patch(__func__);
+    if (std::isnan(date) && Backend::SupportsGregorianChange(calendar.slot->handle)) NotImplemented_nid_no_patch(__func__);
+    Backend::UseDefaultLocale(Icu::DefaultLocaleName());
     auto outgoing = incoming;
     Backend::SetGregorianChange(calendar.slot->handle, date, &outgoing);
     WriteStatus(status, incoming, outgoing, __func__);
