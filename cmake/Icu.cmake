@@ -257,6 +257,7 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/double-conversion-string-to-double.cpp
     ${ICU_SOURCE_DIR}/i18n/double-conversion-strtod.cpp
     ${ICU_SOURCE_DIR}/i18n/dtfmtsym.cpp
+    ${ICU_SOURCE_DIR}/i18n/dtptngen.cpp
     ${ICU_SOURCE_DIR}/i18n/dtrule.cpp
     ${ICU_SOURCE_DIR}/i18n/erarules.cpp
     ${ICU_SOURCE_DIR}/i18n/ethpccal.cpp
@@ -345,6 +346,7 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/tztrans.cpp
     ${ICU_SOURCE_DIR}/i18n/ucal.cpp
     ${ICU_SOURCE_DIR}/i18n/ulistformatter.cpp
+    ${ICU_SOURCE_DIR}/i18n/udatpg.cpp
     ${ICU_SOURCE_DIR}/i18n/ufieldpositer.cpp
     ${ICU_SOURCE_DIR}/i18n/units_complexconverter.cpp
     ${ICU_SOURCE_DIR}/i18n/units_converter.cpp
