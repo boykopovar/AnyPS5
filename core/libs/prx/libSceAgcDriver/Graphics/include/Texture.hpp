@@ -715,6 +715,8 @@ private:
     void storeLayers(const std::vector<bool>& layers);
     bool unchangedSinceBaseline(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
     bool cpuLeftUnchanged(std::uint32_t layer, std::uint64_t from, std::uint64_t to, bool edge) const;
+    bool stampedKeptByCpu(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
+    bool blockKeptByCpu(std::uint32_t unit, std::uint64_t at) const;
     void saveBeforeUnwatch(std::uint64_t address, std::size_t bytes);
     void forgetKeptAtUnwatch(std::uint32_t unit);
     bool keptAtUnwatchHolds(std::uint64_t from, std::uint32_t unit) const;
@@ -886,9 +888,6 @@ private:
     // The pending images FlushPending(address, bytes) would store (not the one a Refresh validates,
     // a pending unit inside the range), kept alive across the caller's use.
     static std::vector<std::shared_ptr<StorageTexture>> overlappingPending(std::uint64_t address, std::size_t bytes);
-    // Whether every 64 KiB block of [address, address + bytes) inside a pending layer of the images
-    // is stamped since that layer's generation (the caller collected the range first): the keep
-    // rule of writeBackLayers over the access. A generation-0 layer is stored whole: false.
     static bool blocksKept(std::span<const std::shared_ptr<StorageTexture>> images, std::uint64_t address, std::size_t bytes);
     // Under GuestMemory::GpuMutex, after blocksKept approved the access: the layers a write-back for
     // it would select (see writeBack; every pending one of an image no consumer proved current for
