@@ -51,6 +51,9 @@ static void Check(std::uint32_t dimension, bool a16, std::uint32_t components, s
     for (std::size_t index = 0u; index < form.data.size(); ++index) {
         expected[vdata + index] = form.data[index];
     }
+    if (form.d16 && std::popcount(form.dmask) % 2 != 0) {
+        expected[vdata + form.data.size() - 1u] |= registers[vdata + form.data.size() - 1u] & 0xffff0000u;
+    }
     std::unordered_map<const IrValue*, std::uint32_t> values;
     const auto value = [&](const IrValue* source) {
         source = source->Resolve();
