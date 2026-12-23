@@ -133,7 +133,7 @@ int main() {
                 std::vector<std::uint32_t> words;
                 WaitEqual(words, &slot.parkedLabel, 0x63);
                 Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
-                Require(sceAgcDriverSubmitAcb(0, &packet) == 0, "the parking submission failed");
+                Require(sceAgcDriverSubmitAcb(0x20, &packet) == 0, "the parking submission failed");
             }
             const std::array<std::uint32_t, 4> zero{};
             {
