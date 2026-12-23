@@ -2766,6 +2766,51 @@ static void CheckOrdinaryCharacterScans() {
 #endif
 }
 
+static void CheckScanPushbackAcrossRefills() {
+    using Scanner = int (APS5_VABI*)(FileStream*, const char*, ...);
+    const auto fill = [](const std::string& content, bool buffered) {
+        auto* native = TemporaryFile::Open();
+        Require(native != nullptr && (buffered || std::setvbuf(native, nullptr, _IONBF, 0) == 0));
+        Require(std::fwrite(content.data(), 1, content.size(), native) == content.size());
+        std::rewind(native);
+        return native;
+    };
+    constexpr float infinity = std::numeric_limits<float>::infinity();
+    const struct { const char* text; float value; } fields[]{{"0.5", 0.5f}, {"-0", -0.0f}, {"+0.25", 0.25f}, {"-1.5", -1.5f}, {"inf", infinity}, {"-infinity", -infinity}};
+    for (const Scanner scan : {fscanf_s_nid_postfix, ScanSafeList}) {
+        for (const auto& field : fields) {
+            for (const std::string tail : {"", "\n"}) {
+                for (const std::size_t offset : {0, 4087, 4092, 4093, 4094, 4095, 4096}) {
+                    for (const bool buffered : {true, false}) {
+                        if (!buffered && offset != 0) continue;
+                        auto* native = fill(std::string(offset, ' ') + field.text + tail, buffered);
+                        FileStream stream(native);
+                        float value = 42.0f;
+                        int count = -77;
+                        Require(scan(&stream, "%f%n", &value, &count) == 1, "A float field across a buffer refill did not convert");
+                        Require(std::memcmp(&value, &field.value, sizeof(value)) == 0, "A float field across a buffer refill changed its value");
+                        Require(count == static_cast<int>(offset + std::strlen(field.text)), "A float field across a buffer refill consumed another length");
+                        Require(fgetc_nid_postfix(&stream) == (tail.empty() ? EOF : tail[0]) && ferror_nid_postfix(&stream) == 0);
+                        Require(std::fclose(native) == 0);
+                    }
+                }
+            }
+        }
+    }
+    for (const Scanner scan : {fscanf_nid_postfix, ScanList, fscanf_s_nid_postfix, ScanSafeList}) {
+        const bool secure = scan == fscanf_s_nid_postfix || scan == ScanSafeList;
+        for (const std::size_t offset : {0, 4094, 4095, 4096}) {
+            auto* native = fill(std::string(offset, ' ') + "\xc3(", true);
+            FileStream stream(native);
+            std::array<char16_t, 4> output{};
+            const int result = secure ? scan(&stream, "%ls", output.data(), 4u) : scan(&stream, "%ls", output.data());
+            Require(result == 0, "A malformed wide field across a buffer refill converted");
+            Require(fgetc_nid_postfix(&stream) == 0xc3 && fgetc_nid_postfix(&stream) == '(', "A malformed wide field across a buffer refill lost its bytes");
+            Require(std::fclose(native) == 0);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[2], "--freopen-standard-owner-child") == 0) return FreopenStandardOwnerChild(argv[1]);
     if (argc == 3 && std::strcmp(argv[2], "--freopen-aliases-child") == 0) return FreopenAliasesChild(argv[1]);
@@ -2801,6 +2846,7 @@ int main(int argc, char** argv) {
     CheckShortCharacterScans();
     CheckReadErrnoAndStatus(argv[1]);
     CheckOrdinaryCharacterScans();
+    CheckScanPushbackAcrossRefills();
     CheckZeroSizedTransfers(argv[1]);
     CheckZeroSizedTransfersOnNullStream();
     CheckWideStateAfterAliasReopen(argv[1]);

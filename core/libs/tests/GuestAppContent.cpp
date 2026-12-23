@@ -155,6 +155,15 @@ int main() {
     Require(sceAppContentUnknown_SWVxsi_ZBlw(mdid.data(), nullptr) == ErrorParameter);
     Require(sceAppContentUnknown_SWVxsi_ZBlw(nullptr, nullptr) == ErrorParameter);
     Require(matchByte == 0x5a);
+    matchByte = 0;
+    Require(sceAppContentUnknown_SWVxsi_ZBlw(mdid.data(), matches) == 0);
+    Require(matchByte == 1);
+    matchByte = 0;
+    errno = EBUSY;
+    Require(sceAppContentUnknown_SWVxsi_ZBlw(reinterpret_cast<const void*>(std::uintptr_t{0x10}), matches) == ErrorParameter);
+    Require(errno == EBUSY && matchByte == 0);
+    Require(sceAppContentUnknown_SWVxsi_ZBlw(mdid.data(), reinterpret_cast<bool*>(std::uintptr_t{0x10})) == ErrorParameter);
+    Require(matchByte == 0);
     const std::string longest(255, 'a');
     const std::string tooLong(256, 'a');
     Require(sceAppContentRequestPatchInstall(nullptr) == ErrorParameter);
