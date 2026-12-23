@@ -909,7 +909,10 @@ bool Returns(Flush& flush, std::chrono::milliseconds within) {
 bool DriveUntilReturned(Flush& flush) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (!Returns(flush, std::chrono::milliseconds(1))) {
-        if (std::chrono::steady_clock::now() >= deadline) return false;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            std::fprintf(stderr, "a flush did not return within 10 s; ending the run because its thread cannot be joined\n");
+            std::_Exit(1);
+        }
         CompleteAll();
     }
     flush.get();
