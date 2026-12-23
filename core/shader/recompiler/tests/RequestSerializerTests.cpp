@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <source_location>
 #include <stdexcept>
 #include <string>
@@ -921,7 +922,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u, 71u, 72u, 73u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 83u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 71u, 72u, 73u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 84u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1396,7 +1397,7 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{70u, 3u}, std::pair{75u, 3u}, std::pair{83u, 3u}}) {
+    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{71u, 3u}, std::pair{75u, 3u}, std::pair{84u, 3u}}) {
         auto invalid = first;
         invalid[4] = version;
         invalid[ditherByte] = dither;
@@ -1576,9 +1577,46 @@ void VerifyBindlessGcnGuestShaders() {
     }
 }
 
+void VerifyCoherentLoopLoadBarriersOption() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    for (const std::optional<bool> gcn : {std::optional<bool>(), std::optional<bool>(false), std::optional<bool>(true)}) {
+        for (const auto [heapOptions, barycentrics] : {std::pair{false, false}, std::pair{false, true}, std::pair{true, false}, std::pair{true, true}}) {
+            ShaderRecompiler::RecompileRequest request{};
+            request.target.bindlessImages = heapOptions;
+            request.gcnGuestShaders = gcn;
+            request.graphics.emplace();
+            request.graphics->emulateBarycentrics = barycentrics;
+            const auto without = DecodeBase64(serializer.Serialize(request));
+            Require(without[4] == (heapOptions ? (gcn.has_value() ? 82u : 74u) : (gcn.has_value() ? 69u : 68u)));
+            Require(!serializer.Deserialize(EncodeBase64(without)).request.target.coherentLoopLoadBarriers);
+            request.target.coherentLoopLoadBarriers = true;
+            const auto encoded = serializer.Serialize(request);
+            const auto bytes = DecodeBase64(encoded);
+            const std::size_t tail = barycentrics ? 1u : 0u;
+            Require(bytes[4] == (heapOptions ? 83u : 70u) && bytes.size() == without.size() + (gcn.has_value() ? 1u : 2u));
+            Require(bytes[bytes.size() - 1u - tail] == 1u && bytes[bytes.size() - (heapOptions ? 4u : 2u) - tail] == (!gcn.has_value() ? 0u : *gcn ? 2u : 1u));
+            const auto replay = serializer.Deserialize(encoded);
+            Require(replay.request.target.coherentLoopLoadBarriers && replay.request.gcnGuestShaders == gcn && replay.request.target.bindlessImages == heapOptions);
+            Require(replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics == barycentrics);
+            Require(serializer.Serialize(replay.request) == encoded);
+            auto withoutFlag = bytes;
+            withoutFlag.erase(withoutFlag.end() - static_cast<std::ptrdiff_t>(1u + tail));
+            withoutFlag[4] = heapOptions ? 82u : 69u;
+            const auto replayWithoutFlag = serializer.Deserialize(EncodeBase64(withoutFlag));
+            Require(!replayWithoutFlag.request.target.coherentLoopLoadBarriers && replayWithoutFlag.request.gcnGuestShaders == gcn && replayWithoutFlag.request.target.bindlessImages == heapOptions);
+            auto clear = bytes;
+            clear[clear.size() - 1u - tail] = 0u;
+            const auto replayClear = serializer.Deserialize(EncodeBase64(clear));
+            Require(!replayClear.request.target.coherentLoopLoadBarriers && replayClear.request.gcnGuestShaders == gcn);
+            Require(DecodeBase64(serializer.Serialize(replayClear.request)) == without);
+        }
+    }
+}
+
 int main() {
     VerifyBindlessGcnGuestShaders();
     VerifyBindlessTargetFlags();
+    VerifyCoherentLoopLoadBarriersOption();
     VerifyGcnGuestShadersOption();
     VerifySplitState();
     VerifySampleContexts();

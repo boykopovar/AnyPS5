@@ -59,6 +59,8 @@ constexpr std::array<std::uint32_t, 5> LdsAtomicMax{0x34040082u, 0xd84c0400u, 0x
 constexpr std::array<std::uint32_t, 8> BufferAtomicAdd{0x34040082u, 0x7e020281u, 0xe0c85000u, 0x80000102u, 0xbf8c3f70u, 0xe0701000u, 0x80000102u, 0xbf810000u};
 constexpr std::array<std::uint32_t, 7> CoherentBufferLoad{0x34040082u, 0xe0305000u, 0x80000102u, 0xbf8c3f70u, 0xe0701000u, 0x80000102u, 0xbf810000u};
 constexpr std::array<std::uint32_t, 12> CoherentBufferLoadLoop{0x34040082u, 0xbe940384u, 0xe0305000u, 0x80000102u, 0xbf8c3f70u, 0x80948114u, 0xbf078014u, 0xbf85fffau, 0xe0701000u, 0x80000102u, 0xbf810000u, 0xbf9f0000u};
+constexpr std::array<std::uint32_t, 16> CoherentFormatLoadBeforeLoop{0x34040082u, 0xe0005000u, 0x80000302u, 0xbf8c3f70u, 0xbe940384u, 0xe0005000u, 0x80000102u, 0xbf8c3f70u, 0x80948114u, 0xbf078014u, 0xbf85fffau, 0xe0701000u, 0x80000102u, 0xe0701004u, 0x80000302u, 0xbf810000u};
+constexpr std::array<std::uint32_t, 16> CoherentFormatLoadAfterLoop{0x34040082u, 0xbe940384u, 0xe0005000u, 0x80000102u, 0xbf8c3f70u, 0x80948114u, 0xbf078014u, 0xbf85fffau, 0xe0005000u, 0x80000302u, 0xbf8c3f70u, 0xe0701000u, 0x80000102u, 0xe0701004u, 0x80000302u, 0xbf810000u};
 constexpr std::array<std::uint32_t, 8> BufferAtomicFMin{0x34040082u, 0x7e020300u, 0xe0fc5000u, 0x80000102u, 0xbf8c3f70u, 0xe0701000u, 0x80000102u, 0xbf810000u};
 
 struct Barriers {
@@ -230,6 +232,11 @@ void verifyCoherentLoads() {
         require(straight.first == 0u && straight.second != 0u, "a glc buffer load outside a loop has a barrier");
         const auto loop = inspect(CoherentBufferLoadLoop, barriers);
         require((loop.first != 0u) == barriers && (loop.second != 0u) == !barriers, barriers ? "a glc buffer load in a loop has no barrier before it" : "a glc buffer load in a loop has a barrier the target does not ask for");
+        const std::array<std::pair<const char*, std::span<const std::uint32_t>>, 2> shared{{{"before", CoherentFormatLoadBeforeLoop}, {"after", CoherentFormatLoadAfterLoop}}};
+        for (const auto& [order, code] : shared) {
+            const auto formatted = inspect(code, barriers);
+            require(formatted.second != 0u && formatted.first == (barriers ? formatted.second : 0u), std::string("glc formatted loads of one buffer in a loop and ") + order + " it: " + std::to_string(formatted.first) + " loads with a barrier and " + std::to_string(formatted.second) + " without");
+        }
     }
 }
 

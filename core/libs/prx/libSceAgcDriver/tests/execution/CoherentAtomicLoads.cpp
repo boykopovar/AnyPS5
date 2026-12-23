@@ -26,17 +26,32 @@ alignas(256) constexpr std::array<std::uint32_t, 34> Code{
     0x80001e1du, 0xbefe04c1u, 0xbf8c3f70u, 0x7d843c80u, 0xbf13806au, 0xbf85fff7u, 0xd7600005u, 0x00017f1eu, 0x7e060205u, 0x4a060681u, 0xbefe0481u,
     0x7e040204u, 0x4a040481u, 0xe0706000u, 0x80000302u, 0xbf810000u,
 };
-alignas(256) std::array<std::uint32_t, MaxTickets + 1> Flags{};
+alignas(256) constexpr std::array<std::uint32_t, 40> FormattedCode{
+    0x360000bfu, 0xbefe0481u, 0x7e020281u, 0xe0c84000u, 0x80000100u, 0xbf8c3f70u, 0xd7600004u, 0x00010101u, 0xbefe04c1u,
+    0x7e0e02ffu, MaxTickets + 1u, 0xe000e000u, 0x80000607u, 0xbf8c3f70u,
+    0x4a3a0004u, 0x4e3a3ac0u, 0xd4830008u, 0x00023a80u, 0x7e3c0281u, 0xbefe0408u, 0xbf880002u, 0xe000e004u,
+    0x80001e1du, 0xbefe04c1u, 0xbf8c3f70u, 0x7d843c80u, 0xbf13806au, 0xbf85fff7u, 0xd7600005u, 0x00017f1eu, 0x7e060205u, 0x4a060681u, 0x4a060706u, 0xbefe0481u,
+    0x7e040204u, 0x4a040481u, 0xe0706000u, 0x80000302u, 0xbf810000u,
+};
+alignas(256) std::array<std::uint32_t, MaxTickets + 2> Flags{};
+
+struct WaitingProgram {
+    const char* name;
+    std::span<const std::uint32_t> code;
+    bool loadsOutsideLoop;
+};
+
+constexpr std::array<WaitingProgram, 2> Programs{{{"dword loads", Code, false}, {"formatted loads", FormattedCode, true}}};
 
 std::array<std::uint32_t, 4> FlagsDescriptor() {
     const auto address = reinterpret_cast<std::uintptr_t>(Flags.data());
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (4u << 16u), static_cast<std::uint32_t>(Flags.size()), 0x10014204u};
 }
 
-void CheckLoads(AgcDriver::VulkanDevice& device, bool atomic, bool barriers) {
+void CheckLoads(AgcDriver::VulkanDevice& device, const WaitingProgram& program, bool atomic, bool barriers) {
     const auto descriptor = FlagsDescriptor();
     const std::vector<std::uint32_t> userData(descriptor.begin(), descriptor.end());
-    const std::span<const std::uint32_t> code(Code);
+    const auto code = program.code;
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{64, 1, 1}, 0, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -70,12 +85,13 @@ void CheckLoads(AgcDriver::VulkanDevice& device, bool atomic, bool barriers) {
     } else {
         Require(volatileLoads >= 1u, "coherent atomic loads: the glc flag load in the waiting loop is not a volatile load without APS5_COHERENT_ATOMIC_LOADS");
         Require((orderedLoads != 0u) == barriers, barriers ? "coherent atomic loads: the glc flag load in the waiting loop has no barrier before it" : "coherent atomic loads: the glc flag load has a barrier the target does not ask for");
+        if (barriers && program.loadsOutsideLoop) Require(volatileLoads == 2u * orderedLoads, "coherent atomic loads: a glc formatted load outside the waiting loop shares its barrier");
     }
 }
 
-void Dispatch(std::uint32_t groups, std::uint32_t waves) {
+void Dispatch(std::span<const std::uint32_t> code, std::uint32_t groups, std::uint32_t waves) {
     const auto data = FlagsDescriptor();
-    const auto program = reinterpret_cast<std::uintptr_t>(Code.data());
+    const auto program = reinterpret_cast<std::uintptr_t>(code.data());
     std::vector<std::uint32_t> words{
         0xc0037600u, 0x207, waves * 64u, 1, 1,
         0xc0027600u, 0x20c, static_cast<std::uint32_t>(program >> 8u), static_cast<std::uint32_t>(program >> 40u),
@@ -102,18 +118,18 @@ int main() {
             const bool barriers = !atomic && device->Target().coherentLoopLoadBarriers;
             waits = atomic || barriers;
             if (waits && SkipOnLlvmpipe(*device, "the waiting dispatch with coherent atomic loads never finishes (recorded batch still running on the GPU after 10 s)")) return VulkanTestSkipped;
-            CheckLoads(*device, atomic, barriers);
+            for (const auto& program : Programs) CheckLoads(*device, program, atomic, barriers);
         }
         if (!waits) {
             AgcDriverShutdown_nid_postfix();
             std::puts("coherent atomic loads tests passed (volatile loads; the waiting dispatch runs only with atomic loads or barriers)");
             return 0;
         }
-        for (const std::uint32_t waves : {1u, 4u}) {
+        for (const auto& program : Programs) for (const std::uint32_t waves : {1u, 4u}) {
             for (const std::uint32_t tickets : {64u, MaxTickets}) {
-                const auto name = "coherent atomic loads: " + std::to_string(tickets) + " tickets, " + std::to_string(waves) + " waves per group: ";
+                const auto name = std::string("coherent atomic loads: ") + program.name + ", " + std::to_string(tickets) + " tickets, " + std::to_string(waves) + " waves per group: ";
                 Flags.fill(0u);
-                Dispatch(tickets / waves, waves);
+                Dispatch(program.code, tickets / waves, waves);
                 Require(Flags[0] == tickets, name + std::to_string(Flags[0]) + " taken");
                 for (std::uint32_t ticket = 0; ticket < tickets; ++ticket) {
                     Require(Flags[ticket + 1u] == ticket + 2u, name + "ticket " + std::to_string(ticket) + " published " + std::to_string(Flags[ticket + 1u]) + ", expected its predecessor's value plus one");
