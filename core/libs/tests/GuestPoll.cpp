@@ -3,6 +3,8 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
+#include <fcntl.h>
+#include <io.h>
 #else
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -561,6 +563,49 @@ static void PollsAPipeReplacedDuringTheWait() {
     Require(polledAgain > 0);
     Require(close_nid_postfix(null) == 0);
 }
+
+static void WaitsForAReplacementToBeRecorded() {
+    const int unrecorded = ::_open("NUL", _O_RDONLY | _O_BINARY);
+    Require(unrecorded > 2);
+    GuestPollDescriptor alone{unrecorded, In, -1};
+    Require(poll_nid_postfix(&alone, 1, 0) == 0 && alone.revents == 0);
+    auto start = std::chrono::steady_clock::now();
+    Require(poll_nid_postfix(&alone, 1, 30) == 0 && alone.revents == 0);
+    Require(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(25));
+
+    int written[2]{-1, -1};
+    Require(pipe_nid_postfix(written) == 0);
+    const char byte = 1;
+    Require(write_nid_postfix(written[1], &byte, 1) == 1);
+    GuestPollDescriptor mixed[2]{{unrecorded, In, -1}, {written[0], In, 0}};
+    start = std::chrono::steady_clock::now();
+    Require(poll_nid_postfix(mixed, 2, 10000) == 1 && mixed[0].revents == 0 && mixed[1].revents == In);
+    Require(std::chrono::steady_clock::now() - start < std::chrono::seconds(5));
+    Require(close_nid_postfix(written[0]) == 0 && close_nid_postfix(written[1]) == 0);
+
+    const int null = open_nid_postfix("/dev/null", 2, 0);
+    int pair[2]{-1, -1};
+    Require(null >= 0 && pipe_nid_postfix(pair) == 0);
+    GuestPollDescriptor entry{pair[0], In, 0};
+    int result = 0;
+    std::atomic<bool> started{false};
+    std::atomic<bool> returned{false};
+    std::thread waiter([&] {
+        started = true;
+        result = poll_nid_postfix(&entry, 1, -1);
+        returned = true;
+    });
+    while (!started) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    Require(::_dup2(unrecorded, pair[0]) == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    Require(!returned);
+    Require(dup2_nid_postfix(null, pair[0]) == pair[0]);
+    waiter.join();
+    Require(result == 1 && entry.revents == In);
+    Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0 && close_nid_postfix(null) == 0);
+    Require(::_close(unrecorded) == 0);
+}
 #endif
 
 #ifdef __linux__
@@ -846,6 +891,7 @@ int main() {
     PollsAPipeClosedDuringTheWait();
 #ifdef _WIN32
     PollsAPipeReplacedDuringTheWait();
+    WaitsForAReplacementToBeRecorded();
 #endif
 #ifdef __linux__
     PollsAPipeClosedBeforeItsStatusQuery();
