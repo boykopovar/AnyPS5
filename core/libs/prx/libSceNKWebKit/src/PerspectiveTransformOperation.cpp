@@ -97,6 +97,19 @@ bool TryPublishGuestValue(T* pointer, const T& value, const T& previous) {
     return false;
 }
 
+struct FastMallocGuard {
+    void* ptr = nullptr;
+
+    ~FastMallocGuard() {
+        if (ptr) {
+            try {
+                _ZN3WTF8fastFreeEPv(ptr);
+            } catch (...) {
+            }
+        }
+    }
+};
+
 float LengthValue(const LegacyLength& length) {
     return length.m_isFloat ? length.m_floatValue : static_cast<float>(length.m_intValue);
 }
@@ -189,10 +202,10 @@ WebCore::PerspectiveTransformOperation** APS5_VABI _ZN7WebCore29PerspectiveTrans
     const auto previous = ReadGuestValue(result, __func__);
     RequireWritableGuestValue(result, __func__);
     WebCore::PerspectiveTransformOperation* created = Allocate(length);
-    if (!TryPublishGuestValue(result, created, previous)) {
-        _ZN3WTF8fastFreeEPv(created);
+    FastMallocGuard createdGuard{created};
+    if (!TryPublishGuestValue(result, created, previous))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    }
+    createdGuard.ptr = nullptr;
     return result;
 }
 
@@ -237,11 +250,11 @@ WebCore::LegacyTransformOperation** APS5_VABI _ZNK7WebCore29PerspectiveTransform
     const auto previous = ReadGuestValue(result, __func__);
     RequireWritableGuestValue(result, __func__);
     WebCore::PerspectiveTransformOperation* copy = Allocate(local.m_p);
+    FastMallocGuard copyGuard{copy};
     WebCore::LegacyTransformOperation* value = &copy->m_base;
-    if (!TryPublishGuestValue(result, value, previous)) {
-        _ZN3WTF8fastFreeEPv(copy);
+    if (!TryPublishGuestValue(result, value, previous))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    }
+    copyGuard.ptr = nullptr;
     return result;
 }
 
@@ -278,10 +291,11 @@ bool APS5_VABI _ZNK7WebCore29PerspectiveTransformOperation5applyERNS_20Transform
     (void)size;
     if (!self) throw std::invalid_argument("WebCore::PerspectiveTransformOperation::apply: null this");
     const auto local = ReadGuestValue(self, __func__);
+    const float perspective = PerspectiveValue(local.m_p);
     WebCore::TransformationMatrix localTransform = ReadGuestValue(&transform, __func__);
     const WebCore::TransformationMatrix previousTransform = localTransform;
     RequireWritableGuestValue(&transform, __func__);
-    _ZN7WebCore20TransformationMatrix16applyPerspectiveEd(&localTransform, PerspectiveValue(local.m_p));
+    _ZN7WebCore20TransformationMatrix16applyPerspectiveEd(&localTransform, perspective);
     if (!TryPublishGuestValue(&transform, localTransform, previousTransform))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return false;
