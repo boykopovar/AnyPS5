@@ -841,6 +841,7 @@ void frameSegment(
     const std::vector<RedZoneFunction>& functions,
     const std::vector<Domain::CodeRange>& data,
     const std::vector<TrampolineSite>& existing,
+    const std::vector<Domain::ProgramHeader>& codeSegments,
     std::vector<TrampolineSite>& sites,
     std::vector<RedZoneDisplacement>& displacements,
     RedZoneFrameReport& report,
@@ -903,6 +904,37 @@ void frameSegment(
         targets.insert(static_cast<std::size_t>(target));
         if (into != static_cast<std::size_t>(target) && (call || into != owner(at))) foreignTargets.insert(static_cast<std::size_t>(target));
     };
+    for (const auto& other : codeSegments) {
+        if (other.MappedAddress == ph.MappedAddress || other.Offset > fileBytes.size() || other.FileSize > fileBytes.size() - other.Offset) continue;
+        const auto* otherBytes = fileBytes.data() + other.Offset;
+        for (const auto& function : functions) {
+            if (function.End <= function.Begin || function.Begin < other.MappedAddress || function.End - other.MappedAddress > other.FileSize) continue;
+            const auto end = static_cast<std::size_t>(function.End - other.MappedAddress);
+            for (auto at = static_cast<std::size_t>(function.Begin - other.MappedAddress); at < end;) {
+                const auto address = other.MappedAddress + at;
+                const auto table = std::find_if(data.begin(), data.end(), [&](const Domain::CodeRange& range) { return range.Begin <= address && address < range.End; });
+                if (table != data.end()) {
+                    at = static_cast<std::size_t>(std::min<std::uint64_t>(table->End - other.MappedAddress, end));
+                    continue;
+                }
+                DecodedInstructionInfo info;
+                try {
+                    info = decoder.DecodeInstruction(otherBytes + at, end - at);
+                } catch (const CodegenException&) {
+                    ++at;
+                    continue;
+                }
+                at += info.Length;
+                if (!info.HasBranchTarget || info.HasRipRelativeDisp) continue;
+                const auto target = static_cast<std::int64_t>(other.MappedAddress + at) + info.BranchDisp - static_cast<std::int64_t>(ph.MappedAddress);
+                if (target < 0 || static_cast<std::size_t>(target) >= seg.size() || !inFunction(static_cast<std::size_t>(target))) continue;
+                const bool entry = owner(static_cast<std::size_t>(target)) == static_cast<std::size_t>(target);
+                if (info.FlowKind == ControlFlowKind::Call && entry) continue;
+                targets.insert(static_cast<std::size_t>(target));
+                if (!entry) foreignTargets.insert(static_cast<std::size_t>(target));
+            }
+        }
+    }
     std::size_t decodedTo = 0;
     std::set<std::size_t> decodedGaps;
     const auto decodeEveryOffset = [&](const std::size_t from) {
@@ -1319,7 +1351,7 @@ std::vector<TrampolineSite> FrameRedZoneFunctions(
     const bool relocateRefused
 ) {
     std::vector<TrampolineSite> sites;
-    for (const auto& ph : codeSegments) frameSegment(fileBytes, ph, functions, data, existing, sites, displacements, report, relocateRefused);
+    for (const auto& ph : codeSegments) frameSegment(fileBytes, ph, functions, data, existing, codeSegments, sites, displacements, report, relocateRefused);
     return sites;
 }
 

@@ -1574,6 +1574,20 @@ void skipsLeavesThatCodeInADataRangeBranchesInto() {
 
 }
 
+void skipsLeavesEnteredFromAnotherExecutableSegment() {
+    std::vector<std::uint8_t> bytes{0x48, 0x89, 0x7c, 0x24, 0xf8, 0x48, 0x8b, 0x44, 0x24, 0xf8, 0xc3};
+    bytes.resize(0x20, 0xcc);
+    const std::vector<std::uint8_t> other{0x48, 0x89, 0x7c, 0x24, 0xf8, 0xe9, 0xfb, 0xef, 0xff, 0xff};
+    append(bytes, other);
+    bytes.resize(0x40, 0xcc);
+    const std::vector<Domain::ProgramHeader> segments{{1, 5, 0, Base, Base, 0x20, 0x20, 16}, {1, 5, 0x20, Base + 0x1000, Base + 0x1000, 0x20, 0x20, 16}};
+    const std::vector<Codegen::RedZoneFunction> functions{{Base, Base + 11}, {Base + 0x1000, Base + 0x1000 + other.size()}};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(bytes, segments, functions, {}, report, displacements);
+    for (const auto& site : sites) require(site.Address >= Base + 11, "a leaf that code in another executable segment jumps into midway was framed");
+}
+
 int main() {
     try {
         framesRedZoneLeaf();
@@ -1655,6 +1669,7 @@ int main() {
         framesNextToAnExecutableSegmentWithoutFdes();
         skipsLeavesThatCodeInADataRangeInsideAnFdeBranchesInto();
         framesLeavesInASegmentWhoseEndWrapsTheAddressSpace();
+        skipsLeavesEnteredFromAnotherExecutableSegment();
         std::cout << "red-zone framer tests passed\n";
         return 0;
     } catch (const std::exception& error) {
