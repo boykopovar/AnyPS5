@@ -2500,6 +2500,7 @@ namespace {
 DrawInputs prepareDrawInputs(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, const DrawPlan& drawPlan, DrawTimer& timer, PerformanceTimer& timing, const std::function<bool()>& deviceCurrent) {
     DrawInputs inputs;
     inputs.vertexOffset = draw.firstVertex;
+    bool baseClamped = false;
     const auto reads = draw.indirect ? std::numeric_limits<std::uint64_t>::max() : static_cast<std::uint64_t>(draw.indexCount) * draw.instanceCount;
     inputs.indexBytes = drawPlan.indexBytes;
     inputs.fragmentOutputs = drawPlan.fragmentOutputs;
@@ -2610,6 +2611,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
                     minIdx = 0u;
                     maxIdx = 0u;
                     inputs.vertexOffset = *record;
+                    baseClamped = true;
                 }
             }
             const auto offset = static_cast<std::int64_t>(static_cast<std::int32_t>(inputs.vertexOffset));
@@ -2646,6 +2648,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
             if (const auto clamp = ZeroFetchClampFor(zeroFrom, bounds->lowest, bounds->highest, draw.firstVertex, ZeroFetchSlack, !draw.indirect && ZeroFetchAllZeroPadded(restartAttributes))) {
                 bounds = ClampDrawIndices(kept, draw.indexSize, restartLeft, clamp->limit);
                 inputs.vertexOffset = clamp->vertexOffset;
+                baseClamped = clamp->baseRecord;
             }
         }
         if (!bounds) {
@@ -2710,7 +2713,8 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         constexpr std::uint32_t ZeroFetchSlack = 0x10000u;
         const auto& fetchAttributes = shaders.front().program->vertexAttributes;
         if (const auto zeroFrom = state.stages.mesh || fetchAttributes.empty() ? std::nullopt : ZeroFetchVertex(fetchAttributes)) {
-            if (const auto clamp = ZeroFetchClampFor(zeroFrom, lowest, *highest, draw.firstVertex, ZeroFetchSlack, !draw.indirect && ZeroFetchAllZeroPadded(fetchAttributes))) {
+            const bool allowBaseClamp = !draw.indirect && behindWriter == nullptr && ZeroFetchAllZeroPadded(fetchAttributes);
+            if (const auto clamp = ZeroFetchClampFor(zeroFrom, lowest, *highest, draw.firstVertex, ZeroFetchSlack, allowBaseClamp)) {
                 GuestMemory::FlushGpuWrites(draw.indexAddress, static_cast<std::size_t>(indexBytes));
                 auto clamped = std::make_shared<Buffer>(context, static_cast<std::size_t>(indexBytes), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
                 const auto bytes = clamped->Bytes().first(static_cast<std::size_t>(indexBytes));
@@ -2726,6 +2730,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
                 highest = clampedBounds->highest;
                 lowest = clampedBounds->lowest;
                 inputs.vertexOffset = clamp->vertexOffset;
+                baseClamped = clamp->baseRecord;
             }
         }
         if (args != nullptr && args->capturedRecords &&
@@ -2797,21 +2802,22 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         // An indirect draw's counts are unknown here: the descriptor's whole range is copied.
         const auto bytes = (wholeRange ? VertexBufferExtent(attribute) : VertexBufferReadSize(attribute, inputs.maxIndex, draw.instanceCount, draw.firstInstance)) + widened;
         const auto& fields = attribute.resource.fields;
+        const auto stride = (fields[1] >> 16u) & 0x3fffu;
+        const auto recordBytes = static_cast<std::uint64_t>(fields[2]) * stride;
+        const auto select = VertexBufferOutOfBoundsSelect(attribute);
+        const auto validBytes = stride != 0 && select != 1u ? std::min(recordBytes, static_cast<std::uint64_t>(bytes)) : static_cast<std::uint64_t>(bytes);
         const auto address = fields[0] | (static_cast<std::uint64_t>(fields[1] & 0xffffu) << 32u);
         const auto firstByte = !wholeRange ? VertexBufferReadOffset(attribute, draw.indexed ? inputs.minIndex : draw.firstVertex, draw.firstInstance) : 0;
-        const bool aliasesTarget = state.hasColorTarget && address + bytes > state.color.MemoryAddress() && state.color.MemoryAddress() + state.color.bytes > address + firstByte;
+        const bool aliasesTarget = VertexFetchAliasesTarget(address, bytes, firstByte, validBytes, baseClamped, state.hasColorTarget, state.color.MemoryAddress(), state.color.bytes);
         if (aliasesTarget && args != nullptr && args->capturedRecords) {
             inputs.result = DrawResult::NeedsIndividualRecords;
             return inputs;
         }
         Require(!aliasesTarget, "vertex buffer aliases the render target");
-        const auto stride = (fields[1] >> 16u) & 0x3fffu;
         const auto bindingBytes = VertexBindingBytes(bytes, stride);
         Require(bindingBytes <= std::numeric_limits<std::uint64_t>::max() - address, "vertex binding range overflow");
         fetchOf[i] = fetches.size();
         fetches.push_back({address, address + bytes, stride, attribute.fetchIndex, DecodeVertexFormat(attribute).alignment});
-        const auto recordBytes = static_cast<std::uint64_t>(fields[2]) * stride;
-        const auto validBytes = stride != 0 && VertexBufferOutOfBoundsSelect(attribute) != 1u ? std::min(recordBytes, static_cast<std::uint64_t>(bytes)) : static_cast<std::uint64_t>(bytes);
         fetchValid.push_back(static_cast<std::size_t>(validBytes));
         fetchLimit.push_back(args == nullptr ? std::max<std::uint64_t>(VertexDescriptorEnd(attribute, widened), address + bytes) : address + bytes);
         fetchBindingEnd.push_back(address + bindingBytes);

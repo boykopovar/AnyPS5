@@ -453,8 +453,7 @@ inline std::optional<std::uint32_t> ZeroFetchVertex(std::span<const ShaderRecomp
 
 inline bool ZeroFetchAllZeroPadded(std::span<const ShaderRecompiler::VertexAttribute> attributes) {
     for (const auto& attribute : attributes) {
-        const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
-        if (NullVertexDescriptor(attribute) || attribute.fetchIndex != 0 || stride == 0) continue;
+        if (NullVertexDescriptor(attribute) || attribute.fetchIndex != 0) continue;
         if (VertexBufferOutOfBoundsSelect(attribute) != 0u) return false;
     }
     return true;
@@ -463,6 +462,7 @@ inline bool ZeroFetchAllZeroPadded(std::span<const ShaderRecompiler::VertexAttri
 struct ZeroFetchClamp {
     std::uint32_t limit;
     std::uint32_t vertexOffset;
+    bool baseRecord = false;
 };
 
 inline std::optional<std::uint32_t> ZeroFetchBaseRecord(std::optional<std::uint32_t> zeroFrom, std::uint32_t lowest, std::uint32_t firstVertex) {
@@ -476,11 +476,18 @@ inline std::optional<ZeroFetchClamp> ZeroFetchClampFor(std::optional<std::uint32
     if (!zeroFrom) return std::nullopt;
     const auto base = static_cast<std::int64_t>(static_cast<std::int32_t>(firstVertex));
     if (allowBaseClamp) {
-        if (const auto record = ZeroFetchBaseRecord(zeroFrom, lowest, firstVertex)) return ZeroFetchClamp{0u, *record};
+        if (const auto record = ZeroFetchBaseRecord(zeroFrom, lowest, firstVertex)) return ZeroFetchClamp{0u, *record, true};
     }
     const auto limit = static_cast<std::uint32_t>(std::clamp<std::int64_t>(static_cast<std::int64_t>(*zeroFrom) - base, 0, std::numeric_limits<std::uint32_t>::max()));
     if (highest >= limit && highest - limit >= slack) return ZeroFetchClamp{limit, firstVertex};
     return std::nullopt;
+}
+
+inline bool VertexFetchAliasesTarget(std::uint64_t address, std::uint64_t bytes, std::uint64_t firstByte, std::uint64_t validBytes, bool baseClamped, bool hasColorTarget, std::uint64_t targetAddress, std::uint64_t targetBytes) {
+    if (!hasColorTarget) return false;
+    const auto begin = baseClamped ? address : address + firstByte;
+    const auto end = address + (baseClamped ? validBytes : bytes);
+    return end > targetAddress && targetAddress + targetBytes > begin;
 }
 
 struct DrawIndexBounds {
