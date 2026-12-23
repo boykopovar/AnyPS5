@@ -759,6 +759,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
                 physical.bufferAtomic.push_back(buffer.atomic);
                 physical.bufferWritten.push_back(buffer.written || buffer.atomic);
                 physical.bufferRead.push_back(buffer.read);
+                physical.bufferAtomicOnly.push_back(buffer.atomic && !buffer.plain && buffer.imageAlias == BufferResource::NoImageAlias);
                 physical.bufferExtent.push_back(buffer.maxByteExtent);
                 physical.bufferReadBound.push_back(buffer.dynamicAccess || buffer.written || buffer.atomic ? 0u : buffer.staticReadExtent);
                 physical.bufferReadExtent.push_back(BaseFormattedReadExtent(buffer, BufferSpecializationFields(snapshot.buffers.at(resource)).word3, snapshot));

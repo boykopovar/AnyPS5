@@ -33,6 +33,7 @@ struct PassAccess {
     bool anyReads = false;
     bool anyWrites = false;
     GuestRangeList writeOnly = {};
+    GuestRangeList atomics = {};
 };
 
 enum class PassHazard : std::uint8_t { None, ReadAfterWrite, WriteAfterWrite, WriteAfterRead, Image, UnknownRead, UnknownWrite };
@@ -74,7 +75,7 @@ public:
     void Add(const PassAccess& access);
     void BeginPass() { ++pass; }
     void SealWriteOnly();
-    bool HasWriteOnly() const { return !writeOnly.Empty(); }
+    bool HasWriteOnly() const { return !writeOnly.Empty() || !atomics.Empty(); }
     void Clear();
     bool Empty() const;
 
@@ -91,6 +92,7 @@ private:
     GuestRangeSet reads;
     GuestRangeSet writes;
     GuestRangeSet writeOnly;
+    GuestRangeSet atomics;
     std::unordered_map<VkImage, bool> images;
     std::unordered_map<VkImage, std::vector<Attachment>> attachments;
     std::uint64_t pass = 0;
