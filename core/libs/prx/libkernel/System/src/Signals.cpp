@@ -6,6 +6,7 @@
 #include "prx/libc/include/JumpBuffer.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libkernel/Pthread/Posix/Common.hpp"
+#include "prx/libkernel/Pthread/include/Cancel.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include "prx/libkernel/System/include/FaultSignals.hpp"
 #include "prx/libkernel/System/include/RaiseHold.hpp"
@@ -661,14 +662,15 @@ int WaitForPendingInSet(const GuestSignalSet& set, bool waitForever, const Kerne
     auto& pending = Pending();
     std::unique_lock lock(pending.lock);
     const std::optional<std::uint64_t> deadline = waitForever ? std::nullopt : SignalWaitDeadline(*timeout);
+    bool timedOut = false;
     for (;;) {
         if (PendingInSet(set, guest, taken)) return 0;
-        if (!deadline) {
-            pending.changed.Wait(lock);
-            continue;
+        if (ThreadCancel::Requested()) {
+            lock.unlock();
+            ThreadCancel::Check();
         }
-        if (pending.changed.WaitUntil(lock, *deadline)) continue;
-        return PendingInSet(set, guest, taken) ? 0 : GuestEagain;
+        if (timedOut) return GuestEagain;
+        timedOut = !ThreadCancel::Wait(pending.changed, lock, deadline);
     }
 }
 
@@ -1302,12 +1304,7 @@ GuestHandler APS5_VABI signal_nid_postfix(int guest, GuestHandler handler) {
     DiscardPendingIfIgnored(guest, action);
     return previous;
 }
-int APS5_VABI sigaction_nid_postfix(int guest, const GuestSigaction* action, GuestSigaction* previous) {
-    GuestSigaction requested{};
-    if (action != nullptr) {
-        if (!GuestCopyIn_nid_no_patch(&requested, action, sizeof(requested))) { *__error_nid_postfix() = 14; return -1; }
-        action = &requested;
-    }
+static int ChangeDisposition(int guest, const GuestSigaction* action, GuestSigaction* previous) {
     if (guest < 1 || guest > MaxSignal) { *__error_nid_postfix() = 22; return -1; }
     if (action && action->handler > 1 && (action->flags & ~SaDefinedFlags) != 0) { *__error_nid_postfix() = 22; return -1; }
     if (action && (guest == GuestSigkill || guest == GuestSigstop) && action->handler != 0) { *__error_nid_postfix() = 22; return -1; }
@@ -1319,6 +1316,17 @@ int APS5_VABI sigaction_nid_postfix(int guest, const GuestSigaction* action, Gue
         dispositions[guest] = *action;
         DiscardPendingIfIgnored(guest, *action);
     }
+    if (previous) *previous = old;
+    return 0;
+}
+int APS5_VABI sigaction_nid_postfix(int guest, const GuestSigaction* action, GuestSigaction* previous) {
+    GuestSigaction requested{};
+    if (action != nullptr) {
+        if (!GuestCopyIn_nid_no_patch(&requested, action, sizeof(requested))) { *__error_nid_postfix() = 14; return -1; }
+        action = &requested;
+    }
+    GuestSigaction old{};
+    if (ChangeDisposition(guest, action, &old) != 0) return -1;
     if (previous && !GuestCopyOut_nid_no_patch(previous, &old, sizeof(old))) { *__error_nid_postfix() = 14; return -1; }
     return 0;
 }
@@ -1419,8 +1427,8 @@ int APS5_VABI sigrelse_nid_postfix(int guest) {
 }
 
 int APS5_VABI sigignore_nid_postfix(int guest) {
-    const auto ignore = reinterpret_cast<GuestHandler>(static_cast<std::uintptr_t>(1));
-    return signal_nid_postfix(guest, ignore) == reinterpret_cast<GuestHandler>(static_cast<std::uintptr_t>(-1)) ? -1 : 0;
+    const GuestSigaction ignore{1, 0, {}};
+    return ChangeDisposition(guest, &ignore, nullptr);
 }
 
 int APS5_VABI pthread_sigmask_nid_postfix(int how, const GuestSignalSet* set, GuestSignalSet* previousSet) {
@@ -1431,6 +1439,7 @@ int APS5_VABI pthread_sigmask_nid_postfix(int how, const GuestSignalSet* set, Gu
 }
 
 int APS5_VABI sigtimedwait_nid_postfix(const GuestSignalSet* set, void* info, const KernelTimespec* timeout) {
+    ThreadCancel::Check();
     if (set == nullptr) { *__error_nid_postfix() = 22; return -1; }
     GuestSignalSet requestedSet{};
     if (!GuestCopyIn_nid_no_patch(&requestedSet, set, sizeof(requestedSet))) { *__error_nid_postfix() = 14; return -1; }
@@ -1455,6 +1464,7 @@ int APS5_VABI sigtimedwait_nid_postfix(const GuestSignalSet* set, void* info, co
 }
 
 int APS5_VABI sigwaitinfo_nid_postfix(const GuestSignalSet* set, void* info) {
+    ThreadCancel::Check();
     if (set == nullptr) { *__error_nid_postfix() = 22; return -1; }
     GuestSignalSet requestedSet{};
     if (!GuestCopyIn_nid_no_patch(&requestedSet, set, sizeof(requestedSet))) { *__error_nid_postfix() = 14; return -1; }
@@ -1470,6 +1480,7 @@ int APS5_VABI sigwaitinfo_nid_postfix(const GuestSignalSet* set, void* info) {
 }
 
 int APS5_VABI sigwait_nid_postfix(const GuestSignalSet* set, int* received) {
+    ThreadCancel::Check();
     if (set == nullptr || received == nullptr) return 22;
     GuestSignalSet requestedSet{};
     const int saved = *__error_nid_postfix();
