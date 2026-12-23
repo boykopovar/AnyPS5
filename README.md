@@ -10,7 +10,7 @@ Includes a [relinker](core/relinker) that converts executable to the target syst
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Usage](docs/user/USAGE.md), [Build instructions](docs/dev/BUILD.md), [Architecture](docs/dev/ARCHITECTURE.md), [Technical debt of the project](docs/dev/TechnicalDebt.md), [code style conventions](docs/dev/CONVENTIONS.md), [contributing](CONTRIBUTING.md)
 
-[**Project's directions**](docs/dev/ProjectDirection.md): [AnyKyty integration](https://github.com/boykopovar/AnyPS5/discussions/32077), testing...
+[**Project's directions**](docs/dev/ProjectDirection.md): [GPU backend comparison](https://github.com/boykopovar/AnyPS5/discussions/32098), testing...
 
 ## Status
 
