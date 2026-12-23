@@ -229,11 +229,27 @@ void landedCopyBackStillImported(AgcDriver::VulkanDevice& device, Recorder& reco
     Require(holds(readback, scene.expected), "the reader of a landed copy-back did not see its bytes");
 }
 
-void failedCopyBackSubmitKeepsBatch(AgcDriver::VulkanDevice& device, Recorder& recorder) {
+struct ReleaseOnExit {
+    BatchHold& gate;
+    ~ReleaseOnExit() { static_cast<void>(gate.Release()); }
+};
+
+bool throws(const auto& action) {
+    try {
+        action();
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+void failedCopyBackSubmitKeepsBatch(AgcDriver::VulkanDevice& device) {
     const auto context = device.graphicsContext();
     constexpr std::size_t bytes = 1u << 20u;
     const auto scene = copyBackScene(context, bytes, 0x65u);
     BatchHold gate(context.device);
+    Recorder recorder(context, true);
+    const ReleaseOnExit release{gate};
     const auto before = Recorder::TransferCounts();
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -248,14 +264,14 @@ void failedCopyBackSubmitKeepsBatch(AgcDriver::VulkanDevice& device, Recorder& r
         }
         Recorder::FailNextCopyBackSubmitsForTest(0);
         Require(failed, "a failed copy-back submission did not reach the caller");
-        Require(!recorder.Reap(), "the held batch whose copy-back failed is no longer tracked");
+        Require(!recorder.PendingWriteSettled(scene.range.first, bytes), "the held batch whose copy-back failed is no longer tracked");
     }
     Require(Recorder::TransferCounts().submits == before.submits, "a failed copy-back submission was counted");
     Require(gate.Release() == VK_SUCCESS, "cannot release the batch hold");
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        recorder.Sync();
-        Require(recorder.Reap(), "the batch whose copy-back failed did not retire");
+        Require(throws([&] { recorder.Sync(); }), "a sync after a failed copy-back submission reported the publish as complete");
+        Require(throws([&] { recorder.Sync(); }), "a second sync after a failed copy-back submission reported success");
     }
     Require(unread(scene.destination, bytes), "a copy-back that was never submitted wrote its destination");
 }
@@ -439,7 +455,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
         copyBackFollowsLastWriter(*device, *recorder);
         laterUsersWaitForCopyBack(*device, *recorder);
         landedCopyBackStillImported(*device, *recorder);
-        failedCopyBackSubmitKeepsBatch(*device, *recorder);
+        failedCopyBackSubmitKeepsBatch(*device);
         failedCopyBackWaitKeepsOwners(*device);
         oversizedAliasRefused(*device);
         RuntimeSwitches::Assign(RuntimeSwitch::TransferQueue, false);
