@@ -497,6 +497,8 @@ void TestEveryKind() {
         Require(item.refCount == 1);
         Require(VtableOf(storage).isDrawingItem(storage) == info.drawing);
         Require(Throws<std::runtime_error>([&] { VtableOf(storage).apply(storage, nullptr); }));
+        Require(Throws<std::invalid_argument>([&] { NKWebKit::DisplayListAbi::ApplyWithoutGraphicsContext(nullptr, nullptr); }));
+        Require(Throws<std::invalid_argument>([&] { NKWebKit::DisplayListAbi::ApplyWithoutGraphicsContext(reinterpret_cast<const void*>(std::uintptr_t{0x10}), nullptr); }));
         if (info.kind % 2) {
             VtableOf(storage).deletingDestructor(storage);
         } else {
