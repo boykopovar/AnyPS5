@@ -419,6 +419,11 @@ public:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> DeviceReads() const { return guestMemory.DeviceReads(); }
     void DeviceReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const { guestMemory.DeviceReads(out); }
     bool ReadsImage(const StorageTexture* image) const;
+    struct ImageReaders {
+        bool used = false;
+        bool unused = false;
+    };
+    void NoteReadImages(std::unordered_map<const StorageTexture*, ImageReaders>& images, bool unused) const;
     bool ReadsImageRange(std::uint64_t address, std::size_t bytes) const;
     bool HasCachedStorageImages() const;
     bool HoldsReleasedTexture() const;
@@ -995,6 +1000,7 @@ public:
     bool TryDropReleasedTextures(std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
     void RemoveImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
     bool TryRemoveImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
+    bool TryNoteReaders(std::unordered_map<const StorageTexture*, ShaderResources::ImageReaders>& images) const;
     bool TryRemoveUnusedImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>& evicted);
     bool TryDropSampled(std::size_t maxEntries, std::vector<std::shared_ptr<ShaderResources>>& evicted);
     // Moves the entry to the front of the LRU (a recipe hit uses its template without Find, and a

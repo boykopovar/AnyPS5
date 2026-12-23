@@ -2389,6 +2389,7 @@ bool ReclaimCompletedStorageImage(const Context& context, const Recorder& record
     auto& cache = StorageTextures();
     std::shared_ptr<StorageTexture> evicted;
     std::vector<std::weak_ptr<StorageTexture>> heldCandidates;
+    std::unordered_map<const StorageTexture*, ShaderResources::ImageReaders> readers;
     {
         std::unique_lock lock(cache.mutex, std::try_to_lock);
         if (!lock.owns_lock()) return true;
@@ -2401,13 +2402,17 @@ bool ReclaimCompletedStorageImage(const Context& context, const Recorder& record
                 break;
             }
             heldCandidates.emplace_back(image);
+            readers.try_emplace(image.get());
         }
     }
+    if (evicted == nullptr && !readers.empty() && !SharedResourceCache().TryNoteReaders(readers)) return true;
     std::vector<std::shared_ptr<ShaderResources>> resources;
     for (const auto& candidate : heldCandidates) {
         if (evicted != nullptr) break;
         const auto image = candidate.lock();
         if (image == nullptr) continue;
+        const auto& reader = readers.at(image.get());
+        if (reader.used || !reader.unused) continue;
         if (!SharedResourceCache().TryRemoveUnusedImage(image.get(), resources)) return true;
         resources.clear();
         std::unique_lock lock(cache.mutex, std::try_to_lock);
@@ -6282,6 +6287,13 @@ bool ResourceCache::TryRemoveImage(const StorageTexture* image, std::vector<std:
     return true;
 }
 
+bool ResourceCache::TryNoteReaders(std::unordered_map<const StorageTexture*, ShaderResources::ImageReaders>& images) const {
+    std::unique_lock lock(mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
+    for (const auto& entry : entries) entry.second->NoteReadImages(images, entry.second.use_count() == 1);
+    return true;
+}
+
 bool ResourceCache::TryRemoveUnusedImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>& evicted) {
     std::unique_lock lock(mutex, std::try_to_lock);
     if (!lock.owns_lock()) return false;
@@ -9380,6 +9392,18 @@ bool ShaderResources::ReadsImageRange(std::uint64_t address, std::size_t bytes) 
         return overlap(address, bytes, range.address, range.bytes) ||
                (range.dccAddress != 0 && overlap(address, bytes, range.dccAddress, DccKeyBytes(range.bytes)));
     });
+}
+
+void ShaderResources::NoteReadImages(std::unordered_map<const StorageTexture*, ImageReaders>& images, bool unused) const {
+    const auto note = [&](const StorageTexture* image) {
+        if (image == nullptr) return;
+        const auto found = images.find(image);
+        if (found != images.end()) (unused ? found->second.unused : found->second.used) = true;
+    };
+    for (const auto& texture : textures) {
+        if (texture != nullptr) note(texture->StorageSource());
+    }
+    for (const auto& storage : storageTextures) note(storage.get());
 }
 
 bool ShaderResources::ReadsImage(const StorageTexture* image) const {
