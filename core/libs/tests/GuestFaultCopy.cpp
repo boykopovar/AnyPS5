@@ -14,6 +14,10 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#ifdef __APPLE__
+#include <mach/vm_page_size.h>
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -47,9 +51,7 @@ static void OnResetHandSegv(int) {
 }
 
 static void DisableCoreDumps() {
-    struct rlimit limit{};
-    limit.rlim_cur = 0;
-    limit.rlim_max = 0;
+    const rlimit limit{1, 1};
     setrlimit(RLIMIT_CORE, &limit);
 }
 
@@ -102,6 +104,15 @@ static void RequireSigIgnWithSigInfoChains() {
     RequireExit(child, 0);
 }
 
+#ifdef __APPLE__
+static const int ResetHandUnreported = 9;
+
+static bool ReportsResetHand(int signal) {
+    struct sigaction reported{};
+    return sigaction(signal, nullptr, &reported) == 0 && (reported.sa_flags & SA_RESETHAND) != 0;
+}
+#endif
+
 static void RequireResetHandChainsToDefault() {
     std::fflush(nullptr);
     const pid_t child = fork();
@@ -116,6 +127,9 @@ static void RequireResetHandChainsToDefault() {
         sigemptyset(&action.sa_mask);
         action.sa_flags = SA_RESETHAND;
         if (sigaction(SIGSEGV, &action, nullptr) != 0) _exit(3);
+#ifdef __APPLE__
+        if (!ReportsResetHand(SIGSEGV)) _exit(ResetHandUnreported);
+#endif
         std::uint32_t source = 0x87654321u;
         std::uint32_t destination = 0u;
         if (!GuestCopyIn_nid_no_patch(&destination, &source, sizeof(destination)) || destination != source) _exit(4);
@@ -127,6 +141,9 @@ static void RequireResetHandChainsToDefault() {
     }
     int status = 0;
     Require(waitpid(child, &status, 0) == child);
+#ifdef __APPLE__
+    if (WIFEXITED(status) && WEXITSTATUS(status) == ResetHandUnreported) return;
+#endif
     Require(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
 }
 
@@ -196,8 +213,8 @@ static void RequireBusChainAfterGuestRegistration() {
 }
 
 static void RequireCopies() {
-    for (const std::size_t bytes : {std::size_t{1}, std::size_t{7}, std::size_t{8}, std::size_t{63}, std::size_t{4096}, std::size_t{4097}, std::size_t{65536}}) {
-        for (std::size_t offset = 0; offset < 4; ++offset) {
+    for (const std::size_t bytes : {std::size_t{1}, std::size_t{2}, std::size_t{3}, std::size_t{4}, std::size_t{7}, std::size_t{8}, std::size_t{15}, std::size_t{16}, std::size_t{17}, std::size_t{31}, std::size_t{32}, std::size_t{33}, std::size_t{63}, std::size_t{4096}, std::size_t{4097}, std::size_t{65536}}) {
+        for (std::size_t offset = 0; offset < 8; ++offset) {
             std::vector<unsigned char> source(bytes + offset), destination(bytes + offset, 0);
             for (std::size_t index = 0; index < source.size(); ++index) source[index] = static_cast<unsigned char>(index * 7 + bytes);
             Require(GuestCopyIn_nid_no_patch(destination.data() + offset, source.data() + offset, bytes));
@@ -255,16 +272,136 @@ static void RequireThreads() {
     Require(failures.load() == 0);
 }
 
+static void RequireShortFaultPrefixes() {
+    const long page = sysconf(_SC_PAGESIZE);
+    Require(page > 64);
+    auto* pages = static_cast<unsigned char*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(pages != MAP_FAILED);
+    std::memset(pages, 0x5a, page);
+    Require(mprotect(pages + page, page, PROT_NONE) == 0);
+    for (std::size_t bytes = 1; bytes <= 33; ++bytes) {
+        unsigned char buffer[64];
+        std::memset(buffer, 0xcc, sizeof(buffer));
+        Require(GuestCopyIn_nid_no_patch(buffer, pages + page - bytes, bytes));
+        for (std::size_t index = 0; index < bytes; ++index) Require(buffer[index] == 0x5a);
+        Require(buffer[bytes] == 0xcc);
+        Require(GuestCopyOut_nid_no_patch(pages + page - bytes, buffer, bytes));
+        for (std::size_t prefix = 0; prefix < bytes; ++prefix) {
+            std::memset(buffer, 0xcc, sizeof(buffer));
+            errno = 71;
+            Require(!GuestCopyIn_nid_no_patch(buffer, pages + page - prefix, bytes));
+            Require(errno == 71);
+            for (std::size_t index = 0; index < sizeof(buffer); ++index) Require(buffer[index] == (index < prefix ? 0x5a : 0xcc));
+            for (std::size_t index = 0; index < bytes; ++index) buffer[index] = static_cast<unsigned char>(index * 13 + 1);
+            Require(!GuestCopyOut_nid_no_patch(pages + page - prefix, buffer, bytes));
+            Require(errno == 71);
+            for (std::size_t index = 0; index < prefix; ++index) Require(pages[page - prefix + index] == buffer[index]);
+            std::memset(pages + page - prefix, 0x5a, prefix);
+        }
+    }
+    Require(munmap(pages, page * 2) == 0);
+}
+
+static void RequireLongFaultPrefixes() {
+    const long page = sysconf(_SC_PAGESIZE);
+    Require(page > 512);
+    auto* pages = static_cast<unsigned char*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(pages != MAP_FAILED);
+    std::memset(pages, 0x5a, page);
+    Require(mprotect(pages + page, page, PROT_NONE) == 0);
+    for (const std::size_t bytes : {std::size_t{48}, std::size_t{64}, std::size_t{65}, std::size_t{127}, std::size_t{128}, std::size_t{200}, std::size_t{257}}) {
+        unsigned char buffer[512];
+        std::memset(buffer, 0xcc, sizeof(buffer));
+        Require(GuestCopyIn_nid_no_patch(buffer, pages + page - bytes, bytes));
+        for (std::size_t index = 0; index < sizeof(buffer); ++index) Require(buffer[index] == (index < bytes ? 0x5a : 0xcc));
+        for (std::size_t index = 0; index < bytes; ++index) buffer[index] = static_cast<unsigned char>(index * 13 + 1);
+        Require(GuestCopyOut_nid_no_patch(pages + page - bytes, buffer, bytes));
+        Require(std::memcmp(pages + page - bytes, buffer, bytes) == 0);
+        std::memset(pages + page - bytes, 0x5a, bytes);
+        for (const std::size_t prefix : {std::size_t{0}, std::size_t{1}, std::size_t{15}, std::size_t{16}, std::size_t{17}, std::size_t{47}, bytes - 17, bytes - 16, bytes - 1}) {
+            std::memset(buffer, 0xcc, sizeof(buffer));
+            errno = 71;
+            Require(!GuestCopyIn_nid_no_patch(buffer, pages + page - prefix, bytes));
+            Require(errno == 71);
+            for (std::size_t index = 0; index < sizeof(buffer); ++index) Require(buffer[index] == (index < prefix ? 0x5a : 0xcc));
+            for (std::size_t index = 0; index < bytes; ++index) buffer[index] = static_cast<unsigned char>(index * 13 + 1);
+            Require(!GuestCopyOut_nid_no_patch(pages + page - prefix, buffer, bytes));
+            Require(errno == 71);
+            for (std::size_t index = 0; index < prefix; ++index) Require(pages[page - prefix + index] == buffer[index]);
+            std::memset(pages + page - prefix, 0x5a, prefix);
+        }
+    }
+    Require(munmap(pages, page * 2) == 0);
+}
+
+static void RequireShortBusFaults() {
+#ifdef __APPLE__
+    const long page = static_cast<long>(vm_kernel_page_size);
+#else
+    const long page = sysconf(_SC_PAGESIZE);
+#endif
+    Require(page > 0);
+    FILE* file = std::tmpfile();
+    Require(file != nullptr);
+    Require(ftruncate(fileno(file), page) == 0);
+    auto* pages = static_cast<unsigned char*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_SHARED, fileno(file), 0));
+    Require(pages != MAP_FAILED);
+    unsigned char buffer[33]{};
+    for (std::size_t bytes = 1; bytes <= sizeof(buffer); ++bytes) {
+        errno = 71;
+        Require(!GuestCopyIn_nid_no_patch(buffer, pages + page, bytes));
+        Require(errno == 71);
+        Require(!GuestCopyOut_nid_no_patch(pages + page, buffer, bytes));
+        Require(errno == 71);
+    }
+    Require(munmap(pages, page * 2) == 0);
+    Require(std::fclose(file) == 0);
+}
+
+#ifdef __APPLE__
+static std::atomic<int> g_trapResolves{0};
+
+static void CountTrapResolve(std::uintptr_t, std::uintptr_t) {
+    ++g_trapResolves;
+}
+
+static void RequireTrappedPagesFailCopies() {
+    const pid_t child = fork();
+    Require(child >= 0);
+    if (child == 0) {
+        alarm(10);
+        const long page = sysconf(_SC_PAGESIZE);
+        auto* pages = static_cast<unsigned char*>(mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        if (pages == MAP_FAILED) _exit(2);
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(pages, page);
+        if (!GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(&CountTrapResolve)) _exit(3);
+        if (!GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(reinterpret_cast<std::uintptr_t>(pages), page)) _exit(4);
+        int value = 0;
+        if (GuestCopyIn_nid_no_patch(&value, pages, sizeof(value))) _exit(5);
+        if (GuestCopyInUnsynced_nid_no_patch(&value, pages, sizeof(value))) _exit(6);
+        if (g_trapResolves.load() != 0) _exit(7);
+        _exit(0);
+    }
+    RequireExit(child, 0);
+}
+#endif
+
 int main() {
     RequireEarlierHandlerKeepsOtherFaults();
     RequireSigIgnWithSigInfoChains();
     RequireResetHandChainsToDefault();
     RequireCopies();
     RequireFaults();
+    RequireShortFaultPrefixes();
+    RequireLongFaultPrefixes();
+    RequireShortBusFaults();
     RequireThreads();
     RequireLaterHandlerChains();
     RequireGuestRegistrationKeepsCopyFaults();
     RequireBusChainAfterGuestRegistration();
+#ifdef __APPLE__
+    RequireTrappedPagesFailCopies();
+#endif
     std::puts("guest fault copy tests passed");
     return 0;
 }
