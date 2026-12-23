@@ -4,6 +4,7 @@
 #include <io/NativePath.hpp>
 #include <io/PngValidation.hpp>
 #include "prx/libkernel/AppMetadata/include/ParamJsonParser.hpp"
+#include "prx/libkernel/AppMetadata/include/ParamSfoParser.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -54,13 +55,15 @@ std::string cleanTitle(const std::string& title) {
     return result;
 }
 
-std::string title(const std::filesystem::path& paramJsonPath, const std::filesystem::path& executablePath) {
-    if (!fileExists(paramJsonPath)) return Io::Utf8Path(executablePath.stem());
+std::string title(const std::filesystem::path& sceSysDirectory, const std::filesystem::path& executablePath) {
+    const bool json = fileExists(sceSysDirectory / "param.json");
+    const auto paramPath = sceSysDirectory / (json ? "param.json" : "param.sfo");
+    if (!json && !fileExists(paramPath)) return Io::Utf8Path(executablePath.stem());
     std::string parsed;
     try {
-        parsed = cleanTitle(parseParamJson(paramJsonPath).title);
+        parsed = cleanTitle((json ? parseParamJson(paramPath) : parseParamSfo(paramPath)).title);
     } catch (const std::exception& e) {
-        throw Domain::RelinkerException("Invalid '" + Io::Utf8Path(paramJsonPath) + "': " + e.what());
+        throw Domain::RelinkerException("Invalid '" + Io::Utf8Path(paramPath) + "': " + e.what());
     }
     return parsed.empty() ? Io::Utf8Path(executablePath.stem()) : parsed;
 }
@@ -104,7 +107,7 @@ std::optional<LinuxDesktopEntry> LinuxDesktopEntryWriter::Prepare(const std::fil
     requirePrintable(executablePath);
     LinuxDesktopEntry entry;
     entry.Icon = readPng(iconSource);
-    const auto name = title(sceSysDirectory / "param.json", executablePath);
+    const auto name = title(sceSysDirectory, executablePath);
     entry.IconPath = executablePath;
     entry.IconPath += ".png";
     entry.EntryPath = executablePath;
