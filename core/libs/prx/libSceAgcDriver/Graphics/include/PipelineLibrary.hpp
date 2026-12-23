@@ -9,6 +9,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver::Graphics {
@@ -28,6 +30,28 @@ struct PipelineLibraryKeys {
     bool fragmentPerSample = false;
 };
 
+enum class PipelineLibraryPath : std::uint32_t {
+    Library,
+    Unsupported,
+    RasterizerDiscard,
+    ExecutableInfo,
+    TessellationWithoutCache,
+    DepthBiasPerFace,
+    RectList,
+    BarycentricPatches,
+    AlternateAlpha,
+    FunctionLdsBuffer,
+    MeshWindow,
+    InterlockEpilog,
+    GeometryStage,
+    EmptyIdentity,
+    Count,
+};
+
+std::string_view PipelineLibraryPathName(PipelineLibraryPath path);
+
+void CountPipelineLibraryPath(VkDevice device, PipelineLibraryPath path);
+
 std::span<const VkDynamicState> PipelineLibraryDynamicStates();
 
 struct OptimizedPipeline {
@@ -44,7 +68,12 @@ struct OptimizedPipeline {
     void Schedule();
 };
 
-VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPipelineCreateInfo& info, const VkPipelineRenderingCreateInfoKHR& rendering, const VkPipelineLayoutCreateInfo& layout, const PipelineLibraryKeys& keys, std::shared_ptr<OptimizedPipeline>* optimized = nullptr, bool partsOnly = false, std::span<VkShaderModule> modules = {});
+struct PipelineLibraryShaderBytes {
+    std::uint64_t preRasterization = 0;
+    std::uint64_t fragment = 0;
+};
+
+VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPipelineCreateInfo& info, const VkPipelineRenderingCreateInfoKHR& rendering, const VkPipelineLayoutCreateInfo& layout, const PipelineLibraryKeys& keys, PipelineLibraryShaderBytes shaderBytes, std::shared_ptr<OptimizedPipeline>* optimized = nullptr, bool partsOnly = false, std::span<VkShaderModule> modules = {});
 
 void WaitForOptimizedPipelines(VkDevice device);
 
@@ -57,9 +86,14 @@ struct PipelineLibraryCounters {
     std::array<std::uint64_t, 4> built{};
     std::uint64_t linked = 0;
     std::uint64_t optimized = 0;
+    std::array<std::uint64_t, 4> builtLocked{};
+    std::uint64_t linkedLocked = 0;
+    std::array<std::uint64_t, static_cast<std::size_t>(PipelineLibraryPath::Count)> paths{};
 };
 
 PipelineLibraryCounters PipelineLibraryCountersOf(VkDevice device);
+
+std::array<std::uint64_t, 5> GraphicsPipelineLibraryLockedTotals();
 
 }
 

@@ -1,0 +1,5 @@
+# libSceJson2
+
+## add Unknown function info
+
+- [sce::Json::Value degenerate collection sources](../../../core/libs/prx/libSceJson2/Export.cpp) - measured on a PS5 Pro at 13.60 (probes tw109/tw109b/tw110): sources whose type word is String, Array or Object while the payload header pointer is null are skipped silently. Copy construction yields the default store with null ownership metadata, preserved inactive payload bytes and zero allocator calls; assignment and `set(const Value&)` leave the destination unchanged; `Array::insert` of such a value continues and links the copied default instead of rejecting the item; `Value::swap` with either operand degenerate changes neither operand and allocates nothing. The reference `operator=` returns ABI residue for these sources; this implementation returns `*this` as the C++ contract requires. Nested element copies reach the same guard through parent collection copies but are not probed as their own shapes.

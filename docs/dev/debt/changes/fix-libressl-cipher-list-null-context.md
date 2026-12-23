@@ -1,0 +1,5 @@
+# libSceLibreSsl
+
+## change [SSL_CTX_set_cipher_list]
+
+- [SSL_CTX_set_cipher_list](../../../core/libs/prx/libSceLibreSsl/src/CipherList.cpp) (libSceLibreSsl) - nothing is checked on the console. The cipher table, the rule-string parser and the stack layout follow LibreSSL 2.5.4 [`s3_lib.c`](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libssl/s3_lib.c) and [`ssl_ciph.c`](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libssl/ssl_ciph.c), and the oracle test matches a 2.5.4 build on the table bytes and the resulting lists. Two build-time choices are assumed, not measured: every algorithm 2.5.4 enables by default is available (IDEA excluded), and the default order puts AES before ChaCha20, as 2.5.4 does on a CPU with AES-NI such as the console's. A null context faults, as LibreSSL reads its method first. A context without its internal block throws. Closes when: a console run confirms the lists for the same rule strings.
