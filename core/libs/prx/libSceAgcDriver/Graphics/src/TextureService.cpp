@@ -1159,16 +1159,26 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
         idle.emplace_back(entry.lastUsed, key);
     }
     std::sort(idle.begin(), idle.end());
-    std::uint64_t projected = pinnedBytes;
-    std::map<const void*, std::uint32_t> dropping;
+    std::set<const void*> releasable;
+    if (targetBytes != 0u) {
+        wanted = 0;
+        std::uint64_t projected = pinnedBytes;
+        std::map<const void*, std::uint32_t> dropping;
+        for (const auto& [used, key] : idle) {
+            if (projected <= targetBytes) break;
+            const auto* owner = entries.at(key).resolution.owner.get();
+            const auto found = owners.find(owner);
+            if (found == owners.end() || found->second.bytes == 0u || ++dropping[owner] != found->second.references) continue;
+            projected -= std::min(projected, found->second.bytes);
+            releasable.insert(owner);
+            wanted += found->second.references;
+        }
+    }
     std::set<DeviceImageKeys::Key> staged;
     for (const auto& [used, key] : idle) {
-        if (targetBytes != 0 ? projected <= targetBytes : staged.size() >= wanted) break;
+        if (staged.size() >= wanted) break;
+        if (targetBytes != 0u && !releasable.contains(entries.at(key).resolution.owner.get())) continue;
         staged.insert(key);
-        const auto& owner = entries.at(key).resolution.owner;
-        if (owner == nullptr) continue;
-        const auto found = owners.find(owner.get());
-        if (found != owners.end() && ++dropping[owner.get()] == found->second.references) projected -= std::min(projected, found->second.bytes);
     }
     if (staged.empty()) return false;
     commitEviction(staged, recorder);
