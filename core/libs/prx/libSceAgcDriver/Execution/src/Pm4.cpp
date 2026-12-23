@@ -527,19 +527,19 @@ void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue,
                     require(eventIndex == 4, "invalid partial-flush event index");
                     if (eventType != 0x07) graphics();
                     break;
-                case 0x16: case 0x31: case 0x2a: case 0x2c: case 0x2e:
+                case 0x06: case 0x16: case 0x31: case 0x2a: case 0x2c: case 0x2e:
                     graphics();
                     size(2);
                     require(eventIndex == 0 || eventIndex == 7, "invalid cache-flush event index");
                     break;
-                case 0x19: case 0x1a: case 0x26:
+                case 0x19: case 0x1a: case 0x26: case 0x35:
                     size(2);
-                    require(eventIndex == 0, "invalid pipeline statistics or SQ event index");
+                    require(eventIndex == 0, "invalid pipeline statistics, SQ or thread trace marker event index");
                     break;
-                case 0x24:
+                case 0x0e: case 0x24:
                     graphics();
                     size(2);
-                    require(eventIndex == 0, "invalid VGT_FLUSH event index");
+                    require(eventIndex == 0, "invalid BREAK_BATCH or VGT_FLUSH event index");
                     break;
                 case 0x01: case 0x02: case 0x03: case 0x20:
                     graphics();
