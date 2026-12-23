@@ -775,13 +775,11 @@ static int ReadClock(int clockId, KernelTimespec* tp) {
     if (clockId == SLOW_CLOCK_ID) {
         KernelTimespec monotonic{};
         if (ReadClock(4, &monotonic) != 0) return -1;
-        constexpr std::int64_t rateDivisor = 64;
         constexpr std::int64_t ticksPerSecond = 32768;
-        constexpr std::int64_t monotonicTicksPerSecond = ticksPerSecond / rateDivisor;
-        const auto ticks = (monotonic.tv_sec % rateDivisor) * monotonicTicksPerSecond
-            + monotonic.tv_nsec * monotonicTicksPerSecond / 1000000000;
-        tp->tv_sec = monotonic.tv_sec / rateDivisor;
-        tp->tv_nsec = (ticks * 1000000 / ticksPerSecond) * 1000;
+        const auto ticks = monotonic.tv_sec * ticksPerSecond
+            + monotonic.tv_nsec * ticksPerSecond / 1000000000;
+        tp->tv_sec = ticks / ticksPerSecond;
+        tp->tv_nsec = (ticks % ticksPerSecond) * 1000000 / ticksPerSecond * 1000;
         return 0;
     }
     if (IsCpuClock(clockId)) {
