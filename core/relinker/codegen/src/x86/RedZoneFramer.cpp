@@ -1562,7 +1562,7 @@ void frameSegment(
                     continue;
                 }
                 const auto pops = popsBefore(k);
-                if (!expected.empty() && pops && !(allocation > 0 && (*pops == p || !frees.contains(*pops - 1)))) continue;
+                if (!expected.empty() && pops && !(allocation > 0 && (*pops == p || !frees.contains(*pops - 1))) && !switchDispatch(seg, body, k)) continue;
                 tables = true;
                 if (!relativeDispatch(k)) opaque = true;
             }

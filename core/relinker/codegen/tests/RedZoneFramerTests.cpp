@@ -1776,6 +1776,22 @@ void keepsIslandsOffCasesInsideANopRun() {
     for (const auto& site : sites) require(site.Address >= nopCase || site.Address + site.Length <= nopCase, "a guard island's jump covered a switch case that starts inside the nop run it borrowed");
 }
 
+void keepsGuardsOffCasesOfASwitchThatPopsBeforeItsJump() {
+    const std::vector<std::uint8_t> code{
+        0x53, 0x48, 0x89, 0x74, 0x24, 0xe0, 0x83, 0xe7, 0x01, 0x48, 0x8d, 0x0d, 0x15, 0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0xb9, 0x48, 0x01, 0xc8, 0x5b, 0xff, 0xe0,
+        0x89, 0x32, 0x89, 0x72, 0x04, 0x48, 0x8b, 0x44, 0x24, 0xd8, 0xc3,
+        0xf5, 0xff, 0xff, 0xff, 0xf7, 0xff, 0xff, 0xff,
+    };
+    auto input = image({code});
+    input.functions.front().End -= 8;
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, &guards);
+    const auto secondCase = input.functions.front().Begin + 28;
+    for (const auto& site : sites) require(site.Address >= secondCase || site.Address + site.Length <= secondCase, "a guard covered a switch case because the jump after popping the pushed register was taken as a tail call");
+}
+
 void keepsIslandsOffTheEntriesOfOtherFunctions() {
     const std::vector<std::uint8_t> leafCode{
         0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0x8b, 0x44, 0x24, 0xe0, 0x48, 0x85, 0xff, 0x74, 0x02, 0x53, 0x5b,
@@ -1944,6 +1960,7 @@ int main() {
         keepsIslandsOffCasesOfATableReachedThroughACopiedRegister();
         keepsIslandsOffNopsWhileAJumpStaysOpaque();
         keepsIslandsOffCasesInsideANopRun();
+        keepsGuardsOffCasesOfASwitchThatPopsBeforeItsJump();
         keepsIslandsOffTheEntriesOfOtherFunctions();
         leavesSwitchesWhoseIndexChangesAfterItsBoundsCheckUnresolved();
         lowersRspAroundStubsOfOtherPatches();
