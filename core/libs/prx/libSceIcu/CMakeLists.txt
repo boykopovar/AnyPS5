@@ -1149,6 +1149,7 @@ set(ICU_RECOVERED_SOURCES
     FormattedValue.cpp
     FormattedValueBackend.cpp
     Idna.cpp
+    IdnaBackend.cpp
     ListFormatter.cpp
     ListFormatterBackend.cpp
     LocaleDisplayNames.cpp

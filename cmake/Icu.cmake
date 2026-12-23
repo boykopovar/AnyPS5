@@ -5,7 +5,7 @@ set(ICU_NORMALIZATION_SOURCE ${ICU_NORMALIZATION_DIR}/CommonData.cpp)
 file(MAKE_DIRECTORY ${ICU_NORMALIZATION_DIR})
 set(ICU_NORMALIZATION_DECLARATIONS "")
 set(ICU_NORMALIZATION_ENTRIES "")
-set(ICU_NORMALIZATION_FILES nfkc.nrm nfkc_cf.nrm uemoji.icu ulayout.icu)
+set(ICU_NORMALIZATION_FILES nfkc.nrm nfkc_cf.nrm uemoji.icu ulayout.icu uts46.nrm)
 list(LENGTH ICU_NORMALIZATION_FILES ICU_NORMALIZATION_COUNT)
 foreach(ICU_NORMALIZATION_FILE IN LISTS ICU_NORMALIZATION_FILES)
     string(MAKE_C_IDENTIFIER ${ICU_NORMALIZATION_FILE} ICU_NORMALIZATION_NAME)
@@ -44,6 +44,7 @@ add_library(icu_common STATIC EXCLUDE_FROM_ALL
     ${ICU_SOURCE_DIR}/common/parsepos.cpp
     ${ICU_SOURCE_DIR}/common/patternprops.cpp
     ${ICU_SOURCE_DIR}/common/propname.cpp
+    ${ICU_SOURCE_DIR}/common/punycode.cpp
     ${ICU_SOURCE_DIR}/common/putil.cpp
     ${ICU_SOURCE_DIR}/common/rbbidata.cpp
     ${ICU_SOURCE_DIR}/common/ruleiter.cpp
@@ -117,6 +118,7 @@ add_library(icu_common STATIC EXCLUDE_FROM_ALL
     ${ICU_SOURCE_DIR}/common/utrace.cpp
     ${ICU_SOURCE_DIR}/common/utrie2.cpp
     ${ICU_SOURCE_DIR}/common/utrie_swap.cpp
+    ${ICU_SOURCE_DIR}/common/uts46.cpp
     ${ICU_SOURCE_DIR}/common/uvector.cpp
     ${ICU_SOURCE_DIR}/common/uvectr32.cpp
     ${ICU_NORMALIZATION_SOURCE})
