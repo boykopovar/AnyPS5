@@ -75,6 +75,7 @@
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -120,13 +121,21 @@ TFunction ReadSlot(PrintStream* out, std::size_t slot, const char* function) {
 
 std::string CopyGuestCString(const char* characters, const char* function) {
     if (!characters) throw std::invalid_argument(std::string(function) + ": null WTF::ASCIILiteral string");
+    constexpr std::size_t BlockSize = 4096;
     std::string result;
-    for (std::size_t offset = 0;; ++offset) {
-        char character = '\0';
-        if (!GuestCopyIn_nid_no_patch(&character, characters + offset, 1))
+    const auto* cursor = reinterpret_cast<const unsigned char*>(characters);
+    for (;;) {
+        const std::size_t block = BlockSize - reinterpret_cast<std::uintptr_t>(cursor) % BlockSize;
+        unsigned char chunk[BlockSize];
+        if (!GuestCopyIn_nid_no_patch(chunk, cursor, block))
             throw std::invalid_argument(std::string(function) + ": unreadable WTF::ASCIILiteral string");
-        if (character == '\0') return result;
-        result.push_back(character);
+        if (const void* terminator = std::memchr(chunk, '\0', block)) {
+            result.append(reinterpret_cast<const char*>(chunk),
+                          static_cast<std::size_t>(static_cast<const unsigned char*>(terminator) - chunk));
+            return result;
+        }
+        result.append(reinterpret_cast<const char*>(chunk), block);
+        cursor += block;
     }
 }
 
@@ -165,19 +174,31 @@ void PrintInternal(PrintStream* out, WTF::ClockType type);
 struct PrintStreamScope {
     PrintStream* out{nullptr};
     EndFunction endFn{nullptr};
+    bool active{true};
 
     ~PrintStreamScope() {
-        if (endFn) endFn(out);
+        if (!active || !endFn) return;
+        try {
+            endFn(out);
+        } catch (...) {
+        }
     }
 };
 
-template<typename... TValues>
-void Print(PrintStream* out, const TValues&... values) {
+template<typename TPrint>
+void PrintWithStream(PrintStream* out, TPrint print) {
     const auto beginFn = ReadSlot<BeginFunction>(out, NKWebKit::WtfDumpAbi::PrintStreamBegin, "WTF::PrintStream::begin");
     const auto endFn = ReadSlot<EndFunction>(out, NKWebKit::WtfDumpAbi::PrintStreamEnd, "WTF::PrintStream::end");
     PrintStream* stream = beginFn(out);
-    const PrintStreamScope scope{out, endFn};
-    (PrintInternal(stream, values), ...);
+    PrintStreamScope scope{out, endFn};
+    print(stream);
+    scope.active = false;
+    endFn(out);
+}
+
+template<typename... TValues>
+void Print(PrintStream* out, const TValues&... values) {
+    PrintWithStream(out, [&](PrintStream* stream) { (PrintInternal(stream, values), ...); });
 }
 
 const char* ClockTypeName(WTF::ClockType type) {
@@ -252,8 +273,14 @@ void APS5_VABI _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(const NKWebKit::Ht
     const char* characters = nullptr;
     if (!GuestCopyIn_nid_no_patch(&characters, &self->characters, sizeof(characters)))
         throw std::invalid_argument(std::string(__func__) + ": unreadable WTF::ASCIILiteral");
-    const std::string text = CopyGuestCString(characters, __func__);
-    Print(out, text.c_str());
+    if (!characters) {
+        Print(out, static_cast<const char*>(nullptr));
+        return;
+    }
+    PrintWithStream(out, [&](PrintStream* stream) {
+        const std::string text = CopyGuestCString(characters, __func__);
+        PrintInternal(stream, text.c_str());
+    });
 }
 
 }

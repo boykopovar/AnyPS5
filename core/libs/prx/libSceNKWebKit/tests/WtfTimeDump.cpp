@@ -57,6 +57,12 @@ static void APS5_VABI Flush(TestStream*) {
     std::abort();
 }
 
+static void APS5_VABI ThrowingEnd(TestStream* self) {
+    *self->log += self->tag;
+    *self->log += '!';
+    throw std::invalid_argument("end failed");
+}
+
 static TestStream* APS5_VABI Begin(TestStream* self) {
     *self->log += '<';
     *self->log += self->tag;
@@ -102,6 +108,15 @@ static void* const badVprintfVtable[] = {
     reinterpret_cast<void*>(&Flush),
     reinterpret_cast<void*>(&Begin),
     reinterpret_cast<void*>(&End),
+};
+
+static void* const throwingEndVtable[] = {
+    reinterpret_cast<void*>(&Destroy),
+    reinterpret_cast<void*>(&Destroy),
+    reinterpret_cast<void*>(&Vprintf),
+    reinterpret_cast<void*>(&Flush),
+    reinterpret_cast<void*>(&Begin),
+    reinterpret_cast<void*>(&ThrowingEnd),
 };
 
 struct Streams {
@@ -298,10 +313,37 @@ int main() {
     {
         Streams streams;
         NKWebKit::HttpAbi::ASCIILiteral unmapped{reinterpret_cast<const char*>(std::uintptr_t{0x10})};
-        NKWebKit::HttpAbi::ASCIILiteral nullString{nullptr};
         Require(Throws([&] { _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(&unmapped, streams.Out()); }));
-        Require(Throws([&] { _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(&nullString, streams.Out()); }));
-        Require(streams.log.empty());
+        Require(streams.log == "<AA>");
+    }
+
+    {
+        Streams streams;
+        NKWebKit::HttpAbi::ASCIILiteral nullString{nullptr};
+        _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(&nullString, streams.Out());
+        Require(streams.log == "<A[B:(null)]A>");
+    }
+
+    {
+        std::string log;
+        TestStream inner{testVtable, &log, 'B', nullptr};
+        inner.target = &inner;
+        TestStream outer{throwingEndVtable, &log, 'A', &inner};
+        WTF::Seconds seconds{1.0};
+        auto* const stream = reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(&outer);
+        Require(Throws([&] { _ZNK3WTF7Seconds4dumpERNS_11PrintStreamE(&seconds, stream); }));
+        Require(log == "<A[B:1.000000][B: sec]A!");
+    }
+
+    {
+        std::string log;
+        TestStream badInner{badVprintfVtable, &log, 'B', nullptr};
+        badInner.target = &badInner;
+        TestStream outer{throwingEndVtable, &log, 'A', &badInner};
+        WTF::Seconds seconds{1.0};
+        auto* const stream = reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(&outer);
+        Require(Throws([&] { _ZNK3WTF7Seconds4dumpERNS_11PrintStreamE(&seconds, stream); }));
+        Require(log == "<AA!");
     }
 
     std::puts("libSceNKWebKit WTF time dumps passed");
