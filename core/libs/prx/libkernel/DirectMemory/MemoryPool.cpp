@@ -184,6 +184,10 @@ struct PhysicalMemoryPool {
         uint64_t lo, hi;
         if (!PageSpan(start, len, lo, hi)) return false;
 
+        BlockMap::iterator first = _blocks.upper_bound(lo);
+        if (first != _blocks.begin() && std::prev(first)->second.end > lo) --first;
+        if (std::all_of(first, _blocks.lower_bound(hi), [&](const auto& block) { return block.second.type == memoryType; })) return true;
+
         const bool splitLo = _splitAt(lo);
         try {
             _splitAt(hi);

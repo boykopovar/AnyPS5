@@ -1587,6 +1587,61 @@ static void CheckMtypeprotect() {
     Require(sceKernelReleaseDirectMemory(phys, page * 3) == 0);
 }
 
+static void CheckMapDirectMemory2Type() {
+    constexpr std::size_t page = 0x4000;
+    constexpr int keepType = -1;
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 3, 0, 0, &phys) == 0);
+    const auto map = [&](std::size_t first, std::size_t count, int type) {
+        void* mapped = nullptr;
+        Require(sceKernelMapDirectMemory2(&mapped, page * count, type, 3, 0, phys + static_cast<std::int64_t>(page * first), 0) == 0);
+        return static_cast<unsigned char*>(mapped);
+    };
+    const auto unmap = [&](unsigned char* mapped, std::size_t count) { Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), page * count) == 0); };
+    const auto expectBlock = [&](std::size_t at, int expectedType, std::size_t first, std::size_t last) {
+        int type = -1;
+        std::int64_t start = -1;
+        std::int64_t end = -1;
+        Require(sceKernelGetDirectMemoryType(phys + static_cast<std::int64_t>(page * at), &type, &start, &end) == 0 && type == expectedType);
+        Require(start == phys + static_cast<std::int64_t>(page * first) && end == phys + static_cast<std::int64_t>(page * last));
+    };
+    const auto expectMapped = [&](const unsigned char* address, int expectedType, std::size_t count) {
+        VirtualQueryInfo info{};
+        Require(sceKernelVirtualQuery(address, 0, &info, sizeof(info)) == 0 && info.is_direct && info.memory_type == expectedType);
+        Require(info.start == reinterpret_cast<std::uintptr_t>(address) && info.end == info.start + page * count);
+    };
+
+    auto* same = map(1, 1, 0);
+    expectMapped(same, 0, 1);
+    unmap(same, 1);
+    expectBlock(1, 0, 0, 3);
+
+    auto* retyped = map(1, 1, 3);
+    expectMapped(retyped, 3, 1);
+    unmap(retyped, 1);
+    expectBlock(0, 0, 0, 1);
+    expectBlock(1, 3, 1, 2);
+    expectBlock(2, 0, 2, 3);
+
+    auto* kept = map(0, 3, keepType);
+    expectMapped(kept, 0, 1);
+    expectMapped(kept + page, 3, 1);
+    expectMapped(kept + page * 2, 0, 1);
+    void* refused = nullptr;
+    Require(sceKernelMapDirectMemory2(&refused, page, -2, 3, 0, phys, 0) == SCE_KERNEL_ERROR_EINVAL && refused == nullptr);
+    Require(sceKernelMapDirectMemory2(&refused, page, 5, 3, 0, phys + 1, 0) == SCE_KERNEL_ERROR_EINVAL && refused == nullptr);
+    expectBlock(0, 0, 0, 1);
+
+    auto* whole = map(0, 3, 5);
+    for (std::size_t index = 0; index < 3; ++index) {
+        expectMapped(whole + page * index, 5, 1);
+        expectMapped(kept + page * index, 5, 1);
+    }
+    unmap(whole, 3);
+    unmap(kept, 3);
+    Require(sceKernelReleaseDirectMemory(phys, page * 3) == 0);
+}
+
 static void CheckMemoryPoolArguments() {
     constexpr std::size_t page = 0x4000;
     constexpr int einval = static_cast<int>(0x80020016u);
@@ -6586,6 +6641,7 @@ int main(int argc, char** argv) {
     CheckGetDirectMemoryType();
     CheckDirectMemoryQuery();
     CheckMtypeprotect();
+    CheckMapDirectMemory2Type();
     CheckMapUnallocatedDirectMemory();
     CheckMemoryPoolArguments();
     CheckHeapAlignment();
