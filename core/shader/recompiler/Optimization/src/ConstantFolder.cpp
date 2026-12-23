@@ -1,4 +1,5 @@
 #include "Optimization/ConstantFolder.hpp"
+#include "IntermediateRepresentation/IdMap.hpp"
 #include "IntermediateRepresentation/IrBuilder.hpp"
 #include "IntermediateRepresentation/IrMetadata/StageIO.hpp"
 
@@ -581,20 +582,22 @@ ValueSet possibleValues(const IrValue& value, std::uint32_t depth, std::uint32_t
 class OperandFacts {
 public:
     KnownBits Bits(const IrValue& value) {
-        if (const auto found = bits.find(&value); found != bits.end()) return found->second;
+        if (const auto* found = bits.Find(&value)) return *found;
         std::uint32_t budget = FactBudget;
-        return bits.emplace(&value, knownBits(value, KnownBitsDepth, budget)).first->second;
+        bits.Emplace(&value, knownBits(value, KnownBitsDepth, budget));
+        return bits.At(&value);
     }
 
     const ValueSet& Values(const IrValue& value) {
-        if (const auto found = values.find(&value); found != values.end()) return found->second;
+        if (const auto* found = values.Find(&value)) return *found;
         std::uint32_t budget = FactBudget;
-        return values.emplace(&value, possibleValues(value, ValueSetDepth, budget)).first->second;
+        values.Emplace(&value, possibleValues(value, ValueSetDepth, budget));
+        return values.At(&value);
     }
 
 private:
-    std::unordered_map<const IrValue*, KnownBits> bits;
-    std::unordered_map<const IrValue*, ValueSet> values;
+    IdMap<IrValue, KnownBits> bits;
+    IdMap<IrValue, ValueSet> values;
 };
 
 bool foldEqualityByValueSet(IrBuilder& builder, IrValue& inst, bool equal, OperandFacts& facts) {
@@ -667,6 +670,29 @@ bool replaceBinaryIdentity(IrValue& inst, IrType type, std::uint64_t identity) {
     if (isImmediate(rhs, type) && (type == IrType::U32 ? rhs.ImmediateU32() == identity : rhs.ImmediateU64() == identity)) {
         replaceWith(inst, lhs);
         return true;
+    }
+    return false;
+}
+
+bool foldXorCancellation(IrBuilder& builder, IrValue& inst) {
+    auto& lhs = resolveArg(inst, 0);
+    auto& rhs = resolveArg(inst, 1);
+    if (&lhs == &rhs) {
+        replaceWith(inst, builder.Constant(0u));
+        return true;
+    }
+    for (std::size_t side = 0; side < 2u; ++side) {
+        auto& inner = side == 0u ? lhs : rhs;
+        const auto& other = side == 0u ? rhs : lhs;
+        if (inner.Opcode() != IrOpcode::BitwiseXor32) {
+            continue;
+        }
+        for (std::size_t index = 0; index < 2u; ++index) {
+            if (&resolveArg(inner, index) == &other) {
+                replaceWith(inst, resolveArg(inner, 1u - index));
+                return true;
+            }
+        }
     }
     return false;
 }
@@ -1275,7 +1301,8 @@ bool tryFoldValue(IrProgram& program, IrValue& value, OperandFacts& facts) {
                 return true;
             }
             if (replaceBinaryIdentity(value, IrType::U32, 0u)) return true;
-            return opcode == IrOpcode::BitwiseOr32 && mergeMaskedParts(program, value);
+            if (opcode == IrOpcode::BitwiseXor32) return foldXorCancellation(builder, value);
+            return mergeMaskedParts(program, value);
         }
         case IrOpcode::BitwiseNot32: {
             auto& operand = resolveArg(value, 0);
@@ -1433,7 +1460,7 @@ void ConstantFolder::Fold(IrProgram& program, std::span<IrBlock* const> blocks) 
         OperandFacts facts;
         for (IrBlock* block : blocks) {
             for (IrValue* inst : block->Instructions()) {
-                const auto success = tryFoldValue(program, *inst, facts);
+                tryFoldValue(program, *inst, facts);
             }
         }
         std::vector<IrValue*> phis;

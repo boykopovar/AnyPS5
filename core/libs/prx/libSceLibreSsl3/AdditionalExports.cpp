@@ -7,10 +7,6 @@
 
 extern "C" {
 
-int APS5_VABI SSL_CTX_set0_chain_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 std::int64_t APS5_VABI tls_read_nid_postfix(TlsContext* context, void* buffer, std::size_t length) {
     return TlsTransportRead_nid_no_patch(context, buffer, length);
 }
@@ -25,10 +21,6 @@ int APS5_VABI X509_NAME_add_entry_by_txt_nid_postfix() {
 
 int APS5_VABI tls_handshake_nid_postfix(TlsContext* context) {
     return TlsTransportHandshake_nid_no_patch(context);
-}
-
-int APS5_VABI X509_set_pubkey_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI tls_accept_socket_nid_postfix(TlsContext* context, TlsContext** cctx, int socket) {
@@ -46,20 +38,12 @@ void APS5_VABI SSL_set_quic_use_legacy_codepoint_nid_postfix(void* ssl, int useL
     (void)useLegacy;
 }
 
-int APS5_VABI RSAPublicKey_dup_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI Unknown_PBYz0kpXwg8_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("PBYz0kpXwg8", Unknown_PBYz0kpXwg8_nid_no_patch);
 
 int APS5_VABI SSL_get_peer_quic_transport_params_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI X509_set_issuer_name_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -78,14 +62,6 @@ void APS5_VABI EC_POINT_clear_free_nid_postfix(EcPoint* point) {
 
 
 int APS5_VABI SSL_provide_quic_data_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI ECDSA_do_verify_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI X509_add1_ext_i2d_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
