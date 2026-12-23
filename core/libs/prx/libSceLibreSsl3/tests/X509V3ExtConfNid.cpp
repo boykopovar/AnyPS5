@@ -455,6 +455,8 @@ void TestPlainFailures() {
     RequireNotImplemented([] { Conf(87, "CA:TRUE"); });
     Require(Conf(82, "0") == nullptr);
     Require(Conf(82, "0G") == nullptr);
+    RequireNotImplemented([] { Conf(82, "hash"); });
+    RequireNotImplemented([] { Conf(82, "critical,hash"); });
     Require(allocations.empty());
 }
 

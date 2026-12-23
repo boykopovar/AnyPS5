@@ -1016,6 +1016,7 @@ LibreSsl3X509Extension* PlainExtension(void* conf, int nid, bool critical, std::
             std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(text.data()), text.size()));
         break;
     case 82: {
+        if (text == "hash") NotImplemented_nid_no_patch(__func__);
         std::vector<unsigned char> bytes;
         if (!ParseHex(text, bytes)) return nullptr;
         AppendTlv(der, OctetStringTag, bytes);
