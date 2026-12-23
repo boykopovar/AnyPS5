@@ -38,6 +38,7 @@ struct BufferResource {
     std::uint32_t staticReadExtent = 0;
     bool baseFormattedReads = false;
     std::vector<BufferReadZeroMask> baseReadZeroMasks;
+    std::uint32_t vertexExtent = 0;
 
     bool operator==(const BufferResource& other) const = default;
 };

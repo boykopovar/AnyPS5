@@ -2753,8 +2753,9 @@ std::size_t ShaderResources::RefreshStorageChangedOutsideWatch() {
     return refreshed;
 }
 
-ShaderResources::ShaderResources(const Context& context, std::span<const CompiledShader> shaders, const ColorTarget& target, std::uint32_t colorAttachments, std::uint64_t indexAddress, std::size_t indexBytes, std::span<const GuestMemorySnapshot> snapshots, bool deviceStaging) : context(context), guestMemory(context) {
+ShaderResources::ShaderResources(const Context& context, std::span<const CompiledShader> shaders, const ColorTarget& target, std::uint32_t colorAttachments, std::uint64_t indexAddress, std::size_t indexBytes, std::span<const GuestMemorySnapshot> snapshots, bool deviceStaging, std::optional<std::uint32_t> maxVertex) : context(context), guestMemory(context) {
     drawBuild = true;
+    drawMaxVertex = maxVertex;
     const bool addressTables = std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && std::ranges::any_of(shader.program->bindings, [](const auto& binding) { return binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable; }); });
     if (deviceStaging && !addressTables) {
         guestMemory.AllowDeviceStaging();
@@ -6646,11 +6647,11 @@ std::uint64_t ShaderResources::GuestBufferBytes(const ShaderRecompiler::Descript
     return std::max(bytes, static_cast<std::uint64_t>(binding.bufferReadExtent[element]));
 }
 
-std::uint64_t ShaderResources::guestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) const {
+std::uint64_t ShaderResources::guestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element, std::optional<std::uint32_t> maxVertex) const {
     const auto* words = binding.guestDescriptor.data() + element * 4u;
     const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1] & ~0x40000000u, words[2], words[3]}};
     const auto address = descriptor.Base48();
-    auto byteSize = descriptor.Type() == 3u ? static_cast<std::uint64_t>(descriptor.NumRecords()) : GuestBufferBytes(binding, element);
+    auto byteSize = VertexBoundBytes(binding, static_cast<std::uint32_t>(element), maxVertex);
     if (byteSize > context.limits.maxStorageBufferRange) {
         const auto mappedEnd = RegisteredReadableEnd(address);
         if (mappedEnd <= address) byteSize = 0;
@@ -6691,7 +6692,7 @@ std::size_t ShaderResources::addGuestBuffer(const ShaderRecompiler::DescriptorBi
     Require(descriptor.Type() == 0u || descriptor.Type() == 3u, "buffer descriptor uses an unsupported type");
     Require(descriptor.Type() != 3u || (!descriptor.SwizzleEnabled() && descriptor.OutOfBounds() >= 2u), "indexed shader buffer addressing is not implemented for this descriptor");
     const auto address = descriptor.Base48();
-    const auto declaredBytes = guestBufferBytes(binding, element);
+    const auto declaredBytes = guestBufferBytes(binding, element, drawMaxVertex);
     const auto byteSize = ReadBoundBytes(binding, element, declaredBytes, written);
     if (byteSize == 0 || address == 0) {
         allocations.push_back({0, EmptyBufferBytes, false, nullptr, ShaderRecompiler::DescriptorRole::GuestBuffers, false});
@@ -8596,7 +8597,7 @@ ShaderResources::DrawBindings::~DrawBindings() {
     release(fragmentLayout, fragmentAllocation);
 }
 
-std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target) const {
+std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target, std::optional<std::uint32_t> maxVertex) const {
     std::vector<MovedBuffer> moved;
     std::size_t movedBytes = 0;
     if ((_set == VK_NULL_HANDLE && fragment.set == VK_NULL_HANDLE) || (usesBda && !spaceReuse)) return moved;
@@ -8623,7 +8624,7 @@ std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedR
                 const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
                 const auto address = descriptor.Base48();
                 const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
-                const auto size = ReadBoundBytes(binding, element, BytesUpToTarget(address, guestBufferBytes(binding, element), descriptor.Type() == 3u ? 0u : descriptor.Stride(), written ? nullptr : target), written);
+                const auto size = ReadBoundBytes(binding, element, BytesUpToTarget(address, guestBufferBytes(binding, element, maxVertex), descriptor.Type() == 3u ? 0u : descriptor.Stride(), written ? nullptr : target), written);
                 const auto index = kept->allocations[element];
                 const auto& item = allocations[index];
                 const bool empty = size == 0 || address == 0;
@@ -8779,6 +8780,40 @@ std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedD
         moved.push_back({index, 0, item.size, binding.guestDescriptor});
     }
     return moved;
+}
+
+bool ShaderResources::BindsVertexRange(std::span<const CompiledShader> shaders, const ColorTarget* target, std::optional<std::uint32_t> maxVertex) const {
+    for (const auto& shader : shaders) {
+        if (shader.program == nullptr) return false;
+        for (const auto& binding : shader.program->bindings) {
+            if (binding.role != ShaderRecompiler::DescriptorRole::GuestBuffers || binding.guestDescriptor.size() != static_cast<std::size_t>(binding.count) * 4u) continue;
+            const auto kept = std::find_if(bindings.begin(), bindings.end(), [&](const Binding& item) { return item.layout.binding == binding.binding; });
+            for (std::uint32_t element = 0; element < binding.count && element < binding.bufferVertexExtent.size(); ++element) {
+                if (binding.bufferVertexExtent[element] == 0u) continue;
+                if (kept == bindings.end() || kept->allocations.size() != binding.count) return false;
+                const auto* words = binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4u;
+                const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
+                const auto& item = allocations[kept->allocations[element]];
+                if (!item.guest) continue;
+                const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
+                const auto bytes = guestBufferBytes(binding, element, maxVertex);
+                if (item.address != descriptor.Base48() || item.size != ReadBoundBytes(binding, element, BytesUpToTarget(descriptor.Base48(), bytes, descriptor.Type() == 3u ? 0u : descriptor.Stride(), written ? nullptr : target), written)) return false;
+            }
+        }
+    }
+    return true;
+}
+
+std::uint64_t ShaderResources::VertexBoundBytes(const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t element, std::optional<std::uint32_t> maxVertex) {
+    Require(binding.guestDescriptor.size() >= (static_cast<std::size_t>(element) + 1u) * 4u, "buffer descriptor must contain four DWORDs");
+    const auto* words = binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4u;
+    const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
+    const auto bytes = descriptor.Type() == 3u ? static_cast<std::uint64_t>(descriptor.NumRecords()) : GuestBufferBytes(binding, element);
+    const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
+    const auto extent = element < binding.bufferVertexExtent.size() ? binding.bufferVertexExtent[element] : 0u;
+    if (!maxVertex.has_value() || written || extent == 0u || descriptor.Type() == 3u || descriptor.SwizzleEnabled() || descriptor.AddTid()) return bytes;
+    const auto reach = (static_cast<std::uint64_t>(*maxVertex) * descriptor.Stride() + extent + 15u) & ~std::uint64_t{15};
+    return std::min(bytes, reach);
 }
 
 bool ShaderResources::MovedInputsPending(const CompiledShader& shader) const {
