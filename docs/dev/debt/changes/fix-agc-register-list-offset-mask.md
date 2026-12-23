@@ -1,0 +1,5 @@
+# libSceAgc
+
+## change [sceAgcCbSetShRegistersDirect, sceAgcCbSetUcRegistersDirect]
+
+- [sceAgcCbSetShRegistersDirect, sceAgcCbSetUcRegistersDirect](../../../core/libs/prx/libSceAgc/Cb/src/Registers.cpp) (libSceAgc) - a register list may start at any byte address, and its 8-byte `{offset, value}` entries are copied byte for byte. PPSA26344 (02.002.000) passes the `sh_registers` lists of compute shader headers that sit 1 byte past an 8-byte boundary in `core_common_subcore.core_b1_fx.sprig.xpps` ([#902](https://github.com/boykopovar/AnyPS5/pull/902)), so those lists start at 1 mod 4 (0x8021363131 in an open-world run). The title runs on the console with these lists, and a PS5 (firmware 11.60, payload process; a title process may differ) read lists starting at bytes 1, 2 and 3 past a 4-byte boundary at the given address and not at a rounded-down one (two runs, prototype assumed; rounding to 4 or 8 bytes not told apart). It kept only the low 16 bits of an offset dword in the packet (source `0x1f18110a` gave `0x0000110a`), as AnyPS5 does.

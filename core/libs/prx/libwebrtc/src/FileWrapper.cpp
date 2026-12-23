@@ -1,5 +1,6 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
 #include <algorithm>
@@ -28,8 +29,11 @@ WebRtcFileWrapper CopyInWrapper(const WebRtcFileWrapper* wrapper, const char* me
 }
 
 bool WritableWrapper(WebRtcFileWrapper* wrapper) {
+    if (!wrapper)
+        return false;
     ErrnoGuard errnoGuard;
-    return wrapper != nullptr && GuestWritable_nid_no_patch(wrapper, sizeof(*wrapper));
+    const GuestArena::HostWrite hostWrite(wrapper, sizeof(*wrapper));
+    return hostWrite.Open() && GuestWritable_nid_no_patch(wrapper, sizeof(*wrapper));
 }
 
 bool CopyOutWrapper(WebRtcFileWrapper* wrapper, const WebRtcFileWrapper& local) {

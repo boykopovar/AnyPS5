@@ -223,6 +223,28 @@ static void CheckBedWriteBounds() {
     Require(sceAudio3dTerminate() == 0, "terminate after bed bounds check succeeds");
 }
 
+static void CheckFailedOpenStoresPortSettings() {
+    Require(sceAudio3dInitialize(0) == 0, "initialize for failed-open store check succeeds");
+    Audio3dOpenParameters parameters{};
+    sceAudio3dGetDefaultOpenParameters(&parameters);
+    std::uint32_t portId = 0xFFFFFFFFu;
+    Require(sceAudio3dPortOpen(0xFF, &parameters, &portId) == 0 && portId == 0,
+            "open default-mode port succeeds");
+
+    Audio3dOpenParameters rejected{};
+    sceAudio3dGetDefaultOpenParameters(&rejected);
+    rejected.granularity = 0x200;
+    rejected.buffer_mode = 1;
+    std::uint32_t rejectedId = 0xFFFFFFFFu;
+    Require(sceAudio3dPortOpen(0xFF, &rejected, &rejectedId) == static_cast<int>(0x80EA0004),
+            "failed open with buffer mode 1 reports invalid parameter");
+    Require(rejectedId == 0xFFFFFFFFu, "failed open leaves the port id untouched");
+    Require(sceAudio3dPortAdvance(0) == static_cast<int>(0x80EA0008),
+            "failed open stores the rejected buffer mode before its checks");
+    Require(sceAudio3dPortClose(0) == 0, "close port after failed-open store check succeeds");
+    Require(sceAudio3dTerminate() == 0, "terminate after failed-open store check succeeds");
+}
+
 int main() {
     CheckErrorStrings();
     CheckInvalidDestination();
@@ -245,4 +267,5 @@ int main() {
     Require(sceAudio3dTerminate() == 0, "second terminate succeeds");
     Require(sceAudio3dTerminate() == static_cast<int>(0x80EA0007), "terminate after second terminate reports not ready");
     CheckBedWriteBounds();
+    CheckFailedOpenStoresPortSettings();
 }

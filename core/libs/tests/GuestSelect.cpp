@@ -139,6 +139,32 @@ static void SocketClosedDuringAWait() {
     Require(noticed[noticed.size() / 2] < std::chrono::milliseconds(35));
 }
 
+#ifdef _WIN32
+extern "C" void GuestSocketClosingForTests_nid_no_patch(void (*hook)(int descriptor));
+
+static int closingSelectResult = 0;
+static int closingSelectError = 0;
+
+static void SelectWhileClosing(int descriptor) {
+    GuestDescriptorSet read{};
+    read.Add(descriptor);
+    const GuestTimeval zero{0, 0};
+    *__error_nid_postfix() = 0;
+    closingSelectResult = select_nid_postfix(descriptor + 1, read.words.data(), nullptr, nullptr, &zero);
+    closingSelectError = *__error_nid_postfix();
+}
+
+static void SelectInsideASocketCloseFailsWithEbadf() {
+    const int socket = socket_nid_postfix(2, 2, 0);
+    Require(socket >= 0);
+    GuestSocketClosingForTests_nid_no_patch(SelectWhileClosing);
+    const int closed = close_nid_postfix(socket);
+    GuestSocketClosingForTests_nid_no_patch(nullptr);
+    Require(closed == 0);
+    Require(closingSelectResult == -1 && closingSelectError == GuestEbadf);
+}
+#endif
+
 static void Kqueues() {
     const int kq = kqueue_nid_postfix();
     Require(kq >= 0 && kq < GuestDescriptorLimit);
@@ -318,6 +344,35 @@ int main() {
         GuestDescriptorSet onlyExcept{};
         onlyExcept.Add(file);
         Require(select_nid_postfix(file + 1, nullptr, nullptr, onlyExcept.words.data(), &zero) == 0 && !onlyExcept.Has(file));
+        std::intptr_t semaphore = -1;
+        Require(ksem_init_nid_postfix(&semaphore, 0) == 0 && semaphore >= 0);
+        const int ksem = static_cast<int>(semaphore);
+        GuestDescriptorSet ksemRead{};
+        GuestDescriptorSet ksemWrite{};
+        GuestDescriptorSet ksemExcept{};
+        ksemRead.Add(ksem);
+        ksemWrite.Add(ksem);
+        ksemExcept.Add(ksem);
+        Require(select_nid_postfix(ksem + 1, ksemRead.words.data(), ksemWrite.words.data(), ksemExcept.words.data(), &zero) == 2);
+        Require(ksemRead.Has(ksem) && ksemWrite.Has(ksem) && !ksemExcept.Has(ksem));
+        GuestDescriptorSet ksemOnlyExcept{};
+        ksemOnlyExcept.Add(ksem);
+        Require(select_nid_postfix(ksem + 1, nullptr, nullptr, ksemOnlyExcept.words.data(), &zero) == 0 && !ksemOnlyExcept.Has(ksem));
+        Require(ksem_destroy_nid_postfix(semaphore) == 0);
+        const int null = open_nid_postfix("/dev/null", 2, 0);
+        Require(null >= 0);
+        GuestDescriptorSet nullRead{};
+        GuestDescriptorSet nullWrite{};
+        GuestDescriptorSet nullExcept{};
+        nullRead.Add(null);
+        nullWrite.Add(null);
+        nullExcept.Add(null);
+        Require(select_nid_postfix(null + 1, nullRead.words.data(), nullWrite.words.data(), nullExcept.words.data(), &zero) == 2);
+        Require(nullRead.Has(null) && nullWrite.Has(null) && !nullExcept.Has(null));
+        Require(close_nid_postfix(null) == 0);
+        GuestDescriptorSet destroyed{};
+        destroyed.Add(ksem);
+        Require(select_nid_postfix(ksem + 1, destroyed.words.data(), nullptr, nullptr, &zero) == -1 && *__error_nid_postfix() == 9);
         Require(close_nid_postfix(random) == 0 && close_nid_postfix(file) == 0 && unlink_nid_postfix(path.c_str()) == 0);
     }
 
@@ -493,5 +548,8 @@ int main() {
         Require(*__error_nid_postfix() == GuestEbadf);
     }
     SocketClosedDuringAWait();
+#ifdef _WIN32
+    SelectInsideASocketCloseFailsWithEbadf();
+#endif
     ReusedDescriptorNumberIsSelectedFresh();
 }
