@@ -1,4 +1,5 @@
 #include "prx/libSceFaceTracker/include/Api.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -68,5 +69,11 @@ int main() {
     WriteI32(context.data() + kTrackCount, 0);
     Require(sceFaceTrackerGetUserIdByTrackId(3, context.data()) == kErrNotFound);
     Require(sceFaceTrackerGetTrackIdByUserId(42, context.data()) == kErrNotFound);
+
+    WriteI32(context.data() + kTrackCount, 1);
+    WritePtr(context.data() + kTrackBase, reinterpret_cast<void*>(std::uintptr_t{0x10}));
+    errno = 71;
+    Require(sceFaceTrackerGetUserIdByTrackId(3, context.data()) == kErrInvalid && errno == 71);
+    Require(sceFaceTrackerGetTrackIdByUserId(42, context.data()) == kErrInvalid && errno == 71);
     return 0;
 }

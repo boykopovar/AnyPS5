@@ -1,4 +1,5 @@
 #include "prx/libSceFaceTracker/include/Api.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -114,5 +115,19 @@ int main() {
     Require(featureOut == static_cast<void*>(features.data()));
     Require(featureSize == 0x4100);
     Require(std::memcmp(features.data(), feature.data(), 16) == 0);
+
+    WritePtr(context.data() + kUserDb + kUserDbEntries, reinterpret_cast<void*>(std::uintptr_t{0x10}));
+    errno = 71;
+    Require(sceFaceTrackerRegisterUser(12, feature.data(), 16, context.data()) == kErrInvalid && errno == 71);
+    Require(sceFaceTrackerUnregisterUser(7, context.data()) == kErrInvalid && errno == 71);
+    Require(sceFaceTrackerGetUserFeature(7, &featureOut, &featureSize, context.data()) == kErrInvalid && errno == 71);
+
+    WritePtr(context.data() + kUserDb + kUserDbEntries, entries.data());
+    Require(sceFaceTrackerUnregisterUser(7, context.data()) == 0);
+    WritePtr(context.data() + kUserDb + kUserDbFeatures, reinterpret_cast<void*>(std::uintptr_t{0x10}));
+    errno = 71;
+    Require(sceFaceTrackerRegisterUser(12, feature.data(), 16, context.data()) == kErrInvalid && errno == 71);
+    Require(entries[0] == 0);
+    Require(sceFaceTrackerUnregisterUser(9, context.data()) == kErrInvalid && errno == 71);
     return 0;
 }
