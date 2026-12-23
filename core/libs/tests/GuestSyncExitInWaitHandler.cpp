@@ -245,6 +245,26 @@ static void EventFlagCanceled() {
     Check(sceKernelDeleteEventFlag(flag) == 0, "delete event flag");
 }
 
+static void EventFlagClearedBeforeGrant() {
+    KernelEventFlag flag = nullptr;
+    Check(sceKernelCreateEventFlag(&flag, "flag", 0x20, 0, nullptr) == 0, "create event flag");
+    Worker exiting, waiting;
+    exiting.kind = waiting.kind = WaitKind::EventFlag;
+    exiting.flag = waiting.flag = flag;
+    exiting.waitMode = waiting.waitMode = 0x22;
+    Start(exiting);
+    Start(waiting);
+    std::this_thread::sleep_for(Settle);
+    EnterHandler(exiting);
+    Check(sceKernelClearEventFlag(flag, 0) == 0, "clear event flag before the grant");
+    Check(sceKernelSetEventFlag(flag, 1) == 0, "set event flag");
+    ExitFromHandler(exiting);
+    Await(waiting.woke, "a clear before the grant took the handoff of the event flag bits");
+    Join(waiting);
+    Join(exiting);
+    Check(sceKernelDeleteEventFlag(flag) == 0, "delete event flag");
+}
+
 static void EventFlagCleared() {
     KernelEventFlag flag = nullptr;
     Check(sceKernelCreateEventFlag(&flag, "flag", 0x20, 0, nullptr) == 0, "create event flag");
@@ -292,6 +312,7 @@ int main(int argc, char** argv) {
     else if (name == "sema_head_exit") SemaHeadExitWakesNext();
     else if (name == "sema_canceled") SemaCanceled();
     else if (name == "evf_canceled") EventFlagCanceled();
+    else if (name == "evf_cleared_before_grant") EventFlagClearedBeforeGrant();
     else if (name == "evf_cleared") EventFlagCleared();
     else if (name == "evf_signaled") EventFlagSignaled();
     else if (name == "sync_woken") SyncOnAddressWoken();

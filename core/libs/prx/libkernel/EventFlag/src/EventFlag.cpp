@@ -216,6 +216,7 @@ void WakeSatisfiedWaiters(KernelEventFlagPrivate* flag) {
             } else if (waiter->waitMode & EVF_WAITMODE_CLEAR_PAT) {
                 flag->_pattern &= ~waiter->bitPattern;
             }
+            waiter->generation = flag->_generation;
             flag->releaseWaiter(waiter, WaiterNode::Outcome::Satisfied);
         }
         waiter = next;
@@ -423,7 +424,6 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
     WaiterNode waiter;
     waiter.bitPattern = bit_pattern;
     waiter.waitMode = wait_mode;
-    waiter.generation = flag->_generation;
     flag->pushWaiter(&waiter);
     bool cleanedUp = false;
     struct WaiterGuard {
