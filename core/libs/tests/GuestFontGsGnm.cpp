@@ -1023,7 +1023,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--module") {
-        if (!std::filesystem::is_regular_file(ModuleDirectory(ArgumentPath(argv, 0)) / "libSceFontGs.sprx")) return 77;
+        Require(std::filesystem::is_regular_file(ModuleDirectory(ArgumentPath(argv, 0)) / "libSceFontGs.sprx"));
         GnmSurfaceModes(ArgumentPath(argv, 0), "-service");
         return 0;
     }
