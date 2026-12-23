@@ -5453,8 +5453,8 @@ bool bdaStagingTests(const Device& device, Recorder& recorder, bool includeOverl
         recorder.AfterRun([&](Recorder& current) { secondMemory.RecordCopyBacks(current); });
         static_cast<void>(recorder.Commands());
         recorder.Sync();
-        firstMemory.MarkDirectWrites();
-        secondMemory.MarkDirectWrites();
+        firstMemory.MarkDirectWrites(recorder);
+        secondMemory.MarkDirectWrites(recorder);
         const auto base = static_cast<std::size_t>((left - address) / sizeof(std::uint32_t));
         for (std::size_t index = 0; index < (overlapBytes + shift) / sizeof(std::uint32_t); ++index) {
             const auto expected = index < shift / sizeof(std::uint32_t) ? 0x22222222u : 0x33333333u;
