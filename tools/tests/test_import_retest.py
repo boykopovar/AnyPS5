@@ -68,7 +68,10 @@ class TrackerTests(unittest.TestCase):
     def test_non_utf8_tracker_error_names_the_file(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "Jos\u00e9" / "tracker-\u00e9.md"
-            path.parent.mkdir()
+            try:
+                path.parent.mkdir()
+            except UnicodeEncodeError:
+                path = Path(folder) / "tracker.md"
             path.write_bytes(b"\xff\xfe| `a` | Data | |\n")
             with self.assertRaises(ValueError) as caught:
                 tracker.read_input(path)
