@@ -1,6 +1,7 @@
 #include "prx/libSceXml/src/SaxParser.hpp"
 
 #include "prx/libSceXml/src/AttributeList.hpp"
+#include "prx/libSceXml/src/Document.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <cerrno>
@@ -537,13 +538,8 @@ int ParserParse(XmlHandle* self, const XmlString* text, bool last) {
     if (self == nullptr) throw std::invalid_argument("sce::Xml::Sax::Parser::parse: null object");
     void* impl = LoadHandleImpl(self, "sce::Xml::Sax::Parser::parse");
     if (impl == nullptr) return ErrorNotInitialized;
-    if (text == nullptr) return ErrorInvalidParameter;
-    XmlString localText{};
-    const int savedErrno = errno;
-    const bool copiedText = GuestCopyIn_nid_no_patch(&localText, text, sizeof(localText));
-    errno = savedErrno;
-    if (!copiedText) throw std::logic_error("sce::Xml::Sax::Parser::parse: reading an unreadable string");
-    if (localText.buffer == nullptr || localText.size == 0) return ErrorInvalidParameter;
+    const XmlString input = XmlDom::ReadGuestStringDescriptor(text, "sce::Xml::Sax::Parser::parse");
+    if (input.buffer == nullptr || input.size == 0) return ErrorInvalidParameter;
     ParserState* state = StateOf(impl, "sce::Xml::Sax::Parser::parse");
     if (!state->inProgress) state->document = DocumentState{};
     if (state->adapterBlock == nullptr) {
@@ -551,20 +547,13 @@ int ParserParse(XmlHandle* self, const XmlString* text, bool last) {
         return ErrorHandlerNotSet;
     }
     if (state->handler == nullptr) Unmeasured("a null document handler is dereferenced by the 13.42 module and is not measured");
-    const int readErrno = errno;
-    const bool readable = GuestReadable_nid_no_patch(localText.buffer, localText.size);
-    errno = readErrno;
-    if (!readable) throw std::logic_error("sce::Xml::Sax::Parser::parse: reading an unreadable buffer");
 
     DocumentState& doc = state->document;
-    std::string combined;
-    std::string_view in(localText.buffer, localText.size);
-    if (!doc.pending.empty()) {
-        combined = std::move(doc.pending);
-        doc.pending.clear();
-        combined.append(in);
-        in = combined;
-    }
+    if (!XmlDom::AppendGuestBuffer(doc.pending, input)) throw std::logic_error("sce::Xml::Sax::Parser::parse: reading an unreadable buffer");
+    const std::string combined = std::move(doc.pending);
+    doc.pending.clear();
+    std::string_view in(combined);
+
     if (!doc.started) {
         const bool partialBom1 = in.size() == 1 && static_cast<unsigned char>(in[0]) == 0xef;
         const bool partialBom2 = in.size() == 2 && static_cast<unsigned char>(in[0]) == 0xef &&
