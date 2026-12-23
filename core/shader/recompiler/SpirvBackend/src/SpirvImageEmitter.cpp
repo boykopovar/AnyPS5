@@ -4667,12 +4667,14 @@ void EmitImageBvhIntersectRay(SpirvValueEmitContext& ctx, const IrValue& inst) {
         const auto boxSort = op(spv::OpINotEqual, boolean, op(spv::OpBitwiseAnd, u32, word[1], uint(0x80000000u)), uint(0u));
         const auto barycentrics = op(spv::OpINotEqual, boolean, op(spv::OpBitwiseAnd, u32, word[3], uint(1u << 24u)), uint(0u));
         const auto nodeAddress = op(spv::OpIAdd, u64, op(spv::OpShiftLeftLogical, u64, baseUnits, BdaConstant(state, 8u)), op(spv::OpShiftLeftLogical, u64, op(spv::OpBitwiseAnd, u64, node, BdaConstant(state, ~std::uint64_t{7u})), BdaConstant(state, 3u)));
+        const auto isImage = op(spv::OpINotEqual, boolean, op(spv::OpBitwiseAnd, u32, word[3], uint(0x80000000u)), uint(0u));
         const auto within = [&](spv::Op compare) {
-            const auto inRange = op(compare, boolean, nodeIndex, lastNode);
+            const auto inRange = both(isImage, op(compare, boolean, nodeIndex, lastNode));
             return node64 ? inRange : both(op(spv::OpINotEqual, boolean, baseUnits, BdaConstant(state, 0u)), inRange);
         };
         const auto valid = within(spv::OpULessThanEqual);
-        const auto isTriangle = both(valid, op(spv::OpULessThanEqual, boolean, type, uint(3u)));
+        const auto isTriangleType = op(spv::OpULessThanEqual, boolean, type, uint(3u));
+        const auto isTriangle = both(valid, isTriangleType);
         const auto isBox16 = both(valid, op(spv::OpIEqual, boolean, type, uint(4u)));
         const auto isBox32 = both(within(spv::OpULessThan), op(spv::OpIEqual, boolean, type, uint(5u)));
 
@@ -4845,7 +4847,9 @@ void EmitImageBvhIntersectRay(SpirvValueEmitContext& ctx, const IrValue& inst) {
             return compose(children);
         };
 
-        const auto none = compose({invalid, invalid, invalid, invalid});
+        const auto isTrianglePastEnd = both(isTriangleType, op(spv::OpUGreaterThan, boolean, nodeIndex, lastNode));
+        const auto untested = [&](std::uint32_t pastEnd) { return selectU(isImage, selectU(isTrianglePastEnd, pastEnd, invalid), uint(0u)); };
+        const auto none = compose({untested(uint(0x7f800000u)), untested(uint(0x3f800000u)), untested(selectU(barycentrics, uint(0u), invalid)), untested(uint(0u))});
         const auto tested = EmitValueOrDefaultIfCondition(state, isTriangle, result4, none, triangle);
         const auto box16 = EmitValueOrDefaultIfCondition(state, isBox16, result4, tested, [&] { return boxes(true); });
         return EmitValueOrDefaultIfCondition(state, isBox32, result4, box16, [&] { return boxes(false); });
