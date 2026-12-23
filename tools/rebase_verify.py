@@ -188,6 +188,8 @@ def addition_order_differences(root, old_base, old, new_base, new, expected_adde
     problems = []
     for path in original:
         credits = credited_order.get(path, {})
+        if not credits:
+            continue
         if expected_added.get(path, collections.Counter()) != new_added.get(path, collections.Counter()):
             continue
         positions_by_text = collections.defaultdict(list)

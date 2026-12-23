@@ -238,8 +238,25 @@ class RebaseVerifyTests(unittest.TestCase):
         self.write(path, "second\nfirst\n")
         self.git("commit", "-qa", "--amend", "--no-edit")
         self.assertEqual(self.verify(), [
-            f"{path}: branch-added lines are out of order after rebase",
+            f"{path}: rebased content differs although the base content is unchanged",
         ])
+
+    def test_repeated_lines_are_in_order_when_nothing_is_credited_upstream(self):
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", "b0\nb1\n\n{\n")
+        self.git("commit", "-qam", "docs(tools): add a block")
+        fixture_base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "old", fixture_base)
+        self.write("f.txt", "b0\nb1\n\n{\n\n\n{\n")
+        self.git("commit", "-qam", "feat(tools): add a second block")
+        self.git("checkout", "-q", "main")
+        self.write("f.txt", "b0\n\n{\n\n\n{\n")
+        self.git("commit", "-qam", "docs(tools): replace a line and add a block")
+        self.git("checkout", "-q", "-B", "new", "main")
+        self.write("f.txt", "b0\n\n{\n\n\n{\n\n\n{\n")
+        self.git("commit", "-qam", "feat(tools): add a second block")
+        self.assertEqual(self.verify(), [])
 
     def test_changed_lines_keep_repository_paths_from_a_subdirectory(self):
         nested = self.root / "nested"
