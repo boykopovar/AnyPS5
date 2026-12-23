@@ -794,6 +794,20 @@ void RestoreSessionPanelLocked() {
     if (ClaimPanel()) ResetPadInputCapture(g_session->keyboard);
 }
 
+void EndSessionCompositionLocked() {
+    if (!g_session) return;
+    Session& session = *g_session;
+    if (!EnsureProjected(session).composition.Active()) return;
+    if (session.hostInputs.empty()) {
+        session.composition.Clear();
+        session.projected.composition.Clear();
+        return;
+    }
+    ImeHostInput clearPreedit;
+    clearPreedit.kind = ImeHostInputKind::Preedit;
+    QueueHostInput(session, {clearPreedit, {}});
+}
+
 void ReleasePanel() {
     ImeHostPadSink sink = &ReceivePad;
     g_padSink.compare_exchange_strong(sink, nullptr);
@@ -935,7 +949,7 @@ void ImePublishInput_nid_postfix(const ImeHostInput& input) {
         return;
     }
     std::lock_guard lock(g_imeMutex);
-    if (g_session) {
+    if (g_session && g_textSink.load() == nullptr) {
         QueueHostInput(*g_session, {input, {}});
     }
 }
@@ -949,7 +963,7 @@ void ImePublishPreedit_nid_postfix(const char* text, std::size_t size, std::int3
     }
     if (g_textSink.load() != nullptr) return;
     std::lock_guard lock(g_imeMutex);
-    if (g_session) {
+    if (g_session && g_preeditSink.load() == nullptr && g_textSink.load() == nullptr) {
         ImeHostInput input;
         input.kind = ImeHostInputKind::Preedit;
         input.start = start;
@@ -966,7 +980,7 @@ void ImePublishPaste_nid_postfix(const char* text, std::size_t size) {
         return;
     }
     std::lock_guard lock(g_imeMutex);
-    if (g_session) {
+    if (g_session && g_textSink.load() == nullptr) {
         std::u16string units = ImeHostText::ClipboardUnits(text, size, (g_session->param.option & OptionMultiline) != 0);
         if (units.empty()) return;
         ImeHostInput input;
@@ -985,11 +999,15 @@ bool ImeCapturesHostText_nid_postfix() {
 }
 
 void ImeSetHostTextSink_nid_no_patch(ImeHostTextSink sink) {
+    std::lock_guard lock(g_imeMutex);
     g_textSink = sink;
+    if (sink != nullptr) EndSessionCompositionLocked();
 }
 
 void ImeSetHostPreeditSink_nid_no_patch(ImeHostPreeditSink sink) {
+    std::lock_guard lock(g_imeMutex);
     g_preeditSink = sink;
+    if (sink != nullptr) EndSessionCompositionLocked();
 }
 
 bool ImeCapturesPad_nid_postfix() {

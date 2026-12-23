@@ -396,6 +396,8 @@ void CheckDialogOverOpenSession() {
     TapPad(PadL2);
     TapPad(PadL2);
     Require(SelectedKeyLabel() == u"H" && ShiftKeySymbol() == ImeKeySymbol::CapsLock, "session keyboard keeps CapsLock on H");
+    Edit("ko", 2, 0);
+    Require(DrainSessionEvents().empty() && View().preedit == u"ko", "session holds active preedit before dialog takeover");
 
     char16_t dialogBuffer[32] = u"Sign";
     const Param dialogParam = DialogParam(dialogBuffer, 16);
@@ -404,7 +406,7 @@ void CheckDialogOverOpenSession() {
     g_clipboardAvailable = true;
     Open(dialogParam);
     Require(ImeCapturesKeyboard_nid_postfix() && ImeCapturesHostText_nid_postfix() && ImeCapturesPad_nid_postfix(), "dialog capture flags over open session");
-    Require(View().text == u"Sign", "dialog view replaces session view while running");
+    Require(View().text == u"Sign" && View().preedit.empty(), "dialog view replaces session view while running");
 
     Type("!");
     Key(SDL_SCANCODE_BACKSPACE, SDLK_BACKSPACE, 0);
@@ -429,7 +431,7 @@ void CheckDialogOverOpenSession() {
     Require(DrainSessionEvents().empty() && std::u16string(sessionBuffers.text) == u"world", "dialog Enter did not leak into open session");
 
     Require(!ImeCapturesHostText_nid_postfix() && ImeCapturesKeyboard_nid_postfix() && ImeCapturesPad_nid_postfix(), "finishing dialog restores session capture flags");
-    Require(View().text == u"world" && SelectedKeyLabel() == u"H" && ShiftKeySymbol() == ImeKeySymbol::CapsLock, "finishing dialog restores session keyboard view and layout state");
+    Require(View().text == u"world" && View().preedit.empty() && SelectedKeyLabel() == u"H" && ShiftKeySymbol() == ImeKeySymbol::CapsLock, "finishing dialog restores session keyboard view without stale preedit");
 
     Close();
     Require(ImeCapturesKeyboard_nid_postfix() && ImeCapturesPad_nid_postfix() && View().text == u"world", "terminating finished dialog preserves open session panel");
@@ -440,6 +442,15 @@ void CheckDialogOverOpenSession() {
     const auto resumedEvents = DrainSessionEvents();
     Require(resumedEvents.size() == 2 && resumedEvents[0] == EventUpdateText && resumedEvents[1] == EventUpdateText, "session resumes receiving pad and host edits after dialog");
     Require(std::u16string(sessionBuffers.text) == u"worldH!", "resumed session committed preserved CapsLock key and host text");
+
+    Edit("queued", 6, 0);
+    Open(dialogParam);
+    Key(SDL_SCANCODE_ESCAPE, SDLK_ESCAPE, 0);
+    Close();
+    Type("?");
+    const auto postQueuedEvents = DrainSessionEvents();
+    Require(postQueuedEvents.size() == 1 && postQueuedEvents[0] == EventUpdateText && View().preedit.empty(), "undrained preedit cleared on dialog takeover");
+    Require(std::u16string(sessionBuffers.text) == u"worldH!?", "typing after undrained preedit takeover commits cleanly");
     Require(sceImeClose_nid_postfix() == 0, "close session after dialog handoff");
     Require(!ImeCapturesKeyboard_nid_postfix() && !ImeCapturesPad_nid_postfix(), "closing session releases all capture");
 }
@@ -543,12 +554,18 @@ void CheckDisabledControllerSessionAfterDialog() {
 }
 
 void CheckConcurrentDialogSessionHandoff() {
-    std::atomic<bool> stop{false};
+    constexpr int minDialogRounds = 200;
+    constexpr int minSessionRounds = 50;
+    std::atomic<bool> dialogDone{false};
+    std::atomic<int> dialogRounds{0};
+    std::atomic<int> sessionRounds{0};
     std::thread dialogWorker([&]() {
         char16_t dialogBuffer[16] = u"d";
         const Param dialogParam = DialogParam(dialogBuffer, 8);
-        for (int round = 0; round < 200; ++round) {
+        while (dialogRounds.load(std::memory_order_relaxed) < minDialogRounds ||
+               sessionRounds.load(std::memory_order_acquire) < minSessionRounds) {
             if (sceImeDialogInit(&dialogParam, nullptr) == 0) {
+                const int round = dialogRounds.fetch_add(1, std::memory_order_acq_rel);
                 if ((round & 1) == 0) {
                     sceImeDialogAbort();
                     sceImeDialogTerm();
@@ -557,13 +574,14 @@ void CheckConcurrentDialogSessionHandoff() {
                 }
             }
         }
-        stop.store(true, std::memory_order_release);
+        dialogDone.store(true, std::memory_order_release);
     });
 
     std::thread sessionWorker([&]() {
         SessionBuffers sessionBuffers;
         const Param sessionParam = SessionParam(sessionBuffers, 16);
-        while (!stop.load(std::memory_order_acquire)) {
+        while (sessionRounds.load(std::memory_order_relaxed) < minSessionRounds ||
+               !dialogDone.load(std::memory_order_acquire)) {
             if (sceImeOpen_nid_postfix(&sessionParam, nullptr) == 0) {
                 ImeHostInput hostInput{};
                 hostInput.kind = ImeHostInputKind::Text;
@@ -578,12 +596,16 @@ void CheckConcurrentDialogSessionHandoff() {
                 ImeReadKeyboardView_nid_postfix(view);
                 sceImeUpdate(RecordEventId);
                 sceImeClose_nid_postfix();
+                sessionRounds.fetch_add(1, std::memory_order_acq_rel);
             }
         }
     });
 
     dialogWorker.join();
     sessionWorker.join();
+    Require(dialogRounds.load(std::memory_order_acquire) >= minDialogRounds &&
+            sessionRounds.load(std::memory_order_acquire) >= minSessionRounds,
+            "concurrent dialog and session rounds both ran");
     if (sceImeDialogGetStatus() != 0) sceImeDialogForceClose();
     sceImeClose_nid_postfix();
     g_sessionEventIds.clear();
