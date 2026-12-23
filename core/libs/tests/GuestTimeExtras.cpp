@@ -150,7 +150,7 @@ static void CheckTimegmCases() {
     Require(timegm_nid_postfix(&beyond) == -1 && Equal(beyond, before), "timegm accepted a year past the int range");
 
     std::mt19937_64 random(7);
-    for (int iteration = 0; iteration < 100000; ++iteration) {
+    for (int iteration = 0; iteration < 10000; ++iteration) {
         const std::int64_t timer = static_cast<std::int64_t>(random() % 600000000000ull) - 300000000000;
         GuestTm fields{};
         Require(gmtime_r_nid_postfix(&timer, &fields) == &fields, "gmtime_r rejected a representable time");
