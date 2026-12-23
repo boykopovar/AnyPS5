@@ -322,13 +322,25 @@ void CheckCreateRefusals() {
         Require(sceSdecCreateSw(&config, &attributes, &record, reinterpret_cast<const SdecMemory*>(partialMemory), &handle) == Invalid, "a missing first block address with an unreadable memory tail was not refused");
         Require(errno == 71, "a partial memory record changed errno");
     }
+    {
+        GuardedBuffer guarded;
+        auto* const partialMemory = guarded.At<std::byte>(sizeof(std::uint64_t) * 2);
+        SdecMemoryBlock firstBlock{};
+        firstBlock.base = 0x1000;
+        firstBlock.size = 0x37;
+        std::memcpy(partialMemory, &firstBlock, sizeof(std::uint64_t) * 2);
+        void* partialHandle = Sentinel;
+        errno = 71;
+        Require(Faults([&] { sceSdecCreateSw(&config, &attributes, &record, reinterpret_cast<const SdecMemory*>(partialMemory), &partialHandle); }, "sceSdecCreateSw"), "a short first block with an unreadable memory tail did not fault");
+        Require(partialHandle == Sentinel && errno == 71, "the partial memory fault wrote the handle or changed errno");
+    }
     SdecMemory huge = memory;
     huge.blocks[0].size = std::numeric_limits<std::uint64_t>::max();
     bool hugeReachedSetup = false;
     try {
         (void)Create(config, record, huge, &handle);
-    } catch (const std::runtime_error&) {
-        hugeReachedSetup = true;
+    } catch (const std::runtime_error& error) {
+        hugeReachedSetup = std::strcmp(error.what(), "sceSdecCreateSw decoder setup not implemented") == 0;
     }
     Require(hugeReachedSetup, "a first block near UINT64_MAX was rejected as a memory mismatch");
     errno = 71;
