@@ -21,8 +21,11 @@ bool IsSkippedTextType(std::uint32_t type) {
     return (~type & 7u) == 0;
 }
 
-void ConvertSubtree(WritableTree& tree, const Reader& reader, DomNode* parent, std::uint64_t offset, SeenOffsets& seenNodes) {
-    for (std::uint64_t current = offset; current != 0; current = reader.Sibling(current)) {
+void ConvertSubtree(WritableTree& tree, const Reader& reader, DomNode* root, std::uint64_t offset, SeenOffsets& seenNodes) {
+    std::vector<std::pair<DomNode*, std::uint64_t>> pending{{root, offset}};
+    while (!pending.empty()) {
+        const auto [parent, current] = pending.back();
+        pending.pop_back();
         if (!seenNodes.Insert(current)) throw std::logic_error("libSceXml: a node cycle was not measured");
         const std::uint32_t type = reader.NodeType(current);
         DomNode* node = tree.CreateNode(type);
@@ -56,8 +59,10 @@ void ConvertSubtree(WritableTree& tree, const Reader& reader, DomNode* parent, s
         }
         node->parent = parent;
         parent->children.push_back(node);
+        const std::uint64_t sibling = reader.Sibling(current);
+        if (sibling != 0) pending.emplace_back(parent, sibling);
         const std::uint64_t child = reader.FirstChild(current);
-        if (child != 0) ConvertSubtree(tree, reader, node, child, seenNodes);
+        if (child != 0) pending.emplace_back(node, child);
     }
 }
 
