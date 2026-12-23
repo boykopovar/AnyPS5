@@ -224,7 +224,7 @@ int APS5_VABI scePthreadMutexattrSettype(PthreadMutexattr* attr, int type) {
 
 int APS5_VABI scePthreadMutexInit(PthreadMutex* mutex, const PthreadMutexattr* attr, const char*) {
     if (!mutex)
-        throw std::invalid_argument("Mutex pointer is null");
+        GuestFault_nid_no_patch(__func__);
     PthreadMutexattr handle = nullptr;
     if (attr && !GuestCopyIn_nid_no_patch(&handle, attr, sizeof(handle)))
         return SCE_KERNEL_ERROR_EFAULT;
@@ -262,12 +262,25 @@ int APS5_VABI scePthreadMutexDestroy(PthreadMutex* mutex) {
             return SCE_KERNEL_ERROR_EFAULT;
         return 0;
     }
-    if (*mutex && (*mutex)->_owner.load(std::memory_order_acquire) != std::thread::id{})
-        return SCE_KERNEL_ERROR_EBUSY;
     PthreadMutex released = *mutex;
+    if (released) {
+        if (released->_owner.load(std::memory_order_acquire) != std::thread::id{})
+            return SCE_KERNEL_ERROR_EBUSY;
+        const bool locked = released->_type == MutexType::Recursive ? released->_rmtx.try_lock() : released->_mtx.try_lock();
+        if (!locked)
+            return SCE_KERNEL_ERROR_EBUSY;
+        if (!GuestCopyOut_nid_no_patch(mutex, &destroyed, sizeof(destroyed))) {
+            if (released->_type == MutexType::Recursive) released->_rmtx.unlock();
+            else released->_mtx.unlock();
+            return SCE_KERNEL_ERROR_EFAULT;
+        }
+        if (released->_type == MutexType::Recursive) released->_rmtx.unlock();
+        else released->_mtx.unlock();
+        delete released;
+        return 0;
+    }
     if (!GuestCopyOut_nid_no_patch(mutex, &destroyed, sizeof(destroyed)))
         return SCE_KERNEL_ERROR_EFAULT;
-    delete released;
     return 0;
 }
 
