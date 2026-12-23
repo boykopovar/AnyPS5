@@ -923,6 +923,12 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 |------|------|--------|---------|-------------|
 | `APS5_USB_STORAGE_PASSTHROUGH` | presence | `core/libs/prx/libSceUsbStorage/src/HostVolumes.cpp` |  | passes the FAT and exFAT volumes the host mounted from USB mass-storage devices through to the guest, read-only where the host mounted them read-only; unset, no host volume is scanned and the guest sees no USB storage device |
 
+### libSceUserService
+
+| Name | Kind | Source | Default | Description |
+|------|------|--------|---------|-------------|
+| `ANYPS5_USER_NAME` | string | `core/libs/prx/libSceUserService/UserService.hpp` | Player | user name returned by sceUserServiceGetUserName, at most 16 bytes |
+
 ### libSceVideoOut
 
 | Name | Kind | Source | Default | Description |
