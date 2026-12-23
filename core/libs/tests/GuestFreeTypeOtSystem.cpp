@@ -212,7 +212,12 @@ void HugeOffsets() {
     Require(stream.read(&stream, limit, buffer, 4) == 0, "a read at the offset limit is past the file end");
     Require(FT_Stream_Seek_nid_postfix(&stream, limit + 1) == InvalidStreamOperation && stream.pos == 8,
             "FT_Stream_Seek reports the failed seek and keeps the position");
-    Require(FT_Stream_ReadAt_nid_postfix(&stream, limit + 1, buffer, 4) == InvalidStreamOperation, "FT_Stream_ReadAt reports the failed read");
+    Require(FT_Stream_ReadAt_nid_postfix(&stream, limit + 1, buffer, 4) == InvalidStreamOperation && stream.pos == limit + 1,
+            "FT_Stream_ReadAt reports the failed read and moves to the offset plus the bytes read");
+    Require(FT_Stream_Read_nid_postfix(&stream, buffer, 4) == InvalidStreamOperation && stream.pos == limit + 1, "a sequential read stays at the failed offset");
+    Require(FT_Stream_Seek_nid_postfix(&stream, 8) == 0 && FT_Stream_Read_nid_postfix(&stream, buffer, 4) == 0 &&
+                std::memcmp(buffer, bytes.data() + 8, 4) == 0 && stream.pos == 12,
+            "a seek back resumes sequential reads");
     stream.pos = 8;
     for (std::uint8_t* target : {static_cast<std::uint8_t*>(nullptr), buffer}) {
         Require(FT_Stream_ReadAt_nid_postfix(&stream, limit + 1, target, 0) == InvalidStreamOperation && stream.pos == 8,
