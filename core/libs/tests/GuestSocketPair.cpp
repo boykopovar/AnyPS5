@@ -674,22 +674,21 @@ static void CheckSequencedPacketFlow() {
 
 #ifdef _WIN32
 static void BlockSenders() {
-    constexpr int DontWait = 0x80;
     static const std::vector<char> block(1 << 16, 'q');
-    static std::atomic<int> sent{0};
+    static std::array<std::atomic<int>, 2> sent{};
     static std::atomic<int> failed{0};
     for (int blocked : {0, 1}) {
         int pair[2] = {-1, -1};
         Require(socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
-        while (send_nid_postfix(pair[blocked], block.data(), block.size(), NoSignal | DontWait) > 0) {}
-        std::thread([descriptor = pair[blocked]] {
-            while (send_nid_postfix(descriptor, block.data(), block.size(), NoSignal) > 0) ++sent;
+        std::thread([descriptor = pair[blocked], blocked] {
+            while (send_nid_postfix(descriptor, block.data(), block.size(), NoSignal) > 0) ++sent[blocked];
             ++failed;
         }).detach();
     }
-    int before = -1;
-    while (before != sent) {
-        before = sent;
+    int before[2] = {0, 0};
+    while (before[0] == 0 || before[1] == 0 || before[0] != sent[0] || before[1] != sent[1]) {
+        before[0] = sent[0];
+        before[1] = sent[1];
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
     Require(failed == 0);

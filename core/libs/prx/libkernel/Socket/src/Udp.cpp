@@ -1512,6 +1512,8 @@ int LedgerSend(Socket& socket, const char* data, int length, int hostFlags, int 
                 peer->passages.pop_back();
             }
         }
+        order.unlock();
+        peer.reset();
         WSASetLastError(error);
     }
     return -1;
