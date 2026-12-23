@@ -348,6 +348,7 @@ function(add_shader_recompiler target runtimeTarget)
             RuntimeAbi::RequireVersion
             GcnGuestShaders
             SetGcnGuestShaders
+            ExchangeThreadGcnGuestShadersOverride
             GcnImageTilingIndex
             GcnImagePitch
             GcnImagePow2Pad
@@ -365,6 +366,8 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::EncodeResult
             ShaderDiskCache::EntryDirectory
             ShaderDiskCache::MappedBytes
+            ShaderDiskCache::PipelineCacheFileName
+            ShaderDiskCache::SeedMarker
             ShaderDiskCache::SourceVersion
             ShaderDiskCache::ValidateCachedSpirv
             SrgbDecodeBit
