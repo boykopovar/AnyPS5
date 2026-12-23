@@ -1,20 +1,12 @@
 include("${CMAKE_CURRENT_LIST_DIR}/SpirvOptimizer.cmake")
 
-function(shader_recompiler_spirv_tools)
-    if(TARGET SPIRV-Tools-static)
-        return()
-    endif()
-    set(ANYPS5_ENABLE_SPIRV_TOOLS ON)
-    add_spirv_tools()
-endfunction()
-
 function(add_shader_recompiler target runtimeTarget)
     cmake_parse_arguments(PARSE_ARGV 2 shaderCache "" "" "GUARD_SOURCES")
     if(NOT TARGET "${runtimeTarget}")
         message(FATAL_ERROR "Shader recompiler requires an existing runtime target: ${runtimeTarget}")
     endif()
 
-    shader_recompiler_spirv_tools()
+    add_spirv_tools()
 
     if(NOT TARGET glslang)
         set(BUILD_SHARED_LIBS OFF)
