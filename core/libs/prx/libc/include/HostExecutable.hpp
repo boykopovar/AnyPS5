@@ -86,6 +86,37 @@ inline std::wstring QuotedArgument(const std::wstring& argument) {
     quoted.push_back(L'"');
     return quoted;
 }
+
+inline std::wstring WithoutVerbatimPrefix(std::wstring path) {
+    if (path.starts_with(L"\\\\?\\UNC\\")) return L"\\\\" + path.substr(8);
+    if (path.starts_with(L"\\\\?\\")) path.erase(0, 4);
+    return path;
+}
+
+inline std::wstring LaunchDirectory(const std::wstring& directory, const char* function) {
+    constexpr std::size_t LaunchDirectoryLength = MAX_PATH - 2;
+    const std::wstring plain = WithoutVerbatimPrefix(directory);
+    if (plain.size() <= LaunchDirectoryLength) return plain;
+    const std::wstring verbatim = plain.starts_with(L"\\\\") ? L"\\\\?\\UNC\\" + plain.substr(2) : L"\\\\?\\" + plain;
+    std::wstring shortened(32768, L'\0');
+    const DWORD length = GetShortPathNameW(verbatim.c_str(), shortened.data(), static_cast<DWORD>(shortened.size()));
+    if (length == 0 || length >= shortened.size())
+        throw std::system_error(GetLastError(), std::system_category(), std::string(function) + ": GetShortPathNameW of the launch directory");
+    shortened.resize(length);
+    shortened = WithoutVerbatimPrefix(std::move(shortened));
+    if (shortened.size() > LaunchDirectoryLength)
+        throw std::runtime_error(std::string(function) + ": the launch directory is longer than CreateProcessW accepts and its 8.3 name is too");
+    return shortened;
+}
+
+inline std::wstring LaunchDirectory(const char* function) {
+    std::wstring current(32768, L'\0');
+    const DWORD length = GetCurrentDirectoryW(static_cast<DWORD>(current.size()), current.data());
+    if (length == 0 || length >= current.size())
+        throw std::system_error(GetLastError(), std::system_category(), std::string(function) + ": GetCurrentDirectoryW");
+    current.resize(length);
+    return LaunchDirectory(current, function);
+}
 #endif
 
 }
