@@ -34,7 +34,7 @@ class ImportEvidenceTests(unittest.TestCase):
         self.delivered = []
         self.fail_head = None
         self.lost_log = None
-        self.arrives = None
+        self.arrivals = []
         self.gate = [f"PR #4 at {HEAD} merged into main at {BASE}"]
         self.jobs = []
         self.logs = {1: self.gate}
@@ -50,6 +50,8 @@ class ImportEvidenceTests(unittest.TestCase):
     def render(self, publish=True):
         writes = []
         reads = iter([self.pr, self.final])
+        arrivals = iter(self.arrivals)
+        self.checks = list(self.delivered)
         self.logs_read = []
 
         def api(path, *, data=None, pages=False):
@@ -57,9 +59,8 @@ class ImportEvidenceTests(unittest.TestCase):
                 if data["head_sha"] == self.fail_head:
                     raise subprocess.CalledProcessError(1, "gh")
                 writes.append(data)
-                if self.arrives:
-                    self.delivered.append(self.arrives)
-                    self.arrives = None
+                for check in (*next(arrivals, ()), data):
+                    self.checks.append(check | {"id": len(self.checks) + 1, "app": {"slug": "github-actions"}})
             elif path == "actions/workflows/build.yml":
                 return {"id": 7}
             elif path == f"actions/runs/14/attempts/{self.run['run_attempt']}/jobs?per_page=100":
@@ -79,7 +80,7 @@ class ImportEvidenceTests(unittest.TestCase):
                     raise subprocess.CalledProcessError(1, "gh", stderr=b"HTTP 404")
                 return {"files": self.other_files}
             elif path.startswith("commits/") and pages:
-                return [{"check_runs": []}, {"check_runs": self.delivered}]
+                return [{"check_runs": []}, {"check_runs": list(self.checks)}]
             elif path.endswith("/logs"):
                 self.logs_read.append(int(path.split("/")[2]))
                 if self.logs_read[-1] == self.lost_log:
@@ -180,22 +181,38 @@ class ImportEvidenceTests(unittest.TestCase):
         self.delivered.append(existing("neutral", "4:13:2", 3))
         self.assertEqual(self.render(), [])
 
+    def other_report(self, conclusion, external_id):
+        return dict(name=evidence.CHECK, head_sha=HEAD, external_id=external_id, details_url="link", status="completed",
+                    conclusion=conclusion, output=dict(title=external_id, summary="text"))
+
     def test_a_newer_report_that_lands_first_stays_last(self):
         for line, conclusion, external_id, restored in (
                 (END, "failure", "4:15:1", True), (FAILED, "success", "4:15:1", True), (None, "failure", "4:13:1", True),
                 (END, "failure", "4:13:1", False), (END, "action_required", "4:15:1", False), (END, "failure", "8:15:1", False)):
             with self.subTest(line=line, conclusion=conclusion, external_id=external_id):
                 self.logs[2][5:] = [line] if line else []
-                self.delivered = []
-                other = dict(id=2, name=evidence.CHECK, head_sha=HEAD, external_id=external_id, details_url="link",
-                             status="completed", conclusion=conclusion, app={"slug": "github-actions"},
-                             output=dict(title="other", summary="text", annotations_count=0))
-                self.arrives = dict(other)
+                other = self.other_report(conclusion, external_id)
+                self.arrivals = [[other]]
                 self.render()
-                self.assertEqual(len(self.writes), 1 + restored)
-                if restored:
-                    self.assertEqual(self.writes[1], {key: other[key] for key in other if key not in ("id", "app", "output")}
-                                     | {"output": dict(title="other", summary="text")})
+                self.assertEqual(self.writes[1:], [other] if restored else [])
+
+    def test_a_report_that_lands_during_a_restore_stays_last(self):
+        second, third = self.other_report("success", "4:15:1"), self.other_report("failure", "4:16:1")
+        self.arrivals = [[second], [third]]
+        self.render()
+        self.assertEqual(self.writes[1:], [second, third])
+
+    def test_a_rerun_finishes_an_interrupted_restore(self):
+        for line, own, external_id in ((END, "success", "4:15:1"), (None, "action_required", "4:13:1")):
+            with self.subTest(own=own):
+                self.logs[2][5:] = [line] if line else []
+                newest = self.other_report("failure", external_id)
+                self.delivered = [check | {"id": i, "app": {"slug": "github-actions"}} for i, check in
+                                  enumerate((newest, self.other_report(own, "4:14:1")), 1)]
+                self.render()
+                self.assertEqual(self.writes, [newest])
+                self.delivered = self.checks
+                self.assertEqual(self.render(), [])
 
     def test_a_partial_rerun_keeps_the_jobs_that_passed(self):
         self.run["run_attempt"] = 2

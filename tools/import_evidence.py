@@ -142,17 +142,26 @@ def superseded(head, number, build, conclusion):
     return conclusion == "neutral" and latest[1] == "neutral"
 
 
+def keep_newest_last(head, number, build, conclusion):
+    while True:
+        checks = list(reported(head, number))
+        newer = [(previous, check["id"], check) for previous, check in checks if outranks(previous, check, build, conclusion)]
+        if not newer:
+            return
+        build, latest, check = max(newer, key=lambda item: item[:2])
+        if latest == max(check["id"] for _, check in checks):
+            return
+        conclusion = check["conclusion"]
+        api("check-runs", data={key: check[key] for key in ("name", "head_sha", "external_id", "details_url", "status",
+                                                          "conclusion")}
+            | {"output": {key: check["output"][key] for key in ("title", "summary")}})
+
+
 def publish_check(head, number, build, conclusion, link, title, body):
     api("check-runs", data={"name": CHECK, "head_sha": head, "external_id": f"{number}:{build[0]}:{build[1]}",
                             "details_url": link, "status": "completed", "conclusion": conclusion,
                             "output": {"title": title, "summary": body}})
-    newer = [(previous, check["id"], check) for previous, check in reported(head, number)
-             if outranks(previous, check, build, conclusion)]
-    if newer:
-        check = max(newer, key=lambda item: item[:2])[2]
-        api("check-runs", data={key: check[key] for key in ("name", "head_sha", "external_id", "details_url", "status",
-                                                          "conclusion")}
-            | {"output": {key: check["output"][key] for key in ("title", "summary")}})
+    keep_newest_last(head, number, build, conclusion)
 
 
 def platform_result(records):
@@ -267,6 +276,7 @@ def report_imports(run, publish):
     for number, head, conclusion, title, summary in reports:
         try:
             if publish and superseded(head, number, (run_id, attempt), conclusion):
+                keep_newest_last(head, number, (run_id, attempt), conclusion)
                 continue
             if not current(api(f"pulls/{number}"), head, run):
                 continue
