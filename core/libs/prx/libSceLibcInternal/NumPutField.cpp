@@ -183,13 +183,13 @@ GuestLocale::OutputIterator APS5_VABI _ZNKSt7num_putIwSt19ostreambuf_iteratorIwS
         const std::size_t size = std::min(count, WideChunk);
         const std::size_t bytes = size * sizeof(std::uint16_t);
         if (elements == nullptr || !CopyInBytes(chunk.data(), reinterpret_cast<const void*>(address), bytes)) {
-            throw std::invalid_argument("num_put<wchar_t>::_Put: an unreadable source");
+            GuestFault_nid_no_patch(__func__);
         }
         out = LibcPutWideElements_nid_no_patch(out, chunk.data(), size);
         count -= size;
         if (count != 0) {
             if (bytes > std::numeric_limits<std::uintptr_t>::max() - address) {
-                throw std::invalid_argument("num_put<wchar_t>::_Put: an unreadable source");
+                GuestFault_nid_no_patch(__func__);
             }
             address += bytes;
         }
@@ -202,16 +202,16 @@ GuestLocale::OutputIterator APS5_VABI _ZNKSt7num_putIcSt19ostreambuf_iteratorIcS
     GuestLocale::IosBase streamCopy{};
     GuestLocale::Implementation* locale = nullptr;
     if (!CopyIn(stream, streamCopy) || streamCopy.locale == nullptr || !CopyIn(streamCopy.locale, locale) || locale == nullptr) {
-        throw std::invalid_argument("num_put<char>::_Iput: a stream without a locale");
+        GuestFault_nid_no_patch(__func__);
     }
     const GuestWriteScope streamWrite(stream, sizeof(*stream));
-    if (!streamWrite.ok) throw std::invalid_argument("num_put<char>::_Iput: an unwritable stream");
+    if (!streamWrite.ok) GuestFault_nid_no_patch(__func__);
     if (count != 0 && !RangeReadable(digits, count)) {
-        throw std::invalid_argument("num_put<char>::_Iput: an unreadable digit buffer");
+        GuestFault_nid_no_patch(__func__);
     }
     std::string text(count, '\0');
     if (count != 0 && !CopyInBytes(text.data(), digits, count)) {
-        throw std::invalid_argument("num_put<char>::_Iput: an unreadable digit buffer");
+        GuestFault_nid_no_patch(__func__);
     }
     return LibcNumPutInteger_nid_no_patch(out, stream, fill, text.data(), count);
 }

@@ -137,7 +137,7 @@ static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
     std::size_t done = 0;
     do {
         const auto part = parts ? File::TransferPartBytes(n, done) : n;
-        const int result = ::_read(fd, static_cast<char*>(buf) + done, static_cast<unsigned int>(part));
+        const int result = File::TransferDescriptor(handle, [&] { return ::_read(fd, static_cast<char*>(buf) + done, static_cast<unsigned int>(part)); });
         if (result < 0) {
             if (done != 0) break;
             if (_doserrno == ERROR_NO_DATA) errno = EAGAIN;
@@ -177,7 +177,7 @@ static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
     std::size_t done = 0;
     do {
         const auto part = parts ? File::TransferPartBytes(n, done) : n;
-        const int result = ::_write(fd, static_cast<const char*>(buf) + done, static_cast<unsigned int>(part));
+        const int result = File::TransferDescriptor(handle, [&] { return ::_write(fd, static_cast<const char*>(buf) + done, static_cast<unsigned int>(part)); });
         if (result < 0) {
             if (done != 0) break;
             if (errno == ENOSPC && _doserrno == 0 && ::GetFileType(handle) == FILE_TYPE_PIPE) errno = EAGAIN;
@@ -582,7 +582,9 @@ int OpenInDirectory_nid_no_patch(int directory, const char* path, int flags, std
     int error = 0;
     const char* base = GetDirectoryDescriptorPath_nid_no_patch(directory, &error);
     if (base == nullptr) return SceErrorFromErrno(error);
-    return OpenNativeLocked(std::filesystem::path(reinterpret_cast<const char8_t*>(base)) / std::filesystem::path(reinterpret_cast<const char8_t*>(path)), flags, mode);
+    std::filesystem::path native;
+    if (const int resolveError = ResolvePathInDirectory_nid_no_patch(std::filesystem::path(reinterpret_cast<const char8_t*>(base)), path, native)) return SceKernelError(resolveError);
+    return OpenNativeLocked(native, flags, mode);
 }
 
 int APS5_VABI sceKernelClose(int d) {
@@ -775,7 +777,8 @@ int StatInDirectory_nid_no_patch(int directory, const char* path, FileStat* sb, 
     int error = 0;
     const char* base = GetDirectoryDescriptorPath_nid_no_patch(directory, &error);
     if (base == nullptr) return SceErrorFromErrno(error);
-    const auto native = std::filesystem::path(reinterpret_cast<const char8_t*>(base)) / std::filesystem::path(reinterpret_cast<const char8_t*>(path));
+    std::filesystem::path native;
+    if (const int resolveError = ResolvePathInDirectory_nid_no_patch(std::filesystem::path(reinterpret_cast<const char8_t*>(base)), path, native)) return SceKernelError(resolveError);
     if (follow) return StatNative(native, std::string_view(path).back() == '/', sb);
     FileStat result{};
     if (!File::FillLinkStat(native, &result)) return SceErrorFromErrno(errno);
