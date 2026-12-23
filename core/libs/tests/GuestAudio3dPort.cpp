@@ -671,9 +671,16 @@ void CheckBed() {
     consume();
     const std::uint32_t granularity = parameters.granularity;
     std::vector<std::int16_t> wide(static_cast<std::size_t>(granularity) * 8, 0);
+    Require(sceAudio3dBedWrite(0, 4, 0, wide.data(), granularity) == INVALID_PARAMETER, "4 channel bed write");
     Require(sceAudio3dBedWrite(0, 6, 0, wide.data(), granularity) == 0, "6 channel bed write");
     consume();
     Require(sceAudio3dBedWrite(0, 8, 0, wide.data(), granularity) == 0, "8 channel bed write");
+    consume();
+    std::vector<std::int16_t> wide24(static_cast<std::size_t>(granularity) * 24, 1000);
+    Require(sceAudio3dBedWrite(0, 24, 0, wide24.data(), granularity) == 0, "24 channel bed write");
+    consume();
+    std::vector<float> floatWide24(static_cast<std::size_t>(granularity) * 24, 0.25f);
+    Require(sceAudio3dBedWrite2(0, 24, 1, floatWide24.data(), granularity, 0, false) == 0, "24 channel float bed write2");
     consume();
     Require(sceAudio3dPortClose(0) == 0, "close");
 }
@@ -890,6 +897,9 @@ void CheckPs4Process() {
     Require(sceAudio3dBedWrite2(0, 2, 0, samples, 4, 2, false) == 0, "a PS4 process accepts the tv only route");
     Require(sceAudio3dBedWrite2(0, 2, 0, samples, 4, 3, false) == INVALID_PARAMETER, "a PS4 process rejects an unknown route");
     const std::uint32_t granularity = defaults.granularity;
+    const std::vector<std::int16_t> wide24(static_cast<std::size_t>(granularity) * 24, 0);
+    Require(sceAudio3dBedWrite2(0, 24, 0, wide24.data(), 4, 2, false) == INVALID_PARAMETER, "a PS4 process rejects a 24 channel bed");
+    Require(sceAudio3dBedWrite(0, 24, 0, wide24.data(), 4) == INVALID_PARAMETER, "a PS4 process rejects a 24 channel bed write");
     Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 3, 0, granularity, 48000, 1 | (1u << 17)) == AUDIO_OUT_INVALID_FORMAT, "a PS4 process rejects param bit 17 on port type 3");
     Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 5, 0, granularity, 48000, 1) == AUDIO_OUT_INVALID_PORT_TYPE, "a PS4 process checks the port type");
     Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 0, 0, granularity, 48000, 8) == AUDIO_OUT_INVALID_FORMAT, "a PS4 process rejects an unknown format");
