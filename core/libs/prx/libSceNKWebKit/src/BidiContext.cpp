@@ -51,6 +51,19 @@ void Ref(BidiContext* context) {
     std::atomic_ref<unsigned>(context->refCount).fetch_add(1);
 }
 
+struct HeldContext {
+    BidiContext* context;
+
+    explicit HeldContext(BidiContext* value) : context(value) {}
+    HeldContext(const HeldContext&) = delete;
+    HeldContext& operator=(const HeldContext&) = delete;
+    ~HeldContext() {
+        if (context != nullptr) std::atomic_ref<unsigned>(context->refCount).fetch_sub(1, std::memory_order_acq_rel);
+    }
+
+    void Release() { context = nullptr; }
+};
+
 unsigned Level(const BidiContext& context) {
     return context.bits & kBidiLevelMask;
 }
@@ -118,9 +131,11 @@ BidiContextRef* APS5_VABI _ZN7WebCore11BidiContext6createEh14UCharDirectionbNS_1
     const bool writable = guard.Open() && GuestWritable_nid_no_patch(result, sizeof(*result));
     errno = savedErrno;
     if (!writable) throw std::invalid_argument("WebCore::BidiContext::create: unwritable result");
-    const BidiContextRef value{Create(level, direction, override, source, parent)};
+    HeldContext pending(Create(level, direction, override, source, parent));
+    const BidiContextRef value{pending.context};
     if (!GuestCopyOut_nid_no_patch(result, &value, sizeof(value)))
         throw std::invalid_argument("WebCore::BidiContext::create: unwritable result");
+    pending.Release();
     return result;
 }
 
@@ -142,9 +157,11 @@ BidiContextRef* APS5_VABI _ZN7WebCore11BidiContext41copyStackRemovingUnicodeEmbe
         std::atomic_ref<unsigned>(top->refCount).fetch_sub(1);
         top = next;
     }
+    HeldContext pending(top);
     const BidiContextRef value{top};
     if (!GuestCopyOut_nid_no_patch(result, &value, sizeof(value)))
         throw std::invalid_argument("WebCore::BidiContext::copyStackRemovingUnicodeEmbeddingContexts: unwritable result");
+    pending.Release();
     return result;
 }
 
