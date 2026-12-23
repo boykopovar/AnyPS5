@@ -1271,6 +1271,9 @@ if(BUILD_TESTING)
         add_test(NAME relinker_fuzz_seeds COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_relinker_fuzz_seeds.py)
         set_tests_properties(relinker_fuzz_seeds PROPERTIES TIMEOUT 20)
+        add_test(NAME relinker_benchmark_image COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_relinker_benchmark_image.py)
+        set_tests_properties(relinker_benchmark_image PROPERTIES TIMEOUT 20)
         foreach(ctest_bundle_class Prepare Finish Path Cli CMake Repeat)
             string(TOLOWER "${ctest_bundle_class}" ctest_bundle_group)
             add_test(NAME ctest_bundle_${ctest_bundle_group} COMMAND ${Python3_EXECUTABLE}
