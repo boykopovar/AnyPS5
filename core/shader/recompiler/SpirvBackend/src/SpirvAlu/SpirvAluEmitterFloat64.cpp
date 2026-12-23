@@ -428,7 +428,14 @@ std::uint32_t Interpolate(SpirvEmitterState& state, std::uint32_t delta, std::ui
             rounded = ToF64(state, Join(state, SelectBits(state, negativeZero, {ConstantU32(state, 0u), ConstantU32(state, 0x80000000u)}, Split(state, FromF64(state, rounded)))));
         }
     }
-    const auto finite = F32BitsOfRounded(state, rounded);
+    auto finite = F32BitsOfRounded(state, rounded);
+    if (!halfResult && (mode & InterpolationFlushResult32) != 0u) {
+        const auto boolean = TypeBool(state);
+        const auto unboundedRounded = rounding32 == 0u ? RoundToPrecision(state, sum, 23u, 1u) : RoundToPrecisionDirected(state, sum, 23u, 1u, rounding32);
+        const auto unboundedMagnitude = Binary(state, spv::OpBitwiseAnd, u32, Split(state, FromF64(state, unboundedRounded)).high, ConstantU32(state, 0x7fffffffu));
+        const auto tiny = Binary(state, spv::OpULessThan, boolean, unboundedMagnitude, ConstantU32(state, 0x38100000u));
+        finite = Select(state, u32, tiny, Binary(state, spv::OpBitwiseAnd, u32, finite, ConstantU32(state, 0x80000000u)), finite);
+    }
     const auto inputs = std::array{Unary(state, spv::OpBitcast, u32, delta), Unary(state, spv::OpBitcast, u32, coordinate), Unary(state, spv::OpBitcast, u32, base)};
     const auto unbounded = Split(state, FromF64(state, Exact(state, spv::OpFAdd, product, FromF32Exact(state, base))));
     auto special = Select(state, u32, Classify(state, Join(state, unbounded)).nan, ConstantU32(state, 0xffc00000u), Binary(state, spv::OpBitwiseOr, u32, Binary(state, spv::OpBitwiseAnd, u32, unbounded.high, ConstantU32(state, 0x80000000u)), ConstantU32(state, 0x7f800000u)));
