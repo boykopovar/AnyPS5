@@ -2723,8 +2723,10 @@ void EmitEmulatedSample(SpirvValueEmitContext& ctx, const ImageEmitAccess& acces
         const auto corner = [&](std::uint32_t scaled) {
             auto centre = Binary(state, spv::OpFSub, f32, scaled, half);
             if (converted) {
-                const auto steps = ext(f32, GLSLstd450Floor, {Binary(state, spv::OpFAdd, f32, Binary(state, spv::OpFMul, f32, centre, f32Constant(256.0f)), half)});
-                centre = Binary(state, spv::OpFMul, f32, steps, f32Constant(1.0f / 256.0f));
+                const auto steps = Binary(state, spv::OpFMul, f32, centre, f32Constant(256.0f));
+                const auto whole = ext(f32, GLSLstd450Floor, {steps});
+                const auto up = ext(f32, GLSLstd450Step, {half, Binary(state, spv::OpFSub, f32, steps, whole)});
+                centre = Binary(state, spv::OpFMul, f32, Binary(state, spv::OpFAdd, f32, whole, up), f32Constant(1.0f / 256.0f));
             }
             return Unary(state, spv::OpConvertFToS, i32, ext(f32, GLSLstd450Floor, {centre}));
         };

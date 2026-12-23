@@ -1423,11 +1423,13 @@ void CheckPlaneAccess(AgcDriver::VulkanDevice& device, std::uint8_t* texels, con
 void CheckPlanes(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
     constexpr PlaneCoordinates inside{0.3f / PlaneWidth, 0.7f / PlaneHeight};
     constexpr PlaneCoordinates outside{-7.7f / PlaneWidth, -1.2f / PlaneHeight};
+    constexpr PlaneCoordinates distant{(32769.0f + 127.0f / 256.0f) / PlaneWidth, 0.7f / PlaneHeight};
     constexpr PlaneCoordinates belowCentre{2.499f / PlaneWidth, 1.499f / PlaneHeight};
     for (const auto& layout : PlaneFormats) {
         CheckPlaneAccess(device, texels, layout, OpGatherLz, PointSampler, inside, "image_gather4_lz");
         CheckPlaneAccess(device, texels, layout, OpGatherLz, WrapBilinearSampler, outside, "wrapped image_gather4_lz");
         CheckPlaneAccess(device, texels, layout, OpGatherLz, BilinearSampler, belowCentre, "image_gather4_lz just below a texel centre");
+        CheckPlaneAccess(device, texels, layout, OpGatherLz, WrapBilinearSampler, distant, "image_gather4_lz past 32768 texels");
         CheckPlaneAccess(device, texels, layout, OpGatherLzO, BilinearSampler, inside, "image_gather4_lz_o");
         CheckPlaneAccess(device, texels, layout, OpGather, BilinearSampler, inside, "image_gather4 of one level");
         CheckPlaneAccess(device, texels, layout, OpSampleLz, PointSampler, inside, "point image_sample_lz");
