@@ -544,7 +544,12 @@ private:
 #endif
             return;
         }
-        if (mode == Mode::Http11HeadersClose) { write("HTTP/1.1 200 OK\r\nContent-"); return; }
+        if (mode == Mode::Http11HeadersClose) {
+            std::string cut = "HTTP/1.1 200 OK\r\n";
+            for (const auto& cookie : responseCookies) cut += "Set-Cookie: " + cookie + "\r\n";
+            write(cut + "Content-");
+            return;
+        }
         const int code = configured.status ? configured.status : mode == Mode::Http11Early ? 413 : mode == Mode::Http11Redirect ? redirectStatus : 200;
         std::string response = mode == Mode::Http10 ? "HTTP/1.0 " : "HTTP/1.1 ";
         response += std::to_string(code) + " Fixture\r\n";
@@ -771,6 +776,7 @@ struct CookieCallbackRecorder {
     std::string rejectPrefix;
     int deleteCookieBoxId = 0;
     bool deleteRequestOnRecv = false;
+    bool abortRequestOnRecv = false;
 };
 
 int APS5_VABI RecordCookieRecv(int requestId, const char* url, const char* cookieHeader, std::size_t headerLen, void* userArg) {
@@ -781,6 +787,7 @@ int APS5_VABI RecordCookieRecv(int requestId, const char* url, const char* cooki
     Require(cookieHeader != nullptr && std::strlen(cookieHeader) == headerLen, "cookie recv callback header length");
     state.recvCookies.emplace_back(cookieHeader, headerLen);
     if (state.deleteRequestOnRecv) Require(sceHttp2DeleteRequest(requestId) == 0, "delete request inside cookie recv callback");
+    if (state.abortRequestOnRecv) Require(sceHttp2AbortRequest(requestId) == 0, "abort request inside cookie recv callback");
     if (!state.rejectPrefix.empty() && std::string_view(cookieHeader, headerLen).starts_with(state.rejectPrefix)) return -1;
     return state.recvResult;
 }
@@ -926,6 +933,28 @@ void CookieCallbacks(int ssl) {
             "deleting request inside cookie recv callback does not store cookie");
         Require(sceHttp2DeleteCookieBox(box) == 0, "delete recv self-delete cookie box");
     }
+}
+
+void Http1InterruptedCookies(int ssl, Mode mode) {
+    const bool abort = mode != Mode::Http11HeadersClose;
+    Server server(mode, "/another", 302, "127.0.0.1", {"first=one; Path=/", "second=two; Path=/"}, abort);
+    Client client(ssl, 1, 0, 2);
+    const std::string url = server.Url();
+    const int box = sceHttp2CreateCookieBox(0x10000);
+    Require(box > 0 && sceHttp2SetCookieBox(client.tmpl, box) == 0, "HTTP1 interrupted bind cookie box");
+    client.Create(url);
+    CookieCallbackRecorder recorder{};
+    recorder.abortRequestOnRecv = abort;
+    Require(sceHttp2SetCookieRecvCallback(client.request, RecordCookieRecv, &recorder) == 0, "HTTP1 interrupted set recv callback");
+    Require(sceHttp2SendRequest(client.request, nullptr, 0) < 0, "HTTP1 interrupted headers fail the send");
+    server.Join();
+    Require(recorder.recvCalls == (abort ? 1 : 2), abort ? "HTTP1 abort stops the following cookies" : "HTTP1 cookies received before the cut are delivered");
+    std::array<char, 64> buffer{};
+    std::size_t required = 0;
+    Require(sceHttp2GetCookie(box, url.c_str(), buffer.data(), &required, buffer.size()) == 0, "HTTP1 interrupted stored cookies");
+    const std::string_view stored(buffer.data());
+    Require(stored.find("first=one") != std::string_view::npos && (stored.find("second=two") != std::string_view::npos) == !abort, "HTTP1 interrupted cookie box contents");
+    Require(sceHttp2DeleteCookieBox(box) == 0, "HTTP1 interrupted delete cookie box");
 }
 
 void Http1EmptyCookie(int ssl, bool explicitCookie) {
@@ -3460,6 +3489,7 @@ int main(int argc, char** argv) {
         for (const auto mode : {Mode::Http10, Mode::Http11, Mode::Http11Chunked, Mode::Http11Close, Mode::Http1Plain}) Http1CookieBox(ssl, mode);
         Http1CookieRedirect(ssl);
         for (const bool explicitCookie : {false, true}) Http1EmptyCookie(ssl, explicitCookie);
+        for (const auto mode : {Mode::Http11HeadersClose, Mode::Http11}) Http1InterruptedCookies(ssl, mode);
         CookieBoxDelete(ssl, Mode::Http11);
         CookieBoxDelete(ssl, Mode::Http1Plain);
     } else if (argc == 2 && std::string_view(argv[1]) == "--cookie-callbacks") {
