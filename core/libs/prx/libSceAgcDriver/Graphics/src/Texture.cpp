@@ -4284,7 +4284,15 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
     uploadedKeys = ProvedClearKeys(descriptor, guestBytes, keyProof);
     filledKeys = DccKeys::Uncompressed;
     std::vector<ImportSegment> singleSegments;
-    if (uploadedKeys == DccKeys::ClearSingle && !RuntimeSwitches::Set(RuntimeSwitch::NoGpuSingleKeys) && singleBlocksDetilable() && GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) {
+    const auto expandsOnGpu = [&] {
+        const auto bytes = static_cast<std::size_t>(guestBytes);
+        if (uploadedKeys != DccKeys::ClearSingle || RuntimeSwitches::Set(RuntimeSwitch::NoGpuSingleKeys) || !singleBlocksDetilable() || !GuestMemory::Watched(descriptor.baseAddress, bytes)) return false;
+        const auto* recorder = Recorder::Active();
+        if (recorder != nullptr && (recorder->PendingWriteOverlaps(descriptor.baseAddress, bytes) || AnyShadowedOverlaps(descriptor.baseAddress, bytes))) return true;
+        VkClearColorValue uniformValue{};
+        return !SingleKeyColorFor(descriptor, guestBytes, now, singleProof, storageFormat, uploadedKeys, uniformValue);
+    };
+    if (expandsOnGpu()) {
         if (const auto* whole = HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) singleSegments.push_back({whole, descriptor.baseAddress, descriptor.baseAddress + guestBytes});
         else if (descriptor.tileMode != TextureTileMode::kLinear) singleSegments = importSegments();
     }
