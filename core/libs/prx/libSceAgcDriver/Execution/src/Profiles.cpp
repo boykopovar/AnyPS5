@@ -63,10 +63,6 @@ std::string hex16(std::uint32_t value) {
     return text;
 }
 
-bool hardwareKey(const std::string& key) {
-    return key != "title";
-}
-
 const StrategyGroup* findGroup(const std::string& name) {
     for (const auto& group : BuiltInStrategies())
         if (group.name == name) return &group;
@@ -107,15 +103,14 @@ std::string origin(const Profile& profile, ProfileLayer layer) {
 
 const std::vector<std::string>& ProfileCapabilityKeys() {
     static const std::vector<std::string> keys{
-        "title", "os", "cpu_threads", "memory_mib", "gpu_vendor", "gpu_device_id", "gpu_type", "driver",
+        "os", "cpu_threads", "memory_mib", "gpu_vendor", "gpu_device_id", "gpu_type", "driver",
         "device_local_mib", "host_visible_device_local_mib", "rebar", "host_import", "placed_maps",
     };
     return keys;
 }
 
-ProfileCapabilities DescribeProfileCapabilities(const HostGpuFacts& gpu, const std::string& title, const std::string& os, std::optional<std::uint64_t> cpuThreads, std::optional<std::uint64_t> memoryMiB) {
+ProfileCapabilities DescribeProfileCapabilities(const HostGpuFacts& gpu, const std::string& os, std::optional<std::uint64_t> cpuThreads, std::optional<std::uint64_t> memoryMiB) {
     ProfileCapabilities capabilities;
-    capabilities["title"] = title.empty() ? Unknown : title;
     capabilities["os"] = os.empty() ? Unknown : os;
     capabilities["cpu_threads"] = cpuThreads ? std::to_string(*cpuThreads) : Unknown;
     capabilities["memory_mib"] = memoryMiB ? std::to_string(*memoryMiB) : Unknown;
@@ -223,6 +218,7 @@ Profile ParseProfile(std::string_view text, const std::string& name, bool user) 
             for (const auto& item : profile.settings)
                 if (item.first == key) fail(name, number, key + " is set twice");
             profile.settings.emplace_back(key, value);
+            profile.settingLines.push_back(number);
         }
     }
     if (profile.strategies.empty() && profile.settings.empty()) throw std::invalid_argument("profile " + name + ": it chooses no strategy and sets no variable");
@@ -231,13 +227,7 @@ Profile ParseProfile(std::string_view text, const std::string& name, bool user) 
 
 ProfileLayer LayerOf(const Profile& profile) {
     if (profile.user) return ProfileLayer::User;
-    bool title = false;
-    bool hardware = false;
-    for (const auto& item : profile.match) (hardwareKey(item.key) ? hardware : title) = true;
-    if (title && hardware) return ProfileLayer::TitleHardware;
-    if (title) return ProfileLayer::Title;
-    if (hardware) return ProfileLayer::Hardware;
-    return ProfileLayer::Defaults;
+    return profile.match.empty() ? ProfileLayer::Defaults : ProfileLayer::Hardware;
 }
 
 const char* LayerName(ProfileLayer layer) {
@@ -246,10 +236,6 @@ const char* LayerName(ProfileLayer layer) {
             return "defaults";
         case ProfileLayer::Hardware:
             return "hardware";
-        case ProfileLayer::Title:
-            return "title";
-        case ProfileLayer::TitleHardware:
-            return "title and hardware";
         case ProfileLayer::User:
             return "user";
     }
@@ -435,9 +421,12 @@ std::vector<std::string> StrategyVariables() {
     return names;
 }
 
-void CheckProfileSettings(const ProfileResolution& resolution, const std::function<bool(const std::string&)>& settable) {
-    for (const auto& setting : resolution.settings) {
-        if (!settable(setting.name)) throw std::invalid_argument("profile setting " + setting.name + " from " + setting.origin + " is not one a profile can set; a profile sets the variables of the strategy groups (" + join(StrategyVariables(), ", ") + ") and the runtime switches");
+void CheckProfileSettings(const std::vector<Profile>& profiles, const std::function<bool(const std::string&)>& settable) {
+    for (const auto& profile : profiles) {
+        for (std::size_t index = 0; index < profile.settings.size(); ++index) {
+            const auto& name = profile.settings[index].first;
+            if (!settable(name)) fail(profile.name, index < profile.settingLines.size() ? profile.settingLines[index] : 0, "setting " + name + " is not one a profile can set; a profile sets the variables of the strategy groups (" + join(StrategyVariables(), ", ") + ") and the runtime switches");
+        }
     }
 }
 

@@ -32,7 +32,7 @@ AgcDriver::HostGpuFacts SmallBarNvidia() {
 }
 
 AgcDriver::ProfileCapabilities Capabilities() {
-    return AgcDriver::DescribeProfileCapabilities(SmallBarNvidia(), "PPSA00001", "windows", 8, 32768);
+    return AgcDriver::DescribeProfileCapabilities(SmallBarNvidia(), "windows", 8, 32768);
 }
 
 AgcDriver::ProfileEnvironment NoEnvironment() {
@@ -67,14 +67,15 @@ void CapabilitiesAreDescribed() {
     Check(capabilities.at("gpu_vendor") == "nvidia" && capabilities.at("gpu_device_id") == "0x1e81" && capabilities.at("driver") == "nvidia", "the GPU identity was not described");
     Check(capabilities.at("rebar") == "no" && capabilities.at("host_visible_device_local_mib") == "256", "a 256 MiB BAR window was not described as no Resizable BAR");
     Check(capabilities.at("host_import") == "supported" && capabilities.at("placed_maps") == "unsupported", "the import and placed map support was not described");
-    Check(capabilities.at("title") == "PPSA00001" && capabilities.at("os") == "windows" && capabilities.at("cpu_threads") == "8", "the title, OS or CPU was not described");
+    Check(capabilities.at("os") == "windows" && capabilities.at("cpu_threads") == "8", "the OS or CPU was not described");
+    Check(capabilities.count("title") == 0, "the title was described as a capability");
     auto gpu = SmallBarNvidia();
     gpu.memory.hostVisibleDeviceLocalMiB = 8192;
     gpu.memory.hostImport = false;
     gpu.vendorId = 0x1002;
-    const auto other = AgcDriver::DescribeProfileCapabilities(gpu, "", "linux", std::nullopt, std::nullopt);
+    const auto other = AgcDriver::DescribeProfileCapabilities(gpu, "linux", std::nullopt, std::nullopt);
     Check(other.at("rebar") == "yes" && other.at("host_import") == "unsupported" && other.at("gpu_vendor") == "amd", "a Resizable BAR AMD GPU without import was not described");
-    Check(other.at("title") == "unknown" && other.at("cpu_threads") == "unknown" && other.at("memory_mib") == "unknown", "absent facts were not described as unknown");
+    Check(other.at("cpu_threads") == "unknown" && other.at("memory_mib") == "unknown", "absent facts were not described as unknown");
     std::set<std::string> keys;
     for (const auto& [key, value] : Capabilities()) keys.insert(key);
     Check(keys == std::set<std::string>(AgcDriver::ProfileCapabilityKeys().begin(), AgcDriver::ProfileCapabilityKeys().end()), "the described capabilities differ from the documented keys");
@@ -96,14 +97,13 @@ void ProfilesAreParsed() {
     Check(profile.strategies.size() == 1 && profile.strategies[0].second == "in_place", "the strategy choice was not parsed");
     Check(profile.settings.size() == 1 && profile.settings[0].first == "APS5_PM4_RING" && profile.settings[0].second == "32", "the setting was not parsed");
     Check(AgcDriver::LayerOf(profile) == AgcDriver::ProfileLayer::Hardware, "a hardware-only match is not the hardware layer");
-    Check(AgcDriver::LayerOf(AgcDriver::ParseProfile("[match]\ntitle = PPSA00001\n[settings]\nAPS5_PM4_RING = 1\n", "t.profile", false)) == AgcDriver::ProfileLayer::Title, "a title match is not the title layer");
-    Check(AgcDriver::LayerOf(AgcDriver::ParseProfile("[match]\ntitle = PPSA00001\nos = windows\n[settings]\nAPS5_PM4_RING = 1\n", "t.profile", false)) == AgcDriver::ProfileLayer::TitleHardware, "a title and hardware match is not the title and hardware layer");
     Check(AgcDriver::LayerOf(AgcDriver::ParseProfile("[settings]\nAPS5_PM4_RING = 1\n", "d.profile", false)) == AgcDriver::ProfileLayer::Defaults, "a profile without match is not the defaults layer");
-    Check(AgcDriver::LayerOf(AgcDriver::ParseProfile("[match]\ntitle = PPSA00001\n[settings]\nAPS5_PM4_RING = 1\n", "u.profile", true)) == AgcDriver::ProfileLayer::User, "the user profile is not the user layer");
+    Check(AgcDriver::LayerOf(AgcDriver::ParseProfile("[match]\nos = windows\n[settings]\nAPS5_PM4_RING = 1\n", "u.profile", true)) == AgcDriver::ProfileLayer::User, "the user profile is not the user layer");
 }
 
 void MistakesAreNamed() {
     Check(Throws("[match]\ngpu = nvidia\n[settings]\nAPS5_X = 1\n", "bad.profile:2: unknown capability gpu"), "an unknown capability was accepted");
+    Check(Throws("[match]\ntitle = PPSA00001\n[settings]\nAPS5_X = 1\n", "bad.profile:2: unknown capability title"), "a title match was accepted");
     Check(Throws("[strategies]\nwrites = fast\n", "unknown strategy group writes"), "an unknown strategy group was accepted");
     Check(Throws("[strategies]\ndraw_inputs = fast\n", "unknown option fast for draw_inputs; known: default, copied, in_place"), "an unknown option was accepted or not listed");
     Check(Throws("[settings]\nANYPS5_GPU = 1\n", "a setting must be an APS5_ variable"), "a non-APS5 setting was accepted");
@@ -130,35 +130,35 @@ void ConditionsAreEvaluated() {
 
 void LayersResolveInOrder() {
     std::vector<AgcDriver::Profile> profiles{
-        AgcDriver::ParseProfile("[match]\ntitle = PPSA00001\n[strategies]\ndraw_inputs = copied\n[settings]\nAPS5_PM4_RING = 64\n", "title.profile", false),
+        AgcDriver::ParseProfile("[match]\ngpu_vendor = nvidia\n[strategies]\ndraw_inputs = copied\n[settings]\nAPS5_PM4_RING = 64\n", "nvidia.profile", false),
         AgcDriver::ParseProfile("[strategies]\ndraw_inputs = in_place\nhandoff_spin = on\n[settings]\nAPS5_PM4_RING = 16\nAPS5_STALL_WATCHDOG_SECS = 30\n", "defaults.profile", false),
         AgcDriver::ParseProfile("[match]\nrebar = no\ncpu_threads <= 8\n[strategies]\nhandoff_spin = off\n", "small.profile", false),
         AgcDriver::ParseProfile("[match]\ngpu_vendor = amd\n[settings]\nAPS5_PM4_RING = 8\n", "amd.profile", false),
-        AgcDriver::ParseProfile("[match]\ntitle = PPSA00001\nos = windows\n[settings]\nAPS5_HANDOFF_SPIN_US = 50\n", "title-windows.profile", false),
+        AgcDriver::ParseProfile("[settings]\nAPS5_HANDOFF_SPIN_US = 50\n", "mine.profile", true),
     };
     const auto resolution = AgcDriver::ResolveProfiles(Capabilities(), profiles, NoEnvironment());
-    Check(Strategy(resolution, "draw_inputs")->option == "copied" && Strategy(resolution, "draw_inputs")->origin == "title.profile (title)", "the title layer did not win over the defaults");
-    Check(Strategy(resolution, "handoff_spin")->option == "off", "the hardware layer did not win over the defaults");
+    Check(Strategy(resolution, "draw_inputs")->option == "copied" && Strategy(resolution, "draw_inputs")->origin == "nvidia.profile (hardware)", "the hardware layer did not win over the defaults");
+    Check(Strategy(resolution, "handoff_spin")->option == "off", "a second hardware profile did not win over the defaults");
     Check(Strategy(resolution, "image_slabs")->option == "default" && Strategy(resolution, "image_slabs")->origin == "built-in default", "an unchosen group is not the built-in default");
     const auto* ring = Setting(resolution, "APS5_PM4_RING");
-    Check(ring != nullptr && ring->value == "64" && ring->origin == "title.profile (title)", "the title setting did not win");
+    Check(ring != nullptr && ring->value == "64" && ring->origin == "nvidia.profile (hardware)", "the hardware setting did not win");
     const auto* spin = Setting(resolution, "APS5_HANDOFF_SPIN_US");
-    Check(spin != nullptr && spin->value == "50" && spin->origin == "title-windows.profile (title and hardware)", "the title and hardware setting did not win over a lower strategy");
+    Check(spin != nullptr && spin->value == "50" && spin->origin == "mine.profile (user)", "the user setting did not win over a lower strategy");
     const auto* copied = Setting(resolution, "APS5_NO_DRAW_INPUTS_IN_PLACE");
-    Check(copied != nullptr && copied->origin == "strategy draw_inputs=copied from title.profile (title)", "the chosen option's variable is missing or misattributed");
+    Check(copied != nullptr && copied->origin == "strategy draw_inputs=copied from nvidia.profile (hardware)", "the chosen option's variable is missing or misattributed");
     Check(Setting(resolution, "APS5_DRAW_INPUTS_IN_PLACE") == nullptr, "a replaced option still set its variable");
     Check(Setting(resolution, "APS5_STALL_WATCHDOG_SECS") != nullptr, "a defaults setting nothing overrides was dropped");
     bool skipped = false;
     for (const auto& profile : resolution.profiles)
         if (profile.name == "amd.profile") skipped = !profile.applied && profile.reason == "gpu_vendor is nvidia, needs = amd";
     Check(skipped, "a profile for other hardware was not skipped with its reason");
-    Check(resolution.profiles.front().name == "defaults.profile" && resolution.profiles.back().name == "title-windows.profile", "the profiles are not listed in layer order");
+    Check(resolution.profiles.front().name == "defaults.profile" && resolution.profiles.back().name == "mine.profile", "the profiles are not listed in layer order");
 }
 
 void RequirementsRejectOptions() {
     std::vector<AgcDriver::Profile> profiles{
         AgcDriver::ParseProfile("[strategies]\nimage_slabs = on\n", "defaults.profile", false),
-        AgcDriver::ParseProfile("[match]\ntitle = PPSA00001\n[strategies]\naddress_staging = in_place\n", "title.profile", false),
+        AgcDriver::ParseProfile("[match]\nos = windows\n[strategies]\naddress_staging = in_place\n", "windows.profile", false),
     };
     const auto resolution = AgcDriver::ResolveProfiles(Capabilities(), profiles, NoEnvironment());
     const auto* slabs = Strategy(resolution, "image_slabs");
@@ -212,7 +212,7 @@ void DrawInputsResolveAsOneGroup() {
 
 void UserLayerWinsAndEnvironmentWinsOverAll() {
     std::vector<AgcDriver::Profile> profiles{
-        AgcDriver::ParseProfile("[match]\ntitle = PPSA00001\nos = windows\n[settings]\nAPS5_PM4_RING = 64\nAPS5_STALL_WATCHDOG_SECS = 5\n", "title.profile", false),
+        AgcDriver::ParseProfile("[match]\nos = windows\n[settings]\nAPS5_PM4_RING = 64\nAPS5_STALL_WATCHDOG_SECS = 5\n", "windows.profile", false),
         AgcDriver::ParseProfile("[settings]\nAPS5_PM4_RING = 4\n", "mine.profile", true),
     };
     AgcDriver::ProfileEnvironment environment;
@@ -257,7 +257,6 @@ void ReportIsStable() {
     const std::string golden =
         "AnyPS5 profile report (format 1)\n"
         "[capabilities]\n"
-        "title: PPSA00001\n"
         "os: windows\n"
         "cpu_threads: 8\n"
         "memory_mib: 32768\n"
@@ -289,26 +288,31 @@ void ReportIsStable() {
 void SettingsAreChecked() {
     std::vector<AgcDriver::Profile> profiles{
         AgcDriver::ParseProfile("[strategies]\nimage_slabs = on\n[settings]\nAPS5_NO_TARGET_MEMO = 1\n", "defaults.profile", false),
+        AgcDriver::ParseProfile("[match]\ngpu_vendor = amd\n[settings]\nAPS5_IMAGE_SLABS = 1\nAPS5_IMAGE_SLBAS = 1\n", "amd.profile", false),
     };
-    auto capabilities = Capabilities();
-    capabilities["gpu_vendor"] = "amd";
-    const auto resolution = AgcDriver::ResolveProfiles(capabilities, profiles, NoEnvironment());
     const auto variables = AgcDriver::StrategyVariables();
     Check(std::is_sorted(variables.begin(), variables.end()) && std::find(variables.begin(), variables.end(), "APS5_IMAGE_SLABS") != variables.end(), "the strategy variables are not listed in order");
     bool accepted = true;
     try {
-        AgcDriver::CheckProfileSettings(resolution, [&](const std::string& name) { return name == "APS5_NO_TARGET_MEMO" || std::find(variables.begin(), variables.end(), name) != variables.end(); });
+        AgcDriver::CheckProfileSettings({profiles[0]}, [&](const std::string& name) { return name == "APS5_NO_TARGET_MEMO" || std::find(variables.begin(), variables.end(), name) != variables.end(); });
     } catch (const std::invalid_argument&) {
         accepted = false;
     }
     Check(accepted, "a strategy variable or a settable switch was refused");
     bool refused = false;
     try {
-        AgcDriver::CheckProfileSettings(resolution, [&](const std::string& name) { return std::find(variables.begin(), variables.end(), name) != variables.end(); });
+        AgcDriver::CheckProfileSettings({profiles[0]}, [&](const std::string& name) { return std::find(variables.begin(), variables.end(), name) != variables.end(); });
     } catch (const std::invalid_argument& error) {
-        refused = std::string(error.what()).find("profile setting APS5_NO_TARGET_MEMO from defaults.profile (defaults) is not one a profile can set") != std::string::npos;
+        refused = std::string(error.what()).find("profile defaults.profile:4: setting APS5_NO_TARGET_MEMO is not one a profile can set") != std::string::npos;
     }
     Check(refused, "a variable no reader takes from profiles was accepted");
+    bool misspelled = false;
+    try {
+        AgcDriver::CheckProfileSettings(profiles, [&](const std::string& name) { return name == "APS5_NO_TARGET_MEMO" || std::find(variables.begin(), variables.end(), name) != variables.end(); });
+    } catch (const std::invalid_argument& error) {
+        misspelled = std::string(error.what()).find("profile amd.profile:5: setting APS5_IMAGE_SLBAS is not one a profile can set") != std::string::npos;
+    }
+    Check(misspelled, "a misspelled variable in a profile that does not apply on this machine was accepted");
 }
 
 void PublishedSettingsYieldToTheEnvironment() {
@@ -337,7 +341,7 @@ void GpuChangeKeepsOnlyMatchingSettings() {
     std::vector<AgcDriver::Profile> profiles{AgcDriver::ParseProfile("[strategies]\nimage_slabs = on\n", "defaults.profile", false)};
     auto amd = SmallBarNvidia();
     amd.vendorId = 0x1002;
-    const auto first = AgcDriver::ResolveProfiles(AgcDriver::DescribeProfileCapabilities(amd, "PPSA00001", "windows", 8, 32768), profiles, NoEnvironment());
+    const auto first = AgcDriver::ResolveProfiles(AgcDriver::DescribeProfileCapabilities(amd, "windows", 8, 32768), profiles, NoEnvironment());
     const auto second = AgcDriver::ResolveProfiles(Capabilities(), profiles, NoEnvironment());
     const auto effective = [](const AgcDriver::ProfileResolution& resolution) {
         AgcDriver::ProfileSettingValues values;

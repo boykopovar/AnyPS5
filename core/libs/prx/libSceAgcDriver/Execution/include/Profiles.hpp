@@ -18,8 +18,6 @@ using ProfileCapabilities = std::map<std::string, std::string>;
 enum class ProfileLayer {
     Defaults,
     Hardware,
-    Title,
-    TitleHardware,
     User,
 };
 
@@ -35,6 +33,7 @@ struct Profile {
     std::vector<ProfileCondition> match;
     std::vector<std::pair<std::string, std::string>> strategies;
     std::vector<std::pair<std::string, std::string>> settings;
+    std::vector<std::size_t> settingLines;
 };
 
 struct StrategyOption {
@@ -83,7 +82,7 @@ struct ProfileEnvironment {
 };
 
 const std::vector<std::string>& ProfileCapabilityKeys();
-ProfileCapabilities DescribeProfileCapabilities(const HostGpuFacts& gpu, const std::string& title, const std::string& os, std::optional<std::uint64_t> cpuThreads, std::optional<std::uint64_t> memoryMiB);
+ProfileCapabilities DescribeProfileCapabilities(const HostGpuFacts& gpu, const std::string& os, std::optional<std::uint64_t> cpuThreads, std::optional<std::uint64_t> memoryMiB);
 const std::vector<StrategyGroup>& BuiltInStrategies();
 Profile ParseProfile(std::string_view text, const std::string& name, bool user);
 ProfileLayer LayerOf(const Profile& profile);
@@ -92,7 +91,7 @@ std::optional<std::string> UnmetCondition(const ProfileCondition& condition, con
 ProfileResolution ResolveProfiles(const ProfileCapabilities& capabilities, const std::vector<Profile>& profiles, const ProfileEnvironment& environment);
 std::string FormatProfileReport(const ProfileResolution& resolution);
 std::vector<std::string> StrategyVariables();
-void CheckProfileSettings(const ProfileResolution& resolution, const std::function<bool(const std::string&)>& settable);
+void CheckProfileSettings(const std::vector<Profile>& profiles, const std::function<bool(const std::string&)>& settable);
 std::optional<std::filesystem::path> ParseProfilesSetting(const char* value);
 std::vector<Profile> LoadProfiles(const std::filesystem::path& directory, const std::optional<std::filesystem::path>& user);
 void ApplyHostProfiles(const HostGpuFacts& gpu);

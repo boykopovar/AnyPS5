@@ -2,12 +2,10 @@
 #include "prx/libSceAgcDriver/Execution/include/HostReportSources.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileSettings.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
-#include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -52,13 +50,7 @@ void ApplyHostProfiles(const HostGpuFacts& gpu) {
     const auto userSetting = ParseProfilesSetting(std::getenv("ANYPS5_PROFILE_USER"));
     const auto profiles = LoadProfiles(*directory, userSetting);
     const auto sources = SystemHostSources();
-    std::string title;
-    try {
-        const auto metadata = GetAppTitleId_nid_postfix();
-        title.assign(metadata.value, strnlen(metadata.value, sizeof(metadata.value)));
-    } catch (const std::exception&) {
-    }
-    const auto capabilities = DescribeProfileCapabilities(gpu, title, operatingSystemFamily(), attempt(sources.cpuThreads), attempt(sources.memoryMiB));
+    const auto capabilities = DescribeProfileCapabilities(gpu, operatingSystemFamily(), attempt(sources.cpuThreads), attempt(sources.memoryMiB));
     ProfileEnvironment environment;
     environment.value = [](const std::string& name) -> std::optional<std::string> {
         const char* value = std::getenv(name.c_str());
@@ -68,7 +60,7 @@ void ApplyHostProfiles(const HostGpuFacts& gpu) {
     const auto resolution = ResolveProfiles(capabilities, profiles, environment);
     const auto strategyVariables = StrategyVariables();
     const auto strategyVariable = [&](const std::string& name) { return std::binary_search(strategyVariables.begin(), strategyVariables.end(), name); };
-    CheckProfileSettings(resolution, [&](const std::string& name) { return strategyVariable(name) || Graphics::RuntimeSwitches::Find(name).has_value(); });
+    CheckProfileSettings(profiles, [&](const std::string& name) { return strategyVariable(name) || Graphics::RuntimeSwitches::Find(name).has_value(); });
     ProfileSettingValues effective;
     for (const auto& setting : resolution.settings)
         if (!setting.environment) effective.emplace(setting.name, setting.value);
