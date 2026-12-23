@@ -2,6 +2,7 @@
 #include "prx/libSceXml/include/InventoryExports.hpp"
 #include "prx/libc/include/General.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -257,23 +258,23 @@ class GuardedPage {
 public:
     char* data = nullptr;
     std::size_t size = 0;
-    GuardedPage() {
+    explicit GuardedPage(std::size_t pages = 1) {
 #ifdef _WIN32
         SYSTEM_INFO info{};
         GetSystemInfo(&info);
-        size = info.dwPageSize;
+        size = pages * info.dwPageSize;
         data = static_cast<char*>(VirtualAlloc(nullptr, size * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-        Require(data != nullptr, "allocate two pages");
+        Require(data != nullptr, "allocate the input and guard pages");
         DWORD previous = 0;
-        Require(VirtualProtect(data + size, size, PAGE_NOACCESS, &previous) != 0, "make the second page inaccessible");
+        Require(VirtualProtect(data + size, size, PAGE_NOACCESS, &previous) != 0, "make the second half inaccessible");
 #else
         const auto pageSize = sysconf(_SC_PAGESIZE);
         Require(pageSize > 0, "the page size");
-        size = static_cast<std::size_t>(pageSize);
+        size = pages * static_cast<std::size_t>(pageSize);
         auto* mapping = mmap(nullptr, size * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        Require(mapping != MAP_FAILED, "allocate two pages");
+        Require(mapping != MAP_FAILED, "allocate the input and guard pages");
         data = static_cast<char*>(mapping);
-        Require(mprotect(data + size, size, PROT_NONE) == 0, "make the second page inaccessible");
+        Require(mprotect(data + size, size, PROT_NONE) == 0, "make the second half inaccessible");
 #endif
     }
     ~GuardedPage() {
@@ -291,6 +292,43 @@ public:
         return start;
     }
 };
+
+void TestParseInputs() {
+    Fixture f;
+    GuardedPage page(16);
+    const auto parse = [&](const XmlString* text, bool last) {
+        return _ZN3sce3Xml3Dom15DocumentBuilder5parseEPKNS0_6StringEb(&f.builder, text, last);
+    };
+    const auto rejected = [&](const XmlString* text) {
+        errno = 71;
+        try {
+            parse(text, true);
+        } catch (const std::logic_error&) {
+            return errno == 71;
+        }
+        return false;
+    };
+    const XmlString valid{page.End("<r/>", 4), 4};
+    Require(parse(&valid, true) == 0, "the input needs no terminator after its last readable byte");
+    XmlHandle document{};
+    _ZN3sce3Xml3Dom15DocumentBuilder11getDocumentEv(&document, &f.builder);
+    const XmlString pastEnd{valid.buffer, 5};
+    Require(rejected(&pastEnd), "a partial input read throws and preserves errno");
+    Require(Name(&document, Root(&document)) == "r", "a failed input read preserves the previous document");
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&document);
+    const XmlString first{"<a", 2};
+    Require(parse(&first, false) == 0x00850001, "start a split tag");
+    Require(rejected(reinterpret_cast<const XmlString*>(page.data + page.size)), "an unreadable descriptor throws");
+    const XmlString huge{page.data + page.size, std::size_t{1} << 40};
+    Require(rejected(&huge), "an unreadable input is refused before allocating its full length");
+    std::memset(page.data, '>', page.size);
+    const XmlString partial{page.data, page.size + 1};
+    Require(rejected(&partial), "a later failed read rolls back the whole chunk");
+    const XmlString wrapped{reinterpret_cast<const char*>(UINTPTR_MAX - 3), 8};
+    Require(rejected(&wrapped), "a wrapping input range is refused");
+    const XmlString last{page.End("/>", 2), 2};
+    Require(parse(&last, true) == 0, "failed input reads leave the split tag intact");
+}
 
 void TestAttributeNameAtPageEnd() {
     Fixture f;
@@ -989,6 +1027,7 @@ int main() {
     TestLifecycle();
     TestEmptyDocument();
     TestStatusAndAttributes();
+    TestParseInputs();
     TestAttributeNameAtPageEnd();
     TestUnwritableStringResults();
     TestAllocationFailures();

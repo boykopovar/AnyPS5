@@ -2,6 +2,8 @@
 
 ## add Functional
 
+- [DocumentBuilder::parse](../../../core/libs/prx/libSceXml/src/DocumentBuilder.cpp) and [Sax::Parser::parse](../../../core/libs/prx/libSceXml/src/SaxParser.cpp) (libSceXml) - unreadable non-null string descriptors and input buffers are unmeasured. The host throws without consuming the chunk. SAX snapshots each chunk before dispatching its events. A callback changing the original input cannot change the remaining events from that chunk.
+
 - [Initializer::initialize callback exceptions](../../../core/libs/prx/libSceXml/Export.cpp) (libSceXml) - recovery from an allocator exception is unmeasured on console. A throwing wrapper or engine allocation clears the handle and releases the blocks already acquired. A deallocator that throws during cleanup can still leave blocks allocated.
 
 - [MemAllocator deleting destructor and Document::serialize](../../../core/libs/prx/libSceXml/Export.cpp) (libSceXml) - guest faults follow module observations, unverified on console. The abstract base deleting destructor issues `ud2` on every call in 13.60, including through the base vtable. In 13.40 serialization faults on an unreadable first byte of a non-null parameter or an unwritable non-null result.

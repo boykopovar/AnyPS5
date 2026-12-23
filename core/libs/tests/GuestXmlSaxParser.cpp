@@ -1,5 +1,6 @@
 #include "prx/libSceXml/include/Api.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -325,6 +326,27 @@ void TestStreaming() {
     Require(f.Take() == "SD|SE:a|EE:a|", "no end of document yet");
 }
 
+void TestUnreadableInput() {
+    Fixture f;
+    f.Start();
+    Require(f.Parse("<a><b x='", false) == 0x00850001, "start a split attribute");
+    Require(f.Take() == "SD|SE:a|", "only the complete tag is delivered");
+    const XmlString huge{reinterpret_cast<const char*>(0x10), std::size_t{1} << 40};
+    for (const XmlString* text : {reinterpret_cast<const XmlString*>(0x10), &huge}) {
+        bool threw = false;
+        errno = 71;
+        try {
+            _ZN3sce3Xml3Sax6Parser5parseEPKNS0_6StringEb(&f.parser, text, true);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        Require(threw && errno == 71 && f.Take().empty(), "an unreadable SAX chunk throws without delivering events or changing errno");
+    }
+    const std::string value(70000, 'v');
+    Require(f.Parse((value + "'/></a>").c_str(), true) == 0, "resume the split attribute with a large chunk");
+    Require(f.Take() == "SE:b,0=" + value + "|EE:b|EE:a|ED|", "the split attribute is delivered exactly once");
+}
+
 void TestErrors() {
     Fixture f;
     f.Start();
@@ -425,6 +447,7 @@ int main() {
     TestDocument();
     TestAttributeLookup();
     TestStreaming();
+    TestUnreadableInput();
     TestErrors();
     TestDoctypeEntitiesAndBoundaries();
     TestTagErrors();

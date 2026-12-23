@@ -102,27 +102,14 @@ struct GuestStringRead {
 };
 
 GuestStringRead ReadGuestString(const XmlString* guest, const char* function) {
-    if (guest == nullptr) return {GuestStringState::Null, {}};
-    XmlString local{};
-    if (!CopyInGuest(local, guest)) {
-        throw std::logic_error(std::string(function) + ": reading an unreadable string descriptor");
-    }
+    const XmlString local = ReadGuestStringDescriptor(guest, function);
     if (local.buffer == nullptr) {
         if (local.size != 0) throw std::invalid_argument(std::string(function) + ": null string buffer with non-zero size");
         return {GuestStringState::Null, {}};
     }
     if (local.size == 0) return {GuestStringState::Empty, {}};
-    constexpr std::size_t Chunk = 64 * 1024;
     std::string out;
-    for (std::size_t done = 0; done < local.size;) {
-        const std::size_t step = std::min(Chunk, local.size - done);
-        out.resize(done + step);
-        const int savedErrno = errno;
-        const bool ok = GuestCopyIn_nid_no_patch(out.data() + done, local.buffer + done, step);
-        errno = savedErrno;
-        if (!ok) throw std::logic_error(std::string(function) + ": reading an unreadable string buffer");
-        done += step;
-    }
+    if (!AppendGuestBuffer(out, local)) throw std::logic_error(std::string(function) + ": reading an unreadable string buffer");
     return {GuestStringState::Value, std::move(out)};
 }
 
@@ -253,6 +240,36 @@ const std::vector<Attribute>* ReadOptionalAttributeList(const XmlHandle* attrs, 
     return ContainerAttributes(&local);
 }
 
+}
+
+XmlString ReadGuestStringDescriptor(const XmlString* guest, const char* function) {
+    XmlString local{};
+    if (guest != nullptr && !CopyInGuest(local, guest)) {
+        throw std::logic_error(std::string(function) + ": reading an unreadable string descriptor");
+    }
+    return local;
+}
+
+bool AppendGuestBuffer(std::string& destination, XmlString source) {
+    constexpr std::size_t Chunk = 64 * 1024;
+    const std::size_t start = destination.size();
+    const auto address = reinterpret_cast<std::uintptr_t>(source.buffer);
+    if (source.size > UINTPTR_MAX - address || source.size > destination.max_size() - start) return false;
+    try {
+        for (std::size_t done = 0; done < source.size;) {
+            const std::size_t step = std::min(Chunk, source.size - done);
+            destination.resize(start + done + step);
+            if (!CopyInGuest(destination[start + done], reinterpret_cast<const char*>(address + done), step)) {
+                destination.resize(start);
+                return false;
+            }
+            done += step;
+        }
+    } catch (...) {
+        destination.resize(start);
+        throw;
+    }
+    return true;
 }
 
 XmlString* WriteResultString(XmlString* result, const char* text, std::size_t size, const char* function) {
