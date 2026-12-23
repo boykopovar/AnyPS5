@@ -261,6 +261,12 @@ static void make_directories(const std::filesystem::path& path) {
 static void rename_path(const std::filesystem::path& from, const std::filesystem::path& to) {
     std::error_code error;
     std::filesystem::rename(from, to, error);
+#ifdef _WIN32
+    for (int attempt = 0; attempt < 20 && error == std::errc::permission_denied; ++attempt) {
+        Sleep(5);
+        std::filesystem::rename(from, to, error);
+    }
+#endif
     require_no_error(error, "SaveData: cannot rename", from, to);
 }
 
@@ -1046,11 +1052,7 @@ static int read_backup_entry(const std::string& entry, SaveDataParam* param) {
 
 static void move_backup(const char* step, const std::string& from, const std::string& to, bool* moved = nullptr) {
     file_step(step, to);
-    std::error_code error;
-    std::filesystem::rename(from, to, error);
-    if (error) {
-        throw std::filesystem::filesystem_error("SaveData: cannot move the backup", from, to, error);
-    }
+    rename_path(from, to);
     if (moved != nullptr) *moved = true;
     file_step("backup.flush", to);
     flush_path(std::filesystem::path(to).parent_path().string(), true);
