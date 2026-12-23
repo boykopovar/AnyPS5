@@ -390,14 +390,15 @@ void DefineBdaSpanReadFunctions(SpirvEmitterState& state) {
 std::uint32_t EmitBdaGuardedDwordRead(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t address, std::uint32_t enable) {
     auto& state = ctx.state;
     if (state.bdaProbeFunction == 0) return EmitValueOrZeroIfCondition(state, enable, [&] { return EmitBdaRead(ctx, inst, address, 32u); });
-    const auto function = state.bdaSpanReadFunctions[state.bdaStopsInvocations][BdaCoherent(state, inst)];
+    const bool reportsFault = state.bdaStopsInvocations || state.bdaFaultMasksWrites;
+    const auto function = state.bdaSpanReadFunctions[reportsFault][BdaCoherent(state, inst)];
     if (function == 0) ctx.Fail(inst, "BDA span read function is missing");
     const auto u32 = TypeU32(state);
     const auto used = Select(state, u32, enable, ConstantU32(state, 1u), ConstantU32(state, 0u));
     const auto read = state.module.AllocateId();
-    state.module.AddFunction(spv::OpFunctionCall, BdaSpanReadResultType(state), read, function, address, ConstantU32(state, 0u), used, BdaInstructionPc(state, inst));
+    state.module.AddFunction(spv::OpFunctionCall, BdaSpanReadResultType(state, reportsFault), read, function, address, ConstantU32(state, 0u), used, BdaInstructionPc(state, inst));
     const auto value = state.module.AllocateId();
-    if (!state.bdaStopsInvocations) {
+    if (!reportsFault) {
         state.module.AddFunction(spv::OpCompositeExtract, u32, value, read, 0u);
         return value;
     }

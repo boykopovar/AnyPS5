@@ -232,19 +232,25 @@ int main(int argc, char** argv) {
         if (!device) return VulkanTestSkipped;
         GuestBlock guest;
         if (argc > 2 && std::string_view(argv[2]) == "--fault") {
-            const Case test{"unmapped", TotalBytes - 4, 16, false, false, 0, false, true};
+            const std::vector<std::string_view> options(argv + 3, argv + argc);
+            const bool barrier = std::ranges::find(options, "--barrier") != options.end();
+            const bool fallback = std::ranges::find(options, "--fallback") != options.end();
+            const Case test{fallback ? "unmapped fallback" : "unmapped", TotalBytes - 4, fallback ? 12u : 16u, false, false, 0, false, true};
             char address[48];
             std::snprintf(address, sizeof(address), "address=0x%llx", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(guest.Data()) + TotalBytes));
             StderrCapture log;
             std::string message;
             try {
-                Run(*device, guest, components, 64u, false, argc > 3, test, false);
+                Run(*device, guest, components, 64u, false, barrier, test, false);
             } catch (const std::runtime_error& error) {
                 message = error.what();
             }
             message += log.Finish();
             Require(message.find("BDA access failed:") != std::string::npos && message.find(address) != std::string::npos && message.find("instruction=0x1c") != std::string::npos && message.find("bytes=1 ") != std::string::npos && message.find("reason=1") != std::string::npos, "runtime buffer span fault lost its address, PC, width or reason: " + message);
-            std::puts("runtime buffer span fault preserves unmapped address, instruction and byte width");
+            const std::span output(guest.Data() + OutputBase / 4u, Threads * 4u);
+            const auto written = std::ranges::count_if(output, [](std::uint32_t value) { return value != Guard; });
+            Require(written == 0, "runtime buffer spans: " + std::string(test.name) + (barrier ? " barrier" : "") + " faulting lanes still wrote " + std::to_string(written) + " output dwords");
+            std::puts("runtime buffer span fault preserves unmapped address, instruction and byte width and keeps the faulting lanes from writing");
             return 0;
         }
         const auto selectedWave = argc > 3 ? static_cast<std::uint32_t>(std::strtoul(argv[3], nullptr, 10)) : 0u;
