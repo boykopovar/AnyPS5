@@ -421,6 +421,10 @@ void TestPlain() {
     CheckValue(Conf(82, "0102"), 82, 0, {0x04, 0x02, 0x01, 0x02});
     CheckValue(Conf(82, "01:02:ff"), 82, 0, {0x04, 0x03, 0x01, 0x02, 0xff});
     CheckValue(Conf(82, "critical,00"), 82, 1, {0x04, 0x01, 0x00});
+    CheckValue(Conf(748, "3"), 748, 0, {0x02, 0x01, 0x03});
+    CheckValue(Conf(748, "-5"), 748, 0, {0x02, 0x01, 0xfb});
+    CheckValue(Conf(748, "0x10"), 748, 0, {0x02, 0x01, 0x10});
+    CheckValue(Conf(748, "0"), 748, 0, {0x02, 0x01, 0x00});
 }
 
 void TestPlainLineBreaks() {

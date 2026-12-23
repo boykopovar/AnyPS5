@@ -1034,6 +1034,13 @@ LibreSsl3X509Extension* PlainExtension(void* conf, int nid, bool critical, std::
     case 1019:
         der = {NullTag, 0x00};
         break;
+    case 748: {
+        bool negative = false;
+        std::vector<unsigned char> magnitude;
+        if (!ParseIntegerLiteral(text, negative, magnitude)) return nullptr;
+        AppendTlv(der, IntegerTag, IntegerContent(negative, magnitude));
+        break;
+    }
     default:
         NotImplemented_nid_no_patch(__func__);
     }
