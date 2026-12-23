@@ -16,6 +16,7 @@ namespace AgcDriver::Graphics {
 bool LoopGuardTripped();
 
 struct BdaFaultChunk;
+class TextureService;
 
 class BdaResources {
 public:
@@ -25,14 +26,23 @@ public:
     BdaResources(const BdaResources&) = delete;
     BdaResources& operator=(const BdaResources&) = delete;
     VkDescriptorBufferInfo Table() const;
+    void Retable(const Context& context, const GuestBufferMemory& memory, Recorder& recorder);
     std::span<const std::byte> TableBytes() const;
     bool TableGuardCurrent(VkDevice device, std::span<const ShaderRecompiler::BdaAbi::Range> ranges);
     VkDescriptorBufferInfo Fault() const;
-    void CheckFault() const;
+    void CheckFault(const GuestBufferMemory* memory = nullptr) const;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> TakeWrittenPages() const;
+    std::uint64_t TakeWrittenPagesGeneration() const { return std::exchange(writtenPagesGeneration, 0); }
+    bool TakeWrittenPagesComplete() const { return std::exchange(writtenPagesComplete, true); }
+    std::vector<GuestBufferMemory::StorePage> TakeStorePages() const;
+    bool StorePages() const { return pages != nullptr; }
+    void RecordStorePageGather(Recorder& recorder) const;
+    static std::uint32_t StorePageSlots();
     void CheckUse(const BdaResources* record) const;
     void NoteUse(std::uint64_t serial);
     bool TakeFaultSlot(const Context& context);
     bool HoldsFaultSlot() const { return faultChunk != nullptr; }
+    void KeepBytes(Recorder& recorder) const;
     static void NoteFinished(VkDevice device, std::uint64_t serial);
     struct FaultSlotCounts {
         std::uint64_t chunks = 0;
@@ -78,8 +88,12 @@ private:
     // The page table is read-only to the shader, so consecutive builds mapping the same ranges to the
     // same device addresses share one buffer while one of them is alive (see the table cache in
     // BdaResources.cpp, which refers to it weakly).
-    void checkFault(const BdaResources& record) const;
-    void markWrittenPages(const BdaResources& record) const;
+    void takeTable(const Context& context, const GuestBufferMemory& memory);
+    void checkFault(const BdaResources& record, const GuestBufferMemory* memory = nullptr) const;
+    void markWrittenPages(const BdaResources& record, const GuestBufferMemory* memory) const;
+    void collectStorePages() const;
+    void attachStorePages() const;
+    void buildStoreTargets(const Context& context, const std::vector<GuestBufferMemory::StoreSpan>& spans);
     void checkSrtGuard(const BdaResources& faults) const;
     std::span<std::byte> faultBytes() const;
     std::shared_ptr<Buffer> table;
@@ -87,12 +101,26 @@ private:
     std::shared_ptr<BdaFaultChunk> faultChunk;
     VkDeviceSize faultOffset = 0;
     bool reportOnly = false;
+    const TextureService* textureService = nullptr;
     std::uint64_t lastUse = 0;
+    bool privateSlot = false;
+    mutable std::unique_ptr<Buffer> pages;
+    VkDevice poolDevice = VK_NULL_HANDLE;
+    std::unique_ptr<Buffer> targets;
+    std::uint32_t pageSlots = 0;
+    std::uint32_t targetCount = 0;
+    std::uint64_t pageBase = 0;
+    mutable bool pagesOverflowed = false;
+    mutable std::vector<GuestBufferMemory::StorePage> storePages;
     std::size_t tableBytes = 0;
+    std::uint32_t writtenWords = 0;
     std::uint64_t tableGuardSerial = 0;
     std::vector<ImageTableFaults> imageTables;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> imageTableRanges;
     std::vector<SrtGuardFaults> srtGuards;
+    mutable std::vector<std::pair<std::uint64_t, std::uint64_t>> writtenPages;
+    mutable std::uint64_t writtenPagesGeneration = 0;
+    mutable bool writtenPagesComplete = true;
 };
 
 }
