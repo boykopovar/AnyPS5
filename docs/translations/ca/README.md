@@ -10,7 +10,7 @@ Inclou un [relinker](../../../core/relinker) que converteix l'executable al form
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Ús](../../user/USAGE.md), [Instruccions de compilació](../../dev/BUILD.md), [Arquitectura](../../dev/ARCHITECTURE.md), [Deute tècnic del projecte](../../dev/TechnicalDebt.md), [convencions d'estil de codi](../../dev/CONVENTIONS.md), [com contribuir](../../../CONTRIBUTING.md)
 
-[**Línies de desenvolupament**](../../dev/ProjectDirection.md) - [Integració de l’AnyKyty](https://github.com/boykopovar/AnyPS5/discussions/32077), proves
+[**Línies de desenvolupament**](../../dev/ProjectDirection.md) - [Comparació de motors gràfics](https://github.com/boykopovar/AnyPS5/discussions/32098), proves
 
 ## Estat
 

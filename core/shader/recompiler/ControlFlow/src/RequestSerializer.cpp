@@ -611,6 +611,19 @@ constexpr std::uint32_t SplitlessBindlessImagesRequestVersion = 71u;
 constexpr std::uint32_t SplitlessGraphicsFieldsRequestVersion = 72u;
 constexpr std::uint32_t SplitlessBindlessGraphicsFieldsRequestVersion = 73u;
 
+std::uint32_t requestVersion(std::uint32_t layout, bool gcnGuestShaders) {
+    if (!gcnGuestShaders) return layout;
+    return layout == ReplayOptionsRequestVersion ? GcnGuestShadersRequestVersion : layout + GcnGuestShadersVersionOffset;
+}
+
+bool gcnGuestShadersVersion(std::uint32_t version) {
+    return version == GcnGuestShadersRequestVersion || version >= DescriptorLimitsRequestVersion + GcnGuestShadersVersionOffset;
+}
+
+std::uint32_t layoutVersion(std::uint32_t version) {
+    return version >= DescriptorLimitsRequestVersion + GcnGuestShadersVersionOffset ? version - GcnGuestShadersVersionOffset : version;
+}
+
 bool splitlessVersion(std::uint32_t version) {
     return version >= SplitlessDescriptorLimitsRequestVersion && version <= SplitlessBindlessGraphicsFieldsRequestVersion;
 }
@@ -950,10 +963,10 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     const bool selectors = request.graphics.has_value() && request.graphics->specializedImageSelectors;
     const bool graphicsVersion = graphicsFields != RuntimeGraphicsFieldsOff || selectors;
     writer.WriteU32(0x41505335u);
-    const auto version = request.target.bindlessImages
+    const auto layout = request.target.bindlessImages
         ? (graphicsVersion ? BindlessGraphicsFieldsRequestVersion : BindlessImagesRequestVersion)
         : (graphicsVersion ? GraphicsFieldsRequestVersion : descriptorLimits ? DescriptorLimitsRequestVersion : ReplayOptionsRequestVersion);
-    writer.WriteU32(version);
+    writer.WriteU32(requestVersion(layout, request.gcnGuestShaders.has_value()));
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -1021,6 +1034,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.float16HostNans);
     writer.WriteBool(request.target.meshInlineFunctions);
     writer.WriteBool(request.target.splitWaveGroups);
+    if (request.gcnGuestShaders.has_value()) writer.WriteU8(*request.gcnGuestShaders ? 2u : 1u);
     const bool writeLimits = descriptorLimits || (graphicsVersion && request.target.descriptorLimits.has_value());
     if (graphicsVersion || request.target.bindlessImages) writer.WriteBool(writeLimits);
     if (writeLimits) {
@@ -1051,7 +1065,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || version > BindlessGraphicsFieldsRequestVersion || version == 50u || (version >= 58u && version <= 61u) || version == 69u) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || layoutVersion(version) > BindlessGraphicsFieldsRequestVersion || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
@@ -1149,10 +1163,16 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.target.meshInlineFunctions = reader.ReadBool();
     }
     if (version >= 68u && !splitlessVersion(version)) result.request.target.splitWaveGroups = reader.ReadBool();
-    const bool graphicsVersion = version == SplitlessGraphicsFieldsRequestVersion || version == SplitlessBindlessGraphicsFieldsRequestVersion || version == GraphicsFieldsRequestVersion || version == BindlessGraphicsFieldsRequestVersion;
-    result.request.target.bindlessImages = version == SplitlessBindlessImagesRequestVersion || version == BindlessImagesRequestVersion ||
-        version == SplitlessBindlessGraphicsFieldsRequestVersion || version == BindlessGraphicsFieldsRequestVersion;
-    const bool descriptorLimits = legacyDescriptorLimits || version == SplitlessDescriptorLimitsRequestVersion || version == DescriptorLimitsRequestVersion ||
+    if (gcnGuestShadersVersion(version)) {
+        const auto gcnGuestShaders = reader.ReadU8();
+        if (gcnGuestShaders > 2u) throw std::runtime_error("RequestSerializer: invalid gcnGuestShaders value");
+        if (gcnGuestShaders != 0u) result.request.gcnGuestShaders = gcnGuestShaders == 2u;
+    }
+    const auto layout = layoutVersion(version);
+    const bool graphicsVersion = version == SplitlessGraphicsFieldsRequestVersion || version == SplitlessBindlessGraphicsFieldsRequestVersion || layout == GraphicsFieldsRequestVersion || layout == BindlessGraphicsFieldsRequestVersion;
+    result.request.target.bindlessImages = version == SplitlessBindlessImagesRequestVersion || layout == BindlessImagesRequestVersion ||
+        version == SplitlessBindlessGraphicsFieldsRequestVersion || layout == BindlessGraphicsFieldsRequestVersion;
+    const bool descriptorLimits = legacyDescriptorLimits || version == SplitlessDescriptorLimitsRequestVersion || layout == DescriptorLimitsRequestVersion ||
         ((graphicsVersion || result.request.target.bindlessImages) && reader.ReadBool());
     if (descriptorLimits) {
         DescriptorTargetLimits limits;
