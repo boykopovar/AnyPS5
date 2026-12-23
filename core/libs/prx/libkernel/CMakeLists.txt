@@ -2401,7 +2401,7 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
         target_include_directories(guest_named_shm_windows_tests PRIVATE ${LIBS_INCLUDE_DIR} ${LIBS_INCLUDE_DIR}/nid/include)
         target_link_libraries(guest_named_shm_windows_tests PRIVATE libkernel libc advapi32)
         configure_windows_unwind(guest_named_shm_windows_tests)
-        foreach(part IN ITEMS basic reuse resize_read resize_write)
+        foreach(part IN ITEMS basic reuse resize_read resize_write unlinked_file)
             set(named_shm_suffix "_${part}")
             if(part STREQUAL "basic")
                 set(named_shm_suffix "")
