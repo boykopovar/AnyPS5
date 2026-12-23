@@ -2318,6 +2318,109 @@ void TableLookups() {
     Expect(mock.lookups == before, "a host and a device buffer cycle of new sizes looked up " + std::to_string(mock.lookups - before) + " Vulkan functions by name while the device's function table holds them");
 }
 
+VkDeviceSize FloorFromEnvironment() {
+    const char* value = std::getenv("APS5_POOL_RETAINED_FLOOR_MIB");
+    return static_cast<VkDeviceSize>(value != nullptr ? std::strtoull(value, nullptr, 10) : 128) * MiB;
+}
+
+VkDeviceSize KeptAboveFloor(VkDeviceSize floor, VkDeviceSize slot, VkDeviceSize total) {
+    return std::min(total, (floor + slot - 1) / slot * slot);
+}
+
+void RetainedFloorReclaim() {
+    mock = MockDevice{};
+    const auto floor = FloorFromEnvironment();
+    {
+        auto context = reclaimContext();
+        std::vector<std::unique_ptr<DeviceBuffer>> live;
+        for (int i = 0; i < 6; ++i) live.push_back(std::make_unique<DeviceBuffer>(context, 2 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+        std::vector<VkBuffer> idle;
+        for (auto& buffer : live) {
+            idle.push_back(buffer->Handle());
+            buffer.reset();
+        }
+        auto& pool = *context.bufferPool;
+        const auto start = std::chrono::steady_clock::time_point{std::chrono::seconds(1)};
+        Expect(pool.ReclaimIdleDevice(64 * MiB, start) == 0, "the first pressure observation reclaimed a buffer");
+        const auto kept = KeptAboveFloor(floor, 2 * MiB, 12 * MiB);
+        const auto released = pool.ReclaimIdleDevice(64 * MiB, start + std::chrono::seconds(1));
+        Expect(released == 12 * MiB - kept, "pressure released " + std::to_string(released / MiB) + " MiB of 12 MiB idle device buffers with a floor of " + std::to_string(floor / MiB) + " MiB");
+        Expect(mock.liveBytes == kept, "the device tier kept " + std::to_string(mock.liveBytes / MiB) + " MiB instead of " + std::to_string(kept / MiB) + " MiB");
+        const auto freed = static_cast<std::size_t>((12 * MiB - kept) / (2 * MiB));
+        for (std::size_t index = 0; index < idle.size(); ++index) Expect(mock.liveBuffers.contains(idle[index]) == (index >= freed), "pressure released a newer buffer before an older one");
+        Expect(pool.ReclaimIdleDevice(64 * MiB, start + std::chrono::seconds(2)) == 0, "a later pressure release went below the floor");
+    }
+    Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "the floor case leaked an allocation");
+}
+
+void RetainedFloorOverBudget() {
+    mock = MockDevice{};
+    const auto floor = FloorFromEnvironment();
+    auto context = budgetContext();
+    reportedBudget = 1000 * MiB;
+    reportedUsage = 500 * MiB;
+    VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    allocation.allocationSize = 4 * MiB;
+    allocation.memoryTypeIndex = 0;
+    std::uint32_t type = 0;
+    std::vector<VkDeviceMemory> held;
+    for (int i = 0; i < 3; ++i) held.push_back(AllocateImageMemory(context, allocation, 1u, "test image", &type));
+    for (const auto memory : held) ReleaseImageMemory(context, memory, 4 * MiB, 0);
+    Expect(context.bufferPool->RetainedImages() == 3, "image memory is retained while the heap is under its reported budget");
+    reportedUsage = 1100 * MiB;
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    const auto reused = AllocateImageMemory(context, allocation, 1u, "test image", &type);
+    ReleaseImageMemory(context, reused, 4 * MiB, 0);
+    const auto kept = KeptAboveFloor(floor, 4 * MiB, 8 * MiB);
+    Expect(context.bufferPool->RetainedImages() == kept / (4 * MiB) && mock.frees == 3 - kept / (4 * MiB), "over its heap budget the pool kept " + std::to_string(context.bufferPool->RetainedImages()) + " retained images with a floor of " + std::to_string(floor / MiB) + " MiB");
+    reportedUsage = 500 * MiB;
+}
+
+void ReleaseHysteresisReuse() {
+    constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    mock = MockDevice{};
+    {
+        auto context = mockContext();
+        std::vector<std::unique_ptr<DeviceBuffer>> live;
+        for (int i = 0; i < 4; ++i) live.push_back(std::make_unique<DeviceBuffer>(context, 24 * MiB, usage));
+        for (auto& buffer : live) buffer.reset();
+        Expect(mock.frees == 0 && mock.liveBytes == 96 * MiB, "device buffers released within the hysteresis were freed over the 64 MiB tier budget (" + std::to_string(mock.frees) + " frees)");
+        const auto allocations = mock.allocations;
+        for (auto& buffer : live) buffer = std::make_unique<DeviceBuffer>(context, 24 * MiB, usage);
+        Expect(mock.allocations == allocations, "a request within the hysteresis allocated instead of reusing a released buffer");
+        live.push_back(std::make_unique<DeviceBuffer>(context, 24 * MiB, usage));
+        live.push_back(std::make_unique<DeviceBuffer>(context, 24 * MiB, usage));
+        for (auto& buffer : live) buffer.reset();
+        Expect(mock.frees != 0 && mock.liveBytes <= 128 * MiB, "the hysteresis kept " + std::to_string(mock.liveBytes / MiB) + " MiB, over twice the 64 MiB tier budget");
+    }
+    mock = MockDevice{};
+    {
+        auto context = budgetContext();
+        reportedBudget = 1000 * MiB;
+        reportedUsage = 500 * MiB;
+        std::vector<std::unique_ptr<DeviceBuffer>> live;
+        for (int i = 0; i < 4; ++i) live.push_back(std::make_unique<DeviceBuffer>(context, 24 * MiB, usage));
+        reportedUsage = 1100 * MiB;
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        for (auto& buffer : live) buffer.reset();
+        Expect(mock.frees != 0 && mock.liveBytes <= 64 * MiB, "the hysteresis kept device buffers over the tier budget while the heap is over its reported budget");
+        reportedUsage = 500 * MiB;
+    }
+}
+
+void ReleaseHysteresisExpiry() {
+    constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    mock = MockDevice{};
+    auto context = mockContext();
+    std::vector<std::unique_ptr<DeviceBuffer>> live;
+    for (int i = 0; i < 4; ++i) live.push_back(std::make_unique<DeviceBuffer>(context, 24 * MiB, usage));
+    for (auto& buffer : live) buffer.reset();
+    Expect(mock.frees == 0 && mock.liveBytes == 96 * MiB, "device buffers released within the hysteresis were freed over the tier budget");
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    { DeviceBuffer larger(context, 48 * MiB, usage); }
+    Expect(mock.frees == 4 && mock.liveBytes == 48 * MiB, "buffers idle past the hysteresis stayed over the tier budget (" + std::to_string(mock.liveBytes / MiB) + " MiB retained)");
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--memory-accounting") {
@@ -2336,6 +2439,19 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--memory-accounting-budget-snapshot") {
             MemoryAccountingBudgetSnapshot();
+            return failures == 0 ? 0 : 1;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--retained-floor") {
+            RetainedFloorReclaim();
+            RetainedFloorOverBudget();
+            return failures == 0 ? 0 : 1;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--release-hysteresis") {
+            ReleaseHysteresisReuse();
+            return failures == 0 ? 0 : 1;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--release-hysteresis-expiry") {
+            ReleaseHysteresisExpiry();
             return failures == 0 ? 0 : 1;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--host-image-budget") {

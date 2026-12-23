@@ -1,4 +1,6 @@
 import argparse
+import errno
+import io
 import json
 import os
 import re
@@ -277,6 +279,32 @@ def process(repo, pr, dry_run, comment=True):
     return add, remove, post
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
@@ -320,11 +348,11 @@ def main(argv=None):
             continue
         if add or remove or post:
             plan = [f"+{label}" for label in sorted(add)] + [f"-{label}" for label in sorted(remove)] + (["comment"] if post else [])
-            print(f"{'would change' if args.dry_run else 'changed'} #{pr['number']}: {' '.join(plan)}")
+            write_stdout(f"{'would change' if args.dry_run else 'changed'} #{pr['number']}: {' '.join(plan)}\n")
             if args.all and not args.dry_run:
                 time.sleep(WRITE_PAUSE)
     if args.json:
-        print(json.dumps({"repository": repo, "plans": plans, "failed": failed}, sort_keys=True))
+        write_stdout(json.dumps({"repository": repo, "plans": plans, "failed": failed}, sort_keys=True) + "\n")
         return int(bool(failed))
     if failed:
         sys.exit(f"{len(failed)} pull requests not labeled: {', '.join(f'#{number}' for number in failed)}")
