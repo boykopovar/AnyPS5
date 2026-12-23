@@ -535,6 +535,32 @@ void CheckMultibyteToWide() {
     source = text;
     Require(mbsrtowcs_s_nid_postfix(reinterpret_cast<std::size_t*>(0x10), wide, 8, &source, 8, state) == 22, "mbsrtowcs_s accepted an unwritable result");
     RequireViolation(before, "mbsrtowcs_s: bad argument", 22);
+    const char multibyteText[] = "\xC3\xA9x";
+    const char* multibyte = multibyteText;
+    Require(mbstowcs_s_nid_postfix(&result, nullptr, 0, multibyte, 0) == 0 && result == 2, "mbstowcs_s did not count a multibyte string");
+    std::memset(wide, 0x5a, sizeof(wide));
+    Require(mbstowcs_s_nid_postfix(&result, wide, 8, multibyte, 8) == 0 && result == 2 && wide[0] == 0xe9 && wide[1] == 'x' && wide[2] == 0 &&
+                wide[3] == 0x5a5a,
+        "mbstowcs_s did not convert a multibyte string");
+    wide[0] = 'x';
+    Require(mbstowcs_s_nid_postfix(&result, wide, 8, "\xff", 8) == 86 && result == failed && wide[0] == 0, "mbstowcs_s accepted invalid UTF-8");
+    Require(mbsrtowcs_s_nid_postfix(&result, nullptr, 0, &multibyte, 0, state) == 0 && result == 2 && multibyte == multibyteText,
+        "mbsrtowcs_s did not count a multibyte string");
+    multibyte = multibyteText;
+    std::memset(wide, 0x5a, sizeof(wide));
+    Require(mbsrtowcs_s_nid_postfix(&result, wide, 8, &multibyte, 8, state) == 0 && result == 2 && wide[0] == 0xe9 && wide[1] == 'x' && wide[2] == 0 &&
+                multibyte == nullptr,
+        "mbsrtowcs_s did not convert a multibyte string");
+    const char invalidText[] = "\xff";
+    const char* invalid = invalidText;
+    wide[0] = 'x';
+    Require(mbsrtowcs_s_nid_postfix(&result, wide, 8, &invalid, 8, state) == 86 && result == failed && wide[0] == 0 && invalid == invalidText,
+        "mbsrtowcs_s accepted invalid UTF-8");
+    invalid = invalidText;
+    Require(mbsrtowcs_s_nid_postfix(&result, nullptr, 0, &invalid, 0, state) == 86 && result == failed && invalid == invalidText,
+        "mbsrtowcs_s did not reject invalid UTF-8 while counting");
+    Require(mbstowcs_s_nid_postfix(&result, nullptr, 0, invalidText, 0) == 86 && result == failed,
+        "mbstowcs_s did not reject invalid UTF-8 while counting");
 }
 
 void CheckGets(const char* path) {
