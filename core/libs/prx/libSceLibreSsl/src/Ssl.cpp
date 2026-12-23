@@ -338,7 +338,15 @@ int APS5_VABI SSL_check_private_key_nid_postfix(const LibreSslSsl* ssl) {
 }
 
 std::int64_t APS5_VABI SSL_get_verify_result_nid_postfix(const LibreSslSsl* ssl) {
-    return Connection(ssl, __func__).verifyResult;
+    if (!ssl) GuestFault_nid_no_patch(__func__);
+    std::int64_t verifyResult = 0;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(
+        &verifyResult, reinterpret_cast<const unsigned char*>(ssl) + offsetof(LibreSslSsl, verifyResult),
+        sizeof(verifyResult));
+    errno = savedErrno;
+    if (!copied) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return verifyResult;
 }
 
 int APS5_VABI SSL_get_shutdown_nid_postfix(const LibreSslSsl* ssl) {
@@ -382,12 +390,11 @@ void APS5_VABI SSL_set_accept_state_nid_postfix(LibreSslSsl* ssl) {
     LibreSslSsl& connection = Connection(ssl, __func__);
     LibreSslSslInternal& internal = Internal(ssl, __func__);
     const SslMethodInternal& method = Method(connection, __func__);
-    if (connection.encReadCtx || connection.readHash || internal.encWriteCtx || internal.aeadReadCtx || internal.aeadWriteCtx || internal.writeHash)
-        NotImplemented_nid_no_patch("SSL_set_accept_state: freeing a live cipher or hash context");
     connection.server = 1;
     internal.shutdown = 0;
     internal.state = StateAcceptBefore;
     internal.handshakeFunc = method.accept;
+    LibreSslClearCipherState_nid_no_patch(connection, internal, __func__);
 }
 
 std::int64_t APS5_VABI SSL_ctrl_nid_postfix(LibreSslSsl* ssl, int command, std::int64_t argument, void* pointer) {

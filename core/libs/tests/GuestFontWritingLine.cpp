@@ -361,6 +361,23 @@ int main() {
     Require(sceFontWritingLineGetOrderingSpace(rtl, reinterpret_cast<float*>(0x10), nullptr, nullptr, nullptr) == SCE_FONT_ERROR_INVALID_PARAMETER && errno == 71);
     Require(sceFontWritingLineClear(nullptr) == SCE_FONT_ERROR_INVALID_PARAMETER);
 
+    Require(sceFontWritingLineClear(rtl) == SCE_FONT_OK);
+    Require(sceFontWritingLineWritesOrder(rtl, Attribute(1), &runA, &a) == SCE_FONT_OK);
+    Require(SpaceIs(rtl, runA.advanceX, runA.Extent.right, 0.0f, runA.advanceX - runA.Extent.left));
+
+    Require(sceFontWritingLineClear(rtl) == SCE_FONT_OK);
+    Require(sceFontWritingLineWritesOrder(rtl, Attribute(1, SPACE_BEFORE), &runA, &a) == SCE_FONT_OK);
+    Require(sceFontWritingLineWritesOrder(rtl, Attribute(1), &runC, &c) == SCE_FONT_OK);
+    Require(SpaceIs(rtl, 18.0f, 17.0f, 4.0f, 16.0f));
+    Require(StepIs(sceFontWritingLineRefersRenderStep(rtl), 0.0f, 0.0f, runC, &c));
+    Require(StepIs(sceFontWritingLineRefersRenderStep(rtl), 8.0f, 1.0f, runA, &a));
+    Require(!sceFontWritingLineRefersRenderStep(rtl));
+    const std::uint64_t arabic[] = {1, 1, 1};
+    const std::size_t visual[] = {2, 1, 0};
+    Require(OrderIs(rtl, arabic, visual, 3));
+    const std::uint64_t withDigits[] = {1, 1, 2};
+    Require(OrderIs(rtl, withDigits, visual, 3));
+
     int notALine = 0;
     Require(sceFontWritingLineRefersRenderStep(nullptr) == nullptr);
     Require(sceFontWritingLineClear(&notALine) == SCE_FONT_ERROR_INVALID_WRITING);

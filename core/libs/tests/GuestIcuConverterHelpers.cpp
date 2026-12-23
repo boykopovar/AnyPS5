@@ -43,10 +43,22 @@ void RequiresInvalidArgument(TCall call, const char* message = "null normalizati
     Require(false, message);
 }
 
+template<class TCall>
+void RequiresRuntimeErrorKeepingErrno(TCall call, const char* message) {
+    errno = 71;
+    const auto notImplemented = NotImplementedCalls_nid_no_patch();
+    bool faulted = false;
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), " called with an input the console module faults on") != nullptr;
+    }
+    Require(faulted && errno == 71 && NotImplementedCalls_nid_no_patch() == notImplemented, message);
+}
+
 void DefaultConverterLifecycle() {
     u_flushDefaultConverter_nid_postfix();
     u_releaseDefaultConverter_nid_postfix(nullptr);
-    RequiresInvalidArgument([] { u_getDefaultConverter_nid_postfix(nullptr); }, "null acquire status must throw");
     std::uint64_t foreign = 0;
     RequiresInvalidArgument([&] { u_releaseDefaultConverter_nid_postfix(reinterpret_cast<UConverter*>(&foreign)); },
                             "release must reject a pointer that acquire did not issue");
@@ -87,6 +99,23 @@ void DefaultConverterLifecycle() {
     u_flushDefaultConverter_nid_postfix();
     status = 1;
     Require(!u_getDefaultConverter_nid_postfix(&status) && status == 1, "an incoming failure opens no converter after a flush");
+    auto* const unmappedStatus = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
+    RequiresRuntimeErrorKeepingErrno([] { u_getDefaultConverter_nid_postfix(nullptr); },
+                                     "a null status faults while the cache is empty");
+    RequiresRuntimeErrorKeepingErrno([&] { u_getDefaultConverter_nid_postfix(unmappedStatus); },
+                                     "an unreadable status faults while the cache is empty");
+    status = 0;
+    auto* const cachedSource = u_getDefaultConverter_nid_postfix(&status);
+    Require(cachedSource && status <= 0, "acquire a converter to cache");
+    u_releaseDefaultConverter_nid_postfix(cachedSource);
+    errno = 71;
+    auto* const cachedForNull = u_getDefaultConverter_nid_postfix(nullptr);
+    Require(cachedForNull == cachedSource && errno == 71, "a null status still takes the cached converter");
+    u_releaseDefaultConverter_nid_postfix(cachedForNull);
+    auto* const cachedForUnmapped = u_getDefaultConverter_nid_postfix(unmappedStatus);
+    Require(cachedForUnmapped == cachedSource && errno == 71, "an unreadable status still takes the cached converter");
+    u_releaseDefaultConverter_nid_postfix(cachedForUnmapped);
+    u_flushDefaultConverter_nid_postfix();
 }
 
 UConverter* AcquireDefaultConverter() {
@@ -354,19 +383,6 @@ void Signatures() {
         Require(!ucnv_detectUnicodeSignature_nid_postfix(nullptr, size, &length, &status), "null source is rejected even when empty");
         Require(status == 1 && length == 123, "null source changes only status");
     }
-}
-
-template<class TCall>
-void RequiresRuntimeErrorKeepingErrno(TCall call, const char* message) {
-    errno = 71;
-    const auto notImplemented = NotImplementedCalls_nid_no_patch();
-    bool faulted = false;
-    try {
-        call();
-    } catch (const std::runtime_error& error) {
-        faulted = std::strstr(error.what(), " called with an input the console module faults on") != nullptr;
-    }
-    Require(faulted && errno == 71 && NotImplementedCalls_nid_no_patch() == notImplemented, message);
 }
 
 void SignatureGuestPointers() {

@@ -1617,15 +1617,31 @@ std::uint32_t EmitFPMedTri32(SpirvEmitterState& state, std::uint32_t arg0, std::
 }
 
 std::uint32_t EmitFPRecipSqrt32(SpirvEmitterState& state, std::uint32_t arg0) {
-    return EmitExt(state, TypeF32(state), GLSLstd450InverseSqrt, {arg0});
+    const auto device = EmitExt(state, TypeF32(state), GLSLstd450InverseSqrt, {arg0});
+    return ExactReciprocal() ? HardwareRootReciprocal32(state, arg0, device) : device;
 }
 
 std::uint32_t EmitFPSqrt(SpirvEmitterState& state, std::uint32_t arg0) {
-    return EmitExt(state, TypeF32(state), GLSLstd450Sqrt, {arg0});
+    const auto device = EmitExt(state, TypeF32(state), GLSLstd450Sqrt, {arg0});
+    return ExactReciprocal() ? HardwareRoot32(state, arg0, device) : device;
+}
+
+std::uint32_t Exp2SeriesNearZero(SpirvEmitterState& state, std::uint32_t value) {
+    const auto scaled = ExactMul(state, value, ConstantF32(state, 0x3f317218u));
+    auto polynomial = ConstantF32(state, 0x3ab60b61u);
+    for (const std::uint32_t coefficient : {0x3c088889u, 0x3d2aaaabu, 0x3e2aaaabu, 0x3f000000u, 0x3f800000u}) {
+        polynomial = Exact(state, EmitExt(state, TypeF32(state), GLSLstd450Fma, {polynomial, scaled, ConstantF32(state, coefficient)}));
+    }
+    return Exact(state, EmitExt(state, TypeF32(state), GLSLstd450Fma, {scaled, polynomial, ConstantF32(state, 0x3f800000u)}));
 }
 
 std::uint32_t EmitFPExp2(SpirvEmitterState& state, std::uint32_t arg0) {
-    return EmitExt(state, TypeF32(state), GLSLstd450Exp2, {arg0});
+    if (ExactReciprocal()) return HardwareTranscendental32(state, IrOpcode::FPExp2, arg0);
+    const auto value = EmitExt(state, TypeF32(state), GLSLstd450Exp2, {arg0});
+    const auto near = Binary(state, spv::OpFOrdLessThanEqual, TypeBool(state), EmitExt(state, TypeF32(state), GLSLstd450FAbs, {arg0}), ConstantF32(state, 0x3e000000u));
+    return EmitValueOrDefaultIfCondition(state, near, TypeF32(state), value, [&] {
+        return Exp2SeriesNearZero(state, arg0);
+    });
 }
 
 std::uint32_t Log2SeriesNearOne(SpirvEmitterState& state, std::uint32_t difference) {
@@ -1638,6 +1654,7 @@ std::uint32_t Log2SeriesNearOne(SpirvEmitterState& state, std::uint32_t differen
 }
 
 std::uint32_t EmitFPLog2(SpirvEmitterState& state, std::uint32_t arg0) {
+    if (ExactReciprocal()) return HardwareTranscendental32(state, IrOpcode::FPLog2, arg0);
     const auto value = EmitExt(state, TypeF32(state), GLSLstd450Log2, {arg0});
     const auto difference = ExactSub(state, arg0, ConstantF32(state, 0x3f800000u));
     const auto near = Binary(state, spv::OpFOrdLessThanEqual, TypeBool(state), EmitExt(state, TypeF32(state), GLSLstd450FAbs, {difference}), ConstantF32(state, 0x3e000000u));
@@ -1684,6 +1701,7 @@ std::uint32_t TrigLinearNearZero(SpirvEmitterState& state, std::uint32_t value, 
 }
 
 std::uint32_t EmitFPSin(SpirvEmitterState& state, std::uint32_t arg0) {
+    if (ExactReciprocal()) return HardwareTranscendental32(state, IrOpcode::FPSin, arg0);
     const auto cycle = EmitTrigCycleF32(state, arg0, true);
     const auto absolute = EmitExt(state, TypeF32(state), GLSLstd450FAbs, {cycle});
     const auto signBits = Binary(state, spv::OpBitwiseAnd, TypeU32(state), Unary(state, spv::OpBitcast, TypeU32(state), cycle), ConstantU32(state, 0x80000000u));
@@ -1714,6 +1732,7 @@ std::uint32_t EmitFPSin(SpirvEmitterState& state, std::uint32_t arg0) {
 }
 
 std::uint32_t EmitFPCos(SpirvEmitterState& state, std::uint32_t arg0) {
+    if (ExactReciprocal()) return HardwareTranscendental32(state, IrOpcode::FPCos, arg0);
     const auto cycle = EmitTrigCycleF32(state, arg0, false);
     const auto absolute = EmitExt(state, TypeF32(state), GLSLstd450FAbs, {cycle});
     const auto distance = ExactSub(state, ConstantF32(state, 0x3e800000u), absolute);
@@ -1845,9 +1864,12 @@ std::uint32_t SampleNanQuery(SpirvValueEmitContext& ctx, const IrValue* source, 
 }
 
 std::uint32_t EmitSampleNanQuery(SpirvValueEmitContext& ctx, const IrValue& inst) {
-    const auto fallback = inst.Opcode() == IrOpcode::FPIsNan32 ? EmitFPIsNan32(ctx.state, ctx.Arg(inst, 0)) : EmitUGreaterThan32(ctx.state, ctx.Arg(inst, 0), ctx.Arg(inst, 1));
-    const auto source = NanQuerySource(&inst);
-    return source != nullptr ? SampleNanQuery(ctx, source, fallback) : fallback;
+    auto& state = ctx.state;
+    const auto* source = NanQuerySource(&inst);
+    if (inst.Opcode() == IrOpcode::FPIsNan32) return SampleNanQuery(ctx, source, EmitFPIsNan32(state, ctx.Arg(inst, 0)));
+    if (source == nullptr) return EmitUGreaterThan32(state, ctx.Arg(inst, 0), ctx.Arg(inst, 1));
+    auto& raw = EmitF32NanSource(state, ctx.Def(source), false);
+    return SampleNanQuery(ctx, source, EmitF32NanPredicate(state, raw));
 }
 
 std::uint32_t EmitIdentity(SpirvValueEmitContext&, std::uint32_t value) {
@@ -1980,6 +2002,15 @@ std::uint32_t EmitReadFirstLane(SpirvValueEmitContext& ctx, const IrValue& inst)
         const auto result = state.module.AllocateId();
         if (EmitWaveSum(state, result, Select(state, TypeU32(state), own, ctx.Arg(inst, 0), ConstantU32(state, 0u)))) return result;
     }
+    if (ctx.otherHalf != nullptr && state.requirements.subgroupLocalInvocationId && WaveSumUsable(state)) {
+        const auto physical = Binary(state, spv::OpBitwiseAnd, TypeU32(state), lane, ConstantU32(state, 31u));
+        const auto host = Binary(state, spv::OpBitwiseAnd, TypeU32(state), EmitSubgroupLocalInvocationId(state), ConstantU32(state, 31u));
+        const auto own = Binary(state, spv::OpIEqual, TypeBool(state), host, physical);
+        const auto inHigh = Binary(state, spv::OpINotEqual, TypeBool(state), Binary(state, spv::OpBitwiseAnd, TypeU32(state), lane, ConstantU32(state, 32u)), ConstantU32(state, 0u));
+        const auto value = Select(state, TypeU32(state), inHigh, ctx.HalfArg(inst, 0, 1u), ctx.HalfArg(inst, 0, 0u));
+        const auto result = state.module.AllocateId();
+        if (EmitWaveSum(state, result, Select(state, TypeU32(state), own, value, ConstantU32(state, 0u)))) return result;
+    }
     return ctx.Shuffle(inst, 0, lane);
 }
 
@@ -2098,7 +2129,7 @@ std::uint32_t EmitHalfSwapU32(SpirvValueEmitContext& ctx, const IrValue& inst) {
     auto& state = ctx.state;
     if (state.program.WaveSize() != 64u) ctx.Fail(inst, "a half-wave exchange outside a wave64 program");
     if (ctx.otherHalf != nullptr) return ctx.HalfArg(inst, 0, ctx.half ^ 1u);
-    if (!state.spannedWave && (HostSubgroupSingleLane(state) || state.hostSubgroupSize < 64u)) ctx.Fail(inst, "a half-wave exchange without a 64-lane host subgroup");
+    if (!state.spannedWave && !state.narrowWaveExchange && (HostSubgroupSingleLane(state) || state.hostSubgroupSize < 64u)) ctx.Fail(inst, "a half-wave exchange without a 64-lane host subgroup");
     return ctx.Shuffle(inst, 0, Binary(state, spv::OpBitwiseXor, TypeU32(state), EmitLaneId(state), ConstantU32(state, 32u)));
 }
 
@@ -2265,7 +2296,10 @@ std::uint32_t EmitShiftRightArithmetic32(SpirvEmitterState& state, std::uint32_t
     return EmitNative<spv::OpShiftRightArithmetic, IrType::U32>(state, arg0, arg1);
 }
 
-std::uint32_t EmitBitwiseAnd32(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1) {
+std::uint32_t EmitBitwiseAnd32(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t arg0, std::uint32_t arg1) {
+    auto& state = ctx.state;
+    if (ImmediateBits(inst.Argument(1), 0x7fffffffu)) return EmitF32NanSource(state, arg0, false).magnitude;
+    if (ImmediateBits(inst.Argument(0), 0x7fffffffu)) return EmitF32NanSource(state, arg1, false).magnitude;
     return EmitNative<spv::OpBitwiseAnd, IrType::U32>(state, arg0, arg1);
 }
 
