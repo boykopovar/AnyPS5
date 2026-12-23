@@ -170,6 +170,8 @@ static void CheckVolumeWithoutPosixRename(RenameFunction rename, const std::file
         write(incoming, "second");
         const DWORD attributes = GetFileAttributesW(occupied.c_str()) | FILE_ATTRIBUTE_READONLY;
         Require(SetFileAttributesW(occupied.c_str(), attributes) != 0);
+        Require(rename(occupied.string().c_str(), occupied.string().c_str()) == 0);
+        Require(GetFileAttributesW(occupied.c_str()) == attributes && read(occupied) == "first");
         const auto held = CreateFileW(occupied.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         Require(held != INVALID_HANDLE_VALUE);
         Require(replace() == -1);

@@ -66,11 +66,12 @@ std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, c
         constexpr DWORD replaceExisting = 0x00000001, posixSemantics = 0x00000002, ignoreReadOnly = 0x00000040;
         info->flags = replaceExisting | (posixRename ? posixSemantics | (readOnly ? ignoreReadOnly : 0) : 0);
         const bool madeWritable = !posixRename && readOnly && SetFileAttributesW(target.c_str(), attributes & ~FILE_ATTRIBUTE_READONLY);
+        std::error_code compared;
+        const bool sameFile = madeWritable && fs::equivalent(openSource, target, compared);
         constexpr auto renameInfoEx = static_cast<FILE_INFO_BY_HANDLE_CLASS>(22);
-        if (!SetFileInformationByHandle(handle, posixRename ? renameInfoEx : FileRenameInfo, info, static_cast<DWORD>(buffer.size()))) {
+        if (!SetFileInformationByHandle(handle, posixRename ? renameInfoEx : FileRenameInfo, info, static_cast<DWORD>(buffer.size())))
             error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
-            if (madeWritable) SetFileAttributesW(target.c_str(), attributes);
-        }
+        if (madeWritable && (error || sameFile)) SetFileAttributesW(target.c_str(), attributes);
         CloseHandle(handle);
         return error;
     }
