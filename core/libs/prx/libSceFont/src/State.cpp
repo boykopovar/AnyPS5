@@ -252,8 +252,43 @@ void Font::RemoveState(FontHandle handle) {
     fontStates.erase(handle);
 }
 
+namespace {
+
+Font::FaceSizeCache* FindFaceSizeCache(Font::FontState& state, FT_Face face) {
+    if (!face) return nullptr;
+    if (state.face == face) return &state.faceSize;
+    for (Font::FallbackFace& fallback : state.fallbacks) {
+        if (fallback.face == face) return &fallback.sizeCache;
+    }
+    return nullptr;
+}
+
+std::size_t GlyphMetricsCacheIndex(std::uint32_t code, FT_F26Dot6 charW, FT_F26Dot6 charH, std::uint32_t slantBits, bool useCachedStyle) {
+    const std::size_t hash = static_cast<std::size_t>(code) ^
+                             (static_cast<std::size_t>(static_cast<std::uint32_t>(charW)) * 31u) ^
+                             (static_cast<std::size_t>(static_cast<std::uint32_t>(charH)) * 131u) ^
+                             static_cast<std::size_t>(slantBits) ^
+                             (useCachedStyle ? 0x9e3779b9u : 0u);
+    return hash & 255u;
+}
+
+void ClearStateCaches(Font::FontState& state) {
+    state.faceSize = {};
+    for (Font::FallbackFace& fallback : state.fallbacks) fallback.sizeCache = {};
+    state.cmapCache.fill({});
+    state.metricsCache.fill({});
+    for (Font::RenderedGlyphCacheEntry& entry : state.renderCache) {
+        entry.valid = false;
+        entry.face = nullptr;
+    }
+    state.renderCacheCursor = 0;
+}
+
+}
+
 void Font::LoadStateFace(FontState& state, std::shared_ptr<const std::vector<unsigned char>> bytes, std::uint32_t subFontIndex) {
     std::lock_guard lock(faceMutex);
+    ClearStateCaches(state);
     if (state.face) {
         FT_Done_Face(state.face);
         state.face = nullptr;
@@ -274,7 +309,9 @@ void Font::AddStateFallbackFace(FontState& state, std::shared_ptr<const std::vec
     FT_Face face = nullptr;
     if (FT_New_Memory_Face(library, bytes->data(), static_cast<FT_Long>(bytes->size()), static_cast<FT_Long>(subFontIndex), &face) != 0) return;
     FT_Select_Charmap(face, FT_ENCODING_UNICODE);
-    state.fallbacks.push_back({std::move(bytes), face, subFontIndex});
+    state.fallbacks.push_back({std::move(bytes), face, subFontIndex, {}});
+    state.cmapCache.fill({});
+    state.metricsCache.fill({});
 }
 
 FT_Face Font::FallbackFaceForCode(const FontState& state, std::uint32_t code, FT_UInt* glyphIndex) {
@@ -288,13 +325,135 @@ FT_Face Font::FallbackFaceForCode(const FontState& state, std::uint32_t code, FT
     return nullptr;
 }
 
+FT_Face Font::FaceForCode(FontState& state, std::uint32_t code, FT_UInt* glyphIndex) {
+    CmapCacheEntry& entry = state.cmapCache[code & 255u];
+    if (entry.valid && entry.code == code) {
+        *glyphIndex = entry.glyphIndex;
+        return entry.face;
+    }
+    FT_Face face = nullptr;
+    FT_UInt index = ResolveGlyphIndexWithFallback(state.face, code);
+    if (index != 0) {
+        face = state.face;
+    } else {
+        face = FallbackFaceForCode(state, code, &index);
+    }
+    entry.valid = true;
+    entry.code = code;
+    entry.face = face;
+    entry.glyphIndex = index;
+    *glyphIndex = index;
+    return face;
+}
+
 FT_Face Font::FaceForCode(const FontState& state, std::uint32_t code, FT_UInt* glyphIndex) {
+    const CmapCacheEntry& entry = state.cmapCache[code & 255u];
+    if (entry.valid && entry.code == code) {
+        *glyphIndex = entry.glyphIndex;
+        return entry.face;
+    }
     const FT_UInt index = ResolveGlyphIndexWithFallback(state.face, code);
     if (index != 0) {
         *glyphIndex = index;
         return state.face;
     }
     return FallbackFaceForCode(state, code, glyphIndex);
+}
+
+int Font::SetStateFaceCharSize(FontState& state, FT_Face face, FT_F26Dot6 charW, FT_F26Dot6 charH, FT_UInt dpiX, FT_UInt dpiY, FT_F26Dot6* usedW, FT_F26Dot6* usedH) {
+    FaceSizeCache* cache = FindFaceSizeCache(state, face);
+    if (cache && cache->valid &&
+        cache->charW == charW && cache->charH == charH && cache->dpiX == dpiX && cache->dpiY == dpiY &&
+        face->size &&
+        face->size->metrics.x_scale == cache->appliedXScale &&
+        face->size->metrics.y_scale == cache->appliedYScale &&
+        face->size->metrics.x_ppem == cache->appliedXPpem &&
+        face->size->metrics.y_ppem == cache->appliedYPpem) {
+        if (usedW) *usedW = cache->usedW;
+        if (usedH) *usedH = cache->usedH;
+        return 0;
+    }
+    FT_F26Dot6 localUsedW = charW;
+    FT_F26Dot6 localUsedH = charH;
+    const FT_Error error = SetCharSizeCompat(face, charW, charH, dpiX, dpiY, &localUsedW, &localUsedH);
+    if (error != 0) {
+        if (cache) cache->valid = false;
+        return error;
+    }
+    if (cache && face->size) {
+        cache->valid = true;
+        cache->charW = charW;
+        cache->charH = charH;
+        cache->dpiX = dpiX;
+        cache->dpiY = dpiY;
+        cache->usedW = localUsedW;
+        cache->usedH = localUsedH;
+        cache->appliedXScale = face->size->metrics.x_scale;
+        cache->appliedYScale = face->size->metrics.y_scale;
+        cache->appliedXPpem = face->size->metrics.x_ppem;
+        cache->appliedYPpem = face->size->metrics.y_ppem;
+    }
+    if (usedW) *usedW = localUsedW;
+    if (usedH) *usedH = localUsedH;
+    return 0;
+}
+
+void Font::InvalidateStateFaceSizeCache(FontState& state, FT_Face face) {
+    if (FaceSizeCache* cache = FindFaceSizeCache(state, face)) cache->valid = false;
+}
+
+bool Font::LookupGlyphMetrics(const FontState& state, std::uint32_t code, FT_F26Dot6 charW, FT_F26Dot6 charH, std::uint32_t slantBits, bool useCachedStyle, FontGlyphMetrics* metrics) {
+    const GlyphMetricsCacheEntry& entry = state.metricsCache[GlyphMetricsCacheIndex(code, charW, charH, slantBits, useCachedStyle)];
+    if (!entry.valid || entry.useCachedStyle != useCachedStyle || entry.code != code || entry.charW != charW || entry.charH != charH || entry.slantBits != slantBits) {
+        return false;
+    }
+    *metrics = entry.metrics;
+    return true;
+}
+
+void Font::StoreGlyphMetrics(FontState& state, std::uint32_t code, FT_F26Dot6 charW, FT_F26Dot6 charH, std::uint32_t slantBits, bool useCachedStyle, const FontGlyphMetrics& metrics) {
+    GlyphMetricsCacheEntry& entry = state.metricsCache[GlyphMetricsCacheIndex(code, charW, charH, slantBits, useCachedStyle)];
+    entry.valid = true;
+    entry.useCachedStyle = useCachedStyle;
+    entry.code = code;
+    entry.charW = charW;
+    entry.charH = charH;
+    entry.slantBits = slantBits;
+    entry.metrics = metrics;
+}
+
+const Font::RenderedGlyphCacheEntry* Font::FindRenderedGlyph(const FontState& state, FT_Face face, std::uint32_t glyphIndex, FT_Fixed xScale, FT_Fixed yScale, FT_UShort xPpem, FT_UShort yPpem, std::uint32_t slantBits, FT_Pos deltaX, FT_Pos deltaY) {
+    for (const RenderedGlyphCacheEntry& entry : state.renderCache) {
+        if (entry.valid &&
+            entry.glyphIndex == glyphIndex &&
+            entry.face == face &&
+            entry.xScale == xScale &&
+            entry.yScale == yScale &&
+            entry.xPpem == xPpem &&
+            entry.yPpem == yPpem &&
+            entry.slantBits == slantBits &&
+            entry.deltaX == deltaX &&
+            entry.deltaY == deltaY) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+Font::RenderedGlyphCacheEntry& Font::AcquireRenderedGlyphSlot(FontState& state, FT_Face face, std::uint32_t glyphIndex, FT_Fixed xScale, FT_Fixed yScale, FT_UShort xPpem, FT_UShort yPpem, std::uint32_t slantBits, FT_Pos deltaX, FT_Pos deltaY) {
+    RenderedGlyphCacheEntry& entry = state.renderCache[state.renderCacheCursor];
+    state.renderCacheCursor = (state.renderCacheCursor + 1u) % state.renderCache.size();
+    entry.valid = true;
+    entry.face = face;
+    entry.glyphIndex = glyphIndex;
+    entry.xScale = xScale;
+    entry.yScale = yScale;
+    entry.xPpem = xPpem;
+    entry.yPpem = yPpem;
+    entry.slantBits = slantBits;
+    entry.deltaX = deltaX;
+    entry.deltaY = deltaY;
+    return entry;
 }
 
 void Font::TrackGeneratedGlyph(FontGlyph glyph) {

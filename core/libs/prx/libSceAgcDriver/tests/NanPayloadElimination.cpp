@@ -1,7 +1,10 @@
+#include "BdaAbi.hpp"
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/NanPayloadEliminator.hpp"
 #include "Recompiler.hpp"
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -33,6 +36,12 @@ struct Builder {
     IrValue& constant(std::uint32_t value) {
         auto& created = program.CreateValue(IrOpcode::Void, IrType::U32);
         created.SetImmediateU32(value);
+        return created;
+    }
+
+    IrValue& number(std::uint32_t bits) {
+        auto& created = program.CreateValue(IrOpcode::Void, IrType::F32);
+        created.SetImmediateF32(std::bit_cast<float>(bits));
         return created;
     }
 
@@ -201,7 +210,7 @@ std::vector<std::uint32_t> Recompiled(std::span<const std::uint32_t> code, bool 
     request.target.spirvVersion = 0x00010600u;
     request.target.subgroupSize = 32u;
     request.target.float32DenormPreserve = true;
-    request.target.bdaAbiVersion = 1;
+    request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
     if (nativeF16) request.target.supportedCapabilities = f16Capabilities;
     else request.target.supportedCapabilities = baseCapabilities;
     request.target.supportedExtensions = extensions;
@@ -266,6 +275,22 @@ int main() {
         return first.Argument(0)->Opcode() == IrOpcode::NanPropagateF32 && observed.Argument(0)->Opcode() == IrOpcode::NanPropagateF32 && clamped.Argument(0)->Opcode() != IrOpcode::NanPropagateF32;
     });
 
+    passed &= run("a clamped repair is removed beside a long chain of observed ones", [] {
+        Builder b;
+        auto& clamped = b.conditionalNanRule(b.unknown(), b.unknown());
+        b.keep(b.saturate(clamped));
+        IrValue* link = &b.unknown();
+        std::vector<IrValue*> chain;
+        for (int index = 0; index < 20; ++index) {
+            chain.push_back(&b.conditionalNanRule(*link, b.unknown()));
+            link = &b.emit(IrOpcode::BitwiseXor32, IrType::U32, {chain.back(), &b.constant(0x7f800000u)});
+        }
+        b.keep(*link);
+        const auto stats = b.eliminate();
+        const bool chainKept = std::ranges::all_of(chain, [](const IrValue* value) { return value->Argument(0)->Opcode() == IrOpcode::NanPropagateF32; });
+        return stats.removedSelects == 1u && chainKept && clamped.Argument(0)->Opcode() != IrOpcode::NanPropagateF32;
+    });
+
     passed &= run("bit work on conditional repair remains observable through a clamp", [] {
         Builder b;
         auto& repaired = b.conditionalNanRule(b.unknown(), b.unknown());
@@ -312,6 +337,73 @@ int main() {
         return b.eliminate().removedSelects >= 1u && !sum.HasUses();
     });
 
+    passed &= run("a minimum or maximum against a number never returns the NaN", [] {
+        for (const auto opcode : {IrOpcode::FPMin32, IrOpcode::FPMax32, IrOpcode::FPMinTri32, IrOpcode::FPMaxTri32, IrOpcode::FPMedTri32}) {
+            const bool ternary = opcode != IrOpcode::FPMin32 && opcode != IrOpcode::FPMax32;
+            for (std::size_t position = 0; position < (ternary ? 3u : 2u); ++position) {
+                Builder b;
+                auto& sum = b.nanRule(IrOpcode::FPAdd32, b.unknown(), b.unknown());
+                std::array<IrValue*, 3> arguments{&b.f32(sum), &b.f32(sum), &b.f32(sum)};
+                arguments[position] = &b.number(0x3f000000u);
+                auto& result = ternary ? b.emit(opcode, IrType::F32, {arguments[0], arguments[1], arguments[2]}) : b.emit(opcode, IrType::F32, {arguments[0], arguments[1]});
+                b.keep(b.bits(result));
+                b.eliminate();
+                if (sum.HasUses()) return false;
+            }
+        }
+        return true;
+    });
+
+    passed &= run("a minimum or maximum that can return the NaN keeps the selects at a raw sink", [] {
+        for (const auto opcode : {IrOpcode::FPMin32, IrOpcode::FPMax32, IrOpcode::FPMinTri32, IrOpcode::FPMaxTri32, IrOpcode::FPMedTri32}) {
+            const bool ternary = opcode != IrOpcode::FPMin32 && opcode != IrOpcode::FPMax32;
+            for (const bool nanConstant : {false, true}) {
+                Builder b;
+                auto& sum = b.nanRule(IrOpcode::FPAdd32, b.unknown(), b.unknown());
+                auto& other = nanConstant ? b.number(0x7fc00000u) : b.f32(b.unknown());
+                b.keep(b.bits(ternary ? b.emit(opcode, IrType::F32, {&b.f32(sum), &other, &other}) : b.emit(opcode, IrType::F32, {&b.f32(sum), &other})));
+                b.eliminate();
+                if (!sum.HasUses()) return false;
+            }
+        }
+        return true;
+    });
+
+    passed &= run("a pack that rounds toward zero keeps its two halves apart", [] {
+        for (const bool observeHigh : {false, true}) {
+            Builder b;
+            auto& low = b.nanRule(IrOpcode::FPAdd32, b.unknown(), b.unknown());
+            auto& high = b.nanRule(IrOpcode::FPMul32, b.unknown(), b.unknown());
+            auto& packed = b.emit(IrOpcode::PackFloat2x16Rtz, IrType::U32, {&b.f32(low), &b.f32(high)});
+            auto& lowHalf = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&packed, &b.constant(0xffffu)});
+            auto& highHalf = b.emit(IrOpcode::ShiftRightLogical32, IrType::U32, {&packed, &b.constant(16u)});
+            b.keep(observeHigh ? highHalf : lowHalf);
+            b.keep(b.clampF16(observeHigh ? lowHalf : highHalf, true));
+            b.eliminate();
+            if ((observeHigh ? low : high).HasUses() || !(observeHigh ? high : low).HasUses()) return false;
+        }
+        return true;
+    });
+
+    passed &= run("bit work before a pack that rounds toward zero keeps the selects", [] {
+        Builder b;
+        auto& sum = b.nanRule(IrOpcode::FPAdd32, b.unknown(), b.unknown());
+        auto& changed = b.emit(IrOpcode::BitwiseXor32, IrType::U32, {&sum, &b.constant(0x7f800000u)});
+        auto& packed = b.emit(IrOpcode::PackFloat2x16Rtz, IrType::U32, {&b.f32(changed), &b.number(0x3f800000u)});
+        b.keep(b.clampF16(b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&packed, &b.constant(0xffffu)}), true));
+        b.eliminate();
+        return sum.HasUses();
+    });
+
+    passed &= run("an f16 NaN result reinterpreted as f32 for a pack that rounds toward zero keeps its selects", [] {
+        Builder b;
+        auto& sum = b.nanRule16(IrOpcode::FPAdd32, b.unknown(), b.unknown());
+        auto& packed = b.emit(IrOpcode::PackFloat2x16Rtz, IrType::U32, {&b.f32(sum), &b.number(0x3f800000u)});
+        b.keep(b.clampF16(b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&packed, &b.constant(0xffffu)}), true));
+        b.eliminate();
+        return sum.HasUses();
+    });
+
     passed &= run("bit work on the non-NaN arm of a NaN guard is never taken for a NaN", [] {
         Builder b;
         auto& sum = b.nanRule(IrOpcode::FPAdd32, b.unknown(), b.unknown());
@@ -345,6 +437,18 @@ int main() {
         auto& same = b.emit(IrOpcode::IEqual32, IrType::Bool, {&sum, &b.constant(0x7fc00000u)});
         b.keep(b.select(same, b.constant(1u), b.constant(0u)));
         return b.eliminate().removedSelects == 0u && sum.HasUses();
+    });
+
+    passed &= run("an integer compare of the raw result bits with a number gives the same answer for every NaN", [] {
+        for (const auto opcode : {IrOpcode::IEqual32, IrOpcode::INotEqual32}) {
+            Builder b;
+            auto& sum = b.nanRule(IrOpcode::FPAdd32, b.unknown(), b.unknown());
+            auto& one = b.emit(opcode, IrType::Bool, {&sum, &b.constant(0x3f800000u)});
+            b.keep(b.select(one, b.constant(1u), b.constant(0u)));
+            b.eliminate();
+            if (sum.HasUses()) return false;
+        }
+        return true;
     });
 
     passed &= run("an xor that clears the exponent turns the payload into a value the clamp sees", [] {

@@ -1,8 +1,11 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/PkeyMethod.hpp"
+#include "prx/libSceLibreSsl3/include/PkeyState.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
+#include <cstddef>
 #include <stdexcept>
 #include <string>
 
@@ -11,6 +14,7 @@ namespace {
 constexpr int RsaType = 6;
 constexpr int RsaPssType = 912;
 constexpr int EcType = 408;
+constexpr int CmacType = 894;
 constexpr int EvpLibrary = 6;
 constexpr int AnyFunction = 0xfff;
 constexpr int ExpectingRsaKey = 127;
@@ -20,26 +24,40 @@ void PutError(int reason) {
     LibreSslPutError_nid_no_patch(EvpLibrary, AnyFunction, reason);
 }
 
-bool HasAsn1Method(int type) {
+int Asn1BaseType(int type) {
     switch (type) {
     case 6:
     case 19:
-    case 28:
+        return RsaType;
     case 66:
     case 67:
     case 70:
     case 113:
     case 116:
+        return 116;
+    case 28:
     case 408:
     case 855:
     case 894:
     case 912:
     case 950:
     case 952:
-        return true;
+        return type;
     default:
-        return false;
+        return 0;
     }
+}
+
+const void* AssignedMethod(int baseType, const void* data) {
+    if (baseType == RsaType || baseType == RsaPssType) {
+        const void* rsaMethod = nullptr;
+        const int savedErrno = errno;
+        const bool readable = GuestCopyIn_nid_no_patch(&rsaMethod,
+            static_cast<const unsigned char*>(data) + offsetof(LibreSsl3Rsa, method), sizeof(rsaMethod));
+        errno = savedErrno;
+        if (!readable || rsaMethod) return nullptr;
+    }
+    return FindNativePkeyAsn1Method_nid_no_patch(baseType);
 }
 
 LibreSsl3EvpPkey ReadKey_nid_no_patch(const LibreSsl3EvpPkey* key, const char* function) {
@@ -74,14 +92,26 @@ void WriteKey_nid_no_patch(LibreSsl3EvpPkey* key, const LibreSsl3EvpPkey& value,
         throw std::invalid_argument(std::string(function) + ": unwritable EVP_PKEY");
 }
 
-bool PrepareAssign_nid_no_patch(LibreSsl3EvpPkey* key, void* data, LibreSsl3EvpPkey& value, const char* function) {
+bool PrepareAssign_nid_no_patch(LibreSsl3EvpPkey* key, void* data, int baseType, LibreSsl3EvpPkey& value, const char* function) {
     value = ReadKey_nid_no_patch(key, function);
-    if (!data)
+    if (PkeyPayloadHasRelease_nid_no_patch(value, function)) {
+        EnsureWritableKey_nid_no_patch(key, function);
+        ReleasePkeyPayload_nid_no_patch(key, value, function);
+        value = ReadKey_nid_no_patch(key, function);
+        value.key = nullptr;
+        WriteKey_nid_no_patch(key, value, function);
+    }
+    if (!baseType) {
+        PutError(UnsupportedAlgorithm);
         return false;
+    }
     EnsureWritableKey_nid_no_patch(key, function);
-    if (value.method || value.key)
-        NotImplemented_nid_no_patch((std::string(function) + " of existing native key data").c_str());
-    return true;
+    value.method = nullptr;
+    value.type = baseType;
+    if (data)
+        return true;
+    WriteKey_nid_no_patch(key, value, function);
+    return false;
 }
 
 }
@@ -101,10 +131,17 @@ LibreSsl3Rsa* APS5_VABI EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(LibreSsl3Evp
 }
 
 int APS5_VABI EVP_PKEY_set1_EC_KEY_nid_postfix(LibreSsl3EvpPkey* key, LibreSsl3EcKey* ec) {
+    if (ec) EC_KEY_up_ref_nid_postfix(ec);
     LibreSsl3EvpPkey value{};
-    if (!PrepareAssign_nid_no_patch(key, ec, value, __func__))
-        return 0;
-    EC_KEY_up_ref_nid_postfix(ec);
+    try {
+        if (!PrepareAssign_nid_no_patch(key, ec, EcType, value, __func__)) {
+            if (ec) EC_KEY_free_nid_postfix(static_cast<EcKey*>(static_cast<void*>(ec)));
+            return 0;
+        }
+    } catch (...) {
+        if (ec) EC_KEY_free_nid_postfix(static_cast<EcKey*>(static_cast<void*>(ec)));
+        throw;
+    }
     value.type = EcType;
     value.key = ec;
     WriteKey_nid_no_patch(key, value, __func__);
@@ -112,17 +149,14 @@ int APS5_VABI EVP_PKEY_set1_EC_KEY_nid_postfix(LibreSsl3EvpPkey* key, LibreSsl3E
 }
 
 int APS5_VABI EVP_PKEY_assign_nid_postfix(LibreSsl3EvpPkey* key, int type, void* data) {
-    const LibreSsl3EvpPkey current = ReadKey_nid_no_patch(key, __func__);
-    if (!current.method && !current.key && !HasAsn1Method(type)) {
-        PutError(UnsupportedAlgorithm);
-        return 0;
-    }
+    const int baseType = Asn1BaseType(type);
     LibreSsl3EvpPkey value{};
-    if (!PrepareAssign_nid_no_patch(key, data, value, __func__))
+    if (!PrepareAssign_nid_no_patch(key, data, baseType, value, __func__))
         return 0;
-    if (type != RsaType && type != RsaPssType && type != EcType)
-        NotImplemented_nid_no_patch("EVP_PKEY_assign of a key type other than RSA, RSA-PSS and EC");
-    value.type = type;
+    if (baseType != RsaType && baseType != RsaPssType && baseType != EcType && baseType != CmacType && baseType != 855)
+        NotImplemented_nid_no_patch("EVP_PKEY_assign of a key type other than RSA, RSA-PSS, EC, CMAC and HMAC");
+    value.type = baseType;
+    value.method = AssignedMethod(baseType, data);
     value.key = data;
     WriteKey_nid_no_patch(key, value, __func__);
     return 1;

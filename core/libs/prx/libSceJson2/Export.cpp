@@ -1347,13 +1347,6 @@ void CopyArrayStorage(ArrayStorage& destination, const ArrayStorage& source) {
     destination.count = pending.count;
 }
 
-void CopyArray(Array& destination, const Array& source) {
-    if (!source.items) { destination = {}; return; }
-    Construct(destination);
-    if (!destination.items) return;
-    CopyArrayStorage(*destination.items, *source.items);
-}
-
 void CopyObject(Object& destination, const Object& source, Object* guestTarget = nullptr, const char* function = nullptr) {
     if (!source.items) {
         destination = {};
@@ -2128,6 +2121,20 @@ struct ScopedValue {
     ~ScopedValue() { Destroy(value); }
 };
 
+void AssignValueCopy(Value& destination, const Value& source) {
+    if (destination.type != source.type && HasPayloadStorage(source)) {
+        for (auto* parent = destination.parent; parent; parent = parent->parent) {
+            if (parent != &source) continue;
+            AllocationOperation operation;
+            ScopedValue snapshot;
+            AssignNode(snapshot.value, source);
+            if (!operation.Finish()) AssignNode(destination, snapshot.value);
+            return;
+        }
+    }
+    AssignNode(destination, source);
+}
+
 struct TemporaryTreeEntry {
     InlineText key;
     Pair pair{};
@@ -2795,6 +2802,7 @@ private:
             return true;
         }
         if (integral) {
+            errno = 0;
             const char* begin = text.data();
             const char* end = begin + text.size();
             if (text[0] == '-') {
@@ -2806,6 +2814,7 @@ private:
                     Admit(out, parent);
                     return true;
                 }
+                if (ec == std::errc::result_out_of_range) errno = ERANGE;
             } else {
                 std::uint64_t value = 0;
                 const auto [ptr, ec] = std::from_chars(begin, end, value, 10);
@@ -2815,6 +2824,7 @@ private:
                     Admit(out, parent);
                     return true;
                 }
+                if (ec == std::errc::result_out_of_range) errno = ERANGE;
             }
         }
         const double real = ParseDecimal(text);
@@ -3682,7 +3692,7 @@ Value* APS5_VABI _ZN3sce4Json5ValueaSERKS1_(Value* self, const Value* other) {
     static_cast<void>(LoadGuest<Value>(other, __func__));
     if (self != other && GuestValueRangesOverlap(self, sizeof(Value), other, sizeof(Value)))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    AssignNode(NodeOf(*self), NodeOf(*other));
+    AssignValueCopy(*self, *other);
     return self;
 }
 bool DegenerateCollectionSource(const Value& value) {
@@ -3790,7 +3800,7 @@ void APS5_VABI _ZN3sce4Json5Value3setERKS1_(Value* self, const Value* other) {
     static_cast<void>(LoadGuest<Value>(other, __func__));
     if (self != other && GuestValueRangesOverlap(self, sizeof(Value), other, sizeof(Value)))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    AssignNode(NodeOf(*self), NodeOf(*other));
+    AssignValueCopy(*self, *other);
 }
 
 ValueType APS5_VABI _ZNK3sce4Json5Value7getTypeEv(const Value* self) { return LoadGuest<Value>(self, __func__).type; }

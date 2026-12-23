@@ -102,8 +102,20 @@ extern "C" void AgcDriverWaitIdle_nid_postfix() try {
     LibcAwaitExit_nid_postfix();
 }
 
+extern "C" void AgcDriverWaitForVideoOutReopen_nid_no_patch(std::uint32_t handle, std::uint64_t address, std::size_t bytes) try {
+    AgcDriver::DriverDetail::Driver::Get().WaitForVideoOutReopen(handle, address, bytes);
+} catch (const ProcessShutdown&) {
+    LibcAwaitExit_nid_postfix();
+}
+
 extern "C" void AgcDriverWaitSubmissionPaced_nid_postfix(std::uint32_t milliseconds) try {
     AgcDriver::DriverDetail::Driver::Get().WaitSubmissionPacedFor(std::chrono::milliseconds(milliseconds));
+} catch (const ProcessShutdown&) {
+    LibcAwaitExit_nid_postfix();
+}
+
+extern "C" void AgcDriverWaitGnmSubmissionPaced_nid_postfix(std::uint32_t milliseconds) try {
+    AgcDriver::DriverDetail::Driver::Get().WaitSubmissionPacedFor(std::chrono::milliseconds(milliseconds), true);
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
@@ -223,6 +235,10 @@ extern "C" bool AgcDriverSettledHeld_nid_postfix() {
 
 extern "C" bool AgcDriverSettled_nid_postfix() {
     return AgcDriver::DriverDetail::Driver::Get().Settled();
+}
+
+extern "C" void AgcDriverUnsettledState_nid_postfix(AgcDriver::UnsettledState* state) {
+    *state = AgcDriver::DriverDetail::Driver::Get().Unsettled();
 }
 
 extern "C" void AgcDriverSubmitFlip_nid_postfix(const AgcDriver::FlipInfo& info) try {

@@ -3,6 +3,8 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <stdexcept>
 
 namespace {
 
@@ -157,9 +159,25 @@ int main() {
     RequireEncode(profiles[2], 0xFF61, unassignedCode, 0);
     RequireEncode(profiles[0], 0xD800, illegalCode, 0);
     RequireEncode(profiles[0], 0x110000, illegalCode, 0);
+    for (const void* profile : profiles) {
+        RequireDecode(profile, 0x10000, illegalCode, 0);
+        RequireDecode(profile, 0x30000, illegalCode, 0);
+        RequireDecode(profile, 0x1002422, illegalCode, 0);
+    }
+    RequireDecode(nullptr, 0x10000, invalidProfile, 0);
+    RequireDecode(nullptr, 0x30000, invalidProfile, 0);
+    RequireDecode(nullptr, 0x1002422, invalidProfile, 0);
 
     RequireDecode(nullptr, 0x2422, invalidProfile, 0);
     RequireDecode(nullptr, 0x12121, invalidProfile, 0);
+    bool nullProfileFaulted = false;
+    try {
+        sceCesJiscsToUcs(nullptr, 0x8FA2AF, nullptr);
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        nullProfileFaulted = std::strncmp(message, "sceCesJiscsToUcs", 16) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    Require(nullProfileFaulted);
     RequireEncode(nullptr, 0x3042, invalidProfile, 0);
     RequireEncode(nullptr, 0x20B9F, invalidProfile, 0);
     RequireEncode(nullptr, 0xFFFFFFFF, illegalCode, 0);

@@ -294,28 +294,30 @@ void APS5_VABI _ZN3sce2np4User5ClearEv(UserObject* self) {
 }
 
 bool APS5_VABI _ZNK3sce2np4User7IsEmptyEv(const UserObject* self) {
-    return self->userId == USER_SERVICE_USER_ID_INVALID;
+    return LoadObject(self, __func__).userId == USER_SERVICE_USER_ID_INVALID;
 }
 
 int APS5_VABI _ZNK3sce2np4User9GetUserIdEv(const UserObject* self) {
-    return self->userId;
+    return LoadObject(self, __func__).userId;
 }
 
 bool APS5_VABI _ZNK3sce2np4User10IsLoggedInEv(const UserObject* self) {
-    if (self->userId == USER_SERVICE_USER_ID_INVALID) return false;
+    const int userId = LoadObject(self, __func__).userId;
+    if (userId == USER_SERVICE_USER_ID_INVALID) return false;
     std::uint64_t accountId = 0;
-    return sceUserServiceGetNpAccountId(self->userId, &accountId) == 0;
+    return sceUserServiceGetNpAccountId(userId, &accountId) == 0;
 }
 
 bool APS5_VABI _ZNK3sce2np4User7IsGuestEv(const UserObject* self) {
-    return sceUserServiceIsGuestUser(self->userId) != 0;
+    return sceUserServiceIsGuestUser(LoadObject(self, __func__).userId) != 0;
 }
 
 int APS5_VABI _ZNK3sce2np4User12GetAccountIdEPm(const UserObject* self, std::uint64_t* accountId) {
     if (accountId == nullptr) return NP_ERROR_INVALID_ARGUMENT;
+    const int userId = LoadObject(self, __func__).userId;
     std::uint64_t value = 0;
     if (!GuestCopyOut_nid_no_patch(accountId, &value, sizeof(value))) return NP_ERROR_INVALID_ARGUMENT;
-    const int result = sceUserServiceGetNpAccountId(self->userId, &value);
+    const int result = sceUserServiceGetNpAccountId(userId, &value);
     if (result < 0) return result;
     if (!GuestCopyOut_nid_no_patch(accountId, &value, sizeof(value))) return NP_ERROR_INVALID_ARGUMENT;
     if (value == 0) return NP_ERROR_ACCOUNT_ID_MISSING;
@@ -325,7 +327,7 @@ int APS5_VABI _ZNK3sce2np4User12GetAccountIdEPm(const UserObject* self, std::uin
 int APS5_VABI _ZNK3sce2np4User12HasAccountIdEPb(const UserObject* self, bool* hasAccountId) {
     if (hasAccountId == nullptr) return NP_ERROR_INVALID_ARGUMENT;
     std::uint64_t accountId = 0;
-    const int result = sceUserServiceGetNpAccountId(self->userId, &accountId);
+    const int result = sceUserServiceGetNpAccountId(LoadObject(self, __func__).userId, &accountId);
     if (result < 0) return result;
     const bool has = accountId != 0;
     if (!GuestCopyOut_nid_no_patch(hasAccountId, &has, sizeof(has))) return NP_ERROR_INVALID_ARGUMENT;
@@ -333,7 +335,7 @@ int APS5_VABI _ZNK3sce2np4User12HasAccountIdEPb(const UserObject* self, bool* ha
 }
 
 int APS5_VABI _ZNK3sce2np4User25GetAccountIdFromRegistoryEPm(const UserObject* self, std::uint64_t* accountId) {
-    const int result = sceUserServiceGetNpAccountId(self->userId, accountId);
+    const int result = sceUserServiceGetNpAccountId(LoadObject(self, __func__).userId, accountId);
     return result < 0 ? result : 0;
 }
 

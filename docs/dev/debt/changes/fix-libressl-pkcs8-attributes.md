@@ -1,0 +1,5 @@
+# libSceLibreSsl
+
+## change [PEM_read_bio_PrivateKey and PEM_read_RSAPrivateKey]
+
+- [PEM_read_bio_PrivateKey and PEM_read_RSAPrivateKey](../../../core/libs/prx/libSceLibreSsl/src/PemPrivateKey.cpp) are unmeasured. They decode RSA keys only, following 2.5.4 [`pem_pkey.c`](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libcrypto/pem/pem_pkey.c#L80-L149), [`d2i_pr.c`](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libcrypto/asn1/d2i_pr.c) and [`evp_pkey.c`](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libcrypto/evp/evp_pkey.c); PKCS#8 attributes must decode per [`x_attrib.c`](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libcrypto/asn1/x_attrib.c#L85-L138) and are ignored. Throw: encrypted records, traditional `DSA`, `EC` and `HMAC` keys, other PKCS#8 algorithms with an ASN.1 method, and BER forms. Not queued: `tasn_dec.c` errors of malformed keys and the `TYPE=%s` data of unknown algorithms.

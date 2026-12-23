@@ -403,11 +403,22 @@ int UmtxDeadline(const void* sizeArgument, const void* timeArgument, std::option
     } else {
         KernelTimespec now{};
         clock_gettime_nid_postfix(static_cast<int>(time.clockId), &now);
-
-        remaining = SaturatingNanos(time.timeout.tv_sec - now.tv_sec, time.timeout.tv_nsec - now.tv_nsec);
+        if (time.timeout.tv_sec < now.tv_sec) {
+            remaining = 0;
+        } else {
+            const std::uint64_t secDiff = static_cast<std::uint64_t>(time.timeout.tv_sec) - static_cast<std::uint64_t>(now.tv_sec);
+            if (secDiff >= UNBOUNDED_WAIT_NANOS / NANOS_PER_SECOND) {
+                remaining = UNBOUNDED_WAIT_NANOS;
+            } else {
+                remaining = SaturatingNanos(static_cast<std::int64_t>(secDiff), time.timeout.tv_nsec - now.tv_nsec);
+            }
+        }
     }
     if (remaining < UNBOUNDED_WAIT_NANOS) {
-        deadlineNanos = TimedWait::NowNanos() + remaining;
+        const std::uint64_t waitNow = TimedWait::NowNanos();
+        deadlineNanos = remaining > std::numeric_limits<std::uint64_t>::max() - waitNow
+            ? std::numeric_limits<std::uint64_t>::max()
+            : waitNow + remaining;
     }
     return 0;
 }
@@ -446,9 +457,18 @@ int UmtxNwakePrivate(void* object, std::uint64_t value) {
     if (object == nullptr) {
         return GUEST_EFAULT;
     }
+    constexpr std::int32_t batchSize = 128;
     const auto* addresses = static_cast<void* const*>(object);
-    for (std::int32_t index = 0; index < count; ++index) {
-        WakeAddress(reinterpret_cast<std::uintptr_t>(addresses[index]), std::numeric_limits<std::int32_t>::max(), true);
+    void* batch[batchSize];
+    for (std::int32_t position = 0; position < count;) {
+        const std::int32_t chunk = std::min(count - position, batchSize);
+        if (!GuestCopyIn_nid_no_patch(batch, addresses + position, static_cast<std::size_t>(chunk) * sizeof(void*))) {
+            return GUEST_EFAULT;
+        }
+        for (std::int32_t index = 0; index < chunk; ++index) {
+            WakeAddress(reinterpret_cast<std::uintptr_t>(batch[index]), std::numeric_limits<std::int32_t>::max(), true);
+        }
+        position += chunk;
     }
     return 0;
 }
@@ -594,7 +614,7 @@ int MutexWake2(void* object, std::uint64_t value) {
         while ((current & UMUTEX_CONTESTED) == 0 && (queue.size() > 1 || (current & ~UMUTEX_CONTESTED) != 0) &&
                !owner.compare_exchange_weak(current, current | UMUTEX_CONTESTED)) {
         }
-        if ((current & ~UMUTEX_CONTESTED) != 0) {
+        if ((current & ~UMUTEX_CONTESTED) != 0 && current != UMUTEX_RB_OWNERDEAD && current != UMUTEX_RB_NOTRECOV) {
             return;
         }
         AddressWaiter* waiter = queue.front();
@@ -960,6 +980,10 @@ int RwlockLock(UserRwlock* rwlock, bool writer, std::uint64_t operationFlags, co
             }
         }
         if (!woken) {
+            constexpr auto rwlockWaiterState = URWLOCK_WRITE_OWNER | URWLOCK_WRITE_WAITERS | URWLOCK_READ_WAITERS;
+            if (writer && left == 0 && (state.load() & rwlockWaiterState) == URWLOCK_READ_WAITERS) {
+                WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->state), std::numeric_limits<std::int32_t>::max(), false);
+            }
             return GUEST_ETIMEDOUT;
         }
     }
@@ -990,7 +1014,9 @@ int RwlockUnlock(UserRwlock* rwlock) {
     if (writers && (!preferReader || !readers)) {
         WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->blockedWriters), 1, false);
     } else if (readers) {
-        WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->state), std::numeric_limits<std::int32_t>::max(), false);
+        if (WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->state), std::numeric_limits<std::int32_t>::max(), false) == 0 && writers) {
+            WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->blockedWriters), 1, false);
+        }
     }
     return 0;
 }
@@ -1313,13 +1339,20 @@ int APS5_VABI _umtx_op_nid_postfix(void* object, int operation, std::uint64_t va
         case UMTX_OP_MUTEX_WAKE:
             error = MutexWake(static_cast<UserMutex*>(object));
             break;
-        case UMTX_OP_SET_CEILING:
-            if (object == nullptr || (std::atomic_ref<std::uint32_t>(static_cast<UserMutex*>(object)->flags).load() & UMUTEX_PRIO_PROTECT) == 0) {
-                error = object == nullptr ? GUEST_EFAULT : GUEST_EINVAL;
+        case UMTX_OP_SET_CEILING: {
+            std::optional<std::uint32_t> flags;
+            if (object != nullptr) {
+                flags = TryLoadAddressValue(reinterpret_cast<std::uint32_t*>(static_cast<unsigned char*>(object) + offsetof(UserMutex, flags)));
+            }
+            if (!flags) {
+                error = GUEST_EFAULT;
+            } else if ((*flags & UMUTEX_PRIO_PROTECT) == 0) {
+                error = GUEST_EINVAL;
             } else {
                 NotImplemented_nid_no_patch("_umtx_op ceiling of a priority-protected umutex");
             }
             break;
+        }
         case UMTX_OP_CV_WAIT:
             error = ConditionWait(static_cast<UserCondition*>(object), static_cast<UserMutex*>(sizeArgument), value, timeArgument, caller);
             break;

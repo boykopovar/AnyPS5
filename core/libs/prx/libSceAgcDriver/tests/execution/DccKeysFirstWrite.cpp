@@ -6,7 +6,9 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PlaceholderImages.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
@@ -15,6 +17,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "ImageTableAbi.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
@@ -95,11 +98,16 @@ std::uint64_t AddressOf(const void* data) {
 
 class GuestBlock {
 public:
-    explicit GuestBlock(bool watch, bool shared = false, std::size_t bytes = BlockBytes) : watched(watch), bytes(bytes) {
+    explicit GuestBlock(bool watch, bool shared = false, std::size_t bytes = BlockBytes, bool resident = false) : watched(watch), bytes(bytes) {
 #ifdef _WIN32
         if (watched) {
             block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, 65536));
-            if (shared) {
+            if (resident) {
+                Require(block != nullptr, "cannot reserve resident test memory");
+                residentSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
+                Require(residentSection != nullptr, "cannot create resident test memory");
+                GuestArena::GuestArenaMapDirect_nid_postfix(block, bytes, residentSection, 0, PAGE_READWRITE);
+            } else if (shared) {
                 Require(block != nullptr, "cannot reserve shared test memory");
                 const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
                 Require(section != nullptr, "cannot create shared test memory");
@@ -144,6 +152,10 @@ public:
         if (watched) {
             GuestArena::GuestArenaReset_nid_postfix(block, bytes);
             GuestArena::GuestArenaRelease_nid_postfix(block, bytes);
+            if (residentSection != nullptr) {
+                GuestArena::GuestArenaForgetSection_nid_postfix(residentSection);
+                CloseHandle(residentSection);
+            }
         } else {
             VirtualFree(block, 0, MEM_RELEASE);
         }
@@ -167,19 +179,22 @@ private:
     std::size_t bytes;
     std::uint8_t* block = nullptr;
     std::uint8_t* twin = nullptr;
+#ifdef _WIN32
+    HANDLE residentSection = nullptr;
+#endif
 };
 
-std::array<std::uint32_t, 8> TextureDescriptor(const std::uint8_t* texels, const std::uint8_t* keys) {
+std::array<std::uint32_t, 8> TextureDescriptor(const std::uint8_t* texels, const std::uint8_t* keys, std::uint32_t format = Format8888Unorm, bool alphaOnMsb = false) {
     const auto address = AddressOf(texels);
-    const auto meta = AddressOf(keys) >> 8u;
+    const auto meta = keys != nullptr ? AddressOf(keys) >> 8u : 0u;
     return {
         static_cast<std::uint32_t>(address >> 8u),
-        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format8888Unorm << 20u) | (((Side - 1u) & 3u) << 30u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((Side - 1u) & 3u) << 30u),
         ((Side - 1u) >> 2u) | ((Side - 1u) << 14u),
         0xfacu | (TileRenderTarget64KB << 20u) | (Type2D << 28u),
         0u,
         0u,
-        (1u << 20u) | (1u << 21u) | (static_cast<std::uint32_t>(meta & 0xffu) << 24u),
+        keys != nullptr ? (1u << 20u) | (1u << 21u) | (std::uint32_t{alphaOnMsb} << 22u) | (static_cast<std::uint32_t>(meta & 0xffu) << 24u) : 0u,
         static_cast<std::uint32_t>(meta >> 8u),
     };
 }
@@ -213,6 +228,124 @@ void RequireKeys(const std::uint8_t* keys, std::uint8_t expected, const std::str
     char message[256];
     std::snprintf(message, sizeof(message), "%s: %zu of %zu key bytes are 0x%02x (key 0 is 0x%02x)", what.c_str(), found, KeyBytes, expected, keys[0]);
     Require(found == KeyBytes, message);
+}
+
+constexpr std::uint32_t Format16Unorm = 7;
+struct StorageClearCase {
+    std::uint32_t format;
+    bool alphaOnMsb;
+    std::uint8_t key;
+    std::uint32_t expectedWord;
+};
+
+constexpr StorageClearCase storageClearCases[]{
+    {Format16Unorm, false, 0x40, 0x00000000u}, {Format16Unorm, true, 0x40, 0xffffffffu},
+    {Format16Unorm, false, 0x80, 0xffffffffu}, {Format16Unorm, true, 0x80, 0x00000000u},
+    {Format8888Unorm, true, 0x40, 0xff000000u}, {Format8888Unorm, true, 0x80, 0x00ffffffu},
+};
+
+bool CheckStorageClearPixels(const AgcDriver::Graphics::Context& context, VkImage image, const StorageClearCase& test, const char* stage) {
+    using namespace AgcDriver::Graphics;
+    const auto bytes = Side * Side * (test.format == Format16Unorm ? 2u : 4u);
+    Buffer readback(context, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    CommandBatch batch(context);
+    const auto commands = batch.Handle();
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {Side, Side, 1};
+    context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, image, VK_IMAGE_LAYOUT_GENERAL, readback.Handle(), 1, &region);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    batch.SubmitAndWait();
+    readback.Invalidate();
+    const auto pixels = readback.Bytes();
+    const auto expected = test.expectedWord;
+    for (std::size_t offset = 0; offset < bytes; offset += sizeof(expected)) {
+        std::uint32_t actual;
+        std::memcpy(&actual, pixels.data() + offset, sizeof(actual));
+        if (actual != expected) {
+            std::fprintf(stderr, "%s format %u alphaOnMsb %d key 0x%02x byte %zu: expected %08x, read %08x\n",
+                         stage, test.format, test.alphaOnMsb, test.key, offset, expected, actual);
+            return false;
+        }
+    }
+    return true;
+}
+
+void RunStorageAlias(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
+    using namespace AgcDriver::Graphics;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    auto* keys = block + KeysOffset;
+    std::memset(block, 0x55, SurfaceBytes);
+    std::memset(keys, 0xff, KeyBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto color = TextureDescriptor(block, keys, Format16Unorm, false);
+    const auto alpha = TextureDescriptor(block, keys, Format16Unorm, true);
+    ShaderRecompiler::DescriptorBinding binding{};
+    binding.kind = ShaderRecompiler::DescriptorKind::StorageImage;
+    binding.role = ShaderRecompiler::DescriptorRole::GuestImages;
+    binding.binding = ShaderRecompiler::RuntimeAbi::FirstStorageImageBinding + PlaceholderDimensionsPerClass + 2u;
+    binding.count = 2;
+    binding.imageShape = ShaderRecompiler::DescriptorImageShape::Image2D;
+    binding.imageWritten = {true, false};
+    binding.imageSamplers = {0u, 0u};
+    binding.guestDescriptor.assign(color.begin(), color.end());
+    binding.guestDescriptor.insert(binding.guestDescriptor.end(), alpha.begin(), alpha.end());
+    ShaderRecompiler::RecompileResult program;
+    program.bindings.push_back(binding);
+    const CompiledShader shader{ShaderStage::Compute, &program, 0};
+    ShaderResources resources(context, shader);
+    const auto images = resources.StorageImages();
+    Require(images.size() == 2 && images[0].second && !images[1].second, "expected a writable and a read-only storage binding");
+    Require(images[0].first != VK_NULL_HANDLE && images[0].first == images[1].first, "uncompressed R16 storage aliases were split by alpha placement");
+    Require(resources.Revalidate(shader), "unchanged uncompressed storage aliases were not reusable");
+    std::memset(keys, 0x40, KeyBytes);
+    Require(StorageTexture::ClearByKeysFill(AddressOf(keys), KeyBytes, 0x40) == 1, "the DCC fill did not clear one shared image");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(!resources.Revalidate(shader), "a storage image DCC clear reused an incompatible alpha binding");
+    const auto rebound = CachedStorageSurface(context, DecodeTextureResource(alpha));
+    device.WaitIdle();
+    Require(rebound && CheckStorageClearPixels(context, rebound->Image(), {Format16Unorm, true, 0x40, 0xffffffffu}, "alias"), "a storage image DCC clear selected color after an alpha rebind");
+}
+
+void RunStorageClear(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    unsigned failures = 0;
+    for (auto test : storageClearCases) {
+        auto* keys = block + KeysOffset;
+        std::memset(block, 0x55, SurfaceBytes);
+        std::memset(keys, test.key, KeyBytes);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto resource = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(block, keys, test.format, test.alphaOnMsb));
+        auto image = AgcDriver::Graphics::CachedStorageSurface(context, resource);
+        const auto initialKey = test.key == 0x40 ? DccKeys::Clear0001 : DccKeys::Clear1110;
+        Require(image && image->UploadedKeys() == initialKey, "storage upload did not use the DCC clear");
+        device.WaitIdle();
+        if (!CheckStorageClearPixels(context, image->Image(), test, "upload")) ++failures;
+        if (test.format == Format16Unorm) {
+            test.alphaOnMsb = !test.alphaOnMsb;
+            test.expectedWord = ~test.expectedWord;
+            const auto rebound = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(block, keys, test.format, test.alphaOnMsb));
+            if (AgcDriver::Graphics::RepeatStorageSurface(context, rebound, image)) {
+                std::fprintf(stderr, "repeat reused the old alpha placement for key 0x%02x, requested alphaOnMsb %d\n", test.key, test.alphaOnMsb);
+                ++failures;
+            }
+            image = AgcDriver::Graphics::CachedStorageSurface(context, rebound);
+            device.WaitIdle();
+            if (!CheckStorageClearPixels(context, image->Image(), test, "rebind")) ++failures;
+            Require(AgcDriver::Graphics::RepeatStorageSurface(context, rebound, image) == image, "unchanged DCC placement did not reuse the resident image");
+        }
+        test.key ^= 0xc0;
+        test.expectedWord = ~test.expectedWord;
+        std::memset(keys, test.key, KeyBytes);
+        Require(StorageTexture::ClearByKeysFill(AddressOf(keys), KeyBytes, test.key) == 1, "the key fill did not clear the resident image");
+        device.WaitIdle();
+        if (!CheckStorageClearPixels(context, image->Image(), test, "refill")) ++failures;
+        block += BlockBytes;
+    }
+    Require(failures == 0, "a storage image DCC clear selected the wrong component");
 }
 
 void Run(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
@@ -574,6 +707,58 @@ void RunUniformSingleClear(AgcDriver::VulkanDevice& device, std::uint8_t* block)
     }
     char message[256];
     std::snprintf(message, sizeof(message), "uniform single-key clear: %zu of %u written-back texels are neither the kernel's write nor the proved clear color 0x%08x", wrong, Side * Side, color);
+    Require(wrong == 0, message);
+}
+
+void RunUniformFillClear(AgcDriver::VulkanDevice& device, std::uint8_t* block, bool uniform, bool residentFixture = false) {
+    auto* texels = block;
+    const auto surface = AddressOf(texels);
+    const std::uint32_t color = 0x11223344u;
+    const std::uint32_t other = 0x55667788u;
+    for (std::size_t offset = 0; offset < SurfaceBytes; offset += 4) std::memcpy(texels + offset, &color, 4);
+    if (!uniform) std::memcpy(texels + SurfaceBytes - 4, &other, 4);
+    const bool imported = AgcDriver::Graphics::HostImportFor(device.graphicsContext(), surface, SurfaceBytes) != nullptr;
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto texture = TextureDescriptor(texels, nullptr);
+    std::vector<std::uint32_t> writeData(16, 0u);
+    std::copy(texture.begin(), texture.end(), writeData.begin() + 4);
+    const auto uploads = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Dispatch(device, WriteCode, writeData);
+    const auto image = StorageTexture::FindPending(surface, SurfaceBytes);
+    const std::string what = uniform ? "uniform fill" : "fill with one other texel";
+    Require(image != nullptr, what + ": the write left no pending storage image");
+    const auto& uploaded = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+#ifdef _WIN32
+    std::uintptr_t residentBegin = 0;
+    std::uintptr_t residentEnd = 0;
+    const bool resident = GuestArena::GuestArenaResidentSpan_nid_postfix(static_cast<std::uintptr_t>(surface), SurfaceBytes, &residentBegin, &residentEnd) && residentBegin <= surface && residentEnd >= surface + SurfaceBytes;
+#else
+    const bool resident = false;
+#endif
+    Require(resident || !residentFixture, what + ": the resident fixture is not a resident run of guest memory");
+    Require(imported || !residentFixture, what + ": the resident fixture has no host import");
+    const bool clearable = uniform && resident && imported;
+    const bool cleared = uploaded[LookupOutcomes::UploadClear] == uploads[LookupOutcomes::UploadClear] + 1;
+    Require(cleared == clearable, clearable ? what + ": the first write read the surface and uploaded it instead of clearing it on the GPU" : what + ": the surface was cleared on the GPU although it is not uniform resident guest memory");
+    const auto fromMemory = [](const auto& counts) { return counts[LookupOutcomes::UploadDirect] + counts[LookupOutcomes::UploadCpu]; };
+    Require(clearable || fromMemory(uploaded) == fromMemory(uploads) + 1, what + ": the first write did not upload the surface from guest memory");
+    std::printf("%s: %s guest memory, %s\n", what.c_str(), resident ? "resident" : "not resident", cleared ? "cleared on the GPU" : "uploaded");
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test uniform fill");
+    device.WaitIdle();
+    const AgcDriver::Graphics::ColorTargetLayout layout(Side, Side, AgcDriver::Graphics::ColorTileMode::RenderTarget, 4);
+    std::size_t wrong = 0;
+    for (std::uint32_t y = 0; y < Side; ++y) {
+        for (std::uint32_t x = 0; x < Side; ++x) {
+            const auto offset = layout.Offset(x, y);
+            std::uint32_t texel = 0;
+            std::memcpy(&texel, texels + offset, 4);
+            const auto expected = y == 0 && x < Threads ? 0xffffffffu : !uniform && offset == SurfaceBytes - 4 ? other : color;
+            if (texel != expected) ++wrong;
+        }
+    }
+    char message[256];
+    std::snprintf(message, sizeof(message), "%s: %zu of %u written-back texels are neither the kernel's write nor the filled texel", what.c_str(), wrong, Side * Side);
     Require(wrong == 0, message);
 }
 
@@ -1325,6 +1510,16 @@ int main(int argc, char** argv) {
         std::optional<GuestBlock> hinted;
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (argc == 2 && std::string_view(argv[1]) == "--storage-uncompressed-alias") {
+            block.emplace(false);
+            RunStorageAlias(*device, block->Data());
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--storage-single-component-clear") {
+            block.emplace(false, false, std::size(storageClearCases) * BlockBytes);
+            RunStorageClear(*device, block->Data());
+            return 0;
+        }
         if (argc == 2) {
             const auto mode = std::find_if(KeyWriteModes.begin(), KeyWriteModes.end(), [&](const KeyWriteMode& entry) { return entry.name == argv[1]; });
             Require(mode != KeyWriteModes.end(), std::string("DCC keys first write: unknown mode ") + argv[1]);
@@ -1355,6 +1550,12 @@ int main(int argc, char** argv) {
         std::optional<GuestBlock> uniformClear;
         uniformClear.emplace(false);
         RunUniformSingleClear(*device, uniformClear->Data());
+        std::optional<GuestBlock> uniformFill;
+        uniformFill.emplace(false);
+        RunUniformFillClear(*device, uniformFill->Data(), true);
+        std::optional<GuestBlock> otherFill;
+        otherFill.emplace(false);
+        RunUniformFillClear(*device, otherFill->Data(), false);
         std::optional<GuestBlock> sampled;
         sampled.emplace(false);
         std::optional<GuestBlock> sampledOutput;
@@ -1395,7 +1596,19 @@ int main(int argc, char** argv) {
             std::optional<GuestBlock> uniformClearWatched;
             uniformClearWatched.emplace(true);
             RunUniformSingleClear(*device, uniformClearWatched->Data());
+            std::optional<GuestBlock> uniformFillWatched;
+            uniformFillWatched.emplace(true);
+            RunUniformFillClear(*device, uniformFillWatched->Data(), true);
+            std::optional<GuestBlock> otherFillWatched;
+            otherFillWatched.emplace(true);
+            RunUniformFillClear(*device, otherFillWatched->Data(), false);
 #ifdef _WIN32
+            std::optional<GuestBlock> uniformFillResident;
+            uniformFillResident.emplace(true, false, BlockBytes, true);
+            RunUniformFillClear(*device, uniformFillResident->Data(), true, true);
+            std::optional<GuestBlock> otherFillResident;
+            otherFillResident.emplace(true, false, BlockBytes, true);
+            RunUniformFillClear(*device, otherFillResident->Data(), false, true);
             pendingSingle.emplace(true, true);
 #else
             pendingSingle.emplace(true);

@@ -69,8 +69,12 @@ int APS5_VABI FT_Remove_Module_nid_postfix(GuestLibrary* library, void* module) 
     return FT_Remove_Module(ReadGuestLibrary(library, __func__), static_cast<FT_Module>(module));
 }
 
+void APS5_VABI FreeTypeAddDefaultModules_nid_no_patch(GuestLibrary* library) {
+    FT_Add_Default_Modules(ReadGuestLibrary(library, "FT_Add_Default_Modules_nid_postfix"));
+}
+
 void APS5_VABI FT_Add_Default_Modules_nid_postfix(GuestLibrary* library) {
-    FT_Add_Default_Modules(ReadGuestLibrary(library, __func__));
+    FreeTypeAddDefaultModules_nid_no_patch(library);
 }
 
 }

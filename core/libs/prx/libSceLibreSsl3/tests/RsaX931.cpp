@@ -729,6 +729,63 @@ void KeyGrowth() {
     EVP_PKEY_free_nid_disambig1_nid_postfix(key);
 }
 
+bool Unchanged(const ReadOnlyPage& page) {
+    return std::all_of(page.bytes, page.bytes + KeyBytes, [](unsigned char value) { return value == 0; });
+}
+
+void UnwritableOutputs() {
+    constexpr int Sha256Type = 672;
+    std::array<unsigned char, 32> digest {};
+    for (std::size_t i = 0; i < digest.size(); ++i) digest[i] = static_cast<unsigned char>(i * 7 + 3);
+    const struct {
+        int padding;
+        const void* digest;
+    } signers[] {
+        {LibreSsl3RsaPaddingPkcs1, EVP_sha256_nid_postfix()},
+        {LibreSsl3RsaPaddingPss, EVP_sha256_nid_postfix()},
+        {LibreSsl3RsaPaddingPkcs1, nullptr},
+    };
+    auto* key = NewPkey(NewKeyRsa());
+    for (const auto& signer : signers) {
+        auto* context = EVP_PKEY_CTX_new_nid_postfix(key, nullptr);
+        Require(context != nullptr);
+        Require(EVP_PKEY_sign_init_nid_postfix(context) == 1);
+        SetPadding(context, signer.padding);
+        if (signer.digest) SetDigest(context, signer.digest);
+        Block signature {};
+        std::size_t length = signature.size();
+        Require(EVP_PKEY_sign_nid_postfix(context, signature.data(), &length, digest.data(), digest.size()) == 1);
+        Require(length == KeyBytes);
+        const ReadOnlyPage readOnly;
+        length = KeyBytes;
+        Rejects([&] { EVP_PKEY_sign_nid_postfix(context, readOnly.bytes, &length, digest.data(), digest.size()); },
+            "RSA_private_encrypt: unwritable output");
+        Require(Unchanged(readOnly));
+        ExpectErrors({});
+        EVP_PKEY_CTX_free_nid_postfix(context);
+    }
+    EVP_PKEY_free_nid_disambig1_nid_postfix(key);
+
+    auto* rsa = NewKeyRsa();
+    const ReadOnlyPage readOnly;
+    const int digestBytes = static_cast<int>(digest.size());
+    Rejects([&] {
+        RSA_private_encrypt_nid_disambig1_nid_postfix(digestBytes, digest.data(), readOnly.bytes, rsa, LibreSsl3RsaPaddingPkcs1);
+    }, "RSA_private_encrypt: unwritable output");
+    Rejects([&] {
+        RSA_public_encrypt_nid_disambig1_nid_postfix(digestBytes, digest.data(), readOnly.bytes, rsa, LibreSsl3RsaPaddingPkcs1);
+    }, "RSA_public_encrypt: unwritable output");
+    unsigned int signatureLength = 0;
+    Rejects([&] {
+        RSA_sign_nid_disambig1_nid_postfix(Sha256Type, digest.data(), static_cast<unsigned int>(digest.size()), readOnly.bytes,
+            &signatureLength, rsa);
+    }, "RSA_private_encrypt: unwritable output");
+    Require(signatureLength == 0);
+    Require(Unchanged(readOnly));
+    ExpectErrors({});
+    RSA_free_nid_disambig1_nid_postfix(rsa);
+}
+
 }
 
 int main() {
@@ -748,6 +805,7 @@ int main() {
     HashIdentifiers();
     PssArguments();
     KeyGrowth();
+    UnwritableOutputs();
     Require(live.empty());
     std::puts("LibreSSL3 RSA X9.31 tests passed");
     return 0;
