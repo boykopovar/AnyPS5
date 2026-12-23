@@ -840,18 +840,18 @@ struct Request::State {
             hasEncoding = false;
             contentLength = 0;
             location.clear();
-            std::string pending;
+            std::string held;
             for (;;) {
                 auto next = Line(deadline, ConnectionEnded);
                 Require(rawHeaders.size() + next.size() + 2 <= 65536, "sceHttp2: HTTP1 headers exceed host limit");
                 rawHeaders += next + "\r\n";
-                if (!pending.empty() && IsFold(next)) {
-                    AppendFold(pending, next);
+                if (!held.empty() && IsFold(next)) {
+                    AppendFold(held, next);
                     continue;
                 }
-                const auto line = std::exchange(pending, std::move(next));
+                const auto line = std::exchange(held, std::move(next));
                 if (line.empty()) {
-                    if (pending.empty()) break;
+                    if (held.empty()) break;
                     continue;
                 }
                 const auto [name, value] = Field(line);
@@ -878,7 +878,7 @@ struct Request::State {
                 } else if (name == "proxy-authenticate") {
                     hasProxyAuthChallenge = true;
                 }
-                if (pending.empty()) break;
+                if (held.empty()) break;
             }
             if (status >= 100 && status < 200) {
                 Require(status != 101, "sceHttp2: HTTP1 upgrades are not implemented");
