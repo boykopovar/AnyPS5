@@ -1107,6 +1107,7 @@ int main() {
         EndedHostStoresWakeOneRebuildAFrame();
         RefusalEndsWithThePreparedJoin();
         DroppedPreparedJoinRewatches(false);
+        DroppedPreparedJoinRewatches(true);
 #endif
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
