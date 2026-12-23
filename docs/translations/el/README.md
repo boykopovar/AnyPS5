@@ -10,7 +10,7 @@
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Χρήση](../../user/USAGE.md), [Οδηγίες μεταγλώττισης (Build)](../../dev/BUILD.md), [Αρχιτεκτονική](../../dev/ARCHITECTURE.md), [Τεχνικό χρέος του έργου](../../dev/TechnicalDebt.md), [Κανόνες στυλ κώδικα](../../dev/CONVENTIONS.md), [Πώς να συνεισφέρετε](../../../CONTRIBUTING.md)
 
-[**Κατευθύνσεις ανάπτυξης**](../../dev/ProjectDirection.md) - [Ενσωμάτωση του AnyKyty](https://github.com/boykopovar/AnyPS5/discussions/32077), δοκιμές
+[**Κατευθύνσεις ανάπτυξης**](../../dev/ProjectDirection.md) - [Σύγκριση μηχανών γραφικών](https://github.com/boykopovar/AnyPS5/discussions/32098), δοκιμές
 
 ## Κατάσταση
 
