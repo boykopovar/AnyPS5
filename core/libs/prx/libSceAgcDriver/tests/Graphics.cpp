@@ -2557,6 +2557,8 @@ void ReversedComponentOrderBlendTests() {
         auto volume = reversedBlendQueue(10u, 0u, swap, 0x40000706u);
         volume.context[0x3b8] = 0x0a000001u;
         expectFailure([&] { DecodeState(volume); }, "blending a destination alpha factor into a multisampled, packed or volume color target");
+        volume.context[0x3b8] = 0x0a000000u;
+        expectFailure([&] { DecodeState(volume); }, "blending a destination alpha factor into a multisampled, packed or volume color target");
         for (const auto& [control, reason] : refused) {
             const auto queue = reversedBlendQueue(10u, 0u, swap, control);
             expectFailure([&] { DecodeState(queue); }, std::string("blending into a color target with a reversed component order ") + reason);
