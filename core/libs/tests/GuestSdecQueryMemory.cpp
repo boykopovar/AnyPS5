@@ -1,11 +1,14 @@
 #include "prx/libSceVdecSavc/libSceVdecSavc.hpp"
+#include "GuardedBuffer.hpp"
 
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -299,6 +302,38 @@ void CheckCreateRefusals() {
     refusedWithHandle(config, moreFrames, memory, MemoryMismatch, "create accepted memory queried for fewer frames");
     const SdecRecord twoInstances = Record(0, 0);
     refusedWithHandle(config, twoInstances, memory, MemoryMismatch, "create accepted memory queried for one instance with two");
+
+    {
+        GuardedBuffer guarded;
+        auto* const partialConfig = guarded.At<std::byte>(sizeof(std::uint32_t));
+        const std::uint32_t firstWord = 1;
+        std::memcpy(partialConfig, &firstWord, sizeof(firstWord));
+        errno = 71;
+        Require(sceSdecCreateSw(reinterpret_cast<const SdecConfig*>(partialConfig), &attributes, &record, &memory, &handle) == Invalid, "a non-zero first word with an unreadable configuration tail was not refused");
+        Require(errno == 71, "a partial configuration changed errno");
+    }
+    {
+        GuardedBuffer guarded;
+        auto* const partialMemory = guarded.At<std::byte>(sizeof(std::uint64_t) * 2);
+        SdecMemoryBlock firstBlock{};
+        firstBlock.size = 0x1000;
+        std::memcpy(partialMemory, &firstBlock, sizeof(std::uint64_t) * 2);
+        errno = 71;
+        Require(sceSdecCreateSw(&config, &attributes, &record, reinterpret_cast<const SdecMemory*>(partialMemory), &handle) == Invalid, "a missing first block address with an unreadable memory tail was not refused");
+        Require(errno == 71, "a partial memory record changed errno");
+    }
+    SdecMemory huge = memory;
+    huge.blocks[0].size = std::numeric_limits<std::uint64_t>::max();
+    bool hugeReachedSetup = false;
+    try {
+        (void)Create(config, record, huge, &handle);
+    } catch (const std::runtime_error&) {
+        hugeReachedSetup = true;
+    }
+    Require(hugeReachedSetup, "a first block near UINT64_MAX was rejected as a memory mismatch");
+    errno = 71;
+    Require(Faults([&] { Create(config, record, first, reinterpret_cast<void**>(0x10)); }, "sceSdecCreateSw"), "an unwritable handle on a CheckCreate refusal did not fault");
+    Require(errno == 71, "a CheckCreate refusal changed errno");
 
     errno = 71;
     Require(Faults([&] { sceSdecCreateSw(reinterpret_cast<const SdecConfig*>(0x10), &attributes, &record, &memory, &handle); }, "sceSdecCreateSw"), "an unmapped configuration did not fault");
