@@ -80,7 +80,7 @@ bool SameOptions(const ParseOptions& a, const ParseOptions& b) {
 
 }
 
-int BuilderInitialize(XmlHandle* self, const XmlHandle* initializer) {
+int BuilderInitialize(XmlHandle* self, const XmlHandle* initializer, const char* function) {
     if (self == nullptr) throw std::invalid_argument("sce::Xml::Dom::DocumentBuilder::initialize: null object");
     if (LoadHandleImpl(self, "sce::Xml::Dom::DocumentBuilder::initialize") != nullptr) return AlreadyInitialized;
     if (initializer == nullptr) return ErrorNotInitialized;
@@ -91,39 +91,41 @@ int BuilderInitialize(XmlHandle* self, const XmlHandle* initializer) {
     const bool copied = GuestCopyIn_nid_no_patch(&parameter, initImpl, sizeof(parameter));
     errno = savedErrno;
     if (!copied) throw std::logic_error("sce::Xml::Dom::DocumentBuilder::initialize: reading an unreadable initializer");
-    auto* state = new BuilderState;
+    auto state = std::make_unique<BuilderState>();
     state->allocator = parameter.allocator;
     state->userData = parameter.userData;
-    for (std::size_t block = 0; block < BlockSizes.size(); ++block) {
-        void* pointer = state->allocator->vtable->allocate(state->allocator, BlockSizes[block], state->userData);
-        if (pointer != nullptr) {
-            state->blocks[block] = pointer;
-            continue;
+    std::size_t block = 0;
+    try {
+        for (; block < BlockSizes.size(); ++block) {
+            state->blocks[block] = state->allocator->vtable->allocate(state->allocator, BlockSizes[block], state->userData);
+            if (state->blocks[block] != nullptr) continue;
+            if (block == 0) return ErrorNoMemory;
+            if (block == 1 || block == 8) GuestFault_nid_no_patch(function);
+            if (block < FirstLateBlock) {
+                throw std::logic_error("sce::Xml::Dom::DocumentBuilder::initialize: 13.42 keeps a partial engine when allocation " +
+                        std::to_string(block + 1) + " fails");
+            }
+            state->initializeFailed = true;
+            break;
         }
-        if (block == 0) {
-            delete state;
-            return ErrorNoMemory;
-        }
-        if (block < FirstLateBlock) {
-            for (std::size_t release = block; release-- > 0;) Release(state, release);
-            delete state;
-            throw std::logic_error("sce::Xml::Dom::DocumentBuilder::initialize: 13.42 faults or keeps a partial engine when allocation " +
-                    std::to_string(block + 1) + " fails");
-        }
-        for (std::size_t release : LateFailureReleaseOrder) Release(state, release);
-        state->initializeFailed = true;
-        break;
+    } catch (...) {
+        while (block != 0) Release(state.get(), --block);
+        throw;
     }
+    if (state->initializeFailed) {
+        for (std::size_t release : LateFailureReleaseOrder) Release(state.get(), release);
+    }
+    BuilderState* owned = state.release();
     const int writeErrno = errno;
-    const bool wroteBlock = GuestCopyOut_nid_no_patch(state->blocks[0], &state, sizeof(state));
+    const bool wroteBlock = GuestCopyOut_nid_no_patch(owned->blocks[0], &owned, sizeof(owned));
     errno = writeErrno;
     if (!wroteBlock) {
-        for (std::size_t block : ReleaseOrder) Release(state, block);
-        delete state;
+        for (std::size_t release : ReleaseOrder) Release(owned, release);
+        delete owned;
         throw std::logic_error("sce::Xml::Dom::DocumentBuilder::initialize: writing to an unwritable builder block");
     }
-    StoreHandleImpl(self, state->blocks[0], "sce::Xml::Dom::DocumentBuilder::initialize");
-    return state->initializeFailed ? ErrorNoMemory : 0;
+    StoreHandleImpl(self, owned->blocks[0], "sce::Xml::Dom::DocumentBuilder::initialize");
+    return owned->initializeFailed ? ErrorNoMemory : 0;
 }
 
 void BuilderDestroy(XmlHandle* self) {

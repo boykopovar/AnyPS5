@@ -6,7 +6,7 @@ namespace XmlDom {
 
 enum class BuilderOption { ResolveEntity, SkipIgnorableWhiteSpace, SkipIgnorableText };
 
-int BuilderInitialize(XmlHandle* self, const XmlHandle* initializer);
+int BuilderInitialize(XmlHandle* self, const XmlHandle* initializer, const char* function);
 int BuilderTerminate(XmlHandle* self);
 void BuilderDestroy(XmlHandle* self);
 int BuilderParse(XmlHandle* self, const XmlString* text, bool last);

@@ -416,7 +416,7 @@ void APS5_VABI _ZN3sce3Xml18SerializeParameterC2Ev(XmlSerializeParameter* self) 
 }
 
 int APS5_VABI _ZN3sce3Xml3Dom15DocumentBuilder10initializeEPKNS0_11InitializerE(XmlHandle* self, const XmlHandle* initializer) {
-    return XmlDom::BuilderInitialize(self, initializer);
+    return XmlDom::BuilderInitialize(self, initializer, __func__);
 }
 
 XmlHandle* APS5_VABI _ZN3sce3Xml3Dom15DocumentBuilder11getDocumentEv(XmlHandle* result, XmlHandle* self) {
