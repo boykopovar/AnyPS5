@@ -2420,6 +2420,19 @@ void CheckDecodedCertificateMutations() {
             Require(Bytes(actual.signature.data, actual.signature.data + actual.signature.size) ==
                 SignedBytes(decoded.cert));
         }
+        {
+            auto* innerAlgorithm = static_cast<LibreSsl3X509Algor*>(decoded.Info()->signature);
+            auto* const savedParameter = innerAlgorithm->parameter;
+            innerAlgorithm->parameter = nullptr;
+            const Bytes encoded = Encode(decoded.cert);
+            innerAlgorithm->parameter = savedParameter;
+            const CertificateParts actual = Parse(encoded);
+            const CertificateParts expected = Parse(Oracle_v1_set0_der);
+            Require(actual.tbs.size + 2 == expected.tbs.size);
+            Require(actual.algorithm.size == expected.algorithm.size);
+            Require(Bytes(actual.signature.data, actual.signature.data + actual.signature.size) ==
+                SignedBytes(decoded.cert));
+        }
         Require(X509_sign_nid_postfix(decoded.cert, key, EVP_sha256_nid_postfix()) == 256);
         VerifyAgainstOracle(decoded.cert, key, EVP_sha256_nid_postfix(), Oracle_v1_set0_der);
 

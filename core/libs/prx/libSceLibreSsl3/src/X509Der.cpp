@@ -197,13 +197,13 @@ void AppendAlgorithm(std::vector<unsigned char>& output, const LibreSsl3X509Algo
     AppendElement(output, TypeSequence, true, content);
 }
 
-void AppendCertificateInfo(std::vector<unsigned char>& output, const LibreSsl3CertificateInfo* guestInfo,
-    const LibreSsl3X509Algor* guestAlgorithm) {
+void AppendCertificateInfo(std::vector<unsigned char>& output, const LibreSsl3CertificateInfo* guestInfo) {
     if (!guestInfo) return;
-    const auto encoding = CopyIn(reinterpret_cast<const Encoding*>(guestInfo->encoding), __LINE__);
+    const auto info = CopyIn(guestInfo, __LINE__);
+    const auto encoding = CopyIn(reinterpret_cast<const Encoding*>(info.encoding), __LINE__);
     if (encoding.modified != 0) {
         std::vector<unsigned char> algorithm;
-        AppendAlgorithm(algorithm, guestAlgorithm);
+        AppendAlgorithm(algorithm, static_cast<const LibreSsl3X509Algor*>(info.signature));
         const auto encoded = LibreSsl3Internal::EncodeCertificateInfo_nid_no_patch(guestInfo, algorithm);
         output.insert(output.end(), encoded.begin(), encoded.end());
         return;
@@ -214,7 +214,7 @@ void AppendCertificateInfo(std::vector<unsigned char>& output, const LibreSsl3Ce
 std::vector<unsigned char> EncodeCertificate(const LibreSsl3Certificate* guestCertificate) {
     const auto certificate = CopyIn(reinterpret_cast<const CertificateFields*>(guestCertificate), __LINE__);
     std::vector<unsigned char> content;
-    AppendCertificateInfo(content, certificate.certInfo, certificate.sigAlg);
+    AppendCertificateInfo(content, certificate.certInfo);
     AppendAlgorithm(content, certificate.sigAlg);
     AppendBitString(content, certificate.signature);
     std::vector<unsigned char> encoded;
