@@ -1067,6 +1067,27 @@ void DroppedPreparedJoinRewatches(bool cleared) {
     ClearHostImports(context.device);
 }
 
+void PreparedJoinOverALoweredBudgetIsDropped() {
+    const RestoreBudget restore;
+    const RestorePreparer restorePreparer;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heap;
+    heap.Grow();
+    SetHostImportWindow(Alignment);
+    SetHostImportBudget(4 * RangeBytes);
+    Expect(PrepareJoinAcross(context, heap) == heap.Address(), "the requested join was not prepared");
+    SetHostImportBudget(RangeBytes);
+    const auto before = PreparedJoinCounters();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Expect(!PublishPreparedJoin(context, heap.Address()), "a prepared join was published over the lowered budget");
+    }
+    const auto after = PreparedJoinCounters();
+    Expect(after.dropped == before.dropped + 1 && after.published == before.published, "a prepared join over the lowered budget was not counted as dropped");
+    ClearHostImports(context.device);
+}
+
 void SwitchedPendingJoinMadeInPlace() {
     const RestoreBudget restore;
     const RestorePreparer restorePreparer;
@@ -1132,6 +1153,7 @@ int main() {
         RefusalEndsWithThePreparedJoin();
         DroppedPreparedJoinRewatches(false);
         DroppedPreparedJoinRewatches(true);
+        PreparedJoinOverALoweredBudgetIsDropped();
         SwitchedPendingJoinMadeInPlace();
 #endif
     } catch (const std::exception& error) {
