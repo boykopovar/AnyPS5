@@ -112,24 +112,31 @@ bool SameLevels(const TileMipLayout& a, const TileMipLayout& b) {
     return a.tiledOffset == b.tiledOffset && a.tiledSize == b.tiledSize && a.width == b.width && a.height == b.height && a.blocksPerRow == b.blocksPerRow && a.pitchBytes == b.pitchBytes && a.tail == b.tail && a.tailX == b.tailX && a.tailY == b.tailY;
 }
 
-std::optional<std::array<std::uint32_t, 8>> R128ResidentLevelWords(std::span<const std::uint32_t> words) {
+std::array<std::uint32_t, 8> ViewedLevelsAsSurface(const std::array<std::uint32_t, 8>& words) {
     const auto baseLevel = (words[3] >> 12u) & 0xfu;
-    const auto lastLevel = (words[3] >> 16u) & 0xfu;
-    const auto typeRaw = (words[3] >> 28u) & 0xfu;
-    if (baseLevel == 0u || baseLevel > lastLevel || (typeRaw != 8u && typeRaw != 9u)) return std::nullopt;
-    const std::array<std::uint32_t, 8> chainWords{words[0], words[1], words[2], words[3], 0u, lastLevel << 4u, 0u, 0u};
+    const auto levels = ((words[3] >> 16u) & 0xfu) - baseLevel;
     const auto width = (((words[1] >> 30u) & 0x3u) | ((words[2] & 0xfffu) << 2u)) + 1u;
     const auto height = ((words[2] >> 14u) & 0x3fffu) + 1u;
     const auto minLod = (words[1] >> 8u) & 0xfffu;
     const auto widthMinus1 = std::max(width >> baseLevel, 1u) - 1u;
     const auto heightMinus1 = std::max(height >> baseLevel, 1u) - 1u;
     const auto rebasedMinLod = minLod > baseLevel * 256u ? minLod - baseLevel * 256u : 0u;
-    const auto levels = lastLevel - baseLevel;
-    auto rebased = chainWords;
+    auto rebased = words;
     rebased[1] = (words[1] & ~((0xfffu << 8u) | (0x3u << 30u))) | (rebasedMinLod << 8u) | ((widthMinus1 & 0x3u) << 30u);
     rebased[2] = (words[2] & ~(0xfffu | (0x3fffu << 14u))) | ((widthMinus1 >> 2u) & 0xfffu) | ((heightMinus1 & 0x3fffu) << 14u);
     rebased[3] = (words[3] & ~(0xffu << 12u)) | (levels << 16u);
-    rebased[5] = levels << 4u;
+    rebased[5] = (words[5] & ~(0xfu << 4u)) | (levels << 4u);
+    return rebased;
+}
+
+std::optional<std::array<std::uint32_t, 8>> R128ResidentLevelWords(std::span<const std::uint32_t> words) {
+    const auto baseLevel = (words[3] >> 12u) & 0xfu;
+    const auto lastLevel = (words[3] >> 16u) & 0xfu;
+    const auto typeRaw = (words[3] >> 28u) & 0xfu;
+    if (baseLevel == 0u || baseLevel > lastLevel || (typeRaw != 8u && typeRaw != 9u)) return std::nullopt;
+    const std::array<std::uint32_t, 8> chainWords{words[0], words[1], words[2], words[3], 0u, lastLevel << 4u, 0u, 0u};
+    const auto levels = lastLevel - baseLevel;
+    const auto rebased = ViewedLevelsAsSurface(chainWords);
     try {
         const auto chain = DescribeSurface(DecodeTextureResource(chainWords));
         const auto view = DescribeSurface(DecodeTextureResource(rebased));
@@ -141,6 +148,27 @@ std::optional<std::array<std::uint32_t, 8>> R128ResidentLevelWords(std::span<con
         return std::nullopt;
     }
     return rebased;
+}
+
+std::optional<std::array<std::uint32_t, 8>> LevelPastLastMipWords(std::span<const std::uint32_t> words, const GuestTextureResource& surface) {
+    constexpr std::uint32_t DeepestLevel = 14u;
+    const auto level = surface.baseLevel;
+    if (surface.lastLevel != level || level > DeepestLevel || surface.gcnPitch != 0u || surface.dccAddress != 0u) return std::nullopt;
+    if (surface.dimension == TextureDimension::k3D || surface.dimension == TextureDimension::k2DMsaa) return std::nullopt;
+    if (surface.dimension == TextureDimension::k2D && (words[4] & 0x1fffu) != 0u) return std::nullopt;
+    auto own = surface;
+    own.width = std::max(surface.width >> level, 1u);
+    own.height = std::max(surface.height >> level, 1u);
+    own.mipCount = own.allocatedMipCount = 1u;
+    own.baseLevel = own.lastLevel = 0u;
+    const auto chained = ComputeMipLayout(surface.tileMode, surface.format, surface.width, surface.height, level + 1u).at(level);
+    const auto alone = DescribeSurface(own);
+    if (chained.tail && (surface.mipCount > 1u || ZeroTailOutsideArrayPitch(words))) return std::nullopt;
+    if (chained.blocksPerRow != alone.mips.front().blocksPerRow) return std::nullopt;
+    if (alone.layers > 1u && alone.layerBytes != DescribeSurface(surface).layerBytes) return std::nullopt;
+    std::array<std::uint32_t, 8> viewed{};
+    std::copy(words.begin(), words.end(), viewed.begin());
+    return ViewedLevelsAsSurface(viewed);
 }
 
 std::uint64_t descriptorBase(std::span<const std::uint32_t> words) {
@@ -388,6 +416,9 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
         const bool fits = LevelsFitAllocation(result, lastLevel + 1u);
         if (!fits && ZeroTailOutsideArrayPitch(words)) {
             if (const auto resident = R128ResidentLevelWords(words)) return DecodeTextureResource(*resident);
+        }
+        if (!fits) {
+            if (const auto level = LevelPastLastMipWords(words, result)) return DecodeTextureResource(*level);
         }
         requireDescribed(fits, "guest texture descriptor starts past the surface's last mip level at levels that would move the surface's own");
         result.mipCount = lastLevel + 1u;

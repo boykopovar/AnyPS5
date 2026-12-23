@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -13,6 +14,9 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 
 namespace {
 
@@ -189,6 +193,101 @@ static void RunR128TextureTests() {
     Require(DecodeTextureResource(pack(clamped)).minLod == 0u, "a MIN_LOD clamp below the base level must vanish when read from the resident levels");
 }
 
+static void RunLevelPastLastMipTests() {
+    Fields reported;
+    reported.format = 75;
+    reported.width = reported.height = 1;
+    reported.tileModeRaw = 0x01;
+    reported.typeRaw = 13;
+    reported.baseLevel = reported.lastLevel = 9;
+    const auto describe = [](const Fields& f) {
+        return std::to_string(f.width) + "x" + std::to_string(f.height) + " tile " + std::to_string(f.tileModeRaw) + " format " + std::to_string(f.format) + " MAX_MIP " + std::to_string(f.maxMip) + " level " + std::to_string(f.baseLevel);
+    };
+    const auto requireOwnSurface = [&](const Fields& f, std::uint32_t width, std::uint32_t height) {
+        const auto view = DecodeTextureResource(pack(f));
+        auto own = f;
+        own.width = width;
+        own.height = height;
+        own.baseLevel = own.lastLevel = own.maxMip = 0;
+        own.minLod = f.minLod > f.baseLevel * 256u ? f.minLod - f.baseLevel * 256u : 0u;
+        const auto expected = DecodeTextureResource(pack(own));
+        Require(view.baseAddress == expected.baseAddress && view.pipeBankXor == expected.pipeBankXor && view.width == width && view.height == height && view.mipCount == 1u && view.allocatedMipCount == 1u && view.baseLevel == 0u && view.lastLevel == 0u && view.minLod == expected.minLod && view.depthOrLastArray == expected.depthOrLastArray && view.baseArray == expected.baseArray && view.dimension == expected.dimension && view.tileMode == expected.tileMode && view.format == expected.format,
+            "a level past MAX_MIP must read as its own one-level surface at the surface's address (" + describe(f) + "), got " + std::to_string(view.width) + "x" + std::to_string(view.height) + " levels " + std::to_string(view.baseLevel) + ".." + std::to_string(view.lastLevel) + " of " + std::to_string(view.mipCount));
+    };
+    requireOwnSurface(reported, 1, 1);
+    for (const auto tile : {0x00u, 0x01u, 0x05u, 0x09u}) {
+        for (std::uint32_t level = 1; level <= 14u; ++level) {
+            auto view = reported;
+            view.tileModeRaw = tile;
+            view.perfMod = 4;
+            view.baseLevel = view.lastLevel = level;
+            requireOwnSurface(view, 1, 1);
+            view.depth = 3;
+            requireOwnSurface(view, 1, 1);
+        }
+    }
+
+    Fields chain = reported;
+    chain.format = 20;
+    chain.width = chain.height = 64;
+    chain.perfMod = 4;
+    for (const auto tile : {0x00u, 0x01u, 0x05u, 0x09u, 0x19u, 0x1bu}) {
+        chain.tileModeRaw = tile;
+        chain.maxMip = 0;
+        for (std::uint32_t level = 1; level <= 8u; ++level) {
+            chain.baseLevel = chain.lastLevel = level;
+            requireOwnSurface(chain, std::max(64u >> level, 1u), std::max(64u >> level, 1u));
+        }
+    }
+    for (const auto tile : {0x00u, 0x01u}) {
+        chain.tileModeRaw = tile;
+        chain.maxMip = 2;
+        chain.baseLevel = chain.lastLevel = 4;
+        requireOwnSurface(chain, 4, 4);
+    }
+    auto clamped = reported;
+    clamped.minLod = 9u * 256u + 1u;
+    requireOwnSurface(clamped, 1, 1);
+
+    constexpr auto Refused = "would move the surface's own";
+    auto absent = reported;
+    absent.baseLevel = absent.lastLevel = 15;
+    rejectFields(absent, Refused);
+    auto several = reported;
+    several.baseLevel = 8;
+    rejectFields(several, Refused);
+    auto tail = chain;
+    tail.width = tail.height = 256;
+    tail.tileModeRaw = 0x09;
+    tail.maxMip = 1;
+    tail.baseLevel = tail.lastLevel = 2;
+    rejectFields(tail, Refused);
+    auto pitched = chain;
+    pitched.width = 129;
+    pitched.tileModeRaw = 0x00;
+    pitched.maxMip = 0;
+    pitched.baseLevel = pitched.lastLevel = 1;
+    rejectFields(pitched, Refused);
+    auto layered = chain;
+    layered.tileModeRaw = 0x01;
+    layered.maxMip = 0;
+    layered.baseLevel = layered.lastLevel = 2;
+    layered.depth = 1;
+    rejectFields(layered, Refused);
+    auto compressed = reported;
+    compressed.metaCompress = true;
+    compressed.metaAddr = 0x123456ull;
+    rejectFields(compressed, Refused);
+    auto volume = reported;
+    volume.typeRaw = 10;
+    volume.tileModeRaw = 0x09;
+    volume.perfMod = 4;
+    rejectFields(volume, Refused);
+    auto ambiguous = reported;
+    ambiguous.tileModeRaw = 0x09;
+    rejectFields(ambiguous, Refused);
+}
+
 void RunGuestTextureResourceMessageTests() {
 #ifdef APS5_AGC_ALLOCATION_COUNT
     Fields linear;
@@ -214,6 +313,82 @@ void RunGuestTextureResourceMessageTests() {
     const auto allocations = EndAllocationCount_nid_no_patch();
     Require(allocations == 0, "a guest texture descriptor that decodes must build no failure message: 64 decodes allocated " + std::to_string(allocations) + " times");
 #endif
+}
+
+static void RunUnmappedArrayViewTests() {
+    constexpr std::size_t registeredBytes = 65536;
+    std::vector<std::uint8_t> backing(registeredBytes * 2);
+    const auto backingAddress = reinterpret_cast<std::uintptr_t>(backing.data());
+    auto* const registered = backing.data() + ((registeredBytes - backingAddress % registeredBytes) % registeredBytes);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(registered, registeredBytes, true, false, true);
+    }
+    GuestTextureResource view{};
+    view.baseAddress = 0x7e0000000000ull;
+    view.width = 2560;
+    view.height = 1440;
+    view.format = 20;
+    view.mipCount = 1;
+    view.dimension = TextureDimension::k2DArray;
+    view.tileMode = TextureTileMode::kR64KBX;
+    view.baseArray = 2;
+    view.depthOrLastArray = 5248;
+    Require(SurfaceGuestBytes(view) >= (1ull << 30u), "the unmapped view test needs a view of at least 1 GiB");
+    const auto slice = UnmappedArrayViewSlice(view);
+    Require(slice.baseAddress == view.baseAddress && slice.baseArray == 2u && slice.depthOrLastArray == 2u, "a huge array view starting in no registered allocation was not read as its first slice");
+    auto keyed = view;
+    keyed.dccAddress = 0x7f0000000000ull;
+    keyed.baseArray = 64;
+    const auto layerBytes = DescribeSurface(keyed).layerBytes;
+    const auto keyedSlice = UnmappedArrayViewSlice(keyed);
+    Require(keyedSlice.baseAddress == keyed.baseAddress + 64u * layerBytes && keyedSlice.baseArray == 0u && keyedSlice.depthOrLastArray == 0u, "a huge DCC array view in no registered allocation was not rebased to its viewed slice");
+    Require(keyedSlice.dccAddress == keyed.dccAddress + 64u * DccKeyBytes(layerBytes), "a huge DCC array view read as one slice did not keep the keys of that slice");
+    keyed.dccPipeAligned = true;
+    const auto alignedKeys = DccKeyCount(keyed.tileMode, BytesPerElement(keyed.format), keyed.width, keyed.height, layerBytes);
+    Require(UnmappedArrayViewSlice(keyed).dccAddress == keyed.dccAddress + 64u * alignedKeys, "a huge pipe-aligned DCC array view read as one slice did not keep the keys of that slice");
+    auto mipped = keyed;
+    mipped.mipCount = 2;
+    const auto mippedSlice = UnmappedArrayViewSlice(mipped);
+    Require(mippedSlice.baseAddress == mipped.baseAddress && mippedSlice.baseArray == 64u && mippedSlice.dccAddress == mipped.dccAddress, "a huge DCC array view with mip levels was rebased");
+    auto small = view;
+    small.depthOrLastArray = 3;
+    Require(UnmappedArrayViewSlice(small).depthOrLastArray == 3u, "an array view under 1 GiB in no registered allocation was clamped");
+    auto mapped = view;
+    mapped.baseAddress = reinterpret_cast<std::uintptr_t>(registered);
+    Require(UnmappedArrayViewSlice(mapped).depthOrLastArray == 5248u, "a huge array view starting in a registered allocation was clamped");
+#ifndef _WIN32
+    auto backed = view;
+    backed.depthOrLastArray = 80;
+    const auto backedBytes = static_cast<std::size_t>(SurfaceGuestBytes(backed));
+    Require(backedBytes >= (1ull << 30u), "the readable unregistered view test needs a view of at least 1 GiB");
+    void* const unregistered = mmap(nullptr, backedBytes, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    Require(unregistered != MAP_FAILED, "the unmapped view test could not map its unregistered backing");
+    backed.baseAddress = reinterpret_cast<std::uintptr_t>(unregistered);
+    const bool kept = UnmappedArrayViewSlice(backed).depthOrLastArray == 80u;
+    munmap(unregistered, backedBytes);
+    Require(kept, "a huge array view in readable memory with no registered allocation was clamped");
+    const auto layerOffset = [&](std::uint32_t layer) { return static_cast<std::size_t>(DescribeSurface(backed).GuestLayerOffset(layer)); };
+    const auto clampWithReadable = [&](std::size_t offset) {
+        void* const sparse = mmap(nullptr, backedBytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        Require(sparse != MAP_FAILED, "the unmapped view test could not map its sparse backing");
+        Require(mprotect(static_cast<std::uint8_t*>(sparse) + offset, 65536, PROT_READ) == 0, "the unmapped view test could not make one block readable");
+        auto sparseView = backed;
+        sparseView.baseAddress = reinterpret_cast<std::uintptr_t>(sparse);
+        const auto last = UnmappedArrayViewSlice(sparseView).depthOrLastArray;
+        munmap(sparse, backedBytes);
+        return last;
+    };
+    Require(clampWithReadable(layerOffset(2)) == 2u, "a huge array view readable only in its first slice was not read as that slice");
+    Require(clampWithReadable(layerOffset(40)) == 80u, "a huge array view readable only in a later slice was read as its first slice");
+#endif
+    auto plain = view;
+    plain.dimension = TextureDimension::k2D;
+    plain.baseArray = 0;
+    plain.depthOrLastArray = 0;
+    Require(UnmappedArrayViewSlice(plain).depthOrLastArray == 0u, "a 2D view was changed by the unmapped array view clamp");
+    GuestAllocations::Mutation mutation;
+    mutation.Remove(registered);
 }
 
 void RunGuestTextureResourceTests() {
@@ -833,7 +1008,8 @@ void RunGuestTextureResourceTests() {
     pastLinear.maxMip = 1;
     pastLinear.baseLevel = 2;
     pastLinear.lastLevel = 2;
-    rejectFields(pastLinear, "would move the surface's own");
+    const auto linearLevel = DecodeTextureResource(pack(pastLinear));
+    Require(linearLevel.width == 4 && linearLevel.height == 4 && linearLevel.mipCount == 1 && linearLevel.baseLevel == 0, "level 2 of a 16x16 linear chain with MAX_MIP 1 must read as a 4x4 surface at the chain's address");
     auto linearChain = partial;
     linearChain.mipCount = 2;
     const auto linearAllocated = DescribeSurface(linearChain).guestBytes;
@@ -845,7 +1021,8 @@ void RunGuestTextureResourceTests() {
     pastUntailed.baseLevel = 1;
     pastUntailed.lastLevel = 1;
     pastUntailed.perfMod = 4;
-    rejectFields(pastUntailed, "would move the surface's own");
+    const auto untailedLevel = DecodeTextureResource(pack(pastUntailed));
+    Require(untailedLevel.width == 960 && untailedLevel.height == 540 && untailedLevel.mipCount == 1 && untailedLevel.baseLevel == 0, "level 1 of a one-level 1920x1080 SW_64KB_R_X surface must read as a 960x540 surface at the same address");
     auto untailedChain = tailView;
     untailedChain.mipCount = 1;
     const auto untailedAllocated = DescribeSurface(untailedChain).guestBytes;
@@ -853,6 +1030,7 @@ void RunGuestTextureResourceTests() {
     Require(untailedAllocated == 0xff0000u && DescribeSurface(untailedChain).guestBytes == 0x1470000u, "a second level must grow a 1920x1080 64 bpp SW_64KB_R_X surface from addrlib's 0xff0000 to 0x1470000 bytes");
 
     RunR128TextureTests();
+    RunLevelPastLastMipTests();
 
     std::array<std::uint32_t, 4> shortWords{};
     reject([&] { DecodeTextureResource(shortWords); }, "8 dwords");
@@ -1019,4 +1197,5 @@ void RunGuestTextureResourceTests() {
     reject([&] { static_cast<void>(EncodeTextureResource(keyed)); }, "DCC key address has no texture descriptor encoding");
 
     RunRememberedRejectionTests();
+    RunUnmappedArrayViewTests();
 }
