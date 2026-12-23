@@ -53,20 +53,22 @@ SDL_Event Window(unsigned windowId, std::uint8_t kind) {
     return event;
 }
 void CaptureDecision(MouseInput& input, std::int32_t handle) {
-    Require(input.CaptureWanted(true), "a focused window with an open mouse does not want the capture");
-    Require(!input.CaptureWanted(false), "the pad's mouse-to-stick toggle does not release the capture");
+    Require(!input.CaptureWanted(true, false), "an inactive window wants capture at startup");
+    Require(input.CaptureWanted(true, true), "a focused window with an open mouse does not want the capture");
+    Require(!input.CaptureWanted(false, true), "the pad's mouse-to-stick toggle does not release the capture");
+    Require(!input.CaptureWanted(true, false), "focus loss before the window event keeps capture");
     input.HandleEvent(Window(3, SDL_WINDOWEVENT_FOCUS_LOST), 3);
-    Require(!input.CaptureWanted(true), "losing focus does not release the capture");
+    Require(!input.CaptureWanted(true, true), "losing focus does not release the capture");
     input.HandleEvent(Window(3, SDL_WINDOWEVENT_FOCUS_GAINED), 3);
-    Require(input.CaptureWanted(true), "regaining focus does not restore the capture");
+    Require(input.CaptureWanted(true, true), "regaining focus does not restore the capture");
     input.HandleEvent(Window(4, SDL_WINDOWEVENT_FOCUS_LOST), 3);
-    Require(input.CaptureWanted(true), "another window's focus loss released the capture");
+    Require(input.CaptureWanted(true, true), "another window's focus loss released the capture");
     Require(sceMouseClose(handle) == 0, "close failed");
-    Require(!input.CaptureWanted(true), "a closed mouse keeps the capture");
+    Require(!input.CaptureWanted(true, true), "a closed mouse keeps the capture");
     Require(sceMouseOpen(255, 0, 0, nullptr) >= 0, "reopen failed");
-    Require(input.CaptureWanted(true), "a reopened mouse does not want the capture");
+    Require(input.CaptureWanted(true, true), "a reopened mouse does not want the capture");
     input.HandleEvent(Window(3, SDL_WINDOWEVENT_CLOSE), 3);
-    Require(!input.CaptureWanted(true), "a closed window keeps the capture");
+    Require(!input.CaptureWanted(true, true), "a closed window keeps the capture");
     input.HandleEvent(Window(3, SDL_WINDOWEVENT_FOCUS_GAINED), 3);
 }
 void CaptureApplied(MouseInput& input) {
@@ -75,15 +77,19 @@ void CaptureApplied(MouseInput& input) {
         std::fprintf(stderr, "mouse input: SDL video unavailable (%s): capture application not checked\n", SDL_GetError());
         return;
     }
-    input.UpdateCapture(true);
+    input.UpdateCapture(true, true);
     const bool applied = SDL_GetRelativeMouseMode() == SDL_TRUE;
-    input.UpdateCapture(false);
     if (applied) {
+        input.UpdateCapture(true, false);
+        Require(SDL_GetRelativeMouseMode() == SDL_FALSE, "capture stays applied after window focus loss");
+        input.UpdateCapture(true, true);
+        Require(SDL_GetRelativeMouseMode() == SDL_TRUE, "capture was not restored after window focus returned");
+        input.UpdateCapture(false, false);
         Require(SDL_GetRelativeMouseMode() == SDL_TRUE, "mouse-to-stick mode lost relative mouse mode");
         Require(SDL_SetRelativeMouseMode(SDL_FALSE) == 0, "mouse-to-stick mode could not release relative mode");
-        input.UpdateCapture(true);
+        input.UpdateCapture(true, true);
         Require(SDL_GetRelativeMouseMode() == SDL_TRUE, "guest mouse capture was not restored after mouse-to-stick mode");
-        input.UpdateCapture(false);
+        input.UpdateCapture(false, true);
         Require(SDL_SetRelativeMouseMode(SDL_FALSE) == 0, "relative mouse mode could not be reset");
     }
     std::printf("mouse input: SDL %s relative mode under the %s driver\n", applied ? "applied" : "refused", SDL_GetCurrentVideoDriver());

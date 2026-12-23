@@ -23,6 +23,7 @@
 namespace {
 
 constexpr int sceTimedOut = static_cast<int>(0x8002003cu);
+constexpr std::size_t MaxObjectNameBytes = 32;
 std::mutex& InitializationMutex() {
     static std::mutex mutex;
     return mutex;
@@ -108,8 +109,12 @@ struct WakingLock {
     PthreadMutex mutex;
     TNative& native;
     void lock() {
-        if (!MutexOperations::SpinAcquire(mutex, native))
-            native.lock();
+        if (MutexOperations::SpinAcquire(mutex, native)) return;
+#ifdef _WIN32
+        TimedWait::ParkAcquire(mutex, [&] { return native.try_lock(); }, nullptr);
+#else
+        native.lock();
+#endif
     }
     void unlock() {
         native.unlock();
@@ -141,6 +146,7 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
         ~Trace() { KernelTraceWait_nid_postfix("cond", caller, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), timedOut); }
     } trace{caller, timedOut, waitStart};
     if (m->_type == MutexType::Recursive) {
+        const auto waiter = AddWaiter(condition.get());
         WakingLock<std::recursive_timed_mutex> waking{m, m->_rmtx};
         std::unique_lock lock(waking, std::adopt_lock);
         const auto previousCount = m->_count;
@@ -148,7 +154,6 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
         m->_owner.store(std::thread::id{}, std::memory_order_release);
         for (int level = 1; level < previousCount; ++level)
             m->_rmtx.unlock();
-        const auto waiter = AddWaiter(condition.get());
         timedOut = !ThreadCancel::Wait(*condition, lock, deadlineNanos);
         RemoveWaiter(waiter);
         for (int level = 1; level < previousCount; ++level)
@@ -158,10 +163,10 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
         lock.release();
         return finishWait(condition, timedOut);
     }
+    const auto waiter = AddWaiter(condition.get());
     WakingLock<std::timed_mutex> waking{m, m->_mtx};
     std::unique_lock lock(waking, std::adopt_lock);
     m->_owner.store(std::thread::id{}, std::memory_order_release);
-    const auto waiter = AddWaiter(condition.get());
     timedOut = !ThreadCancel::Wait(*condition, lock, deadlineNanos);
     RemoveWaiter(waiter);
     m->_owner.store(std::this_thread::get_id(), std::memory_order_release);
@@ -189,15 +194,13 @@ int CondOperations::LoadAttribute(const PthreadCondattr* attr, PthreadCondattr& 
 }
 
 int CondOperations::SetName(PthreadCond* cond, const char* name) {
-    if (!name)
-        throw std::invalid_argument("Condition variable name is null");
     if (!cond)
         throw std::invalid_argument("Condition variable pointer is null");
     PthreadCond probe = nullptr;
     if (!GuestCopyIn_nid_no_patch(&probe, cond, sizeof(probe)))
         return SCE_KERNEL_ERROR_EFAULT;
     std::lock_guard lock(InitializationMutex());
-    const auto current = std::atomic_ref<PthreadCond>(*cond).load(std::memory_order_acquire);
+    PthreadCond current = std::atomic_ref<PthreadCond>(*cond).load(std::memory_order_acquire);
     if (current == destroyedCond())
         return SCE_KERNEL_ERROR_EINVAL;
     if (!current) {
@@ -205,8 +208,17 @@ int CondOperations::SetName(PthreadCond* cond, const char* name) {
         PthreadCond handle = created.get();
         if (!GuestCopyOut_nid_no_patch(cond, &handle, sizeof(handle)))
             return SCE_KERNEL_ERROR_EFAULT;
-        created.release();
+        current = created.release();
     }
+    if (current->_named)
+        return SCE_KERNEL_ERROR_EAGAIN;
+    if (!name)
+        return SCE_KERNEL_ERROR_EINVAL;
+    std::string copy;
+    if (const int error = CopyGuestString_nid_no_patch(name, MaxObjectNameBytes, copy))
+        return SceKernelError(error);
+    current->_name = std::move(copy);
+    current->_named = true;
     return 0;
 }
 

@@ -160,7 +160,7 @@ int main() {
     Require(second == kFirstHandle + kHandleStep);
     Require(sceMoveOpen(kUserId, 0, 0) == kAlreadyOpened);
     Require(sceMoveOpen(kUserId, 0, 1) == kAlreadyOpened);
-    Require(Throws([] { sceMoveOpen(kUserId + 1, 0, 2); }));
+    Require(sceMoveOpen(kUserId + 1, 0, 2) == kInvalidPort);
 
     Require(sceMoveGetDeviceInfo(first, nullptr) == kInvalidArg);
     Require(sceMoveGetExtensionPortInfo(first, nullptr) == kInvalidArg);
@@ -226,12 +226,17 @@ int main() {
     Require(sceMoveWriteCalibrationInfo(first, buffer.bytes) == kNoControllerConnected && buffer.Untouched());
     Require(sceMoveIsReproductionModel(first + 1) == kInvalidPort);
     Require(sceMoveIsReproductionModel(0) == kInvalidPort);
+    Require(sceMoveIsReproductionModel(first) == 0);
+    Require(sceMoveIsReproductionModel(second) == 0);
 
     Require(sceMoveClose(first) == kOk);
     RequireUnknownHandle(first);
+    Require(sceMoveIsReproductionModel(first) == kInvalidPort);
     const std::int32_t reopened = sceMoveOpen(kUserId, 0, 0);
     Require(reopened == kFirstHandle + 2 * kHandleStep);
+    Require(sceMoveIsReproductionModel(reopened) == 0);
     Require(sceMoveClose(reopened) == kOk);
+    Require(sceMoveIsReproductionModel(reopened) == kInvalidPort);
     Require(sceMoveSetVibration(second, 0) == kNoControllerConnected);
     Require(sceMoveTerm() == kOk);
 
@@ -252,6 +257,8 @@ int main() {
         }
     }
     for (const auto h : slots) Require(h > 0);
+    Require(sceMoveOpen(kUserId, 0, 0) == kAlreadyOpened);
+    Require(sceMoveOpen(kUserId + 1, 0, 4) == kInvalidPort);
     Require(sceMoveOpen(kUserId, 2, 0) == kMaxCombined);
     for (const auto h : slots) Require(sceMoveClose(h) == kOk);
     SetCompiledSdkVersion(kFirstSdkRequiringData);

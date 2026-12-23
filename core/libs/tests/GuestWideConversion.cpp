@@ -1,3 +1,4 @@
+#include <array>
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cerrno>
@@ -99,6 +100,15 @@ static void CheckDinkumwareConversions() {
     CheckConversion<double>(_WStod_nid_postfix, u"\u30001", 0, 0.0, 0, 0, "_WStod does not skip a non-ASCII space");
     CheckConversion<float>(_WStof_nid_postfix, u" 1.5", 2, 150.0f, 4, 0, "_WStof scales by a power of ten");
     CheckConversion<long double>(_WStold_nid_postfix, u"-2.5e1", 3, -25000.0L, 6, 0, "_WStold scales by a power of ten");
+    auto** const unmappedEnd = reinterpret_cast<char16_t**>(std::uintptr_t{0x10});
+    static char16_t* const readOnlyEndStorage = nullptr;
+    auto** const readOnlyEnd = const_cast<char16_t**>(&readOnlyEndStorage);
+    errno = 71;
+    Require(Throws([&] { _WStoll_nid_postfix(u"12", unmappedEnd, 10); }) && errno == 71, "_WStoll rejects an unwritable end pointer and keeps errno");
+    Require(Throws([&] { _WStoull_nid_postfix(u"12", unmappedEnd, 10); }), "_WStoull rejects an unwritable end pointer");
+    Require(Throws([&] { _WStoul_nid_postfix(u"12", unmappedEnd, 10); }), "_WStoul rejects an unwritable end pointer");
+    Require(Throws([&] { _WStoull_nid_postfix(u"12", unmappedEnd, 1); }), "_WStoull rejects an unwritable end pointer for an invalid base");
+    Require(Throws([&] { _WStoll_nid_postfix(u"12", readOnlyEnd, 10); }), "_WStoll rejects a read-only end pointer");
 }
 
 template<typename TFloat>
@@ -201,6 +211,13 @@ static void CheckScan() {
     Require(swscanf_s_nid_postfix(u"2.25", u"%Lf", &extended) == 1 && extended == 2.25L, "%Lf");
     float single = 0;
     Require(swscanf_s_nid_postfix(u"-inf", u"%f", &single) == 1 && single == -std::numeric_limits<float>::infinity(), "%f infinity");
+    for (const char16_t* format : {u"%llf", u"%jf", u"%zf", u"%tf", u"%lla", u"%hf"}) {
+        std::array<unsigned char, 16> stored;
+        stored.fill(0x55);
+        Require(swscanf_s_nid_postfix(u"1.5", format, stored.data()) == 1 && stored[4] == 0x55, "a floating length other than l or L stores a float");
+        std::memcpy(&single, stored.data(), sizeof(single));
+        Require(single == 1.5f, "a floating length other than l or L stores the value");
+    }
 
     Require(swscanf_s_nid_postfix(u"a", u"b%d", &first) == 0, "literal mismatch is a matching failure");
     Require(swscanf_s_nid_postfix(u"", u"x") == 0, "literal at end of input returns zero");
@@ -452,7 +469,22 @@ static void CheckSecureCharacterCapacities() {
             "suppressed character fields keep width and consume no capacity argument");
 }
 
+static void CheckPercentAtEnd() {
+    int value = -7;
+    int count = -7;
+    Require(swscanf_nid_postfix(u"%", u"%%%d", &value) == 0 && value == -7, "swscanf %% counts as a conversion before an input failure");
+    Require(swscanf_nid_postfix(u" %", u"%%%d", &value) == 0 && value == -7, "swscanf %% skips white space and counts as a conversion");
+    Require(swscanf_nid_postfix(u"", u"%5%%d", &value) == EOF, "swscanf %% with a width at end of input");
+    Require(swscanf_nid_postfix(u" ", u"%3%") == EOF, "swscanf %% with a width at end of white space");
+    for (const char16_t* format : {u"%5%%d", u"%*%%d", u"%l%%d", u"%*5%%d"}) {
+        value = -7;
+        Require(swscanf_nid_postfix(u"%5", format, &value) == 1 && value == 5, "swscanf %% with a width, * or length modifier");
+    }
+    Require(swscanf_nid_postfix(u"%", u"%%%n%d", &count, &value) == 0 && count == 1, "swscanf %n after %% before an input failure");
+}
+
 int main() {
+    CheckPercentAtEnd();
     CheckZeroCapacityCharacterFields();
     CheckSecureCharacterCapacities();
     CheckShortCharacterFields();

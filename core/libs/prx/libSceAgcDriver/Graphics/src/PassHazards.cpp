@@ -45,15 +45,26 @@ PassHazard PassHazards::Check(const PassAccess& access, bool samePass) const {
     if (overlapsAny(writes, access.writes) || overlapsAny(writeOnly, access.writes) || overlapsAny(writes, access.writeOnly)) return PassHazard::WriteAfterWrite;
     if (overlapsAny(reads, access.writes) || overlapsAny(reads, access.writeOnly)) return PassHazard::WriteAfterRead;
     const auto conflicts = [](bool earlier, bool later) { return earlier || later; };
+    const auto attachmentsOverlap = [](const Attachment& seen, const PassAttachment& incoming) {
+        if (seen.image != incoming.image) return false;
+        if (seen.sliceCount == 0 || incoming.sliceCount == 0) return true;
+        return seen.mip == incoming.mip && seen.firstSlice < incoming.firstSlice + incoming.sliceCount && incoming.firstSlice < seen.firstSlice + seen.sliceCount;
+    };
+    const auto seenImage = [&](VkImage image, bool written) {
+        const auto it = images.find(image);
+        return it != images.end() && conflicts(it->second, written);
+    };
     for (const auto& [image, written] : access.images) {
         if (image == VK_NULL_HANDLE) continue;
-        if (std::any_of(images.begin(), images.end(), [&](const auto& seen) { return seen.first == image && conflicts(seen.second, written); })) return PassHazard::Image;
-        if (std::any_of(attachments.begin(), attachments.end(), [&](const Attachment& seen) { return seen.image == image && conflicts(seen.written, written); })) return PassHazard::Image;
+        if (seenImage(image, written)) return PassHazard::Image;
+        const auto it = attachments.find(image);
+        if (it != attachments.end() && std::any_of(it->second.begin(), it->second.end(), [&](const Attachment& seen) { return conflicts(seen.written, written); })) return PassHazard::Image;
     }
-    for (const auto& [image, written] : access.attachments) {
-        if (image == VK_NULL_HANDLE) continue;
-        if (std::any_of(images.begin(), images.end(), [&](const auto& seen) { return seen.first == image && conflicts(seen.second, written); })) return PassHazard::Image;
-        if (std::any_of(attachments.begin(), attachments.end(), [&](const Attachment& seen) { return seen.image == image && !(samePass && seen.pass == pass) && conflicts(seen.written, written); })) return PassHazard::Image;
+    for (const auto& incoming : access.attachments) {
+        if (incoming.image == VK_NULL_HANDLE) continue;
+        if (seenImage(incoming.image, incoming.written)) return PassHazard::Image;
+        const auto it = attachments.find(incoming.image);
+        if (it != attachments.end() && std::any_of(it->second.begin(), it->second.end(), [&](const Attachment& seen) { return attachmentsOverlap(seen, incoming) && !(samePass && seen.pass == pass) && conflicts(seen.written, incoming.written); })) return PassHazard::Image;
     }
     return PassHazard::None;
 }
@@ -64,15 +75,15 @@ void PassHazards::Add(const PassAccess& access) {
     for (const auto& [begin, end] : access.writeOnly) writeOnly.Insert(begin, end);
     for (const auto& [image, written] : access.images) {
         if (image == VK_NULL_HANDLE) continue;
-        const auto it = std::find_if(images.begin(), images.end(), [&](const auto& seen) { return seen.first == image; });
-        if (it == images.end()) images.emplace_back(image, written);
-        else it->second = it->second || written;
+        auto& seen = images.try_emplace(image, false).first->second;
+        seen = seen || written;
     }
-    for (const auto& [image, written] : access.attachments) {
-        if (image == VK_NULL_HANDLE) continue;
-        const auto it = std::find_if(attachments.begin(), attachments.end(), [&](const Attachment& seen) { return seen.image == image && seen.pass == pass; });
-        if (it == attachments.end()) attachments.push_back({image, written, pass});
-        else it->written = it->written || written;
+    for (const auto& incoming : access.attachments) {
+        if (incoming.image == VK_NULL_HANDLE) continue;
+        auto& seen = attachments[incoming.image];
+        const auto it = std::find_if(seen.begin(), seen.end(), [&](const Attachment& known) { return known.pass == pass && known.mip == incoming.mip && known.firstSlice == incoming.firstSlice && known.sliceCount == incoming.sliceCount; });
+        if (it == seen.end()) seen.push_back({incoming.image, incoming.written, pass, incoming.mip, incoming.firstSlice, incoming.sliceCount});
+        else it->written = it->written || incoming.written;
     }
     anyReads = anyReads || access.anyReads;
     anyWrites = anyWrites || access.anyWrites;

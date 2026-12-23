@@ -14,6 +14,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <process.h>
@@ -36,7 +37,9 @@ const std::filesystem::path Staged = "_sd_backup_tmp/kept";
 const char* stopStep = nullptr;
 int stopCall = 1;
 int calls = 0;
-bool failStep = false;
+enum class StepMode { Stop, Fail, Obstruct };
+StepMode stepMode = StepMode::Stop;
+int planted = 0;
 int rollbackCall = 0;
 int rollbackCalls = 0;
 
@@ -77,22 +80,30 @@ SceSaveDataDirName Name() {
     return name;
 }
 
-bool Step(const char* step, const char*) {
+bool Step(const char* step, const char* path) {
     if (rollbackCall != 0 && std::strcmp(step, "backup.rollback") == 0 && ++rollbackCalls == rollbackCall) return false;
     if (stopStep == nullptr || std::strcmp(stopStep, step) != 0 || ++calls != stopCall) return true;
-    if (failStep) return false;
+    if (stepMode == StepMode::Fail) return false;
+    if (stepMode == StepMode::Obstruct) {
+        Write(path, "obstacle");
+        ++planted;
+        return true;
+    }
     std::_Exit(Interrupted);
 }
 
-void SetStep(const char* step, bool fail = false, int call = 1) {
+void SetStep(const char* step, const char* mode = nullptr, int call = 1) {
     stopStep = step;
     stopCall = call;
     calls = 0;
-    failStep = fail;
+    if (mode == nullptr || std::strcmp(mode, "stop") == 0) stepMode = StepMode::Stop;
+    else if (std::strcmp(mode, "fail") == 0) stepMode = StepMode::Fail;
+    else if (std::strcmp(mode, "obstruct") == 0) stepMode = StepMode::Obstruct;
+    else throw std::runtime_error("unknown step mode");
     SaveDataSetFileStepHook_nid_no_patch(Step);
 }
 
-void BackUp(const char* version, bool expectRenameFailure = false) {
+void BackUp(const char* version, bool expectFailure = false) {
     auto name = Name();
     SaveDataMount3 request{};
     request.user_id = 7;
@@ -109,9 +120,10 @@ void BackUp(const char* version, bool expectRenameFailure = false) {
     SaveDataEvent event{};
     Require(sceSaveDataGetEventResult(nullptr, &event) == 0);
     Require(event.type == 1 && event.user_id == 7 && std::strcmp(event.dir_name.data, "kept") == 0);
-    const bool failed = expectRenameFailure || (failStep && std::strcmp(stopStep, "backup.cleanup") != 0);
+    const bool failed = expectFailure || (stepMode == StepMode::Fail && std::strcmp(stopStep, "backup.cleanup") != 0);
     Require(event.error_code == (failed ? Internal : 0));
-    if (failStep) Require(calls != 0);
+    if (stepMode == StepMode::Fail) Require(calls != 0);
+    if (stepMode == StepMode::Obstruct) Require(planted == 1);
 }
 
 void CheckBackup(const char* expected) {
@@ -133,13 +145,73 @@ void CheckBackup(const char* expected) {
     }
 }
 
+void WriteTransaction(const std::string& scenario) {
+    const bool shared = scenario == "shared";
+    SaveDataPrepareParam prepare[2]{};
+    SaveDataMountResult mounted[2]{};
+    for (int i : {0, 1}) {
+        SceSaveDataDirName name{};
+        std::strcpy(name.data, i == 0 ? "slotA" : "slotB");
+        prepare[i].resource = shared && i == 1 ? prepare[0].resource : sceSaveDataCreateTransactionResource(0);
+        Require(prepare[i].resource > 0);
+        SaveDataMount3 request{};
+        request.user_id = 7;
+        request.dir_name = &name;
+        request.mount_mode = 2 | 32;
+        request.blocks = 96;
+        request.resource = prepare[i].resource;
+        Require(sceSaveDataMount3(&request, &mounted[i]) == 0);
+        const auto& point = mounted[i].mount_point;
+        Write(ResolveDiskPath_nid_no_patch(point.data) / "state", "old-" + std::to_string(i));
+        Require(sceSaveDataPrepare(&point, &prepare[i]) == 0);
+        Write(ResolveDiskPath_nid_no_patch(point.data) / "state", "first-" + std::to_string(i));
+        Require(Read(std::filesystem::path("_sd") / name.data / "state") == "old-" + std::to_string(i));
+    }
+    Require((prepare[0].resource == prepare[1].resource) == shared);
+    if (shared || scenario == "commit-a" || scenario == "commit-b") {
+        SaveDataCommitParam commit{};
+        commit.resource = prepare[scenario == "commit-b" ? 1 : 0].resource;
+        Require(sceSaveDataCommit(&commit) == 0);
+    }
+    for (int i : {0, 1}) {
+        const auto path = ResolveDiskPath_nid_no_patch(mounted[i].mount_point.data) / "state";
+        Require(Read(path) == "first-" + std::to_string(i));
+        Write(path, "late-" + std::to_string(i));
+        Require(Read(path) == "late-" + std::to_string(i));
+    }
+    for (int i : {1, 0}) {
+        Require(sceSaveDataUmount2(scenario == "unmount" ? 0 : 2, &mounted[i].mount_point) == 0);
+    }
+}
+
+void ReadTransaction(const char* a, const char* b) {
+    for (int i : {0, 1}) {
+        SceSaveDataDirName name{};
+        std::strcpy(name.data, i == 0 ? "slotA" : "slotB");
+        SaveDataMount3 request{};
+        request.user_id = 7;
+        request.dir_name = &name;
+        request.mount_mode = 1;
+        SaveDataMountResult mounted{};
+        Require(sceSaveDataMount3(&request, &mounted) == 0);
+        Require(Read(ResolveDiskPath_nid_no_patch(mounted.mount_point.data) / "state") == (i == 0 ? a : b));
+        Require(sceSaveDataUmount2(0, &mounted.mount_point) == 0);
+    }
+}
+
 int Child(int argc, char** argv) {
+    const std::string operation = argv[2];
+    if (operation == "write-transaction") Require(std::filesystem::is_empty(std::filesystem::current_path()));
     AddPathAlias_nid_no_patch("/app0", std::filesystem::current_path().string().c_str());
     Require(sceSaveDataInitialize3(nullptr) == 0);
-    const std::string operation = argv[2];
     if (argc > 7) rollbackCall = std::stoi(argv[7]);
-    if (argc > 4) SetStep(argv[4], argc > 5 && std::strcmp(argv[5], "fail") == 0, argc > 6 ? std::stoi(argv[6]) : 1);
-    if (operation == "backup") {
+    if (argc > 4 && operation != "read-transaction") SetStep(argv[4], argc > 5 ? argv[5] : nullptr, argc > 6 ? std::stoi(argv[6]) : 1);
+    if (operation == "write-transaction") {
+        WriteTransaction(argv[3]);
+    } else if (operation == "read-transaction") {
+        Require(argc == 5);
+        ReadTransaction(argv[3], argv[4]);
+    } else if (operation == "backup") {
         BackUp(argv[3]);
     } else if (operation == "check") {
         CheckBackup(argv[3]);
@@ -154,8 +226,14 @@ int Child(int argc, char** argv) {
         SaveDataDelete request{};
         request.dir_name = &name;
         Require(sceSaveDataDelete(&request) == (std::strcmp(argv[3], "invalid") == 0 ? Internal : 0));
-    } else if (operation == "backup-locked") {
+    } else if (operation == "backup-locked" || operation == "backup-obstructed") {
         BackUp(argv[3], true);
+    } else if (operation == "restore-failed") {
+        auto name = Name();
+        SaveDataRestoreBackupData request{};
+        request.dir_name = &name;
+        Require(sceSaveDataRestoreBackupData(&request) == Internal);
+        if (stepMode == StepMode::Obstruct) Require(planted == 1);
     } else {
         throw std::runtime_error("unknown child operation");
     }
@@ -186,6 +264,28 @@ int Run(const std::filesystem::path& executable, std::initializer_list<const cha
     Require(WIFEXITED(status));
     return WEXITSTATUS(status);
 #endif
+}
+
+void CheckTransactionRestart(const std::filesystem::path& executable) {
+    const auto root = std::filesystem::current_path();
+    const auto check = [&](const char* scenario, const char* a, const char* b) {
+        Require(std::filesystem::create_directory(root / scenario));
+        std::filesystem::current_path(root / scenario);
+        Require(Run(executable, {"write-transaction", scenario}) == 0);
+        const auto first = Read("_sd/slotA/state");
+        const auto second = Read("_sd/slotB/state");
+        if (first != a || second != b) {
+            throw std::runtime_error(std::string(scenario) + ": expected " + a + " " + b + ", got " + first + " " + second);
+        }
+        Require(Run(executable, {"read-transaction", a, b}) == 0);
+        std::printf("%s: %s %s\n", scenario, a, b);
+    };
+    check("shared", "first-0", "first-1");
+    check("commit-a", "first-0", "old-1");
+    check("commit-b", "old-0", "first-1");
+    check("discard", "old-0", "old-1");
+    check("unmount", "late-0", "late-1");
+    std::filesystem::current_path(root);
 }
 
 void Clean() {
@@ -471,6 +571,55 @@ void Unpublished(const std::filesystem::path& executable) {
     Require(Run(executable, {"check", "new"}) == 0);
 }
 
+void ObstructedBackup(const std::filesystem::path& executable) {
+    for (const char* call : {"1", "2", "3", "4", "5", "7"}) {
+        const auto original = Start(executable);
+        Require(Run(executable, {"backup-obstructed", "new", "backup.copy", "obstruct", call}) == 0);
+        Require(Tree(Backup) == original);
+        NoCopies();
+        Require(Run(executable, {"check", "old"}) == 0);
+        Require(Run(executable, {"backup", "new"}) == 0);
+        Require(Run(executable, {"check", "new"}) == 0);
+    }
+}
+
+void ObstructedRestore(const std::filesystem::path& executable) {
+    const std::pair<const char*, const char*> restoreSteps[] = {
+        {"restore.copy", "1"}, {"restore.copy", "2"}, {"restore.copy", "3"}, {"restore.copy", "4"},
+        {"restore.copy", "5"}, {"restore.copy", "6"}, {"restore.aside", "1"}};
+    for (const auto& [step, call] : restoreSteps) {
+        const auto original = Start(executable);
+        Write("_sd/kept/live-only", "not in the backup");
+        const auto live = Tree("_sd/kept");
+        const auto param = Read("_sd/kept.param");
+        const auto blocks = Read("_sd/kept.blocks");
+        Require(Run(executable, {"restore-failed", "old", step, "obstruct", call}) == 0);
+        Require(Tree("_sd/kept") == live && Read("_sd/kept.param") == param && Read("_sd/kept.blocks") == blocks);
+        Require(Tree(Backup) == original);
+        Require(!std::filesystem::exists("_sd_restore_tmp/kept") && !std::filesystem::exists("_sd_restore_old/kept"));
+        Require(Run(executable, {"restore", "old"}) == 0);
+        Require(Tree("_sd/kept") == Tree(Backup / "save"));
+        Require(Read("_sd/kept.param") == Read(Backup / "save.param") && Read("_sd/kept.blocks") == Read(Backup / "save.blocks"));
+    }
+}
+
+#ifndef _WIN32
+void Looped(const std::filesystem::path& executable) {
+    const auto original = Start(executable);
+    const auto param = Read("_sd/kept.param");
+    const auto blocks = Read("_sd/kept.blocks");
+    std::filesystem::remove_all("_sd/kept");
+    std::filesystem::create_symlink("kept", "_sd/kept");
+    Require(Run(executable, {"restore-failed", "old"}) == 0);
+    Require(Run(executable, {"delete", "invalid"}) == 0);
+    Require(std::filesystem::is_symlink("_sd/kept"));
+    Require(Read("_sd/kept.param") == param && Read("_sd/kept.blocks") == blocks);
+    Require(!std::filesystem::exists("_sd_restore_tmp/kept") && !std::filesystem::exists("_sd_restore_old/kept"));
+    Require(Tree(Backup) == original);
+    NoCopies();
+}
+#endif
+
 bool Links(const std::filesystem::path& executable) {
     const auto original = Start(executable);
     Require(Run(executable, {"backup", "new", "backup.place"}) == Interrupted);
@@ -509,7 +658,8 @@ int main(int argc, char** argv) {
         Write("sce_sys/param.json", "{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Recovery fixture\"}}}");
         const std::string operation = argv[1];
         int result = 0;
-        if (operation == "replacement") InterruptedReplacement(executable);
+        if (operation == "transactions") CheckTransactionRestart(executable);
+        else if (operation == "replacement") InterruptedReplacement(executable);
         else if (operation == "recovery") InterruptedRecovery(executable);
         else if (operation == "failure") RecoveryFailure(executable);
         else if (operation == "retry") Retry(executable);
@@ -520,12 +670,15 @@ int main(int argc, char** argv) {
             if (geteuid() == 0) result = 77;
             else DeleteFailure(executable);
         }
+        else if (operation == "looped") Looped(executable);
 #endif
         else if (operation == "rollback") Rollback(executable);
         else if (operation == "delete_sidecar_failure") DeleteSidecarFailure(executable);
         else if (operation == "invalid") Invalid(executable);
         else if (operation == "published") Published(executable);
         else if (operation == "unpublished") Unpublished(executable);
+        else if (operation == "obstructed_backup") ObstructedBackup(executable);
+        else if (operation == "obstructed_restore") ObstructedRestore(executable);
         else if (operation == "links") result = Links(executable) ? 0 : 77;
         else throw std::runtime_error("unknown backup recovery operation");
         std::filesystem::current_path(previous);

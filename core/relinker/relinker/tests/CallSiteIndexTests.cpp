@@ -3,6 +3,7 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 
 static void Require(bool ok) { if (!ok) throw std::runtime_error("Incorrect call-site index"); }
 
@@ -39,6 +40,29 @@ int main() {
         constexpr std::uint64_t highBase = 0x8000000000000000ULL;
         std::vector<std::uint8_t> highCode{0xFF, 0x15, 0xFA, 0xFF, 0xFF, 0xFF};
         Require(resolver->ResolveCallSites(highCode, highBase + 0x100, highBase + 0x100, 8) == std::vector<std::uint64_t>{highBase + 0x100});
-        std::cout << "12 call-site index cases passed\n";
+        const std::vector<Relinker::CallSiteTargetRange> batchTargets{
+            {0x2000, 8},
+            {0x1000, 8},
+            {0x1000, 9},
+            {0x2000, 0},
+            {0x4000, 8},
+        };
+        const auto batch = resolver->ResolveCallSitesBatch(code, 0x100, batchTargets);
+        Require(batch.size() == batchTargets.size());
+        for (std::size_t i = 0; i < batchTargets.size(); ++i)
+            Require(batch[i] == resolver->ResolveCallSites(code, 0x100, batchTargets[i].Address, batchTargets[i].Size));
+        Require(resolver->ResolveCallSitesBatch({}, 0, batchTargets).size() == batchTargets.size());
+        Require(resolver->ResolveCallSitesBatch(code, 0x100, {}).empty());
+        rejected = false;
+        try { resolver->ResolveCallSitesBatch(code, 0x100, {{std::numeric_limits<std::uint64_t>::max(), 1}}); }
+        catch (const std::exception&) { rejected = true; }
+        Require(rejected);
+        constexpr auto maxAddress = std::numeric_limits<std::uint64_t>::max();
+        Require(resolver->ResolveCallSitesBatch(code, maxAddress, {}).empty());
+        rejected = false;
+        try { resolver->ResolveCallSitesBatch(code, maxAddress, {{maxAddress, 1}}); }
+        catch (const std::exception& e) { rejected = std::string_view(e.what()) == "Relocation target range exceeds the address space"; }
+        Require(rejected);
+        std::cout << "18 call-site index cases passed\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

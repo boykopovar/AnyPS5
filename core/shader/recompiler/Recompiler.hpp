@@ -2,6 +2,7 @@
 #define CORE_SHADER_RECOMPILIER_INCLUDE_SHADER_RECOMPILIER_RECOMPILER_HPP
 
 #include "RuntimeAbi.hpp"
+#include "BindlessImageAbi.hpp"
 #include "PipelineSpecialization.hpp"
 #include "ImageOverwrite.hpp"
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -20,6 +22,7 @@
 #include <stdexcept>
 #include <functional>
 #include <utility>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -141,7 +144,8 @@ enum class ColorExportPacking : std::uint8_t {
     UintMask8,
     UintMask16,
     UintClamp10_10_10_2,
-    UintMask10_10_10_2
+    UintMask10_10_10_2,
+    Sint
 };
 
 enum class RasterPrimitive : std::uint8_t {
@@ -300,6 +304,8 @@ struct ShaderFloatMode {
     bool operator==(const ShaderFloatMode&) const = default;
 };
 
+inline constexpr std::uint32_t InterpolationFlushResult32 = 0x80u;
+inline constexpr std::uint32_t InterpolationFlushResult16 = 0x100u;
 inline constexpr std::uint32_t InterpolationQuiet = 1u;
 inline constexpr std::uint32_t InterpolationFlush32 = 2u;
 inline constexpr std::uint32_t InterpolationFlush16 = 4u;
@@ -367,6 +373,7 @@ struct SpirvTarget {
     bool featureDigestSealed = false;
     bool nonConstantImageOffsets = false;
     std::uint32_t srgbDecodeFormats = 0;
+    std::array<std::uint64_t, 2> storageReadFormats{};
     std::uint32_t maxImageArrayLayers = 0;
     bool narrowSubgroupClock = false;
     bool fixedPushSlots = false;
@@ -375,9 +382,12 @@ struct SpirvTarget {
     std::uint32_t registrationWordLimit = 200000u;
     bool vertexSubgroups = true;
     bool tessellationEvaluationSubgroups = true;
+    bool pixelWave32Subgroups = false;
     bool float16DenormPreserve = false;
     bool spannedWaves = false;
     bool spannedAnySubgroup = false;
+    bool windowSelects = false;
+    bool splitWaveGroups = false;
     bool robustBufferAccess2 = false;
     bool exactRobustLoads = false;
     bool depthRangeRemap = false;
@@ -394,18 +404,25 @@ struct SpirvTarget {
     bool meshWindowBuffer = false;
     bool hostInterpolationFirst = false;
     bool shaderImageMinLod = false;
+    bool nullDescriptor = false;
     bool float16WidenNans = false;
     bool float16NarrowNans = false;
     bool float16HostNans = false;
     bool meshInlineFunctions = false;
     bool spannedShuffleThroughMemory = false;
+    bool spannedUnreachableStays = false;
+    bool spannedUnreachableVerify = false;
+    bool bindlessImages = false;
+    bool twoLaneSpanReadInline = false;
+    bool runtimeBufferDescriptors = false;
+    bool allowBdaLookupUnroll = false;
 };
 
 struct BindingLayout {
-    std::uint32_t descriptorSet;
-    std::uint32_t firstBinding;
-    std::uint32_t pushConstantOffsetBytes;
-    std::uint32_t pushConstantSizeBytes;
+    std::uint32_t descriptorSet = 0u;
+    std::uint32_t firstBinding = 0u;
+    std::uint32_t pushConstantOffsetBytes = 0u;
+    std::uint32_t pushConstantSizeBytes = 0u;
 };
 
 enum class ProgramRole {
@@ -436,6 +453,7 @@ struct MeshConfiguration {
     std::uint32_t provokingVertex;
     std::uint32_t esgsItemSize = 0;
     std::uint32_t outputPrimitiveSize = 3;
+    std::uint32_t verticesPerPrimitive = 0;
 };
 
 struct TessellationConfiguration {
@@ -526,6 +544,7 @@ struct RecompileRequest {
     BindingLayout layout;
     std::optional<GraphicsCompileContext> graphics;
     bool useCache = true;
+    std::optional<bool> gcnGuestShaders;
 };
 
 inline std::uint32_t TessellationInstancePatches(const RecompileRequest& request) {
@@ -735,7 +754,10 @@ struct DescriptorBinding {
     std::vector<std::uint64_t> imageSamplers;
     ElementFlags bufferRead;
     std::vector<std::uint32_t> bufferExtent;
+    std::vector<std::uint32_t> bufferReadBound;
+    std::vector<std::uint32_t> bufferReadExtent;
     std::vector<ImageOverwrite> imageOverwrites;
+    std::vector<std::uint32_t> imageMips;
 };
 
 struct ImageTableEntryPoison {
@@ -940,6 +962,8 @@ struct CompiledShaderArtifact {
     bool instanceOffsetConflict = false;
     std::uint32_t hostSubgroupSize = 0;
     bool fullSubgroups = false;
+    bool windowSelects = false;
+    std::uint32_t groupMultiplier = 1;
     bool functionLdsBuffer = false;
     bool meshWindowBuffer = false;
     bool dispatchThreadLimit = false;
@@ -954,7 +978,28 @@ struct CompiledShaderArtifact {
     bool bdaWrites = false;
     bool layerReplaySafe = false;
     std::uint32_t stencilReferenceDword = 0xffffffffu;
+    bool bindlessHeap = false;
     std::uint64_t variantId = 0;
+};
+
+struct ImageTableRecordLayout {
+    std::uint64_t start = 0;
+    std::uint32_t stride = 0;
+    std::uint32_t bytes = 0;
+
+    bool operator==(const ImageTableRecordLayout& other) const = default;
+
+    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> KeysOverlapping(std::uint64_t address, std::uint64_t length, std::uint64_t keys) const {
+        constexpr auto top = std::numeric_limits<std::uint64_t>::max();
+        if (length == 0u || bytes == 0u || stride == 0u || keys == 0u) return {0u, 0u};
+        const auto last = address + std::min<std::uint64_t>(length - 1u, top - address);
+        if (last < start) return {0u, 0u};
+        const auto firstLast = start + std::min<std::uint64_t>(bytes - 1u, top - start);
+        const auto lastKey = (last - start) / stride;
+        const auto past = lastKey >= keys ? keys : lastKey + 1u;
+        const auto missed = address <= firstLast ? 0u : (address - firstLast - 1u) / stride + 1u;
+        return {std::min(missed, past), past};
+    }
 };
 
 struct ShaderInvocation {
@@ -969,8 +1014,10 @@ struct ShaderInvocation {
     std::vector<ImageTableEntryPoison> imageTablePoison;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> imageTableRanges;
     std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> imageTableReadRanges;
+    std::vector<ImageTableRecordLayout> imageTableRecords;
     std::uint64_t imageTableShader = 0;
     std::uint32_t imageTableFaults = 0;
+    std::vector<BindlessImageAbi::TableRegistration> bindlessTables;
 };
 
 // What a Vulkan pipeline built from a result depends on besides the fixed-function state and the
@@ -989,10 +1036,12 @@ struct PipelineIdentity {
 
 struct ResultKeyMemo {
     mutable AtomicSharedPtr<const std::vector<std::uint32_t>> words;
+    mutable std::atomic<const std::vector<std::uint32_t>*> raw{nullptr};
     ResultKeyMemo() = default;
     ResultKeyMemo(const ResultKeyMemo&) {}
     ResultKeyMemo& operator=(const ResultKeyMemo&) {
         words.store(nullptr, std::memory_order_relaxed);
+        raw.store(nullptr, std::memory_order_relaxed);
         return *this;
     }
 };
@@ -1023,6 +1072,8 @@ struct RecompileResult : CompiledShaderArtifact, ShaderInvocation {
     }
 };
 
+[[nodiscard]] std::uint64_t MetadataBytes(const RecompileResult& result);
+
 [[nodiscard]] std::optional<MeshBarycentricLayout> MeshBarycentricLayoutOf(const RecompileResult& fragment);
 
 struct MeshOutputUse {
@@ -1044,11 +1095,16 @@ struct MeshOutputBudget {
 [[nodiscard]] MeshOutputBudget MeshBarycentricOutputBudget(const MeshConfiguration& mesh, const MeshTargetLimits& limits, const MeshOutputUse& use);
 
 [[nodiscard]] RecompileResult Recompile(const RecompileRequest& request);
+[[nodiscard]] std::string SpecializationConstantName(std::uint32_t id);
 
 struct ResourceCapture;
 [[nodiscard]] std::shared_ptr<const RecompileResult> Recompile(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit = nullptr);
 void SetResultMemoBudget(std::uint64_t bytes);
 [[nodiscard]] std::uint64_t ResultMemoBytes();
+[[nodiscard]] std::uint64_t ResultMemoTableBytes();
+[[nodiscard]] std::uint64_t ResultMemoBudget();
+void SetResultMemoGrowth(bool enabled);
+void SetResultMemoGrowthCap(std::uint64_t bytes);
 void SetResultMemoTrimHook(std::function<void()> hook);
 struct ResourcePlanCounters {
     std::uint64_t heldBytes = 0;
@@ -1063,6 +1119,15 @@ struct ResourcePlanInterval {
     std::uint64_t evictions = 0;
 };
 [[nodiscard]] ResourcePlanInterval TakeResourcePlanInterval();
+struct SpecializedWordsCounters {
+    std::uint64_t rebuilt = 0;
+    std::uint64_t reloaded = 0;
+    std::uint64_t reloadedBytes = 0;
+    std::uint64_t reloadedPending = 0;
+    std::uint64_t diskMisses = 0;
+    std::uint64_t mismatches = 0;
+};
+[[nodiscard]] SpecializedWordsCounters SpecializedWordsTotals();
 void SetResourcePlanReportHook(std::function<void()> hook);
 
 // Debug aid (see DebugProbe in Translation/TranslationContext.hpp): the APS5_PROBE register probe is
@@ -1073,6 +1138,59 @@ void SetDebugProbeActive(bool active);
 [[nodiscard]] bool RayTracingStrict();
 [[nodiscard]] bool RayTracingMiss();
 [[nodiscard]] bool ExactF32Arithmetic();
+struct NanSpeculationConfig {
+    bool enabled = false;
+    std::uint32_t stageMask = 0x7u;
+    std::uint32_t minimumVectorInstructions = 8u;
+    std::uint32_t maximumVectorInstructions = 256u;
+    std::array<std::uint32_t, 9> stageMinimum{32u, 8u, 8u, 32u, 32u, 32u, 32u, 32u, 32u};
+    std::uint32_t minimumFastOps = 32u;
+    std::uint32_t minimumDensityPercent = 0u;
+};
+[[nodiscard]] const NanSpeculationConfig& NanSpeculation();
+[[nodiscard]] bool NanSpeculationSuppressed(std::uint64_t address);
+bool SuppressNanSpeculation(std::uint64_t address);
+void RestoreNanSpeculation(std::uint64_t address);
+void MarkNanSpeculationApplied(std::uint64_t address);
+[[nodiscard]] bool NanSpeculationApplied(std::uint64_t address);
+[[nodiscard]] std::uint32_t NanSpeculationFallbacks();
+constexpr std::uint32_t NanSpeculationStageCount = 8u;
+struct NanSpeculationStageStats {
+    std::uint32_t programs = 0;
+    std::uint32_t speculated = 0;
+    std::uint32_t declined = 0;
+    std::uint32_t fellBack = 0;
+};
+void NoteNanSpeculationProgram(std::uint32_t stage, bool speculated, bool declined);
+void NoteNanSpeculationFallback(std::uint32_t stage);
+void InjectNanSpeculationFailures(std::uint32_t count, bool includingExact);
+
+class NanSpeculationRetryScope {
+public:
+    NanSpeculationRetryScope(std::uint64_t address, std::uint32_t stage) : address(address), stage(stage) {}
+    NanSpeculationRetryScope(const NanSpeculationRetryScope&) = delete;
+    NanSpeculationRetryScope& operator=(const NanSpeculationRetryScope&) = delete;
+    void Retried() { retried = true; }
+    void Succeeded() {
+        if (retried) NoteNanSpeculationFallback(stage);
+        retried = false;
+    }
+    void Abandoned() {
+        if (retried) RestoreNanSpeculation(address);
+        retried = false;
+    }
+
+private:
+    std::uint64_t address = 0;
+    std::uint32_t stage = 0;
+    bool retried = false;
+};
+[[nodiscard]] NanSpeculationStageStats NanSpeculationStats(std::uint32_t stage);
+
+class NanSpeculationRetry : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 struct RectListShaders {
     RecompileResult control;
