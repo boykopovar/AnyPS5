@@ -53,6 +53,7 @@
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/System/include/FaultSignals.hpp"
 #include "prx/libkernel/File/include/RandomDevice.hpp"
+#include "prx/libkernel/Semaphore/include/Ksem.hpp"
 #include "prx/libkernel/File/include/SharedMemory.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
@@ -838,10 +839,13 @@ extern "C" bool GuestSocketIsOpen_nid_no_patch(int descriptor) {
 
 extern "C" int KernelReserveSocketNumber_nid_no_patch(std::uintptr_t native) {
     const int number = ReserveNumber(static_cast<NativeSocket>(native));
-    return number < 0 ? -*__error_nid_postfix() : number;
+    if (number < 0) return -*__error_nid_postfix();
+    File::RememberDescriptor(number, 0);
+    return number;
 }
 
 extern "C" void KernelReleaseSocketNumber_nid_no_patch(int number) {
+    File::ForgetDescriptor(number);
     ReleaseNumber(number);
 }
 
@@ -1356,10 +1360,11 @@ int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1) {
             entries[1].fd = ThreadWaker().value;
             entries[1].events = POLLRDNORM;
         }
-        if (watched && SequencedPair(socket) && (milliseconds < 0 || milliseconds > SocketCloseCheckMilliseconds)) milliseconds = SocketCloseCheckMilliseconds;
+        if (milliseconds < 0 || milliseconds > SocketCloseCheckMilliseconds) milliseconds = SocketCloseCheckMilliseconds;
         const int ready = WSAPoll(entries, watched ? 2 : 1, milliseconds);
         if (ready < 0 || entries[0].revents != 0) return 0;
         if (entries[1].revents != 0) DrainWaker(entries[1].fd);
+        TimedWait::ReapDeliveryDrain();
 #else
         entries[0].events = static_cast<short>(send ? POLLOUT : POLLIN);
         const int ready = ::poll(entries, 1, milliseconds);
@@ -1740,12 +1745,40 @@ int GuestSockets::Stat(int descriptor, FileStat* status) {
 }
 
 namespace {
+#ifdef __APPLE__
+int QueryHostEvent(int descriptor, short filter, struct kevent& ready, const char* kind) {
+    const auto fail = [&](int error) {
+        throw std::runtime_error(std::string("kevent: querying ") + kind + " " + std::to_string(descriptor) + " failed, host errno " + std::to_string(error));
+    };
+    const int queue = ::kqueue();
+    if (queue < 0) fail(errno);
+    struct Queue {
+        int descriptor;
+        ~Queue() { ::close(descriptor); }
+    } query{queue};
+    if (::fcntl(queue, F_SETFD, FD_CLOEXEC) < 0) fail(errno);
+    struct kevent interest{};
+    EV_SET(&interest, static_cast<std::uintptr_t>(descriptor), filter, EV_ADD, 0, 0, nullptr);
+    const timespec timeout{};
+    int count;
+    do {
+        count = ::kevent(queue, &interest, 1, &ready, 1, &timeout);
+    } while (count < 0 && errno == EINTR);
+    if (count < 0) fail(errno);
+    if (count > 0 && (ready.flags & EV_ERROR)) fail(static_cast<int>(ready.data));
+    return count;
+}
+#endif
+
 std::int64_t ListenQueueLength(NativeSocket socket) {
 #ifdef __linux__
     tcp_info info{};
     socklen_t length = sizeof(info);
     if (getsockopt(socket, IPPROTO_TCP, TCP_INFO, &info, &length) == 0 && length >= offsetof(tcp_info, tcpi_unacked) + sizeof(info.tcpi_unacked))
         return info.tcpi_unacked;
+#elif defined(__APPLE__)
+    struct kevent ready{};
+    return QueryHostEvent(socket, EVFILT_READ, ready, "socket") > 0 ? ready.data : 0;
 #else
     (void)socket;
 #endif
@@ -1832,6 +1865,9 @@ bool GuestSockets::Ready(int descriptor, bool write, std::int64_t* data, bool* e
 #ifdef __linux__
         int queued = 0;
         if (*data > 0 && ::ioctl(socket->value, SIOCOUTQ, &queued) == 0) *data = std::max<std::int64_t>(0, *data - queued);
+#elif defined(__APPLE__)
+        struct kevent ready{};
+        *data = QueryHostEvent(socket->value, EVFILT_WRITE, ready, "socket") > 0 ? ready.data : 0;
 #endif
     } else if (Listening(*socket)) {
         *data = ListenQueueLength(socket->value);
@@ -1891,26 +1927,8 @@ bool GuestSockets::PipeWriteState(int descriptor, std::int64_t* data, bool* eof,
     if (::fcntl(descriptor, F_GETPATH, path) >= 0) NotImplemented_nid_no_patch(__func__);
     if (errno != EBADF)
         throw std::runtime_error("kevent: identifying pipe descriptor " + std::to_string(descriptor) + " failed, host errno " + std::to_string(errno));
-    const int queue = ::kqueue();
-    if (queue < 0)
-        throw std::runtime_error("kevent: querying pipe descriptor " + std::to_string(descriptor) + " failed, host errno " + std::to_string(errno));
-    struct Queue {
-        int descriptor;
-        ~Queue() { ::close(descriptor); }
-    } query{queue};
-    if (::fcntl(queue, F_SETFD, FD_CLOEXEC) < 0)
-        throw std::runtime_error("kevent: querying pipe descriptor " + std::to_string(descriptor) + " failed, host errno " + std::to_string(errno));
-    struct kevent interest{}, ready{};
-    EV_SET(&interest, static_cast<std::uintptr_t>(descriptor), EVFILT_WRITE, EV_ADD, 0, 0, nullptr);
-    const timespec timeout{};
-    int count;
-    do {
-        count = ::kevent(queue, &interest, 1, &ready, 1, &timeout);
-    } while (count < 0 && errno == EINTR);
-    if (count < 0 || (count > 0 && (ready.flags & EV_ERROR))) {
-        const int error = count < 0 ? errno : static_cast<int>(ready.data);
-        throw std::runtime_error("kevent: querying pipe descriptor " + std::to_string(descriptor) + " failed, host errno " + std::to_string(error));
-    }
+    struct kevent ready{};
+    const int count = QueryHostEvent(descriptor, EVFILT_WRITE, ready, "pipe descriptor");
     *eof = count > 0 && (ready.flags & EV_EOF) != 0;
     *writable = count > 0 && !*eof;
     *data = *writable ? ready.data : 0;
@@ -2069,11 +2087,12 @@ int APS5_VABI sockatmark_nid_postfix(int descriptor) {
 #ifdef _WIN32
     unsigned long atmark = 0;
     if (::ioctlsocket(socket, SIOCATMARK, &atmark) != 0) return Fail(NativeError());
+    return atmark == 0;
 #else
     int atmark = 0;
     if (::ioctl(socket, SIOCATMARK, &atmark) != 0) return Fail(NativeError());
-#endif
     return atmark != 0;
+#endif
 }
 
 extern "C" bool KernelDescribeSocket_nid_no_patch(int descriptor, KernelSocketPoll::Description* description) {
@@ -2525,6 +2544,9 @@ int APS5_VABI listen_nid_postfix(int descriptor, int backlog) {
     const auto socket = Lookup(descriptor);
     if (!socket) return -1;
     if (socket->type != 1) return Fail(45);
+#ifdef __APPLE__
+    if (backlog > 0) backlog = 3 * std::min(backlog, 128) / 2 + 1;
+#endif
     if (::listen(socket->value, backlog) == 0) return 0;
     int error = NativeError();
 #ifdef _WIN32
@@ -2841,6 +2863,11 @@ int APS5_VABI ioctl_nid_postfix(int descriptor, std::uint64_t request, void* arg
         else closeOnExecDescriptors.erase(descriptor);
         return 0;
     }
+    if (command == 0x40047307 && (socket->family == 2 || socket->family == 28)) {
+        const int mark = sockatmark_nid_postfix(descriptor);
+        if (mark < 0) return -1;
+        return GuestCopyOut_nid_no_patch(argument, &mark, sizeof(mark)) ? 0 : Fail(14);
+    }
     if (request != 0x8004667e && request != 0x4004667f) {
         const char group = static_cast<char>((request >> 8) & 0xff);
         if (group == 'i' || group == 'r' || group == 'f') return Fail(25);
@@ -3048,6 +3075,7 @@ static std::int64_t MessageLength(const GuestMsghdr* message) {
 constexpr int GuestControlCloseOnExec = 0x40000;
 constexpr int GuestSocketLevel = 0xffff;
 constexpr int GuestRights = 1;
+constexpr int GuestMonotonicTime = 6;
 constexpr int GuestControlTruncated = 0x20;
 constexpr std::size_t GuestControlHeader = 16;
 constexpr std::size_t MostPassedDescriptors = 253;
@@ -3077,6 +3105,7 @@ int PassedDescriptors(const GuestMsghdr& message, std::vector<int>& descriptors,
         std::memcpy(&level, control + at + 4, sizeof(level));
         std::memcpy(&type, control + at + 8, sizeof(type));
         if (level != GuestSocketLevel || length > left || length < GuestControlHeader) return 22;
+        if (type < GuestRights || type > GuestMonotonicTime) return 22;
         if (type != GuestRights) throw std::runtime_error("sendmsg: control message type " + std::to_string(type) + " is not implemented");
         const std::size_t count = (length - GuestControlHeader) / sizeof(int);
         for (std::size_t index = 0; index < count; ++index) {
@@ -3240,12 +3269,26 @@ static std::int64_t SendMessageWithoutSignal(int descriptor, const GuestMsghdr* 
     if (!Lookup(descriptor)) return -1;
     const bool control = header.control && header.controlLength;
     std::shared_ptr<Socket> passing;
+    bool streamControl = false;
     if (control) {
         passing = Lookup(descriptor);
         if (!passing) return -1;
-        if (passing->family != GuestUnix) throw std::runtime_error("sendmsg: control data on an IP socket is not implemented");
+        if (passing->family != GuestUnix && passing->type != 1) throw std::runtime_error("sendmsg: control data on an IP datagram socket is not implemented");
+        if (passing->family != GuestUnix) {
+            if (header.controlLength < 12 || header.controlLength > 2048) return Fail(22);
+            std::vector<unsigned char> scratch(header.controlLength);
+            if (!ReadGuest(scratch.data(), header.control, scratch.size())) return Fail(14);
+            bool sendShut = false;
+            {
+                std::lock_guard lock(passing->modeMutex);
+                sendShut = passing->sendShut;
+            }
+            if (sendShut || SendBeforeConnect(*passing))
+                throw std::runtime_error("sendmsg: control data on an unconnected or shut down TCP socket is not implemented");
+            streamControl = true;
+        }
 #ifdef _WIN32
-        if (!Ledgered(*passing))
+        if (!streamControl && !Ledgered(*passing))
             throw std::runtime_error("sendmsg: control data on a Windows AF_UNIX socket other than a SOCK_STREAM or SOCK_SEQPACKET socketpair end is not supported");
 #endif
     }
@@ -3260,6 +3303,7 @@ static std::int64_t SendMessageWithoutSignal(int descriptor, const GuestMsghdr* 
         if (!ReadGuest(buffer.data() + offset, vector.base, vector.length)) return Fail(14);
         offset += vector.length;
     }
+    if (streamControl) return Fail(22);
     if (passing) {
         sender = passing;
         return SendPassing(*passing, header, buffer, flags);
@@ -3764,6 +3808,11 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
                 kqueues.push_back(i);
                 continue;
             }
+            if (IsKsemDescriptor_nid_no_patch(entry.descriptor) || File::IsNullDevice(entry.descriptor)) {
+                entry.revents = unknownEvents ? GuestPollInvalid : static_cast<short>(entry.events & GuestPollVnodeReady);
+                if (entry.revents) ++ready;
+                continue;
+            }
             if (File::IsRandomDevice(entry.descriptor)) {
                 const short readable = static_cast<short>(entry.events & GuestPollReadable);
                 entry.revents = readable != 0 ? readable : entry.events;
@@ -3827,7 +3876,7 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
 #endif
     if (native.empty() && pipes.empty() && kqueues.empty()) {
         if (ready || timeout == 0) return ready;
-        if (timeout < 0) throw std::runtime_error("poll: an infinite wait without sockets or pipes never returns");
+        if (timeout < 0) return pause_nid_postfix();
         PreciseSleepUs(static_cast<unsigned long long>(timeout) * 1000);
         return 0;
     }

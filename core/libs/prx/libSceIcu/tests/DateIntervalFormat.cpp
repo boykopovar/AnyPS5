@@ -1,6 +1,8 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include <array>
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -9,7 +11,14 @@
 #include <initializer_list>
 #include <limits>
 #include <source_location>
+#include <stdexcept>
 #include <type_traits>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace UdtitvfmtClose {
 
@@ -364,6 +373,92 @@ void Run() {
 
 } // namespace UdtitvfmtResultAsValue
 
+namespace GuestPointers {
+
+using IcuRecoveredTest::Require;
+
+namespace {
+
+template <typename Call>
+void RejectsKeepingErrno(Call call) {
+    errno = 71;
+    bool threw = false;
+    try {
+        call();
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    Require(threw && errno == 71);
+}
+
+enum class Access { ReadWrite, ReadOnly };
+
+struct Pages {
+    char* begin = nullptr;
+    std::size_t size = 0;
+
+    Pages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        begin = static_cast<char*>(VirtualAlloc(nullptr, size * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        Require(begin != nullptr);
+#else
+        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        void* mapped = mmap(nullptr, size * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        begin = static_cast<char*>(mapped);
+#endif
+    }
+
+    ~Pages() {
+#ifdef _WIN32
+        VirtualFree(begin, 0, MEM_RELEASE);
+#else
+        munmap(begin, size * 2);
+#endif
+    }
+
+    Pages(const Pages&) = delete;
+    Pages& operator=(const Pages&) = delete;
+
+    char* Second() const { return begin + size; }
+
+    void Protect(Access access) {
+#ifdef _WIN32
+        const DWORD protection = access == Access::ReadWrite ? PAGE_READWRITE : PAGE_READONLY;
+        DWORD previous = 0;
+        Require(VirtualProtect(Second(), size, protection, &previous) != 0);
+#else
+        const int protection = access == Access::ReadWrite ? PROT_READ | PROT_WRITE : PROT_READ;
+        Require(mprotect(Second(), size, protection) == 0);
+#endif
+    }
+};
+
+} // namespace
+
+void Run() {
+    auto* const unreadableStatus = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
+    RejectsKeepingErrno([&] { udtitvfmt_formatCalendarToResult_nid_postfix(nullptr, nullptr, nullptr, nullptr, unreadableStatus); });
+    RejectsKeepingErrno([&] { udtitvfmt_formatToResult_nid_postfix(nullptr, 0.0, 0.0, nullptr, unreadableStatus); });
+    RejectsKeepingErrno([&] { udtitvfmt_open_nid_postfix("en_US", u"yMMMd", -1, nullptr, 0, unreadableStatus); });
+    RejectsKeepingErrno([&] { udtitvfmt_openResult_nid_postfix(unreadableStatus); });
+    RejectsKeepingErrno([&] { udtitvfmt_resultAsValue_nid_postfix(nullptr, unreadableStatus); });
+
+    Pages pages;
+    auto* const readOnlyStatus = reinterpret_cast<std::int32_t*>(pages.Second());
+    pages.Protect(Access::ReadOnly);
+    RejectsKeepingErrno([&] { udtitvfmt_formatCalendarToResult_nid_postfix(nullptr, nullptr, nullptr, nullptr, readOnlyStatus); });
+    RejectsKeepingErrno([&] { udtitvfmt_formatToResult_nid_postfix(nullptr, 0.0, 0.0, nullptr, readOnlyStatus); });
+    RejectsKeepingErrno([&] { udtitvfmt_open_nid_postfix("en_US", nullptr, 1, nullptr, 0, readOnlyStatus); });
+    RejectsKeepingErrno([&] { udtitvfmt_resultAsValue_nid_postfix(nullptr, readOnlyStatus); });
+    pages.Protect(Access::ReadWrite);
+}
+
+} // namespace GuestPointers
+
 void CheckIcuDateIntervalFormat() {
     UdtitvfmtClose::Run();
     UdtitvfmtCloseResult::Run();
@@ -372,4 +467,5 @@ void CheckIcuDateIntervalFormat() {
     UdtitvfmtOpen::Run();
     UdtitvfmtOpenResult::Run();
     UdtitvfmtResultAsValue::Run();
+    GuestPointers::Run();
 }

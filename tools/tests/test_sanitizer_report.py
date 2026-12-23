@@ -41,6 +41,13 @@ class SanitizerReportTests(unittest.TestCase):
             code = sanitizer_report.main([str(arg) for arg in args])
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def test_stdout_and_stderr_have_separate_diagnostic_lines(self):
+        split = "<system-out>ERROR: Address</system-out><system-err>Sanitizer: overflow</system-err>"
+        whole = "<system-out>progress</system-out><system-err>ERROR: AddressSanitizer: overflow</system-err>"
+        path = self.write(suite(case("split", body=split), case("whole", body=whole)))
+        self.assertEqual(sanitizer_report.results(path), {"split": "passed", "whole": "failed"})
+
+
     def test_main_uses_one_junit_parse_for_outcomes_and_diagnostics(self):
         path = self.write(suite(case("broken", "fail", '<system-err>ERROR: AddressSanitizer: sample</system-err>')))
         original_parse = sanitizer_report.ET.parse
@@ -260,6 +267,17 @@ class SanitizerReportTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(stdout, "")
         self.assertTrue(stderr.startswith("sanitizer_report: "))
+
+    def test_undecodable_known_file_names_the_file(self):
+        known = Path(self.directory.name) / "known.txt"
+        known.write_bytes(b"\xff\xfe fiber address stack switch\n")
+        junit = self.write(suite(case("fiber")))
+        code, stdout, stderr = self.run_main(junit, "--known", known, "--sanitizer", "address")
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn(str(known), stderr)
+        self.assertTrue(stderr.startswith("sanitizer_report: "))
+        self.assertNotIn("Traceback", stderr)
 
     def write_known(self, *lines):
         return self.write("\n".join(lines) + "\n", "known.txt")
@@ -529,6 +547,24 @@ class SanitizerReportTests(unittest.TestCase):
                         self.assertEqual(code, 0)
                         self.assertIn("1 failed (1 known)", stdout)
 
+    def test_closed_output_keeps_the_exit_status_without_a_traceback(self):
+        junit = self.write(suite(case("passing"), case("failing", "fail", '<failure message="Failed"/>')))
+        script = Path(sanitizer_report.__file__).resolve()
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            process = subprocess.Popen([sys.executable, str(script), str(junit), "--json"],
+                                       stdout=write_fd, stderr=subprocess.PIPE)
+        finally:
+            os.close(write_fd)
+        try:
+            _, stderr = process.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise
+        self.assertEqual(stderr.decode("utf-8", errors="replace"), "")
+        self.assertEqual(process.returncode, 1)
 
 
 class RepositoryKnownFailuresTests(unittest.TestCase):

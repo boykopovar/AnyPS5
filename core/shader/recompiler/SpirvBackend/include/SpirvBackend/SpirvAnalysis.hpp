@@ -36,6 +36,8 @@ struct SpirvRequirements {
     bool bufferU64View = false;
     bool imageInt64Atomics = false;
     bool gdsInt64Atomics = false;
+    bool gdsAtomics = false;
+    bool gdsAtomicLocks = false;
     bool imageAtomicLocks = false;
     bool narrowImageAtomicLocks = false;
     bool sharedInt64Atomics = false;
@@ -45,6 +47,7 @@ struct SpirvRequirements {
     bool float64Interpolation = false;
     bool coherentBuffers = false;
     bool coherentBufferAlias = false;
+    bool coherentAddresses = false;
     bool readOnlyStorage = false;
     std::vector<std::uint32_t> capabilities;
     std::vector<std::string> extensions;
