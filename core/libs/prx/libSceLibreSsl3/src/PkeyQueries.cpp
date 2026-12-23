@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/Key.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <cerrno>
@@ -44,8 +45,17 @@ int APS5_VABI EVP_PKEY_size_nid_postfix(const LibreSsl3EvpPkey* key) {
     if (!key)
         return 0;
     const auto guestKey = CopyKey(key, __func__);
-    if (!guestKey.method)
+    if (!guestKey.method) {
+        if (guestKey.type == 894)
+            return 16;
+        if (guestKey.type == 408 && guestKey.key) {
+            LibreSsl3EcKey ec{};
+            if (!CopyGuestInPreservingErrno(ec, static_cast<const LibreSsl3EcKey*>(guestKey.key)))
+                NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            return ECDSA_size_nid_postfix(reinterpret_cast<const EcKey*>(&ec));
+        }
         return 0;
+    }
     const auto size = ReadCallback_nid_no_patch<PkeyQuery>(guestKey.method, 96, __func__);
     return size ? size(key) : 0;
 }
@@ -54,8 +64,23 @@ int APS5_VABI EVP_PKEY_security_bits_nid_postfix(const LibreSsl3EvpPkey* key) {
     if (!key)
         return 0;
     const auto guestKey = CopyKey(key, __func__);
-    if (!guestKey.method)
-        return -2;
+    if (!guestKey.method) {
+        if (guestKey.type != 408)
+            return -2;
+        int ecBits = 0;
+        if (guestKey.key) {
+            LibreSsl3EcKey ec{};
+            if (!CopyGuestInPreservingErrno(ec, static_cast<const LibreSsl3EcKey*>(guestKey.key)))
+                NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            if (ec.group) ecBits = EC_GROUP_get_degree_nid_postfix(static_cast<const EcGroup*>(ec.group));
+        }
+        if (ecBits >= 512) return 256;
+        if (ecBits >= 384) return 192;
+        if (ecBits >= 256) return 128;
+        if (ecBits >= 224) return 112;
+        if (ecBits >= 160) return 80;
+        return ecBits / 2;
+    }
     const auto securityBits = ReadCallback_nid_no_patch<PkeyQuery>(guestKey.method, 112, __func__);
     return securityBits ? securityBits(key) : -2;
 }
