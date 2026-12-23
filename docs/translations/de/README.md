@@ -10,7 +10,7 @@ Enthält einen [Relinker](../../../core/relinker), der die ausführbare Datei in
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Verwendung](../../user/USAGE.md), [Build-Anleitung](../../dev/BUILD.md), [Architektur](../../dev/ARCHITECTURE.md), [Technische Schulden des Projekts](../../dev/TechnicalDebt.md), [Code-Stil-Konventionen](../../dev/CONVENTIONS.md), [Mitwirken](../../../CONTRIBUTING.md)
 
-[**Entwicklungsschwerpunkte**](../../dev/ProjectDirection.md) - [Integration von AnyKyty](https://github.com/boykopovar/AnyPS5/discussions/32077), Tests
+[**Entwicklungsschwerpunkte**](../../dev/ProjectDirection.md) - [Vergleich der Grafik-Backends](https://github.com/boykopovar/AnyPS5/discussions/32098), Tests
 
 ## Stand
 
