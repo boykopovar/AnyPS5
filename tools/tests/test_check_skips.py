@@ -171,7 +171,8 @@ class CheckSkipsTests(unittest.TestCase):
     def test_windows_symlink_creation_privilege_skip_is_narrow(self):
         reason = "SKIP: Windows symbolic-link privileges unavailable"
         names = ("guest_kernel_sys_paths_symlinkat", "guest_kernel_sys_paths_symlinkat_patched", "guest_kernel_sys_paths_readlink_limits",
-                 "guest_kernel_sys_paths_readlink_limits_patched", "guest_kernel_sys_paths_readlinkat_limits", "guest_kernel_sys_paths_readlinkat_limits_patched")
+                 "guest_kernel_sys_paths_readlink_limits_patched", "guest_kernel_sys_paths_readlinkat_limits", "guest_kernel_sys_paths_readlinkat_limits_patched",
+                 "guest_kernel_sys_paths_dirfd_symlink_clamps", "guest_kernel_sys_paths_dirfd_symlink_clamps_patched")
         with tempfile.TemporaryDirectory() as directory:
             junit = Path(directory) / "junit.xml"
             for name in names:
@@ -860,7 +861,8 @@ class DeviceLimitationsTests(unittest.TestCase):
 class SymlinkPrivilegeLimitationTests(unittest.TestCase):
     REASON = "SKIP: Windows symbolic-link privileges unavailable"
     NAMES = ("guest_kernel_sys_paths_symlinkat", "guest_kernel_sys_paths_symlinkat_patched", "guest_kernel_sys_paths_readlink_limits",
-             "guest_kernel_sys_paths_readlink_limits_patched", "guest_kernel_sys_paths_readlinkat_limits", "guest_kernel_sys_paths_readlinkat_limits_patched")
+             "guest_kernel_sys_paths_readlink_limits_patched", "guest_kernel_sys_paths_readlinkat_limits", "guest_kernel_sys_paths_readlinkat_limits_patched",
+             "guest_kernel_sys_paths_dirfd_symlink_clamps", "guest_kernel_sys_paths_dirfd_symlink_clamps_patched")
 
     def test_exact_reason_for_the_symlink_tests_is_a_limitation(self):
         for name in self.NAMES:
