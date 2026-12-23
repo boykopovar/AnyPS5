@@ -141,7 +141,14 @@ void VerifyUnlinkedFileRemoval(const std::string& name) {
             } else {
                 handle = OpenHostFile(descriptor);
             }
-            if (unlinkFirst) Require(shm_unlink_nid_postfix(object.c_str()) == 0, "unlinking an open object failed");
+            if (unlinkFirst) {
+                Require(shm_unlink_nid_postfix(object.c_str()) == 0, "unlinking an open object failed");
+                Require(File::IsSharedMemoryDescriptor_nid_no_patch(descriptor), "unlinking an open object lost its shared-memory classification");
+                auto* code = static_cast<char*>(mmap_nid_postfix(nullptr, MappingSize, 5, 1, descriptor, 0));
+                Require(code != reinterpret_cast<char*>(-1), "mapping an unlinked object with execute access failed");
+                Require(!mapped || code[0] == 'm', "an executable mapping of an unlinked object does not share its contents");
+                Require(munmap_nid_postfix(code, MappingSize) == 0, "unmapping the executable mapping failed");
+            }
             Require(close_nid_postfix(descriptor) == 0, "closing the unlinked-file object failed");
             if (!unlinkFirst) Require(shm_unlink_nid_postfix(object.c_str()) == 0, "unlinking a closed object failed");
             if (mapped) {
