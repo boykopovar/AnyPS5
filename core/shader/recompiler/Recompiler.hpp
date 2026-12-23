@@ -385,6 +385,7 @@ struct SpirvTarget {
     bool pixelWave32Subgroups = false;
     bool float16DenormPreserve = false;
     bool spannedWaves = false;
+    bool meshSpannedWaves = false;
     bool spannedAnySubgroup = false;
     bool windowSelects = false;
     bool splitWaveGroups = false;

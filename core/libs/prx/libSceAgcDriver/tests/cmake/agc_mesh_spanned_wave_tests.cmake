@@ -1,0 +1,8 @@
+add_test_executable(agc_mesh_spanned_wave_tests EXCLUDE_FROM_ALL tests/MeshSpannedWave.cpp)
+target_link_libraries(agc_mesh_spanned_wave_tests PRIVATE shader_recompiler_agc_driver libc)
+set_target_properties(agc_mesh_spanned_wave_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_mesh_spanned_wave_tests)
+
+if(BUILD_TESTING)
+    agc_add_default_test(agc_mesh_spanned_wave_tests)
+endif()

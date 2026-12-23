@@ -384,6 +384,7 @@ private:
         append(key, value.pixelWave32Subgroups);
         append(key, value.float16DenormPreserve);
         append(key, value.spannedWaves);
+        append(key, value.meshSpannedWaves);
         append(key, value.spannedAnySubgroup);
         append(key, value.windowSelects);
         append(key, value.splitWaveGroups);

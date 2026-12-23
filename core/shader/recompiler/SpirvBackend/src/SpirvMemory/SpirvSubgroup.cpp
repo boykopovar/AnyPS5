@@ -39,10 +39,23 @@ namespace ShaderRecompiler
             return EmitBinaryU32(state, spv::OpBitwiseAnd, EmitLocalInvocationIndex(state), ConstantU32(state, 63u));
         }
 
+        std::uint32_t SpannedWaveIndex(SpirvEmitterState& state) {
+            if (!state.spannedAnySubgroup) {
+                const auto subgroup = state.module.AllocateId();
+                state.module.AddFunction(spv::OpLoad, TypeU32(state), subgroup, state.subgroupIdVariable);
+                return EmitBinaryU32(state, spv::OpShiftRightLogical, subgroup, ConstantU32(state, 1u));
+            }
+            return EmitBinaryU32(state, spv::OpShiftRightLogical, EmitLocalInvocationIndex(state), ConstantU32(state, 6u));
+        }
+
         std::uint32_t SpannedSlot(SpirvEmitterState& state, std::uint32_t index) {
             if (state.spannedExchangeVariable == 0u) {
-                state.spannedExchangeVariable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, 64u), spv::StorageClassWorkgroup);
+                state.spannedExchangeVariable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, state.spannedWavesPerGroup * 64u), spv::StorageClassWorkgroup);
                 state.module.AddName(state.spannedExchangeVariable, "wave_exchange");
+                if (state.spirvVersion >= 0x00010400u) state.interfaceVariables.push_back(state.spannedExchangeVariable);
+            }
+            if (state.spannedWavesPerGroup > 1u) {
+                index = EmitAddU32(state, EmitBinaryU32(state, spv::OpShiftLeftLogical, SpannedWaveIndex(state), ConstantU32(state, 6u)), index);
             }
             const auto pointer = state.module.AllocateId();
             state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, state.spannedExchangeVariable, index);
@@ -61,8 +74,12 @@ namespace ShaderRecompiler
 
         std::uint32_t SpannedBallotSlot(SpirvEmitterState& state, std::uint32_t index) {
             if (state.spannedBallotVariable == 0u) {
-                state.spannedBallotVariable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, 4u), spv::StorageClassWorkgroup);
+                state.spannedBallotVariable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, state.spannedWavesPerGroup * 4u), spv::StorageClassWorkgroup);
                 state.module.AddName(state.spannedBallotVariable, "wave_ballot");
+                if (state.spirvVersion >= 0x00010400u) state.interfaceVariables.push_back(state.spannedBallotVariable);
+            }
+            if (state.spannedWavesPerGroup > 1u) {
+                index = EmitAddU32(state, EmitBinaryU32(state, spv::OpShiftLeftLogical, SpannedWaveIndex(state), ConstantU32(state, 2u)), index);
             }
             const auto pointer = state.module.AllocateId();
             state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, state.spannedBallotVariable, index);
@@ -73,6 +90,7 @@ namespace ShaderRecompiler
             if (state.spannedBallotParityVariable == 0u) {
                 state.spannedBallotParityVariable = state.module.DefineInitializedGlobalVariable(TypePointer(state, spv::StorageClassPrivate, TypeU32(state)), spv::StorageClassPrivate, ConstantU32(state, 0u));
                 state.module.AddName(state.spannedBallotParityVariable, "wave_ballot_parity");
+                if (state.spirvVersion >= 0x00010400u) state.interfaceVariables.push_back(state.spannedBallotParityVariable);
             }
             return state.spannedBallotParityVariable;
         }

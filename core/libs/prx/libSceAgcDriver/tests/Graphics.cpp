@@ -17246,6 +17246,42 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
             Require(cancelled->Done() && after.replayFailed == 0 && after.replayRejected == 0 && after.replayedGraphics + after.replayPresent <= before.replayedGraphics + before.replayPresent + 1, "a cancelled replay did not stop cleanly");
         }
         {
+            auto meshModule = module(6);
+            meshModule.fullSubgroups = true;
+            meshModule.hostSubgroupSize = 32u;
+            const std::array<CompiledShader, 2> meshShaders{{{Stage::Mesh, &meshModule, 0}, {Stage::Fragment, &fragment, PipelinePushSlotBytes}}};
+            const auto meshLayouts = DescribeSetLayouts(context, meshShaders);
+            auto meshState = state;
+            meshState.stages.tessellation.reset();
+            meshState.stages.mesh = ShaderRecompiler::MeshConfiguration{4u, 1u, 3u, 3u, 1u, 64u, 0u, 0u, 4u};
+            const auto meshRecipe = MakeGraphicsPipelineRecipe(meshState, input, meshLayouts.View(), meshShaders, VK_IMAGE_LAYOUT_GENERAL);
+            RecordGraphicsPipeline(meshRecipe, meshShaders);
+            FlushPipelineJournal();
+            auto enabledContext = context;
+            enabledContext.meshShader = true;
+            enabledContext.meshWave32 = true;
+            enabledContext.meshFullSubgroups = true;
+            enabledContext.meshSpannedWaves = true;
+            enabledContext.meshLimits.maxMeshWorkGroupInvocations = 128u;
+            enabledContext.meshLimits.maxMeshWorkGroupSize[0] = 128u;
+            enabledContext.meshLimits.maxMeshOutputVertices = 64u;
+            enabledContext.meshLimits.maxMeshOutputPrimitives = 64u;
+            enabledContext.meshLimits.maxMeshSharedMemorySize = 32768u;
+            const auto beforeControl = PipelineJournalTotals();
+            auto control = StartPipelineJournalReplay(enabledContext, fingerprint, hooks);
+            Require(control != nullptr, "the spanned mesh control replay did not start");
+            control->Wait();
+            const auto controlTotals = PipelineJournalTotals();
+            Require(controlTotals.replayedGraphics == beforeControl.replayedGraphics + 1 && controlTotals.replayRejected == beforeControl.replayRejected && controlTotals.replayFailed == 0, "the journal did not replay a spanned mesh shader when meshSpannedWaves is true");
+            auto disabledContext = enabledContext;
+            disabledContext.meshSpannedWaves = false;
+            auto rejected = StartPipelineJournalReplay(disabledContext, fingerprint, hooks);
+            Require(rejected != nullptr, "the spanned mesh rejection replay did not start");
+            rejected->Wait();
+            const auto rejectedTotals = PipelineJournalTotals();
+            Require(rejectedTotals.replayRejected == controlTotals.replayRejected + 1 && rejectedTotals.replayedGraphics == controlTotals.replayedGraphics && rejectedTotals.replayFailed == 0, "the journal did not reject a spanned mesh shader when meshSpannedWaves is false");
+        }
+        {
             std::vector<std::byte> currentJournal;
             Require(ShaderRecompiler::ReadWholeFile(journalFile, currentJournal), "cannot read the current journal for version rejection");
             for (const std::uint32_t previousFormat : {14u, 13u, 12u, 10u, 2u}) {

@@ -347,6 +347,9 @@ struct Context {
     bool mixedAttachmentSamples = false;
     bool conservativeRasterization = false;
     bool meshWave32 = false;
+    bool meshFullSubgroups = false;
+    bool meshSpannedWaves = false;
+    std::uint32_t maxSubgroupSize = 0u;
     bool pixelWave32 = false;
     VkBuffer emptyBuffer = VK_NULL_HANDLE;
     VkBuffer oversizedBuffer = VK_NULL_HANDLE;
