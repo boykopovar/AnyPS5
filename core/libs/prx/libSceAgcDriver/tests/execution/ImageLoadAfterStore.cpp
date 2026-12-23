@@ -27,12 +27,14 @@ constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t Format16x2Float = 29;
 constexpr std::uint32_t Format32x4UInt = 75;
 constexpr std::uint32_t Format2_10_10_10UInt = 48;
+constexpr std::uint32_t Format8x4UInt = 60;
 constexpr std::uint32_t Format8x4SInt = 61;
 constexpr std::uint32_t Format16x4SInt = 70;
 constexpr std::uint32_t Format16x4Float = 71;
 constexpr std::uint32_t Format11_11_10Float = 36;
 constexpr std::uint32_t Format10_11_11Float = 43;
 constexpr std::uint32_t IdentitySwizzle = 0xfacu;
+constexpr std::uint32_t ReversedColorSwizzle = 0xf2eu;
 constexpr std::uint32_t OneChannelSwizzle = 0x204u;
 constexpr std::uint32_t TwoChannelSwizzle = 0x22cu;
 constexpr std::uint32_t ThreeChannelSwizzle = 0x3acu;
@@ -40,7 +42,7 @@ constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Prefill = 0xababababu;
 constexpr std::uint32_t Zero = 0u;
 alignas(256) std::array<std::uint32_t, Threads * (Inputs + Results)> Buffer{};
-constexpr std::size_t CaseCount = 11;
+constexpr std::size_t CaseCount = 13;
 constexpr std::size_t CaseTexels = 32768;
 alignas(4096) std::array<std::array<std::uint32_t, CaseTexels>, CaseCount> Texels{};
 
@@ -168,6 +170,8 @@ int main() {
             {"32_UINT X,0,0,1", Format32UInt, 4u, Data::Marker, Prefill, OneChannelSwizzle},
             {"32_FLOAT X,0,0,1", Format32Float, 4u, Data::Half, Zero, OneChannelSwizzle},
             {"16_16_FLOAT X,Y,0,1", Format16x2Float, 4u, Data::Half, Zero, TwoChannelSwizzle},
+            {"8_8_8_8_UINT Z,Y,X,W", Format8x4UInt, 4u, Data::Small, Zero, ReversedColorSwizzle},
+            {"16_16_16_16_FLOAT X,Y,Z,1", Format16x4Float, 4u, Data::Half, Zero, ThreeChannelSwizzle},
             {"11_11_10_FLOAT X,Y,Z,1", Format11_11_10Float, 4u, Data::PackedFloat, Zero, ThreeChannelSwizzle},
             {"10_11_11_FLOAT X,Y,Z,1", Format10_11_11Float, 4u, Data::PackedFloat, Zero, ThreeChannelSwizzle},
         }};

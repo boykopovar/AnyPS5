@@ -450,21 +450,9 @@ std::vector<std::uint32_t> ShaderDataDwordsFor(const IrBindingLayout& layout, st
     return result;
 }
 
-bool StorageReadSwizzle(std::uint32_t code, std::uint32_t swizzle) {
-    if (swizzle == ShaderImageIdentitySwizzle) return true;
-    if (code == 0u || code > static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float)) return false;
-    const auto channels = GetFormatInfo(static_cast<IrBufferFormat>(code)).componentCount;
-    for (std::uint32_t component = 0u; component < 4u; ++component) {
-        const auto selector = (swizzle >> (component * 3u)) & 7u;
-        const auto missing = component == 3u ? 1u : 0u;
-        if (selector != (component < channels ? component + 4u : missing)) return false;
-    }
-    return true;
-}
-
 bool StorageReadFormat(std::span<const std::uint64_t> formats, const DescriptorValue& descriptor) {
     const auto code = (descriptor.dwords[1] >> 20u) & 0x1ffu;
-    return code / 64u < formats.size() && ((formats[code / 64u] >> (code % 64u)) & 1u) != 0u && StorageReadSwizzle(code, descriptor.dwords[3] & 0xfffu);
+    return code / 64u < formats.size() && ((formats[code / 64u] >> (code % 64u)) & 1u) != 0u;
 }
 
 const char* BufferFieldsRejection(const BufferResource& buffer, const BufferFields& fields) {
