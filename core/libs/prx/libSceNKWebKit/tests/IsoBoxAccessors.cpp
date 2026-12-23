@@ -1,6 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -24,6 +25,16 @@ static bool ThrowsInvalidArgument(Action action) {
     try {
         action();
     } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+template <typename Action>
+static bool ThrowsLengthError(Action action) {
+    try {
+        action();
+    } catch (const std::length_error&) {
         return true;
     }
     return false;
@@ -167,6 +178,57 @@ static void WebVTTCueJSON() {
         u"{\"text\":\"<caf\u00e9> \\\"hi\\\"\\n\",\"sourceId\":\"cam%C3%A9ra%20%2F%201\",\"id\":\"cue%231\","
         u"\"originalStartTime\":\"00%3A00%3A01.500\",\"settings\":\"align%3Astart\",\"presentationTime\":1.5,\"duration\":0.25}"));
     Require(ThrowsInvalidArgument([] { _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(nullptr); }));
+    Require(ThrowsInvalidArgument([] { _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(reinterpret_cast<const WebVTTCue*>(std::uintptr_t{0x10})); }));
+    {
+        WebVTTCue bad{};
+        bad.cueText.impl = reinterpret_cast<decltype(bad.cueText.impl)>(std::uintptr_t{0x10});
+        Require(ThrowsInvalidArgument([&] { _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(&bad); }));
+        bad.cueText.impl = nullptr;
+    }
+    {
+        NKWebKit::WtfAbi::StringImpl badImpl{2, 3, reinterpret_cast<const void*>(std::uintptr_t{0x10}), 4};
+        WebVTTCue bad{};
+        bad.cueText.impl = &badImpl;
+        Require(ThrowsInvalidArgument([&] { _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(&bad); }));
+        bad.cueText.impl = nullptr;
+    }
+    {
+        NKWebKit::WtfAbi::StringImpl hugeImpl{2, 0x7fffffff, reinterpret_cast<const void*>(std::uintptr_t{0x10}), 4};
+        WebVTTCue bad{};
+        bad.cueText.impl = &hugeImpl;
+        Require(ThrowsLengthError([&] { _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(&bad); }));
+        bad.cueText.impl = nullptr;
+    }
+    {
+        NKWebKit::WtfAbi::StringImpl hugeEscaped{2, 0x7fffffff, reinterpret_cast<const void*>(std::uintptr_t{0x10}), 0};
+        WebVTTCue bad{};
+        bad.sourceID.impl = &hugeEscaped;
+        Require(ThrowsLengthError([&] { _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(&bad); }));
+        bad.sourceID.impl = nullptr;
+    }
+    {
+        std::string largeAscii(20000000, 'A');
+        NKWebKit::WtfAbi::StringImpl large{2, 20000000, largeAscii.data(), 4};
+        WebVTTCue live{};
+        live.sourceID.impl = &large;
+        const String result = _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(&live);
+        live.sourceID.impl = nullptr;
+        const auto view = NKWebKit::WtfAbi::ViewOf(result.impl);
+        const std::u16string prefix = u"{\"text\":\"\",\"sourceId\":\"";
+        const std::u16string suffix = u"\",\"id\":\"\",\"originalStartTime\":\"\",\"settings\":\"\",\"presentationTime\":null,\"duration\":null}";
+        Require(view.length == prefix.size() + largeAscii.size() + suffix.size());
+        for (std::size_t i = 0; i < prefix.size(); ++i) Require(NKWebKit::WtfAbi::CodeUnitAt(view, i) == prefix[i]);
+        for (std::size_t i = prefix.size(); i < view.length - suffix.size(); ++i) Require(NKWebKit::WtfAbi::CodeUnitAt(view, i) == u'A');
+        for (std::size_t i = 0; i < suffix.size(); ++i) Require(NKWebKit::WtfAbi::CodeUnitAt(view, view.length - suffix.size() + i) == suffix[i]);
+    }
+    {
+        std::u16string expanded(20000000, u'\u0800');
+        NKWebKit::WtfAbi::StringImpl wide{2, 20000000, expanded.data(), 0};
+        WebVTTCue bad{};
+        bad.sourceID.impl = &wide;
+        Require(ThrowsLengthError([&] { _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(&bad); }));
+        bad.sourceID.impl = nullptr;
+    }
     const void* originalData = cue.cueText.impl->data;
     cue.cueText.impl->data = nullptr;
     const bool rejected = ThrowsInvalidArgument([&] { _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(&cue); });
