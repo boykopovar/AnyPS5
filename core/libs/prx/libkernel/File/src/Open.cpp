@@ -306,7 +306,7 @@ static std::int64_t NativeSeekRegion(int fd, std::int64_t offset, int whence) {
     const bool hole = whence == File::SeekHole;
     const auto result = NativeLseek(fd, offset, hole ? SEEK_HOLE : SEEK_DATA);
     if (result >= 0 || (errno != EINVAL && errno != ENOTTY)) return result;
-    return NativeLseek(fd, hole ? 0 : offset, hole ? SEEK_END : SEEK_SET);
+    return NativeLseek(fd, hole ? static_cast<std::int64_t>(status.st_size) : offset, SEEK_SET);
 }
 static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
 #ifdef __APPLE__
