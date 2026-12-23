@@ -62,6 +62,14 @@ void RequireWritableWord(const unsigned char* address) {
         throw std::invalid_argument(HandleMemoryError);
 }
 
+void TryRestoreWord(const unsigned char* address, std::uintptr_t value) {
+    try {
+        const std::uint64_t raw = value;
+        static_cast<void>(GuestCopyOut_nid_no_patch(const_cast<unsigned char*>(address), &raw, sizeof(raw)));
+    } catch (...) {
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -82,19 +90,39 @@ void APS5_VABI _ZN3JSC9HandleSet12writeBarrierEPNS_7JSValueERKS1_(Jsc::HandleAbi
     auto* headLink = list + offsetof(HandleNodeList, headSentinel) + offsetof(HandleNode, next);
     const auto head = LoadWord(headLink);
     const auto newHead = prev == reinterpret_cast<std::uintptr_t>(list) ? next : head;
-    RequireWritableWord(reinterpret_cast<unsigned char*>(prev) + offsetof(HandleNode, next));
-    RequireWritableWord(reinterpret_cast<unsigned char*>(next) + offsetof(HandleNode, prev));
-    RequireWritableWord(node + offsetof(HandleNode, prev));
-    RequireWritableWord(node + offsetof(HandleNode, next));
+    auto* prevNext = reinterpret_cast<unsigned char*>(prev) + offsetof(HandleNode, next);
+    auto* nextPrev = reinterpret_cast<unsigned char*>(next) + offsetof(HandleNode, prev);
+    auto* nodePrev = node + offsetof(HandleNode, prev);
+    auto* nodeNext = node + offsetof(HandleNode, next);
+    auto* newHeadPrev = reinterpret_cast<unsigned char*>(newHead) + offsetof(HandleNode, prev);
+    RequireWritableWord(prevNext);
+    RequireWritableWord(nextPrev);
+    RequireWritableWord(nodePrev);
+    RequireWritableWord(nodeNext);
     RequireWritableWord(headLink);
-    RequireWritableWord(reinterpret_cast<unsigned char*>(newHead) + offsetof(HandleNode, prev));
+    RequireWritableWord(newHeadPrev);
+    const auto oldPrevNext = LoadWord(prevNext);
+    const auto oldNextPrev = LoadWord(nextPrev);
+    const auto oldNodePrev = LoadWord(nodePrev);
+    const auto oldNodeNext = LoadWord(nodeNext);
+    const auto oldNewHeadPrev = LoadWord(newHeadPrev);
 
-    StoreWord(reinterpret_cast<unsigned char*>(prev) + offsetof(HandleNode, next), next);
-    StoreWord(reinterpret_cast<unsigned char*>(next) + offsetof(HandleNode, prev), prev);
-    StoreWord(node + offsetof(HandleNode, prev), reinterpret_cast<std::uintptr_t>(list));
-    StoreWord(node + offsetof(HandleNode, next), newHead);
-    StoreWord(headLink, reinterpret_cast<std::uintptr_t>(node));
-    StoreWord(reinterpret_cast<unsigned char*>(newHead) + offsetof(HandleNode, prev), reinterpret_cast<std::uintptr_t>(node));
+    try {
+        StoreWord(prevNext, next);
+        StoreWord(nextPrev, prev);
+        StoreWord(nodePrev, reinterpret_cast<std::uintptr_t>(list));
+        StoreWord(nodeNext, newHead);
+        StoreWord(headLink, reinterpret_cast<std::uintptr_t>(node));
+        StoreWord(newHeadPrev, reinterpret_cast<std::uintptr_t>(node));
+    } catch (...) {
+        TryRestoreWord(headLink, head);
+        TryRestoreWord(newHeadPrev, oldNewHeadPrev);
+        TryRestoreWord(nodeNext, oldNodeNext);
+        TryRestoreWord(nodePrev, oldNodePrev);
+        TryRestoreWord(nextPrev, oldNextPrev);
+        TryRestoreWord(prevNext, oldPrevNext);
+        throw;
+    }
 }
 
 }
