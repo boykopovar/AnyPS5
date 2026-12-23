@@ -6518,8 +6518,16 @@ void Recorder::Submit() {
         LabelDemand::ReleaseSubmitted(*this);
     }
     if (auto& submitted = *inFlight.back(); submitted.copyBackCommands != VK_NULL_HANDLE) {
-        if (submitted.submitter != nullptr) submitted.submitter->WaitSubmitReturned(submitted.submitPosition);
-        if (submitted.submitter == nullptr || submitted.submitResult == VK_SUCCESS) submitCopyBack(submitted);
+        if (submitted.submitter != nullptr) {
+            submitted.submitter->WaitSubmitReturned(submitted.submitPosition);
+            if (submitted.submitResult != VK_SUCCESS) return;
+        }
+        try {
+            submitCopyBack(submitted);
+        } catch (...) {
+            if (!validationFailure) validationFailure = std::current_exception();
+            throw;
+        }
     }
 }
 
