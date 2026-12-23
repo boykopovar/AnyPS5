@@ -20,6 +20,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -84,8 +85,8 @@ int XmlEngineAcquire() {
 
 void XmlEngineRelease() {
     if (g_xmlEngineUsers.fetch_sub(1) != 1) return;
-    if (g_xmlEngineState != nullptr) XmlDeallocate(g_xmlEngineAllocator, g_xmlEngineState, g_xmlEngineUserData);
-    g_xmlEngineState = nullptr;
+    void* engine = std::exchange(g_xmlEngineState, nullptr);
+    if (engine != nullptr) XmlDeallocate(g_xmlEngineAllocator, engine, g_xmlEngineUserData);
 }
 
 struct XmlWrapperOwner {
@@ -295,7 +296,14 @@ int APS5_VABI _ZN3sce3Xml11Initializer10initializeEPKNS0_13InitParameterE(XmlHan
         XmlDeallocate(localParam.allocator, impl, localParam.userData);
         return XmlErrorInvalidParameter;
     }
-    auto* wrapper = static_cast<XmlAllocatorWrapper*>(XmlAllocate(localParam.allocator, XmlAllocatorWrapperSize, localParam.userData));
+    XmlAllocatorWrapper* wrapper;
+    try {
+        wrapper = static_cast<XmlAllocatorWrapper*>(XmlAllocate(localParam.allocator, XmlAllocatorWrapperSize, localParam.userData));
+    } catch (...) {
+        ClearHandle(self);
+        XmlDeallocate(localParam.allocator, impl, localParam.userData);
+        throw;
+    }
     if (wrapper == nullptr) {
         gate.release();
         XmlTerminate(self);
@@ -310,7 +318,14 @@ int APS5_VABI _ZN3sce3Xml11Initializer10initializeEPKNS0_13InitParameterE(XmlHan
     g_xmlAllocatorWrapper = wrapper;
     g_xmlEngineAllocator = localParam.allocator;
     g_xmlEngineUserData = localParam.userData;
-    const int result = XmlEngineAcquire();
+    int result;
+    try {
+        result = XmlEngineAcquire();
+    } catch (...) {
+        gate.release();
+        XmlTerminate(self);
+        throw;
+    }
     if (result < 0) return result;
     gate.release();
     return result;

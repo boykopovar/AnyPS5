@@ -2,6 +2,8 @@
 
 ## add Functional
 
+- [Initializer::initialize callback exceptions](../../../core/libs/prx/libSceXml/Export.cpp) (libSceXml) - recovery from an allocator exception is unmeasured on console. A throwing wrapper or engine allocation clears the handle and releases the blocks already acquired. A deallocator that throws during cleanup can still leave blocks allocated.
+
 - [MemAllocator deleting destructor and Document::serialize](../../../core/libs/prx/libSceXml/Export.cpp) (libSceXml) - guest faults follow module observations, unverified on console. The abstract base deleting destructor issues `ud2` on every call in 13.60, including through the base vtable. In 13.40 serialization faults on an unreadable first byte of a non-null parameter or an unwritable non-null result.
 
 - [DocumentBuilder::initialize allocation failures](../../../core/libs/prx/libSceXml/src/DocumentBuilder.cpp) (libSceXml) - firmware 13.42 faults when allocation 2 or 9 returns null. Both raise a guest fault after releasing earlier blocks. The host also rolls back earlier blocks if an allocator throws. Recovery from callback exceptions is unmeasured.
