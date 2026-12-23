@@ -116,10 +116,10 @@ void verifyDecoderRefusalsCarryTheirEncoding() {
         {"VOP3 opcode 0x203", {0xd6030000u, 0x04020300u, 0xbf810000u}, "VOP3", 0x203},
         {"VOP3P opcode 0x23", {0xcc230000u, 0x04020300u, 0xbf810000u}, "VOP3P", 0x23},
         {"VINTRP opcode 3", {0xc8030000u, 0xbf810000u, 0xbf810000u}, "VINTRP", 3},
-        {"SMEM opcode 0x10", {0xf4400000u, 0x00000000u, 0xbf810000u}, "SMEM", 0x10},
+        {"SMEM opcode 0x13", {0xf44c0000u, 0x00000000u, 0xbf810000u}, "SMEM", 0x13},
         {"MUBUF opcode 0x10", {0xe0400000u, 0x00000000u, 0xbf810000u}, "MUBUF", 0x10},
         {"FLAT opcode 0", {0xdc000000u, 0x00000000u, 0xbf810000u}, "FLAT", 0},
-        {"DS opcode 0xc0", {0xdb000000u, 0x00000000u, 0xbf810000u}, "DS", 0xc0},
+        {"DS opcode 0xcc", {0xdb300000u, 0x00000000u, 0xbf810000u}, "DS", 0xcc},
     }};
     for (const auto& test : cases) {
         std::string outcome = "decoded";

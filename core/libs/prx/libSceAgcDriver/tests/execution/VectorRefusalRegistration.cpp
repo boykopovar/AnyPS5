@@ -13,7 +13,7 @@ namespace {
 
 alignas(256) constexpr std::array<std::uint32_t, 8> UnsupportedVop1{0x7e00ff00u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 8> UnsupportedSop1{0xbe807e80u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u};
-alignas(256) constexpr std::array<std::uint32_t, 8> UnsupportedDs{0xdb000000u, 0x00000000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 8> UnsupportedDs{0xdb300000u, 0x00000000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u};
 
 struct Header {
     Shader shader{};
@@ -54,7 +54,7 @@ int main() {
         }
         Register(Sop1Header, UnsupportedSop1, "an unimplemented SOP1 opcode");
         Register(Vop1Header, UnsupportedVop1, "VOP1 opcode 0x7f, which is not implemented");
-        Register(DsHeader, UnsupportedDs, "DS opcode 0xc0, which is not implemented");
+        Register(DsHeader, UnsupportedDs, "DS opcode 0xcc, which is not implemented");
         AgcDriverShutdown_nid_postfix();
         std::puts("pixel programs that start with an unimplemented SOP1, VOP1 or DS opcode were registered and left to be prepared at use");
         return 0;
