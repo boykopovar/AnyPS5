@@ -16,7 +16,8 @@ class ImageTests(unittest.TestCase):
     def setUpClass(cls):
         cls.image = benchmark.generate(CODE_MIB)
         cls.header = HEADER.unpack_from(cls.image, 16)
-        cls.segments = [PROGRAM_HEADER.unpack_from(cls.image, 64 + 56 * index) for index in range(cls.header[9])]
+        offset, size, count = cls.header[4], cls.header[8], cls.header[9]
+        cls.segments = [PROGRAM_HEADER.unpack_from(cls.image, offset + size * index) for index in range(count)]
 
     def segment(self, kind):
         return next(segment for segment in self.segments if segment[0] == kind)
@@ -37,6 +38,7 @@ class ImageTests(unittest.TestCase):
     def test_header_describes_a_ps5_executable(self):
         self.assertEqual(self.image[:7], b"\x7fELF\x02\x01\x01")
         self.assertEqual(self.header[:3], (benchmark.ET_SCE_DYNEXEC, 62, 1))
+        self.assertEqual(self.header[8], PROGRAM_HEADER.size)
         code = self.segments[0]
         self.assertEqual(code[:2], (benchmark.PT_LOAD, 5))
         self.assertLess(self.header[3], code[5])
@@ -53,7 +55,8 @@ class ImageTests(unittest.TestCase):
                     self.assertEqual(offset % alignment, address % alignment)
 
     def test_dynamic_tables_fit_in_the_dynlib_segment(self):
-        tags = dict(struct.iter_unpack("<qQ", self.contents(benchmark.PT_DYNAMIC)))
+        entries = list(struct.iter_unpack("<qQ", self.contents(benchmark.PT_DYNAMIC)))
+        tags = dict(entries[:[tag for tag, _ in entries].index(0)])
         size = len(self.contents(benchmark.PT_SCE_DYNLIBDATA))
         for start, length in ((0x61000035, 0x61000037), (0x61000039, 0x6100003F), (0x6100002F, 0x61000031),
                               (0x61000029, 0x6100002D)):
