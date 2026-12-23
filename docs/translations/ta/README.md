@@ -12,7 +12,7 @@ Linux மற்றும் Windows இயங்குதளங்களுக�
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [பயன்பாட்டு வழிகாட்டி](../../user/USAGE.md), [Build செய்வதற்கான வழிமுறைகள்](../../dev/BUILD.md), [Architecture](../../dev/ARCHITECTURE.md), [திட்டத்தின் Technical Debt](../../dev/TechnicalDebt.md), [Code Style விதிமுறைகள்](../../dev/CONVENTIONS.md), [பங்களிப்பு வழிகாட்டி](../../../CONTRIBUTING.md)
 
-[**திட்டத்தின் வளர்ச்சித் திசைகள்**](../../dev/ProjectDirection.md) - [AnyKyty ஒருங்கிணைப்பு](https://github.com/boykopovar/AnyPS5/discussions/32077), சோதனைகள்
+[**திட்டத்தின் வளர்ச்சித் திசைகள்**](../../dev/ProjectDirection.md) - [வரைகலை இயந்திரங்களின் ஒப்பீடு](https://github.com/boykopovar/AnyPS5/discussions/32098), சோதனைகள்
 
 ## திட்டத்தின் தற்போதைய நிலை
 

@@ -43,6 +43,14 @@ void InitServerConfig(std::byte* config) {
     std::memset(config + 0x32, 0, 2);
 }
 
+template <std::size_t Bytes>
+bool CommitGuestConfig(void* self, void (*init)(std::byte*)) {
+    std::byte host[Bytes];
+    if (!GuestCopyIn_nid_no_patch(host, self, Bytes)) return false;
+    init(host);
+    return GuestCopyOut_nid_no_patch(self, host, Bytes);
+}
+
 }
 
 extern "C" {
@@ -58,7 +66,7 @@ void APS5_VABI _ZN4IPMI6Server12EventHandler21onAsyncMethodDispatchEPNS_7Session
     (void)self;
 }
 void APS5_VABI _ZN4IPMI6Client6Config26SyncMethodInvocationConfigC1Ev(void* self) {
-    InitInvocationConfig(static_cast<std::byte*>(self));
+    if (!CommitGuestConfig<0x18>(self, InitInvocationConfig)) GuestFault_nid_no_patch(__func__);
 }
 void APS5_VABI _ZN4IPMI6Server12EventHandler20onSyncMethodDispatchEPNS_7SessionEjPvmmS4_m(void* self) {
     (void)self;
@@ -74,7 +82,7 @@ void APS5_VABI _ZN4IPMI6Server12EventHandler20onSyncMethodDispatchEPNS_7SessionE
     (void)self;
 }
 void APS5_VABI _ZN4IPMI6Client6Config14MsgQueueConfigC1Ev(void* self) {
-    InitMsgQueueConfig(static_cast<std::byte*>(self));
+    if (!CommitGuestConfig<0x108>(self, InitMsgQueueConfig)) GuestFault_nid_no_patch(__func__);
 }
 void APS5_VABI _ZN4IPMI6ServerD2Ev(void* self) {
     (void)self;
@@ -92,7 +100,7 @@ int APS5_VABI _ZN4IPMI6Server6createEPPS0_PKNS0_6ConfigEPvS6_(void) {
     return 0;
 }
 void APS5_VABI _ZN4IPMI6Client6ConfigC2Ev(void* self) {
-    InitClientConfig(static_cast<std::byte*>(self));
+    if (!CommitGuestConfig<0x158>(self, InitClientConfig)) GuestFault_nid_no_patch(__func__);
 }
 void APS5_VABI _ZN4IPMI6Server12EventHandler15onSessionKilledEPNS_7SessionE(void* self) {
     (void)self;
@@ -106,7 +114,7 @@ int APS5_VABI _ZN4IPMI4impl11SessionImpl27respondToAsyncMethodRequestEjiPKvm(voi
     return 0;
 }
 void APS5_VABI _ZN4IPMI6Client6Config27AsyncMethodInvocationConfigC2Ev(void* self) {
-    InitInvocationConfig(static_cast<std::byte*>(self));
+    if (!CommitGuestConfig<0x18>(self, InitInvocationConfig)) GuestFault_nid_no_patch(__func__);
 }
 void APS5_VABI _ZN4IPMI6Server12EventHandler21onAsyncMethodDispatchEPNS_7SessionEjjPKNS_8DataInfoEj(void* self) {
     (void)self;
@@ -163,7 +171,7 @@ int APS5_VABI _ZN4IPMI4impl11SessionImpl7destroyEv(void) {
     return 0;
 }
 void APS5_VABI _ZN4IPMI6Client6Config27AsyncMethodInvocationConfigC1Ev(void* self) {
-    InitInvocationConfig(static_cast<std::byte*>(self));
+    if (!CommitGuestConfig<0x18>(self, InitInvocationConfig)) GuestFault_nid_no_patch(__func__);
 }
 int APS5_VABI _ZN4IPMI4impl11SessionImpl6getMsgEjPvPmmPj(void) {
     NotImplemented_nid_no_patch(__func__);
@@ -200,7 +208,7 @@ void APS5_VABI _ZN4IPMI6ServerD1Ev(void* self) {
     (void)self;
 }
 void APS5_VABI _ZN4IPMI6Server6ConfigC1Ev(void* self) {
-    InitServerConfig(static_cast<std::byte*>(self));
+    if (!CommitGuestConfig<0x34>(self, InitServerConfig)) GuestFault_nid_no_patch(__func__);
 }
 void APS5_VABI _ZN4IPMI6Server12EventHandlerD1Ev(void* self) {
     (void)self;
@@ -210,16 +218,16 @@ int APS5_VABI _ZN4IPMI4impl11SessionImpl9getServerEv(void) {
     return 0;
 }
 void APS5_VABI _ZN4IPMI6Client6ConfigC1Ev(void* self) {
-    InitClientConfig(static_cast<std::byte*>(self));
+    if (!CommitGuestConfig<0x158>(self, InitClientConfig)) GuestFault_nid_no_patch(__func__);
 }
 void APS5_VABI _ZN4IPMI6Client6Config26SyncMethodInvocationConfigC2Ev(void* self) {
-    InitInvocationConfig(static_cast<std::byte*>(self));
+    if (!CommitGuestConfig<0x18>(self, InitInvocationConfig)) GuestFault_nid_no_patch(__func__);
 }
 void APS5_VABI _ZN4IPMI6Client6Config14MsgQueueConfigC2Ev(void* self) {
-    InitMsgQueueConfig(static_cast<std::byte*>(self));
+    if (!CommitGuestConfig<0x108>(self, InitMsgQueueConfig)) GuestFault_nid_no_patch(__func__);
 }
 void APS5_VABI _ZN4IPMI6Server6ConfigC2Ev(void* self) {
-    InitServerConfig(static_cast<std::byte*>(self));
+    if (!CommitGuestConfig<0x34>(self, InitServerConfig)) GuestFault_nid_no_patch(__func__);
 }
 
 }
