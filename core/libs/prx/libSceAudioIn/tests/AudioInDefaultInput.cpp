@@ -2,6 +2,7 @@
 #include "SDL.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -25,7 +26,7 @@ bool pendingWhileMuted = false;
 bool clearedDuringPendingCapture = false;
 bool changeMuteDuringOpen = false;
 std::uint64_t muteState = 0;
-int openAttempts = 0;
+std::atomic<int> openAttempts = 0;
 int opened = 0;
 int closed = 0;
 bool stallNextOpen = false;
@@ -33,6 +34,7 @@ std::latch stallEntered{1};
 std::latch releaseStall{1};
 std::latch abandonedClosed{1};
 bool stallFirstOpen = false;
+std::latch firstOpenEntered{1};
 std::latch releaseFirstOpen{1};
 constexpr SDL_AudioDeviceID AbandonedDevice = 99;
 constexpr std::uint64_t FocusReturned = 4;
@@ -66,6 +68,7 @@ extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int c
     }
     if (stallFirstOpen) {
         stallFirstOpen = false;
+        firstOpenEntered.count_down();
         releaseFirstOpen.wait();
         return 0;
     }
@@ -135,7 +138,10 @@ void CheckMicrophoneThatAppearsLater(bool firstOpenTimesOut) {
     const auto openedAt = std::chrono::steady_clock::now();
     const int port = sceAudioInOpen(1, 0, 0, 256, 48000, 2);
     const auto returnedAt = std::chrono::steady_clock::now();
-    if (firstOpenTimesOut) releaseFirstOpen.count_down();
+    if (firstOpenTimesOut) {
+        firstOpenEntered.wait();
+        releaseFirstOpen.count_down();
+    }
     Require(port > 0 && openAttempts == 1 && (returnedAt - openedAt >= std::chrono::seconds(3)) == firstOpenTimesOut,
         "the port did not open without a microphone");
     Require(sceAudioInGetSilentState(port) == 1 && IsSilent(port), "a port without a microphone did not report silence");
