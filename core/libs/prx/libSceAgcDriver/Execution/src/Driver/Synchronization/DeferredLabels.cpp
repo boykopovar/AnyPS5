@@ -104,6 +104,7 @@ std::chrono::microseconds Driver::labelTrappedDeadline() {
 bool Driver::pendingLabelDue(std::chrono::steady_clock::time_point now, std::chrono::microseconds deadline) {
     const auto pending = Graphics::Recorder::PendingLabelSince();
     if (!pending.has_value() || now - *pending < deadline) return false;
+    Graphics::LabelDemand::NoteDeadline();
     const auto uncovered = Graphics::Recorder::PendingUncoveredLabelSince();
     if (uncovered.has_value() && now - *uncovered >= deadline) return true;
     if (now - *pending >= std::max(deadline, labelTrappedDeadline())) return true;

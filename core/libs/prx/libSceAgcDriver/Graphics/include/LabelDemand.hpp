@@ -23,6 +23,7 @@ void ReleaseAll();
 std::size_t Armed();
 void SetResolveHookForTest(void (*hook)());
 bool StillClosed();
+void NoteDeadline();
 
 }
 

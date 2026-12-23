@@ -22,12 +22,14 @@ namespace AgcDriver::Graphics::LabelDemand {
 namespace {
 
 constexpr std::uint64_t PageBytes = 4096;
+constexpr std::uint32_t IdleBatchLimit = 64;
 
 struct Traps {
     std::mutex mutex;
     std::vector<std::uint64_t> pages;
     std::vector<std::uint64_t> imagePages;
     std::atomic<std::size_t> armed{0};
+    std::atomic<std::uint32_t> idleBatches{0};
     std::atomic<void (*)()> resolveHook{nullptr};
 };
 
@@ -67,6 +69,10 @@ bool Arm(const Context& context, std::uint64_t address, std::size_t bytes) {
             Count("Graphics.LabelDemand.shared");
             return true;
         }
+    }
+    if (state.idleBatches.load(std::memory_order_relaxed) >= IdleBatchLimit) {
+        Count("Graphics.LabelDemand.refused.idle");
+        return false;
     }
     if (!LabelReadTrapsReady()) {
         Count("Graphics.LabelDemand.refused.no_resolver");
@@ -198,6 +204,7 @@ void Release(const std::vector<std::uint64_t>& pages) {
 void ReleaseSubmitted(const Recorder& recorder) {
     auto& state = State();
     if (state.armed.load(std::memory_order_acquire) == 0) return;
+    state.idleBatches.fetch_add(1, std::memory_order_relaxed);
     std::vector<std::uint64_t> pages;
     {
         std::lock_guard lock(state.mutex);
@@ -231,6 +238,13 @@ std::size_t Armed() {
 
 void SetResolveHookForTest(void (*hook)()) {
     State().resolveHook.store(hook, std::memory_order_release);
+}
+
+void NoteDeadline() {
+    if (!Enabled()) return;
+    auto& idle = State().idleBatches;
+    if (idle.load(std::memory_order_relaxed) == 0) return;
+    if (idle.exchange(0, std::memory_order_relaxed) >= IdleBatchLimit) Count("Graphics.LabelDemand.rearm");
 }
 
 bool StillClosed() {
@@ -292,6 +306,9 @@ std::size_t Armed() {
 }
 
 void SetResolveHookForTest(void (*)()) {
+}
+
+void NoteDeadline() {
 }
 
 bool StillClosed() {
