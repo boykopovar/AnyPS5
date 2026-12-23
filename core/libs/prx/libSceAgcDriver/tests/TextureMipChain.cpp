@@ -1090,6 +1090,13 @@ void TestShaderLevelsPastTheView(const Context& context, TextureDetiler& detiler
     const auto rebased = DecodeTextureResource(unallocatedLevel.dwords);
     Require(rebased.width == 1u && rebased.height == 1u && rebased.mipCount == 1u && rebased.baseLevel == 0u && rebased.lastLevel == 0u, "a single level beyond MAX_MIP did not retain main's one-level surface");
     Require(accepts(ShaderRecompiler::ImageLevelUseLoad, ShaderRecompiler::NoTable, unallocatedLevel), "a plain load of a single rebased level beyond MAX_MIP must reach the surface decoder");
+    auto packed = imageWords(13, 4, 4, 1, 3, 3, 1);
+    packed.dwords[3] |= 0x1bu << 20u;
+    const auto tail = DecodeTextureResource(packed.dwords);
+    Require(tail.baseLevel == 3u && tail.mipCount == 4u, "the 4x4 R64KBX mip tail did not retain level 3");
+    Require(!accepts(ShaderRecompiler::ImageLevelUseLoad, ShaderRecompiler::NoTable, packed), "image_load must not read level 2 for level 3 in a 4x4 mip tail");
+    Require(accepts(ShaderRecompiler::ImageLevelUseMipLoad, ShaderRecompiler::NoTable, unallocatedLevel), "image_load_mip must reach the rebased one-level surface");
+    Require(accepts(ShaderRecompiler::ImageLevelUseLodQuery, ShaderRecompiler::NoTable, unallocatedLevel), "image_get_lod must reach the rebased one-level surface");
     const auto single = imageWords(13, 28, 1, 4, 7, 7, 9);
     Require(accepts(ShaderRecompiler::ImageLevelUseQuery, ShaderRecompiler::NoTable, single), "a single-level query past the chain must retain its one level");
     Require(accepts(ShaderRecompiler::ImageLevelUseQuery, 0u, single), "a single-level image table query past the chain needs no missing-level metadata");
