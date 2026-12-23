@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-HEADER = ROOT / "core/libs/prx/libSceAgcDriver/tests/DecoderLlvmReference.hpp"
+HEADER = ROOT / "core/shader/recompiler/tests/DecoderLlvmReference.hpp"
 OPCODES = ROOT / "core/shader/recompiler/RdnaDecoder/include/RdnaDecoder/RdnaOpcode.hpp"
 TARGET = ("-triple=amdgcn", "-mcpu=gfx1013", "-mattr=+wavefrontsize32,-wavefrontsize64")
 ENTRY = re.compile(r'^    \{Op::(\w+), \d+u, \{([^}]*)\}, "((?:\\.|[^"\\])*)"(?:, "([^"]*)")?\},$', re.M)

@@ -399,16 +399,16 @@ if(BUILD_TESTING)
     add_test(NAME shader_image_overwrite_proof COMMAND shader_image_overwrite_proof_tests)
     set_tests_properties(shader_image_overwrite_proof PROPERTIES TIMEOUT 20)
     file(GLOB shaderDecoderSources CONFIGURE_DEPENDS core/shader/recompiler/RdnaDecoder/src/*.cpp)
-    add_test_executable(agc_decoder_llvm_reference_tests
-        core/libs/prx/libSceAgcDriver/tests/DecoderLlvmReference.cpp
+    add_test_executable(shader_decoder_llvm_reference_tests
+        core/shader/recompiler/tests/DecoderLlvmReference.cpp
         ${shaderDecoderSources})
-    target_include_directories(agc_decoder_llvm_reference_tests PRIVATE
+    target_include_directories(shader_decoder_llvm_reference_tests PRIVATE
         core/shader/recompiler
         core/shader/recompiler/IntermediateRepresentation/include
         core/shader/recompiler/RdnaDecoder/include
         core/shader/recompiler/ControlFlow/include)
-    add_test(NAME agc_decoder_llvm_reference COMMAND agc_decoder_llvm_reference_tests)
-    set_tests_properties(agc_decoder_llvm_reference PROPERTIES TIMEOUT 20)
+    add_test(NAME shader_decoder_llvm_reference COMMAND shader_decoder_llvm_reference_tests)
+    set_tests_properties(shader_decoder_llvm_reference PROPERTIES TIMEOUT 20)
     add_test_executable(pad_command_file_tests core/libs/prx/libScePad/tests/InputCommandFile.cpp)
     target_include_directories(pad_command_file_tests PRIVATE core/libs)
     add_test(NAME pad_command_file COMMAND pad_command_file_tests)
