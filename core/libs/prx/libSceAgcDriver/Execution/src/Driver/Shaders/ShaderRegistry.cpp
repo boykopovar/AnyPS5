@@ -991,7 +991,7 @@ struct UserDataCallSites {
 
 namespace {
 
-constexpr std::size_t UserDataLinksPerProgram = 8u;
+constexpr std::size_t UserDataLinksPerProgram = 32u;
 
 std::vector<std::uint32_t> LinkGraphicsUserDataTail(const ShaderRecompiler::RecompileRequest& request, const ShaderSnapshot& snapshot) {
     using Stage = ShaderRecompiler::ShaderStage;
@@ -1283,17 +1283,33 @@ std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(con
         if (!link.sites->tableCalls.empty() && !std::ranges::equal(link.tableUserData, request.context.userData)) return false;
         return true;
     };
+    const auto calledHere = [&](const PreparedShaderState::UserDataLink& link) {
+        if (link.linked == nullptr || link.callees.size() != link.sites->calls.size()) return false;
+        for (std::size_t index = 0; index < link.callees.size(); ++index) {
+            if (addressOf(link.sites->calls[index]) != link.callees[index]) return false;
+        }
+        return link.sites->tableCalls.empty() || std::ranges::equal(link.tableUserData, request.context.userData);
+    };
     auto& prepared = *snapshot.prepared;
     std::vector<PreparedShaderState::UserDataLink> candidates;
+    std::shared_ptr<const UserDataCallSites> sites;
     {
         std::lock_guard lock(prepared.mutex);
-        std::copy_if(prepared.userDataLinks.begin(), prepared.userDataLinks.end(), std::back_inserter(candidates), sameProgram);
+        for (auto kept = prepared.userDataLinks.rbegin(); kept != prepared.userDataLinks.rend(); ++kept) {
+            if (!sameProgram(*kept)) continue;
+            if (sites == nullptr) sites = kept->sites;
+            if (calledHere(*kept)) candidates.push_back(*kept);
+        }
     }
-    std::shared_ptr<const UserDataCallSites> sites;
-    for (auto candidate = candidates.rbegin(); candidate != candidates.rend(); ++candidate) {
-        sites = candidate->sites;
-        if (candidate->linked != nullptr && unchanged(*candidate)) {
-            auto reused = std::make_shared<PreparedShaderState::UserDataLink>(*candidate);
+    for (auto& candidate : candidates) {
+        if (unchanged(candidate)) {
+            {
+                std::lock_guard lock(prepared.mutex);
+                auto& links = prepared.userDataLinks;
+                const auto memo = std::find_if(links.begin(), links.end(), [&](const auto& kept) { return sameProgram(kept) && kept.linked == candidate.linked; });
+                if (memo != links.end()) std::rotate(memo, std::next(memo), links.end());
+            }
+            auto reused = std::make_shared<PreparedShaderState::UserDataLink>(std::move(candidate));
             if (!record) {
                 reused->keptDependencies.clear();
                 return reused;

@@ -32,6 +32,12 @@ alignas(256) std::array<std::uint32_t, 2> First{};
 alignas(256) std::array<std::uint32_t, 2> Second{};
 alignas(256) std::array<std::uint32_t, Threads> Output{};
 
+struct alignas(256) CalleeSlot {
+    std::array<std::uint32_t, 2> code{};
+};
+constexpr std::uint32_t CycledCallees = 12;
+std::array<CalleeSlot, CycledCallees> Cycled{};
+
 std::array<std::uint32_t, 2> AddInline(std::uint32_t value) {
     return {0x4a020280u + value, 0xbe80200eu};
 }
@@ -121,7 +127,14 @@ void Run(AgcDriver::VulkanDevice& device) {
         fixture.Check(First.data(), Second.data(), 3u * (value + 64u), "first callee rewritten to add " + std::to_string(value));
     }
     links = fixture.Links();
-    Require(links.size() == 8u && links.back().code.front() == std::vector<std::uint32_t>(First.begin(), First.end()), "the user-data links of one program are not limited to the eight most recent");
+    Require(links.size() == 13u && links.back().code.front() == std::vector<std::uint32_t>(First.begin(), First.end()), "a program with thirteen callee versions did not keep a link for each");
+
+    for (std::uint32_t value = 20; value < 50; ++value) {
+        First = AddInline(value);
+        fixture.Check(First.data(), Second.data(), 3u * (value + 64u), "first callee rewritten to add " + std::to_string(value));
+    }
+    links = fixture.Links();
+    Require(links.size() == 32u && links.back().code.front() == std::vector<std::uint32_t>(First.begin(), First.end()), "the user-data links of one program are not limited to the 32 most recently used");
 
     Fixture unlinked(device);
     First = AddInline(7u);
@@ -143,6 +156,25 @@ void Run(AgcDriver::VulkanDevice& device) {
     Require(links.size() == 1u && std::ranges::equal(links.front().keptDependencies, takenBlocks, [](const auto& kept, const auto& block) { return kept.lock() == block; }), "a reuse that no caller takes changed the blocks the link points at");
 }
 
+void RunCycledCallees(AgcDriver::VulkanDevice& device) {
+    Fixture fixture(device);
+    Second = AddInline(64u);
+    std::vector<std::shared_ptr<const ShaderRecompiler::LinkedCalls>> linked;
+    for (std::uint32_t index = 0; index < CycledCallees; ++index) {
+        Cycled[index].code = AddInline(index + 1u);
+        fixture.Check(Cycled[index].code.data(), Second.data(), 3u * (index + 1u + 64u), "cycled callee " + std::to_string(index));
+        linked.push_back(fixture.linking->linked);
+    }
+    Require(fixture.Links().size() == CycledCallees, "a program called through twelve callee addresses did not keep a link for each");
+    for (std::uint32_t index = 0; index < CycledCallees; ++index) {
+        fixture.Check(Cycled[index].code.data(), Second.data(), 3u * (index + 1u + 64u), "cycled callee " + std::to_string(index) + " again");
+        Require(fixture.linking->linked == linked[index], "callee address " + std::to_string(index) + " of twelve linked the program again instead of reusing its link");
+    }
+    Require(fixture.Links().size() == CycledCallees, "cycling through twelve callee addresses grew the kept links");
+    fixture.Check(Cycled.front().code.data(), Second.data(), 3u * (1u + 64u), "first cycled callee reused last");
+    Require(fixture.Links().back().linked == linked.front(), "a reused user-data link did not become the most recently used one");
+}
+
 }
 
 int main() {
@@ -150,6 +182,7 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         Run(*device);
+        RunCycledCallees(*device);
         std::puts("user-data link reuse tests passed");
         return 0;
     } catch (const std::exception& error) {
