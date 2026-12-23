@@ -1870,6 +1870,45 @@ void keepsGuardsOffCasesOfASecondSwitchLoadedThroughACopy() {
     for (const auto& site : sites) require(site.Address >= lastCase || site.Address + site.Length <= lastCase, "a guard covered a case of a second switch whose table is loaded through a copy and ends at the first switch's bound");
 }
 
+void keepsGuardsOffCasesOfASecondSwitchWhoseFirstEntryLeavesTheLeaf() {
+    const std::vector<std::uint8_t> code{
+        0x48, 0x89, 0x74, 0x24, 0xe0, 0x85, 0xd2, 0x75, 0x15, 0x83, 0xff, 0x01, 0x77, 0x28,
+        0x48, 0x8d, 0x0d, 0x27, 0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0xb9, 0x48, 0x01, 0xc8, 0xff, 0xe0,
+        0x4c, 0x8d, 0x05, 0x1f, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xc1, 0x48, 0x63, 0x04, 0xb9, 0x48, 0x01, 0xc8, 0xff, 0xe0,
+        0x89, 0x32, 0x89, 0x72, 0x04, 0x48, 0x8b, 0x44, 0x24, 0xe0, 0xc3,
+        0xfa, 0xff, 0xff, 0xff, 0xfa, 0xff, 0xff, 0xff,
+        0x10, 0x00, 0x00, 0x00, 0xed, 0xff, 0xff, 0xff, 0xed, 0xff, 0xff, 0xff, 0xef, 0xff, 0xff, 0xff,
+        0xc3,
+    };
+    auto input = image({code});
+    input.functions.front().End = input.functions.front().Begin + 60;
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, &guards);
+    const auto lastCase = input.functions.front().Begin + 51;
+    for (const auto& site : sites) require(site.Address >= lastCase || site.Address + site.Length <= lastCase, "a guard covered a case of a second switch whose table starts with an entry outside the leaf");
+}
+
+void keepsGuardsOffCasesOfTwoSwitchesSharingOneDispatch() {
+    const std::vector<std::uint8_t> code{
+        0x48, 0x89, 0x74, 0x24, 0xe0, 0x85, 0xd2, 0x75, 0x0e,
+        0x83, 0xff, 0x01, 0x77, 0x23, 0x48, 0x8d, 0x0d, 0x22, 0x00, 0x00, 0x00, 0xeb, 0x0c,
+        0x83, 0xff, 0x01, 0x77, 0x15, 0x48, 0x8d, 0x0d, 0x1c, 0x00, 0x00, 0x00,
+        0x48, 0x63, 0x04, 0xb9, 0x48, 0x01, 0xc8, 0xff, 0xe0,
+        0x89, 0x32, 0x89, 0x72, 0x04, 0x48, 0x8b, 0x44, 0x24, 0xe0, 0xc3,
+        0xfa, 0xff, 0xff, 0xff, 0xf7, 0xff, 0xff, 0xff, 0xf2, 0xff, 0xff, 0xff, 0xed, 0xff, 0xff, 0xff,
+    };
+    auto input = image({code});
+    input.functions.front().End = input.functions.front().Begin + 55;
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, &guards);
+    const auto secondCase = input.functions.front().Begin + 46;
+    for (const auto& site : sites) require(site.Address >= secondCase || site.Address + site.Length <= secondCase, "a guard covered a case of the first of two switches that share one dispatch");
+}
+
 void keepsIslandsOffCasesOfANeighbouringSwitch() {
     const std::vector<std::uint8_t> leafCode{
         0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0x8b, 0x44, 0x24, 0xe0, 0x48, 0x85, 0xff, 0x74, 0x02, 0x53, 0x5b,
@@ -2061,6 +2100,8 @@ int main() {
         keepsGuardsOffCasesAfterATableEntryThatLeavesTheLeaf();
         keepsIslandsOffCasesOfANeighbouringSwitch();
         keepsGuardsOffCasesOfASecondSwitchLoadedThroughACopy();
+        keepsGuardsOffCasesOfASecondSwitchWhoseFirstEntryLeavesTheLeaf();
+        keepsGuardsOffCasesOfTwoSwitchesSharingOneDispatch();
         keepsIslandsOffTheEntriesOfOtherFunctions();
         leavesSwitchesWhoseIndexChangesAfterItsBoundsCheckUnresolved();
         lowersRspAroundStubsOfOtherPatches();
