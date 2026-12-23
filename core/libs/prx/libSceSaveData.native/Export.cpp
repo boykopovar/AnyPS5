@@ -1157,8 +1157,11 @@ static void restoreSave(const std::string& dirName) {
     TransactionDirectory publication;
     const std::string staging = publication.path + "/prepared/" + dirName;
     make_directories(staging);
-    copy_transaction_save(backup, staging + "/next");
-    if (tree_sizes(staging + "/next") != tree_sizes(backup)) {
+    const std::string next = staging + "/next";
+    const auto blocks = plain_type(blocks_path(backup));
+    copy_transaction_save(backup, next);
+    if (tree_sizes(next) != tree_sizes(backup) || plain_type(param_path(next)) != std::filesystem::file_type::regular ||
+        std::filesystem::file_size(param_path(next)) != sizeof(SaveDataParam) || plain_type(blocks_path(next)) != blocks) {
         throw std::filesystem::filesystem_error("SaveData: the staged copy of the backup is incomplete", staging, std::make_error_code(std::errc::io_error));
     }
     publish_prepared(publication, {save_root() + "/" + dirName});
@@ -1360,6 +1363,9 @@ static int dirNameSearch(const SaveDataDirNameSearchCond* cond, SaveDataDirNameS
         }
     }
     const char* pattern = (localCond.dir_name != nullptr) ? localName.data : nullptr;
+    std::lock_guard lock(g_slots_mutex);
+    const int recovery = recover_publication_if_needed();
+    if (recovery != SAVE_DATA_OK) return recovery;
     const std::string root = save_root();
     if (!path_is_directory(root)) {
         return SAVE_DATA_OK;
@@ -2365,8 +2371,13 @@ static int convert(const SaveDataConvert* param, std::string* traceDir, int* tra
     }
     if (traceDir != nullptr) *traceDir = dirName;
     if (traceUser != nullptr) *traceUser = localConvert.user_id;
-    if (!path_is_directory(save_root() + "/" + dirName)) {
-        return SAVE_DATA_ERROR_NOT_FOUND;
+    {
+        std::lock_guard lock(g_slots_mutex);
+        const int recovery = recover_publication_if_needed();
+        if (recovery != SAVE_DATA_OK) return recovery;
+        if (!path_is_directory(save_root() + "/" + dirName)) {
+            return SAVE_DATA_ERROR_NOT_FOUND;
+        }
     }
     g_convertProgress = 1.0f;
     SaveDataEvent event{};
@@ -2498,6 +2509,8 @@ int APS5_VABI sceSaveDataBackup(const SaveDataBackup* backup) {
     } else {
         std::memcpy(event.title_id.data, title.value, strnlen(title.value, sizeof(event.title_id.data) - 1));
     }
+    const int recovery = recover_publication_if_needed();
+    if (recovery != SAVE_DATA_OK) return recovery;
     const std::string path = save_root() + "/" + dirName;
     std::error_code error;
     if (isMountedDirectory(path, error)) {
@@ -2706,6 +2719,8 @@ static bool save_root_is_directory(std::error_code& error) {
 
 static bool save_directory_paths(std::vector<std::filesystem::path>& paths) {
     paths.clear();
+    std::lock_guard lock(g_slots_mutex);
+    if (recover_publication_if_needed() != SAVE_DATA_OK) return false;
     std::error_code error;
     if (!save_root_is_directory(error)) return !error;
     std::filesystem::directory_iterator it(save_root(), error);
