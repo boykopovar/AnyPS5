@@ -289,7 +289,7 @@ public:
 
     class Background {
     public:
-        Background(CompileMemory& memory, std::uint64_t spirvBytes) : memory(memory), bytes(EstimateHostBytes(spirvBytes)), outer(current) {
+        Background(CompileMemory& memory, std::uint64_t spirvBytes, std::function<void()> blocked = {}) : memory(memory), bytes(EstimateHostBytes(spirvBytes)), outer(current) {
             std::unique_lock lock(memory.mutex);
             for (;;) {
                 if (memory.retrying == 0) {
@@ -303,6 +303,12 @@ public:
                         if (++memory.skipped <= ReportedSkips) std::fprintf(stderr, "[pipeline-compile] background compile skipped: it needs about %llu MiB of host memory and %llu MiB are usable after reserve and job limits\n", static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(usable >> 20u));
                         return;
                     }
+                }
+                if (blocked) {
+                    lock.unlock();
+                    std::exchange(blocked, {})();
+                    lock.lock();
+                    continue;
                 }
                 ++memory.backgroundWaiting;
                 memory.changed.wait_for(lock, memory.poll);
