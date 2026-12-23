@@ -47,6 +47,7 @@ struct WriteIndexOutcomes {
 };
 WriteIndexOutcomes WriteIndexOutcomesCounted();
 std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage = false);
+bool ReclaimCompletedStorageImage(const Context& context, const Recorder& recorder);
 std::uint64_t StorageReclaimScans();
 struct StorageTextureBudgetSnapshot {
     std::optional<std::uint32_t> heap;
@@ -56,16 +57,22 @@ struct StorageTextureBudgetSnapshot {
     std::uint64_t available = 0;
     std::uint64_t ceiling = 0;
     std::uint64_t selectedBudget = 0;
+    std::uint64_t deficit = 0;
 };
 
 StorageTextureBudgetSnapshot CalculateStorageTextureBudget(const VkPhysicalDeviceMemoryProperties& memory, const VkPhysicalDeviceMemoryBudgetPropertiesEXT* reported, std::uint64_t sampledBytes, std::uint64_t storageBytes, bool demand = false);
+struct SampledRelease {
+    std::uint64_t unmoved = 0;
+    std::uint64_t whole = 0;
+};
+SampledRelease SampledReleaseForStorage(const StorageTextureBudgetSnapshot& snapshot, std::uint64_t needed, bool demand);
 std::uint64_t TextureCacheBudget(const VkPhysicalDeviceMemoryProperties& memory);
 std::uint64_t StorageTextureCeiling(const VkPhysicalDeviceMemoryProperties& memory, const VkPhysicalDeviceMemoryBudgetPropertiesEXT* reported);
 std::uint64_t StorageTextureBudget(const VkPhysicalDeviceMemoryProperties& memory, const VkPhysicalDeviceMemoryBudgetPropertiesEXT* reported, std::uint64_t sampledBytes, std::uint64_t storageBytes, bool demand = false);
 std::uint64_t SampledTextureBudget(const VkPhysicalDeviceMemoryProperties& memory, const VkPhysicalDeviceMemoryBudgetPropertiesEXT* reported, std::uint64_t textureBytes, std::uint64_t storageBytes = 0, bool demand = false);
 bool SampledBudgetReportDue(std::uint64_t reported, std::uint64_t budget, std::chrono::steady_clock::duration sinceReport);
 std::optional<std::uint32_t> LargestDeviceLocalHeap(const VkPhysicalDeviceMemoryProperties& memory);
-std::uint64_t StorageTextureCacheBudget(const Context& context);
+std::uint64_t StorageTextureCacheBudget(const Context& context, std::uint64_t required = 0, bool evictsRecent = false);
 inline constexpr std::uint64_t SpareSnapshotPresents = 16;
 struct TextureCacheUse {
     std::size_t sampledEntries = 0;
@@ -87,15 +94,19 @@ std::shared_ptr<Texture> CachedTableTexture(const Context& context, std::span<co
 bool SampledTexturesShareEntry(std::span<const std::uint32_t> first, std::span<const std::uint32_t> second);
 bool AnyPendingCpuWrites(const Context& context);
 bool CompletePendingCpuWrites(const Context& context, std::uint64_t address, std::size_t bytes);
+enum class AddressStores { None, OutsideGuestMemory, GuestMemory };
+AddressStores SpirvAddressStores(std::span<const std::uint32_t> words);
 bool SpirvStoresThroughAddresses(std::span<const std::uint32_t> words);
 bool SpirvFaultReportOnly(std::span<const std::uint32_t> words, std::uint32_t set, std::uint32_t binding);
 bool ShaderStoresThroughAddresses(const ShaderRecompiler::SharedSpirv& spirv);
+bool ProgramStoresThroughAddresses(const ShaderRecompiler::RecompileResult& program);
 void LastRecordIndicesSorted(std::span<const void* const> logged, std::span<const void* const> objects, std::vector<std::size_t>& indices);
 void LastRecordIndices(std::span<const void* const> logged, std::span<const void* const> objects, std::vector<std::size_t>& indices);
 
 // The cached storage image of a surface (render targets use it as their resident image); brought up
 // to date with guest memory before it is returned.
 std::shared_ptr<StorageTexture> CachedStorageSurface(const Context& context, const GuestTextureResource& resource);
+GuestTextureResource UnmappedArrayViewSlice(const GuestTextureResource& resource);
 const ShaderRecompiler::ImageOverwriteDispatch*& OverwriteDispatch();
 class OverwriteDispatchScope {
 public:
@@ -112,6 +123,7 @@ std::shared_ptr<StorageTexture> CachedStorageLayers(const Context& context, cons
 // would return); a true answer counts as a use for the cache's eviction order, as a lookup would.
 bool StorageImageCached(const Context& context, const StorageTexture* image);
 bool StorageImageServesKeys(const StorageTexture& image, std::uint64_t dccAddress);
+bool StorageImageServesMetadata(const StorageTexture& image, const GuestTextureResource& resource);
 std::shared_ptr<StorageTexture> RepeatStorageSurface(const Context& context, const GuestTextureResource& resource, const std::shared_ptr<StorageTexture>& stored);
 
 // Defined in Texture.cpp beside the pending-results registry, for the fast Revalidate below: whether
@@ -283,6 +295,8 @@ public:
     ShaderResources(const Context& context, const CompiledShader& compute, std::span<const GuestMemorySnapshot> snapshots, bool deferred, std::uint64_t dispatchThreads = 0, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear = std::nullopt);
     void Complete();
     bool Completed() const { return completed; }
+    bool StaleUnlockedAddress() const;
+    bool UnlockedAddressPrepare() const { return unlockedAddress; }
     ~ShaderResources();
     ShaderResources(const ShaderResources&) = delete;
     ShaderResources& operator=(const ShaderResources&) = delete;
@@ -334,11 +348,12 @@ public:
         std::shared_ptr<DrawBindings> bindings;
         std::shared_ptr<std::atomic<bool>> ownRecord;
     };
-    std::shared_ptr<DrawUse> BeginDrawUse(Recorder& recorder) const;
-    void CompleteDrawUse(const DrawUse& use) const;
+    std::shared_ptr<DrawUse> BeginDrawUse(Recorder& recorder, bool separateBindings) const;
+    void CompleteDrawUse(DrawUse& use) const;
     void BindDrawUse(VkCommandBuffer commands, VkPipelineLayout layout, const DrawUse* use) const;
     std::shared_ptr<DrawBindings> PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved = {}, bool movedOnly = false, const BdaResources* faultRecord = nullptr) const;
     std::optional<std::vector<MovedBuffer>> MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target) const;
+    static std::uint64_t GuestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element);
     static std::uint64_t BytesUpToTarget(std::uint64_t address, std::uint64_t bytes, std::uint64_t stride, const ColorTarget* target);
     enum class MoveRefusal : std::size_t { None, Shape, NotGuest, Written, Limit, Inaccessible, Overlap, Bindings, OldInputPending, Count };
     struct MoveProof {
@@ -357,6 +372,7 @@ public:
     // (storage images stay there; buffer ranges are noted so CPU reads wait); WriteBackBuffers runs
     // once the work completed.
     void MarkGpuWrites(Recorder& recorder, const DrawBindings* bindings = nullptr, const CompiledShader* compute = nullptr);
+    void RequireStorageDccKeysWritable() const;
     void WriteBackBuffers();
     // Whether WriteBackBuffers has anything the CPU must see (copied written buffers, BDA faults).
     bool NeedsCompletion() const { return (bda != nullptr && faultChecks) || guestMemory.HasCopiedWrites(); }
@@ -368,6 +384,7 @@ public:
     const void* MemoryOwner() const { return &guestMemory; }
     void CopyBacksAfterRun(std::shared_ptr<ShaderResources> self) { afterRunSelf = std::move(self); }
     void RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out, bool dataWritten = true) const;
+    void MovedRunAccesses(const DrawBindings& bindings, std::vector<std::array<std::uint64_t, 3>>& out) const;
     bool HoldsLease() const { return guestMemory.HoldsLease(); }
     bool StorePages() const;
     bool SpaceReuse() const { return spaceReuse; }
@@ -390,6 +407,7 @@ public:
     bool CopiedWritesOverlap(std::uint64_t address, std::size_t bytes) const { return guestMemory.CopiedWritesOverlap(address, bytes); }
     // Whether a region the recorded work reads in place through a host import overlaps the range.
     bool ReadsOverlap(std::uint64_t address, std::size_t bytes) const;
+    bool DescriptorRangesOverlap(std::uint64_t address, std::size_t bytes, std::span<const MovedBuffer> moved = {}) const;
     // The recorder's hazard tracker inputs (Recorder::NoteAccess): the written elements' guest
     // ranges, the regions read in place, and the storage images with whether each is written.
     const std::vector<std::pair<std::uint64_t, std::uint64_t>>& GpuWrites() const { return guestMemory.Writes(); }
@@ -531,7 +549,12 @@ private:
     friend class AgcDriver::VulkanDevice;
     bool refreshData(VkCommandBuffer commands, const CompiledShader& shader, Recorder* recorder);
     std::optional<std::size_t> shaderDataAllocation(const CompiledShader& shader) const;
-    VkBuffer shaderDataBuffer(const CompiledShader& shader) const;
+    struct BoundData {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0;
+        const DrawBindings::Snapshot* snapshot = nullptr;
+    };
+    std::optional<BoundData> boundShaderData(const CompiledShader& shader, const DrawBindings* overlay) const;
     void forgetShaderDataWords(const CompiledShader& shader);
     struct DescribedRange {
         const char* kind;
@@ -633,8 +656,8 @@ private:
     // `written` is the element's DescriptorBinding::bufferWritten: a read-only element binds the
     // same way but is left out of the write set (no write-back, no pending-write note). `atomic`
     // is its bufferAtomic (see GuestBufferMemory::AddWritable).
-    std::size_t addGuestBuffer(std::span<const std::uint32_t> words, const ColorTarget* target, std::uint64_t indexAddress, std::size_t indexBytes, bool written, bool atomic, bool read, std::uint32_t extent);
-    std::uint64_t guestBufferBytes(std::span<const std::uint32_t> words) const;
+    std::size_t addGuestBuffer(const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t element, const ColorTarget* target, std::uint64_t indexAddress, std::size_t indexBytes, bool written, bool atomic, bool read, std::uint32_t extent);
+    std::uint64_t guestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) const;
     std::size_t addDataBuffer(std::span<const std::uint32_t> words);
     void requireGuestBuffers(std::span<const MovedBuffer> moved = {}) const;
     bool movedInPlace(Recorder& recorder, const Allocation& item, std::uint64_t address, std::uint64_t size, MovedBuffer& entry, bool counted = true) const;
@@ -684,9 +707,9 @@ private:
     void applySamplerVariants();
     void forgetDeferredInputs();
     void release() noexcept;
-    void prepareAddressBindings(std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots);
+    bool prepareAddressBindings(std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, bool cachedOnly = false);
     VkDescriptorBufferInfo descriptor(Allocation& allocation);
-    VkDescriptorBufferInfo wholeDwordRange(VkDescriptorBufferInfo info) const;
+    VkDescriptorBufferInfo wholeDwordRange(VkDescriptorBufferInfo info, bool written) const;
     void noteReusable();
     std::optional<BorderColor> readBorderColor(std::span<const std::uint32_t> words);
     void reportDescriptorCaches() const;
@@ -856,7 +879,11 @@ private:
     std::vector<std::shared_ptr<StorageTexture>> storageTextures;
     std::vector<VkImageView> multisampleStorageViews;
     std::vector<std::uint32_t> storageMips;
-    std::vector<std::uint64_t> storageKeys;
+    struct StorageBindingKeys {
+        std::uint64_t address;
+        bool alphaOnMsb;
+    };
+    std::vector<StorageBindingKeys> storageKeys;
     std::vector<bool> storageFirstLayer;
     std::vector<bool> storageLayered;
     std::vector<bool> storageWritten;
@@ -880,6 +907,7 @@ private:
     std::vector<SamplerSource> samplerSources;
     bool readsBorderColorTable = false;
     bool reusable = false;
+    bool unresolvedLiveTableEntry = false;
     bool perUseTextures = false;
     std::vector<DirectRegion> directRegions;
     std::vector<ValidatedSurface> validatedTextures;
@@ -889,10 +917,12 @@ private:
     // no image other than the object's own sources has results pending over its surfaces and
     // regions, so those checks are skipped (see fastRevalidate).
     std::uint64_t pendingSerialSeen = 0;
+    std::uint64_t depthSerialSeen = 0;
     std::uint64_t provedEpoch = 0;
     std::uint64_t provedProof = 0;
     std::uint64_t provedPending = 0;
     std::uint64_t provedRetired = 0;
+    std::uint64_t provedDepth = 0;
     bool revalidateFull(std::span<const CompiledShader> shaders, ProofReport* report);
     // The import table's identity when the direct regions' serials were last proved.
     HostImportsProof importsProof;
@@ -927,6 +957,9 @@ private:
     std::span<const GuestMemorySnapshot> deferredSnapshots;
     // The deferred build is address-based: everything runs in Complete().
     bool lockedBuild = false;
+    bool unlockedAddress = false;
+    std::uint64_t addressStageForget = 0;
+    std::uint64_t addressStageGeneration = 0;
     // Stage A runs without the device lock (a deferred, non-address-based build).
     bool unlockedPrepare = false;
     bool completed = false;
@@ -959,8 +992,11 @@ public:
     // With `object`, erases the entry only while it still holds that object (a replacement made
     // meanwhile by another worker stays).
     void Remove(const Key& key, const ShaderResources* object = nullptr);
+    bool TryDropReleasedTextures(std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
     void RemoveImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
     bool TryRemoveImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
+    bool TryRemoveUnusedImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>& evicted);
+    bool TryDropSampled(std::size_t maxEntries, std::vector<std::shared_ptr<ShaderResources>>& evicted);
     // Moves the entry to the front of the LRU (a recipe hit uses its template without Find, and a
     // hot template must not age out under the recipes that depend on it); false when no entry.
     bool Touch(const Key& key);
@@ -983,7 +1019,7 @@ private:
     void noteEvicted(const Key& key);
     void noteReturn(const Key& key);
     void noteUse(const Key& key);
-    void removeImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted);
+    void removeImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted, bool unusedOnly = false);
     struct KeyHash {
         std::size_t operator()(const Key& key) const noexcept {
             constexpr std::uint64_t Prime = 0x9e3779b97f4a7c15ull;

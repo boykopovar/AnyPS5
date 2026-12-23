@@ -158,7 +158,7 @@ void APS5_VABI srand48_nid_postfix(std::int64_t seedval) {
 }
 
 std::uint16_t* APS5_VABI seed48_nid_postfix(const std::uint16_t* seed) {
-    if (seed == nullptr) throw std::invalid_argument("seed48: null seed");
+    if (seed == nullptr) GuestFault_nid_no_patch(__func__);
     std::array<std::uint16_t, 3> words{};
     if (!GuestCopyIn_nid_no_patch(words.data(), seed, sizeof(words))) throw std::invalid_argument("seed48: unreadable seed");
     std::lock_guard lock(g_randomLock);
@@ -169,7 +169,7 @@ std::uint16_t* APS5_VABI seed48_nid_postfix(const std::uint16_t* seed) {
 }
 
 void APS5_VABI lcong48_nid_postfix(const std::uint16_t* parameters) {
-    if (parameters == nullptr) throw std::invalid_argument("lcong48: null parameters");
+    if (parameters == nullptr) GuestFault_nid_no_patch(__func__);
     std::array<std::uint16_t, 7> words{};
     if (!GuestCopyIn_nid_no_patch(words.data(), parameters, sizeof(words))) throw std::invalid_argument("lcong48: unreadable parameters");
     std::lock_guard lock(g_randomLock);

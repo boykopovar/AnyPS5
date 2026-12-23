@@ -143,8 +143,10 @@ struct HostStall {
     TimedWait::Condition ended;
     std::uint64_t next = 1;
     std::map<std::uint64_t, std::uint64_t> open;
+    std::uint64_t lastChainEnd = 0;
     std::uint64_t held = 0;
     std::uint64_t holding = 0;
+    std::uint64_t chaining = 0;
 };
 
 struct HoldingSleep {
@@ -159,6 +161,9 @@ HostStall& Stall() {
 }
 
 constexpr std::uint64_t HELD_SLEEP_NANOS = 500000000ULL;
+constexpr std::uint64_t STALL_CHAIN_MIN_NANOS = 20000000ULL;
+constexpr std::uint64_t STALL_CHAIN_GAP_NANOS = 250000000ULL;
+constexpr std::uint64_t STALL_CHAIN_HOLD_NANOS = 4000000000ULL;
 
 bool HoldSleepsForHostStalls() {
     static const bool enabled = std::getenv("APS5_SLEEP_HOLD") != nullptr;
@@ -211,7 +216,11 @@ extern "C" std::uint64_t KernelBeginHostStall_nid_no_patch() {
 extern "C" void KernelEndHostStall_nid_no_patch(std::uint64_t id) {
     auto& stall = Stall();
     std::lock_guard lock(stall.mutex);
-    if (stall.open.erase(id) == 0) return;
+    const auto found = stall.open.find(id);
+    if (found == stall.open.end()) return;
+    const auto now = TimedWait::NowNanos();
+    if (now - found->second >= STALL_CHAIN_MIN_NANOS) stall.lastChainEnd = now;
+    stall.open.erase(found);
     stall.ended.NotifyAll();
 }
 
@@ -461,6 +470,10 @@ static std::uint64_t SleepDeadline(std::uint64_t start, std::uint64_t nanos) {
     return start + std::min(nanos, std::numeric_limits<std::uint64_t>::max() - start);
 }
 
+static bool StallChainContinues(const HostStall& stall, std::uint64_t now) {
+    return !stall.open.empty() || (stall.lastChainEnd != 0 && now - stall.lastChainEnd < STALL_CHAIN_GAP_NANOS);
+}
+
 static void HoldForHostStall(std::uint64_t nanos, std::uint64_t deadline, bool cancellable) {
     if (nanos < HELD_SLEEP_NANOS || !HoldSleepsForHostStalls()) return;
     auto& stall = Stall();
@@ -475,6 +488,18 @@ static void HoldForHostStall(std::uint64_t nanos, std::uint64_t deadline, bool c
         }
         if (ThreadCancel::Requested()) return;
         ThreadCancel::Wait(stall.ended, lock, std::nullopt);
+    }
+    const auto limit = SleepDeadline(deadline, STALL_CHAIN_HOLD_NANOS);
+    for (auto now = TimedWait::NowNanos(); now < limit && StallChainContinues(stall, now); now = TimedWait::NowNanos()) {
+        waited = true;
+        const HoldingSleep chaining(stall.chaining);
+        const auto until = stall.open.empty() ? std::min(limit, stall.lastChainEnd + STALL_CHAIN_GAP_NANOS) : limit;
+        if (!cancellable) {
+            stall.ended.WaitUntil(lock, until);
+            continue;
+        }
+        if (ThreadCancel::Requested()) return;
+        ThreadCancel::Wait(stall.ended, lock, until);
     }
     if (waited) ++stall.held;
 }
@@ -502,6 +527,7 @@ static void SleepUntilComplete(std::uint64_t nanos) {
     ThreadCancel::Check();
     const auto deadline = SleepDeadline(TimedWait::NowNanos(), nanos);
     SleepWake::Sleep(nanos);
+    ParkCurrentGuestThread_nid_no_patch();
     HoldForHostStall(nanos, deadline, false);
     ThreadCancel::Check();
 }
@@ -719,6 +745,12 @@ std::uint64_t HoldingGuestSleepsForTesting() {
     std::lock_guard lock(stall.mutex);
     return stall.holding;
 }
+
+std::uint64_t ChainHoldingGuestSleepsForTesting() {
+    auto& stall = Stall();
+    std::lock_guard lock(stall.mutex);
+    return stall.chaining;
+}
 #endif
 
 #ifdef APS5_MQUEUE_TESTING
@@ -743,13 +775,11 @@ static int ReadClock(int clockId, KernelTimespec* tp) {
     if (clockId == SLOW_CLOCK_ID) {
         KernelTimespec monotonic{};
         if (ReadClock(4, &monotonic) != 0) return -1;
-        constexpr std::int64_t rateDivisor = 64;
         constexpr std::int64_t ticksPerSecond = 32768;
-        constexpr std::int64_t monotonicTicksPerSecond = ticksPerSecond / rateDivisor;
-        const auto ticks = (monotonic.tv_sec % rateDivisor) * monotonicTicksPerSecond
-            + monotonic.tv_nsec * monotonicTicksPerSecond / 1000000000;
-        tp->tv_sec = monotonic.tv_sec / rateDivisor;
-        tp->tv_nsec = (ticks * 1000000 / ticksPerSecond) * 1000;
+        const auto ticks = monotonic.tv_sec * ticksPerSecond
+            + monotonic.tv_nsec * ticksPerSecond / 1000000000;
+        tp->tv_sec = ticks / ticksPerSecond;
+        tp->tv_nsec = (ticks % ticksPerSecond) * 1000000 / ticksPerSecond * 1000;
         return 0;
     }
     if (IsCpuClock(clockId)) {
@@ -1105,6 +1135,14 @@ void ResetGuestTimezone_nid_no_patch() {
     std::lock_guard lock(guestTimezoneMutex);
     guestTimezoneStored = false;
     guestTimezone = KernelTimezone{};
+}
+
+bool StoredGuestTimezone_nid_no_patch(std::int32_t* minutesEast, std::int32_t* daylightMinutes) {
+    std::lock_guard lock(guestTimezoneMutex);
+    if (!guestTimezoneStored) return false;
+    if (minutesEast != nullptr) *minutesEast = guestTimezone.tz_minuteswest;
+    if (daylightMinutes != nullptr) *daylightMinutes = guestTimezone.tz_dsttime;
+    return true;
 }
 
 int APS5_VABI sceKernelGettimezone(KernelTimezone* tz) {

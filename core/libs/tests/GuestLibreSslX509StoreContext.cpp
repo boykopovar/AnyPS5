@@ -10,6 +10,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string>
 
 static void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (condition) return;
@@ -17,8 +18,12 @@ static void Require(bool condition, std::source_location location = std::source_
     std::abort();
 }
 
-template<typename TAction> static void RequireThrows(TAction action, std::source_location location = std::source_location::current()) {
-    try { action(); } catch (const std::exception&) { return; }
+template<typename TAction> static void RequireFault(TAction action, const char* function, std::source_location location = std::source_location::current()) {
+    try { action(); } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.starts_with(function) && message.find("faults on") != std::string::npos, location);
+        return;
+    }
     Require(false, location);
 }
 
@@ -62,7 +67,7 @@ static void TestGetError() {
     context.Write<std::int32_t>(ErrorOffset, -7);
     Require(X509_STORE_CTX_get_error_nid_postfix(Context(context)) == -7);
     Require(OnlyChanged(context, ErrorOffset, 4));
-    RequireThrows([] { X509_STORE_CTX_get_error_nid_postfix(nullptr); });
+    RequireFault([] { X509_STORE_CTX_get_error_nid_postfix(nullptr); }, "X509_STORE_CTX_get_error_nid_postfix");
 }
 
 static void TestSetError() {
@@ -75,7 +80,7 @@ static void TestSetError() {
     X509_STORE_CTX_set_error_nid_postfix(Context(context), 0);
     Require(context.Read<std::int32_t>(ErrorOffset) == 0);
     Require(OnlyChanged(context, ErrorOffset, 4));
-    RequireThrows([] { X509_STORE_CTX_set_error_nid_postfix(nullptr, 1); });
+    RequireFault([] { X509_STORE_CTX_set_error_nid_postfix(nullptr, 1); }, "X509_STORE_CTX_set_error_nid_postfix");
 }
 
 static void TestGetErrorDepth() {
@@ -88,7 +93,7 @@ static void TestGetErrorDepth() {
     Require(X509_STORE_CTX_get_error_depth_nid_postfix(Context(context)) == 3);
     X509_STORE_CTX_set_error_nid_postfix(Context(context), 11);
     Require(X509_STORE_CTX_get_error_depth_nid_postfix(Context(context)) == 3);
-    RequireThrows([] { X509_STORE_CTX_get_error_depth_nid_postfix(nullptr); });
+    RequireFault([] { X509_STORE_CTX_get_error_depth_nid_postfix(nullptr); }, "X509_STORE_CTX_get_error_depth_nid_postfix");
 }
 
 static void TestGetCurrentCert() {
@@ -99,7 +104,7 @@ static void TestGetCurrentCert() {
     context.Write<void*>(CurrentCertOffset, &certificate);
     Require(X509_STORE_CTX_get_current_cert_nid_postfix(Context(context)) == &certificate);
     Require(OnlyChanged(context, CurrentCertOffset, 8));
-    RequireThrows([] { X509_STORE_CTX_get_current_cert_nid_postfix(nullptr); });
+    RequireFault([] { X509_STORE_CTX_get_current_cert_nid_postfix(nullptr); }, "X509_STORE_CTX_get_current_cert_nid_postfix");
 }
 
 static void TestGetChain() {
@@ -110,10 +115,11 @@ static void TestGetChain() {
     context.Write<void*>(ChainOffset, &chain);
     Require(X509_STORE_CTX_get_chain_nid_postfix(Context(context)) == &chain);
     Require(OnlyChanged(context, ChainOffset, 8));
-    RequireThrows([] { X509_STORE_CTX_get_chain_nid_postfix(nullptr); });
+    RequireFault([] { X509_STORE_CTX_get_chain_nid_postfix(nullptr); }, "X509_STORE_CTX_get_chain_nid_postfix");
 }
 
 static void TestGetExData() {
+    RequireFault([] { X509_STORE_CTX_get_ex_data_nid_postfix(nullptr, 0); }, "X509_STORE_CTX_get_ex_data_nid_postfix");
     TestContext context;
     int first = 0;
     int second = 0;
@@ -134,6 +140,7 @@ static void TestGetExData() {
 static int APS5_VABI CompareCertificates(const void*, const void*) { return 0; }
 
 static void TestGet1Chain() {
+    RequireFault([] { X509_STORE_CTX_get1_chain_nid_postfix(nullptr); }, "X509_STORE_CTX_get1_chain_nid_postfix");
     TestContext context;
     context.Write<void*>(ChainOffset, nullptr);
     Require(X509_STORE_CTX_get1_chain_nid_postfix(Context(context)) == nullptr);

@@ -5,6 +5,7 @@
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAvPlayer/include/HttpStream.hpp"
 #include "prx/libSceAvPlayer/include/FileReplacementStream.hpp"
+#include "prx/libSceVideodec2/AvcMetadata.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
 
@@ -46,8 +47,12 @@ constexpr std::size_t VideoPacketLimit = 30;
 constexpr std::size_t AudioPacketLimit = 8;
 constexpr std::size_t AudioOnlyPacketLimit = 30;
 
-std::uint32_t AlignUp(std::uint32_t value, std::uint32_t alignment) {
+std::uint64_t AlignUp64(std::uint64_t value, std::uint64_t alignment) {
     return (value + alignment - 1) / alignment * alignment;
+}
+
+std::uint32_t AlignUp(std::uint32_t value, std::uint32_t alignment) {
+    return static_cast<std::uint32_t>(AlignUp64(value, alignment));
 }
 
 std::uint64_t ToMillis(std::int64_t timestamp, AVRational timeBase) {
@@ -70,8 +75,8 @@ std::uint64_t FrameMillis(const AVFormatContext& format, const AVFrame& frame, A
     if (timestamp == AV_NOPTS_VALUE) timestamp = frame.pts;
     if (timestamp == AV_NOPTS_VALUE) timestamp = frame.pkt_dts;
     if (timestamp == AV_NOPTS_VALUE || timeBase.num <= 0 || timeBase.den <= 0) return 0;
-    const auto origin = av_rescale_q(SourceStart(format), AVRational{1, AV_TIME_BASE}, timeBase);
-    return ToMillis(av_sat_sub64(timestamp, origin), timeBase);
+    const auto micros = av_rescale_q(timestamp, timeBase, AVRational{1, AV_TIME_BASE});
+    return ToMillis(av_sat_sub64(micros, SourceStart(format)), AVRational{1, AV_TIME_BASE});
 }
 
 bool IsStreamSupported(const AVStream& stream) {
@@ -85,6 +90,17 @@ bool HasAspect(AVRational sampleAspect) {
 
 float SampleAspect(AVRational sampleAspect) {
     return HasAspect(sampleAspect) ? static_cast<float>(av_q2d(sampleAspect)) : 0.0f;
+}
+
+std::optional<float> AvcStreamSampleAspect(const AVCodecParameters& parameters, bool ps4Process) {
+    if (ps4Process || parameters.codec_id != AV_CODEC_ID_H264 || !parameters.extradata || parameters.extradata_size <= 0) return std::nullopt;
+    const std::span<const std::uint8_t> config(parameters.extradata, static_cast<std::size_t>(parameters.extradata_size));
+    const auto aspect = Videodec2Avc::ReadConfigurationAspect_nid_no_patch(config);
+    if (!aspect) return std::nullopt;
+    const auto [width, height] = *aspect;
+    if (height == 0) return 0.0f;
+    const auto millionths = std::uint64_t{width} * 1'000'000 / height;
+    return static_cast<float>(static_cast<double>(millionths) / 1'000'000.0);
 }
 
 class Clock {
@@ -159,6 +175,7 @@ struct Frame {
 
 struct Decoder {
     std::atomic<int> stream = -1;
+    int activeStream = -1;
     int switchTo = -1;
     bool video = false;
     AVCodecContext* context = nullptr;
@@ -171,6 +188,7 @@ struct Decoder {
     std::deque<std::uint8_t*> handedOut;
     std::size_t retained = 0;
     std::uint32_t bufferSize = 0;
+    float streamAspect = 0.0f;
     std::uint64_t epoch = 0;
     std::uint64_t skipBefore = 0;
     bool seamless = false;
@@ -234,7 +252,9 @@ public:
         for (unsigned index = 0; index < format->nb_streams; ++index) {
             const auto* stream = format->streams[index];
             if (!IsStreamSupported(*stream)) continue;
-            streams.push_back({static_cast<int>(index), createStreamInfo(*stream), createStreamInfoEx(*stream)});
+            const auto avcAspect = AvcStreamSampleAspect(*stream->codecpar, settings.ps4Process);
+            const auto basic = createStreamInfo(*stream, avcAspect);
+            streams.push_back({static_cast<int>(index), basic, createStreamInfoEx(*stream, basic), avcAspect.has_value()});
         }
         for (const auto& stream : streams) duration = std::max(duration, stream.info.duration);
         return true;
@@ -511,6 +531,7 @@ private:
         int stream;
         AvPlayerStreamInfo info;
         AvPlayerStreamInfoEx infoEx;
+        bool useAvcSpsAspect;
     };
 
     struct Reposition {
@@ -626,7 +647,7 @@ private:
         return true;
     }
 
-    AvPlayerStreamInfo createStreamInfo(const AVStream& stream) const {
+    AvPlayerStreamInfo createStreamInfo(const AVStream& stream, std::optional<float> avcAspect) const {
         AvPlayerStreamInfo info{};
         const auto* parameters = stream.codecpar;
         info.type = parameters->codec_type == AVMEDIA_TYPE_VIDEO ? StreamTypeVideo : StreamTypeAudio;
@@ -636,7 +657,7 @@ private:
         if (info.type == StreamTypeVideo) {
             info.details.video.width = AlignUp(static_cast<std::uint32_t>(parameters->width), VideoHeightAlignment);
             info.details.video.height = AlignUp(static_cast<std::uint32_t>(parameters->height), VideoHeightAlignment);
-            info.details.video.aspect_ratio = SampleAspect(parameters->sample_aspect_ratio);
+            info.details.video.aspect_ratio = avcAspect.value_or(SampleAspect(parameters->sample_aspect_ratio));
             std::memcpy(info.details.video.language_code, language, sizeof(language));
         } else {
             info.details.audio.channel_count = static_cast<std::uint16_t>(parameters->ch_layout.nb_channels);
@@ -647,8 +668,7 @@ private:
         return info;
     }
 
-    AvPlayerStreamInfoEx createStreamInfoEx(const AVStream& stream) const {
-        const auto basic = createStreamInfo(stream);
+    AvPlayerStreamInfoEx createStreamInfoEx(const AVStream& stream, const AvPlayerStreamInfo& basic) const {
         AvPlayerStreamInfoEx info{};
         info.type = basic.type;
         info.duration = basic.duration;
@@ -687,8 +707,14 @@ private:
         if (!decoder.context) return SCE_AVPLAYER_ERROR_NO_MEMORY;
         if (avcodec_parameters_to_context(decoder.context, stream->codecpar) < 0) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
         decoder.context->pkt_timebase = stream->time_base;
-        if (decoder.video) decoder.context->thread_count = static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 4u));
+        if (decoder.video) {
+            decoder.context->thread_count = static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 4u));
+            const auto entry = std::ranges::find(streams, index, &StreamEntry::stream);
+            decoder.streamAspect = entry != streams.end() ? entry->info.details.video.aspect_ratio : 0.0f;
+            if (entry != streams.end() && entry->useAvcSpsAspect) decoder.context->sample_aspect_ratio = {0, 1};
+        }
         if (avcodec_open2(decoder.context, codec, nullptr) < 0) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
+        decoder.activeStream = index;
         return SCE_OK;
     }
 
@@ -699,9 +725,20 @@ private:
         std::uint32_t alignment = 0;
         if (decoder.video) {
             if (decoder.context->width <= 0 || decoder.context->height <= 0) return SCE_AVPLAYER_ERROR_NOT_SUPPORTED;
-            pitch = AlignUp(static_cast<std::uint32_t>(decoder.context->width), VideoPitchAlignment);
-            bufferHeight = AlignUp(static_cast<std::uint32_t>(decoder.context->height), VideoHeightAlignment);
-            decoder.bufferSize = pitch * bufferHeight * 3 / 2;
+            const std::uint64_t alignedPitch = AlignUp64(static_cast<std::uint32_t>(decoder.context->width), VideoPitchAlignment);
+            const std::uint64_t alignedHeight = AlignUp64(static_cast<std::uint32_t>(decoder.context->height), VideoHeightAlignment);
+            if (alignedPitch > std::numeric_limits<std::uint32_t>::max() ||
+                alignedHeight > std::numeric_limits<std::uint32_t>::max() ||
+                (alignedHeight != 0 && alignedPitch > std::numeric_limits<std::uint64_t>::max() / alignedHeight)) {
+                return SCE_AVPLAYER_ERROR_NOT_SUPPORTED;
+            }
+            const std::uint64_t pixels = alignedPitch * alignedHeight;
+            if (pixels > std::numeric_limits<std::uint64_t>::max() / 3 || pixels * 3 / 2 > std::numeric_limits<std::uint32_t>::max()) {
+                return SCE_AVPLAYER_ERROR_NOT_SUPPORTED;
+            }
+            pitch = static_cast<std::uint32_t>(alignedPitch);
+            bufferHeight = static_cast<std::uint32_t>(alignedHeight);
+            decoder.bufferSize = static_cast<std::uint32_t>(pixels * 3 / 2);
             count = settings.videoBuffers;
             decoder.retained = settings.videoBuffers > 3 ? settings.videoBuffers - 3 : 0;
             texture = true;
@@ -789,11 +826,16 @@ private:
         }
     }
 
-    std::uint64_t frameDuration() const {
-        const auto* stream = format->streams[video.stream];
+    std::uint64_t frameDuration(int streamIndex) const {
+        if (streamIndex < 0 || static_cast<unsigned>(streamIndex) >= format->nb_streams) return 0;
+        const auto* stream = format->streams[streamIndex];
         const auto rate = stream->avg_frame_rate.num > 0 && stream->avg_frame_rate.den > 0 ? stream->avg_frame_rate : stream->r_frame_rate;
         if (rate.num <= 0 || rate.den <= 0) return 0;
         return static_cast<std::uint64_t>(av_rescale(1000, rate.den, rate.num));
+    }
+
+    std::uint64_t frameDuration() const {
+        return frameDuration(video.stream.load());
     }
 
     static void recycleFront(Decoder& decoder) {
@@ -1054,7 +1096,7 @@ private:
     }
 
     bool deliverVideo(Decoder& decoder, const AVFrame& frame) {
-        const int index = decoder.stream;
+        const int index = decoder.activeStream;
         const auto timestamp = FrameMillis(*format, frame, format->streams[index]->time_base);
         std::uint64_t epoch = 0;
         std::uint64_t skipBefore = 0;
@@ -1066,7 +1108,7 @@ private:
             seamless = decoder.seamless;
             decoder.seamless = false;
         }
-        if (timestamp + frameDuration() <= skipBefore) {
+        if (timestamp + frameDuration(index) <= skipBefore) {
             std::lock_guard lock(mutex);
             decoder.seamless = seamless;
             return true;
@@ -1078,9 +1120,13 @@ private:
                 return true;
             }
         }
+        if (frame.width <= 0 || frame.height <= 0) {
+            events.OnError();
+            return false;
+        }
         const auto width = static_cast<std::uint32_t>(frame.width);
         const auto height = static_cast<std::uint32_t>(frame.height);
-        if (AlignUp(width, VideoPitchAlignment) > pitch || AlignUp(height, VideoHeightAlignment) > bufferHeight) {
+        if (AlignUp64(width, VideoPitchAlignment) > pitch || AlignUp64(height, VideoHeightAlignment) > bufferHeight) {
             APS5_LOG_ERR("Video frame %ux%u exceeds the %ux%u output buffers", width, height, pitch, bufferHeight);
             events.OnError();
             return false;
@@ -1088,7 +1134,8 @@ private:
         std::uint8_t* buffer = nullptr;
         if (const auto acquired = acquireBuffer(decoder, epoch, buffer); acquired != Acquire::Buffer) return acquired == Acquire::Stale;
         auto* chroma = buffer + static_cast<std::size_t>(pitch) * bufferHeight;
-        scaler = sws_getCachedContext(scaler, frame.width, frame.height, static_cast<AVPixelFormat>(frame.format), frame.width, frame.height, AV_PIX_FMT_NV12, SWS_BILINEAR, nullptr, nullptr, nullptr);
+        const auto samples = frame.format == AV_PIX_FMT_YUVJ420P ? AV_PIX_FMT_YUV420P : static_cast<AVPixelFormat>(frame.format);
+        scaler = sws_getCachedContext(scaler, frame.width, frame.height, samples, frame.width, frame.height, AV_PIX_FMT_NV12, SWS_BILINEAR, nullptr, nullptr, nullptr);
         std::uint8_t* planes[4] = {buffer, chroma, nullptr, nullptr};
         const int strides[4] = {static_cast<int>(pitch), static_cast<int>(pitch), 0, 0};
         if (!scaler || sws_scale(scaler, frame.data, frame.linesize, 0, frame.height, planes, strides) < 0) {
@@ -1108,7 +1155,7 @@ private:
         info.timestamp = timestamp;
         info.details.video.width = alignedWidth;
         info.details.video.height = alignedHeight;
-        info.details.video.aspect_ratio = SampleAspect(HasAspect(frame.sample_aspect_ratio) ? frame.sample_aspect_ratio : format->streams[index]->codecpar->sample_aspect_ratio);
+        info.details.video.aspect_ratio = HasAspect(frame.sample_aspect_ratio) ? SampleAspect(frame.sample_aspect_ratio) : decoder.streamAspect;
         std::memcpy(info.details.video.language_code, streamLanguage(index), sizeof(info.details.video.language_code));
         info.details.video.crop_left_offset = static_cast<std::uint32_t>(frame.crop_left);
         info.details.video.crop_right_offset = static_cast<std::uint32_t>(frame.crop_right) + pitch - width;
@@ -1125,7 +1172,7 @@ private:
     }
 
     bool deliverAudio(Decoder& decoder, const AVFrame& frame) {
-        const int index = decoder.stream;
+        const int index = decoder.activeStream;
         const auto timestamp = FrameMillis(*format, frame, format->streams[index]->time_base);
         const auto channels = frame.ch_layout.nb_channels;
         if (channels <= 0 || channels > static_cast<int>(AudioMaxChannels) || frame.sample_rate <= 0) {
@@ -1139,7 +1186,14 @@ private:
             epoch = decoder.epoch;
             skipBefore = decoder.skipBefore;
         }
-        if (timestamp + static_cast<std::uint64_t>(frame.nb_samples) * 1000 / static_cast<std::uint64_t>(frame.sample_rate) <= skipBefore) return true;
+        int firstSample = 0;
+        if (skipBefore > timestamp) {
+            const auto elapsed = skipBefore - timestamp;
+            const auto rate = static_cast<std::uint64_t>(frame.sample_rate);
+            if (elapsed > static_cast<std::uint64_t>(frame.nb_samples) * 1000 / rate) return true;
+            firstSample = static_cast<int>((elapsed * rate + 999) / 1000);
+            if (firstSample >= frame.nb_samples) return true;
+        }
         if (!resampler || resamplerFormat != frame.format || resamplerRate != frame.sample_rate || av_channel_layout_compare(&resamplerLayout, &frame.ch_layout) != 0) {
             swr_free(&resampler);
             av_channel_layout_uninit(&resamplerLayout);
@@ -1159,7 +1213,7 @@ private:
             events.OnError();
             return false;
         }
-        for (int offset = 0; offset < converted; offset += static_cast<int>(AudioChunkSamples)) {
+        for (int offset = firstSample; offset < converted; offset += static_cast<int>(AudioChunkSamples)) {
             const auto samples = std::min<int>(converted - offset, static_cast<int>(AudioChunkSamples));
             std::uint8_t* buffer = nullptr;
             if (const auto acquired = acquireBuffer(decoder, epoch, buffer); acquired != Acquire::Buffer) return acquired == Acquire::Stale;

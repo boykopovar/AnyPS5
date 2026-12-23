@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -170,14 +171,14 @@ static void Ownership() {
     foreign.contextSize = -1;
     context->digest = &foreign;
     context->flags = 0x123;
-    DigestContext saved = *context;
-    Throws([&] { EVP_DigestInit_nid_postfix(context, &foreign); });
-    Require(std::memcmp(context, &saved, sizeof(saved)) == 0);
+    Require(EVP_DigestInit_nid_postfix(context, &foreign) == 0);
+    Require(context->digest == &foreign && !context->data && !context->update && context->flags == 0);
+    Require(ERR_get_error_nid_postfix() == 0x06fff041ULL && ERR_get_error_nid_postfix() == 0);
     EVP_MD_CTX_free_nid_postfix(context);
     context = EVP_MD_CTX_new_nid_postfix();
     context->digest = &foreign;
     context->data = malloc_nid_postfix(1);
-    saved = *context;
+    DigestContext saved = *context;
     Throws([&] { EVP_MD_CTX_free_nid_postfix(context); });
     Require(std::memcmp(context, &saved, sizeof(saved)) == 0);
     free_nid_postfix(context->data);
@@ -187,7 +188,12 @@ static void Ownership() {
     EVP_MD_CTX_free_nid_postfix(context);
     Throws([&] { EVP_DigestInit_nid_postfix(nullptr, EVP_sha1_nid_postfix()); });
     DigestContext stack{};
+    stack.flags = 0x123;
     Throws([&] { EVP_DigestInit_nid_postfix(&stack, nullptr); });
+    Require(stack.flags == 0 && !stack.digest);
+    DigestMethod noInit{};
+    Throws([&] { EVP_DigestInit_nid_postfix(&stack, &noInit); });
+    Require(stack.digest == &noInit && !stack.data);
 }
 
 static void AllocationAndClearing() {
@@ -200,7 +206,8 @@ static void AllocationAndClearing() {
     context = EVP_MD_CTX_new_nid_postfix();
     failAllocation = true;
     Require(EVP_MD_CTX_new_nid_postfix() == nullptr);
-    Throws([&] { EVP_DigestInit_nid_postfix(context, EVP_sha1_nid_postfix()); });
+    Require(EVP_DigestInit_nid_postfix(context, EVP_sha1_nid_postfix()) == 0);
+    Require(ERR_get_error_nid_postfix() == 0x06fff041ULL && ERR_get_error_nid_postfix() == 0);
     Require(context->digest == EVP_sha1_nid_postfix() && !context->data && !context->keyContext);
     Require(context->update == context->digest->update && context->flags == 0);
     failAllocation = false;
