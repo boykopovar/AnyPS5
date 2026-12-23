@@ -245,6 +245,25 @@ static void EventFlagCanceled() {
     Check(sceKernelDeleteEventFlag(flag) == 0, "delete event flag");
 }
 
+static void EventFlagCleared() {
+    KernelEventFlag flag = nullptr;
+    Check(sceKernelCreateEventFlag(&flag, "flag", 0x20, 0, nullptr) == 0, "create event flag");
+    Worker exiting;
+    exiting.kind = WaitKind::EventFlag;
+    exiting.flag = flag;
+    exiting.waitMode = 0x22;
+    Start(exiting);
+    std::this_thread::sleep_for(Settle);
+    EnterHandler(exiting);
+    Check(sceKernelSetEventFlag(flag, 1) == 0, "set event flag");
+    Check(sceKernelClearEventFlag(flag, 0) == 0, "clear event flag");
+    ExitFromHandler(exiting);
+    Join(exiting);
+    std::uint64_t remaining = 0;
+    Check(sceKernelPollEventFlag(flag, 1, 2, &remaining) == SCE_KERNEL_ERROR_EBUSY, "a clear did not keep the cleared bits out");
+    Check(sceKernelDeleteEventFlag(flag) == 0, "delete event flag");
+}
+
 static void SyncOnAddressWoken() {
     syncWord = 0;
     Worker exiting, waiting;
@@ -273,6 +292,7 @@ int main(int argc, char** argv) {
     else if (name == "sema_head_exit") SemaHeadExitWakesNext();
     else if (name == "sema_canceled") SemaCanceled();
     else if (name == "evf_canceled") EventFlagCanceled();
+    else if (name == "evf_cleared") EventFlagCleared();
     else if (name == "evf_signaled") EventFlagSignaled();
     else if (name == "sync_woken") SyncOnAddressWoken();
     else Check(false, "a known case name");

@@ -350,6 +350,7 @@ int APS5_VABI sceKernelClearEventFlag(KernelEventFlag ef, uint64_t bit_pattern) 
     std::lock_guard lock(flag->_mutex);
     if (flag->_deleted) return entry->opened ? SCE_OK : SCE_KERNEL_ERROR_ESRCH;
     flag->_pattern &= bit_pattern;
+    ++flag->_generation;
     return SCE_OK;
 }
 
