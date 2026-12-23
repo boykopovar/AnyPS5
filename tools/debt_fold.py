@@ -313,7 +313,11 @@ def main(argv=None):
     parser.add_argument("--show", metavar="LIBRARY", help="print LIBRARY's debt file with the pending fragments applied")
     parser.add_argument("--root", type=Path, default=ROOT)
     args = parser.parse_args(argv)
-    if not args.root.is_dir():
+    try:
+        root_is_directory = args.root.is_dir()
+    except OSError as error:
+        parser.error(f"{args.root}: {error.strerror or error}")
+    if not root_is_directory:
         parser.error(f"{args.root}: root must be an existing directory")
     try:
         target = debt_file(args.show) if args.show is not None else None
