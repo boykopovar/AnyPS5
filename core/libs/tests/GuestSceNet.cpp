@@ -890,6 +890,48 @@ static void CheckReceiveWaitAll() {
         Require(sender.get() && count == 6 && std::memcmp(received, "abcdef", 6) == 0);
         if (api == 2) Require(message.flags == 0);
     }
+    constexpr int DontWait = 0x80;
+    int timeout = 400000;
+    Require(sceNetSetsockopt(accepted, 0xffff, 0x1106, &timeout, sizeof(timeout)) == 0);
+    for (const int nonblocking : {0, 1}) {
+        Require(sceNetSetsockopt(accepted, 0xffff, 0x1200, &nonblocking, sizeof(nonblocking)) == 0);
+        const int flags = WaitAll | (nonblocking ? 0 : DontWait);
+        for (const int api : {0, 1, 2}) {
+            char received[6]{};
+            NetIovec vectors[] = {{received, 2}, {received + 2, 4}};
+            NetMsghdr message{nullptr, 0, vectors, 2, nullptr, 0, -1};
+            auto receive = [&] {
+                return api == 2 ? sceNetRecvmsg(accepted, &message, flags)
+                     : api == 1 ? sceNetRecvfrom(accepted, received, sizeof(received), flags, nullptr, nullptr)
+                                : sceNetRecv(accepted, received, sizeof(received), flags);
+            };
+            Require(Failed(receive(), 35));
+            Require(sceNetSend(client, "abc", 3, 0) == 3);
+            char peeked[3]{};
+            for (int attempt = 0; attempt < 100; ++attempt) {
+                if (sceNetRecv(accepted, peeked, sizeof(peeked), 0x2 | DontWait) == 3) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            Require(std::memcmp(peeked, "abc", 3) == 0);
+            auto sender = std::async(std::launch::async, [client] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                return sceNetSend(client, "def", 3, 0) == 3;
+            });
+            const auto count = receive();
+            Require(sender.get() && count == 6 && std::memcmp(received, "abcdef", 6) == 0);
+        }
+    }
+    const int blocking = 0;
+    Require(sceNetSetsockopt(accepted, 0xffff, 0x1200, &blocking, sizeof(blocking)) == 0);
+    timeout = 120000;
+    Require(sceNetSetsockopt(accepted, 0xffff, 0x1106, &timeout, sizeof(timeout)) == 0);
+    Require(sceNetSend(client, "xy", 2, 0) == 2);
+    char peeked[2]{};
+    Require(sceNetRecv(accepted, peeked, sizeof(peeked), 0x2) == 2);
+    char timed[6]{};
+    const auto before = std::chrono::steady_clock::now();
+    Require(sceNetRecv(accepted, timed, sizeof(timed), WaitAll | DontWait) == 2 && std::memcmp(timed, "xy", 2) == 0);
+    Require(std::chrono::steady_clock::now() - before >= std::chrono::milliseconds(80));
     Require(sceNetSend(client, "xy", 2, 0) == 2 && sceNetShutdown(client, 1) == 0);
     char partial[8]{};
     Require(sceNetRecv(accepted, partial, sizeof(partial), WaitAll) == 2 && std::memcmp(partial, "xy", 2) == 0);
@@ -1717,7 +1759,10 @@ static void CheckOverlappingReceiveVectors(int receiver, int sender, const std::
 
 static void CheckEmptyReceiveVectors(int receiver, int sender, const std::array<std::uint8_t, 16>& address) {
     std::array<std::uint8_t, 16> destination = address;
+    GuestPollDescriptor readable{receiver, 1, 0};
+    Require(poll_nid_postfix(&readable, 1, 0) == 0 && readable.revents == 0);
     Require(sceNetSendto(sender, "x", 1, 0, destination.data(), destination.size()) == 1);
+    Require(poll_nid_postfix(&readable, 1, 1000) == 1 && readable.revents == 1);
     std::array<std::uint8_t, 16> source{};
     NetMsghdr message{source.data(), static_cast<std::uint32_t>(source.size()), nullptr, 0, nullptr, 0, -1};
     Require(sceNetRecvmsg(receiver, &message, 0) == 0);
@@ -2462,6 +2507,27 @@ static void CheckSendErrors() {
     Require(Failed(sent, 32));
     Require(sceNetSocketClose(reset) == 0);
     Require(sceNetSocketClose(client) == 0 && sceNetSocketClose(listener) == 0);
+    const int resetter = socket_nid_postfix(2, 1, 0);
+    address = {16, 2, 0, 0, 127, 0, 0, 1};
+    size = address.size();
+    Require(resetter >= 0 && bind_nid_postfix(resetter, address.data(), size) == 0 && listen_nid_postfix(resetter, 1) == 0);
+    Require(getsockname_nid_postfix(resetter, address.data(), &size) == 0);
+    for (int call = 0; call < 3; ++call) {
+        const int sender = sceNetSocket("send-errors-peer-reset", 2, 1, 6);
+        Require(sender >= 0 && sceNetConnect(sender, address.data(), size) == 0);
+        const int peer = accept_nid_postfix(resetter, nullptr, nullptr);
+        const std::array<std::int32_t, 2> resetOnClose{1, 0};
+        Require(peer >= 0 && setsockopt_nid_postfix(peer, 0xffff, 0x80, resetOnClose.data(), sizeof(resetOnClose)) == 0);
+        Require(close_nid_postfix(peer) == 0);
+        GuestPollDescriptor readable{sender, 1, 0};
+        Require(poll_nid_postfix(&readable, 1, 1000) == 1);
+        sent = call == 0 ? sceNetSend(sender, &byte, 1, NoSignal)
+            : call == 1 ? sceNetSendto(sender, &byte, 1, NoSignal, nullptr, 0)
+                        : sceNetSendmsg(sender, &message, NoSignal);
+        Require(Failed(sent, 32));
+        Require(sceNetSocketClose(sender) == 0);
+    }
+    Require(close_nid_postfix(resetter) == 0);
 }
 
 static void CheckUsleep() {

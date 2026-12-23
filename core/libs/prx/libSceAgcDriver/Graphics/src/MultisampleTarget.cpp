@@ -1412,6 +1412,13 @@ void guardReads(std::uint64_t address, std::size_t bytes) {
     SynchronizeMultisampleTargetRead_nid_no_patch(address, bytes);
 }
 
+void checkMultisampleColorRead(std::uint64_t address, std::size_t bytes, const char* access, bool retire);
+
+void guardObservation(std::uint64_t address, std::size_t bytes) {
+    RequireNoResidentDepthRead_nid_no_patch(address, bytes);
+    checkMultisampleColorRead(address, bytes, "a depth baseline read", false);
+}
+
 struct RecordedSingleClear {
     std::uint64_t surface = 0;
     std::uint32_t pipeBankXor = 0;
@@ -1838,7 +1845,7 @@ std::shared_ptr<MultisampleTarget> snapshotTarget(const Context& context, const 
 
 void InstallResidentImageReadGuard_nid_no_patch() {
     static std::once_flag installed;
-    std::call_once(installed, [] { GuestMemory::SetReadGuard(&guardReads); });
+    std::call_once(installed, [] { GuestMemory::SetReadGuards(&guardReads, &guardObservation); });
     UpdateResidentImageUnmapObserver_nid_no_patch();
 }
 
@@ -2867,7 +2874,9 @@ void ReportGuardSpanMiss(const char* list, std::uint64_t address, std::uint64_t 
     NoteGuardSpans(GuardSpanEvent::Missed);
 }
 
-void RequireNoMultisampleColorTarget(std::uint64_t address, std::size_t bytes, const char* access) {
+namespace {
+
+void checkMultisampleColorRead(std::uint64_t address, std::size_t bytes, const char* access, bool retire) {
     if (bytes == 0 || !anyGuarded().load(std::memory_order_acquire) || !mayOverlapGuarded(address, bytes)) return;
     const auto overlaps = [&](const GuardedRange& range) { return address < range.address + range.bytes && range.address < address + bytes; };
     const auto refuse = [&](const GuardedRange& range) {
@@ -2895,7 +2904,7 @@ void RequireNoMultisampleColorTarget(std::uint64_t address, std::size_t bytes, c
             if (!canRetire(range)) refuse(range);
             retirable = true;
         }
-        if (!retirable) return;
+        if (!retirable || !retire) return;
     }
     std::unique_lock lock(guardedMutex());
     std::vector<std::shared_ptr<std::atomic<bool>>> retired;
@@ -2910,6 +2919,12 @@ void RequireNoMultisampleColorTarget(std::uint64_t address, std::size_t bytes, c
     anyGuarded().store(!guarded().empty(), std::memory_order_release);
 }
 
+}
+
+void RequireNoMultisampleColorTarget(std::uint64_t address, std::size_t bytes, const char* access) {
+    checkMultisampleColorRead(address, bytes, access, true);
+}
+
 void RetireMultisampleColorTarget(const std::shared_ptr<std::atomic<bool>>& active) {
     std::unique_lock lock(guardedMutex());
     active->store(false, std::memory_order_release);
@@ -2920,7 +2935,6 @@ void RetireMultisampleColorTarget(const std::shared_ptr<std::atomic<bool>>& acti
 void RetireMultisampleColorTargetsOnFmaskWrite(std::uint64_t address, std::size_t bytes) {
     if (bytes == 0 || !anyGuarded().load(std::memory_order_acquire)) return;
     std::unique_lock lock(guardedMutex());
-    bool changed = false;
     std::vector<std::shared_ptr<std::atomic<bool>>> retired;
     for (const auto& range : guarded()) {
         if (!range.fmask && range.plane != fmaskPlane) continue;
