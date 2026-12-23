@@ -190,6 +190,37 @@ class PerformanceCompareTests(unittest.TestCase):
         self.assertEqual(report["candidate"]["commit"], "def456")
         self.assertEqual((self.before.read_bytes(), self.after.read_bytes()), original)
 
+    def test_physical_line_selects_periodic_summaries_with_duplicate_trace_fields(self):
+        for record in (self.baseline, self.candidate):
+            record.update(trace="", env={"APS5_TRACE_SUMMARY_EVERY": "10"})
+            record["window"]["spec"] = "summary_every 10"
+        self.write(self.before, self.candidate, self.baseline)
+        self.write(self.after, self.candidate, self.baseline)
+
+        ambiguous = self.run_cli("--baseline-trace=")
+        self.assertEqual(ambiguous.returncode, 2)
+        self.assertIn("matching trace '', found 2", ambiguous.stderr)
+
+        result = self.run_cli("--baseline-line", "4", "--candidate-line", "2", "--require-matching-context", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["baseline"], self.baseline)
+        self.assertEqual(report["candidate"], self.candidate)
+
+    def test_invalid_line_selections_fail_without_output(self):
+        self.write(self.before, self.baseline, self.candidate)
+        self.write(self.after, self.candidate)
+        for options, message in (
+                (["--baseline-line", "0"], "line number must be a positive integer"),
+                (["--baseline-line", "2", "--candidate-line", "3"], ":3: expected a summary on this line"),
+                (["--baseline-line", "3"], ":3: expected a summary on this line"),
+                (["--baseline-line", "2", "--baseline-trace="], "--baseline-trace")):
+            with self.subTest(options=options):
+                result = self.run_cli(*options)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(message, result.stderr)
+
     def test_empty_ambiguous_missing_and_duplicate_selections_fail(self):
         self.write(self.after, self.candidate)
         for records, selector, count in (([], [], 0), ([self.baseline, self.candidate], [], 2),
@@ -849,6 +880,74 @@ class GraphicsEmptyTests(unittest.TestCase):
         metrics = performance_compare.graphics_metrics({'graphics_track': None})
         self.assertEqual(set(metrics), set(performance_compare.GRAPHICS_LABELS))
         self.assertTrue(all(value is None for value in metrics.values()))
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            before = Path(directory) / "before.jsonl"
+            after = Path(directory) / "after.jsonl"
+            line = json.dumps(SUMMARY) + "\n"
+            before.write_text(line, encoding="utf-8")
+            after.write_text(line, encoding="utf-8")
+            for options in ([], ["--json"]):
+                with self.subTest(options=options):
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        result = subprocess.run([sys.executable, str(Path(performance_compare.__file__)),
+                                                 str(before), str(after), *options],
+                                                stdout=write_fd, stderr=subprocess.PIPE)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = performance_compare.sys.stdout
+        try:
+            performance_compare.sys.stdout = None
+            performance_compare.write_stdout("output")
+        finally:
+            performance_compare.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = performance_compare.sys.stdout
+        try:
+            broken = BrokenPipe()
+            performance_compare.sys.stdout = broken
+            with patch.object(performance_compare.os, "open", side_effect=OSError(24, "too many open files")):
+                performance_compare.write_stdout("output")
+            self.assertIsNot(performance_compare.sys.stdout, broken)
+            performance_compare.sys.stdout.flush()
+        finally:
+            performance_compare.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = performance_compare.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            performance_compare.sys.stdout = broken
+            with patch.object(performance_compare.os, "open", return_value=devnull), \
+                    patch.object(performance_compare.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                performance_compare.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(performance_compare.sys.stdout, broken)
+            performance_compare.sys.stdout.flush()
+        finally:
+            performance_compare.sys.stdout = original
 
 
 if __name__ == "__main__":

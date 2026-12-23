@@ -341,6 +341,23 @@ static void CheckRefusedControl(const int (&pair)[2]) {
     const std::uint32_t tooLong = 64;
     std::memcpy(oversized.data(), &tooLong, sizeof(tooLong));
     Require(SendWith(pair[0], "bad", oversized.data(), length) == -1 && *__error_nid_postfix() == 22);
+    for (const int type : {0, 7, 0x10, -1}) {
+        auto unknown = RightsControl({0}, length);
+        std::memcpy(unknown.data() + 8, &type, sizeof(type));
+        Require(SendWith(pair[0], "bad", unknown.data(), length) == -1 && *__error_nid_postfix() == 22);
+    }
+    const int unknownType = 7;
+    auto closedFirst = RightsControl({closed[0]}, length);
+    std::memcpy(closedFirst.data() + length, closedFirst.data(), Header + sizeof(int));
+    std::memcpy(closedFirst.data() + length + 8, &unknownType, sizeof(unknownType));
+    Require(SendWith(pair[0], "bad", closedFirst.data(), length * 2) == -1 && *__error_nid_postfix() == 9);
+    auto unknownFirst = RightsControl({closed[0]}, length);
+    std::memcpy(unknownFirst.data() + length, unknownFirst.data(), Header + sizeof(int));
+    std::memcpy(unknownFirst.data() + 8, &unknownType, sizeof(unknownType));
+    Require(SendWith(pair[0], "bad", unknownFirst.data(), length * 2) == -1 && *__error_nid_postfix() == 22);
+    Require(SendWith(pair[0], "next", nullptr, 0) == 4);
+    const auto received = ReceiveWith(pair[1], Space(sizeof(int)));
+    Require(received.bytes == 4 && std::memcmp(received.data.data(), "next", 4) == 0 && received.controlLength == 0);
 }
 
 static void CheckRefusedKqueue(const int (&pair)[2]) {
