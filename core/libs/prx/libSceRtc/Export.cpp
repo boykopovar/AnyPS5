@@ -404,7 +404,7 @@ bool parseZoneName(const char* cursor, std::int64_t& offsetMinutes) {
 
 bool parseZone(const char* cursor, std::int64_t& offsetMinutes) {
     offsetMinutes = 0;
-    if (*cursor == 0) return true;
+    if (*cursor == 0) return cursor[1] == 'T';
     if (*cursor == '+' || *cursor == '-') {
         const std::int64_t sign = *cursor++ == '-' ? -1 : 1;
         int hours = 0, minutes = 0;
@@ -739,6 +739,9 @@ int APS5_VABI sceRtcParseDateTime(RtcTick* utc, const char* date_time) {
     if (!utc || !date_time) return SCE_RTC_ERROR_INVALID_POINTER;
     std::string text;
     if (const int result = readGuestString(date_time, text); result != 0) return result;
+    char afterTerminator = 0;
+    readGuest(date_time + text.size() + 1, afterTerminator);
+    text.append({'\0', afterTerminator});
     const char* cursor = text.c_str();
     while (*cursor == ' ' || *cursor == '\t') ++cursor;
     if (isDigit(*cursor)) return parseRfc3339(utc, cursor);

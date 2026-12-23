@@ -1622,13 +1622,20 @@ static int getSaveDataMemory2(SaveDataMemoryGet2* get_param, int* traceUser = nu
             return SAVE_DATA_ERROR_INTERNAL;
         }
         f.seekg(static_cast<std::streamoff>(localData.offset));
-        const GuestArena::HostWrite destination(localData.buf, localData.buf_size);
-        if (!destination.Open()) {
-            throw std::runtime_error("SaveData: the memory buffer is not writable");
-        }
-        f.read(static_cast<char*>(localData.buf), static_cast<std::streamsize>(localData.buf_size));
-        if (!f) {
-            return SAVE_DATA_ERROR_INTERNAL;
+        try {
+            std::vector<char> staged(localData.buf_size);
+            f.read(staged.data(), static_cast<std::streamsize>(localData.buf_size));
+            if (!f) {
+                return SAVE_DATA_ERROR_INTERNAL;
+            }
+            const bool copiedBuf = GuestCopyOut_nid_no_patch(localData.buf, staged.data(), localData.buf_size);
+            errno = savedErrno;
+            if (!copiedBuf) {
+                return SAVE_DATA_ERROR_PARAMETER;
+            }
+        } catch (const std::bad_alloc&) {
+            errno = savedErrno;
+            return SAVE_DATA_ERROR_PARAMETER;
         }
     }
     if (localParam.param != nullptr) {

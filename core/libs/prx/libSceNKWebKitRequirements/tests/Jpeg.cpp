@@ -583,6 +583,36 @@ void TestBadStructSize() {
     g_errorExitCalls = 0;
 }
 
+void TestCreateClearsObject() {
+    NKWebKit::GuestJpegErrorMgr jerr{};
+    jpeg_std_error_nid_postfix(&jerr);
+    const uint8_t previousInput[4]{};
+    NKWebKit::GuestJpegSourceMgr previousSource{};
+    previousSource.next_input_byte = previousInput;
+    previousSource.bytes_in_buffer = sizeof(previousInput);
+    int clientData = 0;
+
+    NKWebKit::GuestJpegDecompress cinfo;
+    std::memset(static_cast<void*>(&cinfo), 0xA5, sizeof(cinfo));
+    cinfo.err = &jerr;
+    cinfo.client_data = &clientData;
+    cinfo.src = &previousSource;
+    jpeg_CreateDecompress_nid_postfix(&cinfo, 62, sizeof(cinfo));
+
+    AssertTrue(previousSource.next_input_byte == previousInput && previousSource.bytes_in_buffer == sizeof(previousInput),
+        "jpeg_CreateDecompress should not write through the src left in the object's storage");
+    AssertTrue(cinfo.src == nullptr, "jpeg_CreateDecompress should clear src");
+    AssertTrue(cinfo.progress == nullptr, "jpeg_CreateDecompress should clear progress");
+    AssertTrue(cinfo.marker_list == nullptr, "jpeg_CreateDecompress should clear marker_list");
+    AssertTrue(cinfo.comp_info == nullptr, "jpeg_CreateDecompress should clear comp_info");
+    for (const void* table : cinfo.quant_tbl_ptrs) {
+        AssertTrue(table == nullptr, "jpeg_CreateDecompress should clear the quantization tables");
+    }
+    AssertTrue(cinfo.err == &jerr, "jpeg_CreateDecompress should keep err");
+    AssertTrue(cinfo.client_data == &clientData, "jpeg_CreateDecompress should keep client_data");
+    jpeg_destroy_decompress_nid_postfix(&cinfo);
+}
+
 void TestGuestErrorExit() {
     const uint8_t notJpeg[] = {'N', 'O', 'T', ' ', 'J', 'P', 'E', 'G', 0, 0, 0, 0};
     NKWebKit::GuestJpegErrorMgr jerr{};
@@ -714,6 +744,11 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--diagnostic-output") == 0) {
         TestHeaderDiagnostics(0, true);
         std::puts("JPEG diagnostic output path passed");
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--create-object") == 0) {
+        TestCreateClearsObject();
+        std::puts("JPEG object creation passed");
         return 0;
     }
     TestDiagnosticDispatch();

@@ -1262,16 +1262,25 @@ void TextureService::evictIdle(Recorder& recorder, std::uint64_t idleBefore, std
         idle.emplace_back(entry.lastUsed, key);
     }
     std::sort(idle.begin(), idle.end());
-    std::uint64_t projected = pinnedBytes;
-    std::map<const void*, std::uint32_t> dropping;
+    std::set<const void*> releasable;
+    if (targetBytes != 0u) {
+        std::uint64_t projected = pinnedBytes;
+        std::map<const void*, std::uint32_t> dropping;
+        for (const auto& [used, key] : idle) {
+            if (projected <= targetBytes) break;
+            for (const auto& backing : entries.at(key).resolution.backings) {
+                const auto found = backings.find(backing.allocation);
+                if (found == backings.end() || ++dropping[backing.allocation] != found->second.references) continue;
+                projected -= found->second.bytes;
+                releasable.insert(backing.allocation);
+            }
+        }
+    }
     std::set<DeviceImageKeys::Key> staged;
     for (const auto& [used, key] : idle) {
-        if (targetBytes == 0u || projected <= targetBytes) break;
+        const auto& held = entries.at(key).resolution.backings;
+        if (std::none_of(held.begin(), held.end(), [&](const BindlessBacking& backing) { return releasable.contains(backing.allocation); })) continue;
         staged.insert(key);
-        for (const auto& backing : entries.at(key).resolution.backings) {
-            const auto found = backings.find(backing.allocation);
-            if (found != backings.end() && ++dropping[backing.allocation] == found->second.references) projected -= found->second.bytes;
-        }
     }
     if (!staged.empty()) commitEviction(staged, recorder);
     else retireNow(recorder);

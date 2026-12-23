@@ -187,15 +187,12 @@ bool TranslationContext::dsWrite2(const RdnaInstruction& inst) {
         firstValues[index] = &readU32(offsetOperand(inst.source1, index)).Value();
         secondValues[index] = &readU32(offsetOperand(inst.source2, index)).Value();
     }
-    MemoryInfo first = memory;
-    first.dataDwords = width;
-    first.componentCount = width;
-    writeSharedU32(width, address, firstValues, first, inst.programCounter);
-    if (memory.secondaryOffset != memory.offset) {
-        MemoryInfo second = first;
-        second.offset = memory.secondaryOffset;
-        writeSharedU32(width, address, secondValues, second, inst.programCounter);
-    }
+    MemoryInfo target = memory;
+    target.dataDwords = width;
+    target.componentCount = width;
+    if (memory.secondaryOffset != memory.offset) writeSharedU32(width, address, firstValues, target, inst.programCounter);
+    target.offset = memory.secondaryOffset;
+    writeSharedU32(width, address, secondValues, target, inst.programCounter);
     return true;
 }
 
