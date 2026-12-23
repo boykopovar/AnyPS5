@@ -49,10 +49,72 @@ void TestUnreadable() {
     Require(threw && errno == 71);
 }
 
+void TestAdd1ChainCertZeroRefRollsBackStack() {
+    LibreSsl3SslCtx context{};
+    LibreSsl3X509 cert{};
+    context.extraCerts = nullptr;
+    cert.references = 0;
+    Require(SSL_CTX_add1_chain_cert_nid_postfix(&context, &cert) == 0);
+    Require(context.extraCerts == nullptr);
+    Require(cert.references == 0);
+}
+
+void TestAdd1ChainCertPushThrowRollsBackRef() {
+    LibreSslStack badStack{};
+    badStack.num = -1;
+    LibreSsl3SslCtx context{};
+    context.extraCerts = &badStack;
+    LibreSsl3X509 cert{};
+    cert.references = 2;
+    bool threw = false;
+    try {
+        SSL_CTX_add1_chain_cert_nid_postfix(&context, &cert);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    Require(threw);
+    Require(cert.references == 2);
+    Require(context.extraCerts == &badStack);
+}
+
+void TestAdd1ChainCertUnreadableContextPreservesErrnoAndRefs() {
+    LibreSsl3X509 cert{};
+    cert.references = 2;
+    errno = 71;
+    bool threw = false;
+    try {
+        SSL_CTX_add1_chain_cert_nid_postfix(
+            reinterpret_cast<LibreSsl3SslCtx*>(std::uintptr_t{0x10}), &cert);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    Require(threw);
+    Require(errno == 71);
+    Require(cert.references == 2);
+}
+
+void TestAdd1ChainCertSuccess() {
+    std::array<char*, 4> slots{};
+    LibreSslStack stack{0, slots.data(), 0, static_cast<int>(slots.size()), nullptr};
+    LibreSsl3SslCtx context{};
+    context.extraCerts = &stack;
+    LibreSsl3X509 cert{};
+    cert.references = 1;
+    Require(SSL_CTX_add1_chain_cert_nid_postfix(&context, &cert) == 1);
+    Require(context.extraCerts == &stack);
+    Require(stack.num == 1);
+    Require(static_cast<const void*>(slots[0]) == &cert);
+    Require(cert.references == 2);
+}
+
 }
 
 int main() {
     TestDigest();
     TestUnreadable();
+    TestAdd1ChainCertZeroRefRollsBackStack();
+    TestAdd1ChainCertPushThrowRollsBackRef();
+    TestAdd1ChainCertUnreadableContextPreservesErrnoAndRefs();
+    TestAdd1ChainCertSuccess();
     std::puts("LibreSSL3 EVP_MD_CTX tests passed");
 }
