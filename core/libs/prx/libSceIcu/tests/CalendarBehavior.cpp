@@ -18,13 +18,13 @@
 #include <limits>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <tuple>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -425,13 +425,20 @@ void CanonicalZones() {
     Require(status == IllegalArgument && systemID == 0 && buffer[0] == Canary);
 }
 
+#ifndef _WIN32
+std::filesystem::path HostZoneDirectory() {
+    auto suffix = std::to_string(getpid());
+    for (char& digit : suffix) digit = static_cast<char>(digit - '0' + 'a');
+    return "/tmp/anyps-icu-calendar-" + suffix;
+}
+#endif
+
 void SelectHostZone() {
 #ifndef _WIN32
-    const auto root = std::filesystem::temp_directory_path() / "anyps-icu-calendar";
+    const auto root = HostZoneDirectory();
     std::filesystem::create_directories(root / "zoneinfo" / "Europe");
     std::ofstream(root / "zoneinfo" / "Europe" / "Paris").put('x');
-    std::error_code ignored;
-    std::filesystem::create_symlink(root / "zoneinfo" / "Europe" / "Paris", root / "localtime", ignored);
+    std::filesystem::create_symlink(root / "zoneinfo" / "Europe" / "Paris", root / "localtime");
     Require(setenv("TZ", (":" + (root / "localtime").string()).c_str(), 1) == 0);
 #endif
 }
@@ -443,6 +450,7 @@ void DefaultZone() {
     Require(length > 1 && length < 128 && status == 0 && buffer[static_cast<std::size_t>(length)] == 0);
     const std::u16string zone(buffer.data(), static_cast<std::size_t>(length));
 #ifndef _WIN32
+    std::filesystem::remove_all(HostZoneDirectory());
     Require(zone == u"Europe/Paris");
 #endif
     std::int8_t systemID = 0;
@@ -559,11 +567,11 @@ int main(int argc, char** argv) {
     }
     try {
         RegisterHeap();
-        SelectHostZone();
         if (late) {
             LateDataThrows(argv[1]);
             return 0;
         }
+        SelectHostZone();
         MissingDataThrows();
         RegisterData(argv[1]);
         FieldsFollowTheZone();

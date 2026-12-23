@@ -20,6 +20,7 @@ namespace Icu::CalendarBackend {
 namespace {
 
 constexpr std::int32_t LocaleCapacity = 258;
+constexpr const char* UnknownZone = UCAL_UNKNOWN_ZONE_ID;
 constexpr const char* LocalTimePath = "/etc/localtime";
 
 bool HasResource(const char* package, const char* name) {
@@ -31,8 +32,15 @@ bool HasResource(const char* package, const char* name) {
     return U_SUCCESS(status);
 }
 
+std::string ZoneId(const icu::TimeZone& zone) {
+    icu::UnicodeString id;
+    std::string text;
+    zone.getID(id).toUTF8String(text);
+    return text;
+}
+
 bool IsSystemZone(const icu::TimeZone* zone) {
-    return zone && zone->getDynamicClassID() != icu::SimpleTimeZone::getStaticClassID();
+    return zone && zone->getDynamicClassID() != icu::SimpleTimeZone::getStaticClassID() && ZoneId(*zone) != UnknownZone;
 }
 
 std::string ZoneFromPath(const std::string& path) {
@@ -47,6 +55,13 @@ std::string ZoneFromPath(const std::string& path) {
         if (zone.starts_with(prefix)) zone.erase(0, prefix.size());
     }
     return zone;
+}
+
+std::string ResolveZone(const std::string& id) {
+#ifndef _WIN32
+    if (id == UnknownZone) return "Etc/UTC";
+#endif
+    return id.starts_with('/') ? ZoneFromPath(id) : "";
 }
 
 template<class TAction>
@@ -85,11 +100,7 @@ bool UseHostZone() {
     zone.reset(icu::TimeZone::detectHostTimeZone());
     if (!zone) return false;
     if (!IsSystemZone(zone.get())) {
-        icu::UnicodeString id;
-        std::string path;
-        zone->getID(id).toUTF8String(path);
-        if (!path.starts_with('/')) return false;
-        zone.reset(icu::TimeZone::createTimeZone(icu::UnicodeString::fromUTF8(ZoneFromPath(path))));
+        zone.reset(icu::TimeZone::createTimeZone(icu::UnicodeString::fromUTF8(ResolveZone(ZoneId(*zone)))));
         if (!IsSystemZone(zone.get())) return false;
     }
     icu::TimeZone::adoptDefault(zone.release());
