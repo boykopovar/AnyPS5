@@ -8,6 +8,7 @@
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "RdnaDecoder/DiagnosticSink.hpp"
 #include "SpirvBackend/SpirvBufferFormat.hpp"
+#include "IntermediateRepresentation/IdMap.hpp"
 #include "ThreadOwned.hpp"
 #include "ImageTableAbi.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
@@ -3960,6 +3961,13 @@ std::vector<const IrValue*> pathToMemoryRead(const IrValue& handle) {
     return {};
 }
 
+struct PlanValueCopy {
+    IrValue* clone = nullptr;
+    bool copied = false;
+    bool closed = false;
+    bool opened = false;
+};
+
 void ownPlanValues(IrResourcePlan& plan) {
     std::vector<IrValue**> roots;
     for (auto& source : plan.descriptorSources) {
@@ -3973,9 +3981,16 @@ void ownPlanValues(IrResourcePlan& plan) {
     std::unordered_set<const IrValue*> whole;
     std::unordered_set<const IrValue*> linked;
     for (;;) {
-        std::unordered_map<const IrValue*, IrValue*> clones;
-        std::unordered_set<const IrValue*> closed;
-        std::unordered_set<const IrValue*> opened;
+        IdMap<IrValue, PlanValueCopy> copies;
+        const auto copyOf = [&](const IrValue* value) -> PlanValueCopy& {
+            copies.Emplace(value, {});
+            return *copies.Find(value);
+        };
+        const auto cloneOf = [&](const IrValue* value) {
+            const auto& copy = copies.At(value);
+            if (!copy.copied) throw std::out_of_range("a resource plan value was not copied");
+            return copy.clone;
+        };
         std::unordered_set<const IrValue*> handles;
         std::vector<const IrValue*> phis;
         std::vector<const IrValue*> order;
@@ -3987,13 +4002,14 @@ void ownPlanValues(IrResourcePlan& plan) {
             const auto value = pending.back().first;
             const auto closure = pending.back().second || whole.contains(value);
             pending.pop_back();
-            if (clones.emplace(value, nullptr).second) order.push_back(value);
+            auto& copy = copyOf(value);
+            if (!std::exchange(copy.copied, true)) order.push_back(value);
             auto reads = closure ? Detail::EvaluatorReads::Closure : Detail::Evaluator::Reads(plan, *value);
             if (reads == Detail::EvaluatorReads::Nothing && linked.contains(value)) reads = Detail::EvaluatorReads::Arguments;
-            if (reads == Detail::EvaluatorReads::Nothing || closed.contains(value)) continue;
+            if (reads == Detail::EvaluatorReads::Nothing || copy.closed) continue;
             if (closure) {
-                closed.insert(value);
-            } else if (!opened.insert(value).second) {
+                copy.closed = true;
+            } else if (std::exchange(copy.opened, true)) {
                 continue;
             } else if (value->IsPhi()) {
                 phis.push_back(value);
@@ -4004,7 +4020,7 @@ void ownPlanValues(IrResourcePlan& plan) {
             if (!closure && reads == Detail::EvaluatorReads::Closure && value->ArgumentCount() != 0u && value->Argument(0) != nullptr) {
                 const auto* handle = value->Argument(0)->Resolve();
                 handles.insert(handle);
-                if (opened.insert(handle).second) {
+                if (!std::exchange(copyOf(handle).opened, true)) {
                     for (const auto* argument : handle->Arguments()) {
                         if (argument != nullptr) pending.emplace_back(argument, false);
                     }
@@ -4018,7 +4034,7 @@ void ownPlanValues(IrResourcePlan& plan) {
             clone->SetFlags(value->Flags<std::uint64_t>());
             if (value->HasImmediate()) clone->SetImmediateU64(value->ImmediateU64());
             clone->SetRegister(value->Register());
-            clones[value] = clone;
+            copies.Find(value)->clone = clone;
         }
         std::vector<std::unique_ptr<IrBlock>> blockStorage;
         std::unordered_map<const IrBlock*, IrBlock*> blocks;
@@ -4031,35 +4047,36 @@ void ownPlanValues(IrResourcePlan& plan) {
             return clone;
         };
         for (const auto* value : order) {
-            const auto count = closed.contains(value) || opened.contains(value) ? value->ArgumentCount() : 0u;
+            const auto& copy = copies.At(value);
+            const auto count = copy.closed || copy.opened ? value->ArgumentCount() : 0u;
             std::vector<IrValue*> arguments;
             std::vector<IrBlock*> phiBlocks;
             arguments.reserve(count);
             if (value->IsPhi()) phiBlocks.reserve(count);
             for (std::size_t index = 0; index < count; index++) {
                 const auto* argument = value->Argument(index);
-                arguments.push_back(argument == nullptr ? nullptr : clones.at(argument));
+                arguments.push_back(argument == nullptr ? nullptr : cloneOf(argument));
                 if (value->IsPhi()) phiBlocks.push_back(blockFor(value->PhiBlock(index)));
             }
-            clones.at(value)->SetDetachedOperands(std::move(arguments), std::move(phiBlocks));
+            copy.clone->SetDetachedOperands(std::move(arguments), std::move(phiBlocks));
         }
         const auto resolvesAlike = [&](const IrValue* phi) {
             try {
                 const auto* expected = ResolveInvariantPhi(plan, const_cast<IrValue*>(phi));
-                const auto* copied = ResolveInvariantPhi(plan, clones.at(phi));
+                const auto* copied = ResolveInvariantPhi(plan, cloneOf(phi));
                 if (expected == nullptr) return copied == nullptr;
-                const auto found = clones.find(expected);
-                return found != clones.end() && found->second == copied;
+                const auto* found = copies.Find(expected);
+                return found != nullptr && found->copied && found->clone == copied;
             } catch (const std::exception&) {
                 return false;
             }
         };
         bool grown = false;
         for (const auto* phi : phis) {
-            if (!closed.contains(phi) && !resolvesAlike(phi)) grown = whole.insert(phi).second || grown;
+            if (!copies.At(phi).closed && !resolvesAlike(phi)) grown = whole.insert(phi).second || grown;
         }
         for (const auto* handle : handles) {
-            if (closed.contains(handle) || Detail::LoadedFromMemory(*clones.at(handle))) continue;
+            if (copies.At(handle).closed || Detail::LoadedFromMemory(*cloneOf(handle))) continue;
             const auto path = pathToMemoryRead(*handle);
             bool linkedStep = false;
             for (const auto* step : path) linkedStep = linked.insert(step).second || linkedStep;
@@ -4069,7 +4086,7 @@ void ownPlanValues(IrResourcePlan& plan) {
         plan.valueStorage = std::move(storage);
         plan.blockStorage = std::move(blockStorage);
         for (auto* root : roots) {
-            if (*root != nullptr) *root = clones.at(*root);
+            if (*root != nullptr) *root = cloneOf(*root);
         }
         plan.denseValueIds = true;
         return;
