@@ -457,6 +457,27 @@ std::vector<std::string> OsIdentityFromOsRelease(std::istream& stream) {
     return words;
 }
 
+namespace {
+
+std::optional<std::string> EnvironmentValue(const char* name) {
+#if defined(_WIN32)
+    const std::wstring wideName(name, name + std::strlen(name));
+    const wchar_t* value = _wgetenv(wideName.c_str());
+    if (value == nullptr) return std::nullopt;
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, value, -1, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 1) return std::string();
+    std::string utf8(static_cast<std::size_t>(bytes - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, value, -1, utf8.data(), bytes, nullptr, nullptr);
+    return utf8;
+#else
+    const char* value = std::getenv(name);
+    if (value == nullptr) return std::nullopt;
+    return std::string(value);
+#endif
+}
+
+}
+
 HostIdentifiers CurrentHostIdentifiers() {
     HostIdentifiers host;
     const auto add = [&](std::vector<std::string>& category, std::string value) {
@@ -465,10 +486,10 @@ HostIdentifiers CurrentHostIdentifiers() {
         category.push_back(std::move(value));
     };
     for (const char* name : {"USER", "USERNAME", "LOGNAME", "HOME", "USERPROFILE"}) {
-        if (const char* value = std::getenv(name); value != nullptr && *value != '\0') add(host.users, value);
+        if (auto value = EnvironmentValue(name)) add(host.users, std::move(*value));
     }
     for (const char* name : {"HOSTNAME", "COMPUTERNAME"}) {
-        if (const char* value = std::getenv(name); value != nullptr && *value != '\0') add(host.hosts, value);
+        if (auto value = EnvironmentValue(name)) add(host.hosts, std::move(*value));
     }
 #ifdef _WIN32
     wchar_t account[257] = {};
@@ -697,22 +718,7 @@ InputSetup InputSetupFrom(const std::function<std::optional<std::string>(const c
 }
 
 InputSetup ProcessInputSetup() {
-    return InputSetupFrom([](const char* name) -> std::optional<std::string> {
-#if defined(_WIN32)
-        const std::wstring wideName(name, name + std::strlen(name));
-        const wchar_t* value = _wgetenv(wideName.c_str());
-        if (value == nullptr) return std::nullopt;
-        const int bytes = WideCharToMultiByte(CP_UTF8, 0, value, -1, nullptr, 0, nullptr, nullptr);
-        if (bytes <= 1) return std::string();
-        std::string utf8(static_cast<std::size_t>(bytes - 1), '\0');
-        WideCharToMultiByte(CP_UTF8, 0, value, -1, utf8.data(), bytes, nullptr, nullptr);
-        return utf8;
-#else
-        const char* value = std::getenv(name);
-        if (value == nullptr) return std::nullopt;
-        return std::string(value);
-#endif
-    });
+    return InputSetupFrom(EnvironmentValue);
 }
 
 std::vector<std::string> ConfigFileNames(const EnvironmentVariables& environment) {
@@ -752,7 +758,7 @@ fs::path ExecutableDirectory() {
 
 fs::path UserStateDirectory() {
 #if defined(_WIN32)
-    if (const char* base = std::getenv("LOCALAPPDATA"); base != nullptr && *base != '\0') return fs::path(base) / "AnyPS5";
+    if (const wchar_t* base = _wgetenv(L"LOCALAPPDATA"); base != nullptr && *base != L'\0') return fs::path(base) / "AnyPS5";
 #elif defined(__APPLE__)
     if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') return fs::path(home) / "Library" / "Application Support" / "AnyPS5";
 #else
