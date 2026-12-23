@@ -191,6 +191,7 @@ struct PreparedShaders : PreparedShaderState {
     std::condition_variable settled;
     std::exception_ptr failure;
     std::atomic<bool> demanded{false};
+    std::atomic<bool> dispatched{false};
     bool pending = false;
     bool pendingWaited = false;
     std::vector<std::size_t> convertedSamples;
