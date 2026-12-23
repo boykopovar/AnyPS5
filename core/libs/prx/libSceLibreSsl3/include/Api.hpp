@@ -394,6 +394,7 @@ void APS5_VABI BN_clear_free_nid_postfix(LibreSsl3Bignum* number);
 void APS5_VABI BIO_clear_flags_nid_postfix(LibreSsl::Bio* bio, int flags);
 void APS5_VABI BIO_set_flags_nid_postfix(LibreSsl::Bio* bio, int flags);
 Bignum* APS5_VABI BN_dup_nid_postfix(const Bignum* source);
+int APS5_VABI BN_hex2bn_nid_disambig1_nid_postfix(Bignum** number, const char* text);
 const char* APS5_VABI ERR_func_error_string_nid_postfix(std::uint64_t error);
 const char* APS5_VABI X509_verify_cert_error_string_nid_disambig1_nid_postfix(std::int64_t error);
 int APS5_VABI EVP_CIPHER_block_size_nid_disambig1_nid_postfix(const LibreSsl3EvpCipher* cipher);
@@ -449,6 +450,8 @@ int APS5_VABI X509_EXTENSION_get_critical_nid_disambig1_nid_postfix(const LibreS
 char* APS5_VABI X509_NAME_oneline_nid_disambig1_nid_postfix(const void* name, char* buffer, int length);
 void* APS5_VABI X509_STORE_CTX_get0_param_nid_postfix(LibreSslX509StoreContext* context);
 int APS5_VABI X509_STORE_load_locations_nid_postfix(LibreSslX509Store* store, const char* file, const char* directory);
+int APS5_VABI X509_STORE_add_cert_nid_disambig1_nid_postfix(LibreSslX509Store* store, LibreSslX509* certificate);
+int APS5_VABI X509_STORE_add_crl_nid_disambig1_nid_postfix(LibreSslX509Store* store, LibreSslX509Crl* crl);
 int APS5_VABI X509_VERIFY_PARAM_set_flags_nid_postfix(LibreSslX509VerifyParam* param, std::uint64_t flags);
 void* APS5_VABI X509_get0_pubkey_nid_postfix(const LibreSsl3Certificate* certificate);
 LibreSsl3EvpPkey* APS5_VABI X509_get_pubkey_nid_disambig1_nid_postfix(const LibreSsl3Certificate* certificate);
