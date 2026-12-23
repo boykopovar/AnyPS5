@@ -1317,6 +1317,37 @@ void TestSampleAspect() {
     CheckAspectRatios(explicitUnspecified, true, 1.0f, 1.0f, "explicit sample aspect ratio ID 0");
 }
 
+void TestFullRangeVideo() {
+    auto movie = Movie;
+    constexpr std::array<std::uint8_t, 26> sps{
+        0x67, 0x64, 0x00, 0x0b, 0xac, 0x76, 0x11, 0x1c, 0x9e, 0x7b, 0x9b, 0x20, 0x00,
+        0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x07, 0x81, 0xe2, 0x85, 0x30, 0x8c, 0x00
+    };
+    constexpr std::size_t spsOffset = 559;
+    std::copy(sps.begin(), sps.end(), movie.begin() + spsOffset);
+    {
+        std::ofstream file("app0/fullrange.mp4", std::ios::binary | std::ios::trunc);
+        file.write(reinterpret_cast<const char*>(movie.data()), static_cast<std::streamsize>(movie.size()));
+        Check(static_cast<bool>(file), "cannot write the full-range movie");
+    }
+    Events events;
+    AvPlayerInitData init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "full-range init failed");
+    Check(sceAvPlayerAddSource(player, "/app0/fullrange.mp4") == 0, "full-range add source failed");
+    Check(WaitFor([&] { return events.Seen(EventReady); }), "full-range ready event missing");
+    Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "full-range enable video failed");
+    Check(sceAvPlayerSetAvSyncMode(player, 1) == 0, "full-range no-sync mode rejected");
+    Check(sceAvPlayerStart(player) == 0, "full-range start failed");
+    AvPlayerFrameInfoEx frame{};
+    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "full-range frame missing");
+    Check(frame.details.video.video_full_range_flag && FrameIndex(frame.timestamp) == 0, "the first full-range frame is not marked full range");
+    const int luma = static_cast<const std::uint8_t*>(frame.p_data)[2 * Pitch + 10];
+    Check(std::abs(luma - LumaFor(0)) <= 6, "a full-range picture's luma " + std::to_string(LumaFor(0)) + " was written as " + std::to_string(luma));
+    CheckVideoPicture(frame);
+    Check(sceAvPlayerClose(player) == 0, "full-range close failed");
+}
+
 void TestWithoutAllocators() {
     AvPlayerInitData init = InitData(nullptr);
     init.memory_replacement = {};
@@ -3007,6 +3038,7 @@ int main(int argc, char** argv) {
         TestChangeStream();
         TestExtendedExports();
         TestSampleAspect();
+        TestFullRangeVideo();
         TestWithoutAllocators();
         TestOptionalVideoBuffersRespectMemoryLimit();
         TestFileReplacementAutoStart();
