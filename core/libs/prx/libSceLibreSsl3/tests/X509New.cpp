@@ -59,6 +59,7 @@ int main() {
     const auto* cached = reinterpret_cast<const LibreSslX509*>(certificate);
     Require(cached->pathLength == -1 && cached->proxyPathLength == -1);
     FreeCertificate_nid_no_patch(x509);
+    std::fprintf(stderr, "liveAllocations=%d\n", liveAllocations);
     Require(liveAllocations == 0);
     std::puts("libSceLibreSsl3 X509_new tests passed");
 }
