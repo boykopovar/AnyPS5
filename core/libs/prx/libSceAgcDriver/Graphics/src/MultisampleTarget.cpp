@@ -527,11 +527,11 @@ public:
         }
     }
 
-    void ApplyFastClear(const ColorTarget& use) {
+    void ApplyFastClear(const ColorTarget& use, std::span<const std::pair<std::uint64_t, std::uint64_t>> kept = {}) {
         VkClearColorValue clear{};
         const bool refilled = absorbDccFill(use, clear);
         checkDccCurrent(use, refilled);
-        if (!refilled && !TakeMultisampledClear(cmask, colorFill, use, clear)) return;
+        if (!refilled && !TakeMultisampledClear(cmask, colorFill, use, clear, kept)) return;
         Keep();
         recordCommands(context, [&](VkCommandBuffer commands, Recorder* recorder) {
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -634,7 +634,7 @@ public:
         return orderView;
     }
 
-    std::vector<std::byte> ReadSamples() {
+    std::vector<std::byte> ReadSamples(std::span<const std::pair<std::uint64_t, std::uint64_t>> kept = {}) {
         Require(context.detiler != nullptr, "multisample color sample readback requires a texture detiler");
         Require(target.samples == 2u || target.samples == 4u || target.samples == 8u, "unsupported multisample color readback fragment count");
         Require(target.eqaaFragments == 0u && singleSliceAtBase(target), "multisample color readback of EQAA, arrays, volumes or mips is not implemented");
@@ -663,7 +663,7 @@ public:
         recorder.Sync();
         Require(active->load(std::memory_order_acquire), "multisampled color target was retired before sample readback");
         SettleStorageWrites();
-        ApplyFastClear(target);
+        ApplyFastClear(target, kept);
         recorder.Sync();
         Require(active->load(std::memory_order_acquire), "multisampled color target was retired during sample readback");
         checkDccCurrent(target, false);
@@ -719,7 +719,7 @@ public:
         readbackRecorder().Sync();
         Require(active->load(std::memory_order_acquire), "multisampled color target was retired before guest color snapshot");
         auto original = currentGuestColor(kept);
-        const auto samples = ReadSamples();
+        const auto samples = ReadSamples(kept);
         Require(currentGuestColor(kept) == original, "guest color changed during native multisample snapshot");
         auto current = original;
         if (paddingFill) {
@@ -2068,33 +2068,40 @@ void MultisampledColorFill::NoteFill(std::uint64_t fillAddress, std::size_t fill
     if (fillAddress > address || fillAddress + fillBytes < address + bytes) {
         std::snprintf(text, sizeof(text), "a fill of 0x%llx+0x%zx partly covers the color memory 0x%llx+0x%llx of a multisampled target, leaving its samples mixed", static_cast<unsigned long long>(fillAddress), fillBytes, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
         refusal = text;
+        const std::pair covered{std::max(fillAddress, address), std::min<std::uint64_t>(fillAddress + fillBytes, address + bytes)};
+        if (std::ranges::find(partial, covered) == partial.end()) partial.push_back(covered);
         sameRun = 0;
         return;
     }
     refusal.clear();
+    partial.clear();
     sameRun = filled == pattern ? sameRun + 1u : 1u;
     filled = pattern;
 }
 
-std::optional<std::uint32_t> MultisampledColorFill::TakeFill() {
-    Require(refusal.empty(), refusal);
+std::optional<std::uint32_t> MultisampledColorFill::TakeFill(std::span<const std::pair<std::uint64_t, std::uint64_t>> kept) {
+    const bool held = !partial.empty() && std::ranges::all_of(partial, [&](const auto& fill) {
+        return std::ranges::any_of(kept, [&](const auto& range) { return range.first <= fill.first && fill.second <= range.second; });
+    });
+    Require(refusal.empty() || held, refusal);
     sameRun = 0;
     return std::exchange(filled, std::nullopt);
 }
 
 void MultisampledColorFill::Discard() {
     refusal.clear();
+    partial.clear();
     filled.reset();
     sameRun = 0;
 }
 
-bool TakeMultisampledClear(MultisampledCmask& cmask, MultisampledColorFill& colorFill, const ColorTarget& use, VkClearColorValue& clear) {
+bool TakeMultisampledClear(MultisampledCmask& cmask, MultisampledColorFill& colorFill, const ColorTarget& use, VkClearColorValue& clear, std::span<const std::pair<std::uint64_t, std::uint64_t>> kept) {
     if (cmask.TakeClear()) {
         colorFill.Discard();
         clear = fastClearColor(use);
         return true;
     }
-    const auto fill = colorFill.TakeFill();
+    const auto fill = colorFill.TakeFill(kept);
     if (!fill) return false;
     Require(MultisampledFillClearColor(use, *fill, clear), "a fill over the color memory of a multisampled target has no exact clear value in its format");
     return true;
@@ -2430,7 +2437,9 @@ void PublishMultisampleColorUnderGpuRead_nid_no_patch(std::uint64_t address, std
     std::lock_guard gpu(GuestMemory::GpuMutex());
     try {
         publishColorOwners(overlapping, false);
-    } catch (const std::runtime_error&) {
+    } catch (const std::runtime_error& error) {
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true, std::memory_order_relaxed)) std::fprintf(stderr, "[gpu] a multisampled color target under a GPU read of 0x%llx+0x%zx was not published: %s\n", static_cast<unsigned long long>(address), bytes, error.what());
     }
 }
 

@@ -2243,7 +2243,7 @@ int ReusedPublication(AgcDriver::VulkanDevice& device, std::string_view cause, s
     using namespace AgcDriver::Graphics;
     const bool automatic = route != "explicit" && route != "gpu";
     Require(route == "explicit" || route == "gpu" || route == "cpu" || route == "display" || route == "display_texels", "unknown publication read route");
-    Require(cause == "live" || cause == "claimed" || cause == "written" || cause == "same_cpu" || cause == "same_driver" || cause == "same_gpu" || cause == "adjacent_driver" || cause == "stored_driver" || cause == "stored_whole_driver", "unknown publication reuse case");
+    Require(cause == "live" || cause == "claimed" || cause == "written" || cause == "same_cpu" || cause == "same_driver" || cause == "same_gpu" || cause == "adjacent_driver" || cause == "stored_driver" || cause == "stored_whole_driver" || cause == "filled_driver" || cause == "filled_beside_driver", "unknown publication reuse case");
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     if (!InitialCountSupported(context, VK_FORMAT_R16G16B16A16_SFLOAT, Samples)) return VulkanTestSkipped;
     Block block(2u * BlockBytes, true);
@@ -2272,10 +2272,13 @@ int ReusedPublication(AgcDriver::VulkanDevice& device, std::string_view cause, s
     }
     if (cause == "same_gpu") AgcDriver::GuestMemory::MarkWritten(tail, 16u);
     if (cause == "adjacent_driver") AgcDriver::GuestMemory::MarkWritten(block.Address() + colorBytes, 16u);
-    const bool storedInside = route == "gpu" && (cause == "same_driver" || cause == "same_gpu" || cause == "stored_driver");
-    const auto storedOffset = cause == "stored_driver" ? colorBytes / 2u : cause == "stored_whole_driver" ? 0u : colorBytes - 16u;
-    const auto storedBytes = cause == "stored_driver" ? 256u : cause == "stored_whole_driver" ? colorBytes : 16u;
-    if (cause == "stored_driver" || cause == "stored_whole_driver") AgcDriver::GuestMemory::StoreOwnBytes(block.Address() + storedOffset, std::vector<std::byte>(storedBytes, std::byte{0x5au}));
+    const bool storedInside = route == "gpu" && (cause == "same_driver" || cause == "same_gpu" || cause == "stored_driver" || cause == "filled_driver");
+    const bool storedMiddle = cause == "stored_driver" || cause.starts_with("filled_");
+    const auto storedOffset = storedMiddle ? colorBytes / 2u : cause == "stored_whole_driver" ? 0u : colorBytes - 16u;
+    const auto storedBytes = storedMiddle ? 256u : cause == "stored_whole_driver" ? colorBytes : 16u;
+    if (cause == "filled_driver") NoteColorMetadataFill(block.Address() + storedOffset, storedBytes, 0x5a5a5a5au);
+    if (cause == "filled_beside_driver") NoteColorMetadataFill(block.Address() + storedOffset - storedBytes, 2u * storedBytes, 0x5a5a5a5au);
+    if (storedMiddle || cause == "stored_whole_driver") AgcDriver::GuestMemory::StoreOwnBytes(block.Address() + storedOffset, std::vector<std::byte>(storedBytes, std::byte{0x5au}));
     const auto* begin = reinterpret_cast<const std::byte*>(block.data);
     const std::vector<std::byte> before(begin, begin + block.bytes);
     auto expected = before;
