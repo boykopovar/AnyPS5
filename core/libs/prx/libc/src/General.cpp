@@ -715,7 +715,7 @@ std::filesystem::path Resolve(WorkingDirectory& state, const char* path, const A
         if (name <= MaxName) continue;
         const std::size_t end = index + 1 - name;
         std::error_code status;
-        if (end == 0 || std::filesystem::is_directory(Resolve(state, text.substr(0, end).c_str(), aliases), status)) {
+        if (end == 0 || std::filesystem::is_directory(Resolve(state, text.substr(0, end).c_str(), aliases, ModuleLookup::None, false, false, end < baseLength ? end : baseLength), status)) {
             throw std::filesystem::filesystem_error("Guest path name is too long", std::make_error_code(std::errc::filename_too_long));
         }
         break;

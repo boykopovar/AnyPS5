@@ -498,6 +498,56 @@ int main() {
     Require(std::filesystem::last_write_time(longTarget) != longTime, "the long relative argument updates its target");
     Require(close_nid_postfix(longDescriptor) == 0, "close the long fixture descriptor");
     Require(std::filesystem::remove_all(longRoot) != 0, "remove the long fixture");
+
+    const auto missingRoot = std::filesystem::path("anyps5-futimesat-noparent-" + stamp);
+    const std::string missingLead = missingRoot.generic_string();
+    const std::size_t missingFill = 298 - missingLead.size() - 183;
+    Require(missingFill >= 1 && missingFill <= 255, "the missing fixture fits the 300-byte descriptor prefix");
+    const auto missingDirectory = missingRoot / std::string(90, 'g') / std::string(90, 'h') / std::string(missingFill, 'i');
+    Require(missingDirectory.generic_string().size() + 2 == 300, "the missing fixture descriptor prefix is 300 bytes");
+    Require(std::filesystem::create_directories(missingDirectory), "create the missing fixture descriptor directory");
+    const int missingDescriptor = sceKernelOpen(missingDirectory.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(missingDescriptor >= 0, "open the missing fixture descriptor");
+    const KernelTimeval missingTimes[2]{{2500000000, 0}, {2500000001, 0}};
+    *__error_nid_postfix() = 0;
+    Require(futimesat_nid_postfix(missingDescriptor, std::string(256, 'z').c_str(), missingTimes) == -1 && *__error_nid_postfix() == 63,
+        "a long final component with an existing parent directory reports ENAMETOOLONG");
+    const std::string missingArgument =
+        std::string(253, 'j') + "/" + std::string(253, 'k') + "/" + std::string(252, 'l') + "/" + std::string(256, 'z');
+    Require(missingArgument.size() == 1017, "the missing fixture argument stays under the 1024-byte limit");
+    Require(missingArgument.rfind('/') != std::string::npos && missingArgument.size() - missingArgument.rfind('/') - 1 >= 256,
+        "the missing fixture final component exceeds 255 bytes");
+    *__error_nid_postfix() = 0;
+    Require(futimesat_nid_postfix(missingDescriptor, missingArgument.c_str(), missingTimes) == -1 && *__error_nid_postfix() == 2,
+        "a long argument with a missing parent reports the host operation's ENOENT");
+    Require(close_nid_postfix(missingDescriptor) == 0, "close the missing fixture descriptor");
+    Require(std::filesystem::remove_all(missingRoot) != 0, "remove the missing fixture");
+
+    const auto prefixRoot = std::filesystem::path("anyps5-futimesat-prefix-" + stamp);
+    const auto prefixDirectory = prefixRoot / "inner";
+    const auto prefixShadow = std::filesystem::path("anyps5-futimesat-prefix-shadow-" + stamp);
+    Require(std::filesystem::create_directories(prefixDirectory), "create the prefix fixture descriptor directory");
+    Require(std::filesystem::create_directory(prefixShadow), "create the prefix fixture shadow directory");
+    { std::ofstream file(prefixDirectory / "target.txt"); file << "prefix target"; }
+    const auto prefixTime = std::filesystem::last_write_time(prefixDirectory / "target.txt");
+    const int prefixDescriptor = sceKernelOpen(prefixDirectory.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(prefixDescriptor >= 0, "open the prefix fixture descriptor");
+    const std::string prefixComponent(300, 'p');
+    const std::string prefixSpelling = "anyps5-futimesat-prefix-step-" + stamp;
+    const std::string prefixMount = "/" + prefixSpelling + "/" + prefixComponent;
+    AddPathAlias_nid_no_patch(prefixMount.c_str(), std::filesystem::canonical(prefixDirectory).string().c_str());
+    AddPathAlias_nid_no_patch(prefixRoot.generic_string().c_str(), std::filesystem::canonical(prefixShadow).string().c_str());
+    const KernelTimeval prefixTimes[2]{{2600000000, 0}, {2600000001, 0}};
+    *__error_nid_postfix() = 0;
+    Require(futimesat_nid_postfix(prefixDescriptor, "target.txt", prefixTimes) == 0,
+        "a descriptor spelling with a component over 255 bytes does not underflow the recursive length check");
+    Require(std::filesystem::last_write_time(prefixDirectory / "target.txt") != prefixTime,
+        "a descriptor spelling with a component over 255 bytes reaches its host target");
+    RemovePathAlias_nid_no_patch(prefixMount.c_str());
+    RemovePathAlias_nid_no_patch(prefixRoot.generic_string().c_str());
+    Require(close_nid_postfix(prefixDescriptor) == 0, "close the prefix fixture descriptor");
+    Require(std::filesystem::remove_all(prefixRoot) != 0, "remove the prefix fixture");
+    Require(std::filesystem::remove_all(prefixShadow) != 0, "remove the prefix fixture shadow");
 #endif
     Require(std::filesystem::remove(escapePath), "remove escape fixture");
     Require(std::filesystem::remove(inRootPath), "remove in-root fixture");
