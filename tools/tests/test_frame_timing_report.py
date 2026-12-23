@@ -106,6 +106,9 @@ class FrameTimingReportTest(unittest.TestCase):
                 (['--from', '1', '--to', '0'], '--to must be greater than or equal to --from'),
                 (['--from=inf'], 'expected a decimal number of seconds'),
                 (['--to=Infinity'], 'expected a decimal number of seconds'),
+                (['--from', '-inf'], 'expected a decimal number of seconds'),
+                (['--to', '-Infinity'], 'expected a decimal number of seconds'),
+                (['--from', '-nan'], 'expected a decimal number of seconds'),
                 (['--from=not-a-number'], 'expected a decimal number of seconds'),
                 (['--to=nan'], 'expected a decimal number of seconds'),
             ):
