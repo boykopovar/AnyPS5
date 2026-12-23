@@ -1,11 +1,13 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
 
 struct FileStat;
 namespace GuestSockets {
+struct WakerState;
 struct Iovec {
     void* base;
     std::size_t length;
@@ -33,8 +35,8 @@ struct Interest {
     int descriptor;
     bool write;
 };
-std::uintptr_t CurrentWaker();
-void Wake(std::uintptr_t waker);
+std::shared_ptr<WakerState> CurrentWaker();
+bool Wake(const std::shared_ptr<WakerState>& waker);
 bool WaitAny(const std::vector<Interest>& interests, std::uint64_t deadlineNanos);
 bool PipeReadState(int descriptor, std::int64_t* data, bool* eof);
 bool PipeWriteState(int descriptor, std::int64_t* data, bool* eof, bool* writable);

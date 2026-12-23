@@ -209,12 +209,16 @@ void KernelEqueuePrivate::MeasureFiles(std::unique_lock<std::mutex>& lock) {
 }
 
 void KernelEqueuePrivate::WakePollers() {
-    for (const auto waker : m_pollers) {
-        GuestSockets::Wake(waker);
+    for (auto it = m_pollers.begin(); it != m_pollers.end();) {
+        if (!GuestSockets::Wake(*it)) {
+            it = m_pollers.erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 
-void KernelEqueuePrivate::GatherInterests(WaitSet& wait, std::uintptr_t waker, bool nested) {
+void KernelEqueuePrivate::GatherInterests(WaitSet& wait, const std::shared_ptr<GuestSockets::WakerState>& waker, bool nested) {
     for (const auto& e : m_events) {
         if (!e.enabled) {
             continue;
@@ -238,7 +242,7 @@ void KernelEqueuePrivate::GatherInterests(WaitSet& wait, std::uintptr_t waker, b
     }
 }
 
-void KernelEqueuePrivate::GatherWatched(WaitSet& wait, const std::shared_ptr<KernelEqueuePrivate>& queue, std::uintptr_t waker) {
+void KernelEqueuePrivate::GatherWatched(WaitSet& wait, const std::shared_ptr<KernelEqueuePrivate>& queue, const std::shared_ptr<GuestSockets::WakerState>& waker) {
     std::lock_guard lock(queue->m_mutex);
     if (queue->m_closed) {
         return;
@@ -248,7 +252,7 @@ void KernelEqueuePrivate::GatherWatched(WaitSet& wait, const std::shared_ptr<Ker
     queue->GatherInterests(wait, waker, true);
 }
 
-void KernelEqueuePrivate::ReleaseWatched(WaitSet& wait, std::uintptr_t waker) {
+void KernelEqueuePrivate::ReleaseWatched(WaitSet& wait, const std::shared_ptr<GuestSockets::WakerState>& waker) {
     for (const auto& queue : wait.queues) {
         std::lock_guard lock(queue->m_mutex);
         const auto found = std::find(queue->m_pollers.begin(), queue->m_pollers.end(), waker);
@@ -290,6 +294,8 @@ void KernelEqueuePrivate::WaitForDescriptors(std::unique_lock<std::mutex>& lock,
         waited = GuestSockets::WaitAny(wait.interests, deadlineNanos);
     } catch (...) {
         ReleaseWatched(wait, waker);
+        lock.lock();
+        m_pollers.erase(std::remove(m_pollers.begin(), m_pollers.end(), waker), m_pollers.end());
         throw;
     }
     ReleaseWatched(wait, waker);
