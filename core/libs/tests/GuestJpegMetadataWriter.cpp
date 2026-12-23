@@ -44,6 +44,8 @@ struct WriterMeta {
     std::map<std::string, std::string> values;
     std::array<int, 5> results{1, 1, 1, 1, 1};
     std::vector<std::string> order;
+    bool clearPathScratch = false;
+    std::string expectedPath;
 };
 struct ReaderMeta {
     const std::uintptr_t* table;
@@ -63,14 +65,40 @@ std::string ReadGuestString(const GuestString* v, const char* msg) {
     return {v->capacity < 16 ? v->bytes : v->pointer, static_cast<std::size_t>(v->size)};
 }
 std::size_t g_allocs = 0, g_zeroAllocs = 0, g_frees = 0;
+void* g_pathScratch = nullptr;
+std::size_t g_pathScratchSize = 0;
+bool g_armPathScratch = false, g_pathScratchCleared = false;
 int APS5_VABI CountKeys(void*) { return 0; }
-void* APS5_VABI Allocate(std::size_t n) { ++g_allocs; return std::malloc(n); }
+void* APS5_VABI Allocate(std::size_t n) {
+    ++g_allocs;
+    void* p = std::malloc(n);
+    if (g_armPathScratch) {
+        g_pathScratch = p;
+        g_pathScratchSize = p ? n : 0;
+        g_armPathScratch = false;
+    }
+    return p;
+}
 void* APS5_VABI ZeroAllocate(std::size_t c, std::size_t n) { ++g_zeroAllocs; return std::calloc(c, n); }
-void APS5_VABI Release(void* p) { ++g_frees; std::free(p); }
+void APS5_VABI Release(void* p) {
+    ++g_frees;
+    if (p && p == g_pathScratch) {
+        g_pathScratch = nullptr;
+        g_pathScratchSize = 0;
+    }
+    std::free(p);
+}
 int APS5_VABI GetField(WriterMeta* meta, const GuestString* key, GuestValue* value) {
     Require(meta && value && value->type == 2, "getter preset text type");
     const auto name = ReadGuestString(key, "getter guest key");
     meta->order.push_back(name);
+    if (meta->clearPathScratch && meta->order.size() == 1) {
+        Require(g_pathScratch && g_pathScratchSize == meta->expectedPath.size() + 1 &&
+                std::memcmp(g_pathScratch, meta->expectedPath.c_str(), g_pathScratchSize) == 0,
+                "live path scratch before clear");
+        std::memset(g_pathScratch, 0, g_pathScratchSize);
+        g_pathScratchCleared = true;
+    }
     const auto it = std::find(kKeys.begin(), kKeys.end(), name);
     Require(it != kKeys.end(), "unexpected getter key");
     if (const int rc = meta->results[static_cast<std::size_t>(it - kKeys.begin())]) return rc;
@@ -464,6 +492,25 @@ int main() {
         WriterMeta dupMeta{slots.data(), {{"title", "Dup"}}, {0, 1, 1, 1, 1}};
         expectThrow(checkGuest, dupMeta, "duplicate Exif throws");
         Require(ReadFile(checkHost) == dupExif && !std::filesystem::exists(tempPath), "duplicate Exif preserves source");
+        const std::string lifetimeGuest = "/writer_path_lifetime.jpg";
+        const std::filesystem::path lifetimeHost(lifetimeGuest.substr(1));
+        SaveFile(lifetimeHost, orig);
+        WriterMeta lifetimeMeta{slots.data(),
+            {{"title", "Lifetime Title"}, {"comment", "Still updated"}}, {0, 1, 0, 1, 1}, {}, true, lifetimeGuest};
+        g_pathScratch = nullptr;
+        g_pathScratchSize = 0;
+        g_pathScratchCleared = false;
+        g_armPathScratch = true;
+        Require(callWriter(lifetimeGuest, lifetimeMeta) == 0, "writer succeeded after path scratch clear");
+        checkOrder(lifetimeMeta);
+        Require(g_pathScratchCleared && !g_pathScratch && !g_armPathScratch, "path scratch lifecycle");
+        Require(!std::filesystem::exists(tempPath), "temp removed");
+        CheckExif(suffix, ReadFile(lifetimeHost), true, ZRaw("Lifetime Title"), 1, {},
+                  MakeMakerNote({{"GDSC", "Still updated"}}, true), before, after);
+        const auto lifetimeFields = readFields(lifetimeGuest);
+        Require(lifetimeFields.at("title") == Field{std::string("Lifetime Title\0", 15)} &&
+                lifetimeFields.at("comment") == Field{std::string("Still updated\0", 14)},
+                "path scratch roundtrip");
         parser.active = false;
         Require(_ZN23sceMetadataReaderWriter10jpegParser18jpegParserFinalizeEv() == 0, "parser finalize");
         Require(g_zeroAllocs > 0 && g_allocs + g_zeroAllocs == g_frees, "allocator balance");
