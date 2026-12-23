@@ -10,7 +10,7 @@ Berisi [relinker](../../../core/relinker) yang mengubah executable ke format asl
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Penggunaan](../../user/USAGE.md), [Petunjuk build](../../dev/BUILD.md), [Arsitektur](../../dev/ARCHITECTURE.md), [Technical debt proyek](../../dev/TechnicalDebt.md), [konvensi gaya kode](../../dev/CONVENTIONS.md), [cara berkontribusi](../../../CONTRIBUTING.md)
 
-[**Arah pengembangan**](../../dev/ProjectDirection.md) - [Integrasi AnyKyty](https://github.com/boykopovar/AnyPS5/discussions/32077), pengujian
+[**Arah pengembangan**](../../dev/ProjectDirection.md) - [Perbandingan backend grafis](https://github.com/boykopovar/AnyPS5/discussions/32098), pengujian
 
 ## Status
 

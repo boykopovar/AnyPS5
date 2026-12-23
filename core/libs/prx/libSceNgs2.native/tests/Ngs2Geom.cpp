@@ -1,11 +1,22 @@
 #include "prx/libSceNgs2.native/tests/Ngs2Test.hpp"
 #include "Ngs2Test.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <cstdint>
 #include <cstring>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static constexpr float SoundSpeed = 343.0f;
 
@@ -31,6 +42,111 @@ static void TestResetListenerParam() {
     Require(param.sound_speed == 340.29f);
     Require(param.reserved[0] == 0x5a5a5a5au && param.reserved[1] == 0x5a5a5a5au);
     Require(sceNgs2GeomResetListenerParam(nullptr) == SCE_NGS2_ERROR_INVALID_OUT_ADDRESS);
+}
+
+static std::uint8_t* MapGuestPages(std::size_t count) {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    auto* pages = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, count * info.dwPageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+#else
+    const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* mapping = mmap(nullptr, count * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapping != MAP_FAILED);
+    auto* pages = static_cast<std::uint8_t*>(mapping);
+#endif
+    return pages;
+}
+
+static std::size_t GuestPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    return static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+}
+
+static void ProtectGuestPage(std::uint8_t* page, bool readable) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(page, GuestPageSize(), readable ? PAGE_READONLY : PAGE_NOACCESS, &previous) != 0);
+#else
+    Require(mprotect(page, GuestPageSize(), readable ? PROT_READ : PROT_NONE) == 0);
+#endif
+}
+
+static void UnmapGuestPages(std::uint8_t* pages, std::size_t count) {
+#ifdef _WIN32
+    (void)count;
+    Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(pages, count * GuestPageSize()) == 0);
+#endif
+}
+
+static void RequireGeomResetFault(void (*reset)(void*), void* pointer) {
+    bool faulted = false;
+    try {
+        reset(pointer);
+    } catch (const GuestFaultError&) {
+        faulted = true;
+    }
+    Require(faulted);
+}
+
+static void ResetListenerParam(void* pointer) {
+    sceNgs2GeomResetListenerParam(static_cast<Ngs2GeomListenerParam*>(pointer));
+}
+
+static void ResetSourceParam(void* pointer) {
+    sceNgs2GeomResetSourceParam(static_cast<Ngs2GeomSourceParam*>(pointer));
+}
+
+static void TestResetGuestPointers() {
+    const auto page = GuestPageSize();
+    RequireGeomResetFault(ResetListenerParam, reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x10)));
+    RequireGeomResetFault(ResetSourceParam, reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x10)));
+
+    auto* readOnly = MapGuestPages(1);
+    std::memset(readOnly, 0x5a, page);
+    ProtectGuestPage(readOnly, true);
+    RequireGeomResetFault(ResetListenerParam, readOnly);
+    RequireGeomResetFault(ResetSourceParam, readOnly);
+    for (std::size_t index = 0; index < sizeof(Ngs2GeomSourceParam); index++) Require(readOnly[index] == 0x5a);
+    UnmapGuestPages(readOnly, 1);
+
+    auto* listenerPages = MapGuestPages(2);
+    ProtectGuestPage(listenerPages + page, false);
+    auto* listener = listenerPages + page - sizeof(Ngs2GeomListenerParam) / 2;
+    std::memset(listenerPages, 0x5a, page);
+    RequireGeomResetFault(ResetListenerParam, listener);
+    UnmapGuestPages(listenerPages, 2);
+
+    auto* sourcePages = MapGuestPages(2);
+    ProtectGuestPage(sourcePages + page, false);
+    auto* source = sourcePages + page - sizeof(Ngs2GeomSourceParam) / 2;
+    std::memset(sourcePages, 0x5a, page);
+    RequireGeomResetFault(ResetSourceParam, source);
+    UnmapGuestPages(sourcePages, 2);
+
+    auto* writableListenerPages = MapGuestPages(2);
+    auto* writableListener = reinterpret_cast<Ngs2GeomListenerParam*>(writableListenerPages + page - sizeof(Ngs2GeomListenerParam) / 2);
+    std::memset(writableListener, 0x5a, sizeof(*writableListener));
+    Require(sceNgs2GeomResetListenerParam(writableListener) == SCE_NGS2_OK);
+    Require(writableListener->position.x == 0.0f && writableListener->orient_front.z == -1.0f && writableListener->sound_speed == 340.29f);
+    Require(writableListener->reserved[0] == 0x5a5a5a5au && writableListener->reserved[1] == 0x5a5a5a5au);
+    UnmapGuestPages(writableListenerPages, 2);
+
+    auto* writableSourcePages = MapGuestPages(2);
+    auto* writableSource = reinterpret_cast<Ngs2GeomSourceParam*>(writableSourcePages + page - sizeof(Ngs2GeomSourceParam) / 2);
+    std::memset(writableSource, 0x5a, sizeof(*writableSource));
+    Require(sceNgs2GeomResetSourceParam(writableSource) == SCE_NGS2_OK);
+    Require(writableSource->position.x == 0.0f && writableSource->cone.inner_angle == 30.0f && writableSource->matrix_format == 8u);
+    Require(writableSource->reserved[0] == 0x5a5a5a5au && writableSource->reserved[1] == 0x5a5a5a5au);
+    UnmapGuestPages(writableSourcePages, 2);
 }
 
 static void TestResetSourceParam() {
@@ -197,6 +313,7 @@ int main() {
     TestLayouts();
     TestResetListenerParam();
     TestResetSourceParam();
+    TestResetGuestPointers();
     TestListenerTransform();
     TestInvalidListener();
     TestGeomApply();
