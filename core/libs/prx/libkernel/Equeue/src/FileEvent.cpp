@@ -760,7 +760,7 @@ void SetVnodeNotes(KernelEqueueEvent& event, std::uint32_t fflags) {
     static_cast<VnodeWatch*>(event.filter.data)->SetInterest(fflags);
 }
 
-int AddVnodeEvent(const KernelEqueueRef& queue, int descriptor, std::uint32_t fflags, std::uint16_t flags, void* udata) {
+int AddVnodeEvent(const KernelEqueueRef& queue, int descriptor, std::uint32_t fflags, std::uint16_t flags, void* udata, bool enabled) {
     if (const int error = VnodeDescriptorError(descriptor)) {
         return error;
     }
@@ -778,6 +778,7 @@ int AddVnodeEvent(const KernelEqueueRef& queue, int descriptor, std::uint32_t ff
     }
     KernelEqueueEvent event{};
     event.event.ident = static_cast<std::uintptr_t>(descriptor);
+    event.enabled = enabled;
     event.event.filter = EVFILT_VNODE;
     event.event.flags = flags;
     event.event.udata = udata;

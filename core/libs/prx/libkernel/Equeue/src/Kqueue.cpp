@@ -197,6 +197,11 @@ bool LowWaterAlwaysMet(const KernelEvent& change) {
     return (change.fflags & NOTE_LOWAT) != 0 && change.data < 1 && GuestSockets::IsOpen(static_cast<int>(change.ident));
 }
 
+int AddKnote(const KernelEqueueRef& queue, KernelEqueueEvent& event, const KernelEvent& change) {
+    event.enabled = (change.flags & EV_DISABLE) == 0;
+    return GuestErrno(queue->AddEvent(event));
+}
+
 int AddStandardInputKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
     KernelEqueueEvent event{};
     event.event = change;
@@ -205,7 +210,7 @@ int AddStandardInputKnote(const KernelEqueueRef& queue, KernelEvent& change, std
     event.event.data = 0;
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 bool PollEdge(KernelEqueueEvent* e) {
@@ -325,7 +330,7 @@ int AddKqueueKnote(const KernelEqueueRef& queue, const KernelEqueueRef& watched,
     }
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 bool PollsFile(const KernelEvent& change) {
@@ -338,10 +343,9 @@ int AddFileKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_
     }
     auto event = EqueueFileEvent(static_cast<int>(change.ident), change.filter, flags, change.udata);
     event.lowWaterAlwaysMet = PollsFile(change);
-    event.enabled = (change.flags & EV_DISABLE) == 0;
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 int AddDescriptorKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
@@ -391,7 +395,7 @@ int AddDescriptorKnote(const KernelEqueueRef& queue, KernelEvent& change, std::u
     }
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 int AddTimerKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
@@ -420,7 +424,7 @@ int AddTimerKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16
     event.event.data = 0;
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 int AddFsKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
@@ -431,7 +435,7 @@ int AddFsKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t 
     event.event.data = 0;
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 bool DefinedProcessChange(const KernelEqueueRef& queue, const KernelEvent& change) {
@@ -452,7 +456,7 @@ int AddProcessKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint
     event.event.data = 0;
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 int AddSignalKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
@@ -463,7 +467,7 @@ int AddSignalKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint1
     event.event.data = 0;
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 int AddUserKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
@@ -477,7 +481,7 @@ int AddUserKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_
     };
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 void TouchUserKnote(KernelEqueueEvent& event, KernelEvent& change) {
@@ -677,12 +681,9 @@ int Register(const KernelEqueueRef& queue, int kqueueDescriptor, KernelEvent& ch
             const std::uint32_t notes = change.fflags;
             change.fflags = 0;
             change.data = 0;
-            error = AddVnodeEvent(queue, static_cast<int>(change.ident), notes, flags, change.udata);
+            error = AddVnodeEvent(queue, static_cast<int>(change.ident), notes, flags, change.udata, (change.flags & EV_DISABLE) == 0);
         } else {
             error = AddDescriptorKnote(queue, change, flags);
-        }
-        if (error == 0 && (change.flags & EV_DISABLE) != 0) {
-            queue->EditEvent(change.ident, change.filter, [](KernelEqueueEvent& event) { event.enabled = event.enabled && event.filter.repoll; });
         }
         return error;
     }

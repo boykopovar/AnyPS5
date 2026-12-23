@@ -375,35 +375,6 @@ static void RegularFiles() {
     Require(Poll(kq, events, 4) == 1 && events[0].filter == EvfiltWrite);
     RequireFailure(Apply(kq, Change(ident, EvfiltWrite, EvDelete)), GuestEnoent);
 
-    constexpr int Rounds = 4000;
-    std::atomic<int> started = 0;
-    std::atomic<int> finished = 0;
-    std::thread other([kq, ident, &started, &finished] {
-        for (int round = 1; round <= Rounds; ++round) {
-            while (started < round) std::this_thread::yield();
-            if (round % 2 == 0) {
-                Apply(kq, Change(ident, EvfiltWrite, EvAdd));
-            } else {
-                while (Apply(kq, Change(ident, EvfiltWrite, EvEnable)) != 0) {}
-            }
-            finished = round;
-        }
-    });
-    int lostEnables = 0;
-    int lostDisables = 0;
-    for (int round = 1; round <= Rounds; ++round) {
-        started = round;
-        Apply(kq, Change(ident, EvfiltWrite, EvAdd | EvDisable));
-        while (finished < round) std::this_thread::yield();
-        const int ready = Poll(kq, events, 4);
-        if (round % 2 == 0 && ready != 0) ++lostDisables;
-        if (round % 2 != 0 && ready != 1) ++lostEnables;
-        Apply(kq, Change(ident, EvfiltWrite, EvDelete));
-    }
-    other.join();
-    if (lostEnables != 0 || lostDisables != 0) std::fprintf(stderr, "lost %d enables and %d disables\n", lostEnables, lostDisables);
-    Require(lostEnables == 0 && lostDisables == 0);
-
     KernelEqueue eq = 0;
     Require(sceKernelCreateEqueue(&eq, "re-added file") == SceOk);
     const int shared = static_cast<int>(eq);
@@ -442,6 +413,66 @@ static void RegularFiles() {
     RequireFailure(Apply(kq, Change(ident, EvfiltRead, EvAdd)), GuestEbadf);
     Require(close_nid_postfix(kq) == 0 && close_nid_postfix(appender) == 0);
     Require(std::filesystem::remove(path));
+}
+
+static void AddedDisabledWhileAnotherThreadChangesIt() {
+    constexpr int Rounds = 2000;
+    const std::string path = "anyps5-kqueue-disabled-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const int file = open_nid_postfix(path.c_str(), ReadWrite | Create, 0644);
+    const int kq = kqueue_nid_postfix();
+    int pipe[2];
+    int pair[2];
+    Require(file >= 0 && kq >= 0 && pipe_nid_postfix(pipe) == 0 && socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
+    const KernelEvent added[] = {
+        Change(static_cast<std::uintptr_t>(file), EvfiltWrite, EvAdd),
+        Change(static_cast<std::uintptr_t>(pipe[1]), EvfiltWrite, EvAdd),
+        Change(static_cast<std::uintptr_t>(pair[0]), EvfiltWrite, EvAdd),
+        Change(7, EvfiltUser, EvAdd),
+    };
+    for (const KernelEvent& add : added) {
+        std::atomic<int> started = 0;
+        std::atomic<int> finished = 0;
+        std::thread other([kq, &add, &started, &finished] {
+            for (int round = 1; round <= Rounds; ++round) {
+                while (started < round) std::this_thread::yield();
+                if (round % 2 == 0) {
+                    Apply(kq, add);
+                } else {
+                    while (Apply(kq, Change(add.ident, add.filter, EvEnable)) != 0) {}
+                }
+                finished = round;
+            }
+        });
+        int lostEnables = 0;
+        int lostDisables = 0;
+        for (int round = 1; round <= Rounds; ++round) {
+            started = round;
+            Apply(kq, Change(add.ident, add.filter, EvAdd | EvDisable));
+            while (finished < round) std::this_thread::yield();
+            if (add.filter == EvfiltUser) Apply(kq, Change(add.ident, add.filter, 0, NoteTrigger));
+            KernelEvent events[4]{};
+            const int ready = Poll(kq, events, 4);
+            if (round % 2 == 0 && ready != 0) ++lostDisables;
+            if (round % 2 != 0 && ready != 1) ++lostEnables;
+            Apply(kq, Change(add.ident, add.filter, EvDelete));
+        }
+        other.join();
+        if (lostEnables != 0 || lostDisables != 0) std::fprintf(stderr, "filter %d: lost %d enables and %d disables\n", add.filter, lostEnables, lostDisables);
+        Require(lostEnables == 0 && lostDisables == 0);
+    }
+    const int inner = kqueue_nid_postfix();
+    const auto watched = static_cast<std::uintptr_t>(inner);
+    KernelEvent events[4]{};
+    Require(inner >= 0 && Apply(inner, Change(1, EvfiltUser, EvAdd)) == 0);
+    Require(Apply(inner, Change(1, EvfiltUser, 0, NoteTrigger)) == 0);
+    Require(Apply(kq, Change(watched, EvfiltRead, EvAdd | EvDisable)) == 0);
+    Require(Poll(kq, events, 4) == 0);
+    Require(Apply(kq, Change(watched, EvfiltRead, EvEnable)) == 0);
+    Require(Poll(kq, events, 4) == 1 && events[0].ident == watched && events[0].data == 1);
+    Require(close_nid_postfix(inner) == 0 && close_nid_postfix(kq) == 0);
+    Require(close_nid_postfix(pipe[0]) == 0 && close_nid_postfix(pipe[1]) == 0);
+    Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0);
+    Require(close_nid_postfix(file) == 0 && std::filesystem::remove(path));
 }
 
 static void SharedMemoryReadWrite() {
@@ -858,6 +889,12 @@ static void SignalEvents() {
     RequireFailure(Apply(kq, Change(usr1, EvfiltSignal, EvDelete)), GuestEnoent);
     Require(raise_nid_postfix(Sigusr1) == 0);
     Require(Poll(kq, events, 4) == 0);
+    Require(Apply(kq, Change(usr1, EvfiltSignal, EvAdd | EvDisable)) == 0);
+    Require(raise_nid_postfix(Sigusr1) == 0);
+    Require(Poll(kq, events, 4) == 0);
+    Require(Apply(kq, Change(usr1, EvfiltSignal, EvEnable)) == 0);
+    Require(Poll(kq, events, 4) == 1 && events[0].ident == usr1 && events[0].data == 1);
+    Require(Apply(kq, Change(usr1, EvfiltSignal, EvDelete)) == 0);
     Require(close_nid_postfix(kq) == 0);
     Require(raise_nid_postfix(Sigusr1) == 0);
     Require(signal_nid_postfix(Sigusr1, previousUsr1) == ignore);
@@ -2035,7 +2072,7 @@ static void FileWatch() {
 }
 
 static void VnodeNotesWhileDisabledAreReportedAfterEnable() {
-    for (const std::uint16_t mode : {EvDispatch, EvDisable}) {
+    for (const std::uint16_t mode : {EvDispatch, EvDisable, EvAdd}) {
         const auto path = TemporaryName("disabled");
         const int file = open_nid_postfix(path.c_str(), ReadWrite | Create, 0644);
         Require(file >= 0);
@@ -2046,6 +2083,8 @@ static void VnodeNotesWhileDisabledAreReportedAfterEnable() {
             Require(Apply(kq, Change(ident, EvfiltVnode, EvAdd | EvClear | EvDispatch, NoteWrite)) == 0);
             Require(write_nid_postfix(file, "abc", 3) == 3);
             Require(Wait(kq, events, 4) == 1 && (events[0].fflags & NoteWrite) != 0);
+        } else if (mode == EvAdd) {
+            Require(Apply(kq, Change(ident, EvfiltVnode, EvAdd | EvClear | EvDisable, NoteWrite)) == 0);
         } else {
             Require(Apply(kq, Change(ident, EvfiltVnode, EvAdd | EvClear, NoteWrite)) == 0);
             Require(Apply(kq, Change(ident, EvfiltVnode, EvDisable, NoteWrite)) == 0);
@@ -2571,6 +2610,7 @@ int main(int argc, char** argv) {
     SignalEvents();
     PipeRead();
     RegularFiles();
+    AddedDisabledWhileAnotherThreadChangesIt();
     SharedMemoryReadWrite();
 #ifndef __APPLE__
     PipeWrite();
