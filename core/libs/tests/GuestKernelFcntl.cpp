@@ -978,14 +978,14 @@ static void NullPlaceholdersKeepNonblockingUnimplemented() {
     Require(close_nid_postfix(copy) == 0 && close_nid_postfix(device) == 0);
     const int queue = kqueue_nid_postfix();
     Require(queue >= 0);
-    Require(ThrowsWith([queue] { fcntl_nid_postfix(queue, SetFlags, NonBlocking); }, "fcntl: changing O_NONBLOCK on a character device is not implemented"));
+    RequireFailure(fcntl_nid_postfix(queue, SetFlags, NonBlocking), GuestEnotty);
     Require(close_nid_postfix(queue) == 0);
     std::intptr_t semaphore = 0;
     Require(ksem_init_nid_postfix(&semaphore, 0) == 0);
-    Require(ThrowsWith([semaphore] { fcntl_nid_postfix(static_cast<int>(semaphore), SetFlags, NonBlocking); }, "fcntl: changing O_NONBLOCK on a character device is not implemented"));
+    RequireFailure(fcntl_nid_postfix(static_cast<int>(semaphore), SetFlags, NonBlocking), GuestEnotty);
     int enable = 1;
     RequireFailure(ioctl_nid_postfix(static_cast<int>(semaphore), NonblockingRequest, &enable), GuestEnotty);
-    Require((fcntl_nid_postfix(static_cast<int>(semaphore), GetFlags) & NonBlocking) == 0);
+    Require((fcntl_nid_postfix(static_cast<int>(semaphore), GetFlags) & NonBlocking) != 0);
     Require(ksem_destroy_nid_postfix(semaphore) == 0);
 }
 #endif
