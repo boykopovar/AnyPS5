@@ -88,7 +88,7 @@ int main() {
     Require(AgcDriver::Pm4::PacketWords(0xc0031000u) == 5);
     Require(AgcDriver::Pm4::PacketWords(0xc3ff1000u) == 0x401u);
     Require(AgcDriver::Pm4::PacketWords(0xdfff1000u) == 0x2001u);
-    Require(AgcDriver::Pm4::PacketWords(0xffff1001u) == 0x4001u);
+    Require(AgcDriver::Pm4::PacketWords(0xffff1001u) == 1);
     Require(AgcDriver::Pm4::PacketWords(0xffff1002u) == 0x4001u);
 
     Reject([&] { AgcDriver::Pm4::Validate({}, 0); });
@@ -133,7 +133,7 @@ int main() {
     Reject([&] { AgcDriver::Pm4::Validate(type1Nop, 0); });
 
     const std::array<std::uint32_t, 2> nopBit0Flag{0xc0001001u, 0u};
-    Reject([&] { AgcDriver::Pm4::Validate(nopBit0Flag, 0); });
+    AgcDriver::Pm4::Validate(nopBit0Flag, 0);
 
     const std::array<std::uint32_t, 2> nopBit1Flag{0xc0001002u, 0u};
     Reject([&] { AgcDriver::Pm4::Validate(nopBit1Flag, 0); });

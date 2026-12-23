@@ -1,5 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libSceAgc/Patch/include/Nop.hpp"
 #include "prx/libSceAgc/Patch/include/Rewind.hpp"
+#include "prx/libSceAgc/Predication/include/Predication.hpp"
 #include "prx/libSceAgcDriver/include/AgcDriver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -247,7 +249,19 @@ void testNopPad() {
     check(AgcDriver::Pm4::PacketWords(0xffff1000u) == 1, "the one-dword NOP is not one dword");
     for (const auto queue : {0u, 0x20u}) AgcDriver::Pm4::Validate(std::vector<std::uint32_t>{0xffff1000u}, queue);
     expectFailure([] { AgcDriver::Pm4::Validate(std::vector<std::uint32_t>{0xffff1000u, 0}, 0); }, "filler size");
-    for (const auto header : {0xffff1001u, 0xffff1002u}) check(AgcDriver::Pm4::PacketWords(header) == 0x4001, "a NOP with count 0x3fff and header flags is not sized by its count");
+    check(AgcDriver::Pm4::PacketWords(0xffff1002u) == 0x4001, "a NOP with count 0x3fff and header flags is not sized by its count");
+    for (const std::uint32_t count : {1u, 2u, 5u}) {
+        std::array<std::uint32_t, 8> words{};
+        CommandBuffer buffer{};
+        buffer.bottom = buffer.cursor_up = words.data();
+        buffer.top = buffer.cursor_down = words.data() + words.size();
+        sceAgcSetPacketPredication(sceAgcSetNop(&buffer, count), 1);
+        const std::vector<std::uint32_t> packet(words.data(), buffer.cursor_up);
+        check((packet[0] & 1u) != 0 && AgcDriver::Pm4::PacketWords(packet[0]) == count, "a predicated NOP has another size than its builder wrote");
+        for (const auto queue : {0u, 0x20u}) AgcDriver::Pm4::Validate(packet, queue);
+        AgcDriver::QueueState state;
+        execute(state, packet);
+    }
     AgcDriver::Pm4::Validate(makePacket(0x10, {0}), 0);
     std::vector<std::uint32_t> largest(0x4000, 0);
     largest[0] = 0xfffe1000u;
@@ -368,7 +382,9 @@ void testValidationMessages() {
     check(validationMessage(makePacket(0x10, {0x68750000u}), 0) == "typed user-data and legacy flip markers are not implemented", "the typed user-data NOP message changed");
     check(validationMessage(makePacket(0x10, {0x687500ffu, 1}), 0x20) == "typed user-data and legacy flip markers are not implemented", "the typed user-data NOP message changed on a compute queue");
     check(validationMessage(makePacket(0x10, {0x68740000u}), 0).empty(), "a NOP close to the typed user-data tag was rejected");
-    check(validationMessage(makePacket(0x10, {0}, 1), 0) == "unsupported NOP header flags", "the NOP header flags message changed");
+    check(validationMessage(makePacket(0x10, {0}, 3), 0) == "unsupported NOP header flags", "the NOP header flags message changed");
+    check(validationMessage(makePacket(0x10, {0, 0, 0, 0, 0}, 0x5d), 0) == "unsupported NOP header flags", "a predicated flip was accepted as a NOP");
+    check(validationMessage(makePacket(0x10, {0, 0, 0}, 0x19), 0) == "unsupported NOP header flags", "a predicated rendering wait was accepted as a NOP");
     check(validationMessage(makePacket(0x10, {0}, 2), 0) == "unsupported NOP header flags", "the NOP header flags message changed");
     check(validationMessage(makePacket(0x10, {0}, 4), 0) == "custom packet has no implemented contract in the reference dispatch table", "an unknown custom NOP message changed");
     check(validationMessage(makePacket(0x7a, {0x10000010, 1}), 0) == "indexed register bank selection is not implemented", "indexed bank message changed");

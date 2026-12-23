@@ -127,7 +127,7 @@ void TestPacketValidationBounds() {
 
 void TestHeaderFlagsValidation() {
     const std::uint32_t nopWithBit0Flag[] = {MakeHeader(3u, 0u, 0x10u, 1u), 0u};
-    ExpectFailure([&] { AgcDriver::Pm4::Validate(nopWithBit0Flag, 0u); }, "unsupported NOP header flags");
+    AgcDriver::Pm4::Validate(nopWithBit0Flag, 0u);
 
     const std::uint32_t nopWithBit1Flag[] = {MakeHeader(3u, 0u, 0x10u, 2u), 0u};
     ExpectFailure([&] { AgcDriver::Pm4::Validate(nopWithBit1Flag, 0u); }, "unsupported NOP header flags");
