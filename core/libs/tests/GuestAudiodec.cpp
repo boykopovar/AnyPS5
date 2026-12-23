@@ -391,6 +391,14 @@ void TestAdtsFrameOfBlocks(std::size_t blocks, bool withCrc) {
     Require(result == 0 && info.i_result == 0);
     Require(streams.au.ui_au_size == merged.size());
     Require(samePcm);
+    if (withCrc && blocks > 1) {
+        for (const std::uint8_t high : {std::uint8_t{0x00}, std::uint8_t{0xFF}}) {
+            std::vector<std::uint8_t> misplaced = merged;
+            misplaced[7] = high;
+            misplaced[8] = 0;
+            Require(Decode(handle, ctrl, streams, misplaced.data(), misplaced.size()) == errorApiFail && info.i_result == -4);
+        }
+    }
     Require(sceAudiodecDeleteDecoder(handle) == 0);
 }
 void TestAacUnopenableLayout() {
