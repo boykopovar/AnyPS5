@@ -197,6 +197,10 @@ bool TranslationContext::imageMsaaLoad(const RdnaInstruction& inst) {
         }
         ++count;
     }
+    if (inst.imageD16 && count % 2u != 0u) {
+        IrValue& previous = readRawU32(offsetOperand(inst.destination, count / 2u)).Value();
+        data[count / 2u] = &ir.BitwiseOr(*data[count / 2u], ir.BitwiseAnd(previous, ir.Constant(0xffff0000u)));
+    }
     for (std::uint32_t index = 0u; index < inst.dataDwordCount; ++index) {
         writeOperand(offsetOperand(inst.destination, index), data[index]);
     }
