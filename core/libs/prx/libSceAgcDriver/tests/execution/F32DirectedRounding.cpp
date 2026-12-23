@@ -4,6 +4,7 @@
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -114,11 +115,16 @@ std::uint32_t Fma(std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32
         return (denorm & 2u) == 0u ? result & 0x80000000u : result;
     }
     const bool negative = hi != 0.0 ? std::signbit(hi) : std::signbit(err);
-    const float nearest = static_cast<float>(hi);
-    const double residual = (hi - static_cast<double>(nearest)) + err;
-    const float below = residual >= 0.0 ? nearest : std::nextafterf(nearest, -std::numeric_limits<float>::infinity());
-    const float above = residual > 0.0 ? std::nextafterf(nearest, std::numeric_limits<float>::infinity()) : nearest;
-    const float picked = rounding == 1u ? above : (rounding == 2u ? below : (negative ? above : below));
+    float picked;
+    if (rounding == 0u) {
+        picked = std::fma(std::bit_cast<float>(a), std::bit_cast<float>(b), std::bit_cast<float>(c));
+    } else {
+        const float nearest = static_cast<float>(hi);
+        const double residual = (hi - static_cast<double>(nearest)) + err;
+        const float below = residual >= 0.0 ? nearest : std::nextafterf(nearest, -std::numeric_limits<float>::infinity());
+        const float above = residual > 0.0 ? std::nextafterf(nearest, std::numeric_limits<float>::infinity()) : nearest;
+        picked = rounding == 1u ? above : (rounding == 2u ? below : (negative ? above : below));
+    }
     std::uint32_t result = Bits(picked);
     if (Magnitude(result) == 0u) result = negative ? 0x80000000u : 0u;
     if ((denorm & 2u) == 0u) {
@@ -173,6 +179,11 @@ int main(int argc, char** argv) {
         }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        {
+            const auto target = device->Target();
+            if (target.maxWorkgroupSize[0] < Threads || target.maxWorkgroupInvocations < Threads) return VulkanTestSkipped;
+            if (!selectedInteger && std::find(target.supportedCapabilities.begin(), target.supportedCapabilities.end(), 10u) == target.supportedCapabilities.end()) return VulkanTestSkipped;
+        }
         std::vector<std::uint32_t> userData(8);
         const auto input = Descriptor(Input.data(), sizeof(Input));
         const auto output = Descriptor(Output.data(), sizeof(Output));
