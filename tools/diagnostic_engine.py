@@ -760,8 +760,11 @@ def sanitize_finding(value):
 
 def sanitize_comparison(row, labels):
     result = sanitize(row, report=False, labels=labels)
-    for key in ("new", "no_longer_observed"):
-        result[key] = [sanitize_finding(entry) for entry in row[key]]
+    if isinstance(row, dict):
+        for key in ("new", "no_longer_observed"):
+            entries = row.get(key)
+            if isinstance(entries, list) and all(isinstance(entry, str) for entry in entries):
+                result[key] = [sanitize_finding(entry) for entry in entries]
     return result
 
 

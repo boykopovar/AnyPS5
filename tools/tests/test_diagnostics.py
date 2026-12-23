@@ -355,6 +355,9 @@ class DiagnosticsTests(unittest.TestCase):
                              ({"comparability": "custom", "new": ["audio/alice.wav"]}, {"comparability": "custom", "new": ["audio[redacted]"]}),
                              ({"comparisons": [{"new": ["audio/alice.wav"]}]}, {"comparisons": [{"new": ["audio[redacted]"]}]})):
             self.assertEqual(engine.sanitize({"additional": value}), {"additional": clean})
+        for row, clean in (({"new": ["audio/a"]}, {"new": ["audio/a"]}), ("audio/a", "audio[redacted]"),
+                           ({"new": ["audio/a", 1], "no_longer_observed": None}, {"new": ["audio[redacted]", 1], "no_longer_observed": None})):
+            self.assertEqual(engine.sanitize({"comparisons": [row]}), {"comparisons": [clean]})
 
     def test_sanitize_splits_the_category_of_comparison_findings_only_once(self):
         def compared(finding):
