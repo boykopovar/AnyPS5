@@ -1887,6 +1887,13 @@ void TestJsonParser() {
     Require(code(true, 404, R"({"error":{"code":8}})") == static_cast<int>(0x82000008), "the multi form takes error.code");
     Require(code(false, 503, R"({"error":{"code":-1}})") == static_cast<int>(0x82F001F7), "a negative code falls back to the status");
     Require(sceNpServerErrorJsonGetErrorCode(404, nullptr, 5) == static_cast<int>(0x82F00194), "no body falls back to the status");
+    errno = 71;
+    Require(sceNpServerErrorJsonGetErrorCode(404, reinterpret_cast<const char*>(std::uintptr_t{0x10}), 5) == static_cast<int>(0x82F00194)
+            && errno == 71,
+        "an unreadable body falls back to the status and keeps errno");
+    Require(sceNpServerErrorJsonMultiGetErrorCode(404, reinterpret_cast<const char*>(std::uintptr_t{0x10}), 5)
+            == static_cast<int>(0x82F00194) && errno == 71,
+        "an unreadable multi body falls back to the status and keeps errno");
     alignas(16) unsigned char serverContext[0x760] = {};
     NpServerErrorJsonResult result{};
     Require(sceNpServerErrorJsonParseInit(serverContext, nullptr) == NpUtilInvalid, "the server error parser needs a result");
