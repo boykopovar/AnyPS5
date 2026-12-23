@@ -491,6 +491,38 @@ class ClosedPipeTests(unittest.TestCase):
             self.assertEqual(result.stderr, b"")
             self.assertEqual(len(command.read_text(encoding="utf-8").split()), 3)
 
+    def test_fallback_paths_exit_zero_without_stderr_in_child_processes(self):
+        child = "\n".join([
+            "import os, sys",
+            f"sys.path.insert(0, {str(Path(pad_input.__file__).resolve().parent)!r})",
+            "import pad_input",
+            "read_fd, write_fd = os.pipe()",
+            "os.close(read_fd)",
+            "os.dup2(write_fd, 1)",
+            "os.close(write_fd)",
+            "real_open = os.open",
+            "def failing_open(path, flags, *args, **kwargs):",
+            "    if path == os.devnull:",
+            "        raise OSError(24, 'too many open files')",
+            "    return real_open(path, flags, *args, **kwargs)",
+            "def failing_dup2(fd, target):",
+            "    raise OSError(22, 'invalid argument')",
+            "if sys.argv[1] == 'open':",
+            "    os.open = failing_open",
+            "else:",
+            "    os.dup2 = failing_dup2",
+            "pad_input.write_stdout('x')",
+            "pad_input.write_stdout('y')",
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "fallback.py"
+            script.write_text(child + "\n", encoding="utf-8")
+            for mode in ("open", "dup2"):
+                with self.subTest(mode=mode):
+                    result = subprocess.run([sys.executable, str(script), mode], capture_output=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+
     def test_write_stdout_ignores_absent_stdout(self):
         original = pad_input.sys.stdout
         try:
