@@ -159,15 +159,11 @@ void UnsupportedOperations() {
     auto* key = NewMacKey(HmacKey.data(), HmacKey.size());
     auto* md = EVP_MD_CTX_new_nid_postfix();
     int engineMarker = 0;
-    bool unsettled = false;
-    try {
-        EVP_DigestVerifyInit_nid_disambig1_nid_postfix(md, nullptr, Sha256(), &engineMarker, key);
-    } catch (const std::exception& error) {
-        unsettled = std::string_view(error.what()).find("not implemented") != std::string_view::npos;
-    }
-    Require(unsettled);
+    Require(EVP_DigestVerifyInit_nid_disambig1_nid_postfix(md, nullptr, Sha256(), &engineMarker, key) == 0);
+    ExpectErrors({EvpCode(150)});
+    Require(md->keyContext != nullptr);
+    Require(EVP_MD_CTX_cleanup_nid_no_patch(md) == 1);
     Require(md->keyContext == nullptr);
-    ExpectErrors({});
     LibreSsl3PkeyContext* signing = nullptr;
     Require(EVP_DigestSignInit_nid_postfix(md, &signing, Sha256(), nullptr, key) == 1);
     Require(EVP_DigestVerifyInit_nid_disambig1_nid_postfix(md, nullptr, Sha256(), nullptr, key) == 0);
