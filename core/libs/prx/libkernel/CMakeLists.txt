@@ -287,6 +287,7 @@ if(BUILD_TESTING)
             file(WRITE ${downloadDataRun}/download0 "")
             file(WRITE ${downloadDataRun}/data "")
             file(WRITE ${downloadDataRun}/devlog "")
+            file(WRITE ${downloadDataRun}/mnt "")
         endif()
         add_test(NAME download_data_mount_${downloadDataName} COMMAND download_data_mount_tests ${downloadDataName}
             WORKING_DIRECTORY ${downloadDataRun})
