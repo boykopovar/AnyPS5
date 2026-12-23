@@ -41,7 +41,8 @@ constexpr std::uint32_t Prefill = 0xababababu;
 constexpr std::uint32_t Zero = 0u;
 alignas(256) std::array<std::uint32_t, Threads * (Inputs + Results)> Buffer{};
 constexpr std::size_t CaseCount = 11;
-alignas(65536) std::array<std::array<std::uint32_t, 16384>, CaseCount> Texels{};
+constexpr std::size_t CaseTexels = 32768;
+alignas(4096) std::array<std::array<std::uint32_t, CaseTexels>, CaseCount> Texels{};
 
 constexpr std::array<std::uint32_t, 19> Prologue{
     0x34020084, 0x34060086, 0xe0381000, 0x80000401, 0xbf8c3f70, 0xbe93030f, 0xbe92030e, 0xbe91030d,
@@ -107,7 +108,7 @@ std::array<std::uint32_t, 8> TextureDescriptor(const void* data, std::uint32_t f
     };
 }
 
-void Run(AgcDriver::VulkanDevice& device, const Case& test, std::array<std::uint32_t, 16384>& texels) {
+void Run(AgcDriver::VulkanDevice& device, const Case& test, std::array<std::uint32_t, CaseTexels>& texels) {
     Buffer.fill(0xdeadbeefu);
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         for (std::uint32_t channel = 0; channel < Inputs; ++channel) Buffer[tid * Inputs + channel] = Stored(test.data, tid, channel);
