@@ -4,8 +4,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 #include <stdexcept>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 namespace {
 
@@ -154,6 +161,37 @@ const std::int32_t TwoUnitExpected[] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 
 
 int failures = 0;
 
+unsigned char* MapReadOnly(const void* data, std::size_t bytes) {
+#ifdef _WIN32
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (page == nullptr) return nullptr;
+    std::memcpy(page, data, bytes);
+    DWORD previous = 0;
+    if (VirtualProtect(page, 4096, PAGE_READONLY, &previous) == 0) {
+        VirtualFree(page, 0, MEM_RELEASE);
+        return nullptr;
+    }
+#else
+    void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapped == MAP_FAILED) return nullptr;
+    auto* page = static_cast<unsigned char*>(mapped);
+    std::memcpy(page, data, bytes);
+    if (mprotect(page, 4096, PROT_READ) != 0) {
+        munmap(page, 4096);
+        return nullptr;
+    }
+#endif
+    return page;
+}
+
+void UnmapPage(unsigned char* page) {
+#ifdef _WIN32
+    VirtualFree(page, 0, MEM_RELEASE);
+#else
+    munmap(page, 4096);
+#endif
+}
+
 std::int32_t ProjectCombine(const std::uint16_t* list, std::int32_t trail) {
     return _ZN6icu_6815Normalizer2Impl7combineEPKti_nid_postfix(list, trail);
 }
@@ -199,6 +237,38 @@ void TestNullList() {
     }
 }
 
+void TestReadOnlyList() {
+    constexpr std::size_t count = sizeof(Trails) / sizeof(Trails[0]);
+    unsigned char* page = MapReadOnly(SmallList, sizeof(SmallList));
+    if (page == nullptr) {
+        std::fprintf(stderr, "read-only list page: mapping failed\n");
+        ++failures;
+        return;
+    }
+    const auto* list = reinterpret_cast<const std::uint16_t*>(page);
+    for (std::size_t i = 0; i < count; ++i) {
+        ExpectEqual(ProjectCombine(list, Trails[i]), SmallExpected[i], "read-only guest list, trail", Trails[i]);
+    }
+    UnmapPage(page);
+}
+
+void TestUnreadableList() {
+    const std::int32_t trails[] = {0x0000, 0x33ff, 0x3400, 0x10ffff};
+    for (const auto trail : trails) {
+        bool threw = false;
+        try {
+            (void)_ZN6icu_6815Normalizer2Impl7combineEPKti_nid_postfix(reinterpret_cast<const std::uint16_t*>(std::uintptr_t{0x10}),
+                                                                     trail);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        if (!threw) {
+            std::fprintf(stderr, "unreadable list, trail %#x: expected std::invalid_argument\n", trail);
+            ++failures;
+        }
+    }
+}
+
 void TestCorpus() {
     const struct {
         std::uint64_t seed;
@@ -221,6 +291,8 @@ void TestCorpus() {
 int main() {
     TestVectors();
     TestNullList();
+    TestReadOnlyList();
+    TestUnreadableList();
     TestCorpus();
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
