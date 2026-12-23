@@ -215,6 +215,36 @@ int main() {
         Require(streams.log.empty());
     }
 
+    {
+        Streams streams;
+        auto* const unmappedStream = reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(std::uintptr_t{0x10});
+        auto* const unmappedSeconds = reinterpret_cast<const WTF::Seconds*>(std::uintptr_t{0x10});
+        auto* const unmappedWall = reinterpret_cast<const WTF::WallTime*>(std::uintptr_t{0x10});
+        auto* const unmappedMonotonic = reinterpret_cast<const WTF::MonotonicTime*>(std::uintptr_t{0x10});
+        auto* const unmappedDynamic = reinterpret_cast<const WTF::TimeWithDynamicClockType*>(std::uintptr_t{0x10});
+        auto* const unmappedMedia = reinterpret_cast<const WTF::MediaTime*>(std::uintptr_t{0x10});
+        auto* const unmappedLiteral = reinterpret_cast<const NKWebKit::HttpAbi::ASCIILiteral*>(std::uintptr_t{0x10});
+        WTF::Seconds seconds{1.0};
+        WTF::WallTime wall{1.0};
+        WTF::MonotonicTime monotonic{1.0};
+        WTF::TimeWithDynamicClockType time{1.0, WTF::ClockType::Wall};
+        WTF::MediaTime media(1, 1, WTF::MediaTime::Valid);
+        NKWebKit::HttpAbi::ASCIILiteral literal{"x"};
+        Require(Throws([&] { _ZNK3WTF7Seconds4dumpERNS_11PrintStreamE(unmappedSeconds, streams.Out()); }));
+        Require(Throws([&] { _ZNK3WTF8WallTime4dumpERNS_11PrintStreamE(unmappedWall, streams.Out()); }));
+        Require(Throws([&] { _ZNK3WTF13MonotonicTime4dumpERNS_11PrintStreamE(unmappedMonotonic, streams.Out()); }));
+        Require(Throws([&] { _ZNK3WTF24TimeWithDynamicClockType4dumpERNS_11PrintStreamE(unmappedDynamic, streams.Out()); }));
+        Require(Throws([&] { _ZNK3WTF9MediaTime4dumpERNS_11PrintStreamE(unmappedMedia, streams.Out()); }));
+        Require(Throws([&] { _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(unmappedLiteral, streams.Out()); }));
+        Require(Throws([&] { _ZNK3WTF7Seconds4dumpERNS_11PrintStreamE(&seconds, unmappedStream); }));
+        Require(Throws([&] { _ZNK3WTF8WallTime4dumpERNS_11PrintStreamE(&wall, unmappedStream); }));
+        Require(Throws([&] { _ZNK3WTF13MonotonicTime4dumpERNS_11PrintStreamE(&monotonic, unmappedStream); }));
+        Require(Throws([&] { _ZNK3WTF24TimeWithDynamicClockType4dumpERNS_11PrintStreamE(&time, unmappedStream); }));
+        Require(Throws([&] { _ZNK3WTF9MediaTime4dumpERNS_11PrintStreamE(&media, unmappedStream); }));
+        Require(Throws([&] { _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(&literal, unmappedStream); }));
+        Require(streams.log.empty());
+    }
+
     std::puts("libSceNKWebKit WTF time dumps passed");
     return 0;
 }
