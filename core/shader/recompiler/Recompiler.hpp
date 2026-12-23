@@ -545,6 +545,7 @@ struct RecompileRequest {
     BindingLayout layout;
     std::optional<GraphicsCompileContext> graphics;
     bool useCache = true;
+    std::optional<bool> gcnGuestShaders;
 };
 
 inline std::uint32_t TessellationInstancePatches(const RecompileRequest& request) {
