@@ -21162,7 +21162,7 @@ int pipelineCacheFileTests(const Device& device) {
     }
     {
         char version[17];
-        std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion));
+        std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::SourceVersion()));
         const auto setSeeding = [](const char* value) {
 #ifdef _WIN32
             _putenv_s("APS5_NO_PIPELINE_CACHE_SEED", value);
