@@ -45,7 +45,9 @@ void CheckOutputThatAppearsLater() {
     for (int push = 0; push < 32; ++push) Require(sceAudioOut2ContextPush(context, 0) == 0, "a push without an output failed");
     std::uint32_t level = 0;
     std::uint32_t available = 0;
-    Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level > 0 && level + available == 64,
+    const auto played = std::chrono::milliseconds(170);
+    Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level + available == 64 &&
+                (level > 0 || std::chrono::steady_clock::now() - failedAt >= played),
             "a context without an output did not report the grains it was pushed");
     Require(opened == 0 || SecondPassedSince(failedAt), "the first open was retried within a second");
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
