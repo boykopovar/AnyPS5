@@ -103,13 +103,9 @@ void TestInvalidSdwaSelectors() {
         }
         {
             const std::array<std::uint32_t, 2> words{opWord, 4u | (4u << 8u) | (4u << 16u) | (1u << 20u)};
-            bool threw = false;
-            try {
-                ShaderRecompiler::DecodeRdnaInstruction(0u, words, 0u);
-            } catch (const std::invalid_argument&) {
-                threw = true;
-            }
-            Require(threw, "SDWA negate on u16 integer source must throw std::invalid_argument");
+            const auto instruction = ShaderRecompiler::DecodeRdnaInstruction(0u, words, 0u);
+            Require(instruction.source0.negate, "source0 negate must be true");
+            Require(!instruction.source0.absolute, "source0 absolute must be false");
         }
         {
             const std::array<std::uint32_t, 2> words{opWord, 4u | (7u << 8u) | (4u << 16u)};

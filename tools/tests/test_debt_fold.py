@@ -45,6 +45,52 @@ class FoldTests(unittest.TestCase):
         self.assertEqual((self.root / DEBT).read_bytes(), original)
         self.assertTrue(fragment.is_file())
 
+    def test_non_utf8_debt_file_is_reported_cleanly_in_check_mode(self):
+        self.fragment("a", f"# libSceExample\n\n## add Silent stubs\n\n- [sceExampleD]({LINK}) (libSceExample) - returns 0\n")
+        path = self.root / DEBT
+        path.write_bytes(path.read_bytes() + b"\xff")
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            status = debt_fold.main(["--root", str(self.root), "--check"])
+        self.assertEqual(status, 1)
+        self.assertIn(f"{DEBT}:{BASE.count(chr(10)) + 1}:", errors.getvalue())
+        self.assertNotIn(str(self.root), errors.getvalue())
+        self.assertIn("utf-8", errors.getvalue())
+        self.assertNotIn("Traceback", errors.getvalue())
+
+    def test_non_utf8_debt_file_is_reported_cleanly_in_show_mode(self):
+        path = self.root / DEBT
+        path.write_bytes(path.read_bytes() + b"\xff")
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            status = debt_fold.main(["--root", str(self.root), "--show", "libSceExample"])
+        self.assertEqual(status, 1)
+        self.assertIn(f"{DEBT}:{BASE.count(chr(10)) + 1}:", errors.getvalue())
+        self.assertNotIn(str(self.root), errors.getvalue())
+        self.assertIn("utf-8", errors.getvalue())
+        self.assertNotIn("Traceback", errors.getvalue())
+
+    def test_decode_line_counts_crlf_and_bare_cr_line_endings(self):
+        path = self.root / DEBT
+        for content, line in ((b"a\rb\r\xff", 3), (b"a\r\nb\xff", 2), (b"a\nb\xff", 2)):
+            with self.subTest(content=content):
+                path.write_bytes(content)
+                errors = io.StringIO()
+                with contextlib.redirect_stderr(errors):
+                    status = debt_fold.main(["--root", str(self.root), "--show", "libSceExample"])
+                self.assertEqual(status, 1)
+                self.assertIn(f"{DEBT}:{line}:", errors.getvalue())
+                self.assertNotIn(str(self.root), errors.getvalue())
+
+    def test_fold_reports_decode_and_other_applicability_problems_together(self):
+        (self.root / "docs/dev/debt/libc.md").write_bytes(b"# libc technical debt\n\n\xff\n")
+        self.fragment("a", "# libc\n\n## add Silent stubs\n\n- [sceNew](link) (libc) - new\n")
+        self.fragment("b", "# libSceExample\n\n## remove ZZZ_NOT_THERE\n")
+        code, _, error = self.run_fold("--check")
+        self.assertEqual(code, 1)
+        self.assertIn("docs/dev/debt/libc.md:3:", error)
+        self.assertIn("docs/dev/debt/changes/b.md:", error)
+
     def write(self, name, text):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)

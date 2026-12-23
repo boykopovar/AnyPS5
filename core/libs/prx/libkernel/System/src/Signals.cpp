@@ -1302,12 +1302,7 @@ GuestHandler APS5_VABI signal_nid_postfix(int guest, GuestHandler handler) {
     DiscardPendingIfIgnored(guest, action);
     return previous;
 }
-int APS5_VABI sigaction_nid_postfix(int guest, const GuestSigaction* action, GuestSigaction* previous) {
-    GuestSigaction requested{};
-    if (action != nullptr) {
-        if (!GuestCopyIn_nid_no_patch(&requested, action, sizeof(requested))) { *__error_nid_postfix() = 14; return -1; }
-        action = &requested;
-    }
+static int ChangeDisposition(int guest, const GuestSigaction* action, GuestSigaction* previous) {
     if (guest < 1 || guest > MaxSignal) { *__error_nid_postfix() = 22; return -1; }
     if (action && action->handler > 1 && (action->flags & ~SaDefinedFlags) != 0) { *__error_nid_postfix() = 22; return -1; }
     if (action && (guest == GuestSigkill || guest == GuestSigstop) && action->handler != 0) { *__error_nid_postfix() = 22; return -1; }
@@ -1319,6 +1314,17 @@ int APS5_VABI sigaction_nid_postfix(int guest, const GuestSigaction* action, Gue
         dispositions[guest] = *action;
         DiscardPendingIfIgnored(guest, *action);
     }
+    if (previous) *previous = old;
+    return 0;
+}
+int APS5_VABI sigaction_nid_postfix(int guest, const GuestSigaction* action, GuestSigaction* previous) {
+    GuestSigaction requested{};
+    if (action != nullptr) {
+        if (!GuestCopyIn_nid_no_patch(&requested, action, sizeof(requested))) { *__error_nid_postfix() = 14; return -1; }
+        action = &requested;
+    }
+    GuestSigaction old{};
+    if (ChangeDisposition(guest, action, &old) != 0) return -1;
     if (previous && !GuestCopyOut_nid_no_patch(previous, &old, sizeof(old))) { *__error_nid_postfix() = 14; return -1; }
     return 0;
 }
@@ -1419,8 +1425,8 @@ int APS5_VABI sigrelse_nid_postfix(int guest) {
 }
 
 int APS5_VABI sigignore_nid_postfix(int guest) {
-    const auto ignore = reinterpret_cast<GuestHandler>(static_cast<std::uintptr_t>(1));
-    return signal_nid_postfix(guest, ignore) == reinterpret_cast<GuestHandler>(static_cast<std::uintptr_t>(-1)) ? -1 : 0;
+    const GuestSigaction ignore{1, 0, {}};
+    return ChangeDisposition(guest, &ignore, nullptr);
 }
 
 int APS5_VABI pthread_sigmask_nid_postfix(int how, const GuestSignalSet* set, GuestSignalSet* previousSet) {
