@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <span>
@@ -212,6 +213,11 @@ bool CpuBytesSurviveOverImage(const Image& image) {
 
 int main(int argc, char** argv) {
     try {
+#ifdef _WIN32
+        _putenv_s("APS5_NO_IDLE_STORE", "1");
+#else
+        setenv("APS5_NO_IDLE_STORE", "1", 1);
+#endif
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
