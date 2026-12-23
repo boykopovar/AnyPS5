@@ -153,6 +153,24 @@ const char* packetDrainSite(std::span<const std::uint32_t> packet, std::uint32_t
     return DrawPipeline::Queue0().Overlaps(awaited, bytes) ? "label_queued_unknown" : "label_not_queued";
 }
 
+bool verifyUndoEnabled() {
+    static const bool enabled = std::getenv("APS5_VERIFY_UNDO") != nullptr;
+    return enabled;
+}
+
+struct UndoCheck {
+    RegisterUndoLog log;
+    Registers shader, context, userConfig;
+    std::uint32_t packets = 0;
+    std::uint64_t draws = 0, checks = 0, skipped = 0, entries = 0;
+    bool active = false;
+};
+
+UndoCheck& undoCheck() {
+    static UndoCheck check;
+    return check;
+}
+
 }
 
 void AddStatePackets(std::uint64_t count) {
@@ -277,6 +295,16 @@ void Driver::execute(Submission& submission) {
         state = &queues[submission.queue];
     }
     auto& queue = *state;
+    struct RunAheadExit {
+        Driver& driver;
+        QueueState& queue;
+        const Submission& submission;
+        ~RunAheadExit() noexcept(false) {
+            if (!driver.runAheadPending()) return;
+            if (std::uncaught_exceptions() != 0) driver.runAheadDiscard();
+            else driver.runAheadDrain(queue, submission);
+        }
+    } runAheadExit{*this, queue, submission};
     static const bool traceGpu = std::getenv("APS5_TRACE_GPU") != nullptr;
     if (traceGpu) std::fprintf(stderr, "[gpu] %.1f execute serial=%llu queue=0x%x dwords=%zu\n", TraceMs(), static_cast<unsigned long long>(submission.serial), submission.queue, submission.commands.size());
 
@@ -342,12 +370,27 @@ void Driver::execute(Submission& submission) {
             if (queue0) DrawFinisher::Get().Settle();
         }
     } settleFinisher{submission.queue == 0};
+    struct CloseUndoCheck {
+        bool on;
+        ~CloseUndoCheck() {
+            if (!on) return;
+            auto& check = undoCheck();
+            if (!check.active) return;
+            if (RegisterUndoLog::Active() == &check.log) RegisterUndoLog::SetActive(nullptr);
+            check.log.Clear();
+            check.active = false;
+        }
+    } closeUndoCheck{submission.queue == 0 && verifyUndoEnabled()};
     std::size_t nextSegment = 0;
     auto* const executingPacket = workerPacket();
+    const bool watchOpcode = submission.queue == 0 && DrawPipeline::IdleStatsEnabled();
+    static const bool runAheadStats = std::getenv("APS5_RUNAHEAD_STATS") != nullptr;
+    const bool packetChecks = submission.queue == 0 && (verifyUndoEnabled() || runAheadStats);
     for (std::size_t cursor = 0; cursor < submission.commands.size();) {
         if (packetEpoch()) bumpEpoch(&EpochBumps::packets);
         CheckFailure();
         while (nextSegment < submission.indirectSegments.size() && submission.indirectSegments[nextSegment].start <= cursor) {
+            if (submission.queue == 0 && submission.indirectSegments[nextSegment].start == cursor && runAheadPending()) runAheadDrain(queue, submission);
             if (submission.indirectSegments[nextSegment].start == cursor && refreshIndirectSegment(submission, nextSegment)) {
                 recent.commands = submission.commands;
                 continue;
@@ -361,6 +404,76 @@ void Driver::execute(Submission& submission) {
         const auto packet = std::span(submission.commands).subspan(cursor, count);
         const auto opcode = (header >> 8u) & 0xffu;
         if (executingPacket != nullptr) executingPacket->store((static_cast<std::uint64_t>(cursor + 1) << 8u) | opcode, std::memory_order_relaxed);
+        if (watchOpcode) DrawPipeline::WorkerOpcode().store(header == FlipPacketHeader ? 0x100u : opcode, std::memory_order_relaxed);
+        if (submission.queue == 0 && runAheadPending() && (Pm4::FillerPacket(header) || !RunAheadSafePacket(opcode) || header == FlipPacketHeader || header == RenderingWaitPacketHeader || Pm4::Predicated(header))) runAheadDrain(queue, submission);
+        if (packetChecks) {
+            if (verifyUndoEnabled()) {
+                auto& check = undoCheck();
+                const bool isDraw = opcode == 0x35 || opcode == 0x2d || opcode == 0x27 || opcode == 0x24 || opcode == 0x2e || opcode == 0x38;
+                if (check.active && ++check.packets >= 16) {
+                    RegisterUndoLog::SetActive(nullptr);
+                    if (check.log.WholeChanged()) {
+                        ++check.skipped;
+                    } else {
+                        const Registers endShader = queue.shader, endContext = queue.context, endUser = queue.userConfig;
+                        check.entries += check.log.Position();
+                        check.log.Undo(0);
+                        if (!(queue.shader == check.shader) || !(queue.context == check.context) || !(queue.userConfig == check.userConfig)) {
+                            std::fprintf(stderr, "[undo-verify] undo did not restore the registers after %llu checks%c", static_cast<unsigned long long>(check.checks), 10);
+                            std::abort();
+                        }
+                        check.log.Redo(0);
+                        if (!(queue.shader == endShader) || !(queue.context == endContext) || !(queue.userConfig == endUser)) {
+                            std::fprintf(stderr, "[undo-verify] redo did not restore the registers after %llu checks%c", static_cast<unsigned long long>(check.checks), 10);
+                            std::abort();
+                        }
+                        if ((++check.checks & 0x3ffu) == 0) std::fprintf(stderr, "[undo-verify] %llu checks passed (%.1f log entries each), %llu skipped on whole changes%c", static_cast<unsigned long long>(check.checks), static_cast<double>(check.entries) / static_cast<double>(check.checks), static_cast<unsigned long long>(check.skipped), 10);
+                    }
+                    check.log.Clear();
+                    check.active = false;
+                }
+                if (!check.active && isDraw && (++check.draws % 997u) == 0 && !runAheadPending()) {
+                    check.shader = queue.shader;
+                    check.context = queue.context;
+                    check.userConfig = queue.userConfig;
+                    check.log.Clear();
+                    check.log.Track(&queue.shader, &queue.context, &queue.userConfig);
+                    check.packets = 0;
+                    check.active = true;
+                    RegisterUndoLog::SetActive(&check.log);
+                }
+            }
+            if (runAheadStats) {
+                static std::uint64_t regPackets = 0, regWords = 0, otherPackets = 0, draws = 0, sumRegPackets = 0, sumRegWords = 0, drawsWithOther = 0;
+                static std::array<std::uint64_t, 256> others{};
+                const bool isDraw = opcode == 0x35 || opcode == 0x2d || opcode == 0x27 || opcode == 0x24 || opcode == 0x2e || opcode == 0x38;
+                const bool isRegister = opcode == 0x68 || opcode == 0x69 || opcode == 0x76 || opcode == 0x79 || opcode == 0x9b || opcode == 0x6a;
+                if (isDraw) {
+                    ++draws;
+                    sumRegPackets += regPackets;
+                    sumRegWords += regWords;
+                    if (otherPackets != 0) ++drawsWithOther;
+                    regPackets = regWords = otherPackets = 0;
+                    if ((draws & 0x3ffffu) == 0) {
+                        std::fprintf(stderr, "[run-ahead] %llu draws: between draws %.1f register packets, %.1f register words; %.1f%% of draws follow a non-register packet; those packets:", static_cast<unsigned long long>(draws), static_cast<double>(sumRegPackets) / draws, static_cast<double>(sumRegWords) / draws, 100.0 * drawsWithOther / draws);
+                        for (int shown = 0; shown < 14; ++shown) {
+                            const auto top = std::max_element(others.begin(), others.end());
+                            if (*top == 0) break;
+                            std::fprintf(stderr, " 0x%02x %s x%llu", static_cast<unsigned>(top - others.begin()), Pm4::Name(static_cast<std::uint32_t>(top - others.begin()) << 8u).c_str(), static_cast<unsigned long long>(*top));
+                            *top = 0;
+                        }
+                        std::fprintf(stderr, "%c", 10);
+                        others = {};
+                    }
+                } else if (isRegister) {
+                    ++regPackets;
+                    regWords += count > 2 ? count - 2 : 0;
+                } else {
+                    ++otherPackets;
+                    ++others[opcode & 0xffu];
+                }
+            }
+        }
         auto nextCursor = cursor + count;
         const bool predicated = Pm4::Predicated(header) && queue.predication.operation != 0;
         if (stateFastPath && !predicated && statePacketOpcode(opcode) && (submission.queue == 0 || opcode == 0x76)) {
@@ -697,6 +810,11 @@ void Driver::execute(Submission& submission) {
                     if (Pm4::IndirectRegistersValid(listed)) {
                         Pm4::ExecuteIndirectRegisters(packet, listed, queue);
                     } else {
+                        if (runAheadPending()) {
+                            runAheadDrain(queue, submission);
+                            if (pipelined && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, opcode, "runahead_register_list");
+                            else if (DrawFinisher::Busy()) DrawFinisher::Get().Drain();
+                        }
                         landPendingWaits(submission.queue);
                         recordQueuedLabelsBeforeRead(submission.queue);
                         const auto current = Pm4::ReadIndirectRegisters(packet);
@@ -732,6 +850,7 @@ void Driver::execute(Submission& submission) {
         else timing.Finish();
         cursor = nextCursor;
     }
+    if (runAheadPending()) runAheadDrain(queue, submission);
 
     stateCount.Flush();
     if (submission.queue == 0) {

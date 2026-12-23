@@ -31,6 +31,8 @@ namespace AgcDriver::DriverDetail {
 class DrawPipeline {
     friend struct DrawPipelineReportProbe;
 public:
+    static std::atomic<std::uint32_t>& WorkerOpcode();
+    static bool IdleStatsEnabled();
     using Commit = std::function<void()>;
     using Range = std::pair<std::uint64_t, std::uint64_t>;
     struct Watch {
@@ -82,6 +84,7 @@ public:
     std::size_t Outstanding() const { return outstanding.load(std::memory_order_acquire); }
     bool Overlaps(std::uint64_t address, std::size_t bytes);
     bool OverlapsAny(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    bool WrittenSinceRetired(std::uint64_t retired, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static bool CountedWatch();
     std::uint64_t CountedLookups() const { return countedLookups.load(std::memory_order_relaxed); }
     Watch WatchWrites();
@@ -138,6 +141,13 @@ private:
     std::vector<std::pair<Range, std::uint32_t>> queuedWrites;
     std::vector<Item> retired;
     std::uint64_t reclaimedItems = 0;
+    struct RetiredWrite {
+        std::uint64_t serial = 0;
+        Range range{};
+    };
+    std::vector<RetiredWrite> retiredWrites;
+    std::uint64_t retiredWriteCount = 0;
+    std::uint64_t retiredWriteFloor = 0;
     std::size_t watchers = 0;
     std::atomic<std::uint64_t> countedLookups{0};
     std::exception_ptr failure;

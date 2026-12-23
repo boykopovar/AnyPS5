@@ -159,6 +159,7 @@ MeshArguments ResolveMeshArguments(const Pm4::DrawArguments& record, const MeshA
 // template's proof failed (ShaderResources::ProveCurrent; the template is removed from the
 // resource cache and kept by the batch).
 enum class DrawRecipeMiss : std::uint8_t { None, NotRecordable, TargetGone, TemplateGone, ObjectsGone, Proof, Buffers, RecorderLost, Count };
+
 const char* DrawRecipeMissName(DrawRecipeMiss miss);
 
 enum class DrawRecipeSkip : std::uint8_t { Built, NoOutput, StencilReplay, QuadList, ProxiedTarget, Disabled, Uncacheable, Waited, Indirect, NotReusable, ReorderedSamples, DepthAnchor, MaskedDepth, Multisampled, Count };
@@ -180,6 +181,7 @@ struct DrawRecipeOutcome {
 // from the recipe, then the record as Draw's (pass continued or begun, Kept, MarkGpuWrites). A
 // miss records nothing.
 DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, const DrawRecipe& recipe, const DrawTraceContext* trace = nullptr, const std::function<bool()>& deviceCurrent = {});
+
 // Whether recorded draws build recipes and draw-cache hits use them (APS5_NO_DRAW_RECIPE unset).
 bool DrawRecipes();
 

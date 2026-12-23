@@ -179,6 +179,9 @@ function(add_shader_recompiler target runtimeTarget)
             "$<$<AND:$<CXX_COMPILER_ID:GNU>,$<VERSION_GREATER_EQUAL:$<CXX_COMPILER_VERSION>,14>,$<VERSION_LESS:$<CXX_COMPILER_VERSION>,15>>:-fno-tree-pre>"
     )
 
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
+        target_compile_options(${target} PRIVATE -mpopcnt)
+    endif()
     target_include_directories(${target} PUBLIC
             ${PROJECT_SOURCE_DIR}/core/libs
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/
@@ -278,6 +281,7 @@ function(add_shader_recompiler target runtimeTarget)
             BdaAbi::AssignWrittenBlocks
             BdaAbi::DecodeWrittenBlock
             BdaAbi::OtherFaults
+            Detail::SrtTape::For
             BdaAbi::RangesOrdered
             BdaAbi::WrittenBufferBytes
             BdaAbi::WrittenPageCount
@@ -286,6 +290,7 @@ function(add_shader_recompiler target runtimeTarget)
             BuildPreparedShaderKey
             BuildRectListShaders
             BuildTessellationCaptureGeometryShader
+            BufferSpecializationFields
             CaptureResources
             DebugProbeActive
             DecodeRdnaInstruction

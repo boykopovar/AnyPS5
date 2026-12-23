@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Packets/PacketHistory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/ThinDraw.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchTiming.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawTiming.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/BufferCopy.hpp"
@@ -317,7 +318,7 @@ private:
     static bool drawPrecheck();
     static PrecheckMemoCounts precheckMemoCounts();
     static void resetPrecheckMemo();
-    std::optional<DrawVerdict> precheckDraw(const QueueState& queue, const Submission& submission, std::size_t packetOffset, std::span<const std::uint32_t> packet, const Pm4::DrawParameters& drawParameters, std::string& rejected, bool& traceIndirect);
+    std::optional<DrawVerdict> precheckDraw(QueueState& queue, const Submission& submission, std::size_t packetOffset, std::span<const std::uint32_t> packet, const Pm4::DrawParameters& drawParameters, std::string& rejected, bool& traceIndirect);
     static std::uint32_t drawUserWord(const DrawProgram& program, std::int32_t sgpr);
     DrawVerdict draw(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::size_t packetOffset, std::string& rejected, DrawSplit& split);
     DrawVerdict drawLateTestMergeSplit(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::size_t packetOffset, const DrawSplit& split, std::string& rejected);
@@ -406,6 +407,28 @@ private:
     void noteDrawWriters(std::span<const Graphics::CompiledShader> stages, std::uint32_t queue);
     static std::vector<std::pair<std::uint64_t, std::uint64_t>> drawWriteRanges(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> stages);
     void commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t queue, const Graphics::State& graphics, const Pm4::DrawParameters& drawParameters, std::span<const Graphics::CompiledShader> stages, std::span<const Graphics::GuestMemorySnapshot> snapshots, const std::shared_ptr<const DrawRecipe>& recipe, const std::vector<std::shared_ptr<DispatchVariant>>& recipeStages, std::uint64_t drawKey, const std::shared_ptr<DrawEntry>& recipeDonor, VulkanDevice::DrawTraceContext trace = {}, std::uint64_t shape = 0, const Graphics::PreparedDraw* prepared = nullptr, std::optional<std::uint64_t> borderColorTable = std::nullopt, bool allowIndexWait = false);
+    bool thinDraw(QueueState& queue, const Submission& submission, std::span<const std::uint32_t> packet, const Pm4::DrawParameters& draw, const std::shared_ptr<VulkanDevice>& localDevice, std::uint64_t& thinKey, std::uint64_t& thinShape, std::shared_ptr<const ThinDrawWordsJob>& thinJob);
+    std::shared_ptr<ThinTask> thinPrepare(QueueState& queue, const Submission& submission, std::span<const std::uint32_t> packet, const Pm4::DrawParameters& draw, const std::shared_ptr<VulkanDevice>& localDevice, std::uint64_t& thinShape, bool decodeNow = false);
+    bool runAheadDispatch(QueueState& queue, const Submission& submission, std::span<const std::uint32_t> packet, std::size_t packetOffset, std::shared_ptr<ThinTask> task);
+    void runAheadRetire(QueueState& queue, const Submission& submission, bool all);
+    void runAheadDrain(QueueState& queue, const Submission& submission);
+    void runAheadDiscard();
+    bool runAheadPending() const { return runAheadUsed.load(std::memory_order_relaxed) && runAheadPendingState(); }
+    bool runAheadPendingState() const;
+    std::atomic<bool> runAheadUsed{false};
+    static bool RunAheadEnabled();
+    static bool RunAheadSafePacket(std::uint32_t opcode);
+    struct ForcedThin {
+        std::uint64_t key = 0;
+        std::uint64_t shape = 0;
+        std::shared_ptr<const ThinDrawWordsJob> job;
+    };
+    std::optional<ForcedThin> forcedThin;
+    bool thinFinish(const ThinTask& task, ThinResult& result, std::shared_ptr<const ThinDrawWordsJob>& thinJob);
+    bool thinFinishOutcome(const ThinTask& task, ThinResult& result, std::shared_ptr<const ThinDrawWordsJob>& thinJob);
+    void commitThinDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t queue, ThinDrawEntry& entry, const Pm4::DrawParameters& draw, const ThinDrawWordsJob& job, std::optional<std::uint64_t> borderColorTable);
+    static void registerThinShape(std::uint64_t key, std::span<const DrawProgram> programs, std::span<const StageCapture> captures, std::span<const std::optional<ShaderRecompiler::ShaderVertexStageInfo>> vertexInfos);
+    static void registerThinEntry(std::uint64_t key, const std::shared_ptr<const DrawRecipe>& recipe, const Graphics::State& graphics, std::span<const Graphics::CompiledShader> stages, const ThinDrawWordsJob* job);
     bool labelPacketQueues(std::span<const std::uint32_t> packet, std::uint32_t opcode);
     bool enqueueLabelPacket(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, std::optional<std::uint32_t> interrupt);
     bool copyOnGpuBehindPendingSource(const Pm4::MemoryCopy& copy, std::uint32_t queue);

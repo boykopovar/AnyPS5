@@ -19,6 +19,7 @@
 #include "Optimization/ResourceProgram.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/general/LogMacros.hpp"
+#include <x86intrin.h>
 #include <atomic>
 #include <array>
 #include <algorithm>
@@ -171,6 +172,9 @@ struct DrawTail {
     std::shared_ptr<const DrawDecode> relocatedDecode;
     std::shared_ptr<DrawEntry> dataEntry;
     std::uint64_t shapeKey = 0;
+    std::uint64_t thinKey = 0;
+    std::uint64_t thinShape = 0;
+    std::shared_ptr<const ThinDrawWordsJob> thinJob;
     ShaderRecompiler::ShaderPixelStageInfo pixel{};
     std::vector<DrawProgram> writablePrograms;
     const std::vector<DrawProgram>* programs = nullptr;
@@ -443,7 +447,11 @@ std::unordered_map<std::uint64_t, CpuIndirectProgram>& CpuIndirectPrograms() {
 
 }
 
+std::uint64_t& DrawEntryTsc();
+
 DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::size_t packetOffset, std::string& rejected, DrawSplit& split) {
+    static const bool entryTicks = std::getenv("APS5_WORKER_TICKS") != nullptr;
+    if (entryTicks) DrawEntryTsc() = __rdtsc();
     PerformanceTimer timing("Driver.Draw");
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     auto tailHolder = std::make_shared<DrawTail>();
@@ -528,6 +536,26 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     timing.Mark("device_setup");
     phaseTiming.Phase(DrawRowVectors);
 
+    const auto forced = std::exchange(forcedThin, std::nullopt);
+    if (forced.has_value()) {
+        tail.thinKey = forced->key;
+        tail.thinShape = forced->shape;
+        tail.thinJob = forced->job;
+    } else if (ThinDrawEnabled() && pipelined && !drawParameters.indirect && !queue.splitRenderExtent && !queue.splitPrepare && !lockedPrepare && !profile && deferredLabels().labels.empty()) {
+        if (RunAheadEnabled() && submission.queue == 0) {
+            auto task = thinPrepare(queue, submission, packet, drawParameters, localDevice, tail.thinShape, true);
+            if (task != nullptr && runAheadDispatch(queue, submission, packet, packetOffset, task)) return drawn();
+            runAheadDrain(queue, submission);
+            if (task != nullptr) {
+                auto result = ThinRun(*task, true);
+                if (thinFinish(*task, result, tail.thinJob)) return drawn();
+                tail.thinKey = result.thinKey;
+            }
+        } else if (thinDraw(queue, submission, packet, drawParameters, localDevice, tail.thinKey, tail.thinShape, tail.thinJob)) {
+            return drawn();
+        }
+    }
+    if (runAheadPending()) runAheadDrain(queue, submission);
     const bool useDrawEntries = drawEntries() && !ShaderRecompiler::DebugProbeActive() && !dumpGraphics && dumpTarget == 0 && dumpSlot1 == 0 && drawEntriesThisDraw();
     tail.registerKey = useDrawEntries && registerKeyEnabled();
     const bool registerKey = tail.registerKey;
@@ -1717,16 +1745,28 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         }
         phaseTiming.Phase(DrawRowVectors);
         auto writes = drawWriteRanges(graphics, stages);
+        if (tail.thinShape != 0 && tail.thinKey == 0 && tail.programs != nullptr) registerThinShape(tail.thinShape, *tail.programs, stageCaptures, vertexInfos);
+        const auto thinKey = tail.thinKey;
+        auto thinJob = tail.thinJob;
         const auto commitQueue = submission.queue;
         const auto commitPacket = tail.packetOpcode;
         const auto epoch = DrawFinisher::OnFinisherThread() ? tail.epoch : DrawPipeline::EpochToken().load(std::memory_order_relaxed);
         auto reads = QueuedDrawReadRanges(drawParameters, stages);
         auto prepared = recipe == nullptr && DrawFinisher::OnFinisherThread() ? localDevice->PrepareDraw(decode->state, drawParameters, stages, !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoFinisherPrepare)) : Graphics::PreparedDrawPtr{};
         if (!BuildsEarlyTestsModule(localDevice, graphics, stages)) QueueLibrariesAhead(localDevice, graphics.stages, stages, compiledStages, stageCaptures, stageData, matched, fresh);
-        auto commit = [this, prepared = std::move(prepared), localDevice = std::move(localDevice), decode = std::move(decode), drawParameters, stages = std::move(stages), snapshots = std::move(snapshots), recipe = std::move(recipe), recipeStages = std::move(recipeStages), drawKey, recipeDonor, shape = tail.shapeKey, commitQueue, commitPacket, epoch, borderColorTable, trace = trace, writablePrograms = std::move(writablePrograms), results = std::move(results), memory = std::move(memory), linked = std::move(linked), stageCaptures = std::move(stageCaptures), matched = std::move(matched), matchedRegions = std::move(matchedRegions), fresh = std::move(fresh), decodeReads = std::move(decodeReads), shaderMemory = std::move(shaderMemory), entry = std::move(entry), dataEntry = std::move(dataEntry), compiledStages = std::move(compiledStages), stageData = std::move(stageData)]() mutable {
+        auto commit = [this, thinKey, thinJob, prepared = std::move(prepared), localDevice = std::move(localDevice), decode = std::move(decode), drawParameters, stages = std::move(stages), snapshots = std::move(snapshots), recipe = std::move(recipe), recipeStages = std::move(recipeStages), drawKey, recipeDonor, shape = tail.shapeKey, commitQueue, commitPacket, epoch, borderColorTable, trace = trace, writablePrograms = std::move(writablePrograms), results = std::move(results), memory = std::move(memory), linked = std::move(linked), stageCaptures = std::move(stageCaptures), matched = std::move(matched), matchedRegions = std::move(matchedRegions), fresh = std::move(fresh), decodeReads = std::move(decodeReads), shaderMemory = std::move(shaderMemory), entry = std::move(entry), dataEntry = std::move(dataEntry), compiledStages = std::move(compiledStages), stageData = std::move(stageData)]() mutable {
             DrawPipeline::FollowEpoch(epoch);
             GuestMemory::SetCurrentPacket(commitPacket, commitQueue);
+            const bool pendingThin = thinKey != 0 || thinJob != nullptr;
+            if (pendingThin) {
+                ThinPendingKey() = thinKey;
+                ThinPendingJob() = thinJob;
+            }
             commitDraw(localDevice, commitQueue, decode->state, drawParameters, stages, snapshots, recipe, recipeStages, drawKey, recipeDonor, trace, shape, prepared.get(), borderColorTable, true);
+            if (pendingThin) {
+                ThinPendingKey() = 0;
+                ThinPendingJob() = nullptr;
+            }
         };
         auto held = std::make_shared<decltype(commit)>(std::move(commit));
         DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Draw, [held] { (*held)(); }, std::move(writes), 0, {}, std::move(reads), true);
@@ -1855,7 +1895,10 @@ void Driver::commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t
     };
     if (recipe != nullptr) {
         const auto result = localDevice->DrawFromRecipe(graphics, drawParameters, stages, snapshots, recipe, tracePtr, deviceCurrent);
-        if (result == RecipeOutcome::Recorded) return;
+        if (result == RecipeOutcome::Recorded) {
+            if (const auto thinKey = ThinDrawEnabled() ? std::exchange(ThinPendingKey(), 0) : 0; thinKey != 0) registerThinEntry(thinKey, recipe, graphics, stages, ThinPendingJob().get());
+            return;
+        }
         if (result == RecipeOutcome::RecorderLost) {
             skipDraw();
             return;
@@ -1863,11 +1906,13 @@ void Driver::commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t
         VulkanDevice::NoteRecipe(VulkanDevice::RecipeEvent::Restart, VulkanDevice::RecipeKind::Draw);
     }
     std::shared_ptr<const DrawRecipe> built;
-    if (localDevice->Draw(graphics, drawParameters, stages, snapshots, recipeStages.empty() ? nullptr : &built, tracePtr, shape, prepared, borderColorTable, deviceCurrent) == Graphics::DrawResult::RecorderLost) {
+    const auto thinKey = ThinDrawEnabled() ? std::exchange(ThinPendingKey(), 0) : std::uint64_t{0};
+    if (localDevice->Draw(graphics, drawParameters, stages, snapshots, recipeStages.empty() && thinKey == 0 ? nullptr : &built, tracePtr, shape, prepared, borderColorTable, deviceCurrent) == Graphics::DrawResult::RecorderLost) {
         skipDraw();
         return;
     }
-    if (built != nullptr) attachDrawRecipe(drawKey, recipeStages, std::move(built), recipeDonor);
+    if (built != nullptr && thinKey != 0) registerThinEntry(thinKey, built, graphics, stages, ThinPendingJob().get());
+    if (built != nullptr && !recipeStages.empty()) attachDrawRecipe(drawKey, recipeStages, std::move(built), recipeDonor);
 }
 
 }
