@@ -24,6 +24,7 @@
 #include "UnicodeSetObject.hpp"
 #include "HashTable.hpp"
 #include "Version.hpp"
+#include "CurrencyMeta.hpp"
 #include "RecoveredInventory.hpp"
 #include "ConverterCallbacks.hpp"
 #include "CString.hpp"

@@ -1757,10 +1757,6 @@ int APS5_VABI utext_openReplaceable_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI ucurr_getRoundingIncrementForUsage_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK6icu_686Locale7isBogusEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -2638,10 +2634,6 @@ int APS5_VABI sceIcuLegacyUnknown_M7ZBa60MsrQ_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("M7ZBa60MsrQ", sceIcuLegacyUnknown_M7ZBa60MsrQ_nid_no_patch);
-
-int APS5_VABI ucurr_getDefaultFractionDigitsForUsage_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 int APS5_VABI sceIcuLegacyUnknown_M7gBQBYsxjA_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -3859,10 +3851,6 @@ int APS5_VABI _ZN6icu_6816ReorderingBuffer10previousCCEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI ucurr_getDefaultFractionDigits_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK6icu_6813SimpleFactory16updateVisibleIDsERNS_9HashtableER10UErrorCode_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -4180,14 +4168,6 @@ int APS5_VABI _ZNK6icu_6814ResourceBundle7getNameEv_nid_postfix() {
 }
 
 int APS5_VABI _ZNK6icu_689LocaleKey15canonicalLocaleERNS_6LocaleE_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI ucurr_getNumericCode_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI ucurr_getRoundingIncrement_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 

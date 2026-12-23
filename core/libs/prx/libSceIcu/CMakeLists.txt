@@ -23,6 +23,7 @@ target_sources(libSceIcu PRIVATE LocaleByteSink.cpp LocaleTagSink.cpp)
 target_sources(libSceIcu PRIVATE LocaleInstance.cpp LocaleAliases.cpp)
 target_sources(libSceIcu PRIVATE LocaleBuilder.cpp LocaleKeywordNames.cpp)
 target_sources(libSceIcu PRIVATE ResourceCount.cpp)
+target_sources(libSceIcu PRIVATE CurrencyMeta.cpp)
 target_sources(libSceIcu PRIVATE ResourceData.cpp)
 
 if(BUILD_TESTING)
@@ -1220,6 +1221,19 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_number_format_behavior PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_icu_number_format_behavior PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+    add_test_executable(guest_icu_currency_meta_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/CurrencyMeta.cpp)
+    target_include_directories(guest_icu_currency_meta_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_currency_meta_tests PRIVATE libSceIcu icu_common)
+    configure_windows_unwind(guest_icu_currency_meta_tests)
+    add_test(NAME guest_icu_currency_meta COMMAND guest_icu_currency_meta_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata"
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/currdata/src/main/resources/com/ibm/icu/impl/data/icudata/curr")
+    add_test(NAME guest_icu_currency_meta_without_data COMMAND guest_icu_currency_meta_tests)
+    set_tests_properties(guest_icu_currency_meta guest_icu_currency_meta_without_data PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_currency_meta guest_icu_currency_meta_without_data PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
     add_test_executable(guest_icu_plural_rules_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/PluralRulesBehavior.cpp)
