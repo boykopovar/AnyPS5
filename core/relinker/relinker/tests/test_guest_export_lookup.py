@@ -96,6 +96,8 @@ def main():
             for label, exports, imports, error in (
                     ('object', [('entry', 0x11, 0, 1)], [('entry', 0x11, 0, 0)], None),
                     ('unspecified', [('entry', 0x12, 0, 1)], [('entry', 0x10, 0, 0)], None),
+                    ('untyped-function-export', [('entry', 0x10, 0, 1)], [('entry', 0x12, 0, 0)], None),
+                    ('untyped-object-export', [('entry', 0x10, 0, 1)], [('entry', 0x11, 0, 0)], None),
                     ('mismatch', [('entry', 0x11, 0, 1)], [('entry', 0x12, 0, 0)],
                      'Guest import/export type mismatch: entry'),
                     ('filtered-first', [('entry', 0x12, 2, 1), ('entry', 0x11, 0, 1)],

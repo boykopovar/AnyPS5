@@ -120,6 +120,17 @@ class DocAnchorCommandTests(unittest.TestCase):
             result = self.run_checker(root)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_fragments_remain_unique_when_a_heading_already_has_a_number(self):
+        base = {"README.md": "Readme\n",
+                "docs/guide.md": "# Guide\n\n## Linux\n\n## Linux\n\n## Linux-1\n"
+                                 "\n## Windows-1\n\n## Windows\n\n## Windows\n"}
+        head = {"README.md": "[Linux release](docs/guide.md#linux-1-1) [Windows setup](docs/guide.md#windows-2)\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository(root, base, head)
+            result = self.run_checker(root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_a_removed_heading_that_an_unchanged_document_links_to_fails_the_check(self):
         base = {"README.md": "Readme [setup](docs/guide.md#setup)\n", "docs/guide.md": "# Guide\n\n## Setup\n"}
         head = {"docs/guide.md": "# Guide\n"}
