@@ -302,6 +302,10 @@ public:
         else append({scope, stage, begin, length, TraceBatchTag});
     }
 
+    void AddBatchDetail(const char* scope, const char* stage, Clock::time_point begin, Clock::time_point end, std::uint64_t batch) {
+        if (batch != 0 && buffering.load(std::memory_order_relaxed)) append({scope, stage, begin, end - begin, batch});
+    }
+
     void Count(const char* scope, std::uint64_t amount = 1) {
         if (amount != 0) account(scope, nullptr, {}, amount);
     }
@@ -537,7 +541,7 @@ private:
 };
 
 struct TraceGpuRange {
-    const char* name;
+    std::string name;
     double beginNs;
     double endNs;
     std::uint64_t batch = 0;
@@ -570,6 +574,7 @@ public:
 
     TraceSummary summary;
     std::vector<TraceThread::Clock::time_point> presents;
+    std::vector<std::uint64_t> firstBatches;
     std::vector<TraceThread::Snapshot> threads;
     std::uint64_t process = 0;
     std::size_t presenter = 0;
@@ -625,7 +630,7 @@ public:
         return stage == nullptr ? std::string(scope) : std::string(scope) + "." + stage;
     }
 
-    static std::string Events(std::uint64_t process, Clock::time_point origin, std::span<const TraceThread::Snapshot> threads, std::size_t presenter, std::span<const Clock::time_point> presents, std::uint64_t firstPresent) {
+    static std::string Events(std::uint64_t process, Clock::time_point origin, std::span<const TraceThread::Snapshot> threads, std::size_t presenter, std::span<const Clock::time_point> presents, std::uint64_t firstPresent, std::span<const std::uint64_t> firstBatches = {}) {
         std::string output = "{\"traceEvents\":[\n";
         bool first = true;
         const auto event = [&](std::string_view name, const char* phase, Clock::time_point at, std::size_t tid) {
@@ -668,7 +673,9 @@ public:
         }
         for (std::size_t index = 0; index + 1 < presents.size(); ++index) {
             event("present", "i", presents[index], presenter + 1);
-            output += ",\"s\":\"g\",\"args\":{\"present\":" + std::to_string(firstPresent + index) + "}}";
+            output += ",\"s\":\"g\",\"args\":{\"present\":" + std::to_string(firstPresent + index);
+            if (index < firstBatches.size() && firstBatches[index] != 0) output += ",\"first_batch\":" + std::to_string(firstBatches[index]);
+            output += "}}";
         }
         if (presents.size() > 1) {
             event("present window end", "i", presents.back(), presenter + 1);
@@ -687,7 +694,7 @@ public:
             const auto begin = map(range.beginNs);
             const auto end = map(range.endNs);
             if (end <= begin || begin < origin) continue;
-            slices.push_back({range.name, nullptr, begin, end - begin, range.batch});
+            slices.push_back({range.name.c_str(), nullptr, begin, end - begin, range.batch});
         }
         return slices;
     }
@@ -1047,7 +1054,11 @@ public:
     static void BindThread(const char* name, std::size_t capacity = TraceThread::DefaultCapacity);
     static void Present(std::uint32_t width, std::uint32_t height, const VulkanDevice* device);
 
-    static void GpuRange(const char* name, double beginNs, double endNs, std::uint64_t batch = 0);
+    static void GpuRange(std::string_view name, double beginNs, double endNs, std::uint64_t batch = 0);
+
+    static bool CapturingEvents() {
+        return buffering.load(std::memory_order_relaxed);
+    }
 
     static bool Recording() {
         return AgcDriverTraceRecording_nid_postfix();

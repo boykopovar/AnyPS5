@@ -232,6 +232,52 @@ int main() {
     require("bad wake errno", badWakeErrno.load(), 12345);
     require("bad wake waiter count", APS5_Test_GetEventFlagWaiterCount(flag), 0);
     UnmapTimeout(wakeResult);
+
+    std::atomic<int> badTimedWakeResult{0};
+    std::atomic<int> badTimedWakeErrno{0};
+    KernelUseconds* wakeTimeout = MapWritableTimeout();
+    *wakeTimeout = 5'000'000;
+    std::thread badTimedWake([&] {
+        errno = 12345;
+        badTimedWakeResult = sceKernelWaitEventFlag(flag, 8, EVF_WAITMODE_OR | EVF_WAITMODE_CLEAR_ALL,
+                                                   nullptr, wakeTimeout);
+        badTimedWakeErrno = errno;
+    });
+    require("bad timed wake registered", WaitForWaiters(flag, 1), 1);
+    MakeReadOnly(wakeTimeout);
+    require("bad timed wake set", sceKernelSetEventFlag(flag, 8), 0);
+    badTimedWake.join();
+    require("bad timed wake result", static_cast<std::uint32_t>(badTimedWakeResult.load()), efault);
+    require("bad timed wake errno", badTimedWakeErrno.load(), 12345);
+    require("bad timed wake waiter count", APS5_Test_GetEventFlagWaiterCount(flag), 0);
+    UnmapTimeout(wakeTimeout);
+    require("flag still usable set", sceKernelSetEventFlag(flag, 16), 0);
+    remaining = 0;
+    require("flag still usable poll", sceKernelPollEventFlag(flag, 16, EVF_WAITMODE_OR | EVF_WAITMODE_CLEAR_ALL,
+                                                            &remaining), 0);
+    require("flag still usable pattern", remaining, 16);
+
+    std::atomic<int> expiredTimeoutResult{0};
+    std::atomic<int> expiredTimeoutErrno{0};
+    KernelUseconds* expiringTimeout = MapWritableTimeout();
+    *expiringTimeout = 1'000'000;
+    std::thread expiringWait([&] {
+        errno = 12345;
+        expiredTimeoutResult = sceKernelWaitEventFlag(flag, 32, EVF_WAITMODE_OR, nullptr, expiringTimeout);
+        expiredTimeoutErrno = errno;
+    });
+    require("expiring timeout registered", WaitForWaiters(flag, 1), 1);
+    MakeReadOnly(expiringTimeout);
+    expiringWait.join();
+    require("expired timeout result", static_cast<std::uint32_t>(expiredTimeoutResult.load()), efault);
+    require("expired timeout errno", expiredTimeoutErrno.load(), 12345);
+    require("expired timeout waiter count", APS5_Test_GetEventFlagWaiterCount(flag), 0);
+    UnmapTimeout(expiringTimeout);
+    require("flag usable after expiry set", sceKernelSetEventFlag(flag, 32), 0);
+    remaining = 0;
+    require("flag usable after expiry poll", sceKernelPollEventFlag(flag, 32, EVF_WAITMODE_OR | EVF_WAITMODE_CLEAR_ALL,
+                                                                   &remaining), 0);
+    require("flag usable after expiry pattern", remaining, 32);
     require("delete", sceKernelDeleteEventFlag(flag), 0);
     return 0;
 }

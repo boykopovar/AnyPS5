@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/TraceFile.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/TraceRevision.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include <array>
@@ -37,14 +38,14 @@ std::vector<TraceGpuRange> PerformanceTrace::gpuRanges;
 std::size_t PerformanceTrace::gpuCapacity = TraceThread::DefaultCapacity;
 std::uint64_t PerformanceTrace::gpuLost = 0;
 
-void PerformanceTrace::GpuRange(const char* name, double beginNs, double endNs, std::uint64_t batch) {
+void PerformanceTrace::GpuRange(std::string_view name, double beginNs, double endNs, std::uint64_t batch) {
     if (!buffering.load(std::memory_order_relaxed)) return;
     std::lock_guard lock(gpuMutex);
     if (gpuRanges.size() >= gpuCapacity) {
         ++gpuLost;
         return;
     }
-    gpuRanges.push_back({name, beginNs, endNs, batch});
+    gpuRanges.push_back({std::string(name), beginNs, endNs, batch});
 }
 
 namespace {
@@ -161,6 +162,7 @@ struct Session {
     double gpuBusyAtOpen = 0;
     std::optional<TraceClockSample> gpuClock;
     std::vector<Clock::time_point> presents;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> presentMarks;
     bool bench = false;
     TraceBenchIntervals benchIntervals;
     std::uint64_t benchDropped = 0;
@@ -513,6 +515,7 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
             gpuRanges.reserve(gpuCapacity);
         }
         state.presents.push_back(now);
+        state.presentMarks.push_back(Graphics::Recorder::PresentBatchMark());
         presentCount.fetch_add(1, std::memory_order_relaxed);
         buffering.store(true, std::memory_order_relaxed);
         recording.store(true, std::memory_order_relaxed);
@@ -526,6 +529,7 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
         return;
     }
     state.presents.push_back(now);
+    state.presentMarks.push_back(Graphics::Recorder::PresentBatchMark());
     presentCount.fetch_add(1, std::memory_order_relaxed);
     if (edge != TraceWindow::Edge::Close) return;
     state.windowOpen = false;
@@ -571,6 +575,10 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
     auto capture = std::make_shared<TraceCapture>();
     capture->summary = std::move(summary);
     capture->presents = state.presents;
+    capture->firstBatches.assign(state.presentMarks.size(), 0);
+    for (std::size_t index = 0; index + 1 < state.presentMarks.size(); ++index) {
+        if (state.presentMarks[index + 1].first == state.presentMarks[index].first + 1) capture->firstBatches[index] = state.presentMarks[index + 1].second;
+    }
     capture->process = process;
     capture->presenter = presenter;
     for (auto& snapshot : snapshots) capture->Add(std::move(snapshot));
@@ -579,7 +587,7 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
     output = std::make_unique<ProfileOutput>([directory = traceDirectory(), name, capture = std::move(capture)](std::string_view) mutable {
         auto closed = std::move(capture);
         try {
-            const auto events = TraceFormat::Events(closed->process, closed->presents.front(), closed->threads, closed->presenter, closed->presents, closed->summary.firstPresent);
+            const auto events = TraceFormat::Events(closed->process, closed->presents.front(), closed->threads, closed->presenter, closed->presents, closed->summary.firstPresent, closed->firstBatches);
             const auto line = TraceFormat::Summary(closed->summary, closed->threads, closed->presents);
             std::filesystem::create_directories(directory);
             TraceFile::WriteGzip(directory / name, events);
