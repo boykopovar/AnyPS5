@@ -316,6 +316,7 @@ static int SelectDescriptors(int nfds, void* readfds, void* writefds, void* exce
     const auto start = std::chrono::steady_clock::now();
     const auto deadline = limit == nullptr ? std::chrono::steady_clock::time_point::max()
         : KernelSocketSelect::DeadlineAfter(start, limit->seconds, limit->microseconds);
+    const bool waits = limit == nullptr || limit->seconds != 0 || limit->microseconds != 0;
     for (;;) {
         int waitMilliseconds = SelectWaitMilliseconds;
         if (limit != nullptr) {
@@ -371,6 +372,10 @@ static int SelectDescriptors(int nfds, void* readfds, void* writefds, void* exce
             ClearDescriptorsFrom(nfds, readfds, writefds, exceptfds);
             return ready;
         }
+        if (waits && KernelReapRaisedDeliveries_nid_no_patch()) {
+            *__error_nid_postfix() = GuestEintr;
+            return -1;
+        }
         if (limit != nullptr && std::chrono::steady_clock::now() >= deadline) {
             for (const auto& entry : requested) {
                 ClearDescriptor(readfds, entry.descriptor);
@@ -379,10 +384,6 @@ static int SelectDescriptors(int nfds, void* readfds, void* writefds, void* exce
             }
             ClearDescriptorsFrom(nfds, readfds, writefds, exceptfds);
             return 0;
-        }
-        if (KernelReapRaisedDeliveries_nid_no_patch()) {
-            *__error_nid_postfix() = GuestEintr;
-            return -1;
         }
     }
 }
