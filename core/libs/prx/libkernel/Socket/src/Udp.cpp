@@ -11,6 +11,7 @@
 #include <iphlpapi.h>
 #include <fcntl.h>
 #include <io.h>
+#include "prx/libc/include/WindowsDescriptor.hpp"
 #else
 #include <sys/socket.h>
 #include <sys/ioctl.h>
@@ -990,7 +991,7 @@ constexpr int FilePipeLocalInformationClass = 24;
 constexpr ULONG PipeClosingState = 4;
 constexpr ULONG PipeAtomicBytes = 512;
 bool QueryPipe(int descriptor, const char* function, ACCESS_MASK& access, PipeLocalInformation& pipe) {
-    const auto handle = reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor));
+    const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
     if (handle == INVALID_HANDLE_VALUE || GetFileType(handle) != FILE_TYPE_PIPE) return false;
     static const auto query = reinterpret_cast<QueryInformationFile>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile")));
@@ -998,7 +999,7 @@ bool QueryPipe(int descriptor, const char* function, ACCESS_MASK& access, PipeLo
     PipeIoStatus status{};
     if (query(handle, &status, &access, sizeof(access), FileAccessInformationClass) < 0 ||
         query(handle, &status, &pipe, sizeof(pipe), FilePipeLocalInformationClass) < 0) {
-        if (reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor)) != handle || GetFileType(handle) != FILE_TYPE_PIPE) return false;
+        if (WindowsDescriptorHandle_nid_no_patch(descriptor) != handle || GetFileType(handle) != FILE_TYPE_PIPE) return false;
         throw std::runtime_error(std::string(function) + ": querying pipe descriptor " + std::to_string(descriptor) + " failed");
     }
     return true;
@@ -3775,9 +3776,28 @@ static bool SocketErrorPending(NativeSocket descriptor) {
 #endif
 
 #ifdef _WIN32
+static bool HostNullDevice(HANDLE handle) {
+    struct DeviceInformation {
+        ULONG type;
+        ULONG characteristics;
+    };
+    using QueryVolumeInformation = LONG(NTAPI*)(HANDLE, PipeIoStatus*, void*, ULONG, int);
+    constexpr int DeviceInformationClass = 4;
+    constexpr ULONG NullDeviceType = 0x15;
+    static const auto query = reinterpret_cast<QueryVolumeInformation>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryVolumeInformationFile")));
+    if (!query) throw std::runtime_error("poll: NtQueryVolumeInformationFile is unavailable");
+    PipeIoStatus status{};
+    DeviceInformation device{};
+    return query(handle, &status, &device, sizeof(device), DeviceInformationClass) >= 0 && device.type == NullDeviceType;
+}
+
 static bool PollUnsupported(int descriptor) {
-    DWORD mode = 0;
-    return IsMessageQueueDescriptor_nid_no_patch(descriptor) || ::GetConsoleMode(reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor)), &mode);
+    if (IsMessageQueueDescriptor_nid_no_patch(descriptor)) return true;
+    const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    const DWORD type = GetFileType(handle);
+    return type != FILE_TYPE_DISK && type != FILE_TYPE_PIPE && !HostNullDevice(handle) && WindowsDescriptorHandle_nid_no_patch(descriptor) == handle;
 }
 
 static bool PollKindRecorded(int descriptor) {
