@@ -61,8 +61,10 @@ void TestType3HeaderFieldBounds() {
     Require(AgcDriver::Pm4::PacketWords(0x80000000u) == 1u, "filler packet must have exactly 1 word");
     Require(AgcDriver::Pm4::PacketWords(0xffff1000u) == 1u, "legacy filler packet must have exactly 1 word");
 
-    Require(!AgcDriver::Pm4::Predicated(MakeHeader(3u, 0u, 0x10u, 0u)), "unpredicated type 3 packet must report not predicated");
-    Require(AgcDriver::Pm4::Predicated(MakeHeader(3u, 0u, 0x10u, 1u)), "predicated type 3 packet must report predicated");
+    Require(!AgcDriver::Pm4::Predicated(MakeHeader(3u, 0u, 0x37u, 0u)), "unpredicated type 3 packet must report not predicated");
+    Require(AgcDriver::Pm4::Predicated(MakeHeader(3u, 0u, 0x37u, 1u)), "predicated type 3 packet must report predicated");
+    Require(!AgcDriver::Pm4::Predicated(MakeHeader(3u, 0u, 0x10u, 1u)), "a plain NOP has nothing to predicate");
+    Require(AgcDriver::Pm4::Predicated(MakeHeader(3u, 0u, 0x10u, 5u)), "a NOP that carries a driver packet must report predicated");
     Require(!AgcDriver::Pm4::Predicated(0x80000001u), "filler packet must never report predicated");
 }
 

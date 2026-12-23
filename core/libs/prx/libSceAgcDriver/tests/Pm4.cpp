@@ -2218,6 +2218,25 @@ void testPredicatedSubmission() {
     AgcDriverWaitIdle_nid_postfix();
 }
 
+void testPredicatedNopIgnoresPredicate() {
+    constexpr std::uint32_t zPass = 1u << 16u;
+    alignas(16) std::array<std::uint64_t, 2 * AgcDriver::Pm4::SampleDumpBlocks> counters{};
+    alignas(16) std::uint32_t written = 0;
+    std::vector<std::uint32_t> commands;
+    for (const auto& packet : {
+        makePacket(0x46, {0x138, 0x400, 0}),
+        makePacket(0x20, {zPass | 0x100u, low(counters.data()), high(counters.data())}),
+        makePacket(0x10, {0}, 1),
+        makePacket(0x20, {0, 0, 0}),
+        makePacket(0x46, {0x138, 0x400 | (0xffffu << 11u), 0}),
+        makePacket(0x37, {0x100, low(&written), high(&written), 7})
+    }) commands.insert(commands.end(), packet.begin(), packet.end());
+    Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "predicated NOP submission failed");
+    AgcDriverWaitIdle_nid_postfix();
+    check(written == 7, "a predicated NOP stopped the packets that follow it");
+}
+
 std::vector<std::uint32_t> condWrite(std::uint32_t control, const std::uint32_t& poll, std::uint32_t reference, std::uint32_t mask, std::uint32_t& target, std::uint32_t value) {
     return makePacket(0x45, {control, low(&poll), high(&poll), reference, mask, low(&target), high(&target), value});
 }
@@ -4054,6 +4073,7 @@ int main(int argc, char** argv) {
         testRegisterListReadAgainAtExecution();
         testIndexAttributesReadAtExecution();
         testPredicatedSubmission();
+        testPredicatedNopIgnoresPredicate();
         testConditionalSubmission();
         testRejectionReportUsesTheSubmissionQueue();
         testSuspendPointWritesQueuedLabels();
