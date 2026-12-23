@@ -89,6 +89,11 @@ bool SameA(const mbedtls_ecp_group& a, const mbedtls_ecp_group& b) {
 
 extern "C" {
 
+int APS5_VABI EC_GROUP_order_bits_nid_postfix(const EcGroup* group) {
+    if (group == nullptr) throw std::invalid_argument("EC_GROUP_order_bits requires a group");
+    return static_cast<int>(group->group.nbits);
+}
+
 int APS5_VABI EC_GROUP_cmp_nid_postfix(const EcGroup* a, const EcGroup* b, void*) {
     if (!a || !b) throw std::invalid_argument("EC_GROUP_cmp requires two groups");
     if (a->curve.nid != 0 && b->curve.nid != 0 && a->curve.nid != b->curve.nid) return 1;

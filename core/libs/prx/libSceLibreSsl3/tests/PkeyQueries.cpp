@@ -255,6 +255,12 @@ void CheckEcQueries() {
         Require(EVP_PKEY_security_bits_nid_postfix(key) == vector.security, "EC security bits");
         EVP_PKEY_free_nid_disambig1_nid_postfix(key);
     }
+    LibreSsl3EcKey unreadableEc{};
+    unreadableEc.group = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    LibreSsl3EvpPkey unreadableKey{408, 1, nullptr, &unreadableEc, 0};
+    Rejects([&] { EVP_PKEY_size_nid_postfix(&unreadableKey); }, "unreadable EC group size");
+    Rejects([&] { EVP_PKEY_bits_nid_postfix(&unreadableKey); }, "unreadable EC group bits");
+    Rejects([&] { EVP_PKEY_security_bits_nid_postfix(&unreadableKey); }, "unreadable EC group security bits");
     int dummyCmac = 0;
     LibreSsl3EvpPkey* cmacKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
     Require(cmacKey != nullptr, "CMAC pkey allocation");

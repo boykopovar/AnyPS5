@@ -162,6 +162,7 @@
 
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl3/include/Key.hpp"
+#include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libSceLibreSsl3/include/Reference.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/General.hpp"
@@ -262,7 +263,11 @@ int APS5_VABI EVP_PKEY_bits_nid_postfix(const LibreSsl3EvpPkey* key) {
             LibreSsl3EcKey ec{};
             if (!CopyGuestInPreservingErrno(ec, static_cast<const LibreSsl3EcKey*>(guestKey.key)))
                 NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-            return ec.group ? EC_GROUP_get_degree_nid_postfix(static_cast<const EcGroup*>(ec.group)) : 0;
+            if (!ec.group) return 0;
+            const auto* group = static_cast<const EcGroup*>(ec.group);
+            if (!GuestReadable_nid_no_patch(group, sizeof(EcGroup)))
+                NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            return EC_GROUP_order_bits_nid_postfix(group);
         }
         return 0;
     }
