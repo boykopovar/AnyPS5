@@ -2032,6 +2032,16 @@ bool LibreSsl3ReencodeX509Name_nid_no_patch(LibreSslX509Name* name) {
     return ReencodeName(name);
 }
 
+namespace LibreSsl3Internal {
+
+std::vector<unsigned char> EncodeX509Name_nid_no_patch(const void* name) {
+    const auto encoded = NameEncoding(static_cast<const LibreSslX509Name*>(name));
+    if (!encoded) throw std::invalid_argument("OCSP_cert_to_id: invalid modified issuer name");
+    return *encoded;
+}
+
+}
+
 extern "C" {
 
 LibreSsl3X509Crl* APS5_VABI d2i_X509_CRL_nid_postfix(

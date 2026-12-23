@@ -62,6 +62,7 @@
  */
 
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/X509NameEncodingInternal.hpp"
 #include "prx/libSceLibreSsl3/include/Objects.hpp"
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
@@ -176,7 +177,10 @@ bool SetHashAlgorithm(LibreSsl3X509Algor* algorithm, int nid) {
 
 bool DigestName(const void* guestName, const EvpMd* type, unsigned char* digest, std::uint32_t* size) {
     const auto name = CopyIn(static_cast<const LibreSslX509Name*>(guestName), "issuer name");
-    if (name.modified) NotImplementedAt_nid_no_patch("OCSP_cert_to_id: re-encoding a modified issuer name", __FILE__, __LINE__);
+    if (name.modified) {
+        const auto encoded = LibreSsl3Internal::EncodeX509Name_nid_no_patch(&name);
+        return EVP_Digest_nid_postfix(encoded.data(), encoded.size(), digest, size, type, nullptr) != 0;
+    }
     const auto bytes = CopyIn(static_cast<const BufMem*>(name.bytes), "issuer name encoding");
     if (bytes.length > static_cast<std::size_t>(std::numeric_limits<int>::max()))
         throw std::overflow_error("OCSP_cert_to_id: issuer name encoding exceeds INT_MAX bytes");

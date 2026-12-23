@@ -297,6 +297,26 @@ void CheckIssuerNameEncoding() {
     RequireThrows([&] { OCSP_cert_to_id_nid_postfix(nullptr, &modified.leaf, &modified.issuer); });
     Require(liveBlocks == 0);
 
+    const Bytes orgOid {0x55, 0x04, 0x0a};
+    const Bytes orgValue {'A', 'n', 'y', 'P', 'S', '5'};
+    const Bytes cnOid {0x55, 0x04, 0x03};
+    const Bytes cnValue {'A', 'n', 'y', 'P', 'S', '5', ' ', 't', 'e', 's', 't', ' ', 'C', 'A'};
+    LibreSslAsn1Object orgObject {nullptr, nullptr, 0, static_cast<std::int32_t>(orgOid.size()), const_cast<unsigned char*>(orgOid.data()), 0};
+    LibreSslAsn1Object cnObject {nullptr, nullptr, 0, static_cast<std::int32_t>(cnOid.size()), const_cast<unsigned char*>(cnOid.data()), 0};
+    Asn1String orgString {static_cast<std::int32_t>(orgValue.size()), 12, const_cast<unsigned char*>(orgValue.data()), 0};
+    Asn1String cnString {static_cast<std::int32_t>(cnValue.size()), 12, const_cast<unsigned char*>(cnValue.data()), 0};
+    LibreSslX509NameEntry orgEntry {&orgObject, &orgString, 0, 0};
+    LibreSslX509NameEntry cnEntry {&cnObject, &cnString, 1, 0};
+    void* entries[2] = {&orgEntry, &cnEntry};
+    LibreSslStack stack {};
+    stack.num = 2;
+    stack.data = reinterpret_cast<char**>(entries);
+    modified.issuerName.name.entries = &stack;
+    OCSP_CERTID* id = OCSP_cert_to_id_nid_postfix(nullptr, &modified.leaf, &modified.issuer);
+    RequireCertId(id, Sha1Nid, Sha1NameHash, Sha1KeyHash, true);
+    OCSP_CERTID_free_nid_postfix(id);
+    Require(liveBlocks == 0);
+
     Fixture missing;
     missing.issuerName.name.bytes = nullptr;
     RequireThrows([&] { OCSP_cert_to_id_nid_postfix(nullptr, &missing.leaf, &missing.issuer); });
