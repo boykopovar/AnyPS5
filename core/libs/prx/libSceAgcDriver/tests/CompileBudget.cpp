@@ -484,6 +484,31 @@ void CheckBackgroundBesideForegroundLeavesTheReserve() {
     Require(admitted.load(), "a background compile that leaves the reserve once the foreground compile ended was not admitted");
 }
 
+void CheckBackgroundReportsOnlyARealWait() {
+    int unneeded = 0;
+    CompileMemory ample([] { return std::optional<std::uint64_t>{ModuleCost * 2}; }, 1ms);
+    const CompileMemory::Background admitted(ample, Module, [&] { ++unneeded; });
+    Require(admitted.Admitted() && unneeded == 0, "a background compile admitted at once reported a wait");
+    CompileMemory starved([] { return std::optional<std::uint64_t>{ModuleCost / 2}; }, 1ms);
+    const CompileMemory::Background refused(starved, Module, [&] { ++unneeded; });
+    Require(!refused.Admitted() && unneeded == 0, "a background compile skipped at once reported a wait");
+    CompileMemory memory([] { return std::optional<std::uint64_t>{ModuleCost * 3 / 2}; }, 1ms);
+    std::optional<CompileMemory::Background> held(std::in_place, memory, Module);
+    std::atomic<int> waits{0};
+    std::atomic<std::uint64_t> inFlight{0};
+    std::thread waiter([&] {
+        const CompileMemory::Background admission(memory, Module, [&] {
+            inFlight = memory.BackgroundInFlight();
+            ++waits;
+        });
+    });
+    const bool reached = Eventually([&] { return memory.BackgroundWaiting() == 1; });
+    held.reset();
+    waiter.join();
+    Require(reached, "a background compile beside one that uses the headroom never waited");
+    Require(waits == 1 && inFlight == 1, "a background compile that had to wait reported it " + std::to_string(waits.load()) + " times");
+}
+
 void CheckForegroundIsNeverHeld() {
     CompileMemory memory([] { return std::optional<std::uint64_t>{0}; }, 1ms, ModuleCost);
     int calls = 0;
@@ -705,6 +730,7 @@ int main() {
         CheckBackgroundThatNeverFitsIsSkipped();
         CheckBackgroundLeavesTheReserve();
         CheckBackgroundBesideForegroundLeavesTheReserve();
+        CheckBackgroundReportsOnlyARealWait();
         CheckForegroundIsNeverHeld();
         CheckBackgroundWaitsForForeground();
         CheckBackgroundWaitsForHeadroom();
