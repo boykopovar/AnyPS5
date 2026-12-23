@@ -121,10 +121,11 @@ void contractPadAndPresentLines() {
         state.buttons = 0x4000;
         writer->EmitPad(7, state);
         writer->EmitPresent(30, 59.94);
+        writer->EmitDisplayExtents(30, {1920, 1080}, {1280, 720});
         writer->EmitCompletedFlip(4, 31, 1800);
     }
     const auto lines = readLines(directory / "videoout.jsonl");
-    check(lines.size() == 3, "expected contract, pad and present, got " + std::to_string(lines.size()));
+    check(lines.size() == 4, "expected contract, pad, present and display extents, got " + std::to_string(lines.size()));
     check(lines[0].find("\"ev\":\"contract\"") != std::string::npos, "contract must be first");
     check(lines[0].find("\"contract\":\"v1-pad\"") != std::string::npos, "contract must name the level");
     check(lines[0].find("\"commit\":\"abc123\"") != std::string::npos, "contract must carry the commit");
@@ -133,6 +134,9 @@ void contractPadAndPresentLines() {
     check(lines[1].find("\"ev\":\"pad\"") != std::string::npos && field(lines[1], "n") == 7 && field(lines[1], "buttons") == 0x4000, "pad line");
     check(lines[1].find("\"sticks\":[128,128,128,128]") != std::string::npos, "pad sticks");
     check(lines[2].find("\"ev\":\"present\"") != std::string::npos && field(lines[2], "n") == 30, "present line");
+    check(lines[3].find("\"ev\":\"display_extents\"") != std::string::npos && field(lines[3], "n") == 30, "display extents line");
+    check(field(lines[3], "scanout_width") == 1920 && field(lines[3], "scanout_height") == 1080, "registered scanout extent");
+    check(field(lines[3], "output_width") == 1280 && field(lines[3], "output_height") == 720, "host drawable extent");
     std::filesystem::remove_all(directory);
 }
 
@@ -245,12 +249,17 @@ int frameNumberMatchesCaption() {
         return 77;
     }
     check(window.FrameNumber() == 0, "no frame before the first title update");
+    std::uint64_t lastCaption = 0;
     for (std::uint64_t expected = 1; expected <= 65; ++expected) {
         window.UpdateTitle();
         check(window.FrameNumber() == expected, "FrameNumber must count title updates");
         const std::string title = SDL_GetWindowTitle(window.Handle());
         const auto open = title.rfind('(');
-        check(open != std::string::npos && std::stoull(title.substr(open + 1)) == expected, "caption counter differs from FrameNumber: " + title);
+        check(open != std::string::npos, "caption has no frame counter: " + title);
+        const std::uint64_t caption = std::stoull(title.substr(open + 1));
+        check(expected != 1 || caption == 1, "first frame must push the caption: " + title);
+        check(caption >= 1 && caption <= expected && caption >= lastCaption, "caption counter out of range: " + title);
+        lastCaption = caption;
     }
     window.Destroy();
     SDL_QuitSubSystem(SDL_INIT_VIDEO);

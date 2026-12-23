@@ -107,6 +107,19 @@ static void CheckLogblLroundl() {
     Require(lroundl_nid_postfix(0x1p62L) == (INT64_C(1) << 62));
 }
 
+static void CheckLroundlOverflowFlags() {
+    for (const bool overflowing : {false, true}) {
+        for (const bool useLlround : {false, true}) {
+            const long double value = overflowing ? -0x1.8p80L : 0x1.8p61L;
+            Require(std::feclearexcept(FE_ALL_EXCEPT) == 0);
+            const std::int64_t result = useLlround ? llroundl_nid_postfix(value) : lroundl_nid_postfix(value);
+            const int exceptions = std::fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW | FE_INEXACT);
+            Require(result == (overflowing ? INT64_MIN : INT64_C(3) << 60) && exceptions == (overflowing ? FE_INVALID | FE_INEXACT : 0));
+        }
+    }
+    std::feclearexcept(FE_ALL_EXCEPT);
+}
+
 static void CheckSignalingNanPassThrough() {
     const long double signaling = Extended(0x7fff, 0x8000000000001234ull);
     Require(SameBits(fdiml_nid_postfix(signaling, 1.0L), signaling));
@@ -377,6 +390,49 @@ static void CheckLongDoubleExpTinyRounding() {
     Require(std::fesetround(saved) == 0);
 }
 
+static void CheckIntegralRoundingInexact() {
+    const auto inexact = [](long double (APS5_VABI *function)(long double), long double input, long double expected) {
+        std::feclearexcept(FE_ALL_EXCEPT);
+        const long double result = function(input);
+        const int flags = std::fetestexcept(FE_ALL_EXCEPT) & FE_INEXACT;
+        std::feclearexcept(FE_ALL_EXCEPT);
+        return SameBits(result, expected) && flags == (SameBits(input, expected) ? 0 : FE_INEXACT);
+    };
+    Require(inexact(floorl_nid_postfix, 2.5L, 2.0L) && inexact(floorl_nid_postfix, -2.5L, -3.0L) && inexact(floorl_nid_postfix, 0.5L, 0.0L));
+    Require(inexact(ceill_nid_postfix, 2.5L, 3.0L) && inexact(ceill_nid_postfix, -2.5L, -2.0L) && inexact(ceill_nid_postfix, -0.5L, -0.0L));
+    Require(inexact(truncl_nid_postfix, 2.5L, 2.0L) && inexact(truncl_nid_postfix, -2.5L, -2.0L) && inexact(truncl_nid_postfix, 0.5L, 0.0L));
+    for (const long double whole : {0.0L, -0.0L, 3.0L, -3.0L, 0x1p70L, std::numeric_limits<long double>::infinity()}) {
+        Require(inexact(floorl_nid_postfix, whole, whole) && inexact(ceill_nid_postfix, whole, whole) && inexact(truncl_nid_postfix, whole, whole));
+    }
+}
+
+static void CheckRoundlAndFdimlFlags() {
+    constexpr int Flags = FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW | FE_INEXACT;
+    const auto raised = [] {
+        const int flags = std::fetestexcept(FE_ALL_EXCEPT) & Flags;
+        std::feclearexcept(FE_ALL_EXCEPT);
+        return flags;
+    };
+    const long double infinity = std::numeric_limits<long double>::infinity();
+    const long double signaling = Extended(0x7fff, 0xa000000000000000ull);
+    std::feclearexcept(FE_ALL_EXCEPT);
+    Require(SameBits(roundl_nid_postfix(2.5L), 3.0L) && raised() == FE_INEXACT);
+    Require(SameBits(roundl_nid_postfix(-2.5L), -3.0L) && raised() == FE_INEXACT);
+    Require(SameBits(roundl_nid_postfix(0.25L), 0.0L) && raised() == FE_INEXACT);
+    Require(SameBits(roundl_nid_postfix(3.0L), 3.0L) && raised() == 0);
+    Require(SameBits(roundl_nid_postfix(-0.0L), -0.0L) && raised() == 0);
+    Require(SameBits(roundl_nid_postfix(0x1p70L), 0x1p70L) && raised() == FE_INEXACT);
+    Require(SameBits(roundl_nid_postfix(Extended(0xc045, 0x8000000000000001ull)), Extended(0xc045, 0x8000000000000001ull)) && raised() == FE_INEXACT);
+    Require(SameBits(roundl_nid_postfix(signaling), signaling) && raised() == 0);
+    Require(SameBits(fdiml_nid_postfix(3.0L, 5.0L), 0.0L) && raised() == 0);
+    Require(SameBits(fdiml_nid_postfix(5.0L, 3.0L), 2.0L) && raised() == 0);
+    Require(SameBits(fdiml_nid_postfix(0x1p-68L, 1.0L), 0.0L) && raised() == FE_INEXACT);
+    Require(SameBits(fdiml_nid_postfix(1.0L, 0x1p-68L), 1.0L) && raised() == FE_INEXACT);
+    Require(SameBits(fdiml_nid_postfix(infinity, infinity), 0.0L) && raised() == FE_INVALID);
+    Require(SameBits(fdiml_nid_postfix(signaling, 1.0L), signaling) && raised() == 0);
+    Require(SameBits(fdiml_nid_postfix(1.0L, signaling), signaling) && raised() == 0);
+}
+
 static void CheckRintTiesToEven() {
     const int saved = std::fegetround();
     Require(std::fesetround(FE_TONEAREST) == 0);
@@ -407,6 +463,32 @@ static void CheckClassification() {
     Require(__isnormall_nid_postfix(1.0L) == 1 && __isnormall_nid_postfix(denormal) == 0);
     Require(_Dclass_nid_postfix(5e-324) == -2 && _Dclass_nid_postfix(-0.0) == 0);
     Require(_LDsign_nid_postfix(-2.0L) == -32768 && _LDsign_nid_postfix(2.0L) == 0);
+}
+
+static void CheckPowSpecialValues() {
+    Require(pow_nid_postfix(2.0, 10.0) == 1024.0 && pow_nid_postfix(-2.0, 3.0) == -8.0 && pow_nid_postfix(-2.0, 2.0) == 4.0 && pow_nid_postfix(2.0, -1.0) == 0.5);
+    Require(pow_nid_postfix(5.0, 0.0) == 1.0 && pow_nid_postfix(-5.0, -0.0) == 1.0 && pow_nid_postfix(NAN, 0.0) == 1.0 && pow_nid_postfix(INFINITY, 0.0) == 1.0);
+    Require(std::isnan(pow_nid_postfix(NAN, 1.0)) && std::isnan(pow_nid_postfix(2.0, NAN)));
+
+    Require(pow_nid_postfix(0.0, -3.0) == INFINITY && pow_nid_postfix(-0.0, -3.0) == -INFINITY);
+    Require(pow_nid_postfix(0.0, -2.0) == INFINITY && pow_nid_postfix(-0.0, -2.0) == INFINITY);
+    Require(pow_nid_postfix(0.0, -INFINITY) == INFINITY && pow_nid_postfix(-0.0, -INFINITY) == INFINITY);
+    Require(pow_nid_postfix(0.0, 3.0) == 0.0 && !std::signbit(pow_nid_postfix(0.0, 3.0)));
+    Require(pow_nid_postfix(-0.0, 3.0) == 0.0 && std::signbit(pow_nid_postfix(-0.0, 3.0)));
+    Require(pow_nid_postfix(0.0, 2.0) == 0.0 && !std::signbit(pow_nid_postfix(0.0, 2.0)));
+    Require(pow_nid_postfix(-0.0, 2.0) == 0.0 && !std::signbit(pow_nid_postfix(-0.0, 2.0)));
+    Require(pow_nid_postfix(-0.0, 0.5) == 0.0 && !std::signbit(pow_nid_postfix(-0.0, 0.5)));
+
+    Require(pow_nid_postfix(0.5, INFINITY) == 0.0 && pow_nid_postfix(-0.5, INFINITY) == 0.0 && pow_nid_postfix(2.0, INFINITY) == INFINITY && pow_nid_postfix(-2.0, INFINITY) == INFINITY);
+    Require(pow_nid_postfix(0.5, -INFINITY) == INFINITY && pow_nid_postfix(-0.5, -INFINITY) == INFINITY && pow_nid_postfix(2.0, -INFINITY) == 0.0 && pow_nid_postfix(-2.0, -INFINITY) == 0.0);
+
+    Require(pow_nid_postfix(INFINITY, -1.0) == 0.0 && !std::signbit(pow_nid_postfix(INFINITY, -1.0)) && pow_nid_postfix(INFINITY, 1.0) == INFINITY);
+    Require(pow_nid_postfix(-INFINITY, -3.0) == 0.0 && std::signbit(pow_nid_postfix(-INFINITY, -3.0)));
+    Require(pow_nid_postfix(-INFINITY, -2.0) == 0.0 && !std::signbit(pow_nid_postfix(-INFINITY, -2.0)));
+    Require(pow_nid_postfix(-INFINITY, 3.0) == -INFINITY && pow_nid_postfix(-INFINITY, 2.0) == INFINITY);
+
+    Require(std::isnan(pow_nid_postfix(-8.0, 0.5)) && std::isnan(pow_nid_postfix(-2.0, -1.5)));
+    Require(pow_nid_postfix(10.0, 400.0) == INFINITY && pow_nid_postfix(10.0, -400.0) == 0.0);
 }
 
 static void CheckLongDoubleExp() {
@@ -740,6 +822,19 @@ static void CheckFmalFarApartDirected() {
     }
 }
 
+static void CheckFmalSubnormalStepErrno() {
+    const int saved = std::fegetround();
+    const int savedError = errno;
+    Require(std::fesetround(FE_DOWNWARD) == 0 && std::feclearexcept(FE_ALL_EXCEPT) == 0);
+    errno = 97;
+    const long double result = fmal_nid_postfix(Extended(0x1f51, 0x8a418d0c40da77ffull), Extended(0x9f95, 0xe33ba935df33d6a8ull), Extended(0x0000, 0x0000000000000f3bull));
+    const int exceptions = std::fetestexcept(FE_UNDERFLOW | FE_INEXACT);
+    const int error = errno;
+    Require(std::fesetround(saved) == 0);
+    errno = savedError;
+    Require(SameBits(result, Extended(0x0000, 0x0000000000000f3aull)) && exceptions == (FE_UNDERFLOW | FE_INEXACT) && error == ERANGE);
+}
+
 static void CheckExpSpecialValues() {
     Require(exp_nid_postfix(0.0) == 1.0 && exp_nid_postfix(-0.0) == 1.0);
     Require(exp_nid_postfix(INFINITY) == INFINITY);
@@ -971,6 +1066,7 @@ int main(int argc, char** argv) {
     CheckRoundingAndScaling();
     CheckSqrtlNegativeFlags();
     CheckLogblLroundl();
+    CheckLroundlOverflowFlags();
     CheckSignalingNanPassThrough();
     CheckModflPartsAndFlags();
     CheckErrno();
@@ -983,13 +1079,17 @@ int main(int argc, char** argv) {
     CheckLongDoubleExpTinyMultiplierOverflow();
     CheckLongDoubleExpTinyRounding();
     CheckRintTiesToEven();
+    CheckIntegralRoundingInexact();
+    CheckRoundlAndFdimlFlags();
     CheckClassification();
+    CheckPowSpecialValues();
     CheckLongDoubleExp();
     CheckRoundHalfwayAwayFromZero();
     CheckFmalSpecials();
     CheckFmalExactResults();
     CheckFmalDirectedZero();
     CheckFmalFarApartDirected();
+    CheckFmalSubnormalStepErrno();
     CheckExpSpecialValues();
     CheckExpOffsetsBeyond16Bits();
     CheckPowlBitsFlagsAndErrno();
