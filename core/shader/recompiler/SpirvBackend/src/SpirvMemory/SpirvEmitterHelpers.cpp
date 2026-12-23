@@ -55,13 +55,13 @@ const ShaderWorkgroupInputInfo* ShaderWorkgroupInput(const SpirvEmitterState& st
     }
 }
 
-std::array<std::uint32_t, 3> WorkgroupLocalSize(const ShaderWorkgroupInputInfo& workgroup, bool, bool spannedWave, std::uint32_t laneCount) {
+std::array<std::uint32_t, 3> WorkgroupLocalSize(const ShaderWorkgroupInputInfo& workgroup, bool, bool spannedWave, std::uint32_t laneCount, std::uint32_t splitWaves) {
     std::array<std::uint32_t, 3> size {
         workgroup.threadsNum[0] != 0u ? workgroup.threadsNum[0] : 1u,
         workgroup.threadsNum[1] != 0u ? workgroup.threadsNum[1] : 1u,
         workgroup.threadsNum[2] != 0u ? workgroup.threadsNum[2] : 1u};
     if (spannedWave) {
-        size = {64u, 1u, 1u};
+        size = splitWaves > 1u ? std::array<std::uint32_t, 3>{64u, 1u, 1u} : std::array<std::uint32_t, 3>{size[0] * size[1] * size[2], 1u, 1u};
     }
     if (laneCount == 2u) {
         size = {((size[0] * size[1] * size[2] + 63u) / 64u) * 32u, 1u, 1u};
@@ -70,7 +70,7 @@ std::array<std::uint32_t, 3> WorkgroupLocalSize(const ShaderWorkgroupInputInfo& 
 }
 
 std::array<std::uint32_t, 3> WorkgroupLocalSize(const SpirvEmitterState& state, const ShaderWorkgroupInputInfo& workgroup) {
-    return WorkgroupLocalSize(workgroup, state.requirements.computeDerivatives, state.spannedWave, state.laneCount);
+    return WorkgroupLocalSize(workgroup, state.requirements.computeDerivatives, state.spannedWave, state.laneCount, state.splitWaves);
 }
 
 std::uint32_t MeshWindowInvocations(const SpirvEmitterState& state) {
@@ -350,6 +350,10 @@ void DefineInputs(SpirvEmitterState& state) {
                 }
                 location = relocated->second;
                 state.module.AddAnnotation(spv::OpDecorate, input.variableId, state.meshBarycentricPixel ? spv::DecorationPerPrimitiveEXT : spv::DecorationFlat);
+                if (state.meshBarycentricPixel) {
+                    state.module.EmitCapability(spv::CapabilityMeshShadingEXT);
+                    state.module.EmitExtension("SPV_EXT_mesh_shader");
+                }
             } else if (input.perVertex) {
                 state.module.AddAnnotation(spv::OpDecorate, input.variableId, spv::DecorationPerVertexKHR);
             } else if (flat) {

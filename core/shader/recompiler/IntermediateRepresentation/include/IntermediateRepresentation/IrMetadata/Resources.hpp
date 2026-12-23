@@ -203,6 +203,12 @@ inline bool SamplesBaseLevelIfUnnormalized(const SamplerResource& sampler) {
     return (sampler.uses & (SamplerUseImplicitLod | SamplerUseGradient)) != 0u && (sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseImplicitLod | SamplerUseGradient | SamplerUseNonZeroLod | SamplerUseOffset)) == 0u && !sampler.depthCompare;
 }
 
+// A compute sample without a LOD reads LOD 0 through an unnormalized S#, so it scales like an explicit one. Other stages keep refusing it.
+inline bool SamplesScaledIfUnnormalized(const SamplerResource& sampler, bool compute) {
+    const std::uint32_t implicitLod = compute ? SamplerUseImplicitLod : 0u;
+    return sampler.table == NoTable && !sampler.depthCompare && (sampler.uses & (SamplerUseNonZeroLod | implicitLod)) != 0u && (sampler.uses & ~(SamplerUseExplicitLod | SamplerUseNonZeroLod | SamplerUseOffset | implicitLod)) == 0u;
+}
+
 inline bool MirrorsIfUnnormalized(const SamplerResource& sampler) {
     return sampler.table == NoTable && !sampler.depthCompare && sampler.uses != 0u && ((sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseOffset | SamplerUseNonZeroLod)) == 0u || SamplesBaseLevelIfUnnormalized(sampler));
 }
