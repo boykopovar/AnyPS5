@@ -527,6 +527,7 @@ static void SleepUntilComplete(std::uint64_t nanos) {
     ThreadCancel::Check();
     const auto deadline = SleepDeadline(TimedWait::NowNanos(), nanos);
     SleepWake::Sleep(nanos);
+    ParkCurrentGuestThread_nid_no_patch();
     HoldForHostStall(nanos, deadline, false);
     ThreadCancel::Check();
 }
@@ -774,13 +775,11 @@ static int ReadClock(int clockId, KernelTimespec* tp) {
     if (clockId == SLOW_CLOCK_ID) {
         KernelTimespec monotonic{};
         if (ReadClock(4, &monotonic) != 0) return -1;
-        constexpr std::int64_t rateDivisor = 64;
         constexpr std::int64_t ticksPerSecond = 32768;
-        constexpr std::int64_t monotonicTicksPerSecond = ticksPerSecond / rateDivisor;
-        const auto ticks = (monotonic.tv_sec % rateDivisor) * monotonicTicksPerSecond
-            + monotonic.tv_nsec * monotonicTicksPerSecond / 1000000000;
-        tp->tv_sec = monotonic.tv_sec / rateDivisor;
-        tp->tv_nsec = (ticks * 1000000 / ticksPerSecond) * 1000;
+        const auto ticks = monotonic.tv_sec * ticksPerSecond
+            + monotonic.tv_nsec * ticksPerSecond / 1000000000;
+        tp->tv_sec = ticks / ticksPerSecond;
+        tp->tv_nsec = (ticks % ticksPerSecond) * 1000000 / ticksPerSecond * 1000;
         return 0;
     }
     if (IsCpuClock(clockId)) {
@@ -1136,6 +1135,14 @@ void ResetGuestTimezone_nid_no_patch() {
     std::lock_guard lock(guestTimezoneMutex);
     guestTimezoneStored = false;
     guestTimezone = KernelTimezone{};
+}
+
+bool StoredGuestTimezone_nid_no_patch(std::int32_t* minutesEast, std::int32_t* daylightMinutes) {
+    std::lock_guard lock(guestTimezoneMutex);
+    if (!guestTimezoneStored) return false;
+    if (minutesEast != nullptr) *minutesEast = guestTimezone.tz_minuteswest;
+    if (daylightMinutes != nullptr) *daylightMinutes = guestTimezone.tz_dsttime;
+    return true;
 }
 
 int APS5_VABI sceKernelGettimezone(KernelTimezone* tz) {
