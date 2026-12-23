@@ -57,8 +57,11 @@ int main(int argc, char** argv) {
     VideoOutOutputStatus baselineOutput{};
     VideoOutResolutionStatus baselineResolution{};
     Require(sceVideoOutGetOutputStatus(handle, &baselineOutput) == 0 && baselineOutput.refreshRate == 3, "wrong baseline output refresh rate");
+    Require(baselineOutput.resolution == 1 || baselineOutput.resolution == 2, "wrong baseline resolution class");
+    const std::uint32_t expectedWidth = baselineOutput.resolution == 2 ? 3840 : 1920;
+    const std::uint32_t expectedHeight = baselineOutput.resolution == 2 ? 2160 : 1080;
     Require(sceVideoOutGetResolutionStatus(handle, &baselineResolution) == 0 && baselineResolution.refreshRate == 3, "wrong baseline resolution refresh rate");
-    Require(baselineResolution.fullWidth == 1920 && baselineResolution.fullHeight == 1080, "wrong baseline dimensions");
+    Require(baselineResolution.fullWidth == expectedWidth && baselineResolution.fullHeight == expectedHeight, "wrong baseline dimensions");
     Require(sceVideoOutConfigureOutput(handle, 0, nullptr, nullptr, 0) == static_cast<int>(0x8029001Eu), "unknown mode 0 did not fail");
     Require(sceVideoOutConfigureOutput(handle, 4, nullptr, nullptr, 0) == static_cast<int>(0x80290016u), "unsupported mode 4 did not fail");
     Require(sceVideoOutConfigureOutput(handle, 1, nullptr, &baselineResolution, 0) == static_cast<int>(0x80290001u), "non-null reservedPtr in configure did not fail");
@@ -89,7 +92,7 @@ int main(int argc, char** argv) {
     VideoOutResolutionStatus resolution{};
     Require(sceVideoOutGetOutputStatus(handle, &output) == 0 && output.refreshRate == 13, "wrong output refresh rate");
     Require(sceVideoOutGetResolutionStatus(handle, &resolution) == 0 && resolution.refreshRate == 13, "wrong resolution refresh rate");
-    Require(resolution.fullWidth == 1920 && resolution.fullHeight == 1080, "wrong high-frame-rate dimensions");
+    Require(resolution.fullWidth == expectedWidth && resolution.fullHeight == expectedHeight, "wrong high-frame-rate dimensions");
     AgcDriverSetHostDisplayHdr_nid_postfix(AgcDriver::DisplayHdrFromOutput(true, 1000.0f, 0.005f, 600.0f));
     AgcDriverSetSurfaceHdr10_nid_postfix(true);
     VideoOutOutputStatus hdrOutput{};
@@ -97,7 +100,7 @@ int main(int argc, char** argv) {
     Require(hdrOutput.dynamicRange == 2 && hdrOutput.refreshRate == 13, "120Hz under HDR10 did not report HDR dynamic range and 119.88Hz refresh rate");
     VideoOutResolutionStatus hdrResolution{};
     Require(sceVideoOutGetResolutionStatus(handle, &hdrResolution) == 0, "failed to get HDR resolution status");
-    Require(hdrResolution.refreshRate == 13 && hdrResolution.fullWidth == 1920 && hdrResolution.fullHeight == 1080, "120Hz under HDR10 resolution status mismatch");
+    Require(hdrResolution.refreshRate == 13 && hdrResolution.fullWidth == expectedWidth && hdrResolution.fullHeight == expectedHeight, "120Hz under HDR10 resolution status mismatch");
     AgcDriverSetHostDisplayHdr_nid_postfix({});
     AgcDriverSetSurfaceHdr10_nid_postfix(false);
     const double fast = Measure(handle);

@@ -160,11 +160,11 @@ void APS5_VABI _Vacopy_nid_postfix(unsigned char* destination, const unsigned ch
     constexpr std::size_t VaListBytes = 24;
     unsigned char buffer[VaListBytes];
     if (!CopyInBytes(buffer, source, VaListBytes)) {
-        throw std::invalid_argument("_Vacopy: unreadable source");
+        GuestFault_nid_no_patch(__func__);
     }
     CheckedWrite writeGuard;
     if (!writeGuard.Open(destination, VaListBytes) || !writeGuard.Write(buffer)) {
-        throw std::invalid_argument("_Vacopy: unwritable destination");
+        GuestFault_nid_no_patch(__func__);
     }
 }
 
@@ -205,6 +205,10 @@ unsigned int APS5_VABI _ZSt14_Random_devicev_nid_postfix() {
 
 unsigned int APS5_VABI _ZNSt8__sce_v214_Random_deviceEv_nid_postfix() {
     return _ZSt14_Random_devicev_nid_postfix();
+}
+
+double APS5_VABI _ZSt22_Random_device_entropyv_nid_postfix() {
+    return 0.0;
 }
 
 static constexpr int ThrdNomem = 1;
@@ -460,24 +464,24 @@ int CrtNewSetup_nid_no_patch(const void* table) {
     if (table == nullptr) return 0;
     std::uint64_t size = 0;
     if (!CopyInOffset(&size, table, offsetof(CrtSetupTable, size), sizeof(size))) {
-        throw std::invalid_argument("_new_setup: unreadable table");
+        GuestFault_nid_no_patch(__func__);
     }
     if (size < primaryTableBytes) return 1;
     std::uintptr_t primary[8]{};
     if (!CopyInOffset(primary, table, offsetof(CrtSetupTable, primary), sizeof(primary))) {
-        throw std::invalid_argument("_new_setup: unreadable primary slots");
+        GuestFault_nid_no_patch(__func__);
     }
     if (!SlotGroupIsUniform(primary, 8)) return 1;
     const bool primaryPresent = primary[0] != 0;
     const bool hasExtended = size >= extendedTableBytes;
     std::uintptr_t extended[4]{};
     if (hasExtended && primaryPresent && !CopyInOffset(extended, table, offsetof(CrtSetupTable, extended), sizeof(extended))) {
-        throw std::invalid_argument("_new_setup: unreadable extended slots");
+        GuestFault_nid_no_patch(__func__);
     }
     const bool hasTrailing = size >= trailingTableBytes;
     std::uintptr_t trailing[10]{};
     if (hasTrailing && !CopyInOffset(trailing, table, offsetof(CrtSetupTable, trailing), sizeof(trailing))) {
-        throw std::invalid_argument("_new_setup: unreadable trailing slots");
+        GuestFault_nid_no_patch(__func__);
     }
     if (primaryPresent) CopySlots(primary, g_crtPrimarySlots, 8);
     if (!hasExtended) return 0;
