@@ -111,7 +111,7 @@ std::string WithoutGzipFields(std::string_view block) {
         const std::size_t end = newline == std::string_view::npos ? block.size() : newline + 1;
         const auto line = block.substr(start, end - start);
         start = end;
-        if (removing && line.starts_with(' ')) continue;
+        if (removing && (line.starts_with(' ') || line.starts_with('\t'))) continue;
         removing = NamesField(line, "content-encoding") || NamesField(line, "content-length");
         if (!removing) result.append(line);
     }
@@ -812,6 +812,11 @@ struct Request::State {
         return {std::move(name), value};
     }
 
+    static void AppendField(std::vector<std::string>& fields, const std::string& line) {
+        if (fields.empty() || (line.front() != ' ' && line.front() != '\t')) fields.push_back(line);
+        else fields.back() += " " + line.substr(std::min(line.find_first_not_of(" \t"), line.size()));
+    }
+
     void Http1Headers(Limit deadline) {
         {
             Require(++http1HeaderBlocks <= 8, "sceHttp2: too many informational responses");
@@ -827,11 +832,15 @@ struct Request::State {
             hasEncoding = false;
             contentLength = 0;
             location.clear();
+            std::vector<std::string> fields;
             for (;;) {
                 const auto line = Line(deadline, ConnectionEnded);
                 Require(rawHeaders.size() + line.size() + 2 <= 65536, "sceHttp2: HTTP1 headers exceed host limit");
                 rawHeaders += line + "\r\n";
                 if (line.empty()) break;
+                AppendField(fields, line);
+            }
+            for (const auto& line : fields) {
                 const auto [name, value] = Field(line);
                 if (name == "content-length") {
                     const auto length = Http1ContentLength(value);
@@ -950,14 +959,16 @@ struct Request::State {
                 if (!chunkRemaining) {
                     std::size_t bytes = 0;
                     std::string trailers;
+                    std::vector<std::string> fields;
                     for (;;) {
                         const auto trailer = Line(deadline);
                         bytes += trailer.size() + 2;
                         Require(bytes <= 65536, "sceHttp2: trailers exceed host limit");
                         if (trailer.empty()) break;
-                        Field(trailer);
+                        AppendField(fields, trailer);
                         trailers += trailer + "\r\n";
                     }
+                    for (const auto& field : fields) Field(field);
                     if (!trailers.empty()) trailers += "\r\n";
                     trailerHeaders = std::move(trailers);
                     ended = true;
