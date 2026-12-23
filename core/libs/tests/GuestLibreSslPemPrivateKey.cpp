@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <initializer_list>
 #include <source_location>
@@ -121,6 +122,44 @@ constexpr char Sha256AbcSignature[] =
     "C07F57EFC13A4CCBD6F9D7D2368573E621F731DAE336F51CC783B5A75EF7B7AFCEE214C194E40D0CF778A0D0D61C344D967DBF3BE1D1A059EC5A0EB6432D0EE9";
 constexpr int DigestSha256 = 672;
 constexpr int PkeyRsa = 6;
+
+int liveAllocations = 0;
+
+void* APS5_VABI CountingAllocate(std::size_t size) {
+    void* const result = std::malloc(size);
+    if (result) ++liveAllocations;
+    return result;
+}
+
+void APS5_VABI CountingFree(void* pointer) {
+    if (pointer) --liveAllocations;
+    std::free(pointer);
+}
+
+void* APS5_VABI CountingCalloc(std::size_t count, std::size_t size) {
+    void* const result = std::calloc(count, size);
+    if (result) ++liveAllocations;
+    return result;
+}
+
+void* APS5_VABI CountingReallocate(void* pointer, std::size_t size) {
+    void* const result = std::realloc(pointer, size);
+    if (result && !pointer) ++liveAllocations;
+    if (!result && size == 0 && pointer) --liveAllocations;
+    return result;
+}
+
+void* APS5_VABI CountingAlign(std::size_t, std::size_t) {
+    throw std::logic_error("unexpected aligned allocation");
+}
+
+void* APS5_VABI CountingRealign(void*, std::size_t, std::size_t) {
+    return nullptr;
+}
+
+int APS5_VABI CountingPosixAlign(void**, std::size_t, std::size_t) {
+    return 12;
+}
 
 struct TestPkey {
     int type;
@@ -276,8 +315,25 @@ void TestReuse() {
 
     static_cast<TestPkey*>(pkey)->references = 2;
     out = pkey;
+    ERR_clear_error_nid_postfix();
+    Require(ReadBio(Relabel(Pkcs8Key, "PRIVATE KEY", "RSA PRIVATE KEY"), &out) == out && out != pkey &&
+            static_cast<TestPkey*>(pkey)->references == 1);
+    RequireErrors({Error(4, 4)});
+    rsa = EVP_PKEY_get1_RSA_nid_postfix(out);
+    RequireKey(rsa);
+    RSA_free_nid_postfix(rsa);
+    EVP_PKEY_free_nid_postfix(out);
+
+    static_cast<TestPkey*>(pkey)->references = 2;
+    out = pkey;
     Require(ReadBio(UnknownPkcs8Key, &out) == nullptr && out == nullptr && static_cast<TestPkey*>(pkey)->references == 1);
     RequireErrors({Error(6, 156), Error(6, 118), Error(9, 13)});
+
+    out = pkey;
+    ERR_clear_error_nid_postfix();
+    RequireThrows([&] { ReadBio(Relabel(EcPkcs8Key, "PRIVATE KEY", "RSA PRIVATE KEY"), &out); });
+    Require(out == pkey && static_cast<TestPkey*>(pkey)->references == 1);
+    RequireErrors({Error(4, 4)});
     EVP_PKEY_free_nid_postfix(pkey);
 
     old->references = 2;
@@ -318,6 +374,113 @@ void TestErrors() {
     RequireThrows([] { ReadFile(EcKey); });
 }
 
+std::string Base64Decode(const std::string& text) {
+    constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string bytes;
+    unsigned value = 0;
+    int bits = 0;
+    for (const char character : text) {
+        const char* found = std::strchr(alphabet, character);
+        if (!character || !found) continue;
+        value = value << 6 | static_cast<unsigned>(found - alphabet);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            bytes += static_cast<char>(value >> bits & 0xFF);
+        }
+    }
+    return bytes;
+}
+
+std::string Base64Encode(const std::string& bytes) {
+    constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string text;
+    for (std::size_t index = 0; index < bytes.size(); index += 3) {
+        const std::size_t count = bytes.size() - index < 3 ? bytes.size() - index : 3;
+        unsigned value = 0;
+        for (std::size_t part = 0; part < 3; ++part)
+            value = value << 8 | (part < count ? static_cast<unsigned char>(bytes[index + part]) : 0u);
+        for (std::size_t part = 0; part < 4; ++part)
+            text += part <= count ? alphabet[value >> (18 - 6 * part) & 63] : '=';
+        if ((index + 3) % 48 == 0) text += '\n';
+    }
+    if (text.empty() || text.back() != '\n') text += '\n';
+    return text;
+}
+
+std::string HexBytes(const char* hex) {
+    std::string bytes;
+    for (; hex[0] && hex[1]; hex += 2) bytes += static_cast<char>(std::stoi(std::string(hex, 2), nullptr, 16));
+    return bytes;
+}
+
+std::string Pkcs8WithTail(const char* tail, const char* from = nullptr, const char* to = nullptr) {
+    const std::string pem = Pkcs8Key;
+    const auto begin = pem.find('\n') + 1;
+    std::string der = Base64Decode(pem.substr(begin, pem.find("-----END") - begin));
+    Require(der.size() == 0x15A && static_cast<unsigned char>(der[1]) == 0x82);
+    if (from) {
+        const std::string original = HexBytes(from);
+        const auto position = der.find(original);
+        Require(position != std::string::npos && der.find(original, position + 1) == std::string::npos);
+        der.replace(position, original.size(), HexBytes(to));
+    }
+    der += HexBytes(tail);
+    const std::size_t length = der.size() - 4;
+    der[2] = static_cast<char>(length >> 8);
+    der[3] = static_cast<char>(length & 0xFF);
+    return "-----BEGIN PRIVATE KEY-----\n" + Base64Encode(der) + "-----END PRIVATE KEY-----\n";
+}
+
+#define FRIENDLY_NAME "06092A864886F70D010914"
+
+void TestAttributes() {
+    RequireBioKey(Pkcs8WithTail(""));
+    const char* accepted[] {
+        "A013" "3011" FRIENDLY_NAME "31041E02006B",
+        "A000",
+        "8013" "3011" FRIENDLY_NAME "31041E02006B",
+        "A035" "3011" FRIENDLY_NAME "31041E02006B" "300D" FRIENDLY_NAME "3100" "3011" FRIENDLY_NAME "310405003000",
+        "A013" "3011" FRIENDLY_NAME "11041E02006B",
+    };
+    for (const char* tail : accepted) {
+        const std::string text = Pkcs8WithTail(tail);
+        RequireBioKey(text);
+        RequireBioKey(Relabel(text, "PRIVATE KEY", "RSA PRIVATE KEY"), {Error(4, 4)});
+        ERR_clear_error_nid_postfix();
+        auto* rsa = ReadFile(text);
+        RequireKey(rsa);
+        RequireErrors({});
+        RSA_free_nid_postfix(rsa);
+    }
+    const char* rejected[] {
+        "A011" "300F" FRIENDLY_NAME "1E02006B",
+        "A011" "300F" FRIENDLY_NAME "30020500",
+        "A00D" "300B" FRIENDLY_NAME,
+        "A015" "3013" FRIENDLY_NAME "31041E02006B0500",
+        "A011" "300F" FRIENDLY_NAME "31020000",
+        "A011" "300F" FRIENDLY_NAME "31021000",
+        "A015" "3013" "260B" FRIENDLY_NAME "31041E02006B",
+        "A00B" "3009" "060180" "31041E02006B",
+        "A013" "1011" FRIENDLY_NAME "31041E02006B",
+        "A0023100",
+        "A0000500",
+        "A100",
+        "0500",
+    };
+    for (const char* tail : rejected) RequireBioFailure(Pkcs8WithTail(tail), {Error(9, 13)});
+    RequireThrows([] { ReadBio(Pkcs8WithTail("A080" "3011" FRIENDLY_NAME "31041E02006B" "0000")); });
+    for (const char* tail : {"", "A013" "3011" FRIENDLY_NAME "31041E02006B"}) {
+        for (const char* to : {"224100D2", "2203010001"}) {
+            const char* from = to[2] == '4' ? "024100D2" : "0203010001";
+            const std::string text = Pkcs8WithTail(tail, from, to);
+            const int before = liveAllocations;
+            RequireThrows([&] { ReadBio(text); });
+            Require(liveAllocations == before);
+        }
+    }
+}
+
 void TestCertificate() {
     const std::string text = std::string(RsaKey) + Certificate;
     LibreSslX509* certificate = nullptr;
@@ -333,6 +496,7 @@ void TestCertificate() {
 
 
 LibreSslRsa* const readOnlyTarget = nullptr;
+void* const readOnlyKeyTarget = nullptr;
 
 void TestUnreadableTarget() {
     for (auto* target : {reinterpret_cast<LibreSslRsa**>(0x10), const_cast<LibreSslRsa**>(&readOnlyTarget)}) {
@@ -344,16 +508,24 @@ void TestUnreadableTarget() {
         Require(rejected && !readOnlyTarget);
         RequireErrors({});
     }
+    ERR_clear_error_nid_postfix();
+    RequireThrows([] { ReadBio(Pkcs8Key, const_cast<void**>(&readOnlyKeyTarget)); });
+    Require(!readOnlyKeyTarget);
+    RequireErrors({});
 }
 
 }
 
 int main() {
-    void* const api[10] {};
+    void* const api[10] {reinterpret_cast<void*>(CountingAllocate), reinterpret_cast<void*>(CountingFree),
+                         reinterpret_cast<void*>(CountingCalloc), reinterpret_cast<void*>(CountingReallocate),
+                         reinterpret_cast<void*>(CountingAlign), reinterpret_cast<void*>(CountingRealign),
+                         reinterpret_cast<void*>(CountingPosixAlign)};
     ApplicationHeapRegister_nid_no_patch(api);
     TestKeys();
     TestReuse();
     TestErrors();
+    TestAttributes();
     TestCertificate();
     TestUnreadableTarget();
     std::puts("libSceLibreSsl PEM private key tests passed");
