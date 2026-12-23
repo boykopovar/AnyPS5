@@ -337,7 +337,7 @@ void RestoreRefusedFilteredEdit(Session& session, const std::u16string& oldText,
 }
 
 bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const std::u16string& oldText,
-                        std::uint32_t oldCaret, std::uint32_t tentativeCaret) {
+                        std::uint32_t oldCaret, std::uint32_t tentativeCaret, std::uint64_t committedRevision) {
     const std::uint32_t currentCaret = session.caret;
     if (filtered) {
         if (!TextDestinationsWritable(session, filtered->size() + 1)) {
@@ -348,7 +348,8 @@ bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const 
         NormalizeCaret(session);
     }
     if (session.text == oldText) {
-        RestoreRefusedFilteredEdit(session, oldText, oldCaret, tentativeCaret, currentCaret);
+        if (session.committedRevision == committedRevision)
+            RestoreRefusedFilteredEdit(session, oldText, oldCaret, tentativeCaret, currentCaret);
         return true;
     }
     if (!SyncBuffers(session)) {
@@ -1247,7 +1248,7 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
             if (g_session && g_session->id == sessionId) {
                 if (g_session->revision == sessionRevision) {
                     if (!CommitFilteredEdit(*g_session, accepted ? &filtered : nullptr, filterOldText, filterOldCaret,
-                                            filterTentativeCaret)) {
+                                            filterTentativeCaret, sessionCommittedRevision)) {
                         ReconcileOneShotShift(*g_session, filterOneShotShift, filterShiftEpoch, false);
                         RefreshProjectedAfterMutation(*g_session);
                         return ErrorInvalidAddress;
