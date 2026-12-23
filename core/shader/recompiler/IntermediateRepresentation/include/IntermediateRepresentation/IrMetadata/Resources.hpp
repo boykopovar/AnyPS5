@@ -79,6 +79,11 @@ inline constexpr std::uint32_t BorderShift = 9u;
 inline constexpr std::uint32_t BorderTransparentBlack = 0u;
 inline constexpr std::uint32_t BorderOpaqueBlack = 1u;
 inline constexpr std::uint32_t BorderOpaqueWhite = 2u;
+inline constexpr std::uint32_t FunctionShift = 11u;
+inline constexpr std::uint32_t LinearXyShift = 14u;
+inline constexpr std::uint32_t LinearZShift = 15u;
+inline constexpr std::uint32_t UnormShift = 16u;
+inline constexpr std::uint32_t Compared = 1u << 17u;
 }
 
 inline constexpr std::uint32_t NoTable = std::numeric_limits<std::uint32_t>::max();
