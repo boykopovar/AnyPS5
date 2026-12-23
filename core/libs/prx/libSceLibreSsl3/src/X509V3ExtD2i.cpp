@@ -2628,13 +2628,24 @@ bool ReadUsageTime(std::span<const unsigned char>& body, std::uint32_t tag, bool
     case TagCheck::Present:
         break;
     }
-    if (header.constructed) NotImplemented_nid_no_patch("PKEY_USAGE_PERIOD constructed time");
-    time = static_cast<Asn1String*>(NewGeneralizedTime(body.first(header.length)));
+    if (header.constructed) {
+        std::vector<unsigned char> collected;
+        std::span<const unsigned char> input = header.indefinite ? body : body.first(header.length);
+        if (!CollectConstructedString(input, header.indefinite, 0, collected)) {
+            PutError(NestedAsn1Error);
+            PutError(NestedAsn1Error);
+            return false;
+        }
+        body = header.indefinite ? input : body.subspan(header.length);
+        time = static_cast<Asn1String*>(NewGeneralizedTime(collected));
+    } else {
+        time = static_cast<Asn1String*>(NewGeneralizedTime(body.first(header.length)));
+        body = body.subspan(header.length);
+    }
     if (!time) {
         PutError(NestedAsn1Error);
         return false;
     }
-    body = body.subspan(header.length);
     return true;
 }
 

@@ -924,6 +924,19 @@ void TestPrivateKeyUsagePeriod() {
     FreeUsagePeriod(period);
     Require(allocations.empty());
 
+    const Bytes constructedStart = Element(0xa0, Element(0x18, start));
+    period = DecodeUsagePeriod(Element(0x30, Joined({constructedStart, notAfter})));
+    RequireTime(period->notBefore, start);
+    RequireTime(period->notAfter, end);
+    FreeUsagePeriod(period);
+    Require(allocations.empty());
+    const Bytes indefiniteStart = Joined({Bytes{0xa0, 0x80, 0x18, 0x0f}, start, Bytes{0x00, 0x00}});
+    period = DecodeUsagePeriod(Element(0x30, Joined({indefiniteStart, notAfter})));
+    RequireTime(period->notBefore, start);
+    RequireTime(period->notAfter, end);
+    FreeUsagePeriod(period);
+    Require(allocations.empty());
+
     RequireMalformed(84, {
         {{}, {102, 58}},
         {{0x31, 0x00}, {168, 58}},
@@ -943,6 +956,9 @@ void TestPrivateKeyUsagePeriod() {
         {Element(0x30, Element(0x81, badMonth)), {132, 58}},
         {Element(0x30, Joined({notBefore, Element(0x81, shortTime)})), {132, 58}},
         {{0x30, 0x02, 0x80, 0x00}, {132, 58}},
+        {{0x30, 0x02, 0xa0, 0x00}, {132, 58}},
+        {{0x30, 0x02, 0xa1, 0x00}, {132, 58}},
+        {Element(0x30, Joined({notBefore, {0xa1, 0x80, 0x00, 0x00}})), {132, 58}},
         {{0x30, 0x01, 0x80}, {102, 58, 58}},
         {{0x30, 0x01, 0x9f}, {102, 58, 58}},
         {{0x30, 0x02, 0x80, 0x80}, {102, 58, 58}},
@@ -951,9 +967,6 @@ void TestPrivateKeyUsagePeriod() {
     });
     RequireUnmodelled(84, {
         {0x30, 0x80, 0x00, 0x00},
-        {0x30, 0x02, 0xa0, 0x00},
-        {0x30, 0x02, 0xa1, 0x00},
-        Element(0x30, Joined({notBefore, {0xa1, 0x80, 0x00, 0x00}})),
     });
 
     const Bytes both = Element(0x30, Joined({notBefore, notAfter}));
