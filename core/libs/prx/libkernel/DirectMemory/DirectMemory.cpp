@@ -1424,32 +1424,34 @@ void EraseProtections(std::uintptr_t start, std::uintptr_t end, std::map<std::ui
     }
 }
 
+void SplitReservationRange(ReservationRanges& ranges, std::uintptr_t at) {
+    const auto next = ranges.lower_bound(at);
+    if (next == ranges.begin() || std::prev(next)->second.end <= at) return;
+    const auto range = std::prev(next);
+    ranges.emplace_hint(next, at, range->second);
+    range->second.end = at;
+}
+
 ReservationRanges TakeReservationRanges(ReservationRanges& ranges, std::uintptr_t start, std::uintptr_t end) {
+    SplitReservationRange(ranges, start);
+    SplitReservationRange(ranges, end);
     ReservationRanges taken;
-    auto it = ranges.lower_bound(start);
-    if (it != ranges.begin() && std::prev(it)->second.end > start) --it;
-    while (it != ranges.end() && it->first < end) {
-        const auto rangeStart = it->first;
-        const auto range = it->second;
-        it = ranges.erase(it);
-        taken.emplace(std::max(rangeStart, start), ReservationRange{std::min(range.end, end), range.mappingSerial, range.id});
-        if (rangeStart < start) ranges.emplace(rangeStart, ReservationRange{start, range.mappingSerial, range.id});
-        if (range.end > end) it = ranges.emplace(end, range).first;
-    }
+    for (auto it = ranges.lower_bound(start); it != ranges.end() && it->first < end;) taken.insert(ranges.extract(it++));
     return taken;
 }
 
-void ReturnReservationRange(std::uintptr_t start, ReservationRange range) {
-    auto next = g_reservations.lower_bound(start);
-    if (next != g_reservations.end() && next->first == range.end && next->second.id == range.id) {
-        range.end = next->second.end;
-        next = g_reservations.erase(next);
+void ReturnReservationRange(ReservationRanges::node_type node) {
+    const auto range = g_reservations.insert(std::move(node)).position;
+    const auto next = std::next(range);
+    if (next != g_reservations.end() && next->first == range->second.end && next->second.id == range->second.id) {
+        range->second.end = next->second.end;
+        g_reservations.erase(next);
     }
-    if (next != g_reservations.begin() && std::prev(next)->second.end == start && std::prev(next)->second.id == range.id) {
-        std::prev(next)->second.end = range.end;
-        return;
-    }
-    g_reservations.emplace_hint(next, start, range);
+    if (range == g_reservations.begin()) return;
+    const auto previous = std::prev(range);
+    if (previous->second.end != range->first || previous->second.id != range->second.id) return;
+    previous->second.end = range->second.end;
+    g_reservations.erase(range);
 }
 
 void EraseReservations(const void* addr, size_t len) {
@@ -1466,7 +1468,8 @@ void ProtectReservations(const void* addr, size_t len, int prot, PoolCommitment 
     if (commitment == PoolCommitment::Commit) {
         g_poolCommits.merge(TakeReservationRanges(g_reservations, start, end));
     } else if (commitment == PoolCommitment::Decommit) {
-        for (const auto& [rangeStart, range] : TakeReservationRanges(g_poolCommits, start, end)) ReturnReservationRange(rangeStart, range);
+        auto taken = TakeReservationRanges(g_poolCommits, start, end);
+        while (!taken.empty()) ReturnReservationRange(taken.extract(taken.begin()));
     } else if (prot != 0) {
         TakeReservationRanges(g_reservations, start, end);
     }
@@ -2384,6 +2387,13 @@ bool GuestPoolCommit(std::uintptr_t addr) {
     std::lock_guard lock(g_reservationLock);
     const auto next = g_poolCommits.upper_bound(addr);
     return next != g_poolCommits.begin() && addr < std::prev(next)->second.end;
+}
+
+std::size_t PoolCommittedBytes() {
+    std::lock_guard lock(g_reservationLock);
+    std::size_t bytes = 0;
+    for (const auto& [start, range] : g_poolCommits) bytes += range.end - start;
+    return bytes;
 }
 
 bool GuestProtection(uintptr_t addr, int* prot) {
