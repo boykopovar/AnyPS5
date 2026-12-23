@@ -11861,16 +11861,18 @@ void verifyBarycentricBuiltinsReadFragCoord() {
             require(!result.barycentricEmulation.active, "barycentric built-ins beside gl_FragCoord: the probe program needed generated stages");
             const auto& words = result.spirv.Words();
             std::set<std::uint32_t> builtins;
-            std::uint32_t rasterChecks = 0;
+            std::set<std::uint32_t> rasterChecks;
+            std::uint32_t keptComponents = 0;
             for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
                 const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
                 if (op == spv::OpDecorate && words[at + 2] == spv::DecorationBuiltIn) builtins.insert(words[at + 3]);
-                if (op == spv::OpFOrdGreaterThan) ++rasterChecks;
+                if (op == spv::OpFOrdGreaterThan) rasterChecks.insert(words[at + 2]);
+                if (op == spv::OpSelect && rasterChecks.contains(words[at + 3])) ++keptComponents;
             }
             const auto barycentric = linear ? spv::BuiltInBaryCoordNoPerspKHR : spv::BuiltInBaryCoordKHR;
             require(builtins.contains(barycentric), "barycentric built-ins beside gl_FragCoord: I/J were not read from the barycentric built-in");
             require(builtins.contains(spv::BuiltInFragCoord) == fragCoord, "barycentric built-ins beside gl_FragCoord: an I/J read did not follow the target's gl_FragCoord flag");
-            require((rasterChecks == 2u) == fragCoord, "barycentric built-ins beside gl_FragCoord: each I/J component was not kept by one gl_FragCoord.w test");
+            require(keptComponents == (fragCoord ? 2u : 0u), "barycentric built-ins beside gl_FragCoord: each I/J component was not kept by a gl_FragCoord.w test");
         }
     }
     auto plain = slotRequest({0u}, code, false);
