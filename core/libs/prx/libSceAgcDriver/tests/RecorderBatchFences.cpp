@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1484,6 +1485,267 @@ void TeardownWhileAFlushWaits(Mode mode) {
     if (flush.valid()) flush.get();
     ExpectNoLeaks(mode);
 }
+
+Flush FlipWaitOnThread(Recorder& recorder, std::uint64_t serial) {
+    return StartFlusher([&recorder, serial] {
+        recorder.WaitSerial(serial);
+        if (recorder.SettleSubmitted(serial)) return;
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder.FinishUpTo(serial);
+    });
+}
+
+void FlipWaitWithoutCpuWorkLeavesTheMutex(Mode mode) {
+    Begin(mode);
+    auto recorder = MakeActive(mode);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Batch(*recorder, 0);
+    }
+    CompleteAll();
+    Flush flip;
+    {
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        flip = FlipWaitOnThread(*recorder, 1);
+        Expect(mode, Returns(flip, std::chrono::seconds(2)), "a flip wait on a signaled batch without CPU work did not return while another thread held the GPU mutex");
+        Expect(mode, recorder->InFlightBatches() == 1, "a flip wait that could not take the GPU mutex reaped the batch");
+    }
+    Expect(mode, DriveUntilReturned(flip), "the flip wait did not return");
+    flip = FlipWaitOnThread(*recorder, 1);
+    Expect(mode, DriveUntilReturned(flip), "the flip wait with a free GPU mutex did not return");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Expect(mode, recorder->InFlightBatches() == 0, "a flip wait with a free GPU mutex left the completed batch unreaped");
+    }
+    Retire(recorder);
+    ExpectNoLeaks(mode);
+}
+
+void FlipWaitReturnsAfterTheCompletionRan(Mode mode) {
+    Begin(mode);
+    auto recorder = MakeActive(mode);
+    std::atomic<bool> ran{false};
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder->NotePendingWrite(Address(1), Length);
+        recorder->OnComplete([&] { ran.store(true); });
+        recorder->Submit();
+    }
+    CompleteAll();
+    Flush flip;
+    {
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        flip = FlipWaitOnThread(*recorder, 1);
+        Expect(mode, !Returns(flip, std::chrono::milliseconds(200)) && !ran.load(), "a flip wait on a batch with a completion returned while another thread held the GPU mutex");
+    }
+    Expect(mode, DriveUntilReturned(flip) && ran.load(), "a flip wait returned before the batch's completion ran");
+    Retire(recorder);
+    ExpectNoLeaks(mode);
+}
+
+void FlipWaitWaitsForACompletionAnotherThreadRuns(Mode mode) {
+    Begin(mode);
+    auto recorder = MakeActive(mode);
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    std::atomic<bool> ran{false};
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder->NotePendingWrite(Address(2), Length);
+        recorder->OnComplete([&, released] {
+            entered.set_value();
+            static_cast<void>(released.wait_for(std::chrono::seconds(10)));
+            ran.store(true);
+        });
+        recorder->Submit();
+    }
+    CompleteAll();
+    Flush finisher = StartFlusher([&recorder] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder->Sync();
+    });
+    Expect(mode, entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready, "the finishing thread never ran the completion");
+    Expect(mode, recorder->OwesCpuWork(1), "a batch whose completion is still running owes no CPU work");
+    Flush flip = FlipWaitOnThread(*recorder, 1);
+    Expect(mode, !Returns(flip, std::chrono::milliseconds(200)), "a flip wait returned while another thread was still running the batch's completion");
+    release.set_value();
+    Expect(mode, DriveUntilReturned(flip) && ran.load(), "a flip wait did not return after the completion ran");
+    Expect(mode, DriveUntilReturned(finisher), "the finishing thread did not return");
+    Expect(mode, !recorder->OwesCpuWork(1), "a finished batch still owes CPU work");
+    Retire(recorder);
+    ExpectNoLeaks(mode);
+}
+
+void FlipWaitOnAValidationTakesTheMutex(Mode mode) {
+    Begin(mode);
+    auto recorder = MakeActive(mode);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder->OnValidated([] {});
+        recorder->Submit();
+    }
+    CompleteAll();
+    Flush flip;
+    {
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        flip = FlipWaitOnThread(*recorder, 1);
+        Expect(mode, !Returns(flip, std::chrono::milliseconds(200)), "a flip wait on a batch with a validation returned while another thread held the GPU mutex");
+    }
+    Expect(mode, DriveUntilReturned(flip), "the flip wait on a validation did not return");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder->OnValidated([] { throw std::runtime_error("failed validation"); });
+        recorder->Submit();
+        Batch(*recorder, 3, true);
+    }
+    Complete(1);
+    bool reported = false;
+    {
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        try {
+            recorder->Reap();
+        } catch (const std::runtime_error&) {
+            reported = true;
+        }
+        ReleaseHeld();
+        CompleteAll();
+        flip = FlipWaitOnThread(*recorder, 3);
+        Expect(mode, !Returns(flip, std::chrono::milliseconds(200)), "a flip wait after a failed validation returned while another thread held the GPU mutex");
+    }
+    Expect(mode, reported, "the reap did not report the failed validation");
+    bool failed = false;
+    try {
+        Expect(mode, DriveUntilReturned(flip), "the flip wait after a failed validation did not return");
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    Expect(mode, failed, "a flip wait after a failed validation reported no failure");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        try {
+            recorder->Sync();
+        } catch (const std::runtime_error&) {
+        }
+        recorder.reset();
+    }
+    ExpectNoLeaks(mode);
+}
+
+void WorkAddedAfterSubmitMakesTheBatchOwe(Mode mode) {
+    const std::array<std::pair<const char*, std::function<void(Recorder&)>>, 4> works{{
+        {"recorded work", [](Recorder& recorder) { static_cast<void>(recorder.AfterRecordedWork([] {})); }},
+        {"a completion label", [](Recorder& recorder) {
+             const std::array<std::byte, 4> label{};
+             recorder.AfterCompletions(Address(4), label, 1, 0, false);
+         }},
+        {"a GPU-stored completion label", [](Recorder& recorder) {
+             const std::array<std::byte, 4> label{};
+             recorder.AfterCompletions(Address(4), label, 1, 0, true);
+         }},
+        {"a write over its range", [](Recorder& recorder) { recorder.OnWriteComplete(Address(4), Length, [] {}); }},
+    }};
+    for (const auto& [name, work] : works) {
+        Begin(mode);
+        auto recorder = MakeActive(mode);
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            Batch(*recorder, 4);
+            Expect(mode, !recorder->OwesCpuWork(1), "a batch with only GPU writes owes CPU work");
+            work(*recorder);
+            Expect(mode, recorder->OwesCpuWork(1), std::string("a submitted batch given ") + name + " owes no CPU work");
+        }
+        CompleteAll();
+        Retire(recorder);
+        ExpectNoLeaks(mode);
+    }
+}
+
+void LedgerSurvivesConcurrentThreads(Mode mode) {
+    Begin(mode);
+    auto recorder = MakeActive(mode);
+    constexpr int Rounds = 300;
+    std::atomic<std::uint64_t> submitted{0};
+    std::atomic<bool> done{false};
+    std::atomic<int> completions{0};
+    int added = 0;
+    Flush recording = StartFlusher([&] {
+        for (int round = 0; round < Rounds; ++round) {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            recorder->NotePendingWrite(Address(round % 8), Length);
+            if (round % 5 == 0) {
+                recorder->OnComplete([&] { completions.fetch_add(1); });
+                ++added;
+            }
+            recorder->Submit();
+            submitted.store(recorder->Submissions());
+            CompleteAll();
+        }
+        done.store(true);
+    });
+    Flush waiting = StartFlusher([&] {
+        while (!done.load()) {
+            const auto serial = submitted.load();
+            if (serial == 0) continue;
+            recorder->WaitSerial(serial);
+            if (recorder->SettleSubmitted(serial)) continue;
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            recorder->FinishUpTo(serial);
+        }
+    });
+    Flush writing = StartFlusher([&] {
+        for (int round = 0; !done.load(); ++round) {
+            static_cast<void>(recorder->OwesCpuWork(submitted.load()));
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            if (round % 3 == 0) {
+                recorder->OnWriteComplete(Address(round % 8), Length, [&] { completions.fetch_add(1); });
+                ++added;
+            }
+            recorder->Reap();
+        }
+    });
+    for (auto* flush : {&recording, &waiting, &writing}) {
+        if (!Returns(*flush, std::chrono::seconds(20))) {
+            std::fprintf(stderr, "a ledger thread did not return within 20 s\n");
+            std::_Exit(1);
+        }
+        flush->get();
+    }
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder->Sync();
+    }
+    Expect(mode, completions.load() == added, Count(static_cast<std::uint64_t>(completions.load())) + " of " + Count(static_cast<std::uint64_t>(added)) + " completions ran");
+    Retire(recorder);
+    ExpectNoLeaks(mode);
+}
+
+int LockViolation(std::string_view kind) {
+    std::signal(SIGABRT, [](int) { std::_Exit(3); });
+    auto& ledger = AgcDriver::GuestMemory::RecorderMutex();
+    if (kind == "order") {
+        std::lock_guard held(ledger);
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    } else if (kind == "twice") {
+        ledger.lock();
+        ledger.lock();
+    } else if (kind == "hook") {
+        std::lock_guard held(ledger);
+        AgcDriver::GuestMemory::AssertRecorderLockNotHeld("a flush hook");
+    } else if (kind == "unlocked-write") {
+        Begin(Mode::Fenceless);
+        auto recorder = Make(Mode::Fenceless);
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            Batch(*recorder, 0);
+        }
+        CompleteAll();
+        recorder->Reap();
+    }
+    std::printf("lock violation %.*s went unnoticed\n", static_cast<int>(kind.size()), kind.data());
+    return 0;
+}
+
 #endif
 
 int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
@@ -1507,6 +1769,16 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
             std::printf("recorder batch fence tests passed\n");
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--ledger-threads") {
+            for (const auto mode : {Mode::Fenceless, Mode::Fenced}) LedgerSurvivesConcurrentThreads(mode);
+            if (failures != 0) {
+                std::fprintf(stderr, "%d recorder batch fence checks failed\n", failures);
+                return 1;
+            }
+            std::printf("recorder batch fence tests passed\n");
+            return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--lock-violation") return LockViolation(argv[2]);
 #endif
         for (const auto mode : Modes) {
             Configuration(mode);
@@ -1549,6 +1821,11 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
             FlushReportsAFailureLatchedWhileItWaits(mode);
             TeardownWhileAFlushWaits(mode);
             FlushUnderTheMutexReapsTheBatch(mode);
+            FlipWaitWithoutCpuWorkLeavesTheMutex(mode);
+            FlipWaitReturnsAfterTheCompletionRan(mode);
+            FlipWaitWaitsForACompletionAnotherThreadRuns(mode);
+            FlipWaitOnAValidationTakesTheMutex(mode);
+            WorkAddedAfterSubmitMakesTheBatchOwe(mode);
         }
         FlushWithoutTimelineTakesTheMutex();
 #endif
