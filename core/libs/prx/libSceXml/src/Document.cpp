@@ -1035,25 +1035,18 @@ int DocumentAttributes(const XmlHandle* document, XmlNodeId node, XmlHandle* lis
     return GenerationAttributes(*RefOf(&localDoc)->generation, node, list);
 }
 
-int DocumentElementsByTagName(const XmlHandle* document, XmlNodeId node, const XmlString* name, XmlHandle* list) {
+int DocumentElementsByTagName(const XmlHandle* document, XmlNodeId node, const XmlString* name, XmlHandle* list, const char* function) {
     if (document == nullptr || list == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
     const XmlHandle localDoc = ReadGuestHandle(document, "sce::Xml::Dom::Document");
     const XmlHandle localList = ReadGuestHandle(list, "sce::Xml::Dom::Document");
     if (localDoc.impl == nullptr || localList.impl == nullptr) return ListNotInitialized;
-    XmlString localName{};
     if (name == nullptr) return NodeListReplace(list, {});
-    if (!CopyInGuest(localName, name)) throw std::logic_error("sce::Xml::Dom::Document: getElementsByTagName reading an unreadable name faults in 13.42");
+    const XmlString localName = ReadGuestStringDescriptor(name, function);
     if (localName.buffer == nullptr || localName.size == 0) return NodeListReplace(list, {});
     Live(&localDoc);
     Generation& generation = *RefOf(&localDoc)->generation;
-    constexpr std::size_t Chunk = 64 * 1024;
     std::string wanted;
-    for (std::size_t done = 0; done < localName.size;) {
-        const std::size_t step = std::min(Chunk, localName.size - done);
-        wanted.resize(done + step);
-        if (!GuestCopyIn_nid_no_patch(wanted.data() + done, localName.buffer + done, step)) throw std::logic_error("sce::Xml::Dom::Document: getElementsByTagName reading a name where it is not readable faults in 13.42");
-        done += step;
-    }
+    if (!AppendGuestBuffer(wanted, localName)) GuestFault_nid_no_patch(function);
     std::vector<XmlNodeId> items;
     if (generation.writable && generation.tree != nullptr) {
         const WritableTree& tree = *generation.tree;

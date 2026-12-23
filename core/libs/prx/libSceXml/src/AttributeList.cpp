@@ -1,4 +1,5 @@
 #include "prx/libSceXml/src/AttributeList.hpp"
+#include "prx/libSceXml/src/Document.hpp"
 
 #include "prx/libc/include/General.hpp"
 
@@ -7,6 +8,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace XmlDom {
 
@@ -61,17 +63,11 @@ void SetEmpty(XmlString* result, const char* function) {
 }
 
 std::string ReadGuest(const XmlString* string, const char* function) {
-    XmlString local{};
-    const int savedErrno = errno;
-    const bool copiedHeader = GuestCopyIn_nid_no_patch(&local, string, sizeof(local));
-    errno = savedErrno;
-    if (!copiedHeader) throw std::logic_error(std::string(function) + ": reading an unreadable string");
+    const XmlString local = ReadGuestStringDescriptor(string, function);
     if (local.size == 0) return {};
-    std::string text(local.size, '\0');
     if (local.buffer == nullptr) throw std::invalid_argument(std::string(function) + ": a null string buffer with a non-zero size");
-    if (!GuestCopyIn_nid_no_patch(text.data(), local.buffer, local.size)) {
-        throw std::logic_error(std::string(function) + ": reading a string where it is not readable faults in 13.42");
-    }
+    std::string text;
+    if (!AppendGuestBuffer(text, local)) GuestFault_nid_no_patch(function);
     return text;
 }
 
@@ -95,7 +91,7 @@ void Attach(XmlHandle* self, XmlMemAllocator* allocator, void* userData, const c
 
 }
 
-int ContainerInitialize(XmlHandle* self, const XmlHandle* initializer) {
+int ContainerInitialize(XmlHandle* self, const XmlHandle* initializer, std::vector<Attribute> attributes) {
     RequireHandle(self, "sce::Xml: initialize");
     if (LoadHandleImpl(self, "sce::Xml: initialize") != nullptr) return AlreadyInitialized;
     if (initializer == nullptr) return NotInitialized;
@@ -108,6 +104,7 @@ int ContainerInitialize(XmlHandle* self, const XmlHandle* initializer) {
     if (!copied) throw std::logic_error("sce::Xml: initialize reading an unreadable initializer");
     if (parameter.allocator == nullptr) throw std::invalid_argument("sce::Xml: initialize with a null allocator");
     Attach(self, parameter.allocator, parameter.userData, "sce::Xml: initialize");
+    StateOf(LoadHandleImpl(self, "sce::Xml: initialize"), "sce::Xml: initialize")->attributes = std::move(attributes);
     return 0;
 }
 
@@ -169,13 +166,13 @@ bool ContainerIsAvailable(const XmlHandle* self) {
     return LoadHandleImpl(self, "sce::Xml: isAvailable") != nullptr;
 }
 
-int ContainerAddAttribute(XmlHandle* self, const XmlString* name, const XmlString* value) {
+int ContainerAddAttribute(XmlHandle* self, const XmlString* name, const XmlString* value, const char* function) {
     RequireHandle(self, "sce::Xml: addAttribute");
     void* impl = LoadHandleImpl(self, "sce::Xml: addAttribute");
     if (impl == nullptr) throw std::logic_error("sce::Xml: addAttribute on a container that was not initialized was not measured");
     if (name == nullptr || value == nullptr) throw std::invalid_argument("sce::Xml: addAttribute with a null string");
     AttributeContainer* state = StateOf(impl, "sce::Xml: addAttribute");
-    state->attributes.push_back(Attribute{ReadGuest(name, "sce::Xml: addAttribute"), ReadGuest(value, "sce::Xml: addAttribute")});
+    state->attributes.push_back(Attribute{ReadGuest(name, function), ReadGuest(value, function)});
     return 0;
 }
 
@@ -195,7 +192,7 @@ int ContainerGetLength(const XmlHandle* self) {
     return static_cast<int>(StateOf(impl, "sce::Xml: getLength")->attributes.size());
 }
 
-XmlString* ContainerGetAttributeByName(XmlString* result, const XmlHandle* self, const XmlString* name) {
+XmlString* ContainerGetAttributeByName(XmlString* result, const XmlHandle* self, const XmlString* name, const char* function) {
     RequireHandle(self, "sce::Xml: getAttribute");
     if (result == nullptr) throw std::invalid_argument("sce::Xml: getAttribute with a null result");
     void* impl = LoadHandleImpl(self, "sce::Xml: getAttribute");
@@ -203,7 +200,7 @@ XmlString* ContainerGetAttributeByName(XmlString* result, const XmlHandle* self,
         SetEmpty(result, "sce::Xml: getAttribute");
         return result;
     }
-    const std::string wanted = ReadGuest(name, "sce::Xml: getAttribute");
+    const std::string wanted = ReadGuest(name, function);
     for (const Attribute& attribute : StateOf(impl, "sce::Xml: getAttribute")->attributes) {
         if (attribute.name == wanted) {
             SetString(result, attribute.value, "sce::Xml: getAttribute");
@@ -231,21 +228,21 @@ XmlString* ContainerGetAttributeByIndex(XmlString* result, const XmlHandle* self
     return result;
 }
 
-int ContainerSetName(XmlHandle* self, const XmlString* name) {
+int ContainerSetName(XmlHandle* self, const XmlString* name, const char* function) {
     RequireHandle(self, "sce::Xml: setName");
     void* impl = LoadHandleImpl(self, "sce::Xml: setName");
     if (impl == nullptr) throw std::logic_error("sce::Xml: setName on an object that was not initialized was not measured");
     if (name == nullptr) throw std::invalid_argument("sce::Xml: setName with a null string");
-    StateOf(impl, "sce::Xml: setName")->name = ReadGuest(name, "sce::Xml: setName");
+    StateOf(impl, "sce::Xml: setName")->name = ReadGuest(name, function);
     return 0;
 }
 
-int ContainerSetValue(XmlHandle* self, const XmlString* value) {
+int ContainerSetValue(XmlHandle* self, const XmlString* value, const char* function) {
     RequireHandle(self, "sce::Xml: setValue");
     void* impl = LoadHandleImpl(self, "sce::Xml: setValue");
     if (impl == nullptr) throw std::logic_error("sce::Xml: setValue on an object that was not initialized was not measured");
     if (value == nullptr) throw std::invalid_argument("sce::Xml: setValue with a null string");
-    StateOf(impl, "sce::Xml: setValue")->value = ReadGuest(value, "sce::Xml: setValue");
+    StateOf(impl, "sce::Xml: setValue")->value = ReadGuest(value, function);
     return 0;
 }
 
