@@ -116,6 +116,24 @@ function isSelfInput(header, entry) {
   return isSelf(header) && entry.uncompressedSize >= 0x400;
 }
 
+async function hasEncryptedSegments(entry) {
+  const header = new DataView((await headerBytes(entry, 0x400)).buffer);
+  const segments = Math.min(header.getUint16(0x18, true), 31);
+  for (let index = 1; index <= segments; index++) if (header.getUint8(index * 0x20) & 2) return true;
+  return false;
+}
+
+async function chooseExecutables(unwrapped, wrapped) {
+  const isEboot = item => item.name.toLowerCase() === "eboot.bin";
+  const main = unwrapped.find(isEboot);
+  if (main) return [main];
+  const variants = unwrapped.filter(item => /^eboot\./iu.test(item.name));
+  if (variants.length) return variants;
+  const eboot = wrapped.find(isEboot);
+  if (eboot && !await hasEncryptedSegments(eboot.entry)) return [eboot];
+  return unwrapped.length ? unwrapped : wrapped;
+}
+
 async function boundedBytes(entry, limit, locale, buffer = null) {
   if (entry.uncompressedSize > limit) throw new Error(translate(locale, "memoryLimitExceeded", { name: entry.filename }));
   let size = 0;
@@ -223,24 +241,17 @@ export class Archive {
         const hasMetadata = files.some(entry => entry.filename.startsWith(wrapper + "sce_sys/"));
         const pickedRoot = prefix === "" && this.reader instanceof FolderReader;
         if (!hasMetadata && !pickedRoot) break;
-        let executableCount = 0;
-        let executableName;
+        const unwrapped = [];
         const wrapped = [];
         for (const entry of files) {
           const name = entry.filename.slice(wrapper.length);
           if (name.includes("/")) continue;
           const header = await headerBytes(entry);
-          if (isSelfInput(header, entry)) wrapped.push(name);
-          if (isElf(header)) {
-            executableName = name;
-            if (++executableCount > 1) break;
-          }
+          if (isSelfInput(header, entry)) wrapped.push({ entry, name });
+          else if (isElf(header)) unwrapped.push({ entry, name });
         }
-        if (!executableCount) {
-          executableCount = wrapped.length;
-          executableName = wrapped[0];
-        }
-        if (executableCount !== 1 || (!hasMetadata && executableName.toLowerCase() !== "eboot.bin")) break;
+        const executables = await chooseExecutables(unwrapped, wrapped);
+        if (executables.length !== 1 || (!hasMetadata && executables[0].name.toLowerCase() !== "eboot.bin")) break;
       }
       prefix = wrapper;
     }
@@ -248,7 +259,7 @@ export class Archive {
     this.files = this.entries.filter(entry => entry.filename.startsWith(prefix) && entry.filename !== prefix).map(entry => ({ entry, name: entry.filename.slice(prefix.length) }));
     const present = directory => this.files.some(item => item.name.startsWith(directory + "/"));
     if (present("sce_module") && present("sce_modules")) throw new Error(translate(locale, "duplicateModuleDirs"));
-    let executables = [];
+    const unwrapped = [];
     this.modules = [];
     const wrapped = [];
     const selfContainers = [];
@@ -266,14 +277,14 @@ export class Archive {
         if (isElf(header) || item.self) this.modules.push(item);
         else if (isSelf(header)) selfModules.push(item.name);
       } else if (isElf(header)) {
-        executables.push(item);
+        unwrapped.push(item);
       } else if (item.self) {
         wrapped.push(item);
       } else if (isSelf(header)) {
         selfContainers.push(item.name);
       }
     }
-    if (!executables.length) executables = wrapped;
+    const executables = await chooseExecutables(unwrapped, wrapped);
     if (executables.length !== 1) {
       if (selfContainers.length > 0) throw new Error(translate(locale, "selfNotElf", { names: selfContainers.join(", ") }));
       if (executables.length === 0 && !this.files.some(item => item.name.startsWith("sce_sys/"))) throw new Error(translate(locale, "notPs5App"));
