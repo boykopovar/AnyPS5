@@ -1167,7 +1167,7 @@ private:
         };
         constexpr std::size_t hashFactor = 0x9e3779b97f4a7c15ull;
         const auto scopes = blockScopes();
-        std::unordered_multimap<std::size_t, Available> available;
+        std::unordered_map<std::size_t, Available> available;
         IdTable<std::uint32_t> reused;
         reused.Reset(bound);
         const BlockScope* scope = nullptr;
@@ -1185,16 +1185,14 @@ private:
             for (std::size_t index = 1; index < instruction.size(); ++index) {
                 if (index != 2u) hash = (hash ^ instruction[index]) * hashFactor;
             }
-            const auto [first, last] = available.equal_range(hash);
-            const auto found = std::find_if(first, last, [&](const auto& entry) {
-                const auto& earlier = *entry.second.instruction;
-                return entry.second.scope->Contains(*scope) && earlier[0] == instruction[0] && earlier[1] == instruction[1] && std::equal(earlier.begin() + 3, earlier.end(), instruction.begin() + 3, instruction.end());
-            });
-            if (found == last) {
-                available.emplace(hash, Available{&instruction, scope});
+            const auto [entry, added] = available.try_emplace(hash, Available{&instruction, scope});
+            if (added) continue;
+            const auto& candidate = *entry->second.instruction;
+            if (!entry->second.scope->Contains(*scope) || candidate[0] != instruction[0] || candidate[1] != instruction[1] || !std::equal(candidate.begin() + 3, candidate.end(), instruction.begin() + 3, instruction.end())) {
+                entry->second = {&instruction, scope};
                 continue;
             }
-            const auto earlier = (*found->second.instruction)[2];
+            const auto earlier = candidate[2];
             reused.emplace(instruction[2], earlier);
             instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], earlier});
         }
