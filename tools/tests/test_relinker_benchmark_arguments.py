@@ -20,7 +20,7 @@ class ArgumentTests(unittest.TestCase):
         return errors.getvalue()
 
     def test_rejects_unusable_code_sizes(self):
-        for size in ("0", "-1", "nan", "inf", "0.0001"):
+        for size in ("0", "-1", "nan", "inf", "1e308", "0.0001"):
             with self.subTest(size=size):
                 self.assertIn("--code-mib: code size", self.rejected(f"--code-mib={size}", "--write", "unused.elf"))
 

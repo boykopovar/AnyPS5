@@ -329,9 +329,10 @@ class Image:
 
 
 def generate(code_mib, seed=707):
-    if not math.isfinite(code_mib) or code_mib <= 0:
+    code_size = code_mib * 1024 * 1024
+    if not math.isfinite(code_size) or code_size <= 0:
         raise ValueError("code size must be positive and finite")
-    return Image(seed, int(code_mib * 1024 * 1024)).build()
+    return Image(seed, int(code_size)).build()
 
 
 def describe(image):
@@ -486,9 +487,8 @@ def main(argv=None):
         parser.error("--runs must be at least 1")
     if not options.write and not options.relinker:
         parser.error("--relinker or --write is required")
-    relinkers = [path.resolve() for path in options.relinker]
     if not options.write:
-        for path in relinkers:
+        for path in options.relinker:
             if not path.is_file():
                 parser.error("--relinker is not a file: %s" % path)
     started = time.perf_counter()
@@ -503,6 +503,7 @@ def main(argv=None):
         except OSError as error:
             parser.error("--write: %s" % error)
         return 0
+    relinkers = [path.resolve() for path in options.relinker]
     arguments = options.arguments or list(DEFAULT_ARGS)
     if options.work:
         options.work.mkdir(parents=True, exist_ok=True)
