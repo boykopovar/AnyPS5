@@ -476,5 +476,67 @@ class NextSequenceTests(unittest.TestCase):
         self.assertLess(value, 2 ** 64)
 
 
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command = Path(directory) / "command"
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                result = subprocess.run([sys.executable, str(Path(pad_input.__file__)), str(command), "cross"],
+                                        stdout=write_fd, stderr=subprocess.PIPE, timeout=30)
+            finally:
+                os.close(write_fd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, b"")
+            self.assertEqual(len(command.read_text(encoding="utf-8").split()), 3)
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = pad_input.sys.stdout
+        try:
+            pad_input.sys.stdout = None
+            pad_input.write_stdout("output")
+        finally:
+            pad_input.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = pad_input.sys.stdout
+        try:
+            broken = BrokenPipe()
+            pad_input.sys.stdout = broken
+            with mock.patch.object(pad_input.os, "open", side_effect=OSError(24, "too many open files")):
+                pad_input.write_stdout("output")
+            self.assertIsNot(pad_input.sys.stdout, broken)
+            pad_input.sys.stdout.flush()
+        finally:
+            pad_input.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = pad_input.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            pad_input.sys.stdout = broken
+            with mock.patch.object(pad_input.os, "open", return_value=devnull), \
+                    mock.patch.object(pad_input.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                pad_input.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(pad_input.sys.stdout, broken)
+            pad_input.sys.stdout.flush()
+        finally:
+            pad_input.sys.stdout = original
+
+
 if __name__ == "__main__":
     unittest.main()
