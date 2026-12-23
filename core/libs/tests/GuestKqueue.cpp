@@ -73,6 +73,7 @@ static constexpr std::uint16_t EvError = 0x4000;
 static constexpr std::uint16_t EvEof = 0x8000;
 static constexpr std::uint32_t NoteTrigger = 0x01000000;
 static constexpr std::uint32_t NoteLowat = 0x0001;
+static constexpr std::uint32_t NoteFilePoll = 0x0002;
 static constexpr std::uint32_t NoteFfcopy = 0xc0000000;
 static constexpr std::uint32_t NoteFfor = 0x80000000;
 static constexpr std::uint32_t NoteSeconds = 0x0001;
@@ -273,6 +274,133 @@ static void KsemReadWrite() {
     Require(null > 0 && dup2_nid_postfix(null, 0) == 0 && close_nid_postfix(null) == 0);
     int value = -1;
     Require(ksem_getvalue_nid_postfix(0, &value) == -1 && *__error_nid_postfix() == GuestEinval);
+    Require(close_nid_postfix(kq) == 0);
+}
+
+static void RegularFiles() {
+    const std::string path = "anyps5-kqueue-regular-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const int file = open_nid_postfix(path.c_str(), ReadWrite | Create, 0644);
+    const int appender = open_nid_postfix(path.c_str(), ReadWrite, 0);
+    const int kq = kqueue_nid_postfix();
+    Require(file >= 0 && appender >= 0 && kq >= 0);
+    const auto ident = static_cast<std::uintptr_t>(file);
+    const auto append = [appender](const char* bytes, std::size_t count) {
+        Require(lseek_nid_postfix(appender, 0, 2) >= 0);
+        Require(write_nid_postfix(appender, bytes, count) == static_cast<std::int64_t>(count));
+    };
+    int marker = 0;
+    KernelEvent events[4]{};
+    const KernelEvent receipt = Change(ident, EvfiltRead, EvAdd | EvReceipt, NoteLowat, 100);
+    Require(kevent_nid_postfix(kq, &receipt, 1, events, 4, nullptr) == 1);
+    Require(events[0].ident == ident && events[0].filter == EvfiltRead && events[0].data == 0 && events[0].fflags == 0);
+    Require(Apply(kq, Change(ident, EvfiltRead, EvDelete)) == 0);
+    Require(Apply(kq, Change(ident, EvfiltRead, EvAdd)) == 0);
+    Require(Poll(kq, events, 4) == 0);
+    append("0123456789", 10);
+    Require(Poll(kq, events, 4) == 1);
+    Require(events[0].ident == ident && events[0].filter == EvfiltRead && events[0].flags == 0 && events[0].fflags == 0);
+    Require(events[0].data == 10 && events[0].udata == nullptr);
+    Require(lseek_nid_postfix(file, 2, 0) == 2);
+    Require(Apply(kq, Change(ident, EvfiltRead, EvAdd, NoteLowat, 100, &marker)) == 0);
+    Require(Poll(kq, events, 4) == 1 && events[0].data == 8 && events[0].fflags == 0 && events[0].udata == &marker);
+    Require(Poll(kq, events, 4) == 1 && events[0].data == 8);
+    char buffer[16]{};
+    Require(read_nid_postfix(file, buffer, sizeof(buffer)) == 8);
+    Require(Poll(kq, events, 4) == 0);
+    Require(lseek_nid_postfix(file, 12, 0) == 12);
+    Require(Poll(kq, events, 4) == 1 && events[0].data == -2);
+    Require(lseek_nid_postfix(file, 10, 0) == 10);
+    Require(Poll(kq, events, 4) == 0);
+
+    Require(Apply(kq, Change(ident, EvfiltRead, EvAdd, NoteFilePoll)) == 0);
+    Require(Poll(kq, events, 4) == 1 && events[0].data == 0 && events[0].fflags == 0);
+    Require(Apply(kq, Change(ident, EvfiltRead, EvEnable)) == 0);
+    Require(Poll(kq, events, 4) == 0);
+    Require(Apply(kq, Change(ident, EvfiltRead, EvDelete)) == 0);
+    Require(Apply(kq, Change(ident, EvfiltRead, EvAdd, NoteFilePoll)) == 0);
+    Require(Poll(kq, events, 4) == 1 && events[0].data == 0);
+    Require(Apply(kq, Change(ident, EvfiltRead, EvAdd)) == 0);
+    Require(Poll(kq, events, 4) == 0);
+
+    std::thread writer([&append] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        append("abc", 3);
+    });
+    Require(kevent_nid_postfix(kq, nullptr, 0, events, 4, nullptr) == 1);
+    writer.join();
+    Require(events[0].ident == ident && events[0].data == 3);
+
+    Require(Apply(kq, Change(ident, EvfiltRead, EvDisable)) == 0);
+    Require(Poll(kq, events, 4) == 0);
+    Require(Apply(kq, Change(ident, EvfiltRead, EvEnable)) == 0);
+    Require(Poll(kq, events, 4) == 1 && events[0].data == 3);
+    Require(Apply(kq, Change(ident, EvfiltRead, EvDelete)) == 0);
+    Require(Apply(kq, Change(ident, EvfiltRead, EvAdd | EvOneshot)) == 0);
+    Require(Poll(kq, events, 4) == 1 && events[0].data == 3 && events[0].flags == EvOneshot);
+    RequireFailure(Apply(kq, Change(ident, EvfiltRead, EvDelete)), GuestEnoent);
+    Require(Apply(kq, Change(ident, EvfiltRead, EvAdd | EvDispatch)) == 0);
+    Require(Poll(kq, events, 4) == 1 && events[0].data == 3);
+    Require(Poll(kq, events, 4) == 0);
+    Require(Apply(kq, Change(ident, EvfiltRead, EvDelete)) == 0);
+
+    Require(lseek_nid_postfix(file, 0, 2) == 13);
+    Require(Apply(kq, Change(ident, EvfiltWrite, EvAdd, NoteLowat, 100, &marker)) == 0);
+    Require(Poll(kq, events, 4) == 1);
+    Require(events[0].ident == ident && events[0].filter == EvfiltWrite && events[0].data == 0 && events[0].fflags == 0 && events[0].udata == &marker);
+    Require(Poll(kq, events, 4) == 1 && events[0].filter == EvfiltWrite);
+    Require(Apply(kq, Change(ident, EvfiltWrite, EvDelete)) == 0);
+
+    const int outer = kqueue_nid_postfix();
+    const int cleared = kqueue_nid_postfix();
+    const auto watched = static_cast<std::uintptr_t>(kq);
+    Require(outer >= 0 && cleared >= 0);
+    Require(Apply(kq, Change(ident, EvfiltRead, EvAdd)) == 0);
+    Require(Apply(outer, Change(watched, EvfiltRead, EvAdd)) == 0);
+    Require(Apply(cleared, Change(watched, EvfiltRead, EvAdd | EvClear)) == 0);
+    Require(Poll(outer, events, 4) == 0);
+    Require(Poll(cleared, events, 4) == 0);
+    append("d", 1);
+    Require(Poll(cleared, events, 4) == 1 && events[0].ident == watched && events[0].data == 1);
+    Require(Poll(cleared, events, 4) == 0);
+    Require(Poll(outer, events, 4) == 1 && events[0].ident == watched && events[0].data == 1);
+    Require(Poll(kq, events, 4) == 1 && events[0].data == 1);
+    Require(lseek_nid_postfix(file, 0, 2) == 14);
+    Require(Poll(outer, events, 4) == 0);
+    std::thread late([&append] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        append("e", 1);
+    });
+    Require(kevent_nid_postfix(cleared, nullptr, 0, events, 4, nullptr) == 1 && events[0].data == 1);
+    late.join();
+    Require(close_nid_postfix(cleared) == 0 && close_nid_postfix(outer) == 0);
+
+    Require(close_nid_postfix(file) == 0);
+    Require(Poll(kq, events, 4) == 0);
+    RequireFailure(Apply(kq, Change(ident, EvfiltRead, EvAdd)), GuestEbadf);
+    Require(close_nid_postfix(kq) == 0 && close_nid_postfix(appender) == 0);
+    Require(std::filesystem::remove(path));
+}
+
+static void SharedMemoryReadWrite() {
+    const int kq = kqueue_nid_postfix();
+    const int shared = shm_open_nid_postfix(reinterpret_cast<const char*>(1), ReadWrite, 0600);
+    Require(kq >= 0 && shared >= 0 && ftruncate_nid_postfix(shared, 16384) == 0);
+    KernelEqueue eq = 0;
+    Require(sceKernelCreateEqueue(&eq, "shared") == SceOk);
+    const auto ident = static_cast<std::uintptr_t>(shared);
+    for (const std::int16_t filter : {EvfiltRead, EvfiltWrite}) {
+        const KernelEvent attach = Change(ident, filter, EvAdd, 7, 9);
+        KernelEvent failed[1]{};
+        Require(kevent_nid_postfix(kq, &attach, 1, failed, 1, nullptr) == 1);
+        Require(failed[0].ident == ident && failed[0].filter == filter && failed[0].flags == EvError);
+        Require(failed[0].data == GuestEinval && failed[0].fflags == 0);
+        RequireFailure(Apply(kq, Change(ident, filter, EvDelete)), GuestEnoent);
+    }
+    Require(sceKernelAddReadEvent(eq, shared, 1, nullptr) == SceEinval);
+    Require(sceKernelAddWriteEvent(eq, shared, 1, nullptr) == SceEinval);
+    Require(sceKernelAddReadEvent(0, shared, 1, nullptr) == SceEbadf);
+    Require(close_nid_postfix(shared) == 0);
+    Require(sceKernelDeleteEqueue(eq) == SceOk);
     Require(close_nid_postfix(kq) == 0);
 }
 
@@ -2326,7 +2454,7 @@ static void StandardInput() {
     Require(Apply(kq, Change(0, EvfiltRead, EvAdd, 0, 0, &marker)) == 0);
     Require(Apply(kq, Change(0, EvfiltRead, EvDelete)) == 0);
     RequireFailure(Apply(kq, Change(0, EvfiltRead, EvDelete)), GuestEnoent);
-    Require(ThrownMessage([kq] { Apply(kq, Change(0, EvfiltWrite, EvAdd)); }).find("EVFILT_WRITE on a descriptor that is neither a socket nor the write end of a pipe") != std::string::npos);
+    Require(ThrownMessage([kq] { Apply(kq, Change(0, EvfiltWrite, EvAdd)); }).find("EVFILT_WRITE on a descriptor that is neither a socket") != std::string::npos);
     Require(close_nid_postfix(kq) == 0);
 }
 
@@ -2379,6 +2507,8 @@ int main(int argc, char** argv) {
     RandomDeviceReadWrite();
     SignalEvents();
     PipeRead();
+    RegularFiles();
+    SharedMemoryReadWrite();
 #ifndef __APPLE__
     PipeWrite();
 #endif
