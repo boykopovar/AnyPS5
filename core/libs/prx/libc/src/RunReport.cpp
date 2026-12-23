@@ -1526,9 +1526,6 @@ void Collector::RefreshGame(bool force, bool wait) {
     if (current->known || !settings.game) return;
     if (current->pending == 0) {
         if (!force && current->attempts >= 5) return;
-        ++current->attempts;
-        ++current->pending;
-        current->again = false;
         std::thread([provider = settings.game, current] {
             for (;;) {
                 GameInfo fields;
@@ -1547,6 +1544,9 @@ void Collector::RefreshGame(bool force, bool wait) {
                 return;
             }
         }).detach();
+        ++current->attempts;
+        ++current->pending;
+        current->again = false;
     } else {
         current->again = true;
     }
