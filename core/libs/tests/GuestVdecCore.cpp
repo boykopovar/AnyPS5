@@ -447,6 +447,38 @@ void CheckInvalidPts() {
     Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the invalid pts decoder");
 }
 
+void CheckAspectRatioAndFullRange() {
+    constexpr std::ptrdiff_t spsOffset = 10;
+    constexpr std::ptrdiff_t spsSize = 25;
+    constexpr std::array<std::uint8_t, 28> sarFourToThreeFullRangeSps{
+        0x67, 0x64, 0x00, 0x0a, 0xac, 0xd9, 0x44, 0x7f, 0x97, 0xff, 0x00, 0x04, 0x00, 0x03,
+        0x6c, 0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x1e, 0x07, 0x89, 0x12, 0xcb,
+    };
+    std::vector<std::uint8_t> first = Units()[0];
+    Require(first[spsOffset] == 0x67 && first[spsOffset + spsSize] == 0 && first[spsOffset + spsSize + 1] == 0, "the fixture's SPS position");
+    first.erase(first.begin() + spsOffset, first.begin() + spsOffset + spsSize);
+    first.insert(first.begin() + spsOffset, sarFourToThreeFullRangeSps.begin(), sarFourToThreeFullRangeSps.end());
+
+    void* decoder = CreateAvc(static_cast<std::int32_t>(H264Fixture::Width));
+    const VdecCoreInputData input{first.data(), first.size(), 0, 0, 0, 0, 0};
+    Require(sceVdecCoreSetDecodeInput(decoder, &input, nullptr, nullptr) == 0, "set the access unit with the rewritten SPS");
+    for (std::size_t unit = 1; unit < Units().size(); ++unit) Feed(decoder, unit, static_cast<std::int64_t>(unit), static_cast<std::int64_t>(unit), unit);
+    Require(Flush(decoder) == H264Fixture::PictureHashes.size(), "a flush holds every full range picture");
+    bool matches = true;
+    for (std::size_t picture = 0; picture < H264Fixture::PictureHashes.size(); ++picture) {
+        const VdecCoreOutputInfo output = Output(decoder, nullptr);
+        const VdecCoreHwPictureInfo& info = HwInfo(output, SlotSize);
+        const bool sameSamples = VisibleHash(static_cast<const std::uint8_t*>(output.frameBuffer), output.framePitch, output.frameHeight) == VisiblePictureHashes[picture];
+        if (output.sarWidth == 4 && info.sarWidth == 4 && info.sarHeight == 3 && output.videoFullRangeFlag == 1 && sameSamples) continue;
+        std::fprintf(stderr, "VdecCore: picture %zu: output SAR width %u, picture info SAR %u:%u, full range %u, samples %s\n", picture,
+                     static_cast<unsigned>(output.sarWidth), static_cast<unsigned>(info.sarWidth), static_cast<unsigned>(info.sarHeight),
+                     static_cast<unsigned>(output.videoFullRangeFlag), sameSamples ? "unchanged" : "changed");
+        matches = false;
+    }
+    Require(matches, "a 4:3 full range stream keeps its aspect ratio, range flag and samples");
+    Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the full range decoder");
+}
+
 void CheckDestinations() {
     void* decoder = CreateAvc(static_cast<std::int32_t>(H264Fixture::Width));
     FeedAll(decoder, 1000, 2000, 3000);
@@ -655,6 +687,7 @@ int main() {
     CheckEmptyQueue();
     CheckDecodeIntoSlots();
     CheckInvalidPts();
+    CheckAspectRatioAndFullRange();
     CheckDestinations();
     CheckOutputStaysInItsDestination();
     CheckFlushResetAndSync();
