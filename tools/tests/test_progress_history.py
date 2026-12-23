@@ -1111,5 +1111,77 @@ class ShaderCountsTests(unittest.TestCase):
         self.assertEqual(err.errors, "backslashreplace")
 
 
+class ClosedPipeTests(unittest.TestCase):
+    def points(self):
+        metric = {"done": 1, "total": 2, "percent": 50}
+        return [{"date": "2026-01-01", "commit": "a" * 40, "libraries": metric, "shaders": metric}]
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            stream = os.fdopen(write_fd, "w", encoding="utf-8")
+            errors = io.StringIO()
+            try:
+                with patch.object(progress_history, "collect", return_value=self.points()), \
+                        patch.object(sys, "stdout", stream), patch.object(sys, "stderr", errors):
+                    code = progress_history.main([str(Path(directory) / "reports")])
+                stream.close()
+                self.assertIsNone(code)
+                self.assertEqual(errors.getvalue(), "")
+            finally:
+                if not stream.closed:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = progress_history.sys.stdout
+        try:
+            progress_history.sys.stdout = None
+            progress_history.write_stdout("output")
+        finally:
+            progress_history.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = progress_history.sys.stdout
+        try:
+            broken = BrokenPipe()
+            progress_history.sys.stdout = broken
+            with patch.object(progress_history.os, "open", side_effect=OSError(24, "too many open files")):
+                progress_history.write_stdout("output")
+            self.assertIsNot(progress_history.sys.stdout, broken)
+            progress_history.sys.stdout.flush()
+        finally:
+            progress_history.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = progress_history.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            progress_history.sys.stdout = broken
+            with patch.object(progress_history.os, "open", return_value=devnull), \
+                    patch.object(progress_history.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                progress_history.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(progress_history.sys.stdout, broken)
+            progress_history.sys.stdout.flush()
+        finally:
+            progress_history.sys.stdout = original
+
+
 if __name__ == "__main__":
     unittest.main()
