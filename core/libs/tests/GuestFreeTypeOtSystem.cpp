@@ -9,6 +9,8 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <ios>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -173,6 +175,53 @@ void OpenFile() {
     Require(owner.recorder.allocs == 1 && owner.recorder.frees == 1, "a file frame is allocated from the stream memory");
     FT_Stream_Close_nid_postfix(&stream);
     Require(!stream.descriptor && stream.size == 0 && !stream.base && stream.memory == memory, "closing releases the file and clears the size");
+}
+
+void HugeOffsets() {
+    const auto bytes = Pattern(300);
+    Library owner;
+    GuestStreamRec stream{};
+    stream.memory = &owner.recorder.memory;
+    Require(FT_Stream_Open_nid_postfix(&stream, "/app0/data.bin") == 0, "the huge offset file opens");
+    constexpr auto limit = static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max());
+    constexpr auto top = std::numeric_limits<std::uint64_t>::max();
+
+    for (const std::uint64_t size : {std::uint64_t{300}, top}) {
+        for (const std::uint64_t offset : {limit + 1, top}) {
+            for (const std::uint64_t pos : {std::uint64_t{0}, offset}) {
+                stream.size = size;
+                stream.pos = pos;
+                std::uint8_t buffer[4]{0x5A, 0x5A, 0x5A, 0x5A};
+                Require(stream.read(&stream, offset, buffer, 4) == 0, "a read beyond the offset limit returns no bytes");
+                Require(buffer[0] == 0x5A && buffer[3] == 0x5A, "a read beyond the offset limit leaves the buffer");
+                Require(stream.read(&stream, offset, nullptr, 0) == 1, "a seek beyond the offset limit fails");
+                Require(stream.pos == pos && stream.size == size, "a failed callback leaves the stream record");
+            }
+        }
+    }
+
+    stream.size = top;
+    stream.pos = 8;
+    std::uint8_t buffer[4]{};
+    Require(stream.read(&stream, limit, nullptr, 0) == 0, "a seek to the offset limit succeeds within the size");
+    Require(stream.read(&stream, limit, buffer, 4) == 0, "a read at the offset limit is past the file end");
+    Require(FT_Stream_Seek_nid_postfix(&stream, limit + 1) == InvalidStreamOperation && stream.pos == 8,
+            "FT_Stream_Seek reports the failed seek and keeps the position");
+    Require(FT_Stream_ReadAt_nid_postfix(&stream, limit + 1, buffer, 4) == InvalidStreamOperation, "FT_Stream_ReadAt reports the failed read");
+    Require(FT_Stream_TryRead_nid_postfix(&stream, buffer, 4) == 0 && stream.pos == limit + 1, "FT_Stream_TryRead reads nothing");
+    int error = 0;
+    Require(FT_Stream_ReadChar_nid_postfix(&stream, &error) == 0 && error == InvalidStreamOperation, "FT_Stream_ReadChar reports the failed read");
+    error = 0;
+    Require(FT_Stream_ReadULong_nid_postfix(&stream, &error) == 0 && error == InvalidStreamOperation, "FT_Stream_ReadULong reports the failed read");
+    Require(FT_Stream_EnterFrame_nid_postfix(&stream, 4) == InvalidStreamOperation && !stream.base && !stream.cursor && !stream.limit,
+            "FT_Stream_EnterFrame reports the failed read");
+    Require(owner.recorder.allocs == 1 && owner.recorder.frees == 1, "a failed frame is released");
+
+    stream.size = 300;
+    Require(FT_Stream_ReadAt_nid_postfix(&stream, 16, buffer, 4) == 0 && std::memcmp(buffer, bytes.data() + 16, 4) == 0 && stream.pos == 20,
+            "a normal read still works after a failed one");
+    Require(FT_Stream_Read_nid_postfix(&stream, buffer, 4) == 0 && std::memcmp(buffer, bytes.data() + 20, 4) == 0, "a sequential read continues");
+    FT_Stream_Close_nid_postfix(&stream);
 }
 
 void NewStream() {
@@ -436,6 +485,7 @@ int main() {
     const auto previous = std::filesystem::current_path();
     std::filesystem::current_path(root);
     OpenFile();
+    HugeOffsets();
     NewStream();
     GuessForks();
     GuestPointers();
