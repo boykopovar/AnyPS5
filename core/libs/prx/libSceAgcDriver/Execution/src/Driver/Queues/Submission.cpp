@@ -956,7 +956,14 @@ bool Driver::rootRewritten(const Submission& submission) {
 }
 
 bool Driver::executeRewrittenRoot(Submission& submission) {
-    if (submission.root == nullptr || (!submission.rootUnread && !rootRewritten(submission))) return false;
+    if (submission.root == nullptr) return false;
+    if (submission.rootUnread) {
+        const auto bytes = submission.rootWords * sizeof(std::uint32_t);
+        GuestMemory::CheckRange(submission.root, bytes, alignof(std::uint32_t));
+        static_cast<void>(settleStoresOver(reinterpret_cast<std::uint64_t>(submission.root), bytes, submission.rootCopiedAt, submission.rootCopiedUnderWrite));
+    } else if (!rootRewritten(submission)) {
+        return false;
+    }
     if (!submission.flips.empty()) {
         static std::atomic<int> reported{0};
         if (reported.fetch_add(1, std::memory_order_relaxed) < 8) std::fprintf(stderr, "[gpu] command buffer %p (%zu dwords) with a flip changed since its submission but runs as copied\n", static_cast<const void*>(submission.root), submission.rootWords);
@@ -1018,18 +1025,20 @@ void Driver::executeCommandsAt(Submission& stalled, PerformanceTimer& timing, bo
         std::lock_guard lock(mutex);
         rethrowFailure();
         checkStopping();
-        if (rewritten) forgetUnfinishedWrites(workers.at(tail.queue), std::exchange(stalled.labelWrites, {}));
-        reserveOutputs(tail);
+        auto& worker = workers.at(tail.queue);
         if (rewritten) {
-            auto& worker = workers.at(tail.queue);
+            forgetUnfinishedWrites(worker, std::exchange(stalled.labelWrites, {}));
             tail.progress = stalled.progress;
-            for (const auto dword : tail.labelWrites) ++worker.unfinishedWrites[dword];
-            const std::set<std::uint64_t> written(tail.labelWrites.begin(), tail.labelWrites.end());
-            for (auto& later : worker.pending) std::erase_if(later.heldAtSubmit, [&](std::size_t cursor) { return awaitsAny(later.commands, cursor, written); });
-        } else {
-            tail.labelWrites = std::exchange(stalled.labelWrites, {});
         }
-        if (auto& worker = workers.at(tail.queue); worker.executingWaitFree != 0 && !waitFree(tail)) {
+        reserveOutputs(tail);
+        for (const auto dword : tail.labelWrites) ++worker.unfinishedWrites[dword];
+        const std::set<std::uint64_t> written(tail.labelWrites.begin(), tail.labelWrites.end());
+        if (!written.empty()) {
+            for (auto& later : worker.pending) std::erase_if(later.heldAtSubmit, [&](std::size_t cursor) { return awaitsAny(later.commands, cursor, written); });
+        }
+        const auto carried = std::exchange(stalled.labelWrites, {});
+        tail.labelWrites.insert(tail.labelWrites.end(), carried.begin(), carried.end());
+        if (worker.executingWaitFree != 0 && !waitFree(tail)) {
             worker.executingWaitFree = 0;
             worker.executingWaits = true;
             startsWaiting = true;
@@ -1039,14 +1048,13 @@ void Driver::executeCommandsAt(Submission& stalled, PerformanceTimer& timing, bo
         tail.serial = stalled.serial;
         tail.received = ++eventSerial;
         if (QueueCensusEnabled()) {
-            auto& worker = workers.at(tail.queue);
             worker.executingPacket.store(0, std::memory_order_relaxed);
             worker.census = censusSegment(tail);
         }
         if (LabelLedgerEnabled()) {
             for (const auto& [offset, flip] : tail.flips) ledgerFlips.push_back(offset);
         }
-        const auto& waiting = workers[tail.queue].pending;
+        const auto& waiting = worker.pending;
         retiredTakes = waiting.empty() ? tail.received : std::min(tail.received, waiting.front().received);
         if (capture != nullptr) capture->Take(captured, tail.serial, captureTime(), tail.heldAtSubmit);
         if (ring) RecordSubmission(tail.queue, tail.serial, tail.commands, stalled.rewindTail, true);

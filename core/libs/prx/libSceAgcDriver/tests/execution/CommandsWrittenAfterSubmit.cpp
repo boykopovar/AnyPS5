@@ -76,6 +76,18 @@ public:
         GuestAllocations::Mutation().Add(block, BlockBytes, true, true, true);
     }
 
+    void Unmap() {
+        GuestAllocations::Mutation().Remove(block);
+#ifdef _WIN32
+        GuestArena::GuestArenaReset_nid_postfix(block, BlockBytes);
+        GuestArena::GuestArenaRelease_nid_postfix(block, BlockBytes);
+#else
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, BlockBytes);
+        munmap(block, BlockBytes);
+#endif
+        block = nullptr;
+    }
+
     GuestBlock(const GuestBlock&) = delete;
     GuestBlock& operator=(const GuestBlock&) = delete;
 
@@ -214,8 +226,10 @@ void RunComputeWait(StoreProgram& program, const GuestBlock& memory) {
     std::printf("%s: correct\n", name.c_str());
 }
 
-void RunLaterWait(StoreProgram& program, const GuestBlock& memory, bool submittedLater) {
-    const std::string name = submittedLater ? "a wait submitted while the rewritten commands still had to store its label" : "a wait submitted before a dispatch wrote a store to its label";
+void RunLaterWait(StoreProgram* program, const GuestBlock& memory, bool submittedLater) {
+    const std::string name = program == nullptr ? (submittedLater ? "a wait submitted while the commands behind a REWIND still had to store its label" : "a wait submitted before the commands behind a REWIND were read")
+        : submittedLater ? "a wait submitted while the rewritten commands still had to store its label"
+                         : "a wait submitted before a dispatch wrote a store to its label";
     const std::atomic_ref<std::uint32_t> passed(*memory.Dwords(LabelOffset));
     const std::atomic_ref<std::uint32_t> started(*memory.Dwords(LabelOffset + 32));
     const std::atomic_ref<std::uint32_t> awaited(*memory.Dwords(AwaitedOffset));
@@ -227,12 +241,14 @@ void RunLaterWait(StoreProgram& program, const GuestBlock& memory, bool submitte
     Words gate;
     Append(gate, 0x59, {0u});
     memory.Put(GateOffset, gate);
-    auto root = WriteWord(memory.At(LabelOffset + 32), 1u);
+    auto root = program == nullptr ? gate : Words{};
+    const auto start = WriteWord(memory.At(LabelOffset + 32), 1u);
+    root.insert(root.end(), start.begin(), start.end());
     Append(root, 0x3c, {0x13u, Low(memory.At(AwaitedOffset + 16)), High(memory.At(AwaitedOffset + 16)), 1u, 0xffffffffu, 10u});
     const auto storeAt = root.size();
     auto store = WriteWord(memory.At(AwaitedOffset), 0u);
     const auto storeHeader = store[0];
-    store[0] = 0xc0031000u;
+    if (program != nullptr) store[0] = 0xc0031000u;
     root.insert(root.end(), store.begin(), store.end());
     memory.Put(RootOffset, root);
     Words later;
@@ -240,17 +256,19 @@ void RunLaterWait(StoreProgram& program, const GuestBlock& memory, bool submitte
     const auto after = WriteWord(memory.At(LabelOffset), After);
     later.insert(later.end(), after.begin(), after.end());
     memory.Put(GraphicsOffset, later);
-    BuildStore(program, {storeHeader, store[1], store[2], store[3]});
-
-    SubmitGraphics(memory.Dwords(GateOffset), gate.size());
+    if (program != nullptr) {
+        BuildStore(*program, {storeHeader, store[1], store[2], store[3]});
+        SubmitGraphics(memory.Dwords(GateOffset), gate.size());
+    }
     SubmitGraphics(memory.Dwords(RootOffset), root.size());
     if (!submittedLater) SubmitGraphics(memory.Dwords(GraphicsOffset), later.size());
-    SubmitStoreThenRelease(program, memory.At(RootOffset) + storeAt * sizeof(std::uint32_t), memory.At(GateOffset) + sizeof(std::uint32_t));
+    if (program != nullptr) SubmitStoreThenRelease(*program, memory.At(RootOffset) + storeAt * sizeof(std::uint32_t), memory.At(GateOffset) + sizeof(std::uint32_t));
+    else std::atomic_ref<std::uint32_t>(memory.Dwords(RootOffset)[1]).store(RewindValid);
     if (submittedLater) {
         const bool running = AwaitLabel(memory.Dwords(LabelOffset + 32)) != 0;
         SubmitGraphics(memory.Dwords(GraphicsOffset), later.size());
         proceed.store(1u);
-        if (!running) throw std::runtime_error(name + ": the rewritten commands did not start");
+        if (!running) throw std::runtime_error(name + ": the commands did not start");
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (awaited.load() != 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -260,7 +278,7 @@ void RunLaterWait(StoreProgram& program, const GuestBlock& memory, bool submitte
     awaited.store(1u);
     const auto seen = AwaitLabel(memory.Dwords(LabelOffset));
     AgcDriverWaitIdle_nid_postfix();
-    if (!stored) throw std::runtime_error(name + ": the store the dispatch wrote did not run");
+    if (!stored) throw std::runtime_error(name + ": the store did not run");
     if (early) throw std::runtime_error(name + ": the wait passed on the value from before the store");
     if (seen != After) throw std::runtime_error(name + ": the wait never passed");
     std::printf("%s: correct\n", name.c_str());
@@ -332,7 +350,33 @@ void RunWaitAfterFinished(StoreProgram* program, const GuestBlock& memory, Finis
     std::printf("%s: correct\n", name.c_str());
 }
 
-int RunAll() {
+std::string FailureOf(void (*call)()) {
+    try {
+        call();
+    } catch (const std::exception& error) {
+        return error.what();
+    }
+    return {};
+}
+
+void RunUnmappedRoot(const GuestBlock& memory, std::string& failure) {
+    const std::string name = "commands unmapped before their queue read them";
+    Words gate;
+    Append(gate, 0x59, {0u});
+    memory.Put(GateOffset, gate);
+    GuestBlock unmapped;
+    const Words root{0x0304a4d8u, 0x80000000u, 0x80000000u, 0x80000000u};
+    unmapped.Put(RootOffset, root);
+    SubmitGraphics(memory.Dwords(GateOffset), gate.size());
+    SubmitGraphics(unmapped.Dwords(RootOffset), root.size());
+    unmapped.Unmap();
+    std::atomic_ref<std::uint32_t>(memory.Dwords(GateOffset)[1]).store(RewindValid);
+    failure = FailureOf([] { AgcDriverWaitIdle_nid_postfix(); });
+    if (failure.find("guest memory is not readable") == std::string::npos) throw std::runtime_error(name + ": the driver reported '" + failure + "'");
+    std::printf("%s: correct\n", name.c_str());
+}
+
+int RunAll(std::string& failure) {
     if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
     const GuestBlock memory;
     static std::array<StoreProgram, 8> programs;
@@ -362,13 +406,16 @@ int RunAll() {
             AgcDriverWaitIdle_nid_postfix();
         }
     }
-    const std::array<std::function<void()>, 6> waits{
+    const std::array<std::function<void()>, 9> waits{
         [&] { RunComputeWait(programs[cases.size()], memory); },
-        [&] { RunLaterWait(programs[cases.size() + 1], memory, false); },
-        [&] { RunLaterWait(programs[cases.size() + 2], memory, true); },
+        [&] { RunLaterWait(&programs[cases.size() + 1], memory, false); },
+        [&] { RunLaterWait(&programs[cases.size() + 2], memory, true); },
+        [&] { RunLaterWait(nullptr, memory, false); },
+        [&] { RunLaterWait(nullptr, memory, true); },
         [&] { RunWaitAfterFinished(nullptr, memory, FinishedStore::BeforeRewind); },
         [&] { RunWaitAfterFinished(&programs[cases.size() + 3], memory, FinishedStore::RewrittenBeforeRewind); },
         [&] { RunWaitAfterFinished(&programs[cases.size() + 4], memory, FinishedStore::RewrittenNested); },
+        [&] { RunUnmappedRoot(memory, failure); },
     };
     for (const auto& run : waits) {
         try {
@@ -386,8 +433,10 @@ int RunAll() {
 
 int main() {
     try {
-        const auto result = RunAll();
-        AgcDriverShutdown_nid_postfix();
+        std::string failure;
+        const auto result = RunAll(failure);
+        const auto shutdown = FailureOf([] { AgcDriverShutdown_nid_postfix(); });
+        if (shutdown != failure) throw std::runtime_error("the shutdown reported '" + shutdown + "', not '" + failure + "'");
         return result;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
