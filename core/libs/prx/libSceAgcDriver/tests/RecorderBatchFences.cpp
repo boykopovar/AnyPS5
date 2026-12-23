@@ -886,11 +886,20 @@ void QueryBatchesNeedNoFenceOffMoltenVk() {
 #ifdef _WIN32
 using Flush = std::future<void>;
 
-Flush FlushOnThread(int index) {
-    return std::async(std::launch::async, [index] {
+Flush StartFlusher(std::function<void()> body) {
+    auto entry = std::make_shared<std::promise<void>>();
+    const auto entered = entry->get_future();
+    auto flush = std::async(std::launch::async, [entry, body = std::move(body)] {
         flusherThread = true;
-        AgcDriver::GuestMemory::FlushGpuWrites(Address(index), Length);
+        entry->set_value();
+        body();
     });
+    entered.wait();
+    return flush;
+}
+
+Flush FlushOnThread(int index) {
+    return StartFlusher([index] { AgcDriver::GuestMemory::FlushGpuWrites(Address(index), Length); });
 }
 
 bool Returns(Flush& flush, std::chrono::milliseconds within) {
@@ -1032,15 +1041,14 @@ void FlushWithWriteBackTakesTheMutexAndStoresOnce(Mode mode) {
     };
     std::atomic<int> saw{0};
     const auto flushAndRead = [&] {
-        flusherThread = true;
         AgcDriver::GuestMemory::FlushGpuWrites(address, Length);
         if (sawStore()) saw.fetch_add(1);
     };
     Flush first, second;
     {
         std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
-        first = std::async(std::launch::async, flushAndRead);
-        second = std::async(std::launch::async, flushAndRead);
+        first = StartFlusher(flushAndRead);
+        second = StartFlusher(flushAndRead);
         Expect(mode, !Returns(first, std::chrono::milliseconds(200)) && !Returns(second, std::chrono::milliseconds(1)), "a flush over a pending write-back returned while another thread held the GPU mutex");
     }
     Expect(mode, DriveUntilReturned(first) && DriveUntilReturned(second), "the flushes over a write-back did not return after the GPU mutex was released");
@@ -1144,10 +1152,7 @@ void FlushOfGpuStoredLabelTakesTheMutex(Mode mode) {
         Flush flush;
         {
             std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
-            flush = std::async(std::launch::async, [] {
-                flusherThread = true;
-                AgcDriver::GuestMemory::FlushGpuWrites(Address(12) + 12, 4);
-            });
+            flush = StartFlusher([] { AgcDriver::GuestMemory::FlushGpuWrites(Address(12) + 12, 4); });
             Expect(mode, !Returns(flush, std::chrono::milliseconds(200)), "a flush over the part of a GPU-stored label a later write-back may still re-store returned while another thread held the GPU mutex");
         }
         Expect(mode, DriveUntilReturned(flush), "a flush over a GPU-stored label did not return after the GPU mutex was released");
@@ -1405,8 +1410,7 @@ void FlushWaitCountsAsAHookWait(Mode mode) {
         std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
         const auto before = ForeignWaits();
         const auto syncs = Recorder::HookSyncCount();
-        flush = std::async(std::launch::async, [&waits] {
-            flusherThread = true;
+        flush = StartFlusher([&waits] {
             const auto start = Recorder::ThreadHookWaits();
             AgcDriver::GuestMemory::FlushGpuWrites(Address(25), Length);
             waits = Recorder::ThreadHookWaits() - start;
