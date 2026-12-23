@@ -56,6 +56,12 @@ void* AllocateAligned(std::size_t size, std::size_t alignment) {
     }
 }
 
+std::string AssertionText(const char* text) {
+    std::string copied;
+    if (CopyGuestString_nid_no_patch(text, 65536, copied) != 0) return "?";
+    return copied;
+}
+
 }
 
 extern "C" {
@@ -67,7 +73,7 @@ extern "C" {
 #endif
 
 [[noreturn]] void APS5_VABI _Assert_nid_postfix(const char* message, const char* location) {
-    std::fprintf(stderr, "[libc] guest assertion failed: %s (%s)\n", message ? message : "?", location ? location : "?");
+    std::fprintf(stderr, "[libc] guest assertion failed: %s (%s)\n", AssertionText(message).c_str(), AssertionText(location).c_str());
     std::fflush(stderr);
     std::abort();
 }
@@ -118,7 +124,7 @@ void* APS5_VABI _ZnwmSt11align_val_t_nid_postfix(std::size_t size, std::size_t a
 void* APS5_VABI _ZnwmRKSt9nothrow_t_nid_postfix(std::size_t size, const void*) noexcept {
     try {
         return Allocate(size);
-    } catch (const std::bad_alloc&) {
+    } catch (...) {
         return nullptr;
     }
 }
@@ -126,7 +132,7 @@ void* APS5_VABI _ZnwmRKSt9nothrow_t_nid_postfix(std::size_t size, const void*) n
 void* APS5_VABI _ZnamRKSt9nothrow_t_nid_postfix(std::size_t size, const void*) noexcept {
     try {
         return Allocate(size);
-    } catch (const std::bad_alloc&) {
+    } catch (...) {
         return nullptr;
     }
 }
@@ -165,7 +171,7 @@ void APS5_VABI _ZdlPvmSt11align_val_t_nid_postfix(void* pointer, std::size_t, st
 void* APS5_VABI _ZnwmSt11align_val_tRKSt9nothrow_t_nid_postfix(std::size_t size, std::size_t alignment, const void*) noexcept {
     try {
         return _ZnwmSt11align_val_t_nid_postfix(size, alignment);
-    } catch (const std::bad_alloc&) {
+    } catch (...) {
         return nullptr;
     }
 }
@@ -177,7 +183,7 @@ void* APS5_VABI _ZnamSt11align_val_t_nid_postfix(std::size_t size, std::size_t a
 void* AlignedArrayNewNothrow_nid_no_patch(std::size_t size, std::size_t alignment, const void*) noexcept {
     try {
         return _ZnamSt11align_val_t_nid_postfix(size, alignment);
-    } catch (const std::bad_alloc&) {
+    } catch (...) {
         return nullptr;
     }
 }
