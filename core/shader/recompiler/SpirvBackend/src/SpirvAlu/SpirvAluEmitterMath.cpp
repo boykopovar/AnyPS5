@@ -428,7 +428,7 @@ private:
         if (value->HasImmediate()) return value->Type() == IrType::Bool && !value->ImmediateBool();
         if (Is(value, IrOpcode::Phi) && value->Parent() == junction) {
             const auto* arm = ArmFrom(value, edge);
-            return arm != nullptr && ZeroBitOnEdge(arm, junction, edge);
+            return arm != nullptr && ZeroBit(arm);
         }
         if (Is(value, IrOpcode::LogicalAnd)) return HelperOrFalseConjunct(value) || ZeroBitOnEdge(value->Argument(0), junction, edge) || ZeroBitOnEdge(value->Argument(1), junction, edge);
         if (Is(value, IrOpcode::SelectU1)) {
@@ -450,7 +450,7 @@ private:
         if (word == nullptr || !Spend()) return false;
         if (Is(word, IrOpcode::Phi) && word->Parent() == junction) {
             const auto* arm = ArmFrom(word, edge);
-            return arm != nullptr && WordOnEdge(arm, half, junction, edge);
+            return arm != nullptr && Word(arm, half);
         }
         if (Is(word, IrOpcode::BitwiseAnd32)) return WordOnEdge(word->Argument(0), half, junction, edge) || WordOnEdge(word->Argument(1), half, junction, edge);
         if (Is(word, IrOpcode::BitwiseOr32)) return WordOnEdge(word->Argument(0), half, junction, edge) && WordOnEdge(word->Argument(1), half, junction, edge);
@@ -463,7 +463,7 @@ private:
         if (mask == nullptr || !Spend()) return false;
         if (Is(mask, IrOpcode::Phi) && mask->Parent() == junction) {
             const auto* arm = ArmFrom(mask, edge);
-            return arm != nullptr && Word64OnEdge(arm, half, junction, edge);
+            return arm != nullptr && Word64(arm, half);
         }
         if (Is(mask, IrOpcode::CompositeConstructU64)) return WordOnEdge(mask->Argument(half), half, junction, edge);
         return Word64(mask, half);

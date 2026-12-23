@@ -9124,8 +9124,12 @@ void verifyEntryLaneProofRetry() {
     require(failures.empty(), failures.c_str());
 }
 
-std::vector<std::uint32_t> emitLoopJoinMask(bool leaking, std::uint32_t readLane) {
+enum class LoopMask : std::uint8_t { Join, JoinLeaking, CarriedBit, CarriedWords };
+
+std::vector<std::uint32_t> emitLoopJoinMask(LoopMask shape, std::uint32_t readLane) {
     using namespace ShaderRecompiler;
+    const bool leaking = shape == LoopMask::JoinLeaking;
+    const bool carried = shape == LoopMask::CarriedBit || shape == LoopMask::CarriedWords;
     IrProgram program;
     IrBuilder builder{program};
     program.SetWaveSize(64);
@@ -9184,26 +9188,36 @@ std::vector<std::uint32_t> emitLoopJoinMask(bool leaking, std::uint32_t readLane
     branch(other, join);
     branch(join, latch);
     branch(latch, header);
-    builder.SetInsertionPoint(join);
+    auto& junction = carried ? header : join;
+    auto* const first = carried ? &entry : &chosen;
+    auto* const second = carried ? &latch : &other;
+    builder.SetInsertionPoint(junction);
     auto& tag = builder.Emit(IrOpcode::Phi, IrType::Bool, {});
     auto& copy = builder.Emit(IrOpcode::Phi, IrType::Bool, {});
     auto& low = builder.Emit(IrOpcode::Phi, IrType::U32, {});
     auto& high = builder.Emit(IrOpcode::Phi, IrType::U32, {});
-    tag.AddPhiOperand(&chosen, &yes);
-    tag.AddPhiOperand(&other, &no);
-    copy.AddPhiOperand(&chosen, &active);
-    copy.AddPhiOperand(&other, &yes);
-    low.AddPhiOperand(&chosen, leaking ? &activeLow : &fullLow);
-    low.AddPhiOperand(&other, leaking ? &fullLow : &activeLow);
-    high.AddPhiOperand(&chosen, leaking ? &activeHigh : &fullHigh);
-    high.AddPhiOperand(&other, leaking ? &fullHigh : &activeHigh);
+    tag.AddPhiOperand(first, &yes);
+    tag.AddPhiOperand(second, &no);
+    copy.AddPhiOperand(first, &active);
+    copy.AddPhiOperand(second, &yes);
+    const auto carriedFrom = [&](IrType type, IrValue& before, IrValue& after) -> IrValue& {
+        auto& value = builder.Emit(IrOpcode::Phi, type, {});
+        value.AddPhiOperand(first, &before);
+        value.AddPhiOperand(second, &after);
+        return value;
+    };
+    low.AddPhiOperand(first, leaking || carried ? &activeLow : &fullLow);
+    low.AddPhiOperand(second, carried ? &carriedFrom(IrType::U32, fullLow, zero) : leaking ? &fullLow : &activeLow);
+    high.AddPhiOperand(first, leaking || carried ? &activeHigh : &fullHigh);
+    high.AddPhiOperand(second, carried ? &carriedFrom(IrType::U32, fullHigh, zero) : leaking ? &fullHigh : &activeHigh);
+    auto* const carriedBit = shape == LoopMask::CarriedBit ? &carriedFrom(IrType::Bool, active, carriedFrom(IrType::Bool, yes, no)) : nullptr;
     auto& below = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(32u)});
     auto& word = builder.Emit(IrOpcode::SelectU32, IrType::U32, {&below, &low, &high});
     auto& index = builder.Emit(IrOpcode::BitwiseAnd32, IrType::U32, {&lane, &builder.Constant(31u)});
     auto& shifted = builder.Emit(IrOpcode::ShiftRightLogical32, IrType::U32, {&word, &index});
     auto& one = builder.Emit(IrOpcode::BitwiseAnd32, IrType::U32, {&shifted, &builder.Constant(1u)});
     auto& stored = builder.Emit(IrOpcode::INotEqual32, IrType::Bool, {&one, &zero});
-    auto& mask = builder.Emit(IrOpcode::SelectU1, IrType::Bool, {&tag, &copy, &stored});
+    auto& mask = builder.Emit(IrOpcode::SelectU1, IrType::Bool, {&tag, &copy, carriedBit != nullptr ? carriedBit : &stored});
     auto& key = builder.Emit(IrOpcode::SelectU32, IrType::U32, {&mask, &lane, &zero});
     IrValue* scan = &key;
     for (const auto control : {0x111u, 0x112u, 0x114u, 0x118u}) {
@@ -9347,8 +9361,10 @@ void verifyHalfWaveReduction() {
     };
     require(reductions(pixel(retaggedLoop(0xbe860310u, 0xbe870311u), 32u, true), spv::OpGroupNonUniformBitwiseOr) == 1u, "half-wave reduction: a loop OR scan whose mask register holds the entry EXEC copy on entry and its saved words, written by s_mov_b32, on the back edge did not read lane 31 as a subgroup OR on 32 lanes");
     expectFailure([&] { static_cast<void>(pixel(retaggedLoop(0xbe8603c1u, 0xbe8703c1u), 32u, true)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose mask register holds -1, written by s_mov_b32, on the back edge was proven to exclude helper lanes");
-    require(reductions(emitLoopJoinMask(false, 31u), spv::OpGroupNonUniformBitwiseOr) == 1u, "half-wave reduction: a loop OR scan whose mask joins the saved EXEC bit and the stored mask words on Phis outside the loop header did not read lane 31 as a subgroup OR on 32 lanes");
-    expectFailure([] { static_cast<void>(emitLoopJoinMask(true, 63u)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose stored mask words hold an active lane on the stored-mask edge was proven to exclude helper lanes");
+    require(reductions(emitLoopJoinMask(LoopMask::Join, 31u), spv::OpGroupNonUniformBitwiseOr) == 1u, "half-wave reduction: a loop OR scan whose mask joins the saved EXEC bit and the stored mask words on Phis outside the loop header did not read lane 31 as a subgroup OR on 32 lanes");
+    expectFailure([] { static_cast<void>(emitLoopJoinMask(LoopMask::JoinLeaking, 63u)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose stored mask words hold an active lane on the stored-mask edge was proven to exclude helper lanes");
+    expectFailure([] { static_cast<void>(emitLoopJoinMask(LoopMask::CarriedBit, 63u)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose stored mask bit comes from the previous iteration, where it held every lane, was proven to exclude helper lanes");
+    expectFailure([] { static_cast<void>(emitLoopJoinMask(LoopMask::CarriedWords, 63u)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose stored mask words come from the previous iteration, where they held every lane, was proven to exclude helper lanes");
     auto comparedScan = scan(0u, 0x38000000u, 0x88000000u);
     *std::find(comparedScan.begin(), comparedScan.end(), 0xbe98047eu) = 0x8a986a7eu;
     comparedScan.insert(comparedScan.begin(), 0x7c080080u);
