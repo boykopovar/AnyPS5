@@ -926,7 +926,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
             if (reached.empty()) reached.resize(header.FileSize);
             std::vector<Domain::VirtualAddress> added;
             try {
-                added = UnusedNidFilter::ExtendControlFlowGraph(text, header.MappedAddress, entries.front(), entries, pointers, false, reached, {}, {}, true);
+                added = UnusedNidFilter::ExtendControlFlowGraph(text, header.MappedAddress, entries.front(), entries, pointers, false, reached);
             } catch (const Codegen::CodegenException& error) {
                 throw TailCodeException(error.what());
             }
@@ -942,8 +942,11 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
                 const auto next = address + info.Length;
                 if (info.HasBranchTarget && !info.HasRipRelativeDisp) follow(next + static_cast<std::uint64_t>(info.BranchDisp), "Code analysis: branch target is not executable and file-backed");
                 else if (const auto target = pointerTransfer(address, info)) follow(*target, "Code analysis: branch target is not executable and file-backed");
-                const bool continues = info.FlowKind == Codegen::ControlFlowKind::Sequential || info.FlowKind == Codegen::ControlFlowKind::ConditionalBranch || info.FlowKind == Codegen::ControlFlowKind::Call || info.FlowKind == Codegen::ControlFlowKind::IndirectCall;
-                if (continues && offset + info.Length >= header.FileSize) follow(next, "Code analysis: fall-through is not executable and file-backed");
+                if (offset + info.Length < header.FileSize) continue;
+                if (info.FlowKind == Codegen::ControlFlowKind::Sequential || info.FlowKind == Codegen::ControlFlowKind::ConditionalBranch)
+                    follow(next, "Code analysis: fall-through is not executable and file-backed");
+                else if ((info.FlowKind == Codegen::ControlFlowKind::Call || info.FlowKind == Codegen::ControlFlowKind::IndirectCall) && (isCode(next) || inTail(next)) && !inTable(next))
+                    addEntry(next);
             }
         }
     } while (roots.size() != previousRoots || tailRoots.size() != previousTailRoots);

@@ -163,6 +163,39 @@ def adjacent_segment(kind):
     return extra_segment(image, 0x1100, TLS)
 
 
+def unreturned_call(kind, reached=False, body=TLS):
+    entry = b"\x90\x90\xe8" + struct.pack("<i", 0x1000 - 0x1027) + bytes(9)
+    following = bytes.fromhex("06 07 0e 06") if kind == "data" else bytes.fromhex("0f b6 05 49 0a 2d 00 84 c0 75 64 55 5d") + body
+    image = prefix_image([(0x1000, 16)], [(0x1000, bytes.fromhex("eb fe")), (0x1030, following)], 0x1020, entry)
+    image[0x49F] = 0xC3
+    if reached:
+        struct.pack_into("<qQqQ", image, 0x650, 12, 0x1030, 0, 0)
+        struct.pack_into("<QQ", image, 176 + 32, 112, 112)
+    return image, following
+
+
+def final_call(kind):
+    image = fixture("entry")
+    struct.pack_into("<Q", image, 24, 0x10F0)
+    image[0x4F0:0x500] = b"\x90" * 16
+    if kind == "direct":
+        image[0x4FB:0x500] = b"\xe8" + struct.pack("<i", 0x1000 - 0x1100)
+    else:
+        image[0x4F0:0x4F7] = b"\x48\x8d\x05" + struct.pack("<i", 0x1000 - 0x10F7)
+        image[0x4FE:0x500] = bytes.fromhex("ff d0")
+    return image
+
+
+def jump_table():
+    image = fixture("entry")
+    image[0x430:0x480] = b"\xcc" * 0x50
+    code = TLS[:9] + b"\x48\x8d\x15" + struct.pack("<i", 0x1050 - 0x1040) + bytes.fromhex("48 63 0c 82 48 01 d1 ff e1")
+    data = struct.pack("<4i", 0x10, 0x18, 0x10, 0x18) + bytes.fromhex("b8 2a 00 00 00 c3 cc cc b8 2b 00 00 00 c3 cc cc") + LOOKALIKE
+    image[0x430:0x430 + len(code)] = code
+    image[0x450:0x450 + len(data)] = data
+    return image, data
+
+
 def flow_roundtrip(padding, body):
     image = fixture("entry")
     image[0x400] = 0xC3
@@ -473,11 +506,15 @@ def main():
                 for kind in ("direct", "rip", "register"):
                     for padding in (0, 0x90):
                         name = f"{system}-{module}-padded-{kind}-{padding}"
-                        convert(relinker, work, name + "-syscall", padded_call(kind, SYSCALL, padding), system,
-                                "Forbidden syscall instruction at code offset 0x1040", module)
+                        converted = convert(relinker, work, name + "-syscall", padded_call(kind, SYSCALL, padding), system,
+                                            "Forbidden syscall instruction at code offset 0x1040" if padding else None, module)
+                        if not padding:
+                            assert output_bytes(converted.read_bytes(), system, 0x1040, len(SYSCALL)) == SYSCALL, name
                         converted = convert(relinker, work, name, padded_call(kind, TLS, padding), system, module=module)
                         actual = output_bytes(converted.read_bytes(), system, 0x1040, len(TLS))
-                        assert (actual == TLS if system == "linux" else actual[:1] == b"\xe9"), name
+                        assert (actual == TLS if system == "linux" or not padding else actual[:1] == b"\xe9"), name
+                        if not padding:
+                            continue
                         if os.name == "nt" and system == "windows" and not module:
                             run = subprocess.run([str(converted)], capture_output=True, timeout=10)
                             assert run.returncode == 42, (name, run.returncode, run.stderr)
@@ -485,10 +522,32 @@ def main():
                     name = f"{system}-{module}-adjacent-{kind}"
                     converted = convert(relinker, work, name, adjacent_segment(kind), system, module=module)
                     actual = output_bytes(converted.read_bytes(), system, 0x1100, len(TLS))
-                    assert (actual == TLS if system == "linux" else actual[:1] == b"\xe9"), name
+                    assert (actual == TLS if system == "linux" or kind == "zeros" else actual[:1] == b"\xe9"), name
+                    if kind == "zeros":
+                        continue
                     if os.name == "nt" and system == "windows" and not module:
                         run = subprocess.run([str(converted)], capture_output=True, timeout=10)
                         assert run.returncode == 42, (name, run.returncode, run.stderr)
+                for kind in ("function", "data"):
+                    name = f"{system}-{module}-unreturned-{kind}"
+                    image, following = unreturned_call(kind)
+                    converted = convert(relinker, work, name, image, system, module=module)
+                    assert output_bytes(converted.read_bytes(), system, 0x1030, len(following)) == following, name
+                name = f"{system}-{module}-unreturned-reached"
+                convert(relinker, work, name + "-syscall", unreturned_call("function", True, SYSCALL)[0], system,
+                        "Forbidden syscall instruction at code offset 0x103d", module)
+                converted = convert(relinker, work, name, unreturned_call("function", True)[0], system, module=module)
+                actual = output_bytes(converted.read_bytes(), system, 0x103D, len(TLS))
+                assert (actual == TLS if system == "linux" else actual[:1] == b"\xe9"), (name, actual.hex())
+                for kind in ("direct", "register"):
+                    convert(relinker, work, f"{system}-{module}-final-call-{kind}", final_call(kind), system, module=module)
+                name = f"{system}-{module}-jump-table"
+                image, following = jump_table()
+                converted = convert(relinker, work, name, image, system, module=module)
+                data = converted.read_bytes()
+                assert output_bytes(data, system, 0x1050, len(following)) == following, name
+                actual = output_bytes(data, system, TAIL, 9)
+                assert (actual == TLS[:9] if system == "linux" else actual[:1] == b"\xe9"), (name, actual.hex())
                 converted = convert(relinker, work, f"{system}-{module}-after-last-call", fixture("call-continuation"), system, module=module)
                 assert output_bytes(converted.read_bytes(), system, 0x1010, len(TLS)) == TLS
                 prefix_rules(relinker, work, system, module)
