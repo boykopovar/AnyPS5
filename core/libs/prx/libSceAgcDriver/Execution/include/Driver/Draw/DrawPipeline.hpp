@@ -22,6 +22,12 @@
 #include <utility>
 #include <vector>
 
+namespace AgcDriver {
+
+class FrameTiming;
+
+}
+
 namespace AgcDriver::DriverDetail {
 
 class DrawPipeline {
@@ -114,6 +120,8 @@ public:
     static void CountPipelinedMetadataPass();
     static std::uint64_t PipelinedMetadataPasses();
     static std::uint64_t CommitClockReads();
+    static FrameTiming* BackgroundTiming();
+    static FrameTiming* ThreadTiming();
 private:
     template<typename TCommit>
     class CommitPool {

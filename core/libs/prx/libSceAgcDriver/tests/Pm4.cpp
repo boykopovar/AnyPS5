@@ -1,4 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libSceAgc/Cb/include/Registers.hpp"
+#include "prx/libSceAgc/DcbDraw/include/DrawIndexed.hpp"
+#include "prx/libSceAgc/DcbDraw/include/DrawNonIndexed.hpp"
 #include "prx/libSceAgc/Patch/include/Rewind.hpp"
 #include "prx/libSceAgcDriver/include/AgcDriver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
@@ -344,7 +347,7 @@ void testValidationMessages() {
         check(validationMessage(makePacket(opcode, {0x10, 1}, 7), 0).empty(), "a predicated register write was rejected");
         check(validationMessage(makePacket(opcode, {0x10, 1}, 8), 0) == "PM4 header flags 0x8 are not implemented", "register write header flags message changed");
         check(validationMessage(makePacket(opcode, {0x10, 1}, 0xf6), 0) == "PM4 header flags 0xf6 are not implemented", "register write header flags message changed");
-        check(validationMessage(makePacket(opcode, {0x10}), 0) == "register packet has no values", "register write without values message changed");
+        check(validationMessage(makePacket(opcode, {0x10}), 0).empty(), "a register write without values was rejected");
         check(validationMessage(makePacket(opcode, {0xffffffffu, 1}), 0) == (opcode == 0x7a ? "indexed register bank selection is not implemented" : ""), "register sentinel message changed");
         check(validationMessage(makePacket(opcode, {0x1000000f, 1}), 0) == (opcode == 0x7a ? "indexed register bank selection is not implemented" : ""), "a register bank selector message changed");
         check(validationMessage(makePacket(opcode, {0x8000, 1, 2, 3}), 0).empty(), "a register write was rejected");
@@ -374,7 +377,7 @@ void testValidationMessages() {
     check(validationMessage(makePacket(0x7a, {0x10000010, 1}), 0) == "indexed register bank selection is not implemented", "indexed bank message changed");
     check(validationMessage(makePacket(0x7a, {0x20000243, 1}), 0).empty(), "an indexed index type write was rejected");
     check(validationMessage(makePacket(0x79, {0x342, 4}, 1), 0x20).empty(), "a tag marker was rejected on a compute queue");
-    check(validationMessage(makePacket(0x79, {0x342}, 1), 0) == "register packet has no values", "a short tag marker message changed");
+    check(validationMessage(makePacket(0x79, {0x342}, 1), 0).empty(), "a write of no values at the tag register was rejected");
     check(validationMessage(makePacket(0x79, {0x342, 4}, 0), 0).empty(), "an unpredicated write of the tag register was rejected");
 }
 
@@ -661,7 +664,6 @@ void testIndirectDraw() {
     expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x2c, {0, 0x280, 0x8e, 0x280, 3, 0, 0, 12, 2}), 0); }, "stride");
     expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x280, 0x8e, 0x280, 3, 0, 0, 16, 0}), 0); }, "stride");
     expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x2c, {0, 0x280, 0x8e, 0x280 | (1u << 30u), 3, 0, 0, 16, 2}), 0); }, "count address");
-    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x2c, {0, 0x280, 0x8e, 0x280, 3, 0x1000, 0, 16, 2}), 0); }, "count address");
     expectFailure([&] { AgcDriver::Pm4::ResolveDraw(packet, state); }, "base has not been set");
     execute(state, makePacket(0x11, {1, 0x5d87fc40, 0x10}));
     auto draw = AgcDriver::Pm4::ResolveDraw(packet, state);
@@ -717,6 +719,69 @@ void testIndirectDraw() {
     expectFailure([&] { AgcDriver::Pm4::ReadDrawCount(*local.indirect); }, "count address");
     expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x2c, {0, 0x280, 0x280, 0x280 | (1u << 30u), 5, low(&countValue), 0x10000, 16, 2}), 0); }, "invalid indirect draw count address");
     expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x280, 0x280, 0x280 | (1u << 30u), 5, low(&countValue), 0x10000, 20, 0}), 0); }, "invalid indirect draw count address");
+}
+
+void testMultiDrawUnusedFields() {
+    alignas(4) std::array<std::uint32_t, 1> indices{};
+    AgcDriver::QueueState state;
+    state.userConfig[0x24a] = 0;
+    state.indexBase = reinterpret_cast<std::uintptr_t>(indices.data());
+    state.indexBufferSize = 1;
+    state.indexType = 1;
+    state.drawIndirectBase = 0x10000;
+    alignas(4) const std::uint32_t recordCount = 1;
+    for (const bool indexed : {false, true}) {
+        const std::uint32_t recordBytes = indexed ? 20u : 16u;
+        const auto resolve = [&](std::uint32_t countIndirect, std::uint32_t count, const void* countAddress, std::uint32_t stride) {
+            std::array<std::uint32_t, 16> words{};
+            CommandBuffer buffer{};
+            buffer.bottom = buffer.cursor_up = words.data();
+            buffer.top = buffer.cursor_down = words.data() + words.size();
+            const auto* built = indexed ? sceAgcDcbDrawIndexIndirectMulti(&buffer, 0x20, countIndirect, count, countAddress, stride, 0)
+                                        : sceAgcDcbDrawIndirectMulti(&buffer, 0x20, countIndirect, count, countAddress, stride, 0);
+            const auto draw = std::span<const std::uint32_t>(built, words.size()).subspan(3, 10);
+            try {
+                return AgcDriver::Pm4::ResolveDraw(draw, state).indirect;
+            } catch (const std::exception& error) {
+                throw std::runtime_error(std::string("a built multi draw was refused for a field it does not use: ") + error.what());
+            }
+        };
+        const auto direct = resolve(0, 3, &recordCount, 32);
+        check(!direct->countIndirect && direct->countAddress == 0 && direct->count == 3 && direct->stride == 32 && direct->RangeBytes() == 64 + recordBytes, "a multi draw with a direct count used its count address");
+        for (const auto stride : {0u, 2u, 12u}) {
+            const auto single = resolve(0, 1, nullptr, stride);
+            check(single->count == 1 && single->stride == recordBytes && single->RangeBytes() == recordBytes, "a multi draw of one record used its stride");
+            check(resolve(0, 0, nullptr, stride)->RangeBytes() == 0, "a multi draw of no record used its stride");
+            const auto counted = resolve(1, 1, &recordCount, stride);
+            check(counted->countIndirect && counted->countAddress == reinterpret_cast<std::uintptr_t>(&recordCount) && counted->stride == recordBytes, "a counted multi draw of at most one record used its stride");
+        }
+    }
+    for (const auto opcode : {0x2cu, 0x38u}) {
+        const std::uint32_t initiator = opcode == 0x2c ? 2u : 0u;
+        for (const auto stride : {0u, 12u, 34u}) expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(opcode, {0, 0x280, 0x280, 0x280, 2, 0, 0, stride, initiator}), 0); }, "stride");
+    }
+}
+
+void testEmptyRegisterRange() {
+    AgcDriver::QueueState state;
+    execute(state, makePacket(0x76, {0x8c, 5}));
+    execute(state, makePacket(0x79, {0x24f, 7}));
+    const auto shader = state.shader;
+    const auto userConfig = state.userConfig;
+    for (const auto build : {sceAgcCbSetShRegisterRangeDirect, sceAgcCbSetUcRegisterRangeDirect}) {
+        const bool isShader = build == sceAgcCbSetShRegisterRangeDirect;
+        std::array<std::uint32_t, 4> words{};
+        CommandBuffer buffer{};
+        buffer.bottom = buffer.cursor_up = words.data();
+        buffer.top = buffer.cursor_down = words.data() + words.size();
+        build(&buffer, isShader ? 0x8c : 0x24f, nullptr, 0);
+        const std::vector<std::uint32_t> packet(words.data(), buffer.cursor_up);
+        check(packet.size() == 2, "an empty register range is not two dwords");
+        const auto message = validationMessage(packet, 0);
+        if (!message.empty()) throw std::runtime_error("a built register range without values was refused: " + message);
+        execute(state, packet);
+    }
+    check(state.shader == shader && state.userConfig == userConfig, "an empty register range changed a register");
 }
 
 bool sameDraw(const AgcDriver::Pm4::DrawParameters& left, const AgcDriver::Pm4::DrawParameters& right) {
@@ -4022,6 +4087,8 @@ int main(int argc, char** argv) {
         testAutoDraw();
         testIndirectDrawRange();
         testIndirectDraw();
+        testMultiDrawUnusedFields();
+        testEmptyRegisterRange();
         testIndexAttributesIndirect();
         testMemory();
         testTraceRegisterWrites();
