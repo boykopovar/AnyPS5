@@ -1195,6 +1195,12 @@ int main(int argc, char** argv) {
             const auto second = compiler.ReplayComputePipeline(capture, first.cache, false, false, true);
             Require(second.initialCacheBytes == first.cache.size(), "replay did not import the exported pipeline cache");
         }
+        {
+            using CompileOnly = AgcDriver::VulkanDevice::CompileOnly;
+            AgcDriver::VulkanDevice warm(CompileOnly{CompileOnly::Warm::Build});
+            static_cast<void>(warm.ReplayComputePipeline(compiled, true));
+            Require(warm.ComputeHelperRuns() == 0u && warm.ComputePipelinesCompiledByHelper() == 0u, "a compile-only device started a compute compile helper");
+        }
         if (helperDisabled) {
             Require(helperCount == 0u, "APS5_COMPUTE_COMPILE_HELPER was disabled but a pipeline was compiled by the helper");
         } else if (statistics) {
