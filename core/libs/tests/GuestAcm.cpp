@@ -621,10 +621,11 @@ int main() {
     Require(sceAcmBatchStartBuffer(context1, nullptr, 0, nullptr, nullptr) == BadPointer);
     Require(sceAcmBatchStartBuffer(context1, nullptr, 0, badError, &batch1) == BadPointer);
     Require(sceAcmBatchStartBuffer(context1, nullptr, 0, &validError, &batch1) == BadPointer);
-    Require(sceAcmBatchStartBuffer(context1, nullptr, 0, nullptr, badBatch) == BadPointer);
+    Require(Faults("sceAcmBatchStartBuffer", [&] { sceAcmBatchStartBuffer(context1, nullptr, 0, nullptr, badBatch); }));
     Require(sceAcmBatchStartBuffer(context1, nullptr, 0, nullptr, &batch1) == 0 && batch1 != 0);
     errno = 0;
-    Require(sceAcmBatchStartBuffer(context1, nullptr, 0, nullptr, reinterpret_cast<std::uint32_t*>(0x10)) == BadPointer);
+    Require(Faults("sceAcmBatchStartBuffer", [&] { sceAcmBatchStartBuffer(context1, nullptr, 0, nullptr, reinterpret_cast<std::uint32_t*>(0x10)); }));
+    Require(Faults("sceAcmBatchStartBuffer", [&] { sceAcmBatchStartBuffer(context1, nullptr, 8, nullptr, badBatch); }));
     Require(errno == 0);
     Require(sceAcmBatchStartBuffer(context1, nullptr, 0, reinterpret_cast<AcmBatchError*>(0x10), &batch1) == BadPointer);
     Require(errno == 0);
@@ -646,10 +647,11 @@ int main() {
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, nullptr) == BadPointer);
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, badError, &batch2) == BadPointer);
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, &validError, &batch2) == BadPointer);
-    Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, badBatch) == BadPointer);
+    Require(Faults("sceAcmBatchStartBuffers", [&] { sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, badBatch); }));
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, &batch2) == 0 && batch2 == 1);
     errno = 0;
-    Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, reinterpret_cast<std::uint32_t*>(0x10)) == BadPointer);
+    Require(Faults("sceAcmBatchStartBuffers", [&] { sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, reinterpret_cast<std::uint32_t*>(0x10)); }));
+    Require(Faults("sceAcmBatchStartBuffers", [&] { sceAcmBatchStartBuffers(context2, 2, noInfos, nullptr, badBatch); }));
     Require(errno == 0);
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, reinterpret_cast<AcmBatchError*>(0x10), &batch2) == BadPointer);
     Require(errno == 0);
