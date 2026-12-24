@@ -29,6 +29,23 @@ def library_zip(entries):
 
 
 class LibraryPublicationTests(unittest.TestCase):
+    def test_trailing_dot_tag_is_rejected_before_download(self):
+        release = {
+            "tag_name": "v1.",
+            "html_url": "https://example.invalid/v1.",
+            "assets": [
+                {"name": f"prx-{platform}-v1..zip", "size": 10,
+                 "digest": "sha256:" + "0" * 64,
+                 "browser_download_url": f"https://example.invalid/{platform}.zip"}
+                for platform in ("windows", "linux")
+            ],
+        }
+        with patch.object(build_web, "request", side_effect=AssertionError("download occurred before tag validation")):
+            with self.assertRaisesRegex(ValueError, "Invalid release tag"):
+                build_web.publish_libraries(self.output, release)
+        self.assertEqual(self.manifest.read_bytes(), self.previous)
+        self.assertEqual(list(self.libraries.iterdir()), [self.existing])
+
     def test_load_release_rejects_duplicate_metadata_fields(self):
         for data, key in ((b'{"tag_name":"v1","tag_name":"v2"}', "tag_name"),
                           (b'{"assets":[{"size":1,"size":2}]}', "size")):

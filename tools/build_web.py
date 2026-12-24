@@ -137,7 +137,7 @@ def publish_libraries(output, release=None):
             release = load_release(response)
     release = release_metadata(release)
     tag = release["tag_name"]
-    if not re.fullmatch(r"v[0-9A-Za-z][0-9A-Za-z._-]*", tag):
+    if not re.fullmatch(r"v[0-9A-Za-z][0-9A-Za-z._-]*", tag) or tag.endswith("."):
         raise ValueError("Invalid release tag")
     manifest = {"tag": tag, "url": release["html_url"], "platforms": {}}
     assets = library_assets(release)
