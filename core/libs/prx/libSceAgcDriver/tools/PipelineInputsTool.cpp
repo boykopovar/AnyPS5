@@ -41,6 +41,7 @@ int main(int argc, char** argv) {
         std::printf("%zu of %zu journaled graphics pipelines have matching recorded inputs (%zu substituted, %zu missing)\n",
                     report.graphicsMatched, report.graphics, report.graphicsSubstituted,
                     report.graphics - report.graphicsMatched - report.graphicsSubstituted);
+        if (report.portable != 0) std::printf("%zu portable records are not matched against the journal\n", report.portable);
         return report.matched == report.compute && report.graphicsMatched == report.graphics ? 0 : 5;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "agc_pipeline_inputs_check: %s\n", error.what());
