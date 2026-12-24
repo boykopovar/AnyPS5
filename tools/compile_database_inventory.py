@@ -103,7 +103,13 @@ def main(argv=None):
     try:
         if not stat.S_ISREG(args.database.stat().st_mode):
             raise ValueError(f"{args.database}: compilation database must be a regular file")
-        entries = compilation_database(args.database.read_text(encoding="utf-8-sig"), args.database)
+        text = args.database.read_text(encoding="utf-8-sig")
+        try:
+            entries = compilation_database(text, args.database)
+        except ValueError as error:
+            if str(error).startswith(f"{args.database}: "):
+                raise
+            raise ValueError(f"{args.database}: {error}") from error
         units = {}
         for index, item in enumerate(entries):
             record = {"arguments": item["arguments"]} if "arguments" in item else {"command": item["command"]}

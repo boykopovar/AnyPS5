@@ -1,10 +1,13 @@
+#include "ProcessParametersFixture.hpp"
 #include "prx/libSceSystemService/include/SystemService.hpp"
 #include "SceTypes.hpp"
 #include "prx/libSceSystemService/SystemService.hpp"
 #include "prx/libSceUserService/UserService.hpp"
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -36,6 +39,14 @@ constexpr int browserUnavailable = static_cast<int>(0x8002002Du);
 constexpr int appMessagingNullPointer = static_cast<int>(0x80C50004u);
 constexpr int appMessagingNoMessage = static_cast<int>(0x80C50005u);
 constexpr std::size_t appMessageSize = 8216;
+constexpr std::uint32_t LastSdkWithSplashHideSuspendConfirmation = 0x024FFFFFu;
+constexpr std::uint32_t FirstSdkWithoutSplashHideSuspendConfirmation = 0x02500000u;
+
+alignas(16) std::array<std::byte, 0x40> process{};
+
+void SetSdkVersion(std::uint32_t version) {
+    std::memcpy(process.data() + 0x10, &version, sizeof(version));
+}
 
 void Require(bool value) { if (!value) std::abort(); }
 
@@ -392,15 +403,17 @@ void TestPlayerDialogParam() {
     std::memset(expected + 0xc, 0xff, 4);
     Require(std::memcmp(buffer, expected, sizeof(expected)) == 0);
     for (std::size_t i = sizeof(expected); i < sizeof(buffer); ++i) Require(buffer[i] == 0xab);
-    bool threw = false;
+    bool faulted = false;
     try {
         sceSystemServiceInitializePlayerDialogParam(nullptr);
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        faulted = std::strncmp(message, "sceSystemServiceInitializePlayerDialogParam", 43) == 0
+            && std::strstr(message, "faults on") != nullptr;
     }
-    Require(threw);
+    Require(faulted);
     errno = 71;
-    threw = false;
+    bool threw = false;
     try {
         sceSystemServiceInitializePlayerDialogParam(reinterpret_cast<SystemServicePlayerDialogParam*>(0x10));
     } catch (const std::invalid_argument&) {
@@ -431,6 +444,23 @@ void TestSuspendConfirmationDialog() {
     }
     for (std::thread& thread : threads) thread.join();
     Require(sceSystemServiceEnableSuspendConfirmationDialog() == SYSTEM_SERVICE_OK);
+    Require(sceShellCoreUtilGetSuspendConfirmationDialogFlag(runningAppId));
+}
+
+void TestHideSplashScreen() {
+    const int runningAppId = sceSystemServiceGetAppIdOfRunningBigApp();
+    SetSdkVersion(LastSdkWithSplashHideSuspendConfirmation);
+    Require(sceSystemServiceDisableSuspendConfirmationDialog() == SYSTEM_SERVICE_OK);
+    Require(sceSystemServiceHideSplashScreen() == SYSTEM_SERVICE_OK);
+    Require(sceShellCoreUtilGetSuspendConfirmationDialogFlag(runningAppId));
+    Require(sceSystemServiceHideSplashScreen() == SYSTEM_SERVICE_OK);
+    Require(sceShellCoreUtilGetSuspendConfirmationDialogFlag(runningAppId));
+    SetSdkVersion(FirstSdkWithoutSplashHideSuspendConfirmation);
+    Require(sceSystemServiceDisableSuspendConfirmationDialog() == SYSTEM_SERVICE_OK);
+    Require(sceSystemServiceHideSplashScreen() == SYSTEM_SERVICE_OK);
+    Require(!sceShellCoreUtilGetSuspendConfirmationDialogFlag(runningAppId));
+    Require(sceSystemServiceEnableSuspendConfirmationDialog() == SYSTEM_SERVICE_OK);
+    Require(sceSystemServiceHideSplashScreen() == SYSTEM_SERVICE_OK);
     Require(sceShellCoreUtilGetSuspendConfirmationDialogFlag(runningAppId));
 }
 
@@ -526,15 +556,26 @@ void TestOpenTournamentOccurrence() {
 }
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "abnormal-termination-without-info") == 0) {
+        static_cast<void>(sceSystemServiceReportAbnormalTermination(nullptr));
+        std::puts("sceSystemServiceReportAbnormalTermination returned");
+        return 0;
+    }
     if (argc == 3 && std::string_view(argv[1]) == titleContextMode) return TitleContextChecks(argv[2]);
+    const std::uint64_t processSize = process.size();
+    const std::uint32_t processMagic = 0x4942524f;
+    std::memcpy(process.data(), &processSize, sizeof(processSize));
+    std::memcpy(process.data() + 8, &processMagic, sizeof(processMagic));
+    SetSdkVersion(FirstSdkWithoutSplashHideSuspendConfirmation);
+    Require(ProcessParametersFixture::Install(process.data(), process.size()));
     TestShellCoreUtilLeafCalls();
     TestLncUtilInitialize(argv[0]);
     TestAppMessagingTryReceiveMsg();
     Require(sceSystemServicePowerTick() == SYSTEM_SERVICE_OK);
     Require(sceSystemServicePowerTick() == SYSTEM_SERVICE_OK);
-    Require(sceSystemServiceReportAbnormalTermination(nullptr) == SYSTEM_SERVICE_OK);
     int info = 0;
-    Require(sceSystemServiceReportAbnormalTermination(&info) == SYSTEM_SERVICE_OK);
+    Require(sceSystemServiceReportAbnormalTermination(&info) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    Require(sceSystemServiceReportAbnormalTermination(reinterpret_cast<const void*>(0x10)) == SYSTEM_SERVICE_ERROR_PARAMETER);
     Require(sceSystemServiceDisableMusicPlayer() == SYSTEM_SERVICE_OK);
     Require(sceSystemServiceDisableMusicPlayer() == SYSTEM_SERVICE_OK);
     Require(sceSystemServiceReenableMusicPlayer() == SYSTEM_SERVICE_OK);
@@ -575,9 +616,7 @@ int main(int argc, char** argv) {
     Require(Throws([] { return sceSystemServiceAddLocalProcessForPsmKit(nullptr, nullptr, nullptr); }));
     Require(Throws([] { return sceSystemServiceKillLocalProcessForPsmKit(1); }));
     Require(sceSystemServiceGetHdrToneMapLuminance(nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
-    errno = 71;
-    Require(sceSystemServiceGetHdrToneMapLuminance(reinterpret_cast<SystemServiceHdrToneMapLuminance*>(0x10)) == SYSTEM_SERVICE_ERROR_PARAMETER);
-    Require(errno == 71);
+    Require(Faults([] { sceSystemServiceGetHdrToneMapLuminance(reinterpret_cast<SystemServiceHdrToneMapLuminance*>(0x10)); }));
     SystemServiceHdrToneMapLuminance luminance{-1.0f, -1.0f, -1.0f};
     Require(sceSystemServiceGetHdrToneMapLuminance(&luminance) == SYSTEM_SERVICE_OK);
     Require(luminance.max_full_frame_tone_map_luminance == 100.0f);
@@ -629,9 +668,7 @@ int main(int argc, char** argv) {
     Require(status.event_num == 0 && !status.is_system_ui_overlaid && !status.is_in_background_execution && !status.is_vr_play_area_overlaid);
     for (unsigned char byte : status.reserved) Require(byte == 0);
     Require(sceSystemServiceGetDisplaySafeAreaInfo(nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
-    errno = 71;
-    Require(sceSystemServiceGetDisplaySafeAreaInfo(reinterpret_cast<SystemServiceDisplaySafeAreaInfo*>(0x10)) == SYSTEM_SERVICE_ERROR_PARAMETER);
-    Require(errno == 71);
+    Require(Faults([] { sceSystemServiceGetDisplaySafeAreaInfo(reinterpret_cast<SystemServiceDisplaySafeAreaInfo*>(0x10)); }));
     SystemServiceDisplaySafeAreaInfo safeArea;
     std::memset(&safeArea, 0x5a, sizeof(safeArea));
     Require(sceSystemServiceGetDisplaySafeAreaInfo(&safeArea) == SYSTEM_SERVICE_OK);
@@ -658,4 +695,5 @@ int main(int argc, char** argv) {
     TestPlayerDialogParam();
     TestGpuLoadEmulationMode();
     TestSuspendConfirmationDialog();
+    TestHideSplashScreen();
 }

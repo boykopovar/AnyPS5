@@ -87,3 +87,4 @@
 #include "UtfConversions.hpp"
 #include "ConverterFileSeparator.hpp"
 #include "CanonicalIteratorObject.hpp"
+#include "BreakIterator.hpp"

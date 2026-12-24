@@ -1423,6 +1423,7 @@ void ChainFault(int hostSignal, siginfo_t* info, void* context) {
 
 void DeliverFault(int hostSignal, siginfo_t* info, void* context) {
     const PreservedErrno preserved;
+    if (hostSignal == SIGILL && LibcTryEmulateMonitorx_nid_no_patch(info, context)) return;
     auto& host = static_cast<ucontext_t*>(context)->uc_mcontext;
     Fault fault{};
     const bool deliverable = info->si_code > 0 && Classify(hostSignal, host, fault);
@@ -1756,7 +1757,7 @@ bool RequestGuestThreadPark(PthreadPrivate* thread) {
             if (WaitForSingleObject(native, ExitWaitMillis) == WAIT_OBJECT_0) return false;
             throw std::system_error(static_cast<int>(error), std::system_category(), "pthread_suspend_np: cannot suspend the target thread");
         }
-        if (Exited(native)) {
+        if (thread->_finished.load(std::memory_order_acquire) || Exited(native)) {
             ResumeThread(native);
             return false;
         }
