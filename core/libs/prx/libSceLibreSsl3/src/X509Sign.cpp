@@ -673,9 +673,9 @@ extern "C" int APS5_VABI X509_sign_nid_postfix(LibreSsl3Certificate* certificate
 
     const auto* const digestMethod = reinterpret_cast<const LibreSsl3::DigestMethod*>(digest);
     const int digestNid = digestMethod->type;
+    if (!DigestSignInitializes(key, digestMethod)) return 0;
     const int signatureNid = SignatureNid(digestNid, keyType);
     if (signatureNid == 0) {
-        if (!DigestSignInitializes(key, digestMethod)) return 0;
         LibreSslPutError_nid_no_patch(Asn1Library, AnyFunction, DigestAndKeyTypeNotSupported);
         return 0;
     }
