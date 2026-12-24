@@ -170,6 +170,7 @@ struct HandoverPipelineCounters {
     std::uint64_t saturated = 0;
     std::uint64_t prebuilt = 0;
     std::uint64_t dropped = 0;
+    std::uint64_t memoryRefused = 0;
     std::uint64_t failed = 0;
     std::uint64_t joined = 0;
     std::uint64_t joinFailed = 0;

@@ -3538,7 +3538,6 @@ void VulkanDevice::PrepareForReplacement() {
         state->journalReplay.reset();
     }
     CloseHandoverRequests();
-    state->prebuildStop.request_stop();
     DriverDetail::AwaitLibraryPrebuilds();
     Graphics::FlushCachedTextures(state->device);
     Graphics::PublishAllShadows(state->context, Graphics::PublishReason::Teardown);
@@ -3554,6 +3553,7 @@ void VulkanDevice::PrepareForReplacement() {
 
 void VulkanDevice::CloseHandoverRequests() {
     state->handoverClosed.store(true, std::memory_order_release);
+    state->prebuildStop.request_stop();
     if (state->device != VK_NULL_HANDLE) Graphics::RetireHandoverRequests(state->device);
 }
 

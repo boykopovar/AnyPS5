@@ -17123,6 +17123,113 @@ bool waitUntil(const std::function<bool()>& ready) {
     return true;
 }
 
+void pipelineHandoverAdmissionTests() {
+    using namespace AgcDriver::Graphics;
+    using AgcDriver::CompileMemory;
+    mock = MockVulkan{};
+    constexpr auto roomForOne = 3 * CompileMemory::BuildBytes;
+    std::atomic<std::uint64_t> headroom{roomForOne};
+    CompileMemory memory([&] { return std::optional<std::uint64_t>{headroom.load(std::memory_order_acquire)}; }, std::chrono::seconds(30));
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.compileMemory = &memory;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 701;
+    fragment.variantId = 702;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    const std::array<std::uint32_t, 1> mainKey{81};
+    const std::array<std::uint32_t, 1> fragmentKey{82};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), makeHandle<VkDescriptorSetLayout>(), true, mainKey, fragmentKey};
+    const auto input = [](std::uint32_t configuration) {
+        VertexInputLayout layout;
+        layout.bindings.push_back({0, 4u * (configuration + 1u), VK_VERTEX_INPUT_RATE_VERTEX});
+        return layout;
+    };
+    std::vector<std::function<void()>> pool;
+    const std::function<bool(std::function<void()>)> offer = [&](std::function<void()> task) {
+        pool.push_back(std::move(task));
+        return true;
+    };
+    const auto request = [&](std::uint32_t configuration) { return RequestCachedPipeline(context, State{}, input(configuration), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, offer); };
+    const auto takeTask = [&] {
+        auto task = std::move(pool.front());
+        pool.clear();
+        return task;
+    };
+    auto before = HandoverPipelineTotals();
+    Require(request(0) && pool.size() == 1, "a request of a new configuration was not queued");
+    std::shared_ptr<Pipeline> drawn;
+    bool parked = false;
+    bool left = false;
+    {
+        const CompileMemory::Background hold(memory, 0);
+        Require(hold.Admitted(), "the fixture could not hold a background compile");
+        std::atomic<bool> finished{false};
+        std::thread worker([&, task = takeTask()] {
+            task();
+            finished.store(true, std::memory_order_release);
+        });
+        parked = waitUntil([&] { return memory.BackgroundWaiting() == 1; });
+        drawn = CachedPipeline(context, State{}, input(0), resources, shaders);
+        left = waitUntil([&] { return finished.load(std::memory_order_acquire); });
+        if (!left) {
+            std::cerr << "a taken-over hand-over build kept waiting for compile memory admission\n";
+            std::cerr.flush();
+            std::_Exit(1);
+        }
+        worker.join();
+    }
+    auto after = HandoverPipelineTotals();
+    Require(parked, "a hand-over build did not wait for compile memory admission");
+    Require(drawn != nullptr && after.takenOver == before.takenOver + 1 && after.prebuilt == before.prebuilt && after.dropped == before.dropped + 1, "a draw did not take over a hand-over build that was waiting for compile memory admission");
+    drawn.reset();
+
+    before = HandoverPipelineTotals();
+    headroom.store(0, std::memory_order_release);
+    Require(request(1) && pool.size() == 1, "a second configuration was not queued");
+    takeTask()();
+    after = HandoverPipelineTotals();
+    Require(after.memoryRefused == before.memoryRefused + 1 && after.dropped == before.dropped + 1 && after.prebuilt == before.prebuilt && after.failed == before.failed, "a hand-over build without room in host memory was not refused");
+    static_cast<void>(CachedPipeline(context, State{}, input(1), resources, shaders));
+    after = HandoverPipelineTotals();
+    Require(after.createdAtUse == before.createdAtUse + 1 && after.joined == before.joined, "a draw did not build the pipeline whose hand-over build was refused");
+    headroom.store(roomForOne, std::memory_order_release);
+
+    before = HandoverPipelineTotals();
+    const auto created = mock.pipelineCreateCount;
+    Require(request(2) && pool.size() == 1, "a third configuration was not queued");
+    std::atomic<bool> cleared{false};
+    std::thread clearing;
+    bool clearedWhileHeld = false;
+    {
+        const CompileMemory::Background hold(memory, 0);
+        Require(hold.Admitted(), "the fixture could not hold a background compile again");
+        std::thread worker(takeTask());
+        parked = waitUntil([&] { return memory.BackgroundWaiting() == 1; });
+        clearing = std::thread([&] {
+            ClearCachedPipelines(context.device);
+            cleared.store(true, std::memory_order_release);
+        });
+        clearedWhileHeld = waitUntil([&] { return cleared.load(std::memory_order_acquire); });
+        if (!clearedWhileHeld) {
+            std::cerr << "clearing a device's pipelines waited for a hand-over build that was still waiting for compile memory admission\n";
+            std::cerr.flush();
+            std::_Exit(1);
+        }
+        worker.join();
+    }
+    clearing.join();
+    after = HandoverPipelineTotals();
+    Require(parked, "a hand-over build of a device to be cleared did not wait for compile memory admission");
+    Require(after.dropped == before.dropped + 1 && after.prebuilt == before.prebuilt && after.memoryRefused == before.memoryRefused && mock.pipelineCreateCount == created, "a hand-over build stopped by its device's teardown was built or counted as refused");
+    Require(mock.live == 0, "hand-over builds waiting for compile memory admission leaked Vulkan objects");
+}
+
 void pipelineDeferredBuildStopTests() {
     using namespace AgcDriver::Graphics;
     using AgcDriver::CompileMemory;
@@ -19015,6 +19122,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-handover-join") {
             pipelineHandoverJoinTests();
             std::cout << "a draw that joins a running hand-over build does not hold the pipeline's key lock while it waits\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-handover-admission") {
+            pipelineHandoverAdmissionTests();
+            std::cout << "a hand-over build waits for compile memory and leaves when a draw or a teardown takes its claim\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-path-failure") {

@@ -1879,6 +1879,7 @@ struct PipelineStore {
         VkDevice device = VK_NULL_HANDLE;
         bool queued = false;
         bool settled = false;
+        std::stop_source stop;
         std::promise<std::shared_ptr<Pipeline>> promise;
         std::shared_future<std::shared_ptr<Pipeline>> result = promise.get_future().share();
     };
@@ -1966,7 +1967,7 @@ void reportPipelines(PipelineStore& store) {
     AgcDriver::ProfilePrint_nid_no_patch( "[pipecache] %llu lookups over 10 s: %llu hits (%.0f%%), %llu misses, %llu private (no variant id), %llu evicted, %zu cached\n", static_cast<unsigned long long>(lookups), static_cast<unsigned long long>(store.hits), lookups != 0 ? 100.0 * static_cast<double>(store.hits) / static_cast<double>(lookups) : 0.0, static_cast<unsigned long long>(store.misses), static_cast<unsigned long long>(store.uncached), static_cast<unsigned long long>(store.evicted), store.entries.size());
     store.hits = store.misses = store.uncached = store.evicted = 0;
     const auto& handover = store.handover;
-    AgcDriver::ProfilePrint_nid_no_patch("[pipecache] hand-over since start: %llu requested, %llu prebuilt, %llu joined (%llu of them built again at use after the joined build failed), %llu taken over, %llu created at use, %llu saturated, %llu failed\n", static_cast<unsigned long long>(handover.requested), static_cast<unsigned long long>(handover.prebuilt), static_cast<unsigned long long>(handover.joined), static_cast<unsigned long long>(handover.joinFailed), static_cast<unsigned long long>(handover.takenOver), static_cast<unsigned long long>(handover.createdAtUse), static_cast<unsigned long long>(handover.saturated), static_cast<unsigned long long>(handover.failed));
+    AgcDriver::ProfilePrint_nid_no_patch("[pipecache] hand-over since start: %llu requested, %llu prebuilt, %llu joined (%llu of them built again at use after the joined build failed), %llu taken over, %llu created at use, %llu saturated, %llu refused (host memory), %llu failed\n", static_cast<unsigned long long>(handover.requested), static_cast<unsigned long long>(handover.prebuilt), static_cast<unsigned long long>(handover.joined), static_cast<unsigned long long>(handover.joinFailed), static_cast<unsigned long long>(handover.takenOver), static_cast<unsigned long long>(handover.createdAtUse), static_cast<unsigned long long>(handover.saturated), static_cast<unsigned long long>(handover.memoryRefused), static_cast<unsigned long long>(handover.failed));
 }
 
 void settleBuild(PipelineStore& store, std::uint64_t hash, const std::shared_ptr<PipelineStore::Build>& claim, const std::shared_ptr<Pipeline>& pipeline, std::exception_ptr error) {
@@ -2094,6 +2095,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             } else if (found->second->queued) {
                 claim = found->second;
                 claim->queued = false;
+                claim->stop.request_stop();
                 if (buildingRequest) prebuilt = true;
                 else ++store.handover.takenOver;
             } else {
@@ -2470,7 +2472,6 @@ void buildRequested(RequestedPipeline& job) {
             ++store.handover.dropped;
             return;
         }
-        claim->queued = false;
     }
     struct Running {
         PipelineStore& store;
@@ -2485,6 +2486,29 @@ void buildRequested(RequestedPipeline& job) {
             store.requestsSettled.notify_all();
         }
     } running{store, job, claim, claim->device};
+    std::uint64_t spirvBytes = 0;
+    for (const auto& program : job.build->programs) spirvBytes += program.spirv.size() * sizeof(std::uint32_t);
+    const auto stop = claim->stop.get_token();
+    std::optional<CompileBudget::Hold> hold;
+    std::optional<CompileMemory::Background> admission;
+    try {
+        hold.emplace(BackgroundCompileBudget(job.build->context.driverId), spirvBytes, stop);
+        if (hold->Admitted()) admission.emplace(PipelineCompileMemory(job.build->context.compileMemory), spirvBytes, stop);
+    } catch (const std::exception&) {
+    }
+    {
+        std::lock_guard lock(store.mutex);
+        const auto found = store.building.find(hash);
+        const bool waiting = found != store.building.end() && found->second == claim && claim->queued;
+        const bool admitted = admission.has_value() && admission->Admitted();
+        if (!waiting || !admitted || store.retired.contains(claim->device)) {
+            if (waiting && !admitted && !stop.stop_requested()) ++store.handover.memoryRefused;
+            if (waiting) store.building.erase(found);
+            ++store.handover.dropped;
+            return;
+        }
+        claim->queued = false;
+    }
     if (const auto hook = handoverRunningHookForTest.load(std::memory_order_acquire)) hook();
     struct Scope {
         explicit Scope(const void* claim) {
@@ -2615,8 +2639,12 @@ void RetireHandoverRequests(VkDevice device) {
     store.retired.insert(device);
     store.requestsSettled.wait(lock, [&] { return !store.submittingRequests.contains(device); });
     for (auto it = store.building.begin(); it != store.building.end();) {
-        if (it->second->device == device && it->second->queued) it = store.building.erase(it);
-        else ++it;
+        if (it->second->device == device && it->second->queued) {
+            it->second->stop.request_stop();
+            it = store.building.erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 
@@ -2673,7 +2701,8 @@ void ClearCachedPipelines(VkDevice device) {
                 ++it;
                 continue;
             }
-            if (!it->second->queued) running.push_back(it->second->result);
+            if (it->second->queued) it->second->stop.request_stop();
+            else running.push_back(it->second->result);
             it = store.building.erase(it);
         }
     }
