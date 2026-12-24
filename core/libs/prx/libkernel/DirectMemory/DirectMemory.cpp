@@ -2281,6 +2281,8 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart, 
         RecordProtection(span, spanBytes, prot);
         MovePoolCommitment(span, spanBytes, commitment);
     }
+    if (commitment == PoolCommitment::Commit) RecordMap(pointer, bytes, prot);
+    if (commitment == PoolCommitment::Decommit) ForgetMap(pointer, bytes);
     return 0;
 }
 

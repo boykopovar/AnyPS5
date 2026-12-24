@@ -899,6 +899,33 @@ static void CheckVirtualQueryKeepsSeparateMapsApart() {
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * pages) == 0);
 }
 
+static void CheckVirtualQueryReportsOneRangePerPoolCommit() {
+    constexpr std::size_t page = 0x4000;
+    constexpr std::size_t block = 0x10000 / page;
+    constexpr std::size_t poolBytes = std::size_t{2} << 20;
+    constexpr int fixed = 0x10;
+    void* pool = nullptr;
+    Require(sceKernelMemoryPoolReserve(nullptr, poolBytes, poolBytes, 0, &pool) == 0);
+    auto* const base = static_cast<unsigned char*>(pool);
+    Require(sceKernelMemoryPoolCommit(base + page * block, page * block, 0, 3, 0) == 0);
+    Require(sceKernelMemoryPoolReserve(pool, poolBytes, poolBytes, fixed, &pool) == 0 && pool == base);
+    Require(sceKernelMemoryPoolCommit(base, page * block * 3, 0, 3, 0) == 0);
+    for (std::size_t index = 0; index < block * 3; ++index) RequireRange(base, index, 0, block * 3, 3);
+
+    Require(sceKernelMprotect(base + page * block, page * block, 1) == 0);
+    RequireRange(base, 0, 0, block, 3);
+    RequireRange(base, block, block, block * 2, 1);
+    RequireRange(base, block * 2, block * 2, block * 3, 3);
+    Require(sceKernelMprotect(base + page * block, page * block, 3) == 0);
+    RequireRange(base, block, 0, block * 3, 3);
+
+    Require(sceKernelMprotect(base + page * block, page * block * 2, 0) == 0);
+    Require(sceKernelMemoryPoolDecommit(base + page * block, page * block, 0) == 0);
+    RequireRange(base, 0, 0, block, 3);
+    RequireRange(base, block * 2, block * 2, block * 3, 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), poolBytes) == 0);
+}
+
 static void CheckVirtualQueryReadsOneState() {
     constexpr std::size_t page = 0x4000;
     constexpr std::size_t pages = 8;
@@ -6896,6 +6923,7 @@ int main(int argc, char** argv) {
     CheckVirtualQueryPartialMunmap();
     CheckVirtualQueryReportsOneRangePerMap();
     CheckVirtualQueryKeepsSeparateMapsApart();
+    CheckVirtualQueryReportsOneRangePerPoolCommit();
     CheckVirtualQueryReadsOneState();
     CheckVirtualQueryReadsItsNeighboursOnce();
     CheckVirtualQueryOfADirectMapAcrossAllocations();
