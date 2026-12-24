@@ -353,8 +353,21 @@ public:
 void deferredRetirement(Fixture& fixture) {
     PendingRetirement pending(fixture);
     pending.imported->blockFree = true;
+    std::atomic<bool> applied{false};
+    const auto waitsBefore = LeaseCounters().contentionWaits;
+    std::future<void> mutation;
     {
         std::lock_guard gpu(GpuMutex());
+        mutation = std::async(std::launch::async, [&] {
+            GuestAllocations::Mutation mutation;
+            mutation.Unmap(pending.allocation->data, pending.allocation->bytes, [&](const void*, std::size_t, const void*, bool) {
+                requireFreed(pending.imported);
+                applied.store(true);
+                pending.allocation->Release();
+            });
+            pending.allocation->registered = false;
+        });
+        while (!GuestAllocations::GuestAllocationsRetiring_nid_no_patch() && mutation.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout) std::this_thread::yield();
         pending.build->UploadFinish(true);
         Require(!HostImportCovers(fixture.context, pending.allocation->Address(), pending.allocation->bytes), "deferred retirement left its import cached");
         Require(!pending.imported->freed.load(), "retirement did not keep its import through the pending batch");
@@ -368,21 +381,6 @@ void deferredRetirement(Fixture& fixture) {
         entered = pending.imported->wake.wait_for(lock, std::chrono::seconds(2), [&] { return pending.imported->freeing; });
         onReleaseThread = pending.imported->freeingThread != std::this_thread::get_id();
     }
-    std::atomic<bool> applied{false};
-    const auto waitsBefore = LeaseCounters().contentionWaits;
-    std::promise<void> starting;
-    auto started = starting.get_future();
-    auto mutation = std::async(std::launch::async, [&] {
-        starting.set_value();
-        GuestAllocations::Mutation mutation;
-        mutation.Unmap(pending.allocation->data, pending.allocation->bytes, [&](const void*, std::size_t, const void*, bool) {
-            requireFreed(pending.imported);
-            applied.store(true);
-            pending.allocation->Release();
-        });
-        pending.allocation->registered = false;
-    });
-    started.wait();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     while (LeaseCounters().contentionWaits == waitsBefore && mutation.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
     const bool reachedWaiter = LeaseCounters().contentionWaits > waitsBefore;
