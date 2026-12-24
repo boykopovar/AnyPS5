@@ -21,6 +21,7 @@
 namespace ShaderRecompiler {
 
 inline constexpr std::uint32_t NoImageComponent = 0xffffffffu;
+inline constexpr std::uint32_t CondxchgScratchStride = 1u;
 
 struct SpirvInputBinding : StageInput {
     std::uint32_t variableId = 0;
@@ -165,6 +166,7 @@ struct SpirvEmitterState {
     std::uint32_t hostSubgroupSize = 0;
     bool splitSubgroup = false;
     bool spannedWave = false;
+    bool wholeWaveWorkgroup = false;
     bool narrowWave = false;
     bool narrowWaveExchange = false;
     bool usedNarrowWaveExchange = false;
@@ -177,6 +179,9 @@ struct SpirvEmitterState {
     std::uint32_t splitWaves = 1;
     bool allowBdaLookupUnroll = false;
     std::uint32_t spannedExchangeVariable = 0;
+    std::uint32_t condxchgScratchVariable = 0;
+    std::uint32_t condxchgBaseVariable = 0;
+    std::uint32_t condxchgResultVariable = 0;
     std::uint32_t spannedBallotVariable = 0;
     std::uint32_t spannedBallotParityVariable = 0;
     bool narrowSubgroupClock = false;

@@ -314,7 +314,8 @@ void ResetWriteIndexCounts() {
 namespace {
 std::atomic<std::uint64_t> forgetCalls{0};
 // See ForgetSerial: odd while a ForgetPages call stores its page states.
-std::atomic<std::uint64_t> forgetSerial{0};
+std::atomic<std::uint64_t> forgetActive{0};
+std::atomic<std::uint64_t> forgetEpoch{0};
 constexpr std::size_t ForgetSlotCount = 65536;
 constexpr std::uint64_t ForgetBlockBytes = 65536;
 std::array<std::atomic<std::uint64_t>, ForgetSlotCount> forgetSlots{};
@@ -911,16 +912,19 @@ void ForgetPages(std::uintptr_t address, std::size_t bytes) {
     bumpSubscriptions(address, bytes, WriteBumpSource::Forget);
     forgetCalls.fetch_add(1, std::memory_order_relaxed);
     forgetBytes.fetch_add(bytes, std::memory_order_relaxed);
-    const auto started = forgetSerial.fetch_add(1, std::memory_order_release) + 1;
+    struct ActiveForgetGuard {
+        ~ActiveForgetGuard() { forgetActive.fetch_sub(1, std::memory_order_seq_cst); }
+    };
+    forgetActive.fetch_add(1, std::memory_order_seq_cst);
+    const ActiveForgetGuard activeGuard;
+    const auto done = forgetEpoch.fetch_add(2, std::memory_order_seq_cst) + 2;
     Pages().forget(address, bytes);
-    const auto done = started + 1;
     if (bytes != 0) {
         const auto first = address / ForgetBlockBytes;
         const auto last = (address + bytes - 1) / ForgetBlockBytes;
         if (last - first >= ForgetSlotCount) raiseForgetSlot(wideForget, done);
         else for (auto block = first; block <= last; ++block) raiseForgetSlot(forgetSlots[block % ForgetSlotCount], done);
     }
-    forgetSerial.fetch_add(1, std::memory_order_release);
 }
 
 void ForgetInaccessiblePages(std::uintptr_t address, std::size_t bytes) {
@@ -980,10 +984,8 @@ void PageStates::initialize() {
         const auto overlaps = [&](const PageSpan& other) { return other.size != 0 && window.base < other.base + other.size && other.base < window.base + window.size; };
         if (overlaps(arena) || overlaps(image)) window = {};
         const bool windowCached = window.allocate(true);
-        if (arenaCached || imageCached || windowCached || WriteIndexEnabled()) {
-            GuestAllocations::GuestAllocationsSetInvalidator_nid_postfix(&ForgetPages);
-            forgetTracked.store(true, std::memory_order_release);
-        }
+        GuestAllocations::GuestAllocationsSetInvalidator_nid_postfix(&ForgetPages);
+        forgetTracked.store(true, std::memory_order_release);
         if (arenaCached || imageCached || windowCached) GuestArena::GuestArenaSetAccessObserver_nid_postfix(&ForgetInaccessiblePages);
     });
     ready.store(true, std::memory_order_release);
@@ -1084,6 +1086,39 @@ bool readTrapped(std::uintptr_t cursor, std::uintptr_t& next) {
     if (runEnd > cursor && runEnd < next) next = runEnd;
     return logical >= 0;
 }
+#elif defined(_WIN32)
+std::pair<std::uintptr_t, std::uintptr_t> firstTrappedRun(std::uintptr_t begin, std::uintptr_t end) {
+    std::pair<std::uintptr_t, std::uintptr_t> first{end, end};
+    GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(begin, end - begin, +[](void* context, std::uintptr_t runBegin, std::uintptr_t runEnd) {
+        auto& run = *static_cast<std::pair<std::uintptr_t, std::uintptr_t>*>(context);
+        if (runBegin < run.first) run = {runBegin, runEnd};
+    }, &first);
+    return first;
+}
+
+bool readTrappedAccessible(std::uintptr_t begin, std::uintptr_t end) {
+    for (auto cursor = begin; cursor < end;) {
+        const auto [runBegin, runEnd] = firstTrappedRun(cursor, end);
+        if (runBegin <= cursor) {
+            cursor = runEnd;
+            continue;
+        }
+        MEMORY_BASIC_INFORMATION memory{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT) return false;
+        if (memory.Protect == PAGE_NOACCESS) {
+            const auto [installedBegin, installedEnd] = firstTrappedRun(cursor, end);
+            if (installedBegin > cursor) return false;
+            cursor = installedEnd;
+            continue;
+        }
+        if (memory.Protect != PAGE_READWRITE) return false;
+        std::uint32_t logical = memory.Protect;
+        GuestArena::GuestArenaProtection_nid_postfix(cursor, &logical);
+        if (logical != PAGE_READWRITE) return false;
+        cursor = (cursor & ~static_cast<std::uintptr_t>(PageBytes - 1)) + PageBytes;
+    }
+    return true;
+}
 #endif
 
 // Calls `emit` with consecutive runs of uniform accessibility covering [address, address + bytes) in
@@ -1136,8 +1171,10 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
         const bool committed = memory.State == MEM_COMMIT && (memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
         const bool readable = committed && readableProtection(protection);
         const bool writable = readable && writableProtection(protection);
-        if ((memory.Protect & PAGE_GUARD) == 0) pages.record(base, regionEnd, readable, writable, generation, access);
         const auto next = std::min(end, regionEnd);
+        if ((memory.Protect & PAGE_GUARD) == 0 && !(memory.State == MEM_COMMIT && memory.Protect == PAGE_NOACCESS)) {
+            pages.record(base, regionEnd, readable, writable, generation, access);
+        }
         if (!emit(PageRun{cursor, next, readable, writable})) return true;
         cursor = next;
 #else
@@ -1308,6 +1345,8 @@ bool checkAccess(std::uintptr_t address, std::size_t bytes, bool writable, std::
     const bool queried = describePages(address, bytes, [&](const PageRun& run) {
 #if defined(__linux__)
         if (!run.readable && readTraps && readTrappedAccessible(run.begin, run.end, writable)) return true;
+#elif defined(_WIN32)
+        if (!run.readable && readTraps && readTrappedAccessible(run.begin, run.end)) return true;
 #endif
         if (!run.readable) {
             accessible = false;
@@ -1368,7 +1407,11 @@ bool PageStateCachedForTest(std::uintptr_t address, std::size_t bytes) {
 #endif
 
 std::uint64_t ForgetSerial() {
-    return forgetSerial.load(std::memory_order_acquire);
+    Pages().initialize();
+    const auto activeBefore = forgetActive.load(std::memory_order_seq_cst);
+    const auto epoch = forgetEpoch.load(std::memory_order_seq_cst);
+    const auto activeAfter = forgetActive.load(std::memory_order_seq_cst);
+    return (activeBefore != 0 || activeAfter != 0) ? (epoch | 1u) : epoch;
 }
 
 bool ForgetTracked() {
@@ -1380,7 +1423,7 @@ std::uint64_t ForgetStamp(std::uint64_t address, std::size_t bytes) {
     if (bytes == 0) return 0;
     const auto first = address / ForgetBlockBytes;
     const auto last = (address + bytes - 1) / ForgetBlockBytes;
-    if (last - first >= ForgetSlotCount) return forgetSerial.load(std::memory_order_acquire);
+    if (last - first >= ForgetSlotCount) return forgetEpoch.load(std::memory_order_acquire);
     auto newest = wideForget.load(std::memory_order_acquire);
     for (auto block = first; block <= last; ++block) newest = std::max(newest, forgetSlots[block % ForgetSlotCount].load(std::memory_order_acquire));
     return newest;

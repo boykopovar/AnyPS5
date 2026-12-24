@@ -57,7 +57,7 @@ std::uint32_t SplitWaveCount(const SpirvEmitterState& state, const ShaderWorkgro
     if (threads <= 64u || threads % 64u != 0u) return 1u;
     if (program.Info().sharedMemoryBytes != 0u || program.Info().scratchDwords != 0u) return 1u;
     const auto& requirements = state.requirements;
-    if (requirements.functionLds || requirements.ldsLock || requirements.ldsBufferInt64Atomics || requirements.functionScratch || requirements.gdsInt64Atomics || requirements.sharedInt64Atomics) return 1u;
+    if (requirements.functionLds || requirements.ldsLock || requirements.ldsBufferInt64Atomics || requirements.functionScratch || requirements.gdsInt64Atomics || requirements.sharedInt64Atomics || (requirements.orderedLdsLanes && OrderedLdsLanesActive(state))) return 1u;
     for (const auto* block : program.BlockOrder()) {
         for (const auto* instruction : block->Instructions()) {
             const auto opcode = instruction->Opcode();
@@ -359,6 +359,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.spannedWave = halfHost && target.spannedWaves && program.Resources().stage == IrShaderStage::Compute && !state.requirements.computeDerivatives &&
         (state.splitWaves > 1u || (spannedThreads >= 64u && (spannedThreads % 64u) == 0u && spannedThreads <= 1024u && spannedLdsFits));
     state.laneCount = halfHost && !state.spannedWave ? 2u : 1u;
+    state.wholeWaveWorkgroup = program.Metadata().wholeWaveWorkgroup && state.laneCount == 1u && !state.spannedWave;
     state.spannedAnySubgroup = state.spannedWave && target.spannedAnySubgroup;
     state.spannedShuffleThroughMemory = state.spannedWave && target.spannedShuffleThroughMemory;
     const auto workgroupThreads = workgroup != nullptr ? [&] {
@@ -391,7 +392,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.waveLdsScope = WaveLdsScope(program, workgroup, state.laneCount, state.spannedWave);
     if (const char* guard = std::getenv("APS5_LOOP_GUARD")) state.loopGuardLimit = static_cast<std::uint32_t>(std::strtoul(guard, nullptr, 0));
     // Stopped invocations would leave the wave LDS barriers incomplete.
-    state.bdaStopsInvocations = state.waveLdsScope == 0 && !state.narrowReadFirstLaneExchange && !state.narrowWaveExchange && BdaInvocationsMayStop(program) && program.Resources().stage != IrShaderStage::Mesh;
+    state.bdaStopsInvocations = state.waveLdsScope == 0 && !state.narrowReadFirstLaneExchange && !state.narrowWaveExchange && !(state.requirements.orderedLdsLanes && OrderedLdsLanesActive(state)) && BdaInvocationsMayStop(program) && program.Resources().stage != IrShaderStage::Mesh;
     state.meshWindowBuffer = target.meshWindowBuffer && program.Resources().stage == IrShaderStage::Mesh && program.Metadata().vectorWindowSize != 0u && state.laneCount * MeshWindowInvocations(state) * program.Metadata().vectorWindowSize <= MeshWindowSlotDwords;
     if (target.meshInlineFunctions && program.Resources().stage == IrShaderStage::Mesh) state.module.InlineFunctions();
     state.splitState = program.Metadata().splitState && program.Resources().stage == IrShaderStage::Compute;
