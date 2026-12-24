@@ -1,0 +1,1 @@
+add_compile_definitions(mbedtls_ssl_setup=CurlTlsSetup_nid_no_patch)
