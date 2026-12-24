@@ -40,6 +40,9 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
+#ifdef _WIN32
+#include "prx/libc/include/Shutdown.hpp"
+#endif
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libkernel/Socket/include/SocketError.hpp"
@@ -149,6 +152,7 @@ struct Passage {
     std::uint64_t at = 0;
     PassedGroups groups;
 };
+constexpr int DrainIdleMilliseconds = 1000;
 #endif
 struct Socket : KernelSocketPoll::NativeOwner {
     NativeSocket value;
@@ -166,6 +170,7 @@ struct Socket : KernelSocketPoll::NativeOwner {
     int connectFailure = 0;
     std::mutex sendOrder;
     std::mutex acceptMutex;
+    std::atomic<bool> peerClosing{false};
     std::mutex passageMutex;
     std::deque<Passage> passages;
     std::uint64_t sentUnits = 0;
@@ -186,11 +191,36 @@ struct Socket : KernelSocketPoll::NativeOwner {
     ~Socket() {
         if (value == Invalid) return;
 #ifdef _WIN32
+        if (pairCreated && type == 1) DiscardUnread();
         closesocket(value);
 #else
         ::close(value);
 #endif
     }
+#ifdef _WIN32
+    void DiscardUnread() {
+        const auto sender = peer.lock();
+        if (!sender || LibcExitStarted_nid_no_patch()) return;
+        std::array<char, 4096> discarded;
+        WSAPOLLFD unread{};
+        unread.fd = value;
+        unread.events = POLLRDNORM;
+        sender->peerClosing = true;
+        std::unique_lock order(sender->sendOrder, std::try_to_lock);
+        auto lastReceived = std::chrono::steady_clock::now();
+        while (!order) {
+            if (WSAPoll(&unread, 1, 1) > 0) {
+                if (::recv(value, discarded.data(), static_cast<int>(discarded.size()), 0) <= 0) return;
+                lastReceived = std::chrono::steady_clock::now();
+            } else if (std::chrono::steady_clock::now() - lastReceived > std::chrono::milliseconds(DrainIdleMilliseconds)) {
+                return;
+            }
+            static_cast<void>(order.try_lock());
+        }
+        ::shutdown(sender->value, SD_SEND);
+        while (WSAPoll(&unread, 1, DrainIdleMilliseconds) > 0 && ::recv(value, discarded.data(), static_cast<int>(discarded.size()), 0) > 0) {}
+    }
+#endif
 };
 int ReceiveError(const Socket& socket) {
 #ifdef _WIN32
@@ -1476,6 +1506,7 @@ void SettleHeld(PassedGroups& held, PassedGroups& copies, bool closeOnExec) {
 }
 int LedgerSend(Socket& socket, const char* data, int length, int hostFlags, int guestFlags, PassedGroups* rights = nullptr) {
     if (!Ledgered(socket)) return ::send(socket.value, data, length, hostFlags);
+    std::shared_ptr<Socket> peer;
     std::unique_lock order(socket.sendOrder, std::defer_lock);
     if ((guestFlags & GuestDontWait) == 0) {
         order.lock();
@@ -1483,9 +1514,13 @@ int LedgerSend(Socket& socket, const char* data, int length, int hostFlags, int 
         WSASetLastError(WSAEWOULDBLOCK);
         return -1;
     }
+    if (socket.peerClosing) {
+        WSASetLastError(WSAESHUTDOWN);
+        return -1;
+    }
     const bool passing = rights != nullptr && !rights->empty();
-    const auto peer = passing ? socket.peer.lock() : nullptr;
     if (passing) {
+        peer = socket.peer.lock();
         if (!peer) {
             WSASetLastError(WSAESHUTDOWN);
             return -1;
@@ -1508,6 +1543,8 @@ int LedgerSend(Socket& socket, const char* data, int length, int hostFlags, int 
                 peer->passages.pop_back();
             }
         }
+        order.unlock();
+        peer.reset();
         WSASetLastError(error);
     }
     return -1;
@@ -2501,8 +2538,14 @@ static int WaitForConnect(const Socket& socket) {
     return error;
 }
 static int ConnectStream(Socket& socket, const sockaddr* address, socklen_t size) {
-    if (SetNonBlockingByGuest(socket) || SetHostNonBlocking(socket, 1) != 0) return ::connect(socket.value, address, size);
-    int error = ::connect(socket.value, address, size) == 0 ? 0 : ::WSAGetLastError();
+    int error = 0;
+    bool waits = false;
+    {
+        std::lock_guard lock(socket.modeMutex);
+        waits = !socket.options.nonblocking && SetHostNonBlocking(socket, 1) == 0;
+        if (waits && ::connect(socket.value, address, size) != 0) error = ::WSAGetLastError();
+    }
+    if (!waits) return ::connect(socket.value, address, size);
     if (error == WSAEWOULDBLOCK) error = WaitForConnect(socket);
     {
         std::lock_guard lock(socket.modeMutex);

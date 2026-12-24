@@ -10,12 +10,6 @@
 
 - [GnmBackendUnported](../../../core/libs/prx/libSceFontGs/Export.cpp) (libSceFontGs) - the internal backend callback behind `sceFontSelectGraphicsGnm` throws `sceFontSelectGraphicsGnm_backend_<opcode>` for every opcode, so no Gnm draw backend call completes. Closes when: the Gnm backend opcodes are implemented.
 
-# libSceFreeTypeOt
-
-## add Functional
-
-- [StreamIo](../../../core/libs/prx/libSceFreeTypeOt/src/System.cpp) (libSceFreeTypeOt) - the internal stream I/O callback throws as `FT_Stream_Open` for an offset above `std::streamoff` max. Closes when: that offset returns the FreeType read error instead.
-
 # libSceLibreSsl
 
 ## add Functional
@@ -37,7 +31,6 @@
 
 ## add Functional
 
-- [JSON writeJSON slots](../../../core/libs/prx/libSceNKWebKit/src/WtfJson.cpp) (libSceNKWebKit) - the `ValueWriteJSON` and `ArrayWriteJSON` vtable slots throw because `writeJSON` serialization is not implemented; `ObjectWriteJSON` in [WtfJsonObject.cpp](../../../core/libs/prx/libSceNKWebKit/src/WtfJsonObject.cpp) does the same. Closes when: JSON serialization is implemented.
 - [TrackPrivateBase destructors](../../../core/libs/prx/libSceNKWebKit/src/TrackPrivateBase.cpp) (libSceNKWebKit) - the vtable `CompleteDestructor` and `DeletingDestructor` forward to the `TrackPrivateBase` D1 and D0 exports, which are not implemented. Closes when: those destructors are implemented.
 
 # libSceNpCppWebApi

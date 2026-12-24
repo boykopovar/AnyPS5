@@ -173,13 +173,14 @@ static SDL_AudioDeviceID OpenDevice(AudioOut2Context& context) {
     SDL_AudioSpec obtained{};
     // No format change is allowed: SDL converts to the device's native format itself, so the callback
     // always writes stereo float at 48 kHz.
-    const auto name = SdlDefaultOutputDeviceName();
+    const char* requested = std::getenv("ANYPS5_AUDIO_DEVICE");
+    const auto name = SdlSelectedOutputDeviceName(requested);
     const auto device = SDL_OpenAudioDevice(name.empty() ? nullptr : name.c_str(), 0, &desired, &obtained, 0);
     if (device == 0) {
         AUDIOOUT2_TRACE("SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
         return 0;
     }
-    context.defaultOutput = name;
+    context.defaultOutput = requested != nullptr && name == requested ? std::string() : name;
     context.nextDefaultOutputCheck = Clock::now() + DEFAULT_OUTPUT_CHECK;
     SDL_PauseAudioDevice(device, 0);
     AUDIOOUT2_TRACE("SDL device %u opened: %d Hz, format 0x%x, %u channels, %u samples\n", device, obtained.freq, obtained.format, obtained.channels, obtained.samples);
