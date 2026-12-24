@@ -43,6 +43,10 @@ void* APS5_VABI GuestAllocateTexture_nid_no_patch(void*, std::uint32_t alignment
     return GuestHeap::GuestHeapAlignForGpu_nid_postfix(std::max<std::uint32_t>(alignment, 16), size);
 }
 
+void SpanPitch(AvPlayerVideoEx& video) {
+    video.width = video.pitch;
+}
+
 AvPlayerMemAllocator WithGuestHeapFallback(AvPlayerMemAllocator memory) {
     if (!memory.allocate || !memory.deallocate) {
         memory.allocate = GuestAllocate_nid_no_patch;
@@ -281,6 +285,7 @@ int Player::GetStreamInfoEx(std::uint32_t index, AvPlayerStreamInfoEx& info) {
     std::lock_guard lock(mutex);
     AvPlayerStreamInfoEx described{};
     if (!source || !source->GetStreamInfoEx(index, described)) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
+    if (described.type == StreamTypeVideo) SpanPitch(described.details.video);
     described.type = guestStreamType(described.type);
     described.this_size = info.this_size;
     info = described;
@@ -402,15 +407,21 @@ int Player::SetAvSyncMode(std::uint32_t mode) {
     return SCE_OK;
 }
 
-bool Player::GetVideoData(AvPlayerFrameInfoEx& info) {
+bool Player::takePicture(AvPlayerFrameInfoEx& info) {
     std::lock_guard lock(mutex);
     if (!source || (state != State::Play && state != State::Pause)) return false;
     return source->GetVideoData(info);
 }
 
+bool Player::GetVideoData(AvPlayerFrameInfoEx& info) {
+    if (!takePicture(info)) return false;
+    SpanPitch(info.details.video);
+    return true;
+}
+
 bool Player::GetVideoData(AvPlayerFrameInfo& info) {
     AvPlayerFrameInfoEx extended{};
-    if (!GetVideoData(extended)) return false;
+    if (!takePicture(extended)) return false;
     info = {};
     info.p_data = static_cast<std::uint8_t*>(extended.p_data);
     info.timestamp = extended.timestamp;
