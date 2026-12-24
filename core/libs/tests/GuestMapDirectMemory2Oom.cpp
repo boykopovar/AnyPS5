@@ -70,7 +70,7 @@ static Failures FailEveryAllocation(int type) {
         } catch (const std::bad_alloc&) {
             threw = true;
         }
-        failAt.store(0, std::memory_order_relaxed);
+        const bool failed = failure != 0 && failAt.exchange(0, std::memory_order_relaxed) == 0;
         Require(threw || result == 0);
 
         std::size_t left = 0;
@@ -79,7 +79,7 @@ static Failures FailEveryAllocation(int type) {
         const bool replaced = sceKernelVirtualQuery(target, 0, &info, sizeof(info)) != 0 || info.is_direct != 0;
         if (!threw) {
             Require(replaced && left == available + page);
-            if (failure == 0) continue;
+            if (failure == 0 || failed) continue;
             return failures;
         }
         int blockType = -1;
@@ -100,5 +100,6 @@ int main() {
     std::printf("kept type: %d failures, %d left a change; other type: %d, %d\n", kept.injected, kept.leftAChange, retyped.injected, retyped.leftAChange);
     std::fflush(stdout);
     Require(retyped.injected > kept.injected);
+    if (retyped.leftAChange != kept.leftAChange) std::fputs("a failed type change must not leave the new mapping behind with the old type\n", stderr);
     Require(retyped.leftAChange == kept.leftAChange);
 }
