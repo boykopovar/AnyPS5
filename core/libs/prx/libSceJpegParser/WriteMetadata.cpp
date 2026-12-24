@@ -212,14 +212,25 @@ public:
     }
 
     void Commit(const char* destination, std::uint16_t mode) {
-        if (sceKernelFchmod(file.fd, static_cast<std::uint16_t>(mode & 0777)) != 0)
-            throw std::runtime_error("JPEG metadata writer: failed to preserve file mode");
+        const auto preserveMode = [&] {
+            if (sceKernelFchmod(file.fd, static_cast<std::uint16_t>(mode & 0777)) != 0)
+                throw std::runtime_error("JPEG metadata writer: failed to preserve file mode");
+        };
+#ifdef _WIN32
+        preserveMode();
+#endif
         if (sceKernelFsync(file.fd) != 0)
             throw std::runtime_error("JPEG metadata writer: failed to sync temporary file");
+#ifdef _WIN32
         file.Close();
+#endif
         if (sceKernelRename(kTemporaryPath, destination) != 0)
             throw std::runtime_error("JPEG metadata writer: failed to replace target file");
         owned = false;
+#ifndef _WIN32
+        preserveMode();
+        file.Close();
+#endif
     }
 
     OpenFile file;
@@ -350,12 +361,18 @@ int OpenAndParse(const char* path, OpenFile& file, SourceLayout& layout) {
     if (IsMissingPath(statError)) return kInvalidFile;
     if (statError != 0 || !IsRegularFile(preStat))
         throw std::runtime_error("JPEG metadata writer: cannot stat a regular source file");
-    const int fd = sceKernelOpen(path, SCE_KERNEL_O_RDONLY, 0);
+    if (ResolveArchivedPath_nid_no_patch(path, false) != ResolveArchivedPath_nid_no_patch(path, true))
+        return kInvalidFile;
+    const int fd = sceKernelOpen(path, SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_NOFOLLOW, 0);
+    if (fd == SCE_KERNEL_ERROR_EMLINK)
+        NotImplemented_nid_no_patch("JPEG metadata writer: symbolic link destination");
     if (IsMissingPath(fd)) return kInvalidFile;
     if (fd < 0) throw std::runtime_error("JPEG metadata writer: cannot open source");
     file.fd = fd;
     if (sceKernelFstat(file.fd, &layout.stat) != 0 || !IsRegularFile(layout.stat))
         throw std::runtime_error("JPEG metadata writer: cannot stat the open source");
+    if (layout.stat.st_dev != preStat.st_dev || layout.stat.st_ino != preStat.st_ino)
+        throw std::runtime_error("JPEG metadata writer: source changed while opening");
     return ParseJpeg(file, layout);
 }
 

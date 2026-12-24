@@ -1,6 +1,7 @@
 #include "Decoder/Jpeg.hpp"
 #include "prx/libSceJpegParser/libSceJpegParser.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libkernel/include/Api.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -576,6 +577,58 @@ int main() {
         cwdGuard.active = false;
         Require(chdir_nid_postfix(prevGuestCwd.c_str()) == 0 && getGuestCwd() == prevGuestCwd,
                 "restore guest cwd");
+        const std::string fallbackGuest = "/fallback_only.jpg";
+        const std::filesystem::path fallbackHost("fallback_only.jpg");
+        const std::string fallbackModuleGuest = "/fallback_only.jpg.guest.prx";
+        const std::filesystem::path fallbackModuleHost("fallback_only.jpg.guest.prx");
+        SaveFile(fallbackModuleHost, orig);
+        WriterMeta fileMeta{slots.data(), {{"title", "Selected"}, {"comment", "New"}}, {0, 1, 0, 1, 1}};
+        const auto checkFile = [&](const std::filesystem::path& file) {
+            checkOrder(fileMeta);
+            Require(!std::filesystem::exists(tempPath), "temp removed");
+            CheckExif(suffix, ReadFile(file), true, ZRaw("Selected"), 1, {},
+                      MakeMakerNote({{"GDSC", "New"}}, true), before, after);
+        };
+        Require(callWriter(fallbackGuest, fileMeta) == static_cast<int>(0x809D4038u) && fileMeta.order.empty(),
+                "missing exact destination ignores relinked module fallback");
+        Require(!std::filesystem::exists(fallbackHost) && !std::filesystem::exists(tempPath) &&
+                ReadFile(fallbackModuleHost) == orig, "fallback file unchanged and exact file not created");
+        Require(callWriter(fallbackModuleGuest, fileMeta) == 0, "direct .guest.prx write succeeded");
+        Require(!std::filesystem::exists(fallbackHost) && !std::filesystem::exists(tempPath),
+                "direct .guest.prx write leaves no alias or temp");
+        checkFile(fallbackModuleHost);
+#ifndef _WIN32
+        const std::filesystem::path symlinkTarget("symlink_target.jpg");
+        const std::filesystem::path symlinkHost("symlink_entry.jpg");
+        SaveFile(symlinkTarget, orig);
+        std::filesystem::create_symlink(symlinkTarget, symlinkHost);
+        expectThrow("/symlink_entry.jpg", fileMeta, "final symlink destination rejected");
+        Require(fileMeta.order.empty() && std::filesystem::is_symlink(symlinkHost) &&
+                std::filesystem::read_symlink(symlinkHost) == symlinkTarget &&
+                ReadFile(symlinkTarget) == orig && !std::filesystem::exists(tempPath),
+                "final symlink and target unchanged");
+        const std::filesystem::path danglingHost("dangling_entry.jpg");
+        std::filesystem::create_symlink("missing_link_target.jpg", danglingHost);
+        Require(callWriter("/dangling_entry.jpg", fileMeta) == static_cast<int>(0x809D4038u) && fileMeta.order.empty(),
+                "dangling symlink rejected");
+        Require(std::filesystem::is_symlink(danglingHost) &&
+                std::filesystem::read_symlink(danglingHost) == "missing_link_target.jpg" &&
+                !std::filesystem::exists("missing_link_target.jpg") && !std::filesystem::exists(tempPath),
+                "dangling symlink unchanged");
+        const std::string modeGuest = "/mode_check.jpg";
+        const std::filesystem::path modeHost("mode_check.jpg");
+        for (const std::uint16_t mode : {std::uint16_t{0644}, std::uint16_t{0444}}) {
+            SaveFile(modeHost, orig);
+            Require(sceKernelChmod_nid_postfix(modeGuest.c_str(), mode) == 0, "set source mode");
+            Require(callWriter(modeGuest, fileMeta) == 0, "writer succeeded preserving mode");
+            FileStat modeStat{};
+            Require(lstat_nid_postfix(modeGuest.c_str(), &modeStat) == 0 &&
+                    (modeStat.st_mode & 0170000) == 0100000 &&
+                    (modeStat.st_mode & 07777) == mode, "POSIX mode preserved");
+            checkFile(modeHost);
+            Require(sceKernelChmod_nid_postfix(modeGuest.c_str(), 0644) == 0, "restore writable mode");
+        }
+#endif
         parser.active = false;
         Require(_ZN23sceMetadataReaderWriter10jpegParser18jpegParserFinalizeEv() == 0, "parser finalize");
         Require(g_zeroAllocs > 0 && g_allocs + g_zeroAllocs == g_frees, "allocator balance");
