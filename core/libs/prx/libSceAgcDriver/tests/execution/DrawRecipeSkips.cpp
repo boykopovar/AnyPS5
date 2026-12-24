@@ -46,7 +46,6 @@ using ShaderRecompiler::ShaderStage;
 constexpr std::size_t BlockBytes = 65536;
 constexpr std::uint32_t Samples = 4;
 
-// MinGW rejects static objects aligned above 8192 bytes, so align a block inside a larger buffer at run time.
 constexpr std::size_t MultisampledBytes = 4 * BlockBytes;
 std::array<std::byte, MultisampledBytes + BlockBytes> MultisampledStorage{};
 
@@ -127,12 +126,12 @@ ColorTarget MultisampledTarget() {
     return color;
 }
 
-std::shared_ptr<const AgcDriver::DrawRecipe> Draw(const Context& context, AgcDriver::VulkanDevice& device, const Shaders& compiled, const State& state, bool wantRecipe) {
+std::shared_ptr<const AgcDriver::DrawRecipe> Draw(const Context& context, AgcDriver::VulkanDevice& device, const Shaders& compiled, const State& state, bool wantRecipe, std::uint32_t vertices = 3u) {
     const std::array<CompiledShader, 2> shaders{{
         {ShaderStage::Vertex, &compiled.vertex, 0},
         {ShaderStage::Fragment, &compiled.pixel, PixelPushOffset(compiled.vertexPush, device.Target())}
     }};
-    const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(Triangles().size()), 0, 1, 0, false};
+    const AgcDriver::Pm4::DrawParameters draw{0, vertices, 0, 1, 0, false};
     std::shared_ptr<const AgcDriver::DrawRecipe> recipe;
     AgcDriver::Graphics::Draw(context, state, draw, shaders, {}, wantRecipe ? &recipe : nullptr);
     return recipe;
@@ -199,8 +198,15 @@ int main() {
         before = after;
         recipe = Draw(context, *device, shaders, TargetState(MultisampledTarget(), Samples), true);
         after = DrawRecipeSkips();
-        Expect(recipe == nullptr, "a multisampled draw built a recipe");
-        ExpectCounted(before, after, DrawRecipeSkip::Multisampled, "a multisampled draw");
+        Expect(recipe != nullptr, "a draw whose targets are all multisampled built no recipe:" + Describe(before, after));
+        ExpectCounted(before, after, DrawRecipeSkip::Built, "a draw whose targets are all multisampled");
+        before = after;
+        auto quads = resident;
+        quads.quadList = true;
+        recipe = Draw(context, *device, shaders, quads, true, 4u);
+        after = DrawRecipeSkips();
+        Expect(recipe == nullptr, "a quad list draw built a recipe");
+        ExpectCounted(before, after, DrawRecipeSkip::QuadList, "a quad list draw");
         recorder.Submit();
         recorder.Sync();
         std::puts("draw recipe skips tests passed");

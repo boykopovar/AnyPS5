@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include "prx/libkernel/Time/include/TimeScaleConfig.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <chrono>
 #include <cstdint>
@@ -49,7 +50,7 @@ int main(int argc, char** argv) {
     constexpr std::uint64_t minuteMicros = 60ULL * 1000 * 1000;
     constexpr std::uint64_t sleptMicros = 50ULL * 1000;
     const char* scaleText = std::getenv("APS5_TIME_SCALE");
-    const double scale = scaleText ? std::strtod(scaleText, nullptr) : 1.0;
+    const double scale = KernelTime::ParseTimeScale(scaleText).scale;
     const auto elapsedMicros = static_cast<std::uint64_t>(static_cast<double>(sleptMicros) * (scale > 0.0 ? scale : 1.0));
     const auto minimumElapsedMicros = elapsedMicros * 19 / 20;
     if (argc > 1 && std::strcmp(argv[1], "rdtsc") == 0) {
@@ -86,6 +87,20 @@ int main(int argc, char** argv) {
     Require(first < minuteMicros, "first process time wrapped");
     Require(first >= minimumElapsedMicros, "first process time does not include the time before the first call");
     Require(sceKernelGetProcessTime() >= first, "process time went backwards");
+    for (const int clockId : {4, 5, 7, 8, 11, 12}) {
+        KernelTimespec start{};
+        KernelTimespec end{};
+        const std::uint64_t earliestStart = sceKernelGetProcessTime();
+        Require(clock_gettime_nid_postfix(clockId, &start) == 0, "monotonic clock_gettime failed");
+        const std::uint64_t latestStart = sceKernelGetProcessTime();
+        const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(sleptMicros);
+        while (std::chrono::steady_clock::now() < until) std::this_thread::sleep_until(until);
+        const std::uint64_t earliestEnd = sceKernelGetProcessTime();
+        Require(clock_gettime_nid_postfix(clockId, &end) == 0, "monotonic clock_gettime failed");
+        const std::uint64_t latestEnd = sceKernelGetProcessTime();
+        const std::int64_t clockMicros = ((end.tv_sec - start.tv_sec) * 1000000000LL + (end.tv_nsec - start.tv_nsec)) / 1000;
+        Require(clockMicros + 1 >= static_cast<std::int64_t>(earliestEnd - latestStart) && clockMicros <= static_cast<std::int64_t>(latestEnd - earliestStart) + 1, "monotonic clock_gettime does not advance with the process time at the time scale");
+    }
     const std::uint64_t beforeClock = sceKernelGetProcessTime();
     const std::int64_t clocked = clock_nid_postfix();
     const std::uint64_t afterClock = sceKernelGetProcessTime();
