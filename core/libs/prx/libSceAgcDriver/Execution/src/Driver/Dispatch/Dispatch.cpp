@@ -248,12 +248,12 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             }
             if ((state == VulkanDevice::PipelineAhead::Start || state == VulkanDevice::PipelineAhead::Building) && !AwaitPipelineAhead(*localDevice, *result)) buildingWords = std::max(buildingWords, result->spirv.size());
         }
-        ForEachSplitTableCallPart(now.size(), [&](std::size_t index) {
+        for (const auto part : now) {
             try {
-                localDevice->PrebuildComputePipeline(*parts[now[index]].result, address);
+                localDevice->PrebuildComputePipeline(*parts[part].result, address, false);
             } catch (const std::exception&) {
             }
-        });
+        }
     };
     const auto repeat = SplitTableCallRepeatPart(split);
     std::vector<std::size_t> first;
