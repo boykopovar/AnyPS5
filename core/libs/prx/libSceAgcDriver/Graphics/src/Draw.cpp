@@ -2161,6 +2161,7 @@ struct DrawInputs {
     std::uint32_t meshLayerStride = 0;
     std::vector<std::uint32_t> restartTable;
     std::uint32_t expandedIndexCount = 0;
+    std::size_t paddedIndexBytes = 0;
     const VertexInputLayout& VertexLayout() const { return retainedVertexInput != nullptr ? *retainedVertexInput : vertexInput; }
 };
 
@@ -2601,6 +2602,12 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         Require(!sampleMaskAfterEarlyTests, "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported while occlusion queries count samples: the early tests would count the masked pixels");
     };
     requireCompatibleSampleCounting();
+    const auto waitForIndices = [&](std::size_t bytes) {
+        if (!deviceCurrent || draw.indirect) return true;
+        if (!Recorder::FlushDrawIndices(context.recorder, draw.indexAddress, bytes, deviceCurrent)) return false;
+        requireCompatibleSampleCounting();
+        return true;
+    };
     timer.phase(PhaseValidate);
     timing.Mark("validate");
     inputs.maxIndex = draw.indexed ? 0u : draw.firstVertex + draw.indexCount - 1u;
@@ -2694,10 +2701,15 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         inputs.indexOffset = 0;
         inputs.expandedIndexCount = outputIndexCount;
         inputs.indices = std::move(indexCopy);
+        if (draw.indexed && draw.indexCount > draw.indexLimit) inputs.paddedIndexBytes = expandedIndexBytes;
     } else if (const bool compacts = draw.indexed && state.primitiveRestart && !context.primitiveListRestart && !state.stages.mesh && (state.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST || state.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST || state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST); compacts || (draw.indexed && draw.indexCount > draw.indexLimit)) {
         const auto drawnBytes = static_cast<std::size_t>(draw.indexCount) * draw.indexSize;
         if (drawnBytes == 0) {
             inputs.nothing = true;
+            return inputs;
+        }
+        if (!waitForIndices(static_cast<std::size_t>(indexBytes))) {
+            inputs.result = DrawResult::RecorderLost;
             return inputs;
         }
         GuestMemory::FlushGpuWrites(draw.indexAddress, static_cast<std::size_t>(indexBytes));
@@ -2726,6 +2738,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         inputs.indexCount = count;
         inputs.listRestartPrimitive = primitiveSize;
         inputs.indices = std::move(compacted);
+        if (draw.indexCount > draw.indexLimit) inputs.paddedIndexBytes = drawnBytes;
         inputs.indexHandle = inputs.indices->Handle();
         inputs.indexOffset = 0;
     } else if (draw.indexed) {
@@ -2734,12 +2747,9 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         const auto use = draw.indexSize == 2 ? (skipRestart ? Recorder::SnapshotUse::Index16Restart : Recorder::SnapshotUse::Index16) : (skipRestart ? Recorder::SnapshotUse::Index32Restart : Recorder::SnapshotUse::Index32);
         const bool restartTable = skipRestart && state.stages.mesh && (state.stages.mesh->inputPrimitive == 5 || state.stages.mesh->inputPrimitive == 6);
         const auto* behindWriter = needsResolvedVertexIndex ? nullptr : InPlaceIndexBehindWriter(context, draw.indexAddress, static_cast<std::size_t>(indexBytes), draw.indexSize, static_cast<bool>(state.stages.mesh), skipRestart, draw.firstVertex);
-        if (behindWriter == nullptr && deviceCurrent && !draw.indirect) {
-            if (!Recorder::FlushDrawIndices(context.recorder, draw.indexAddress, static_cast<std::size_t>(indexBytes), deviceCurrent)) {
-                inputs.result = DrawResult::RecorderLost;
-                return inputs;
-            }
-            requireCompatibleSampleCounting();
+        if (behindWriter == nullptr && !waitForIndices(static_cast<std::size_t>(indexBytes))) {
+            inputs.result = DrawResult::RecorderLost;
+            return inputs;
         }
         const auto* import = behindWriter != nullptr ? behindWriter : InPlaceDrawInput(context, draw.indexAddress, static_cast<std::size_t>(indexBytes), draw.indexSize, nullptr, static_cast<std::size_t>(indexBytes), reads);
         DrawInputCopy copy;
@@ -3522,7 +3532,7 @@ void keepRecordedDraw(Recorder& recorder, const std::shared_ptr<ShaderResources>
     recorder.Retain(resources);
     recorder.Retain(pipeline);
     recorder.Retain(framebuffer);
-    recorder.Retain(inputs.indices);
+    recorder.Keep(inputs.indices, inputs.paddedIndexBytes);
     for (const auto& buffer : inputs.vertexBuffers) recorder.Retain(buffer);
     if (scratchOwner != nullptr) recorder.Keep(std::move(scratchOwner));
     for (const auto& target : residents) recorder.Retain(target);

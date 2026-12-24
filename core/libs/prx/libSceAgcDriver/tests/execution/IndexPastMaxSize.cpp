@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
@@ -9,6 +11,8 @@
 #include <iostream>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <mutex>
 #include <span>
 #include <string>
 #include <stdexcept>
@@ -72,7 +76,7 @@ AgcDriver::Pm4::DrawParameters Resolve(const Case& test) {
     return AgcDriver::Pm4::ResolveDraw(packet, queue);
 }
 
-void Draw(AgcDriver::VulkanDevice& device, const Case& test) {
+void Draw(AgcDriver::VulkanDevice& device, const Case& test, const std::function<bool()>& deviceCurrent = {}, std::size_t* keptBytes = nullptr) {
     Pixels.fill(std::byte{0});
     const auto target = device.Target();
 
@@ -128,7 +132,8 @@ void Draw(AgcDriver::VulkanDevice& device, const Case& test) {
     state.blend.colorWriteMask = 15;
     state.blends = {state.blend};
     state.blendConstants = {};
-    device.Draw(state, Resolve(test), shaders);
+    device.Draw(state, Resolve(test), shaders, {}, nullptr, nullptr, 0, nullptr, std::nullopt, deviceCurrent);
+    if (keptBytes != nullptr) *keptBytes = AgcDriver::Graphics::Recorder::Active()->OpenKeptBytes();
     device.WaitIdle();
 }
 
@@ -168,6 +173,21 @@ int main() {
         for (const auto& [test, columns] : cases) {
             Draw(*device, test);
             Check(test, columns);
+        }
+        {
+            constexpr std::uint32_t Count = 1u << 20u;
+            const Case waiting{"pending index write", &Points, Point, 1, Count};
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            auto* recorder = AgcDriver::Graphics::Recorder::Active();
+            Require(recorder != nullptr && recorder->HasTimeline(), "no recorder with a timeline");
+            static_cast<void>(recorder->Commands());
+            recorder->NotePendingWrite(reinterpret_cast<std::uintptr_t>(Indices16.data()), sizeof(Indices16));
+            unsigned resumed = 0;
+            std::size_t kept = 0;
+            Draw(*device, waiting, [&] { ++resumed; return true; }, &kept);
+            Require(resumed == 1, "the padded draw waited for its indices with the GPU mutex held");
+            Require(kept >= Count * sizeof(std::uint16_t), "the zero-padded index buffer was not charged to the recorder's kept bytes");
+            Check(waiting, {8, 20});
         }
         try {
             Draw(*device, {"INDEX_COUNT far past MAX_SIZE", &Points, Point, 1, 0xffffffffu});
