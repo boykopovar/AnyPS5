@@ -991,8 +991,14 @@ int APS5_VABI sceUltQueueDataResourcePoolCreate(void* pool, const char* name, st
     state->_waitingPool = waitingQueueResourcePool;
     state->_workArea = workArea;
     if (!CopyUltName(state->_name, name)) return ULT_ERROR_NULL;
-    state->_data.resize(numData * dataSize);
-    state->_next.resize(numData);
+    try {
+        state->_data.resize(numData * dataSize);
+        state->_next.resize(numData);
+    } catch (const std::length_error&) {
+        return ULT_ERROR_RANGE;
+    } catch (const std::bad_alloc&) {
+        return ULT_ERROR_RANGE;
+    }
     for (std::uint32_t slot = 0; slot < numData; ++slot) {
         state->_next[slot] = slot + 1u < numData ? slot + 1u : UINT32_MAX;
     }
