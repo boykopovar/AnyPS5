@@ -39,13 +39,6 @@ void UnregisterLiveBlock(void* block, const NodeListState* expectedState) noexce
     }
 }
 
-std::shared_ptr<NodeListState> LookupLiveState(void* block) {
-    if (block == nullptr) return nullptr;
-    std::lock_guard<std::mutex> lock(g_liveBlocksMutex);
-    const auto it = g_liveBlocks.find(block);
-    return it != g_liveBlocks.end() ? it->second.state : nullptr;
-}
-
 bool IsOwnedLiveBlock(void* block, const XmlHandle* owner) {
     if (block == nullptr || owner == nullptr) return false;
     std::lock_guard<std::mutex> lock(g_liveBlocksMutex);
@@ -123,16 +116,29 @@ bool HandleCleared(const XmlHandle* guest, const char* function) {
     return current.impl == nullptr;
 }
 
+bool SameGuestHandle(const XmlHandle* guest, const XmlHandle& expected) {
+    XmlHandle current{};
+    return CopyInGuest(current, guest) && current.impl == expected.impl;
+}
+
 std::shared_ptr<NodeListState> StateOf(const XmlHandle* guest, const XmlHandle& self, const char* function) {
     NodeListState* state = nullptr;
-    if (!CopyInGuest(state, reinterpret_cast<NodeListState* const*>(self.impl))) {
-        if (HandleCleared(guest, function)) return nullptr;
-        throw std::logic_error(std::string(function) + ": reading an unreadable node list block");
+    std::shared_ptr<NodeListState> registeredState;
+    bool blockRead = false;
+    {
+        std::lock_guard<std::mutex> lock(g_liveBlocksMutex);
+        const auto it = g_liveBlocks.find(self.impl);
+        if (it != g_liveBlocks.end()) {
+            registeredState = it->second.state;
+            blockRead = CopyInGuest(state, reinterpret_cast<NodeListState* const*>(self.impl));
+        }
     }
-    const std::shared_ptr<NodeListState> registeredState = LookupLiveState(self.impl);
     if (HandleCleared(guest, function)) return nullptr;
     if (registeredState == nullptr) {
         throw std::logic_error(std::string(function) + ": invalid node list state");
+    }
+    if (!blockRead) {
+        throw std::logic_error(std::string(function) + ": reading an unreadable node list block");
     }
     if (registeredState.get() != state) {
         throw std::logic_error(std::string(function) + ": invalid node list state");
@@ -290,7 +296,9 @@ void NodeListCopy(XmlHandle* self, const XmlHandle* other) {
     }
     const std::shared_ptr<NodeListState> source = StateOf(other, localOther, fn);
     if (source == nullptr) {
-        if (oldState == nullptr) WriteGuestHandle(self, XmlHandle{nullptr}, fn);
+        if (oldState == nullptr && SameGuestHandle(self, localSelf) && !IsOwnedLiveBlock(localSelf.impl, self)) {
+            WriteGuestHandle(self, XmlHandle{nullptr}, fn);
+        }
         return;
     }
     Attach(self, source->allocator, source->userData, &source->items, fn);

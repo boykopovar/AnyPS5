@@ -19,8 +19,11 @@ std::atomic<bool> g_resumeListState{false};
 thread_local bool t_waitAtListState = false;
 
 std::atomic<void*> g_watchRead{nullptr};
+std::atomic<int> g_watchSkip{0};
 std::atomic<bool> g_readEntered{false};
 std::atomic<bool> g_resumeRead{false};
+std::atomic<void*> g_freedBlock{nullptr};
+std::atomic<int> g_freedBlockReads{0};
 
 void Require(bool value, const char* what) {
     if (value) return;
@@ -127,10 +130,16 @@ void operator delete[](void* pointer, std::size_t) noexcept { ::operator delete(
 
 extern "C" bool GuestCopyIn_nid_no_patch(void* destination, const void* source, std::size_t bytes) {
     std::memcpy(destination, source, bytes);
+    void* freed = g_freedBlock.load();
+    if (freed != nullptr && source == freed) g_freedBlockReads.fetch_add(1);
     void* watched = g_watchRead.load();
-    if (watched != nullptr && source == watched && bytes == sizeof(void*) && g_watchRead.compare_exchange_strong(watched, nullptr)) {
-        g_readEntered.store(true);
-        while (!g_resumeRead.load()) std::this_thread::yield();
+    if (watched != nullptr && source == watched && bytes == sizeof(void*)) {
+        if (g_watchSkip.load() > 0) {
+            g_watchSkip.fetch_sub(1);
+        } else if (g_watchRead.compare_exchange_strong(watched, nullptr)) {
+            g_readEntered.store(true);
+            while (!g_resumeRead.load()) std::this_thread::yield();
+        }
     }
     return true;
 }
@@ -169,8 +178,14 @@ void StartPoolListInto(PoolAllocator& allocator, XmlHandle* list) {
 
 void ResetReadHook() {
     g_watchRead.store(nullptr);
+    g_watchSkip.store(0);
     g_readEntered.store(false);
     g_resumeRead.store(false);
+}
+
+void ResetFreedMonitor() {
+    g_freedBlock.store(nullptr);
+    g_freedBlockReads.store(0);
 }
 
 std::thread ArmTerminator(XmlHandle* handle, void* watchedRead) {
@@ -185,8 +200,9 @@ std::thread ArmTerminator(XmlHandle* handle, void* watchedRead) {
     });
 }
 
-std::thread ArmReplacementTerminator(XmlHandle* handle, void* watchedRead, PoolAllocator& allocator, XmlHandle* replacement, XmlNodeId item) {
+std::thread ArmReplacementTerminator(XmlHandle* handle, void* watchedRead, PoolAllocator& allocator, XmlHandle* replacement, XmlNodeId item, int skip = 0) {
     ResetReadHook();
+    g_watchSkip.store(skip);
     g_watchRead.store(watchedRead);
     void* const block = handle->impl;
     return std::thread([handle, block, &allocator, replacement, item] {
@@ -247,7 +263,7 @@ void TestCopySourceTerminatedBeforeLookup() {
     XmlHandle other = source;
     XmlHandle dest{nullptr};
 
-    std::thread terminator = ArmTerminator(&other, source.impl);
+    std::thread terminator = ArmTerminator(&other, &other);
     bool threw = false;
     try {
         XmlDom::NodeListCopy(&dest, &other);
@@ -269,7 +285,7 @@ void TestClearTerminatedBeforeLookup() {
     const XmlNodeId item{reinterpret_cast<void*>(0x1111), reinterpret_cast<void*>(0x2222), 1};
     Require(XmlDom::NodeListInsertLast(&list, item) == 0, "insertLast");
 
-    std::thread terminator = ArmTerminator(&list, list.impl);
+    std::thread terminator = ArmTerminator(&list, &list);
     bool threw = false;
     int result = 0;
     try {
@@ -289,7 +305,7 @@ void TestTerminateRacesWithTerminate() {
     TestAllocator allocator{};
     XmlHandle list = StartList(allocator);
 
-    std::thread terminator = ArmTerminator(&list, list.impl);
+    std::thread terminator = ArmTerminator(&list, &list);
     bool threw = false;
     int result = 0;
     try {
@@ -309,7 +325,7 @@ void TestSelfCopyTerminatedBeforeLookup() {
     TestAllocator allocator{};
     XmlHandle list = StartList(allocator);
 
-    std::thread terminator = ArmTerminator(&list, list.impl);
+    std::thread terminator = ArmTerminator(&list, &list);
     bool threw = false;
     try {
         XmlDom::NodeListCopy(&list, &list);
@@ -334,7 +350,7 @@ void TestCopyDestinationTerminatedBeforeLookup() {
     const XmlNodeId sourceItem{reinterpret_cast<void*>(0x5555), reinterpret_cast<void*>(0x6666), 1};
     Require(XmlDom::NodeListInsertLast(&source, sourceItem) == 0, "insertLast on the source");
 
-    std::thread terminator = ArmTerminator(&dest, dest.impl);
+    std::thread terminator = ArmTerminator(&dest, &dest);
     bool threw = false;
     try {
         XmlDom::NodeListCopy(&dest, &source);
@@ -400,7 +416,7 @@ void TestClearStaleHandleReplacedAfterBlockRead() {
 
     XmlHandle replacement{nullptr};
     const XmlNodeId replacementItem{reinterpret_cast<void*>(0x3333), reinterpret_cast<void*>(0x4444), 2};
-    std::thread terminator = ArmReplacementTerminator(&list, staleBlock, allocator, &replacement, replacementItem);
+    std::thread terminator = ArmReplacementTerminator(&list, &list, allocator, &replacement, replacementItem, 1);
 
     bool threw = false;
     int result = 0;
@@ -412,7 +428,7 @@ void TestClearStaleHandleReplacedAfterBlockRead() {
     terminator.join();
 
     Require(!threw, "a stale handle replaced after the block read clears without throwing");
-    Require(result == XmlDom::ListNotInitialized, "the stale handle reports not initialized");
+    Require(result == 0, "the clear that read the handle before the replacement clears its captured state");
     Require(list.impl == nullptr, "the terminated handle stays cleared");
     Require(replacement.impl == staleBlock, "the replacement list owns the reused block");
     Require(XmlDom::NodeListLength(&replacement) == 1, "the replacement list keeps its items");
@@ -438,7 +454,7 @@ void TestCopyLostSourcePreservesDestination() {
     Require(XmlDom::NodeListInsertLast(&source, sourceItem) == 0, "insertLast on the source");
 
     XmlHandle other = source;
-    std::thread terminator = ArmTerminator(&other, source.impl);
+    std::thread terminator = ArmTerminator(&other, &other);
     bool threw = false;
     try {
         XmlDom::NodeListCopy(&dest, &other);
@@ -473,7 +489,7 @@ void TestCopyLostSourcePreservesDestinationBeforeBlockRead() {
     Require(XmlDom::NodeListInsertLast(&source, sourceItem) == 0, "insertLast on the source");
 
     XmlHandle other = source;
-    std::thread terminator = ArmTerminator(&other, &other);
+    std::thread terminator = ArmTerminator(&other, &dest);
     bool threw = false;
     try {
         XmlDom::NodeListCopy(&dest, &other);
@@ -510,7 +526,7 @@ void TestCopyLostSourceLeavesUnownedDestinationNull() {
     Require(XmlDom::NodeListInsertLast(&source, sourceItem) == 0, "insertLast on the source");
 
     XmlHandle other = source;
-    std::thread terminator = ArmTerminator(&other, source.impl);
+    std::thread terminator = ArmTerminator(&other, &other);
     bool threw = false;
     try {
         XmlDom::NodeListCopy(&dest, &other);
@@ -538,6 +554,91 @@ void TestCopyLostSourceLeavesUnownedDestinationNull() {
     Require(CountLiveBlocks(allocator) == 0, "the other list block is freed");
 }
 
+void TestCopyTerminatedSourceBlockNotRead() {
+    TestAllocator allocator{};
+    XmlHandle source{nullptr};
+    StartListInto(allocator, &source);
+    const XmlNodeId item{reinterpret_cast<void*>(0x1111), reinterpret_cast<void*>(0x2222), 1};
+    Require(XmlDom::NodeListInsertLast(&source, item) == 0, "insertLast on the source");
+    void* const sourceBlock = source.impl;
+
+    XmlHandle other = source;
+    XmlHandle dest{nullptr};
+
+    ResetReadHook();
+    ResetFreedMonitor();
+    g_watchRead.store(&other);
+    std::thread terminator([&] {
+        while (!g_readEntered.load()) std::this_thread::yield();
+        const int result = XmlDom::NodeListTerminate(&other);
+        Require(result == 0, "terminate releases the source list");
+        Require(other.impl == nullptr, "terminate clears the source handle");
+        g_freedBlock.store(sourceBlock);
+        g_resumeRead.store(true);
+    });
+
+    bool threw = false;
+    try {
+        XmlDom::NodeListCopy(&dest, &other);
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    terminator.join();
+
+    Require(!threw, "a copy whose source is freed before the registry lookup does not throw");
+    Require(dest.impl == nullptr, "the copy of a freed source installs no block");
+    Require(g_freedBlockReads.load() == 0, "the copy never reads the freed source block");
+    Require(allocator.blocks.size() == 1, "the copy of a freed source allocates no block");
+    Require(CountLiveBlocks(allocator) == 0, "no block remains live");
+    Require(!XmlDom::NodeListIsAvailable(&other), "the terminated source is no longer available");
+    ResetFreedMonitor();
+}
+
+void TestCopyDestinationInitializedDuringValidation() {
+    TestAllocator allocator{};
+    XmlHandle dest{nullptr};
+
+    XmlHandle source{nullptr};
+    StartListInto(allocator, &source);
+    const XmlNodeId sourceItem{reinterpret_cast<void*>(0x5555), reinterpret_cast<void*>(0x6666), 4};
+    Require(XmlDom::NodeListInsertLast(&source, sourceItem) == 0, "insertLast on the source");
+    XmlHandle other = source;
+
+    const XmlNodeId destItem{reinterpret_cast<void*>(0x3333), reinterpret_cast<void*>(0x4444), 3};
+
+    ResetReadHook();
+    g_watchRead.store(&dest);
+    std::thread initializer([&] {
+        while (!g_readEntered.load()) std::this_thread::yield();
+        Require(XmlDom::NodeListTerminate(&other) == 0, "terminate releases the source list");
+        Require(other.impl == nullptr, "terminate clears the source handle");
+        StartListInto(allocator, &dest);
+        Require(dest.impl != nullptr, "the second caller initializes the destination");
+        Require(XmlDom::NodeListInsertLast(&dest, destItem) == 0, "insertLast on the initialized destination");
+        g_resumeRead.store(true);
+    });
+
+    bool threw = false;
+    try {
+        XmlDom::NodeListCopy(&dest, &other);
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    initializer.join();
+
+    Require(!threw, "a copy whose destination is initialized during validation does not throw");
+    Require(dest.impl != nullptr, "the initialized destination keeps its handle");
+    Require(XmlDom::NodeListIsAvailable(&dest), "the initialized destination is available");
+    Require(XmlDom::NodeListLength(&dest) == 1, "the initialized destination keeps its items");
+    const XmlNodeId kept = XmlDom::NodeListItem(&dest, 0);
+    Require(SameItem(kept, destItem), "the initialized destination item is intact");
+    Require(!XmlDom::NodeListIsAvailable(&other), "the terminated source is no longer available");
+    Require(CountLiveBlocks(allocator) == 1, "only the initialized destination block remains live");
+
+    Require(XmlDom::NodeListTerminate(&dest) == 0, "the initialized destination terminates");
+    Require(CountLiveBlocks(allocator) == 0, "the initialized destination block is freed");
+}
+
 }
 
 int main() {
@@ -552,5 +653,7 @@ int main() {
     TestCopyLostSourcePreservesDestination();
     TestCopyLostSourcePreservesDestinationBeforeBlockRead();
     TestCopyLostSourceLeavesUnownedDestinationNull();
+    TestCopyTerminatedSourceBlockNotRead();
+    TestCopyDestinationInitializedDuringValidation();
     return 0;
 }
