@@ -684,6 +684,18 @@ static void TestNullContainerItems() {
     WKRelease(dictionary);
     Require(liveNullItemProbes == 2);
 
+    const void* createdKeys[] = { key, otherKey, key };
+    const void* createdValues[] = { nullptr, last, first };
+    auto* createdDictionary = WKDictionaryCreate(createdKeys, createdValues, 3);
+    Require(WKDictionaryGetSize(createdDictionary) == 2);
+    Require(WKDictionaryGetItemForKey(createdDictionary, key) == nullptr);
+    Require(WKDictionaryGetItemForKey(createdDictionary, otherKey) == last);
+    auto* createdKeyArray = WKDictionaryCopyKeys(createdDictionary);
+    Require(WKArrayGetSize(createdKeyArray) == 2);
+    WKRelease(createdKeyArray);
+    WKRelease(createdDictionary);
+    Require(liveNullItemProbes == 2);
+
     WKRelease(otherKey);
     WKRelease(key);
     WKRelease(last);
