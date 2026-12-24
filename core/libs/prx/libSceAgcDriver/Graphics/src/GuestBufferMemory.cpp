@@ -9457,6 +9457,12 @@ struct ResidentShadow {
         std::uint64_t importSerial = 0;
         std::vector<std::byte> host;
     };
+    struct ClosedProof {
+        std::uint64_t changes = 0;
+        std::uint64_t generation = 0;
+        std::uint64_t reachSerial = 0;
+        bool operator==(const ClosedProof&) const = default;
+    };
     struct CopyBack {
         std::shared_ptr<Buffer> snapshot;
         VkBuffer source = VK_NULL_HANDLE;
@@ -9472,6 +9478,7 @@ struct ResidentShadow {
         bool landing = false;
         std::uint64_t trapRelease = 0;
         std::uint64_t trapGeneration = 0;
+        ClosedProof closed;
     };
     bool promoted = false;
     VkDevice device = VK_NULL_HANDLE;
@@ -9881,12 +9888,20 @@ std::pair<std::uint64_t, std::uint64_t> trapPages(std::uint64_t begin, std::uint
     return {begin & ~(TrapPage - 1), (end + TrapPage - 1) & ~(TrapPage - 1)};
 }
 
-bool trapPagesClosed(const ResidentShadow& shadow) {
+bool trapPagesClosed(ResidentShadow& shadow) {
 #ifdef _WIN32
+    ResidentShadow::ClosedProof proof{GuestWriteWatch::GuestWriteWatchReadTrapChanges_nid_postfix(), GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix(), 0};
+    {
+        std::lock_guard lock(Shadows().mutex);
+        proof.reachSerial = shadow.back.reachSerial;
+    }
+    if (proof == shadow.back.closed) return true;
     const auto [first, last] = trapPages(shadow.begin, shadow.end);
     std::uint64_t closed = 0;
     GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(static_cast<std::uintptr_t>(shadow.begin), static_cast<std::size_t>(shadow.end - shadow.begin), +[](void* context, std::uintptr_t begin, std::uintptr_t end) { *static_cast<std::uint64_t*>(context) += end - begin; }, &closed);
-    return closed == last - first;
+    if (closed != last - first) return false;
+    shadow.back.closed = proof;
+    return true;
 #else
     static_cast<void>(shadow);
     return true;

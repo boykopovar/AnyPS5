@@ -39,6 +39,7 @@ bool GuestWriteWatchResolveReadTrapsLater_nid_postfix(std::uintptr_t address, st
 void GuestWriteWatchReleaseReads_nid_postfix(std::uintptr_t address, std::size_t bytes);
 void GuestWriteWatchRearmReadTraps_nid_postfix();
 std::uint64_t GuestWriteWatchReadTrapGeneration_nid_postfix();
+std::uint64_t GuestWriteWatchReadTrapChanges_nid_postfix();
 bool GuestWriteWatchAwaitsReadTrap_nid_postfix(std::uint64_t thread);
 bool GuestWriteWatchBeginUntrappedAccess_nid_postfix(const void* pointer, std::size_t bytes);
 void GuestWriteWatchEndUntrappedAccess_nid_postfix(const void* pointer, std::size_t bytes);
