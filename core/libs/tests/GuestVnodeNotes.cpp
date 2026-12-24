@@ -1,0 +1,191 @@
+#include "prx/libkernel/include/Api.hpp"
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <source_location>
+#include <string>
+
+static constexpr std::int16_t EvfiltVnode = -4;
+static constexpr std::uint16_t EvAdd = 0x0001;
+static constexpr std::uint16_t EvClear = 0x0020;
+static constexpr std::uint32_t NoteDelete = 0x0001;
+static constexpr std::uint32_t NoteWrite = 0x0002;
+static constexpr std::uint32_t NoteExtend = 0x0004;
+static constexpr std::uint32_t NoteAttrib = 0x0008;
+static constexpr std::uint32_t NoteLink = 0x0010;
+static constexpr int ReadWrite = 0x0002;
+static constexpr int Create = 0x0200;
+static constexpr int Directory = 0x00020000;
+
+static void Require(bool value, std::source_location location = std::source_location::current()) {
+    if (!value) {
+        std::fprintf(stderr, "vnode notes check failed at %s:%u\n", location.file_name(), static_cast<unsigned>(location.line()));
+        std::abort();
+    }
+}
+
+static std::string TemporaryName(const char* stem) {
+    return std::string("anyps5-vnode-") + stem + "-" + std::to_string(getpid_nid_postfix()) + "-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+}
+
+static int Watch(int descriptor, std::uint32_t notes) {
+    const int kq = kqueue_nid_postfix();
+    Require(kq >= 0);
+    KernelEvent change{};
+    change.ident = static_cast<std::uintptr_t>(descriptor);
+    change.filter = EvfiltVnode;
+    change.flags = EvAdd | EvClear;
+    change.fflags = notes;
+    Require(kevent_nid_postfix(kq, &change, 1, nullptr, 0, nullptr) == 0);
+    return kq;
+}
+
+static std::uint32_t Next(int kq, int descriptor, std::source_location location = std::source_location::current()) {
+    KernelEvent event{};
+    const KernelTimespec timeout{5, 0};
+    const int count = kevent_nid_postfix(kq, nullptr, 0, &event, 1, &timeout);
+    if (count != 1 || event.ident != static_cast<std::uintptr_t>(descriptor) || event.filter != EvfiltVnode) {
+        std::fprintf(stderr, "vnode notes: %d events, ident %ju, filter %d\n", count, static_cast<std::uintmax_t>(event.ident), event.filter);
+        Require(false, location);
+    }
+    return event.fflags;
+}
+
+static void RequireNotes(int kq, int descriptor, std::uint32_t expected, std::source_location location = std::source_location::current()) {
+    const auto notes = Next(kq, descriptor, location);
+    if (notes != expected) {
+        std::fprintf(stderr, "vnode notes: fflags 0x%x, expected 0x%x\n", notes, expected);
+        Require(false, location);
+    }
+}
+
+static int OpenFile(const std::string& path) {
+    const int file = open_nid_postfix(path.c_str(), ReadWrite | Create, 0644);
+    Require(file >= 0);
+    return file;
+}
+
+static int OpenDirectory(const std::string& path) {
+    Require(mkdir_nid_postfix(path.c_str(), 0755) == 0);
+    const int directory = open_nid_postfix(path.c_str(), Directory, 0);
+    Require(directory >= 0);
+    return directory;
+}
+
+static void CloseWatch(int kq, int descriptor) {
+    Require(close_nid_postfix(kq) == 0);
+    Require(close_nid_postfix(descriptor) == 0);
+}
+
+static void RemovedFileReportsDeleteWithoutLink() {
+    const auto path = TemporaryName("removed-file");
+    int file = OpenFile(path);
+    int kq = Watch(file, NoteDelete | NoteLink);
+    Require(unlink_nid_postfix(path.c_str()) == 0);
+    RequireNotes(kq, file, NoteDelete);
+    CloseWatch(kq, file);
+
+    const auto other = path + "-link";
+    file = OpenFile(path);
+    kq = Watch(file, NoteLink | NoteAttrib);
+    std::filesystem::create_hard_link(path, other);
+    RequireNotes(kq, file, NoteLink);
+    Require(unlink_nid_postfix(other.c_str()) == 0);
+    Require(fchmod_nid_postfix(file, 0600) == 0);
+    RequireNotes(kq, file, NoteAttrib);
+    Require(unlink_nid_postfix(path.c_str()) == 0);
+    Require(fchmod_nid_postfix(file, 0644) == 0);
+    RequireNotes(kq, file, NoteAttrib);
+    CloseWatch(kq, file);
+}
+
+static void RemovedDirectoryReportsDeleteWithoutLink() {
+    const auto path = TemporaryName("removed-directory");
+    int directory = OpenDirectory(path);
+    int kq = Watch(directory, NoteDelete | NoteLink);
+    Require(rmdir_nid_postfix(path.c_str()) == 0);
+    RequireNotes(kq, directory, NoteDelete);
+    CloseWatch(kq, directory);
+
+    directory = OpenDirectory(path);
+    kq = Watch(directory, NoteLink | NoteAttrib);
+    Require(rmdir_nid_postfix(path.c_str()) == 0);
+    Require(fchmod_nid_postfix(directory, 0700) == 0);
+    RequireNotes(kq, directory, NoteAttrib);
+    CloseWatch(kq, directory);
+}
+
+static void GrowthReportsExtendOnlyWithWrite() {
+    const auto path = TemporaryName("growth");
+    const int file = OpenFile(path);
+    std::int64_t size = 0;
+    for (const std::uint32_t notes : {NoteWrite | NoteExtend | NoteAttrib, NoteExtend | NoteAttrib}) {
+        const int kq = Watch(file, notes);
+        for (int round = 0; round < 32; ++round) {
+            size += 16;
+            Require(ftruncate_nid_postfix(file, size) == 0);
+            RequireNotes(kq, file, NoteAttrib);
+            Require(sceKernelPwrite(file, "abcd", 4, size) == 4);
+            size += 4;
+            RequireNotes(kq, file, NoteWrite | NoteExtend);
+        }
+        Require(close_nid_postfix(kq) == 0);
+    }
+    Require(close_nid_postfix(file) == 0);
+    Require(std::filesystem::remove(path));
+}
+
+static void BackToBackChangesKeepTheirOwnNotes() {
+    const auto path = TemporaryName("coalesced");
+    const int file = OpenFile(path);
+    Require(write_nid_postfix(file, "abcd", 4) == 4);
+    for (const std::uint32_t notes : {NoteWrite, NoteAttrib}) {
+        const int kq = Watch(file, notes);
+        for (int round = 0; round < 32; ++round) {
+            Require(sceKernelPwrite(file, "x", 1, 0) == 1);
+            Require(fchmod_nid_postfix(file, (round & 1) != 0 ? 0644 : 0600) == 0);
+            RequireNotes(kq, file, notes);
+        }
+        Require(close_nid_postfix(kq) == 0);
+    }
+    Require(close_nid_postfix(file) == 0);
+    Require(std::filesystem::remove(path));
+}
+
+static void MovesBetweenDirectoriesLackExtend() {
+    const auto path = TemporaryName("moves");
+    const auto outside = path + "-outside";
+    const int directory = OpenDirectory(path);
+    Require(mkdir_nid_postfix(outside.c_str(), 0755) == 0);
+    Require(mkdir_nid_postfix((outside + "/sub").c_str(), 0755) == 0);
+    Require(close_nid_postfix(OpenFile(outside + "/file")) == 0);
+    int kq = Watch(directory, NoteWrite | NoteExtend | NoteLink);
+    Require(sceKernelRename((outside + "/file").c_str(), (path + "/file").c_str()) == 0);
+    RequireNotes(kq, directory, NoteWrite);
+    Require(sceKernelRename((path + "/file").c_str(), (outside + "/file").c_str()) == 0);
+    RequireNotes(kq, directory, NoteWrite);
+    Require(sceKernelRename((outside + "/sub").c_str(), (path + "/sub").c_str()) == 0);
+    RequireNotes(kq, directory, NoteWrite | NoteLink);
+    Require(sceKernelRename((path + "/sub").c_str(), (outside + "/sub").c_str()) == 0);
+    RequireNotes(kq, directory, NoteWrite | NoteLink);
+    Require(close_nid_postfix(kq) == 0);
+    kq = Watch(directory, NoteExtend | NoteAttrib);
+    Require(sceKernelRename((outside + "/file").c_str(), (path + "/file").c_str()) == 0);
+    Require(sceKernelRename((outside + "/sub").c_str(), (path + "/sub").c_str()) == 0);
+    Require(fchmod_nid_postfix(directory, 0700) == 0);
+    RequireNotes(kq, directory, NoteAttrib);
+    CloseWatch(kq, directory);
+    Require(std::filesystem::remove_all(path) == 3 && std::filesystem::remove_all(outside) == 1);
+}
+
+int main() {
+    RemovedFileReportsDeleteWithoutLink();
+    RemovedDirectoryReportsDeleteWithoutLink();
+    GrowthReportsExtendOnlyWithWrite();
+    BackToBackChangesKeepTheirOwnNotes();
+    MovesBetweenDirectoriesLackExtend();
+    return 0;
+}

@@ -1340,6 +1340,21 @@ static void CheckExp2ConsoleBits() {
     }
 }
 
+static void CheckLogfNegativeFlags() {
+    for (const std::uint32_t bits : {0xbf800000u, 0x80000001u, 0xff7fffffu, 0xff800000u, 0xff812345u, 0xffc00000u, 0xffc12345u}) {
+        asm volatile("fnclex");
+        _mm_setcsr(_mm_getcsr() & ~0x3fu);
+        *__error_nid_postfix() = 0;
+        const float result = logf_nid_postfix(std::bit_cast<float>(bits));
+        Require(std::isnan(result) && ((_mm_getcsr() | X87StatusWord()) & 0x3d) == 0x01 && *__error_nid_postfix() == 33);
+    }
+    asm volatile("fnclex");
+    _mm_setcsr(_mm_getcsr() & ~0x3fu);
+    *__error_nid_postfix() = 0;
+    Require(std::isnan(logf_nid_postfix(std::bit_cast<float>(0x7fc12345u))));
+    Require(((_mm_getcsr() | X87StatusWord()) & 0x3f) == 0 && *__error_nid_postfix() == 0);
+}
+
 static void CheckLogEdgeFlags() {
     for (const double input : {-1.0, -std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::quiet_NaN()}) {
         errno = 0;
@@ -5618,6 +5633,8 @@ static void CheckFrexpModfGuestPointers() {
     Require(RejectsKeepingErrno([&] { frexp_nid_postfix(0.0, lockedExponent); }));
     Require(RejectsKeepingErrno([&] { frexpf_nid_postfix(12.0f, unmappedExponent); }));
     Require(RejectsKeepingErrno([&] { frexpf_nid_postfix(INFINITY, lockedExponent); }));
+    Require(RejectsKeepingErrno([&] { frexpl_nid_postfix(12.0L, unmappedExponent); }));
+    Require(RejectsKeepingErrno([&] { frexpl_nid_postfix(0.375L, lockedExponent); }));
     Require(RejectsKeepingErrno([&] { modf_nid_postfix(2.5, reinterpret_cast<double*>(std::uintptr_t{0x10})); }));
     Require(RejectsKeepingErrno([&] { modf_nid_postfix(0.5, const_cast<double*>(&readOnlyDouble)); }));
     Require(RejectsKeepingErrno([&] { modff_nid_postfix(2.5f, reinterpret_cast<float*>(std::uintptr_t{0x10})); }));
@@ -5634,6 +5651,7 @@ static void CheckFrexpModfGuestPointers() {
     int exponent = 0;
     Require(frexp_nid_postfix(12.0, &exponent) == 0.75 && exponent == 4);
     Require(frexpf_nid_postfix(12.0f, &exponent) == 0.75f && exponent == 4);
+    Require(frexpl_nid_postfix(12.0L, &exponent) == 0.75L && exponent == 4);
     double whole = 0.0;
     Require(modf_nid_postfix(-2.5, &whole) == -0.5 && whole == -2.0);
     float wholeFloat = 0.0f;
@@ -6011,6 +6029,7 @@ int main() {
     CheckPowConsoleBits();
     CheckPowRangeFlags();
     CheckLogConsoleBits();
+    CheckLogfNegativeFlags();
     CheckLogEdgeFlags();
     CheckLog10ConsoleBits();
     CheckLog10EdgeFlags();

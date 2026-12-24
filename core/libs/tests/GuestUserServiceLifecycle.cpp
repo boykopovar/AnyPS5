@@ -367,9 +367,9 @@ void TestUnwritablePointers() {
     Require(errno == 71);
     Require(sceUserServiceGetUserNumber(USER_SERVICE_INITIAL_USER_ID, reinterpret_cast<int32_t*>(0x10)) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(errno == 71);
-    Require(sceUserServiceGetUserColor(USER_SERVICE_INITIAL_USER_ID, reinterpret_cast<int*>(0x10)) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+    Require(Faults([] { sceUserServiceGetUserColor(USER_SERVICE_INITIAL_USER_ID, reinterpret_cast<int*>(0x10)); }));
     Require(errno == 71);
-    Require(sceUserServiceGetAgeLevel(USER_SERVICE_INITIAL_USER_ID, reinterpret_cast<uint32_t*>(0x10)) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+    Require(Faults([] { sceUserServiceGetAgeLevel(USER_SERVICE_INITIAL_USER_ID, reinterpret_cast<uint32_t*>(0x10)); }));
     Require(errno == 71);
     Require(sceUserServiceGetPlatformPrivacyWs1(USER_SERVICE_INITIAL_USER_ID, reinterpret_cast<int32_t*>(0x10)) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(errno == 71);
@@ -382,9 +382,33 @@ void TestUnwritablePointers() {
     Require(sceUserServiceTerminate() == USER_SERVICE_OK);
 }
 
+void TestInitialEventPublication() {
+    RequireNotInitialized();
+    UserServiceSetUserConnected_nid_postfix(0, true);
+    std::unique_lock gate(userMutex);
+    int result = USER_SERVICE_ERROR_NOT_INITIALIZED;
+    std::thread starter([&] { result = sceUserServiceInitialize(nullptr); });
+    WaitUntil([&] {
+        if (!eventCallbacksMutex.try_lock_shared()) return true;
+        eventCallbacksMutex.unlock_shared();
+        return false;
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    while (!initialized.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    const bool publishedEarly = initialized.load();
+    gate.unlock();
+    starter.join();
+    Require(!publishedEarly);
+    Require(result == USER_SERVICE_OK);
+    RequireLoginOnce();
+    Require(sceUserServiceTerminate() == USER_SERVICE_OK);
+    RequireNotInitialized();
+}
+
 }
 
 int main() {
+    TestInitialEventPublication();
     RequireNotInitialized();
     Require(sceUserServiceTerminate() == USER_SERVICE_ERROR_NOT_INITIALIZED);
 

@@ -20,6 +20,10 @@ class GuestFaultError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
+class GuestPathAmbiguityError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 extern "C" [[noreturn]] void GuestFault_nid_no_patch(const char* funcName);
 extern "C" [[noreturn]] void GuestFaultAt_nid_no_patch(const char* funcName, const char* file, int line);
 #define GuestFault_nid_no_patch(name) GuestFaultAt_nid_no_patch(name, __FILE__, __LINE__)
@@ -60,6 +64,10 @@ extern "C" bool GuestWritable_nid_no_patch(void* destination, std::size_t bytes)
 extern "C" bool GuestExecutableAddress_nid_no_patch(std::uintptr_t address);
 extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source, std::size_t bytes);
 extern "C" long double PowerScaled_nid_no_patch(long double base, long double exp, short* scale);
+extern "C" short ScaleDouble_nid_no_patch(double* value, std::int64_t exponent);
+extern "C" short ScaleFloat_nid_no_patch(float* value, std::int64_t exponent);
+extern "C" short UnscaleDouble_nid_no_patch(short* exponent, double* value);
+extern "C" short UnscaleFloat_nid_no_patch(short* exponent, float* value);
 extern "C" bool GuestCopyOutRows_nid_no_patch(void* destination, std::size_t destinationPitch, const void* source, std::size_t sourcePitch, std::size_t rowBytes, std::size_t rows);
 extern "C" bool GuestCopyIn_nid_no_patch(void* destination, const void* source, std::size_t bytes);
 extern "C" void GuestFaultCopyReinstall_nid_no_patch();

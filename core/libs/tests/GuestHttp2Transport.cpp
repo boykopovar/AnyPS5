@@ -130,6 +130,7 @@ struct ResponseSpec {
     std::vector<std::pair<std::string, std::string>> informationalHeaders;
     std::uint32_t error = 0;
     std::array<std::string, 3> chunkWhitespace{};
+    std::string trailer = "done";
     std::string encoding;
 };
 
@@ -543,7 +544,12 @@ private:
 #endif
             return;
         }
-        if (mode == Mode::Http11HeadersClose) { write("HTTP/1.1 200 OK\r\nContent-"); return; }
+        if (mode == Mode::Http11HeadersClose) {
+            std::string cut = "HTTP/1.1 200 OK\r\n";
+            for (const auto& cookie : responseCookies) cut += "Set-Cookie: " + cookie + "\r\n";
+            write(cut + "Server: fixture\r\nContent-");
+            return;
+        }
         const int code = configured.status ? configured.status : mode == Mode::Http11Early ? 413 : mode == Mode::Http11Redirect ? redirectStatus : 200;
         std::string response = mode == Mode::Http10 ? "HTTP/1.0 " : "HTTP/1.1 ";
         response += std::to_string(code) + " Fixture\r\n";
@@ -569,7 +575,7 @@ private:
         if (headers.find(":method")->second != "HEAD") {
             if (mode == Mode::Http11Chunked) response += "8" + configured.chunkWhitespace[0] + ";test=yes\r\nresponse\r\n5" +
                 configured.chunkWhitespace[1] + (configured.chunkWhitespace[1].empty() ? "" : ";part=two") + "\r\n body\r\n0" +
-                configured.chunkWhitespace[2] + (configured.chunkWhitespace[2].empty() ? "" : ";last=yes") + "\r\nX-Trailer: done\r\n\r\n";
+                configured.chunkWhitespace[2] + (configured.chunkWhitespace[2].empty() ? "" : ";last=yes") + "\r\nX-Trailer: " + configured.trailer + "\r\n\r\n";
             else if (mode == Mode::Http11BadChunk) response += "z\r\n";
             else if (mode == Mode::Http11ChunkCut) response += "5\r\nhello\r\na\r\nabc";
             else if (mode == Mode::Http11ChunkNoEnd) response += "5\r\nhello\r\n";
@@ -927,6 +933,26 @@ void CookieCallbacks(int ssl) {
     }
 }
 
+void Http1InterruptedCookies(int ssl) {
+    Server server(Mode::Http11HeadersClose, "/another", 302, "127.0.0.1", {"first=one; Path=/", "second=two; Path=/"});
+    Client client(ssl, 1, 0, 2);
+    const std::string url = server.Url();
+    const int box = sceHttp2CreateCookieBox(0x10000);
+    Require(box > 0 && sceHttp2SetCookieBox(client.tmpl, box) == 0, "HTTP1 interrupted bind cookie box");
+    client.Create(url);
+    CookieCallbackRecorder recorder{};
+    Require(sceHttp2SetCookieRecvCallback(client.request, RecordCookieRecv, &recorder) == 0, "HTTP1 interrupted set recv callback");
+    Require(sceHttp2SendRequest(client.request, nullptr, 0) < 0, "HTTP1 interrupted headers fail the send");
+    server.Join();
+    Require(recorder.recvCalls == 2, "HTTP1 cookies received before the cut are delivered");
+    std::array<char, 64> buffer{};
+    std::size_t required = 0;
+    Require(sceHttp2GetCookie(box, url.c_str(), buffer.data(), &required, buffer.size()) == 0, "HTTP1 interrupted stored cookies");
+    const std::string_view stored(buffer.data());
+    Require(stored.find("first=one") != std::string_view::npos && stored.find("second=two") != std::string_view::npos, "HTTP1 interrupted cookie box contents");
+    Require(sceHttp2DeleteCookieBox(box) == 0, "HTTP1 interrupted delete cookie box");
+}
+
 void Http1EmptyCookie(int ssl, bool explicitCookie) {
     Server server(Mode::Http1Plain);
     Client client(ssl, 1, 0, 2);
@@ -1151,14 +1177,14 @@ int APS5_VABI NullSslArgument(int context, unsigned int, void* const* certificat
 void SslCallbacks(int trusted) {
     const int untrusted = sceSslInit_nid_postfix(8 * 1024 * 1024);
     Require(untrusted > 0, "SSL untrusted test context");
-    for (int mode = 0; mode < 12; ++mode) {
+    for (int mode = 0; mode < 13; ++mode) {
         const bool noTrust = mode == 1 || mode == 5 || mode == 10;
         const int context = noTrust ? untrusted : trusted;
         Server server(Mode::Normal);
         Client client(context);
         SslObservation observed, changed;
         observed.context = changed.context = context;
-        observed.decision = mode == 2 ? -1 : mode == 3 ? 7 : 0;
+        observed.decision = mode == 2 ? -1 : mode == 3 ? 7 : mode == 12 ? -2 : 0;
         observed.abort = mode == 6;
         observed.remove = mode == 7;
         observed.fail = mode == 8;
@@ -1170,7 +1196,7 @@ void SslCallbacks(int trusted) {
         observed.request = changed.request = client.request;
         if (mode == 11) Require(sceHttp2SetSslCallback(client.request, SslCallback, &observed) == 0, "request SSL callback override");
         else Require(sceHttp2SetSslCallback(client.tmpl, SslCallback, &changed) == 0, "template mutation after request creation");
-        const bool failure = mode == 2 || mode == 3 || mode == 6 || mode == 7 || mode == 8;
+        const bool failure = mode == 2 || mode == 6 || mode == 7 || mode == 8 || mode == 12;
         if (mode == 5) Require(sceHttp2SendRequest(client.request, nullptr, 0) == static_cast<int>(0x8095f00c), "unverified chain without a callback returns the handshake code");
         else if (mode == 6) Require(sceHttp2SendRequest(client.request, nullptr, 0) == static_cast<int>(0x817b1080), "SSL callback cancellation aborts the request");
         else if (failure) Require(Throws([&] { sceHttp2SendRequest(client.request, nullptr, 0); }), "SSL callback refusal fails request");
@@ -1235,6 +1261,67 @@ void Http1ChunkWhitespace(int ssl) {
     }
     std::printf("HTTP1 chunk extension whitespace accepted: %u/9\n", accepted);
     Require(accepted == 9, "HTTP1 valid chunk extension whitespace rejected");
+}
+
+void Http1FoldedFields(int ssl) {
+    for (const std::string fold : {"\r\n ", "\r\n\t", " \r\n \t "}) {
+        std::fprintf(stderr, "HTTP1 folded field scenario: %zu bytes\n", fold.size());
+        const std::string folded = "first" + fold + "second" + fold + "third";
+        {
+            Server server(Mode::Http11Chunked);
+            ResponseSpec response;
+            response.headers.emplace_back("X-Folded", folded);
+            response.trailer = folded;
+            server.SetResponse(std::move(response));
+            Client client(ssl, 1, 0, 2);
+            client.Create(server.Url());
+            Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "HTTP1 folded header send");
+            Response(client, 200);
+            char* block = nullptr;
+            std::size_t size = 0;
+            Require(sceHttp2GetAllResponseHeaders(client.request, &block, &size) == 0 && block &&
+                std::string_view(block, size).find("X-Folded: " + folded + "\r\n") != std::string_view::npos, "HTTP1 folded header block retained");
+            Require(sceHttp2GetAllTrailingHeaders(client.request, &block, &size) == 0 && block &&
+                std::string_view(block, size) == "X-Trailer: " + folded + "\r\n\r\n", "HTTP1 folded trailer block retained");
+            server.Join();
+        }
+        {
+            Server target(Mode::Http11);
+            Server redirect(Mode::Http11Redirect, fold + target.Url());
+            Client client(ssl, 1, 0, 2);
+            client.Create(redirect.Url());
+            Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "HTTP1 folded redirect send");
+            Response(client, 200);
+            redirect.Join();
+            target.Join();
+        }
+        {
+            Server server(Mode::Http11Gzip);
+            ResponseSpec response;
+            response.encoding = fold + "gzip";
+            server.SetResponse(std::move(response));
+            Client client(ssl, 1, 0, 2);
+            Require(sceHttp2SetInflateGZIPEnabled(client.tmpl, 1) == 0 && sceHttp2SetStripGZIPHeadersEnabled(client.tmpl, 1) == 0, "HTTP1 folded gzip options");
+            client.Create(server.Url());
+            Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "HTTP1 folded gzip send");
+            char* block = nullptr;
+            std::size_t size = 0;
+            Require(sceHttp2GetAllResponseHeaders(client.request, &block, &size) == 0 && block &&
+                std::string_view(block, size).find("gzip") == std::string_view::npos, "HTTP1 folded gzip field stripped");
+            std::array<char, 64> buffer;
+            Require(sceHttp2ReadData(client.request, buffer.data(), buffer.size()) == 13 &&
+                std::string_view(buffer.data(), 13) == "response body", "HTTP1 folded gzip body");
+            server.Join();
+        }
+    }
+    Server server(Mode::Http11Close);
+    ResponseSpec response;
+    response.headers.emplace_back(" X-First", "yes");
+    server.SetResponse(std::move(response));
+    Client client(ssl, 1, 0, 2);
+    client.Create(server.Url());
+    Require(Throws([&] { sceHttp2SendRequest(client.request, nullptr, 0); }), "HTTP1 fold without a preceding field rejected");
+    server.Join();
 }
 
 void StreamedUpload(int ssl) {
@@ -2632,6 +2719,24 @@ void HostNotFound(int ssl) {
     AfterFailedSend(client, static_cast<int>(0x804101E6));
 }
 
+void OverriddenHost(int ssl) {
+#ifdef _WIN32
+    Require(_putenv_s("ANYPS5_DNS_OVERRIDE", "service.override.invalid=127.0.0.1") == 0, "DNS override environment");
+#else
+    Require(setenv("ANYPS5_DNS_OVERRIDE", "service.override.invalid=127.0.0.1", 1) == 0, "DNS override environment");
+#endif
+    Server server(Mode::Http1Plain);
+    Client client(ssl, 1, 0, 2);
+    client.Create(server.Url("service.override.invalid"));
+    Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "a request to an overridden name reaches its address");
+    std::array<char, 64> buffer;
+    while (sceHttp2ReadData(client.request, buffer.data(), buffer.size()) > 0) {}
+    server.Join();
+    const auto& headers = server.Headers();
+    Require(headers.count("host") == 1 && headers.find("host")->second.starts_with("service.override.invalid:"), "a request to an overridden name keeps the name in its Host header");
+    HostNotFound(ssl);
+}
+
 void Refused(int ssl) {
     mbedtls_net_context listener;
     mbedtls_net_init(&listener);
@@ -2902,6 +3007,7 @@ int DelayedConnect(int, const void*, std::uint32_t) {
 
 std::string resetWriteHeaders;
 std::size_t resetWriteLimit = 16384;
+int resetWriteErrno = 54;
 unsigned resetWriteCalls = 0;
 unsigned resetWriteFailures = 0;
 
@@ -2913,8 +3019,8 @@ std::int64_t ResetWrite(int socket, const void* data, std::size_t size, int flag
         return count;
     }
     ++resetWriteFailures;
-    *sceNetErrnoLoc() = 54;
-    return static_cast<int>(0x80410136);
+    *sceNetErrnoLoc() = resetWriteErrno;
+    return static_cast<int>(0x80410100u | static_cast<unsigned>(resetWriteErrno));
 }
 
 unsigned pendingConnectCalls = 0;
@@ -2953,13 +3059,14 @@ void InjectedConnectTimeout(int ssl, bool overall, bool pending) {
     AfterFailedSend(client, expected);
 }
 
-void InjectedWriteReset(int ssl, std::size_t maximumWrite) {
+void InjectedWriteReset(int ssl, std::size_t maximumWrite, int error) {
     Server server(Mode::Http11StallRequest, "/another", 302, {}, false, true);
     Client client(ssl, 1, 0, 2);
     const std::string upload(65536, 'u');
     client.Create(server.Url(), "POST", upload.size());
     resetWriteHeaders.clear();
     resetWriteLimit = maximumWrite;
+    resetWriteErrno = error;
     resetWriteCalls = resetWriteFailures = 0;
     Http2SetWriteHook_nid_no_patch(ResetWrite);
     const int result = sceHttp2SendRequest(client.request, upload.data(), upload.size());
@@ -2976,7 +3083,9 @@ void Http1Cleartext(int ssl) {
         InjectedConnectTimeout(ssl, false, pending);
         InjectedConnectTimeout(ssl, true, pending);
     }
-    for (const std::size_t maximumWrite : {std::size_t{1}, std::size_t{16384}}) InjectedWriteReset(ssl, maximumWrite);
+    for (const std::size_t maximumWrite : {std::size_t{1}, std::size_t{16384}}) {
+        for (const int error : {54, 32}) InjectedWriteReset(ssl, maximumWrite, error);
+    }
     PlainFailedSend(ssl, Mode::Http11StallHeaders, static_cast<int>(0x817b1222), 1);
     PlainFailedSend(ssl, Mode::Http11StallHeaders, static_cast<int>(0x817b1068), 3);
     PlainFailedSend(ssl, Mode::Http11StallRequest, static_cast<int>(0x817b1223), 2);
@@ -3372,6 +3481,8 @@ int main(int argc, char** argv) {
     } else if (argc == 2 && std::string_view(argv[1]) == "--dns-first") {
         FirstNetworkRequest(ssl);
 #endif
+    } else if (argc == 2 && std::string_view(argv[1]) == "--dns-override") {
+        OverriddenHost(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--http1-gzip") {
         Http1Gzip(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--strip-gzip-headers") {
@@ -3384,6 +3495,7 @@ int main(int argc, char** argv) {
         Http1Transport(ssl);
         Version3Fallback(ssl);
         Http1ChunkWhitespace(ssl);
+        Http1FoldedFields(ssl);
         Http1Policies(ssl);
         Http1ContentLengthLists(ssl);
         Http1Cancellation(ssl);
@@ -3393,6 +3505,7 @@ int main(int argc, char** argv) {
         for (const auto mode : {Mode::Http10, Mode::Http11, Mode::Http11Chunked, Mode::Http11Close, Mode::Http1Plain}) Http1CookieBox(ssl, mode);
         Http1CookieRedirect(ssl);
         for (const bool explicitCookie : {false, true}) Http1EmptyCookie(ssl, explicitCookie);
+        Http1InterruptedCookies(ssl);
         CookieBoxDelete(ssl, Mode::Http11);
         CookieBoxDelete(ssl, Mode::Http1Plain);
     } else if (argc == 2 && std::string_view(argv[1]) == "--cookie-callbacks") {
