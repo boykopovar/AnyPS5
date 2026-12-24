@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
+#include "BindlessImageAbi.hpp"
 #include "CacheKey.hpp"
 #include "CompiledVariant.hpp"
 #include "VertexInputSpecialization.hpp"
@@ -188,11 +189,12 @@ std::uint32_t DeviceMemoryLdsBytes(const RecompileRequest& request, std::uint32_
 }
 
 std::uint32_t NarrowReadFirstLaneExchangeBytes(const RecompileRequest& request, const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives) {
-    if (request.context.waveSize != 32u || request.target.subgroupSize == 0u || request.target.subgroupSize >= 32u) return 0u;
+    const auto waveSize = request.context.waveSize;
+    if ((waveSize != 32u && waveSize != 64u) || request.target.subgroupSize == 0u || request.target.subgroupSize >= 32u) return 0u;
     const auto size = WorkgroupLocalSize(workgroup, computeDerivatives, false, 1u);
     const std::uint64_t threads = static_cast<std::uint64_t>(size[0]) * size[1] * size[2];
     if (threads <= request.target.subgroupSize) return 0u;
-    const auto waves = (threads + 31u) / 32u;
+    const auto waves = (threads + waveSize - 1u) / waveSize;
     return static_cast<std::uint32_t>((threads + waves) * 4u);
 }
 
@@ -204,9 +206,29 @@ std::uint32_t NarrowWaveExchangeBytes(const RecompileRequest& request, const Sha
     const std::uint64_t threads = static_cast<std::uint64_t>(size[0]) * size[1] * size[2];
     return threads > subgroupSize && threads <= waveSize ? 64u * 4u : 0u;
 }
+std::uint32_t OrderedLdsScratchBytes(const RecompileRequest& request, const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives, bool hasOrderedExchange) {
+    if (!hasOrderedExchange || request.shader.stage != ShaderStage::Compute) return 0u;
+    const std::uint32_t waveSize = request.context.waveSize;
+    const std::uint32_t hostSubgroup = workgroup.hostSubgroupSize;
+    const std::uint32_t laneCount = waveSize == 64u && hostSubgroup == 32u ? 2u : 1u;
+    return OrderedLdsScratchDwords(workgroup, waveSize, hostSubgroup, laneCount, computeDerivatives, false, true, IrShaderStage::Compute) * 4u;
+}
 
 bool BindlessLowering(const RecompileRequest& request) {
-    return request.target.bindlessImages && !(request.graphics && request.graphics->mesh);
+    if (!request.target.bindlessImages) return false;
+    if (GcnGuestShaders()) {
+        static std::atomic_flag logged;
+        if (!logged.test_and_set(std::memory_order_relaxed)) std::fputs("ShaderRecompiler: bindless GCN sampling uses conventional image tables until heap keys preserve GCN descriptors\n", stderr);
+        return false;
+    }
+    if (request.shader.stage != ShaderStage::Fragment) return true;
+    const auto& capabilities = request.target.supportedCapabilities;
+    const auto supports = [&](std::uint32_t capability) { return std::ranges::find(capabilities, capability) != capabilities.end(); };
+    if (request.target.bindlessFragmentSubgroups && request.target.subgroupSize >= 4u &&
+        supports(spv::CapabilityGroupNonUniformQuad) && supports(spv::CapabilityGroupNonUniformBallot)) return true;
+    static std::atomic_flag logged;
+    if (!logged.test_and_set(std::memory_order_relaxed)) std::fputs("ShaderRecompiler: bindless fragment sampling falls back to conventional image tables without fragment quad operations\n", stderr);
+    return false;
 }
 
 bool HardwareFloat32Flush(const RecompileRequest& request) {
@@ -311,6 +333,9 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     const auto inputInfo = RequestInputInfo(request);
     const auto& decoded = frontend->decoded;
     const auto& cfg = frontend->cfg;
+    const bool hasOrderedExchange = stageKind == ShaderStageKind::Compute && std::any_of(decoded.instructions.begin(), decoded.instructions.end(), [](const RdnaInstruction& instruction) {
+        return instruction.op == RdnaOpcode::DsCondxchg32RtnB64;
+    });
 
     TranslateOptions translateOptions {};
     translateOptions.stage = stageKind;
@@ -323,7 +348,8 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     const auto sharedVectors = GuestSharedVectorRegisters(request.context);
     translateOptions.sharedVectorBase = sharedVectors.base;
     translateOptions.sharedVectorCount = sharedVectors.count;
-    translateOptions.sharedMemoryBytes = DeviceMemoryLdsBytes(request);
+    const auto orderedScratchBytes = inputInfo.compute == nullptr ? 0u : OrderedLdsScratchBytes(request, *inputInfo.compute, false, hasOrderedExchange);
+    translateOptions.sharedMemoryBytes = DeviceMemoryLdsBytes(request, orderedScratchBytes);
     const bool hostInterpolationFirst = stageKind == ShaderStageKind::Pixel && request.target.fragmentShaderBarycentricEnabled && request.target.hostInterpolationFirst;
     const bool emulatedBarycentrics = stageKind == ShaderStageKind::Pixel && request.graphics.has_value() && request.graphics->emulateBarycentrics;
     translateOptions.fragmentShaderBarycentricEnabled = emulatedBarycentrics || (request.target.fragmentShaderBarycentricEnabled && !hostInterpolationFirst);
@@ -419,6 +445,9 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
                 constantFolder.Fold(program);
                 deadCodeEliminator.RemoveIdentities(program);
                 deadCodeEliminator.Eliminate(program);
+            } else {
+                deadCodeEliminator.RemoveIdentities(program);
+                deadCodeEliminator.Eliminate(program);
             }
         }
         if (constantFolder.ComposePackedAncillary(program)) {
@@ -434,7 +463,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
             computeDerivatives = computeDerivatives || value->Opcode() == IrOpcode::ImageQueryLod;
         }
     }
-    const auto exchangeBytes = inputInfo.compute == nullptr ? 0u : (liveReadFirstLane ? NarrowReadFirstLaneExchangeBytes(request, *inputInfo.compute, computeDerivatives) : 0u) + NarrowWaveExchangeBytes(request, *inputInfo.compute, computeDerivatives);
+    const auto exchangeBytes = inputInfo.compute == nullptr ? 0u : (liveReadFirstLane ? NarrowReadFirstLaneExchangeBytes(request, *inputInfo.compute, computeDerivatives) : 0u) + NarrowWaveExchangeBytes(request, *inputInfo.compute, computeDerivatives) + OrderedLdsScratchBytes(request, *inputInfo.compute, computeDerivatives, hasOrderedExchange);
     if (translateOptions.sharedMemoryBytes == 0u && exchangeBytes != 0u && DeviceMemoryLdsBytes(request, exchangeBytes) != 0u) {
         translateOptions.sharedMemoryBytes = DeviceMemoryLdsBytes(request, exchangeBytes);
         program = translator.Translate(decoded, cfg, translateOptions);
@@ -462,7 +491,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     }
 
     constexpr DenormalFlushEliminator denormalFlushEliminator;
-    if (denormalFlushEliminator.Eliminate(program).removedFlushes != 0u) {
+    if (denormalFlushEliminator.Eliminate(program, translateOptions.float32FlushToZero && translateOptions.float32FlushDeclared).removedFlushes != 0u) {
         deadCodeEliminator.Eliminate(program);
     }
 
@@ -928,6 +957,21 @@ void prepareInterface(const RecompileRequest& request, IrProgram& program) {
     constexpr ResourceMaterializer resourceMaterializer;
     const bool nativeSampleOffsets = request.target.nonConstantImageOffsets && std::find(request.target.supportedCapabilities.begin(), request.target.supportedCapabilities.end(), spv::CapabilityImageGatherExtended) != request.target.supportedCapabilities.end();
     resourceMaterializer.ApplyStaticInterface(program, nativeSampleOffsets);
+    const auto& resources = program.Resources();
+    const auto dynamic = [&](std::uint32_t source) {
+        return source < resources.descriptorSources.size() && resources.descriptorSources[source].tableColumn &&
+            resources.descriptorSources[source].tableColumn->dynamic;
+    };
+    for (std::uint32_t image = 0; image < resources.info.images.size(); ++image) {
+        if (dynamic(resources.info.images[image].source) && !ResourceMaterializer::BindlessImage(resources.info, resources.stage, image)) {
+            throw std::runtime_error("ShaderRecompiler: a runtime image address has no supported bindless image mode");
+        }
+    }
+    for (const auto& pair : resources.info.sampledPairs) {
+        if (dynamic(resources.info.samplers.at(pair.sampler).source) && !ResourceMaterializer::BindlessImage(resources.info, resources.stage, pair.image)) {
+            throw std::runtime_error("ShaderRecompiler: a runtime sampler address has no supported bindless image mode");
+        }
+    }
 
     constexpr ConstantFolder constantFolder;
     if (request.shader.stage == ShaderStage::Vertex && constantFolder.FoldVertexLaneBounds(program, HostSubgroupSize(request), request.target.spirvVersion)) {
@@ -971,6 +1015,9 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.fragmentDescriptorSet = request.target.registrationModules;
     targetOptions.float16DenormPreserve = request.target.float16DenormPreserve;
     targetOptions.spannedWaves = request.target.spannedWaves;
+    targetOptions.maxWorkgroupSize = request.target.maxWorkgroupSize;
+    targetOptions.maxWorkgroupInvocations = request.target.maxWorkgroupInvocations;
+    targetOptions.maxWorkgroupSharedMemoryBytes = request.target.maxWorkgroupSharedMemoryBytes;
     targetOptions.spannedAnySubgroup = request.target.spannedAnySubgroup;
     targetOptions.windowSelects = request.target.windowSelects;
     targetOptions.splitWaveGroups = request.target.splitWaveGroups;
@@ -997,7 +1044,8 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
         const auto& limits = *request.target.mesh;
         if (config.provokingVertex != 0u) throw std::runtime_error("barycentric emulation on the mesh path is only measured with the first provoking vertex");
         const std::uint64_t perVertexParameters = emulated.perVertex.size();
-        const std::uint64_t sharedBytes = 16ull * config.maxVertices * (1u + perVertexParameters) + DeviceMemoryLdsBytes(request);
+        const std::uint64_t stagedPositions = layout.positionsLocation != BarycentricEmulationLayout::NoLocation ? 1u : 0u;
+        const std::uint64_t sharedBytes = 16ull * config.maxVertices * (stagedPositions + perVertexParameters) + DeviceMemoryLdsBytes(request);
         if (sharedBytes > limits.maxSharedMemoryBytes) throw std::runtime_error("barycentric emulation on the mesh path needs " + std::to_string(sharedBytes) + " bytes of mesh shared memory for " + std::to_string(config.maxVertices) + " vertices, the device allows " + std::to_string(limits.maxSharedMemoryBytes));
         MeshOutputUse use;
         std::set<std::uint32_t> flatLocations;
@@ -1026,6 +1074,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.spannedUnreachableStays = request.target.spannedUnreachableStays || request.target.spannedUnreachableVerify;
     targetOptions.spannedUnreachableVerify = request.target.spannedUnreachableVerify;
     targetOptions.bindlessImages = BindlessLowering(request);
+    targetOptions.bindlessFragmentSubgroups = request.target.bindlessFragmentSubgroups;
     targetOptions.twoLaneSpanReadInline = request.target.twoLaneSpanReadInline;
     targetOptions.allowBdaLookupUnroll = request.target.allowBdaLookupUnroll;
 
@@ -1091,6 +1140,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     result.dispatchThreadLimit = bindings.layout.dispatchThreadLimit;
     result.splitStateLanes = emitted.splitStateLanes;
     result.scratchPoolSlotDwords = emitted.scratchPoolSlotDwords;
+    result.geometryItemDwords = program.Metadata().tessellationGeometryItemDwords;
     result.vertexOffsetSgpr = program.Info().vertexOffsetSgpr;
     result.instanceOffsetSgpr = program.Info().instanceOffsetSgpr;
     result.vertexOffsetShared = program.Info().vertexOffsetShared;
@@ -1290,6 +1340,39 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
     return materialized;
 }
 
+std::shared_ptr<const std::vector<std::uint32_t>> artifactDeclaredSpecIds(const CompiledShaderArtifact& artifact) {
+    static PrimedSharedMutex mutex;
+    static std::unordered_map<std::uint64_t, std::shared_ptr<const std::vector<std::uint32_t>>> cache;
+    if (artifact.variantId != 0u) {
+        std::shared_lock lock(mutex);
+        if (const auto found = cache.find(artifact.variantId); found != cache.end()) return found->second;
+    }
+    std::vector<std::uint32_t> ids;
+    const auto words = artifact.spirv.Words();
+    if (words.size() >= 5u && words[0] == spv::MagicNumber) {
+        for (std::size_t cursor = 5; cursor < words.size();) {
+            const auto count = SpirvInstructions::InstructionWordCount(words, cursor);
+            const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+            if (op == spv::OpFunction) break;
+            if (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationSpecId) ids.push_back(words[cursor + 3u]);
+            cursor += count;
+        }
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    auto entry = std::make_shared<const std::vector<std::uint32_t>>(std::move(ids));
+    if (artifact.variantId != 0u) {
+        std::unique_lock lock(mutex);
+        return cache.try_emplace(artifact.variantId, std::move(entry)).first->second;
+    }
+    return entry;
+}
+
+bool isRelevantSpecializationConstant(std::span<const std::uint32_t> declaredSpecIds, std::uint32_t id) {
+    if (id == PipelineSpecialization::DualSourceBlend || id == PipelineSpecialization::ReversedBlend || (id >= PipelineSpecialization::ExportPackingBase && id < PipelineSpecialization::ExportPackingBase + 8u)) return true;
+    return std::binary_search(declaredSpecIds.begin(), declaredSpecIds.end(), id);
+}
+
 std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
     constexpr std::string_view tag = "specialized-spirv";
     std::vector<std::byte> key(tag.size());
@@ -1315,8 +1398,14 @@ std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifac
     put(artifact.runtimeAbiVersion);
     put(classes.size());
     for (const auto value : classes) put(value);
-    put(constants.size());
-    for (const auto& constant : constants) put((static_cast<std::uint64_t>(constant.id) << 32u) | constant.value);
+    const auto declaredSpecIds = artifactDeclaredSpecIds(artifact);
+    std::vector<PipelineSpecializationConstant> relevant;
+    relevant.reserve(constants.size());
+    for (const auto& constant : constants) {
+        if (isRelevantSpecializationConstant(*declaredSpecIds, constant.id)) relevant.push_back(constant);
+    }
+    put(relevant.size());
+    for (const auto& constant : relevant) put((static_cast<std::uint64_t>(constant.id) << 32u) | constant.value);
     put(target.vulkanVersion);
     put(target.spirvVersion);
     put(target.subgroupSize);
@@ -1556,7 +1645,11 @@ std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& 
         key.push_back(descriptor.dwordCount);
         key.push_back(descriptor.dwords[0] != 0u || (descriptor.dwords[1] & 0xffu) != 0u);
         key.push_back(descriptor.dwords[1] & ~0xffu);
-        for (std::size_t word = 2; word < 8; ++word) key.push_back(descriptor.dwords[word]);
+        for (std::size_t word = 2; word < 8; ++word) key.push_back(BindlessImageAbi::MaskedDescriptorWord(static_cast<std::uint32_t>(word), descriptor.dwords[word]));
+    }
+    for (std::uint32_t index = 0; index < variant.info.info.images.size(); ++index) {
+        const auto storage = ResourceMaterializer::StorageReadImage(variant.info.info, index);
+        if (storage != NoTable) key.push_back(snapshot.images.at(index) == snapshot.images.at(storage));
     }
     for (std::size_t index = 0; index < variant.info.info.samplers.size(); ++index) {
         const auto& descriptor = snapshot.samplers.at(index);
@@ -1605,7 +1698,7 @@ std::string SpecializationConstantName(std::uint32_t id) {
         {MipCountBase, "mip-count", false}, {StoreQuantizeBase, "store-quantize", false}, {DescriptorIndexBase, "descriptor-index", false}, {CompareBase, "compare", false},
         {FoldOffsetBase, "fold-offset", false}, {UnnormalizedBaseLevelBase, "unnormalized-base-level", false}, {MirrorUnnormalizedBase, "mirror-unnormalized", false}, {MinLodBase, "min-lod", false},
         {SamplerLodBiasBase, "sampler-lod-bias", false}, {GatherLodBase, "gather-lod", false}, {GatherLodBiasBase, "gather-lod-bias", false}, {GatherImageMinLodBase, "gather-image-min-lod", false},
-        {FmaskFormatBase, "fmask-format", false}, {VolumeGatherBase, "volume-gather", false}, {GatherImageShapeBase, "gather-image-shape", false}, {StorageReadBase, "storage-read", false},
+        {FmaskFormatBase, "fmask-format", false}, {VolumeGatherBase, "volume-gather", false}, {GatherImageShapeBase, "gather-image-shape", false}, {StorageReadBase, "storage-read", false}, {GatherBorderBase, "gather-border", false},
         {ImageComponentBase, "image-component", false}, {NormalizedImageBase, "normalized-image", false}, {D16TowardZeroBase, "d16-toward-zero", false}};
     static constexpr const char* bufferWords[] = {"word1", "word3", "tail", "misalignment"};
     static constexpr const char* imageWords[] = {"mode", "x", "y", "z", "w"};
@@ -1649,13 +1742,25 @@ void traceSpecializationVariant(std::span<const std::uint64_t> key, std::span<co
     std::fprintf(stderr, "[specialization-variant] compiled variant %016llx: a new specialization differs from the nearest one in %zu of %zu values (%s SPIR-V):%s\n", static_cast<unsigned long long>(key[0]), count, values.size(), sameSpirv, changes.c_str());
 }
 
+void fillSpecializedModuleKey(std::vector<std::uint64_t>& key, const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants) {
+    const auto declaredSpecIds = artifactDeclaredSpecIds(artifact);
+    key.clear();
+    key.push_back(artifact.variantId);
+    for (const auto& constant : constants) {
+        if (isRelevantSpecializationConstant(*declaredSpecIds, constant.id)) key.push_back((static_cast<std::uint64_t>(constant.id) << 32u) | constant.value);
+    }
+    for (std::size_t location = 0; location < classes.size(); ++location) {
+        if (classes[location] == 0u) continue;
+        const auto id = PipelineSpecialization::VertexBase + static_cast<std::uint32_t>(location) * PipelineSpecialization::VertexWords + 5u;
+        key.push_back((static_cast<std::uint64_t>(id) << 32u) | classes[location]);
+    }
+}
+
 SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
     static const bool trace = std::getenv("APS5_TRACE_SPECIALIZATION_VARIANTS") != nullptr;
     struct ModuleKeyStorage {};
     auto& key = HostThreadLocal<std::vector<std::uint64_t>, ModuleKeyStorage>();
-    key.clear();
-    key.push_back(artifact.variantId);
-    for (const auto& constant : constants) key.push_back((static_cast<std::uint64_t>(constant.id) << 32u) | constant.value);
+    fillSpecializedModuleKey(key, artifact, classes, constants);
     static PrimedSharedMutex mutex;
     static std::map<std::vector<std::uint64_t>, std::shared_ptr<SpecializedModuleEntry>> modules;
     std::shared_ptr<SpecializedModuleEntry> entry;
@@ -1800,6 +1905,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .dispatchThreadLimit = artifact.dispatchThreadLimit,
         .splitStateLanes = artifact.splitStateLanes,
         .scratchPoolSlotDwords = artifact.scratchPoolSlotDwords,
+        .geometryItemDwords = artifact.geometryItemDwords,
         .parameterExports = artifact.parameterExports,
         .fragmentParameters = artifact.fragmentParameters,
         .barycentricEmulation = artifact.barycentricEmulation,
@@ -2014,6 +2120,12 @@ bool sameLayout(const BindingLayout& left, const BindingLayout& right) {
 
 }
 
+std::vector<std::uint64_t> SpecializedModuleKey(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants) {
+    std::vector<std::uint64_t> key;
+    fillSpecializedModuleKey(key, artifact, classes, constants);
+    return key;
+}
+
 SharedSpirv InternSpirv(std::vector<std::uint32_t> words) {
     SharedSpirv spirv(std::move(words));
     const auto hash = spirv.ContentHash();
@@ -2035,7 +2147,7 @@ MeshOutputBudget MeshBarycentricOutputBudget(const MeshConfiguration& mesh, cons
     const auto alignUp = [](std::uint64_t value, std::uint64_t granularity) { return granularity <= 1u ? value : (value + granularity - 1u) / granularity * granularity; };
     MeshOutputBudget budget;
     budget.vertexLocations = 1u + use.flatParameters + use.clipVaryings + (use.clipDistances + 3u) / 4u + (use.cullDistances + 3u) / 4u;
-    budget.primitiveLocations = 3u + 3u * use.perVertexParameters + 1u + (use.layer ? 1u : 0u);
+    budget.primitiveLocations = (use.clipVaryings != 0u ? 3u : 0u) + 3u * use.perVertexParameters + 1u + (use.layer ? 1u : 0u);
     budget.components = 4ull * (budget.vertexLocations + budget.primitiveLocations);
     budget.bytes = 16ull * (budget.vertexLocations * alignUp(mesh.maxVertices, limits.outputPerVertexGranularity) + budget.primitiveLocations * alignUp(mesh.maxPrimitives, limits.outputPerPrimitiveGranularity));
     return budget;
@@ -2391,14 +2503,14 @@ std::uint64_t vectorBytes(const ElementFlags& values) {
 }
 
 std::uint64_t descriptorBindingBytes(const DescriptorBinding& binding) {
-    return vectorBytes(binding.guestDescriptor) + vectorBytes(binding.imageShapes) + vectorBytes(binding.imageSamplers) + vectorBytes(binding.bufferExtent) + vectorBytes(binding.bufferReadBound) + vectorBytes(binding.bufferReadExtent) + vectorBytes(binding.samplerDepthCompare) + vectorBytes(binding.imageWritten) + vectorBytes(binding.imageDepthCompare) + vectorBytes(binding.imageAtomic) + vectorBytes(binding.imageAtomic64) + vectorBytes(binding.imageUintStorage) + vectorBytes(binding.bufferAtomic) + vectorBytes(binding.bufferWritten) + vectorBytes(binding.samplerUnnormalized) + vectorBytes(binding.samplerIntegerBorder) + vectorBytes(binding.samplerCoordinatesIgnored) + vectorBytes(binding.imageUnnormalized) + vectorBytes(binding.imageUnnormalizedBaseLevel) + vectorBytes(binding.bufferRead) + vectorBytes(binding.imageOverwrites) + vectorBytes(binding.imageMips);
+    return vectorBytes(binding.guestDescriptor) + vectorBytes(binding.imageShapes) + vectorBytes(binding.imageSamplers) + vectorBytes(binding.bufferExtent) + vectorBytes(binding.bufferReadBound) + vectorBytes(binding.bufferReadExtent) + vectorBytes(binding.samplerDepthCompare) + vectorBytes(binding.imageWritten) + vectorBytes(binding.imageDepthCompare) + vectorBytes(binding.imageAtomic) + vectorBytes(binding.imageAtomic64) + vectorBytes(binding.imageUintStorage) + vectorBytes(binding.bufferAtomic) + vectorBytes(binding.bufferWritten) + vectorBytes(binding.samplerUnnormalized) + vectorBytes(binding.samplerScaledUnnormalized) + vectorBytes(binding.samplerIntegerBorder) + vectorBytes(binding.samplerCoordinatesIgnored) + vectorBytes(binding.imageUnnormalized) + vectorBytes(binding.imageUnnormalizedBaseLevel) + vectorBytes(binding.imageUnnormalizedScaled) + vectorBytes(binding.bufferRead) + vectorBytes(binding.imageOverwrites) + vectorBytes(binding.imageMips);
 }
 
 std::uint64_t resultBytes(const RecompileResult& result) {
     const auto bytes = [](const auto& values) { return vectorBytes(values); };
     auto total = static_cast<std::uint64_t>(sizeof(RecompileResult)) + bytes(result.vertexInputPatches) + bytes(result.runtimeImageResources) + bytes(result.vertexInputs) + bytes(result.parameterExports) + bytes(result.fragmentParameters) + bytes(result.stencilReferences) + bytes(result.shaderDataUserWords) + bytes(result.specialization) + bytes(result.bindings) + bytes(result.pushConstants) + bytes(result.vertexAttributes) + bytes(result.imageTablePoison) + bytes(result.imageTableRanges) + bytes(result.imageTableReadRanges) + bytes(result.imageTableRecords) + bytes(result.bindlessTables);
     for (const auto& ranges : result.imageTableReadRanges) total += bytes(ranges);
-    for (const auto& table : result.bindlessTables) total += bytes(table.uses);
+    for (const auto& table : result.bindlessTables) total += bytes(table.uses.Values());
     for (const auto& binding : result.bindings) total += descriptorBindingBytes(binding);
     return total;
 }

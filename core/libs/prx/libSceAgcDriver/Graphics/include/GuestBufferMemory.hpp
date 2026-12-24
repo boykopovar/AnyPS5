@@ -110,6 +110,7 @@ struct HostImportRequesterCounts {
     std::uint64_t refusedBytes = 0;
     std::uint64_t failed = 0;
     std::uint64_t remembered = 0;
+    std::uint64_t deferredByHostStores = 0;
 };
 
 struct HostImportCounts {
@@ -218,6 +219,7 @@ struct RegisteredPiece {
 };
 bool RegisteredReadableCovers(std::uint64_t address, std::size_t bytes, std::vector<RegisteredPiece>* pieces = nullptr);
 std::uint64_t RegisteredReadableEnd(std::uint64_t address);
+std::uint64_t RegisteredReadableRunEnd(std::uint64_t address, std::uint64_t bytes);
 
 // A persistent device copy of one registered range of the main guest image (which cannot be host
 // imported); see GuestBufferMemory.cpp.
@@ -668,6 +670,7 @@ private:
         bool resident = false;
         bool residentOnly = false;
         bool overlay = false;
+        bool partialOverlay = false;
         bool adaptiveInPlace = false;
         bool sharedShadow = false;
         std::shared_ptr<void> passShadow;
@@ -722,12 +725,13 @@ private:
     bool stagingWanted(const Region& region, bool addressable) const;
     StagingWindow stagingWindow(const Region& region, bool addressable) const;
     bool adaptiveInPlace(const Region& region, bool use) const;
+    bool overlayStagingAvailable(bool readOnly) const;
     bool overlayCandidate(const Region& inside, bool readOnly) const;
     void resolveOverlays();
     bool bindableInPlace(std::uint64_t offset, bool addressable) const;
     // Records the import-to-buffer copies of the given gpuCopy regions into the open batch, with
     // the barriers that order them after earlier recorded writes and before the shaders reading them.
-    void recordGpuCopies(std::span<Region* const> copies, bool addressable);
+    void recordGpuCopies(std::span<Region* const> copies, bool addressable, bool fresh);
     void addAddressStoreSpans();
     bool joinPassShadows(Recorder& recorder, std::span<Region* const> copies);
     std::shared_ptr<Buffer> regionShadow(Region& region, bool addressable) const;
