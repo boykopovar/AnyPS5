@@ -37,6 +37,7 @@ constexpr std::uint32_t Across = BlockBytes / NodeBytes - 1u;
 constexpr std::uint32_t LastNode = 2u * BlockBytes / NodeBytes - 1u;
 constexpr std::uint32_t Invalid = 0xffffffffu;
 constexpr std::uint32_t BoxSort = 0x80000000u;
+constexpr std::uint32_t BvhType = 8;
 constexpr std::array<std::uint32_t, 4> InsideChildren{0x1000u, 0x1001u, 0x1002u, 0x1003u};
 constexpr std::array<std::uint32_t, 4> AcrossChildren{0x2000u, 0x2001u, 0x2002u, 0x2003u};
 constexpr std::array<const char*, Forms> FormNames{"image_bvh64_intersect_ray", "image_bvh_intersect_ray", "image_bvh64_intersect_ray a16", "image_bvh_intersect_ray a16"};
@@ -204,7 +205,7 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t by
 }
 
 std::array<std::uint32_t, 4> BvhDescriptor(std::uint64_t base, std::uint64_t lastNode) {
-    return {static_cast<std::uint32_t>(base >> 8u), static_cast<std::uint32_t>((base >> 40u) & 0xffu) | BoxSort, static_cast<std::uint32_t>(lastNode), static_cast<std::uint32_t>((lastNode >> 32u) & 0x3ffu)};
+    return {static_cast<std::uint32_t>(base >> 8u), static_cast<std::uint32_t>((base >> 40u) & 0xffu) | BoxSort, static_cast<std::uint32_t>(lastNode), static_cast<std::uint32_t>((lastNode >> 32u) & 0x3ffu) | (BvhType << 28u)};
 }
 
 void Run(AgcDriver::VulkanDevice& device, const GuestBlocks& guest, bool addressInPointer) {
