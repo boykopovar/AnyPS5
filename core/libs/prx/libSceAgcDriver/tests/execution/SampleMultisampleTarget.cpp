@@ -1596,6 +1596,9 @@ void HtileHiZPatchWholeWord(AgcDriver::VulkanDevice& device) {
         Require(!MatchHtileClearedHiZPatch(altered, userData, compute, packet, 0u), std::string("a kernel that ") + what[change] + " was recognized as the HTILE Hi-Z patch");
     }
     Require(!MatchHtileClearedHiZPatch(std::span(HtileHiZWholeWordCode).first(37u), userData, compute, packet, 0u), "a whole-word HTILE Hi-Z patch with no store was recognized");
+    auto statusWord = HtileHiZWholeWordCode;
+    statusWord[4] = 0x80800008u;
+    Require(!MatchHtileClearedHiZPatch(statusWord, userData, compute, packet, 0u), "a kernel whose load also writes a TFE status dword was recognized as the HTILE Hi-Z patch");
     std::vector<std::uint32_t> narrowed(HtileHiZWholeWordCode.begin(), HtileHiZWholeWordCode.end());
     narrowed[35] = 0x88fe6a7eu;
     narrowed.insert(narrowed.begin() + 27, 0xbe8e2404u);

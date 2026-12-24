@@ -6190,7 +6190,7 @@ std::optional<bool> htileHiZPatchForm(std::span<const std::uint32_t> code, std::
             }
             case Op::BufferLoadDwordx4:
             case Op::BufferStoreDwordx4: {
-                if (!instruction.idxen || instruction.offen || instruction.lds || instruction.memoryOffset != 0u || instruction.dataDwordCount != 4u) return std::nullopt;
+                if (!instruction.idxen || instruction.offen || instruction.lds || (instruction.rawWords[1] & (1u << 23u)) != 0u || instruction.memoryOffset != 0u || instruction.dataDwordCount != 4u) return std::nullopt;
                 if (read(instruction.source0).kind != HiZValue::Index || read(instruction.source2) != HiZSymbol{HiZValue::Constant, 0u}) return std::nullopt;
                 if (instruction.source1.kind != ShaderRecompiler::RdnaOperandKind::ScalarRegister || instruction.source1.reg != 0u) return std::nullopt;
                 for (std::uint32_t part = 0; part < 4u; ++part) {
