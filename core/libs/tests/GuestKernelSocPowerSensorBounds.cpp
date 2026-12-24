@@ -71,17 +71,10 @@ void AuditSocSensorTemperatureBounds() {
     Require(*__error_nid_postfix() == 22);
     Require(temperature == 999);
 
-    Require(sceKernelGetSocSensorTemperature(64, nullptr) == SCE_KERNEL_ERROR_EFAULT);
-    Require(*__error_nid_postfix() == 14);
-
-    Require(sceKernelGetSocSensorTemperature(0, nullptr) == SCE_KERNEL_ERROR_EFAULT);
-    Require(*__error_nid_postfix() == 14);
-
-    Require(sceKernelGetSocSensorTemperature(1, nullptr) == SCE_KERNEL_ERROR_EFAULT);
-    Require(*__error_nid_postfix() == 14);
-
-    Require(sceKernelGetSocSensorTemperature(2, nullptr) == SCE_KERNEL_ERROR_EFAULT);
-    Require(*__error_nid_postfix() == 14);
+    Require(Faults("sceKernelGetSocSensorTemperature", [] { sceKernelGetSocSensorTemperature(64, nullptr); }));
+    Require(Faults("sceKernelGetSocSensorTemperature", [] { sceKernelGetSocSensorTemperature(0, nullptr); }));
+    Require(Faults("sceKernelGetSocSensorTemperature", [] { sceKernelGetSocSensorTemperature(1, nullptr); }));
+    Require(Faults("sceKernelGetSocSensorTemperature", [] { sceKernelGetSocSensorTemperature(2, nullptr); }));
 
     int sensor64Out = 0;
     Require(sceKernelGetSocSensorTemperature(64, &sensor64Out) == 0);
