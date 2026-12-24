@@ -79,12 +79,13 @@ struct Run {
     bool cpuAfterGpu;
 };
 
-std::vector<Run> snapshotRuns() {
+std::vector<Run> snapshotRuns(bool& partial) {
     std::vector<std::pair<std::uint64_t, BlockMasks>> blocks;
     {
         auto& ledger = Pages();
         std::lock_guard lock(ledger.mutex);
         blocks.assign(ledger.blocks.begin(), ledger.blocks.end());
+        partial = incomplete.load(std::memory_order_relaxed);
     }
     std::sort(blocks.begin(), blocks.end(), [](const auto& left, const auto& right) { return left.first < right.first; });
     std::vector<Run> runs;
@@ -152,20 +153,24 @@ void Note(GuestMemory::WriterSource source, std::uint64_t address, std::size_t b
     const auto last = (address + bytes - 1) / PageBytes;
     auto& ledger = Pages();
     std::lock_guard lock(ledger.mutex);
-    for (auto page = first; page <= last;) {
-        const auto block = page / PagesPerBlock;
-        const auto from = page % PagesPerBlock;
-        const auto to = std::min<std::uint64_t>(PagesPerBlock - 1, from + (last - page));
-        const auto span = to - from + 1;
-        const auto mask = (span == PagesPerBlock ? ~std::uint64_t{0} : ((std::uint64_t{1} << span) - 1)) << from;
-        auto& masks = ledger.blocks[block];
-        if (source == GuestMemory::WriterSource::Cpu) {
-            masks.cpu |= mask;
-            masks.cpuAfterGpu |= mask & masks.gpu;
-        } else {
-            masks.gpu |= mask;
+    try {
+        for (auto page = first; page <= last;) {
+            const auto block = page / PagesPerBlock;
+            const auto from = page % PagesPerBlock;
+            const auto to = std::min<std::uint64_t>(PagesPerBlock - 1, from + (last - page));
+            const auto span = to - from + 1;
+            const auto mask = (span == PagesPerBlock ? ~std::uint64_t{0} : ((std::uint64_t{1} << span) - 1)) << from;
+            auto& masks = ledger.blocks[block];
+            if (source == GuestMemory::WriterSource::Cpu) {
+                masks.cpu |= mask;
+                masks.cpuAfterGpu |= mask & masks.gpu;
+            } else {
+                masks.gpu |= mask;
+            }
+            page += span;
         }
-        page += span;
+    } catch (const std::bad_alloc&) {
+        incomplete.store(true, std::memory_order_relaxed);
     }
 } catch (const std::bad_alloc&) {
     incomplete.store(true, std::memory_order_relaxed);
@@ -181,8 +186,7 @@ void Forget() {
 Summary Summarize(const Lookup& lookup, const Allocated& allocated) {
     std::map<int, std::array<Spans, 3>> physical;
     Summary summary;
-    summary.incomplete = incomplete.load(std::memory_order_relaxed);
-    for (const auto& run : snapshotRuns()) {
+    for (const auto& run : snapshotRuns(summary.incomplete)) {
         std::uint64_t typed = 0;
         for (const auto& piece : lookup(run.begin, static_cast<std::size_t>(run.end - run.begin))) {
             const auto bytes = piece.end - piece.begin;
@@ -236,8 +240,7 @@ std::string Format(const Summary& summary) {
 
 bool Report(const Lookup& lookup, const Allocated& allocated) noexcept {
     try {
-        std::fprintf(stderr, "%s\n", Format(Summarize(lookup, allocated)).c_str());
-        return true;
+        return std::fprintf(stderr, "%s\n", Format(Summarize(lookup, allocated)).c_str()) >= 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "[memtype] report skipped: %s\n", error.what());
         return false;
