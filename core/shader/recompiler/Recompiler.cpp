@@ -1055,8 +1055,6 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
             if (output.kind == StageOutputKind::ClipDistance) use.clipDistances = std::max(use.clipDistances, output.index + 1u);
             if (output.kind == StageOutputKind::CullDistance) use.cullDistances = std::max(use.cullDistances, output.index + 1u);
             if (output.kind == StageOutputKind::Layer) use.layer = true;
-            if (output.kind == StageOutputKind::PointSize) use.pointSize = true;
-            if (output.kind == StageOutputKind::ViewportIndex) use.viewportIndex = true;
         }
         use.layerLocation = request.graphics->meshLayerLocation != BarycentricEmulationLayout::NoLocation;
         flatLocations.erase(request.graphics->meshLayerLocation);

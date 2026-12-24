@@ -18,7 +18,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdint>
-#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -178,12 +177,15 @@ bool Replay(const std::filesystem::path& path) {
             }
         }
         const auto stem = path.stem().string();
-        char plain[32];
-        std::snprintf(plain, sizeof(plain), "shader_%llx", static_cast<unsigned long long>(request.request.shader.codeAddress));
-        const auto variant = stem.starts_with(plain) && stem.size() > std::strlen(plain) ? stem.substr(std::strlen(plain)) : std::string();
+        std::ostringstream address;
+        address << std::hex << request.request.shader.codeAddress;
+        const auto plain = "shader_" + address.str();
+        const auto variant = stem.starts_with(plain) && stem.size() > plain.size() ? stem.substr(plain.size()) : std::string();
         for (const auto& region : context.memory) {
-            char name[192];
-            std::snprintf(name, sizeof(name), "mem_%llx%s_%llx.bin", static_cast<unsigned long long>(request.request.shader.codeAddress), variant.c_str(), static_cast<unsigned long long>(region.guestAddress));
+            std::ostringstream guest;
+            guest << std::hex << region.guestAddress;
+            const auto memoryName = "mem_" + address.str() + variant + "_" + guest.str() + ".bin";
+            const char* name = memoryName.c_str();
             if (std::FILE* file = std::fopen(name, "wb")) {
                 std::fwrite(region.bytes.data(), 1, region.bytes.size(), file);
                 std::fclose(file);
