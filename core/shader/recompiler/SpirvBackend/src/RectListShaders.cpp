@@ -1,8 +1,10 @@
 #include "Recompiler.hpp"
 #include "BdaAbi.hpp"
+#include "PipelineSpecialization.hpp"
 #include "RuntimeAbi.hpp"
 #include "SpirvBackend/SpirvClipDistances.hpp"
 #include "SpirvBackend/SpirvModule.hpp"
+#include "SpirvBackend/SpirvVertexLayer.hpp"
 #if ANYPS5_ENABLE_SPIRV_TOOLS
 #include "SpirvBackend/SpirvOptimizer.hpp"
 #endif
@@ -10,6 +12,7 @@
 #include <array>
 #include <bit>
 #include <limits>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -26,20 +29,37 @@ struct Parameter {
     bool missing = false;
 };
 
+struct PerVertexSource {
+    std::uint32_t inputLocation;
+    std::uint32_t outputLocation;
+};
+
+struct Emulation {
+    std::vector<std::uint32_t> barycentrics;
+    std::vector<PerVertexSource> perVertex;
+};
+
+struct LayerLocations {
+    std::uint32_t vertex;
+    std::uint32_t control;
+};
+
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(std::string("Rect-list SPIR-V: ") + message);
 }
 
 class RectListEmitter {
 public:
-    RectListEmitter(const std::vector<Parameter>& parameters, spv::ExecutionModel model, std::uint32_t version, std::uint32_t faultBinding, std::uint32_t clipDistances) : builder(version), faultBinding(faultBinding), version(version), clipDistances(clipDistances), parameters(parameters) {
+    RectListEmitter(const std::vector<Parameter>& parameters, const Emulation& emulation, spv::ExecutionModel model, std::uint32_t version, std::uint32_t faultBinding, std::uint32_t clipDistances, std::optional<LayerLocations> layer) : builder(version), faultBinding(faultBinding), version(version), clipDistances(clipDistances), layer(layer), parameters(parameters), emulation(emulation) {
         builder.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
 
         voidType = type(spv::OpTypeVoid);
         uintType = type(spv::OpTypeInt, 32u, 0u);
         intType = type(spv::OpTypeInt, 32u, 1u);
         floatType = type(spv::OpTypeFloat, 32u);
+        vec3FloatType = type(spv::OpTypeVector, floatType, 3u);
         vec4FloatType = type(spv::OpTypeVector, floatType, 4u);
+        vertexArrayType = array(vec4FloatType, 3u);
         functionType = type(spv::OpTypeFunction, voidType);
 
             perVertexType = builder.DecoratedType(spv::OpTypeStruct, {{spv::OpMemberDecorate, {0u, spv::DecorationBuiltIn, spv::BuiltInPosition}}, {spv::OpMemberDecorate, {0u, spv::DecorationInvariant}}, {spv::OpDecorate, {spv::DecorationBlock}}}, vec4FloatType);
@@ -48,16 +68,21 @@ public:
             ptrInputClip = pointer(spv::StorageClassInput, clipArrayType);
             ptrOutputClip = pointer(spv::StorageClassOutput, clipArrayType);
         }
+        if (layer) {
+            ptrInputUint = pointer(spv::StorageClassInput, uintType);
+            ptrOutputUint = pointer(spv::StorageClassOutput, uintType);
+        }
 
         ptrInputVec4Float = pointer(spv::StorageClassInput, vec4FloatType);
         ptrOutputVec4Float = pointer(spv::StorageClassOutput, vec4FloatType);
+        ptrInputVec3Float = pointer(spv::StorageClassInput, vec3FloatType);
+        ptrOutputVec3Float = pointer(spv::StorageClassOutput, vec3FloatType);
         if (model == spv::ExecutionModelTessellationControl) {
             boolType = type(spv::OpTypeBool);
             vec2BoolType = type(spv::OpTypeVector, boolType, 2u);
             vec2FloatType = type(spv::OpTypeVector, floatType, 2u);
             ptrOutputFloat = pointer(spv::StorageClassOutput, floatType);
         } else {
-            vec3FloatType = type(spv::OpTypeVector, floatType, 3u);
             ptrInputFloat = pointer(spv::StorageClassInput, floatType);
         }
     }
@@ -66,6 +91,18 @@ public:
         defineEntry(spv::ExecutionModelTessellationControl);
         const auto floatOne = constant(floatType, std::bit_cast<std::uint32_t>(1.0f));
 
+        std::array<std::uint32_t, 3> positions {};
+        const auto boolVector = type(spv::OpTypeVector, boolType, 4u);
+        std::array<std::uint32_t, 3> hasNan {};
+        for (std::uint32_t i = 0; i < positions.size(); i++) {
+            positions[i] = load(vec4FloatType, access(ptrInputVec4Float, glIn, intConstant(i), intConstant(0)));
+            hasNan[i] = result(spv::OpAny, boolType, result(spv::OpIsNan, boolVector, positions[i]));
+        }
+
+        const auto hasNanPosition = result(spv::OpLogicalOr, boolType, hasNan[0], result(spv::OpLogicalOr, boolType, hasNan[1], hasNan[2]));
+        const auto cullNan = builder.SpecializationConstant(uintType, PipelineSpecialization::RectListCullNan, 1u);
+        const auto culled = result(spv::OpLogicalAnd, boolType, hasNanPosition, result(spv::OpINotEqual, boolType, cullNan, constant(uintType, 0u)));
+        const auto level = result(spv::OpSelect, floatType, culled, constant(floatType, 0), floatOne);
         const auto invocation = load(intType, invocationId);
         const auto first = result(spv::OpIEqual, boolType, invocation, intConstant(0));
         const auto writeLevels = builder.AllocateId();
@@ -73,15 +110,18 @@ public:
         emit(spv::OpSelectionMerge, afterLevels, spv::SelectionControlMaskNone);
         emit(spv::OpBranchConditional, first, writeLevels, afterLevels);
         emit(spv::OpLabel, writeLevels);
-        for (std::uint32_t i = 0; i < 4; i++) store(access(ptrOutputFloat, tessOuter, intConstant(i)), floatOne);
-        for (std::uint32_t i = 0; i < 2; i++) store(access(ptrOutputFloat, tessInner, intConstant(i)), floatOne);
+        for (std::uint32_t i = 0; i < 4; i++) store(access(ptrOutputFloat, tessOuter, intConstant(i)), level);
+        for (std::uint32_t i = 0; i < 2; i++) store(access(ptrOutputFloat, tessInner, intConstant(i)), level);
         emit(spv::OpBranch, afterLevels);
         emit(spv::OpLabel, afterLevels);
 
-        std::array<std::uint32_t, 3> positions {};
-        for (std::uint32_t i = 0; i < positions.size(); i++) {
-            positions[i] = load(vec4FloatType, access(ptrInputVec4Float, glIn, intConstant(i), intConstant(0)));
-        }
+        const auto discardPatch = builder.AllocateId();
+        const auto assemblePatch = builder.AllocateId();
+        emit(spv::OpSelectionMerge, assemblePatch, spv::SelectionControlMaskNone);
+        emit(spv::OpBranchConditional, culled, discardPatch, assemblePatch);
+        emit(spv::OpLabel, discardPatch);
+        emit(spv::OpReturn);
+        emit(spv::OpLabel, assemblePatch);
 
         std::array<std::uint32_t, 3> coordinateEqual {};
         for (std::uint32_t i = 0; i < coordinateEqual.size(); i++) {
@@ -136,6 +176,7 @@ public:
             builder.AddFunction(spv::OpCompositeConstruct, clipArrayType, clip, std::span<const std::uint32_t>(values));
             store(access(ptrOutputClip, clipOut, invocation), clip);
         }
+        if (layer) store(access(ptrOutputUint, layerOut, invocation), load(uintType, access(ptrInputUint, layerIn, intConstant(flatVertex))));
 
         for (std::uint32_t i = 0; i < parameters.size(); i++) {
             if (parameters[i].missing) {
@@ -153,6 +194,22 @@ public:
             const auto input3 = interpolate(input0, input1, input2, barycentric);
             const auto value = result(spv::OpSelect, vec4FloatType, isFourth, input3, load(vec4FloatType, access(ptrInputVec4Float, inputs[i], index)));
             store(access(ptrOutputVec4Float, outputs[i], invocation), value);
+        }
+
+        if (!emulation.barycentrics.empty()) {
+            const auto zero = constant(floatType, 0);
+            std::array<std::uint32_t, 3> weight {};
+            for (std::uint32_t i = 0; i < weight.size(); i++) {
+                const auto own = result(spv::OpSelect, floatType, result(spv::OpIEqual, boolType, index, intConstant(i)), floatOne, zero);
+                weight[i] = result(spv::OpSelect, floatType, fourth, barycentric[i], own);
+            }
+            const auto weights = result(spv::OpCompositeConstruct, vec3FloatType, weight[0], weight[1], weight[2]);
+            for (const auto output : barycentricOutputs) store(access(ptrOutputVec3Float, output, invocation), weights);
+        }
+        for (std::size_t i = 0; i < emulation.perVertex.size(); i++) {
+            for (std::uint32_t source = 0; source < 3u; source++) {
+                store(access(ptrOutputVec4Float, perVertexOutputs[i], invocation, intConstant(source)), load(vec4FloatType, access(ptrInputVec4Float, perVertexInputs[i], intConstant(source))));
+            }
         }
 
         emit(spv::OpReturn);
@@ -175,9 +232,12 @@ public:
         const auto position = load(vec4FloatType, access(ptrInputVec4Float, glIn, index, intConstant(0)));
         store(access(ptrOutputVec4Float, glOut, intConstant(0)), position);
         if (clipDistances != 0u) store(clipOut, load(clipArrayType, access(ptrInputClip, clipIn, index)));
+        if (layer) store(layerOut, load(uintType, access(ptrInputUint, layerIn, index)));
         for (std::uint32_t i = 0; i < parameters.size(); i++) {
             store(outputs[i], load(vec4FloatType, access(ptrInputVec4Float, inputs[i], index)));
         }
+        for (std::size_t i = 0; i < barycentricOutputs.size(); i++) store(barycentricOutputs[i], load(vec3FloatType, access(ptrInputVec3Float, barycentricInputs[i], index)));
+        for (std::size_t i = 0; i < emulation.perVertex.size(); i++) store(perVertexOutputs[i], load(vertexArrayType, access(pointer(spv::StorageClassInput, vertexArrayType), perVertexInputs[i], index)));
 
         emit(spv::OpReturn);
         emit(spv::OpFunctionEnd);
@@ -218,17 +278,17 @@ private:
         emit(spv::OpLabel, failed);
         const auto scope = uintConstant(spv::ScopeDevice);
         const auto relaxed = uintConstant(spv::MemorySemanticsMaskNone);
-        const auto state = faultWord(0);
-        const auto previous = result(spv::OpAtomicCompareExchange, uintType, state, scope, relaxed, relaxed, uintConstant(static_cast<std::uint32_t>(BdaAbi::FaultState::Writing)), uintConstant(0));
-        const auto won = result(spv::OpIEqual, boolType, previous, uintConstant(0));
+        const auto claim = faultWord(static_cast<std::uint32_t>(offsetof(BdaAbi::Fault, claim) / sizeof(std::uint32_t)));
+        const auto previous = result(spv::OpAtomicOr, uintType, claim, scope, relaxed, uintConstant(BdaAbi::FaultClaimed | BdaAbi::FaultClaimOtherFaults));
+        const auto won = result(spv::OpIEqual, boolType, result(spv::OpBitwiseAnd, uintType, previous, uintConstant(BdaAbi::FaultClaimed)), uintConstant(0));
         const auto write = builder.AllocateId();
         const auto done = builder.AllocateId();
         emit(spv::OpSelectionMerge, done, spv::SelectionControlMaskNone);
         emit(spv::OpBranchConditional, won, write, done);
         emit(spv::OpLabel, write);
         store(faultWord(1), uintConstant(static_cast<std::uint32_t>(BdaAbi::FaultReason::InvalidRectangle)));
-        for (std::uint32_t i = 2; i < 8; ++i) store(faultWord(i), uintConstant(0));
-        emit(spv::OpAtomicStore, state, scope, uintConstant(spv::MemorySemanticsReleaseMask | spv::MemorySemanticsUniformMemoryMask), uintConstant(static_cast<std::uint32_t>(BdaAbi::FaultState::Ready)));
+        for (std::uint32_t i = 2; i < 7; ++i) store(faultWord(i), uintConstant(0));
+        store(faultWord(0), uintConstant(static_cast<std::uint32_t>(BdaAbi::FaultState::Ready)));
         emit(spv::OpBranch, done);
         emit(spv::OpLabel, done);
         emit(spv::OpReturn);
@@ -304,6 +364,10 @@ private:
         builder.EmitCapability(spv::CapabilityShader);
         builder.EmitCapability(spv::CapabilityTessellation);
         if (clipDistances != 0u) builder.EmitCapability(spv::CapabilityClipDistance);
+        if (layer && model == spv::ExecutionModelTessellationEvaluation) {
+            builder.EmitCapability(spv::CapabilityShaderViewportIndexLayerEXT);
+            builder.EmitExtension("SPV_EXT_shader_viewport_index_layer");
+        }
         main = result(spv::OpFunction, voidType, spv::FunctionControlMaskNone, functionType);
         if (model == spv::ExecutionModelTessellationControl) {
             builder.AddExecutionMode(main, spv::ExecutionModeOutputVertices, 4u);
@@ -330,6 +394,10 @@ private:
         }
         glIn = addInterface(spv::StorageClassInput, array(perVertexType, tessControl ? 3u : 4u));
         if (clipDistances != 0u) clipIn = clipVariable(spv::StorageClassInput, array(clipArrayType, tessControl ? 3u : 4u));
+        if (layer) {
+            layerIn = addInterface(spv::StorageClassInput, array(uintType, tessControl ? 3u : 4u));
+            decorate(layerIn, spv::DecorationLocation, tessControl ? layer->vertex : layer->control);
+        }
 
         inputs.resize(parameters.size());
         std::array<std::uint32_t, 32> locations {};
@@ -344,6 +412,23 @@ private:
             decorate(inputs[i], spv::DecorationLocation, location);
             locations[location] = inputs[i];
         }
+        for (const auto location : emulation.barycentrics) {
+            if (tessControl) continue;
+            barycentricInputs.push_back(addInterface(spv::StorageClassInput, array(vec3FloatType, 4u)));
+            decorate(barycentricInputs.back(), spv::DecorationLocation, location);
+        }
+        for (const auto& source : emulation.perVertex) {
+            if (!tessControl) {
+                perVertexInputs.push_back(addInterface(spv::StorageClassInput, array(vertexArrayType, 4u)));
+                decorate(perVertexInputs.back(), spv::DecorationLocation, source.outputLocation);
+                continue;
+            }
+            if (locations[source.inputLocation] == 0) {
+                locations[source.inputLocation] = addInterface(spv::StorageClassInput, vertexArrayType);
+                decorate(locations[source.inputLocation], spv::DecorationLocation, source.inputLocation);
+            }
+            perVertexInputs.push_back(locations[source.inputLocation]);
+        }
     }
 
     void defineOutputs(spv::ExecutionModel model) {
@@ -357,15 +442,31 @@ private:
             tessOuter = addInterface(spv::StorageClassOutput, array(floatType, 4u));
             decorate(tessOuter, spv::DecorationBuiltIn, spv::BuiltInTessLevelOuter);
             builder.AddAnnotation(spv::OpDecorate, tessOuter, spv::DecorationPatch);
+            if (layer) {
+                layerOut = addInterface(spv::StorageClassOutput, array(uintType, 4u));
+                decorate(layerOut, spv::DecorationLocation, layer->control);
+            }
         } else {
             glOut = addInterface(spv::StorageClassOutput, perVertexType);
             if (clipDistances != 0u) clipOut = clipVariable(spv::StorageClassOutput, clipArrayType);
+            if (layer) {
+                layerOut = addInterface(spv::StorageClassOutput, uintType);
+                decorate(layerOut, spv::DecorationBuiltIn, spv::BuiltInLayer);
+            }
         }
 
         outputs.resize(parameters.size());
         for (std::uint32_t i = 0; i < parameters.size(); i++) {
             outputs[i] = addInterface(spv::StorageClassOutput, tessControl ? array(vec4FloatType, 4u) : vec4FloatType);
             decorate(outputs[i], spv::DecorationLocation, parameters[i].outputLocation);
+        }
+        for (const auto location : emulation.barycentrics) {
+            barycentricOutputs.push_back(addInterface(spv::StorageClassOutput, tessControl ? array(vec3FloatType, 4u) : vec3FloatType));
+            decorate(barycentricOutputs.back(), spv::DecorationLocation, location);
+        }
+        for (const auto& source : emulation.perVertex) {
+            perVertexOutputs.push_back(addInterface(spv::StorageClassOutput, tessControl ? array(vertexArrayType, 4u) : vertexArrayType));
+            decorate(perVertexOutputs.back(), spv::DecorationLocation, source.outputLocation);
         }
     }
 
@@ -380,11 +481,17 @@ private:
     std::uint32_t faultBinding;
     std::uint32_t version;
     std::uint32_t clipDistances;
+    std::optional<LayerLocations> layer;
     std::uint32_t fault = 0;
     const std::vector<Parameter>& parameters;
+    const Emulation& emulation;
     std::vector<std::uint32_t> interfaces;
     std::vector<std::uint32_t> inputs;
     std::vector<std::uint32_t> outputs;
+    std::vector<std::uint32_t> barycentricInputs;
+    std::vector<std::uint32_t> barycentricOutputs;
+    std::vector<std::uint32_t> perVertexInputs;
+    std::vector<std::uint32_t> perVertexOutputs;
     std::uint32_t main = 0;
     std::uint32_t voidType = 0;
     std::uint32_t boolType = 0;
@@ -395,15 +502,22 @@ private:
     std::uint32_t vec2FloatType = 0;
     std::uint32_t vec3FloatType = 0;
     std::uint32_t vec4FloatType = 0;
+    std::uint32_t vertexArrayType = 0;
     std::uint32_t functionType = 0;
     std::uint32_t perVertexType = 0;
     std::uint32_t clipArrayType = 0;
     std::uint32_t ptrInputClip = 0;
     std::uint32_t ptrOutputClip = 0;
+    std::uint32_t ptrInputUint = 0;
+    std::uint32_t ptrOutputUint = 0;
+    std::uint32_t layerIn = 0;
+    std::uint32_t layerOut = 0;
     std::uint32_t ptrInputFloat = 0;
     std::uint32_t ptrInputVec4Float = 0;
     std::uint32_t ptrOutputFloat = 0;
     std::uint32_t ptrOutputVec4Float = 0;
+    std::uint32_t ptrInputVec3Float = 0;
+    std::uint32_t ptrOutputVec3Float = 0;
     std::uint32_t glIn = 0;
     std::uint32_t glOut = 0;
     std::uint32_t clipIn = 0;
@@ -422,27 +536,67 @@ RectListShaders BuildRectListShaders(const RecompileResult& vertex, const Recomp
     require(target.spirvVersion >= 0x00010300u && target.spirvVersion <= 0x00010500u, "unsupported SPIR-V target version");
     require(std::find(target.supportedCapabilities.begin(), target.supportedCapabilities.end(), spv::CapabilityTessellation) != target.supportedCapabilities.end(), "tessellation capability is unavailable");
     std::vector<Parameter> parameters;
+    Emulation emulation;
+    BarycentricEmulationLayout layout;
+    if (fragment.barycentricEmulation.active) {
+        layout = LayoutBarycentricEmulation(fragment.fragmentParameters, fragment.barycentricEmulation);
+        for (const auto location : {layout.smoothLocation, layout.linearLocation}) {
+            if (location != BarycentricEmulationLayout::NoLocation) emulation.barycentrics.push_back(location);
+        }
+    }
     std::set<std::uint32_t> locations;
     for (const auto& input : fragment.fragmentParameters) {
         require(input.location < 32 && input.sourceLocation < 32 && locations.insert(input.location).second, "invalid fragment parameter location");
-        require(!input.custom, "custom per-vertex interpolation is unsupported");
         const bool exported = std::find(vertex.parameterExports.begin(), vertex.parameterExports.end(), input.sourceLocation) != vertex.parameterExports.end();
+        if (fragment.barycentricEmulation.active && input.perVertex) {
+            require(exported, "an emulated per-vertex parameter is not exported by the vertex shader");
+            const auto relocated = std::find_if(layout.perVertexLocations.begin(), layout.perVertexLocations.end(), [&](const auto& entry) { return entry.first == input.location; });
+            require(relocated != layout.perVertexLocations.end(), "an emulated per-vertex parameter has no location");
+            emulation.perVertex.push_back({input.sourceLocation, relocated->second});
+            continue;
+        }
         parameters.push_back({input.sourceLocation, input.location, input.flat, !exported});
     }
+    const auto emulatedSlots = static_cast<std::uint32_t>(emulation.barycentrics.size() + emulation.perVertex.size() * 3u);
+    const auto clipDistances = VertexClipDistanceCount(vertex.spirv.Words());
+    const auto vertexLayer = FindVertexLayerOutput(vertex.spirv.Words());
+    const auto reservedSlots = emulatedSlots + (vertexLayer ? 1u : 0u);
     const auto& limits = *target.tessellation;
     const std::uint32_t perVertexComponents = std::min({limits.maxControlPerVertexInputComponents, limits.maxControlPerVertexOutputComponents, limits.maxEvaluationInputComponents, limits.maxEvaluationOutputComponents});
-    if (const std::size_t capacity = perVertexComponents / 4u > 0u ? perVertexComponents / 4u - 1u : 0u; parameters.size() > capacity) {
+    const std::uint32_t layerComponents = vertexLayer ? 1u : 0u;
+    const std::uint32_t fixedLocations = 1u + reservedSlots;
+    const std::uint32_t fixedComponents = (1u + emulatedSlots) * 4u + clipDistances + layerComponents;
+    const bool fixedFits = perVertexComponents / 4u >= fixedLocations && perVertexComponents >= fixedComponents;
+    require(reservedSlots == 0u || fixedFits, "emulated barycentrics and the vertex layer exceed the tessellation interface limits");
+    if (const std::size_t capacity = fixedFits ? std::min(perVertexComponents / 4u - fixedLocations, (perVertexComponents - fixedComponents) / 4u) : 0u; parameters.size() > capacity) {
         parameters.resize(capacity);
     }
-    const auto components = static_cast<std::uint32_t>((parameters.size() + 1) * 4);
+    const auto components = static_cast<std::uint32_t>((parameters.size() + emulatedSlots + 1) * 4 + clipDistances + layerComponents);
     require(limits.maxPatchSize >= 4 && components <= limits.maxControlPerVertexInputComponents && components <= limits.maxControlPerVertexOutputComponents && components <= limits.maxEvaluationInputComponents && components <= limits.maxEvaluationOutputComponents && limits.maxControlPerPatchOutputComponents >= 6 && components * 4 + 6 <= limits.maxControlTotalOutputComponents, "tessellation interface exceeds device limits");
-    const auto clipDistances = VertexClipDistanceCount(vertex.spirv.Words());
     require(clipDistances == 0u || std::find(target.supportedCapabilities.begin(), target.supportedCapabilities.end(), spv::CapabilityClipDistance) != target.supportedCapabilities.end(), "the vertex clip distances need shaderClipDistance");
+    require(!vertexLayer || std::find(target.supportedCapabilities.begin(), target.supportedCapabilities.end(), spv::CapabilityShaderViewportIndexLayerEXT) != target.supportedCapabilities.end(), "forwarding the vertex gl_Layer needs VK_EXT_shader_viewport_index_layer");
+    std::optional<LayerLocations> layer;
+    if (vertexLayer) {
+        std::array<bool, 32> used{};
+        for (const auto& parameter : parameters) used[parameter.outputLocation] = true;
+        for (const auto location : emulation.barycentrics) {
+            require(location < used.size(), "an emulated barycentric location is out of range");
+            used[location] = true;
+        }
+        for (const auto& source : emulation.perVertex) {
+            require(source.outputLocation + 2u < used.size(), "an emulated per-vertex location is out of range");
+            for (std::uint32_t corner = 0; corner < 3u; ++corner) used[source.outputLocation + corner] = true;
+        }
+        const auto free = std::find(used.begin(), used.end(), false);
+        require(free != used.end(), "no free location carries the vertex gl_Layer to the evaluation stage");
+        layer = LayerLocations{vertexLayer->location, static_cast<std::uint32_t>(free - used.begin())};
+    }
     const auto faultBinding = RuntimeAbi::BindingNumber(RuntimeAbi::Stage::TessellationControl, RuntimeAbi::Binding::FaultBuffer);
-    RectListEmitter control(parameters, spv::ExecutionModelTessellationControl, target.spirvVersion, faultBinding, clipDistances);
-    RectListEmitter evaluation(parameters, spv::ExecutionModelTessellationEvaluation, target.spirvVersion, faultBinding, clipDistances);
+    RectListEmitter control(parameters, emulation, spv::ExecutionModelTessellationControl, target.spirvVersion, faultBinding, clipDistances, layer);
+    RectListEmitter evaluation(parameters, emulation, spv::ExecutionModelTessellationEvaluation, target.spirvVersion, faultBinding, clipDistances, layer);
     RectListShaders shaders;
     shaders.control.spirv = control.EmitControl(0u);
+    shaders.control.specialization.push_back({PipelineSpecialization::RectListCullNan, 1u});
     shaders.control.bindings.push_back({DescriptorKind::StorageBuffer, DescriptorRole::FaultBuffer, 0, faultBinding, 1, {}});
     shaders.control.bdaAbiVersion = BdaAbi::Version;
     shaders.evaluation.spirv = evaluation.EmitEvaluation();
@@ -451,8 +605,8 @@ RectListShaders BuildRectListShaders(const RecompileResult& vertex, const Recomp
     shaders.evaluation.spirv = ValidateAndOptimizeSpirv(shaders.evaluation.spirv, target.vulkanVersion, target.spirvVersion);
 #endif
     shaders.lastVertexControl = shaders.control;
-    if (std::any_of(parameters.begin(), parameters.end(), [](const Parameter& parameter) { return parameter.flat && !parameter.missing; })) {
-        RectListEmitter lastVertexControl(parameters, spv::ExecutionModelTessellationControl, target.spirvVersion, faultBinding, clipDistances);
+    if (layer || std::any_of(parameters.begin(), parameters.end(), [](const Parameter& parameter) { return parameter.flat && !parameter.missing; })) {
+        RectListEmitter lastVertexControl(parameters, emulation, spv::ExecutionModelTessellationControl, target.spirvVersion, faultBinding, clipDistances, layer);
         shaders.lastVertexControl.spirv = lastVertexControl.EmitControl(2u);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
         shaders.lastVertexControl.spirv = ValidateAndOptimizeSpirv(shaders.lastVertexControl.spirv, target.vulkanVersion, target.spirvVersion);

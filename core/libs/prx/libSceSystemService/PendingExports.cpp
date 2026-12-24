@@ -1,78 +1,71 @@
+#include "prx/libSceSystemService/include/SystemService.hpp"
+#include "prx/libSceSystemService/SystemService.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel_sys/include/Api.hpp"
+
+#include <atomic>
+#include <cerrno>
+#include <cstring>
+#include <filesystem>
+#include <new>
+#include <stdexcept>
+#include <string>
 
 namespace {
 
-constexpr int SystemServiceUnavailable = static_cast<int>(0x80A10002);
-constexpr int SystemServiceRejected = static_cast<int>(0x80A10005);
-
+std::filesystem::space_info HostSpace() {
+    std::error_code error;
+    const std::filesystem::path directory = std::filesystem::current_path(error);
+    if (error) return {};
+    const std::filesystem::space_info space = std::filesystem::space(directory, error);
+    return error ? std::filesystem::space_info{} : space;
 }
 
-struct ShellCoreErrorDialogParam {
-    const char* message;
-    const char* const* formatArgs;
-    std::uint8_t flag;
-};
+constexpr int SystemServiceUnavailable = static_cast<int>(0x80A10002);
+constexpr int SystemServiceInvalidArgument = static_cast<int>(0x80A10003);
+constexpr int SystemServiceRejected = static_cast<int>(0x80A10005);
+constexpr int ShellCoreInvalidArgument = static_cast<int>(0x80E30005);
+
+constexpr std::int32_t ActivationTypeMpeg2 = 0;
+constexpr std::int32_t ActivationTypeHevc = 3;
+constexpr std::int32_t ActivationTypeHevcSoft = 4;
+constexpr std::int32_t ActivationStatus = 2;
+constexpr std::intptr_t ActivationHandleStep = 4;
+constexpr std::int32_t FirstPSButtonEventType = 0x20000001;
+constexpr std::int32_t LastPSButtonEventType = 0x20000002;
+
+std::atomic<std::intptr_t> nextActivationHandle{0x1000};
+
+bool EmptyPrivacyDefinitionKey(const char* key) {
+    if (key == nullptr) return false;
+    char first = 1;
+    const bool copied = GuestCopyIn_nid_no_patch(&first, key, sizeof(first));
+    return copied && first == '\0';
+}
+
+}
 
 static_assert(sizeof(ShellCoreErrorDialogParam) == 24);
 static_assert(offsetof(ShellCoreErrorDialogParam, message) == 0);
 static_assert(offsetof(ShellCoreErrorDialogParam, formatArgs) == 8);
 static_assert(offsetof(ShellCoreErrorDialogParam, flag) == 16);
 
-struct SystemServiceDaemonEvent;
-struct SystemServiceLocalProcessStatus;
 struct SystemServiceEvent;
-struct SystemServicePSButtonEvent;
-struct SystemServicePrivacyDefinitionData;
-struct SystemServicePrivacyDefinitionVersion;
-struct SystemServiceTitleWorkaroundInfo;
-struct SystemServiceStoreParam {
-    std::uint32_t size;
-};
+
+static_assert(sizeof(SystemServicePSButtonEvent) == 16);
+static_assert(offsetof(SystemServicePSButtonEvent, dataAt8) == 4);
+static_assert(offsetof(SystemServicePSButtonEvent, dataAt0) == 8);
 
 static_assert(sizeof(SystemServiceStoreParam) == 4);
-
-struct SystemServiceCpuPstateParam;
-struct SystemServiceLocalProcessParam;
-struct SystemServiceJvmProcessParam;
-struct SystemServicePs2ProcessParam;
-struct SystemServiceAppInstallStatus;
-struct SystemServiceAppStatus;
-struct ShellCoreLaunchByUriParam {
-    std::uint32_t option;
-    std::int32_t userId;
-};
 
 static_assert(sizeof(ShellCoreLaunchByUriParam) == 8);
 static_assert(offsetof(ShellCoreLaunchByUriParam, option) == 0);
 static_assert(offsetof(ShellCoreLaunchByUriParam, userId) == 4);
-struct ShellCoreTelemetryToken;
-struct ShellCoreUmmStatus {
-    std::int32_t state;
-    std::int32_t inDeviceMuteState;
-};
 
 static_assert(sizeof(ShellCoreUmmStatus) == 8);
 static_assert(offsetof(ShellCoreUmmStatus, state) == 0);
 static_assert(offsetof(ShellCoreUmmStatus, inDeviceMuteState) == 4);
-struct ShellCorePbtcUserInfoList;
-struct ShellCorePrivacyEventData;
-struct ShellCorePsnAccountInfoFirst;
-struct ShellCorePsnAccountInfoSecond;
-struct ShellCorePsnAccountInfoThird;
-struct ShellCorePsnAccountInfoFourth;
-struct ShellCorePsnAccountInfoFifth;
-struct ShellCoreAppLaunchTypeInfo;
-struct LncGpuCrashAppStatus {
-    char titleId[16];
-    std::int32_t appId;
-    std::int32_t appLocalPid;
-    char path[1024];
-    std::int32_t appType;
-    std::int32_t coredumpReason;
-    char corefileName[256];
-    std::uint32_t exceptionCode;
-    std::uint32_t appCategoryType;
-};
 
 static_assert(sizeof(LncGpuCrashAppStatus) == 1320);
 static_assert(offsetof(LncGpuCrashAppStatus, titleId) == 0);
@@ -84,15 +77,6 @@ static_assert(offsetof(LncGpuCrashAppStatus, coredumpReason) == 1052);
 static_assert(offsetof(LncGpuCrashAppStatus, corefileName) == 1056);
 static_assert(offsetof(LncGpuCrashAppStatus, exceptionCode) == 1312);
 static_assert(offsetof(LncGpuCrashAppStatus, appCategoryType) == 1316);
-struct LncLaunchParam {
-    std::uint32_t size;
-    std::int32_t userId;
-    std::int32_t appAttr;
-    std::int32_t enableCrashReport;
-    std::uint64_t checkFlag;
-    std::uint64_t contextId;
-    bool isSpeculativeLaunch;
-};
 
 static_assert(sizeof(LncLaunchParam) == 40);
 static_assert(offsetof(LncLaunchParam, size) == 0);
@@ -102,49 +86,19 @@ static_assert(offsetof(LncLaunchParam, enableCrashReport) == 12);
 static_assert(offsetof(LncLaunchParam, checkFlag) == 16);
 static_assert(offsetof(LncLaunchParam, contextId) == 24);
 static_assert(offsetof(LncLaunchParam, isSpeculativeLaunch) == 32);
-struct LncDaemonEvent;
-struct LncShellUiEvent;
-struct LncLocalProcessStatus {
-    std::int32_t appLocalPid;
-    std::uint8_t reserved[32];
-};
 
 static_assert(sizeof(LncLocalProcessStatus) == 36);
 static_assert(offsetof(LncLocalProcessStatus, appLocalPid) == 0);
 static_assert(offsetof(LncLocalProcessStatus, reserved) == 4);
-struct LncCoredumpState {
-    std::uint32_t progress;
-    std::uint32_t isFinished;
-    std::int32_t result;
-};
 
 static_assert(sizeof(LncCoredumpState) == 12);
 static_assert(offsetof(LncCoredumpState, progress) == 0);
 static_assert(offsetof(LncCoredumpState, isFinished) == 4);
 static_assert(offsetof(LncCoredumpState, result) == 8);
-struct LncVideoFinalizeState {
-    std::uint32_t progress;
-    std::int32_t result;
-};
 
 static_assert(sizeof(LncVideoFinalizeState) == 8);
 static_assert(offsetof(LncVideoFinalizeState, progress) == 0);
 static_assert(offsetof(LncVideoFinalizeState, result) == 4);
-struct LncLocalProcessParam;
-struct LncAppStatus {
-    std::int32_t appId;
-    std::int32_t launchRequestAppId;
-    std::int32_t appType;
-    std::int32_t appAttr;
-    char titleId[16];
-    std::uint32_t appCategoryType;
-    std::int32_t appBootMode;
-    std::int32_t appBootSubMode;
-    char appVer[6];
-    char contentVersion[11];
-    bool isSystemExApp;
-    bool isCdlgInitialized;
-};
 
 static_assert(sizeof(LncAppStatus) == 64);
 static_assert(offsetof(LncAppStatus, appId) == 0);
@@ -159,24 +113,6 @@ static_assert(offsetof(LncAppStatus, appVer) == 44);
 static_assert(offsetof(LncAppStatus, contentVersion) == 50);
 static_assert(offsetof(LncAppStatus, isSystemExApp) == 61);
 static_assert(offsetof(LncAppStatus, isCdlgInitialized) == 62);
-struct LncShellUiAppStatus {
-    std::int32_t appId;
-    std::int32_t appType;
-    std::int32_t appAttr;
-    std::int32_t launchRequestAppId;
-    std::int32_t userId;
-    std::int32_t isActiveCdlg;
-    char path[1024];
-    char sceSysDir[256];
-    std::int32_t isCoredumped;
-    std::int32_t isPrxModuleLoadFailed;
-    std::int32_t appLocalPid;
-    std::int32_t crashReportMode;
-    char category[4];
-    std::uint32_t appCategoryType;
-    std::int32_t appBootMode;
-    std::int32_t appBootSubMode;
-};
 
 static_assert(sizeof(LncShellUiAppStatus) == 1336);
 static_assert(offsetof(LncShellUiAppStatus, appId) == 0);
@@ -195,13 +131,6 @@ static_assert(offsetof(LncShellUiAppStatus, category) == 1320);
 static_assert(offsetof(LncShellUiAppStatus, appCategoryType) == 1324);
 static_assert(offsetof(LncShellUiAppStatus, appBootMode) == 1328);
 static_assert(offsetof(LncShellUiAppStatus, appBootSubMode) == 1332);
-struct AppMessagingMessage {
-    std::int32_t sender;
-    std::uint32_t messageType;
-    std::uint8_t payload[8192];
-    std::uint32_t payloadSize;
-    std::uint64_t timestamp;
-};
 
 static_assert(sizeof(AppMessagingMessage) == 8216);
 static_assert(offsetof(AppMessagingMessage, sender) == 0);
@@ -210,51 +139,7 @@ static_assert(offsetof(AppMessagingMessage, payload) == 8);
 static_assert(offsetof(AppMessagingMessage, payloadSize) == 8200);
 static_assert(offsetof(AppMessagingMessage, timestamp) == 8208);
 
-struct UsbStorageEvent;
-struct UsbStorageDeviceInfo;
-using UsbStorageCallback = void (APS5_VABI *)(const UsbStorageEvent* event, void* userData);
-
 extern "C" {
-
-int APS5_VABI sceAppMessagingClearEventFlag(std::int32_t appId, std::uint64_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingReceiveMsg(AppMessagingMessage* message) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingSendMsg(std::uint32_t appId, std::uint32_t messageId, const void* data, std::size_t size, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingSendMsgToShellCore(std::uint32_t messageId, const void* data, std::size_t size, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingSendMsgToShellUI(std::uint32_t messageId, const void* data, std::size_t size, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingSetEventFlag(std::int32_t appId, std::uint64_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingTryGetEventFlag(std::uint64_t mask, std::uint64_t* flags, std::uint8_t clear) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingTryReceiveMsg(AppMessagingMessage* message) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
 
 int APS5_VABI sceLncUtilAcquireCpuBudgetOfExtraAudioDevices() {
     NotImplemented_nid_no_patch(__func__);
@@ -277,11 +162,6 @@ int APS5_VABI sceLncUtilActivateCdlg() {
 }
 
 int APS5_VABI sceLncUtilAddLocalProcess(std::int32_t appId, const char* path, const char* const* argv, const LncLocalProcessParam* param) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceLncUtilBlockAppSuspend(const char* reason) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -311,16 +191,6 @@ int APS5_VABI sceLncUtilDeclareReadyForSuspend() {
     return 0;
 }
 
-int APS5_VABI sceLncUtilDisableSuspendNotification() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceLncUtilEnableSuspendNotification() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceLncUtilFinishSpecialResume() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -341,32 +211,7 @@ int APS5_VABI sceLncUtilGetAppCategory(std::int32_t appId, char* category) {
     return 0;
 }
 
-int APS5_VABI sceLncUtilGetAppCategoryType(std::int32_t appId, std::uint32_t* categoryType) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceLncUtilGetAppFocusedAppStatus(LncAppStatus* status) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceLncUtilGetAppId(const char* titleId) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceLncUtilGetAppIdListOfBigApp(std::int32_t* appIds, std::uint32_t capacity, std::uint32_t* count) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceLncUtilGetAppIdOfRunningBigApp() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceLncUtilGetAppLaunchedUser(std::int32_t appId, std::int32_t* userId) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -382,11 +227,6 @@ int APS5_VABI sceLncUtilGetAppStatusList(LncAppStatus* statuses, std::uint32_t c
 }
 
 int APS5_VABI sceLncUtilGetAppStatusListForShellUIReboot(LncShellUiAppStatus* statuses, std::uint32_t capacity, std::uint32_t* count) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceLncUtilGetAppTitleId(std::int32_t appId, char* titleId) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -456,22 +296,7 @@ int APS5_VABI sceLncUtilGetVideoFinalizeState(std::int32_t appId, std::int32_t p
     return 0;
 }
 
-int APS5_VABI sceLncUtilInitialize() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceLncUtilIsActiveCdlg(bool* active) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceLncUtilIsAppLaunched(const char* titleId, bool* launched) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceLncUtilIsAppSuspended(std::int32_t appId, bool* suspended) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -491,18 +316,12 @@ int APS5_VABI sceLncUtilIsHostBoot(std::int32_t appId, bool* hostBoot) {
     return 0;
 }
 
-int APS5_VABI sceLncUtilIsPs2Emu(bool* emulated) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-bool APS5_VABI sceLncUtilIsShellUiFgAndGameBgCpuMode() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceLncUtilIsSpeculativeLaunch(std::int32_t appId, bool* speculative) {
-    NotImplemented_nid_no_patch(__func__);
+    if (speculative == nullptr) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
+    if (appId != sceSystemServiceGetAppIdOfRunningBigApp()) throw std::runtime_error("sceLncUtilIsSpeculativeLaunch: application other than the running title");
+    const bool localSpeculative = false;
+    const bool copied = GuestCopyOut_nid_no_patch(speculative, &localSpeculative, sizeof(localSpeculative));
+    if (!copied) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
     return 0;
 }
 
@@ -517,13 +336,15 @@ int APS5_VABI sceLncUtilKillLocalProcess(std::int32_t appId, std::int32_t proces
 }
 
 int APS5_VABI sceLncUtilLaunchApp(const char* titleId, const char* const* argv, const LncLaunchParam* param) {
+    if (titleId == nullptr) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
+    std::string id;
+    const int savedErrno = errno;
+    const int error = CopyGuestString_nid_no_patch(titleId, 10, id);
+    errno = savedErrno;
+    if (error == 14) throw std::logic_error("sceLncUtilLaunchApp: reading a title id where it is not readable faults in firmware 13.60");
+    if (error != 0 && error != 63) throw std::bad_alloc();
+    if (error == 63 || id.size() != 9 || param == nullptr) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
     NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceLncUtilLoadExec(const char* path, const char* const* argv) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 int APS5_VABI sceLncUtilNotifyCoredumpRequestEnd(std::int32_t appId, std::int32_t processId, std::int32_t result) {
@@ -646,11 +467,6 @@ int APS5_VABI sceLncUtilTryBlockAppSuspend(const char* reason) {
     return 0;
 }
 
-int APS5_VABI sceLncUtilUnblockAppSuspend(const char* reason) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceLncUtilUnregisterCdlgSharedMemoryName(const char* name) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -662,16 +478,6 @@ int APS5_VABI sceLncUtilUnregisterDaemon() {
 }
 
 int APS5_VABI sceLncUtilUnregisterShellUI() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceShellCoreUtilAccessibilityZoomLock() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceShellCoreUtilAccessibilityZoomUnlock() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -696,17 +502,33 @@ int APS5_VABI sceShellCoreUtilActivateAbort(std::intptr_t handle) {
 }
 
 int APS5_VABI sceShellCoreUtilActivateGetStatus(std::intptr_t handle, std::int32_t* status, std::int32_t* result) {
-    NotImplemented_nid_no_patch(__func__);
+    if (status == nullptr || result == nullptr) return ShellCoreInvalidArgument;
+    const std::int32_t localStatus = ActivationStatus;
+    const std::int32_t localResult = 0;
+    const bool copied = GuestCopyOut_nid_no_patch(status, &localStatus, sizeof(localStatus)) && GuestCopyOut_nid_no_patch(result, &localResult, sizeof(localResult));
+    if (!copied) return ShellCoreInvalidArgument;
     return 0;
 }
 
 int APS5_VABI sceShellCoreUtilActivateInit(std::int32_t type, std::intptr_t* handle) {
-    NotImplemented_nid_no_patch(__func__);
+    if (handle == nullptr) return ShellCoreInvalidArgument;
+    const std::intptr_t cleared = 0;
+    const int savedErrno = errno;
+    const bool writable = GuestCopyOut_nid_no_patch(handle, &cleared, sizeof(cleared));
+    errno = savedErrno;
+    if (!writable) return ShellCoreInvalidArgument;
+    const std::intptr_t localHandle = nextActivationHandle.fetch_add(ActivationHandleStep);
+    const bool copied = GuestCopyOut_nid_no_patch(handle, &localHandle, sizeof(localHandle));
+    errno = savedErrno;
+    if (!copied) return ShellCoreInvalidArgument;
     return 0;
 }
 
-int APS5_VABI sceShellCoreUtilActivateIsActivated(std::intptr_t handle, bool* activated) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceShellCoreUtilActivateIsActivated(std::int32_t type, bool* activated) {
+    if (activated == nullptr) return ShellCoreInvalidArgument;
+    const bool localActivated = true;
+    const bool copied = GuestCopyOut_nid_no_patch(activated, &localActivated, sizeof(localActivated));
+    if (!copied) return ShellCoreInvalidArgument;
     return 0;
 }
 
@@ -982,12 +804,27 @@ int APS5_VABI sceShellCoreUtilGetEffectiveTotalSizeOfUserPartition(std::uint64_t
 }
 
 std::uint64_t APS5_VABI sceShellCoreUtilGetFreeSizeOfAvContentsTmp() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return HostSpace().available;
 }
 
 int APS5_VABI sceShellCoreUtilGetFreeSizeOfUserPartition(std::uint64_t* freeSize, std::uint64_t* totalSize) {
-    NotImplemented_nid_no_patch(__func__);
+    const std::filesystem::space_info space = HostSpace();
+    const int savedErrno = errno;
+    if (freeSize != nullptr) {
+        const std::uint64_t localFree = space.available;
+        if (!GuestCopyOut_nid_no_patch(freeSize, &localFree, sizeof(localFree))) {
+            errno = savedErrno;
+            return static_cast<int>(0x80e30005);
+        }
+    }
+    if (totalSize != nullptr) {
+        const std::uint64_t localTotal = space.capacity;
+        if (!GuestCopyOut_nid_no_patch(totalSize, &localTotal, sizeof(localTotal))) {
+            errno = savedErrno;
+            return static_cast<int>(0x80e30005);
+        }
+    }
+    errno = savedErrno;
     return 0;
 }
 
@@ -996,22 +833,7 @@ int APS5_VABI sceShellCoreUtilGetFsckProgress(const char* titleId, std::uint32_t
     return 0;
 }
 
-int APS5_VABI sceShellCoreUtilGetGameLiveStreamingStatus(bool* active) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 bool APS5_VABI sceShellCoreUtilGetGnmCompositorOnScreenProfilerFlag() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceShellCoreUtilGetGpuLoadEmulationMode() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceShellCoreUtilGetGpuLoadEmulationModeByAppId(std::int32_t appId) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -1116,22 +938,7 @@ int APS5_VABI sceShellCoreUtilGetPsnAccountInfo(ShellCorePsnAccountInfoFirst* fi
     return 0;
 }
 
-int APS5_VABI sceShellCoreUtilGetRemotePlayStatus(bool* active) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceShellCoreUtilGetRunLevel() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceShellCoreUtilGetSharePlayStatus(bool* active) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceShellCoreUtilGetSocialScreenStatus(bool* active) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -1142,11 +949,6 @@ int APS5_VABI sceShellCoreUtilGetSplashScreenState(std::int32_t appId) {
 }
 
 int APS5_VABI sceShellCoreUtilGetSupportSiteURL(std::uint32_t first, std::uint32_t second, char* value, std::size_t capacity) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-bool APS5_VABI sceShellCoreUtilGetSuspendConfirmationDialogFlag(std::int32_t appId) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -1191,11 +993,6 @@ int APS5_VABI sceShellCoreUtilGetUmmStatus(std::int32_t userId, ShellCoreUmmStat
     return 0;
 }
 
-int APS5_VABI sceShellCoreUtilGetUserFocus(std::int32_t appId, std::int32_t* userId) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceShellCoreUtilGetUserIdOfMorpheusUser() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -1226,42 +1023,15 @@ int APS5_VABI sceShellCoreUtilIncrementVersionNumberOfCameraCalibrationData() {
     return 0;
 }
 
-bool APS5_VABI sceShellCoreUtilIsAccessibilityZoomLocked(std::int32_t appId) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 bool APS5_VABI sceShellCoreUtilIsBgmCpuBudgetAcquired() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return false;
 }
 
 bool APS5_VABI sceShellCoreUtilIsBgmCpuBudgetAvailable() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-bool APS5_VABI sceShellCoreUtilIsExternalStorageAppMoveInProgress() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceShellCoreUtilIsEyeToEyeDistanceAdjusted(std::uint32_t userId, std::uint8_t* adjusted) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-bool APS5_VABI sceShellCoreUtilIsGameLiveStreamingOnAir() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return false;
 }
 
 int APS5_VABI sceShellCoreUtilIsIDUState() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-bool APS5_VABI sceShellCoreUtilIsImposeScreenOverlaid() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -1291,19 +1061,12 @@ bool APS5_VABI sceShellCoreUtilIsPowerSaveAlertRequested() {
     return 0;
 }
 
-bool APS5_VABI sceShellCoreUtilIsRemotePlayCpuBudgetAcquired() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceShellCoreUtilIsRemotePlayCpuBudgetAcquired() {
+    return static_cast<int>(0x80020000u);
 }
 
-bool APS5_VABI sceShellCoreUtilIsScreenSaverOn() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-bool APS5_VABI sceShellCoreUtilIsSharePlayCpuBudgetAcquired() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceShellCoreUtilIsSharePlayCpuBudgetAcquired() {
+    return static_cast<int>(0x80020000u);
 }
 
 int APS5_VABI sceShellCoreUtilIsShowCrashReport() {
@@ -1317,11 +1080,6 @@ int APS5_VABI sceShellCoreUtilIsTemperatureDanger() {
 }
 
 int APS5_VABI sceShellCoreUtilIsTitleWorkaroundEnabled(std::int32_t selector, const char* key) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-bool APS5_VABI sceShellCoreUtilIsUsbMassStorageMounted(std::uint32_t deviceIndex) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -1536,16 +1294,6 @@ int APS5_VABI sceShellCoreUtilSetGnmCompositorOnScreenProfilerFlag(std::int32_t 
     return 0;
 }
 
-int APS5_VABI sceShellCoreUtilSetGpuLoadEmulationMode(std::uint32_t mode) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceShellCoreUtilSetGpuLoadEmulationModeByAppId(std::int32_t appId, std::uint32_t mode) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceShellCoreUtilSetIDUMode(std::uint8_t mode) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -1726,103 +1474,101 @@ int APS5_VABI sceSystemServiceAcquireFb0() {
 }
 
 int APS5_VABI sceSystemServiceActivateHevc() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceShellCoreUtilActivateRecordActivation();
 }
 
 int APS5_VABI sceSystemServiceActivateHevcAbort(std::uintptr_t handle) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (handle == 0) return SystemServiceInvalidArgument;
+    return sceShellCoreUtilActivateAbort(static_cast<std::intptr_t>(handle));
 }
 
 int APS5_VABI sceSystemServiceActivateHevcGetStatus(std::uintptr_t handle, std::uint32_t* status, std::int32_t* result) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (handle == 0 || status == nullptr || result == nullptr) return SystemServiceInvalidArgument;
+    return sceShellCoreUtilActivateGetStatus(static_cast<std::intptr_t>(handle), reinterpret_cast<std::int32_t*>(status), result);
 }
 
 int APS5_VABI sceSystemServiceActivateHevcInit(std::uintptr_t* handle) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (handle == nullptr) return SystemServiceInvalidArgument;
+    return sceShellCoreUtilActivateInit(ActivationTypeHevc, reinterpret_cast<std::intptr_t*>(handle));
 }
 
 int APS5_VABI sceSystemServiceActivateHevcIsActivated(std::uint8_t* activated) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (activated == nullptr) return SystemServiceInvalidArgument;
+    return sceShellCoreUtilActivateIsActivated(ActivationTypeHevc, reinterpret_cast<bool*>(activated));
 }
 
 int APS5_VABI sceSystemServiceActivateHevcSoft() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceShellCoreUtilActivateRecordActivation();
 }
 
 int APS5_VABI sceSystemServiceActivateHevcSoftAbort(std::uintptr_t handle) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (handle == 0) return SystemServiceInvalidArgument;
+    return sceShellCoreUtilActivateAbort(static_cast<std::intptr_t>(handle));
 }
 
 int APS5_VABI sceSystemServiceActivateHevcSoftGetStatus(std::uintptr_t handle, std::uint32_t* status, std::int32_t* result) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (handle == 0 || status == nullptr || result == nullptr) return SystemServiceInvalidArgument;
+    return sceShellCoreUtilActivateGetStatus(static_cast<std::intptr_t>(handle), reinterpret_cast<std::int32_t*>(status), result);
 }
 
 int APS5_VABI sceSystemServiceActivateHevcSoftInit(std::uintptr_t* handle) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (handle == nullptr) return SystemServiceInvalidArgument;
+    return sceShellCoreUtilActivateInit(ActivationTypeHevcSoft, reinterpret_cast<std::intptr_t*>(handle));
 }
 
 int APS5_VABI sceSystemServiceActivateHevcSoftIsActivated(std::uint8_t* activated) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (activated == nullptr) return SystemServiceInvalidArgument;
+    return sceShellCoreUtilActivateIsActivated(ActivationTypeHevcSoft, reinterpret_cast<bool*>(activated));
 }
 
 int APS5_VABI sceSystemServiceActivateHevcSoftStart(std::uintptr_t handle) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (handle == 0) return SystemServiceInvalidArgument;
+    return sceShellCoreUtilActivateStartAsync(static_cast<std::intptr_t>(handle));
 }
 
 int APS5_VABI sceSystemServiceActivateHevcSoftTerm(std::uintptr_t handle) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (handle == 0) return SystemServiceInvalidArgument;
+    return sceShellCoreUtilActivateTerm(static_cast<std::intptr_t>(handle));
 }
 
 int APS5_VABI sceSystemServiceActivateHevcStart(std::uintptr_t handle) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (handle == 0) return SystemServiceInvalidArgument;
+    return sceShellCoreUtilActivateStartAsync(static_cast<std::intptr_t>(handle));
 }
 
 int APS5_VABI sceSystemServiceActivateHevcTerm(std::uintptr_t handle) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (handle == 0) return SystemServiceInvalidArgument;
+    return sceShellCoreUtilActivateTerm(static_cast<std::intptr_t>(handle));
 }
 
 int APS5_VABI sceSystemServiceActivateMpeg2Abort(std::uintptr_t handle) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (handle == 0) return SystemServiceInvalidArgument;
+    return sceShellCoreUtilActivateAbort(static_cast<std::intptr_t>(handle));
 }
 
 int APS5_VABI sceSystemServiceActivateMpeg2GetStatus(std::uintptr_t handle, std::uint32_t* status, std::int32_t* result) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (handle == 0 || status == nullptr || result == nullptr) return SystemServiceInvalidArgument;
+    return sceShellCoreUtilActivateGetStatus(static_cast<std::intptr_t>(handle), reinterpret_cast<std::int32_t*>(status), result);
 }
 
 int APS5_VABI sceSystemServiceActivateMpeg2Init(std::uintptr_t* handle) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (handle == nullptr) return SystemServiceInvalidArgument;
+    return sceShellCoreUtilActivateInit(ActivationTypeMpeg2, reinterpret_cast<std::intptr_t*>(handle));
 }
 
 int APS5_VABI sceSystemServiceActivateMpeg2IsActivated(std::uint8_t* activated) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (activated == nullptr) return SystemServiceInvalidArgument;
+    return sceShellCoreUtilActivateIsActivated(ActivationTypeMpeg2, reinterpret_cast<bool*>(activated));
 }
 
 int APS5_VABI sceSystemServiceActivateMpeg2Start(std::uintptr_t handle) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (handle == 0) return SystemServiceInvalidArgument;
+    return sceShellCoreUtilActivateStartAsync(static_cast<std::intptr_t>(handle));
 }
 
 int APS5_VABI sceSystemServiceActivateMpeg2Term(std::uintptr_t handle) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (handle == 0) return SystemServiceInvalidArgument;
+    return sceShellCoreUtilActivateTerm(static_cast<std::intptr_t>(handle));
 }
 
 int APS5_VABI sceSystemServiceAddLocalProcess(std::int32_t appId, const char* path, const char* const* argv, const SystemServiceLocalProcessParam* param) {
@@ -1905,8 +1651,7 @@ int APS5_VABI sceSystemServiceChangeVceClock() {
 }
 
 int APS5_VABI sceSystemServiceDeclareReadyForSuspend() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceLncUtilDeclareReadyForSuspend();
 }
 
 int APS5_VABI sceSystemServiceDisablePartyVoice() {
@@ -1914,16 +1659,6 @@ int APS5_VABI sceSystemServiceDisablePartyVoice() {
 }
 
 int APS5_VABI sceSystemServiceDisablePersonalEyeToEyeDistanceSetting() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceSystemServiceDisableSuspendConfirmationDialog() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceSystemServiceDisableSuspendNotification() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -1937,39 +1672,9 @@ int APS5_VABI sceSystemServiceEnablePersonalEyeToEyeDistanceSetting() {
     return 0;
 }
 
-int APS5_VABI sceSystemServiceEnableSuspendConfirmationDialog() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceSystemServiceEnableSuspendNotification() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceSystemServiceGetAppCategoryType(std::int32_t appId, std::uint32_t* categoryType) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceSystemServiceGetAppFocusedAppStatus(SystemServiceAppStatus* status) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceSystemServiceGetAppId(const char* titleId) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceSystemServiceGetAppIdListOfBigApp(std::int32_t* appIds, std::uint32_t capacity, std::uint32_t* count) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceSystemServiceGetAppLaunchedUser(std::int32_t appId, std::int32_t* userId) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (status == nullptr) NotImplemented_nid_no_patch(__func__);
+    return LNC_UTIL_ERROR_GAME_PROCESS;
 }
 
 int APS5_VABI sceSystemServiceGetAppStatus(SystemServiceAppStatus* status) {
@@ -1977,27 +1682,17 @@ int APS5_VABI sceSystemServiceGetAppStatus(SystemServiceAppStatus* status) {
     return 0;
 }
 
-int APS5_VABI sceSystemServiceGetAppTitleId(std::int32_t appId, char* titleId) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceSystemServiceGetAppType(std::int32_t appId, std::int32_t* type) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (type == nullptr || appId == SYSTEM_SERVICE_RUNNING_APP_ID) NotImplemented_nid_no_patch(__func__);
+    return LNC_UTIL_ERROR_GAME_PROCESS;
 }
 
-int APS5_VABI sceSystemServiceGetDbgExecutablePath(char* path, std::uint64_t selector) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSystemServiceGetDbgExecutablePath(char* path, std::uint64_t) {
+    if (path == nullptr) NotImplemented_nid_no_patch(__func__);
+    return SystemServiceRejected;
 }
 
 int APS5_VABI sceSystemServiceGetEventForDaemon(SystemServiceDaemonEvent* event) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceSystemServiceGetGpuLoadEmulationMode() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -2007,14 +1702,18 @@ int APS5_VABI sceSystemServiceGetLocalProcessStatusList(SystemServiceLocalProces
     return 0;
 }
 
-int APS5_VABI sceSystemServiceGetMainAppTitleId() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceSystemServiceGetPSButtonEvent(const SystemServiceEvent* event, SystemServicePSButtonEvent* buttonEvent) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (event == nullptr || buttonEvent == nullptr) return SystemServiceInvalidArgument;
+    std::uint8_t bytes[20]{};
+    const bool copiedInput = GuestCopyIn_nid_no_patch(bytes, event, sizeof(bytes));
+    if (!copiedInput) return SystemServiceInvalidArgument;
+    SystemServicePSButtonEvent result{};
+    std::memcpy(&result.eventType, bytes, sizeof(result.eventType));
+    if (result.eventType < FirstPSButtonEventType || result.eventType > LastPSButtonEventType) return SystemServiceInvalidArgument;
+    std::memcpy(&result.dataAt0, bytes + 4, sizeof(result.dataAt0));
+    std::memcpy(&result.dataAt8, bytes + 12, sizeof(result.dataAt8));
+    const bool copiedOutput = GuestCopyOut_nid_no_patch(buttonEvent, &result, sizeof(result));
+    return copiedOutput ? 0 : SystemServiceInvalidArgument;
 }
 
 int APS5_VABI sceSystemServiceGetParentSocket() {
@@ -2038,26 +1737,30 @@ int APS5_VABI sceSystemServiceGetParentSocketForPsmKit() {
 }
 
 int APS5_VABI sceSystemServiceGetPlatformPrivacyDefinitionData(const char* key, SystemServicePrivacyDefinitionData* data) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (data == nullptr || !EmptyPrivacyDefinitionKey(key)) NotImplemented_nid_no_patch(__func__);
+    return SYSTEM_SERVICE_ERROR_INTERNAL;
 }
 
 int APS5_VABI sceSystemServiceGetPlatformPrivacyDefinitionVersion(const char* key, SystemServicePrivacyDefinitionVersion* version) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (version == nullptr || !EmptyPrivacyDefinitionKey(key)) NotImplemented_nid_no_patch(__func__);
+    return SYSTEM_SERVICE_ERROR_INTERNAL;
 }
 
 int APS5_VABI sceSystemServiceGetPlatformPrivacySetting(std::uint32_t* setting) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    constexpr std::uint32_t EventFlagWaitOr = 0x02;
+    if (sceKernelIsPs4Process() != 1) return SYSTEM_SERVICE_OK;
+    std::uint32_t value = 0;
+    KernelEventFlag flag{};
+    if (sceKernelOpenEventFlag(&flag, "SceUserServiceCommonEventFlag") == 0) {
+        const int polled = sceKernelPollEventFlag(flag, 1, EventFlagWaitOr, nullptr);
+        sceKernelCloseEventFlag(flag);
+        value = polled == 0 ? 1 : 0;
+    }
+    if (!GuestCopyOut_nid_no_patch(setting, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
+    return SYSTEM_SERVICE_OK;
 }
 
 int APS5_VABI sceSystemServiceGetRecentLotusPushedButton(std::uint32_t timeout, std::int32_t* deviceId, std::uint32_t* buttons) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceSystemServiceGetRemoteplayStatus(bool* active) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -2083,8 +1786,7 @@ int APS5_VABI sceSystemServiceGetTitleWorkaroundInfo(SystemServiceTitleWorkaroun
 }
 
 int APS5_VABI sceSystemServiceGetUIStatus(std::uint64_t* status) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceShellCoreUtilGetUIStatus(status);
 }
 
 int APS5_VABI sceSystemServiceGetVersionNumberOfCameraCalibrationData() {
@@ -2102,39 +1804,12 @@ int APS5_VABI sceSystemServiceInvokeAppLaunchLink(const char* uri) {
     return 0;
 }
 
-int APS5_VABI sceSystemServiceIsAppSuspended(std::int32_t appId, bool* suspended) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 bool APS5_VABI sceSystemServiceIsBgmCpuBudgetAvailable() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceSystemServiceIsEyeToEyeDistanceAdjusted(std::uint32_t userId, std::uint8_t* adjusted) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-bool APS5_VABI sceSystemServiceIsGameLiveStreamingOnAir() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-bool APS5_VABI sceSystemServiceIsScreenSaverOn() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-bool APS5_VABI sceSystemServiceIsShellUiFgAndGameBgCpuMode() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceShellCoreUtilIsBgmCpuBudgetAvailable();
 }
 
 int APS5_VABI sceSystemServiceKillLocalProcess(std::int32_t appId, std::int32_t processId) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceLncUtilKillLocalProcess(appId, processId);
 }
 
 int APS5_VABI sceSystemServiceKillLocalProcessForJvm(std::int32_t processId) {
@@ -2181,8 +1856,7 @@ int APS5_VABI sceSystemServiceLoadExecVideoServiceWebApp() {
 }
 
 int APS5_VABI sceSystemServiceNavigateToAnotherApp(std::uint32_t target) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceShellCoreUtilNavigateToAnotherApp(target);
 }
 
 int APS5_VABI sceSystemServiceNavigateToGoBack() {
@@ -2196,8 +1870,7 @@ int APS5_VABI sceSystemServiceNavigateToGoBackWithValue(const char* value) {
 }
 
 int APS5_VABI sceSystemServiceNavigateToGoHome(std::uint32_t target) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceShellCoreUtilNavigateToGoHome(target);
 }
 
 int APS5_VABI sceSystemServiceNotifyBgmCoreTermination() {
@@ -2206,8 +1879,7 @@ int APS5_VABI sceSystemServiceNotifyBgmCoreTermination() {
 }
 
 int APS5_VABI sceSystemServiceRaiseExceptionLocalProcess(std::int32_t appId, std::int32_t processId, std::uint64_t exception) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceLncUtilRaiseExceptionLocalProcess(appId, processId, exception);
 }
 
 int APS5_VABI sceSystemServiceReenablePartyVoice() {
@@ -2252,8 +1924,7 @@ int APS5_VABI sceSystemServiceRequestToChangeRenderingMode() {
 }
 
 int APS5_VABI sceSystemServiceResumeLocalProcess(std::int32_t processId) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceLncUtilResumeLocalProcess(processId);
 }
 
 int APS5_VABI sceSystemServiceSaveVideoToken(std::int32_t userId, const char* token) {
@@ -2262,13 +1933,7 @@ int APS5_VABI sceSystemServiceSaveVideoToken(std::int32_t userId, const char* to
 }
 
 int APS5_VABI sceSystemServiceSetControllerFocusPermission(std::uint8_t permission) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceSystemServiceSetGpuLoadEmulationMode(std::uint32_t mode) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceLncUtilSetControllerFocusPermission(permission);
 }
 
 int APS5_VABI sceSystemServiceSetOutOfVrPlayAreaFlag(std::uint8_t flag) {
@@ -2311,13 +1976,11 @@ int APS5_VABI sceSystemServiceShowImposeMenuForPs2Emu(std::uint8_t enabled, std:
 }
 
 int APS5_VABI sceSystemServiceSuspendBackgroundApp(std::int32_t first, std::int32_t second) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceLncUtilSuspendBackgroundApp(first, second);
 }
 
 int APS5_VABI sceSystemServiceSuspendLocalProcess(std::int32_t processId) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceLncUtilSuspendLocalProcess(processId);
 }
 
 int APS5_VABI sceSystemServiceTelemetrySetData(const char* key, const void* data, std::size_t size) {
@@ -2341,88 +2004,71 @@ int APS5_VABI sceSystemServiceTurnOffScreenSaver() {
 }
 
 int APS5_VABI sceSystemServiceUsbStorageGetDeviceInfo(std::uint32_t device, UsbStorageDeviceInfo* info) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceUsbStorageGetDeviceInfo(device, info);
 }
 
 int APS5_VABI sceSystemServiceUsbStorageGetDeviceList(std::uint32_t* devices, std::int32_t* count) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceUsbStorageGetDeviceList(devices, count);
 }
 
 int APS5_VABI sceSystemServiceUsbStorageGetdentsClose(std::int32_t fd) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceUsbStorageGetdentsClose(fd);
 }
 
 int APS5_VABI sceSystemServiceUsbStorageGetdentsOpen(std::uint32_t device, std::int32_t* fd, std::uint64_t* bufferSize) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceUsbStorageGetdentsOpen(device, fd, bufferSize);
 }
 
 int APS5_VABI sceSystemServiceUsbStorageGetdentsRead(std::int32_t fd, void* buffer, std::uint64_t bufferSize, std::uint64_t* bytesRead) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceUsbStorageGetdentsRead(fd, buffer, bufferSize, bytesRead);
 }
 
 int APS5_VABI sceSystemServiceUsbStorageInit(void* attr) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceUsbStorageInit(attr);
 }
 
 bool APS5_VABI sceSystemServiceUsbStorageIsExist(std::uint32_t device, const char* directory, std::uint8_t* exists) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceUsbStorageIsExist(device, directory, exists);
 }
 
 int APS5_VABI sceSystemServiceUsbStorageRegisterCallback(std::int32_t eventType, UsbStorageCallback callback, void* arg) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceUsbStorageRegisterCallback(eventType, callback, arg);
 }
 
 int APS5_VABI sceSystemServiceUsbStorageRegisterCallbackForMapAvailable(std::uint32_t device, const char* directory, UsbStorageCallback callback, void* arg) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceUsbStorageRegisterCallbackForMapAvailable(device, directory, callback, arg);
 }
 
 int APS5_VABI sceSystemServiceUsbStorageRegisterCallbackForMapUnavailable(std::uint32_t device, const char* directory, UsbStorageCallback callback, void* arg) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceUsbStorageRegisterCallbackForMapUnavailable(device, directory, callback, arg);
 }
 
 int APS5_VABI sceSystemServiceUsbStorageRequestMap(std::uint32_t device, const char* directory, std::int32_t flags, std::uint64_t volumeSize, char* mountPoint, std::uint64_t* mountId) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceUsbStorageRequestMap(device, directory, flags, volumeSize, mountPoint, mountId);
 }
 
-int APS5_VABI sceSystemServiceUsbStorageRequestMapWSB(std::uint32_t device, const char* directory, std::int32_t flags, std::uint64_t volumeSize, char* mountPoint, std::uint64_t* mountId) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSystemServiceUsbStorageRequestMapWSB(std::uint32_t device, const char* directory, std::int32_t flags, std::int32_t unknown, char* mountPoint, std::int32_t* status) {
+    return sceUsbStorageRequestMapWSB(device, directory, flags, unknown, mountPoint, status);
 }
 
 int APS5_VABI sceSystemServiceUsbStorageRequestUnmap(std::uint32_t device, const char* directory) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceUsbStorageRequestUnmap(device, directory);
 }
 
 int APS5_VABI sceSystemServiceUsbStorageTerm() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceUsbStorageTerm();
 }
 
 int APS5_VABI sceSystemServiceUsbStorageUnregisterCallback(std::int32_t eventType, UsbStorageCallback callback) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceUsbStorageUnregisterCallback(eventType, callback);
 }
 
 int APS5_VABI sceSystemServiceUsbStorageUnregisterCallbackForMapAvailable(std::uint32_t device, const char* directory, UsbStorageCallback callback) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceUsbStorageUnregisterCallbackForMapAvailable(device, directory, callback);
 }
 
 int APS5_VABI sceSystemServiceUsbStorageUnregisterCallbackForMapUnavailable(std::uint32_t device, const char* directory, UsbStorageCallback callback) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceUsbStorageUnregisterCallbackForMapUnavailable(device, directory, callback);
 }
 
 int APS5_VABI sceSystemStateMgrCancelShutdownTimer() {
@@ -2460,17 +2106,7 @@ int APS5_VABI sceSystemStateMgrGetTriggerCode() {
     return 0;
 }
 
-bool APS5_VABI sceSystemStateMgrIsBdDriveReady() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceSystemStateMgrIsGpuPerformanceNormal() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-bool APS5_VABI sceSystemStateMgrIsShellUIShutdownInProgress() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }

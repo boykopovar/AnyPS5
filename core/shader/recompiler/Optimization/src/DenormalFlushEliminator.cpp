@@ -1,6 +1,6 @@
 #include "Optimization/DenormalFlushEliminator.hpp"
+#include "IntermediateRepresentation/IdMap.hpp"
 #include <cstdint>
-#include <unordered_map>
 
 namespace ShaderRecompiler {
 
@@ -63,10 +63,43 @@ const IrValue* tinyGuardedProduct(const IrValue* condition, const IrValue* arm) 
     return nullptr;
 }
 
+bool testsMagnitude(const IrValue* condition, const IrValue* bits, std::uint32_t magnitudeBits) {
+    const IrValue* magnitude = maskedOperand(condition->Resolve(), IrOpcode::IEqual32, magnitudeBits);
+    const IrValue* source = magnitude != nullptr ? maskedOperand(magnitude, IrOpcode::BitwiseAnd32, 0x7fffffffu) : nullptr;
+    return source != nullptr && bitsOf(source) == bits;
+}
+
+const IrValue* guardedTrig(const IrValue* condition, const IrValue* arm) {
+    const IrValue* value = bitsOf(arm);
+    if ((value->Opcode() == IrOpcode::SelectU32 || value->Opcode() == IrOpcode::SelectF32) && value->ArgumentCount() == 3u) {
+        const IrValue* sine = bitsOf(value->Argument(2));
+        if (sine->Opcode() != IrOpcode::FPSin || sine->ArgumentCount() != 1u) return nullptr;
+        const IrValue* source = bitsOf(sine->Argument(0));
+        if (bitsOf(value->Argument(1)) != source || !testsMagnitude(value->Argument(0), source, 0u)) return nullptr;
+        value = sine;
+    }
+    if ((value->Opcode() != IrOpcode::FPSin && value->Opcode() != IrOpcode::FPCos) || value->ArgumentCount() != 1u) return nullptr;
+    condition = condition->Resolve();
+    if (condition->Opcode() != IrOpcode::LogicalOr || condition->ArgumentCount() != 2u) return nullptr;
+    const IrValue* source = bitsOf(value->Argument(0));
+    const auto* lhs = condition->Argument(0);
+    const auto* rhs = condition->Argument(1);
+    return (testsForNan(lhs, source) && testsMagnitude(rhs, source, 0x7f800000u)) || (testsForNan(rhs, source) && testsMagnitude(lhs, source, 0x7f800000u)) ? value : nullptr;
+}
+
 bool clearsSignificand(const IrValue& value) {
     for (std::size_t index = 0; index < value.ArgumentCount(); ++index) {
         const IrValue* mask = value.Argument(index)->Resolve();
         if (mask->HasImmediate() && (mask->ImmediateU32() & 0x007fffffu) == 0u) return true;
+    }
+    return false;
+}
+
+bool setsExponentBit(const IrValue& value) {
+    if (value.ArgumentCount() != 2u) return false;
+    for (std::size_t index = 0; index < 2u; ++index) {
+        const IrValue* operand = value.Argument(index)->Resolve();
+        if (operand->HasImmediate() && (operand->ImmediateU32() & 0x7f800000u) != 0u) return true;
     }
     return false;
 }
@@ -81,12 +114,14 @@ IrValue* flushedSource(const IrValue& value) {
 
 class DenormalFreeValues {
 public:
+    explicit DenormalFreeValues(bool flushToZero) : float32FlushToZero(flushToZero) {}
+
     bool Contains(const IrValue* value) {
         value = value->Resolve();
-        if (const auto found = known.find(value); found != known.end()) return found->second;
-        known.emplace(value, false);
+        if (const auto* found = known.Find(value)) return *found;
+        known.Emplace(value, false);
         const bool result = compute(*value);
-        known[value] = result;
+        *known.Find(value) = result;
         return result;
     }
 
@@ -105,12 +140,24 @@ private:
             case IrOpcode::ConvertF32F16:
             case IrOpcode::FPFloor32:
             case IrOpcode::FPCeil32:
+            case IrOpcode::FPTrunc32:
+            case IrOpcode::FPRoundEven32:
+            case IrOpcode::FPSqrt:
+            case IrOpcode::FPRecipSqrt32:
                 return true;
+            case IrOpcode::FPAdd32:
+            case IrOpcode::FPSub32:
+            case IrOpcode::FPMul32:
+            case IrOpcode::FPFma32:
+            case IrOpcode::FPMad32:
+                return float32FlushToZero;
             case IrOpcode::BitCastU32F32:
             case IrOpcode::BitCastF32U32:
+            case IrOpcode::FPFract32:
             case IrOpcode::FPAbs32:
             case IrOpcode::FPNeg32:
             case IrOpcode::FPSaturate32:
+            case IrOpcode::NanPropagateF32:
                 return Contains(value.Argument(0));
             case IrOpcode::BitwiseXor32:
                 if (const IrValue* operand = maskedOperand(&value, IrOpcode::BitwiseXor32, 0x80000000u)) return Contains(operand);
@@ -118,12 +165,16 @@ private:
             case IrOpcode::BitwiseAnd32:
                 if (const IrValue* operand = maskedOperand(&value, IrOpcode::BitwiseAnd32, 0x7fffffffu)) return Contains(operand);
                 return value.ArgumentCount() == 2u && clearsSignificand(value);
+            case IrOpcode::BitwiseOr32:
+                return setsExponentBit(value);
             case IrOpcode::SelectU32:
             case IrOpcode::SelectF32: {
                 const IrValue* condition = value.Argument(0);
                 const IrValue* product = tinyGuardedProduct(condition, value.Argument(2));
                 const bool taken = takenOnlyAsNan(condition, value.Argument(1)) || Contains(value.Argument(1));
-                return taken && (product != nullptr ? Contains(product->Argument(0)) && Contains(product->Argument(1)) : Contains(value.Argument(2)));
+                const IrValue* trig = guardedTrig(condition, value.Argument(2));
+                const bool finiteTrig = trig != nullptr && (trig->Opcode() == IrOpcode::FPCos || Contains(trig->Argument(0)));
+                return taken && (finiteTrig || (product != nullptr ? Contains(product->Argument(0)) && Contains(product->Argument(1)) : Contains(value.Argument(2))));
             }
             case IrOpcode::FPMin32:
             case IrOpcode::FPMax32:
@@ -140,14 +191,15 @@ private:
         }
     }
 
-    std::unordered_map<const IrValue*, bool> known;
+    bool float32FlushToZero = false;
+    IdMap<IrValue, bool> known;
 };
 
 }
 
-DenormalFlushEliminationStats DenormalFlushEliminator::Eliminate(IrProgram& program) const {
+DenormalFlushEliminationStats DenormalFlushEliminator::Eliminate(IrProgram& program, bool float32FlushToZero) const {
     DenormalFlushEliminationStats stats;
-    DenormalFreeValues denormalFree;
+    DenormalFreeValues denormalFree(float32FlushToZero);
     for (auto* block : program.BlockOrder()) {
         for (auto* inst : block->Instructions()) {
             if (!inst->HasUses()) continue;

@@ -1,14 +1,15 @@
+#include "prx/libSceAgc/Shader/include/LinkShaders.hpp"
+#include "prx/libSceAgc/Misc/include/RegisterDefaults.hpp"
 #include "SceShaders.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
 #include <array>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <span>
-extern "C" int APS5_VABI sceAgcLinkShaders(ShaderRegister*, ShaderRegister*, const void*, const Shader*, const Shader*, std::uint32_t);
-extern "C" void* APS5_VABI sceAgcGetRegisterDefaults();
-extern "C" void* APS5_VABI sceAgcGetRegisterDefaults2(std::uint32_t);
+
 static void Require(bool value) { if (!value) std::abort(); }
 static unsigned preparations = 0;
 static unsigned mappings = 0;
@@ -78,6 +79,15 @@ int main() {
     Require(context.back().value == 0xcafebabe && primitive.back().value == 0xcafebabe);
     const auto savedContext = context;
     const auto savedPrimitive = primitive;
+    auto* const unmappedRegisters = reinterpret_cast<ShaderRegister*>(0x10);
+    const auto* const unmappedShader = reinterpret_cast<const Shader*>(0x10);
+    errno = 71;
+    Require(sceAgcLinkShaders(unmappedRegisters, primitive.data(), nullptr, &vertex, &pixel, 4) == GRAPHICS5_ERROR_INVALID_SHADER_PROGRAM && errno == 71);
+    Require(sceAgcLinkShaders(context.data(), unmappedRegisters, nullptr, &vertex, &pixel, 4) == GRAPHICS5_ERROR_INVALID_SHADER_PROGRAM && errno == 71);
+    Require(sceAgcLinkShaders(context.data(), primitive.data(), nullptr, unmappedShader, &pixel, 4) == GRAPHICS5_ERROR_INVALID_SHADER_PROGRAM && errno == 71);
+    Require(sceAgcLinkShaders(context.data(), primitive.data(), nullptr, &vertex, unmappedShader, 4) == GRAPHICS5_ERROR_INVALID_SHADER_PROGRAM && errno == 71);
+    Require(std::memcmp(context.data(), savedContext.data(), sizeof(context)) == 0);
+    Require(std::memcmp(primitive.data(), savedPrimitive.data(), sizeof(primitive)) == 0);
     pixel.num_input_semantics = 33;
     Require(sceAgcLinkShaders(context.data(), primitive.data(), nullptr, &vertex, &pixel, 4) == GRAPHICS5_ERROR_INVALID_SHADER_PROGRAM);
     Require(std::memcmp(context.data(), savedContext.data(), sizeof(context)) == 0);
@@ -103,7 +113,7 @@ int main() {
     pixel.input_semantics = &input;
     pixel.num_input_semantics = 1;
     Require(sceAgcLinkShaders(context.data(), primitive.data(), nullptr, &vertex, &pixel, 4) == 0);
-    Require(context[2].offset == SPI_PS_INPUT_CNTL_0 && context[2].value == (5 | 0x400));
+    Require(context[2].offset == SPI_PS_INPUT_CNTL_0 && context[2].value == (5 | 0x420));
     input.semantic = 10;
     input.default_value = 2;
     Require(sceAgcLinkShaders(context.data(), primitive.data(), nullptr, &vertex, &pixel, 4) == 0);

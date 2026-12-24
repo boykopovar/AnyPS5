@@ -1,4 +1,5 @@
 #include "Optimization/ConstantFolder.hpp"
+#include "IntermediateRepresentation/IdMap.hpp"
 #include "IntermediateRepresentation/IrBuilder.hpp"
 #include "IntermediateRepresentation/IrMetadata/StageIO.hpp"
 
@@ -35,6 +36,13 @@ template <typename TFunction> bool foldU32(IrBuilder& builder, IrValue& inst, TF
     }
     replaceWith(inst, builder.Constant(static_cast<std::uint32_t>(function(lhs.ImmediateU32(), rhs.ImmediateU32()))));
     return true;
+}
+
+template <typename TFunction> bool foldU16x2(IrBuilder& builder, IrValue& inst, TFunction function) {
+    return foldU32(builder, inst, [&](std::uint32_t a, std::uint32_t b) {
+        const auto lane = [&](std::uint32_t shift) { return static_cast<std::uint32_t>(static_cast<std::uint16_t>(function(static_cast<std::uint16_t>(a >> shift), static_cast<std::uint16_t>(b >> shift)))); };
+        return lane(0u) | (lane(16u) << 16u);
+    });
 }
 
 template <typename TFunction> bool foldU64(IrBuilder& builder, IrValue& inst, TFunction function) {
@@ -226,7 +234,7 @@ bool foldRedundantMask(IrValue& value) {
 
 bool feedsMultiply(const IrValue& value) {
     const auto& uses = value.Uses();
-    return std::any_of(uses.begin(), uses.end(), [](const IrValue* use) { return use->Opcode() == IrOpcode::IMul32; });
+    return std::any_of(uses.begin(), uses.end(), [](const IrValue* use) { return use->Opcode() == IrOpcode::IMul32 || (use->Opcode() == IrOpcode::BitwiseXor32 && (isImmediate(*use->Argument(0)->Resolve(), IrType::U32) || isImmediate(*use->Argument(1)->Resolve(), IrType::U32)) && feedsMultiply(*use)); });
 }
 
 bool isImmediateU32(const IrValue& value, std::uint32_t immediate) {
@@ -245,19 +253,7 @@ bool runsAllStartingLanes(const IrProgram& program, const IrBlock* target) {
     return false;
 }
 
-bool holdsStartingLanes(const IrProgram& program, const IrValue& word, std::uint32_t index, std::uint32_t depth = 0) {
-    if (depth > 8u) return false;
-    if (word.Opcode() == IrOpcode::BitwiseAnd32) {
-        return holdsStartingLanes(program, resolveArg(word, 0), index, depth + 1u) && holdsStartingLanes(program, resolveArg(word, 1), index, depth + 1u);
-    }
-    if (word.Opcode() == IrOpcode::BitwiseOr32) {
-        return holdsStartingLanes(program, resolveArg(word, 0), index, depth + 1u) || holdsStartingLanes(program, resolveArg(word, 1), index, depth + 1u);
-    }
-    if (word.Opcode() != IrOpcode::CompositeExtractU32x4 || !isImmediateU32(resolveArg(word, 1), index)) return false;
-    const auto& ballot = resolveArg(word, 0);
-    if (ballot.Opcode() != IrOpcode::Ballot || !runsAllStartingLanes(program, ballot.Parent())) return false;
-    const auto& condition = resolveArg(ballot, 0);
-    if (isImmediate(condition, IrType::U1)) return condition.ImmediateBool();
+bool isRealLaneCondition(const IrValue& condition) {
     if (condition.Opcode() != IrOpcode::IEqual32) return false;
     const auto helper = [](const IrValue& value) {
         if (value.Opcode() != IrOpcode::GetBuiltin) return false;
@@ -269,7 +265,49 @@ bool holdsStartingLanes(const IrProgram& program, const IrValue& word, std::uint
     return (helper(lhs) && isImmediateU32(rhs, 0u)) || (helper(rhs) && isImmediateU32(lhs, 0u));
 }
 
-bool foldStartingQuadBitTest(const IrProgram& program, IrBuilder& builder, IrValue& inst) {
+enum class LaneCoverage { Real, Quads };
+
+constexpr std::uint32_t StartingLaneDepth = 8u;
+
+bool holdsStartingLanes(const IrProgram& program, const IrValue& word, std::uint32_t index, LaneCoverage coverage, std::uint32_t depth = 0) {
+    if (depth > StartingLaneDepth) return false;
+    if (word.Opcode() == IrOpcode::BitwiseAnd32) {
+        return holdsStartingLanes(program, resolveArg(word, 0), index, coverage, depth + 1u) && holdsStartingLanes(program, resolveArg(word, 1), index, coverage, depth + 1u);
+    }
+    if (word.Opcode() == IrOpcode::BitwiseOr32) {
+        return holdsStartingLanes(program, resolveArg(word, 0), index, coverage, depth + 1u) || holdsStartingLanes(program, resolveArg(word, 1), index, coverage, depth + 1u);
+    }
+    if (word.Opcode() == IrOpcode::CompositeExtractU64 && isImmediateU32(resolveArg(word, 1), index)) {
+        const auto& mask = resolveArg(word, 0);
+        if (mask.Opcode() != IrOpcode::WqmU64) return false;
+        const auto& lanes = resolveArg(mask, 0);
+        return lanes.Opcode() == IrOpcode::CompositeConstructU64 && holdsStartingLanes(program, resolveArg(lanes, index), index, LaneCoverage::Real, depth + 1u);
+    }
+    if (coverage == LaneCoverage::Quads) return false;
+    if (word.Opcode() != IrOpcode::CompositeExtractU32x4 || !isImmediateU32(resolveArg(word, 1), index)) return false;
+    const auto& ballot = resolveArg(word, 0);
+    if (ballot.Opcode() != IrOpcode::Ballot || !runsAllStartingLanes(program, ballot.Parent())) return false;
+    const auto& condition = resolveArg(ballot, 0);
+    return isImmediate(condition, IrType::U1) ? condition.ImmediateBool() : isRealLaneCondition(condition);
+}
+
+IrValue* startingRealLaneCondition(const IrProgram& program, const IrValue& word, std::uint32_t index, std::uint32_t depth = 0u) {
+    if (depth > StartingLaneDepth) return nullptr;
+    if (word.Opcode() == IrOpcode::BitwiseAnd32) {
+        for (std::size_t side = 0u; side < 2u; ++side) {
+            auto* condition = startingRealLaneCondition(program, resolveArg(word, side), index, depth + 1u);
+            if (condition != nullptr && holdsStartingLanes(program, resolveArg(word, 1u - side), index, LaneCoverage::Real, depth + 1u)) return condition;
+        }
+        return nullptr;
+    }
+    if (word.Opcode() != IrOpcode::CompositeExtractU32x4 || !isImmediateU32(resolveArg(word, 1), index)) return nullptr;
+    const auto& ballot = resolveArg(word, 0);
+    if (ballot.Opcode() != IrOpcode::Ballot || !runsAllStartingLanes(program, ballot.Parent())) return nullptr;
+    auto& condition = resolveArg(ballot, 0);
+    return isRealLaneCondition(condition) ? &condition : nullptr;
+}
+
+bool foldStartingLaneBitTest(const IrProgram& program, IrBuilder& builder, IrValue& inst) {
     if (program.Resources().stage != IrShaderStage::Pixel) return false;
     auto& left = resolveArg(inst, 0);
     auto& right = resolveArg(inst, 1);
@@ -291,14 +329,13 @@ bool foldStartingQuadBitTest(const IrProgram& program, IrBuilder& builder, IrVal
     } else if (program.WaveSize() != 32u) {
         return false;
     }
-    if (low->Opcode() != IrOpcode::CompositeExtractU64 || !isImmediateU32(resolveArg(*low, 1), 0u)) return false;
-    const auto& wqm = resolveArg(*low, 0);
-    if (high != nullptr && (high->Opcode() != IrOpcode::CompositeExtractU64 || &resolveArg(*high, 0) != &wqm || !isImmediateU32(resolveArg(*high, 1), 1u))) return false;
-    if (wqm.Opcode() != IrOpcode::WqmU64) return false;
-    const auto& lanes = resolveArg(wqm, 0);
-    if (lanes.Opcode() != IrOpcode::CompositeConstructU64 || !holdsStartingLanes(program, resolveArg(lanes, 0), 0u)) return false;
-    if (high != nullptr && !holdsStartingLanes(program, resolveArg(lanes, 1), 1u)) return false;
-    replaceWith(inst, builder.ConstantBool(true));
+    if (holdsStartingLanes(program, *low, 0u, LaneCoverage::Quads) && (high == nullptr || holdsStartingLanes(program, *high, 1u, LaneCoverage::Quads))) {
+        replaceWith(inst, builder.ConstantBool(true));
+        return true;
+    }
+    auto* condition = startingRealLaneCondition(program, *low, 0u);
+    if (condition == nullptr || (high != nullptr && startingRealLaneCondition(program, *high, 1u) != condition)) return false;
+    replaceWith(inst, *condition);
     return true;
 }
 
@@ -545,20 +582,22 @@ ValueSet possibleValues(const IrValue& value, std::uint32_t depth, std::uint32_t
 class OperandFacts {
 public:
     KnownBits Bits(const IrValue& value) {
-        if (const auto found = bits.find(&value); found != bits.end()) return found->second;
+        if (const auto* found = bits.Find(&value)) return *found;
         std::uint32_t budget = FactBudget;
-        return bits.emplace(&value, knownBits(value, KnownBitsDepth, budget)).first->second;
+        bits.Emplace(&value, knownBits(value, KnownBitsDepth, budget));
+        return bits.At(&value);
     }
 
     const ValueSet& Values(const IrValue& value) {
-        if (const auto found = values.find(&value); found != values.end()) return found->second;
+        if (const auto* found = values.Find(&value)) return *found;
         std::uint32_t budget = FactBudget;
-        return values.emplace(&value, possibleValues(value, ValueSetDepth, budget)).first->second;
+        values.Emplace(&value, possibleValues(value, ValueSetDepth, budget));
+        return values.At(&value);
     }
 
 private:
-    std::unordered_map<const IrValue*, KnownBits> bits;
-    std::unordered_map<const IrValue*, ValueSet> values;
+    IdMap<IrValue, KnownBits> bits;
+    IdMap<IrValue, ValueSet> values;
 };
 
 bool foldEqualityByValueSet(IrBuilder& builder, IrValue& inst, bool equal, OperandFacts& facts) {
@@ -631,6 +670,29 @@ bool replaceBinaryIdentity(IrValue& inst, IrType type, std::uint64_t identity) {
     if (isImmediate(rhs, type) && (type == IrType::U32 ? rhs.ImmediateU32() == identity : rhs.ImmediateU64() == identity)) {
         replaceWith(inst, lhs);
         return true;
+    }
+    return false;
+}
+
+bool foldXorCancellation(IrBuilder& builder, IrValue& inst) {
+    auto& lhs = resolveArg(inst, 0);
+    auto& rhs = resolveArg(inst, 1);
+    if (&lhs == &rhs) {
+        replaceWith(inst, builder.Constant(0u));
+        return true;
+    }
+    for (std::size_t side = 0; side < 2u; ++side) {
+        auto& inner = side == 0u ? lhs : rhs;
+        const auto& other = side == 0u ? rhs : lhs;
+        if (inner.Opcode() != IrOpcode::BitwiseXor32) {
+            continue;
+        }
+        for (std::size_t index = 0; index < 2u; ++index) {
+            if (&resolveArg(inner, index) == &other) {
+                replaceWith(inst, resolveArg(inner, 1u - index));
+                return true;
+            }
+        }
     }
     return false;
 }
@@ -736,7 +798,7 @@ bool forwardsWord(const IrUse& use) {
 
 void collectReaders(IrValue& value, std::vector<IrUse>& readers) {
     std::unordered_set<const IrValue*> visited{&value};
-    std::vector<std::pair<std::vector<IrUse>, std::size_t>> pending;
+    std::vector<std::pair<IrUseList, std::size_t>> pending;
     pending.emplace_back(value.OperandUses(), 0u);
     while (!pending.empty()) {
         auto& [uses, next] = pending.back();
@@ -770,8 +832,8 @@ bool isPackedAncillary(const IrValue& builtin) {
     return isImmediate(kind, IrType::U32) && static_cast<StageInputKind>(kind.ImmediateU32()) == StageInputKind::PackedAncillary;
 }
 
-IrValue& insertBefore(IrProgram& program, IrValue& next, IrOpcode opcode, IrValue& lhs, IrValue& rhs) {
-    IrValue& created = program.CreateValue(opcode, IrType::U32);
+IrValue& insertBefore(IrProgram& program, IrValue& next, IrOpcode opcode, IrValue& lhs, IrValue& rhs, IrType type = IrType::U32) {
+    IrValue& created = program.CreateValue(opcode, type);
     created.AddArgument(&lhs);
     created.AddArgument(&rhs);
     next.Parent()->InsertInstructionBefore(&next, &created);
@@ -782,15 +844,74 @@ IrValue& insertBuiltin(IrProgram& program, IrBuilder& builder, IrValue& next, St
     return insertBefore(program, next, IrOpcode::GetBuiltin, builder.Constant(static_cast<std::uint32_t>(kind)), builder.Constant(0u));
 }
 
+bool isCompleteWave32Mask(const IrValue& root) {
+    std::vector<const IrValue*> pending{&root};
+    std::unordered_set<const IrValue*> seen;
+    while (!pending.empty()) {
+        const auto& value = *pending.back()->Resolve();
+        pending.pop_back();
+        if (!seen.insert(&value).second) continue;
+        if (value.Type() != IrType::U32) return false;
+        if (value.HasImmediate() || value.Opcode() == IrOpcode::GetUserData) continue;
+        switch (value.Opcode()) {
+            case IrOpcode::BitwiseNot32:
+            case IrOpcode::BitwiseAnd32:
+            case IrOpcode::BitwiseOr32:
+            case IrOpcode::BitwiseXor32:
+                pending.insert(pending.end(), value.Arguments().begin(), value.Arguments().end());
+                break;
+            default:
+                return false;
+        }
+    }
+    return true;
+}
+
+void resolveWave32VccUse(IrProgram& program, IrBuilder& builder, IrValue& use) {
+    auto& word = resolveArg(use, 0u);
+    if (!isCompleteWave32Mask(word)) {
+        replaceWith(use, resolveArg(use, 1u));
+        return;
+    }
+    auto& zero = builder.Constant(0u);
+    if (use.Opcode() == IrOpcode::ResolveWave32VccZero) {
+        auto& result = word.HasImmediate() ? builder.ConstantBool(word.ImmediateU32() == 0u)
+                                           : insertBefore(program, use, IrOpcode::IEqual32, word, zero, IrType::U1);
+        replaceWith(use, result);
+        return;
+    }
+    auto& invocation = insertBuiltin(program, builder, use, StageInputKind::LocalInvocationIndex);
+    auto& lane = insertBefore(program, use, IrOpcode::BitwiseAnd32, invocation, builder.Constant(31u));
+    auto& shifted = insertBefore(program, use, IrOpcode::ShiftRightLogical32, word, lane);
+    auto& bit = insertBefore(program, use, IrOpcode::BitwiseAnd32, shifted, builder.Constant(1u));
+    replaceWith(use, insertBefore(program, use, IrOpcode::INotEqual32, bit, zero, IrType::U1));
+}
+
+void resolveWave32VccUses(IrProgram& program) {
+    if (program.Resources().stage != IrShaderStage::Compute || program.WaveSize() != 32u) return;
+    std::vector<IrValue*> uses;
+    for (IrBlock* block : program.BlockOrder()) {
+        for (IrValue* instruction : block->Instructions()) {
+            if (instruction->Opcode() == IrOpcode::ResolveWave32VccLane || instruction->Opcode() == IrOpcode::ResolveWave32VccZero) {
+                uses.push_back(instruction);
+            }
+        }
+    }
+    IrBuilder builder(program);
+    for (IrValue* use : uses) {
+        resolveWave32VccUse(program, builder, *use);
+    }
+}
+
 IrValue& sampleNumber(IrProgram& program, IrBuilder& builder, IrValue& next) {
     return program.Metadata().pixelIteratesSamples ? insertBuiltin(program, builder, next, StageInputKind::SampleId) : builder.Constant(0u);
 }
 
-void lowerPackedAncillary(IrProgram& program, IrBuilder& builder, IrValue& ancillary) {
+bool lowerPackedAncillary(IrProgram& program, IrBuilder& builder, IrValue& ancillary) {
     if (!isPackedAncillary(ancillary)) {
-        return;
+        return false;
     }
-    const std::vector<IrUse> uses = ancillary.OperandUses();
+    const IrUseList uses = ancillary.OperandUses();
     std::vector<IrUse> direct;
     std::vector<IrUse> forwarded;
     for (const IrUse& use : uses) {
@@ -857,6 +978,7 @@ void lowerPackedAncillary(IrProgram& program, IrBuilder& builder, IrValue& ancil
         user.ReplaceArgument(0, &field(index));
         user.ReplaceArgument(1, &builder.Constant(offset.ImmediateU32() - packedFields[index].first));
     }
+    return !forwarded.empty() || !direct.empty();
 }
 
 bool tryFoldValue(IrProgram& program, IrValue& value, OperandFacts& facts) {
@@ -985,6 +1107,23 @@ bool tryFoldValue(IrProgram& program, IrValue& value, OperandFacts& facts) {
             }
             return replaceBinaryIdentity(value, IrType::U32, 0u);
         }
+        case IrOpcode::SplatLowU16x2: {
+            auto& source = resolveArg(value, 0);
+            if (!isImmediate(source, IrType::U32)) return false;
+            const auto low = source.ImmediateU32() & 0xffffu;
+            replaceWith(value, builder.Constant(low | (low << 16u)));
+            return true;
+        }
+        case IrOpcode::IAdd16x2: return foldU16x2(builder, value, [](std::uint16_t a, std::uint16_t b) { return a + b; });
+        case IrOpcode::ISub16x2: return foldU16x2(builder, value, [](std::uint16_t a, std::uint16_t b) { return a - b; });
+        case IrOpcode::IMul16x2: return foldU16x2(builder, value, [](std::uint16_t a, std::uint16_t b) { return static_cast<std::uint32_t>(a) * b; });
+        case IrOpcode::ShiftLeftLogical16x2: return foldU16x2(builder, value, [](std::uint16_t a, std::uint16_t b) { return static_cast<std::uint32_t>(a) << (b & 15u); });
+        case IrOpcode::ShiftRightLogical16x2: return foldU16x2(builder, value, [](std::uint16_t a, std::uint16_t b) { return static_cast<std::uint32_t>(a) >> (b & 15u); });
+        case IrOpcode::ShiftRightArithmetic16x2: return foldU16x2(builder, value, [](std::uint16_t a, std::uint16_t b) { return static_cast<std::int32_t>(static_cast<std::int16_t>(a)) >> (b & 15u); });
+        case IrOpcode::SMin16x2: return foldU16x2(builder, value, [](std::uint16_t a, std::uint16_t b) { return std::min(static_cast<std::int16_t>(a), static_cast<std::int16_t>(b)); });
+        case IrOpcode::SMax16x2: return foldU16x2(builder, value, [](std::uint16_t a, std::uint16_t b) { return std::max(static_cast<std::int16_t>(a), static_cast<std::int16_t>(b)); });
+        case IrOpcode::UMin16x2: return foldU16x2(builder, value, [](std::uint16_t a, std::uint16_t b) { return std::min(a, b); });
+        case IrOpcode::UMax16x2: return foldU16x2(builder, value, [](std::uint16_t a, std::uint16_t b) { return std::max(a, b); });
         case IrOpcode::IAdd64: {
             if (foldU64(builder, value, [](std::uint64_t a, std::uint64_t b) { return a + b; })) {
                 return true;
@@ -1162,7 +1301,8 @@ bool tryFoldValue(IrProgram& program, IrValue& value, OperandFacts& facts) {
                 return true;
             }
             if (replaceBinaryIdentity(value, IrType::U32, 0u)) return true;
-            return opcode == IrOpcode::BitwiseOr32 && mergeMaskedParts(program, value);
+            if (opcode == IrOpcode::BitwiseXor32) return foldXorCancellation(builder, value);
+            return mergeMaskedParts(program, value);
         }
         case IrOpcode::BitwiseNot32: {
             auto& operand = resolveArg(value, 0);
@@ -1221,7 +1361,7 @@ bool tryFoldValue(IrProgram& program, IrValue& value, OperandFacts& facts) {
             return foldU32(builder, value, [](std::uint32_t a, std::uint32_t b) { return std::max(a, b); });
         }
         case IrOpcode::IEqual32: return foldU32Compare(builder, value, [](std::uint32_t a, std::uint32_t b) { return a == b; }) || foldEqualityByValueSet(builder, value, true, facts);
-        case IrOpcode::INotEqual32: return foldConstantBitTest(builder, value) || foldStartingQuadBitTest(program, builder, value) || foldU32Compare(builder, value, [](std::uint32_t a, std::uint32_t b) { return a != b; }) || foldEqualityByValueSet(builder, value, false, facts);
+        case IrOpcode::INotEqual32: return foldConstantBitTest(builder, value) || foldStartingLaneBitTest(program, builder, value) || foldU32Compare(builder, value, [](std::uint32_t a, std::uint32_t b) { return a != b; }) || foldEqualityByValueSet(builder, value, false, facts);
         case IrOpcode::ULessThan32: return foldU32Compare(builder, value, [](std::uint32_t a, std::uint32_t b) { return a < b; }) || foldULessThanByRange(builder, value, facts);
         case IrOpcode::ULessThanEqual32: return foldU32Compare(builder, value, [](std::uint32_t a, std::uint32_t b) { return a <= b; });
         case IrOpcode::UGreaterThan32: return foldU32Compare(builder, value, [](std::uint32_t a, std::uint32_t b) { return a > b; });
@@ -1316,29 +1456,32 @@ bool tryFoldValue(IrProgram& program, IrValue& value, OperandFacts& facts) {
 } // namespace
 
 void ConstantFolder::Fold(IrProgram& program, std::span<IrBlock* const> blocks) const {
-    OperandFacts facts;
-    for (IrBlock* block : blocks) {
-        for (IrValue* inst : block->Instructions()) {
-            const auto success = tryFoldValue(program, *inst, facts);
-        }
-    }
-    std::vector<IrValue*> phis;
-    for (IrBlock* block : blocks) {
-        for (IrValue* inst : block->Instructions()) {
-            if (inst->Opcode() == IrOpcode::Phi) {
-                phis.push_back(inst);
+    const auto foldValues = [&] {
+        OperandFacts facts;
+        for (IrBlock* block : blocks) {
+            for (IrValue* inst : block->Instructions()) {
+                tryFoldValue(program, *inst, facts);
             }
         }
-    }
-    bool folded = true;
-    while (folded) {
-        folded = false;
-        for (IrValue* phi : phis) {
-            if (phi->Opcode() == IrOpcode::Phi && foldPhi(*phi)) {
-                folded = true;
+        std::vector<IrValue*> phis;
+        for (IrBlock* block : blocks) {
+            for (IrValue* inst : block->Instructions()) {
+                if (inst->Opcode() == IrOpcode::Phi) {
+                    phis.push_back(inst);
+                }
             }
         }
-    }
+        bool folded = true;
+        while (folded) {
+            folded = false;
+            for (IrValue* phi : phis) {
+                if (phi->Opcode() == IrOpcode::Phi && foldPhi(*phi)) {
+                    folded = true;
+                }
+            }
+        }
+    };
+    foldValues();
     std::vector<IrValue*> words;
     for (IrBlock* block : blocks) {
         for (IrValue* inst : block->Instructions()) {
@@ -1348,13 +1491,17 @@ void ConstantFolder::Fold(IrProgram& program, std::span<IrBlock* const> blocks) 
         }
     }
     IrBuilder builder(program);
+    bool lowered = false;
     for (IrValue* word : words) {
-        lowerPackedAncillary(program, builder, *word);
+        lowered = lowerPackedAncillary(program, builder, *word) || lowered;
     }
+    if (lowered) foldValues();
 }
 
 void ConstantFolder::Fold(IrProgram& program) const {
     Fold(program, program.BlockOrder());
+    resolveWave32VccUses(program);
+    ResolveControlFlowIdentities(program);
 }
 
 bool ConstantFolder::FoldVertexLaneBounds(IrProgram& program, std::uint32_t hostSubgroupSize, std::uint32_t spirvVersion) const {

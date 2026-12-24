@@ -1,3 +1,5 @@
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libc/include/Api.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -17,19 +19,6 @@
 #include <stdexcept>
 #include <string_view>
 
-extern "C" {
-void* APS5_VABI mmap_nid_postfix(void*, std::size_t, int, int, int, std::int64_t) noexcept;
-int APS5_VABI munmap_nid_postfix(void*, std::size_t) noexcept;
-int APS5_VABI mprotect_nid_postfix(void*, std::size_t, int) noexcept;
-void* APS5_VABI memalign_nid_postfix(std::size_t, std::size_t);
-void* APS5_VABI realloc_nid_postfix(void*, std::size_t);
-void APS5_VABI free_nid_postfix(void*);
-int APS5_VABI sceKernelMapFlexibleMemory(void**, std::size_t, int, int);
-int APS5_VABI sceKernelAllocateDirectMemory(std::int64_t, std::int64_t, std::size_t, std::size_t, int, std::int64_t*);
-int APS5_VABI sceKernelMapDirectMemory(void**, std::size_t, int, int, std::int64_t, std::size_t);
-int APS5_VABI sceKernelReleaseDirectMemory(std::int64_t, std::size_t);
-}
-
 namespace {
 
 constexpr std::size_t BlockBytes = 65536;
@@ -39,6 +28,10 @@ constexpr std::array<std::uint32_t, 4> Pattern{0x12345678u, 0x89abcdefu, 0x24681
 void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
+
+struct ImportRefused : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 std::uint64_t Address(const void* pointer) {
     return reinterpret_cast<std::uintptr_t>(pointer);
@@ -71,7 +64,7 @@ void CheckPattern(const void* pointer, std::size_t bytes = FillBytes) {
 
 void Fill(AgcDriver::VulkanDevice& device, void* pointer, std::size_t bytes = FillBytes) {
     std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
-    Require(device.FillBuffer(Address(pointer), bytes, Pattern), "Vulkan device did not import the guest allocation");
+    if (!device.FillBuffer(Address(pointer), bytes, Pattern)) throw ImportRefused("Vulkan device did not import the guest allocation");
     Require(Imported(device, pointer, bytes), "GPU fill did not create a host import");
 }
 
@@ -141,12 +134,14 @@ void CheckHeap(AgcDriver::VulkanDevice& device) {
     Require(!Imported(device, allocation), "host import survived guest realloc");
     CheckPattern(replacement);
     free_nid_postfix(replacement);
+
     for (int iteration = 0; iteration < 3; ++iteration) {
         allocation = memalign_nid_postfix(BlockBytes, BlockBytes);
         Require(allocation != nullptr, "guest heap reuse allocation failed");
         std::memset(allocation, 0, BlockBytes);
         Fill(device, allocation);
         free_nid_postfix(allocation);
+
         Require(!Imported(device, allocation), "host import survived guest free or heap cache eviction");
     }
 }
@@ -265,6 +260,10 @@ int main(int argc, char** argv) {
         device.reset();
         std::puts("guest memory host import lifetime passed");
         return 0;
+    } catch (const ImportRefused& error) {
+        if (GuestMemoryLifetimeLacksDmaBuf()) return VulkanTestSkipped;
+        std::fprintf(stderr, "guest memory host import lifetime: %s\n", error.what());
+        return 1;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "guest memory host import lifetime: %s\n", error.what());
         return 1;

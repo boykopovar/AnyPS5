@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameDumpIo.hpp"
+#include "tests/TemporaryFile.hpp"
 #include <array>
 #include <chrono>
 #include <csignal>
@@ -54,7 +55,7 @@ std::FILE* Pipe(int& reader) {
 }
 
 void SuccessfulBytes() {
-    auto* file = std::tmpfile();
+    auto* file = TemporaryFile::Open();
     Check(file != nullptr, "cannot create BMP test file");
     const std::array<std::byte, 16> pixels{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
     Check(!AgcDriver::WriteBmpStream_nid_no_patch(file, 2, 2, pixels), "valid BMP write failed");
@@ -68,8 +69,71 @@ void SuccessfulBytes() {
         1, 0, 32, 0, 0, 0, 0, 0, 16, 0, 0, 0,
         0x13, 0x0b, 0, 0, 0x13, 0x0b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     Check(std::memcmp(actual.data(), header.data(), header.size()) == 0, "BMP header changed");
-    Check(std::memcmp(actual.data() + header.size(), pixels.data(), pixels.size()) == 0, "BMP pixel payload changed");
+    const std::array<std::byte, 16> payload{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{0xff}, {}, {}, {}, std::byte{0xff}, {}, {}, {}, std::byte{0xff}, {}, {}, {}, std::byte{0xff}};
+    Check(std::memcmp(actual.data() + header.size(), payload.data(), payload.size()) == 0, "BMP pixel payload is not the opaque input");
     Check(std::fclose(file) == 0, "BMP test close failed");
+}
+
+void OpaqueRows() {
+    constexpr std::uint32_t width = 1031;
+    constexpr std::uint32_t height = 3;
+    std::vector<std::byte> pixels(static_cast<std::size_t>(width) * height * 4);
+    for (std::size_t i = 0; i < pixels.size(); ++i) pixels[i] = static_cast<std::byte>(i % 4 == 3 ? i / 4 : i * 7 + 1);
+    auto* file = TemporaryFile::Open();
+    Check(file != nullptr, "cannot create large BMP test file");
+    Check(!AgcDriver::WriteBmpStream_nid_no_patch(file, width, height, pixels), "large BMP write failed");
+    Check(std::fflush(file) == 0, "large BMP flush failed");
+    Check(std::fseek(file, 0, SEEK_END) == 0 && std::ftell(file) == static_cast<long>(54 + pixels.size()), "large BMP has the wrong byte count");
+    Check(std::fseek(file, 54, SEEK_SET) == 0, "cannot seek to the large BMP payload");
+    std::vector<std::byte> actual(pixels.size());
+    Check(std::fread(actual.data(), 1, actual.size(), file) == actual.size(), "large BMP payload is short");
+    for (std::size_t i = 0; i < pixels.size(); ++i) {
+        if (actual[i] != (i % 4 == 3 ? std::byte{0xff} : pixels[i])) {
+            std::fprintf(stderr, "large BMP payload byte %zu is %u for input %u\n", i, std::to_integer<unsigned>(actual[i]), std::to_integer<unsigned>(pixels[i]));
+            Check(false, "large BMP pixel payload is not the opaque input");
+        }
+    }
+    Check(std::fclose(file) == 0, "large BMP test close failed");
+}
+
+void InvalidInputs() {
+    struct Case {
+        std::uint32_t width;
+        std::uint32_t height;
+        std::size_t pixelBytes;
+        const char* operation;
+        int error;
+    };
+    const Case cases[]{
+        {0, 1, 0, "dimensions", EINVAL},
+        {1, 0, 0, "dimensions", EINVAL},
+        {0x80000000, 1, 0, "dimensions", EINVAL},
+        {1, 0x80000000, 0, "dimensions", EINVAL},
+        {0xffffffff, 0xffffffff, 0, "dimensions", EINVAL},
+        {0x3ffffff3, 1, 0, "dimensions", EOVERFLOW},
+        {0x40000000, 1, 0, "dimensions", EOVERFLOW},
+        {65536, 65536, 0, "dimensions", EOVERFLOW},
+        {0x7fffffff, 0x7fffffff, 0, "dimensions", EOVERFLOW},
+        {0x3ffffff2, 1, 0, "pixels", EINVAL},
+        {1, 0x3ffffff2, 0, "pixels", EINVAL},
+        {1, 1, 0, "pixels", EINVAL},
+        {1, 1, 3, "pixels", EINVAL},
+        {1, 1, 5, "pixels", EINVAL},
+        {2, 2, 15, "pixels", EINVAL},
+        {2, 2, 17, "pixels", EINVAL}};
+    const std::array<std::byte, 17> pixels{};
+    for (const auto& test : cases) {
+        auto* file = TemporaryFile::Open();
+        Check(file != nullptr, "cannot create invalid BMP test file");
+        const auto failure = AgcDriver::WriteBmpStream_nid_no_patch(file, test.width, test.height, std::span(pixels).first(test.pixelBytes));
+        if (!failure || std::strcmp(failure.operation, test.operation) != 0 || failure.error != test.error) {
+            std::fprintf(stderr, "BMP input %ux%u with %zu pixel bytes: expected %s/errno=%d\n", test.width, test.height, test.pixelBytes, test.operation, test.error);
+            Check(false, "invalid BMP input was not rejected correctly");
+        }
+        Check(std::fflush(file) == 0, "invalid BMP test flush failed");
+        Check(std::fseek(file, 0, SEEK_END) == 0 && std::ftell(file) == 0, "invalid BMP input wrote partial output");
+        Check(std::fclose(file) == 0, "invalid BMP test close failed");
+    }
 }
 
 void HeaderFailure() {
@@ -120,13 +184,15 @@ void DisableAfterFailure() {
     AgcDriver::FrameDumpOutput output;
     const std::array<std::byte, 16> pixels{};
     Check(output.Enabled_nid_no_patch(), "BMP output was disabled before any failure");
-    const auto blocked = directory.string();
+    const auto previous = std::filesystem::current_path();
+    std::filesystem::current_path(directory.parent_path());
+    const auto blocked = directory.filename().string();
     Check(!output.Write_nid_no_patch(blocked.c_str(), 2, 2, pixels), "BMP output accepted a directory as a file");
     Check(!output.Enabled_nid_no_patch(), "failed BMP output remained enabled");
-    const auto skipped = directory / "must-not-exist.bmp";
-    const auto path = skipped.string();
+    const auto path = (directory.filename() / "must-not-exist.bmp").string();
     for (unsigned i = 0; i < 64; ++i) Check(!output.Write_nid_no_patch(path.c_str(), 2, 2, pixels), "disabled BMP output wrote another file");
-    Check(!std::filesystem::exists(skipped), "disabled BMP output created a file");
+    std::filesystem::current_path(previous);
+    Check(!std::filesystem::exists(directory / "must-not-exist.bmp"), "disabled BMP output created a file");
     Check(std::filesystem::remove(directory), "cannot remove empty fixture directory");
 }
 
@@ -137,6 +203,8 @@ int main() {
     const auto previous = std::signal(SIGPIPE, SIG_IGN);
 #endif
     SuccessfulBytes();
+    OpaqueRows();
+    InvalidInputs();
     HeaderFailure();
     PixelFailure();
     CloseFailure();
@@ -144,6 +212,6 @@ int main() {
 #ifndef _WIN32
     std::signal(SIGPIPE, previous);
 #endif
-    std::puts("frame dump I/O tests passed: bytes/header/pixels/close/disable");
+    std::puts("frame dump I/O tests passed: bytes/opaque/inputs/header/pixels/close/disable");
     return 0;
 }

@@ -21,16 +21,16 @@ std::string& failureReason() {
     return HostThreadLocal<std::string, FailureReasonStorage>();
 }
 
-std::string DescribeValue(const IrValue* value, std::uint32_t depth) {
-    if (value == nullptr) return "null";
-    value = value->Resolve();
-    std::string text(IrOpcodeName(value->Opcode()));
-    if (value->HasImmediate() && value->Type() == IrType::U32) return text + "(" + std::to_string(value->ImmediateU32()) + ")";
-    if (depth == 0 || value->ArgumentCount() == 0) return text;
+template<typename TNode>
+std::string DescribeValue(const TNode& value, std::uint32_t depth) {
+    if (!value.Valid()) return "null";
+    std::string text(IrOpcodeName(value.Opcode()));
+    if (value.HasImmediate() && value.Type() == IrType::U32) return text + "(" + std::to_string(static_cast<std::uint32_t>(value.ImmediateBits())) + ")";
+    if (depth == 0 || value.ArgumentCount() == 0) return text;
     text += "(";
-    for (std::size_t index = 0; index < value->ArgumentCount(); ++index) {
+    for (std::size_t index = 0; index < value.ArgumentCount(); ++index) {
         if (index != 0) text += ", ";
-        text += DescribeValue(value->Argument(index), depth - 1);
+        text += DescribeValue(value.Argument(index), depth - 1);
     }
     return text + ")";
 }
@@ -52,7 +52,7 @@ bool evaluateRuntimeSources(const IrResourcePlan& program, std::span<const std::
     failureReason().clear();
     static const bool debug = std::getenv("APS5_SRT_DEBUG") != nullptr;
     if (debug) {
-        for (std::size_t slot = 0; slot < program.srtReads.size(); ++slot) std::fprintf(stderr, "[srt] slot %zu = %s"  "\n", slot, DescribeValue(program.srtReads[slot].value, 6).c_str());
+        for (std::size_t slot = 0; slot < program.srtReads.size(); ++slot) std::fprintf(stderr, "[srt] slot %zu = %s"  "\n", slot, DescribeValue(TNode::SrtRead(program, static_cast<std::uint32_t>(slot)), 6).c_str());
     }
     if (!program.srtPlanComplete) {
         return Fail("SRT plan is incomplete");
@@ -104,7 +104,12 @@ bool evaluateRuntimeSources(const IrResourcePlan& program, std::span<const std::
             std::uint32_t condition = 0;
             TNode conditionValue{};
             const auto nullRootsBefore = conditionNullRoots;
-            const bool cleanEvaluable = TNode::Condition(program, index, conditionValue) && runtime.readSpecializationMemory != nullptr && cleanEvaluator.Evaluate(conditionValue, condition) && conditionNullRoots == nullRootsBefore;
+            bool conditionEvaluated = false;
+            {
+                const SrtBranchScope branch;
+                conditionEvaluated = TNode::Condition(program, index, conditionValue) && runtime.readSpecializationMemory != nullptr && cleanEvaluator.Evaluate(conditionValue, condition);
+            }
+            const bool cleanEvaluable = conditionEvaluated && conditionNullRoots == nullRootsBefore;
             if (cleanEvaluable) {
                 pending.push_back(block.successors[condition != 0u ? 0u : 1u]);
             } else {
@@ -113,6 +118,7 @@ bool evaluateRuntimeSources(const IrResourcePlan& program, std::span<const std::
         }
         cleanEvaluator.ReportInaccessibleReads(nullptr);
         cleanEvaluator.ReportNullRootReads(nullptr);
+        if (!ApplySourceBlockGuards(program, visited, active)) return Fail("invalid copied descriptor read guard");
     }
     InaccessibleRead inaccessible;
     std::uint32_t nullRoots = 0;
@@ -137,18 +143,24 @@ bool evaluateRuntimeSources(const IrResourcePlan& program, std::span<const std::
         if (!evaluateFlat || active[sourceIndex]) {
             for (std::uint32_t index = 0; index < source->dwordCount; index++) {
                 inaccessible = {};
-                if (!evaluator.Evaluate(TNode::SourceDword(program, sourceIndex, index), value.dwords[index])) {
-                    if (inaccessible.read != nullptr) {
-                        if (debug) std::fprintf(stderr, "[srt] descriptor source %u reads inaccessible 0x%llx at pc 0x%x: zero words\n", sourceIndex, static_cast<unsigned long long>(inaccessible.address), inaccessible.read->Flags<MemoryFlags>().pc);
+                const auto remainingBytes = source->dwordCount > 1u ? static_cast<std::size_t>(source->dwordCount - index) * sizeof(std::uint32_t) : 0u;
+                evaluator.SetDescriptorBytes(remainingBytes);
+                cleanEvaluator.SetDescriptorBytes(remainingBytes);
+                const bool evaluatedDword = evaluator.Evaluate(TNode::SourceDword(program, sourceIndex, index), value.dwords[index]);
+                evaluator.SetDescriptorBytes(0u);
+                cleanEvaluator.SetDescriptorBytes(0u);
+                if (!evaluatedDword) {
+                    if (inaccessible.active) {
+                        if (debug) std::fprintf(stderr, "[srt] descriptor source %u reads inaccessible 0x%llx at pc 0x%x: zero words\n", sourceIndex, static_cast<unsigned long long>(inaccessible.address), inaccessible.pc);
                         value.dwords.fill(0u);
                         zeroedSources.emplace_back(sourceIndex, inaccessible);
                         break;
                     }
-                    std::string detail = DescribeValue(source->dwords[index], 4);
-                    const IrValue* dword = source->dwords[index]->Resolve();
-                    if (dword->Opcode() == IrOpcode::ReadConst && dword->ArgumentCount() == 2 && dword->Argument(1)->Resolve()->HasImmediate()) {
-                        const auto slot = dword->Argument(1)->Resolve()->ImmediateU32();
-                        if (slot < program.srtReads.size()) detail += " where slot " + std::to_string(slot) + " = " + DescribeValue(program.srtReads[slot].value, 8);
+                    const TNode dword = TNode::SourceDword(program, sourceIndex, index);
+                    std::string detail = DescribeValue(dword, 4);
+                    if (dword.Valid() && dword.Opcode() == IrOpcode::ReadConst && dword.ArgumentCount() == 2 && dword.Argument(1).Valid() && dword.Argument(1).HasImmediate()) {
+                        const auto slot = static_cast<std::uint32_t>(dword.Argument(1).ImmediateBits());
+                        if (slot < program.srtReads.size()) detail += " where slot " + std::to_string(slot) + " = " + DescribeValue(TNode::SrtRead(program, slot), 8);
                     }
                     return Fail("descriptor source " + std::to_string(sourceIndex) + " dword " + std::to_string(index) + ": " + detail);
                 }
@@ -171,24 +183,24 @@ bool evaluateRuntimeSources(const IrResourcePlan& program, std::span<const std::
             auto* trace = runtime.readTrace;
             const bool pure = trace != nullptr && read.flatOffset < program.pureFlatSlots.size() && program.pureFlatSlots[read.flatOffset] != 0u;
             if (pure) {
-                trace->leaf = TNode::SrtRead(program, slot).Value();
+                trace->leaf = TNode::SrtRead(program, slot).Identity();
                 trace->leafSlot = read.flatOffset;
             }
             inaccessible = {};
             const bool evaluated = read.flatOffset < flattened.size() && selected.Evaluate(TNode::SrtRead(program, slot), flattened[read.flatOffset]);
             if (pure) trace->leaf = nullptr;
-            if (!evaluated && inaccessible.read != nullptr) {
-                if (debug) std::fprintf(stderr, "[srt] flat offset %u reads inaccessible 0x%llx at pc 0x%x: poisoned\n", read.flatOffset, static_cast<unsigned long long>(inaccessible.address), inaccessible.read->Flags<MemoryFlags>().pc);
+            if (!evaluated && inaccessible.active) {
+                if (debug) std::fprintf(stderr, "[srt] flat offset %u reads inaccessible 0x%llx at pc 0x%x: poisoned\n", read.flatOffset, static_cast<unsigned long long>(inaccessible.address), inaccessible.pc);
                 flattened[read.flatOffset] = 0u;
-                poisoned.push_back({read.flatOffset, inaccessible.read->Flags<MemoryFlags>().pc, inaccessible.address});
+                poisoned.push_back({read.flatOffset, inaccessible.pc, inaccessible.address});
                 continue;
             }
             if (!evaluated) {
-                return Fail(std::string(clean ? "clean " : "") + "SRT read at flat offset " + std::to_string(read.flatOffset) + ": " + DescribeValue(read.value, 4));
+                return Fail(std::string(clean ? "clean " : "") + "SRT read at flat offset " + std::to_string(read.flatOffset) + ": " + DescribeValue(TNode::SrtRead(program, slot), 4));
             }
         }
         for (const auto& [sourceIndex, read] : zeroedSources) {
-            const auto pc = read.read->template Flags<MemoryFlags>().pc;
+            const auto pc = read.pc;
             if (std::none_of(poisoned.begin(), poisoned.end(), [&](const SrtReadPoison& entry) { return entry.pc == pc && entry.address == read.address; })) {
                 char address[64];
                 std::snprintf(address, sizeof(address), "0x%llx at pc 0x%x", static_cast<unsigned long long>(read.address), pc);
@@ -235,9 +247,38 @@ std::string describeDifference(const std::vector<DescriptorValue>& compactResult
 }
 
 bool interpretRuntimeSources(const IrResourcePlan& program, std::span<const std::uint32_t> sources, const SrtRuntime& runtime, std::vector<DescriptorValue>& results, std::vector<std::uint32_t>& flat, bool evaluateFlat, std::span<const std::uint8_t> cleanFlatSlots, std::vector<std::uint8_t>& activeSources, std::vector<SrtReadPoison>* poison, std::uint32_t* nullRootReads) {
-    if (program.compact.values.empty()) return evaluateRuntimeSources<IrNode>(program, sources, runtime, results, flat, evaluateFlat, cleanFlatSlots, activeSources, poison, nullRootReads);
+    auto* trace = runtime.readTrace;
+    const auto leavesBefore = trace != nullptr ? trace->leaves.size() : 0;
+    const auto readsBefore = trace != nullptr ? trace->otherReads.size() : 0;
+    auto* use = runtime.userDataUse;
+    const auto baseBefore = use != nullptr ? use->asBase : 0;
+    const auto valueBefore = use != nullptr ? use->asValue : 0;
+    const auto useReadsBefore = use != nullptr ? use->reads.size() : 0;
+    const auto runWithRetry = [&](auto evaluateFn) {
+        for (std::uint32_t attempt = 0; attempt < 3u; ++attempt) {
+            if (attempt != 0u) {
+                if (trace != nullptr) {
+                    trace->leaves.resize(leavesBefore);
+                    trace->otherReads.resize(readsBefore);
+                    trace->leaf = nullptr;
+                }
+                if (use != nullptr) {
+                    use->asBase = baseBefore;
+                    use->asValue = valueBefore;
+                    use->reads.resize(useReadsBefore);
+                }
+            }
+            const SrtForceSyncScope forceSync(runtime, attempt == 2u);
+            const auto invalidationsBefore = runtime.descriptorScope != nullptr ? runtime.descriptorScope(runtime.userContext, 0u) : 0u;
+            const bool ok = evaluateFn();
+            if (!ok) return false;
+            if (runtime.descriptorScope == nullptr || runtime.descriptorScope(runtime.userContext, 0u) == invalidationsBefore) return true;
+        }
+        return false;
+    };
+    if (program.compact.values.empty()) return runWithRetry([&] { return evaluateRuntimeSources<IrNode>(program, sources, runtime, results, flat, evaluateFlat, cleanFlatSlots, activeSources, poison, nullRootReads); });
     prefetchCompactPlan(program.compact);
-    const bool evaluated = evaluateRuntimeSources<CompactNode>(program, sources, runtime, results, flat, evaluateFlat, cleanFlatSlots, activeSources, poison, nullRootReads);
+    const bool evaluated = runWithRetry([&] { return evaluateRuntimeSources<CompactNode>(program, sources, runtime, results, flat, evaluateFlat, cleanFlatSlots, activeSources, poison, nullRootReads); });
     static const bool verify = std::getenv("APS5_VERIFY_SRT_COMPACT") != nullptr;
     if (verify) {
         const auto compactReason = RuntimeSourceFailureReason();
@@ -325,6 +366,29 @@ void verifyTape(const IrResourcePlan& program, const SrtRuntime& runtime, std::v
     if (nullRootReads != nullptr) *nullRootReads = expectedNullRoots;
 }
 
+}
+
+bool ApplySourceBlockGuards(const IrResourcePlan& program, std::span<const std::uint8_t> visited, std::span<std::uint8_t> active) {
+    const auto imageBase = program.descriptorSources.size();
+    if (active.size() < imageBase + program.info.images.size()) return false;
+    bool guarded = false;
+    for (std::size_t source = 0; source < imageBase; ++source) {
+        const auto& blocks = program.descriptorSources[source].requiredBlocks;
+        if (blocks.empty()) continue;
+        guarded = true;
+        for (const auto block : blocks) {
+            if (block >= visited.size()) return false;
+            if (visited[block] == 0u) active[source] = 0u;
+        }
+    }
+    if (guarded) {
+        for (std::size_t image = 0; image < program.info.images.size(); ++image) {
+            const auto source = program.info.images[image].source;
+            if (source >= imageBase) return false;
+            if (!program.descriptorSources[source].requiredBlocks.empty() && active[source] == 0u) active[imageBase + image] = 0u;
+        }
+    }
+    return true;
 }
 
 bool EvaluateRuntimeSourcesImpl(const IrResourcePlan& program, std::span<const std::uint32_t> sources, const SrtRuntime& runtime, std::vector<DescriptorValue>& results, std::vector<std::uint32_t>& flat, bool evaluateFlat, std::span<const std::uint8_t> cleanFlatSlots, std::vector<std::uint8_t>& activeSources, std::vector<SrtReadPoison>* poison, std::uint32_t* nullRootReads) {

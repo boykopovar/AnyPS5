@@ -24,6 +24,7 @@ constexpr std::uint32_t Width = 64;
 constexpr std::uint32_t Height = 32;
 constexpr std::uint32_t Vertices = 3;
 constexpr std::uint32_t Stride = 16;
+constexpr std::uint32_t MaxRecords = 16;
 alignas(256) std::array<std::byte, Width * Height * 4> Pixels{};
 alignas(256) std::array<std::uint32_t, Vertices * 4> Output{};
 
@@ -35,7 +36,7 @@ alignas(256) constexpr std::array<std::uint32_t, 4> PixelCode{
     0x7e0e02f2, 0xf800180f, 0x07070707, 0xbf810000,
 };
 
-alignas(256) constexpr std::array<float, Vertices * 4> Elements{-0.5f, -0.5f, 0.0f, 1.0f, 0.5f, -0.5f, 0.0f, 1.0f, 0.0f, 0.5f, 0.0f, 1.0f};
+alignas(256) constexpr std::array<float, MaxRecords * 4> Elements{-0.5f, -0.5f, 0.0f, 1.0f, 0.5f, -0.5f, 0.0f, 1.0f, 0.0f, 0.5f, 0.0f, 1.0f};
 
 std::array<std::uint32_t, 4> VertexBufferDescriptor(std::uint32_t select, std::uint32_t records) {
     const auto address = reinterpret_cast<std::uintptr_t>(Elements.data());
@@ -137,9 +138,8 @@ int main() {
         }
         const std::array<std::uint32_t, 4> arguments{Vertices, 1, 0, 0};
         std::copy(arguments.begin(), arguments.end(), record);
-        for (const auto select : {2u, 3u}) {
-            IndirectDraw(device, record, select, Vertices);
-        }
+        IndirectDraw(device, record, 2u, Vertices);
+        IndirectDraw(device, record, 3u, MaxRecords);
         std::puts("strided indirect vertex fetch tests passed");
         return 0;
     } catch (const std::exception& error) {

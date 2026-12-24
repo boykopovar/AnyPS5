@@ -1,22 +1,80 @@
 #include <NativeModules.hpp>
+#include <relinker/parsing/Self/SelfReader.hpp>
 #include <io/FileReader.hpp>
 #include <io/NativePath.hpp>
 #include <io/FileIdentity.hpp>
+#include <domain/ImportModule.hpp>
+#include <elfpatcher/general/ElfConstants.hpp>
+#include <relinker/parsing/ElfReader.hpp>
 #include <algorithm>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
+#include <string_view>
+#include <system_error>
+#include <tuple>
 
 namespace Cli {
 
+namespace {
+
+bool UsesLinuxInterpreter(const std::filesystem::path& path) try {
+    static constexpr char interpreter[] = "/lib64/ld-linux-x86-64.so.2";
+    const Relinker::ElfReader reader(Io::FileReader().Read(Io::Utf8Path(path)));
+    for (const auto& header : reader.ReadProgramHeaders()) {
+        if (header.Type == Elfpatcher::PT_INTERP && header.FileSize == sizeof(interpreter))
+            return std::ranges::equal(reader.ReadSegment(header), interpreter);
+    }
+    return false;
+} catch (const Domain::RelinkerException&) {
+    return false;
+}
+
+struct CandidateHeader {
+    bool Elf = false;
+    bool Self = false;
+    std::uint16_t Type = 0;
+};
+
+std::optional<CandidateHeader> TryReadCandidateHeader(const std::filesystem::path& path) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) return std::nullopt;
+    std::uint8_t header[18]{};
+    stream.read(reinterpret_cast<char*>(header), sizeof header);
+    if (stream.bad()) return std::nullopt;
+    CandidateHeader result;
+    if (stream.gcount() < 4) return result;
+    const auto byte = [&](const std::size_t index) { return static_cast<unsigned char>(header[index]); };
+    result.Self = Relinker::SelfReader::IsSelf(header);
+    result.Elf = byte(0) == 0x7f && header[1] == 'E' && header[2] == 'L' && header[3] == 'F';
+    if (result.Elf && stream.gcount() == sizeof header) {
+        result.Type = static_cast<std::uint16_t>(byte(16) | (byte(17) << 8));
+        if ((result.Type == Elfpatcher::ET_EXEC || result.Type == Elfpatcher::ET_DYN) && UsesLinuxInterpreter(path)) result.Elf = false;
+    }
+    return result;
+}
+
+std::string FoldedName(std::string name, const bool foldCase) {
+    if (foldCase) for (auto& character : name) if (character >= 'A' && character <= 'Z') character = static_cast<char>(character + ('a' - 'A'));
+    return name;
+}
+
+std::string_view ModuleStem(const std::string_view name) {
+    return name.substr(0, name.size() - Domain::ModuleSuffix(name).size());
+}
+
+}
+
 bool SameDirectory(const std::filesystem::path& first, const std::filesystem::path& second) {
     if (std::filesystem::exists(first) && std::filesystem::exists(second)) return std::filesystem::equivalent(first, second);
-    return std::filesystem::weakly_canonical(first) == std::filesystem::weakly_canonical(second);
+    return Io::WeaklyCanonicalPath(first) == Io::WeaklyCanonicalPath(second);
 }
 
 NativeModules ReadModules(const std::filesystem::path& inputPath, const std::filesystem::path& sceModulePath, const std::set<std::string>& excludedModules, const std::vector<std::string>& moduleDirectories) {
     using namespace Relinker;
-    const auto root = std::filesystem::absolute(sceModulePath).lexically_normal();
+    const auto root = Io::NormalizePath(Io::AbsolutePath(sceModulePath));
     if (!std::filesystem::exists(root)) throw Domain::RelinkerException("Guest module parent directory does not exist: " + Io::Utf8Path(root));
     if (!std::filesystem::is_directory(root)) throw Domain::RelinkerException("Guest module parent path is not a directory: " + Io::Utf8Path(root));
     const auto missingModuleMessage = std::string(GuestModulePattern) + " was not found in: " + Io::Utf8Path(root) + ". Use --skip-sce-module to disable guest module processing.";
@@ -31,80 +89,118 @@ NativeModules ReadModules(const std::filesystem::path& inputPath, const std::fil
     std::vector<std::filesystem::path> directories;
     if (hasSingular || hasPlural) directories.push_back(hasSingular ? singular : plural);
     if (hasPrx) directories.push_back(prx);
+    const auto automaticDirectories = directories.size();
     std::vector<std::filesystem::path> runtimeDirectories;
+    const auto canonicalRoot = moduleDirectories.empty() ? std::filesystem::path{} : Io::CanonicalPath(root);
     for (const auto& name : moduleDirectories) {
         const auto relative = Io::NativePath(name).lexically_normal();
         if (relative.empty() || relative.has_root_path() || *relative.begin() == "..")
             throw Domain::RelinkerException("--module-dir must be a directory inside the guest module parent directory: " + name);
-        auto directory = (root / relative).lexically_normal();
+        auto directory = Io::NormalizePath(root / relative);
         if (!directory.has_filename()) directory = directory.parent_path();
         if (!std::filesystem::is_directory(directory)) throw Domain::RelinkerException("Guest module path is not a directory: " + Io::Utf8Path(directory));
-        if (std::any_of(directories.begin(), directories.end(), [&](const auto& existing) { return SameDirectory(existing, directory); })) throw Domain::RelinkerException("Duplicate guest module directory: " + Io::Utf8Path(directory));
+        const auto actualRelative = Io::CanonicalPath(directory).lexically_relative(canonicalRoot);
+        if (actualRelative.empty() || *actualRelative.begin() == "..")
+            throw Domain::RelinkerException("--module-dir must be a directory inside the guest module parent directory: " + name);
+        const auto duplicate = std::find_if(directories.begin(), directories.end(), [&](const auto& existing) { return SameDirectory(existing, directory); });
+        if (duplicate != directories.end()) {
+            const bool automatic = static_cast<std::size_t>(duplicate - directories.begin()) < automaticDirectories;
+            throw Domain::RelinkerException("Duplicate guest module directory: " + Io::Utf8Path(directory) +
+                (automatic ? " (sce_module, sce_modules and prx are relinked without --module-dir)" : ""));
+        }
         directories.push_back(directory);
         runtimeDirectories.push_back(directory);
     }
-    std::vector<std::filesystem::path> paths;
+    std::vector<std::pair<std::filesystem::path, bool>> paths;
     std::set<std::string> unmatchedExclusions = excludedModules;
-    const auto isElf = [](const std::filesystem::path& path, bool& self) {
-        std::ifstream stream(path, std::ios::binary);
-        if (!stream) throw Domain::RelinkerException("Cannot read guest candidate: " + Io::Utf8Path(path));
-        char magic[4]{};
-        stream.read(magic, 4);
-        if (stream.bad()) throw Domain::RelinkerException("Cannot read guest candidate magic: " + Io::Utf8Path(path));
-        if (stream.gcount() != 4) return false;
-        const auto byte = [&](const std::size_t index) { return static_cast<unsigned char>(magic[index]); };
-        self = (byte(0) == 0x4f && byte(1) == 0x15 && byte(2) == 0x3d && byte(3) == 0x1d) || (byte(0) == 0x54 && byte(1) == 0x14 && byte(2) == 0xf5 && byte(3) == 0xee);
-        return byte(0) == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F';
-    };
     for (const auto& directory : directories) {
         if (!std::filesystem::is_directory(directory)) throw Domain::RelinkerException("Guest module path is not a directory: " + Io::Utf8Path(directory));
         for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-            if (Io::Utf8Path(entry.path().filename()).ends_with(GuestModuleSuffix)) continue;
-            if (excludedModules.contains(Io::Utf8Path(entry.path().filename()))) {
-                unmatchedExclusions.erase(Io::Utf8Path(entry.path().filename()));
+            const auto filename = Io::Utf8Path(entry.path().filename());
+            if (filename.ends_with(GuestModuleSuffix) || !entry.is_regular_file()) continue;
+            if (excludedModules.contains(filename)) {
+                unmatchedExclusions.erase(filename);
                 continue;
             }
-            if (!entry.is_regular_file()) continue;
             if (Io::SameFile(entry.path(), inputPath)) continue;
-            bool self = false;
-            if (isElf(entry.path(), self)) paths.push_back(entry.path());
-            else if (self)
-                std::cout << "Skipping SELF container: " << entry.path().lexically_relative(root).generic_string()
-                          << " (unwrap it before relinking)\n";
+            const auto header = TryReadCandidateHeader(entry.path());
+            if (!header) {
+                std::cout << "Skipping unreadable file: " << entry.path().lexically_relative(root).generic_string() << '\n';
+                continue;
+            }
+            if (header->Elf || header->Self) paths.emplace_back(entry.path(), header->Self);
         }
     }
     if (!unmatchedExclusions.empty()) throw Domain::RelinkerException("Excluded guest module file not found: " + *unmatchedExclusions.begin());
     std::sort(paths.begin(), paths.end());
     NativeModules result;
     result.Root = root;
+    result.Directories = std::move(directories);
     result.RuntimeDirectories = std::move(runtimeDirectories);
-    for (const auto& path : paths) result.Modules.push_back({path, Io::FileReader().Read(Io::Utf8Path(path))});
-    std::map<std::size_t, std::string> sonames;
-    const auto soname = [&](std::size_t index) -> const std::string& {
-        const auto [found, inserted] = sonames.try_emplace(index);
-        if (inserted) found->second = GuestImageReader().Read(result.Modules[index].Path, result.Modules[index].Bytes, true).Soname;
-        return found->second;
-    };
-    std::vector<bool> copies(result.Modules.size());
-    for (std::size_t copy = 0; copy < result.Modules.size(); ++copy) {
-        const auto& path = result.Modules[copy].Path;
-        const auto name = Io::Utf8Path(path.filename());
-        for (std::size_t original = 0; original < result.Modules.size(); ++original) {
-            const auto& kept = result.Modules[original].Path;
-            const auto prefix = Io::Utf8Path(kept.filename());
-            if (kept.parent_path() != path.parent_path() || prefix.size() >= name.size() || !name.starts_with(prefix)) continue;
-            if (soname(copy).empty() || soname(copy) != soname(original)) continue;
-            copies[copy] = true;
-            std::cout << "Skipping backup copy: " << path.lexically_relative(root).generic_string() << " (same SONAME as "
-                      << kept.lexically_relative(root).generic_string() << ")\n";
-            break;
+    for (const auto& [path, self] : paths) {
+        if (!self) {
+            result.Modules.push_back({path, Io::FileReader().Read(Io::Utf8Path(path))});
+            continue;
+        }
+        constexpr std::size_t limit = 512u << 20;
+        bool loaded = false;
+        try {
+            const auto bytes = Io::FileReader().ReadLimited(Io::Utf8Path(path), limit);
+            loaded = true;
+            result.Modules.push_back({path, SelfReader::Unwrap(bytes)});
+        } catch (const Domain::RelinkerException& error) {
+            if (!loaded) result.UnavailableModules.push_back(Io::Utf8Path(path.filename()));
+            std::cout << "Skipping SELF container: " << path.lexically_relative(root).generic_string()
+                      << " (" << error.what() << ")\n";
+        } catch (const std::bad_alloc&) {
+            result.UnavailableModules.push_back(Io::Utf8Path(path.filename()));
+            std::cout << "Skipping SELF container: " << path.lexically_relative(root).generic_string()
+                      << " (insufficient memory)\n";
         }
     }
-    std::vector<GuestModuleInput> modules;
-    for (std::size_t index = 0; index < result.Modules.size(); ++index)
-        if (!copies[index]) modules.push_back(std::move(result.Modules[index]));
-    result.Modules = std::move(modules);
+    for (const auto& [copy, kept, match] : RemoveBackupCopies(result.Modules))
+        std::cout << "Skipping backup copy: " << copy.lexically_relative(root).generic_string() << " (" << match << " as "
+                  << kept.lexically_relative(root).generic_string() << ")\n";
     return result;
+}
+
+void ReportUnconvertedNeeded(const NativeModules& modules, const std::vector<std::string>& neededLibraries, const bool foldCase, std::ostream& out) {
+    std::map<std::string, std::vector<std::string>> stems;
+    for (const auto& name : neededLibraries) {
+        const auto folded = FoldedName(name, foldCase);
+        if (!Domain::ModuleSuffix(folded).empty()) stems[std::string(ModuleStem(folded))].push_back(name);
+    }
+    if (stems.empty()) return;
+    struct Found {
+        std::filesystem::path Relative;
+        std::string Name;
+    };
+    std::vector<Found> found;
+    std::error_code error;
+    for (auto entry = std::filesystem::recursive_directory_iterator(modules.Root, std::filesystem::directory_options::skip_permission_denied, error); !error && entry != std::filesystem::recursive_directory_iterator(); entry.increment(error)) {
+        const auto filename = FoldedName(Io::Utf8Path(entry->path().filename()), foldCase);
+        if (Domain::ModuleSuffix(filename).empty()) continue;
+        const auto stem = stems.find(std::string(ModuleStem(filename)));
+        if (stem == stems.end()) continue;
+        if (!entry->is_regular_file(error) || error) {
+            error.clear();
+            continue;
+        }
+        const auto header = TryReadCandidateHeader(entry->path());
+        if (!header || (!header->Self && !(header->Elf && header->Type == 0xfe18))) continue;
+        const auto parent = entry->path().parent_path();
+        if (std::any_of(modules.Directories.begin(), modules.Directories.end(), [&](const auto& scanned) {
+            std::error_code identityError;
+            return std::filesystem::equivalent(scanned, parent, identityError);
+        })) continue;
+        for (const auto& name : stem->second) found.push_back({entry->path().lexically_relative(modules.Root), name});
+    }
+    if (error) out << "Warning: the scan of " << Io::Utf8Path(modules.Root) << " stopped early: " << error.message() << '\n';
+    std::sort(found.begin(), found.end(), [](const auto& left, const auto& right) { return std::tie(left.Relative, left.Name) < std::tie(right.Relative, right.Name); });
+    for (const auto& [relative, name] : found) {
+        const auto directory = relative.parent_path().generic_string();
+        out << "Needed module not converted: " << name << " at " << relative.generic_string() << "; add --module-dir " << (directory.empty() ? "." : directory) << '\n';
+    }
 }
 
 }

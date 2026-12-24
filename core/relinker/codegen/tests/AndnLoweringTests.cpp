@@ -1,20 +1,21 @@
+#include "LoweringExecution.hpp"
 #include <codegen/x86/AndnLowering.hpp>
 #include <codegen/x86/IAmd64OnlyInstructionMatcher.hpp>
+#include <codegen/x86/ScalarLowering.hpp>
+#include <codegen/x86/X64InstructionDecoder.hpp>
 #include <codegen/CodegenException.hpp>
 #include <array>
 #include <cstring>
 #include <iostream>
-#include <limits>
+#include <random>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
-#if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
-#include <sys/mman.h>
-#endif
 
 namespace {
 
-using Bytes = std::vector<std::uint8_t>;
+using LoweringExecution::Bytes;
 
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -69,130 +70,40 @@ void matching() {
     require(rosetta->MatchSequence(sequence, {}).has_value(), "An ANDN sequence could not move out of line");
 }
 
-#if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
+#if LOWERING_EXECUTION_AVAILABLE
 
-struct State {
-    std::array<std::uint64_t, 16> Input{};
-    std::array<std::uint64_t, 16> Output{};
-    std::uint64_t Flags = 0;
-    std::array<std::uint64_t, 16> RedZone{};
-};
+using LoweringExecution::Execution;
+using LoweringExecution::State;
 
-class Execution {
-public:
-    Execution(const Bytes& site, std::uint64_t memoryValue) {
-        auto operands = Codegen::DecodeAndn(site.data(), site.size());
-        require(operands.has_value(), "Execution site was not ANDN");
-        for (auto reg : {3, 5, 12, 13, 14, 15}) push(static_cast<std::uint8_t>(reg));
-        memory(0x8D, 4, 4, -128);
-        rip({0x48, 0x89, 0x3D}, 0);
-        rip({0x48, 0x89, 0x25}, 8);
-        memory(0x89, 4, 7, 32);
-        bytes.insert(bytes.end(), {0x48, 0xB8});
-        append64(kSentinel);
-        for (int displacement = -128; displacement < 0; displacement += 8)
-            memory(0x89, 0, 4, displacement);
-        memory(0x8B, 0, 7, 16 * 8);
-        memory(0x89, 0, 4, 64);
-        for (std::uint8_t reg = 0; reg < 16; ++reg)
-            if (reg != 4 && reg != 7) memory(0x8B, reg, 7, reg * 8);
-        memory(0x8B, 7, 7, 7 * 8);
-        const auto siteOffset = bytes.size();
-        if (operands->Memory && operands->Memory->RipRelative) {
-            auto relocated = site;
-            const auto displacement = static_cast<std::int32_t>(4096 + 24 - (siteOffset + site.size()));
-            std::memcpy(relocated.data() + relocated.size() - 4, &displacement, sizeof(displacement));
-            operands = Codegen::DecodeAndn(relocated.data(), relocated.size());
-        }
-        Codegen::StubBodyBuilder builder;
-        Codegen::EmitAndn(builder, *operands);
-        auto body = builder.Finish();
-        const auto stubOffset = bytes.size();
-        Codegen::ApplyStubRelocations(body.Bytes, body.Relocations, siteOffset, stubOffset, 0);
-        bytes.insert(bytes.end(), body.Bytes.begin(), body.Bytes.begin() + static_cast<std::ptrdiff_t>(body.ReturnBranchOffset));
-        rip({0x48, 0x89, 0x25}, 16);
-        rip({0x48, 0x8B, 0x25}, 8);
-        memory(0x8D, 4, 4, -256);
-        for (std::uint8_t reg = 0; reg < 16; ++reg) if (reg != 4) push(reg);
-        bytes.push_back(0x9C);
-        rip({0x48, 0x8B, 0x3D}, 0);
-        memory(0x8B, 0, 4, 0);
-        memory(0x89, 0, 7, 32 * 8);
-        int offset = 8;
-        for (int reg = 15; reg >= 0; --reg) {
-            if (reg == 4) continue;
-            memory(0x8B, 0, 4, offset);
-            memory(0x89, 0, 7, (16 + reg) * 8);
-            offset += 8;
-        }
-        rip({0x48, 0x8B, 0x05}, 16);
-        memory(0x89, 0, 7, 20 * 8);
-        for (int slot = 0; slot < 16; ++slot) {
-            memory(0x8B, 0, 4, 256 + 128 - 128 + slot * 8);
-            memory(0x89, 0, 7, (33 + slot) * 8);
-        }
-        rip({0x48, 0x8B, 0x25}, 8);
-        memory(0x8D, 4, 4, 128);
-        for (auto reg : {15, 14, 13, 12, 5, 3}) pop(static_cast<std::uint8_t>(reg));
-        bytes.push_back(0xC3);
-        require(bytes.size() < 4096, "Execution wrapper exceeded its code page");
-        code = static_cast<std::uint8_t*>(mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-        require(code != MAP_FAILED, "Cannot allocate execution test pages");
-        std::memcpy(code, bytes.data(), bytes.size());
-        std::memcpy(code + 4096 + 24, &memoryValue, sizeof(memoryValue));
-        require(mprotect(code, 4096, PROT_READ | PROT_EXEC) == 0, "Cannot make ANDN test code executable");
-    }
+Execution executable(const Bytes& site, std::uint64_t memoryValue) {
+    const auto operands = Codegen::DecodeAndn(site.data(), site.size());
+    require(operands.has_value(), "Execution site was not ANDN");
+    return Execution(site, memoryValue, operands->Memory && operands->Memory->RipRelative, [](Codegen::StubBodyBuilder& body, const Bytes& relocated) {
+        Codegen::EmitAndn(body, *Codegen::DecodeAndn(relocated.data(), relocated.size()));
+    });
+}
 
-    ~Execution() { if (code != MAP_FAILED) munmap(code, 8192); }
+bool hostHasBmi1() {
+    return __builtin_cpu_supports("bmi") != 0;
+}
 
-    void Run(State& state) const { reinterpret_cast<void (*)(State*)>(code)(&state); }
-    const void* Memory() const { return code + 4096 + 24; }
-    static constexpr std::uint64_t kSentinel = 0xBADC0FFEE0DDF00Dull;
-
-private:
-    Bytes bytes;
-    std::uint8_t* code = reinterpret_cast<std::uint8_t*>(MAP_FAILED);
-
-    void append32(std::int32_t value) {
-        for (unsigned shift = 0; shift < 32; shift += 8) bytes.push_back(static_cast<std::uint8_t>(static_cast<std::uint32_t>(value) >> shift));
-    }
-    void append64(std::uint64_t value) {
-        for (unsigned shift = 0; shift < 64; shift += 8) bytes.push_back(static_cast<std::uint8_t>(value >> shift));
-    }
-    void rip(std::initializer_list<std::uint8_t> opcode, int slot) {
-        bytes.insert(bytes.end(), opcode);
-        append32(static_cast<std::int32_t>(4096 + slot - (bytes.size() + 4)));
-    }
-    void push(std::uint8_t reg) {
-        if (reg >= 8) bytes.push_back(0x41);
-        bytes.push_back(static_cast<std::uint8_t>(0x50 | (reg & 7)));
-    }
-    void pop(std::uint8_t reg) {
-        if (reg >= 8) bytes.push_back(0x41);
-        bytes.push_back(static_cast<std::uint8_t>(0x58 | (reg & 7)));
-    }
-    void memory(std::uint8_t opcode, std::uint8_t reg, std::uint8_t base, int displacement) {
-        bytes.insert(bytes.end(), {static_cast<std::uint8_t>(0x48 | ((reg & 8) >> 1) | ((base & 8) >> 3)), opcode,
-            static_cast<std::uint8_t>(0x80 | ((reg & 7) << 3) | (base & 7))});
-        if ((base & 7) == 4) bytes.push_back(0x24);
-        append32(displacement);
-    }
-};
+void compareNative(const Bytes& site, std::uint64_t memoryValue, const State& initial, const State& lowered, const LoweringExecution::Prepare& prepare = {}, const LoweringExecution::Before& before = {}) {
+    if (!hostHasBmi1()) return;
+    const auto operands = *Codegen::DecodeAndn(site.data(), site.size());
+    if (operands.InvertedSource == 4 || (!operands.Memory && operands.Source == 4)) return;
+    const auto native = LoweringExecution::RunNative(site, memoryValue, operands.Memory && operands.Memory->RipRelative, initial, prepare, before);
+    const auto difference = LoweringExecution::DifferenceFromNative(lowered, native, {operands.Destination}, LoweringExecution::kFlagMask);
+    require(difference.empty(), (std::string("ANDN") + (operands.Wide ? " 64" : " 32") + " dst " + std::to_string(operands.Destination) + ": " + difference).c_str());
+}
 
 void check(const State& state, const Codegen::AndnOperands& operands, std::uint64_t second) {
     const auto mask = operands.Wide ? ~std::uint64_t{0} : 0xFFFFFFFFull;
     const auto expected = (~state.Input[operands.InvertedSource] & second) & mask;
     for (std::size_t reg = 0; reg < 16; ++reg)
         require(state.Output[reg] == (reg == operands.Destination ? expected : state.Input[reg]), "ANDN changed a source/scratch register or produced an incorrect result");
-    const auto flags = (expected == 0 ? 0x40u : 0u) | ((expected >> (operands.Wide ? 63 : 31)) != 0 ? 0x80u : 0u);
-    require((state.Flags & 0x8C1u) == flags, "ANDN did not preserve its defined flag semantics");
-    for (const auto value : state.RedZone) require(value == Execution::kSentinel, "ANDN overwrote the caller's red zone");
-}
-
-State initialState() {
-    State state;
-    for (std::size_t reg = 0; reg < 16; ++reg) state.Input[reg] = 0xABCD123456789000ull + reg * 0x1234567ull;
-    return state;
+    const auto flags = (expected == 0 ? LoweringExecution::kZero : 0u) | ((expected >> (operands.Wide ? 63 : 31)) != 0 ? LoweringExecution::kSign : 0u);
+    require((state.Flags & LoweringExecution::kFlagMask) == flags, "ANDN did not preserve its defined flag semantics");
+    for (const auto value : state.RedZone) require(value == LoweringExecution::kSentinel, "ANDN overwrote the caller's red zone");
 }
 
 void execution() {
@@ -200,13 +111,15 @@ void execution() {
         for (std::uint8_t dst = 0; dst < 16; ++dst) {
             for (const auto pair : {std::pair<std::uint8_t, std::uint8_t>{1, 6}, {dst, 10}, {11, dst}, {dst, dst}, {4, 9}, {9, 4}}) {
                 const auto site = instruction(wide, dst, pair.first, pair.second);
-                Execution executable(site, 0);
+                const auto run = executable(site, 0);
                 for (int variant = 0; variant < 3; ++variant) {
-                    auto state = initialState();
+                    auto state = LoweringExecution::InitialState();
                     if (variant == 1) state.Input.fill(0);
                     if (variant == 2) state.Input.fill(~std::uint64_t{0});
-                    executable.Run(state);
+                    const auto initial = state;
+                    run.Run(state);
                     check(state, *Codegen::DecodeAndn(site.data(), site.size()), state.Input[pair.second]);
+                    compareNative(site, 0, initial, state);
                 }
             }
         }
@@ -214,20 +127,154 @@ void execution() {
             Bytes site{0xC4, 0xE2, static_cast<std::uint8_t>(wide ? 0xF0 : 0x70), 0xF2};
             site.insert(site.end(), tail.begin(), tail.end());
             constexpr std::uint64_t value = 0xFEDCBA9876543210ull;
-            Execution executable(site, value);
-            auto state = initialState();
-            state.Input[6] = reinterpret_cast<std::uint64_t>(executable.Memory()) - (tail[0] == 0x46 ? 16 : 0);
-            state.Input[2] = reinterpret_cast<std::uint64_t>(executable.Memory()) - 3 * 8;
+            const auto run = executable(site, value);
+            const auto place = [&](State& placed, const void* memory) {
+                placed.Input[6] = reinterpret_cast<std::uint64_t>(memory) - (tail[0] == 0x46 ? 16 : 0);
+                placed.Input[2] = reinterpret_cast<std::uint64_t>(memory) - 3 * 8;
+                placed.Input[5] = reinterpret_cast<std::uint64_t>(memory) - 16;
+            };
+            auto state = LoweringExecution::InitialState();
             state.Input[1] = 3;
-            state.Input[5] = reinterpret_cast<std::uint64_t>(executable.Memory()) - 16;
             state.Output[0] = value;
-            executable.Run(state);
+            const auto initial = state;
+            place(state, run.Memory());
+            run.Run(state);
             check(state, *Codegen::DecodeAndn(site.data(), site.size()), value);
+            compareNative(site, value, initial, state, place);
+        }
+        for (const std::uint8_t dst : std::array<std::uint8_t, 2>{0, 4}) {
+            for (const std::int32_t displacement : {-176, -160, -152, -151, -145, -144, -140, -136}) {
+                Bytes site{0xC4, 0xE2, static_cast<std::uint8_t>((wide ? 0x80 : 0) | ((~1 & 15) << 3)), 0xF2,
+                    static_cast<std::uint8_t>(0x84 | (dst << 3)), 0x24};
+                for (unsigned shift = 0; shift < 32; shift += 8)
+                    site.push_back(static_cast<std::uint8_t>(static_cast<std::uint32_t>(displacement) >> shift));
+                constexpr std::uint64_t value = 0xFEDCBA9876543210ull;
+                const auto operands = *Codegen::DecodeAndn(site.data(), site.size());
+                const auto fill = [&](Codegen::StubBodyBuilder& body) {
+                    for (int part = 0; part < 2; ++part) {
+                        Bytes store{0xC7, 0x84, 0x24};
+                        const auto slot = static_cast<std::uint32_t>(displacement + part * 4);
+                        const auto word = static_cast<std::uint32_t>(value >> (part * 32));
+                        for (unsigned shift = 0; shift < 32; shift += 8) store.push_back(static_cast<std::uint8_t>(slot >> shift));
+                        for (unsigned shift = 0; shift < 32; shift += 8) store.push_back(static_cast<std::uint8_t>(word >> shift));
+                        body.Raw(store);
+                    }
+                };
+                const Execution run(site, value, false, [&](Codegen::StubBodyBuilder& body, const Bytes&) {
+                    fill(body);
+                    Codegen::EmitAndn(body, operands);
+                });
+                auto state = LoweringExecution::InitialState();
+                const auto initial = state;
+                run.Run(state);
+                check(state, operands, value);
+                compareNative(site, value, initial, state, {}, fill);
+            }
+        }
+        for (const auto pair : {std::pair<std::uint8_t, std::uint8_t>{1, 6}, {4, 9}, {9, 4}}) {
+            const auto site = instruction(wide, 4, pair.first, pair.second);
+            const auto operands = *Codegen::DecodeAndn(site.data(), site.size());
+            Codegen::StubBodyBuilder probe;
+            Codegen::EmitAndn(probe, operands);
+            const auto built = probe.Finish();
+            const Bytes raw(built.Bytes.begin(), built.Bytes.begin() + static_cast<std::ptrdiff_t>(built.ReturnBranchOffset));
+            Codegen::X64InstructionDecoder decoder;
+            for (std::size_t cut = 0; cut < raw.size(); cut += decoder.Decode(raw.data() + cut, raw.size() - cut)) {
+                const Execution run(site, 0, false, [&](Codegen::StubBodyBuilder& body, const Bytes&) {
+                    body.Raw(std::span<const std::uint8_t>(raw.data(), cut));
+                    for (std::int32_t disp = -256; disp < -128; disp += 4) {
+                        Bytes clobber{0xC7, 0x84, 0x24};
+                        for (unsigned shift = 0; shift < 32; shift += 8)
+                            clobber.push_back(static_cast<std::uint8_t>(static_cast<std::uint32_t>(disp) >> shift));
+                        clobber.insert(clobber.end(), {0xEF, 0xBE, 0xAD, 0xDE});
+                        body.Raw(clobber);
+                    }
+                    body.Raw(std::span<const std::uint8_t>(raw.data() + cut, raw.size() - cut));
+                });
+                auto state = LoweringExecution::InitialState();
+                run.Run(state);
+                check(state, operands, state.Input[pair.second]);
+            }
+        }
+    }
+}
+
+#if LOWERING_FAULT_AVAILABLE
+void fault() {
+    constexpr std::uint8_t kBase = 1;
+    constexpr std::uint8_t kDestination = 9;
+    constexpr std::uint8_t kInvertedSource = 10;
+    constexpr std::uint64_t kStackShift = 144;
+    int delivered = 0;
+    for (const bool wide : {false, true}) {
+        auto site = instruction(wide, kDestination, kInvertedSource, kBase);
+        site[4] = static_cast<std::uint8_t>(((kDestination & 7) << 3) | (kBase & 7));
+        const auto operands = *Codegen::DecodeAndn(site.data(), site.size());
+        const auto run = executable(site, 0);
+        auto state = LoweringExecution::InitialState();
+        const auto observed = LoweringExecution::RunFault(run, state, kBase, LoweringExecution::FaultAccess::Load);
+        require(observed.Faults == 1 && !observed.Returned, "ANDN memory source did not fault exactly once inside its spill sequence");
+        require(observed.Signal == SIGSEGV || observed.Signal == SIGBUS, "ANDN fault delivery raised an unexpected signal");
+        require(observed.Address >= observed.Page && observed.Address < observed.Page + observed.PageLength, "ANDN fault address left the protected page");
+        require(observed.Stack + kStackShift == run.StackPointer(), "ANDN fault delivery changed the spill frame depth");
+        auto used = Codegen::ScalarLowering::UsedRegisters({operands.Destination, operands.InvertedSource}, operands.Memory);
+        const auto scratch = Codegen::ScalarLowering::Scratch(used, "ANDN");
+        for (std::size_t reg = 0; reg < 16; ++reg) {
+            if (reg == 4 || reg == scratch) continue;
+            require(observed.Registers[reg] == state.Input[reg], "ANDN fault delivery changed a register outside its scratch");
+        }
+        const auto mask = operands.Wide ? ~std::uint64_t{0} : 0xFFFFFFFFull;
+        require(observed.Registers[scratch] == (~state.Input[operands.InvertedSource] & mask), "ANDN fault delivery did not hold the inverted source in its scratch");
+        delivered = observed.Signal;
+    }
+    std::cout << "ANDN fault delivery checks passed with signal " << delivered << '\n';
+}
+#else
+void fault() { std::cout << "ANDN fault delivery checks require a Linux or macOS x86-64 build\n"; }
+#endif
+std::uint64_t edgeBiased(std::mt19937_64& random) {
+    const auto bits = random();
+    switch (random() % 6) {
+    case 0: return bits;
+    case 1: return std::uint64_t{1} << (bits % 64);
+    case 2: return (std::uint64_t{1} << (bits % 64)) - 1;
+    case 3: return bits & 0xFFFFFFFFull;
+    case 4: return bits << (random() % 64);
+    default: return bits >> (random() % 64);
+    }
+}
+
+void nativeSweep() {
+    if (!hostHasBmi1()) {
+        std::cout << "the host has no BMI1: the ANDN lowering was checked against the model only\n";
+        return;
+    }
+    std::mt19937_64 random(20261121);
+    for (bool wide : {false, true}) {
+        for (const auto registers : std::array<std::array<std::uint8_t, 3>, 4>{{{0, 1, 6}, {9, 9, 10}, {11, 3, 11}, {15, 15, 15}}}) {
+            const auto site = instruction(wide, registers[0], registers[1], registers[2]);
+            const auto operands = *Codegen::DecodeAndn(site.data(), site.size());
+            const auto run = executable(site, 0);
+            const auto native = LoweringExecution::NativeExecution(site, 0, false);
+            for (unsigned round = 0; round < 20000; ++round) {
+                auto state = LoweringExecution::InitialState();
+                state.Input[registers[1]] = edgeBiased(random);
+                state.Input[registers[2]] = round % 3 == 0 ? ~state.Input[registers[1]] : edgeBiased(random);
+                if (round % 2 == 1) state.InputFlags ^= LoweringExecution::kCarry | LoweringExecution::kZero | LoweringExecution::kSign;
+                auto expected = state;
+                run.Run(state);
+                native->Run(expected);
+                check(state, operands, state.Input[registers[2]]);
+                const auto difference = LoweringExecution::DifferenceFromNative(state, expected, {operands.Destination}, LoweringExecution::kFlagMask);
+                require(difference.empty(), (std::string("ANDN") + (wide ? " 64" : " 32") + " dst " + std::to_string(operands.Destination) + ": " + difference).c_str());
+            }
         }
     }
 }
 #else
-void execution() { std::cout << "ANDN execution checks require a Linux/macOS x86-64 build\n"; }
+void nativeSweep() {}
+void execution() { std::cout << "ANDN execution checks require an x86-64 Linux, macOS or Windows build\n"; }
+void fault() { std::cout << "ANDN fault delivery checks require an x86-64 Linux or macOS build\n"; }
 #endif
 
 }
@@ -237,6 +284,8 @@ int main() {
         decoding();
         matching();
         execution();
+        fault();
+        nativeSweep();
         std::cout << "ANDN lowering checks passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

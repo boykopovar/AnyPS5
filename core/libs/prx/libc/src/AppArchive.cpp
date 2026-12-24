@@ -4,12 +4,16 @@
 #include <zarchive/zarchivereader.h>
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
+#include <condition_variable>
 #include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
+#include <system_error>
 
 namespace {
 
@@ -35,9 +39,13 @@ bool SameComponent(std::string_view left, std::string_view right) {
 
 Archive& Opened() {
     auto& archive = State();
+    {
+        std::lock_guard lock(archive.mutex);
+        if (archive.opened) return archive;
+    }
+    const auto app0 = ResolveDiskPath_nid_no_patch("/app0").lexically_normal();
     std::lock_guard lock(archive.mutex);
     if (archive.opened) return archive;
-    const auto app0 = ResolveDiskPath_nid_no_patch("/app0").lexically_normal();
     auto candidate = app0;
     candidate += ".zar";
     std::error_code error;
@@ -73,10 +81,26 @@ struct OpenFile {
     AppArchiveNode node;
     std::uint64_t position = 0;
     std::mutex mutex;
+    std::mutex lockMutex;
+    int lock = 0;
+
+    ~OpenFile() {
+        if (lock != 0) AppArchiveLock_nid_no_patch(node.Handle, &lock, 8);
+    }
 };
+
+struct LockHolders {
+    int shared = 0;
+    bool exclusive = false;
+};
+
+std::mutex g_lockMutex;
+std::condition_variable g_lockChanged;
+std::map<std::uint32_t, LockHolders> g_locks;
 
 std::mutex g_descriptorMutex;
 std::map<int, std::shared_ptr<OpenFile>> g_descriptors;
+std::map<int, AppArchiveNode> g_materializedDescriptors;
 
 std::shared_ptr<OpenFile> Attached(int descriptor) {
     std::lock_guard lock(g_descriptorMutex);
@@ -129,9 +153,41 @@ std::vector<AppArchiveDirectoryEntry> AppArchiveList_nid_no_patch(std::uint32_t 
     for (std::uint32_t index = 0; index < count; ++index) {
         ZArchiveReader::DirEntry entry{};
         if (!reader.GetDirEntry(handle, index, entry)) throw std::runtime_error("app0.zar is damaged: directory entry " + std::to_string(index) + " cannot be read");
-        entries.push_back({std::string(entry.name), entry.isDirectory});
+        entries.push_back({std::string(entry.name), entry.isDirectory, 0, entry.size});
     }
     return entries;
+}
+
+std::vector<AppArchiveDirectoryEntry> AppArchiveListDirectory_nid_no_patch(const std::filesystem::path& hostPath) {
+    AppArchiveNode directory{};
+    if (!AppArchiveLookup_nid_no_patch(hostPath, &directory) || !directory.Directory)
+        throw std::invalid_argument("AppArchiveListDirectory: path is not an app0.zar directory");
+    auto entries = AppArchiveList_nid_no_patch(directory.Handle);
+    for (auto& entry : entries) {
+        AppArchiveNode node{};
+        std::u8string name;
+        name.reserve(entry.Name.size());
+        for (const unsigned char value : entry.Name) name.push_back(static_cast<char8_t>(value));
+        if (!AppArchiveLookup_nid_no_patch(hostPath / std::filesystem::path(name), &node))
+            throw std::runtime_error("app0.zar is damaged: directory child " + entry.Name + " cannot be looked up");
+        entry.Handle = node.Handle;
+        entry.Size = node.Size;
+    }
+    return entries;
+}
+
+std::vector<AppArchiveDirectoryEntry> AppArchiveListUnshadowedDirectory_nid_no_patch(const std::filesystem::path& hostPath, const std::vector<std::string>& hostNames) {
+    auto entries = AppArchiveListDirectory_nid_no_patch(hostPath);
+    entries.erase(std::remove_if(entries.begin(), entries.end(), [&hostNames](const AppArchiveDirectoryEntry& entry) {
+        return std::any_of(hostNames.begin(), hostNames.end(), [&entry](const std::string& name) {
+            return SameComponent(name, entry.Name);
+        });
+    }), entries.end());
+    return entries;
+}
+
+bool AppArchiveNameMatches_nid_no_patch(const std::string& left, const std::string& right) {
+    return SameComponent(left, right);
 }
 
 void AppArchiveReady_nid_no_patch() {
@@ -139,7 +195,8 @@ void AppArchiveReady_nid_no_patch() {
 }
 
 void AppArchiveRefuseOnly_nid_no_patch(const std::filesystem::path& hostPath, const char* guestPath, const char* operation) {
-    if (AppArchiveOnly_nid_no_patch(hostPath)) NotImplemented_nid_no_patch((std::string(operation) + " " + guestPath + " in app0.zar").c_str());
+    if (!AppArchiveOnly_nid_no_patch(hostPath)) return;
+    NotImplemented_nid_no_patch((std::string(operation) + " " + guestPath + " in app0.zar").c_str());
 }
 
 void AppArchiveRefuseMergedListing_nid_no_patch(const std::filesystem::path& hostPath, const char* guestPath) {
@@ -152,6 +209,16 @@ void AppArchiveRefuseDescriptor_nid_no_patch(int descriptor, const char* operati
 
 std::filesystem::path AppArchivePath_nid_no_patch() {
     return Opened().path;
+}
+
+int AppArchiveCreateError_nid_no_patch(const std::filesystem::path& hostPath) {
+    auto target = hostPath;
+    while (!target.has_filename() && target.has_relative_path()) target = target.parent_path();
+    const auto parent = target.parent_path();
+    if (!AppArchiveOnly_nid_no_patch(parent)) return 0;
+    AppArchiveNode node{};
+    if (!AppArchiveLookup_nid_no_patch(parent, &node)) throw std::logic_error("creating in " + parent.string() + " left app0.zar");
+    return node.Directory ? 30 : 20;
 }
 
 bool AppArchiveOnly_nid_no_patch(const std::filesystem::path& hostPath) {
@@ -169,12 +236,38 @@ bool AppArchiveHasDirectory_nid_no_patch(const std::filesystem::path& hostPath) 
     return AppArchiveLookup_nid_no_patch(hostPath, &node) && node.Directory;
 }
 
+bool AppArchiveHasFilePrefix_nid_no_patch(const std::filesystem::path& directory) {
+    if (!Opened().reader) return false;
+    for (auto prefix = directory; prefix.has_relative_path(); prefix = prefix.parent_path()) {
+        AppArchiveNode node{};
+        if (!AppArchiveLookup_nid_no_patch(prefix, &node)) continue;
+        return !node.Directory && AppArchiveOnly_nid_no_patch(prefix);
+    }
+    return false;
+}
+
 void AppArchiveAttach_nid_no_patch(int descriptor, const AppArchiveNode& node) {
     if (node.Directory) throw std::invalid_argument("AppArchiveAttach: descriptor " + std::to_string(descriptor) + " cannot hold an app0.zar directory");
     auto file = std::make_shared<OpenFile>();
     file->node = node;
     std::lock_guard lock(g_descriptorMutex);
     g_descriptors[descriptor] = std::move(file);
+    g_materializedDescriptors.erase(descriptor);
+}
+
+void AppArchiveAttachMaterialized_nid_no_patch(int descriptor, const AppArchiveNode& node) {
+    if (node.Directory) throw std::invalid_argument("AppArchiveAttachMaterialized: descriptor " + std::to_string(descriptor) + " cannot hold an app0.zar directory");
+    std::lock_guard lock(g_descriptorMutex);
+    g_descriptors.erase(descriptor);
+    g_materializedDescriptors[descriptor] = node;
+}
+
+bool AppArchiveMaterializedDescriptor_nid_no_patch(int descriptor, AppArchiveNode* node) {
+    std::lock_guard lock(g_descriptorMutex);
+    const auto found = g_materializedDescriptors.find(descriptor);
+    if (found == g_materializedDescriptors.end()) return false;
+    if (node != nullptr) *node = found->second;
+    return true;
 }
 
 void AppArchiveShare_nid_no_patch(int from, int to) {
@@ -182,11 +275,15 @@ void AppArchiveShare_nid_no_patch(int from, int to) {
     const auto found = g_descriptors.find(from);
     if (found == g_descriptors.end()) g_descriptors.erase(to);
     else g_descriptors[to] = found->second;
+    const auto materialized = g_materializedDescriptors.find(from);
+    if (materialized == g_materializedDescriptors.end()) g_materializedDescriptors.erase(to);
+    else g_materializedDescriptors[to] = materialized->second;
 }
 
 void AppArchiveDetach_nid_no_patch(int descriptor) {
     std::lock_guard lock(g_descriptorMutex);
     g_descriptors.erase(descriptor);
+    g_materializedDescriptors.erase(descriptor);
 }
 
 bool AppArchiveDescriptor_nid_no_patch(int descriptor, AppArchiveNode* node, std::uint64_t* position) {
@@ -198,6 +295,15 @@ bool AppArchiveDescriptor_nid_no_patch(int descriptor, AppArchiveNode* node, std
     return true;
 }
 
+bool AppArchiveMappingDescriptor_nid_no_patch(int descriptor, std::uint64_t offset, std::uint64_t length, int* backing) {
+    const auto file = Attached(descriptor);
+    if (!file) return false;
+    if (backing == nullptr) throw std::invalid_argument("AppArchiveMappingDescriptor: null output");
+    std::lock_guard lock(file->mutex);
+    *backing = AppArchiveMaterialize_nid_no_patch(file->node, offset, length);
+    return true;
+}
+
 bool AppArchiveDescriptorRead_nid_no_patch(int descriptor, const AppArchiveBuffer* buffers, int count, const std::int64_t* offset, std::uint64_t* read) {
     const auto file = Attached(descriptor);
     if (!file) return false;
@@ -206,15 +312,36 @@ bool AppArchiveDescriptorRead_nid_no_patch(int descriptor, const AppArchiveBuffe
     std::lock_guard lock(file->mutex);
     auto cursor = offset != nullptr ? static_cast<std::uint64_t>(*offset) : file->position;
     std::uint64_t total = 0;
+    std::array<unsigned char, 4096> storage{};
+    const auto finish = [&] {
+        if (offset == nullptr) file->position = cursor;
+        *read = total;
+        return true;
+    };
     for (int i = 0; i < count; ++i) {
-        const auto done = AppArchiveRead_nid_no_patch(file->node.Handle, cursor, buffers[i].Base, buffers[i].Length);
-        cursor += done;
-        total += done;
-        if (done < buffers[i].Length) break;
+        std::size_t done = 0;
+        const auto base = reinterpret_cast<std::uintptr_t>(buffers[i].Base);
+        while (done < buffers[i].Length && cursor < file->node.Size) {
+            if (done > UINTPTR_MAX - base) {
+                if (total != 0) return finish();
+                throw std::system_error(EFAULT, std::generic_category(), "read app0.zar: destination overflow");
+            }
+            const auto address = base + done;
+            const auto amount = std::min({buffers[i].Length - done, storage.size() - (address & (storage.size() - 1)),
+                static_cast<std::size_t>(std::min<std::uint64_t>(storage.size(), file->node.Size - cursor))});
+            const auto copied = AppArchiveRead_nid_no_patch(file->node.Handle, cursor, storage.data(), amount);
+            if (copied != amount) throw std::runtime_error("read app0.zar: inconsistent entry size");
+            if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(address), storage.data(), static_cast<std::size_t>(copied))) {
+                if (total != 0) return finish();
+                throw std::system_error(EFAULT, std::generic_category(), "read app0.zar: unwritable destination");
+            }
+            cursor += copied;
+            total += copied;
+            done += static_cast<std::size_t>(copied);
+        }
+        if (done != buffers[i].Length) break;
     }
-    if (offset == nullptr) file->position = cursor;
-    *read = total;
-    return true;
+    return finish();
 }
 
 bool AppArchiveDescriptorSeek_nid_no_patch(int descriptor, std::int64_t offset, int whence, std::int64_t* position) {
@@ -233,6 +360,52 @@ bool AppArchiveDescriptorSeek_nid_no_patch(int descriptor, std::int64_t offset, 
     }
     file->position = static_cast<std::uint64_t>(base + offset);
     *position = base + offset;
+    return true;
+}
+
+int AppArchiveLock_nid_no_patch(std::uint32_t handle, int* held, int operation) {
+    constexpr int shared = 1;
+    constexpr int exclusive = 2;
+    constexpr int nonblocking = 4;
+    constexpr int unlock = 8;
+    const int mode = (operation & unlock) != 0 ? unlock : (operation & exclusive) != 0 ? exclusive : shared;
+    std::unique_lock lock(g_lockMutex);
+    const auto release = [&] {
+        const auto found = g_locks.find(handle);
+        if (found != g_locks.end()) {
+            if (*held == exclusive) found->second.exclusive = false;
+            else if (*held == shared) --found->second.shared;
+            if (!found->second.exclusive && found->second.shared == 0) g_locks.erase(found);
+        }
+        *held = 0;
+    };
+    const auto busy = [&] {
+        const auto found = g_locks.find(handle);
+        if (found == g_locks.end()) return false;
+        const int others = found->second.shared - (*held == shared ? 1 : 0);
+        return (found->second.exclusive && *held != exclusive) || (mode == exclusive && others != 0);
+    };
+    if (mode != unlock && busy()) {
+        if ((operation & nonblocking) != 0) return 35;
+        if (*held != 0) {
+            release();
+            g_lockChanged.notify_all();
+        }
+        g_lockChanged.wait(lock, [&] { return !busy(); });
+    }
+    release();
+    if (mode == exclusive) g_locks[handle].exclusive = true;
+    else if (mode == shared) ++g_locks[handle].shared;
+    if (mode != unlock) *held = mode;
+    g_lockChanged.notify_all();
+    return 0;
+}
+
+bool AppArchiveDescriptorLock_nid_no_patch(int descriptor, int operation, int* error) {
+    const auto file = Attached(descriptor);
+    if (!file) return false;
+    std::lock_guard lock(file->lockMutex);
+    *error = AppArchiveLock_nid_no_patch(file->node.Handle, &file->lock, operation);
     return true;
 }
 

@@ -1,4 +1,5 @@
 #include "prx/libSceAudiodec/src/Codecs.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include "libatrac9.h"
 extern "C" {
@@ -8,7 +9,10 @@ extern "C" {
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -19,73 +23,181 @@ namespace {
 
 constexpr std::uint32_t AAC_SAMPLE_RATES[13] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
 
-void writeSample(float value, std::int32_t wordSize, std::uint8_t* out) {
-    if (wordSize == WORD_SIZE_FLOAT) {
-        std::memcpy(out, &value, sizeof(value));
+void convertFltpToS16(const float* const* src, std::size_t channels, std::size_t samples, std::uint8_t* out) {
+    const auto toS16 = [](float v) {
+        return static_cast<std::int16_t>(std::clamp<long>(std::lrint(static_cast<double>(v) * 32768.0), -32768L, 32767L));
+    };
+    if (channels == 1) {
+        const float* ch0 = src[0];
+        for (std::size_t s = 0; s < samples; ++s) {
+            const std::int16_t sample = toS16(ch0[s]);
+            std::memcpy(out + s * sizeof(sample), &sample, sizeof(sample));
+        }
         return;
     }
-    const auto sample = static_cast<std::int16_t>(std::clamp(std::lrint(value * 32768.0), -32768L, 32767L));
-    std::memcpy(out, &sample, sizeof(sample));
+    if (channels == 2) {
+        const float* ch0 = src[0];
+        const float* ch1 = src[1];
+        for (std::size_t s = 0; s < samples; ++s) {
+            const std::int16_t s0 = toS16(ch0[s]);
+            const std::int16_t s1 = toS16(ch1[s]);
+            std::memcpy(out + (s * 2) * sizeof(s0), &s0, sizeof(s0));
+            std::memcpy(out + (s * 2 + 1) * sizeof(s1), &s1, sizeof(s1));
+        }
+        return;
+    }
+    for (std::size_t s = 0; s < samples; ++s) {
+        for (std::size_t c = 0; c < channels; ++c) {
+            const std::int16_t sample = toS16(src[c][s]);
+            std::memcpy(out, &sample, sizeof(sample));
+            out += sizeof(sample);
+        }
+    }
 }
+
+void convertS16pToF32(const std::int16_t* const* src, std::size_t channels, std::size_t samples, std::uint8_t* out) {
+    constexpr float invScale = 1.0f / 32768.0f;
+    if (channels == 1) {
+        const std::int16_t* ch0 = src[0];
+        for (std::size_t s = 0; s < samples; ++s) {
+            const float sample = static_cast<float>(ch0[s]) * invScale;
+            std::memcpy(out + s * sizeof(sample), &sample, sizeof(sample));
+        }
+        return;
+    }
+    if (channels == 2) {
+        const std::int16_t* ch0 = src[0];
+        const std::int16_t* ch1 = src[1];
+        for (std::size_t s = 0; s < samples; ++s) {
+            const float s0 = static_cast<float>(ch0[s]) * invScale;
+            const float s1 = static_cast<float>(ch1[s]) * invScale;
+            std::memcpy(out + (s * 2) * sizeof(s0), &s0, sizeof(s0));
+            std::memcpy(out + (s * 2 + 1) * sizeof(s1), &s1, sizeof(s1));
+        }
+        return;
+    }
+    for (std::size_t s = 0; s < samples; ++s) {
+        for (std::size_t c = 0; c < channels; ++c) {
+            const float sample = static_cast<float>(src[c][s]) * invScale;
+            std::memcpy(out, &sample, sizeof(sample));
+            out += sizeof(sample);
+        }
+    }
+}
+
+template<typename T>
+void interleavePlanarSameWidth(const T* const* src, std::size_t channels, std::size_t samples, std::uint8_t* out) {
+    if (channels == 1) {
+        std::memcpy(out, src[0], samples * sizeof(T));
+        return;
+    }
+    if (channels == 2) {
+        const T* ch0 = src[0];
+        const T* ch1 = src[1];
+        for (std::size_t s = 0; s < samples; ++s) {
+            std::memcpy(out + (s * 2) * sizeof(T), &ch0[s], sizeof(T));
+            std::memcpy(out + (s * 2 + 1) * sizeof(T), &ch1[s], sizeof(T));
+        }
+        return;
+    }
+    for (std::size_t s = 0; s < samples; ++s) {
+        for (std::size_t c = 0; c < channels; ++c) {
+            std::memcpy(out, &src[c][s], sizeof(T));
+            out += sizeof(T);
+        }
+    }
+}
+
+void convertFrameSamples(const AVFrame* frame, AVSampleFormat format, std::size_t channels, std::size_t samples,
+                         std::int32_t wordSize, std::uint8_t* out) {
+    if (format == AV_SAMPLE_FMT_FLTP) {
+        const auto* const* src = reinterpret_cast<const float* const*>(frame->extended_data);
+        if (wordSize == WORD_SIZE_FLOAT) interleavePlanarSameWidth(src, channels, samples, out);
+        else convertFltpToS16(src, channels, samples, out);
+        return;
+    }
+    const auto* const* src = reinterpret_cast<const std::int16_t* const*>(frame->extended_data);
+    if (wordSize == WORD_SIZE_FLOAT) convertS16pToF32(src, channels, samples, out);
+    else interleavePlanarSameWidth(src, channels, samples, out);
+}
+
+struct PacketDeleter {
+    void operator()(AVPacket* packet) const { av_packet_free(&packet); }
+};
+
+struct FrameDeleter {
+    void operator()(AVFrame* frame) const { av_frame_free(&frame); }
+};
+
+struct DecodeScratchGuard {
+    AVPacket* packet;
+    AVFrame* frame;
+    ~DecodeScratchGuard() {
+        av_packet_unref(packet);
+        av_frame_unref(frame);
+    }
+};
 
 class FfmpegDecoder : public Decoder {
 public:
     FfmpegDecoder(AVCodecID id, std::int32_t wordSize, std::vector<std::uint8_t> extradata = {}) : wordSize(wordSize), extradata(std::move(extradata)), id(id) {
         static const bool quiet = (av_log_set_level(AV_LOG_QUIET), true);
         (void)quiet;
+        packet.reset(av_packet_alloc());
+        frame.reset(av_frame_alloc());
+        if (!packet || !frame) throw std::bad_alloc();
         open();
     }
 
     ~FfmpegDecoder() override { avcodec_free_context(&context); }
 
-    void Reset() override { avcodec_flush_buffers(context); }
+    void Reset() override {
+        if (context) avcodec_flush_buffers(context);
+    }
 
 protected:
-    DecodeResult decodePacket(const std::uint8_t* data, std::size_t size, std::uint8_t* pcm, std::size_t pcmSize) {
-        AVPacket* packet = av_packet_alloc();
-        AVFrame* frame = av_frame_alloc();
-        if (!packet || !frame) {
-            av_packet_free(&packet);
-            av_frame_free(&frame);
-            throw std::bad_alloc();
-        }
+    DecodeResult decodePacket(const std::uint8_t* data, std::size_t size, std::vector<std::uint8_t>& pcm, std::size_t pcmSize) {
+        if (!context) return {DecodeStatus::InvalidData};
+        DecodeScratchGuard scratchGuard{packet.get(), frame.get()};
         packet->data = const_cast<std::uint8_t*>(data);
         packet->size = static_cast<int>(size);
         DecodeResult result{};
         result.consumed = size;
-        if (avcodec_send_packet(context, packet) < 0) result.status = DecodeStatus::InvalidData;
-        while (result.status == DecodeStatus::Ok && avcodec_receive_frame(context, frame) == 0) {
+        if (avcodec_send_packet(context, packet.get()) < 0) result.status = DecodeStatus::InvalidData;
+        while (result.status == DecodeStatus::Ok && avcodec_receive_frame(context, frame.get()) == 0) {
             const auto format = static_cast<AVSampleFormat>(frame->format);
             if (format != AV_SAMPLE_FMT_FLTP && format != AV_SAMPLE_FMT_S16P) throw std::runtime_error("libSceAudiodec: FFmpeg sample format " + std::to_string(frame->format) + " is not converted");
             const auto channels = static_cast<std::size_t>(frame->ch_layout.nb_channels);
             const auto samples = static_cast<std::size_t>(frame->nb_samples);
             const std::size_t sampleBytes = wordSize == WORD_SIZE_FLOAT ? 4 : 2;
-            if (result.produced + samples * channels * sampleBytes > pcmSize) {
+            if (channels != 0 && samples > (pcmSize - result.produced) / channels / sampleBytes) {
                 result.status = DecodeStatus::NotEnoughRoom;
             } else {
-                for (std::size_t sample = 0; sample < samples; ++sample) {
-                    for (std::size_t channel = 0; channel < channels; ++channel) {
-                        const float value = format == AV_SAMPLE_FMT_FLTP ? reinterpret_cast<const float*>(frame->extended_data[channel])[sample]
-                                                                         : reinterpret_cast<const std::int16_t*>(frame->extended_data[channel])[sample] / 32768.0f;
-                        writeSample(value, wordSize, pcm + result.produced);
-                        result.produced += sampleBytes;
-                    }
-                }
+                const std::size_t frameBytes = samples * channels * sampleBytes;
+                pcm.resize(result.produced + frameBytes);
+                convertFrameSamples(frame.get(), format, channels, samples, wordSize, pcm.data() + result.produced);
+                result.produced += frameBytes;
             }
             result.channels = static_cast<std::uint32_t>(channels);
             result.sampleRate = static_cast<std::uint32_t>(frame->sample_rate);
             result.highEfficiency = context->profile == AV_PROFILE_AAC_HE || context->profile == AV_PROFILE_AAC_HE_V2;
-            av_frame_unref(frame);
+            av_frame_unref(frame.get());
         }
-        av_packet_free(&packet);
-        av_frame_free(&frame);
         return result;
     }
 
-    void reopen(std::vector<std::uint8_t> replacement) {
+    bool hasOpenContext() const { return context && avcodec_is_open(context); }
+
+    bool tryReopen(std::vector<std::uint8_t> replacement) {
         avcodec_free_context(&context);
         extradata = std::move(replacement);
-        open();
+        try {
+            open();
+            return true;
+        } catch (const std::runtime_error& error) {
+            APS5_LOG_ERR("%s", error.what());
+            return false;
+        }
     }
 
 private:
@@ -99,26 +211,45 @@ private:
             std::memcpy(context->extradata, extradata.data(), extradata.size());
             context->extradata_size = static_cast<int>(extradata.size());
         }
-        if (avcodec_open2(context, codec, nullptr) < 0) throw std::runtime_error("libSceAudiodec: cannot open an FFmpeg decoder");
+        if (const int status = avcodec_open2(context, codec, nullptr); status < 0) {
+            avcodec_free_context(&context);
+            char reason[AV_ERROR_MAX_STRING_SIZE]{};
+            av_strerror(status, reason, sizeof(reason));
+            std::string config;
+            for (const auto byte : extradata) {
+                char hex[4];
+                std::snprintf(hex, sizeof(hex), "%02x", byte);
+                config += hex;
+            }
+            throw std::runtime_error("libSceAudiodec: cannot open the FFmpeg " + std::string(avcodec_get_name(id)) + " decoder" + (config.empty() ? "" : " (config " + config + ")") + ": " + reason);
+        }
     }
 
     std::int32_t wordSize;
     std::vector<std::uint8_t> extradata;
     AVCodecID id;
     AVCodecContext* context = nullptr;
+    std::unique_ptr<AVPacket, PacketDeleter> packet;
+    std::unique_ptr<AVFrame, FrameDeleter> frame;
 };
 
 class Mp3Decoder final : public FfmpegDecoder {
 public:
     explicit Mp3Decoder(std::int32_t wordSize) : FfmpegDecoder(AV_CODEC_ID_MP3, wordSize) {}
 
-    DecodeResult Decode(const std::uint8_t* data, std::size_t size, std::uint8_t* pcm, std::size_t pcmSize) override {
+    DecodeResult Decode(const std::uint8_t* data, std::size_t size, std::vector<std::uint8_t>& pcm, std::size_t pcmSize) override {
         Mp3Header header{};
         if (!ParseMp3Header(data, size, header)) return {DecodeStatus::InvalidData};
         if (header.frameBytes > size) return {DecodeStatus::PartialInput};
         DecodeResult result = decodePacket(data, header.frameBytes, pcm, pcmSize);
         result.mp3 = header;
         return result;
+    }
+
+    std::size_t InputBytes(const std::uint8_t* data, std::size_t size, std::size_t declared) const override {
+        if (size < 4) return std::min<std::size_t>(declared, 4);
+        Mp3Header header{};
+        return ParseMp3Header(data, size, header) ? std::min(declared, std::max(size, header.frameBytes)) : size;
     }
 };
 
@@ -170,54 +301,99 @@ class AacDecoder final : public FfmpegDecoder {
 public:
     AacDecoder(std::int32_t wordSize, bool adts, bool highEfficiency, std::vector<AacLayout> layouts)
         : FfmpegDecoder(AV_CODEC_ID_AAC, wordSize, layouts.empty() ? std::vector<std::uint8_t>{} : audioSpecificConfig(layouts.front(), highEfficiency ? Sbr::Implicit : Sbr::Absent, 0)),
-          adts(adts), highEfficiency(highEfficiency), sbr(highEfficiency ? Sbr::Implicit : Sbr::Absent), layouts(std::move(layouts)) {}
+          adts(adts), highEfficiency(highEfficiency), sbr(highEfficiency ? Sbr::Implicit : Sbr::Absent), createdLayouts(layouts), layouts(std::move(layouts)) {}
 
-    DecodeResult Decode(const std::uint8_t* data, std::size_t size, std::uint8_t* pcm, std::size_t pcmSize) override {
+    void Reset() override {
+        const Sbr createdSbr = highEfficiency ? Sbr::Implicit : Sbr::Absent;
+        if (layouts == createdLayouts && sbr == createdSbr && hasOpenContext()) return FfmpegDecoder::Reset();
+        layouts = createdLayouts;
+        sbr = createdSbr;
+        tryReopen(layouts.empty() ? std::vector<std::uint8_t>{} : audioSpecificConfig(layouts.front(), sbr, 0));
+    }
+
+    DecodeResult Decode(const std::uint8_t* data, std::size_t size, std::vector<std::uint8_t>& pcm, std::size_t pcmSize) override {
         if (!adts) return decodeAccessUnit(data, size, pcm, pcmSize);
-        if (size < 7 || data[0] != 0xFF || (data[1] & 0xF6) != 0xF0) return {DecodeStatus::InvalidData};
-        const auto frameBytes = static_cast<std::size_t>((data[3] & 3) << 11 | data[4] << 3 | data[5] >> 5);
+        if (size < 7 || !adtsSync(data)) return {DecodeStatus::InvalidData};
+        const std::size_t frameBytes = adtsFrameBytes(data);
         const std::size_t headerBytes = (data[1] & 1) != 0 ? 7 : 9;
         if (frameBytes <= headerBytes) return {DecodeStatus::InvalidData};
         if (frameBytes > size) return {DecodeStatus::PartialInput};
+        if (headerBytes == 9 && (data[6] & 3) != 0) {
+            const std::vector<std::uint8_t> unprotected = withoutBlockChecks(data, frameBytes);
+            if (unprotected.empty()) return {DecodeStatus::InvalidData};
+            DecodeResult result = Decode(unprotected.data(), unprotected.size(), pcm, pcmSize);
+            result.consumed = frameBytes;
+            return result;
+        }
         const AacLayout layout{(data[2] >> 6) + 1u, data[2] >> 2 & 15u, (data[2] & 1u) << 2 | data[3] >> 6};
         if (layout.channelConfiguration == 0) {
             if (!layouts.empty()) {
                 layouts.clear();
-                reopen({});
+                if (!tryReopen({})) return {DecodeStatus::InvalidData};
             }
             return decodePacket(data, frameBytes, pcm, pcmSize);
         }
         if (layouts.empty() || layouts.front() != layout) {
             layouts = {layout};
             sbr = highEfficiency ? Sbr::Implicit : Sbr::Absent;
-            reopen(audioSpecificConfig(layout, sbr, 0));
+            if (!tryReopen(audioSpecificConfig(layout, sbr, 0))) return {DecodeStatus::InvalidData};
         }
         DecodeResult result = decodeAccessUnit(data + headerBytes, frameBytes - headerBytes, pcm, pcmSize);
         result.consumed = frameBytes;
         return result;
     }
 
+    std::size_t InputBytes(const std::uint8_t* data, std::size_t size, std::size_t declared) const override {
+        if (!adts) return declared;
+        if (size < 7) return std::min<std::size_t>(declared, 7);
+        return adtsSync(data) ? std::min(declared, std::max(size, adtsFrameBytes(data))) : size;
+    }
+
 private:
-    DecodeResult decodeAccessUnit(const std::uint8_t* data, std::size_t size, std::uint8_t* pcm, std::size_t pcmSize) {
+    static bool adtsSync(const std::uint8_t* data) { return data[0] == 0xFF && (data[1] & 0xF6) == 0xF0; }
+    static std::size_t adtsFrameBytes(const std::uint8_t* data) { return static_cast<std::size_t>((data[3] & 3) << 11 | data[4] << 3 | data[5] >> 5); }
+
+    static std::vector<std::uint8_t> withoutBlockChecks(const std::uint8_t* data, std::size_t frameBytes) {
+        const std::size_t extraBlocks = data[6] & 3;
+        const std::size_t firstBlock = 9 + extraBlocks * 2;
+        if (frameBytes <= firstBlock) return {};
+        std::vector<std::uint8_t> frame(data, data + 7);
+        std::size_t begin = firstBlock;
+        for (std::size_t block = 0; block <= extraBlocks; ++block) {
+            const std::uint8_t* position = data + 7 + block * 2;
+            const std::size_t end = block == extraBlocks ? frameBytes : firstBlock + (position[0] << 8 | position[1]);
+            if (end > frameBytes || end < begin + 3) return {};
+            frame.insert(frame.end(), data + begin, data + end - 2);
+            begin = end;
+        }
+        frame[1] |= 1;
+        frame[3] = static_cast<std::uint8_t>((frame[3] & 0xFC) | frame.size() >> 11);
+        frame[4] = static_cast<std::uint8_t>(frame.size() >> 3);
+        frame[5] = static_cast<std::uint8_t>((frame[5] & 0x1F) | frame.size() << 5);
+        return frame;
+    }
+
+    DecodeResult decodeAccessUnit(const std::uint8_t* data, std::size_t size, std::vector<std::uint8_t>& pcm, std::size_t pcmSize) {
         for (std::size_t index = 0; index < layouts.size(); ++index) {
-            if (index != 0) reopen(audioSpecificConfig(layouts[index], sbr, 0));
+            if (index != 0 && !tryReopen(audioSpecificConfig(layouts[index], sbr, 0))) continue;
             DecodeResult result = decodePacket(data, size, pcm, pcmSize);
             if (result.status == DecodeStatus::InvalidData) continue;
             layouts = {layouts[index]};
             if (sbr == Sbr::Implicit && layouts.front().channelConfiguration == 1 && result.channels > 1) {
                 sbr = Sbr::WithoutParametricStereo;
-                reopen(audioSpecificConfig(layouts.front(), sbr, result.sampleRate));
+                if (!tryReopen(audioSpecificConfig(layouts.front(), sbr, result.sampleRate))) return {DecodeStatus::InvalidData};
                 result = decodePacket(data, size, pcm, pcmSize);
             }
             return result;
         }
-        if (layouts.size() > 1) reopen(audioSpecificConfig(layouts.front(), sbr, 0));
+        if (layouts.size() > 1) tryReopen(audioSpecificConfig(layouts.front(), sbr, 0));
         return {DecodeStatus::InvalidData};
     }
 
     bool adts;
     bool highEfficiency;
     Sbr sbr;
+    std::vector<AacLayout> createdLayouts;
     std::vector<AacLayout> layouts;
 };
 
@@ -237,19 +413,22 @@ public:
         Atrac9GetCodecInfo(handle, &info);
     }
 
-    DecodeResult Decode(const std::uint8_t* data, std::size_t size, std::uint8_t* pcm, std::size_t pcmSize) override {
+    DecodeResult Decode(const std::uint8_t* data, std::size_t size, std::vector<std::uint8_t>& pcm, std::size_t pcmSize) override {
         const auto superframeSize = static_cast<std::size_t>(info.superframeSize);
         if (size < superframeSize) return {DecodeStatus::PartialInput};
         const std::size_t sampleBytes = wordSize == WORD_SIZE_FLOAT ? 4 : 2;
         const std::size_t frameBytes = static_cast<std::size_t>(info.frameSamples) * info.channels * sampleBytes;
-        if (frameBytes * info.framesInSuperframe > pcmSize) return {DecodeStatus::NotEnoughRoom};
+        const std::size_t frames = static_cast<std::size_t>(info.framesInSuperframe);
+        if (frames != 0 && frameBytes > pcmSize / frames) return {DecodeStatus::NotEnoughRoom};
+        const std::size_t superframeBytes = frameBytes * frames;
+        pcm.resize(superframeBytes);
         DecodeResult result{};
         std::size_t offset = 0;
         for (int frame = 0; frame < info.framesInSuperframe; ++frame) {
             int used = 0;
             const int status = wordSize == WORD_SIZE_FLOAT
-                ? Atrac9DecodeF32(handle, data + offset, static_cast<int>(superframeSize - offset), reinterpret_cast<float*>(pcm + result.produced), &used, 0)
-                : Atrac9Decode(handle, data + offset, static_cast<int>(superframeSize - offset), reinterpret_cast<short*>(pcm + result.produced), &used, 0);
+                ? Atrac9DecodeF32(handle, data + offset, static_cast<int>(superframeSize - offset), reinterpret_cast<float*>(pcm.data() + result.produced), &used, 0)
+                : Atrac9Decode(handle, data + offset, static_cast<int>(superframeSize - offset), reinterpret_cast<short*>(pcm.data() + result.produced), &used, 0);
             if (status != 0 || used <= 0 || offset + static_cast<std::size_t>(used) > superframeSize) {
                 Reset();
                 return {DecodeStatus::InvalidData};
@@ -261,6 +440,10 @@ public:
         result.channels = static_cast<std::uint32_t>(info.channels);
         result.sampleRate = static_cast<std::uint32_t>(info.samplingRate);
         return result;
+    }
+
+    std::size_t InputBytes(const std::uint8_t*, std::size_t, std::size_t declared) const override {
+        return std::min(declared, static_cast<std::size_t>(info.superframeSize));
     }
 
     const Atrac9CodecInfo& Info() const { return info; }
@@ -337,4 +520,29 @@ bool ValidAt9Config(const std::uint8_t (&config)[4]) {
     return valid;
 }
 
+DecodeResult CapacityRetry::Decode(Decoder& decoder, const std::uint8_t* au, std::size_t auSize, std::vector<std::uint8_t>& pcm, std::size_t pcmSize) {
+    if (!pendingAu.empty()) {
+        if (auSize < pendingAu.size()) return {DecodeStatus::PartialInput};
+        if (!std::equal(pendingAu.begin(), pendingAu.end(), au)) return {DecodeStatus::InvalidData};
+        if (pendingPcm.size() > pcmSize) return {DecodeStatus::NotEnoughRoom};
+        pcm = std::move(pendingPcm);
+        pendingAu.clear();
+        return pendingResult;
+    }
+    auto result = decoder.Decode(au, auSize, pcm, std::numeric_limits<std::size_t>::max());
+    if (result.status != DecodeStatus::Ok || result.produced <= pcmSize) return result;
+    pendingAu.assign(au, au + result.consumed);
+    pendingPcm = std::move(pcm);
+    pendingResult = result;
+    return {DecodeStatus::NotEnoughRoom};
+}
+
+void CapacityRetry::Clear() {
+    pendingAu.clear();
+    pendingPcm.clear();
+}
+
+void CapacityRetry::ClearUnlessRetried(const std::uint8_t* au, std::size_t auSize) {
+    if (auSize < pendingAu.size() || !std::equal(pendingAu.begin(), pendingAu.end(), au)) Clear();
+}
 }

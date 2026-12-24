@@ -1,9 +1,11 @@
 #include <relinker/patching/GamePatch.hpp>
 #include <domain/Types.hpp>
 #include <elfpatcher/general/ElfConstants.hpp>
+#include <io/BufferUtils.hpp>
 #include <io/NativePath.hpp>
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <map>
 #include <set>
 #include <sstream>
@@ -35,7 +37,7 @@ constexpr std::array<IntegerType, 8> kIntegerTypes{{
 
 constexpr std::array<std::string_view, 8> kIgnoredTopLevelKeys{"relinker_version", "relinker_commit", "config", "config_sha256", "main_target", "linux_base", "settings", "settings_sha256"};
 constexpr std::array<std::string_view, 9> kReservedNames{"format", "relinker_version", "relinker_commit", "config", "config_sha256", "main_target", "linux_base", "settings", "settings_sha256"};
-constexpr std::array<std::string_view, 10> kEntryKeys{"name", "target", "va", "type", "expected", "value", "min", "max", "align", "description"};
+constexpr std::array<std::string_view, 11> kEntryKeys{"name", "target", "va", "output_rva", "type", "expected", "value", "min", "max", "align", "description"};
 
 std::string HexValue(const std::uint64_t value) {
     std::ostringstream stream;
@@ -58,11 +60,58 @@ std::string_view Trim(std::string_view text) {
     return text.substr(first, text.find_last_not_of(whitespace) - first + 1);
 }
 
-std::string_view StripComment(const std::string_view line) {
+bool IsControlCharacter(const char character) {
+    return (static_cast<unsigned char>(character) < 0x20 && character != '\t') || character == 0x7f;
+}
+
+void ValidateUtf8(const std::string_view text) {
+    std::size_t line = 1;
+    for (std::size_t position = 0; position < text.size();) {
+        const auto lead = static_cast<unsigned char>(text[position]);
+        if (lead < 0x80) {
+            if (lead == '\n') ++line;
+            ++position;
+            continue;
+        }
+        unsigned continuationCount;
+        std::uint32_t codepoint;
+        std::uint32_t minimum;
+        if (lead >= 0xc2 && lead <= 0xdf) {
+            continuationCount = 1;
+            codepoint = lead & 0x1f;
+            minimum = 0x80;
+        } else if (lead >= 0xe0 && lead <= 0xef) {
+            continuationCount = 2;
+            codepoint = lead & 0x0f;
+            minimum = 0x800;
+        } else if (lead >= 0xf0 && lead <= 0xf4) {
+            continuationCount = 3;
+            codepoint = lead & 0x07;
+            minimum = 0x10000;
+        } else {
+            FailLine(line, "invalid UTF-8", "patch file");
+        }
+        if (continuationCount > text.size() - position - 1) FailLine(line, "invalid UTF-8", "patch file");
+        for (unsigned index = 0; index < continuationCount; ++index) {
+            const auto byte = static_cast<unsigned char>(text[position + 1 + index]);
+            if ((byte & 0xc0) != 0x80) FailLine(line, "invalid UTF-8", "patch file");
+            codepoint = (codepoint << 6) | (byte & 0x3f);
+        }
+        if (codepoint < minimum || codepoint > 0x10ffff || (codepoint >= 0xd800 && codepoint <= 0xdfff))
+            FailLine(line, "invalid UTF-8", "patch file");
+        position += continuationCount + 1;
+    }
+}
+
+std::string_view StripComment(const std::string_view line, const std::size_t lineNumber) {
     bool inString = false;
     for (std::size_t index = 0; index < line.size(); ++index) {
         if (line[index] == '"') inString = !inString;
-        else if (line[index] == '#' && !inString) return line.substr(0, index);
+        else if (line[index] == '#' && !inString) {
+            for (const char character : line.substr(index + 1))
+                if (IsControlCharacter(character)) FailLine(lineNumber, "control characters are not supported in comments", line);
+            return line.substr(0, index);
+        }
     }
     return line;
 }
@@ -123,7 +172,7 @@ RawValue ParseValue(const std::string_view text, const std::size_t line, const s
         const auto content = text.substr(1, end - 1);
         if (content.find('\\') != std::string_view::npos) FailLine(line, "escapes are not supported in strings", whole);
         for (const char character : content)
-            if (static_cast<unsigned char>(character) < 0x20 && character != '\t') FailLine(line, "control characters are not supported in strings", whole);
+            if (IsControlCharacter(character)) FailLine(line, "control characters are not supported in strings", whole);
         value.IsString = true;
         value.Text = std::string(content);
         return value;
@@ -134,11 +183,12 @@ RawValue ParseValue(const std::string_view text, const std::size_t line, const s
     if (text == "true" || text == "false") FailLine(line, "booleans are not supported", whole);
     if (text == "inf" || text == "nan" || text.front() == '+') FailLine(line, "unsupported value", whole);
     value.Number = ParseInteger(text, line, whole);
+    value.Text = std::string(text);
     return value;
 }
 
-std::vector<std::uint8_t> ParseHexBytes(const RawValue& value, const std::string_view key, const std::string_view whole) {
-    if (!value.IsString) FailLine(value.Line, std::string(key) + " must be a hex byte string without a type", whole);
+std::vector<std::uint8_t> ParseHexBytes(const RawValue& value, const std::string_view key) {
+    if (!value.IsString) FailLine(value.Line, std::string(key) + " must be a hex byte string without a type", value.Text);
     if (value.Text.empty() || value.Text.size() % 2 != 0) FailLine(value.Line, std::string(key) + " must be a nonempty even-length hex byte string", value.Text);
     std::vector<std::uint8_t> bytes;
     for (std::size_t index = 0; index < value.Text.size(); index += 2) {
@@ -196,6 +246,11 @@ PatchEntry BuildEntry(const Table& table, const std::size_t headerLine, std::set
     const auto& address = require("va");
     if (address.IsString || address.Number.Negative) FailLine(address.Line, "va must be a nonnegative integer", address.Text);
     entry.VirtualAddress = address.Number.Magnitude;
+    if (const auto* outputRva = Find(table, "output_rva")) {
+        if (outputRva->IsString || outputRva->Number.Negative || outputRva->Number.Magnitude > std::numeric_limits<std::uint32_t>::max())
+            FailLine(outputRva->Line, "output_rva must be an integer from 0 to 0xffffffff", outputRva->Text);
+        entry.OutputRva = static_cast<std::uint32_t>(outputRva->Number.Magnitude);
+    }
     const auto& expected = require("expected");
     const auto& replacement = require("value");
     if (const auto* description = Find(table, "description")) {
@@ -206,9 +261,9 @@ PatchEntry BuildEntry(const Table& table, const std::size_t headerLine, std::set
     if (!type) {
         for (const char* key : {"min", "max", "align"})
             if (const auto* value = Find(table, key)) FailLine(value->Line, std::string(key) + " requires a type", key);
-        entry.Expected = ParseHexBytes(expected, "expected", "expected");
-        entry.Value = ParseHexBytes(replacement, "value", "value");
-        if (entry.Expected.size() != entry.Value.size()) FailLine(replacement.Line, "expected and value must have the same width", "value");
+        entry.Expected = ParseHexBytes(expected, "expected");
+        entry.Value = ParseHexBytes(replacement, "value");
+        if (entry.Expected.size() != entry.Value.size()) FailLine(replacement.Line, "expected and value must have the same width", replacement.Text);
         return entry;
     }
     if (!type->IsString) FailLine(type->Line, "type must be a string", type->Text);
@@ -220,14 +275,14 @@ PatchEntry BuildEntry(const Table& table, const std::size_t headerLine, std::set
     };
     const auto& expectedNumber = integer(expected, "expected");
     const auto& valueNumber = integer(replacement, "value");
-    if (!FitsType(expectedNumber, *found)) FailLine(expected.Line, "expected does not fit " + std::string(found->Name), "expected");
-    if (!FitsType(valueNumber, *found)) FailLine(replacement.Line, "value does not fit " + std::string(found->Name), "value");
-    if (const auto* minimum = Find(table, "min"); minimum && IntegerLess(valueNumber, integer(*minimum, "min"))) FailLine(minimum->Line, "value is below min", "min");
-    if (const auto* maximum = Find(table, "max"); maximum && IntegerLess(integer(*maximum, "max"), valueNumber)) FailLine(maximum->Line, "value is above max", "max");
+    if (!FitsType(expectedNumber, *found)) FailLine(expected.Line, "expected does not fit " + std::string(found->Name), expected.Text);
+    if (!FitsType(valueNumber, *found)) FailLine(replacement.Line, "value does not fit " + std::string(found->Name), replacement.Text);
+    if (const auto* minimum = Find(table, "min"); minimum && IntegerLess(valueNumber, integer(*minimum, "min"))) FailLine(minimum->Line, "value is below min", replacement.Text);
+    if (const auto* maximum = Find(table, "max"); maximum && IntegerLess(integer(*maximum, "max"), valueNumber)) FailLine(maximum->Line, "value is above max", replacement.Text);
     if (const auto* align = Find(table, "align")) {
         const auto& alignment = integer(*align, "align");
-        if (alignment.Negative || alignment.Magnitude == 0) FailLine(align->Line, "align must be positive", "align");
-        if (valueNumber.Magnitude % alignment.Magnitude != 0) FailLine(align->Line, "value is not a multiple of align", "align");
+        if (alignment.Negative || alignment.Magnitude == 0) FailLine(align->Line, "align must be positive", align->Text);
+        if (valueNumber.Magnitude % alignment.Magnitude != 0) FailLine(align->Line, "value is not a multiple of align", replacement.Text);
     }
     entry.Type = type->Text;
     entry.ExpectedNumber = expectedNumber;
@@ -238,6 +293,15 @@ PatchEntry BuildEntry(const Table& table, const std::size_t headerLine, std::set
     entry.Expected = EncodeInteger(expectedNumber, *found);
     entry.Value = EncodeInteger(valueNumber, *found);
     return entry;
+}
+
+std::string Describe(const PatchEntry& entry) {
+    return "patch " + entry.Target + " va=" + HexValue(entry.VirtualAddress) + " (line " + std::to_string(entry.Line) + ")";
+}
+
+void ValidateWidth(const PatchEntry& entry) {
+    if (entry.Expected.empty() || entry.Expected.size() != entry.Value.size())
+        throw Domain::RelinkerException(Describe(entry) + ": expected and value must have the same nonzero width");
 }
 
 struct EntryRange {
@@ -275,12 +339,11 @@ std::vector<EntryRange> ResolveEach(const ElfReader& reader, const std::vector<P
     const auto segments = reader.ReadProgramHeaders();
     const auto header = reader.ReadHeader();
     std::vector<EntryRange> resolved;
-    for (const auto& entry : entries) resolved.push_back(ResolveEntry(segments, reader.GetFileSize(), header, entry));
+    for (const auto& entry : entries) {
+        ValidateWidth(entry);
+        resolved.push_back(ResolveEntry(segments, reader.GetFileSize(), header, entry));
+    }
     return resolved;
-}
-
-std::string Describe(const PatchEntry& entry) {
-    return "patch " + entry.Target + " va=" + HexValue(entry.VirtualAddress) + " (line " + std::to_string(entry.Line) + ")";
 }
 
 bool Overlaps(const std::uint64_t firstOffset, const std::uint64_t firstLength, const std::uint64_t secondOffset, const std::uint64_t secondLength) {
@@ -304,6 +367,19 @@ bool IsElfOfType(const std::vector<std::uint8_t>& bytes, const std::uint16_t typ
     return bytes.size() >= 18 && bytes[0] == 0x7f && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F' && bytes[16] == (type & 0xff) && bytes[17] == (type >> 8);
 }
 
+void Compare(VerifyResult& result, const PatchEntry& entry, const std::vector<std::uint8_t>& found, const bool outputMode) {
+    const auto& wanted = outputMode ? entry.Value : entry.Expected;
+    const auto& other = outputMode ? entry.Expected : entry.Value;
+    if (found == wanted) {
+        result.Status = outputMode ? VerifyStatus::Applied : VerifyStatus::Applicable;
+        result.Detail = Hex(found);
+    } else if (found == other) {
+        result.Detail = outputMode ? "patch is not applied: found " + Hex(found) : "input already holds the patched value " + Hex(found);
+    } else {
+        result.Detail = "expected " + Hex(wanted) + " found " + Hex(found);
+    }
+}
+
 VerifyResult VerifyOne(const PatchEntry& entry, const EntryRange& resolved, const std::vector<std::uint8_t>& bytes, const bool outputMode) {
     VerifyResult result;
     result.Name = entry.Name;
@@ -315,17 +391,62 @@ VerifyResult VerifyOne(const PatchEntry& entry, const EntryRange& resolved, cons
     }
     result.Offset = resolved.Range->Offset;
     const auto first = bytes.begin() + static_cast<std::ptrdiff_t>(resolved.Range->Offset);
-    const std::vector<std::uint8_t> found(first, first + static_cast<std::ptrdiff_t>(resolved.Range->Length));
-    const auto& wanted = outputMode ? entry.Value : entry.Expected;
-    const auto& other = outputMode ? entry.Expected : entry.Value;
-    if (found == wanted) {
-        result.Status = outputMode ? VerifyStatus::Applied : VerifyStatus::Applicable;
-        result.Detail = Hex(found);
-    } else if (found == other) {
-        result.Detail = outputMode ? "patch is not applied: found " + Hex(found) : "input already holds the patched value " + Hex(found);
-    } else {
-        result.Detail = "expected " + Hex(wanted) + " found " + Hex(found);
+    Compare(result, entry, std::vector<std::uint8_t>(first, first + static_cast<std::ptrdiff_t>(resolved.Range->Length)), outputMode);
+    return result;
+}
+
+struct PeSectionRange {
+    std::uint64_t Rva = 0;
+    std::uint64_t VirtualSize = 0;
+    std::uint64_t RawSize = 0;
+    std::uint64_t RawOffset = 0;
+};
+
+std::optional<std::vector<PeSectionRange>> ReadPeSections(const std::vector<std::uint8_t>& bytes) {
+    if (bytes.size() < 0x40 || bytes[0] != 'M' || bytes[1] != 'Z') return std::nullopt;
+    const std::uint64_t header = Io::ReadU32(bytes, 0x3c);
+    if (header > bytes.size() || bytes.size() - header < 26 || Io::ReadU32(bytes, header) != 0x4550 || Io::ReadU16(bytes, header + 24) != 0x20b) return std::nullopt;
+    const std::uint64_t table = header + 24 + Io::ReadU16(bytes, header + 20);
+    const std::uint64_t count = Io::ReadU16(bytes, header + 6);
+    if (table > bytes.size() || count * 40 > bytes.size() - table) return std::nullopt;
+    std::vector<PeSectionRange> sections;
+    for (std::uint64_t index = 0; index < count; ++index) {
+        const auto at = static_cast<std::size_t>(table + index * 40);
+        sections.push_back({Io::ReadU32(bytes, at + 12), Io::ReadU32(bytes, at + 8), Io::ReadU32(bytes, at + 16), Io::ReadU32(bytes, at + 20)});
     }
+    return sections;
+}
+
+VerifyResult VerifyPeEntry(const PatchEntry& entry, const std::vector<PeSectionRange>& sections, const std::vector<std::uint8_t>& bytes) {
+    VerifyResult result;
+    result.Name = entry.Name;
+    result.Target = entry.Target;
+    result.VirtualAddress = entry.VirtualAddress;
+    std::vector<std::uint8_t> found(entry.Value.size());
+    std::vector<bool> mapped(found.size());
+    bool stored = false;
+    for (const auto& section : sections) {
+        for (std::size_t index = 0; index < found.size(); ++index) {
+            const std::uint64_t rva = std::uint64_t{*entry.OutputRva} + index;
+            if (rva < section.Rva || rva - section.Rva >= section.VirtualSize) continue;
+            mapped[index] = true;
+            const std::uint64_t delta = rva - section.Rva;
+            if (delta >= section.RawSize) continue;
+            if (section.RawOffset > bytes.size() || delta >= bytes.size() - section.RawOffset) {
+                result.Detail = "section file data is out of bounds";
+                return result;
+            }
+            found[index] = bytes[static_cast<std::size_t>(section.RawOffset + delta)];
+            if (index == 0) result.Offset = section.RawOffset + delta;
+            stored = true;
+        }
+    }
+    if (std::find(mapped.begin(), mapped.end(), false) != mapped.end()) {
+        result.Detail = "range is not inside the sections of the PE output";
+        return result;
+    }
+    Compare(result, entry, found, true);
+    if (!stored) result.Detail += " (zero fill, not stored in the file)";
     return result;
 }
 
@@ -358,7 +479,10 @@ std::string ModuleTargetName(const std::filesystem::path& modulePath, const std:
     return name;
 }
 
-PatchFile ParsePatchFile(const std::string_view text) {
+PatchFile ParsePatchFile(std::string_view text) {
+    constexpr std::string_view utf8Bom = "\xef\xbb\xbf";
+    if (text.starts_with(utf8Bom)) text.remove_prefix(utf8Bom.size());
+    ValidateUtf8(text);
     PatchFile file;
     Table top;
     Table current;
@@ -374,10 +498,11 @@ PatchFile ParsePatchFile(const std::string_view text) {
     while (position <= text.size()) {
         auto end = text.find('\n', position);
         if (end == std::string_view::npos) end = text.size();
-        const auto whole = text.substr(position, end - position);
+        auto whole = text.substr(position, end - position);
+        if (end < text.size() && whole.ends_with('\r')) whole.remove_suffix(1);
         position = end + 1;
         ++lineNumber;
-        const auto line = Trim(StripComment(whole));
+        const auto line = Trim(StripComment(whole, lineNumber));
         if (line.empty()) continue;
         if (line.front() == '[') {
             if (line != "[[patch]]") FailLine(lineNumber, "unsupported table header", Trim(whole));
@@ -405,13 +530,14 @@ PatchFile ParsePatchFile(const std::string_view text) {
     finishEntry();
     const auto* format = Find(top, "format");
     if (!format) throw Domain::RelinkerException("patch file: `format = 1` is required");
-    if (format->IsString || format->Number.Negative || format->Number.Magnitude != 1) FailLine(format->Line, "unsupported format", "format");
+    if (format->IsString) FailLine(format->Line, "format must be an integer", format->Text);
+    if (format->Number.Negative || format->Number.Magnitude != 1) FailLine(format->Line, "unsupported format", format->Text);
     if (const auto* mainTarget = Find(top, "main_target")) {
-        if (!mainTarget->IsString || mainTarget->Text.empty()) FailLine(mainTarget->Line, "main_target must be a nonempty string", "main_target");
+        if (!mainTarget->IsString || mainTarget->Text.empty()) FailLine(mainTarget->Line, "main_target must be a nonempty string", mainTarget->Text);
         file.MainTarget = mainTarget->Text;
     }
     if (const auto* linuxBase = Find(top, "linux_base")) {
-        if (linuxBase->IsString || linuxBase->Number.Negative) FailLine(linuxBase->Line, "linux_base must be a non-negative integer", "linux_base");
+        if (linuxBase->IsString || linuxBase->Number.Negative) FailLine(linuxBase->Line, "linux_base must be a non-negative integer", linuxBase->Text);
         file.LinuxBase = linuxBase->Number.Magnitude;
     }
     return file;
@@ -431,7 +557,10 @@ std::vector<PatchedRange> ResolveRanges(const ElfReader& reader, const std::vect
 std::vector<AppliedPatch> ApplyPatches(std::vector<std::uint8_t>& bytes, const std::string& target, const std::vector<PatchEntry>& entries, const std::vector<PatchedRange>& ranges) {
     if (entries.size() != ranges.size()) throw Domain::RelinkerException("Patch ranges do not match patch entries");
     for (std::size_t index = 0; index < entries.size(); ++index) {
+        ValidateWidth(entries[index]);
         const auto& range = ranges[index];
+        if (range.Length != entries[index].Expected.size())
+            throw Domain::RelinkerException(Describe(entries[index]) + ": range length does not match the patch width", range.Offset);
         if (range.Offset > bytes.size() || range.Length > bytes.size() - range.Offset) throw Domain::RelinkerException(Describe(entries[index]) + ": range exceeds the image", range.Offset);
         const auto first = bytes.begin() + static_cast<std::ptrdiff_t>(range.Offset);
         if (!std::equal(entries[index].Expected.begin(), entries[index].Expected.end(), first))
@@ -470,11 +599,16 @@ void CheckOverlaps(const std::string& target, const std::vector<PatchedRange>& p
     for (const auto& site : writers.Trampolines) sites.push_back({site.Offset, site.Length, "Intel trampoline site"});
     for (const auto& patch : writers.RelinkPatches) sites.push_back({patch.Offset, patch.Bytes.size(), "relinker patch"});
     sites.insert(sites.end(), writers.Traps.begin(), writers.Traps.end());
+    for (const auto& site : writers.RedZoneSites) sites.push_back({site.Offset, site.Length, "red-zone frame site"});
+    for (const auto& moved : writers.RedZoneDisplacements) sites.push_back({moved.Offset, moved.Bytes.size(), "red-zone moved displacement"});
     const auto relaViolation = [&](const std::span<const std::uint8_t> table, const char* name, const PatchedRange& range) {
         for (std::size_t position = 0; position + 24 <= table.size(); position += 24) {
             std::uint64_t relocation = 0;
             for (unsigned byte = 0; byte < 8; ++byte) relocation |= static_cast<std::uint64_t>(table[position + byte]) << (8 * byte);
-            if (Overlaps(range.VirtualAddress, range.Length, relocation, 8))
+            std::uint32_t type = 0;
+            for (unsigned byte = 0; byte < 4; ++byte) type |= static_cast<std::uint32_t>(table[position + 8 + byte]) << (8 * byte);
+            const std::uint64_t extent = type == Elfpatcher::R_X86_64_TLSDESC ? 16 : 8;
+            if (Overlaps(range.VirtualAddress, range.Length, relocation, extent))
                 throw Domain::RelinkerException("patch " + target + " va=" + HexValue(range.VirtualAddress) + " off=" + HexValue(range.Offset) + " overlaps " + name + " relocation target at va=" + HexValue(relocation), range.Offset);
         }
     };
@@ -512,7 +646,7 @@ std::vector<AppliedPatch> AggregateManifest(const std::vector<std::vector<Applie
 std::string WriteManifest(const std::vector<AppliedPatch>& patches, const std::string& mainTarget, const std::string& configPath, const std::optional<std::uint64_t> linuxBase) {
     const auto holdable = [](const std::string& text) {
         return std::none_of(text.begin(), text.end(), [](const char character) {
-            return character == '"' || character == '\\' || (static_cast<unsigned char>(character) < 0x20 && character != '\t') || character == 0x7f;
+            return character == '"' || character == '\\' || IsControlCharacter(character);
         });
     };
     const auto quoted = [&](const std::string& text, const char* field) {
@@ -529,6 +663,7 @@ std::string WriteManifest(const std::vector<AppliedPatch>& patches, const std::s
         manifest << "\n[[patch]]\n";
         if (!patch.Name.empty()) manifest << "name = " << quoted(patch.Name, "name") << '\n';
         manifest << "target = " << quoted(patch.Target, "target") << "\nva = " << HexValue(patch.VirtualAddress) << '\n';
+        if (patch.OutputRva) manifest << "output_rva = " << HexValue(*patch.OutputRva) << '\n';
         if (patch.Type.empty()) {
             manifest << "expected = \"" << Hex(patch.Expected) << "\"\nvalue = \"" << Hex(patch.Value) << "\"\n";
         } else {
@@ -559,8 +694,12 @@ std::vector<VerifyResult> VerifyPatches(const PatchFile& file, const std::vector
             for (std::size_t other = index + 1; other < executables.size(); ++other)
                 if (executables[index].Name == executables[other].Name) throw Domain::RelinkerException("ambiguous patch target: " + executables[index].Name);
         for (const auto& executable : executables) {
+            if (ReadPeSections(executable.Bytes)) {
+                if (file.LinuxBase) throw Domain::RelinkerException(executable.Name + " is a Windows PE output, but the patch file has linux_base = " + HexValue(*file.LinuxBase) + ": verify the output of the conversion that wrote it");
+                continue;
+            }
             const bool fixed = IsElfOfType(executable.Bytes, Elfpatcher::ET_EXEC);
-            if (!fixed && !IsElfOfType(executable.Bytes, Elfpatcher::ET_DYN)) throw Domain::RelinkerException(executable.Name + " is not a Linux ELF output (PE and Mach-O outputs are not supported): verify the input instead");
+            if (!fixed && !IsElfOfType(executable.Bytes, Elfpatcher::ET_DYN)) throw Domain::RelinkerException(executable.Name + " is not a Linux ELF or Windows PE output (Mach-O outputs are not supported): verify the input instead");
             if (fixed && !file.LinuxBase) throw Domain::RelinkerException(executable.Name + " is an ET_EXEC Linux ELF output, but the patch file has no linux_base: verify the manifest written by its conversion");
             if (!fixed && file.LinuxBase) throw Domain::RelinkerException(executable.Name + " is an ET_DYN Linux ELF output, but the patch file has linux_base = " + HexValue(*file.LinuxBase) + ": verify the output of the conversion that wrote it");
         }
@@ -588,6 +727,23 @@ std::vector<VerifyResult> VerifyPatches(const PatchFile& file, const std::vector
             for (const auto other : indices) {
                 const auto& entry = file.Entries[other];
                 results[other] = {entry.Name, entry.Target, entry.VirtualAddress, 0, VerifyStatus::NotChecked, "module, or executable not named with --executable"};
+                done[other] = true;
+            }
+            continue;
+        }
+        if (const auto sections = outputMode ? ReadPeSections(target->Bytes) : std::nullopt) {
+            std::vector<PatchEntry> own;
+            std::vector<EntryRange> ranges;
+            for (const auto other : indices) {
+                const auto& entry = file.Entries[other];
+                ValidateWidth(entry);
+                if (!entry.OutputRva) throw Domain::RelinkerException(Describe(entry) + " has no output_rva, but " + name + " is a Windows PE output: verify the manifest written by its conversion");
+                own.push_back(entry);
+                ranges.push_back({PatchedRange{*entry.OutputRva, entry.Value.size(), entry.VirtualAddress}, {}});
+            }
+            RejectEntryOverlaps(own, ranges);
+            for (const auto other : indices) {
+                results[other] = VerifyPeEntry(file.Entries[other], *sections, target->Bytes);
                 done[other] = true;
             }
             continue;
