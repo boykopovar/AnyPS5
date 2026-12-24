@@ -73,7 +73,7 @@ private:
     bool markSeeded(std::string_view note) const;
     std::optional<FileHeader> readHeader() const;
     void load(std::vector<std::byte>& initialData);
-    void save(bool final, bool waitForPipelines);
+    void save(bool final, bool waitForPipelines, bool periodic);
     static std::chrono::seconds SaveInterval(std::uint64_t lastSaveBytes);
     static bool PeriodicSaveWarranted(std::uint64_t liveBytes, std::uint64_t settledBytes, bool quiescent);
     static std::chrono::milliseconds SkippedSaveBackoff();

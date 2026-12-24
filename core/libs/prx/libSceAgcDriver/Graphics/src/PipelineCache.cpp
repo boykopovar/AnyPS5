@@ -185,7 +185,7 @@ PipelineCache::~PipelineCache() {
         }
         wake.notify_all();
         saver.join();
-        save(true, true);
+        save(true, true, false);
     }
     context.Function<PFN_vkDestroyPipelineCache>("vkDestroyPipelineCache")(context.device, cache, nullptr);
 }
@@ -482,7 +482,7 @@ void PipelineCache::load(std::vector<std::byte>& initialData) {
     std::fprintf(stderr, "[pipeline-cache] loaded %.1f KiB from %s\n", static_cast<double>(initialData.size()) / 1024.0, path.string().c_str());
 }
 
-void PipelineCache::save(bool final, bool waitForPipelines) try {
+void PipelineCache::save(bool final, bool waitForPipelines, bool periodic) try {
     if (path.empty() || readOnly || !saving) return;
     copiedBytes.store(0, std::memory_order_relaxed);
     const bool retried = skippedSave.exchange(false, std::memory_order_acq_rel);
@@ -506,7 +506,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         }
         if (getData(context.device, cache, &liveBytes, nullptr) != VK_SUCCESS || liveBytes == 0) return;
     }
-    if (!final && !waitForPipelines && std::getenv("APS5_PIPELINE_CACHE_SAVE_INTERVAL_S") == nullptr && !PeriodicSaveWarranted(liveBytes, settledBytes, growthQuiescent)) return;
+    if (periodic && std::getenv("APS5_PIPELINE_CACHE_SAVE_INTERVAL_S") == nullptr && !PeriodicSaveWarranted(liveBytes, settledBytes, growthQuiescent)) return;
 
     auto lockPath = path;
     lockPath += ".lock";
@@ -737,11 +737,11 @@ bool PipelineCache::AffordsSave(std::uint64_t available, std::uint64_t held, std
 }
 
 void PipelineCache::SaveNow() {
-    save(false, true);
+    save(false, true, false);
 }
 
 void PipelineCache::SaveUnlessBusy() {
-    save(false, false);
+    save(false, false, false);
 }
 
 std::chrono::seconds PipelineCache::SaveInterval(std::uint64_t lastSaveBytes) {
@@ -776,7 +776,8 @@ void PipelineCache::run() {
         return static_cast<std::uint64_t>(size);
     };
     for (;;) {
-        if (skippedSave.load(std::memory_order_acquire)) {
+        const bool retry = skippedSave.load(std::memory_order_acquire);
+        if (retry) {
             static_cast<void>(wake.wait_for(lock, SkippedSaveBackoff(), [&] { return stopping; }));
         } else {
             const auto interval = SaveInterval(copiedBytes.load(std::memory_order_relaxed));
@@ -794,7 +795,7 @@ void PipelineCache::run() {
         }
         growthQuiescent = std::chrono::duration_cast<std::chrono::seconds>(now - growthChangeTime).count() >= SaveDebounceSeconds;
         lock.unlock();
-        save(false, false);
+        save(false, false, !retry);
         lock.lock();
     }
 }
