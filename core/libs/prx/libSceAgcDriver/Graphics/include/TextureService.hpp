@@ -70,6 +70,7 @@ struct BindlessResolution {
     mutable std::uint64_t pendingStores = 0;
     bool perUse = false;
     bool dcc = false;
+    bool depthServed = false;
 };
 
 class BindlessResolver {

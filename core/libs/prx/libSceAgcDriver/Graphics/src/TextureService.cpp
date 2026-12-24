@@ -602,6 +602,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         kept.pendingStores = fresh.pendingStores;
         kept.perUse = fresh.perUse;
         kept.dcc = fresh.dcc;
+        kept.depthServed = fresh.depthServed;
         if (!kept.perUse && perUseKeys.erase(key) != 0u) ++perUseEpoch;
         else if (kept.perUse && perUseKeys.insert(key).second) ++perUseEpoch;
         return;

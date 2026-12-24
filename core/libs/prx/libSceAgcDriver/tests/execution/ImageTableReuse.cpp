@@ -63,6 +63,7 @@ constexpr std::uint32_t RetakenEntry = 0;
 constexpr float RetakenClearDepth = 0.0625f;
 constexpr float ReplacedClearDepth = 0.375f;
 constexpr float LoadedDepth = 0.75f;
+constexpr float FilledDepth = 0.5f;
 constexpr float LayeredClearDepth = 0.875f;
 constexpr std::size_t MultisamplePlaneBytes = 65536;
 
@@ -692,6 +693,9 @@ bool RunRetakenDepthSurface(AgcDriver::VulkanDevice& device, const GuestBlock& b
     Require(walked != remembered, "image table reuse: the walk after the depth surface at an entry was taken again sampled what the kept table holds, so the step tests nothing");
     Require(walked == FilledRow(RetakenClearDepth), "image table reuse: the walk after the depth surface at an entry was taken again did not sample its cleared depth plane");
     Require(kept == walked, std::string("image table reuse: a table kept while the depth surface at an entry was retired sampled ") + (kept == remembered ? "the entry's guest memory" : "neither the entry's guest memory nor the depth plane") + " after the surface was taken again, where a walk samples the depth plane (" + std::to_string(step.reused) + " reused and " + std::to_string(step.resolved) + " resolved tables in that dispatch)");
+    AgcDriver::Graphics::NoteDepthMetadataFill(address, planeBytes, std::bit_cast<std::uint32_t>(FilledDepth));
+    const auto filled = Dispatch(device, result, RetakenEntry);
+    Require(filled == FilledRow(FilledDepth), std::string("image table reuse: a table kept over a depth surface whose plane was filled sampled ") + (filled == walked ? "the depth from before the fill" : "neither depth"));
     return true;
 }
 

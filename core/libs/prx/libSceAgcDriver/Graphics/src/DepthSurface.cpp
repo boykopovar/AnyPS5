@@ -5734,6 +5734,28 @@ bool DepthSurfacePendingResultsOverlap(std::uint64_t address, std::size_t bytes)
     });
 }
 
+static bool stalePlaneInRange(DepthSurface& surface, std::uint64_t address, std::uint64_t end) {
+    if (surface.syncing) return false;
+    if (surface.stencilStale) {
+        const auto [stencilBegin, stencilEnd] = staleStencilRange(surface);
+        if (stencilBegin < end && address < stencilEnd) return true;
+    }
+    return surface.AnyStale() && ((surface.pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 || anyUnit(surface.StaleUnitsIn(surface.MirrorBytes(), address, end)));
+}
+
+bool DepthPlanesStaleOver(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0u || !overlapsStalePlane(address, address + bytes)) return false;
+    std::lock_guard lock(surfacesMutex());
+    return std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) { return stalePlaneInRange(*surface, address, address + bytes); });
+}
+
+bool DepthSurfaceClearPendingAt(std::uint64_t address) {
+    std::lock_guard lock(surfacesMutex());
+    return std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) {
+        return surface->pendingClear != 0u && surface->active->load(std::memory_order_acquire) && !surface->retired && (surface->target.address == address || surface->target.stencilAddress == address);
+    });
+}
+
 std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint64_t address, std::size_t bytes, DepthPlaneScope scope, PublishScope publish) {
     struct FlushingSlot {};
     const bool flushing = HostThreadSlot<bool, FlushingSlot>::Get();
@@ -5741,15 +5763,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
     if (flushing || !overlapsStalePlane(address, end)) return {};
     if (scope == DepthPlaneScope::Overlapped) {
         std::lock_guard lock(surfacesMutex());
-        const auto staleInRange = [&](const auto& surface) {
-            if (surface->syncing) return false;
-            if (surface->stencilStale) {
-                const auto [stencilBegin, stencilEnd] = staleStencilRange(*surface);
-                if (stencilBegin < end && address < stencilEnd) return true;
-            }
-            return surface->AnyStale() && ((surface->pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 || anyUnit(surface->StaleUnitsIn(surface->MirrorBytes(), address, end)));
-        };
-        if (std::none_of(surfaces().begin(), surfaces().end(), staleInRange)) return {};
+        if (std::none_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) { return stalePlaneInRange(*surface, address, end); })) return {};
     }
     HostThreadSlot<bool, FlushingSlot>::Set(true);
     struct Reset {

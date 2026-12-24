@@ -91,6 +91,8 @@ struct WrittenStorageExtent {
 void RetireCoveredDepthSurfaces(VkDevice device, std::span<const std::pair<std::uint64_t, std::uint64_t>> written, std::span<const WrittenStorageExtent> extents);
 bool DepthSurfaceAt(std::uint64_t address);
 std::uint64_t DepthSurfaceIncarnationAt(std::uint64_t address);
+bool DepthPlanesStaleOver(std::uint64_t address, std::size_t bytes);
+bool DepthSurfaceClearPendingAt(std::uint64_t address);
 void AppendNativeDepthReadState(std::uint64_t address, std::size_t bytes, std::vector<std::uint64_t>& state);
 bool Depth16SurfaceAt(std::uint64_t address);
 bool DepthSurfaceOverlaps(VkDevice device, std::uint64_t address, std::uint64_t bytes);

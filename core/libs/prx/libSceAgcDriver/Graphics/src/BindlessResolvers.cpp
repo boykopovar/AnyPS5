@@ -187,7 +187,8 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     resolution.depthSurface = depthSurface;
     resolution.pendingStores = pendingStores;
     resolution.dcc = state->resource.dccAddress != 0u;
-    resolution.perUse = texture->IsDepthCopy() || texture->RefreshedPerUse() || resolution.dcc;
+    resolution.perUse = texture->IsDepthCopy() || texture->RefreshedPerUse() || texture->HasReuseLookup() || resolution.dcc;
+    resolution.depthServed = depthSurface != 0u && DepthSurfaceHolds(context, state->resource, texture.get());
     if (state->samplerClass != Heap::NoSamplerClass) {
         const bool table = state->samplerClass == Heap::TableSamplerClass;
         const bool integerBorder = table ? state->integerImage : state->integerBorder;
@@ -243,6 +244,7 @@ bool DriverBindlessResolver::Current(const BindlessResolution& resolution) {
     AppendNativeDepthReadState(resolution.address, static_cast<std::size_t>(resolution.bytes), blockers);
     AppendMultisampleColorReadState(resolution.address, static_cast<std::size_t>(resolution.bytes), blockers);
     if (!blockers.empty()) return false;
+    if (resolution.depthServed ? DepthSurfaceClearPendingAt(resolution.address) : !resolution.perUse && DepthPlanesStaleOver(resolution.address, static_cast<std::size_t>(resolution.bytes))) return false;
     if (const auto serial = DepthSurfacesSerial(); resolution.depthSurfaces != serial) {
         if (DepthSurfaceIncarnationAt(resolution.address) != resolution.depthSurface) return false;
         resolution.depthSurfaces = serial;
