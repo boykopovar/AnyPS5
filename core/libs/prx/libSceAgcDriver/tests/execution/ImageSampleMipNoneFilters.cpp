@@ -55,7 +55,7 @@ std::array<std::uint32_t, 8> TextureDescriptor() {
     };
 }
 
-float Run(AgcDriver::VulkanDevice& device, std::uint32_t magFilter, std::uint32_t minFilter, std::uint32_t mipFilter, std::uint32_t maxLod, std::uint32_t lod, const std::string& what) {
+float Run(AgcDriver::VulkanDevice& device, std::uint32_t magFilter, std::uint32_t minFilter, std::uint32_t mipFilter, std::uint32_t maxLod, std::uint32_t lod, const std::string& what, std::uint32_t minLod = 0u) {
     Output.fill(0xdeadbeefu);
     Texels = {0u, 0u, 0xffffffffu, 0xffffffffu};
     SampleBetweenTexels[3] = 0x7e2c0200u | lod;
@@ -63,7 +63,7 @@ float Run(AgcDriver::VulkanDevice& device, std::uint32_t magFilter, std::uint32_
     const auto outputAddress = reinterpret_cast<std::uintptr_t>(Output.data());
     const std::array<std::uint32_t, 4> output{static_cast<std::uint32_t>(outputAddress), static_cast<std::uint32_t>((outputAddress >> 32u) & 0xffffu), static_cast<std::uint32_t>(Output.size() * 4u), 0x31016facu};
     const auto texture = TextureDescriptor();
-    const std::array<std::uint32_t, 4> sampler{ClampLastTexel, maxLod << 12u, (magFilter << 20u) | (minFilter << 22u) | (mipFilter << 26u), 0u};
+    const std::array<std::uint32_t, 4> sampler{ClampLastTexel, minLod | (maxLod << 12u), (magFilter << 20u) | (minFilter << 22u) | (mipFilter << 26u), 0u};
     std::copy(output.begin(), output.end(), userData.begin());
     std::copy(texture.begin(), texture.end(), userData.begin() + 4);
     std::copy(sampler.begin(), sampler.end(), userData.begin() + 12);
@@ -110,6 +110,7 @@ int main() {
         RequireTexel(Run(*device, Bilinear, Point, MipPoint, MaxLodRange, LodOne, "point mip filter at LOD 1"), "point minification with a point mip filter at LOD 1");
         RequireBlend(Run(*device, Point, Bilinear, MipNone, MaxLodRange, LodOne, "mip filter none at LOD 1"), "bilinear minification without a mip filter at LOD 1");
         RequireTexel(Run(*device, Bilinear, Point, MipNone, MaxLodRange, LodOne, "mip filter none at LOD 1"), "point minification without a mip filter at LOD 1");
+        RequireBlend(Run(*device, Point, Bilinear, MipNone, MaxLodRange, LodZero, "mip filter none with MIN_LOD at LOD 0", 0x100u), "bilinear minification without a mip filter when MIN_LOD raises LOD 0");
         std::puts("image sample mip filter none tests passed");
         return 0;
     } catch (const std::exception& error) {

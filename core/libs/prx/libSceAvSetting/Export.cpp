@@ -362,7 +362,7 @@ int APS5_VABI sceAvControlSetHdrMetadata(std::uint64_t type) {
 
 void APS5_VABI sceAvControlSetVideoOutSource(std::int32_t* out, std::int32_t source) {
     if (out != nullptr) {
-        GuestCopyOut_nid_no_patch(out, &source, sizeof(source));
+        if (!GuestCopyOut_nid_no_patch(out, &source, sizeof(source))) GuestFault_nid_no_patch(__func__);
     }
 }
 
@@ -453,14 +453,15 @@ int APS5_VABI sceAvSettingDebugClearDiagCommand() {
     return 0;
 }
 
-int APS5_VABI sceAvSettingDebugSetDiagState() {
+int APS5_VABI sceAvSettingDebugSetDiagState(const void* argument1) {
+    if (!argument1) return Error0002;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
-int APS5_VABI sceAvSettingDebugSetHdmiMonitorInfo() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvSettingDebugSetHdmiMonitorInfo(const void* argument1) {
+    if (!argument1) NotImplemented_nid_no_patch(__func__);
+    return Error0002;
 }
 
 int APS5_VABI sceAvSettingDebugSetProcessAttribute(std::uint32_t, std::uint32_t argument2) {
@@ -686,7 +687,7 @@ void APS5_VABI sceAvSettingSetVideoOutModeInvalid_(void* out, std::int32_t value
 
 void APS5_VABI sceAvSettingSetVideoOutSource(std::int32_t* out, std::int32_t source) {
     if (out != nullptr) {
-        GuestCopyOut_nid_no_patch(out, &source, sizeof(source));
+        if (!GuestCopyOut_nid_no_patch(out, &source, sizeof(source))) GuestFault_nid_no_patch(__func__);
     }
 }
 
@@ -744,7 +745,7 @@ APS5_EXPORT("7kywfNahIbw", libSceAvSettingUnknown_7kywfNahIbw_nid_no_patch);
 void APS5_VABI libSceAvSettingUnknown_A143jTEYkNw_nid_no_patch(void* object) {
     if (object == nullptr) return;
     const std::uint64_t zero = 0;
-    GuestCopyOut_nid_no_patch(object, &zero, sizeof(zero));
+    if (!GuestCopyOut_nid_no_patch(object, &zero, sizeof(zero))) GuestFault_nid_no_patch(__func__);
 }
 APS5_EXPORT("A143jTEYkNw", libSceAvSettingUnknown_A143jTEYkNw_nid_no_patch);
 
@@ -814,7 +815,7 @@ APS5_EXPORT("cANt7oF1VsA", libSceAvSettingUnknown_cANt7oF1VsA_nid_no_patch);
 void APS5_VABI libSceAvSettingUnknown_cK_plus_dKi9GYYA_nid_no_patch(void* object) {
     if (object == nullptr) return;
     const std::array<std::uint64_t, 2> zero{};
-    GuestCopyOut_nid_no_patch(object, zero.data(), sizeof(zero));
+    if (!GuestCopyOut_nid_no_patch(object, zero.data(), sizeof(zero))) GuestFault_nid_no_patch(__func__);
 }
 APS5_EXPORT("cK+dKi9GYYA", libSceAvSettingUnknown_cK_plus_dKi9GYYA_nid_no_patch);
 
@@ -843,7 +844,7 @@ APS5_EXPORT("m1Wi0Yp38v0", libSceAvSettingUnknown_m1Wi0Yp38v0_nid_no_patch);
 void APS5_VABI libSceAvSettingUnknown_mp2s52Yr4pc_nid_no_patch(void* object) {
     if (object == nullptr) return;
     const std::uint64_t zero = 0;
-    GuestCopyOut_nid_no_patch(object, &zero, sizeof(zero));
+    if (!GuestCopyOut_nid_no_patch(object, &zero, sizeof(zero))) GuestFault_nid_no_patch(__func__);
 }
 APS5_EXPORT("mp2s52Yr4pc", libSceAvSettingUnknown_mp2s52Yr4pc_nid_no_patch);
 

@@ -301,16 +301,6 @@ void APS5_VABI DES_set_odd_parity_nid_postfix(unsigned char* key) {
     CopyGuestOut(key, copy, sizeof(copy), __func__);
 }
 
-int APS5_VABI EC_KEY_get0_private_key_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI EC_KEY_set_private_key_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI OCSP_basic_verify_nid_postfix(LibreSslOcspBasicResponse* response, LibreSslStack* certificates, LibreSslX509Store* store, std::uint64_t flags) {
     constexpr int responderIdName = 0;
     constexpr int sha1DigestLength = 20;
@@ -504,24 +494,7 @@ int APS5_VABI SSL_CTX_use_certificate_file_nid_postfix(LibreSslCtx* ctx, const c
     NotImplemented_nid_no_patch(__func__);
 }
 
-void APS5_VABI SSL_SESSION_free_nid_postfix(void* session) {
-    if (session == nullptr) return;
-    NotImplemented_nid_no_patch(__func__);
-}
-
-void* APS5_VABI SSL_get1_session_nid_postfix(LibreSslSsl* ssl) {
-    if (!ssl) NotImplemented_nid_no_patch(__func__);
-    if (!ssl->session) return nullptr;
-    NotImplemented_nid_no_patch(__func__);
-}
-
-
 LibreSslStack* APS5_VABI SSL_get_peer_cert_chain_nid_postfix(const LibreSslSsl* ssl) {
-    if (!ssl || !ssl->session) return nullptr;
-    NotImplemented_nid_no_patch(__func__);
-}
-
-LibreSslX509* APS5_VABI SSL_get_peer_certificate_nid_postfix(const LibreSslSsl* ssl) {
     if (!ssl || !ssl->session) return nullptr;
     NotImplemented_nid_no_patch(__func__);
 }
@@ -531,11 +504,6 @@ int APS5_VABI SSL_library_init_nid_postfix(void) {
 }
 
 void APS5_VABI SSL_load_error_strings_nid_postfix(void) {}
-
-int APS5_VABI SSL_set_session_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
 
 int APS5_VABI SSL_use_PrivateKey_ASN1_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
@@ -567,12 +535,6 @@ void* APS5_VABI X509_EXTENSION_get_object_nid_postfix(const void* extension) {
 }
 
 int APS5_VABI X509_INFO_free_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI X509_STORE_add_crl_nid_postfix(LibreSslX509Store*, void* crl) {
-    if (!crl) return 0;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -715,11 +677,6 @@ void* APS5_VABI d2i_PKCS12_fp_nid_postfix(FileStream* stream, void**) {
 }
 
 int APS5_VABI d2i_X509_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI i2d_X509_PUBKEY_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
