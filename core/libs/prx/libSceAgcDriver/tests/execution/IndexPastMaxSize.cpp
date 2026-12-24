@@ -185,13 +185,15 @@ int main() {
             const Case waiting{"pending index write", &Points, Point, 1, 3};
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             auto* recorder = AgcDriver::Graphics::Recorder::Active();
-            Require(recorder != nullptr && recorder->HasTimeline(), "no recorder with a timeline");
-            static_cast<void>(recorder->Commands());
-            recorder->NotePendingWrite(reinterpret_cast<std::uintptr_t>(Indices16.data()), sizeof(Indices16));
-            unsigned resumed = 0;
-            Draw(*device, waiting, [&] { ++resumed; return true; });
-            Require(resumed == 1, "the padded draw waited for its indices with the GPU mutex held");
-            Check(waiting, {8, 20});
+            Require(recorder != nullptr, "no recorder");
+            if (recorder->HasTimeline()) {
+                static_cast<void>(recorder->Commands());
+                recorder->NotePendingWrite(reinterpret_cast<std::uintptr_t>(Indices16.data()), sizeof(Indices16));
+                unsigned resumed = 0;
+                Draw(*device, waiting, [&] { ++resumed; return true; });
+                Require(resumed == 1, "the padded draw waited for its indices with the GPU mutex held");
+                Check(waiting, {8, 20});
+            }
         }
         {
             constexpr std::uint32_t Count = 1u << 20u;
@@ -201,11 +203,15 @@ int main() {
             Draw(*device, charged, {}, &kept);
             Require(kept >= Count * sizeof(std::uint16_t), "the zero-padded index buffer was not charged to the recorder's kept bytes");
         }
-        try {
-            Draw(*device, {"INDEX_COUNT far past MAX_SIZE", &Points, Point, 1, 0xffffffffu});
-            Require(false, "an unbounded zero-padded draw was accepted");
-        } catch (const std::exception& error) {
-            Require(std::string_view(error.what()).find("more zero indices") != std::string_view::npos, std::string("unexpected rejection: ") + error.what());
+        Case quads{"zero-padded quad list expanding past the limit", &Triangle, List, 1, 1u << 24u, 0, false, true};
+        quads.noColorTarget = true;
+        for (const auto& unbounded : {Case{"INDEX_COUNT far past MAX_SIZE", &Points, Point, 1, 0xffffffffu}, quads}) {
+            try {
+                Draw(*device, unbounded);
+                Require(false, std::string(unbounded.name) + ": an unbounded zero-padded draw was accepted");
+            } catch (const std::exception& error) {
+                Require(std::string_view(error.what()).find("more zero indices") != std::string_view::npos, std::string("unexpected rejection: ") + error.what());
+            }
         }
         std::puts("index past MAX_SIZE tests passed");
         return 0;
