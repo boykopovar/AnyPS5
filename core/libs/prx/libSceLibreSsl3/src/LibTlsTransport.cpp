@@ -475,7 +475,8 @@ int TlsTransportAccept_nid_no_patch(TlsContext* context, TlsContext** cctx, int 
         TlsTransportSetError_nid_no_patch(context, "ssl file descriptor failure");
         return -1;
     }
-    auto* accepted = TlsTransportAcceptContext_nid_no_patch(context);
+    std::unique_ptr<TlsContext, decltype(&tls_free_nid_postfix)> accepted(
+        TlsTransportAcceptContext_nid_no_patch(context), &tls_free_nid_postfix);
     if (!accepted) {
         TlsTransportSetError_nid_no_patch(context, "connection context failure");
         return -1;
@@ -484,19 +485,17 @@ int TlsTransportAccept_nid_no_patch(TlsContext* context, TlsContext** cctx, int 
     const int result = session->Configure(settings, nullptr);
     if (result != 0) {
         SetError(context, *session, result, "ssl failure");
-        tls_free_nid_postfix(accepted);
         return -1;
     }
     {
         std::lock_guard lock(sessionsMutex);
-        if (sessions.contains(accepted)) {
+        if (sessions.contains(accepted.get())) {
             TlsTransportSetError_nid_no_patch(context, "context already connected");
-            tls_free_nid_postfix(accepted);
             return -1;
         }
-        sessions.emplace(accepted, std::move(session));
+        sessions.emplace(accepted.get(), std::move(session));
     }
-    *cctx = accepted;
+    *cctx = accepted.release();
     return 0;
 }
 
