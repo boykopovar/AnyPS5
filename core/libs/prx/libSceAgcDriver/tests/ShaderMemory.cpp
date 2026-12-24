@@ -8716,6 +8716,44 @@ void verifyBindlessHeapLowering() {
     require(refusal.find("its descriptor address is known only at run time") != std::string::npos, ("bindless heap fallback: a runtime T# address paired with a nested sampler table was not refused by the resource analysis: " + refusal).c_str());
 }
 
+void verifyMeshRuntimeImageAddress() {
+    using namespace ShaderRecompiler;
+    static TableTexture texture;
+    alignas(256) static std::array<std::uint32_t, 8> image{};
+    alignas(256) static std::array<std::uint64_t, 2> pointers{};
+    alignas(256) static std::array<std::uint32_t, 4> root{};
+    image = TableT(texture.bytes.data(), TableFormat8888UNorm, TableType2D);
+    pointers.fill(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(image.data())));
+    root = TableV(pointers.data(), 0u, static_cast<std::uint32_t>(sizeof(pointers)));
+    static const std::vector<std::uint32_t> code{
+        0xf4080404u, 0xfa000000u, 0xbf8cc07fu, 0x361c0a81u, 0x341c1c83u, 0xe0341000u, 0x80040c0eu, 0xbf8c0070u, 0x7e28050cu, 0x7e2a050du,
+        0xf40c090au, 0xfa000000u, 0xbf8cc07fu, 0x7e020280u, 0x7e040280u, 0xf0000f08u, 0x00090401u, 0xbf8c3f70u, 0xf80008cfu, 0x07060504u, 0xbf810000u,
+    };
+    std::array<std::uint32_t, 10> userData{};
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(root.data()));
+    userData[8] = static_cast<std::uint32_t>(address);
+    userData[9] = static_cast<std::uint32_t>(address >> 32u);
+    static constexpr std::array<std::uint32_t, 5> capabilities{29u, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityMeshShadingEXT};
+    static constexpr std::array<std::string_view, 3> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage", "SPV_EXT_mesh_shader"};
+    auto request = TableRequest(code, {});
+    request.shader.stage = ShaderStage::Mesh;
+    request.context.userData = userData;
+    request.context.compute.reset();
+    request.context.vertex = ShaderVertexStageInfo{};
+    request.graphics = GraphicsCompileContext{0u, {}, MeshConfiguration{4u, 4u, 12u, 12u, 4u, 64u, 1024u, 0u, 4u}, std::nullopt, {}};
+    request.target.spirvVersion = 0x00010400u;
+    request.target.supportedCapabilities = capabilities;
+    request.target.supportedExtensions = extensions;
+    request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
+    request.target.maxWorkgroupInvocations = 1024u;
+    request.target.maxWorkgroupSharedMemoryBytes = 32768u;
+    request.target.mesh = MeshTargetLimits{{128u, 1u, 1u}, 128u, 32768u, 256u, 256u, 128u, 32768u, 1u, 1u};
+    request.target.bindlessImages = true;
+    const auto compiled = CompileTable(request);
+    require(compiled.result && compiled.result->bindlessHeap, "mesh runtime image address: a T# behind a runtime pointer was not read through the bindless heap");
+    require(compiled.result->bindlessTables.empty() && TableBinding(*compiled.result, DescriptorRole::ImageTable) == nullptr, "mesh runtime image address: a T# without a table registered one or kept an image table binding");
+}
+
 void verifyDescriptorPhis() {
     using namespace ShaderRecompiler;
     {
@@ -17244,6 +17282,7 @@ int main(int argc, char** argv) {
             verifyWaterfallImageTable();
             verifySplitWaterfallImageTable();
             verifyBindlessHeapLowering();
+            verifyMeshRuntimeImageAddress();
             std::cout << "Image table keys, maps, records and registration passed\n";
             return 0;
         }
@@ -17383,6 +17422,7 @@ int main(int argc, char** argv) {
         verifyWaterfallImageTable();
         verifySplitWaterfallImageTable();
         verifyBindlessHeapLowering();
+        verifyMeshRuntimeImageAddress();
         verifyDescriptorPhis();
         verifyUniformTableImage();
         verifyUndefinedImageFormats();

@@ -26,6 +26,7 @@
 #include <unistd.h>
 #endif
 #include "prx/libc/include/Shutdown.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "SceTypes.hpp"
 #include "LoadExec.hpp"
 #include "prx/libc/include/General.hpp"
@@ -39,6 +40,10 @@
 #include "prx/libSceSystemService/NoticeScreenSkipStore.hpp"
 #include "prx/libSceUserService/UserService.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
+
+extern "C" {
+[[noreturn]] void abort_nid_postfix(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
+}
 
 namespace {
 
@@ -342,6 +347,8 @@ int GetGpuLoadEmulationModeOfApp(const char* caller, std::int32_t appId) {
 
 std::atomic<bool> SuspendConfirmationDialogEnabled{true};
 
+constexpr std::uint32_t FirstSdkWithoutSplashHideSuspendConfirmation = 0x02500000u;
+
 std::atomic<bool> AccessibilityZoomLocked{false};
 
 std::filesystem::path NoticeScreenSkipRecordFile(const char* caller) {
@@ -611,6 +618,7 @@ int APS5_VABI sceLncUtilIsPs2Emu(bool* emulated) {
 }
 
 int APS5_VABI sceSystemServiceHideSplashScreen(void) {
+ if (ApplicationCompiledSdkVersion() < FirstSdkWithoutSplashHideSuspendConfirmation) SuspendConfirmationDialogEnabled.store(true, std::memory_order_relaxed);
  return SYSTEM_SERVICE_OK;
 }
 
@@ -669,8 +677,8 @@ int APS5_VABI sceSystemServiceReceiveEvent(SystemServiceEvent* event) {
 }
 
 int APS5_VABI sceSystemServiceReportAbnormalTermination(const void* info) {
- (void)info;
- return SYSTEM_SERVICE_OK;
+ if (info != nullptr) return SYSTEM_SERVICE_ERROR_PARAMETER;
+ abort_nid_postfix(0, 0, 0, 0, 0, 0);
 }
 
 int APS5_VABI sceSystemServiceSetNoticeScreenSkipFlag(void) {
