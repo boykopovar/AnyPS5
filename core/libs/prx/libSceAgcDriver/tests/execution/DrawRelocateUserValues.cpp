@@ -237,6 +237,9 @@ alignas(256) constexpr std::array<std::uint32_t, 16> OwnCountPixelCode{
     0xbe880304u, 0xbe890305u, 0xbe8a0306u, 0xbe8b0307u, 0xf4200300u, 0xfa000000u, 0xf4200344u, 0xfa000004u,
     0xbf8cc07fu, 0x7e00020cu, 0x7e02020du, 0x7e040280u, 0x7e0602f2u, 0xf800180fu, 0x03020100u, 0xbf810000u,
 };
+alignas(256) constexpr std::array<std::uint32_t, 16> ForwardedPixelCode{
+    0x7e000200u, 0x7e020201u, 0x7e040280u, 0x7e0602f2u, 0xf800180fu, 0x03020100u, 0xbf810000u,
+};
 alignas(256) std::array<std::byte, 1024> ColorMemory{};
 
 struct Header {
@@ -247,6 +250,7 @@ struct Header {
 alignas(8) Header VertexHeader{};
 alignas(8) Header SharedCountHeader{};
 alignas(8) Header OwnCountHeader{};
+alignas(8) Header ForwardedHeader{};
 
 void Registered(Header& header, const std::uint32_t* code, std::size_t bytes, std::uint8_t type) {
     header.shader.file_header = 0x34333231u;
@@ -338,6 +342,29 @@ void MovedRecordCountsReachEveryDescriptor(bool sharedCount) {
         const auto after = Driver::Get().DrawCacheCounters();
         Require(after.hits > taught.hits, mode + ": a draw that only moved its own record counts did not reuse the cached draw");
     }
+}
+
+void ForwardedWordsExcludeEveryInterpretedWord() {
+    RecompileResult compiled{};
+    compiled.userDataRegisterReads = 0b01110u;
+    compiled.shaderDataUserWords = {1u, 3u};
+    const auto words = AgcDriver::DriverDetail::ForwardedUserWords(compiled, 0b01001u);
+    Require((words & 0b11111u) == 0b10010u, "of words 0 to 4 only word 1 (forwarded) and word 4 (never read) may move freely, got mask " + std::to_string(words & 0b11111u));
+    Require(AgcDriver::DriverDetail::ForwardedUserWords(compiled, ~std::uint64_t{0}) == 0u, "a stage whose user-data use is unknown let a word move freely");
+}
+
+void ForwardedWordsReachTheReusedDraw() {
+    Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
+    Registered(ForwardedHeader, ForwardedPixelCode.data(), sizeof(ForwardedPixelCode), 1);
+    const auto start = Driver::Get().DrawCacheCounters();
+    for (std::uint32_t i = 0; i < 14; ++i) {
+        const auto red = static_cast<std::uint8_t>(i * 17u);
+        const auto green = static_cast<std::uint8_t>(255u - i * 17u);
+        const auto pixel = DrawWithUserData(ForwardedPixelCode.data(), {std::bit_cast<std::uint32_t>(red / 255.0f), std::bit_cast<std::uint32_t>(green / 255.0f), 0u, 0u, 0u, 0u, 0u, 0u});
+        Require(pixel == std::array<std::uint8_t, 4>{red, green, 0, 255}, "draw " + std::to_string(i) + " with its color in forwarded user words drew " + std::to_string(pixel[0]) + "," + std::to_string(pixel[1]) + "," + std::to_string(pixel[2]) + "," + std::to_string(pixel[3]) + " instead of " + std::to_string(red) + "," + std::to_string(green) + ",0,255");
+    }
+    const auto after = Driver::Get().DrawCacheCounters();
+    Require(after.hits > start.hits, "draws that differ only in forwarded user words never reused the cached draw (" + std::to_string(after.lookups - start.lookups) + " lookups)");
 }
 
 void BufferValueWordsKeyByNothing() {
@@ -441,6 +468,7 @@ int main() {
         CalleeWordsAreKeyedByTheirCode();
         BufferValueWordsArePatchedInTheirBinding();
         BufferValueWordsKeyByNothing();
+        ForwardedWordsExcludeEveryInterpretedWord();
         HighCalleeWordsLearnDeltaOffsets();
         {
             const auto device = OpenVulkanTestDevice();
@@ -448,6 +476,7 @@ int main() {
         }
         MovedRecordCountsReachEveryDescriptor(true);
         MovedRecordCountsReachEveryDescriptor(false);
+        ForwardedWordsReachTheReusedDraw();
         AgcDriverShutdown_nid_postfix();
         std::cout << "User-data V# values and fetch subroutine pointers relocate\n";
         return 0;

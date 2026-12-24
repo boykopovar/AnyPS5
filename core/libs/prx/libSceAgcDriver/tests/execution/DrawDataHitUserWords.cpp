@@ -315,6 +315,11 @@ void TablesAreKeptOnlyWithTheSwitch(bool expectKept) {
 }
 
 int main() {
+#ifdef _WIN32
+    _putenv_s("APS5_NO_DRAW_RELOCATION", "1");
+#else
+    setenv("APS5_NO_DRAW_RELOCATION", "1", 1);
+#endif
     try {
         bool libraries = false;
         {

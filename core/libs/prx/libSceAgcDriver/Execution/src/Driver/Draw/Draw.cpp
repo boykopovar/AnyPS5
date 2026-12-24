@@ -834,9 +834,6 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     }
     for (std::size_t i = 0; i < matched.size(); ++i) {
         if (matched[i] != nullptr) stageCaptures[i].registeredViews = matched[i]->registeredViews;
-        if (matched[i] == nullptr || (matched[i]->shaderDataPatches.empty() && matched[i]->descriptorPatches.empty())) continue;
-        applyShaderDataPatches(*matched[i]);
-        if (stageData[i].compiled != nullptr) stageData[i].compiled = patchDataWords(*matched[i], stageData[i].words);
     }
     const auto relocatedDecode = decode;
     if (!userPatches.empty()) {
@@ -1047,6 +1044,11 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     const bool stageEntries = tail.stageEntries;
     const bool patchedStages = tail.patchedStages;
     std::uint64_t stageDataVerified = 0;
+    for (std::size_t i = 0; i < matched.size(); ++i) {
+        if (matched[i] == nullptr || !matched[i]->PatchesPending()) continue;
+        applyShaderDataPatches(*matched[i], stageData[i].compiled != nullptr ? &stageData[i].words : nullptr);
+        if (stageData[i].compiled != nullptr) stageData[i].compiled = matched[i]->compiled;
+    }
     const Submission& submission = *tail.submission;
     std::string& rejected = tail.rejected != nullptr ? *tail.rejected : tail.ownRejected;
     static const QueueState noQueue{};

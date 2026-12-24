@@ -143,7 +143,10 @@ struct StageCapture {
     std::uint32_t pushOffset = 0;
     ShaderRecompiler::SrtUserDataUse userDataUse;
     std::uint64_t userDataMask = ~std::uint64_t{0};
+    std::uint64_t forwardedWords = 0;
 };
+
+std::uint64_t ForwardedUserWords(const ShaderRecompiler::RecompileResult& compiled, std::uint64_t interpreted);
 
 struct RelocatableUserWord {
     std::uint32_t reg;
