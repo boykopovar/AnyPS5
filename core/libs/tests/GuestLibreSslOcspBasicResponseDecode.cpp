@@ -38,8 +38,10 @@ void Require(bool condition, std::source_location location = std::source_locatio
 std::unordered_map<void*, std::size_t> live;
 int allocations = 0;
 int failAt = -1;
+int throwAt = -1;
 
 bool Refuse() {
+    if (allocations == throwAt) throw std::runtime_error("allocation interrupted");
     return allocations++ == failAt;
 }
 
@@ -800,6 +802,7 @@ void RequireResponderNameAllocationFailures(const Bytes& name, int unreported) {
     int bufferNews = 0;
     int bufferGrows = 0;
     int withoutReason = 0;
+    int canonicalAt = -1;
     for (int index = 0; index < total; ++index) {
         ERR_clear_error_nid_postfix();
         allocations = 0;
@@ -810,10 +813,28 @@ void RequireResponderNameAllocationFailures(const Bytes& name, int unreported) {
         const auto errors = Errors();
         if (errors == bufferNew) ++bufferNews;
         else if (errors == bufferGrow) ++bufferGrows;
-        else if (errors == outer) ++withoutReason;
+        else if (errors == outer) {
+            ++withoutReason;
+            canonicalAt = index;
+        }
         else Require(errors.size() >= 2 && errors.front() == Asn1(65) && errors.back() == Asn1(110));
     }
     Require(bufferNews == 1 && bufferGrows == 1 && withoutReason == unreported);
+    const std::unordered_map<void*, std::size_t> kept = live;
+    allocations = 0;
+    throwAt = canonicalAt;
+    bool thrown = false;
+    try { OCSP_response_get1_basic_nid_postfix(response); } catch (const std::runtime_error&) { thrown = true; }
+    throwAt = -1;
+    Require(thrown);
+    const std::size_t capacity = (name.size() + 3) / 3 * 4;
+    std::vector<void*> abandoned;
+    for (const auto& [pointer, size] : live) {
+        if (kept.contains(pointer)) continue;
+        Require(size != capacity || std::memcmp(pointer, name.data(), name.size()) != 0);
+        abandoned.push_back(pointer);
+    }
+    for (void* pointer : abandoned) Free(pointer);
     OCSP_RESPONSE_free_nid_postfix(response);
     Require(live.empty());
 }

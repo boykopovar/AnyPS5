@@ -1656,6 +1656,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -2907,14 +2908,21 @@ std::vector<unsigned char> CanonicalText(const unsigned char* text, std::size_t 
     return canonical;
 }
 
+struct GuestFree {
+    void operator()(unsigned char* pointer) const { free_nid_postfix(pointer); }
+};
+
+struct NameFree {
+    void operator()(LibreSslX509Name* name) const { LibreSslX509NameFree_nid_no_patch(name); }
+};
+
 bool AppendCanonicalValue(std::vector<unsigned char>& out, Asn1String& value) {
     if (value.type >= 0 && value.type <= 30 && (TagBits[value.type] & CanonicalMask)) {
         unsigned char* text = nullptr;
         const int length = ASN1_STRING_to_UTF8_nid_postfix(&text, &value);
         if (length < 0) return false;
-        const std::vector<unsigned char> canonical = CanonicalText(text, static_cast<std::size_t>(length));
-        free_nid_postfix(text);
-        AppendElement(out, Utf8StringType, false, canonical);
+        const std::unique_ptr<unsigned char, GuestFree> owned(text);
+        AppendElement(out, Utf8StringType, false, CanonicalText(text, static_cast<std::size_t>(length)));
         return true;
     }
     std::vector<unsigned char> content;
@@ -2995,18 +3003,14 @@ int NameDecode(void** value, const unsigned char*& in, std::int64_t length, int 
         ItemFree(&internal, NameInternalItem);
         return Error(NestedAsn1Error);
     }
-    auto* name = static_cast<LibreSslX509Name*>(created);
+    std::unique_ptr<LibreSslX509Name, NameFree> name(static_cast<LibreSslX509Name*>(created));
     if (!CacheEncoding(*name, in, static_cast<std::size_t>(p - in))) {
         ItemFree(&internal, NameInternalItem);
-        LibreSslX509NameFree_nid_no_patch(name);
         return Error(NestedAsn1Error);
     }
-    if (!MoveEntries(*name, static_cast<LibreSslStack*>(internal)) || !Canonicalize(*name)) {
-        LibreSslX509NameFree_nid_no_patch(name);
-        return Error(NestedAsn1Error);
-    }
+    if (!MoveEntries(*name, static_cast<LibreSslStack*>(internal)) || !Canonicalize(*name)) return Error(NestedAsn1Error);
     name->modified = 0;
-    *value = name;
+    *value = name.release();
     in = p;
     return 1;
 }
