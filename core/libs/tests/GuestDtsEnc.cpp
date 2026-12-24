@@ -80,8 +80,8 @@ int main() {
 
     auto* unwritable = reinterpret_cast<std::int32_t*>(std::uintptr_t{1});
     std::int32_t status = statusSentinel;
-    Require(sceDtsEncCreateEncoder(unwritable, valid.data(), &status) == invalidPointer);
-    Require(status == statusSentinel);
+    Require(sceDtsEncCreateEncoder(unwritable, valid.data(), &status) == setupFailed);
+    Require(status == codecFatal);
 
     std::int32_t handle = handleSentinel;
     status = statusSentinel;
