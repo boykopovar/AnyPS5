@@ -203,10 +203,11 @@ struct Counts {
     std::uint64_t skipped;
     std::uint64_t resolved;
     std::array<std::uint64_t, static_cast<std::size_t>(Path::Count)> paths;
+    std::uint64_t checks;
 };
 
 Counts Take() {
-    return {AgcDriver::Graphics::EmptyIndirectDrawCount(), AgcDriver::Graphics::ResolvedDrawResourcesForTest(), AgcDriver::Graphics::IndirectDrawCounts()};
+    return {AgcDriver::Graphics::EmptyIndirectDrawCount(), AgcDriver::Graphics::ResolvedDrawResourcesForTest(), AgcDriver::Graphics::IndirectDrawCounts(), AgcDriver::Graphics::IndirectRecordCheckCountForTest()};
 }
 
 struct Outcome {
@@ -217,6 +218,7 @@ struct Outcome {
     std::uint64_t notImported;
     std::size_t changed;
     std::size_t drawn;
+    std::uint64_t checks;
 };
 
 Outcome Run(Producer producer, std::array<std::uint32_t, 4> stored, std::array<std::uint32_t, 4> produced) {
@@ -232,7 +234,7 @@ Outcome Run(Producer producer, std::array<std::uint32_t, 4> stored, std::array<s
     const auto after = Take();
     std::vector<std::byte> colors(ColorBytes);
     AgcDriver::GuestMemory::Read(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ColorMemory)), colors);
-    Outcome outcome{after.skipped - before.skipped, after.resolved - before.resolved, 0, 0, 0, 0, 0};
+    Outcome outcome{after.skipped - before.skipped, after.resolved - before.resolved, 0, 0, 0, 0, 0, after.checks - before.checks};
     for (std::size_t path = 0; path < after.paths.size(); ++path) outcome.paths += after.paths[path] - before.paths[path];
     outcome.gpu = after.paths[static_cast<std::size_t>(Path::Gpu)] - before.paths[static_cast<std::size_t>(Path::Gpu)];
     outcome.notImported = after.paths[static_cast<std::size_t>(Path::NotImported)] - before.paths[static_cast<std::size_t>(Path::NotImported)];
@@ -242,7 +244,7 @@ Outcome Run(Producer producer, std::array<std::uint32_t, 4> stored, std::array<s
 }
 
 std::string Describe(const Outcome& outcome) {
-    return std::to_string(outcome.skipped) + " skipped as empty, " + std::to_string(outcome.resolved) + " resource builds, " + std::to_string(outcome.paths) + " records read after the resource build (" + std::to_string(outcome.gpu) + " by the GPU), " + std::to_string(outcome.changed) + " target bytes changed, " + std::to_string(outcome.drawn) + " pixels drawn";
+    return std::to_string(outcome.skipped) + " skipped as empty, " + std::to_string(outcome.resolved) + " resource builds, " + std::to_string(outcome.paths) + " records read after the resource build (" + std::to_string(outcome.gpu) + " by the GPU), " + std::to_string(outcome.changed) + " target bytes changed, " + std::to_string(outcome.drawn) + " pixels drawn, " + std::to_string(outcome.checks) + " checks for pending records";
 }
 
 std::string EmptySkipped(const char* name, std::array<std::uint32_t, 4> record) {
@@ -261,6 +263,24 @@ std::string Drawn(const char* name, Producer producer, std::array<std::uint32_t,
     const auto outcome = Run(producer, stored, produced);
     if (outcome.skipped != 0 || outcome.resolved != 1 || outcome.drawn != Width * Height) return std::string(name) + ": " + Describe(outcome) + ", expected one resource build and the whole target drawn";
     if (gpuRead && outcome.gpu + outcome.notImported != 1) return std::string(name) + ": " + Describe(outcome) + ", expected the GPU to read the records its producer wrote, with no CPU read before";
+    return {};
+}
+
+std::string LearnedDrawn(const char* name) {
+    const auto outcome = Run(Producer::None, {3u, 1u, 0u, 0u}, {});
+    if (outcome.skipped != 0 || outcome.resolved != 1 || outcome.drawn != Width * Height || outcome.checks != 0) return std::string(name) + ": " + Describe(outcome) + ", expected the whole target drawn without a check for pending records";
+    return {};
+}
+
+std::string LearnedSkipped(const char* name) {
+    const auto outcome = Run(Producer::None, {0u, 1u, 0u, 0u}, {});
+    if (outcome.skipped != 1 || outcome.resolved != 0 || outcome.changed != 0 || outcome.checks == 0) return std::string(name) + ": " + Describe(outcome) + ", expected it skipped before its resource build after a check for pending records";
+    return {};
+}
+
+std::string Emptied(const char* name, Producer producer) {
+    const auto outcome = Run(producer, {3u, 1u, 0u, 0u}, {0u, 0u, 0u, 0u});
+    if (outcome.skipped != 0 || outcome.resolved != 1 || outcome.changed != 0) return std::string(name) + ": " + Describe(outcome) + ", expected one resource build and the target unchanged";
     return {};
 }
 
@@ -299,6 +319,10 @@ int main(int argc, char** argv) {
             check(Drawn("an indirect draw whose empty record an address-based dispatch rewrites", Producer::Address, {0u, 0u, 0u, 0u}, {3u, 1u, 0u, 0u}, true), "an indirect draw whose empty record an address-based dispatch rewrites");
             check(Drawn("an indirect draw whose empty record a buffer store rewrites", Producer::Buffer, {0u, 0u, 0u, 0u}, {3u, 1u, 0u, 0u}, true), "an indirect draw whose empty record a buffer store rewrites");
             check(Drawn("a settled indirect draw of one triangle", Producer::None, {3u, 1u, 0u, 0u}, {}, false), "a settled indirect draw of one triangle");
+            check(LearnedDrawn("an indirect draw of one triangle whose program read its records on the CPU before"), "an indirect draw of one triangle whose program read its records on the CPU before");
+            check(LearnedSkipped("an empty indirect draw whose program read its records on the CPU before"), "an empty indirect draw whose program read its records on the CPU before");
+            check(Drawn("such a draw whose empty record a dispatch rewrites", Producer::Address, {0u, 0u, 0u, 0u}, {3u, 1u, 0u, 0u}, false), "such a draw whose empty record a dispatch rewrites");
+            check(Emptied("an indirect draw whose record a dispatch empties", Producer::Address), "an indirect draw whose record a dispatch empties");
         }
         for (const auto& failure : failures) std::cerr << failure << '\n';
         AgcDriverShutdown_nid_postfix();
