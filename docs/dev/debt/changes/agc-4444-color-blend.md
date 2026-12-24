@@ -6,4 +6,4 @@
 
 ## add Functional
 
-- [4_4_4_4 UNORM blending](../../../core/libs/prx/libSceAgcDriver/Graphics/src/State.cpp) (libSceAgcDriver) - single-sample targets use the ordered pixel-interlock merge, with clamped source values, independent color and alpha equations, and nearest-even export packing. Constant and dual-source factors, unclamped or multisampled blending, and blending together with a color logic operation still require separate implementations. Console blend precision for this format is unmeasured.
+- [4_4_4_4 UNORM blending](../../../core/libs/prx/libSceAgcDriver/Graphics/src/State.cpp) (libSceAgcDriver) - single-sample targets use the ordered pixel-interlock merge, with clamped source values, independent color and alpha equations, and nearest-even or truncating export packing selected by `ROUND_MODE`. Constant and dual-source factors, unclamped or multisampled blending, and blending together with a color logic operation still require separate implementations. Console blend precision for this format is unmeasured.
