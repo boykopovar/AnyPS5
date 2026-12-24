@@ -12,7 +12,10 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
+#include <stop_token>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver::Graphics {
@@ -57,6 +60,7 @@ struct PipelineJournalCounters {
     std::uint64_t replayedCompute = 0;
     std::uint64_t replayPresent = 0;
     std::uint64_t replaySkipped = 0;
+    std::uint64_t replayMemoryRefused = 0;
     std::uint64_t replayRejected = 0;
     std::uint64_t replayFailed = 0;
     double replayMs = 0;
@@ -78,9 +82,25 @@ struct PipelineJournalCounters {
 [[nodiscard]] bool PipelineJournalReplaying();
 [[nodiscard]] std::filesystem::path PipelineJournalPath();
 [[nodiscard]] PipelineJournalCounters PipelineJournalTotals();
+
+struct PipelineJournalReplayProgress {
+    std::uint64_t done = 0;
+    std::uint64_t total = 0;
+    std::uint32_t running = 0;
+};
+
+[[nodiscard]] PipelineJournalReplayProgress PipelineJournalReplayed();
 void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<const CompiledShader> shaders);
 void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
+[[nodiscard]] bool RunOnPipelineJournalWriter(std::function<void()> work, std::size_t bytes);
 void FlushPipelineJournal();
+struct JournalComputeRecipes {
+    std::uint64_t sourceVersion = 0;
+    std::vector<std::pair<ShaderRecompiler::PipelineIdentity, bool>> keys;
+};
+
+[[nodiscard]] std::optional<JournalComputeRecipes> ReadJournalComputeRecipes(const std::filesystem::path& path);
+
 struct JournalComputePipeline {
     ShaderRecompiler::PipelineIdentity identity;
     bool pushConstants = false;
@@ -104,8 +124,10 @@ public:
     [[nodiscard]] virtual bool Done() const = 0;
 };
 
+enum class ComputePipelineReplayStatus { Built, Present, MemoryRefused, Cancelled };
+
 struct PipelineJournalHooks {
-    std::function<bool(const ShaderRecompiler::RecompileResult& shader, bool pushConstants)> compute;
+    std::function<ComputePipelineReplayStatus(const ShaderRecompiler::RecompileResult& shader, bool pushConstants, std::stop_token stop)> compute;
 };
 
 [[nodiscard]] std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties);

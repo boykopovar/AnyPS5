@@ -63,7 +63,8 @@ extern "C" int SDLCALL SDL_GetDefaultAudioInfo(char** name, SDL_AudioSpec* spec,
 extern "C" void SDLCALL SDL_free(void* memory) { std::free(memory); }
 extern "C" const char* SDLCALL SDL_GetError() { return "test error"; }
 extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int capture, const SDL_AudioSpec* desired, SDL_AudioSpec* obtained, int) {
-    Require(capture == 0 && (defaultName == nullptr ? name == nullptr : name != nullptr && std::string_view(name) == defaultName), "the main port did not open the default output");
+    const bool serverChooses = std::string_view(driver) == "pulseaudio" && std::getenv("ANYPS5_AUDIO_DEVICE") == nullptr;
+    Require(capture == 0 && (defaultName == nullptr || serverChooses ? name == nullptr : name != nullptr && std::string_view(name) == defaultName), serverChooses ? "the main port was tied to one output of the sound server" : "the main port did not open the default output");
     openedName = name != nullptr ? name : "";
     if (holdOpen) {
         openHeld = true;
@@ -92,6 +93,21 @@ int main(int argc, char** argv) {
     try {
         Require(argc == 2, "invalid test arguments");
         const std::string_view mode = argv[1];
+        if (mode == "observe") {
+            std::array<std::int16_t, 256 * 2> samples{};
+            const int port = sceAudioOutOpen(0x10000000, 0, 0, 256, 48000, 1);
+            Require(port > 0, "observation port did not open");
+            const int output = sceAudioOutOutput(port, samples.data());
+            const int close = sceAudioOutClose(port);
+            const int written = std::printf(
+                R"({"version":1,"index":0,"function":"sceAudioOutOpen","args":[268435456,0,0,256,48000,1],"result":{"$handle":1}})" "\n"
+                R"({"version":1,"index":1,"function":"sceAudioOutOutput","args":[{"$handle":1},{"$pointer":1}],"result":%d})" "\n"
+                R"({"version":1,"index":2,"function":"sceAudioOutClose","args":[{"$handle":1}],"result":%d,"complete":true})" "\n",
+                output, close);
+            Require(written > 0 && std::fflush(stdout) == 0, "could not write the observation");
+            Require(output == 256 && close == 0, "unexpected output or close result");
+            return 0;
+        }
         if (mode == "slow_reopen_multiple") {
             std::array<AudioOutOutputParam, 16> outputs{};
             std::array<std::int16_t, 256 * 2> samples{};
@@ -163,6 +179,10 @@ int main(int argc, char** argv) {
             outputDevices = 2;
         } else if (mode == "named_default" || mode == "default_switch") {
             driver = "wasapi";
+            outputDevices = 2;
+            defaultName = "Main speakers";
+        } else if (mode == "pulse_default" || mode == "pulse_requested") {
+            driver = "pulseaudio";
             outputDevices = 2;
             defaultName = "Main speakers";
         } else {
@@ -240,6 +260,28 @@ int main(int argc, char** argv) {
             Require(queuedLive == 2 && queuedDead == 0, "output was queued to the replaced default output");
             Require(sceAudioOutClose(port) == 0 && closed == 2, "the new default output was not closed with its port");
             std::puts("default output open tests passed");
+            return 0;
+        }
+        if (mode == "pulse_default" || mode == "pulse_requested") {
+            const bool requested = mode == "pulse_requested";
+#ifdef _WIN32
+            _putenv_s("ANYPS5_AUDIO_DEVICE", requested ? defaultName : "");
+#else
+            if (requested) setenv("ANYPS5_AUDIO_DEVICE", defaultName, 1);
+            else unsetenv("ANYPS5_AUDIO_DEVICE");
+#endif
+            const int port = sceAudioOutOpen(0x10000000, 0, 0, 256, 48000, 1);
+            Require(port >= 1 && opened == 1 && openedName == (requested ? "Main speakers" : ""), "the main port did not open its output");
+            if (!requested) defaultName = "Headset";
+            std::array<std::int16_t, 256 * 2> samples{};
+            nowUs += 1000000;
+            Require(sceAudioOutOutput(port, samples.data()) == 256, "output after the sound server changed its default output failed");
+            Require(opened == 1 && closed == 0 && queuedLive == 1 && queuedDead == 0, "a stream the sound server moves was reopened");
+            unplugged = true;
+            Require(sceAudioOutOutput(port, samples.data()) == 256, "output after the sound server ended the stream failed");
+            Require(opened == 2 && closed == 1 && queuedLive == 2 && queuedDead == 0, "a stream the sound server ended was not reopened");
+            Require(sceAudioOutClose(port) == 0 && closed == 2, "the reopened output was not closed with its port");
+            std::puts("sound server default output tests passed");
             return 0;
         }
         if (mode == "disconnect") {

@@ -29,6 +29,7 @@ constexpr int SCE_ACM_ERROR_BAD_POINTER = static_cast<int>(0x81940006);
 constexpr int SCE_ACM_ERROR_BATCH_FULL = static_cast<int>(0x81940009);
 constexpr int SCE_ACM_ERROR_ALIGNMENT = static_cast<int>(0x8194000A);
 constexpr std::size_t ReverbDescriptorSize = 0x280;
+constexpr AcmBatchId NoBatch = 0xFFFFFFFFu;
 
 struct AcmContext {
     std::mutex mutex;
@@ -107,7 +108,7 @@ public:
     const T& operator[](std::size_t index) const { return data_[index]; }
 
 private:
-    std::array<T, InlineCount> inline_;
+    std::array<T, InlineCount> inline_{};
     std::vector<T> heap_;
     T* data_;
 };
@@ -318,7 +319,16 @@ std::uint16_t FloatToHalf(float value) {
     bits &= 0x7FFFFFFF;
     if (bits > 0x7F800000) return sign | 0x7E00;
     if (bits >= 0x477FF000) return sign | 0x7C00;
-    if (bits < 0x38800000) return sign | static_cast<std::uint16_t>(std::nearbyint(std::bit_cast<float>(bits) * 16777216.0f));
+    if (bits < 0x33000000) return sign;
+    if (bits < 0x38800000) {
+        const auto shift = 126u - (bits >> 23);
+        const auto significand = (bits & 0x7FFFFF) | 0x800000;
+        const auto halfway = 1u << (shift - 1);
+        const auto rest = significand & ((1u << shift) - 1);
+        auto half = significand >> shift;
+        if (rest > halfway || (rest == halfway && (half & 1))) ++half;
+        return sign | static_cast<std::uint16_t>(half);
+    }
     std::uint32_t half = ((((bits >> 23) - 112) << 10) | ((bits & 0x7FFFFF) >> 13));
     const std::uint32_t rest = bits & 0x1FFF;
     if (rest > 0x1000 || (rest == 0x1000 && (half & 1))) ++half;
@@ -1024,6 +1034,7 @@ int APS5_VABI sceAcmBatchWait(AcmContextId context, AcmBatchId batch, uint32_t t
     if (state == nullptr) return SCE_ACM_ERROR_BAD_CONTEXT;
     std::lock_guard lock(state->mutex);
     if (state->destroyed) return SCE_ACM_ERROR_BAD_CONTEXT;
+    if (batch == NoBatch) return 0;
     if (batch == 0 || batch > state->completed) NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -1319,25 +1330,21 @@ int APS5_VABI sceAcmBatchJobNotification(AcmBatchInfo* batch, std::uint32_t valu
     if (value == 0 || !batch || !notification) return SCE_ACM_ERROR_BAD_POINTER;
     if (reinterpret_cast<std::uintptr_t>(notification) & 0x7f) return SCE_ACM_ERROR_ALIGNMENT;
     AcmBatchInfo localBatch{};
-    const bool copiedIn = GuestCopyIn_nid_no_patch(&localBatch, batch, sizeof(localBatch));
-    if (!copiedIn) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!GuestCopyIn_nid_no_patch(&localBatch, batch, sizeof(localBatch))) GuestFault_nid_no_patch(__func__);
     const std::uint64_t offset = localBatch.offset;
     if (offset > localBatch.buffer_size || localBatch.buffer_size - offset < 0x10) return SCE_ACM_ERROR_BATCH_FULL;
-    const bool batchWritable = GuestCopyOut_nid_no_patch(&batch->offset, &localBatch.offset, sizeof(localBatch.offset));
-    if (!batchWritable) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!GuestCopyOut_nid_no_patch(&batch->offset, &localBatch.offset, sizeof(localBatch.offset))) GuestFault_nid_no_patch(__func__);
     std::byte existingWords[0x10]{};
-    const bool bufWritable = GuestCopyIn_nid_no_patch(existingWords, static_cast<const std::byte*>(localBatch.buffer) + offset, sizeof(existingWords)) &&
-        GuestCopyOut_nid_no_patch(static_cast<std::byte*>(localBatch.buffer) + offset, existingWords, sizeof(existingWords));
-    if (!bufWritable) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!GuestCopyIn_nid_no_patch(existingWords, static_cast<const std::byte*>(localBatch.buffer) + offset, sizeof(existingWords)) ||
+        !GuestCopyOut_nid_no_patch(static_cast<std::byte*>(localBatch.buffer) + offset, existingWords, sizeof(existingWords))) {
+        GuestFault_nid_no_patch(__func__);
+    }
     const std::byte zeroNotification[0x80]{};
-    const bool copiedNotif = GuestCopyOut_nid_no_patch(notification, zeroNotification, sizeof(zeroNotification));
-    if (!copiedNotif) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!GuestCopyOut_nid_no_patch(notification, zeroNotification, sizeof(zeroNotification))) GuestFault_nid_no_patch(__func__);
     const std::uint64_t words[2] = {0xeu | (static_cast<std::uint64_t>(static_cast<std::uint8_t>(value)) << 24), reinterpret_cast<std::uintptr_t>(notification)};
-    const bool copiedBuf = GuestCopyOut_nid_no_patch(static_cast<std::byte*>(localBatch.buffer) + offset, words, sizeof(words));
-    if (!copiedBuf) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!GuestCopyOut_nid_no_patch(static_cast<std::byte*>(localBatch.buffer) + offset, words, sizeof(words))) GuestFault_nid_no_patch(__func__);
     const std::uint64_t end = offset + sizeof(words);
-    const bool copiedBack = GuestCopyOut_nid_no_patch(&batch->offset, &end, sizeof(end));
-    if (!copiedBack) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!GuestCopyOut_nid_no_patch(&batch->offset, &end, sizeof(end))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -1349,12 +1356,12 @@ void* APS5_VABI libSceAcmUnknown_9_plus_f3tPdeyP0_nid_no_patch(void* ring) {
     if (!ring) return nullptr;
     constexpr std::size_t ringBytes = 0x14;
     const auto address = reinterpret_cast<std::uintptr_t>(ring);
-    if (address > std::numeric_limits<std::uintptr_t>::max() - ringBytes) return nullptr;
+    if (address > std::numeric_limits<std::uintptr_t>::max() - ringBytes) GuestFault_nid_no_patch(__func__);
     std::array<std::byte, ringBytes> fields{};
     const int savedErrno = errno;
     const bool readable = GuestCopyIn_nid_no_patch(fields.data(), ring, fields.size());
     errno = savedErrno;
-    if (!readable) return nullptr;
+    if (!readable) GuestFault_nid_no_patch(__func__);
     std::uint64_t base = 0;
     std::uint32_t capacity = 0;
     std::uint32_t count = 0;
@@ -1372,7 +1379,7 @@ void* APS5_VABI libSceAcmUnknown_9_plus_f3tPdeyP0_nid_no_patch(void* ring) {
     const std::array<std::uint32_t, 2> updated{nextCount, next};
     const bool writable = GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(address + 0xc), updated.data(), sizeof(updated));
     errno = savedErrno;
-    if (!writable) return nullptr;
+    if (!writable) GuestFault_nid_no_patch(__func__);
     return reinterpret_cast<void*>(base + (static_cast<std::uint64_t>(next << 8) << 2));
 }
 APS5_EXPORT("9+f3tPdeyP0", libSceAcmUnknown_9_plus_f3tPdeyP0_nid_no_patch);

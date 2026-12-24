@@ -1,7 +1,10 @@
 import argparse
+import errno
 import heapq
 import html
+import io
 import math
+import os
 import re
 import sys
 import zlib
@@ -43,8 +46,11 @@ def iter_window_slices(trace, start_us, end_us, threads=None):
                     upper = middle
             slices = islice(slices, lower)
         for ts, dur, slice_name, depth, _ in slices:
+            finish = ts + dur
+            if finish <= start_us:
+                continue
             begin = max(ts, start_us)
-            end = min(ts + dur, end_us)
+            end = min(finish, end_us)
             if end > begin:
                 yield {"thread": name, "tid": tid, "ts": begin, "dur": end - begin,
                        "name": slice_name, "depth": depth}
@@ -146,6 +152,32 @@ def pixel_width(value):
     return number
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(arguments=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -159,7 +191,7 @@ def main(arguments=None):
     parser.add_argument("--max-slices", type=positive_integer, default=5000, help="bars to draw, longest first (default 5000)")
     parser.add_argument("--width", type=pixel_width, default=1000, help="width of the time axis in pixels (default 1000)")
     options = parser.parse_args(arguments)
-    trace = trace_digest.load_trace(options.trace)
+    trace = trace_digest.load_trace(options.trace, include_batches=False)
     start_us = options.from_ms * 1000.0
     if options.to_ms is None:
         end_us = max(chain(
@@ -191,7 +223,7 @@ def main(arguments=None):
     if output.absolute() == options.trace.absolute() or (output.exists() and output.samefile(options.trace)):
         raise ValueError("output must not overwrite the input trace")
     output.write_text(page(svg(laid), options.trace.name, notes), encoding="utf-8", errors="backslashreplace")
-    print(f"wrote {output}")
+    write_stdout(f"wrote {output}\n")
     return 0
 
 

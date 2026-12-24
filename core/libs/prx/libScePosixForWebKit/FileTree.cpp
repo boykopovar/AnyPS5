@@ -73,6 +73,7 @@ std::string Join(const std::string& path, const std::string& name) {
 }
 
 int BasenameOffset(const std::string& path) {
+    if (path == "/") return 0;
     const auto slash = path.rfind('/');
     return slash == std::string::npos ? 0 : static_cast<int>(slash + 1);
 }
@@ -139,7 +140,6 @@ extern "C" int APS5_VABI nftw_nid_postfix(const char* path, int (APS5_VABI *fn)(
         *__error_nid_postfix() = GuestEinval;
         return -1;
     }
-    if (flags & ~(FtwPhys | FtwMount | FtwDepth | FtwChdir)) NotImplemented_nid_no_patch(__func__);
     std::string copy;
     if (const int error = CopyGuestPath_nid_no_patch(path, copy)) {
         *__error_nid_postfix() = error;

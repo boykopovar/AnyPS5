@@ -368,20 +368,8 @@ public:
         });
     }
 
-    bool LaunchedBit(const IrValue* bit) {
-        return Prove(bit, Proof::LaunchedBit, [this](const IrValue* value) {
-            if (ZeroBit(value)) return true;
-            if (value->HasImmediate()) return false;
-            if (Is(value, IrOpcode::LogicalAnd)) return LaunchedBit(value->Argument(0)) || LaunchedBit(value->Argument(1));
-            if (Is(value, IrOpcode::SelectU1)) return LaunchedBit(value->Argument(1)) && LaunchedBit(value->Argument(2));
-            if (Is(value, IrOpcode::Phi)) return Incoming(value, [this](const IrValue* incoming) { return LaunchedBit(incoming); });
-            const auto words = LaneBitWords(value);
-            return words && LaunchedWord((*words)[0], 0u) && LaunchedWord((*words)[1], 1u);
-        });
-    }
-
 private:
-    enum class Proof : std::uint8_t { ZeroBit, NotHelper, LowWord, HighWord, LowWord64, HighWord64, LaunchedBit, LaunchedLow, LaunchedHigh, LaunchedLow64, LaunchedHigh64 };
+    enum class Proof : std::uint8_t { ZeroBit, NotHelper, LowWord, HighWord, LowWord64, HighWord64 };
     using Key = std::pair<const IrValue*, Proof>;
     struct Assumption {
         std::size_t depth;
@@ -441,7 +429,32 @@ private:
             }
             return ZeroBitOnEdge(value->Argument(1), junction, edge) && ZeroBitOnEdge(value->Argument(2), junction, edge);
         }
+        if (const auto words = LaneBitWords(value)) return WordOnEdge((*words)[0], 0u, junction, edge) && WordOnEdge((*words)[1], 1u, junction, edge);
         return ZeroBit(value);
+    }
+
+    bool WordOnEdge(const IrValue* word, std::uint32_t half, const IrBlock* junction, const IrBlock* edge) {
+        word = Resolved(word);
+        if (word == nullptr || !Spend()) return false;
+        if (Is(word, IrOpcode::Phi) && word->Parent() == junction) {
+            const auto* arm = ArmFrom(word, edge);
+            return arm != nullptr && Word(arm, half);
+        }
+        if (Is(word, IrOpcode::BitwiseAnd32)) return WordOnEdge(word->Argument(0), half, junction, edge) || WordOnEdge(word->Argument(1), half, junction, edge);
+        if (Is(word, IrOpcode::BitwiseOr32)) return WordOnEdge(word->Argument(0), half, junction, edge) && WordOnEdge(word->Argument(1), half, junction, edge);
+        if (Is(word, IrOpcode::CompositeExtractU64)) return IsU32(word->Argument(1), half) && Word64OnEdge(word->Argument(0), half, junction, edge);
+        return Word(word, half);
+    }
+
+    bool Word64OnEdge(const IrValue* mask, std::uint32_t half, const IrBlock* junction, const IrBlock* edge) {
+        mask = Resolved(mask);
+        if (mask == nullptr || !Spend()) return false;
+        if (Is(mask, IrOpcode::Phi) && mask->Parent() == junction) {
+            const auto* arm = ArmFrom(mask, edge);
+            return arm != nullptr && Word64(arm, half);
+        }
+        if (Is(mask, IrOpcode::CompositeConstructU64)) return WordOnEdge(mask->Argument(half), half, junction, edge);
+        return Word64(mask, half);
     }
 
     template<typename TCheck>
@@ -520,38 +533,6 @@ private:
             switch (value->Opcode()) {
                 case IrOpcode::CompositeConstructU64: return Word(value->Argument(half), half);
                 case IrOpcode::Phi: return Incoming(value, [this, half](const IrValue* incoming) { return Word64(incoming, half); });
-                default: return false;
-            }
-        });
-    }
-
-    bool LaunchedWord(const IrValue* word, std::uint32_t half) {
-        return Prove(word, half == 0u ? Proof::LaunchedLow : Proof::LaunchedHigh, [this, half](const IrValue* value) {
-            if (Word(value, half)) return true;
-            if (value->HasImmediate()) return false;
-            switch (value->Opcode()) {
-                case IrOpcode::CompositeExtractU32x4: {
-                    const auto* ballot = Resolved(value->Argument(0));
-                    return IsU32(value->Argument(1), half) && Is(ballot, IrOpcode::Ballot) && LaunchedBit(ballot->Argument(0));
-                }
-                case IrOpcode::CompositeExtractU64: return IsU32(value->Argument(1), half) && LaunchedWord64(value->Argument(0), half);
-                case IrOpcode::BitwiseAnd32: return LaunchedWord(value->Argument(0), half) || LaunchedWord(value->Argument(1), half);
-                case IrOpcode::BitwiseOr32: return LaunchedWord(value->Argument(0), half) && LaunchedWord(value->Argument(1), half);
-                case IrOpcode::Phi: return Incoming(value, [this, half](const IrValue* incoming) { return LaunchedWord(incoming, half); });
-                default: return false;
-            }
-        });
-    }
-
-    bool LaunchedWord64(const IrValue* mask, std::uint32_t half) {
-        return Prove(mask, half == 0u ? Proof::LaunchedLow64 : Proof::LaunchedHigh64, [this, half](const IrValue* value) {
-            if (Word64(value, half)) return true;
-            if (value->HasImmediate()) return false;
-            switch (value->Opcode()) {
-                case IrOpcode::CompositeConstructU64: return LaunchedWord(value->Argument(half), half);
-                case IrOpcode::WqmU64: return LaunchedWord64(value->Argument(0), half);
-                case IrOpcode::BitwiseAnd64: return LaunchedWord64(value->Argument(0), half) || LaunchedWord64(value->Argument(1), half);
-                case IrOpcode::Phi: return Incoming(value, [this, half](const IrValue* incoming) { return LaunchedWord64(incoming, half); });
                 default: return false;
             }
         });
@@ -910,7 +891,7 @@ bool CrossesRowsOf(const IrValue* value, const IrValue* scan, bool narrow) {
     return flags.x16 && !flags.fetchInactive && Resolved(permlane->Argument(0)) == scan && IsU32(permlane->Argument(1), 0xffffffffu) && IsU32(permlane->Argument(2), 0xffffffffu) && EveryLaneBit(permlane->Argument(3), narrow);
 }
 
-std::optional<HalfWaveScan> MatchHalfWaveScan(const IrValue* value, IrShaderStage stage, bool narrow, bool anyKeys = false, bool launchedKeys = false) {
+std::optional<HalfWaveScan> MatchHalfWaveScan(const IrValue* value, IrShaderStage stage, bool narrow, bool anyKeys = false, bool quadCombined = false) {
     const auto* combined = Unmasked(Resolved(value), narrow);
     std::optional<std::array<const IrValue*, 2>> operands;
     const auto reduction = std::find_if(WaveReductions.begin(), WaveReductions.end(), [&](const WaveReduction& candidate) { return (operands = ReductionOperands(combined, candidate)).has_value(); });
@@ -924,7 +905,7 @@ std::optional<HalfWaveScan> MatchHalfWaveScan(const IrValue* value, IrShaderStag
     const bool entryKeys = Is(source, IrOpcode::SelectU32) && IsU32(source->Argument(2), reduction->identity) && EntryLaneWalk{stage}.ZeroBit(source->Argument(0));
     const bool upperKeys = narrow && reduction->identity == 0u && !reduction->floating && UpperLaneWalk{stage}.ZeroValue(source);
     const bool selectedKeys = anyKeys && Is(source, IrOpcode::SelectU32) && IsU32(source->Argument(2), reduction->identity);
-    const bool helperKeys = !entryKeys && !upperKeys && !selectedKeys && launchedKeys && Is(source, IrOpcode::SelectU32) && IsU32(source->Argument(2), reduction->identity) && EntryLaneWalk{stage}.LaunchedBit(source->Argument(0));
+    const bool helperKeys = !entryKeys && !upperKeys && !selectedKeys && quadCombined && Is(source, IrOpcode::SelectU32) && IsU32(source->Argument(2), reduction->identity);
     if (!entryKeys && !upperKeys && !selectedKeys && !helperKeys) return std::nullopt;
     return HalfWaveScan{&*reduction, source, helperKeys};
 }
@@ -1204,21 +1185,52 @@ std::uint32_t CombineReduction(SpirvEmitterState& state, const WaveReduction& re
         case IrOpcode::SMax32: return EmitExt(state, TypeU32(state), GLSLstd450SMax, {lhs, rhs});
         case IrOpcode::BitwiseAnd32: return Binary(state, spv::OpBitwiseAnd, TypeU32(state), lhs, rhs);
         case IrOpcode::BitwiseOr32: return Binary(state, spv::OpBitwiseOr, TypeU32(state), lhs, rhs);
-        default: FailEmit("a quad-combined half-wave reduction needs an idempotent integer reduction");
+        case IrOpcode::IAdd32: return EmitAddU32(state, lhs, rhs);
+        default: FailEmit("a quad-combined half-wave reduction needs an integer reduction");
     }
+}
+
+std::uint32_t HelperInvocationValue(SpirvEmitterState& state) {
+    auto variable = InputVariableForKind(state, StageInputKind::HelperInvocation);
+    if (variable == 0u) {
+        variable = state.lockHelperVariable;
+        if (variable == 0u) {
+            variable = DefineInterfaceVariable(state, TypeBool(state), spv::StorageClassInput, "gl_HelperInvocation");
+            state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationBuiltIn, spv::BuiltInHelperInvocation);
+            state.lockHelperVariable = variable;
+        }
+    }
+    const auto value = state.module.AllocateId();
+    state.module.AddFunction(spv::OpLoad, TypeBool(state), value, variable);
+    if (state.quadPixelUncovered != 0u) return Binary(state, spv::OpLogicalOr, TypeBool(state), value, state.quadPixelUncovered);
+    return value;
 }
 
 std::uint32_t EmitQuadCombinedReduction(SpirvEmitterState& state, const WaveReduction& reduction, std::uint32_t keys) {
     state.module.EmitCapability(spv::CapabilityGroupNonUniformQuad);
     state.module.EmitCapability(spv::CapabilityGroupNonUniformArithmetic);
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
     std::array<std::uint32_t, 4> lanes{};
     for (std::uint32_t lane = 0; lane < 4u; ++lane) {
         lanes[lane] = state.module.AllocateId();
-        state.module.AddFunction(spv::OpGroupNonUniformQuadBroadcast, TypeU32(state), lanes[lane], ConstantU32(state, spv::ScopeSubgroup), keys, ConstantU32(state, lane));
+        state.module.AddFunction(spv::OpGroupNonUniformQuadBroadcast, u32, lanes[lane], ConstantU32(state, spv::ScopeSubgroup), keys, ConstantU32(state, lane));
     }
     const auto quad = CombineReduction(state, reduction, CombineReduction(state, reduction, lanes[0], lanes[1]), CombineReduction(state, reduction, lanes[2], lanes[3]));
+    auto contribution = quad;
+    if (reduction.opcode == IrOpcode::IAdd32) {
+        const auto keep = Unary(state, spv::OpLogicalNot, boolean, HelperInvocationValue(state));
+        auto owner = ConstantU32(state, 4u);
+        for (const auto lane : {3u, 2u, 1u, 0u}) {
+            const auto keeper = state.module.AllocateId();
+            state.module.AddFunction(spv::OpGroupNonUniformQuadBroadcast, boolean, keeper, ConstantU32(state, spv::ScopeSubgroup), keep, ConstantU32(state, lane));
+            owner = Select(state, u32, keeper, ConstantU32(state, lane), owner);
+        }
+        const auto quadLane = Binary(state, spv::OpBitwiseAnd, u32, EmitSubgroupLocalInvocationId(state), ConstantU32(state, 3u));
+        contribution = Select(state, u32, Binary(state, spv::OpIEqual, boolean, quadLane, owner), quad, ConstantU32(state, 0u));
+    }
     const auto result = state.module.AllocateId();
-    state.module.AddFunction(reduction.reduce, TypeU32(state), result, ConstantU32(state, spv::ScopeSubgroup), static_cast<std::uint32_t>(spv::GroupOperationReduce), quad);
+    state.module.AddFunction(reduction.reduce, u32, result, ConstantU32(state, spv::ScopeSubgroup), static_cast<std::uint32_t>(spv::GroupOperationReduce), contribution);
     return result;
 }
 
@@ -1234,7 +1246,7 @@ std::optional<std::uint32_t> EmitHalfWaveReduction(SpirvValueEmitContext& ctx, c
     if (narrow) scan = MatchHalfWaveScan(inst.Argument(0), stage, true);
     if (!scan && QuadCombinedHalfWave(state)) {
         scan = MatchHalfWaveScan(inst.Argument(0), stage, false, false, true);
-        if (scan && (scan->reduction->floating || scan->reduction->opcode == IrOpcode::IAdd32)) scan.reset();
+        if (scan && scan->reduction->floating) scan.reset();
     }
     if (!scan) return std::nullopt;
     if (scan->helperKeys) return lane >= 32u ? ConstantU32(state, scan->reduction->identity) : EmitQuadCombinedReduction(state, *scan->reduction, ctx.Def(scan->source));
@@ -1626,9 +1638,22 @@ std::uint32_t EmitFPSqrt(SpirvEmitterState& state, std::uint32_t arg0) {
     return ExactReciprocal() ? HardwareRoot32(state, arg0, device) : device;
 }
 
+std::uint32_t Exp2SeriesNearZero(SpirvEmitterState& state, std::uint32_t value) {
+    const auto scaled = ExactMul(state, value, ConstantF32(state, 0x3f317218u));
+    auto polynomial = ConstantF32(state, 0x3ab60b61u);
+    for (const std::uint32_t coefficient : {0x3c088889u, 0x3d2aaaabu, 0x3e2aaaabu, 0x3f000000u, 0x3f800000u}) {
+        polynomial = Exact(state, EmitExt(state, TypeF32(state), GLSLstd450Fma, {polynomial, scaled, ConstantF32(state, coefficient)}));
+    }
+    return Exact(state, EmitExt(state, TypeF32(state), GLSLstd450Fma, {scaled, polynomial, ConstantF32(state, 0x3f800000u)}));
+}
+
 std::uint32_t EmitFPExp2(SpirvEmitterState& state, std::uint32_t arg0) {
     if (ExactReciprocal()) return HardwareTranscendental32(state, IrOpcode::FPExp2, arg0);
-    return EmitExt(state, TypeF32(state), GLSLstd450Exp2, {arg0});
+    const auto value = EmitExt(state, TypeF32(state), GLSLstd450Exp2, {arg0});
+    const auto near = Binary(state, spv::OpFOrdLessThanEqual, TypeBool(state), EmitExt(state, TypeF32(state), GLSLstd450FAbs, {arg0}), ConstantF32(state, 0x3e000000u));
+    return EmitValueOrDefaultIfCondition(state, near, TypeF32(state), value, [&] {
+        return Exp2SeriesNearZero(state, arg0);
+    });
 }
 
 std::uint32_t Log2SeriesNearOne(SpirvEmitterState& state, std::uint32_t difference) {
@@ -1836,6 +1861,7 @@ private:
 };
 
 std::uint32_t SampleNanQuery(SpirvValueEmitContext& ctx, const IrValue* source, std::uint32_t fallback) {
+    if (ctx.state.program.Resources().stage == IrShaderStage::Compute) return fallback;
     NormalizedSampleValues values(ctx.state);
     const auto images = values.Images(source);
     if (!images || images->empty()) return fallback;
@@ -1851,9 +1877,12 @@ std::uint32_t SampleNanQuery(SpirvValueEmitContext& ctx, const IrValue* source, 
 }
 
 std::uint32_t EmitSampleNanQuery(SpirvValueEmitContext& ctx, const IrValue& inst) {
-    const auto fallback = inst.Opcode() == IrOpcode::FPIsNan32 ? EmitFPIsNan32(ctx.state, ctx.Arg(inst, 0)) : EmitUGreaterThan32(ctx.state, ctx.Arg(inst, 0), ctx.Arg(inst, 1));
-    const auto source = NanQuerySource(&inst);
-    return source != nullptr ? SampleNanQuery(ctx, source, fallback) : fallback;
+    auto& state = ctx.state;
+    const auto* source = NanQuerySource(&inst);
+    if (inst.Opcode() == IrOpcode::FPIsNan32) return SampleNanQuery(ctx, source, EmitFPIsNan32(state, ctx.Arg(inst, 0)));
+    if (source == nullptr) return EmitUGreaterThan32(state, ctx.Arg(inst, 0), ctx.Arg(inst, 1));
+    auto& raw = EmitF32NanSource(state, ctx.Def(source), false);
+    return SampleNanQuery(ctx, source, EmitF32NanPredicate(state, raw));
 }
 
 std::uint32_t EmitIdentity(SpirvValueEmitContext&, std::uint32_t value) {
@@ -1986,6 +2015,15 @@ std::uint32_t EmitReadFirstLane(SpirvValueEmitContext& ctx, const IrValue& inst)
         const auto result = state.module.AllocateId();
         if (EmitWaveSum(state, result, Select(state, TypeU32(state), own, ctx.Arg(inst, 0), ConstantU32(state, 0u)))) return result;
     }
+    if (ctx.otherHalf != nullptr && state.requirements.subgroupLocalInvocationId && WaveSumUsable(state)) {
+        const auto physical = Binary(state, spv::OpBitwiseAnd, TypeU32(state), lane, ConstantU32(state, 31u));
+        const auto host = Binary(state, spv::OpBitwiseAnd, TypeU32(state), EmitSubgroupLocalInvocationId(state), ConstantU32(state, 31u));
+        const auto own = Binary(state, spv::OpIEqual, TypeBool(state), host, physical);
+        const auto inHigh = Binary(state, spv::OpINotEqual, TypeBool(state), Binary(state, spv::OpBitwiseAnd, TypeU32(state), lane, ConstantU32(state, 32u)), ConstantU32(state, 0u));
+        const auto value = Select(state, TypeU32(state), inHigh, ctx.HalfArg(inst, 0, 1u), ctx.HalfArg(inst, 0, 0u));
+        const auto result = state.module.AllocateId();
+        if (EmitWaveSum(state, result, Select(state, TypeU32(state), own, value, ConstantU32(state, 0u)))) return result;
+    }
     return ctx.Shuffle(inst, 0, lane);
 }
 
@@ -2104,7 +2142,7 @@ std::uint32_t EmitHalfSwapU32(SpirvValueEmitContext& ctx, const IrValue& inst) {
     auto& state = ctx.state;
     if (state.program.WaveSize() != 64u) ctx.Fail(inst, "a half-wave exchange outside a wave64 program");
     if (ctx.otherHalf != nullptr) return ctx.HalfArg(inst, 0, ctx.half ^ 1u);
-    if (!state.spannedWave && (HostSubgroupSingleLane(state) || state.hostSubgroupSize < 64u)) ctx.Fail(inst, "a half-wave exchange without a 64-lane host subgroup");
+    if (!state.spannedWave && !state.narrowWaveExchange && (HostSubgroupSingleLane(state) || state.hostSubgroupSize < 64u)) ctx.Fail(inst, "a half-wave exchange without a 64-lane host subgroup");
     return ctx.Shuffle(inst, 0, Binary(state, spv::OpBitwiseXor, TypeU32(state), EmitLaneId(state), ConstantU32(state, 32u)));
 }
 
@@ -2271,7 +2309,10 @@ std::uint32_t EmitShiftRightArithmetic32(SpirvEmitterState& state, std::uint32_t
     return EmitNative<spv::OpShiftRightArithmetic, IrType::U32>(state, arg0, arg1);
 }
 
-std::uint32_t EmitBitwiseAnd32(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1) {
+std::uint32_t EmitBitwiseAnd32(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t arg0, std::uint32_t arg1) {
+    auto& state = ctx.state;
+    if (ImmediateBits(inst.Argument(1), 0x7fffffffu)) return EmitF32NanSource(state, arg0, false).magnitude;
+    if (ImmediateBits(inst.Argument(0), 0x7fffffffu)) return EmitF32NanSource(state, arg1, false).magnitude;
     return EmitNative<spv::OpBitwiseAnd, IrType::U32>(state, arg0, arg1);
 }
 

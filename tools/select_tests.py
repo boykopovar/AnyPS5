@@ -483,7 +483,7 @@ def ctest_failed_indices(command):
     return set(indices)
 
 
-def ctest_rerun_arguments(arguments):
+def ctest_arguments(arguments):
     selectors = argparse.ArgumentParser(prog="select_tests.py ctest", add_help=False, allow_abbrev=False)
     selectors.add_argument("--rerun-failed", action="store_true")
     value_options = (
@@ -514,7 +514,44 @@ def ctest_rerun_arguments(arguments):
     config_args = [arg for config in settings.build_config for arg in ("-C", config)]
     index_only_selection = ["-U", "1", "-R", ".*", "-E", ".*"] if preset_args else []
     registry_args = [*preset_args, *config_args, *index_only_selection]
-    return [*remaining, *registry_args], registry_args
+    execution_args = [*remaining, *registry_args] if settings.rerun_failed else arguments
+    return execution_args, registry_args, settings.rerun_failed
+
+
+def test_references(root, symbol, graph):
+    if not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", symbol):
+        raise ValueError("expected one C++ identifier")
+    result = subprocess.run(["git", "grep", "--no-color", "--no-textconv", "--full-name", "--no-column",
+                             "--no-heading", "--no-break", "--no-recurse-submodules", "-n", "-z", "-I",
+                             "-F", "-w", "-e", symbol, "--",
+                             ":(glob)core/**/tests/**/*.cpp", ":(glob)core/**/tests/**/*.hpp",
+                             ":(glob)core/**/tests/**/*.h", ":(glob)core/**/tests/**/*.c"],
+                            cwd=root, capture_output=True)
+    if result.returncode not in (0, 1) or result.stderr:
+        raise ValueError(result.stderr.decode("utf-8", "replace").strip() or f"git grep failed ({result.returncode})")
+    lines = collections.defaultdict(list)
+    data = result.stdout
+    position = 0
+    while position < len(data):
+        end = data.index(b"\0", position)
+        path = data[position:end].decode("utf-8")
+        number = data.index(b"\0", end + 1)
+        lines[path].append(int(data[end + 1:number]))
+        position = data.index(b"\n", number + 1) + 1
+    matches = {path: [] for path in lines}
+    if graph is not None and lines:
+        names = collections.defaultdict(list)
+        for name, test in graph["tests"].items():
+            if test["target"] is not None:
+                names[test["target"]].append(name)
+        for target in sorted(names):
+            for path in lines.keys() & graph["closures"][target]:
+                matches[path].append({"output": target, "tests": sorted(names[target])})
+    return {"symbol": symbol, "references": [
+        {"path": path, "lines": lines[path], "executables": matches[path] if graph is not None else None}
+        for path in sorted(lines)],
+        "limits": "Text matches in tracked core/**/tests/**/*.{c,cpp,h,hpp} include comments and strings. "
+                  "Saved executable inputs do not establish execution or behavioral coverage."}
 
 
 def write_output(text):
@@ -552,10 +589,22 @@ def main(argv=None):
     t = sub.add_parser("targets", help="print the build outputs that the tests matching a ctest regular expression, and the fixtures ctest adds to them, run")
     t.add_argument("build")
     t.add_argument("regex", help="ctest -R regular expression")
+    r = sub.add_parser("references", help="find C++ test references and optional saved graph candidates",
+                       description="Find an identifier in tracked C++ tests without building or running them.")
+    r.add_argument("symbol", help="one identifier, for example sceAudioInGetGain")
+    r.add_argument("--graph", type=Path, help="saved dump from the corresponding source revision and configuration")
     c = sub.add_parser("ctest", help="run ctest on a tree, limited to the selected tests if select wrote any")
     c.add_argument("build")
     c.add_argument("arguments", nargs=argparse.REMAINDER, help="ctest arguments")
     args = parser.parse_args(argv)
+    if args.command == "references":
+        try:
+            graph = load_graph(args.graph) if args.graph is not None else None
+            report = test_references(Path(__file__).resolve().parents[1], args.symbol, graph)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        write_output(json.dumps(report, indent=2, sort_keys=True) + "\n")
+        return 0
     if args.command == "ctest":
         selected = Path(args.build, "select.tests")
         try:
@@ -573,11 +622,7 @@ def main(argv=None):
             parser.error(f"ctest not found: {command[0]}")
         if selection is None:
             return subprocess.run([*command, "--no-tests=error", *args.arguments]).returncode
-        arguments = args.arguments
-        rerun_failed = "--rerun-failed" in arguments
-        registry_args = []
-        if rerun_failed:
-            arguments, registry_args = ctest_rerun_arguments(arguments)
+        arguments, registry_args, rerun_failed = ctest_arguments(args.arguments)
         indices = CTEST_INDEX_PREFIX + ",".join(selection)
         with ctest_index_file(indices) as index_file:
             if selection:

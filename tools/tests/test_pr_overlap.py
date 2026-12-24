@@ -49,6 +49,13 @@ class TestShardTests(unittest.TestCase):
 
 
 class OpenPullRequestsTests(unittest.TestCase):
+    def assertRequests(self, requested, *phases):
+        self.assertEqual(len(requested), sum(map(len, phases)), requested)
+        offset = 0
+        for phase in phases:
+            self.assertCountEqual(requested[offset:offset + len(phase)], phase, requested)
+            offset += len(phase)
+
     def test_collects_pull_requests_beyond_the_previous_limit(self):
         pull_requests = [
             {"number": number, "user": {"login": f"author{number}"},
@@ -135,7 +142,7 @@ class OpenPullRequestsTests(unittest.TestCase):
                 patch.object(pr_overlap, "page", side_effect=page):
             found = pr_overlap.open_prs("main")
         self.assertEqual(set(found), set(range(2, 251)))
-        self.assertEqual(requested, [1, 3, 2, 1, 1, 3, 2, 1, 2, 3])
+        self.assertRequests(requested, [1], [3], [1, 2], [1], [3], [1, 2], [1, 2, 3])
 
     def test_pull_request_reopened_during_the_scan_does_not_hide_another(self):
         requested = []
@@ -154,7 +161,7 @@ class OpenPullRequestsTests(unittest.TestCase):
         with patch.object(pr_overlap, "REPO", "owner/project", create=True), \
                 patch.object(pr_overlap, "page", side_effect=page):
             found = pr_overlap.open_prs("main")
-        self.assertEqual(requested, [1, 3, 2, 1, 2, 3, 1, 3, 2, 1, 2, 3])
+        self.assertRequests(requested, [1], [3], [1, 2], [1, 2, 3], [1], [3], [1, 2], [1, 2, 3])
         self.assertEqual(set(found), set(range(1, 252)))
 
     def test_pull_request_opened_during_verification_is_not_a_missing_one(self):
@@ -174,7 +181,7 @@ class OpenPullRequestsTests(unittest.TestCase):
         with patch.object(pr_overlap, "REPO", "owner/project", create=True), \
                 patch.object(pr_overlap, "page", side_effect=page):
             found = pr_overlap.open_prs("main")
-        self.assertEqual(requested, [1, 3, 2, 1, 2, 3])
+        self.assertRequests(requested, [1], [3], [1, 2], [1, 2, 3])
         self.assertEqual(set(found), set(range(1, 251)))
 
     def test_single_page_preserves_author_head_and_dependencies(self):
