@@ -3748,6 +3748,11 @@ PlaneOwners& stencilOwners() {
     return *owners;
 }
 
+std::set<std::pair<VkDevice, std::uint64_t>>& endedRewrites() {
+    static auto* ended = new std::set<std::pair<VkDevice, std::uint64_t>>();
+    return *ended;
+}
+
 void takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address, VkImageAspectFlagBits aspect, bool created, VkImageAspectFlags clearAspects) {
     auto& entry = owners[{surface.context.device, address}];
     auto* owner = entry.surface;
@@ -5292,6 +5297,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     if (rewritten) surface->PublishToGuest(DepthReadCause::Reuse);
     if (surface != nullptr && ((overwrittenStencil && surface->PublishedUnderStorage()) || surface->GuestReplacedSincePublication())) {
         if (rewritten) {
+            endedRewrites().insert({context.device, target.address});
             static std::atomic<std::uint32_t> reports{0};
             if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] native multisample depth 0x%llx (%ux%u, %u samples) ends: the CPU rewrote its drawn depth plane; %zu drawn bytes of its planes went back to the guest's older value\n", static_cast<unsigned long long>(surface->target.address), surface->target.extent.width, surface->target.extent.height, surface->target.samples, surface->restoredGuestBytes);
         }
@@ -5328,6 +5334,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         surface->replacedHtile = false;
     }
     const bool created = surface == nullptr;
+    const bool rewriteEnded = created && endedRewrites().contains({context.device, target.address});
     if (!created) surface->ProveOverwrite();
     GuestAllocations::Lease creationLease;
     if (created) {
@@ -5341,7 +5348,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         if (stencilBytes != 0u) RequireNoResidentDepthRead_nid_no_patch(target.stencilAddress, static_cast<std::size_t>(stencilBytes), std::nullopt, true, DepthReadCause::Attachment);
         if (metadataBytes != 0u) RequireNoResidentDepthRead_nid_no_patch(target.htileAddress, static_cast<std::size_t>(metadataBytes), std::nullopt, true, DepthReadCause::Attachment);
         auto sampling = target.samples == 1u ? DepthSamplingState{} : prepareDepthSampling(context, target);
-        if (rewritten) Require(sampling.refusal.empty(), sampling.refusal);
+        if (rewriteEnded) Require(sampling.refusal.empty(), sampling.refusal);
         if (sampling.unevenPlanes && overwrittenStencil) {
             sampling.overwriteStencil = overwrittenStencil;
             sampling.initialStencil = static_cast<std::uint8_t>(~*overwrittenStencil);
@@ -5360,6 +5367,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
             InstallResidentImageReadGuard_nid_no_patch();
             fresh.samplingActive = true;
         }
+        if (target.samples == 1u || fresh.samplingActive) endedRewrites().erase({context.device, target.address});
         surface = surfaces().back().get();
     }
     if (surface->retired) surfacesSerial.fetch_add(1, std::memory_order_release);
@@ -6177,6 +6185,7 @@ void ClearDepthSurfaces(VkDevice device) {
     std::lock_guard lock(surfacesMutex());
     drawnDepth = nullptr;
     surfacesSerial.fetch_add(1, std::memory_order_release);
+    std::erase_if(endedRewrites(), [&](const auto& entry) { return entry.first == device; });
     std::erase_if(depthOwners(), [&](const auto& entry) { return entry.first.first == device; });
     std::erase_if(stencilOwners(), [&](const auto& entry) { return entry.first.first == device; });
     std::erase_if(surfaces(), [&](const auto& surface) { return surface->context.device == device; });

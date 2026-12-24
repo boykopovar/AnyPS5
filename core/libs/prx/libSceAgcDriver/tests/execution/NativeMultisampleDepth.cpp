@@ -5037,7 +5037,10 @@ void CheckDrawnDepthRewrittenByCpu(Context context, VkExtent2D extent, std::uint
     if (use == RewrittenDepthUse::RefusedImport) {
         auto other = target;
         other.clearDepth = 0.5f;
-        TargetRefuses([&] { DepthSurfaceView(context, other); }, "native multisample depth initial clear value is not implemented");
+        for (std::uint32_t attempt = 0u; attempt < 2u; ++attempt) TargetRefuses([&] { DepthSurfaceView(context, other); }, "native multisample depth initial clear value is not implemented");
+        Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "a rewritten depth plane was not imported after a refused import");
+        const auto imported = fetched(CachedSampledTexture(context, words), true);
+        for (std::size_t index = 0u; index < count; ++index) Require(imported[index] == std::bit_cast<std::uint32_t>(linear[index]), "the depth the CPU wrote was lost after a refused import, sample " + std::to_string(index));
         return;
     }
     const auto before = DepthSurfacesSerial();
