@@ -1680,7 +1680,7 @@ Recorder::~Recorder() {
     if (auto* submitter = QueueSubmitter::Existing(context.queue)) submitter->Drain();
     setWriteOnlyHazards(false);
     if (open != nullptr) discard(std::move(open));
-    if (!strandedKept.empty()) {
+    if (!stranded.empty()) {
         VkResult idle;
         {
             const QueueAccess access(context.queue);
@@ -1688,9 +1688,9 @@ Recorder::~Recorder() {
         }
         if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) {
             std::lock_guard lock(abandonedOwnersMutex);
-            for (auto& owners : strandedKept) abandonedOwners().push_back(std::move(owners));
+            for (auto& entry : stranded) abandonedOwners().push_back(std::move(entry.kept));
         }
-        strandedKept.clear();
+        stranded.clear();
     }
     if (context.bufferPool) context.bufferPool->DetachRecorder(id);
     ForgetHtileMasks_nid_no_patch(id);
@@ -5185,7 +5185,7 @@ void Recorder::publishPendingWrites(std::span<const std::pair<std::uint64_t, std
             if (open != nullptr) merged->insert(merged->end(), open->writes.begin(), open->writes.end());
             for (const auto& batch : inFlight) merged->insert(merged->end(), batch->writes.begin(), batch->writes.end());
             for (const auto* batch : finishing) merged->insert(merged->end(), batch->writes.begin(), batch->writes.end());
-            merged->insert(merged->end(), strandedWrites.begin(), strandedWrites.end());
+            for (const auto& entry : stranded) merged->insert(merged->end(), entry.writes.begin(), entry.writes.end());
             publishSettleState();
         }
         std::sort(merged->begin(), merged->end());
@@ -5353,7 +5353,7 @@ bool Recorder::PendingWriteOverlaps(std::uint64_t address, std::size_t bytes) co
     for (const auto& batch : inFlight) {
         if (overlaps(*batch, address, end)) return true;
     }
-    return std::any_of(strandedWrites.begin(), strandedWrites.end(), [&](const auto& range) { return address < range.second && range.first < end; });
+    return std::any_of(stranded.begin(), stranded.end(), [&](const Stranded& entry) { return std::any_of(entry.writes.begin(), entry.writes.end(), [&](const auto& range) { return address < range.second && range.first < end; }); });
 }
 
 bool Recorder::PendingStoreOverlaps(std::uint64_t address, std::size_t bytes) const {
@@ -5459,8 +5459,10 @@ bool Recorder::PendingWriteSettled(std::uint64_t address, std::size_t bytes) con
     for (const auto& batch : inFlight) {
         if (overlaps(*batch, address, end) && !signaled(*batch)) return false;
     }
-    for (const auto& [begin, finish] : strandedWrites) {
-        if (address < finish && begin < end) return false;
+    for (const auto& entry : stranded) {
+        for (const auto& [begin, finish] : entry.writes) {
+            if (address < finish && begin < end) return false;
+        }
     }
     return true;
 }
@@ -6422,6 +6424,7 @@ void Recorder::Submit() {
         CaptureTrace::Log("submit batch=%llu tokens=%s", static_cast<unsigned long long>(serial), tokensStr.c_str());
     }
     VkTimelineSemaphoreSubmitInfoKHR timelineInfo{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO_KHR};
+    if (batch->transferCommands != VK_NULL_HANDLE || batch->copyBackCommands != VK_NULL_HANDLE) batch->strandSlot.emplace_back();
     const VkSemaphore hold = std::exchange(submitHold, VK_NULL_HANDLE);
     if (batch->transferCommands != VK_NULL_HANDLE) submitTransfer(*batch);
     batch->copyBackWait = copyBackHazard(*batch);
@@ -7150,8 +7153,9 @@ std::exception_ptr Recorder::ReapForSubmission() {
 }
 
 void Recorder::strand(Batch& batch) {
-    strandedWrites.insert(strandedWrites.end(), batch.writes.begin(), batch.writes.end());
-    strandedKept.push_back(std::move(batch.kept));
+    batch.strandSlot.front().kept = std::move(batch.kept);
+    batch.strandSlot.front().writes = std::move(batch.writes);
+    stranded.splice(stranded.end(), batch.strandSlot);
     if (!validationFailure) validationFailure = std::make_exception_ptr(std::runtime_error("transfer queue work is still pending after vkDeviceWaitIdle failed"));
 }
 
@@ -7430,7 +7434,10 @@ void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
         resetPendingLabels();
         LabelDemand::ReleaseSubmitted(*this);
     }
-    if (batch->transferSignal != 0 && !transferIdle(waitTransfer(batch->transferSignal, "upload"))) strandedKept.push_back(std::move(batch->kept));
+    if (batch->transferSignal != 0 && !transferIdle(waitTransfer(batch->transferSignal, "upload"))) {
+        batch->strandSlot.front().kept = std::move(batch->kept);
+        stranded.splice(stranded.end(), batch->strandSlot);
+    }
     release(*batch);
     try {
         publishPendingWrites();
