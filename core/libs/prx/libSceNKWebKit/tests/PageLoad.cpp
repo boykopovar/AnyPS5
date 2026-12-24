@@ -1532,6 +1532,20 @@ void TestCallsThatStop() {
         scene.Load("<p>x");
         Require(Stopped([&] { scene.Turn(); }) == "NKWebKit page load: user scripts not implemented");
     }
+    for (const auto& [source, reason] : std::map<std::string, std::string>{{"@Import 'a.css';", "@import"}, {"p { background: URL(a.png) }", "url("},
+             {"p { background: \\75rl(a.png) }", "\\"}, {"p { background: image-set('a.png' 1x) }", "image-set("}, {"p { color: red }", ""}}) {
+        Scene scene("user style sheets");
+        const auto* group = WKPageGetPageGroup(scene.page);
+        WKPageGroupAddUserStyleSheet(group, Text("p { color: red }").Get(), nullptr, nullptr, nullptr, 0);
+        WKPageGroupAddUserStyleSheet(group, Text(source.c_str()).Get(), nullptr, nullptr, nullptr, 0);
+        WKPageLoadPlainTextString(scene.page, Text("x").Get());
+        ExpectEvents(Stopped([&] { scene.Turn(); }), reason.empty() ? "no error" : "NKWebKit page load: a user style sheet with the style text " + reason + " not implemented", __LINE__);
+        if (reason.empty()) continue;
+        WKPageGroupRemoveAllUserStyleSheets(group);
+        WKPageLoadPlainTextString(scene.page, Text("x").Get());
+        scene.Turn();
+        Require(WKFrameGetFrameLoadState(WKPageGetMainFrame(scene.page)) == 2);
+    }
     {
         Scene scene("rendering progress");
         WKPageNavigationClientV0 client{};

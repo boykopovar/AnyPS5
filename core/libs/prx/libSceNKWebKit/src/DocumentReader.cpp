@@ -418,7 +418,7 @@ private:
         if (tag.name == u"title") {
             insertTitle(readElementText(tag.name));
         } else if (tag.name == u"style") {
-            checkStyle(readElementText(tag.name));
+            CheckStyle(readElementText(tag.name), caller + ": a document");
         } else if (tag.name == u"table") {
             if (isDirectlyInTable()) closeTable();
             openTables.emplace_back();
@@ -538,18 +538,12 @@ private:
             stop(u"the attribute " + attribute.name);
         if (attribute.name == u"style") {
             if (attribute.value.find(u'&') != kEnd) stop(u"a character reference in a style");
-            checkStyle(attribute.value);
+            CheckStyle(attribute.value, caller + ": a document");
         }
         if (tag.name == u"meta" && attribute.name == u"http-equiv") {
             const auto value = Lowered(attribute.value);
             if (value != u"content-type" && value != u"content-language" && value != u"x-ua-compatible") stop(u"the http-equiv " + value);
         }
-    }
-
-    void checkStyle(std::u16string_view style) const {
-        const auto lowered = Lowered(style);
-        for (const auto word : {u"\\"sv, u"@import"sv, u"url("sv, u"image-set("sv})
-            if (lowered.find(word) != kEnd) stop(u"the style text " + std::u16string(word));
     }
 
     std::u16string_view readElementText(std::u16string_view name) {
@@ -685,6 +679,12 @@ DocumentText ReadDocument(const std::vector<std::uint8_t>& bytes, const std::opt
     DocumentReader reader(text, caller, true);
     auto title = reader.ReadTitle();
     return {std::move(title), !reader.FoundEncoding()};
+}
+
+void CheckStyle(std::u16string_view style, const std::string& caller) {
+    const auto lowered = Lowered(style);
+    for (const auto word : {u"\\"sv, u"@import"sv, u"url("sv, u"image-set("sv})
+        if (lowered.find(word) != kEnd) NotImplemented_nid_no_patch((caller + " with the style text " + EncodeUtf8(word)).c_str());
 }
 
 void CheckDefaultEncoding(const std::u16string& encoding, const std::string& caller) {

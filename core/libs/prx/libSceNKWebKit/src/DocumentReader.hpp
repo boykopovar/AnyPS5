@@ -14,6 +14,7 @@ struct DocumentText {
 };
 
 DocumentText ReadDocument(const std::vector<std::uint8_t>& bytes, const std::optional<std::u16string>& encoding, const std::string& caller);
+void CheckStyle(std::u16string_view style, const std::string& caller);
 void CheckDefaultEncoding(const std::u16string& encoding, const std::string& caller);
 
 }  // namespace NKWebKit

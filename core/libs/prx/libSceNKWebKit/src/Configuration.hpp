@@ -301,6 +301,7 @@ public:
 class UserContentController final : public ObjectOf<ObjectType::UserContentController> {
 public:
     std::vector<Retained<UserScript>> userScripts;
+    std::vector<Retained<UserStyleSheet>> userStyleSheets;
     std::vector<Retained<Object>> contentRuleLists;
 };
 
@@ -355,7 +356,6 @@ public:
     std::u16string identifier;
     Retained<Object> preferences;
     Retained<UserContentController> userContentController;
-    std::vector<Retained<Object>> userStyleSheets;
     std::vector<Page*> pages;
     std::u16string userStyleSheetLocation;
 };

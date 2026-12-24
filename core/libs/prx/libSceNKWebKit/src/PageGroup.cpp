@@ -64,11 +64,11 @@ void APS5_VABI WKPageGroupAddUserStyleSheet(
     sheet->allowedURLPatterns = Patterns(allowedURLPatterns, __func__);
     sheet->blockedURLPatterns = Patterns(blockedURLPatterns, __func__);
     sheet->forMainFrameOnly = injectedFrames == 1;
-    group->userStyleSheets.push_back(std::move(sheet));
+    group->userContentController->userStyleSheets.push_back(std::move(sheet));
 }
 
 void APS5_VABI WKPageGroupRemoveAllUserStyleSheets(const void* pageGroup) {
-    NKWebKit::Cast<NKWebKit::PageGroup>(pageGroup, __func__)->userStyleSheets.clear();
+    NKWebKit::Cast<NKWebKit::PageGroup>(pageGroup, __func__)->userContentController->userStyleSheets.clear();
 }
 
 void APS5_VABI WKPageGroupAddUserScript(

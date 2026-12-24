@@ -710,8 +710,9 @@ void PageLoader::webPageReceivedPolicyDecision(const Load& load, bool use) {
 
 void PageLoader::webPageLoadSubstituteData(const Load& load) {
     if (provisionalLoad != load) return;
-    if (!static_cast<const UserContentController&>(*page.configuration->userContentController).userScripts.empty())
-        NotImplemented_nid_no_patch("NKWebKit page load: user scripts");
+    const auto& userContent = static_cast<const UserContentController&>(*page.configuration->userContentController);
+    if (!userContent.userScripts.empty()) NotImplemented_nid_no_patch("NKWebKit page load: user scripts");
+    for (const auto& sheet : userContent.userStyleSheets) CheckStyle(sheet->source, "NKWebKit page load: a user style sheet");
     if (load->usesDefaultEncoding) {
         const auto& preferences = static_cast<const Preferences&>(*page.preferences);
         CheckDefaultEncoding(preferences.GetString(u"DefaultTextEncodingName").value_or(std::u16string()), "NKWebKit page load");
