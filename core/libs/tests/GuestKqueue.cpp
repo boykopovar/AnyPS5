@@ -19,6 +19,7 @@
 #include <vector>
 #ifdef _WIN32
 #include <aclapi.h>
+#include "prx/libkernel/Equeue/include/EdgeWatch.hpp"
 #include <windows.h>
 #elif defined(__linux__)
 #include <sched.h>
@@ -2512,6 +2513,133 @@ static void WriterEdges() {
 }
 #endif
 
+#ifndef __APPLE__
+static void DirectionEdges() {
+    const int kq = kqueue_nid_postfix();
+    int pair[2];
+    char buffer[16]{};
+    Require(socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
+    Require(Apply(kq, Change(static_cast<std::uintptr_t>(pair[0]), EvfiltWrite, EvAdd | EvClear)) == 0);
+    ExpectEvents(kq, 1, "registering a socket writer");
+    Require(send_nid_postfix(pair[1], "abcde", 5, 0) == 5);
+    Require(recv_nid_postfix(pair[0], buffer, sizeof(buffer), 0) == 5);
+    ExpectEvents(kq, 0, "a receive on a socket watched for writing");
+    Require(Apply(kq, Change(static_cast<std::uintptr_t>(pair[0]), EvfiltWrite, EvDelete)) == 0);
+    Require(Apply(kq, Change(static_cast<std::uintptr_t>(pair[0]), EvfiltRead, EvAdd | EvClear)) == 0);
+    Require(send_nid_postfix(pair[1], "abcde", 5, 0) == 5);
+    ExpectEvents(kq, 1, "a message on a socket watched for reading");
+    Require(fcntl_nid_postfix(pair[0], SetStatusFlags, NonBlocking) == 0);
+    const std::string chunk(4096, 'x');
+    while (send_nid_postfix(pair[0], chunk.data(), chunk.size(), 0) > 0) {}
+    Require(*__error_nid_postfix() == GuestEagain);
+    ExpectEvents(kq, 0, "a refused send on a socket watched for reading");
+    Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0 && close_nid_postfix(kq) == 0);
+}
+#endif
+
+#ifdef _WIN32
+static int racingQueue = -1;
+static int racingEvents = 0;
+static int racingDescriptor = -1;
+
+static void PollInRace() {
+    KernelEvent events[4]{};
+    racingEvents += Poll(racingQueue, events, 4);
+}
+
+static void WaitInRace() {
+    KernelEvent events[4]{};
+    racingEvents += Wait(racingQueue, events, 4);
+}
+
+static void CloseInRace() {
+    EdgeWatchRaceForTests_nid_no_patch(nullptr);
+    Require(close_nid_postfix(racingDescriptor) == 0);
+}
+
+template <typename TReceive>
+static int EventsAroundReceive(int kq, void (*hook)(), TReceive receive) {
+    racingQueue = kq;
+    racingEvents = 0;
+    EdgeWatchRaceForTests_nid_no_patch(hook);
+    receive();
+    EdgeWatchRaceForTests_nid_no_patch(nullptr);
+    return racingEvents;
+}
+
+static void ExpectOneArrival(int kq, int duringReceive, const char* step) {
+    KernelEvent events[4]{};
+    const int first = Poll(kq, events, 4);
+    const int second = Poll(kq, events, 4);
+    if (duringReceive + first + second == 1) return;
+    ++missedEdges;
+    std::fprintf(stderr, "kqueue edges: %d events instead of 1 for %s\n", duringReceive + first + second, step);
+}
+
+static void UncountedReceiveEdges() {
+    const int kq = kqueue_nid_postfix();
+    const int receiver = socket_nid_postfix(Inet, Datagram, 0);
+    const int sender = socket_nid_postfix(Inet, Datagram, 0);
+    const auto name = LoopbackName(receiver);
+    char buffer[16]{};
+    const auto receive = [&] { Require(recv_nid_postfix(receiver, buffer, sizeof(buffer), 0) == 5); };
+    Require(connect_nid_postfix(sender, name.data(), static_cast<std::uint32_t>(name.size())) == 0);
+    Require(Apply(kq, Change(static_cast<std::uintptr_t>(receiver), EvfiltRead, EvAdd | EvClear)) == 0);
+    Require(send_nid_postfix(sender, "abcde", 5, 0) == 5 && send_nid_postfix(sender, "fghij", 5, 0) == 5);
+    ExpectOneArrival(kq, EventsAroundReceive(kq, PollInRace, receive), "datagrams seen while one is received but not counted");
+    receive();
+    ExpectEvents(kq, 0, "a drained datagram socket");
+    Require(send_nid_postfix(sender, "klmno", 5, 0) == 5 && send_nid_postfix(sender, "pqrst", 5, 0) == 5);
+    if (EventsAroundReceive(kq, WaitInRace, receive) != 1) {
+        ++missedEdges;
+        std::fprintf(stderr, "kqueue edges: no event while a receive stays uncounted\n");
+    }
+    Require(close_nid_postfix(receiver) == 0 && close_nid_postfix(sender) == 0 && close_nid_postfix(kq) == 0);
+}
+
+static void UncountedPipeReadEdges() {
+    const int kq = kqueue_nid_postfix();
+    int pipe[2];
+    char buffer[8]{};
+    Require(pipe_nid_postfix(pipe) == 0);
+    Require(Apply(kq, Change(static_cast<std::uintptr_t>(pipe[0]), EvfiltRead, EvAdd | EvClear)) == 0);
+    Require(write_nid_postfix(pipe[1], "abcde", 5) == 5);
+    const int during = EventsAroundReceive(kq, PollInRace, [&] { Require(read_nid_postfix(pipe[0], buffer, 3) == 3); });
+    ExpectOneArrival(kq, during, "pipe bytes seen while some are read but not counted");
+    Require(close_nid_postfix(pipe[0]) == 0 && close_nid_postfix(pipe[1]) == 0 && close_nid_postfix(kq) == 0);
+}
+
+static void PipeClosedWhileRegistering() {
+    const int kq = kqueue_nid_postfix();
+    int pipe[2];
+    Require(pipe_nid_postfix(pipe) == 0);
+    racingDescriptor = pipe[0];
+    const auto change = Change(static_cast<std::uintptr_t>(pipe[0]), EvfiltRead, EvAdd | EvClear);
+    KernelEvent event{};
+    EdgeWatchRaceForTests_nid_no_patch(CloseInRace);
+    Require(kevent_nid_postfix(kq, &change, 1, &event, 1, nullptr) == 1);
+    Require((event.flags & EvError) != 0 && event.data == GuestEbadf);
+    Require(close_nid_postfix(pipe[1]) == 0 && close_nid_postfix(kq) == 0);
+}
+
+static void ReplacedPipeEdges() {
+    const int kq = kqueue_nid_postfix();
+    int pipe[2];
+    int other[2];
+    char buffer[8]{};
+    Require(pipe_nid_postfix(pipe) == 0 && pipe_nid_postfix(other) == 0);
+    const int copy = dup_nid_postfix(pipe[0]);
+    Require(copy >= 0);
+    Require(Apply(kq, Change(static_cast<std::uintptr_t>(pipe[0]), EvfiltRead, EvAdd | EvClear)) == 0);
+    Require(write_nid_postfix(pipe[1], "a", 1) == 1);
+    ExpectEvents(kq, 1, "the first byte of a pipe that is replaced");
+    Require(write_nid_postfix(other[1], "b", 1) == 1 && ::_dup2(other[0], pipe[0]) == 0);
+    Require(write_nid_postfix(pipe[1], "c", 1) == 1 && read_nid_postfix(copy, buffer, 2) == 2);
+    ExpectEvents(kq, 0, "traffic on the pipe a watched descriptor no longer names");
+    for (const int descriptor : {pipe[0], pipe[1], other[0], other[1], copy, kq}) Require(close_nid_postfix(descriptor) == 0);
+}
+#endif
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "edges") {
         StreamEdges();
@@ -2520,6 +2648,13 @@ int main(int argc, char** argv) {
         PipeEdges();
 #ifndef __APPLE__
         WriterEdges();
+        DirectionEdges();
+#endif
+#ifdef _WIN32
+        UncountedReceiveEdges();
+        UncountedPipeReadEdges();
+        PipeClosedWhileRegistering();
+        ReplacedPipeEdges();
 #endif
         return missedEdges == 0 ? 0 : 1;
     }

@@ -39,6 +39,7 @@ struct Traffic {
     std::uint64_t arrived = 0;
     std::uint64_t unsizedReceives = 0;
     std::uint64_t refusedSends = 0;
+    bool settled = true;
 };
 bool MeasureTraffic(int descriptor, bool write, Traffic& traffic);
 #endif
