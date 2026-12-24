@@ -3,6 +3,7 @@ if(BUILD_TESTING AND WIN32)
             tests/GuestReadKnownZero.cpp
             Execution/src/GuestMemory.cpp
             Execution/src/ProfileOutput.cpp
+            Graphics/src/RuntimeSwitches.cpp
             Execution/src/PerformanceTraceThread.cpp
     )
     target_include_directories(agc_guest_read_known_zero_tests PRIVATE ${LIBS_INCLUDE_DIR})
