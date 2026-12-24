@@ -5,12 +5,16 @@
 #include "prx/libSceIme/include/ImeKeyboardView.hpp"
 #include "prx/libSceVideoOut/include/ImeTextInput.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -308,6 +312,307 @@ void CheckSession() {
     Require(sceImeClose_nid_postfix() == 0, "close");
 }
 
+constexpr int StatusFinished = 2;
+constexpr std::uint32_t EndStatusOk = 0;
+constexpr std::uint32_t EndStatusUserCanceled = 1;
+constexpr std::uint32_t EventOpen = 0;
+constexpr std::uint32_t EventUpdateText = 1;
+constexpr std::uint32_t EventPressEnter = 5;
+constexpr std::uint32_t PadL2 = 0x0100;
+constexpr std::uint32_t PadR2 = 0x0200;
+constexpr std::uint32_t PadRight = 0x0020;
+constexpr std::uint32_t PadCircle = 0x2000;
+constexpr std::uint32_t PadCross = 0x4000;
+
+struct SessionBuffers {
+    char16_t text[2049] = {};
+    alignas(16) unsigned char work[0x5000] = {};
+};
+
+std::vector<std::uint32_t> g_sessionEventIds;
+
+void APS5_VABI RecordEventId(void*, const ImeEvent* event) {
+    if (event != nullptr) g_sessionEventIds.push_back(event->id);
+}
+
+Param SessionParam(SessionBuffers& buffers, std::uint32_t maxLength, std::uint32_t option = 0) {
+    Param param{};
+    sceImeParamInit(&param);
+    param.user_id = 1;
+    param.max_text_length = maxLength;
+    param.input_text_buffer = buffers.text;
+    param.option = option;
+    param.work = buffers.work;
+    param.handler = RecordEventId;
+    return param;
+}
+
+std::vector<std::uint32_t> DrainSessionEvents() {
+    g_sessionEventIds.clear();
+    Require(sceImeUpdate(RecordEventId) == 0, "drain session update");
+    return std::exchange(g_sessionEventIds, {});
+}
+
+void PublishPad(std::uint32_t buttons) {
+    ImePublishPad_nid_postfix({buttons, 128, 128, 0});
+}
+
+void TapPad(std::uint32_t button) {
+    PublishPad(button);
+    PublishPad(0);
+}
+
+std::u16string SelectedKeyLabel() {
+    const ImeKeyboardView view = View();
+    for (const auto& key : view.keys) {
+        if (key.selected) return key.label;
+    }
+    Require(false, "no selected key in keyboard view");
+    return {};
+}
+
+ImeKeySymbol ShiftKeySymbol() {
+    const ImeKeyboardView view = View();
+    for (const auto& key : view.keys) {
+        if (key.symbol == ImeKeySymbol::ShiftOutline || key.symbol == ImeKeySymbol::ShiftFilled || key.symbol == ImeKeySymbol::CapsLock) {
+            return key.symbol;
+        }
+    }
+    Require(false, "no shift key in keyboard view");
+    return ImeKeySymbol::None;
+}
+
+void CheckDialogOverOpenSession() {
+    SessionBuffers sessionBuffers;
+    std::memcpy(sessionBuffers.text, u"world", sizeof(u"world"));
+    const Param sessionParam = SessionParam(sessionBuffers, 16, 0x00000001);
+    Require(sceImeOpen_nid_postfix(&sessionParam, nullptr) == 0, "open session before dialog");
+    const auto openEvents = DrainSessionEvents();
+    Require(openEvents.size() == 1 && openEvents[0] == EventOpen, "session open event");
+    Require(ImeCapturesKeyboard_nid_postfix() && !ImeCapturesHostText_nid_postfix() && ImeCapturesPad_nid_postfix(), "session initial capture flags");
+
+    PublishPad(0);
+    TapPad(PadRight);
+    TapPad(PadL2);
+    TapPad(PadL2);
+    Require(SelectedKeyLabel() == u"H" && ShiftKeySymbol() == ImeKeySymbol::CapsLock, "session keyboard keeps CapsLock on H");
+    Edit("ko", 2, 0);
+    Require(DrainSessionEvents().empty() && View().preedit == u"ko", "session holds active preedit before dialog takeover");
+
+    char16_t dialogBuffer[32] = u"Sign";
+    const Param dialogParam = DialogParam(dialogBuffer, 16);
+    g_window.SetClipboardProvider(&ReadClipboard);
+    g_clipboard = "12\n3";
+    g_clipboardAvailable = true;
+    Open(dialogParam);
+    Require(ImeCapturesKeyboard_nid_postfix() && ImeCapturesHostText_nid_postfix() && ImeCapturesPad_nid_postfix(), "dialog capture flags over open session");
+    Require(View().text == u"Sign" && View().preedit.empty(), "dialog view replaces session view while running");
+
+    Type("!");
+    Key(SDL_SCANCODE_BACKSPACE, SDLK_BACKSPACE, 0);
+    Type("?");
+    Edit("ka", 2, 0);
+    Require(View().preedit == u"ka", "host preedit routes to running dialog over open session");
+    Key(SDL_SCANCODE_BACKSPACE, SDLK_BACKSPACE, 0);
+    EditExtended("ni", 2, 0);
+    Require(View().preedit == u"ni", "extended host preedit routes to running dialog over open session");
+    Edit("", 0, 0);
+    Key(SDL_SCANCODE_V, SDLK_v, PasteModifier);
+    PublishPad(0);
+    TapPad(PadCross);
+    Require(View().text == u"Sign?123g", "host typing, paste and pad route to running dialog");
+    Require(DrainSessionEvents().empty() && std::u16string(sessionBuffers.text) == u"world", "open session stays untouched while dialog runs");
+
+    Key(SDL_SCANCODE_RETURN, SDLK_RETURN, 0);
+    Require(sceImeDialogGetStatus() == StatusFinished, "host Enter finishes dialog over open session");
+    Result dialogResult{};
+    Require(sceImeDialogGetResult(&dialogResult) == 0 && dialogResult.endstatus == EndStatusOk, "dialog result after host Enter");
+    Require(std::u16string(dialogBuffer) == u"Sign?123g", "dialog commits accepted text");
+    Require(DrainSessionEvents().empty() && std::u16string(sessionBuffers.text) == u"world", "dialog Enter did not leak into open session");
+
+    Require(!ImeCapturesHostText_nid_postfix() && ImeCapturesKeyboard_nid_postfix() && ImeCapturesPad_nid_postfix(), "finishing dialog restores session capture flags");
+    Require(View().text == u"world" && View().preedit.empty() && SelectedKeyLabel() == u"H" && ShiftKeySymbol() == ImeKeySymbol::CapsLock, "finishing dialog restores session keyboard view without stale preedit");
+
+    Close();
+    Require(ImeCapturesKeyboard_nid_postfix() && ImeCapturesPad_nid_postfix() && View().text == u"world", "terminating finished dialog preserves open session panel");
+
+    PublishPad(0);
+    TapPad(PadCross);
+    Type("!");
+    const auto resumedEvents = DrainSessionEvents();
+    Require(resumedEvents.size() == 2 && resumedEvents[0] == EventUpdateText && resumedEvents[1] == EventUpdateText, "session resumes receiving pad and host edits after dialog");
+    Require(std::u16string(sessionBuffers.text) == u"worldH!", "resumed session committed preserved CapsLock key and host text");
+
+    Edit("queued", 6, 0);
+    Open(dialogParam);
+    Key(SDL_SCANCODE_ESCAPE, SDLK_ESCAPE, 0);
+    Close();
+    Type("?");
+    const auto postQueuedEvents = DrainSessionEvents();
+    Require(postQueuedEvents.size() == 1 && postQueuedEvents[0] == EventUpdateText && View().preedit.empty(), "undrained preedit cleared on dialog takeover");
+    Require(std::u16string(sessionBuffers.text) == u"worldH!?", "typing after undrained preedit takeover commits cleanly");
+    Require(sceImeClose_nid_postfix() == 0, "close session after dialog handoff");
+    Require(!ImeCapturesKeyboard_nid_postfix() && !ImeCapturesPad_nid_postfix(), "closing session releases all capture");
+}
+
+void CheckHeldPadButtonAcrossDialogClose() {
+    SessionBuffers sessionBuffers;
+    const Param sessionParam = SessionParam(sessionBuffers, 16);
+    Require(sceImeOpen_nid_postfix(&sessionParam, nullptr) == 0, "open session for held pad handoff");
+    DrainSessionEvents();
+    PublishPad(0);
+
+    char16_t dialogBuffer[16] = u"ok";
+    const Param dialogParam = DialogParam(dialogBuffer, 8);
+    Open(dialogParam);
+    PublishPad(0);
+    PublishPad(PadR2);
+    Require(sceImeDialogGetStatus() == StatusFinished, "R2 press finishes dialog");
+    Require(ImeCapturesPad_nid_postfix() && View().text.empty(), "panel hands back to session on pad finish");
+
+    PublishPad(PadR2);
+    Require(DrainSessionEvents().empty(), "held R2 from dialog finish does not fire Enter in session");
+    PublishPad(0);
+    TapPad(PadR2);
+    const auto enterEvents = DrainSessionEvents();
+    Require(enterEvents.size() == 1 && enterEvents[0] == EventPressEnter, "fresh R2 after release fires Enter in session");
+    Close();
+
+    Open(dialogParam);
+    Require(sceImeDialogAbort() == 0, "abort running dialog over session");
+    Require(ImeCapturesPad_nid_postfix() && View().text.empty(), "abort restores session panel");
+    Close();
+
+    Open(dialogParam);
+    Require(sceImeDialogTerm() == 0, "term running dialog over session");
+    Require(ImeCapturesPad_nid_postfix() && View().text.empty(), "term on running dialog restores session panel");
+
+    Open(dialogParam);
+    Require(sceImeDialogForceClose() == 0, "force-close running dialog over session");
+    Require(ImeCapturesPad_nid_postfix() && View().text.empty(), "force-close on running dialog restores session panel");
+
+    Require(sceImeClose_nid_postfix() == 0, "close session after held pad checks");
+}
+
+void CheckSessionOpenedDuringDialog() {
+    char16_t dialogBuffer[16] = u"keep";
+    const Param dialogParam = DialogParam(dialogBuffer, 8);
+    Open(dialogParam);
+
+    SessionBuffers sessionBuffers;
+    std::memcpy(sessionBuffers.text, u"bg", sizeof(u"bg"));
+    const Param sessionParam = SessionParam(sessionBuffers, 16);
+    Require(sceImeOpen_nid_postfix(&sessionParam, nullptr) == 0, "open session while dialog runs");
+    DrainSessionEvents();
+    Require(View().text == u"keep", "dialog keeps panel when session opens behind it");
+
+    Type("Z");
+    Key(SDL_SCANCODE_ESCAPE, SDLK_ESCAPE, 0);
+    Require(sceImeDialogGetStatus() == StatusFinished, "Escape cancels foreground dialog");
+    Result result{};
+    Require(sceImeDialogGetResult(&result) == 0 && result.endstatus == EndStatusUserCanceled, "cancelled dialog result");
+    Require(std::u16string(dialogBuffer) == u"keep", "cancelled dialog kept buffer");
+    Require(DrainSessionEvents().empty() && std::u16string(sessionBuffers.text) == u"bg", "background session unaffected by cancelled dialog");
+    Require(ImeCapturesPad_nid_postfix() && View().text == u"bg", "session claims panel once dialog finishes");
+    Close();
+    Require(ImeCapturesPad_nid_postfix() && View().text == u"bg", "term after late-opened session keeps session panel");
+    Require(sceImeClose_nid_postfix() == 0, "close late-opened session");
+
+    Open(dialogParam);
+    Key(SDL_SCANCODE_RETURN, SDLK_RETURN, 0);
+    Require(sceImeDialogGetStatus() == StatusFinished, "finish dialog before opening session");
+    Require(sceImeOpen_nid_postfix(&sessionParam, nullptr) == 0, "open session while dialog is StatusFinished");
+    DrainSessionEvents();
+    Require(ImeCapturesPad_nid_postfix() && View().text == u"bg", "session claims panel while dialog is StatusFinished");
+    Require(sceImeDialogForceClose() == 0, "force-close finished dialog");
+    Require(ImeCapturesPad_nid_postfix() && View().text == u"bg", "force-close on finished dialog preserves session panel");
+    Require(sceImeClose_nid_postfix() == 0, "close session opened during finished dialog");
+}
+
+void CheckDisabledControllerSessionAfterDialog() {
+    SessionBuffers sessionBuffers;
+    const Param sessionParam = SessionParam(sessionBuffers, 16);
+    ExtendedParam noPad{};
+    noPad.disable_device = 1;
+    ImeKeyboardView view;
+    Require(sceImeOpen_nid_postfix(&sessionParam, &noPad) == 0, "open controller-disabled session");
+    DrainSessionEvents();
+    Require(!ImeCapturesPad_nid_postfix() && !ImeReadKeyboardView_nid_postfix(view), "controller-disabled session claims no panel");
+
+    char16_t dialogBuffer[16] = u"";
+    const Param dialogParam = DialogParam(dialogBuffer, 8);
+    Open(dialogParam);
+    Require(ImeCapturesPad_nid_postfix() && ImeReadKeyboardView_nid_postfix(view), "dialog claims panel over controller-disabled session");
+    Key(SDL_SCANCODE_RETURN, SDLK_RETURN, 0);
+    Require(sceImeDialogGetStatus() == StatusFinished, "finish dialog over controller-disabled session");
+    Require(!ImeCapturesPad_nid_postfix() && !ImeReadKeyboardView_nid_postfix(view), "controller-disabled session stays without panel after dialog");
+    Close();
+    Type("ok");
+    const auto events = DrainSessionEvents();
+    Require(events.size() == 1 && events[0] == EventUpdateText && std::u16string(sessionBuffers.text) == u"ok", "controller-disabled session still receives host text after dialog");
+    Require(sceImeClose_nid_postfix() == 0, "close controller-disabled session");
+}
+
+void CheckConcurrentDialogSessionHandoff() {
+    constexpr int minDialogRounds = 200;
+    constexpr int minSessionRounds = 50;
+    std::atomic<bool> dialogDone{false};
+    std::atomic<int> dialogRounds{0};
+    std::atomic<int> sessionRounds{0};
+    std::thread dialogWorker([&]() {
+        char16_t dialogBuffer[16] = u"d";
+        const Param dialogParam = DialogParam(dialogBuffer, 8);
+        while (dialogRounds.load(std::memory_order_relaxed) < minDialogRounds ||
+               sessionRounds.load(std::memory_order_acquire) < minSessionRounds) {
+            if (sceImeDialogInit(&dialogParam, nullptr) == 0) {
+                const int round = dialogRounds.fetch_add(1, std::memory_order_acq_rel);
+                if ((round & 1) == 0) {
+                    sceImeDialogAbort();
+                    sceImeDialogTerm();
+                } else {
+                    sceImeDialogForceClose();
+                }
+            }
+        }
+        dialogDone.store(true, std::memory_order_release);
+    });
+
+    std::thread sessionWorker([&]() {
+        SessionBuffers sessionBuffers;
+        const Param sessionParam = SessionParam(sessionBuffers, 16);
+        while (sessionRounds.load(std::memory_order_relaxed) < minSessionRounds ||
+               !dialogDone.load(std::memory_order_acquire)) {
+            if (sceImeOpen_nid_postfix(&sessionParam, nullptr) == 0) {
+                ImeHostInput hostInput{};
+                hostInput.kind = ImeHostInputKind::Text;
+                hostInput.text[0] = 'a';
+                ImePublishInput_nid_postfix(hostInput);
+                ImePublishPreedit_nid_postfix("k", 1, 1, 0);
+                ImePublishPreedit_nid_postfix("", 0, 0, 0);
+                ImePublishPaste_nid_postfix("b", 1);
+                ImePublishPad_nid_postfix({PadCross, 128, 128, 0});
+                ImePublishPad_nid_postfix({0, 128, 128, 0});
+                ImeKeyboardView view;
+                ImeReadKeyboardView_nid_postfix(view);
+                sceImeUpdate(RecordEventId);
+                sceImeClose_nid_postfix();
+                sessionRounds.fetch_add(1, std::memory_order_acq_rel);
+            }
+        }
+    });
+
+    dialogWorker.join();
+    sessionWorker.join();
+    Require(dialogRounds.load(std::memory_order_acquire) >= minDialogRounds &&
+            sessionRounds.load(std::memory_order_acquire) >= minSessionRounds,
+            "concurrent dialog and session rounds both ran");
+    if (sceImeDialogGetStatus() != 0) sceImeDialogForceClose();
+    sceImeClose_nid_postfix();
+    g_sessionEventIds.clear();
+    ImeKeyboardView view;
+    Require(!ImeCapturesKeyboard_nid_postfix() && !ImeCapturesPad_nid_postfix() && !ImeReadKeyboardView_nid_postfix(view), "clean idle state after concurrent handoff");
+}
+
 }
 
 int main() {
@@ -318,4 +623,9 @@ int main() {
     CheckNothingCaptured();
     CheckHugeClipboard();
     CheckSession();
+    CheckDialogOverOpenSession();
+    CheckHeldPadButtonAcrossDialogClose();
+    CheckSessionOpenedDuringDialog();
+    CheckDisabledControllerSessionAfterDialog();
+    CheckConcurrentDialogSessionHandoff();
 }

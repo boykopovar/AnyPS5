@@ -46,6 +46,7 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(agc_driver_pipeline_journal_cache_switches PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    set_property(TEST agc_driver_pipeline_journal agc_driver_pipeline_journal_compile_only agc_driver_pipeline_journal_compute_bench agc_driver_pipeline_journal_bindless_switch agc_driver_pipeline_journal_cache_switches APPEND PROPERTY ENVIRONMENT "APS5_COMPILE_RESERVE_MB=0")
 endif()
 
 if(BUILD_TESTING AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "PipelineJournal" IN_LIST ANYPS5_AGC_EXECUTION_TESTS))

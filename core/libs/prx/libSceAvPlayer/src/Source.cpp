@@ -43,6 +43,7 @@ constexpr std::uint32_t AudioMaxChannels = 8;
 constexpr std::uint32_t VideoDecodeAheadFrames = 4;
 constexpr std::uint32_t UnsyncedVideoDecodeAheadFrames = 12;
 constexpr std::uint32_t VideoHeldFrames = 4;
+constexpr std::uint64_t LoopVideoTailToleranceMs = 100;
 constexpr std::size_t VideoPacketLimit = 30;
 constexpr std::size_t AudioPacketLimit = 8;
 constexpr std::size_t AudioOnlyPacketLimit = 30;
@@ -621,6 +622,20 @@ private:
         return true;
     }
 
+    bool loopsBeforeVideoEnds(const Frame& next) const {
+        if (!next.seamless || next.epoch <= clockEpoch || clockEpoch < minEpoch || video.stream < 0 || !followsClockLocked()) return false;
+        const auto endsLater = [&](std::uint64_t end) { return presentationClock.Now() + static_cast<double>(LoopVideoTailToleranceMs) < static_cast<double>(end); };
+        const auto& frames = video.frames;
+        const bool decoderAdvances = !video.free.empty() || (frames.size() > 1 && frames[0].epoch == clockEpoch && frames[1].epoch == clockEpoch);
+        if (video.epoch < next.epoch && decoderAdvances) {
+            const auto entry = std::ranges::find(streams, video.stream.load(), &StreamEntry::stream);
+            return entry == streams.end() || entry->info.duration == 0 || endsLater(entry->info.duration);
+        }
+        const auto queued = std::find_if(frames.rbegin(), frames.rend(), [&](const Frame& frame) { return frame.epoch == clockEpoch; });
+        const Frame* last = queued != frames.rend() ? &*queued : video.current ? &*video.current : nullptr;
+        return last && last->epoch == clockEpoch && endsLater(last->info.timestamp + frameDuration());
+    }
+
     bool takeAudio(AvPlayerFrameInfoEx& info) {
         if (!started || paused || audio.stream < 0 || speed != NormalSpeed || (reposition && reposition->announce)) return false;
         auto& frames = audio.frames;
@@ -629,6 +644,7 @@ private:
             reconcileExhaustedAudioClock();
             return false;
         }
+        if (loopsBeforeVideoEnds(frames.front())) return false;
         if (holdForLoopWarning(frames.front().epoch)) return false;
         const auto epoch = frames.front().epoch;
         const bool unsynced = syncMode != SyncModeDefault;
@@ -1181,10 +1197,12 @@ private:
         }
         std::uint64_t epoch = 0;
         std::uint64_t skipBefore = 0;
+        bool seamless = false;
         {
             std::lock_guard lock(mutex);
             epoch = decoder.epoch;
             skipBefore = decoder.skipBefore;
+            seamless = decoder.seamless;
         }
         int firstSample = 0;
         if (skipBefore > timestamp) {
@@ -1219,7 +1237,7 @@ private:
             if (const auto acquired = acquireBuffer(decoder, epoch, buffer); acquired != Acquire::Buffer) return acquired == Acquire::Stale;
             const auto size = static_cast<std::uint32_t>(samples * channels * static_cast<int>(sizeof(std::int16_t)));
             std::memcpy(buffer, sampleBuffer.data() + static_cast<std::size_t>(offset) * static_cast<std::size_t>(channels), size);
-            Frame chunk{buffer, {}, epoch, false};
+            Frame chunk{buffer, {}, epoch, seamless};
             chunk.info.p_data = buffer;
             chunk.info.timestamp = timestamp + static_cast<std::uint64_t>(offset) * 1000 / static_cast<std::uint64_t>(frame.sample_rate);
             chunk.info.details.audio.channel_count = static_cast<std::uint16_t>(channels);
