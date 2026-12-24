@@ -35,10 +35,9 @@ int APS5_VABI sceUgcServiceS3CreateRequest(void) {
     return 0;
 }
 
-APS5_EXPORT("6MeapakWJb8", sceUgcServiceS3Unknown02);
-int APS5_VABI sceUgcServiceS3Unknown02(void) {
+int APS5_VABI sceUgcServiceS3DeleteRequest(void) {
     if (!HasClient()) return ErrorNoClient;
-    NotImplemented_nid_no_patch("6MeapakWJb8");
+    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
