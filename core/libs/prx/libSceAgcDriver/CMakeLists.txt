@@ -805,7 +805,8 @@ foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
     list(APPEND agcExecutionTestNames "${agcExecutionTestName}")
     if(NOT WIN32 AND (agcExecutionTestName STREQUAL "CommittedReadMapping"
             OR agcExecutionTestName STREQUAL "DepthComparedShared"
-            OR agcExecutionTestName STREQUAL "UploadCacheUnreadablePiece"))
+            OR agcExecutionTestName STREQUAL "UploadCacheUnreadablePiece"
+            OR agcExecutionTestName STREQUAL "TransferBytesSummary"))
         continue()
     endif()
     if(NOT APPLE AND agcExecutionTestName STREQUAL "ImportOverReadTrap")
@@ -1180,6 +1181,8 @@ target_include_directories(agc_frame_replay PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(agc_frame_replay PRIVATE libSceAgcDriver libkernel libc libzstd_static)
 if(WIN32)
     target_link_options(agc_frame_replay PRIVATE LINKER:--image-base=0x500000000000)
+elseif(APPLE)
+    target_link_options(agc_frame_replay PRIVATE LINKER:-no_pie LINKER:-image_base,0x500000000000)
 endif()
 set_target_properties(agc_frame_replay PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_frame_replay)

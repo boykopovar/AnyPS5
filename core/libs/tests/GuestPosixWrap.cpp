@@ -61,6 +61,17 @@ template<typename TException, typename TAction> bool Throws(TAction action) {
     return false;
 }
 
+template<typename TAction>
+bool Faults(TAction action, const char* function) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 void TestClockGettimeNp() {
     KernelTimespec first{};
     KernelTimespec second{};
@@ -148,8 +159,18 @@ void TestMsetnameSchedAndMmapNp() {
     Require(pthread_setschedparam_np(self, 2, &param) == Einval && *__error_nid_postfix() == Einval);
     *__error_nid_postfix() = 73;
     Require(pthread_setschedparam_np(nullptr, 2, &param) == Einval && *__error_nid_postfix() == 73);
-    Require(pthread_setschedparam_np(nullptr, 2, nullptr) == Efault && *__error_nid_postfix() == 73);
-    Require(pthread_setschedparam_np(nullptr, 2, reinterpret_cast<const KernelSchedParam*>(std::uintptr_t{0x10})) == Efault && *__error_nid_postfix() == 73);
+    *__error_nid_postfix() = 73;
+    Require(Faults([&] { pthread_setschedparam_np(nullptr, 2, nullptr); }, "pthread_setschedparam_np"));
+    Require(*__error_nid_postfix() == 73);
+    *__error_nid_postfix() = 73;
+    Require(Faults([&] { pthread_setschedparam_np(nullptr, 2, reinterpret_cast<const KernelSchedParam*>(std::uintptr_t{0x10})); }, "pthread_setschedparam_np"));
+    Require(*__error_nid_postfix() == 73);
+    *__error_nid_postfix() = 73;
+    Require(Faults([&] { pthread_setschedparam_np(self, 2, nullptr); }, "pthread_setschedparam_np"));
+    Require(*__error_nid_postfix() == 73);
+    *__error_nid_postfix() = 73;
+    Require(Faults([&] { pthread_setschedparam_np(self, 2, reinterpret_cast<const KernelSchedParam*>(std::uintptr_t{0x10})); }, "pthread_setschedparam_np"));
+    Require(*__error_nid_postfix() == 73);
     Require(pthread_setschedparam_np(self, 0, &param) == pthread_setschedparam_nid_postfix(self, 0, &param));
 
     *__error_nid_postfix() = 0;
