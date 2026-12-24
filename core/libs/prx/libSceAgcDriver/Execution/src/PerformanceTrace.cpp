@@ -33,6 +33,7 @@ extern char** environ;
 namespace AgcDriver {
 
 std::atomic<bool> PerformanceTrace::buffering{false};
+std::atomic<bool> traceFailed{false};
 std::mutex PerformanceTrace::gpuMutex;
 std::vector<TraceGpuRange> PerformanceTrace::gpuRanges;
 std::size_t PerformanceTrace::gpuCapacity = TraceThread::DefaultCapacity;
@@ -179,6 +180,13 @@ Session& session() {
 std::unique_ptr<ProfileOutput>& writer() {
     static std::unique_ptr<ProfileOutput> output;
     return output;
+}
+
+void RetireTrace(const char* reason) {
+    traceFailed.store(true, std::memory_order_relaxed);
+    if (reason != nullptr) std::fprintf(stderr, "[trace] present failed: %s\n", reason);
+    else std::fprintf(stderr, "[trace] present failed\n");
+    std::fflush(stderr);
 }
 
 std::unique_ptr<ProfileOutput>& summaryWriter() {
@@ -340,6 +348,10 @@ double seconds(Clock::duration elapsed) {
 
 }
 
+bool PerformanceTrace::TraceFailed() {
+    return traceFailed.load(std::memory_order_relaxed);
+}
+
 void PerformanceTrace::BindThread(const char* name, std::size_t capacity) {
     if (local != nullptr) return;
     if (!Configured()) {
@@ -479,18 +491,7 @@ bool PerformanceTrace::SessionStarted() {
     return state.started;
 }
 
-void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const VulkanDevice* device, std::uint64_t queueSerial) {
-    const auto now = Clock::now();
-    BindThread("presenter");
-    auto& state = session();
-    std::lock_guard lock(state.mutex);
-    if (!state.started) {
-        state.window = TraceWindow::FromEnvironment();
-        state.interval = TraceInterval::Parse(std::getenv("APS5_TRACE_SUMMARY_EVERY"));
-        state.bench = TraceBench::Parse(std::getenv("APS5_TRACE_BENCH"), state.interval.has_value());
-        state.first = now;
-        state.started = true;
-    }
+void RecordPresent(Session& state, Clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device, std::uint64_t queueSerial) {
     const auto present = state.present++;
     const auto edge = state.window ? state.window->Present(present, now - state.first) : TraceWindow::Edge::None;
     if (state.interval) {
@@ -618,6 +619,29 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
     ProfilePrint_nid_no_patch("[trace] closed at present %llu, formatting %s off-thread\n", static_cast<unsigned long long>(present), name.c_str());
     if (!output->Write(name)) throw std::runtime_error("trace output rejected the closed capture");
 }
+
+void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const VulkanDevice* device, std::uint64_t queueSerial) {
+    const auto now = Clock::now();
+    BindThread("presenter");
+    auto& state = session();
+    std::lock_guard lock(state.mutex);
+    if (!state.started) {
+        state.window = TraceWindow::FromEnvironment();
+        state.interval = TraceInterval::Parse(std::getenv("APS5_TRACE_SUMMARY_EVERY"));
+        state.bench = TraceBench::Parse(std::getenv("APS5_TRACE_BENCH"), state.interval.has_value());
+        state.first = now;
+        state.started = true;
+    }
+    if (traceFailed.load(std::memory_order_relaxed)) return;
+    try {
+        RecordPresent(state, now, width, height, device, queueSerial);
+    } catch (const std::exception& error) {
+        RetireTrace(error.what());
+    } catch (...) {
+        RetireTrace(nullptr);
+    }
+}
+
 
 void PerformanceTrace::StopOutput() {
     if (writer()) writer()->Stop();

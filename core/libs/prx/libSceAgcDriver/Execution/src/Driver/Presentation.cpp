@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <shared_mutex>
+#include <stdexcept>
 
 namespace AgcDriver::DriverDetail {
 
@@ -123,6 +124,7 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
     timing.Mark("validate");
     try {
         std::shared_lock use(deviceReplacement);
+        if (PerformanceTrace::TraceFailed()) throw std::runtime_error("a trace session failed earlier in this run; its measurements are incomplete");
         if (const auto bindless = device.Load(); bindless != nullptr && bindless->Window() == window.context && bindless->TextureServiceRunning()) {
             bindless->BindlessPresentWait();
             timing.Mark("bindless_wait");
