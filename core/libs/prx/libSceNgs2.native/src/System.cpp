@@ -240,14 +240,14 @@ int Ngs2ReleaseBuffer(const Ngs2BufferAllocator& allocator, Ngs2ContextBufferInf
     return allocator.free_handler == nullptr ? SCE_NGS2_OK : allocator.free_handler(&bufferInfo);
 }
 
-static Ngs2ContextBufferInfo Allocate(const Ngs2BufferAllocator* allocator, std::size_t size) {
+static int Allocate(const Ngs2BufferAllocator* allocator, std::size_t size, Ngs2ContextBufferInfo& bufferInfo) {
     if (allocator->free_handler == nullptr) APS5_INVALID_ARG_EX;
-    Ngs2ContextBufferInfo bufferInfo{};
     bufferInfo.host_buffer_size = size;
     bufferInfo.user_data = allocator->user_data;
     const int result = allocator->alloc_handler(&bufferInfo);
+    if (result < 0) return result;
     if (result != SCE_NGS2_OK) throw std::runtime_error("NGS2: the allocator handler failed with " + std::to_string(result));
-    return bufferInfo;
+    return SCE_NGS2_OK;
 }
 
 static Ngs2SystemOption DefaultSystemOption() {
@@ -412,7 +412,9 @@ int APS5_VABI sceNgs2SystemCreateWithAllocator(const Ngs2SystemOption* option, c
     Ngs2JobPlan plan;
     const int planned = PlanJobs(checked, plan);
     if (planned < 0) return planned;
-    const auto bufferInfo = Allocate(&localAllocator, plan.size);
+    Ngs2ContextBufferInfo bufferInfo{};
+    const int allocated = Allocate(&localAllocator, plan.size, bufferInfo);
+    if (allocated < 0) return allocated;
     const Ngs2Lock lock;
     try {
         const int created = CreateSystem(checked, bufferInfo, localAllocator, handle);
