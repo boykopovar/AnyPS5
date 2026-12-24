@@ -6385,8 +6385,37 @@ void RunHostImportIdleTests(const Context& context) {
     std::cout << "host imports unused for the idle time are released and imported again when used\n";
 }
 
+void atomicBufferPhaseTests(const Context& context) {
+    constexpr std::uint32_t QwordBytes = GuestBufferMemory::WidestAtomicBytes;
+    constexpr std::size_t ViewBytes = 32;
+    auto dwordOffsets = context;
+    dwordOffsets.limits.minStorageBufferOffsetAlignment = GuestBufferMemory::DwordBytes;
+    alignas(64) std::array<std::uint32_t, 16> guest{};
+    const auto address = reinterpret_cast<std::uintptr_t>(guest.data());
+    for (const auto lowest : {address, address + GuestBufferMemory::DwordBytes}) {
+        for (const auto base : {address + GuestBufferMemory::DwordBytes, address + QwordBytes}) {
+            GuestBufferMemory memory(dwordOffsets);
+            memory.AddWritable(lowest, ViewBytes);
+            memory.AddWritable(base, ViewBytes, true);
+            memory.Upload(false);
+            std::uint32_t adjustment = 0;
+            const auto view = memory.Descriptor(base, ViewBytes, adjustment, QwordBytes);
+            Require(view.offset % QwordBytes == 0, "a buffer with atomics is bound off a 64-bit element");
+            Require(adjustment == base % QwordBytes, "a buffer with atomics is adjusted by " + std::to_string(adjustment) + " bytes, its guest base lies " + std::to_string(base % QwordBytes) + " bytes past a 64-bit element");
+        }
+    }
+    GuestBufferMemory memory(dwordOffsets);
+    memory.AddSnapshot({address, std::as_bytes(std::span(guest)).first(GuestBufferMemory::DwordBytes)});
+    memory.AddWritable(address + GuestBufferMemory::DwordBytes, ViewBytes, true);
+    memory.Upload(false);
+    std::uint32_t adjustment = 0;
+    static_cast<void>(memory.Descriptor(address, GuestBufferMemory::DwordBytes, adjustment));
+    Require(adjustment == 0, "a snapshot below a buffer with atomics lost its own region");
+}
+
 void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     faultSlotTests(context, access);
+    atomicBufferPhaseTests(context);
     alignas(64) std::array<std::uint32_t, 16> guest{};
     guest[0] = 123;
     const auto address = reinterpret_cast<std::uintptr_t>(guest.data());
