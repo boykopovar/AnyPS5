@@ -1,11 +1,36 @@
 #include "prx/libSceNpTextToSpeech/libSceNpTextToSpeech.hpp"
 
+#include <cerrno>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <stdexcept>
 
 namespace {
 
 void Require(bool value) {
     if (!value) std::abort();
+}
+
+template <typename Callable>
+bool Faults(Callable&& callable, const char* function) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
+template <typename Callable>
+bool ThrowsNotImplemented(Callable&& callable, const char* expected) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        return std::strcmp(error.what(), expected) == 0;
+    }
+    return false;
 }
 
 } // namespace
@@ -20,6 +45,12 @@ int main() {
     param[0] = 0x01;
     Require(sceNpTextToSpeechInitialize(param) == invalidArgument);
     param[0] = 0x00;
+    errno = 71;
+    Require(ThrowsNotImplemented([&] { sceNpTextToSpeechInitialize(param); }, "sceNpTextToSpeechInitialize not implemented"));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults([] { sceNpTextToSpeechInitialize(reinterpret_cast<const void*>(std::uintptr_t{0x10})); }, "sceNpTextToSpeechInitialize"));
+    Require(errno == 71);
     for (int call = 0; call < 2; ++call) {
         Require(sceNpTextToSpeechCreateContext() == notInitialized);
         Require(sceNpTextToSpeechDestroyContext() == notInitialized);

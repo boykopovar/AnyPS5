@@ -31,6 +31,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceIme/include/ModalDialog.hpp"
+#include "prx/libSceVideoOut/include/HostInputIgnored.hpp"
 #include "prx/libSceVideoOut/include/HostVolumeInput.hpp"
 #include "prx/libScePad/include/HostVolumeSettings.hpp"
 #include "prx/libScePad/include/HostVolumeControl.hpp"
@@ -58,6 +59,19 @@ constexpr auto DefaultControllerButtons = [] {
     buttons[SDL_CONTROLLER_BUTTON_TOUCHPAD] = PadButton::TouchPad;
     return buttons;
 }();
+
+constexpr auto DefaultControllerAxes = [] {
+    std::array<Pad::ControllerAxisTarget, SDL_CONTROLLER_AXIS_MAX> axes{};
+    axes[SDL_CONTROLLER_AXIS_LEFTX].stick = Pad::StickAxis::LeftX;
+    axes[SDL_CONTROLLER_AXIS_LEFTY].stick = Pad::StickAxis::LeftY;
+    axes[SDL_CONTROLLER_AXIS_RIGHTX].stick = Pad::StickAxis::RightX;
+    axes[SDL_CONTROLLER_AXIS_RIGHTY].stick = Pad::StickAxis::RightY;
+    axes[SDL_CONTROLLER_AXIS_TRIGGERLEFT].button = Pad::PadButton::L2;
+    axes[SDL_CONTROLLER_AXIS_TRIGGERRIGHT].button = Pad::PadButton::R2;
+    return axes;
+}();
+
+constexpr std::uint8_t TriggerButtonThreshold = 128;
 
 void stopRumble(SDL_GameController* controller) {
     SDL_GameControllerRumble(controller, 0, 0, 0);
@@ -486,22 +500,41 @@ PadInputState PadInput::sampleController(int slot) const {
         touchpadButtonPressed |= button == Pad::PadButton::TouchPad && source != SDL_CONTROLLER_BUTTON_TOUCHPAD;
     }
 
-    const auto triggerValue = [controller](SDL_GameControllerAxis axis) {
-        const auto value = std::clamp<int>(SDL_GameControllerGetAxis(controller, axis), 0, 32767);
-        return static_cast<std::uint8_t>((value * 255 + 16383) / 32767);
-    };
-    result.analogButtonsL2 = (result.buttons & static_cast<std::uint32_t>(Pad::PadButton::L2)) != 0
-        ? 255 : triggerValue(SDL_CONTROLLER_AXIS_TRIGGERLEFT);
-    result.analogButtonsR2 = (result.buttons & static_cast<std::uint32_t>(Pad::PadButton::R2)) != 0
-        ? 255 : triggerValue(SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+    std::array<int, 4> stickAxes{};
+    std::uint8_t analogL2 = 0;
+    std::uint8_t analogR2 = 0;
+    for (std::size_t index = 0; index < DefaultControllerAxes.size(); ++index) {
+        const auto axis = static_cast<SDL_GameControllerAxis>(index);
+        const auto target = appliedMapping->controllerAxes[index].value_or(DefaultControllerAxes[index]);
+        const int value = SDL_GameControllerGetAxis(controller, axis);
+        if (target.stick) {
+            auto& current = stickAxes[static_cast<std::size_t>(*target.stick)];
+            const int directed = target.inverted ? std::min(-value, 32767) : value;
+            if (std::abs(directed) > std::abs(current)) current = directed;
+            continue;
+        }
+        if (target.button == Pad::PadButton::None) continue;
+        const auto travel = static_cast<std::uint8_t>((std::clamp(value, 0, 32767) * 255 + 16383) / 32767);
+        if (target.button == Pad::PadButton::L2) {
+            analogL2 = std::max(analogL2, travel);
+        } else if (target.button == Pad::PadButton::R2) {
+            analogR2 = std::max(analogR2, travel);
+        } else if (travel >= TriggerButtonThreshold) {
+            result.buttons |= static_cast<std::uint32_t>(target.button);
+            touchpadButtonPressed |= target.button == Pad::PadButton::TouchPad;
+        }
+    }
+    result.analogButtonsL2 = (result.buttons & static_cast<std::uint32_t>(Pad::PadButton::L2)) != 0 ? 255 : analogL2;
+    result.analogButtonsR2 = (result.buttons & static_cast<std::uint32_t>(Pad::PadButton::R2)) != 0 ? 255 : analogR2;
     if (result.analogButtonsL2 != 0) result.buttons |= static_cast<std::uint32_t>(Pad::PadButton::L2);
     if (result.analogButtonsR2 != 0) result.buttons |= static_cast<std::uint32_t>(Pad::PadButton::R2);
 
-    const auto stick = [this, controller](SDL_GameControllerAxis xAxis, SDL_GameControllerAxis yAxis, int deadzonePercent) {
-        return Pad::StickWithDeadzone(SDL_GameControllerGetAxis(controller, xAxis), SDL_GameControllerGetAxis(controller, yAxis), deadzonePercent);
+    const auto stick = [&stickAxes](Pad::StickAxis xAxis, Pad::StickAxis yAxis, int deadzonePercent) {
+        return Pad::StickWithDeadzone(static_cast<std::int16_t>(stickAxes[static_cast<std::size_t>(xAxis)]),
+            static_cast<std::int16_t>(stickAxes[static_cast<std::size_t>(yAxis)]), deadzonePercent);
     };
-    const auto left = stick(SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY, keyboardMouse.Configuration().settings.leftStickDeadzonePercent);
-    const auto right = stick(SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY, keyboardMouse.Configuration().settings.rightStickDeadzonePercent);
+    const auto left = stick(Pad::StickAxis::LeftX, Pad::StickAxis::LeftY, keyboardMouse.Configuration().settings.leftStickDeadzonePercent);
+    const auto right = stick(Pad::StickAxis::RightX, Pad::StickAxis::RightY, keyboardMouse.Configuration().settings.rightStickDeadzonePercent);
     result.sticks = {left[0], left[1], right[0], right[1]};
     switch (type) {
         case SDL_CONTROLLER_TYPE_PS5: result.deviceKind = 1; break;
@@ -575,12 +608,9 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
         publish(window.FrameNumber(), 0);
         return;
     }
-    // APS5_NO_PAD_INPUT=1 keeps a measurement run from reacting to keys or mouse buttons that reach
-    // its window (a stray press advances the title into another stage).
-    static const bool ignoreInput = std::getenv("APS5_NO_PAD_INPUT") != nullptr;
     const bool input = event.type == SDL_MOUSEWHEEL || event.type == SDL_MOUSEMOTION || event.type == SDL_KEYDOWN || event.type == SDL_KEYUP ||
         event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEBUTTONUP;
-    if (!input || ignoreInput) return;
+    if (!input || HostInputIgnored()) return;
     if (event.type == SDL_KEYDOWN && ImeCapturesKeyboard_nid_postfix()) return;
     if (event.type != SDL_KEYUP && event.type != SDL_MOUSEBUTTONUP && ModalDialogCapturesInput_nid_postfix()) return;
     keyboardMouse.SetTitleReadsMouse(MouseIsOpen_nid_no_patch());
