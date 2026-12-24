@@ -1989,6 +1989,21 @@ void lowersRspAroundStubsOfOtherPatches() {
     require(!Codegen::StubKeepsRedZone(spilling), "a stub that writes below rsp was accepted");
 }
 
+void skipsPartsOfSplitFunctionsThatAJumpTableEntersMidway() {
+    const std::vector<std::uint8_t> code{
+        0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0x89, 0x54, 0x24, 0xe8, 0x48, 0x8d, 0x0d, 0x26, 0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0xb9, 0x48, 0x01, 0xc8, 0xff, 0xe0, 0x48, 0x8b, 0x44, 0x24, 0xe0, 0xc3,
+        0x48, 0x8b, 0x44, 0x24, 0xe0, 0x48, 0x01, 0xf0, 0xe9, 0xf2, 0xff, 0xff, 0xff, 0x48, 0x8b, 0x44, 0x24, 0xe8, 0xe9, 0xe8, 0xff, 0xff, 0xff,
+        0xe3, 0xff, 0xff, 0xff, 0xe9, 0xff, 0xff, 0xff, 0xf6, 0xff, 0xff, 0xff,
+    };
+    auto input = image({code});
+    const auto begin = input.functions.front().Begin;
+    input.functions = {{begin, begin + 32}, {begin + 32, begin + 55}};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+    for (const auto& site : sites) require(site.Address >= begin + 55 || site.Address + site.Length <= begin + 32, "a part of a split function that a jump table enters midway was framed");
+}
+
 void skipsLeavesEnteredFromAnotherExecutableSegment() {
     std::vector<std::uint8_t> bytes{0x48, 0x89, 0x7c, 0x24, 0xf8, 0x48, 0x8b, 0x44, 0x24, 0xf8, 0xc3};
     bytes.resize(0x20, 0xcc);
@@ -2106,6 +2121,7 @@ int main() {
         leavesSwitchesWhoseIndexChangesAfterItsBoundsCheckUnresolved();
         lowersRspAroundStubsOfOtherPatches();
         skipsLeavesEnteredFromAnotherExecutableSegment();
+        skipsPartsOfSplitFunctionsThatAJumpTableEntersMidway();
         std::cout << "red-zone framer tests passed\n";
         return 0;
     } catch (const std::exception& error) {
