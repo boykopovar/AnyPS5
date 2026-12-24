@@ -9,6 +9,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "RecordingTableHook.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -29,6 +30,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -474,8 +476,9 @@ struct LocatedBarrier {
 
 std::mutex LocatedBarriersMutex;
 std::vector<LocatedBarrier> LocatedBarriers;
-PFN_vkCmdPipelineBarrier NativeBarrier = nullptr;
+std::array<PFN_vkCmdPipelineBarrier, 2> NativeBarrier{};
 
+template<std::size_t Table>
 VKAPI_ATTR void VKAPI_CALL TraceBarrier(VkCommandBuffer commands, VkPipelineStageFlags sourceStages, VkPipelineStageFlags destinationStages, VkDependencyFlags dependencies, std::uint32_t memoryCount, const VkMemoryBarrier* memory, std::uint32_t bufferCount, const VkBufferMemoryBarrier* buffers, std::uint32_t imageCount, const VkImageMemoryBarrier* images) {
     for (std::uint32_t index = 0; index < imageCount; ++index) {
         for (auto* next = static_cast<const VkBaseInStructure*>(images[index].pNext); next != nullptr; next = next->pNext) {
@@ -485,27 +488,17 @@ VKAPI_ATTR void VKAPI_CALL TraceBarrier(VkCommandBuffer commands, VkPipelineStag
             LocatedBarriers.push_back({info->sampleLocationsPerPixel, info->sampleLocationGridSize, {info->pSampleLocations, info->pSampleLocations + info->sampleLocationsCount}});
         }
     }
-    NativeBarrier(commands, sourceStages, destinationStages, dependencies, memoryCount, memory, bufferCount, buffers, imageCount, images);
+    NativeBarrier[Table](commands, sourceStages, destinationStages, dependencies, memoryCount, memory, bufferCount, buffers, imageCount, images);
 }
 
 struct BarrierTrace {
-    AgcDriver::Graphics::DeviceFunctions* functions = nullptr;
-    PFN_vkCmdPipelineBarrier replaced = nullptr;
+    std::optional<RecordingTableHook<PFN_vkCmdPipelineBarrier>> barriers;
     BarrierTrace() {
         const auto device = AgcDriver::DriverDetail::DriverTestAccess::GetDevice();
         Require(device != nullptr, "the driver has no Vulkan device to trace barriers on");
-        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
-        functions = const_cast<AgcDriver::Graphics::DeviceFunctions*>(context.functions);
-        Require(functions != nullptr, "the driver's device function table is unavailable");
-        NativeBarrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(context.deviceProc(context.device, "vkCmdPipelineBarrier"));
-        Require(NativeBarrier != nullptr, "vkCmdPipelineBarrier is unavailable");
-        replaced = functions->cmdPipelineBarrier;
         LocatedBarriers.clear();
-        functions->cmdPipelineBarrier = TraceBarrier;
+        barriers.emplace(AgcDriver::VulkanDeviceTestAccess::ContextOf(*device), &AgcDriver::Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier", NativeBarrier, std::array<PFN_vkCmdPipelineBarrier, 2>{&TraceBarrier<0>, &TraceBarrier<1>});
     }
-    ~BarrierTrace() { functions->cmdPipelineBarrier = replaced; }
-    BarrierTrace(const BarrierTrace&) = delete;
-    BarrierTrace& operator=(const BarrierTrace&) = delete;
 };
 
 bool SameLocation(const VkSampleLocationEXT& location, std::uint32_t locations, std::uint32_t sample) {
