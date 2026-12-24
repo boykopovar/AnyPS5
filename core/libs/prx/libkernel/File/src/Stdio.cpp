@@ -25,6 +25,7 @@
 #include "prx/libc/include/AppArchive.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
+#include "prx/libkernel/Equeue/include/VnodeSetattr.hpp"
 #include "prx/libkernel/Semaphore/include/Ksem.hpp"
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
@@ -1578,13 +1579,13 @@ int APS5_VABI ftruncate_nid_postfix(int d, int64_t length) {
     }
     if (File::IsArchivedFile(d)) return PosixFailure(GUEST_EINVAL);
 #ifdef _WIN32
-    int error = NativeFtruncate(d, length);
+    int error = ChangeWatchedAttributes(d, length, [&] { return NativeFtruncate(d, length); });
     if (error != 0) {
         if (error == EACCES) error = GUEST_EINVAL;
         return PosixFailure(SceErrorFromErrno(error) & 0xffff);
     }
 #else
-    if (NativeFtruncate(d, length) != 0) {
+    if (ChangeWatchedAttributes(d, length, [&] { return NativeFtruncate(d, length); }) != 0) {
         return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
     }
 #endif
@@ -2577,7 +2578,7 @@ static int KernelTruncate(const char* path, std::int64_t length) {
         return SceErrorFromErrno(NotFoundError_nid_no_patch(native));
     }
     if (std::filesystem::is_directory(status)) return SceErrorFromErrno(GUEST_EISDIR);
-    if (const int failure = NativeTruncate(target, length)) {
+    if (const int failure = ChangeWatchedAttributes(target, length, [&] { return NativeTruncate(target, length); })) {
 #ifdef _WIN32
         if (File::WindowsSymbolicLinkLoop(target)) return SceKernelError(GUEST_ELOOP);
 #endif
@@ -2609,7 +2610,7 @@ static int KernelUtimes(const char* path, const KernelTimeval* times) {
     if (copy.empty()) return SceErrorFromErrno(GUEST_ENOENT);
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native)) return SceKernelError(error);
-    if (NativeUtimes(native, times) != 0) return SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno);
+    if (ChangeWatchedAttributes(native, std::nullopt, [&] { return NativeUtimes(native, times); }) != 0) return SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno);
     return 0;
 }
 
@@ -2639,7 +2640,7 @@ int PosixUtimesAt_nid_no_patch(int directory, const char* path, const KernelTime
     const char* base = GetDirectoryDescriptorPath_nid_no_patch(directory, &error);
     if (!base) return PosixFailure(error);
     const auto native = std::filesystem::path(base) / std::filesystem::path(reinterpret_cast<const char8_t*>(path));
-    if (NativeUtimes(native, times) != 0) return PosixFailure(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno) & 0xffff);
+    if (ChangeWatchedAttributes(native, std::nullopt, [&] { return NativeUtimes(native, times); }) != 0) return PosixFailure(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno) & 0xffff);
     return 0;
 }
 
@@ -2668,7 +2669,7 @@ static int KernelFutimes(int d, const KernelTimeval* times) {
         }
     }
     if (IsKqueueDescriptor_nid_no_patch(d) || NativeIsPipe(d)) return SceErrorFromErrno(GUEST_EINVAL);
-    if (NativeFutimes(d, times) != 0) return SceErrorFromErrno(errno);
+    if (ChangeWatchedAttributes(d, std::nullopt, [&] { return NativeFutimes(d, times); }) != 0) return SceErrorFromErrno(errno);
     return 0;
 }
 

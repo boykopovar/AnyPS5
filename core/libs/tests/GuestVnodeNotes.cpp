@@ -15,6 +15,7 @@ static constexpr std::uint32_t NoteWrite = 0x0002;
 static constexpr std::uint32_t NoteExtend = 0x0004;
 static constexpr std::uint32_t NoteAttrib = 0x0008;
 static constexpr std::uint32_t NoteLink = 0x0010;
+static constexpr std::uint32_t AllNotes = 0x003f;
 static constexpr int ReadWrite = 0x0002;
 static constexpr int Create = 0x0200;
 static constexpr int Directory = 0x00020000;
@@ -68,16 +69,17 @@ static int OpenFile(const std::string& path) {
     return file;
 }
 
+static void CloseWatch(int kq, int descriptor) {
+    Require(close_nid_postfix(kq) == 0);
+    Require(close_nid_postfix(descriptor) == 0);
+}
+
+#ifdef __APPLE__
 static int OpenDirectory(const std::string& path) {
     Require(mkdir_nid_postfix(path.c_str(), 0755) == 0);
     const int directory = open_nid_postfix(path.c_str(), Directory, 0);
     Require(directory >= 0);
     return directory;
-}
-
-static void CloseWatch(int kq, int descriptor) {
-    Require(close_nid_postfix(kq) == 0);
-    Require(close_nid_postfix(descriptor) == 0);
 }
 
 static void RemovedFileReportsDeleteWithoutLink() {
@@ -189,3 +191,73 @@ int main() {
     MovesBetweenDirectoriesLackExtend();
     return 0;
 }
+#else
+static void RequireQuiet(int kq) {
+    KernelEvent event{};
+    const KernelTimespec timeout{0, 150000000};
+    const int count = kevent_nid_postfix(kq, nullptr, 0, &event, 1, &timeout);
+    if (count != 0) std::fprintf(stderr, "vnode notes: extra fflags 0x%x\n", event.fflags);
+    Require(count == 0);
+}
+
+static void RequireOnly(int kq, int descriptor, std::uint32_t expected, std::source_location location = std::source_location::current()) {
+    RequireNotes(kq, descriptor, expected, location);
+    RequireQuiet(kq);
+}
+
+static void SetattrCallsReportAttribAlone() {
+    const auto path = TemporaryName("setattr");
+    const int file = OpenFile(path);
+    const int kq = Watch(file, AllNotes);
+    for (const std::int64_t length : {8192, 8192, 100, 100, 0}) {
+        Require(ftruncate_nid_postfix(file, length) == 0);
+        RequireOnly(kq, file, NoteAttrib);
+    }
+    Require(truncate_nid_postfix(path.c_str(), 64) == 0);
+    RequireOnly(kq, file, NoteAttrib);
+    Require(utimes_nid_postfix(path.c_str(), nullptr) == 0);
+    RequireOnly(kq, file, NoteAttrib);
+    const KernelTimeval times[2]{{1000000000, 0}, {1000000000, 0}};
+    Require(futimes_nid_postfix(file, times) == 0);
+    RequireOnly(kq, file, NoteAttrib);
+    CloseWatch(kq, file);
+    Require(std::filesystem::remove(path));
+}
+
+static void WritesAroundSetattrKeepTheirNotes() {
+    const auto path = TemporaryName("setattr-write");
+    const int file = OpenFile(path);
+    const int writer = OpenFile(path);
+    const int kq = Watch(file, AllNotes);
+    for (int round = 0; round < 4; ++round) {
+        Require(sceKernelPwrite(writer, "abcd", 4, 0) == 4);
+        Require(ftruncate_nid_postfix(file, 4) == 0);
+        RequireOnly(kq, file, NoteWrite | NoteExtend | NoteAttrib);
+        Require(sceKernelPwrite(writer, "abcd", 4, 4) == 4);
+        RequireOnly(kq, file, NoteWrite | NoteExtend);
+        Require(ftruncate_nid_postfix(file, 0) == 0);
+        RequireOnly(kq, file, NoteAttrib);
+    }
+    Require(close_nid_postfix(writer) == 0);
+    CloseWatch(kq, file);
+    Require(std::filesystem::remove(path));
+}
+
+static void SetattrWithoutAttribInterestIsSilent() {
+    const auto path = TemporaryName("setattr-quiet");
+    const int file = OpenFile(path);
+    const int kq = Watch(file, AllNotes & ~NoteAttrib);
+    Require(ftruncate_nid_postfix(file, 4096) == 0);
+    Require(utimes_nid_postfix(path.c_str(), nullptr) == 0);
+    RequireQuiet(kq);
+    CloseWatch(kq, file);
+    Require(std::filesystem::remove(path));
+}
+
+int main() {
+    SetattrCallsReportAttribAlone();
+    WritesAroundSetattrKeepTheirNotes();
+    SetattrWithoutAttribInterestIsSilent();
+    return 0;
+}
+#endif
