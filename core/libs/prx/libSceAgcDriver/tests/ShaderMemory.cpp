@@ -11091,7 +11091,7 @@ void verifyPixelRequestSerialization() {
     minimal.context.pixel->layerExported = true;
     minimal.context.pixel->ditheredAlphaToCoverage = true;
     const auto encoded = serializer.Serialize(minimal);
-    require(requestPrefix(encoded, 8u) == "NVNQQUQAAAA=", "new requests did not use serialization version 68");
+    require(requestPrefix(encoded, 8u) == "NVNQQUkAAAA=", "new requests did not use serialization version 73");
     auto withBarycentric = minimal;
     withBarycentric.target.fragmentBarycentricBuiltins = true;
     require(serializer.Deserialize(serializer.Serialize(withBarycentric)).request.target.fragmentBarycentricBuiltins && !serializer.Deserialize(encoded).request.target.fragmentBarycentricBuiltins, "barycentric built-ins were lost in serialization");
@@ -11212,7 +11212,7 @@ void verifyPixelRequestSerialization() {
     for (std::size_t bytes = 0; bytes < 45u; ++bytes) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(requestPrefix(encoded, mappingOffset + bytes))); }, "truncated data", "a truncated pixel mapping, packing, dual-source, alpha-to-coverage, stencil reference export flag, primitive class, layer export, dither or front-face flag, quad pixel mask or quad sample mask was accepted");
     }
-    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUYAAAA="}) {
+    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUYAAAA=", "NVNQQUoAAAA="}) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(unsupported)); }, "serialization version", "an unsupported request version was accepted");
     }
     static constexpr std::string_view version18Request{
@@ -11269,9 +11269,9 @@ std::vector<std::uint8_t> decodeBase64(std::string_view text) {
     return bytes;
 }
 
-std::vector<std::uint8_t> version56Bytes(std::vector<std::uint8_t> bytes) {
-    require(bytes.size() > 35u && bytes[4] == 68u, "a legacy fixture did not start from serialization version 68");
-    bytes.resize(bytes.size() - 27u);
+std::vector<std::uint8_t> version56Bytes(std::vector<std::uint8_t> bytes, bool tessellated = false) {
+    require(bytes.size() > 37u && bytes[4] == 73u, "a legacy fixture did not start from serialization version 73");
+    bytes.resize(bytes.size() - (tessellated ? 31u : 28u));
     bytes[4] = 56u;
     return bytes;
 }
@@ -11332,9 +11332,9 @@ void verifyEmulatedBarycentricRequests() {
     require(replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics && serializer.Serialize(replay.request) == encoded, "emulated barycentrics were lost in serialization");
     auto bytes = decodeBase64(serializer.Serialize(request));
     auto flagged = decodeBase64(encoded);
-    require(bytes[4] == 68u && flagged.size() == bytes.size() + 1u && flagged.back() == 1u && std::equal(bytes.begin(), bytes.end(), flagged.begin()), "emulated barycentrics are not one trailing byte after an otherwise identical request");
+    require(bytes[4] == 73u && flagged.size() == bytes.size() + 1u && flagged.back() == 1u && std::equal(bytes.begin(), bytes.end(), flagged.begin()), "emulated barycentrics are not one trailing byte after an otherwise identical request");
     auto legacyBytes = bytes;
-    legacyBytes.resize(legacyBytes.size() - 21u);
+    legacyBytes.resize(legacyBytes.size() - 23u);
     legacyBytes[4] = 62u;
     const auto legacy = serializer.Deserialize(encodeBase64(legacyBytes));
     require(legacy.request.graphics.has_value() && !legacy.request.graphics->emulateBarycentrics, "a version 62 request emulated barycentrics");
@@ -11343,7 +11343,7 @@ void verifyEmulatedBarycentricRequests() {
     require(legacyKey == native && serializer.Serialize(legacy.request) == serializer.Serialize(request), "a version 62 request changed its cache key or its upgraded bytes");
     flagged[4] = 62u;
     expectFailure([&] { static_cast<void>(serializer.Deserialize(encodeBase64(flagged))); }, "unexpected trailing data", "a version 62 request accepted an emulated barycentrics flag");
-    flagged[4] = 68u;
+    flagged[4] = 73u;
     flagged.back() = 0u;
     expectFailure([&] { static_cast<void>(serializer.Deserialize(encodeBase64(flagged))); }, "flag is clear", "a written but clear emulated barycentrics flag was accepted");
     auto orphanBytes = decodeBase64(serializer.Serialize(unset));
@@ -11598,7 +11598,7 @@ void verifyVertexInfoVersion19() {
     require(mergingBytes.size() == plainPixel.size() && std::equal(plainPixel.begin(), plainPixel.begin() + mergeOffset, mergingBytes.begin()) && mergingBytes[mergeOffset] == 3u && mergingBytes[mergeOffset + 1] == 0x0fu && mergingBytes[mergeOffset + 2] == 0xf0u && mergingBytes[mergeOffset + 5] == 2u && mergingBytes[mergeOffset + 6] == 1u && mergingBytes[mergeOffset + 34] == 0xefu && mergingBytes[mergeOffset + 37] == 0x89u && mergingBytes[mergeOffset + 38] == 1u && mergingBytes[mergeOffset + 39] == 1u && mergingBytes[mergeOffset + 40] == 0u && mergingBytes[mergeOffset + 41] == static_cast<std::uint8_t>(ColorExportPacking::Float11_11_10) && mergingBytes[mergeOffset + 42] == 0x01u && mergingBytes[mergeOffset + 45] == 0x20u && mergingBytes[mergeOffset + 46] == 1u && mergingBytes[mergeOffset + 47] == 2u && mergingBytes[mergeOffset + 51] == 0x05u && mergingBytes[mergeOffset + 52] == 0x01u && std::equal(plainPixel.begin() + mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes), plainPixel.end(), mergingBytes.begin() + mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes)), "the color target merge is not the 55 bytes the version 54 pixel info adds after the sample order");
     require(serializer.Deserialize(serializer.Serialize(merging)).request.context.pixel->targetMerges == merging.context.pixel->targetMerges, "a serialized request lost its color target merge");
     auto version54 = mergingBytes;
-    version54.resize(version54.size() - 27u);
+    version54.resize(version54.size() - 28u);
     version54.erase(version54.begin() + mergeOffset + 40, version54.begin() + mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes));
     version54[4] = 54u;
     auto version53 = version54;
@@ -11635,7 +11635,7 @@ void verifyVertexInfoVersion19() {
         at[3] = flags;
     };
     auto blendVersion49 = blendMergingBytes;
-    blendVersion49.resize(blendVersion49.size() - 27u);
+    blendVersion49.resize(blendVersion49.size() - 28u);
     blendRecordToVersion49(blendVersion49, mergeOffset);
     blendVersion49.resize(blendVersion49.size() - 5u);
     blendVersion49[4] = 49u;
@@ -11647,7 +11647,7 @@ void verifyVertexInfoVersion19() {
     require(twoMergingBytes.size() == blendMergingBytes.size() + mergeBytes + blendPayloadBytes && twoMergingBytes[static_cast<std::size_t>(twoMergingFlags)] == 0x03u && std::equal(blendMergingBytes.begin() + mergeOffset, blendMergingBytes.begin() + twoMergingFlags, twoMergingBytes.begin() + mergeOffset) && std::equal(blendMergingBytes.begin() + twoMergingFlags + 1, blendMergingBytes.begin() + mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes + blendPayloadBytes), twoMergingBytes.begin() + twoMergingFlags + 1), "a second color target merge did not follow the first, counted in the first merge's flags");
     require(serializer.Deserialize(serializer.Serialize(twoMerging)).request.context.pixel->targetMerges == twoMerging.context.pixel->targetMerges, "a serialized request lost its second color target merge");
     auto twoVersion49 = twoMergingBytes;
-    twoVersion49.resize(twoVersion49.size() - 27u);
+    twoVersion49.resize(twoVersion49.size() - 28u);
     blendRecordToVersion49(twoVersion49, mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes + blendPayloadBytes));
     blendRecordToVersion49(twoVersion49, mergeOffset);
     twoVersion49.resize(twoVersion49.size() - 5u);
@@ -11906,7 +11906,7 @@ void verifyMergedHullConfiguration() {
     require(replay.request.graphics.has_value() && replay.request.graphics->tessellation.has_value() && replay.request.graphics->tessellation->mergedHull, "a merged hull configuration was lost in serialization");
     require(!serializer.Deserialize(separate).request.graphics->tessellation->mergedHull, "a separate hull configuration was read as merged");
     constexpr std::size_t pointTailBytes = 13u;
-    auto legacy = version56Bytes(decodeBase64(merged));
+    auto legacy = version56Bytes(decodeBase64(merged), true);
     require(legacy.size() > 60u + pointTailBytes && legacy[4] == 56u, "a merged hull request did not use serialization version 56");
     legacy.resize(legacy.size() - sizeof(std::uint32_t) - 7u - pointTailBytes);
     legacy.pop_back();
@@ -16794,6 +16794,72 @@ void verifyTableKeep() {
     }
 }
 
+void verifyReadWordsRegions() {
+    alignas(4096) static std::array<std::uint32_t, 2048> words{};
+    for (std::size_t index = 0; index < words.size(); ++index) words[index] = static_cast<std::uint32_t>(0x9e3779b9u * (index + 1u));
+    AgcDriver::ShaderMemory memory({});
+    std::array<std::uint32_t, 6> values{};
+    const auto first = words.data() + 1022;
+    require(memory.ReadWords(reinterpret_cast<std::uintptr_t>(first), values), "ReadWords failed on readable guest words");
+    require(std::equal(values.begin(), values.end(), first), "ReadWords returned other words than guest memory holds");
+    const auto recent = memory.TakeRecentRegions();
+    require(TableCovered(recent, first, sizeof(values)), "words read with ReadWords are missing from the recent regions");
+    require(!TableCovered(recent, words.data(), sizeof(std::uint32_t)) && !TableCovered(recent, first + values.size(), sizeof(std::uint32_t)), "the recent regions list words ReadWords did not read");
+    require(TableCovered(memory.Regions(), first, sizeof(values)), "words read with ReadWords are missing from the capture's regions");
+    require(memory.TakeRecentRegions().empty(), "ReadWords left recent regions after they were taken");
+
+    static std::uint64_t recorded = 0;
+    static std::uint64_t submitted = 0;
+    struct QueuedWriteReset {
+        ~QueuedWriteReset() {
+            AgcDriver::GuestMemory::SetQueuedWriteRecorder(nullptr);
+            AgcDriver::GuestMemory::SetQueuedWriteSubmitter(nullptr);
+        }
+    } queuedWriteReset;
+    AgcDriver::GuestMemory::SetQueuedWriteRecorder([](std::uint64_t, std::size_t) {
+        ++recorded;
+        return true;
+    });
+    AgcDriver::GuestMemory::SetQueuedWriteSubmitter([] { ++submitted; });
+    const auto pending = +[](std::uint64_t, std::size_t, std::span<std::byte>) { return AgcDriver::ShaderMemory::PendingWrite::None; };
+    AgcDriver::ShaderMemory queued({}, pending, nullptr, nullptr, pending);
+    require(queued.ReadWords(reinterpret_cast<std::uintptr_t>(first), values), "ReadWords failed over recorded queued labels");
+    require(recorded != 0u, "ReadWords recorded no queued labels over the pages it read");
+    require(submitted != 0u, "ReadWords left the queued labels it recorded in the open batch");
+}
+
+void verifyPinnedWordsSurviveReload() {
+    constexpr std::size_t ConstantWords = 8;
+    constexpr std::size_t OtherWord = 64;
+    alignas(4096) static std::array<std::uint32_t, 1024> words{};
+    static bool settled = false;
+    for (std::size_t index = 0; index < words.size(); ++index) words[index] = static_cast<std::uint32_t>(index + 1u);
+    settled = false;
+    const auto query = +[](std::uint64_t address, std::size_t bytes, std::span<std::byte>) {
+        using Pending = AgcDriver::ShaderMemory::PendingWrite;
+        const auto base = reinterpret_cast<std::uintptr_t>(words.data());
+        const auto overlaps = [&](std::size_t first, std::size_t count) { return address < base + (first + count) * sizeof(std::uint32_t) && base + first * sizeof(std::uint32_t) < address + bytes; };
+        if (overlaps(OtherWord, 1)) return Pending::Sync;
+        return !settled && overlaps(0, ConstantWords) ? Pending::Raw : Pending::None;
+    };
+    AgcDriver::ShaderMemory memory({}, query, nullptr, nullptr, query);
+    const auto address = reinterpret_cast<std::uintptr_t>(words.data());
+    const auto matchesGuest = [](const ShaderRecompiler::MemoryRegion& region) { return std::memcmp(region.bytes.data(), reinterpret_cast<const void*>(region.guestAddress), region.bytes.size()) == 0; };
+    std::array<std::uint32_t, ConstantWords> hull{};
+    require(memory.ReadWords(address, hull), "the hull's constants could not be read");
+    require(std::ranges::all_of(memory.PinnedRegions(), matchesGuest), "constants that did not change after they were pinned are reported as changed");
+    words[3] = 0x1234u;
+    settled = true;
+    std::array<std::uint32_t, 1> other{};
+    require(memory.ReadWords(address + OtherWord * sizeof(std::uint32_t), other), "the word recorded GPU work still writes could not be read");
+    std::array<std::uint32_t, ConstantWords> domain{};
+    require(memory.ReadWords(address, domain), "the domain's constants could not be read");
+    require(hull[3] == 4u && domain[3] == 0x1234u, "the synchronized read did not make the domain read its constants again");
+    require(std::ranges::all_of(memory.Regions(), matchesGuest), "the pages still hold the hull's constants, so this case does not cover a reload");
+    const auto pinned = memory.PinnedRegions();
+    require(std::ranges::any_of(pinned, [&](const auto& region) { return region.guestAddress == address && !matchesGuest(region); }), "constants pinned into the hull before they changed pass the final check once the domain has read them again");
+}
+
 void verifyBaseFormattedReadExtent() {
     using namespace ShaderRecompiler;
     constexpr auto maskBeforeShiftShape = 5u;
@@ -17673,6 +17739,8 @@ int main(int argc, char** argv) {
         require(Recompile(request, *nullRootCapture)->poisonedSrtReads >= nullRootCapture->snapshot.nullRootReads, "a capture through a null user-data pointer is cacheable");
         verifyAllocationChurnSnapshot();
         verifySnapshotAllocationMoves();
+        verifyReadWordsRegions();
+        verifyPinnedWordsSurviveReload();
         std::cout << "Shader memory capture, strict validation and deterministic replay passed\n";
         return 0;
     } catch (const std::exception& error) {
