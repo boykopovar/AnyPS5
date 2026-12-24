@@ -807,7 +807,10 @@ bool RunRetiringTableLookup(AgcDriver::VulkanDevice& device, const GuestBlock& b
             while (!GuestAllocations::GuestAllocationsRetiring_nid_no_patch() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
             retiring = GuestAllocations::GuestAllocationsRetiring_nid_no_patch();
             const auto start = AgcDriver::Graphics::ImageTableReuses();
-            if (retiring) sampled = Dispatch(device, result, 9);
+            if (retiring) {
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                sampled = Dispatch(device, result, 9);
+            }
             during = Since(start);
         } catch (...) {
             failure = std::current_exception();
