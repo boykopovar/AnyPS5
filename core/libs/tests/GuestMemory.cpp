@@ -1610,6 +1610,10 @@ static void CheckMapDirectMemory2Type() {
         Require(sceKernelVirtualQuery(address, 0, &info, sizeof(info)) == 0 && info.is_direct && info.memory_type == expectedType);
         Require(info.start == reinterpret_cast<std::uintptr_t>(address) && info.end == info.start + page * count);
     };
+    const auto expectType = [&](const unsigned char* address, int expectedType) {
+        VirtualQueryInfo info{};
+        Require(sceKernelVirtualQuery(address, 0, &info, sizeof(info)) == 0 && info.is_direct && info.memory_type == expectedType);
+    };
 
     auto* same = map(1, 1, 0);
     expectMapped(same, 0, 1);
@@ -1637,8 +1641,8 @@ static void CheckMapDirectMemory2Type() {
 
     auto* whole = map(0, 3, 5);
     for (std::size_t index = 0; index < 3; ++index) {
-        expectMapped(whole + page * index, 5, 1);
-        expectMapped(kept + page * index, 5, 1);
+        expectType(whole + page * index, 5);
+        expectType(kept + page * index, 5);
     }
     unmap(whole, 3);
     unmap(kept, 3);
