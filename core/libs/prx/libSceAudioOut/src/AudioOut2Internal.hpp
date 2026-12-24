@@ -20,6 +20,7 @@
 #include "SDL.h"
 #include "SceTypes.hpp"
 #include "AudioOut2PadMix.hpp"
+#include "AudioOut2Spatial.hpp"
 #include "prx/libSceAudioOut/include/HostGain.hpp"
 
 // Shared by the AudioOut2 context and port files.
@@ -62,6 +63,7 @@ struct AudioOut2CapturedPort {
     const void* data = nullptr;
     std::vector<std::byte> pcm;
     std::array<float, AUDIO_OUT2_PORT_CHANNELS_MAX> volume{};
+    AudioOut2StereoGain objectGain;
 };
 
 using AudioOut2Grain = std::vector<AudioOut2CapturedPort>;
@@ -90,6 +92,8 @@ struct AudioOut2Port {
     std::vector<std::byte> repeatedPcm;
     bool repeatedReused = false;
     float volume[AUDIO_OUT2_PORT_CHANNELS_MAX] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    AudioOut2ObjectPlacement placement;
+    AudioOut2StereoGain objectGain;
     std::uint64_t dataSets = 0;
     std::uint64_t attributeTraces = 0;
 };
