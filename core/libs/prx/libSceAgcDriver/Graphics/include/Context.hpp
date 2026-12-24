@@ -425,6 +425,7 @@ struct Context {
     bool shaderStencilExport = false;
     PipelineCacheSynchronization* pipelineCacheSynchronization = nullptr;
     CompileMemory* compileMemory = nullptr;
+    VkDriverId driverId = VK_DRIVER_ID_MAX_ENUM;
     bool shaderTerminateInvocation = false;
 
     PipelineCacheSynchronization::PipelineUseLock LockPipelineCacheForUse() const {
