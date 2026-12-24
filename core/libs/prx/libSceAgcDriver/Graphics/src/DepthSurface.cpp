@@ -6529,7 +6529,7 @@ void NoteHtileMaskOnGpu(const Context& context, const HtileMaskClear& clear) {
         note = write.note;
         covers = write.begin <= clear.address && write.end >= end;
     }
-    if (clear.afterNote != 0u && (recorder->Id() != clear.recorderId || note <= clear.afterNote)) covers = false;
+    if (clear.afterNote != 0u && (recorder->Id() != clear.recorderId || note <= clear.afterNote || std::ranges::any_of(writes, [&](const auto& write) { return write.note > clear.afterNote && write.note != note; }))) covers = false;
     if (clear.fromCurrent && (recorder->Id() != clear.recorderId || std::ranges::any_of(writes, [&](const auto& write) { return write.note != note; }))) covers = false;
     std::lock_guard lock(htileMasksMutex());
     auto& masks = htileMasks();
