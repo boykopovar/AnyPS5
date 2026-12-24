@@ -205,6 +205,7 @@ int APS5_VABI FT_Bitmap_Embolden_nid_postfix(GuestLibrary* library, GuestBitmap*
 
 int APS5_VABI FT_GlyphSlot_Own_Bitmap_nid_postfix(GuestGlyphSlotRec* slot) {
     GuestFace* owner = FaceOf(slot);
+    if (owner && owner->host->glyph->format != FT_GLYPH_FORMAT_BITMAP) return FT_Err_Ok;
     const FT_Error error = FT_GlyphSlot_Own_Bitmap(FreeTypeGlyphSlotHost_nid_no_patch(slot));
     if (owner) SyncSlot(*owner);
     return error;

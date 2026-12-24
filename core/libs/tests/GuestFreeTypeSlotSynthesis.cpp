@@ -122,6 +122,14 @@ static void GuestSlotEditsSurvive(GuestLibrary& library, FT_Library nativeLibrar
         step(bitmap);
         MatchesEdited(bitmap);
     }
+    SlotPair replaced(library, nativeLibrary, SquareGlyphFont('A', 700));
+    auto& outline = replaced.guest.slot.outline;
+    std::vector points(outline.points, outline.points + outline.n_points);
+    outline.points = points.data();
+    EditSlots(replaced);
+    own(replaced);
+    Require(outline.points == points.data());
+    MatchesEdited(replaced);
 }
 
 static void EmboldenBitmapGlyph(GuestLibrary& library, FT_Library nativeLibrary) {
