@@ -2349,6 +2349,7 @@ public:
     std::vector<std::uint64_t> unitDrawn;
     std::uint64_t unitBytes = 0;
     std::uint64_t planeBytes = 0;
+    std::uint64_t settledZeroMarks = 0;
     bool syncing = false;
     std::uint64_t scannedEpoch = 0;
     mutable std::uint64_t mirrorBytes = 0;
@@ -4881,6 +4882,18 @@ void retireStencil(DepthSurface& surface) {
     forgetStaleStencil(surface);
 }
 
+void settleUntouchedPages(DepthSurface& surface) {
+    const auto marks = GuestMemory::KnownZeroMarks();
+    if (marks == surface.settledZeroMarks) return;
+    const auto settle = [](std::uint64_t address, std::size_t bytes) {
+        GuestMemory::MaterializeKnownZero(address, bytes);
+        GuestMemory::CollectWritesUncached(address, bytes);
+    };
+    if (mirrorable(surface.target)) settle(surface.target.address, static_cast<std::size_t>(surface.MirrorBytes()));
+    if (surface.StencilMirrorable()) settle(surface.target.stencilAddress, static_cast<std::size_t>(surface.StencilMirrorBytes()));
+    surface.settledZeroMarks = marks;
+}
+
 bool stencilWrittenSinceBaseline(const DepthSurface& surface, std::uint64_t begin, std::size_t bytes) {
     if (GuestMemory::Watched(begin, bytes)) {
         GuestMemory::CollectWritesUncached(begin, bytes);
@@ -5390,6 +5403,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
         if (!created) surface->NoteHtileClear(VK_IMAGE_ASPECT_DEPTH_BIT);
     }
     if (!created) surface->NoteHtileClear(htileCleared);
+    settleUntouchedPages(*surface);
     if (mirrorable(target)) surface->SyncFromMemory(mirrorResource(target), false, created && (clearAspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0);
     if (surface->StencilMirrorable()) surface->SyncStencilFromMemory(stencilResource(target));
     surface->TakeStencilStorage();

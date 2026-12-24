@@ -322,6 +322,13 @@ bool LastVertexPatches(const State& state, std::span<const CompiledShader> shade
     return (state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && (!state.primitiveRestart || !primitiveListRestart)) || (state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && (!state.primitiveRestart || !indexed));
 }
 
+bool LastVertexPerVertexInputs(const State& state, std::span<const CompiledShader> shaders, bool provokingVertexLast) {
+    if (!provokingVertexLast || state.provokingVertexMode != VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT || state.rectList || state.stages.path != ShaderPath::Vertex) return false;
+    if (state.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && state.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && state.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) return false;
+    if (shaders.size() != 2u || shaders[1].stage != ShaderRecompiler::ShaderStage::Fragment || shaders[0].program == nullptr || shaders[1].program == nullptr) return false;
+    return std::ranges::any_of(shaders[1].program->fragmentParameters, [](const ShaderRecompiler::FragmentParameter& parameter) { return parameter.flat && parameter.custom; });
+}
+
 bool BarycentricGeometryRoute(const ShaderRecompiler::RecompileResult& vertex, bool lastVertexPatches, bool geometryShaders, bool tessellation) {
     if (lastVertexPatches || (!geometryShaders && tessellation)) return false;
     return !tessellation || !ShaderRecompiler::FindVertexLayerOutput(vertex.spirv.Words());

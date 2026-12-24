@@ -62,12 +62,24 @@ def window_bound(value):
         bound = Decimal(value)
     except InvalidOperation:
         raise argparse.ArgumentTypeError('expected a decimal number of seconds') from None
-    if bound.is_nan():
+    if not bound.is_finite():
         raise argparse.ArgumentTypeError('expected a decimal number of seconds')
     return bound
 
 
 def main(argv=None):
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    normalized = []
+    index = 0
+    while index < len(arguments):
+        option = arguments[index]
+        if (option in ('--from', '--to') and index + 1 < len(arguments)
+                and arguments[index + 1].lower() in ('-inf', '-infinity', '-nan')):
+            normalized.append(f'{option}={arguments[index + 1]}')
+            index += 2
+            continue
+        normalized.append(option)
+        index += 1
     parser = argparse.ArgumentParser(description='Rank the stages of an APS5_ENABLE_TIMING_LOG frame-timing.log by milliseconds per frame over a window of flips.')
     parser.add_argument('log')
     parser.add_argument('--from', dest='start', type=window_bound, default='0', help='window start, seconds after the first logged flip')
@@ -75,7 +87,7 @@ def main(argv=None):
     parser.add_argument('--top', type=int, default=30)
     parser.add_argument('--match', default=None, help='keep stages whose name contains this text')
     parser.add_argument('--json', action='store_true')
-    args = parser.parse_args(argv)
+    args = parser.parse_args(normalized)
     if args.top < 0:
         parser.error("--top must be non-negative")
     if args.end is not None and args.end < args.start:
