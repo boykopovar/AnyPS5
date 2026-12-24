@@ -315,6 +315,7 @@ std::int32_t RegisterMapCallback(std::vector<MapRegistration>& registrations, st
     const std::string canonical = CanonicalDirectory(directory, function);
     auto& service = State();
     std::lock_guard lock(service.mutex);
+    if (!service.initialized) return UsbStorage::ClientNotValid;
     const auto existing = std::find_if(registrations.begin(), registrations.end(), [&](const auto& registration) {
         return registration.device == device && registration.directory == canonical && registration.callback == callback;
     });
@@ -427,6 +428,7 @@ std::int32_t APS5_VABI sceUsbStorageRegisterCallback(std::int32_t eventType, Usb
     }
     auto& service = State();
     std::lock_guard lock(service.mutex);
+    if (!service.initialized) return UsbStorage::ClientNotValid;
     if (Registered(service, eventType, callback) != service.registrations.end()) {
         throw std::runtime_error("sceUsbStorageRegisterCallback: registering a registered callback again is not implemented");
     }

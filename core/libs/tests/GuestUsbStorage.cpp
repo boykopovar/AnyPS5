@@ -302,6 +302,12 @@ void TestMapCallbacks() {
             "register a map-available callback before initialize answers the invalid client");
     Require(sceUsbStorageRegisterCallbackForMapAvailable(0, "/data", Callback(), nullptr) == UsbStorage::ClientNotValid,
             "register a map-available callback before initialize answers the invalid client");
+    Require(sceUsbStorageUnregisterCallbackForMapAvailable(0, "/data", Callback()) == UsbStorage::ClientNotValid,
+            "unregister a map-available callback before initialize answers the invalid client");
+    Require(sceUsbStorageRegisterCallbackForMapUnavailable(0, "/data", Callback(), nullptr) == UsbStorage::ClientNotValid,
+            "register a map-unavailable callback before initialize answers the invalid client");
+    Require(sceUsbStorageUnregisterCallbackForMapUnavailable(0, "/data", Callback()) == UsbStorage::ClientNotValid,
+            "unregister a map-unavailable callback before initialize answers the invalid client");
     Require(sceUsbStorageInit(nullptr) == 0, "initialize for map callbacks");
     Require(sceUsbStorageRegisterCallbackForMapAvailable(0, nullptr, Callback(), nullptr) == UsbStorage::InvalidArgument, "register map-available callback with a null directory");
     Require(sceUsbStorageRegisterCallbackForMapAvailable(0, "/data", nullptr, nullptr) == UsbStorage::InvalidArgument, "register a null map-available callback");
@@ -329,6 +335,17 @@ void TestMapCallbacks() {
 }
 
 void TestNoDevice() {
+    {
+        UsbStorageDeviceInfo info;
+        char mountPoint[UsbStorage::MountPointSize];
+        std::uint8_t exists = 1;
+        Require(sceUsbStorageGetDeviceInfo(0, &info) == UsbStorage::ClientNotValid,
+                "get device info before initialize answers the invalid client");
+        Require(sceUsbStorageGetMountPointOfShellCore(0, mountPoint) == UsbStorage::ClientNotValid,
+                "get the mount point before initialize answers the invalid client");
+        Require(sceUsbStorageIsExist(0, "/mnt/usb0", &exists) == false && exists == 1,
+                "existence before initialize answers false without writing its output");
+    }
     Require(sceUsbStorageInit(nullptr) == 0, "initialize without a device");
     std::uint32_t devices[4]{0x5a5a5a5a, 0x5a5a5a5a, 0x5a5a5a5a, 0x5a5a5a5a};
     std::int32_t count = -1;
