@@ -4,6 +4,7 @@
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/BindingAllocator.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
+#include <array>
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
@@ -30,6 +31,9 @@ struct SpirvTargetOptions {
     bool float16DenormPreserve = false;
     bool spannedWaves = false;
     bool spannedAnySubgroup = false;
+    std::array<std::uint32_t, 3> maxWorkgroupSize{};
+    std::uint32_t maxWorkgroupInvocations = 0;
+    std::uint32_t maxWorkgroupSharedMemoryBytes = 0;
     bool windowSelects = false;
     bool splitWaveGroups = false;
     bool robustBufferAccess2 = false;

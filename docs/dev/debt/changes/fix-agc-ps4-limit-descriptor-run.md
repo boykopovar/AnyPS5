@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Unknown function info
+
+- [Buffer descriptors of the range limit in PS4 titles](../../../core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp) (libSceAgcDriver, PS4) - in a PS4 title a V# whose size is `maxStorageBufferRange` or more is bound up to the end of the run of touching readable registered allocations with equal access flags that holds its base, never past the limit, and like an unregistered V# when no readable one holds its base; PS5 titles keep the rules above. A PS4 shader can build a V# with num_records 0xFFFFFFFF from a raw pointer and index it with values read on the GPU, so no bound is known before the draw; where the limit is 4294967295 such a V# is exactly the limit. On the console a read of unmapped memory faults, so a working title reads past that run only by skipping a gap or reading into a touching readable allocation with other access flags; neither is followed. CUSA24767 01.71 binds such V#s to a run of 33 allocations (110 MiB) on one screen. Not measured on hardware.

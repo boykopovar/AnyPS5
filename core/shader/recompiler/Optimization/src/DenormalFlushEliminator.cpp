@@ -1,6 +1,6 @@
 #include "Optimization/DenormalFlushEliminator.hpp"
+#include "IntermediateRepresentation/IdMap.hpp"
 #include <cstdint>
-#include <unordered_map>
 
 namespace ShaderRecompiler {
 
@@ -114,12 +114,14 @@ IrValue* flushedSource(const IrValue& value) {
 
 class DenormalFreeValues {
 public:
+    explicit DenormalFreeValues(bool flushToZero) : float32FlushToZero(flushToZero) {}
+
     bool Contains(const IrValue* value) {
         value = value->Resolve();
-        if (const auto found = known.find(value); found != known.end()) return found->second;
-        known.emplace(value, false);
+        if (const auto* found = known.Find(value)) return *found;
+        known.Emplace(value, false);
         const bool result = compute(*value);
-        known[value] = result;
+        *known.Find(value) = result;
         return result;
     }
 
@@ -143,6 +145,12 @@ private:
             case IrOpcode::FPSqrt:
             case IrOpcode::FPRecipSqrt32:
                 return true;
+            case IrOpcode::FPAdd32:
+            case IrOpcode::FPSub32:
+            case IrOpcode::FPMul32:
+            case IrOpcode::FPFma32:
+            case IrOpcode::FPMad32:
+                return float32FlushToZero;
             case IrOpcode::BitCastU32F32:
             case IrOpcode::BitCastF32U32:
             case IrOpcode::FPFract32:
@@ -183,14 +191,15 @@ private:
         }
     }
 
-    std::unordered_map<const IrValue*, bool> known;
+    bool float32FlushToZero = false;
+    IdMap<IrValue, bool> known;
 };
 
 }
 
-DenormalFlushEliminationStats DenormalFlushEliminator::Eliminate(IrProgram& program) const {
+DenormalFlushEliminationStats DenormalFlushEliminator::Eliminate(IrProgram& program, bool float32FlushToZero) const {
     DenormalFlushEliminationStats stats;
-    DenormalFreeValues denormalFree;
+    DenormalFreeValues denormalFree(float32FlushToZero);
     for (auto* block : program.BlockOrder()) {
         for (auto* inst : block->Instructions()) {
             if (!inst->HasUses()) continue;

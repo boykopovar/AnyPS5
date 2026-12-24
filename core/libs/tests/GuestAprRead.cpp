@@ -566,8 +566,8 @@ void TestCompletionStore() {
     const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 1, bytes, commands.data()};
     std::jthread consumer([&](std::stop_token stop) {
         for (unsigned round = 1; !stop.stop_requested(); ++round) {
-            while (started.load(std::memory_order_acquire) != round && !stop.stop_requested()) {}
-            while (completion.load(std::memory_order_acquire) == 0 && !stop.stop_requested()) {}
+            while (started.load(std::memory_order_acquire) != round && !stop.stop_requested()) std::this_thread::yield();
+            while (completion.load(std::memory_order_acquire) == 0 && !stop.stop_requested()) std::this_thread::yield();
             if (stop.stop_requested()) return;
             completion.store(0, std::memory_order_release);
             consumed.store(round, std::memory_order_release);

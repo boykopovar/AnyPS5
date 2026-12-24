@@ -2040,7 +2040,14 @@ int GuestSockets::Poll(KernelSocketPoll::Entry* entries, int count, int timeoutM
     if (!readers.empty() && native[static_cast<std::size_t>(count)].revents != 0) DrainWaker(native[static_cast<std::size_t>(count)].fd);
     int ready = 0;
     for (int index = 0; index < count; ++index) {
+#ifdef __APPLE__
+        const auto& polled = native[static_cast<std::size_t>(index)];
+        short events = ClosedStreamEvents(entries[index].descriptor, polled.revents, polled.events);
+        if (waitsForUrgent && urgent[static_cast<std::size_t>(index)]) events = static_cast<short>(events | NativeUrgent);
+        if (events & POLLHUP) events = static_cast<short>(events | (polled.events & NativeWritable));
+#else
         const short events = native[static_cast<std::size_t>(index)].revents;
+#endif
         short revents = 0;
         if ((events & NativeReadable) || shutReader(index)) revents = static_cast<short>(revents | KernelSocketPoll::Readable);
         if (events & NativeUrgent) revents = static_cast<short>(revents | KernelSocketPoll::Urgent);

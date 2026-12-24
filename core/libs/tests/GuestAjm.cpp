@@ -970,15 +970,41 @@ void TestGaplessDecode(std::uint32_t context) {
     Require(setResult[0] == 0);
     Require(before.result == 0 && before.internalResult == 0 && before.totalSamples == 2000 && before.skipSamples == 100 && before.skippedSamples == 0);
 
-    std::vector<std::int16_t> pcm(1152);
-    DecodeSideband decoded{};
+    constexpr std::size_t packetBytes = 96;
+    constexpr std::size_t firstSamples = 1152 - 100;
+    constexpr std::size_t lastSamples = 2000 - firstSamples;
+    constexpr std::int16_t untouched = -12345;
+    std::array<std::int16_t, firstSamples + 1> pcm;
+    pcm.fill(untouched);
+    const auto decode = [&](std::size_t offset, std::size_t capacity) {
+        DecodeSideband decoded{};
+        Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+        Require(sceAjmBatchJobDecodeSingle(&info, instance, MP3_MONO + offset, packetBytes,
+                                           pcm.data(), capacity * sizeof(pcm[0]), &decoded) == 0);
+        Submit(context, info);
+        return decoded;
+    };
+
+    const auto shortOutput = decode(0, firstSamples - 1);
+    Require(shortOutput.result == 0x10 && shortOutput.inputConsumed == 0 &&
+            shortOutput.outputWritten == 0 && shortOutput.totalDecodedSamples == 0);
+    Require(std::all_of(pcm.begin(), pcm.end(), [](std::int16_t sample) { return sample == untouched; }));
+
+    const auto first = decode(0, firstSamples);
+    Require(first.result == 0 && first.inputConsumed == packetBytes &&
+            first.outputWritten == firstSamples * sizeof(pcm[0]) &&
+            first.totalDecodedSamples == firstSamples && pcm[firstSamples] == untouched);
     GaplessSideband after{-1, -1, 0, 0, 0};
     Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
-    Require(sceAjmBatchJobDecodeSingle(&info, instance, MP3_MONO, sizeof(MP3_MONO), pcm.data(), pcm.size() * sizeof(std::int16_t), &decoded) == 0);
     Require(sceAjmBatchJobGetGaplessDecode(&info, instance, &after) == 0);
     Submit(context, info);
-    Require(decoded.result == 0 && decoded.inputConsumed == 96 && decoded.outputWritten == (1152 - 100) * 2);
     Require(after.result == 0 && after.skippedSamples == 100);
+
+    pcm.fill(untouched);
+    const auto last = decode(packetBytes, lastSamples);
+    Require(last.result == 0 && last.inputConsumed == packetBytes &&
+            last.outputWritten == lastSamples * sizeof(pcm[0]) &&
+            last.totalDecodedSamples == 2000 && pcm[lastSamples] == untouched);
     Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 

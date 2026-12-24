@@ -23,7 +23,7 @@ endif()
 install(FILES ${CMAKE_SOURCE_DIR}/3rdparty/nghttp2/COPYING DESTINATION licenses/nghttp2)
 
 set(http2ZlibDir ${CMAKE_SOURCE_DIR}/3rdparty/libjpeg-turbo/src/spng/zlib)
-add_library(anyps5_http2_transport STATIC EXCLUDE_FROM_ALL Transport.cpp
+add_library(anyps5_http2_transport STATIC EXCLUDE_FROM_ALL Transport.cpp ${LIBS_INCLUDE_DIR}/common/DnsOverride.cpp
     ${http2ZlibDir}/adler32.c ${http2ZlibDir}/crc32.c ${http2ZlibDir}/inffast.c
     ${http2ZlibDir}/inflate.c ${http2ZlibDir}/inftrees.c ${http2ZlibDir}/zutil.c)
 target_include_directories(anyps5_http2_transport PRIVATE ${LIBS_INCLUDE_DIR} ${http2ZlibDir})
@@ -155,6 +155,15 @@ if(BUILD_TESTING)
     set_tests_properties(guest_http2_bounds PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(guest_http2_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceHttp2>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceHttp>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test(NAME guest_http2_dns_override COMMAND guest_http2_transport_tests --dns-override)
+    set_tests_properties(guest_http2_dns_override PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_http2_dns_override PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceHttp2>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceHttp>")
     endif()
 endif()

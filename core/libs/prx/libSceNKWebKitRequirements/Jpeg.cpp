@@ -530,6 +530,12 @@ void APS5_VABI jpeg_CreateDecompress_nid_postfix(NKWebKit::GuestJpegDecompress* 
         return;
     }
 
+    auto* const err = cinfo->err;
+    void* const clientData = cinfo->client_data;
+    *cinfo = {};
+    cinfo->err = err;
+    cinfo->client_data = clientData;
+
     b->host_cinfo.src = &b->host_src;
     b->host_src.init_source = HostInitSource;
     b->host_src.fill_input_buffer = HostFillInputBuffer;

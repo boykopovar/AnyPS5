@@ -186,16 +186,41 @@ TChar Peek(GuestLocale::InputIterator& it) {
         SetIteratorEof(it);
         return TChar{};
     }
-    char** getNext = StreambufGetNext(buffer);
-    char** getEnd = StreambufGetEnd(buffer);
-    if (getNext != nullptr && *getNext != nullptr && getEnd != nullptr && *getEnd != nullptr &&
-        (*getEnd - *getNext) >= static_cast<std::ptrdiff_t>(sizeof(TChar))) {
-        TChar value{};
-        std::memcpy(&value, *getNext, sizeof(TChar));
-        SetIteratorCached<TChar>(it, value);
-        return value;
+    const auto* raw = reinterpret_cast<const std::uint8_t*>(buffer);
+    char** getNext = nullptr;
+    char** getEnd = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&getNext, raw + offsetof(GuestLocale::Streambuf, reserved) + 6 * sizeof(void*), sizeof(getNext)) ||
+        !GuestCopyIn_nid_no_patch(&getEnd, raw + offsetof(GuestLocale::Streambuf, reservedCounts) + 2 * sizeof(void*), sizeof(getEnd)))
+        throw std::invalid_argument("std::istreambuf_iterator: unreadable streambuf");
+    char* next = nullptr;
+    if (getNext != nullptr && !GuestCopyIn_nid_no_patch(&next, getNext, sizeof(next)))
+        throw std::invalid_argument("std::istreambuf_iterator: unreadable get area");
+    if (getNext != nullptr && next != nullptr && getEnd != nullptr) {
+        char* end = nullptr;
+        if (!GuestCopyIn_nid_no_patch(&end, getEnd, sizeof(end)))
+            throw std::invalid_argument("std::istreambuf_iterator: unreadable get area");
+        if (end != nullptr && (end - next) >= static_cast<std::ptrdiff_t>(sizeof(TChar))) {
+            TChar value{};
+            if (!GuestCopyIn_nid_no_patch(&value, next, sizeof(TChar)))
+                throw std::invalid_argument("std::istreambuf_iterator: unreadable buffer");
+            SetIteratorCached<TChar>(it, value);
+            return value;
+        }
     }
-    const int ch = CallStreambufVirtual(buffer, StreambufUnderflowSlot);
+    int ch = -1;
+    std::uintptr_t vtable = 0;
+    if (!GuestCopyIn_nid_no_patch(&vtable, raw + offsetof(GuestLocale::Streambuf, vtable), sizeof(vtable)))
+        throw std::invalid_argument("std::istreambuf_iterator: unreadable streambuf vtable");
+    if (vtable != 0) {
+        std::uintptr_t function = 0;
+        if (!GuestCopyIn_nid_no_patch(&function, reinterpret_cast<const std::uint8_t*>(vtable) + StreambufUnderflowSlot * sizeof(std::uintptr_t),
+                                      sizeof(function)))
+            throw std::invalid_argument("std::istreambuf_iterator: unreadable streambuf vtable");
+        if (function != 0) {
+            using VirtualGet = int (APS5_VABI*)(GuestLocale::Streambuf*);
+            ch = reinterpret_cast<VirtualGet>(function)(buffer);
+        }
+    }
     if (ch == -1) {
         SetIteratorEof(it);
         return TChar{};
@@ -229,6 +254,39 @@ bool Equal(GuestLocale::InputIterator& first, GuestLocale::InputIterator& last) 
     if (!IteratorGot(first)) Peek<TChar>(first);
     if (!IteratorGot(last)) Peek<TChar>(last);
     return (IteratorBuffer(first) == nullptr) == (IteratorBuffer(last) == nullptr);
+}
+
+void RequireWritableIterator(GuestLocale::InputIterator* iterator, const char* caller) {
+    if (!GuestWritable_nid_no_patch(iterator, sizeof(GuestLocale::InputIterator)))
+        throw std::invalid_argument(std::string(caller) + ": unwritable iterator");
+}
+
+template<typename TChar>
+bool CompareIterators(GuestLocale::InputIterator* first, GuestLocale::InputIterator* last, const char* caller) {
+    GuestLocale::InputIterator left = Load<GuestLocale::InputIterator>(first, caller, "iterator");
+    if (first == last) {
+        if (!IteratorGot(left)) {
+            RequireWritableIterator(first, caller);
+            Peek<TChar>(left);
+            Store(first, left, caller, "iterator");
+        }
+        return true;
+    }
+    GuestLocale::InputIterator right = Load<GuestLocale::InputIterator>(last, caller, "iterator");
+    const bool peekLeft = !IteratorGot(left);
+    if (peekLeft) RequireWritableIterator(first, caller);
+    if (!IteratorGot(right)) RequireWritableIterator(last, caller);
+    if (peekLeft) {
+        Peek<TChar>(left);
+        Store(first, left, caller, "iterator");
+    }
+    right = Load<GuestLocale::InputIterator>(last, caller, "iterator");
+    if (!IteratorGot(right)) {
+        RequireWritableIterator(last, caller);
+        Peek<TChar>(right);
+        Store(last, right, caller, "iterator");
+    }
+    return (IteratorBuffer(left) == nullptr) == (IteratorBuffer(right) == nullptr);
 }
 
 std::uint64_t EnsureFacetId(std::uint64_t& id) {
@@ -1094,12 +1152,12 @@ std::int32_t APS5_VABI _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traits
 
 bool APS5_VABI _ZNKSt19istreambuf_iteratorIcSt11char_traitsIcEE5equalERKS2__nid_postfix(GuestLocale::InputIterator* self, GuestLocale::InputIterator* right) {
     if (self == nullptr || right == nullptr) throw std::invalid_argument(std::string(__func__) + ": null iterator");
-    return Equal<char>(*self, *right);
+    return CompareIterators<char>(self, right, __func__);
 }
 
 bool APS5_VABI _ZNKSt19istreambuf_iteratorIwSt11char_traitsIwEE5equalERKS2__nid_postfix(GuestLocale::InputIterator* self, GuestLocale::InputIterator* right) {
     if (self == nullptr || right == nullptr) throw std::invalid_argument(std::string(__func__) + ": null iterator");
-    return Equal<std::uint16_t>(*self, *right);
+    return CompareIterators<std::uint16_t>(self, right, __func__);
 }
 
 GuestLocale::InputIterator APS5_VABI _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE11do_get_timeES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(const GuestLocale::Facet* self, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, GuestTm* time) {

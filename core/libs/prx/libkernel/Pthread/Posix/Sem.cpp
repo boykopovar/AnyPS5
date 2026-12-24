@@ -200,7 +200,7 @@ int APS5_VABI sem_getvalue_nid_postfix(void* sem, int* value) {
 }
 
 int APS5_VABI sem_setname_nid_postfix(void* sem, const char* name) {
-    if (!sem) throw std::invalid_argument("sem_setname: null semaphore");
+    if (!sem) GuestFault_nid_no_patch(__func__);
     auto* semaphore = Get(sem);
     if (!semaphore) return Fail(GUEST_EAGAIN);
     std::lock_guard lock(semaphore->lock);

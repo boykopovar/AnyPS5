@@ -1,5 +1,6 @@
 import argparse
 import csv
+import errno
 import hashlib
 import io
 import json
@@ -462,6 +463,32 @@ def same_location(first, second):
     return os.path.normcase(os.path.realpath(first)) == os.path.normcase(os.path.realpath(second))
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -517,7 +544,7 @@ def main(argv=None):
                                     [shader_metric(point)] + [gfx1013.get(key) for key in fields])
     except OSError as error:
         parser.error(f"{error.filename or args.output}: {error.strerror or error}")
-    print(f"{len(points)} days, {points[0]['date']} .. {points[-1]['date']}")
+    write_stdout(f"{len(points)} days, {points[0]['date']} .. {points[-1]['date']}\n")
 
 
 if __name__ == "__main__":

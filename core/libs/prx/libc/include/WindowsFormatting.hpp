@@ -144,7 +144,7 @@ class FormatOutput {
 
 public:
     FormatOutput(char* buffer, size_t size, std::string* text) : destination(buffer), capacity(size), complete(text) {
-        if (size && !buffer) throw std::invalid_argument("Null formatting buffer");
+        if (size && !buffer) GuestFault_nid_no_patch("snprintf");
         if (capacity) destination[0] = 0;
     }
 

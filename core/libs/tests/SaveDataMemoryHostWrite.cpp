@@ -14,7 +14,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <stdexcept>
 #include <string>
 
 static void Require(bool value, const char* message) {
@@ -108,13 +107,8 @@ int main() {
     Require(collect() != 0, "search outputs reported as tracked writes");
 
     Require(sceKernelMprotect(mapping, page * 3, 1) == 0, "make the memory buffer read-only");
-    bool refused = false;
-    try {
-        sceSaveDataGetSaveDataMemory2(&get);
-    } catch (const std::runtime_error&) {
-        refused = true;
-    }
-    Require(refused, "save memory read into read-only memory is refused");
+    constexpr int SaveDataErrorParameter = -2137063424;
+    Require(sceSaveDataGetSaveDataMemory2(&get) == SaveDataErrorParameter, "save memory read into read-only memory is refused");
     Require(sceSaveDataDirNameSearch(&condition, result) != 0, "search into read-only memory is refused");
 
     Require(sceSaveDataTerminate() == 0, "terminate save data");

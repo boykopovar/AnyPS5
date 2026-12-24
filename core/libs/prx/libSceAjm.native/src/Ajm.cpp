@@ -866,6 +866,15 @@ void ResamplerProduce(Instance& instance, PcmOutputs& outputs, std::size_t chann
     commit(position, ratio);
 }
 
+std::size_t EmittedSamples(const Instance& instance, std::size_t samples) {
+    if (instance.gapless.skippedSamples < instance.gapless.skipSamples) samples -= std::min<std::size_t>(samples, instance.gapless.skipSamples - instance.gapless.skippedSamples);
+    if (instance.gapless.totalSamples != 0) {
+        const std::uint64_t remaining = instance.gapless.totalSamples > instance.segmentSamples ? instance.gapless.totalSamples - instance.segmentSamples : 0;
+        samples = static_cast<std::size_t>(std::min<std::uint64_t>(samples, remaining));
+    }
+    return samples;
+}
+
 void EmitFrame(Instance& instance, PcmOutputs& outputs, const std::uint8_t* pcm, std::size_t samples, std::size_t channels, std::size_t sampleBytes) {
     std::size_t first = 0;
     std::size_t count = samples;
@@ -1273,7 +1282,8 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
             }
             ClearResampler(instance);
         }
-        if (pcmOutputs.Room() < (Resampling(instance) ? 1 : frame.samples) * frame.channels * sampleBytes) {
+        const auto outputSamples = Resampling(instance) ? 1 : EmittedSamples(instance, frame.samples);
+        if (pcmOutputs.Room() < outputSamples * frame.channels * sampleBytes) {
             if (frames == 0 && pcmOutputs.produced == 0) result |= AJM_RESULT_NOT_ENOUGH_ROOM;
             break;
         }
@@ -1731,15 +1741,6 @@ bool ParseAdtsHeader(const std::uint8_t* data, AdtsHeader& header) {
     header.frameBytes = ((std::size_t{data[3]} & 3u) << 11u) | (std::size_t{data[4]} << 3u) | (data[5] >> 5u);
     header.rawBlocks = data[6] & 3u;
     return header.frameBytes >= ((data[1] & 1u) ? ADTS_HEADER_BYTES : ADTS_HEADER_BYTES + 2);
-}
-
-std::size_t EmittedSamples(const Instance& instance, std::size_t samples) {
-    if (instance.gapless.skippedSamples < instance.gapless.skipSamples) samples -= std::min<std::size_t>(samples, instance.gapless.skipSamples - instance.gapless.skippedSamples);
-    if (instance.gapless.totalSamples != 0) {
-        const std::uint64_t remaining = instance.gapless.totalSamples > instance.segmentSamples ? instance.gapless.totalSamples - instance.segmentSamples : 0;
-        samples = static_cast<std::size_t>(std::min<std::uint64_t>(samples, remaining));
-    }
-    return samples;
 }
 
 bool AacLayoutImplemented(const AVChannelLayout& layout) {

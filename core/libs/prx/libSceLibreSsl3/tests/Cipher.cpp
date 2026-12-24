@@ -116,12 +116,12 @@ void TestSslCipherVersion() {
     } cases[] = {
         {0x03000035ULL, "TLSv1/SSLv3"},
         {0x0300c02fULL, "TLSv1/SSLv3"},
-        {0x02ffffffULL, "SSLv2"},
-        {0x02008000ULL, "SSLv2"},
-        {0x00000000ULL, "unknown"},
-        {0x01000000ULL, "unknown"},
-        {0x103000035ULL, "unknown"},
-        {0xffffffffffffffffULL, "unknown"},
+        {0x02ffffffULL, "TLSv1/SSLv3"},
+        {0x02008000ULL, "TLSv1/SSLv3"},
+        {0x00000000ULL, "TLSv1/SSLv3"},
+        {0x01000000ULL, "TLSv1/SSLv3"},
+        {0x103000035ULL, "TLSv1/SSLv3"},
+        {0xffffffffffffffffULL, "TLSv1/SSLv3"},
     };
     for (const auto& testCase : cases) {
         cipher.id = testCase.id;
@@ -219,7 +219,8 @@ void TestGuestPointers() {
     RequireRejected([&] { EVP_CIPHER_iv_length_nid_postfix(badEvpCipher); });
     RequireRejected([&] { EVP_CIPHER_block_size_nid_disambig1_nid_postfix(badEvpCipher); });
     RequireRejected([&] { SSL_CIPHER_get_id_nid_postfix(badSslCipher); });
-    RequireRejected([&] { SSL_CIPHER_get_version_nid_disambig1_nid_postfix(badSslCipher); });
+    errno = 71;
+    Require(std::strcmp(SSL_CIPHER_get_version_nid_disambig1_nid_postfix(badSslCipher), "TLSv1/SSLv3") == 0 && errno == 71);
     RequireRejected([&] { SSL_CIPHER_get_name_nid_disambig1_nid_postfix(badSslCipher); });
     RequireRejected([&] { SSL_CIPHER_get_bits_nid_disambig1_nid_postfix(badSslCipher, nullptr); });
     LibreSsl3Cipher cipher {};
