@@ -2071,29 +2071,29 @@ void linuxStackSynthesis() {
     const std::vector<std::array<std::uint64_t, 8>> synthetic = {{Elfpatcher::PT_GNU_STACK, 6, 0, 0, 0, 0, 0, 16}};
     const std::vector<std::array<std::uint64_t, 8>> preserved = {{Elfpatcher::PT_GNU_STACK, 6, 0, 0, 0, 0, 0x20000, 16}};
 
-    const auto exactFit = patchOutput(7, elfHeaders());
+    const auto exactFit = patchOutput(8, elfHeaders());
     require(read<std::uint64_t>(exactFit, 32) >= 0x400, "a full input table must move to make room for the synthetic stack");
-    require(read<std::uint16_t>(exactFit, 56) == 8, "the output must use the reserved synthetic stack slot");
+    require(read<std::uint16_t>(exactFit, 56) == 9, "the output must use the reserved synthetic stack slot");
     require(stackHeaders(exactFit) == synthetic, "the synthetic stack must be PT_GNU_STACK with PF_R|PF_W and alignment 16");
 
-    const auto spareSlot = patchOutput(8, elfHeaders());
+    const auto spareSlot = patchOutput(9, elfHeaders());
     require(read<std::uint64_t>(spareSlot, 32) == 64, "the required count must not move a table that has a free slot");
-    require(read<std::uint16_t>(spareSlot, 56) == 8, "the free slot must be filled by the synthetic stack");
+    require(read<std::uint16_t>(spareSlot, 56) == 9, "the free slot must be filled by the synthetic stack");
     require(stackHeaders(spareSlot) == synthetic, "the synthetic stack must be PT_GNU_STACK with PF_R|PF_W and alignment 16");
 
-    const auto roomyTable = patchOutput(9, elfHeaders());
+    const auto roomyTable = patchOutput(10, elfHeaders());
     require(read<std::uint64_t>(roomyTable, 32) == 64, "the required count must not move a table with spare slots");
-    require(read<std::uint16_t>(roomyTable, 56) == 8, "the output count must match the required count");
+    require(read<std::uint16_t>(roomyTable, 56) == 9, "the output count must match the required count");
     require(stackHeaders(roomyTable) == synthetic, "the synthetic stack must be PT_GNU_STACK with PF_R|PF_W and alignment 16");
 
-    const auto keptStackExact = patchOutput(8, {elfHeaders()[0], elfHeaders()[1], inputStack});
+    const auto keptStackExact = patchOutput(9, {elfHeaders()[0], elfHeaders()[1], inputStack});
     require(read<std::uint64_t>(keptStackExact, 32) == 64, "an input stack must not over-reserve a header slot");
-    require(read<std::uint16_t>(keptStackExact, 56) == 8, "an input stack must not grow the output count");
+    require(read<std::uint16_t>(keptStackExact, 56) == 9, "an input stack must not grow the output count");
     require(stackHeaders(keptStackExact) == preserved, "a kept PT_GNU_STACK must stay unchanged");
 
-    const auto keptStackShort = patchOutput(7, {elfHeaders()[0], elfHeaders()[1], inputStack});
+    const auto keptStackShort = patchOutput(8, {elfHeaders()[0], elfHeaders()[1], inputStack});
     require(read<std::uint64_t>(keptStackShort, 32) >= 0x400, "a full input table must move when the kept stack does not fit");
-    require(read<std::uint16_t>(keptStackShort, 56) == 8, "the moved table must carry the kept stack");
+    require(read<std::uint16_t>(keptStackShort, 56) == 9, "the moved table must carry the kept stack");
     require(stackHeaders(keptStackShort) == preserved, "a kept PT_GNU_STACK must stay unchanged");
 }
 
