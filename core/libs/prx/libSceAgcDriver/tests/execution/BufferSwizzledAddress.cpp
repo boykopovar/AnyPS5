@@ -1,6 +1,9 @@
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "Recompiler.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
@@ -18,8 +21,11 @@ constexpr std::uint32_t Guard = 0xdeadbeefu;
 constexpr std::uint8_t Fill = 0xa5u;
 constexpr std::uint32_t RawFormat = 0x31016facu;
 constexpr std::uint32_t StructuredFormat = 0x01016facu;
+constexpr std::uint32_t XySelectors = 0x22cu;
+constexpr std::uint32_t GcnFormat = 0x000a4facu;
 constexpr std::uint32_t AddTid = 1u << 23u;
 constexpr std::uint32_t SourceBytes = 8192u;
+constexpr std::size_t LowBytes = 65536u;
 alignas(256) std::array<std::uint8_t, SourceBytes> Source{};
 alignas(256) std::array<std::uint8_t, SourceBytes> Target{};
 alignas(256) std::array<std::uint32_t, Threads * 4u> Output{};
@@ -54,6 +60,7 @@ struct Case {
     std::uint32_t indexStride;
     bool addTid;
     bool swizzle;
+    bool gcn = false;
 };
 
 Case Load(Op op, bool idxen, bool offen, std::uint32_t offset, std::uint32_t stride, std::uint32_t indexStride, bool addTid = false, std::uint32_t immediate = 0u, bool swizzle = true) {
@@ -62,6 +69,11 @@ Case Load(Op op, bool idxen, bool offen, std::uint32_t offset, std::uint32_t str
 
 Case Store(Op op, std::uint32_t offset, std::uint32_t stride, std::uint32_t indexStride) {
     return {op, true, true, true, offset, 0u, stride, indexStride, false, true};
+}
+
+Case Gcn(Case test) {
+    test.gcn = true;
+    return test;
 }
 
 std::uint32_t SourceWord(std::uint32_t index) {
@@ -80,6 +92,7 @@ std::uint32_t Spread(const Case& test) {
 }
 
 std::uint32_t Index(const Case& test, std::uint32_t thread, std::uint32_t wave) {
+    if (test.gcn) return (test.idxen ? thread : 0u) + (test.addTid ? thread % wave : 0u);
     if (test.idxen) return thread << Spread(test);
     return test.addTid ? thread % wave : 0u;
 }
@@ -92,6 +105,7 @@ std::uint32_t Swizzled(const Case& test, std::uint32_t index, std::uint32_t offs
 std::uint32_t Address(const Case& test, std::uint32_t thread, std::uint32_t wave, std::uint32_t component) {
     const auto index = Index(test, thread, wave);
     const auto offset = (test.offen ? test.offset : 0u) + test.immediate;
+    if (test.gcn) return Swizzled(test, index, offset + component * 4u);
     if (!test.swizzle || !(test.idxen || test.addTid)) return index * test.stride + offset + component * 4u;
     if (test.idxen) return Swizzled(test, index, offset) + component * 4u;
     return Swizzled(test, index, offset + component * 4u);
@@ -132,15 +146,32 @@ std::uint32_t Wide(std::uint32_t address, std::uint32_t bytes) {
     return value;
 }
 
+std::uint8_t* LowBlock() {
+    static const auto block = [] {
+        const auto memory = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(LowBytes, LowBytes));
+        Require(memory != nullptr, "swizzled buffer: cannot allocate the GCN buffer block in the guest arena");
+        GuestArena::GuestArenaCommit_nid_postfix(memory, LowBytes, 0x04u, LowBytes);
+        return memory;
+    }();
+    return block;
+}
+
 void Dispatch(AgcDriver::VulkanDevice& device, const Case& test, std::uint32_t wave) {
     const auto program = Program(test);
     Require(program.size() <= Code.size(), "swizzled buffer program is too long");
     Code.fill(0u);
     std::copy(program.begin(), program.end(), Code.begin());
     std::array<std::uint32_t, 8> userData{};
+    const auto selectors = test.op.format != 22u && test.op.components == 2u ? XySelectors : StructuredFormat & 0xfffu;
     const void* memoryUnderTest = test.store ? static_cast<const void*>(Target.data()) : static_cast<const void*>(Source.data());
-    const auto tested = Descriptor(memoryUnderTest, Records, test.stride, test.swizzle ? 0x80000000u : 0u, (StructuredFormat & ~(0x7fu << 12u)) | (test.op.format << 12u) | (test.indexStride << 21u) | (test.addTid ? AddTid : 0u));
-    const auto output = Descriptor(Output.data(), Threads * 16u, 0u, 0u, RawFormat);
+    void* results = Output.data();
+    if (test.gcn) {
+        std::copy(Source.begin(), Source.end(), LowBlock());
+        memoryUnderTest = LowBlock();
+        results = LowBlock() + SourceBytes;
+    }
+    const auto tested = Descriptor(memoryUnderTest, Records, test.stride, test.swizzle ? 0x80000000u : 0u, (test.gcn ? GcnFormat : (StructuredFormat & ~0x7ffffu) | selectors | (test.op.format << 12u)) | (test.indexStride << 21u) | (test.addTid ? AddTid : 0u));
+    const auto output = Descriptor(results, Threads * 16u, 0u, 0u, test.gcn ? GcnFormat : RawFormat);
     std::copy(tested.begin(), tested.end(), userData.begin());
     std::copy(output.begin(), output.end(), userData.begin() + 4u);
     const std::span<const std::uint32_t> words(Code.data(), program.size());
@@ -151,9 +182,11 @@ void Dispatch(AgcDriver::VulkanDevice& device, const Case& test, std::uint32_t w
         {wave, 0u, userData, compute, std::nullopt, std::nullopt, memory},
         device.Target(), {0u, 0u, 0u, 128u}};
     request.useCache = false;
+    const ShaderRecompiler::ScopedGcnGuestShadersOverride guest(test.gcn);
     const auto result = ShaderRecompiler::Recompile(request);
     device.Dispatch(result, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(Code.data()));
     device.WaitIdle();
+    if (test.gcn) AgcDriver::GuestMemory::Read(reinterpret_cast<std::uintptr_t>(results), std::as_writable_bytes(std::span(Output)), 4);
 }
 
 void Report(const Case& test, std::uint32_t wave, std::uint32_t position, std::uint32_t actual, std::uint32_t expected) {
@@ -255,6 +288,9 @@ std::vector<Case> Cases() {
         cases.push_back(Store(FormatXy, 8u, 16u, indexStride));
         cases.push_back(Store(FormatXyzw, 0u, 16u, indexStride));
     }
+    cases.push_back(Gcn(Load(Dword, true, true, 4u, 16u, 0u, true)));
+    cases.push_back(Gcn(Load(Dwordx2, true, true, 4u, 16u, 0u)));
+    cases.push_back(Gcn(Load(Dword, false, true, 4u, 16u, 0u)));
     return cases;
 }
 }
@@ -265,10 +301,12 @@ int main() {
         if (!device) return VulkanTestSkipped;
         const auto cases = Cases();
         for (const auto wave : {32u, 64u}) {
-            for (const auto& test : cases) Run(*device, test, wave);
+            for (const auto& test : cases) {
+                if (!test.gcn || wave == 64u) Run(*device, test, wave);
+            }
         }
-        Require(Failures == 0u, "swizzled buffer addresses differ from the RDNA2 layout");
-        std::puts("swizzled buffer addresses follow the RDNA2 layout, wave32/wave64");
+        Require(Failures == 0u, "swizzled buffer addresses differ from the expected layout");
+        std::puts("swizzled buffer addresses follow the expected layout, wave32/wave64");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
