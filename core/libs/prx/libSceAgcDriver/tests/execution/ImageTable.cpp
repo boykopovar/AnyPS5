@@ -4305,6 +4305,19 @@ alignas(256) constexpr std::array<std::uint32_t, 31> PixelRuntimePointerCode{
     0x8afe6a2au, 0xbf89fff3u, 0xbefe0428u, 0xbf8c3f70u, 0xf800180fu, 0x07060504u, 0xbf810000u,
 };
 
+alignas(256) constexpr auto PixelRuntimeSamplerCode = [] {
+    std::array<std::uint32_t, PixelRuntimePointerCode.size() + 3u> code{};
+    std::copy_n(PixelRuntimePointerCode.begin(), 19u, code.begin());
+    code[19] = 0xf40c030bu;
+    code[20] = PixelRuntimePointerCode[20];
+    code[21] = PixelSampleTableCode[1];
+    code[22] = PixelSampleTableCode[2];
+    code[23] = PixelSampleTableCode[3];
+    std::copy(PixelRuntimePointerCode.begin() + 21u, PixelRuntimePointerCode.end(), code.begin() + 24u);
+    code[28] = 0xbf89fff0u;
+    return code;
+}();
+
 constexpr std::uint32_t SpirvGroupNonUniformQuad = 68u;
 constexpr std::uint32_t SpirvQuadBroadcast = 365u;
 constexpr std::uint32_t SampleSize = 64;
@@ -4673,7 +4686,39 @@ void RunPixelRuntimeAddressTests(AgcDriver::VulkanDevice& device) {
     Require(mixed.quadBroadcasts == 0u || mixed.quadBroadcasts >= 20u,
         "runtime image address mixed quad: implicit samples share a lane-divergent mode switch");
     RequirePixels([](std::uint32_t x, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(1u), SampleTextureMark(x & 1u), 7u, 255u}; }, "runtime image address mixed quad");
-    std::puts("runtime image address pixel: T#s behind a waterfall pointer are served through the miss ring");
+
+    alignas(256) static std::array<std::uint32_t, 24> runtimeSamplers{};
+    alignas(256) static std::array<std::uint32_t, 16> samplerRoots{};
+    for (std::size_t record = 0u; record < runtimeSamplers.size(); record += 8u) {
+        std::copy(SamplePointSampler.begin(), SamplePointSampler.end(), runtimeSamplers.begin() + static_cast<std::ptrdiff_t>(record));
+    }
+    PixelRegistration registeredSamplers(runtimeSamplers.data(), sizeof(runtimeSamplers));
+    const auto samplerAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(runtimeSamplers.data()));
+    for (std::size_t slot = 0u; slot < 2u; ++slot) {
+        samplerRoots[slot * 2u] = static_cast<std::uint32_t>(samplerAddress);
+        samplerRoots[slot * 2u + 1u] = static_cast<std::uint32_t>(samplerAddress >> 32u);
+    }
+    std::copy_n(SampleTable.begin(), 8u, samplerRoots.begin() + 8u);
+    const auto drawRuntimeSampler = [&](const std::string& what) {
+        StderrCapture capture;
+        std::string log;
+        PixelDraw drawn;
+        try {
+            drawn = DrawPixelTable(device, PixelRuntimeSamplerCode, samplerRoots, 1u, SamplePointSampler, scale, scale);
+        } catch (const std::exception& error) {
+            log = error.what();
+        }
+        log += capture.Finish();
+        Require(log.find("bindless images: shader") == std::string::npos && log.find("through the bindless heap") == std::string::npos && log.find("BDA access failed") == std::string::npos, what + " reported a shader fault:\n" + log);
+        RequirePixelHeap(drawn, what, device);
+    };
+    const auto beforeSampler = service.Totals();
+    drawRuntimeSampler("runtime sampler address pixel: the first draw");
+    device.BindlessPresentWait();
+    drawRuntimeSampler("runtime sampler address pixel: the second draw");
+    Require(service.Totals().misses > beforeSampler.misses, "runtime sampler address pixel: the first draw did not report its unseen sampler key");
+    RequirePixels([](std::uint32_t, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(0u), SampleTextureMark(0u), 7u, 255u}; }, "runtime sampler address pixel: the second draw");
+    std::puts("runtime image address pixel: T#s and S#s behind a waterfall pointer are served through the miss ring");
 }
 
 void RunPixelRefusalTests(AgcDriver::VulkanDevice& device) {
