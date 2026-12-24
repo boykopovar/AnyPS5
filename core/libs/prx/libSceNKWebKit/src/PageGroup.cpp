@@ -1,5 +1,6 @@
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/include/WebKitConfigExports.hpp"
+#include "prx/libc/include/General.hpp"
 
 namespace {
 
@@ -33,8 +34,11 @@ const void* APS5_VABI WKPageGroupCreateWithIdentifier(const void* identifier) {
 
 void APS5_VABI WKPageGroupSetPreferences(const void* pageGroup, const void* preferences) {
     auto* group = NKWebKit::Cast<NKWebKit::PageGroup>(pageGroup, __func__);
-    group->preferences = NKWebKit::Retained<NKWebKit::Object>::Share(
-        NKWebKit::CastOrNull<NKWebKit::Preferences>(preferences, __func__));
+    auto* replacement = NKWebKit::CastOrNull<NKWebKit::Preferences>(preferences, __func__);
+    if (group->preferences.Get() == replacement) return;
+    if (!replacement && !group->pages.empty()) GuestFault_nid_no_patch(__func__);
+    group->preferences = NKWebKit::Retained<NKWebKit::Object>::Share(replacement);
+    for (auto* page : group->pages) page->preferences = group->preferences;
 }
 
 const void* APS5_VABI WKPageGroupGetPreferences(const void* pageGroup) {

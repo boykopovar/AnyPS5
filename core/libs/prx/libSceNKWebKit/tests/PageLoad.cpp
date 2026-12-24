@@ -660,6 +660,13 @@ void TestDefaultEncoding() {
     Require(run("", false, "<title>x</title>", nullptr) == "'x'");
     Require(run("shift_jis", true, "<title>x</title>", "utf-8") == "'x'");
     Require(run("shift_jis", true, "<meta charset=utf-8><title>x</title>", nullptr) == "'x'");
+
+    Scene scene("new preferences of the page group");
+    const Owned preferences(WKPreferencesCreate());
+    WKPreferencesSetDefaultTextEncodingName(preferences.Get(), Text("shift_jis").Get());
+    WKPageGroupSetPreferences(WKPageGetPageGroup(scene.page), preferences.Get());
+    LoadBytes(scene, "<title>x</title>", "text/html", nullptr);
+    Require(Stopped([&] { scene.Turn(); }) == "NKWebKit page load: the encoding \"shift_jis\" not implemented");
 }
 
 void TestPolicy() {
@@ -1469,6 +1476,28 @@ void TestConfiguration() {
     Require(ForcesCompositing(WKPageGroupGetPreferences(group.Get())));
     Require(!WKPageConfigurationGetPreferences(configuration.Get()));
     Require(WKGetTypeID(WKPageGetBackForwardList(WKViewGetPage(view.Get()))) == WKBackForwardListGetTypeID());
+
+    const Owned bare(WKPageGroupCreateWithIdentifier(Text("bare").Get()));
+    WKPageGroupSetPreferences(bare.Get(), nullptr);
+    WKPageGroupSetPreferences(bare.Get(), nullptr);
+    Require(!WKPageGroupGetPreferences(bare.Get()));
+    WKPageConfigurationSetPageGroup(configuration.Get(), bare.Get());
+    Require(Faults([&] { WKViewCreate(configuration.Get()); }));
+    const Owned preferences(WKPreferencesCreate());
+    WKPageConfigurationSetPreferences(configuration.Get(), preferences.Get());
+    {
+        const Owned own(WKViewCreate(configuration.Get()));
+        const Owned replacement(WKPreferencesCreate());
+        const auto usedPreferences = [&own] { return static_cast<const NKWebKit::Page*>(WKViewGetPage(own.Get()))->preferences.Get(); };
+        WKPageGroupSetPreferences(bare.Get(), nullptr);
+        Require(!WKPageGroupGetPreferences(bare.Get()) && usedPreferences() == preferences.Get());
+        WKPageGroupSetPreferences(bare.Get(), replacement.Get());
+        Require(usedPreferences() == replacement.Get());
+        Require(Faults([&] { WKPageGroupSetPreferences(bare.Get(), nullptr); }));
+        Require(WKPageGroupGetPreferences(bare.Get()) == replacement.Get());
+    }
+    WKPageGroupSetPreferences(bare.Get(), nullptr);
+    Require(!WKPageGroupGetPreferences(bare.Get()));
 
     const auto* store = WKWebsiteDataStoreGetDefaultDataStore();
     Require(store && WKGetTypeID(store) == WKWebsiteDataStoreGetTypeID() && store == WKContextGetWebsiteDataStore(context.Get()));

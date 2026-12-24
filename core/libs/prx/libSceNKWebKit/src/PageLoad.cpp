@@ -158,6 +158,7 @@ NKWebKit::ProcessPool& FillConfiguration(NKWebKit::PageConfiguration& configurat
     if (!configuration.pageGroup) configuration.pageGroup = pool.defaultPageGroup;
     const auto& group = static_cast<PageGroup&>(*configuration.pageGroup);
     if (!configuration.preferences) configuration.preferences = group.preferences;
+    if (!configuration.preferences) GuestFault_nid_no_patch(function);
     if (!configuration.userContentController) configuration.userContentController = Retained<Object>::Share(group.userContentController.Get());
     if (!configuration.websiteDataStore) configuration.websiteDataStore = DefaultWebsiteDataStore();
     return pool;

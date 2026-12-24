@@ -112,6 +112,7 @@ public:
     bool allowsRemoteInspection = false;
     Retained<URL> pendingAPIRequestURL;
     Retained<PageConfiguration> configuration;
+    Retained<Object> preferences;
     Retained<Frame> focusedFrame;
     Retained<Object> backForwardList;
     View* view = nullptr;
@@ -355,6 +356,7 @@ public:
     Retained<Object> preferences;
     Retained<UserContentController> userContentController;
     std::vector<Retained<Object>> userStyleSheets;
+    std::vector<Page*> pages;
     std::u16string userStyleSheetLocation;
 };
 

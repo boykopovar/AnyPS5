@@ -300,6 +300,8 @@ ProcessPool& PoolOf(const Page& page) {
 PageLoader::PageLoader(Page& page, std::shared_ptr<WebProcess> process)
     : page(page), pageLoadState(page), process(std::move(process)), isAttachedToProcess(this->process->running), link(std::make_shared<Link>(Link{&page})) {
     this->process->pages.push_back(&page);
+    static_cast<PageGroup&>(*page.configuration->pageGroup).pages.push_back(&page);
+    page.preferences = page.configuration->preferences;
     page.inspector = Make<Inspector>();
     page.inspector->page = &page;
 }
@@ -310,6 +312,7 @@ PageLoader::~PageLoader() {
     if (activeListener) activeListener->completionHandler = nullptr;
     activeListener = nullptr;
     if (!page.isClosed) Close();
+    std::erase(static_cast<PageGroup&>(*page.configuration->pageGroup).pages, &page);
 }
 
 PageLoader& PageLoader::Of(const void* pageRef, const char* function) {
@@ -710,7 +713,7 @@ void PageLoader::webPageLoadSubstituteData(const Load& load) {
     if (!static_cast<const UserContentController&>(*page.configuration->userContentController).userScripts.empty())
         NotImplemented_nid_no_patch("NKWebKit page load: user scripts");
     if (load->usesDefaultEncoding) {
-        const auto& preferences = static_cast<const Preferences&>(*page.configuration->preferences);
+        const auto& preferences = static_cast<const Preferences&>(*page.preferences);
         CheckDefaultEncoding(preferences.GetString(u"DefaultTextEncodingName").value_or(std::u16string()), "NKWebKit page load");
         if (preferences.GetBool(u"UsesEncodingDetector")) NotImplemented_nid_no_patch("NKWebKit page load: the encoding detector");
     }
