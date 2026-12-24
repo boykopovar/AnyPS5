@@ -172,7 +172,7 @@ int APS5_VABI __atomic_load_n_nid_postfix() {
 }
 
 void APS5_VABI _ZNSt8ios_base4InitC2Ev_nid_postfix(void* self) {
-    libSceLibcInternalInventory_144_nid_no_patch(self);
+    _ZNSt8ios_base4InitC1Ev_nid_no_patch(self);
 }
 
 void APS5_VABI _malloc_thread_cleanup_nid_postfix(void) {
