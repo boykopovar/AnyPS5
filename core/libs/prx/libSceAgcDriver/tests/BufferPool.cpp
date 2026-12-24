@@ -666,6 +666,31 @@ void StagingHeadroom() {
     }
     reportedSecondBudget = 0;
     reportedSecondUsage = 0;
+    mock = MockDevice{};
+    {
+        auto context = budgetContext();
+        context.memory.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        context.memory.memoryTypes[1] = {HostVisible | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0};
+        constexpr auto usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        reportedBudget = 2048 * MiB;
+        reportedUsage = 1900 * MiB;
+        const auto made = mock.allocations;
+        Expect(Buffer::WithinDeviceLocalHeadroom(context, 40 * MiB, usage, HostVisible) == nullptr && mock.allocations == made, "a host-visible buffer whose only memory type is in a device-local heap was made within the last eighth of that heap's budget");
+        reportedUsage = 1000 * MiB;
+        const auto room = Buffer::WithinDeviceLocalHeadroom(context, 40 * MiB, usage, HostVisible);
+        Expect(room != nullptr && mock.memoryTypes.at(MemoryOf(room->Handle())) == 1, "a host-visible buffer in a device-local heap with room in its budget was not made");
+    }
+    mock = MockDevice{};
+    {
+        auto context = budgetContext();
+        context.memory.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        context.memory.memoryTypes[1].propertyFlags = HostVisible;
+        constexpr auto usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        reportedBudget = 2048 * MiB;
+        reportedUsage = 1900 * MiB;
+        const auto host = Buffer::WithinDeviceLocalHeadroom(context, 40 * MiB, usage, HostVisible);
+        Expect(host != nullptr && mock.memoryTypes.at(MemoryOf(host->Handle())) == 1, "a host-visible buffer in a host heap was refused for the device-local heap's headroom");
+    }
 }
 
 void BothHeapsOverBudget() {
