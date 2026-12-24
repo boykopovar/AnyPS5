@@ -125,7 +125,7 @@ textarea { width: 100%; height: 340px; resize: vertical; padding: 18px; border: 
 .faq[open] summary { border-bottom: 1px solid var(--line); }
 .faq p { padding: 0 26px 12px; color: var(--muted); line-height: 1.9; }
 #picker-dialog { position: fixed; inset: auto; margin: 0; padding: 18px; border: 1px solid #70809c45; border-radius: 16px; background: linear-gradient(145deg, #242a36fa, #131a27fc); max-width: calc(100% - 32px); height: min(var(--picker-height, 480px), calc(100dvh - 32px)); max-height: calc(100dvh - 32px); box-shadow: 0 24px 80px #0008; }
-#picker-dialog[open] { display: grid; grid-template-rows: auto auto minmax(0, 1fr); gap: 14px; }
+#picker-dialog[open] { display: grid; grid-template-rows: auto auto minmax(3.5rem, 1fr); gap: 14px; }
 #picker-dialog::backdrop { background: #080b1540; backdrop-filter: blur(3px); }
 .picker-heading { display: flex; gap: 12px; align-items: center; justify-content: space-between; min-width: 0; }
 .picker-heading h2 { font-size: 17px; line-height: 1.5; overflow-wrap: anywhere; }

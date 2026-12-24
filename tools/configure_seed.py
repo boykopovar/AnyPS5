@@ -1,5 +1,7 @@
 import argparse
+import errno
 import fnmatch
+import io
 import os
 import re
 import secrets
@@ -13,7 +15,7 @@ QUOTED_ENTRY = re.compile(r'^"(.*)":([A-Z]+)=(.*)$')
 QUOTED_DELIMITER = re.compile(r'":[A-Z]+=')
 
 
-def checks(cache):
+def checks(cache, *, for_seed=True):
     cache = Path(cache)
     if not stat.S_ISREG(cache.stat().st_mode):
         raise OSError("configure cache must be a regular file")
@@ -38,7 +40,7 @@ def checks(cache):
             doc = []
     architecture_sizes = {name for name, (value, doc) in found.items()
                           if value == "0" and doc.startswith("CHECK_TYPE_SIZE: ")}
-    if architecture_sizes:
+    if for_seed and architecture_sizes:
         return {name: entry for name, entry in found.items()
                 if name not in architecture_sizes and not entry[1].startswith("Result of TRY_COMPILE")}
     return found
@@ -84,6 +86,32 @@ def render(found):
                    for name, (value, doc) in sorted(found.items()))
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -104,10 +132,16 @@ def main(argv=None):
             results = checks(Path(args.cache))
         except (OSError, UnicodeDecodeError) as error:
             parser.error(f"{args.cache}: {error}")
-        sys.stdout.write(render(selected(results, args.include, args.exclude)))
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(newline="\n")
+        write_stdout(render(selected(results, args.include, args.exclude)))
         return 0
     cache, seed = Path(args.cache), Path(args.seed)
-    if os.path.realpath(cache) == os.path.realpath(seed) or (cache.exists() and seed.exists() and cache.samefile(seed)):
+    try:
+        same_seed = os.path.realpath(cache) == os.path.realpath(seed) or (cache.exists() and seed.exists() and cache.samefile(seed))
+    except OSError as error:
+        parser.error(str(error))
+    if same_seed:
         parser.error("seed output would overwrite the input cache")
     try:
         results = checks(cache)
@@ -118,7 +152,7 @@ def main(argv=None):
         write_seed(seed, render(found))
     except OSError as error:
         parser.error(f"{seed}: {error}")
-    print(f"{len(found)} check results")
+    write_stdout(f"{len(found)} check results\n")
     return 0
 
 
