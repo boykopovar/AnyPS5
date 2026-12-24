@@ -59,3 +59,9 @@
 ## add Functional
 
 - [sceHidControlPswUpdateGetDeviceFirmwareUpdateTelemetryData](../../../core/libs/prx/libSceHidControl/Export.cpp) (libSceHidControl) - writing the 0x40-byte telemetry record through `GuestCopyOut_nid_no_patch` and returning `0x803b3001` with `errno` preserved for an unwritable output is a host-safety fallback; console behavior on inaccessible memory is unmeasured. The ioctl still runs before the output copy.
+
+# libSceVideoOut
+
+## add Functional
+
+- [sceVideoOutConfigureOutputMode_](../../../core/libs/prx/libSceVideoOut/InventoryExports.cpp) (libSceVideoOut) - copying the 0x20-byte mode record through `GuestBytes::CopyIn` and returning `VIDEO_OUT_ERROR_INVALID_ADDRESS` with `errno` preserved for an unreadable record is a host-safety fallback; console behavior on inaccessible memory is unmeasured.

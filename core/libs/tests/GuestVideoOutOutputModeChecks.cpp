@@ -5,6 +5,7 @@
 #include "prx/libc/include/Shutdown.hpp"
 #include "tests/VideoOutTestEnvironment.hpp"
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -74,6 +75,10 @@ int main() {
     Require(sceVideoOutGetDeviceInfoEx_(handle, nullptr, nullptr, 0x18) == InvalidAddress, "a null device info output was accepted");
 
     Require(sceVideoOutConfigureOutputMode_(handle + 1, 0, mode.data(), 0, 0, 0x10) == InvalidHandle, "an output mode was not refused for a port that is not open");
+    Require(sceVideoOutConfigureOutputMode_(handle + 1, 0, reinterpret_cast<const void*>(0x10), 0, 0, 0x10) == InvalidHandle, "the handle was not checked before reading the mode record");
+    errno = 71;
+    Require(sceVideoOutConfigureOutputMode_(handle, 0, reinterpret_cast<const void*>(0x10), 0, 0, 0x10) == InvalidAddress && errno == 71,
+            "an unreadable mode record was not refused with errno preserved");
     const auto shortMode = ModeRecord(0x1f);
     Require(sceVideoOutConfigureOutputMode_(handle, 0, shortMode.data(), 0, 0, 0x10) == UnsupportedOutputMode, "a mode record whose first word is not 0x20 was accepted");
     const auto emptyMode = ModeRecord(0);
