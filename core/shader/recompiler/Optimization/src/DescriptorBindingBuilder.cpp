@@ -129,7 +129,7 @@ bool NormalizedImageFormat(IrBufferFormat format) {
 std::uint32_t UnsetFormatImageOnes(const ImageResource& image, const DescriptorValue& descriptor) {
     const auto format = (descriptor.dwords[1] >> 20u) & 0x1ffu;
     const auto type = (descriptor.dwords[3] >> 28u) & 0xfu;
-    if ((format != 0u && format != 0x1ffu) || type < 8u || !ResourceMaterializer::NullImageDescriptor(image, descriptor)) return 0u;
+    if (image.depthCompare || (format != 0u && format != 0x1ffu) || type < 8u || !ResourceMaterializer::NullImageDescriptor(image, descriptor)) return 0u;
     std::uint32_t components = 0u;
     for (std::uint32_t component = 0u; component < 4u; ++component) {
         if (((descriptor.dwords[3] >> (component * 3u)) & 7u) == 1u) components |= static_cast<std::uint32_t>(PipelineSpecialization::ImageComponentConstant::IntegerOne) << (component * PipelineSpecialization::ImageComponentBits);

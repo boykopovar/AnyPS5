@@ -26,9 +26,10 @@ alignas(256) std::array<std::uint32_t, 64> Texels{};
 std::vector<std::string> Mismatches;
 bool CheckResinfo = true;
 
-alignas(256) constexpr std::array<std::uint32_t, 43> Code{
+alignas(256) constexpr std::array<std::uint32_t, 48> Code{
     0x34060087u, 0x363c0083u, 0x7e3e0280u, 0x7e400280u, 0x7e440d1eu, 0x064444f0u, 0x104444ffu, 0x3e800000u,
     0x7e4602f0u,
+    0x7e420280u,
     0xf0001f08u, 0x00010a1eu,
     0xf09c0f08u, 0x00610e22u,
     0xf0001108u, 0x0001121eu,
@@ -39,6 +40,7 @@ alignas(256) constexpr std::array<std::uint32_t, 43> Code{
     0xf0001f08u, 0x8001301eu,
     0x7e640280u,
     0x7e660280u,
+    0xf13c0108u, 0x00613821u,
     0xbf8c3f70u,
     0xe0781000u, 0x80000a03u,
     0xe0781010u, 0x80000e03u,
@@ -47,6 +49,7 @@ alignas(256) constexpr std::array<std::uint32_t, 43> Code{
     0xe0781040u, 0x80002803u,
     0xe0781050u, 0x80002c03u,
     0xe0781060u, 0x80003003u,
+    0xe0781070u, 0x80003803u,
     0xbf810000u,
 };
 
@@ -105,9 +108,11 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const ShaderRe
         "image_gather4_lz dmask 1 (0)", "image_gather4_lz dmask 1 (1)", "image_gather4_lz dmask 1 (2)", "image_gather4_lz dmask 1 (3)",
         "image_gather4_lz dmask 2 (0)", "image_gather4_lz dmask 2 (1)", "image_gather4_lz dmask 2 (2)", "image_gather4_lz dmask 2 (3)",
         "image_load d16 xy", "image_load d16 zw",
+        "v50", "v51",
+        "image_gather4_c_lz (0)", "image_gather4_c_lz (1)", "image_gather4_c_lz (2)", "image_gather4_c_lz (3)",
     };
     const auto x = Selected(swizzle, 0u), y = Selected(swizzle, 1u), z = Selected(swizzle, 2u), w = Selected(swizzle, 3u);
-    const std::array<std::uint32_t, names.size()> expected{x, y, z, w, x, y, z, w, x, x, y, z, w, 0u, 0u, 0u, x, x, x, x, y, y, y, y, x | (y << 16u), z | (w << 16u)};
+    const std::array<std::uint32_t, names.size()> expected{x, y, z, w, x, y, z, w, x, x, y, z, w, 0u, 0u, 0u, x, x, x, x, y, y, y, y, x | (y << 16u), z | (w << 16u), 0u, 0u, 0u, 0u, 0u, 0u};
     for (std::uint32_t lane = 0; lane < waveSize; ++lane) {
         for (std::uint32_t index = 0; index < names.size(); ++index) {
             if (!CheckResinfo && std::string_view(names[index]).starts_with("image_get_resinfo")) continue;
