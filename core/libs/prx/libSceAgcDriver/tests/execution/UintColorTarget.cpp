@@ -198,7 +198,7 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::size_t by
     return color;
 }
 
-std::uint64_t Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, const ExportCase& exported, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> pixelUserData = {}) {
+std::uint64_t Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, const ExportCase& exported, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> pixelUserData = {}, std::uint8_t rop = 0xccu) {
     const auto exportFormat = exported.format;
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
@@ -227,6 +227,7 @@ std::uint64_t Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::C
     state.viewport = {0, static_cast<float>(Height), static_cast<float>(Width), -static_cast<float>(Height), 0, 1};
     state.negativeOneToOne = false;
     state.scissor = {{0, 0}, {ScissorWidth, Height}};
+    state.colorRop = rop;
     state.cullMode = VK_CULL_MODE_NONE;
     state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     VkPipelineColorBlendAttachmentState blend{};
@@ -391,6 +392,20 @@ void FormatTests(AgcDriver::VulkanDevice& device, const TargetFormat& target, co
     TargetTests(device, target, exported, values, ColorTileMode::Linear, "linear", packing);
 }
 
+void XorTest(AgcDriver::VulkanDevice& device, const TargetFormat& target, const ExportCase& exported, const std::array<std::uint32_t, 4>& vgprs) {
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::Linear, ElementBytes(target));
+    Block block((layout.Bytes() + BlockBytes - 1) / BlockBytes * BlockBytes);
+    const auto color = DecodeTarget(block, layout.Bytes(), target, LinearAttrib3, ShaderRecompiler::ColorExportPacking::Sint);
+    std::memset(block.data, 0x96, block.bytes);
+    const std::vector<std::uint8_t> before(block.data, block.data + block.bytes);
+    const bool words = exported.format == ExportSInt16ABGR.format;
+    Draw(device, color, exported, Program(vgprs, words), {}, 0x5au);
+    auto expected = words ? Int16Expected(target, vgprs) : vgprs;
+    const auto mask = target.channelBytes == 4u ? 0xffffffffu : (1u << (8u * target.channelBytes)) - 1u;
+    for (auto& value : expected) value ^= 0x96969696u & mask;
+    ExpectSurface(device, block, target, layout, before, exported, expected, std::string("an XOR draw into a ") + target.name + " target");
+}
+
 void CompressedSintInvocationTests(AgcDriver::VulkanDevice& device) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
@@ -511,6 +526,11 @@ int main() {
         constexpr std::array<std::array<std::uint32_t, 4>, 3> int16Range{{{0x80007fffu, 0x0001ffffu}, {0x1234fedcu, 0x00800100u}, {0x00000000u, 0xff7f8001u}}};
         for (const auto& target : {R8SInt, R8G8SInt, R8G8B8A8SInt}) FormatTests(*device, target, ExportSInt16ABGR, int8Range, ColorExportPacking::Sint);
         for (const auto& target : {R16SInt, R16G16SInt, R16G16B16A16SInt}) FormatTests(*device, target, ExportSInt16ABGR, int16Range, ColorExportPacking::Sint);
+        constexpr std::array<std::uint32_t, 4> signedWords{0x80000001u, 0x7ffffffeu, 0xffffffffu, 0x12345678u};
+        XorTest(*device, R32SInt, Export32R, signedWords);
+        XorTest(*device, R32G32SInt, Export32GR, signedWords);
+        XorTest(*device, R32G32B32A32SInt, Export32ABGR, signedWords);
+        for (const auto& target : {R8SInt, R16SInt, R8G8SInt, R16G16SInt, R8G8B8A8SInt, R16G16B16A16SInt}) XorTest(*device, target, ExportSInt16ABGR, {0x0042ffc0u, 0xff81007fu});
         CompressedSintInvocationTests(*device);
         std::puts("UINT and SINT color target tests passed");
         return 0;
