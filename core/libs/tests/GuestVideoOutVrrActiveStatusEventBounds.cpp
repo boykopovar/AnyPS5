@@ -13,6 +13,7 @@
 static constexpr int SYSTEM_USER = 255;
 static constexpr int MAIN_BUS = 0;
 static constexpr int VIDEO_OUT_ERROR_INVALID_HANDLE = static_cast<int>(0x8029000Bu);
+static constexpr int VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE = static_cast<int>(0x8029000Cu);
 static constexpr int VIDEO_OUT_ERROR_INVALID_EVENT = static_cast<int>(0x8029000Du);
 static constexpr int VIDEO_OUT_EVENT_VRR_STATUS = 16;
 
@@ -20,24 +21,6 @@ static void Require(bool condition) {
     if (!condition) {
         std::abort();
     }
-}
-
-static bool ThrowsAddEvent(KernelEqueue eq, int handle, void* udata) {
-    try {
-        sceVideoOutAddVrrActiveStatusEvent(eq, handle, udata);
-    } catch (const std::runtime_error&) {
-        return true;
-    }
-    return false;
-}
-
-static bool ThrowsDeleteEvent(KernelEqueue eq, int handle) {
-    try {
-        sceVideoOutDeleteVrrActiveStatusEvent(eq, handle);
-    } catch (const std::runtime_error&) {
-        return true;
-    }
-    return false;
 }
 
 int main() {
@@ -73,12 +56,12 @@ int main() {
         Require(sceVideoOutDeleteVrrActiveStatusEvent(0x7FFFFFFF, unopened) == VIDEO_OUT_ERROR_INVALID_HANDLE);
     }
 
-    Require(ThrowsAddEvent(0, handle, nullptr));
-    Require(ThrowsAddEvent(0, handle, &dummyUdata));
-    Require(ThrowsDeleteEvent(0, handle));
+    Require(sceVideoOutAddVrrActiveStatusEvent(0, handle, nullptr) == VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE);
+    Require(sceVideoOutAddVrrActiveStatusEvent(0, handle, &dummyUdata) == VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE);
+    Require(sceVideoOutDeleteVrrActiveStatusEvent(0, handle) == VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE);
 
-    Require(ThrowsAddEvent(0x7FFFFFFF, handle, nullptr));
-    Require(ThrowsDeleteEvent(0x7FFFFFFF, handle));
+    Require(sceVideoOutAddVrrActiveStatusEvent(0x7FFFFFFF, handle, nullptr) == VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE);
+    Require(sceVideoOutDeleteVrrActiveStatusEvent(0x7FFFFFFF, handle) == VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE);
 
     int udataA = 100;
     Require(sceVideoOutAddVrrActiveStatusEvent(eq, handle, &udataA) == 0);
@@ -92,11 +75,11 @@ int main() {
     Require(eq2 > 0);
     Require(sceVideoOutAddVrrActiveStatusEvent(eq2, handle, &udataA) == 0);
     Require(sceVideoOutDeleteVrrActiveStatusEvent(eq2, handle) == 0);
-    Require(sceVideoOutDeleteVrrActiveStatusEvent(eq2, handle) == 0);
+    Require(sceVideoOutDeleteVrrActiveStatusEvent(eq2, handle) == VIDEO_OUT_ERROR_INVALID_EVENT);
     Require(sceKernelDeleteEqueue(eq2) == 0);
 
     Require(sceVideoOutDeleteVrrActiveStatusEvent(eq, handle) == 0);
-    Require(sceVideoOutDeleteVrrActiveStatusEvent(eq, handle) == 0);
+    Require(sceVideoOutDeleteVrrActiveStatusEvent(eq, handle) == VIDEO_OUT_ERROR_INVALID_EVENT);
 
     Require(sceVideoOutAddVrrActiveStatusEvent(eq, handle, &udataA) == 0);
     Require(sceVideoOutDeleteVrrActiveStatusEvent(eq, handle) == 0);
