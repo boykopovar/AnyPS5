@@ -23,7 +23,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
-#include <set>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -3410,6 +3409,7 @@ constexpr std::uint32_t BindlessMiss = 2u;
 constexpr std::uint32_t BindlessRefused = 3u;
 constexpr std::uint32_t BindlessSlow = 4u;
 constexpr std::uint32_t BindlessStatusShift = 24u;
+constexpr std::uint32_t BindlessSamplerRejected = 0x100u;
 
 struct BindlessColumn {
     const TableColumn* column = nullptr;
@@ -3426,17 +3426,16 @@ BindlessColumn BindlessColumnOf(SpirvValueEmitContext& ctx, const IrValue& inst,
     const auto& kept = ctx.state.program.Metadata().bindlessHandleWords;
     const auto words = kept.find(handle);
     const auto heapWords = column.dynamic ? (column.address ? 2u : 4u) : sources[column.heapSource].dwordCount;
-    if (handle->ArgumentCount() != width || words == kept.end() || words->second.size() != heapWords + static_cast<std::uint32_t>(column.selected)) ctx.Fail(inst, "has a bindless table handle without its local heap dwords");
-    const auto* offset = column.selected ? words->second.back()->Argument(0) : handle->Argument(0);
-    BindlessColumn found{&column, offset, {}};
-    for (std::size_t index = 0u; index < heapWords; ++index) found.heap.push_back(words->second[index]->Argument(0));
+    if (handle->ArgumentCount() != width || words == kept.end() || words->second.size() != heapWords) ctx.Fail(inst, "has a bindless table handle without its local heap dwords");
+    BindlessColumn found{&column, handle->Argument(0), {}};
+    for (const auto* reference : words->second) found.heap.push_back(reference->Argument(0));
     return found;
 }
 
 std::array<const IrValue*, 4> BindlessDirectSampler(SpirvValueEmitContext& ctx, const IrValue& inst) {
     const IrValue* handle = inst.Argument(1)->Resolve();
     const auto& kept = ctx.state.program.Metadata().bindlessHandleWords;
-    const auto words = kept.find(&inst);
+    const auto words = kept.find(handle);
     if (handle->Opcode() != IrOpcode::GetSamplerResource || words == kept.end() || words->second.size() != 4u) ctx.Fail(inst, "has a bindless direct sampler handle without its canonical S# dwords");
     return {words->second[0]->Argument(0), words->second[1]->Argument(0), words->second[2]->Argument(0), words->second[3]->Argument(0)};
 }
@@ -3458,11 +3457,21 @@ std::uint32_t BindlessHigh(SpirvEmitterState& state, std::uint32_t value) {
     return Unary(state, spv::OpUConvert, TypeU32(state), Binary(state, spv::OpShiftRightLogical, TypeScalarU64(state), value, BdaConstant(state, 32u)));
 }
 
-std::uint32_t BindlessAddSigned(SpirvEmitterState& state, std::uint32_t address, std::uint32_t immediate) {
+std::uint32_t BindlessAddWrapping(SpirvEmitterState& state, std::uint32_t address, std::uint32_t addend, std::uint32_t& wrapped) {
+    const auto boolean = TypeBool(state);
+    const auto sum = Binary(state, spv::OpIAdd, TypeScalarU64(state), address, addend);
+    wrapped = Binary(state, spv::OpLogicalOr, boolean, wrapped, Binary(state, spv::OpULessThan, boolean, sum, address));
+    return sum;
+}
+
+std::uint32_t BindlessAddSignedWrapping(SpirvEmitterState& state, std::uint32_t address, std::uint32_t immediate, std::uint32_t& wrapped) {
     const auto delta = static_cast<std::int32_t>(immediate & ~3u);
     if (delta == 0) return address;
-    const auto magnitude = static_cast<std::uint64_t>(delta < 0 ? -static_cast<std::int64_t>(delta) : static_cast<std::int64_t>(delta));
-    return Binary(state, delta < 0 ? spv::OpISub : spv::OpIAdd, TypeScalarU64(state), address, BdaConstant(state, magnitude));
+    if (delta > 0) return BindlessAddWrapping(state, address, BdaConstant(state, static_cast<std::uint64_t>(delta)), wrapped);
+    const auto boolean = TypeBool(state);
+    const auto magnitude = BdaConstant(state, static_cast<std::uint64_t>(-static_cast<std::int64_t>(delta)));
+    wrapped = Binary(state, spv::OpLogicalOr, boolean, wrapped, Binary(state, spv::OpUGreaterThan, boolean, magnitude, address));
+    return Binary(state, spv::OpISub, TypeScalarU64(state), address, magnitude);
 }
 
 std::uint32_t BindlessMin(SpirvEmitterState& state, std::uint32_t left, std::uint32_t right) {
@@ -3475,6 +3484,7 @@ struct BindlessAddress {
     std::uint32_t invalid = 0;
     std::uint32_t base = 0;
     std::uint32_t unreadable = 0;
+    std::uint32_t rejected = 0;
 };
 
 std::uint32_t BindlessPhysicalLoad(SpirvEmitterState& state, std::uint32_t base, std::uint32_t word);
@@ -3489,23 +3499,27 @@ BindlessAddress EmitBindlessAddress(SpirvValueEmitContext& ctx, const IrValue& i
     const auto word = [&](std::uint32_t index) { return ctx.Def(heap[index]); };
     const auto offset = ctx.Def(column.offset);
     const auto dwords = BdaConstant(state, info.dwordCount);
+    const auto carried = info.foldedCarry == 0u ? ConstantBool(state, false)
+        : Binary(state, spv::OpLogicalAnd, boolean,
+                 Binary(state, spv::OpUGreaterThanEqual, boolean, offset, ConstantU32(state, info.foldedAddend)),
+                 Binary(state, spv::OpUGreaterThan, boolean, offset, ConstantU32(state, 0xffffffffu - info.foldedCarry)));
     if (info.address) {
         if (heap.size() != 2u) ctx.Fail(inst, "has a bindless pointer column without its two address dwords");
-        auto address = Binary(state, spv::OpIAdd, u64, BindlessPair(state, word(0), word(1)), BindlessWide(state, Binary(state, spv::OpBitwiseAnd, u32, offset, ConstantU32(state, ~3u))));
-        address = Binary(state, spv::OpBitwiseAnd, u64, BindlessAddSigned(state, address, info.offset), BdaConstant(state, ~std::uint64_t{3u}));
-        if (info.foldedCarry == 0u) return {address, ConstantU32(state, info.dwordCount), 0u, address};
-        const auto atOrAboveAddend = Binary(state, spv::OpUGreaterThanEqual, boolean, offset, ConstantU32(state, info.foldedAddend));
-        const auto reachesCarry = Binary(state, spv::OpUGreaterThan, boolean, offset, ConstantU32(state, 0xffffffffu - info.foldedCarry));
-        const auto carried = Binary(state, spv::OpLogicalAnd, boolean, atOrAboveAddend, reachesCarry);
-        const auto count = Select(state, u32, carried, ConstantU32(state, 0u), ConstantU32(state, info.dwordCount));
-        return {address, count, carried, address};
+        auto wrapped = ConstantBool(state, false);
+        auto address = BindlessAddWrapping(state, BindlessPair(state, word(0), word(1)), BindlessWide(state, Binary(state, spv::OpBitwiseAnd, u32, offset, ConstantU32(state, ~3u))), wrapped);
+        address = BindlessAddSignedWrapping(state, address, info.offset, wrapped);
+        const auto unaligned = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u64, address, BdaConstant(state, 3u)), BdaConstant(state, 0u));
+        const auto invalid = Binary(state, spv::OpLogicalOr, boolean, Binary(state, spv::OpLogicalOr, boolean, unaligned, carried), wrapped);
+        const auto count = Select(state, u32, invalid, ConstantU32(state, 0u), ConstantU32(state, info.dwordCount));
+        return {address, count, invalid, address, 0u, invalid};
     }
     if (heap.size() != 4u) ctx.Fail(inst, "has a bindless buffer column without its four V# dwords");
     const auto base = Binary(state, spv::OpBitwiseAnd, u64, BindlessPair(state, word(0), word(1)), BdaConstant(state, 0xffffffffffffull));
     const auto stride = EmitBitFieldUExtract(state, word(1), ConstantU32(state, 16u), ConstantU32(state, 14u));
     const auto records = BindlessWide(state, word(2));
     const auto size = Select(state, u64, Binary(state, spv::OpIEqual, boolean, stride, ConstantU32(state, 0u)), records, Binary(state, spv::OpIMul, u64, BindlessWide(state, stride), records));
-    const auto invalid = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpShiftRightLogical, u32, word(3), ConstantU32(state, 30u)), ConstantU32(state, 0u));
+    const auto invalidDescriptor = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpShiftRightLogical, u32, word(3), ConstantU32(state, 30u)), ConstantU32(state, 0u));
+    const auto invalid = Binary(state, spv::OpLogicalOr, boolean, invalidDescriptor, carried);
     const auto inRange = [&](std::uint32_t immediate) {
         const auto start = Binary(state, spv::OpIAdd, u64, BindlessWide(state, offset), BdaConstant(state, immediate));
         const auto aligned = Binary(state, spv::OpBitwiseAnd, u64, start, BdaConstant(state, ~std::uint64_t{3u}));
@@ -3518,16 +3532,18 @@ BindlessAddress EmitBindlessAddress(SpirvValueEmitContext& ctx, const IrValue& i
     if (!info.indirect) {
         const auto [aligned, count] = inRange(info.offset);
         const auto clamped = Select(state, u64, invalid, BdaConstant(state, 0u), BindlessMin(state, count, dwords));
-        return {Binary(state, spv::OpIAdd, u64, base, aligned), BindlessLow(state, clamped), invalid, base};
+        return {Binary(state, spv::OpIAdd, u64, base, aligned), BindlessLow(state, clamped), invalid, base, 0u, invalid};
     }
     const auto [aligned, count] = inRange(info.offset);
     const auto readable = Binary(state, spv::OpLogicalAnd, boolean, Unary(state, spv::OpLogicalNot, boolean, invalid), Binary(state, spv::OpUGreaterThanEqual, boolean, count, BdaConstant(state, 2u)));
     const auto uvec2 = TypeU32Vector(state, 2u);
     const auto zeroPair = state.module.Constant(spv::OpConstantComposite, uvec2, ConstantU32(state, 0u), ConstantU32(state, 0u));
     auto read = readable;
+    auto wrapped = ConstantBool(state, false);
     const auto readPointer = [&](std::uint32_t at) {
+        const auto inBounds = Unary(state, spv::OpLogicalNot, boolean, wrapped);
         if (recording) {
-            return EmitValueOrDefaultIfCondition(state, readable, uvec2, zeroPair, [&] {
+            return EmitValueOrDefaultIfCondition(state, Binary(state, spv::OpLogicalAnd, boolean, readable, inBounds), uvec2, zeroPair, [&] {
                 const auto words = EmitBdaDwordReads(ctx, inst, at, 0u, 2u, true);
                 const auto value = state.module.AllocateId();
                 state.module.AddFunction(spv::OpCompositeConstruct, uvec2, value, words[0], words[1]);
@@ -3538,6 +3554,7 @@ BindlessAddress EmitBindlessAddress(SpirvValueEmitContext& ctx, const IrValue& i
             read = ConstantBool(state, false);
             return zeroPair;
         }
+        read = Binary(state, spv::OpLogicalAnd, boolean, read, inBounds);
         const auto physical = EmitValueOrDefaultIfCondition(state, read, u64, BdaConstant(state, 0u), [&] {
             const auto found = state.module.AllocateId();
             state.module.AddFunction(spv::OpFunctionCall, u64, found, state.bdaProbeFunction, at, ConstantU32(state, 8u), ConstantU32(state, inst.Flags<MemoryFlags>().pc));
@@ -3557,14 +3574,24 @@ BindlessAddress EmitBindlessAddress(SpirvValueEmitContext& ctx, const IrValue& i
         state.module.AddFunction(spv::OpCompositeExtract, u32, value, pair, index);
         return value;
     };
+    const auto addLink = [&](std::uint32_t from, std::uint32_t offset, std::uint32_t immediate) {
+        auto linkWrapped = ConstantBool(state, false);
+        const auto sum = BindlessAddSignedWrapping(state, BindlessAddWrapping(state, from, BdaConstant(state, offset & ~3u), linkWrapped), immediate, linkWrapped);
+        if (!recording) linkWrapped = Binary(state, spv::OpLogicalAnd, boolean, read, linkWrapped);
+        wrapped = Binary(state, spv::OpLogicalOr, boolean, wrapped, linkWrapped);
+        return sum;
+    };
     auto address = BindlessPair(state, part(0u), part(1u));
     for (const auto& hop : info.pointerHops) {
-        pair = readPointer(BindlessAddSigned(state, Binary(state, spv::OpIAdd, u64, address, BdaConstant(state, hop.offset & ~3u)), hop.immediate));
+        pair = readPointer(addLink(address, hop.offset, hop.immediate));
         address = BindlessPair(state, part(0u), part(1u));
     }
-    address = BindlessAddSigned(state, Binary(state, spv::OpIAdd, u64, address, BdaConstant(state, info.indirectOffset & ~3u)), info.indirectImmediate);
-    const auto unreadable = recording ? 0u : Binary(state, spv::OpLogicalAnd, boolean, readable, Unary(state, spv::OpLogicalNot, boolean, read));
-    return {address, Select(state, u32, read, ConstantU32(state, info.dwordCount), ConstantU32(state, 0u)), invalid, base, unreadable};
+    address = addLink(address, info.indirectOffset, info.indirectImmediate);
+    const auto inBounds = Unary(state, spv::OpLogicalNot, boolean, wrapped);
+    const auto unreadable = recording ? 0u : Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpLogicalAnd, boolean, readable, inBounds), Unary(state, spv::OpLogicalNot, boolean, read));
+    const auto counted = Binary(state, spv::OpLogicalAnd, boolean, read, inBounds);
+    const auto rejected = Binary(state, spv::OpLogicalOr, boolean, invalid, Binary(state, spv::OpLogicalAnd, boolean, readable, wrapped));
+    return {address, Select(state, u32, counted, ConstantU32(state, info.dwordCount), ConstantU32(state, 0u)), rejected, base, unreadable, Unary(state, spv::OpLogicalNot, boolean, counted)};
 }
 
 std::uint32_t BindlessSamplerClass(const SpirvEmitterState& state, const MemoryInfo& memory, const IrValue& inst) {
@@ -3621,35 +3648,8 @@ std::uint32_t BindlessExtract(SpirvEmitterState& state, std::uint32_t vector, st
     return value;
 }
 
-std::uint32_t BindlessElect(SpirvEmitterState& state) {
-    state.module.EmitCapability(spv::CapabilityGroupNonUniform);
-    const auto elected = state.module.AllocateId();
-    state.module.AddFunction(spv::OpGroupNonUniformElect, TypeBool(state), elected, ConstantU32(state, spv::ScopeSubgroup));
-    return elected;
-}
-
-std::uint32_t BindlessSameAsFirst(SpirvEmitterState& state, std::uint32_t type, std::uint32_t value, std::uint32_t components) {
-    state.module.EmitCapability(spv::CapabilityGroupNonUniformBallot);
-    const auto first = state.module.AllocateId();
-    state.module.AddFunction(spv::OpGroupNonUniformBroadcastFirst, type, first, ConstantU32(state, spv::ScopeSubgroup), value);
-    if (components == 1u) return Binary(state, spv::OpIEqual, TypeBool(state), value, first);
-    const auto all = state.module.AllocateId();
-    state.module.AddFunction(spv::OpAll, TypeBool(state), all, Binary(state, spv::OpIEqual, TypeBoolVector(state, components), value, first));
-    return all;
-}
-
-std::uint32_t BindlessSubgroupAll(SpirvEmitterState& state, std::uint32_t condition) {
-    const auto ballot = state.module.AllocateId();
-    state.module.AddFunction(spv::OpGroupNonUniformBallot, TypeU32Vector(state, 4u), ballot, ConstantU32(state, spv::ScopeSubgroup), Unary(state, spv::OpLogicalNot, TypeBool(state), condition));
-    const auto none = state.module.AllocateId();
-    state.module.AddFunction(spv::OpAll, TypeBool(state), none, Binary(state, spv::OpIEqual, TypeBoolVector(state, 4u), ballot, ConstantU32CompositeZero(state, 4u)));
-    return none;
-}
-
 struct BindlessArguments {
     SpirvBindlessProbe probe;
-    std::uint32_t counts = 0;
-    std::uint32_t samplerClass = 0;
     std::uint32_t addressed = 0;
 };
 
@@ -3666,30 +3666,27 @@ BindlessArguments EmitBindlessArguments(SpirvValueEmitContext& ctx, const IrValu
     std::uint32_t samplerInvalid = 0u;
     std::uint32_t samplerBase = 0u;
     std::uint32_t samplerUnreadable = 0u;
+    std::uint32_t samplerRejected = 0u;
     std::uint32_t addressed = 0u;
-    bool gpuSamplerAddress = false;
     if (samplerClass == BindlessImageAbi::TableSamplerClass) {
-        const auto column = BindlessColumnOf(ctx, inst, info.samplers.at(memory.sampler).source, 1u, 4u);
-        gpuSamplerAddress = column.column->dynamic;
-        const auto sampler = EmitBindlessAddress(ctx, inst, column, recording);
+        const auto sampler = EmitBindlessAddress(ctx, inst, BindlessColumnOf(ctx, inst, info.samplers.at(memory.sampler).source, 1u, 4u), recording);
         samplerAddress = sampler.address;
         samplerCount = sampler.count;
         samplerInvalid = sampler.invalid;
         samplerBase = sampler.base;
         samplerUnreadable = sampler.unreadable;
+        samplerRejected = sampler.rejected;
         addressed = 1u;
     } else if (samplerClass == BindlessImageAbi::DirectSamplerClass) {
         const auto words = BindlessDirectSampler(ctx, inst);
-        const auto word0 = ctx.Def(words[0]);
-        constexpr std::uint32_t reductionMask = 3u << 29u;
-        const auto reduction = EmitAndConstant(state, word0, reductionMask);
-        const auto blending = Binary(state, spv::OpIEqual, boolean, reduction, ConstantU32(state, reductionMask));
-        const auto normalized = Select(state, u32, blending, EmitAndConstant(state, word0, ~reductionMask), word0);
-        samplerWords = BindlessVector(state, normalized, ctx.Def(words[1]), ctx.Def(words[2]), ctx.Def(words[3]));
+        const auto raw0 = ctx.Def(words[0]);
+        const auto reduction = Binary(state, spv::OpBitwiseAnd, u32, raw0, ConstantU32(state, 3u << 29u));
+        const auto word0 = Select(state, u32, Binary(state, spv::OpIEqual, boolean, reduction, ConstantU32(state, 3u << 29u)), Binary(state, spv::OpBitwiseAnd, u32, raw0, ConstantU32(state, ~(3u << 29u))), raw0);
+        samplerWords = BindlessVector(state, word0, ctx.Def(words[1]), ctx.Def(words[2]), ctx.Def(words[3]));
     }
     const auto id = ResourceMaterializer::BindlessInterfaceId(info.images.at(memory.resource), info.runtimeImageModes.at(memory.resource));
     auto counts = Binary(state, spv::OpBitwiseOr, u32, image.count, Binary(state, spv::OpShiftLeftLogical, u32, samplerCount, ConstantU32(state, 4u)));
-    if (gpuSamplerAddress) counts = Binary(state, spv::OpBitwiseOr, u32, counts, ConstantU32(state, DeviceImageTableAbi::GpuSamplerAddress));
+    if (samplerRejected != 0u) counts = Binary(state, spv::OpBitwiseOr, u32, counts, Select(state, u32, samplerRejected, ConstantU32(state, BindlessSamplerRejected), ConstantU32(state, 0u)));
     SpirvBindlessProbe probe;
     probe.image = image.address;
     probe.sampler = samplerAddress;
@@ -3704,57 +3701,23 @@ BindlessArguments EmitBindlessArguments(SpirvValueEmitContext& ctx, const IrValu
     }
     probe.unreadable = image.unreadable;
     if (samplerUnreadable != 0u) probe.unreadable = image.unreadable != 0u ? Binary(state, spv::OpLogicalOr, boolean, image.unreadable, samplerUnreadable) : samplerUnreadable;
-    return {probe, counts, samplerClass, addressed};
+    return {probe, addressed};
 }
 
 SpirvBindlessProbe EmitBindlessProbe(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& memory) {
     auto& state = ctx.state;
-    const auto u32 = TypeU32(state);
-    const auto boolean = TypeBool(state);
     const auto uvec4 = TypeU32Vector(state, 4u);
-    auto [probe, counts, samplerClass, addressed] = EmitBindlessArguments(ctx, inst, memory, false);
-    const auto samplerAddress = probe.sampler;
-    const auto samplerWords = probe.samplerWords;
-    const auto call = [&] {
-        const auto result = state.module.AllocateId();
-        state.module.AddFunction(spv::OpFunctionCall, uvec4, result, state.bindlessProbeFunctions[addressed], probe.image, probe.sampler, probe.samplerWords, probe.extra, ConstantU32(state, 0u), ConstantBool(state, false));
-        return result;
-    };
-    if (!state.bindlessWaveUniform) {
-        probe.uniform = ConstantBool(state, false);
-        probe.result = call();
-        return probe;
-    }
-    const auto words = [&](std::uint32_t address) { return Unary(state, spv::OpBitcast, TypeU32Vector(state, 2u), address); };
-    auto same = Binary(state, spv::OpLogicalAnd, boolean, BindlessSameAsFirst(state, TypeU32Vector(state, 2u), words(probe.image), 2u), BindlessSameAsFirst(state, u32, counts, 1u));
-    if (samplerClass == BindlessImageAbi::TableSamplerClass) same = Binary(state, spv::OpLogicalAnd, boolean, same, BindlessSameAsFirst(state, TypeU32Vector(state, 2u), words(samplerAddress), 2u));
-    if (samplerClass == BindlessImageAbi::DirectSamplerClass) same = Binary(state, spv::OpLogicalAnd, boolean, same, BindlessSameAsFirst(state, uvec4, samplerWords, 4u));
-    const auto uniform = BindlessSubgroupAll(state, same);
-    const auto lead = Binary(state, spv::OpLogicalOr, boolean, Unary(state, spv::OpLogicalNot, boolean, uniform), BindlessElect(state));
-    const auto missed = BindlessVector(state, ConstantU32(state, BindlessMiss << BindlessStatusShift), ConstantU32(state, InvalidTableSelector), ConstantU32(state, 0u), ConstantU32(state, 0u));
-    const auto looked = EmitValueOrDefaultIfCondition(state, lead, uvec4, missed, call);
-    state.module.EmitCapability(spv::CapabilityGroupNonUniformBallot);
-    const auto broadcast = state.module.AllocateId();
-    state.module.AddFunction(spv::OpGroupNonUniformBroadcastFirst, uvec4, broadcast, ConstantU32(state, spv::ScopeSubgroup), looked);
-    const auto selector = state.module.AllocateId();
-    state.module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 4u), selector, uniform, uniform, uniform, uniform);
-    probe.uniform = uniform;
-    probe.result = Select(state, uvec4, selector, broadcast, looked);
+    auto [probe, addressed] = EmitBindlessArguments(ctx, inst, memory, false);
+    probe.result = state.module.AllocateId();
+    state.module.AddFunction(spv::OpFunctionCall, uvec4, probe.result, state.bindlessProbeFunctions[addressed], probe.image, probe.sampler, probe.samplerWords, probe.extra, ConstantU32(state, 0u), ConstantBool(state, false));
     return probe;
 }
 
 bool BindlessDominates(const SpirvEmitterState& state, const IrBlock* dominator, const IrBlock* block);
 
-bool CacheBindlessProbes(const ShaderInfo& info) {
-    const auto writtenBuffer = [](const BufferResource& buffer) { return buffer.written || buffer.atomic; };
-    const auto writtenImage = [](const ImageResource& image) { return image.written || image.atomic || image.atomic64; };
-    return !info.bdaWrites && !std::ranges::any_of(info.buffers, writtenBuffer) && !std::ranges::any_of(info.images, writtenImage) &&
-        !std::ranges::any_of(info.runtimeImageModes, [&](const auto& modes) { return std::ranges::any_of(modes, writtenImage); });
-}
-
 SpirvBindlessProbe BindlessProbeFor(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& memory) {
     auto& state = ctx.state;
-    if (!CacheBindlessProbes(state.program.Info())) return EmitBindlessProbe(ctx, inst, memory);
+    if (!state.reuseBindlessProbes) return EmitBindlessProbe(ctx, inst, memory);
     const auto key = BindlessKeyOf(ctx, BindlessInputsOf(ctx, inst, memory));
     if (const auto found = state.bindlessHoisted.find(key); found != state.bindlessHoisted.end()) {
         for (const auto& [block, probe] : found->second) {
@@ -3788,7 +3751,7 @@ BindlessAccess EmitBindlessAccess(SpirvValueEmitContext& ctx, const IrValue& ins
     auto redo = Binary(state, spv::OpLogicalAnd, boolean, exec, Binary(state, spv::OpUGreaterThanEqual, boolean, status, ConstantU32(state, BindlessMiss)));
     if (probe.unreadable != 0u) redo = Binary(state, spv::OpLogicalAnd, boolean, redo, Unary(state, spv::OpLogicalNot, boolean, probe.unreadable));
     auto result = EmitValueOrDefaultIfCondition(state, redo, uvec4, probe.result, [&] {
-        const auto record = state.bindlessWaveUniform ? Binary(state, spv::OpLogicalOr, boolean, Unary(state, spv::OpLogicalNot, boolean, probe.uniform), BindlessElect(state)) : ConstantBool(state, true);
+        const auto record = ConstantBool(state, true);
         const auto looked = state.module.AllocateId();
         state.module.AddFunction(spv::OpFunctionCall, uvec4, looked, state.bindlessLookupFunctions[addressed], probe.image, probe.sampler, probe.samplerWords, probe.extra, pc, record);
         return looked;
@@ -3796,8 +3759,9 @@ BindlessAccess EmitBindlessAccess(SpirvValueEmitContext& ctx, const IrValue& ins
     if (probe.unreadable != 0u) {
         result = EmitValueOrDefaultIfCondition(state, Binary(state, spv::OpLogicalAnd, boolean, exec, probe.unreadable), uvec4, result, [&] {
             const auto read = EmitBindlessArguments(ctx, inst, memory, true).probe;
+            const auto record = ConstantBool(state, true);
             const auto looked = state.module.AllocateId();
-            state.module.AddFunction(spv::OpFunctionCall, uvec4, looked, state.bindlessLookupFunctions[addressed], read.image, read.sampler, read.samplerWords, read.extra, pc, ConstantBool(state, true));
+            state.module.AddFunction(spv::OpFunctionCall, uvec4, looked, state.bindlessLookupFunctions[addressed], read.image, read.sampler, read.samplerWords, read.extra, pc, record);
             return looked;
         });
     }
@@ -3826,95 +3790,6 @@ BindlessAccess EmitBindlessAccess(SpirvValueEmitContext& ctx, const IrValue& ins
     }
     state.tableAccess.active = true;
     return access;
-}
-
-bool BindlessQuadUniform(const SpirvEmitterState& state, const IrValue& inst, const MemoryInfo& memory) {
-    return state.bindlessQuadUniform && (inst.Opcode() == IrOpcode::ImageQueryLod ||
-        (inst.Opcode() == IrOpcode::ImageSampleRaw && !ImageSampleExplicitLod(memory.imageSampleFlags, state.program.Resources().stage)));
-}
-
-struct BindlessQuadLoop {
-    std::uint32_t header;
-    std::uint32_t continuation;
-    std::uint32_t merge;
-    std::uint32_t selector;
-    std::uint32_t pending;
-    std::uint32_t matches;
-    std::uint32_t nextPending;
-    std::uint32_t nextResult;
-};
-
-BindlessQuadLoop BeginBindlessQuadLoop(SpirvValueEmitContext& ctx, const IrValue& inst, const BindlessAccess& access, std::uint32_t result) {
-    auto& state = ctx.state;
-    auto& module = state.module;
-    module.EmitCapability(spv::CapabilityGroupNonUniformQuad);
-    module.EmitCapability(spv::CapabilityGroupNonUniformBallot);
-    if (state.subgroupLocalInvocationIdVariable == 0) FailEmit("SubgroupLocalInvocationId was not declared for bindless quad sampling");
-    const auto u32 = TypeU32(state);
-    const auto boolean = TypeBool(state);
-    const auto tupleType = TypeU32Vector(state, 4u);
-    const auto subgroup = ConstantU32(state, spv::ScopeSubgroup);
-    const auto hostLane = module.AllocateId();
-    module.AddFunction(spv::OpLoad, u32, hostLane, state.subgroupLocalInvocationIdVariable);
-    const auto quadBase = EmitAndConstant(state, hostLane, ~3u);
-    const bool sampler = state.tableAccess.samplerElement != 0u;
-    const auto tuple = BindlessVector(state, access.selector, state.tableAccess.element, sampler ? state.tableAccess.samplerElement : ConstantU32(state, 0u), state.tableAccess.dword3);
-    const auto entry = state.currentLabel;
-    BindlessQuadLoop loop{};
-    loop.header = module.AllocateId();
-    loop.continuation = module.AllocateId();
-    loop.merge = module.AllocateId();
-    loop.pending = module.AllocateId();
-    loop.nextPending = module.AllocateId();
-    loop.nextResult = module.AllocateId();
-    const auto body = module.AllocateId();
-    module.AddFunction(spv::OpBranch, loop.header);
-    EmitLabel(state, loop.header);
-    module.AddFunction(spv::OpPhi, boolean, loop.pending, access.valid, entry, loop.nextPending, loop.continuation);
-    module.AddFunction(spv::OpPhi, TypeId(state, inst.Type()), result, ZeroResult(ctx, inst), entry, loop.nextResult, loop.continuation);
-    const auto ballot = module.AllocateId();
-    module.AddFunction(spv::OpGroupNonUniformBallot, tupleType, ballot, subgroup, loop.pending);
-    auto chosen = ConstantU32CompositeZero(state, 4u);
-    auto hasPending = ConstantBool(state, false);
-    for (std::uint32_t lane = 4u; lane-- > 0u;) {
-        const auto source = Binary(state, spv::OpBitwiseOr, u32, quadBase, ConstantU32(state, lane));
-        const auto active = module.AllocateId();
-        module.AddFunction(spv::OpGroupNonUniformBallotBitExtract, boolean, active, subgroup, ballot, source);
-        const auto broadcast = module.AllocateId();
-        module.AddFunction(spv::OpGroupNonUniformQuadBroadcast, tupleType, broadcast, subgroup, tuple, ConstantU32(state, lane));
-        const auto mask = module.AllocateId();
-        module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 4u), mask, active, active, active, active);
-        chosen = Select(state, tupleType, mask, broadcast, chosen);
-        hasPending = Binary(state, spv::OpLogicalOr, boolean, hasPending, active);
-    }
-    module.AddFunction(spv::OpLoopMerge, loop.merge, loop.continuation, spv::LoopControlMaskNone);
-    module.AddFunction(spv::OpBranchConditional, hasPending, body, loop.merge);
-    EmitLabel(state, body);
-    loop.selector = BindlessExtract(state, chosen, 0u);
-    state.tableAccess.element = BindlessExtract(state, chosen, 1u);
-    DecorateTableNonUniform(state, state.tableAccess.element);
-    if (sampler) {
-        state.tableAccess.samplerElement = BindlessExtract(state, chosen, 2u);
-        DecorateTableNonUniform(state, state.tableAccess.samplerElement);
-    }
-    state.tableAccess.dword3 = BindlessExtract(state, chosen, 3u);
-    const auto same = module.AllocateId();
-    module.AddFunction(spv::OpAll, boolean, same, Binary(state, spv::OpIEqual, TypeBoolVector(state, 4u), tuple, chosen));
-    loop.matches = Binary(state, spv::OpLogicalAnd, boolean, loop.pending, same);
-    return loop;
-}
-
-void EndBindlessQuadLoop(SpirvEmitterState& state, const BindlessQuadLoop& loop, std::uint32_t type, std::uint32_t sampled, std::uint32_t result) {
-    auto& module = state.module;
-    const auto boolean = TypeBool(state);
-    const auto mask = module.AllocateId();
-    module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 4u), mask, loop.matches, loop.matches, loop.matches, loop.matches);
-    module.AddFunction(spv::OpSelect, type, loop.nextResult, mask, sampled, result);
-    module.AddFunction(spv::OpLogicalAnd, boolean, loop.nextPending, loop.pending, Unary(state, spv::OpLogicalNot, boolean, loop.matches));
-    module.AddFunction(spv::OpBranch, loop.continuation);
-    EmitLabel(state, loop.continuation);
-    module.AddFunction(spv::OpBranch, loop.header);
-    EmitLabel(state, loop.merge);
 }
 
 std::uint32_t BindlessHash(SpirvEmitterState& state, std::span<const std::uint32_t> key) {
@@ -4067,9 +3942,11 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
     key[Table::SamplerClassWord] = BindlessExtract(state, extra, 2u);
     for (std::uint32_t word = 0; word < Table::SamplerWords; ++word) key[Table::SamplerWord + word] = addressed ? samplerRead[word] : BindlessExtract(state, samplerParameter, word);
     const auto slow = negate(both(imageUsable, samplerUsable));
-    auto unbound = ConstantBool(state, true);
-    for (std::uint32_t word = 0; word < Table::DescriptorWords; ++word) unbound = both(unbound, equal(words[word], constant(0xffffffffu)));
-    const auto null = either(either(equal(imageCount, constant(0u)), both(equal(words[0], constant(0u)), equal(binary(spv::OpBitwiseAnd, u32, words[1], constant(0xffu)), constant(0u)))), unbound);
+    auto null = either(equal(imageCount, constant(0u)), both(equal(words[0], constant(0u)), equal(binary(spv::OpBitwiseAnd, u32, words[1], constant(0xffu)), constant(0u))));
+    auto unbound = equal(imageCount, constant(Table::DescriptorWords));
+    for (const auto word : words) unbound = both(unbound, equal(word, constant(0xffffffffu)));
+    null = either(null, unbound);
+    if (addressed) null = either(null, binary(spv::OpINotEqual, boolean, binary(spv::OpBitwiseAnd, u32, counts, constant(BindlessSamplerRejected)), constant(0u)));
     state.module.AddFunction(spv::OpStore, foundVariable, ConstantU32CompositeZero(state, 4u));
     EmitIfCondition(state, both(negate(slow), negate(null)), [&] {
         const auto hash = BindlessHash(state, key);
@@ -4116,31 +3993,8 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
     status = Select(state, u32, present, status, constant(BindlessMiss));
     status = Select(state, u32, null, constant(BindlessNull), status);
     status = Select(state, u32, slow, constant(BindlessSlow), status);
-    const auto masked = [&](std::uint32_t value, std::uint32_t mask) { return binary(spv::OpBitwiseAnd, u32, value, constant(mask)); };
-    if (!addressed) {
-        const auto borderType = equal(masked(key[Table::SamplerWord + 3u], SamplerBorderColorTypeMask), constant(SamplerBorderColorTypeMask));
-        const auto borderClamp = negate(equal(masked(key[Table::SamplerWord], SamplerBorderClampMask), constant(0u)));
-        const auto direct = equal(key[Table::SamplerClassWord], constant(BindlessImageAbi::DirectSamplerClass));
-        const auto customBorder = both(both(direct, both(borderType, borderClamp)), both(negate(null), negate(slow)));
-        if (full) {
-            EmitIfCondition(state, both(record, customBorder), [&] {
-                RecordBdaFaultWords(state, BindlessLow(state, image), BindlessHigh(state, image), constant(0u), pc, BdaAbi::FaultReason::BindlessCustomBorder);
-            });
-        }
-        status = Select(state, u32, customBorder, constant(full ? BindlessNull : BindlessMiss), status);
-    }
     if (full) {
-        auto miss = equal(status, constant(BindlessMiss));
-        if (addressed) {
-            const auto dynamic = negate(equal(masked(counts, Table::GpuSamplerAddress), constant(0u)));
-            const auto exact = negate(equal(masked(BindlessHeaderWord(state, Table::HeaderFlags), Table::ExactSamplerLookup), constant(0u)));
-            const auto exactSamplerMiss = both(miss, both(dynamic, exact));
-            EmitIfCondition(state, both(record, exactSamplerMiss), [&] {
-                RecordBdaFaultWords(state, BindlessLow(state, sampler), BindlessHigh(state, sampler), constant(0u), pc, BdaAbi::FaultReason::BindlessExactSamplerMiss);
-            });
-            miss = both(miss, negate(exactSamplerMiss));
-        }
-        EmitIfCondition(state, both(record, miss), [&] {
+        EmitIfCondition(state, both(record, equal(status, constant(BindlessMiss))), [&] {
             const auto seen = BindlessPair(state, BindlessHeaderWord(state, Table::HeaderSeenLow), BindlessHeaderWord(state, Table::HeaderSeenHigh));
             const auto seenSlots = BindlessHeaderWord(state, Table::HeaderSeenSlots);
             auto tag = constant(Table::SeenTagSeed);
@@ -4193,9 +4047,6 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
                     };
                     for (std::uint32_t word = 0; word < Table::KeyWords; ++word) store(word, key[word]);
                     store(Table::RecordPcWord, pc);
-                });
-                EmitIfCondition(state, binary(spv::OpUGreaterThanEqual, boolean, index, capacity), [&] {
-                    RecordBdaFaultWords(state, BindlessLow(state, image), BindlessHigh(state, image), capacity, pc, BdaAbi::FaultReason::BindlessMiss);
                 });
             });
         });
@@ -4286,7 +4137,6 @@ bool BindlessDominates(const SpirvEmitterState& state, const IrBlock* dominator,
 void PlanBindlessHoists(SpirvValueEmitContext& ctx) {
     auto& state = ctx.state;
     state.bindlessHoistPlanned = true;
-    if (!CacheBindlessProbes(state.program.Info())) return;
     const auto& order = state.program.BlockOrder();
     if (order.empty() || !order.front()->Predecessors().empty()) return;
     std::vector<const IrBlock*> postorder;
@@ -4334,11 +4184,6 @@ void PlanBindlessHoists(SpirvValueEmitContext& ctx) {
         }
     }
     const auto components = BindlessLoopComponents(state.program);
-    std::set<const IrBlock*> loopHeaders;
-    const auto& blockInfo = state.program.Metadata().blockInfo;
-    for (std::size_t index = 0; index < order.size(); ++index) {
-        if (blockInfo[index].terminator.loopHeader) loopHeaders.insert(order[index]);
-    }
     const auto writesGuestMemory = [](IrOpcode opcode) {
         const auto buffer = BufferAccessOf(opcode);
         const auto address = AddressOpcodeInfoOf(opcode).access;
@@ -4374,13 +4219,16 @@ void PlanBindlessHoists(SpirvValueEmitContext& ctx) {
     };
     const auto& info = state.program.Info();
     const auto stage = state.program.Resources().stage;
-    for (const auto& [block, component] : components) {
+    for (const IrBlock* block : order) {
+        const auto member = components.find(block);
+        if (member == components.end()) continue;
+        const auto component = member->second;
         const IrBlock* target = block;
         while (target != nullptr && components.contains(target) && components.at(target) == component) {
             const auto found = idom.find(target);
             target = found == idom.end() || found->second == target ? nullptr : found->second;
         }
-        if (target == nullptr || loopHeaders.contains(target) || hasWriteBetween(target, block)) continue;
+        if (target == nullptr || hasWriteBetween(target, block)) continue;
         for (const IrValue* inst : block->Instructions()) {
             if (ImageOpcodeInfoOf(inst->Opcode()).access == ImageAccess::None) continue;
             const auto& memory = ctx.Memory(*inst);
@@ -4415,7 +4263,7 @@ void DefineBindlessFunctions(SpirvEmitterState& state) {
 
 void EmitBindlessEntryProbes(SpirvValueEmitContext& ctx) {
     auto& state = ctx.state;
-    if (!state.bindlessImages) return;
+    if (!state.bindlessImages || !state.reuseBindlessProbes) return;
     if (!state.bindlessHoistPlanned) PlanBindlessHoists(ctx);
     const auto planned = state.bindlessHoistAt.find(state.currentBlock);
     if (planned == state.bindlessHoistAt.end()) return;
@@ -4529,59 +4377,23 @@ bool SameImageModeForInstruction(const IrValue& inst, const MemoryInfo& memory, 
     return false;
 }
 
-void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
+void EmitCheckedImageMode(SpirvValueEmitContext& ctx, const IrValue& inst, const ImageResource& mode) {
     auto& state = ctx.state;
     const auto& memory = ctx.Memory(inst);
-    const auto& base = ImageResourceOf(state, memory);
-    const auto imageInfo = ImageOpcodeInfoOf(inst.Opcode());
-    const auto& samplers = state.program.Info().samplers;
-    const bool tableSampler = imageInfo.needsSampler && memory.sampler < samplers.size() && samplers[memory.sampler].table != NoTable;
-    const bool tables = base.table != NoTable || tableSampler;
-    const auto directModes = base.table == NoTable ? ResourceMaterializer::RuntimeImageModes(base) : std::vector<ImageResource>{};
-    const std::span<const ImageResource> modes = base.table == NoTable ? std::span<const ImageResource>(directModes) : std::span<const ImageResource>(state.program.Info().runtimeImageModes.at(memory.resource));
-    std::uint32_t tableSelector = 0u;
-    std::uint32_t samplerGuard = 0u;
-    std::optional<BindlessAccess> quadAccess;
-    if (state.bindlessImages && ResourceMaterializer::BindlessImage(state.program.Info(), state.program.Resources().stage, memory.resource)) {
-        const auto access = EmitBindlessAccess(ctx, inst, memory);
-        tableSelector = access.selector;
-        if (BindlessQuadUniform(state, inst, memory)) quadAccess = access;
-    } else if (tables) {
-        const auto access = EmitTableAccess(ctx, inst, memory, base, tableSampler);
-        if (access.unsupported) {
-            state.tableAccess = {};
-            return;
-        }
-        if (base.table != NoTable) {
-            const auto mode = Binary(state, spv::OpBitwiseAnd, TypeU32(state), Binary(state, spv::OpShiftRightLogical, TypeU32(state), access.flags, ConstantU32(state, ImageTableAbi::ModeShift)), ConstantU32(state, ImageTableAbi::ModeMask));
-            tableSelector = Select(state, TypeU32(state), access.valid, mode, ConstantU32(state, InvalidTableSelector));
-        } else {
-            tableSelector = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageBase + memory.resource * PipelineSpecialization::ImageWords, 0u);
-            samplerGuard = access.valid;
-        }
+    state.runtimeImage = &mode;
+    if (mode.depthBits && memory.dataBits == 16u) {
+        ctx.Fail(inst, "depth bits require a 32-bit image result");
+    } else {
+        EmitImageMode(ctx, inst, mode);
     }
-    const auto emitMode = [&](const ImageResource& mode) {
-        state.runtimeImage = &mode;
-        if (mode.depthBits && memory.dataBits == 16u) {
-            ctx.Fail(inst, "depth bits require a 32-bit image result");
-        } else {
-            EmitImageMode(ctx, inst, mode);
-        }
-    };
-    if (modes.size() == 1u && !tables) {
-        emitMode(modes.front());
-        state.runtimeImage = nullptr;
-        return;
-    }
+}
+
+void EmitImageVariants(SpirvValueEmitContext& ctx, const IrValue& inst, const ImageResource& base, std::span<const ImageResource> modes, bool tables, std::uint32_t selector, std::uint32_t samplerGuard) {
+    auto& state = ctx.state;
+    const auto& memory = ctx.Memory(inst);
     const bool returnsValue = inst.Opcode() != IrOpcode::ImageWrite;
     const auto guardedId = returnsValue ? ctx.Result(inst) : 0u;
     ctx.definitions.Erase(&inst);
-    std::optional<BindlessQuadLoop> quad;
-    if (quadAccess) {
-        quad = BeginBindlessQuadLoop(ctx, inst, *quadAccess, guardedId);
-        tableSelector = quad->selector;
-    }
-    const auto selector = tables ? tableSelector : state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageBase + memory.resource * PipelineSpecialization::ImageWords, 0u);
     const bool exits = !state.continueTarget;
     const auto guardMerge = samplerGuard != 0u ? state.module.AllocateId() : 0u;
     const auto guardSkip = samplerGuard != 0u ? state.module.AllocateId() : 0u;
@@ -4591,7 +4403,7 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
         state.module.AddFunction(spv::OpBranchConditional, samplerGuard, guardBody, guardSkip);
         EmitLabel(state, guardBody);
     }
-    const auto resultId = returnsValue && (samplerGuard != 0u || quad.has_value()) ? state.module.AllocateId() : guardedId;
+    const auto resultId = returnsValue && samplerGuard != 0u ? state.module.AllocateId() : guardedId;
     const auto merge = state.module.AllocateId();
     const auto invalid = tables || exits ? state.module.AllocateId() : merge;
     const auto undefined = returnsValue && !tables && !exits ? state.module.AllocateId() : 0u;
@@ -4638,7 +4450,7 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
             state.tableAccess.modeSelector = selector;
             for (const auto member : members[index]) state.tableAccess.conversionModes.emplace_back(member, &modes[member]);
         }
-        emitMode(modes[index]);
+        EmitCheckedImageMode(ctx, inst, modes[index]);
         state.tableAccess.conversionModes.clear();
         if (returnsValue) incoming.insert(incoming.end(), {ctx.Def(&inst), state.currentLabel});
         ctx.definitions.Erase(&inst);
@@ -4661,7 +4473,6 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
         state.module.AddFunction(phi);
     }
     outline.End(returnsValue ? TypeId(state, inst.Type()) : TypeVoid(state), returnsValue ? resultId : 0u);
-    if (returnsValue && quad) EndBindlessQuadLoop(state, *quad, TypeId(state, inst.Type()), resultId, guardedId);
     const auto resultLabel = state.currentLabel;
     if (samplerGuard != 0u) {
         state.module.AddFunction(spv::OpBranch, guardMerge);
@@ -4671,6 +4482,127 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
         if (returnsValue) state.module.AddFunction(spv::OpPhi, TypeId(state, inst.Type()), guardedId, resultId, resultLabel, ZeroResult(ctx, inst), guardSkip);
     }
     if (returnsValue) ctx.definitions.Emplace(&inst, guardedId);
+}
+
+void EmitBindlessQuadSamples(SpirvValueEmitContext& ctx, const IrValue& inst, const ImageResource& base, std::span<const ImageResource> modes, const BindlessAccess& access) {
+    auto& state = ctx.state;
+    state.module.EmitCapability(spv::CapabilityGroupNonUniformQuad);
+    state.module.EmitCapability(spv::CapabilityGroupNonUniformBallot);
+    if (state.subgroupLocalInvocationIdVariable == 0) FailEmit("SubgroupLocalInvocationId was not declared for bindless quad sampling");
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto scope = ConstantU32(state, spv::ScopeSubgroup);
+    const auto invalid = ConstantU32(state, InvalidTableSelector);
+    const auto hostLane = state.module.AllocateId();
+    state.module.AddFunction(spv::OpLoad, u32, hostLane, state.subgroupLocalInvocationIdVariable);
+    const auto ballot = state.module.AllocateId();
+    state.module.AddFunction(spv::OpGroupNonUniformBallot, TypeU32Vector(state, 4u), ballot, scope, ConstantBool(state, true));
+    const auto quadBase = Binary(state, spv::OpBitwiseAnd, u32, hostLane, ConstantU32(state, ~3u));
+    const auto original = state.tableAccess;
+    struct Selection {
+        std::uint32_t valid;
+        std::uint32_t selector;
+        std::uint32_t element;
+        std::uint32_t sampler;
+        std::uint32_t dword3;
+    };
+    const Selection local{access.valid, access.selector, original.element, original.samplerElement, original.dword3};
+    const bool sampled = original.samplerElement != 0u;
+    const auto same = [&](const Selection& left, const Selection& right) {
+        const auto equal = [&](std::uint32_t a, std::uint32_t b) { return Binary(state, spv::OpIEqual, boolean, a, b); };
+        auto match = Binary(state, spv::OpLogicalAnd, boolean, equal(left.selector, right.selector), equal(left.element, right.element));
+        match = Binary(state, spv::OpLogicalAnd, boolean, match, equal(left.dword3, right.dword3));
+        if (sampled) match = Binary(state, spv::OpLogicalAnd, boolean, match, equal(left.sampler, right.sampler));
+        return match;
+    };
+    std::array<Selection, 4> quad{};
+    for (std::uint32_t lane = 0; lane < quad.size(); ++lane) {
+        const auto index = ConstantU32(state, lane);
+        const auto source = Binary(state, spv::OpBitwiseOr, u32, quadBase, index);
+        const auto balloted = state.module.AllocateId();
+        state.module.AddFunction(spv::OpGroupNonUniformBallotBitExtract, boolean, balloted, scope, ballot, source);
+        const auto active = Binary(state, spv::OpLogicalOr, boolean, balloted, Binary(state, spv::OpIEqual, boolean, source, hostLane));
+        const auto broadcast = [&](std::uint32_t type, std::uint32_t value, std::uint32_t fallback) {
+            const auto result = state.module.AllocateId();
+            state.module.AddFunction(spv::OpGroupNonUniformQuadBroadcast, type, result, scope, value, index);
+            return Select(state, type, active, result, fallback);
+        };
+        const auto zero = ConstantU32(state, 0u);
+        quad[lane] = {broadcast(boolean, local.valid, ConstantBool(state, false)), broadcast(u32, local.selector, invalid),
+            broadcast(u32, local.element, zero), sampled ? broadcast(u32, local.sampler, zero) : 0u, broadcast(u32, local.dword3, zero)};
+    }
+    const auto resultId = ctx.Result(inst);
+    ctx.definitions.Erase(&inst);
+    auto result = ZeroResult(ctx, inst);
+    for (std::size_t lane = 0; lane < quad.size(); ++lane) {
+        const auto& choice = quad[lane];
+        auto distinct = choice.valid;
+        for (std::size_t earlier = 0; earlier < lane; ++earlier) {
+            const auto duplicate = Binary(state, spv::OpLogicalAnd, boolean, quad[earlier].valid, same(choice, quad[earlier]));
+            distinct = Binary(state, spv::OpLogicalAnd, boolean, distinct, Unary(state, spv::OpLogicalNot, boolean, duplicate));
+        }
+        state.tableAccess = original;
+        state.tableAccess.element = choice.element;
+        state.tableAccess.samplerElement = choice.sampler;
+        state.tableAccess.dword3 = choice.dword3;
+        DecorateTableNonUniform(state, choice.element);
+        if (sampled) DecorateTableNonUniform(state, choice.sampler);
+        EmitImageVariants(ctx, inst, base, modes, true, Select(state, u32, distinct, choice.selector, invalid), 0u);
+        const auto sampledValue = ctx.Def(&inst);
+        ctx.definitions.Erase(&inst);
+        const auto matches = Binary(state, spv::OpLogicalAnd, boolean, local.valid, same(local, choice));
+        const auto take = Binary(state, spv::OpLogicalAnd, boolean, distinct, matches);
+        const auto mask = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 4u), mask, take, take, take, take);
+        result = Select(state, TypeId(state, inst.Type()), mask, sampledValue, result);
+    }
+    state.module.AddFunction(spv::OpCopyObject, TypeId(state, inst.Type()), resultId, result);
+    ctx.definitions.Emplace(&inst, resultId);
+}
+
+void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
+    auto& state = ctx.state;
+    const auto& memory = ctx.Memory(inst);
+    const auto& base = ImageResourceOf(state, memory);
+    const auto imageInfo = ImageOpcodeInfoOf(inst.Opcode());
+    const auto& samplers = state.program.Info().samplers;
+    const bool tableSampler = imageInfo.needsSampler && memory.sampler < samplers.size() && samplers[memory.sampler].table != NoTable;
+    const bool tables = base.table != NoTable || tableSampler;
+    const auto directModes = base.table == NoTable ? ResourceMaterializer::RuntimeImageModes(base) : std::vector<ImageResource>{};
+    const std::span<const ImageResource> modes = base.table == NoTable ? std::span<const ImageResource>(directModes) : std::span<const ImageResource>(state.program.Info().runtimeImageModes.at(memory.resource));
+    std::uint32_t tableSelector = 0u;
+    std::uint32_t samplerGuard = 0u;
+    if (state.bindlessImages && ResourceMaterializer::BindlessImage(state.program.Info(), state.program.Resources().stage, memory.resource)) {
+        const auto access = EmitBindlessAccess(ctx, inst, memory);
+        tableSelector = access.selector;
+        const bool derivatives = inst.Opcode() == IrOpcode::ImageQueryLod ||
+            ((inst.Opcode() == IrOpcode::ImageSampleRaw || inst.Opcode() == IrOpcode::ImageGatherRaw) &&
+             !ImageSampleExplicitLod(memory.imageSampleFlags, state.program.Resources().stage));
+        if (state.bindlessQuadUniform && derivatives) {
+            EmitBindlessQuadSamples(ctx, inst, base, modes, access);
+            return;
+        }
+    } else if (tables) {
+        const auto access = EmitTableAccess(ctx, inst, memory, base, tableSampler);
+        if (access.unsupported) {
+            state.tableAccess = {};
+            return;
+        }
+        if (base.table != NoTable) {
+            const auto mode = Binary(state, spv::OpBitwiseAnd, TypeU32(state), Binary(state, spv::OpShiftRightLogical, TypeU32(state), access.flags, ConstantU32(state, ImageTableAbi::ModeShift)), ConstantU32(state, ImageTableAbi::ModeMask));
+            tableSelector = Select(state, TypeU32(state), access.valid, mode, ConstantU32(state, InvalidTableSelector));
+        } else {
+            tableSelector = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageBase + memory.resource * PipelineSpecialization::ImageWords, 0u);
+            samplerGuard = access.valid;
+        }
+    }
+    if (modes.size() == 1u && !tables) {
+        EmitCheckedImageMode(ctx, inst, modes.front());
+        state.runtimeImage = nullptr;
+        return;
+    }
+    const auto selector = tables ? tableSelector : state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageBase + memory.resource * PipelineSpecialization::ImageWords, 0u);
+    EmitImageVariants(ctx, inst, base, modes, tables, selector, samplerGuard);
 }
 
 void EmitGetImageResource(SpirvValueEmitContext& context) {
