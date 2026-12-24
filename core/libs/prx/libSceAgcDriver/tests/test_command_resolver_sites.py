@@ -10,6 +10,7 @@ LITERAL = re.compile(r'"vk(Cmd\w+)"')
 NAMED_RESOLVE = re.compile(r'(?:deviceProc|vkGetDeviceProcAddr|GetDeviceProcAddr)\s*\([^;]*?"vkCmd\w+"')
 GENERIC_RESOLVE = re.compile(r'\b(?:deviceProc|resolve)\s*\(\s*\w+\s*,\s*(?![\s"])[^;)]*\)')
 THUNKED = re.compile(r'CommandThunk\s*\(')
+TABLE_HOOK = re.compile(r'(?:->|\.)cmd[A-Z]\w*\s*=(?!=)')
 
 RESOLVERS = {
     "Graphics/include/Context.hpp": "Context::lookup, which returns a thunk for every listed command",
@@ -84,6 +85,15 @@ def sources(root):
     return sorted(list((root / "Graphics").rglob("*.[ch]pp")) + list((root / "Execution").rglob("*.[ch]pp")))
 
 
+def raw_table_hooks(root):
+    found = []
+    for path in sorted((root / "tests").rglob("*.[ch]pp")):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if TABLE_HOOK.search(text):
+            found += [f"{path.relative_to(root).as_posix()}:{line}" for line in unthunked_named(text)]
+    return found
+
+
 def problems(root, listed, resolvers, typed=None, exempt=None):
     typed = typed or {}
     exempt = exempt or {}
@@ -111,6 +121,9 @@ def problems(root, listed, resolvers, typed=None, exempt=None):
         untyped = untyped_sites(text, header)
         if untyped:
             messages.append(f"{name}: a per-draw command resolved without the batch's command table (lines {', '.join(map(str, untyped))}): record it through Context::ForBatch(functions, ...) or Context::ForBatch(context.BatchFor(functions), ...)")
+    hooks = raw_table_hooks(root)
+    if hooks:
+        messages.append(f"{', '.join(hooks)}: a test that replaces a DeviceFunctions entry resolves a vkCmd entry point without CommandThunk: its hook would hand the driver a stream handle")
     for name in sorted(exempt):
         if not (root / name).exists():
             messages.append(f"{name}: listed in LITERAL_EXEMPT but missing")
@@ -147,6 +160,18 @@ class RulesTest(unittest.TestCase):
             (root / "Graphics/Raw.cpp").write_text('auto f = deviceProc(device, name);\nauto g = context.deviceProc(context.device, "vkCmdDraw");\nh("vkCmdTraceRaysKHR");\n')
             messages = problems(root, {"CmdDraw"}, {})
             self.assertEqual(len(messages), 3, messages)
+
+    def test_a_test_hook_that_forwards_to_the_driver_is_reported(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "tests/execution").mkdir(parents=True)
+            raw = 'native = reinterpret_cast<PFN_vkCmdDraw>(context.deviceProc(context.device, "vkCmdDraw"));\n'
+            thunked = 'native = reinterpret_cast<PFN_vkCmdDraw>(CommandThunk("vkCmdDraw", context.deviceProc(context.device, "vkCmdDraw"), context.device));\n'
+            (root / "tests/execution/Hooked.cpp").write_text(raw + "functions->cmdDraw = CountDraw;\n")
+            (root / "tests/execution/Thunked.cpp").write_text(thunked + "functions->cmdDraw = CountDraw;\n")
+            (root / "tests/Unhooked.cpp").write_text(raw + "if (functions->cmdDraw == native) return;\n")
+            self.assertEqual(raw_table_hooks(root), ["tests/execution/Hooked.cpp:1"])
 
     def test_a_per_draw_command_outside_the_batch_table_is_reported(self):
         header = re.compile(r'^\w[^;{]*\bCommandState::Set\w+\(')

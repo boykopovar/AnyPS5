@@ -46,7 +46,7 @@ struct MaskTrace {
     explicit MaskTrace(const AgcDriver::Graphics::Context& context) {
         if (!context.dynamicColorWriteMask) return;
         functions = const_cast<AgcDriver::Graphics::DeviceFunctions*>(context.functions);
-        NativeSetMasks = reinterpret_cast<PFN_vkCmdSetColorWriteMaskEXT>(context.deviceProc(context.device, "vkCmdSetColorWriteMaskEXT"));
+        NativeSetMasks = reinterpret_cast<PFN_vkCmdSetColorWriteMaskEXT>(AgcDriver::Graphics::CommandThunk("vkCmdSetColorWriteMaskEXT", context.deviceProc(context.device, "vkCmdSetColorWriteMaskEXT"), context.device));
         AgcDriver::Graphics::Require(functions != nullptr && NativeSetMasks != nullptr, "vkCmdSetColorWriteMaskEXT is unavailable");
         functions->cmdSetColorWriteMask = CountMasks;
     }
