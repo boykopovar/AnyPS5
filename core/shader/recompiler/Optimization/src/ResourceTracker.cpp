@@ -306,7 +306,7 @@ public:
             if (column.selected) {
                 KeepSourceAlive(*plan.handle, m_sources[column.selection], referenced);
             }
-            if (m_bindlessHandles) KeepBindlessWords(*plan.handle, plan.heap, column.selected ? plan.offset : nullptr);
+            if (m_bindlessHandles) KeepBindlessWords(*plan.handle, plan.heap);
             if (plan.keyDomain.has_value()) {
                 KeepSourceAlive(*plan.handle, m_sources[plan.keyDomain->source], referenced);
             }
@@ -1068,7 +1068,7 @@ private:
         column.buffer = buffer;
         column.foldedAddend = folded ? baseAddend : 0u;
         column.foldedCarry = folded ? carry : 0u;
-        if (!address && !sampler && std::ranges::find(m_unselectedHandles, &handle) == m_unselectedHandles.end()) {
+        if (!dynamic && !address && !sampler && std::ranges::find(m_unselectedHandles, &handle) == m_unselectedHandles.end()) {
             DescriptorSource direct;
             MakeSource(handle, width, false, false, direct);
             DescriptorSource selection;
@@ -2709,7 +2709,9 @@ private:
                 }
                 const auto memory = m_program.Resources().memoryInfo[flags.index];
                 IrValue& image = *inst->Argument(0)->Resolve();
-                const bool dynamic = m_bindlessHandles && imageInfo.resourceClass == ImageResourceClass::Sampled;
+                const auto stage = m_program.Resources().stage;
+                const bool dynamic = m_bindlessHandles && imageInfo.resourceClass == ImageResourceClass::Sampled &&
+                    stage != IrShaderStage::Unknown && stage != IrShaderStage::Fetch;
                 if (std::ranges::none_of(directImages, [&](const IrValue* handle) { return SameHandle(*handle, image); })) {
                     static_cast<void>(PlanTableColumn(image, false, memory.imageR128, dynamic));
                 }
@@ -2755,14 +2757,12 @@ private:
         m_memoryUsers.clear();
     }
 
-    void KeepBindlessWords(IrValue& handle, const std::vector<IrValue*>& words, IrValue* offset = nullptr) {
+    void KeepBindlessWords(IrValue& handle, const std::vector<IrValue*>& words) {
         std::vector<IrValue*> references;
-        const auto keep = [&](IrValue* word) {
+        for (auto* word : words) {
             const std::array<IrValue*, 1> arguments{word};
             references.push_back(EmitBefore(handle, IrOpcode::ReferenceU32, IrType::Void, arguments));
-        };
-        for (auto* word : words) keep(word);
-        if (offset != nullptr) keep(offset);
+        }
         m_program.Metadata().bindlessHandleWords[&handle] = std::move(references);
     }
 
@@ -2918,12 +2918,12 @@ private:
                 continue;
             }
             image.table = next++;
-            image.nestedTable = TableSource(m_sources[image.source].tableColumn->heapSource);
+            image.nestedTable = TableSource(m_sources[image.source].tableColumn->heapSource) || m_sources[image.source].tableColumn->pointerKeyed;
         }
         for (auto& sampler : m_info.samplers) {
             if (TableSource(sampler.source)) {
                 sampler.table = next++;
-                sampler.nestedTable = TableSource(m_sources[sampler.source].tableColumn->heapSource);
+                sampler.nestedTable = TableSource(m_sources[sampler.source].tableColumn->heapSource) || m_sources[sampler.source].tableColumn->pointerKeyed;
             }
         }
     }
@@ -3380,10 +3380,10 @@ private:
             } else {
                 const bool sampleAdjust = (memory.imageSampleFlags & RdnaImageSampleFlagAdjust) != 0;
                 GetHandle(inst, inst.Argument(1), IrOpcode::GetSamplerResource, 4, samplerHandle, samplerSource, true, sampleAdjust);
-                if (m_bindlessHandles) {
+                if (m_bindlessHandles && !m_directSamplerWords.contains(samplerHandle)) {
                     DescriptorSource local;
                     MakeSource(*samplerHandle, 4u, true, sampleAdjust, local);
-                    m_directSamplerWords.emplace(&inst, std::vector<IrValue*>(local.dwords.begin(), local.dwords.begin() + 4));
+                    m_directSamplerWords.emplace(samplerHandle, std::vector<IrValue*>(local.dwords.begin(), local.dwords.begin() + 4));
                 }
             }
             sampler = AddSampler(samplerSource, flags.pc);

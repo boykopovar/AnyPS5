@@ -379,6 +379,10 @@ void AttachmentSetLayouts() {
     Require(AttachmentSetLayoutRefusal(context, shaders, 1).empty(), "an attachment at the stage limit changed the layout");
     Require(AttachmentSetLayoutRefusal(context, shaders, 2).find("require an update-after-bind descriptor pool") != std::string::npos,
             "attachments crossing the stage limit did not report the pool change");
+    fragment.bindlessHeap = true;
+    Require(AttachmentSetLayoutRefusal(context, shaders, 1).find("require an update-after-bind descriptor pool") != std::string::npos,
+        "the heap header buffer was not counted against the stage limit");
+    fragment.bindlessHeap = false;
 
     DescriptorBinding samplerTable{};
     samplerTable.role = DescriptorRole::SamplerTable;
