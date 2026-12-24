@@ -2,7 +2,7 @@
 
 ## add Functional
 
-- [WKPage layout, pagination, and scrollbar controls](../../../core/libs/prx/libSceNKWebKit/src/PageLayout.cpp) (libSceNKWebKit) - `WKPageAreScrollbarAnimationsSuppressed`, `WKPageFixedLayoutSize`, `WKPageGetGapBetweenPages`, `WKPageGetPageLength`, `WKPageGetPaginationBehavesLikeColumns`, `WKPageGetPaginationMode`, `WKPageGetScrollPinningBehavior`, `WKPageHasHorizontalScrollbar`, `WKPageHasVerticalScrollbar`, `WKPageSetFixedLayoutSize`, `WKPageSetGapBetweenPages`, `WKPageSetPageLength`, `WKPageSetPaginationBehavesLikeColumns`, `WKPageSetPaginationLineGridEnabled`, `WKPageSetPaginationMode`, `WKPageSetScrollPinningBehavior`, `WKPageSetSuppressScrollbarAnimations`, `WKPageSetUseFixedLayout`, `WKPageUseFixedLayout` and `WKPageWillHandleHorizontalScrollEvents` configure and query layout, pagination and scrollbar properties on the page in host memory. Upstream WebProcess IPC and rendering pipeline integrations are unmodeled.
+- [WKPage layout, pagination, and scrollbar controls](../../../core/libs/prx/libSceNKWebKit/src/PageLayout.cpp) (libSceNKWebKit) - the fixed layout, pagination, scroll pinning and scrollbar animation setters store their value on the page and the getters return it; nothing is laid out from it. `WKPageHasHorizontalScrollbar` and `WKPageHasVerticalScrollbar` return false until a document is committed and throw after that, because the answer then depends on layout. `WKPageGetPageCount` returns 0, and throws for a committed document while pagination is on.
 
 ## remove | `WKPageAreScrollbarAnimationsSuppressed` | `OQYQvowtC6I` |
 

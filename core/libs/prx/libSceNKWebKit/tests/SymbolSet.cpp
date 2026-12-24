@@ -6,10 +6,6 @@ using Export = int (APS5_VABI *)();
 constexpr Export kExports[] = {
     &JSRemoteInspectorDisableAutoStart,
     &WKAccessibilityEnableEnhancedAccessibility,
-    &WKContextGetApplicationCacheManager,
-    &WKContextGetKeyValueStorageManager,
-    &WKContextGetResourceCacheManager,
-    &WKContextGetWebsiteDataStore,
     &WKUserMediaPermissionRequestAudioDeviceUIDs,
     &WKUserMediaPermissionRequestVideoDeviceUIDs,
     &_ZN3JSC11createErrorEPNS_14JSGlobalObjectENS_9ErrorTypeERKN3WTF6StringE,

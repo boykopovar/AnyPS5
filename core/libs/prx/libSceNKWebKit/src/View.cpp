@@ -1,4 +1,6 @@
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
+#include "prx/libSceNKWebKit/src/Configuration.hpp"
+#include "prx/libSceNKWebKit/src/PageLoader.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 
 #include <cmath>
@@ -48,6 +50,7 @@ void APS5_VABI WKViewSetDrawsBackground(const void* viewRef, bool drawsBackgroun
 void APS5_VABI WKViewSetFocus(const void* viewRef, bool focused) {
     auto* view = NKWebKit::Cast<NKWebKit::View>(viewRef, __func__);
     view->isFocused = focused;
+    if (focused && view->page) static_cast<NKWebKit::Page&>(*view->page).loader->FocusMainFrame();
 }
 
 void APS5_VABI WKViewSetPageScaleFactor(const void* viewRef, double scale) {

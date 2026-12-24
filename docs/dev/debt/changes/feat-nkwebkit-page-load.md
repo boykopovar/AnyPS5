@@ -1,0 +1,64 @@
+# libSceNKWebKit
+
+## remove | `WKErrorCopyDomain` |
+
+## remove | `WKErrorCopyFailingURL` |
+
+## remove | `WKErrorGetErrorCode` |
+
+## remove | `WKPageGetContext` |
+
+## remove | `WKPageLoadData` |
+
+## remove | `WKPageLoadDataWithUserData` |
+
+## remove | `WKPageLoadHTMLString` |
+
+## remove | `WKPageLoadHTMLStringWithUserData` |
+
+## remove | `WKPageLoadPlainTextString` |
+
+## remove | `WKPageLoadPlainTextStringWithUserData` |
+
+## remove | `WKPageSetPageLoaderClient` |
+
+## remove | `WKPageSetPageNavigationClient` |
+
+## remove | `WKPageSetPageStateClient` |
+
+## remove | `WKPageStopLoading` |
+
+## remove | `WKViewCreate` |
+
+## remove | `WKWebsiteDataStoreGetDefaultDataStore` |
+
+## change [WKRunLoop main run loop dispatch]
+
+- [WKRunLoop main run loop dispatch](../../../core/libs/prx/libSceNKWebKit/src/RunLoop.cpp) (libSceNKWebKit) - timers, `RunLoop::cycle` and the run loops of other threads are missing. `WKRunLoopRunMain` runs the one queue on whichever thread calls it, and `WKRunLoopInitializeMain` does nothing because that queue always exists. Rounds, nested runs and stops follow the pinned WTF `RunLoop.cpp` and `RunLoopGeneric.cpp`: a stop ends the innermost running loop after its current round, and has no effect when no loop runs. One difference: a nested run starts at once with the tasks the outer round still holds, where `RunLoopGeneric.cpp` first waits for a wake-up. Upstream waits until something else wakes it, and here only a call from another thread would. Not compared with a console module. Closes when: compared with a console module.
+
+## change [Page navigation queries]
+
+- [Page navigation queries](../../../core/libs/prx/libSceNKWebKit/src/PageNavigation.cpp) (libSceNKWebKit) - `WKPageCanGoBack` and `WKPageCanGoForward` return false for every page. The loads implemented so far hand their data in and never enter the session history upstream (`SessionHistoryVisibility::Hidden`); loads that do still throw.
+
+## change [Page edge pinning queries]
+
+- [Page edge pinning queries](../../../core/libs/prx/libSceNKWebKit/src/PagePinning.cpp) (libSceNKWebKit) - `WKPageIsPinnedToLeftSide`, `WKPageIsPinnedToRightSide`, `WKPageIsPinnedToTopSide` and `WKPageIsPinnedToBottomSide` return true, the upstream start value, until a document is committed, and throw after that: the answer then depends on layout, which is not implemented.
+
+## change [WTF callOnMainThread and callOnMainRunLoop]
+
+- [WTF callOnMainThread and callOnMainRunLoop](../../../core/libs/prx/libSceNKWebKit/src/WtfMainThread.cpp) (libSceNKWebKit) - console execution is unverified. The 8-byte `Function` and `[D1, D0, call]` vtable follow the pinned [Function.h](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WTF/wtf/Function.h#L37-L121). A null or empty `Function` throws. A cross-thread `AndWait` rethrows the callable's exception after destroying it. An `AndWait` blocks forever if the WKRunLoop never runs again, or if called from the thread that runs it when `initializeMainThread` ran on another thread or never ran, which upstream's single main thread rules out. Otherwise follows [MainThread.cpp](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WTF/wtf/MainThread.cpp#L66-L145) without `USE(WEB_THREAD)`. Closes when: compared with a console module.
+
+## change nothing outside tests creates an `OpenPanelParameters` (`WKPageSetPageUIClient`
+
+- [WKOpenPanelParametersCopyAllowedMIMETypes](../../../core/libs/prx/libSceNKWebKit/src/OpenPanelParameters.cpp) (libSceNKWebKit) - nothing outside tests creates an `OpenPanelParameters`: `WKPageSetPageUIClient` is unimplemented and a document with an `<input type="file">` stops the load, so titles never receive an instance yet. Extension mapping is bounded by [Mime.cpp](../../../core/libs/prx/libSceNKWebKit/src/Mime.cpp)'s table, and console ABI and behavior are unverified. Otherwise derives allowed MIME types via `WebCore::MIMETypeRegistry::allowedMIMETypes` following `APIOpenPanelParameters.cpp` and `MIMETypeRegistry.cpp`, lowercasing ASCII MIME types, mapping known extensions (leading dot trimmed), deduplicating in order, and skipping unknown extensions.
+
+## change [Process pool process termination and visited links]
+
+- [Process pool process termination and visited links](../../../core/libs/prx/libSceNKWebKit/src/ContextTermination.cpp) (libSceNKWebKit) - `WKContextDisableProcessTermination` and `WKContextEnableProcessTermination` only store a flag that nothing reads: the process of a page ends as soon as its last page closes. Upstream keeps it while termination is disabled, and otherwise ends it in a later run loop step. `WKContextAddVisitedLink` and `WKContextClearVisitedLinks` keep the visited links on the process pool in host memory; no page asks for them.
+
+## add Functional
+
+- [View and page creation](../../../core/libs/prx/libSceNKWebKit/src/PageLoad.cpp) (libSceNKWebKit) - nothing is laid out or painted: `WKViewPaint` and the view client throw, and `WKPageGetRenderTreeSize` throws once the page has a web page. A context with an injected bundle throws at the first load. The default page group has an empty identifier, where upstream makes up a unique one. A configuration without a context raises a guest fault, where upstream reads a null pointer. `WKViewCreate` otherwise follows `PlayStationWebView` and `WebProcessPool::createWebPage` of the pinned WebKit. Not compared with a console module. Closes when: compared with a console module.
+- [Page loads](../../../core/libs/prx/libSceNKWebKit/src/PageLoader.cpp) (libSceNKWebKit) - no parser, network or script engine runs: the page side is a fixed sequence of steps. A fragment of the shown address, a process swap on navigation, user scripts, a custom text encoding, the encoding detector, a `javascript:` base address and a base address with a non-ASCII host (`uidna_openUTS46`) throw; null data raises a guest fault. `WKPageCopyTitle` is still empty inside `didFinishNavigation`, because the title arrives in a later task. The callbacks follow the pinned 11.x source. They were compared case by case with upstream 610.2.8 built for a PC, without the title text in callbacks, the title and certificate change callbacks and state changes made inside `didFinishNavigation`, where the two versions differ or no certificate exists here, and not with a console module. Closes when: compared with a console module.
+- [Page navigation, loader and state clients](../../../core/libs/prx/libSceNKWebKit/src/PageLoad.cpp) (libSceNKWebKit) - `renderingProgressDidChange`, `didLayout` and `didFirstVisuallyNonEmptyLayoutForFrame` throw when they fall due. Callbacks for certificates, authentication, redirects, downloads, gestures and the back-forward list are accepted and never called, because no load that can run reaches them. A negative client version and a loader client with a callback that 11.x removed raise a guest fault, where upstream asserts or reads out of bounds. Not compared with a console module. Closes when: compared with a console module.
+- [Documents that can be loaded](../../../core/libs/prx/libSceNKWebKit/src/DocumentReader.cpp) (libSceNKWebKit) - only the title is read. The load throws and names the reason for: an element, attribute or style that runs scripts, loads something else or needs a form; a first title inside a table; a named character reference outside Latin-1 and a few others; an encoding other than UTF-8, UTF-16 and windows-1252, whether passed, declared by the document or set as the default; a name WebKit does not register, where upstream falls back to the default; data without an encoding that is not plain ASCII; UTF-8 that is not valid; a MIME type other than `text/html` and `text/plain`. Closes when: documents are parsed into a tree.

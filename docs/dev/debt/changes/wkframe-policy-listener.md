@@ -2,7 +2,7 @@
 
 ## add Functional
 
-- [Frame policy listeners](../../../core/libs/prx/libSceNKWebKit/src/FramePolicyListener.cpp) (libSceNKWebKit) - `WKFramePolicyListenerDownload`, `WKFramePolicyListenerIgnore`, `WKFramePolicyListenerUse`, `WKFramePolicyListenerUseInNewProcess`, `WKFramePolicyListenerUseInNewProcessWithPolicies` and `WKFramePolicyListenerUseWithPolicies` record navigation decisions and optional retained website policies on the host frame policy listener in memory following [WKFramePolicyListener.cpp](https://github.com/WebKit/WebKit/blob/26b3c24e92fec44326a54753af61a511e737d34d/Source/WebKit/UIProcess/API/C/WKFramePolicyListener.cpp); frame loader navigation dispatch and process swap IPC are unmodeled.
+- [Frame policy listeners](../../../core/libs/prx/libSceNKWebKit/src/FramePolicyListener.cpp) (libSceNKWebKit) - for a page load `WKFramePolicyListenerDownload` and the two `UseInNewProcess` exports throw, as does `WKFramePolicyListenerUseWithPolicies` with another website data store. The other website policies have no effect: the documents that can be loaded hold no media, pop-ups or content blockers. The first answer to the listener of `decidePolicyForNavigationAction` continues or ends the load as `WebPageProxy::receivedPolicyDecision` does; later answers have no effect.
 
 ## remove IT1HfKWFBQ0
 

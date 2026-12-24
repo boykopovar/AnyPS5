@@ -2,7 +2,7 @@
 
 ## add Silent stubs
 
-- [WKPage content extraction and profiling controls](../../../core/libs/prx/libSceNKWebKit/src/PageContentExtract.cpp) (libSceNKWebKit) - `WKPageGetContentsAsString`, `WKPageGetContentsAsMHTMLData`, `WKPageGetSelectionAsWebArchiveData`, `WKPageRenderTreeExternalRepresentation`, `WKPageGetBytecodeProfile` and `WKPageGetSamplingProfilerOutput` invoke completion callbacks with empty content strings or data on valid open pages; web process frame serialization and JavaScriptCore sampling/bytecode profiler extraction remain unmodeled.
+- [WKPage content extraction and profiling controls](../../../core/libs/prx/libSceNKWebKit/src/PageContentExtract.cpp) (libSceNKWebKit) - `WKPageGetContentsAsString`, `WKPageGetContentsAsMHTMLData`, `WKPageGetSelectionAsWebArchiveData` and `WKPageRenderTreeExternalRepresentation` throw once a load has given the page a web page, because no document tree exists, and call back with empty content before that. `WKPageGetBytecodeProfile` and `WKPageGetSamplingProfilerOutput` call back with empty content on every open page. On a closed page none of them calls back, where upstream answers with an empty result.
 
 ## remove pnGWJKqlAss
 
