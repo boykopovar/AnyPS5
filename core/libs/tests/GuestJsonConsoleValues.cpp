@@ -114,6 +114,7 @@ int main() {
     ExpectParse("0.1e1", 0, TypeReal, "1", 0x3ff0000000000000);
     ExpectParse("1E+2", 0, TypeReal, "100", 0x4059000000000000);
     ExpectParse(Nested(512), 0, TypeArray, Nested(512));
+    ExpectParse(Nested(513), parseError, TypeArray, std::string(512, '[') + "null" + std::string(512, ']'));
 
     ExpectReal(0.1, "0.10000000000000001");
     ExpectReal(1.0, "1");
