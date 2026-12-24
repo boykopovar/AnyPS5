@@ -1650,9 +1650,10 @@ std::uint32_t StoreTexel(SpirvValueEmitContext& ctx, const ImageEmitAccess& acce
         }
         selectors[source] = RuntimeImageSwizzle(state, mem.resource, source);
     }
-    const bool shared = state.registrationModules && access.image.table == NoTable && mem.dataBits != 16u;
+    const bool measured = mem.dataBits != 16u && mem.imageByElements == 0u && !access.image.atomic64;
+    const bool shared = measured && state.registrationModules && access.image.table == NoTable;
     auto channels = shared ? RegistrationStoreChannels(state, mem.resource, selectors, slots) : SwizzledStoreChannels(state, selectors, slots);
-    if (!shared && mem.dataBits != 16u) {
+    if (!shared && measured) {
         channels = MeasuredStoreChannels(state, StoreChannelClassValue(state, access), selectors, slots, channels);
     }
     for (std::uint32_t component = 0; component < 4u; component++) {
