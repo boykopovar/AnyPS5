@@ -21,24 +21,24 @@ const wrappedModule = new Uint8Array(await readFile(path.join(process.argv[3], "
 const resource = new Uint8Array(2 * 1024 * 1024).fill(65);
 const originalReceipt = new TextEncoder().encode('{"original":true}');
 
-for (const directory of ["sce_modules", "prx", "Media/Modules", "Media/Plugins"]) {
+for (const directory of ["sce_modules/", "prx/", "Media/Modules/", "Media/Plugins/", ""]) {
   const archive = new Archive([{path: "app/main.elf", file: new Blob([executable])},
-                               {path: `app/${directory}/library.prx`, file: new Blob([module])}]);
+                               {path: `app/${directory}library.prx`, file: new Blob([module])}]);
   try {
     await archive.inspect(() => {});
     for (const target of ["linux", "windows"]) {
       const input = await archive.conversionInput(target, false, () => {});
       const output = native.Convert(input, () => {});
       assert.equal(output.ok, true, output.error);
-      assert.deepEqual(output.modules.map(item => item.name), [`app0/${directory}/library.prx.guest.prx`]);
-      if (directory.startsWith("Media/")) {
+      assert.deepEqual(output.modules.map(item => item.name), [`app0/${directory}library.prx.guest.prx`]);
+      if (directory.startsWith("Media/") || !directory) {
         const archives = [];
         const libraries = await zip([["libs/provider.prx", new Uint8Array([1])]]);
         await packageArchive(archive, output, input.outputName, libraries, new WritableStream({ write(chunk) { archives.push(chunk.slice()); } }), () => {});
         const reader = new ZipReader(new BlobReader(new Blob(archives)));
         try {
           const entries = new Map((await reader.getEntries()).map(entry => [entry.filename, entry]));
-          const original = await entries.get(`app0/${directory}/library.prx`).getData(new Uint8ArrayWriter());
+          const original = await entries.get(`app0/${directory}library.prx`).getData(new Uint8ArrayWriter());
           const converted = await entries.get(output.modules[0].name).getData(new Uint8ArrayWriter());
           assert.deepEqual(original, module);
           assert.deepEqual(converted, output.modules[0].bytes);

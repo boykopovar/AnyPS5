@@ -45,15 +45,31 @@ void OpenDialog() {
     Require(ModalDialogOpen_nid_postfix(request), "the dialog did not open");
 }
 
+void IgnoredHostInput(KeyboardInput& input, KeyboardData* data) {
+    input.HandleEvent(Key(SDL_KEYDOWN, SDL_SCANCODE_B), Window);
+    input.HandleEvent(Key(SDL_KEYUP, SDL_SCANCODE_B), Window);
+    Require(Read(data) == 0, "a key press or release reached the title with APS5_NO_PAD_INPUT");
+    SDL_Event event{};
+    event.type = SDL_WINDOWEVENT;
+    event.window.windowID = Window;
+    event.window.event = SDL_WINDOWEVENT_FOCUS_LOST;
+    input.HandleEvent(event, Window);
+    Require(Read(data) == 1, "losing the focus does not reach the title with APS5_NO_PAD_INPUT");
 }
 
-int main() {
+}
+
+int main(int argc, char**) {
     KeyboardData data[16]{};
     Require(sceKeyboardInit() == KEYBOARD_OK, "init failed");
     Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK, "user service init failed");
     Require(sceKeyboardOpen(InitialUserId, 0, 0, nullptr) == KEYBOARD_HANDLE, "open failed");
     Require(Read(data) == 1, "the open state was not queued");
     KeyboardInput input;
+    if (argc > 1) {
+        IgnoredHostInput(input, data);
+        return 0;
+    }
     ModalDialogSetPresenter_nid_postfix(true);
 
     input.HandleEvent(Key(SDL_KEYDOWN, SDL_SCANCODE_B), Window);
