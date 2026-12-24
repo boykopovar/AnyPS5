@@ -360,6 +360,109 @@ int main(int argc, char** argv) {
         Require(link("", base, "missing") == -1 && *error() == 2);
         Require(link(std::string(1024, 'x').c_str(), -1, "missing") == -1 && *error() == 63);
         Require(link("data", base, std::string(256, 'x').c_str()) == -1 && *error() == 63);
+    } else if (test == "dirfd_clamps") {
+        const auto mkdirAt = LoadFunction<int (APS5_VABI*)(int, const char*, std::uint16_t)>(sys, "mkdirat", patched);
+        const auto fchmodAt = LoadFunction<int (APS5_VABI*)(int, const char*, int, int)>(sys, "fchmodat", patched);
+        const auto unlinkAt = LoadFunction<int (APS5_VABI*)(int, const char*, int)>(sys, "unlinkat", patched);
+        const auto renameAt = LoadFunction<int (APS5_VABI*)(int, const char*, int, const char*)>(sys, "renameat", patched);
+        const auto linkAt = LoadFunction<int (APS5_VABI*)(int, const char*, int, const char*, int)>(sys, "linkat", patched);
+        const auto readAt = LoadFunction<std::int64_t (APS5_VABI*)(int, const char*, char*, std::size_t)>(sys, "readlinkat", patched);
+        const auto cwd = std::filesystem::current_path();
+        const auto parent = cwd.parent_path();
+        const auto tag = root.filename().string();
+        const auto sentinel = parent / (tag + "-outside-sentinel");
+        {
+            std::ofstream stream(sentinel);
+            stream << "sentinel";
+            Require(stream.good());
+        }
+        const auto escapePath = "../../" + sentinel.filename().string();
+        const auto local = [&](const std::string& suffix) { return "../../" + tag + "-" + suffix; };
+        const auto localPath = [&](const std::string& suffix) { return cwd / (tag + "-" + suffix); };
+
+        *error() = 71;
+        Require(mkdirAt(base, local("clamp-dir").c_str(), 0755) == 0 && *error() == 71);
+        Require(std::filesystem::is_directory(localPath("clamp-dir")) &&
+            !std::filesystem::exists(parent / (tag + "-clamp-dir")));
+        Require(std::filesystem::remove(localPath("clamp-dir")));
+
+        {
+            std::ofstream stream(localPath("inside-file"));
+            stream << "inside";
+            Require(stream.good());
+        }
+        *error() = 0;
+        Require(fchmodAt(base, escapePath.c_str(), 0600, 0) == -1 && *error() == 2);
+        {
+            std::ifstream stream(sentinel);
+            std::string contents;
+            stream >> contents;
+            Require(contents == "sentinel");
+        }
+        Require(fchmodAt(base, local("inside-file").c_str(), 0600, 0) == 0);
+
+        *error() = 0;
+        Require(unlinkAt(base, escapePath.c_str(), 0) == -1 && *error() == 2);
+        Require(std::filesystem::exists(sentinel));
+        Require(unlinkAt(base, local("inside-file").c_str(), 0) == 0 && !std::filesystem::exists(localPath("inside-file")));
+
+        *error() = 0;
+        Require(renameAt(base, escapePath.c_str(), base, local("rename-dst").c_str()) == -1 && *error() == 2);
+        Require(std::filesystem::exists(sentinel) && !std::filesystem::exists(localPath("rename-dst")));
+        {
+            std::ofstream stream(localPath("rename-src"));
+            stream << "rename";
+            Require(stream.good());
+        }
+        Require(renameAt(base, local("rename-src").c_str(), base, local("rename-dst").c_str()) == 0);
+        Require(!std::filesystem::exists(localPath("rename-src")) && std::filesystem::exists(localPath("rename-dst")));
+        Require(std::filesystem::remove(localPath("rename-dst")));
+
+        *error() = 0;
+        Require(linkAt(base, escapePath.c_str(), base, local("link-dst").c_str(), 0) == -1 && *error() == 2);
+        Require(std::filesystem::exists(sentinel) && !std::filesystem::exists(localPath("link-dst")));
+        {
+            std::ofstream stream(localPath("link-src"));
+            stream << "link";
+            Require(stream.good());
+        }
+        Require(linkAt(base, local("link-src").c_str(), base, local("link-dst").c_str(), 0) == 0);
+        Require(std::filesystem::exists(localPath("link-dst")));
+        Require(std::filesystem::remove(localPath("link-dst")) && std::filesystem::remove(localPath("link-src")));
+
+        std::array<char, 64> output{};
+        *error() = 0;
+        Require(readAt(base, escapePath.c_str(), output.data(), output.size()) == -1 && *error() == 2);
+
+        Require(std::filesystem::remove(sentinel));
+    } else if (test == "dirfd_symlink_clamps") {
+        const auto readAt = LoadFunction<std::int64_t (APS5_VABI*)(int, const char*, char*, std::size_t)>(sys, "readlinkat", patched);
+        const auto symlinkAt = LoadFunction<int (APS5_VABI*)(const char*, int, const char*)>(sys, "symlinkat", patched);
+        const auto cwd = std::filesystem::current_path();
+        const auto parent = cwd.parent_path();
+        const auto tag = root.filename().string();
+        const auto local = [&](const std::string& suffix) { return "../../" + tag + "-" + suffix; };
+        const auto localPath = [&](const std::string& suffix) { return cwd / (tag + "-" + suffix); };
+        const std::error_code setup = MakeLink("data", localPath("inside-link"), false);
+#ifdef _WIN32
+        if (setup.value() == ERROR_PRIVILEGE_NOT_HELD || setup == std::errc::permission_denied) {
+            std::fputs("SKIP: Windows symbolic-link privileges unavailable\n", stderr);
+            skipped = true;
+        } else
+#endif
+        {
+            Require(!setup);
+            std::array<char, 64> output{};
+            output.fill('z');
+            Require(readAt(base, local("inside-link").c_str(), output.data(), output.size()) == 4);
+            Require(std::memcmp(output.data(), "data", 4) == 0);
+            Require(std::filesystem::remove(localPath("inside-link")));
+
+            Require(symlinkAt("data", base, local("clamp-link").c_str()) == 0);
+            Require(std::filesystem::exists(std::filesystem::symlink_status(localPath("clamp-link"))));
+            Require(!std::filesystem::exists(std::filesystem::symlink_status(parent / (tag + "-clamp-link"))));
+            Require(std::filesystem::remove(localPath("clamp-link")));
+        }
     } else {
         Require(false);
     }
