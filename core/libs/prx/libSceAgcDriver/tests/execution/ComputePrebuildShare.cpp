@@ -80,6 +80,12 @@ void CheckLibraryPrebuildRunsBesideBlockedComputePrebuilds() {
     Require(gate->most == limit, std::to_string(gate->most) + " compute prebuilds ran at once, more than " + std::to_string(limit));
 }
 
+void CheckIdlePrebuildsNeedThreeThreads() {
+    const bool possible = PrebuildThreads() >= 3u;
+    Require(AgcDriver::DriverDetail::IdleComputePrebuildsPossible() == possible, "a pool of " + std::to_string(PrebuildThreads()) + " threads reported the wrong answer for idle prebuilds");
+    Require(AgcDriver::DriverDetail::SubmitIdleComputePrebuild([] {}) == possible, "a pool of " + std::to_string(PrebuildThreads()) + " threads did not treat an idle prebuild as it reported");
+}
+
 void CheckDroppedIdlePrebuildsNeverRun() {
     if (PrebuildThreads() < 3) return;
     const auto gate = std::make_shared<Gate>();
@@ -117,6 +123,7 @@ int main() {
     try {
         AgcDriver::DriverDetail::Driver::Get();
         CheckLibraryPrebuildRunsBesideBlockedComputePrebuilds();
+        CheckIdlePrebuildsNeedThreeThreads();
         CheckDroppedIdlePrebuildsNeverRun();
         AgcDriver::DriverDetail::CloseRegistrationPreparation();
         std::puts("compute prebuild share tests passed");

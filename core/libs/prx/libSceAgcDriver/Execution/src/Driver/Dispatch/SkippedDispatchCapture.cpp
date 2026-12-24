@@ -296,6 +296,7 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
         state.noDevice.Add();
         return;
     }
+    if (!IdleComputePrebuildsPossible()) return;
     {
         std::unique_lock lock(state.mutex, std::try_to_lock);
         if (!lock.owns_lock()) return;
