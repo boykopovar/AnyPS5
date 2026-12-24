@@ -1314,6 +1314,75 @@ void RunSingleKeysOversizedMip(AgcDriver::VulkanDevice& device, std::uint8_t* bl
     device.WaitIdle();
 }
 
+void RunSingleKeysOversizedSplittableMip(AgcDriver::VulkanDevice& device, std::uint8_t* block, SingleKeyPending pending) {
+    constexpr std::size_t CopyBytes = 256;
+    constexpr std::size_t UnitBytes = 65536;
+    constexpr std::size_t Bytes = 2 * UnitBytes;
+    constexpr std::size_t WrittenBlock = 5;
+    constexpr std::uint32_t Range = 96 * 1024;
+    const bool shadowed = pending == SingleKeyPending::UnitShadow;
+    const std::string what = std::string("comp-to-single keys over an oversized splittable mip, ") + (shadowed ? "unit shadow pending" : "GPU writer pending");
+    auto* texels = block;
+    auto* keys = block + ShapeKeysOffset;
+    auto* source = block + ShapeSourceOffset;
+    const auto surface = AddressOf(texels);
+    std::memset(texels, 0xff, Bytes);
+    if (shadowed) std::memset(texels, 0x33, UnitBytes);
+    else std::memset(texels + WrittenBlock * CopyBytes, 0x33, CopyBytes);
+    std::memset(source, 0xff, CopyBytes);
+    std::memset(keys, 0x10, Bytes / 256);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto resource = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(texels, keys));
+    resource.height = 2 * Side;
+    const auto geometry = AgcDriver::Graphics::DescribeSurface(resource);
+    Require(geometry.guestBytes == Bytes && geometry.mips.front().tiledSize > Range, what + ": unexpected surface layout");
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto deviceContext = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto* import = AgcDriver::Graphics::HostImportFor(deviceContext, surface, Bytes);
+    Require(import != nullptr, what + ": the surface is not imported");
+    if (!AgcDriver::GuestMemory::Watched(surface, Bytes)) {
+        std::puts(("host imports are compared, not watched: " + what + " is not tested").c_str());
+        return;
+    }
+    auto context = deviceContext;
+    context.limits.maxStorageBufferRange = Range;
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    device.WaitIdle();
+    auto* recorder = AgcDriver::Graphics::Recorder::Active();
+    if (shadowed) {
+        using namespace AgcDriver::Graphics;
+        Require(recorder != nullptr, what + ": no active recorder");
+        AgcDriver::GuestMemory::CollectWritesUncached(surface, UnitBytes);
+        const auto destination = ShadowDestinationFor(deviceContext, *import, surface, surface + UnitBytes);
+        Require(destination.has_value(), what + ": no unit shadow for the surface");
+        const std::vector<std::uint8_t> published(UnitBytes, 0xff);
+        const auto commands = recorder->Commands();
+        recorder->Keep(destination->slab);
+        deviceContext.Function<PFN_vkCmdUpdateBuffer>("vkCmdUpdateBuffer")(commands, destination->buffer, destination->offset, UnitBytes, published.data());
+        RecordMemoryBarrier(deviceContext, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        recorder->MarkCovered(VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        const ShadowedRange range{surface, surface + UnitBytes, destination->slab};
+        MarkShadowed(*import, std::span(&range, 1), AgcDriver::GuestMemory::TrackerGeneration());
+        recorder->Sync();
+        Require(AnyShadowedOverlaps(surface, Bytes) && !recorder->PendingWriteOverlaps(surface, Bytes), what + ": the unit shadow is not the only pending result");
+    } else {
+        std::vector<std::uint32_t> copyData(16, 0u);
+        const auto from = BufferDescriptor(source, CopyBytes);
+        const auto to = BufferDescriptor(texels + WrittenBlock * CopyBytes, CopyBytes);
+        std::copy(from.begin(), from.end(), copyData.begin());
+        std::copy(to.begin(), to.end(), copyData.begin() + 4);
+        Dispatch(device, CopyKeysCode, copyData, false);
+        recorder = AgcDriver::Graphics::Recorder::Active();
+        Require(recorder != nullptr && recorder->PendingWriteOverlaps(surface, Bytes), what + ": the writer is not pending before the upload");
+    }
+    const auto uploads = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+    const auto image = StorageTexture::Create(context, detiler, resource, 0);
+    const auto& uploaded = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+    const auto added = [&](LookupOutcomes::Kind kind) { return uploaded[kind] - uploads[kind]; };
+    Require(added(LookupOutcomes::UploadCpu) == 0 && added(LookupOutcomes::UploadDirect) == (shadowed ? 0u : 1u) && added(LookupOutcomes::UploadClear) == (shadowed ? 1u : 0u), what + (shadowed ? ": the uniform surface was not fast-cleared" : ": the surface was not expanded on the GPU in bands"));
+    device.WaitIdle();
+}
+
 void RunSingleKeysSampled(AgcDriver::VulkanDevice& device, std::uint8_t* block, std::uint8_t* outputBlock, const char* memory) {
     auto* texels = block;
     auto* keys = block + KeysOffset;
@@ -2219,6 +2288,19 @@ int main(int argc, char** argv) {
             oversizedMip.emplace(true);
 #endif
             RunSingleKeysOversizedMip(*device, oversizedMip->Data());
+            for (const auto pending : {SingleKeyPending::Writer, SingleKeyPending::UnitShadow}) {
+                if (pending == SingleKeyPending::UnitShadow && !AgcDriver::Graphics::UnitShadowEnabled()) {
+                    std::puts("unit shadows are off: the comp-to-single oversized unit shadow case is skipped");
+                    continue;
+                }
+                std::optional<GuestBlock> oversizedSplittable;
+#ifdef _WIN32
+                oversizedSplittable.emplace(true, true, ShapeBlockBytes);
+#else
+                oversizedSplittable.emplace(true, false, ShapeBlockBytes);
+#endif
+                RunSingleKeysOversizedSplittableMip(*device, oversizedSplittable->Data(), pending);
+            }
             constexpr std::array singleKeyShapes{
                 SingleKeyShape{1, 1, 1, SingleKeyPending::Writer},
                 SingleKeyShape{Format16Unorm, 2, 1, SingleKeyPending::Writer},

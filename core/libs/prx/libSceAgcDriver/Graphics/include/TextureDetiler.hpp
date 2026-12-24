@@ -60,6 +60,7 @@ namespace AgcDriver::Graphics {
         void DispatchImage(VkCommandBuffer commands, TextureTileMode tileMode, std::uint32_t elementBytes, VkBuffer tiled, std::uint64_t tiledOffset, VkImageView view, const TileMipLayout& layout, bool retile = false, std::uint32_t slice = 0, const DetileWindow& window = {});
         void DispatchRepack(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, std::uint64_t bytes, TextureRepack repack = TextureRepack::Float10_11_11);
         static VkFormat ImageElementFormat(std::uint32_t elementBytes);
+        static bool FitsStorageRange(const Context& context, const TileMipLayout& layout);
         static bool MovesWholeMip(const Context& context, TextureTileMode tileMode, std::uint32_t elementBytes, const TileMipLayout& layout, bool thick);
         static bool MovesWholeWords(std::uint32_t elementBytes, bool equation, bool retile, bool image);
         static void SubmitStartupMove(const Context& context);
