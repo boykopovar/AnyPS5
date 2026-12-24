@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Execution/include/AsyncLog.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -266,6 +267,7 @@ bool ResidentGuestMemory(std::uint64_t address, std::size_t bytes) {
 }
 
 void countStorageUpload(std::size_t path, std::uint64_t bytes) {
+    if (path == 1 || path == 2) AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::DetileUpload, bytes);
     if (!LookupOutcomes::Profiled()) return;
     auto& traffic = Traffic();
     std::lock_guard lock(traffic.mutex);
@@ -278,6 +280,7 @@ void countStorageUpload(std::size_t path, std::uint64_t bytes) {
 }
 
 void countStorageWriteBack(std::uint64_t bytes, bool direct, bool drawn = false) {
+    AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::StorageImageWriteBack, bytes);
     if (!LookupOutcomes::Profiled()) return;
     auto& traffic = Traffic();
     std::lock_guard lock(traffic.mutex);
@@ -823,9 +826,13 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
                     CopyBuffer(context, commands, copy.buffer, copy.offset, tiled->Handle(), destination, copy.bytes);
                     destination += copy.bytes;
                 }
+                AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::DetileUpload, destination);
             } else {
                 RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_HOST_BIT | Recorder::UploadScratchReuseStages, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-                if (staging != nullptr) CopyBuffer(context, commands, staging->Handle(), 0, tiled->Handle(), 0, snapshotSize);
+                if (staging != nullptr) {
+                    CopyBuffer(context, commands, staging->Handle(), 0, tiled->Handle(), 0, snapshotSize);
+                    AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::DetileUpload, snapshotSize);
+                }
             }
             if (zeros != nullptr) context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, zeros->Handle(), 0, VK_WHOLE_SIZE, decodeBc1 ? 0xff000000u : 0u);
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -3184,12 +3191,28 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
     // stamped); an untracked unit is stored whole by that write-back, and a unit pending in both
     // images takes the old order (store, then this image re-uploads it).
     std::uint32_t aliasShift = 0;
-    auto alias = scoped ? std::shared_ptr<StorageTexture>{} : pendingAlias(&aliasShift);
+    auto alias = scoped ? std::shared_ptr<StorageTexture>{} : pendingAlias(&aliasShift, true);
     if (alias != nullptr && !(ProvedClearKeys(descriptor, guestBytes, keyProof) == DccKeys::Uncompressed && HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) != nullptr)) alias = nullptr;
     if (alias != nullptr && alias->guestBytes > guestBytes && guestBytes % trackedLayerBytes != 0 && alias->layerPending[trackedLayers - 1]) {
         const auto last = trackedLayers - 1;
         if (!layerPending[last]) static_cast<void>(FlushPending(layerBegin(last), static_cast<std::size_t>(trackedLayerBytes), nullptr, "storage refresh", PublishScope::None));
         if (alias->layerPending[last]) alias = nullptr;
+    }
+    if (alias != nullptr && blockUnits && alias->blockUnits && alias->guestBytes < guestBytes) {
+        auto edge = alias->trackedLayers;
+        while (edge > 0 && !unitInside(*alias, edge - 1)) --edge;
+        const auto pendingPastEdge = [&] {
+            for (auto unit = edge; unit < alias->trackedLayers; ++unit) {
+                if (alias->layerPending[unit]) return true;
+            }
+            return false;
+        };
+        if (edge == 0) {
+            alias = nullptr;
+        } else if (pendingPastEdge()) {
+            static_cast<void>(FlushPending(alias->layerBegin(edge), static_cast<std::size_t>(alias->guestBytes - static_cast<std::uint64_t>(edge) * trackedLayerBytes), nullptr, "storage refresh", PublishScope::None));
+            if (pendingPastEdge()) alias = nullptr;
+        }
     }
     if (alias != nullptr) {
         std::vector<std::uint8_t> aliasStamped(trackedLayers);
@@ -9058,7 +9081,7 @@ void StorageTexture::AdoptHandOver(CreationHandOver handOver) {
     creationHandOvers.fetch_add(1, std::memory_order_relaxed);
 }
 
-std::shared_ptr<StorageTexture> StorageTexture::pendingAlias(std::uint32_t* layerShift) const {
+std::shared_ptr<StorageTexture> StorageTexture::pendingAlias(std::uint32_t* layerShift, bool shorter) const {
     static const bool disabled = std::getenv("APS5_NO_ALIAS_BORROW") != nullptr;
     if (layerShift != nullptr) *layerShift = 0;
     // Layer units: one unit is one array layer of the image (see the constructor).
@@ -9071,7 +9094,7 @@ std::shared_ptr<StorageTexture> StorageTexture::pendingAlias(std::uint32_t* laye
         for (auto* texture : pending.textures) {
             if (texture == this || texture->blockUnits != blockUnits) continue;
             const auto base = texture->descriptor.baseAddress;
-            if (blockUnits ? base != descriptor.baseAddress || texture->guestBytes < guestBytes : base < descriptor.baseAddress || texture->guestBytes >= guestBytes || base - descriptor.baseAddress > guestBytes - texture->guestBytes) continue;
+            if (blockUnits ? base != descriptor.baseAddress || (texture->guestBytes < guestBytes && !shorter) : base < descriptor.baseAddress || texture->guestBytes >= guestBytes || base - descriptor.baseAddress > guestBytes - texture->guestBytes) continue;
             if (auto alive = texture->weak_from_this().lock()) candidates.push_back(std::move(alive));
         }
     }
@@ -9104,6 +9127,8 @@ std::shared_ptr<StorageTexture> StorageTexture::pendingAlias(std::uint32_t* laye
         const auto& theirMip = candidate->geometry.mips.empty() ? TileMipLayout{} : candidate->geometry.mips[0];
         const bool tallerPrefix = flat(geometry) && flat(candidate->geometry) && oneSlice(mine) && oneSlice(theirs) && mine.width == theirs.width && mine.height < theirs.height && mine.tileMode == theirs.tileMode && mine.pipeBankXor == theirs.pipeBankXor && BytesPerElement(mine.format) == BytesPerElement(theirs.format) && mine.samples == 1 && theirs.samples == 1 && ownMip.pitchBytes == theirMip.pitchBytes && ownMip.blocksPerRow == theirMip.blocksPerRow && ownMip.gcnMicroTiled == theirMip.gcnMicroTiled && SameSurfaceLayout(mine, theirs) && candidate->trackedLayerBytes == trackedLayerBytes && candidate->trackedLayers > trackedLayers;
         if (tallerPrefix && candidate->Cached() && candidate->uploadedKeys == DccKeys::Uncompressed) return candidate;
+        const bool shorterPrefix = shorter && flat(geometry) && flat(candidate->geometry) && oneSlice(mine) && oneSlice(theirs) && mine.width == theirs.width && mine.height > theirs.height && mine.tileMode == theirs.tileMode && mine.pipeBankXor == theirs.pipeBankXor && BytesPerElement(mine.format) == BytesPerElement(theirs.format) && mine.samples == 1 && theirs.samples == 1 && ownMip.pitchBytes == theirMip.pitchBytes && ownMip.blocksPerRow == theirMip.blocksPerRow && ownMip.gcnMicroTiled == theirMip.gcnMicroTiled && SameSurfaceLayout(mine, theirs) && candidate->trackedLayerBytes == trackedLayerBytes && candidate->trackedLayers < trackedLayers && candidate->guestBytes >= trackedLayerBytes;
+        if (shorterPrefix && candidate->Cached() && candidate->uploadedKeys == DccKeys::Uncompressed) return candidate;
     }
     return nullptr;
 }
@@ -9131,6 +9156,19 @@ void StorageTexture::forgetBorrowed(std::uint32_t first, std::uint32_t count) {
         borrowedUnits.clear();
         borrowedFrom.reset();
     }
+}
+
+bool StorageTexture::unitInside(const StorageTexture& source, std::uint32_t unit) const {
+    const auto begin = static_cast<std::uint64_t>(unit) * trackedLayerBytes;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> run{{{begin, begin + layerBytes(unit)}}};
+    for (const auto& window : sliceWindows(run)) {
+        if (window.level >= source.mips.size()) return false;
+        const auto& mip = source.mips[window.level];
+        for (const auto& region : window.regions) {
+            if (static_cast<std::uint64_t>(region.imageOffset.x) + region.imageExtent.width > mip.width || static_cast<std::uint64_t>(region.imageOffset.y) + region.imageExtent.height > mip.height) return false;
+        }
+    }
+    return true;
 }
 
 std::uint64_t StorageTexture::borrowUnits(StorageTexture& source, const std::vector<bool>& units, std::uint32_t shift) {
