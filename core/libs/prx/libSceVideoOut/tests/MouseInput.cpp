@@ -192,13 +192,30 @@ void DialogMotionAndWheel(MouseInput& input, std::int32_t handle) {
     ModalDialogSetPresenter_nid_postfix(false);
 }
 
+void IgnoredHostInput(MouseInput& input, std::int32_t handle) {
+    static_cast<void>(Drain(handle));
+    input.HandleEvent(Motion(3, 10, -7), 3);
+    input.HandleEvent(Button(3, SDL_BUTTON_LEFT, true), 3);
+    input.HandleEvent(Button(3, SDL_BUTTON_LEFT, false), 3);
+    input.HandleEvent(Wheel(3, 2), 3);
+    Require(Drain(handle).count == 0, "motion, a button or the wheel reached the title with APS5_NO_PAD_INPUT");
+    Require(!input.CaptureWanted(true, true), "APS5_NO_PAD_INPUT does not keep the pointer free");
+    input.HandleEvent(Window(3, SDL_WINDOWEVENT_FOCUS_LOST), 3);
+    input.HandleEvent(Window(3, SDL_WINDOWEVENT_FOCUS_GAINED), 3);
+    Require(Drain(handle).count > 0, "a focus change does not reach the title with APS5_NO_PAD_INPUT");
 }
 
-int main() {
+}
+
+int main(int argc, char**) {
     Require(sceMouseInit() == 0, "init failed");
     const std::int32_t handle = sceMouseOpen(255, 0, 0, nullptr);
     Require(handle >= 0, "open failed");
     MouseInput input;
+    if (argc > 1) {
+        IgnoredHostInput(input, handle);
+        return 0;
+    }
     std::int32_t x = 0;
     std::int32_t y = 0;
 
