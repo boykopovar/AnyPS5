@@ -596,6 +596,7 @@ bool ProcTable() {
 AgcDriver::Mutex labelTableMutex;
 std::atomic<unsigned> injectedSubmitFailures{0};
 std::atomic<unsigned> injectedDiscardRegistrationFailures{0};
+std::atomic<unsigned> injectedSecondaryRetentionFailures{0};
 Recorder* labelTableOwner = nullptr;
 // The ranges of the calling worker's queued labels (NoteQueuedLabel, cleared by
 // ForgetQueuedLabels): the flush hook, on the same thread, has them recorded before an access that
@@ -1673,9 +1674,14 @@ std::uint64_t Recorder::RecordedWorkSinceSubmit() {
 }
 
 bool Recorder::NoteGuestWork(VkCommandBuffer commands) {
+    GuestMemory::AssertGpuLockHeld("Recorder::NoteGuestWork");
     if (open == nullptr || open->commands != commands) return false;
     open->guestWork = true;
     return true;
+}
+
+bool Recorder::OpenGuestWorkForTest() const {
+    return open != nullptr && open->guestWork;
 }
 
 void Recorder::CountRecordedWork() {
@@ -1801,6 +1807,7 @@ void CommandState::SetViewports(const Context& context, std::span<const VkViewpo
 }
 
 void CommandState::ExecuteCommands(const Context& context, std::uint32_t count, const VkCommandBuffer* buffers) {
+    Invalidate();
     context.tracked(&DeviceFunctions::cmdExecuteCommands, "vkCmdExecuteCommands")(commands, count, buffers);
     Invalidate();
 }
@@ -3338,6 +3345,7 @@ std::uint64_t Recorder::SamplesTotal() {
 }
 
 void Recorder::NoteSampledDraw(VkCommandBuffer commands) {
+    GuestMemory::AssertGpuLockHeld("Recorder::NoteSampledDraw");
     if (open == nullptr) return;
     if (segmentMode()) {
         if (countingSamples && !sampledDrawsHeld && commands == open->commands && !open->segmentActive) beginSegment(*open);
@@ -4161,9 +4169,24 @@ void Recorder::prepareRetention(std::size_t additional) {
 }
 
 void Recorder::Keep(std::shared_ptr<void> object, std::size_t bytes) {
+    if (object == nullptr) return;
     ensureOpen();
-    open->kept.push_back(std::move(object));
+    Retain(object);
     open->keptBytes += bytes;
+}
+
+void Recorder::ExecuteSecondary(VkCommandBuffer commands, std::shared_ptr<void> release) {
+    retainSecondary(std::move(release));
+    GraphicsState().ExecuteCommands(context, 1, &commands);
+}
+
+void Recorder::retainSecondary(std::shared_ptr<void> release) {
+    if (injectedSecondaryRetentionFailures.load(std::memory_order_relaxed) != 0 && injectedSecondaryRetentionFailures.fetch_sub(1, std::memory_order_relaxed) != 0) throw std::bad_alloc();
+    Keep(std::move(release));
+}
+
+void Recorder::FailNextSecondaryRetentionsForTest(unsigned count) {
+    injectedSecondaryRetentionFailures.store(count, std::memory_order_relaxed);
 }
 
 bool Recorder::KeepWithOutstanding(const std::shared_ptr<void>& object) noexcept {
@@ -4232,6 +4255,10 @@ struct InputMirrorCounters {
 InputMirrorCounters& InputMirrorTally() {
     static InputMirrorCounters counters;
     return counters;
+}
+
+bool MappingUnchanged(std::uint64_t forgetSerial, std::uint64_t address, std::size_t bytes) {
+    return (forgetSerial & 1u) == 0 && (GuestMemory::ForgetSerial() & 1u) == 0 && GuestMemory::ForgetStamp(address, bytes) <= forgetSerial;
 }
 
 constexpr std::array<const char*, static_cast<std::size_t>(Recorder::MirrorDrop::Count)> MirrorDropNames{"registry", "remap", "changed", "replaced", "grown window", "budget", "owned", "not sole", "failed"};
@@ -4360,6 +4387,7 @@ std::shared_ptr<Buffer> Recorder::mirrorDrawInput(std::map<DrawSnapshotKey, Draw
     const auto commands = Commands(PassBreak::Upload);
     const auto timing = BeginGpuTiming(CommandClass::InputMirror);
     CopyBuffer(context, commands, host->Handle(), 0, mirror->Handle(), 0, copied);
+    PerformanceTrace::Transferred(TransferReason::DrawInputMirror, copied);
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT);
     CountBarriers(CommandClass::InputMirror);
     EndGpuTiming(timing, copied);
@@ -4405,15 +4433,6 @@ void Recorder::patchDrawInputMirror(std::map<DrawSnapshotKey, DrawSnapshot>::ite
     counters.refreshedSpans.fetch_add(spans.size(), std::memory_order_relaxed);
     counters.refreshedBytes.fetch_add(total, std::memory_order_relaxed);
     PerformanceTrace::Amount("Graphics.InputMirror.Refreshed", total);
-}
-
-bool Recorder::drawSnapshotMapped(const DrawSnapshot& entry, std::uint64_t address, std::size_t bytes, SnapshotUse use, MirrorDrop* reason) const {
-    if (entry.forgetStamp.has_value() && use != SnapshotUse::Storage && KeepInputMirrors() && GuestMemory::ForgetTracked()) {
-        if (reason != nullptr) *reason = MirrorDrop::Remap;
-        return *entry.forgetStamp == GuestMemory::ForgetStamp(address, bytes);
-    }
-    if (reason != nullptr) *reason = MirrorDrop::Registry;
-    return entry.registryGeneration == GuestAllocations::GuestAllocationsGeneration_nid_postfix();
 }
 
 bool Recorder::refreshDrawInput(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry, std::uint64_t address, std::size_t held, std::size_t guestBytes, MirrorDrop* reason) {
@@ -4497,7 +4516,7 @@ bool Recorder::ShorterDrawSnapshotKept(std::uint64_t address, std::size_t bytes,
     for (auto entry = drawSnapshots.lower_bound({address, use, 0}); entry != drawSnapshots.end() && std::get<0>(entry->first) == address && std::get<1>(entry->first) == use && std::get<2>(entry->first) < bytes; ++entry) {
         const auto kept = std::get<2>(entry->first);
         const auto from = entry->second.from;
-        if (entry->second.owned.words.empty() && drawSnapshotMapped(entry->second, address, kept, use, nullptr) && GuestMemory::UnchangedSince(address + from, kept - from, entry->second.generation)) return true;
+        if (entry->second.owned.words.empty() && MappingUnchanged(entry->second.forgetSerial, address, kept) && GuestMemory::UnchangedSince(address + from, kept - from, entry->second.generation)) return true;
     }
     return false;
 }
@@ -4518,8 +4537,8 @@ std::shared_ptr<Buffer> Recorder::ReusableDrawSnapshot(std::uint64_t address, st
         eraseDrawSnapshot(found, MirrorDrop::Owned);
         return {};
     }
-    auto reason = MirrorDrop::Registry;
-    const bool mapped = drawSnapshotMapped(found->second, address, std::get<2>(found->first), use, &reason);
+    auto reason = MirrorDrop::Remap;
+    const bool mapped = MappingUnchanged(found->second.forgetSerial, address, use == SnapshotUse::PaddedVertex ? static_cast<std::size_t>(found->second.derived) : std::get<2>(found->first));
     const auto guestBytes = use == SnapshotUse::PaddedVertex ? static_cast<std::size_t>(found->second.derived) : bytes;
     const auto held = std::max(from, found->second.from);
     if (!mapped || (held < guestBytes && !GuestMemory::UnchangedSince(address + held, guestBytes - held, found->second.generation))) {
@@ -4559,13 +4578,12 @@ std::shared_ptr<Buffer> Recorder::ReusableDrawSnapshot(std::uint64_t address, st
 
 std::shared_ptr<Buffer> Recorder::containingDrawSnapshot(std::uint64_t address, std::size_t bytes, VkDeviceSize* offset) {
     const VkDeviceSize alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
-    const auto registry = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     auto entry = drawSnapshots.upper_bound({address, SnapshotUse::Storage, std::numeric_limits<std::size_t>::max()});
     for (std::size_t probe = 0; probe < ContainingSnapshotProbes && entry != drawSnapshots.begin(); ++probe) {
         --entry;
         const auto& [start, use, held] = entry->first;
         if (use != SnapshotUse::Storage || start + held < address + bytes || (address - start) % alignment != 0) continue;
-        if (entry->second.registryGeneration != registry || !GuestMemory::UnchangedSince(address, bytes, entry->second.generation)) continue;
+        if (!MappingUnchanged(entry->second.forgetSerial, address, bytes) || !GuestMemory::UnchangedSince(address, bytes, entry->second.generation)) continue;
         auto& recency = drawSnapshotPools[SnapshotPool(use)].recency;
         recency.splice(recency.end(), recency, entry->second.recent);
         *offset = address - start;
@@ -4588,7 +4606,7 @@ static void OwnedDrawTraceCount(const char* name, std::uint64_t amount = 1) {
     PerformanceTrace::CountOwnedDraw(name, amount);
 }
 
-void Recorder::KeepDrawSnapshot(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::uint64_t registryGeneration, std::shared_ptr<Buffer> buffer, SnapshotUse use, std::uint32_t derived, std::size_t from, std::uint32_t lowest, bool ownedInsertion, std::optional<std::uint64_t> forgetStamp) {
+void Recorder::KeepDrawSnapshot(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::uint64_t forgetSerial, std::shared_ptr<Buffer> buffer, SnapshotUse use, std::uint32_t derived, std::size_t from, std::uint32_t lowest, bool ownedInsertion) {
     Require(from == 0 || (use == SnapshotUse::Vertex && from < bytes), "only a vertex snapshot starts past its address");
     const bool storage = use == SnapshotUse::Storage;
     const auto budget = storage ? DrawSnapshotBudget : DrawInputBudget;
@@ -4612,7 +4630,7 @@ void Recorder::KeepDrawSnapshot(std::uint64_t address, std::size_t bytes, std::u
     const DrawSnapshotKey key{address, use, bytes};
     pool.recency.push_back(key);
     try {
-        drawSnapshots.emplace(key, DrawSnapshot{generation, registryGeneration, std::prev(pool.recency.end()), std::move(buffer), derived, from, lowest, nullptr, {}, forgetStamp});
+        drawSnapshots.emplace(key, DrawSnapshot{generation, forgetSerial, std::prev(pool.recency.end()), std::move(buffer), derived, from, lowest, nullptr});
     } catch (...) {
         pool.recency.pop_back();
         throw;
@@ -4693,7 +4711,7 @@ void Recorder::KeepOwnedDrawInput(std::uint64_t address, std::size_t bytes, cons
     Require(use != SnapshotUse::Storage, "an owned draw input is a vertex or index buffer");
     if (buffer == nullptr || buffer->Bytes().size() < bytes || from > bytes || !ownedDrawInputHolds(address, bytes, proof)) return;
     auto kept = proof;
-    KeepDrawSnapshot(address, bytes, proof.since, proof.registry, std::move(buffer), use, derived, from, lowest, true);
+    KeepDrawSnapshot(address, bytes, proof.since, proof.forget, std::move(buffer), use, derived, from, lowest, true);
     if (const auto found = drawSnapshots.find({address, use, bytes}); found != drawSnapshots.end()) {
         found->second.owned = std::move(kept);
         ++ownedDrawInputs;
@@ -4703,7 +4721,7 @@ void Recorder::KeepOwnedDrawInput(std::uint64_t address, std::size_t bytes, cons
 bool Recorder::KnownHighestIndex(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::optional<std::uint32_t>& highest, std::uint32_t* lowest) {
     const auto found = indexRanges.find({address, use, bytes});
     if (found == indexRanges.end()) return false;
-    if (found->second.registryGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix() || !GuestMemory::UnchangedSince(address, bytes, found->second.generation)) {
+    if (!MappingUnchanged(found->second.forgetSerial, address, bytes) || !GuestMemory::UnchangedSince(address, bytes, found->second.generation)) {
         indexRangeRecency.erase(found->second.recent);
         indexRanges.erase(found);
         return false;
@@ -4714,7 +4732,7 @@ bool Recorder::KnownHighestIndex(std::uint64_t address, std::size_t bytes, Snaps
     return true;
 }
 
-void Recorder::KeepHighestIndex(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint64_t generation, std::uint64_t registryGeneration, std::optional<std::uint32_t> highest, std::uint32_t lowest) {
+void Recorder::KeepHighestIndex(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint64_t generation, std::uint64_t forgetSerial, std::optional<std::uint32_t> highest, std::uint32_t lowest) {
     Require(use != SnapshotUse::Storage && use != SnapshotUse::Vertex, "a highest index belongs to an index buffer");
     if (generation == 0) return;
     const DrawSnapshotKey key{address, use, bytes};
@@ -4728,7 +4746,7 @@ void Recorder::KeepHighestIndex(std::uint64_t address, std::size_t bytes, Snapsh
     }
     indexRangeRecency.push_back(key);
     try {
-        indexRanges.emplace(key, IndexRange{generation, registryGeneration, std::prev(indexRangeRecency.end()), highest, lowest});
+        indexRanges.emplace(key, IndexRange{generation, forgetSerial, std::prev(indexRangeRecency.end()), highest, lowest});
     } catch (...) {
         indexRangeRecency.pop_back();
         throw;
@@ -5099,6 +5117,7 @@ std::uint64_t Recorder::NewestStoreNote(std::uint64_t address, std::size_t bytes
 
 std::uint64_t Recorder::newestNote(std::uint64_t address, std::size_t bytes, bool reach) const {
     if (bytes == 0) return 0;
+    if (published != nullptr && !SnapshotOverlaps(published.get(), address, bytes)) return 0;
     const auto end = address + bytes;
     std::uint64_t newest = 0;
     const auto scan = [&](const Batch& batch) {

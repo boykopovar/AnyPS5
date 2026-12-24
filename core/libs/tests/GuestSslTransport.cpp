@@ -65,9 +65,13 @@ constexpr int GuestNonBlocking = 0x1200;
 constexpr int GuestReceiveTimeout = 0x1006;
 constexpr int WaitRounds = 2000;
 constexpr std::size_t SplitRequestSize = 20000;
+constexpr std::size_t StreamPeriod = 251;
+constexpr std::size_t StalledWrite = 16000;
+constexpr std::size_t ResumedWrite = 20000;
+constexpr int StalledRounds = 100;
 const char* ServerProtocols[] = {"http/1.1", nullptr};
 
-enum class Serve { Close, Exchange, Split, Drop, Reset, Alert, HelloReset, HelloPlain };
+enum class Serve { Close, Exchange, Split, Stall, Drop, Reset, Alert, HelloReset, HelloPlain };
 enum class Leaf { Valid, Expired, Future };
 
 struct GuestTimeval {
@@ -144,6 +148,8 @@ struct Server {
     mbedtls_ssl_config configs[3];
     mbedtls_ssl_cache_context cache;
     std::atomic<int> resumed{0};
+    std::atomic<bool> drain{false};
+    std::size_t drained = 0;
     std::uint16_t port = 0;
     std::string failure;
 
@@ -244,6 +250,7 @@ struct Server {
             if (handshake != 0) failure = "server handshake failed, error " + std::to_string(handshake);
             else if (mode == Serve::Exchange) Exchange(ssl);
             else if (mode == Serve::Split) Split(ssl);
+            else if (mode == Serve::Stall) Stall(ssl);
             else if (mode == Serve::Close) mbedtls_ssl_close_notify(&ssl);
             else if (mode == Serve::Reset) Reset(ssl, client);
         }
@@ -335,6 +342,20 @@ struct Server {
             return;
         }
         if (mbedtls_ssl_close_notify(&ssl) != 0) failure = "split server close notify failed";
+    }
+
+    void Stall(mbedtls_ssl_context& ssl) {
+        while (!drain) Settle();
+        std::array<unsigned char, 16384> data{};
+        for (int result; (result = mbedtls_ssl_read(&ssl, data.data(), data.size())) != MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY;) {
+            if (result <= 0) {
+                if (failure.empty()) failure = "stalled server read failed, error " + std::to_string(result);
+                return;
+            }
+            for (int index = 0; index < result; ++index, ++drained)
+                if (data[index] != drained % StreamPeriod && failure.empty())
+                    failure = "a write resumed on a full socket lost or repeated data at byte " + std::to_string(drained);
+        }
     }
 
     void Exchange(mbedtls_ssl_context& ssl) {
@@ -444,6 +465,7 @@ int main(int argc, char** argv) {
         server.Serve(Serve::Close);
         server.Serve(Serve::Split);
         server.Serve(Serve::Exchange);
+        server.Serve(Serve::Stall);
         for (int index = 0; index < ParallelConnections; ++index) server.Serve(Serve::Exchange);
         server.Serve(Serve::Close, false);
     });
@@ -799,6 +821,39 @@ int main(int argc, char** argv) {
     Require(sceSslDeleteConnection(eagain) == 0 && sockets.Close(eagainSocket) == 0, "a single-transfer connection was not released by sceSslDeleteConnection");
     Require(InUse(context) == loaded, "the single-transfer connections did not return their pool memory");
 
+    const int stalledSocket = sockets.Open(server.port);
+    Require(sockets.Set(stalledSocket, GuestNonBlocking, &enabled, sizeof(enabled)) == 0, "make the stalled socket non-blocking");
+    const int stalled = sceSslCreateConnection(context, stalledSocket, "localhost");
+    for (rounds = 0; sceSslConnect(stalled) != 0; Settle()) Require(++rounds < WaitRounds, "the stalled connection's handshake did not finish");
+    std::string stream(StreamPeriod + ResumedWrite, '\0');
+    for (std::size_t index = 0; index < stream.size(); ++index) stream[index] = static_cast<char>(index % StreamPeriod);
+    std::size_t sent = 0;
+    for (rounds = 0; rounds < StalledRounds;) {
+        const int count = sceSslWrite(stalled, stream.data() + sent % StreamPeriod, StalledWrite, 0);
+        if (count == ErrorWantPollOut) {
+            ++rounds;
+            Settle();
+            continue;
+        }
+        Require(count == static_cast<int>(StalledWrite), "a write that fits one record was split");
+        sent += StalledWrite;
+        rounds = 0;
+    }
+    server.drain = true;
+    const auto end = sent + ResumedWrite;
+    for (rounds = 0; sent < end;) {
+        const int count = sceSslWrite(stalled, stream.data() + sent % StreamPeriod, end - sent, 0);
+        if (count == ErrorWantPollOut) {
+            Require(++rounds < WaitRounds, "the full socket did not take data again");
+            Settle();
+            continue;
+        }
+        Require(count > 0, "a resumed write failed");
+        sent += static_cast<std::size_t>(count);
+    }
+    for (rounds = 0; sceSslClose(stalled) != 0; Settle()) Require(++rounds < WaitRounds, "the stalled connection did not close");
+    Require(sceSslDeleteConnection(stalled) == 0 && sockets.Close(stalledSocket) == 0, "release the stalled connection");
+
     std::array<std::thread, ParallelConnections> clients;
     for (auto& client : clients) {
         client = std::thread([&] {
@@ -829,5 +884,6 @@ int main(int argc, char** argv) {
 
     serving.join();
     Require(server.failure.empty(), server.failure.c_str());
+    Require(server.drained == sent, "the server did not receive as much as the resumed writes reported");
     Require(sceSslTerm_nid_postfix(context) == 0, "terminate the context");
 }

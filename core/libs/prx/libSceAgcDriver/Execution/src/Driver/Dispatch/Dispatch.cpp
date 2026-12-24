@@ -226,12 +226,12 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         } catch (const std::exception& error) {
             throw fail(error.what());
         }
-        ForEachSplitTableCallPart(which.size(), [&](std::size_t index) {
+        for (const auto part : which) {
             try {
-                localDevice->PrebuildComputePipeline(*parts[which[index]].result, address);
+                localDevice->PrebuildComputePipeline(*parts[part].result, address, false);
             } catch (const std::exception&) {
             }
-        });
+        }
     };
     std::vector<std::size_t> first;
     for (std::size_t part = 0; part < partCount; ++part) {
@@ -424,6 +424,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     }
     auto compute = Graphics::DecodeComputeStageInfo(queue.shader, snapshot.header);
     const bool resolving = resolvingAhead();
+    if (!resolving) snapshot.prepared->dispatched.store(true, std::memory_order_relaxed);
     const std::array<ShaderRecompiler::MemoryRegion, 2> memoryRegions{{{snapshot.codeAddress, std::as_bytes(std::span(snapshot.code))}, {snapshot.headerAddress, snapshot.header}}};
     const auto memory = std::span(memoryRegions).first(snapshot.header.empty() ? 1u : 2u);
 
@@ -883,6 +884,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     const auto* registeredViews = capture != nullptr ? &capture->snapshot.registeredImages : keepVariant != nullptr && keepVariant->registeredViews != nullptr ? keepVariant->registeredViews.get() : nullptr;
     const auto* captureLinking = linking != nullptr ? linking.get() : keepVariant != nullptr ? keepVariant->linking.get() : nullptr;
     if (resolving) {
+        snapshot.prepared->dispatched.store(true, std::memory_order_relaxed);
         auto& parked = resolvedAhead()[currentPacketOffset()];
         parked = ResolvedDispatch{};
         parked.address = address;

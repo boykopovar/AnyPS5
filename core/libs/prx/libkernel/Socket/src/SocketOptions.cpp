@@ -15,6 +15,7 @@
 #include "prx/libkernel/Socket/include/SocketError.hpp"
 #include "prx/libkernel/Socket/include/SocketOptions.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
@@ -185,9 +186,15 @@ int ReadLinger(LingerValue& guest, const void* value, std::uint32_t length) {
 }
 
 int Copy(void* output, std::uint32_t* length, const void* value, std::uint32_t size) {
-    const std::uint32_t count = output ? std::min(*length, size) : 0;
-    if (count != 0 && !GuestCopyOut_nid_no_patch(output, value, count)) return ErrorFault;
+    std::uint32_t capacity = 0;
+    if (!GuestCopyIn_nid_no_patch(&capacity, length, sizeof(capacity))) return ErrorFault;
+    const std::uint32_t count = output ? std::min(capacity, size) : 0;
+    const GuestArena::HostWrite lengthWrite(length, sizeof(count));
+    const GuestArena::HostWrite valueWrite(count == 0 ? nullptr : output, count);
+    if (!lengthWrite.Open() || !valueWrite.Open() || !GuestWritable_nid_no_patch(length, sizeof(count)) ||
+        !GuestWritable_nid_no_patch(output, count)) return ErrorFault;
     if (!GuestCopyOut_nid_no_patch(length, &count, sizeof(count))) return ErrorFault;
+    if (count != 0 && !GuestCopyOut_nid_no_patch(output, value, count)) return ErrorFault;
     return 0;
 }
 
@@ -456,13 +463,11 @@ bool MulticastOption(int option) {
         option == GuestIpAddMembership || option == GuestIpDropMembership;
 }
 
-#ifdef _WIN32
 bool ZeroNetworkAddress(const in_addr& address) {
     std::uint32_t bits;
     std::memcpy(&bits, &address, sizeof(bits));
     return bits != 0 && reinterpret_cast<const unsigned char*>(&address)[0] == 0;
 }
-#endif
 
 int SetIpLevelOption(std::uintptr_t native, SocketOptionState& state, bool ipv4, bool datagram, int option, const void* value, std::uint32_t length) {
     if (!ipv4) return ErrorInvalid;
@@ -489,9 +494,7 @@ int SetIpLevelOption(std::uintptr_t native, SocketOptionState& state, bool ipv4,
             const auto joinedInterface = static_cast<std::uint32_t>(*found);
             std::memcpy(&request.imr_interface, &joinedInterface, sizeof(joinedInterface));
         }
-#ifdef _WIN32
         if (ZeroNetworkAddress(request.imr_interface)) return ErrorAddressNotAvailable;
-#endif
         if (::setsockopt(handle, IPPROTO_IP, join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, reinterpret_cast<NativeOptionValue>(&request), sizeof(request))) {
 #ifndef _WIN32
             if (errno == ENODEV) return ErrorAddressNotAvailable;
@@ -515,9 +518,7 @@ int SetIpLevelOption(std::uintptr_t native, SocketOptionState& state, bool ipv4,
         } else {
             if (const int fault = ReadValue(&address, value, sizeof(address))) return fault;
         }
-#ifdef _WIN32
         if (ZeroNetworkAddress(address)) return ErrorAddressNotAvailable;
-#endif
         if (::setsockopt(handle, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<NativeOptionValue>(&address), sizeof(address))) return HostError();
         std::memcpy(&state.multicastInterface, &address, sizeof(address));
         return 0;
