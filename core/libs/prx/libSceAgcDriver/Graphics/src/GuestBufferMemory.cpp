@@ -9129,6 +9129,19 @@ std::shared_ptr<Buffer> changedCopySnapshot(const Context& context, std::size_t 
     });
 }
 
+std::shared_ptr<Buffer> hostCopySnapshot(const Context& context, std::size_t bytes, bool addressed) {
+    static std::atomic<std::uint64_t> made{0};
+    try {
+        auto snapshot = std::make_shared<Buffer>(context, bytes, gpuCopyUsage(context, addressed), copyBufferProperties(false));
+        if (const auto count = made.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(count)) std::fprintf(stderr, "[buffers] copy-back snapshot of %zu bytes made in host memory, the device-local heap had no room for it (%llu so far)\n", bytes, static_cast<unsigned long long>(count));
+        return snapshot;
+    } catch (const std::exception& error) {
+        static std::atomic<int> reported{0};
+        if (reported.fetch_add(1, std::memory_order_relaxed) < 4) std::fprintf(stderr, "[buffers] copy-back snapshot of %zu bytes refused in host memory too: %s\n", bytes, error.what());
+        return nullptr;
+    }
+}
+
 GuestTopology listGuestViews(std::uint64_t begin, std::uint64_t end) {
     constexpr std::size_t MaxViews = 32;
     std::array<std::uintptr_t, 2 * MaxViews> ranges{};
@@ -9930,6 +9943,7 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
         }
         if (region->shadowCopy == nullptr) region->shadowCopy = region->releasedShadowCopy.lock();
         if (region->shadowCopy == nullptr) region->shadowCopy = changedCopySnapshot(context, bytes, addressed);
+        if (region->shadowCopy == nullptr) region->shadowCopy = hostCopySnapshot(context, bytes, addressed);
         if (region->shadowCopy == nullptr || (addressed && !region->shadowCopy->HasDeviceAddress())) {
             region->shadowCopy = nullptr;
             continue;
