@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include "SceTypes.hpp"
+#include "prx/libSceCommonDialog/CommonDialog.hpp"
 
 enum class PlayerInvitationDialogStatus : std::int32_t {
     None = 0,
@@ -11,10 +12,22 @@ enum class PlayerInvitationDialogStatus : std::int32_t {
     Finished = 3,
 };
 
-// Placeholder only: the guest ABI layout is not known and is never read by this HLE stub.
-struct ScePlayerInvitationDialogParam {
-    std::uint8_t reserved[1];
+struct ScePlayerInvitationDialogSendParam {
+    const char* sessionId;
+    std::uint8_t reserved[64];
 };
+static_assert(sizeof(ScePlayerInvitationDialogSendParam) == 72);
+
+struct ScePlayerInvitationDialogParam {
+    CommonDialogBaseParam base;
+    std::uint32_t size;
+    std::int32_t userId;
+    std::int32_t mode;
+    std::uint32_t padding;
+    const ScePlayerInvitationDialogSendParam* sendParam;
+    std::uint8_t reserved[64];
+};
+static_assert(sizeof(ScePlayerInvitationDialogParam) == 136);
 
 struct ScePlayerInvitationDialogResult {
     std::int32_t errorCode;
