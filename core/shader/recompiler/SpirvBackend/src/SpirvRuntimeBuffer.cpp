@@ -430,10 +430,9 @@ RuntimeAddress addressWithContext(SpirvValueEmitContext& context, const IrValue&
     auto& state = context.state;
     const bool contiguous = vector && context.Memory(instruction).idxen;
     const auto baseOffset = resource.offset != 0u ? resource.offset : context.Arg(instruction, 2u);
-    const auto moved = contiguous ? 0u : componentOffset;
-    const auto addend = resource.offset != 0u ? moved : context.Memory(instruction).offset + moved;
+    const auto addend = (resource.offset != 0u ? 0u : context.Memory(instruction).offset) + (contiguous ? 0u : componentOffset);
     const auto offset = addend == 0u ? baseOffset : Binary(state, spv::OpIAdd, TypeU32(state), baseOffset, ConstantU32(state, addend));
-    const auto bytesAddress = byteAddressWithContext(context, resource, prepared, offset, ConstantU32(state, bytes), contiguous ? ConstantU32(state, componentOffset) : 0u);
+    const auto bytesAddress = byteAddressWithContext(context, resource, prepared, offset, ConstantU32(state, bytes), contiguous && componentOffset != 0u ? ConstantU32(state, componentOffset) : 0u);
     if (!context.Memory(instruction).gpuDescriptor) return bytesAddress;
     return {Binary(state, spv::OpIAdd, TypeScalarU64(state), prepared.gpuBase, Unary(state, spv::OpUConvert, TypeScalarU64(state), bytesAddress.guest)), bytesAddress.inBounds};
 }
