@@ -2,6 +2,7 @@
 #include <elfpatcher/macos/MacOsImage.hpp>
 #include <domain/ImportModule.hpp>
 #include <elfpatcher/general/ElfConstants.hpp>
+#include <elfpatcher/general/ProcessParameterRecord.hpp>
 #include <elfpatcher/windows/WindowsLoadImage.hpp>
 #include <elfpatcher/windows/WindowsRelocationBuilder.hpp>
 #include <io/BufferUtils.hpp>
@@ -71,12 +72,13 @@ std::vector<std::uint8_t> MacOsMachOPatcher::Patch(std::vector<std::uint8_t> sou
     if (traceImports && std::find(needed.begin(), needed.end(), "libc.prx") == needed.end())
         throw Domain::RelinkerException("--trace-imports requires libc.prx among the libraries");
 
+    const auto recordedHeaders = WithProcessParameterRecord(originalHeaders);
     MacOsImageInput input;
     input.Executable = true;
     input.Identifier = identifier;
     input.FunctionSymbolRoots = functionSymbolRoots;
     input.Source = &sourceElf;
-    input.Headers = &originalHeaders;
+    input.Headers = &recordedHeaders;
     input.Image = &image;
     input.Message = message;
     for (std::size_t offset = 24; offset < dynamicSection.DynSymData.size(); offset += 24) {

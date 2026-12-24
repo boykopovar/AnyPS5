@@ -105,6 +105,15 @@ def main():
                 if result.returncode != 2 or lines != [f"FAIL: Conflicting duplicate {name} tags"] or output.exists():
                     failures.append((case, result.returncode, result.stdout, result.stderr))
 
+        for name, tag in (("DT_HASH", 4), ("DT_GNU_HASH", 0x6ffffef5)):
+            image = with_entries(fixture(), (tag, 0x700), (tag, 0x710))
+            for index, options in enumerate((*targets, ["unused-filter=1"])):
+                case = f"conflicting-{name}-{index}"
+                result, output = relink(case, image, options)
+                lines = [line for line in result.stderr.splitlines() if line.startswith("FAIL: ")]
+                if result.returncode != 2 or lines != [f"FAIL: Conflicting duplicate {name} tags"] or output.exists():
+                    failures.append((case, result.returncode, result.stdout, result.stderr))
+
         magics = (b"\x7fELF", b"\x7fELF", b"MZ", b"\xcf\xfa\xed\xfe")
         for name, entries in (("same-relasz", ((8, 24),)), ("same-flags", ((30, 8), (30, 8))),
                               ("same-debug", ((21, 0), (21, 0)))):
