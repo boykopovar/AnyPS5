@@ -18,9 +18,11 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
+#include "prx/libc/include/GuestStacks.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <condition_variable>
+#include <deque>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -1149,9 +1151,64 @@ static void finishThread(PthreadPrivate* self, void* retval) {
 }
 
 #ifdef _WIN32
+static void ReleaseThread(PthreadPrivate* thread);
+
 static void HoldStackUntilCollected(PthreadPrivate* self) {
     std::unique_lock<std::mutex> lk(self->_join_mtx);
     self->_collected_cv.wait(lk, [self] { return self->_detached.load(std::memory_order_acquire) || self->_joined.load(std::memory_order_acquire); });
+}
+
+struct EndedStack {
+    void* guestStart;
+    std::size_t guestBytes;
+    void* allocation = nullptr;
+};
+
+static std::mutex& endedStacksLock = *new std::mutex();
+static auto& endedStacks = *new std::deque<EndedStack>();
+static std::size_t endedStackBytes = 0;
+static constexpr std::size_t ENDED_STACK_LIMIT = 64u << 20;
+
+static void ReleaseEndedStacks(std::size_t keptBytes) {
+    std::vector<EndedStack> released;
+    {
+        std::lock_guard lock(endedStacksLock);
+        while (endedStackBytes > keptBytes) {
+            released.push_back(endedStacks.front());
+            endedStackBytes -= endedStacks.front().guestBytes;
+            endedStacks.pop_front();
+        }
+    }
+    for (const auto& stack : released) VirtualFree(stack.allocation, 0, MEM_RELEASE);
+}
+
+static void KeepEndedStack(EndedStack stack) {
+    MEMORY_BASIC_INFORMATION memory{};
+    if (VirtualQuery(stack.guestStart, &memory, sizeof(memory)) != sizeof(memory)) return;
+    stack.allocation = memory.AllocationBase;
+    const auto margin = reinterpret_cast<std::uintptr_t>(stack.guestStart) - reinterpret_cast<std::uintptr_t>(stack.allocation);
+    const auto unusedBytes = margin / PS5_PAGE_SIZE * PS5_PAGE_SIZE;
+    if (unusedBytes != 0) VirtualFree(stack.allocation, unusedBytes, MEM_DECOMMIT);
+    {
+        std::lock_guard lock(endedStacksLock);
+        endedStacks.push_back(stack);
+        endedStackBytes += stack.guestBytes;
+    }
+    ReleaseEndedStacks(ENDED_STACK_LIMIT);
+}
+
+static void APS5_VABI EndHostThread(void* opaque) {
+    const auto& stack = *static_cast<const EndedStack*>(opaque);
+    if (!GuestArena::GuestArenaContains_nid_postfix(stack.guestStart, stack.guestBytes)) KeepEndedStack(stack);
+    _endthreadex(0);
+}
+
+[[noreturn]] static void LeaveHostThread(PthreadPrivate* self) {
+    EndedStack stack{self->stackAddress, self->stackSize};
+    void* exitStack = VirtualAlloc(nullptr, HOST_STACK_MARGIN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    ReleaseThread(self);
+    if (exitStack != nullptr) GuestStacks::EnterHostStack_nid_no_patch(exitStack, HOST_STACK_MARGIN, &stack, &EndHostThread);
+    _endthreadex(0);
 }
 #endif
 
@@ -1588,8 +1645,7 @@ static unsigned __stdcall StartNativeThread(void* opaque) {
     HoldStackUntilCollected(self);
     CurrentGuestState().current = nullptr;
     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
-    ReleaseThread(self);
-    return 0;
+    LeaveHostThread(self);
 }
 #else
 static void* StartNativeThread(void* opaque) {
@@ -1699,7 +1755,11 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
     const std::size_t nativeStack = (p->stackSize + HOST_STACK_MARGIN + system.dwPageSize - 1) / system.dwPageSize * system.dwPageSize;
     auto native = std::make_unique<NativeThreadArgs>(NativeThreadArgs{std::move(args), start.get_future(), {}});
     auto initialized = native->initialized.get_future();
-    const auto handle = _beginthreadex(nullptr, static_cast<unsigned>(nativeStack), StartNativeThread, native.get(), 0, nullptr);
+    auto handle = _beginthreadex(nullptr, static_cast<unsigned>(nativeStack), StartNativeThread, native.get(), 0, nullptr);
+    if (handle == 0) {
+        ReleaseEndedStacks(0);
+        handle = _beginthreadex(nullptr, static_cast<unsigned>(nativeStack), StartNativeThread, native.get(), 0, nullptr);
+    }
     if (handle == 0)
         throw std::system_error(errno, std::generic_category(), "Creating guest thread");
     {
@@ -1909,8 +1969,7 @@ void APS5_VABI scePthreadExit(void* retval) {
     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
 #ifdef _WIN32
     HoldStackUntilCollected(self);
-    ReleaseThread(self);
-    _endthreadex(0);
+    LeaveHostThread(self);
 #else
     if (threadExitJump)
         _longjmp(*threadExitJump, 1);
