@@ -388,8 +388,9 @@ int main() {
         Check(true, false, "only front faces biased");
         CheckClampSelection();
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
-        if (context.fillModeNonSolid) {
-            DepthCase wireframe{.compare = VK_COMPARE_OP_ALWAYS, .polygonMode = VK_POLYGON_MODE_LINE};
+        for (const auto mode : {VK_POLYGON_MODE_LINE, VK_POLYGON_MODE_POINT}) {
+            if (!context.fillModeNonSolid || (mode == VK_POLYGON_MODE_POINT && !context.maintenance5)) continue;
+            DepthCase wireframe{.compare = VK_COMPARE_OP_ALWAYS, .polygonMode = mode};
             Draw(*device, 0.0f, 0.0f, wireframe);
             const auto edges = Pixels;
             Require(std::ranges::find(edges, std::byte{255}) != edges.end(), "wireframe reference drew no edges");
