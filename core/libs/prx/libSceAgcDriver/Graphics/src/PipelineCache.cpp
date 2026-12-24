@@ -21,6 +21,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -564,7 +565,6 @@ void PipelineCache::save(bool final, bool waitForPipelines, bool periodic) try {
         settledBytes = liveBytes;
         settledFile = file;
         unsavedSince.reset();
-        skippedExplicitSave = false;
     };
     const auto markPersistedSeed = [&] {
         if (!pendingSeed.empty() && markSeeded(pendingSeed)) pendingSeed.clear();
@@ -806,7 +806,7 @@ void PipelineCache::run() {
             if (interrupted && !stopping) continue;
         }
         if (stopping) break;
-        const bool retryExplicit = skippedExplicitSave;
+        const bool retryExplicit = std::exchange(skippedExplicitSave, false);
         lock.unlock();
         save(false, false, !retryExplicit);
         lock.lock();
