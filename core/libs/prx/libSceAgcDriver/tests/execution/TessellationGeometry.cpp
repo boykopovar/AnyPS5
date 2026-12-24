@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -373,6 +374,45 @@ void RequireBatchedAfterOrdinaryDraw(AgcDriver::VulkanDevice& device, const Shad
     RequireSameImage(reference, ReadBack(device, block, color.bytes), "a tessellation-geometry draw recorded after an ordinary draw into the same target in one batch");
 }
 
+void RequireConsecutiveGeometryDraws(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target) {
+    const AgcDriver::Graphics::ColorTargetLayout layout(Width, Height, AgcDriver::Graphics::ColorTileMode::RenderTarget, 4);
+    const auto blockBytes = (layout.Bytes() + BlockBytes - 1) / BlockBytes * BlockBytes;
+    Block small(blockBytes);
+    Block large(blockBytes);
+    Block again(blockBytes);
+    const auto smallColor = TiledTarget(small);
+    const auto largeColor = TiledTarget(large);
+    const auto againColor = TiledTarget(again);
+    const auto levelFive = std::span<const std::uint16_t>(Indices).subspan(6u, 3u);
+    FillBackground(small);
+    DrawReference(device, target, VK_CULL_MODE_NONE, 64u, smallColor, levelFive, 5.0f);
+    const auto smallReference = ReadBack(device, small, smallColor.bytes);
+    FillBackground(large);
+    DrawReference(device, target, VK_CULL_MODE_NONE, 64u, largeColor);
+    const auto largeReference = ReadBack(device, large, largeColor.bytes);
+    for (const bool split : {false, true}) {
+        FillBackground(small);
+        FillBackground(large);
+        FillBackground(again);
+        DrawThroughGeometry(device, target, VK_CULL_MODE_NONE, 64u, smallColor, levelFive, 5.0f, false);
+        DrawThroughGeometry(device, target, VK_CULL_MODE_NONE, 64u, largeColor, Indices, 64.0f, false);
+        if (split) {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            auto* recorder = AgcDriver::Graphics::Recorder::Active();
+            Require(recorder != nullptr, "the geometry draws have no active recorder");
+            const auto serial = recorder->OpenSerial();
+            device.SubmitRecorded(false);
+            Require(recorder->OpenSerial() == serial + 1, "the geometry draws did not submit a separate batch");
+        }
+        DrawThroughGeometry(device, target, VK_CULL_MODE_NONE, 64u, againColor, levelFive, 5.0f, false);
+        device.WaitIdle();
+        const std::string batches = split ? " across two submissions" : " in one batch";
+        RequireSameImage(smallReference, ReadBack(device, small, smallColor.bytes), "the first tessellation-geometry draw" + batches);
+        RequireSameImage(largeReference, ReadBack(device, large, largeColor.bytes), "the larger tessellation-geometry draw" + batches);
+        RequireSameImage(smallReference, ReadBack(device, again, againColor.bytes), "the tessellation-geometry draw reusing the capture items" + batches);
+    }
+}
+
 struct RegisteredStage {
     Shader shader{};
     std::array<ShaderRegister, 6> registers{};
@@ -435,6 +475,7 @@ int main() {
             std::puts("tessellation geometry: skipped, the device has no subgroup operations in tessellation-evaluation shaders, which the captured domain half uses");
             return VulkanTestSkipped;
         }
+        RequireConsecutiveGeometryDraws(*device, target);
         for (const auto wave : {64u, 32u}) {
             for (const auto cull : {VK_CULL_MODE_NONE, VK_CULL_MODE_BACK_BIT}) {
                 ClearPixels();
