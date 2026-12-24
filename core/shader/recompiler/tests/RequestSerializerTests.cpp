@@ -922,7 +922,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u, 71u, 72u, 73u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 85u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u, 71u, 72u, 73u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 84u, 85u, 86u, 87u, 88u, 89u, 90u, 91u, 92u, 94u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1397,7 +1397,7 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{70u, 3u}, std::pair{75u, 3u}, std::pair{85u, 3u}}) {
+    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{70u, 3u}, std::pair{75u, 3u}, std::pair{84u, 3u}, std::pair{92u, 3u}, std::pair{94u, 3u}}) {
         auto invalid = first;
         invalid[4] = version;
         invalid[ditherByte] = dither;
@@ -1688,6 +1688,17 @@ void VerifyGraphicsFields() {
                     Require(replay.request.graphics->specializedImageSelectors && replay.request.graphics->emulateBarycentrics);
                     Require(replay.runtimeGraphicsFields.has_value() && replay.runtimeDescriptorFields == PipelineSpecialization::RuntimeDescriptorFields(true));
                     Require(serializer.Serialize(replay.request) == encoded);
+                    for (std::uint8_t version = DescriptorLimitsRequestVersion + 1u; version < GraphicsFieldsRequestVersion; ++version) {
+                        auto reserved = DecodeBase64(encoded);
+                        reserved[4] = version;
+                        bool refused = false;
+                        try {
+                            static_cast<void>(serializer.Deserialize(EncodeBase64(reserved)));
+                        } catch (const std::runtime_error& error) {
+                            refused = std::string_view(error.what()) == "unsupported recompile request serialization version";
+                        }
+                        Require(refused);
+                    }
                     auto invalid = DecodeBase64(encoded);
                     invalid[invalid.size() - 7u] = 3u;
                     bool rejected = false;
