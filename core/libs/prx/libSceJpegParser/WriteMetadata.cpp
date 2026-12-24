@@ -39,7 +39,6 @@ constexpr std::size_t kMaxTiffSize = kMaxApp1Length - 8;
 constexpr std::size_t kMaxMakerNoteFrames = 0x7fff;
 constexpr std::size_t kMaxMakerNoteFramePayload = 0x10008;
 constexpr std::size_t kCopyChunkSize = 65536;
-constexpr std::size_t kGuestPathMax = 1024;
 constexpr std::string_view kExifSignature("Exif\0\0", 6);
 constexpr std::string_view kMakerSignature("SONY PS\0\0\0\0\0SCE", 15);
 constexpr const char* kTemporaryDirectory = "/user/av_contents/content_tmp";
@@ -300,27 +299,37 @@ bool IsAbsoluteGuestPath(std::string_view path) {
     return false;
 }
 
-int AnchorGuestPath(const char* path, std::string& anchored) {
+int CaptureGuestBase(const char* path, std::string& base) {
     if (!path || IsAbsoluteGuestPath(path))
         return 0;
-    std::array<char, kGuestPathMax> current{};
     int& guestErrno = *__error_nid_postfix();
-    const int saved = guestErrno;
-    const char* cwd = getcwd_nid_postfix(current.data(), current.size());
-    const int error = cwd ? 0 : guestErrno;
-    guestErrno = saved;
-    if (!cwd) {
+    for (std::size_t capacity = 1024;; capacity *= 2) {
+        base.resize(capacity);
+        const int saved = guestErrno;
+        const char* cwd = getcwd_nid_postfix(base.data(), base.size());
+        const int error = cwd ? 0 : guestErrno;
+        guestErrno = saved;
+        if (cwd) {
+            base.resize(std::strlen(cwd));
+            return 0;
+        }
         if (IsMissingPath(SceKernelError(error))) return kInvalidFile;
-        throw std::runtime_error("JPEG metadata writer: cannot get working directory");
+        if (SceKernelError(error) != SCE_KERNEL_ERROR_ERANGE || capacity > base.max_size() / 2)
+            throw std::runtime_error("JPEG metadata writer: cannot get working directory");
     }
-    anchored.assign(cwd);
-    if (anchored.empty())
-        throw std::runtime_error("JPEG metadata writer: cannot get working directory");
-    if (anchored.back() != '/' && anchored.back() != '\\')
-        anchored.push_back('/');
-    anchored.append(path);
-    return 0;
 }
+
+class ScopedResolutionBase {
+public:
+    explicit ScopedResolutionBase(const std::string& cwd) noexcept
+        : previous(SetResolutionBase_nid_no_patch(cwd.empty() ? nullptr : cwd.c_str() + 1)) {}
+    ~ScopedResolutionBase() { SetResolutionBase_nid_no_patch(previous); }
+    ScopedResolutionBase(const ScopedResolutionBase&) = delete;
+    ScopedResolutionBase& operator=(const ScopedResolutionBase&) = delete;
+
+private:
+    const char* previous;
+};
 
 bool IsRegularFile(const FileStat& stat) {
     return (stat.st_mode & kFileTypeMask) == kRegularFile && stat.st_size >= 0;
@@ -897,16 +906,16 @@ void WriteApp1Segment(const OpenFile& destination, Bytes tiff) {
 } // namespace
 
 int JpegParser::WriteFields_nid_no_patch(const char* path, const void* metadata, Allocate allocate, Free release) {
-    std::string anchoredPath;
-    if (const int error = AnchorGuestPath(path, anchoredPath); error != 0)
+    std::string basePath;
+    if (const int error = CaptureGuestBase(path, basePath); error != 0)
         return error;
-    const char* targetPath = anchoredPath.empty() ? path : anchoredPath.c_str();
     FileStat temporary{};
     static_cast<void>(sceKernelStat(kTemporaryPath, &temporary));
     SourceLayout initial;
     {
         OpenFile source;
-        if (const int error = OpenAndParse(targetPath, source, initial); error != 0)
+        const ScopedResolutionBase scopedBase(basePath);
+        if (const int error = OpenAndParse(path, source, initial); error != 0)
             return error;
     }
     ValidateLayout(initial);
@@ -917,8 +926,11 @@ int JpegParser::WriteFields_nid_no_patch(const char* path, const void* metadata,
     const std::lock_guard lock(g_writerMutex);
     OpenFile source;
     SourceLayout current;
-    if (const int error = OpenAndParse(targetPath, source, current); error != 0)
-        throw std::runtime_error("JPEG metadata writer: source changed before update");
+    {
+        const ScopedResolutionBase scopedBase(basePath);
+        if (const int error = OpenAndParse(path, source, current); error != 0)
+            throw std::runtime_error("JPEG metadata writer: source changed before update");
+    }
     ValidateLayout(current);
     if (!SameSource(initial, current))
         throw std::runtime_error("JPEG metadata writer: source changed before update");
@@ -934,6 +946,9 @@ int JpegParser::WriteFields_nid_no_patch(const char* path, const void* metadata,
     if (tail < 0) throw std::runtime_error("JPEG metadata writer: source verification read failed");
     if (tail != 0) throw std::runtime_error("JPEG metadata writer: source grew during update");
     source.Close();
-    output.Commit(targetPath, current.stat.st_mode);
+    {
+        const ScopedResolutionBase scopedBase(basePath);
+        output.Commit(path, current.stat.st_mode);
+    }
     return 0;
 }

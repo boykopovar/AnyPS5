@@ -552,6 +552,27 @@ int main() {
         Require(movedFields.at("title") == Field{std::string("Moved Title\0", 12)} &&
                 movedFields.at("comment") == Field{std::string("Moved comment\0", 14)},
                 "cwd chdir roundtrip");
+        Require(chdir_nid_postfix("/writer_cwd_a") == 0, "return to guest dir A");
+        const auto relativeName = [](std::size_t length) {
+            return "." + std::string(length - 1 - std::string_view("same.jpg").size(), '/') + "same.jpg";
+        };
+        const auto relative = relativeName(1024 - getGuestCwd().size() - 1);
+        Require(relative.size() < 1024 && (getGuestCwd() + "/" + relative).size() == 1024,
+                "expanded path at guest limit");
+        Require(std::filesystem::remove(fileA), "remove A for missing file check");
+        Require(callWriter(relative, cwdMeta) == static_cast<int>(0x809D4038u) && cwdMeta.order.empty(),
+                "missing relative file at expanded path limit");
+        Require(!std::filesystem::exists(fileA) && !std::filesystem::exists(tempPath), "no files created");
+        SaveFile(fileA, srcA);
+        expectThrow(relativeName(1024), cwdMeta, "overlong guest input rejected");
+        Require(cwdMeta.order.empty() && ReadFile(fileA) == srcA, "overlong input leaves A unchanged");
+        Require(callWriter(relative, cwdMeta) == 0, "relative write at expanded path limit");
+        checkOrder(cwdMeta);
+        Require(getGuestCwd() == "/writer_cwd_b" && !std::filesystem::exists(tempPath), "cwd after getter");
+        CheckExif(suffix, ReadFile(fileA), true, ZRaw("Moved Title"), 1, {},
+                  MakeMakerNote({{"GDSC", "Moved comment"}}, true), before, after);
+        Require(ReadFile(fileB) == srcB && readFields("same.jpg").at("title") == Field{std::string("DirB\0", 5)},
+                "relative reads use the getter's cwd after the write");
         cwdGuard.active = false;
         Require(chdir_nid_postfix(prevGuestCwd.c_str()) == 0 && getGuestCwd() == prevGuestCwd,
                 "restore guest cwd");
