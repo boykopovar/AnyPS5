@@ -6866,7 +6866,7 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
         context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, view.buffer, view.offset + adjustment + 0x4000u, 0x1000u, 0x22222222u);
         recorder.Sync();
         word(1).store(0x33333333u, std::memory_order_release);
-        AgcDriver::GuestMemory::BumpCollectEpoch();
+        if (AgcDriver::GuestMemory::CollectEpoch() != 0u) AgcDriver::GuestMemory::BumpCollectEpoch();
         memory.RecordCopyBacks(recorder);
         recorder.Sync();
         memory.MarkDirectWrites(recorder);
