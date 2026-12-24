@@ -34,7 +34,7 @@ using AgcDriver::Graphics::Require;
 constexpr std::size_t BlockBytes = 65536;
 constexpr auto Limit = std::chrono::seconds(10);
 
-void CheckFlipWait(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
+void CheckFlipWait(AgcDriver::VulkanDevice& device, std::uint8_t* block, bool locked) {
     const std::array<std::uint32_t, 4> zero{};
     const auto address = reinterpret_cast<std::uintptr_t>(block);
     Require(device.FillBuffer(address, BlockBytes, zero), "flip wait: the device must import the test block");
@@ -56,18 +56,21 @@ void CheckFlipWait(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
     });
     held.get_future().wait();
     auto waited = std::async(std::launch::async, [serial] { DriverTestAccess::WaitFlipWork(serial); });
-    const bool returned = waited.wait_for(Limit) == std::future_status::ready;
+    const auto within = locked ? std::chrono::milliseconds(500) : std::chrono::duration_cast<std::chrono::milliseconds>(Limit);
+    const bool returned = waited.wait_for(within) == std::future_status::ready;
     release.set_value();
     holder.join();
     waited.get();
-    Require(returned, "flip wait: the wait behind a flip blocked on a GPU mutex another thread holds, with no CPU work owed");
+    Require(returned != locked, locked ? "flip wait: the wait behind a flip skipped a GPU mutex another thread holds, without APS5_UNLOCKED_FLIP_SETTLE"
+                                       : "flip wait: the wait behind a flip blocked on a GPU mutex another thread holds, with no CPU work owed");
     DriverTestAccess::WaitFlipWork(serial);
     device.WaitIdle();
 }
 
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const bool locked = argc == 2 && std::strcmp(argv[1], "--locked") == 0;
     std::shared_ptr<AgcDriver::VulkanDevice> device;
 #ifndef _WIN32
     std::cout << "skipped, the wait behind a flip releases the GPU mutex on Windows only\n";
@@ -84,7 +87,7 @@ int main() {
         auto* block = static_cast<std::uint8_t*>(::operator new(BlockBytes, std::align_val_t{BlockBytes}));
         std::memset(block, 0, BlockBytes);
         GuestAllocations::Mutation().Add(block, BlockBytes, true, true, true);
-        CheckFlipWait(*device, block);
+        CheckFlipWait(*device, block, locked);
         GuestAllocations::Mutation().Remove(block);
         ::operator delete(block, std::align_val_t{BlockBytes});
         device.reset();

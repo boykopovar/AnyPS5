@@ -750,6 +750,18 @@ bool UnlockedSettleEnabled() {
 #endif
 }
 
+bool UnlockedFlipSettleEnabled() {
+#ifdef _WIN32
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_UNLOCKED_FLIP_SETTLE");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
 bool SettledWithoutLock(std::uint64_t address, std::size_t bytes, bool counted);
 
 bool HookSnapshotEnabled() {
@@ -5199,7 +5211,7 @@ bool Recorder::OwesCpuWork(std::uint64_t serial) const {
 }
 
 bool Recorder::SettleSubmitted(std::uint64_t serial, const void* site) {
-    if (!UnlockedSettleEnabled() || timeline == VK_NULL_HANDLE || activeRecorderId.load(std::memory_order_acquire) != id || OwesCpuWork(serial)) return false;
+    if (!UnlockedFlipSettleEnabled() || timeline == VK_NULL_HANDLE || activeRecorderId.load(std::memory_order_acquire) != id || OwesCpuWork(serial)) return false;
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Wait);
     std::unique_lock gpu(GuestMemory::GpuMutex(), std::try_to_lock);
     if (gpu.owns_lock()) {

@@ -1521,6 +1521,25 @@ void FlipWaitWithoutCpuWorkLeavesTheMutex(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
+void FlipWaitTakesTheMutexWithoutTheSwitch(Mode mode) {
+    Begin(mode);
+    auto recorder = MakeActive(mode);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Batch(*recorder, 0);
+    }
+    CompleteAll();
+    Flush flip;
+    {
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        flip = FlipWaitOnThread(*recorder, 1);
+        Expect(mode, !Returns(flip, std::chrono::milliseconds(200)), "a flip wait without APS5_UNLOCKED_FLIP_SETTLE returned while another thread held the GPU mutex");
+    }
+    Expect(mode, DriveUntilReturned(flip), "the flip wait did not return");
+    Retire(recorder);
+    ExpectNoLeaks(mode);
+}
+
 void FlipWaitReturnsAfterTheCompletionRan(Mode mode) {
     Begin(mode);
     auto recorder = MakeActive(mode);
@@ -1774,8 +1793,14 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
             std::printf("recorder batch fence tests passed\n");
             return 0;
         }
-        if (argc == 2 && std::string_view(argv[1]) == "--locked") {
-            for (const auto mode : {Mode::Fenceless, Mode::Fenced}) FlushTakesTheMutexWithoutTheSwitch(mode);
+        const std::string_view selected = argc == 2 ? argv[1] : "";
+        if (selected == "--locked" || selected == "--hook-only" || selected == "--flip-only") {
+            for (const auto mode : {Mode::Fenceless, Mode::Fenced}) {
+                if (selected == "--hook-only") FlushSettlesSubmittedWriteWhileTheMutexIsHeld(mode);
+                else FlushTakesTheMutexWithoutTheSwitch(mode);
+                if (selected == "--flip-only") FlipWaitWithoutCpuWorkLeavesTheMutex(mode);
+                else FlipWaitTakesTheMutexWithoutTheSwitch(mode);
+            }
             if (failures != 0) {
                 std::fprintf(stderr, "%d recorder batch fence checks failed\n", failures);
                 return 1;
