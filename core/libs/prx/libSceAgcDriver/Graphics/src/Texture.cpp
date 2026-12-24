@@ -3382,6 +3382,10 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
         } else {
             for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
                 if (GuestMemory::UnchangedSince(layerBegin(layer), static_cast<std::size_t>(layerBytes(layer)), layerGeneration[layer])) continue;
+                if (changedByPartialStoreOnly(layer)) {
+                    layerGeneration[layer] = advanceUnchanged(layer, currentFor(layer));
+                    continue;
+                }
                 if (!keysChanged && rewatchProof(layerBegin(layer), layerBegin(layer) + layerBytes(layer), false) == RewatchProof::Unchanged) {
                     rewatchedConfirms.fetch_add(1, std::memory_order_relaxed);
                     layerGeneration[layer] = currentFor(layer);
@@ -8954,6 +8958,18 @@ void StorageTexture::blockGenerations(std::vector<std::uint64_t>& generations) c
         const auto end = layerBegin(layer) + layerBytes(layer);
         for (auto at = layerBegin(layer) & ~(block - 1); at < end; at += block) generations[static_cast<std::size_t>((at - spanBegin) / block)] = layerGeneration[layer];
     }
+}
+
+bool StorageTexture::changedByPartialStoreOnly(std::uint32_t layer) const {
+    if (!layerPending[layer] || !blocksResolved.Any()) return false;
+    constexpr std::uint64_t block = 65536;
+    const auto begin = layerBegin(layer);
+    const auto end = begin + layerBytes(layer);
+    for (auto at = begin / block * block; at < end; at += block) {
+        const auto from = std::max(at, begin);
+        if (!GuestMemory::UnchangedSince(from, static_cast<std::size_t>(std::min(at + block, end) - from), unitBlockGeneration(layer, at))) return false;
+    }
+    return true;
 }
 
 std::uint64_t StorageTexture::unitBlockGeneration(std::uint32_t unit, std::uint64_t at) const {

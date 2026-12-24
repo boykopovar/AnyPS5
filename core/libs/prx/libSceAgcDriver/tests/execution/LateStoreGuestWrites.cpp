@@ -10,7 +10,9 @@
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -18,6 +20,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace AgcDriver {
@@ -165,32 +168,78 @@ std::string Check(AgcDriver::VulkanDevice& device, CaseBlocks& blocks, const Sha
     return {};
 }
 
+std::atomic<std::uint64_t> watchedImage{0};
+std::atomic<int> unchangedRefreshes{0};
+
+void CountUnchangedRefresh(std::uint64_t address, std::size_t) {
+    if (address == watchedImage.load()) unchangedRefreshes.fetch_add(1);
 }
 
-int main() {
+std::string CheckRefresh(AgcDriver::VulkanDevice& device, CaseBlocks& blocks, const Shape& shape, bool guestWrites) {
+    const std::string name = std::string("refresh after a partial store: ") + shape.name + (guestWrites ? ", guest writes in the second block" : ", no guest writes");
+    std::memset(blocks.reused.Data(), 0, RegionBytes);
+    const auto image = blocks.reused.Address() + shape.offset;
+    StoreImage(device, image, shape);
+    device.WaitIdle();
+    StorageTexture::FlushPendingForGpuAccess(image, ReadBytes, "test");
+    device.WaitIdle();
+    if (StorageTexture::FindPending(image, SurfaceBytes) == nullptr) return name + ": the store left no part of the image pending";
+    if (guestWrites) std::memset(blocks.reused.Data() + BlockBytes, GuestByte, ReadBytes);
+    watchedImage.store(image);
+    unchangedRefreshes.store(0);
+    StoreImage(device, image, shape);
+    device.WaitIdle();
+    watchedImage.store(0);
+    if ((unchangedRefreshes.load() == 0) != guestWrites) return name + (guestWrites ? ": the image kept its old contents" : ": the image was uploaded again");
+    return {};
+}
+
+std::size_t CheckRefreshes(AgcDriver::VulkanDevice& device, std::vector<std::unique_ptr<CaseBlocks>>& cases) {
+    std::size_t failed = 0;
+    StorageTexture::SetRefreshUnchangedHookForTest(&CountUnchangedRefresh);
+    for (const auto& shape : {Linear, TiledOffBlock}) {
+        for (const bool guestWrites : {false, true}) {
+            const auto failure = CheckRefresh(device, *cases.emplace_back(std::make_unique<CaseBlocks>()), shape, guestWrites);
+            if (failure.empty()) continue;
+            ++failed;
+            std::cerr << failure << "\n";
+        }
+    }
+    StorageTexture::SetRefreshUnchangedHookForTest(nullptr);
+    return failed;
+}
+
+std::size_t CheckLateStores(AgcDriver::VulkanDevice& device, std::vector<std::unique_ptr<CaseBlocks>>& cases) {
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    AgcDriver::Graphics::PrepareImportWatch(context);
+    AgcDriver::Graphics::SetImportWatch(context, AgcDriver::Graphics::ImportWatch::Watch);
+    std::size_t failed = 0;
+    const auto check = [&](const Shape& shape, bool reuse, GuestRange guest) {
+        const auto failure = Check(device, *cases.emplace_back(std::make_unique<CaseBlocks>()), shape, reuse, guest);
+        if (failure.empty()) return;
+        ++failed;
+        std::cerr << failure << "\n";
+    };
+    for (const auto& shape : {Linear, TiledOffBlock}) {
+        for (const auto& guest : {GuestRange{0, 0}, GuestRange{64, 128}, GuestRange{BlockBytes / 2, BlockBytes}, GuestRange{0, BlockBytes}}) check(shape, true, guest);
+        check(shape, false, GuestRange{0, 0});
+        check(shape, false, GuestRange{64, 128});
+    }
+    return failed;
+}
+
+}
+
+int main(int argc, char** argv) {
     try {
-        const auto device = OpenVulkanTestDevice();
+        auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (!AgcDriver::GuestMemory::WriteWatched()) {
             std::printf("skipped, guest writes are not watched: %s\n", GuestWriteWatch::GuestWriteWatchUnavailableReason_nid_postfix());
             return VulkanTestSkipped;
         }
-        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
-        AgcDriver::Graphics::PrepareImportWatch(context);
-        AgcDriver::Graphics::SetImportWatch(context, AgcDriver::Graphics::ImportWatch::Watch);
         std::vector<std::unique_ptr<CaseBlocks>> cases;
-        std::size_t failed = 0;
-        const auto check = [&](const Shape& shape, bool reuse, GuestRange guest) {
-            const auto failure = Check(*device, *cases.emplace_back(std::make_unique<CaseBlocks>()), shape, reuse, guest);
-            if (failure.empty()) return;
-            ++failed;
-            std::cerr << failure << "\n";
-        };
-        for (const auto& shape : {Linear, TiledOffBlock}) {
-            for (const auto& guest : {GuestRange{0, 0}, GuestRange{64, 128}, GuestRange{BlockBytes / 2, BlockBytes}, GuestRange{0, BlockBytes}}) check(shape, true, guest);
-            check(shape, false, GuestRange{0, 0});
-            check(shape, false, GuestRange{64, 128});
-        }
+        const auto failed = argc == 2 && std::string_view(argv[1]) == "--refresh" ? CheckRefreshes(*device, cases) : CheckLateStores(*device, cases);
         StorageTexture::FlushAllPending("test");
         device->WaitIdle();
         if (failed != 0) return 1;
