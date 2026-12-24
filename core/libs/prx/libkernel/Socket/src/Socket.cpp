@@ -9,9 +9,11 @@
 #include "prx/libkernel/File/include/DescriptorControl.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/File/include/RandomDevice.hpp"
+#include "prx/libkernel/Semaphore/include/Ksem.hpp"
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include "prx/libkernel/Socket/include/SocketSelectDeadline.hpp"
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 
 #include <algorithm>
 #include <array>
@@ -94,6 +96,10 @@ int Kqueues(KernelSocketPoll::Entry* entries, int count, int timeoutMilliseconds
     }
 }
 
+short WithHungUpWriter(short events, short revents) {
+    return (revents & KernelSocketPoll::HangUp) != 0 ? static_cast<short>(revents | (events & KernelSocketPoll::Writable)) : revents;
+}
+
 #ifndef _WIN32
 
 short HostEventFlags(short events) {
@@ -123,7 +129,7 @@ int HostPoll(KernelSocketPoll::Entry* descriptors, int count, int timeoutMillise
     if (result < 0) return -errno;
     for (std::size_t index = 0; index < native.size(); ++index) {
         if ((native[index].revents & POLLNVAL) != 0) return -EBADF;
-        descriptors[index].revents = KernelEventFlags(native[index].revents);
+        descriptors[index].revents = WithHungUpWriter(descriptors[index].events, KernelEventFlags(native[index].revents));
     }
     return result;
 }
@@ -137,7 +143,8 @@ int HostPoll(KernelSocketPoll::Entry* descriptors, int count, int timeoutMillise
         for (int index = 0; index < count; ++index) {
             auto& entry = descriptors[index];
             if (!DescriptorIsOpen_nid_no_patch(entry.descriptor)) return -GuestEbadf;
-            if (!GuestSockets::PipeReady(entry.descriptor, entry.events, entry.revents)) entry.revents = KernelSocketPoll::Unknown;
+            if (GuestSockets::PipeReady(entry.descriptor, entry.events, entry.revents)) entry.revents = WithHungUpWriter(entry.events, entry.revents);
+            else entry.revents = KernelSocketPoll::Unknown;
             if (entry.revents != 0) ++ready;
         }
         if (ready > 0 || std::chrono::steady_clock::now() >= deadline) return ready;
@@ -217,6 +224,12 @@ bool KernelFindSocketNative_nid_no_patch(int descriptor, std::shared_ptr<void>* 
     return lookup != nullptr && lookup(descriptor, owner, native);
 }
 
+void KernelReapRaisedDeliveries_nid_no_patch() {
+#ifdef _WIN32
+    TimedWait::ReapDeliveryDrain();
+#endif
+}
+
 static int SelectDescriptors(int nfds, void* readfds, void* writefds, void* exceptfds, const void* timeout) {
     const auto* limit = static_cast<const GuestTimeval*>(timeout);
     if (nfds < 0 || (limit != nullptr && (limit->seconds < 0 || limit->microseconds < 0 || limit->microseconds >= 1000000))) {
@@ -243,6 +256,7 @@ static int SelectDescriptors(int nfds, void* readfds, void* writefds, void* exce
             kqueues.slots.push_back(requested.size());
             requested.push_back({descriptor, events, 0});
         } else if (File::IsRandomDevice(descriptor)) devices.push_back({descriptor, events, static_cast<short>((events & KernelSocketPoll::Readable) != 0 ? KernelSocketPoll::Readable : events)});
+        else if (IsKsemDescriptor_nid_no_patch(descriptor) || File::IsNullDevice(descriptor)) devices.push_back({descriptor, events, static_cast<short>(events & (KernelSocketPoll::Readable | KernelSocketPoll::Writable))});
         else if (File::IsVnode(descriptor)) devices.push_back({descriptor, events, static_cast<short>(events & (KernelSocketPoll::Readable | KernelSocketPoll::Writable))});
         else if (descriptor <= 2) devices.push_back({descriptor, events, static_cast<short>(descriptor == 0 ? 0 : events & KernelSocketPoll::Writable)});
         else {
