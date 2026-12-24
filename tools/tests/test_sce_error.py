@@ -1,10 +1,13 @@
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import sce_error
@@ -117,6 +120,67 @@ class SceErrorScanAndCliTests(unittest.TestCase):
     def tearDown(self):
         self.tempdir.cleanup()
 
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        tool = str(Path(sce_error.__file__))
+        cases = (["--conflicts"], ["--facilities"], ["--facilities", "--json"], ["0x80AA0001"])
+        for options in cases:
+            with self.subTest(options=options):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run([sys.executable, tool, "--root", str(self.root), *options],
+                                            stdout=write_fd, stderr=subprocess.PIPE, timeout=30)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = sce_error.sys.stdout
+        try:
+            sce_error.sys.stdout = None
+            sce_error.write_stdout("output")
+        finally:
+            sce_error.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = sce_error.sys.stdout
+        try:
+            broken = BrokenPipe()
+            sce_error.sys.stdout = broken
+            with patch.object(sce_error.os, "open", side_effect=OSError(24, "too many open files")):
+                sce_error.write_stdout("output")
+            self.assertIsNot(sce_error.sys.stdout, broken)
+            sce_error.sys.stdout.flush()
+        finally:
+            sce_error.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = sce_error.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            sce_error.sys.stdout = broken
+            with patch.object(sce_error.os, "open", return_value=devnull), \
+                    patch.object(sce_error.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                sce_error.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(sce_error.sys.stdout, broken)
+            sce_error.sys.stdout.flush()
+        finally:
+            sce_error.sys.stdout = original
+
     def run_cli(self, *args):
         output = io.StringIO()
         with redirect_stdout(output):
@@ -134,6 +198,18 @@ class SceErrorScanAndCliTests(unittest.TestCase):
         self.assertNotIn("SCE_ALPHA_ERROR_TEST_ONLY", names)
         self.assertNotIn("SignMask", names)
         self.assertNotIn("SetOwnerRequest", names)
+
+    def test_scan_declarations_with_trailing_line_comments(self):
+        path = self.root / "libSceAlpha" / "Commented.hpp"
+        path.write_text("constexpr int SAVE_DATA_ERROR_ALREADY_INITIALIZED = -2137063419;  // 0x809F0005\n"
+                        "#define SCE_ALPHA_ERROR_OTHER 0x80AA0004 // explanation\n"
+                        "SCE_ALPHA_ERROR_ENUM = 0x80AA0005, // explanation\n"
+                        "// constexpr int SCE_ALPHA_ERROR_DISABLED = 0x80AA0006;\n", encoding="utf-8")
+        codes = {item.name: item.code for item in sce_error.scan_definitions(self.root)}
+        self.assertEqual(codes["SAVE_DATA_ERROR_ALREADY_INITIALIZED"], 0x809F0005)
+        self.assertEqual(codes["SCE_ALPHA_ERROR_OTHER"], 0x80AA0004)
+        self.assertEqual(codes["SCE_ALPHA_ERROR_ENUM"], 0x80AA0005)
+        self.assertNotIn("SCE_ALPHA_ERROR_DISABLED", codes)
 
     def test_cli_decodes_hex_and_signed_negative_code(self):
         raw = self.run_cli("--json", "0x80AA0001", "-2136342527")

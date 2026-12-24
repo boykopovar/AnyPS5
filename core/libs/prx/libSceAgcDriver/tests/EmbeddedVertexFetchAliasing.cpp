@@ -26,6 +26,29 @@ int main() {
                 ++failures;
             }
         }
+        struct DescriptorWrite {
+            std::uint32_t word;
+            bool kept;
+            const char* name;
+        };
+        for (const DescriptorWrite& write : {DescriptorWrite{0xbe850380u, true, "s_mov_b32 s5, 0"}, DescriptorWrite{0xbe810380u, false, "s_mov_b32 s1, 0"},
+                 DescriptorWrite{0xbe820380u, false, "s_mov_b32 s2, 0"}, DescriptorWrite{0xbe830380u, false, "s_mov_b32 s3, 0"},
+                 DescriptorWrite{0xbe820301u, false, "s_mov_b32 s2, s1"}}) {
+            const std::array<std::uint32_t, 9> code{
+                0xf4000404u, 0xfa00000cu,
+                0xf4080005u, 16u << 25u,
+                write.word,
+                0x02140b08u,
+                0xe00c2000u, 0x80000b0au,
+                0xbf810000u,
+            };
+            const auto decoded = RdnaInstructionDecoder{}.Decode(code);
+            const auto plan = EmbeddedVertexFetchAnalyzer{}.Analyze(decoded, 0, 2, 0, 16, waveSize);
+            if (plan.loads.empty() == write.kept) {
+                std::fprintf(stderr, "wave%u %s %s the planned fetch\n", waveSize, write.name, write.kept ? "dropped" : "kept");
+                ++failures;
+            }
+        }
     }
     return failures == 0 ? 0 : 1;
 }
