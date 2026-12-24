@@ -76,7 +76,9 @@
  */
 
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/RunLoop.hpp"
+#include "prx/libc/include/General.hpp"
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -106,7 +108,7 @@ public:
 
     ~RunningLoop() {
         std::lock_guard<std::mutex> lock(s_mutex);
-        std::erase(s_runningLoops, &status);
+        s_runningLoops.pop_back();
     }
 
     bool StartIteration() {
@@ -148,9 +150,11 @@ void DispatchOnMainRunLoop(std::function<void()> task) {
 extern "C" {
 
 void APS5_VABI WKRunLoopInitializeMain() {
+    _ZN3WTF20initializeMainThreadEv();
 }
 
 void APS5_VABI WKRunLoopRunMain() {
+    if (!_ZN3WTF13isMainRunLoopEv()) NotImplemented_nid_no_patch("WKRunLoopRunMain: the run loop of another thread than the main thread");
     RunningLoop loop;
     while (loop.StartIteration()) {
         while (const auto task = TakeTask()) task();

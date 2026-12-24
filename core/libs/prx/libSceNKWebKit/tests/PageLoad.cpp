@@ -1368,7 +1368,9 @@ void TestCallsThatStop() {
 }  // namespace
 
 int main() {
+    Require(!_ZN3WTF13isMainRunLoopEv());
     WKRunLoopInitializeMain();
+    Require(_ZN3WTF13isMainRunLoopEv());
     TestFirstPage();
     TestPlainPages();
     TestSeveralLoads();

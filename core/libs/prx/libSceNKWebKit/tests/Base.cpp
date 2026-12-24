@@ -11,7 +11,6 @@
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/src/RenderTree.hpp"
 #include <algorithm>
-#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -3866,46 +3865,44 @@ static void TestRunLoopRounds() {
 }
 
 static void TestRunLoopThreads() {
-    std::atomic<bool> firstInside = false;
-    std::atomic<bool> secondInside = false;
-    std::atomic<bool> firstLeft = false;
-    std::atomic<bool> secondLeft = false;
-    std::atomic<bool> stillRunning = false;
-    std::function<void()> fail = [&] {
-        firstInside = true;
-        while (!secondInside) std::this_thread::yield();
-        throw std::runtime_error("task");
+    std::string order;
+    std::string refusal;
+    std::function<void()> task = [&] { order += 't'; };
+    std::function<void()> stop = [&] {
+        order += 's';
+        WKRunLoopStopMain();
     };
-    std::function<void()> enter = [&] { secondInside = true; };
-    std::function<void()> probe = [&] { stillRunning = true; };
-    std::function<void()> stop = [] { WKRunLoopStopMain(); };
+    const auto runOnAnotherThread = [&] {
+        refusal.clear();
+        std::thread([&] {
+            WKRunLoopInitializeMain();
+            try {
+                WKRunLoopRunMain();
+            } catch (const std::runtime_error& error) {
+                refusal = error.what();
+            }
+        }).join();
+        Require(refusal == "WKRunLoopRunMain: the run loop of another thread than the main thread not implemented");
+    };
+    WKRunLoopCallOnMainThread(RunLoopStep, &task);
+    ExpectReturn("another thread asks for the run loop of the main thread");
+    runOnAnotherThread();
+    Require(order.empty());
+    std::function<void()> during = [&] {
+        order += 'd';
+        WKRunLoopCallOnMainThread(RunLoopStep, &stop);
+        runOnAnotherThread();
+    };
+    WKRunLoopCallOnMainThread(RunLoopStep, &during);
+    WKRunLoopRunMain();
+    Require(order == "tds");
 
-    WKRunLoopCallOnMainThread(RunLoopStep, &fail);
-    std::thread first([&] {
-        try {
-            WKRunLoopRunMain();
-        } catch (const std::runtime_error&) {
-            firstLeft = true;
-        }
-        while (!secondLeft && !stillRunning) std::this_thread::yield();
-    });
-    while (!firstInside) std::this_thread::yield();
-    WKRunLoopCallOnMainThread(RunLoopStep, &enter);
-    std::thread second([&] {
-        WKRunLoopRunMain();
-        secondLeft = true;
-    });
-    while (!firstLeft) std::this_thread::yield();
-    WKRunLoopStopMain();
-    WKRunLoopCallOnMainThread(RunLoopStep, &probe);
-    while (!secondLeft && !stillRunning) std::this_thread::yield();
-    Require(!stillRunning);
-    first.join();
-    second.join();
-
+    order.clear();
+    WKRunLoopCallOnMainThread(RunLoopStep, &task);
+    WKRunLoopInitializeMain();
     WKRunLoopCallOnMainThread(RunLoopStep, &stop);
     WKRunLoopRunMain();
-    Require(stillRunning);
+    Require(order == "ts");
 }
 
 static void TestRunLoop() {
