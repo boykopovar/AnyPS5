@@ -514,7 +514,7 @@ class RunnerTests(ReplayFixture):
                 self.assertIsNone(pair["metrics"]["fps"]["change_pct"])
             self.assertEqual(result["paired_observations"]["fps"]["n"], 0)
 
-    def test_incomplete_capture_metadata_and_low_disk_stop_before_native_launch(self):
+    def test_incomplete_capture_metadata_stops_before_native_launch(self):
         path = self.root / "capture" / "capture.json"
         original = json.loads(path.read_text(encoding="utf-8"))
         cases = (("warnings", ["unverified host memory"]), ("unreadable_bytes", 8),
@@ -536,11 +536,29 @@ class RunnerTests(ReplayFixture):
         report = self.run_comparison(self.root / "repeated-warning")
         self.assertEqual(report["issues"].count("capture warning: unverified host memory"), 1)
         self.assertEqual(runner._offline_report(self.root / "repeated-warning")["issues"], report["issues"])
-        path.write_text(json.dumps(original), encoding="utf-8")
-        with mock.patch.object(runner.shutil, "disk_usage", return_value=mock.Mock(free=1)):
+
+    def test_low_disk_during_copy_retains_incomplete_report(self):
+        space = [mock.Mock(free=1024 ** 3), mock.Mock(free=1)]
+        with mock.patch.object(runner.shutil, "disk_usage", side_effect=space):
             report = self.run_comparison(self.root / "disk")
         self.assertFalse(report["complete"])
         self.assertTrue(any("disk space" in issue for issue in report["issues"]))
+        self.assertEqual(self.commands, [])
+
+    def test_combined_input_budget_is_checked_before_copying_or_creating_output(self):
+        sizes = [sum(path.stat().st_size for path in (self.root / name).iterdir())
+                 for name in ("capture", *runner.ARMS)]
+        reserve = 128 * 1024 * 1024
+        available = max(sizes) + reserve
+        minimum = sum(sizes) + reserve
+        output = self.root / "missing" / "nested" / "results"
+        with (mock.patch.object(runner.shutil, "disk_usage", return_value=mock.Mock(free=available)) as disk,
+              mock.patch.object(runner.shutil, "copy2") as copy_file):
+            with self.assertRaisesRegex(ValueError, f"need {minimum} bytes, have {available} bytes"):
+                self.run_comparison(output)
+        disk.assert_called_once_with(self.root)
+        copy_file.assert_not_called()
+        self.assertFalse((self.root / "missing").exists())
         self.assertEqual(self.commands, [])
 
     def test_offline_log_tampering_and_output_input_aliases_are_refused(self):
