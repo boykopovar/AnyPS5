@@ -65,6 +65,7 @@ constexpr std::uint32_t LargeSide = 512;
 constexpr std::size_t LargeSurfaceBytes = std::size_t{LargeSide} * LargeSide * 4u;
 constexpr int Skipped = 77;
 constexpr std::uint32_t Format16x4Float = 71;
+constexpr std::uint32_t Format8_24UNorm = 141;
 constexpr std::uint32_t FormatBc1UNorm = 169;
 constexpr std::uint32_t TileLinear = 0;
 constexpr std::uint32_t TileS64KBX = 0x19;
@@ -613,6 +614,7 @@ std::optional<CommittedCase> CommittedCaseFor(std::string_view mode) {
     if (mode == "--committed-volume-bc") return CommittedCase{"the partially committed BC1 volume", FormatBc1UNorm, TileR64KBX, Type3D, false, 4u * VolumeSide};
     if (mode == "--committed-array") return CommittedCase{"the partially committed 2D array", Format16x4Float, TileR64KBX, Type2DArray};
     if (mode == "--committed-volume-empty") return CommittedCase{"the uncommitted volume", Format16x4Float, TileR64KBX, Type3D, false, VolumeSide, 0u};
+    if (mode == "--committed-volume-empty-depth-stencil") return CommittedCase{"the uncommitted 8_24_UNORM volume", Format8_24UNorm, TileR64KBX, Type3D, false, VolumeSide, 0u};
     return std::nullopt;
 }
 
@@ -779,7 +781,7 @@ void CommittedSurface(const Context& context, const CommittedCase& layout, bool 
     const auto slabs = uploaded();
     const auto layers = sliced ? UploadedLayers(geometry, slabs) : geometry.layers;
     const auto staged = sliced ? slabs.size() * geometry.layerBytes : geometry.guestBytes;
-    const auto expected = 2u * staged + layers * geometry.sliceLinearBytes + (layers < geometry.layers ? geometry.sliceLinearBytes : 0u);
+    const auto expected = 2u * staged + layers * geometry.sliceLinearBytes + (layers < geometry.layers ? geometry.sliceLinearBytes * (layout.format == Format8_24UNorm ? 2u : 1u) : 0u);
     Recorder recorder(context);
     recorder.Activate();
     const auto before = recorder.OpenKeptBytes();

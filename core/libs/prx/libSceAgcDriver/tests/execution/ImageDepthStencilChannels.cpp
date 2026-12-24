@@ -150,6 +150,12 @@ void CheckLoads(AgcDriver::VulkanDevice& device, const Swizzle& swizzle, const s
 }
 
 void CheckFiltered(AgcDriver::VulkanDevice& device) {
+    VkFormatProperties properties{};
+    device.graphicsContext().formatProperties(device.graphicsContext().physical, VK_FORMAT_R32G32_SFLOAT, &properties);
+    if ((properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0) {
+        std::puts("bilinear image_sample_lz of 8_24_UNORM not checked, the device does not filter R32G32_SFLOAT linearly");
+        return;
+    }
     Result.fill(0xdeadbeefu);
     Run(device, SampleCode, Descriptor(Format8_24UNorm, 0xfacu), {0x92u, 0xfffu << 12u, (1u << 20u) | (1u << 22u) | (1u << 26u), 0u});
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
