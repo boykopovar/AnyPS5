@@ -71,6 +71,7 @@ const char* ReplayStatusName(AgcDriver::Graphics::ComputePipelineReplayStatus st
     case AgcDriver::Graphics::ComputePipelineReplayStatus::Present: return "present";
     case AgcDriver::Graphics::ComputePipelineReplayStatus::MemoryRefused: return "memory_refused";
     case AgcDriver::Graphics::ComputePipelineReplayStatus::Cancelled: return "cancelled";
+    case AgcDriver::Graphics::ComputePipelineReplayStatus::Skipped: return "skipped";
     }
     return "unknown";
 }
