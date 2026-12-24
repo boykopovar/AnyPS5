@@ -33,6 +33,9 @@
 #include <sys/socket.h>
 #endif
 
+extern "C" int CurlTlsSeed_nid_no_patch(mbedtls_ctr_drbg_context* random, int (*entropy)(void*, unsigned char*, std::size_t), void* state,
+                                        const unsigned char* custom, std::size_t length);
+
 namespace {
 
 constexpr std::uint32_t TimeoutMilliseconds = 5000;
@@ -313,6 +316,22 @@ private:
     }
 };
 
+void TestFailedSeed() {
+    bool available = false;
+    const auto entropy = [](void* state, unsigned char* output, std::size_t length) {
+        std::memset(output, 0x5a, length);
+        return *static_cast<bool*>(state) ? 0 : -1;
+    };
+    mbedtls_ctr_drbg_context random;
+    mbedtls_ctr_drbg_init(&random);
+    std::array<unsigned char, 32> output;
+    Require(CurlTlsSeed_nid_no_patch(&random, entropy, &available, nullptr, 0) == MBEDTLS_ERR_CTR_DRBG_ENTROPY_SOURCE_FAILED);
+    Require(mbedtls_ctr_drbg_random(&random, output.data(), output.size()) == MBEDTLS_ERR_CTR_DRBG_ENTROPY_SOURCE_FAILED);
+    available = true;
+    Require(mbedtls_ctr_drbg_random(&random, output.data(), output.size()) == 0);
+    mbedtls_ctr_drbg_free(&random);
+}
+
 void TestTrustedTransfer(const GuestFiles& files) {
     const std::string upload = Pattern(200000);
     const std::string download = Pattern(300000);
@@ -452,6 +471,7 @@ int main() {
 #endif
     ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
     Require(curl_global_init_nid_postfix(CURL_GLOBAL_DEFAULT) == CURLE_OK);
+    TestFailedSeed();
     {
         const GuestFiles files;
         TestTrustedTransfer(files);
