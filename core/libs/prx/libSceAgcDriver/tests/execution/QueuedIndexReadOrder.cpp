@@ -54,6 +54,10 @@ constexpr std::uint32_t ImageHeight = 120;
 constexpr std::uint8_t Sentinel = 0xc7;
 constexpr std::array<std::uint32_t, 3> Indices{0, 1, 2};
 constexpr std::size_t VertexOffset = 0x2000;
+constexpr std::uint32_t ComputeQueue = 0x30;
+constexpr std::size_t ConstantTexelWord = 4;
+constexpr std::uint32_t ConstantTexelValue = 0x3c004700u;
+constexpr std::uint32_t StoredWord = 0x5ca1ab1eu;
 
 std::byte* ColorMemory = nullptr;
 std::byte* Pool = nullptr;
@@ -66,6 +70,14 @@ alignas(256) constexpr std::array<std::uint32_t, 10> VertexCode{
 
 alignas(256) constexpr std::array<std::uint32_t, 7> PixelCode{
     0x7e0002f2, 0x7e0202f2, 0x7e0402f2, 0x7e0602f2, 0xf800080f, 0x03020100, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 9> PixelLoadCode{
+    0xe0300000, 0x84000000, 0xbf8c0000, 0x7d840004, 0xd5010000, 0x01a9e480, 0xf800180f, 0x00000000, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 7> PixelStoreCode{
+    0x7e000204, 0xe0700000, 0x84000000, 0x7e0202f2, 0xf800180f, 0x01010101, 0xbf810000,
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 11> ImageWriteCode{
@@ -90,6 +102,8 @@ struct RegisteredShader {
 };
 RegisteredShader VertexShader{};
 RegisteredShader PixelShader{};
+RegisteredShader PixelLoadShader{};
+RegisteredShader PixelStoreShader{};
 
 const std::vector<std::pair<std::uint32_t, std::uint32_t>> ContextBaseline{
     {0x2d5, 0x2000},
@@ -179,11 +193,11 @@ std::vector<std::uint32_t> ImageWrite() {
     return words;
 }
 
-std::vector<std::uint32_t> Draw(const void* vertices, std::size_t count) {
+std::vector<std::uint32_t> Draw(const void* vertices, std::size_t count, const void* indices, const RegisteredShader& pixel, std::span<const std::uint32_t> pixelData) {
     const auto colorAddress = reinterpret_cast<std::uintptr_t>(ColorMemory);
-    const auto poolAddress = reinterpret_cast<std::uintptr_t>(Pool);
+    const auto indexAddress = reinterpret_cast<std::uintptr_t>(indices);
     const auto vertexAddress = reinterpret_cast<std::uintptr_t>(VertexCode.data());
-    const auto pixelAddress = reinterpret_cast<std::uintptr_t>(PixelCode.data());
+    const auto pixelAddress = reinterpret_cast<std::uintptr_t>(pixel.shader.code);
     std::vector<std::uint32_t> words;
     for (const auto& [offset, value] : ContextBaseline) SetRegister(words, SetContextReg, offset, value);
     SetRegister(words, SetContextReg, 0x207, DistanceVector);
@@ -202,22 +216,40 @@ std::vector<std::uint32_t> Draw(const void* vertices, std::size_t count) {
     SetRegister(words, SetUconfigReg, 0x242, 4u);
     SetRegister(words, SetShReg, 0x008, static_cast<std::uint32_t>(pixelAddress >> 8u));
     SetRegister(words, SetShReg, 0x009, static_cast<std::uint32_t>(pixelAddress >> 40u));
-    SetRegister(words, SetShReg, 0x00b, 0u);
+    SetRegister(words, SetShReg, 0x00b, static_cast<std::uint32_t>(pixelData.size()) << 1u);
+    for (std::uint32_t i = 0; i < pixelData.size(); ++i) SetRegister(words, SetShReg, 0x00c + i, pixelData[i]);
     SetRegister(words, SetShReg, 0x0c8, static_cast<std::uint32_t>(vertexAddress >> 8u));
     SetRegister(words, SetShReg, 0x0c9, static_cast<std::uint32_t>(vertexAddress >> 40u));
     SetRegister(words, SetShReg, 0x08b, 4u << 1u);
     const auto descriptor = BufferDescriptor(vertices, sizeof(Vertex), static_cast<std::uint32_t>(count));
     for (std::uint32_t i = 0; i < descriptor.size(); ++i) SetRegister(words, SetShReg, 0x08c + i, descriptor[i]);
-    words.insert(words.end(), {0xc0012600u, static_cast<std::uint32_t>(poolAddress), static_cast<std::uint32_t>(poolAddress >> 32u)});
+    words.insert(words.end(), {0xc0012600u, static_cast<std::uint32_t>(indexAddress), static_cast<std::uint32_t>(indexAddress >> 32u)});
     words.insert(words.end(), {0xc0001300u, static_cast<std::uint32_t>(Indices.size())});
     SetRegister(words, SetUconfigReg, 0x243, 0x401u);
     words.insert(words.end(), {DrawIndexOffset2Header, static_cast<std::uint32_t>(Indices.size()), 0u, static_cast<std::uint32_t>(Indices.size()), 0u});
     return words;
 }
 
+std::vector<std::uint32_t> Draw(const void* vertices, std::size_t count) {
+    return Draw(vertices, count, Pool, PixelShader, {});
+}
+
 void Submit(const std::vector<std::uint32_t>& words, const char* what) {
     Packet packet{const_cast<std::uint32_t*>(words.data()), static_cast<std::uint32_t>(words.size()), 0, {}};
     Require(sceAgcDriverSubmitDcb(&packet) == 0, std::string("queued index read: the submission failed for ") + what);
+}
+
+void WriteImageBehindQueuedDraw(const char* what) {
+    const auto words = ImageWrite();
+    Packet packet{const_cast<std::uint32_t*>(words.data()), static_cast<std::uint32_t>(words.size()), 0, {}};
+    AgcDriver::Submit(&packet, ComputeQueue);
+    const auto poolAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Pool));
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> poolRange{{{poolAddress, poolAddress + PoolBytes}}};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!AgcDriver::Graphics::StorageTexture::AnyPendingOverlaps(poolRange)) {
+        Require(std::chrono::steady_clock::now() < deadline, std::string("queued index read: ") + what + ": the compute queue's image write left no pending result to order against");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 }
 
 std::vector<std::uint32_t> CopyPool(std::size_t bytes) {
@@ -313,12 +345,30 @@ void WaitForCommits() {
     }
 }
 
-void WaitForHeldRange(std::uint64_t address, std::size_t bytes, const char* what) {
+void RequireHeldRange(std::uint64_t address, std::size_t bytes, const char* what) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (!AgcDriver::DriverDetail::DrawPipeline::HeldReads(address, bytes) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     const bool held = AgcDriver::DriverDetail::DrawPipeline::HeldReads(address, bytes);
-    GateOpen = true;
+    if (!held) GateOpen = true;
     Require(held, std::string("queued index read: the queued draw holds no read of its ") + what + " range");
+}
+
+void DrawOverEarlierImage(const RegisteredShader& pixel, std::uint32_t word, const char* phase) {
+    ResetPool();
+    std::memcpy(Copied, Indices.data(), Indices.size() * sizeof(std::uint32_t));
+    Submit(ImageWrite(), phase);
+    AgcDriverWaitIdle_nid_postfix();
+    Require(AgcDriver::Graphics::StorageTexture::AnyPending(), std::string("queued index read: ") + phase + ": the image write left no pending result to order against");
+    GateUntilQueued();
+    std::fill_n(ColorMemory, ColorBytes, std::byte{0});
+    const auto buffer = BufferDescriptor(Pool, 0u, static_cast<std::uint32_t>(PoolBytes));
+    const std::array<std::uint32_t, 5> pixelData{buffer[0], buffer[1], buffer[2], buffer[3], word};
+    Submit(Draw(Vertices.data(), Vertices.size(), Copied, pixel, pixelData), phase);
+    WaitForCommits();
+    AgcDriverWaitIdle_nid_postfix();
+    RequireTriangle(phase);
+    AgcDriver::GuestMemory::FlushGpuWrites(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Pool)), PoolBytes);
+    AgcDriverWaitIdle_nid_postfix();
 }
 
 void CopyPendingImage(std::size_t bytes, const char* phase) {
@@ -331,7 +381,8 @@ void CopyPendingImage(std::size_t bytes, const char* phase) {
     GateOpen = false;
     GateUntilQueued();
     Submit(CopyPool(bytes), phase);
-    WaitForHeldRange(poolAddress, bytes, "copy source");
+    RequireHeldRange(poolAddress, bytes, "copy source");
+    GateOpen = true;
     WaitForCommits();
     AgcDriverWaitIdle_nid_postfix();
     LandPool();
@@ -360,6 +411,8 @@ int main() {
         GuestAllocations::Mutation().Add(Copied, PoolBytes, true, true, true);
         Register(VertexShader, VertexCode.data(), sizeof(VertexCode), 2);
         Register(PixelShader, PixelCode.data(), sizeof(PixelCode), 1);
+        Register(PixelLoadShader, PixelLoadCode.data(), sizeof(PixelLoadCode), 1);
+        Register(PixelStoreShader, PixelStoreCode.data(), sizeof(PixelStoreCode), 1);
         std::memset(Pool, Sentinel, PoolBytes);
         std::memcpy(Pool, Indices.data(), Indices.size() * sizeof(std::uint32_t));
         for (std::size_t i = 0; i < Vertices.size(); ++i) Vertices[i] = {{PositionX[i], PositionY[i], 0.5f, 1.0f}, {Negative[i], Negative[i], Negative[i], 0.0f}};
@@ -367,8 +420,6 @@ int main() {
 
         const auto poolAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Pool));
         const auto vertexAddress = poolAddress + VertexOffset;
-        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> poolRange{{
-            {poolAddress, static_cast<std::uint64_t>(PoolBytes)}}};
         Submit(ImageWrite(), "the image write");
         AgcDriverWaitIdle_nid_postfix();
         Require(AgcDriver::Graphics::StorageTexture::AnyPending(), "queued index read: the image write left no pending result to order against");
@@ -378,9 +429,16 @@ int main() {
         Require(!AgcDriver::Graphics::StorageTexture::FlushPending(copiedAddress, PoolBytes), "queued index read: a flush over memory without pending results stored something");
         Require(AgcDriver::DriverDetail::DrawPipeline::HeldReadQueries() == heldQueries, "queued index read: a flush with nothing to store asked the draw pipeline for held reads");
         Require(IndicesIntact(), "queued index read: a flush over other memory stored the image's results");
+        LandPool();
+
+        ResetPool();
+        GateOpen = false;
         GateUntilQueued();
         std::fill_n(ColorMemory, ColorBytes, std::byte{0});
         Submit(Draw(Vertices.data(), Vertices.size()), "the indexed draw");
+        RequireHeldRange(poolAddress, sizeof(Indices), "index");
+        WriteImageBehindQueuedDraw("the image write behind the indexed draw");
+        GateOpen = true;
         WaitForCommits();
         Require(IndicesIntact(), "queued index read: the queued draw's commit stored the image's results over its index buffer");
         AgcDriverWaitIdle_nid_postfix();
@@ -388,14 +446,13 @@ int main() {
         LandPool();
 
         ResetPool();
-        Submit(ImageWrite(), "the second image write");
-        AgcDriverWaitIdle_nid_postfix();
-        Require(AgcDriver::Graphics::StorageTexture::AnyPending(), "queued index read: the second image write left no pending result to order against");
         GateOpen = false;
         GateUntilQueued();
         std::fill_n(ColorMemory, ColorBytes, std::byte{0});
         Submit(Draw(Pool + VertexOffset, Vertices.size()), "the draw whose vertices the image covers");
-        WaitForHeldRange(vertexAddress, sizeof(Vertex) * Vertices.size(), "vertex");
+        RequireHeldRange(vertexAddress, sizeof(Vertex) * Vertices.size(), "vertex");
+        WriteImageBehindQueuedDraw("the image write behind the draw whose vertices it covers");
+        GateOpen = true;
         WaitForCommits();
         AgcDriverWaitIdle_nid_postfix();
         RequireTriangle("the vertex read");
@@ -415,17 +472,23 @@ int main() {
         const auto awaitedAddress = poolAddress + awaited * sizeof(std::uint32_t);
         ResetPool();
 
-        Submit(ImageWrite(), "the third image write");
-        AgcDriverWaitIdle_nid_postfix();
-        Require(AgcDriver::Graphics::StorageTexture::AnyPending(), "queued index read: the third image write left no pending result to order against");
+        GateOpen = false;
+        GateUntilQueued();
         std::fill_n(ColorMemory, ColorBytes, std::byte{0});
         Submit(Draw(Pool + VertexOffset, Vertices.size()), "the draw a wait behind it reads the held range of");
+        RequireHeldRange(vertexAddress, sizeof(Vertex) * Vertices.size(), "awaited");
+        WriteImageBehindQueuedDraw("the image write behind the draw and before the wait");
         Submit(WaitRegMem(awaitedAddress, texels[awaited]), "the wait over the held range");
+        GateOpen = true;
         WaitForWord(awaitedAddress, texels[awaited], "the wait over the held range was not satisfied");
         AgcDriverWaitIdle_nid_postfix();
         RequireTriangle("the wait over the held range");
         Require(!VerticesIntact(), "queued index read: the image's results never reached the memory the wait covered");
         CopyPendingImage(4096, "the queued copy of the image");
+        DrawOverEarlierImage(PixelLoadShader, ConstantTexelValue, "the draw that loads the earlier image's results through a buffer");
+        DrawOverEarlierImage(PixelStoreShader, StoredWord, "the draw that stores into the earlier image's memory");
+        Require(PoolWord(ConstantTexelWord) == StoredWord, "queued index read: the earlier image's results landed over the draw's buffer store");
+        Require(PoolWord(ConstantTexelWord + 8) == ConstantTexelValue, "queued index read: the earlier image's results beside the draw's buffer store were lost");
         std::puts("queued index read vs. deferred storage write-back tests passed");
         AgcDriverShutdown_nid_postfix();
         return 0;

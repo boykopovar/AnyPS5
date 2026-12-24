@@ -5851,8 +5851,10 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
         WriteBack();
         return;
     }
+    const auto position = AgcDriver::DriverDetail::DrawPipeline::StreamPosition();
     auto& pending = Pending();
     std::lock_guard lock(pending.mutex);
+    writePosition = position;
     if (!drawingTarget) {
         pendingFromOthers = true;
         if (drawnListed) drawnWhole = true;
@@ -6302,10 +6304,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         return scope == PublishScope::None || !AnyShadowedOverlaps(address, bytes);
     };
     if (nothingToStore()) return false;
-    if (AgcDriver::DriverDetail::DrawPipeline::HeldReads(address, bytes)) {
-        queuedReadHeld.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
+    const auto held = [&](const StorageTexture* texture) { return AgcDriver::DriverDetail::DrawPipeline::HeldReads(address, bytes, texture->writePosition); };
     std::unique_lock<GuestMemory::GpuMutexType> drawnHold;
     auto& pending = Pending();
     if (pending.drawnCount.load(std::memory_order_acquire) != 0 && !GuestMemory::GpuMutex().HeldByThisThread()) {
@@ -6352,6 +6351,11 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
                     ++it;
                     continue;
                 }
+                if (held(texture)) {
+                    queuedReadHeld.fetch_add(1, std::memory_order_relaxed);
+                    ++it;
+                    continue;
+                }
                 texture->dirty = false;
                 if (const auto skips = texture->hookSkips.exchange(0, std::memory_order_relaxed); skips != 0 && texture->skippedResultsInside(address, bytes)) {
                     flushedAfterSkip.fetch_add(1, std::memory_order_relaxed);
@@ -6369,7 +6373,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             for (auto it = pending.textures.begin(); it != pending.textures.end();) {
                 auto* texture = *it;
                 const auto covered = [&](const std::shared_ptr<StorageTexture>& stored) { return stored->overlaps(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)); };
-                if (texture == except || texture == exempt || !texture->readTrapped.load(std::memory_order_acquire) || std::none_of(flush.begin(), flush.begin() + static_cast<std::ptrdiff_t>(selected), covered)) {
+                if (texture == except || texture == exempt || !texture->readTrapped.load(std::memory_order_acquire) || std::none_of(flush.begin(), flush.begin() + static_cast<std::ptrdiff_t>(selected), covered) || held(texture)) {
                     ++it;
                     continue;
                 }
