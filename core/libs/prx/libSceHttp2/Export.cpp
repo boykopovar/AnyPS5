@@ -793,7 +793,7 @@ int APS5_VABI sceHttp2AuthCacheFlush(int lib_http2_ctx_id) {
 
 int APS5_VABI sceHttp2GetAuthEnabled(int id, int* is_enable) {
     return Read(id, [&](const auto& settings) {
-        if (!is_enable) throw std::invalid_argument("sceHttp2GetAuthEnabled: null out-pointer");
+        if (!is_enable) GuestFault_nid_no_patch("sceHttp2GetAuthEnabled");
         if (!Http2Guest::Store(is_enable, settings.auth ? 1 : 0)) return ERROR_NULL_POINTER;
         return 0;
     });

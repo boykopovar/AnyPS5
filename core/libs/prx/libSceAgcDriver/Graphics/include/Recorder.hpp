@@ -298,7 +298,7 @@ public:
     std::shared_ptr<Buffer> ReusableOwnedDrawInput(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint32_t* derived, std::size_t from = 0, std::uint32_t* lowest = nullptr);
     void KeepOwnedDrawInput(std::uint64_t address, std::size_t bytes, const OwnedDrawInputProof& proof, std::shared_ptr<Buffer> buffer, SnapshotUse use, std::uint32_t derived, std::size_t from = 0, std::uint32_t lowest = 0);
     static constexpr std::size_t ContainingSnapshotProbes = 16;
-    void KeepDrawSnapshot(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::uint64_t registryGeneration, std::shared_ptr<Buffer> buffer, SnapshotUse use = SnapshotUse::Storage, std::uint32_t derived = 0, std::size_t from = 0, std::uint32_t lowest = 0, bool ownedInsertion = false, std::optional<std::uint64_t> forgetStamp = std::nullopt);
+    void KeepDrawSnapshot(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::uint64_t forgetSerial, std::shared_ptr<Buffer> buffer, SnapshotUse use = SnapshotUse::Storage, std::uint32_t derived = 0, std::size_t from = 0, std::uint32_t lowest = 0, bool ownedInsertion = false);
     static constexpr std::size_t DrawUploadChunk = std::size_t{1} << 20u;
     struct UploadSlice {
         std::shared_ptr<Buffer> buffer;
@@ -309,7 +309,7 @@ public:
     static constexpr std::size_t IndexRangeEntries = 16384;
     static constexpr std::size_t KeptIndexRangeIndices = 4096;
     bool KnownHighestIndex(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::optional<std::uint32_t>& highest, std::uint32_t* lowest = nullptr);
-    void KeepHighestIndex(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint64_t generation, std::uint64_t registryGeneration, std::optional<std::uint32_t> highest, std::uint32_t lowest = 0);
+    void KeepHighestIndex(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint64_t generation, std::uint64_t forgetSerial, std::optional<std::uint32_t> highest, std::uint32_t lowest = 0);
     void OweHostRead();
     void OnComplete(std::function<void()> action);
     using Validation = std::function<void()>;
@@ -1261,7 +1261,7 @@ private:
     using DrawSnapshotKey = std::tuple<std::uint64_t, SnapshotUse, std::size_t>;
     struct DrawSnapshot {
         std::uint64_t generation;
-        std::uint64_t registryGeneration;
+        std::uint64_t forgetSerial;
         std::list<DrawSnapshotKey>::iterator recent;
         std::shared_ptr<Buffer> buffer;
         std::uint32_t derived;
@@ -1269,7 +1269,6 @@ private:
         std::uint32_t lowest;
         std::shared_ptr<Buffer> mirror;
         OwnedDrawInputProof owned;
-        std::optional<std::uint64_t> forgetStamp;
     };
     struct DrawSnapshotPool {
         std::list<DrawSnapshotKey> recency;
@@ -1293,12 +1292,11 @@ private:
     std::size_t mirrorsRefusedFrom = 0;
     void dropDrawInputMirror(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry, MirrorDrop reason);
     std::shared_ptr<Buffer> mirrorDrawInput(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry);
-    bool drawSnapshotMapped(const DrawSnapshot& entry, std::uint64_t address, std::size_t bytes, SnapshotUse use, MirrorDrop* reason) const;
     bool refreshDrawInput(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry, std::uint64_t address, std::size_t held, std::size_t guestBytes, MirrorDrop* reason);
     void patchDrawInputMirror(std::map<DrawSnapshotKey, DrawSnapshot>::iterator found, std::span<const std::pair<std::size_t, std::size_t>> spans);
     struct IndexRange {
         std::uint64_t generation;
-        std::uint64_t registryGeneration;
+        std::uint64_t forgetSerial;
         std::list<DrawSnapshotKey>::iterator recent;
         std::optional<std::uint32_t> highest;
         std::uint32_t lowest;
