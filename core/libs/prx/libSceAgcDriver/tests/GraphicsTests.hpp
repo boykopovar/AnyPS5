@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <string_view>
 #include <vector>
 
 struct DetilerCapture {
@@ -34,9 +35,10 @@ struct TextureDetilerTestAccess {
 void RunTextureFormatTests();
 void RunSampledFormatMessageTests();
 void RunTextureTilingTests();
+void RunTextureTilingMessageTests();
 void RunGuestTextureResourceTests();
 void RunGuestTextureResourceMessageTests();
-void RunDepthSurfaceReuseTests();
+void RunDepthSurfaceReuseTests(std::string_view mode = {});
 void RunGuestSamplerResourceTests();
 #ifdef APS5_AGC_ALLOCATION_COUNT
 void RunSamplerBorderColorMessageTests();

@@ -1011,6 +1011,77 @@ class ShaderCountsTests(unittest.TestCase):
         self.assertIsNone(progress_history.shader_counts(point, "other"))
         self.assertEqual(progress_history.shader_counts(point, "gfx1013"), 7)
 
+    def test_measure_and_render_without_shader_tree(self):
+        import csv
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", directory], check=True)
+            library = root / "core/libs/prx/libSceExample"
+            library.mkdir(parents=True, exist_ok=True)
+            (library / "Export.cpp").write_text("int APS5_VABI A() { return 0; }\n", encoding="utf-8")
+            env = {**os.environ, "GIT_AUTHOR_DATE": "2026-12-01T12:00:00Z", "GIT_COMMITTER_DATE": "2026-12-01T12:00:00Z"}
+            subprocess.run(["git", "-C", directory, "add", "-A"], check=True)
+            subprocess.run(["git", "-C", directory, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "prx only"],
+                           check=True, env=env)
+            output = root / "reports"
+            cache = root / "cache.json"
+            with patch.multiple(progress, ROOT=root, PRX=root / "core/libs/prx", OPCODES=root / OPCODES):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    progress_history.main([str(output), "--csv", "--cache", str(cache)])
+                with contextlib.redirect_stdout(io.StringIO()), \
+                        patch.object(progress_history, "measure", side_effect=AssertionError("cache missed")):
+                    progress_history.main([str(output), "--csv", "--cache", str(cache)])
+            points = json.loads((output / "history.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(points), 1)
+            self.assertEqual(points[0]["libraries"], {"done": 1, "total": 1, "percent": 100.0})
+            self.assertIsNone(points[0]["shaders"])
+            self.assertIsNone(points[0]["shader_metric"])
+            self.assertIn("System library functions", (output / "history.svg").read_text(encoding="utf-8"))
+            self.assertNotIn("RDNA2 reference shader forms", (output / "history.svg").read_text(encoding="utf-8"))
+            with (output / "history.csv").open(newline="", encoding="utf-8") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(rows[0]["shaders_done"], "")
+            self.assertEqual(rows[0]["shader_metric"], "")
+
+    def test_skips_commits_without_opcodes_when_ref_has_shader_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", directory], check=True)
+            empty_lib = root / "core/libs/prx/libSceEmpty"
+            empty_lib.mkdir(parents=True, exist_ok=True)
+            (empty_lib / "CMakeLists.txt").write_text("# empty\n", encoding="utf-8")
+            env_1 = {**os.environ, "GIT_AUTHOR_DATE": "2026-08-20T12:00:00Z", "GIT_COMMITTER_DATE": "2026-08-20T12:00:00Z"}
+            subprocess.run(["git", "-C", directory, "add", "-A"], check=True)
+            subprocess.run(["git", "-C", directory, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "empty prx"],
+                           check=True, env=env_1)
+            lib = root / "core/libs/prx/libSceExample"
+            lib.mkdir(parents=True, exist_ok=True)
+            (lib / "Export.cpp").write_text("int APS5_VABI A() { return 0; }\n", encoding="utf-8")
+            env_2 = {**os.environ, "GIT_AUTHOR_DATE": "2026-08-25T12:00:00Z", "GIT_COMMITTER_DATE": "2026-08-25T12:00:00Z"}
+            subprocess.run(["git", "-C", directory, "add", "-A"], check=True)
+            subprocess.run(["git", "-C", directory, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "prx before shader"],
+                           check=True, env=env_2)
+            commit(root, "2026-09-15", "with shader", "int APS5_VABI A() { return 0; }\nint APS5_VABI B() { return 0; }\n")
+            subprocess.run(["git", "-C", directory, "branch", "with-shader"], check=True)
+            subprocess.run(["git", "-C", directory, "rm", "-rq", "core/shader"], check=True)
+            env_4 = {**os.environ, "GIT_AUTHOR_DATE": "2026-09-16T12:00:00Z", "GIT_COMMITTER_DATE": "2026-09-16T12:00:00Z"}
+            subprocess.run(["git", "-C", directory, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "drop shader"],
+                           check=True, env=env_4)
+            cache = root / "cache.json"
+            with patch.multiple(progress, ROOT=root, PRX=root / "core/libs/prx", OPCODES=root / OPCODES):
+                with_shader = progress_history.collect("with-shader", cache)
+                self.assertEqual([point["date"] for point in with_shader], ["2026-09-15"])
+                self.assertEqual(with_shader[0]["shader_metric"], "legacy")
+                without_shader = progress_history.collect("HEAD", cache)
+                self.assertEqual([point["date"] for point in without_shader],
+                                 ["2026-08-20", "2026-08-25", "2026-09-15", "2026-09-16"])
+                self.assertIsNone(without_shader[0]["shaders"])
+                self.assertEqual(without_shader[2]["shader_metric"], "legacy")
+                self.assertIsNone(without_shader[3]["shaders"])
+                self.assertIsNone(without_shader[3]["shader_metric"])
+                again_with_shader = progress_history.collect("with-shader", cache)
+                self.assertEqual([point["date"] for point in again_with_shader], ["2026-09-15"])
+
 
     def test_main_reconfigures_streams(self):
         class Stream:
@@ -1038,6 +1109,78 @@ class ShaderCountsTests(unittest.TestCase):
         self.assertEqual(out.errors, "backslashreplace")
         self.assertEqual(err.encoding, "utf-8")
         self.assertEqual(err.errors, "backslashreplace")
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def points(self):
+        metric = {"done": 1, "total": 2, "percent": 50}
+        return [{"date": "2026-01-01", "commit": "a" * 40, "libraries": metric, "shaders": metric}]
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            stream = os.fdopen(write_fd, "w", encoding="utf-8")
+            errors = io.StringIO()
+            try:
+                with patch.object(progress_history, "collect", return_value=self.points()), \
+                        patch.object(sys, "stdout", stream), patch.object(sys, "stderr", errors):
+                    code = progress_history.main([str(Path(directory) / "reports")])
+                stream.close()
+                self.assertIsNone(code)
+                self.assertEqual(errors.getvalue(), "")
+            finally:
+                if not stream.closed:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = progress_history.sys.stdout
+        try:
+            progress_history.sys.stdout = None
+            progress_history.write_stdout("output")
+        finally:
+            progress_history.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = progress_history.sys.stdout
+        try:
+            broken = BrokenPipe()
+            progress_history.sys.stdout = broken
+            with patch.object(progress_history.os, "open", side_effect=OSError(24, "too many open files")):
+                progress_history.write_stdout("output")
+            self.assertIsNot(progress_history.sys.stdout, broken)
+            progress_history.sys.stdout.flush()
+        finally:
+            progress_history.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = progress_history.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            progress_history.sys.stdout = broken
+            with patch.object(progress_history.os, "open", return_value=devnull), \
+                    patch.object(progress_history.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                progress_history.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(progress_history.sys.stdout, broken)
+            progress_history.sys.stdout.flush()
+        finally:
+            progress_history.sys.stdout = original
 
 
 if __name__ == "__main__":

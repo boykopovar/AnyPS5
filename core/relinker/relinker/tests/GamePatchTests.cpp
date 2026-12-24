@@ -759,6 +759,37 @@ void manifest() {
     require(based.find("main_target = \"main.elf\"\nlinux_base = 0x400000\n") != std::string::npos && ParsePatchFile(based).LinuxBase == 0x400000, "linux_base did not round-trip");
     rejectsText(header("linux_base = \"0x400000\"\n"), 2, "linux_base must be a non-negative integer");
     rejectsText(header("linux_base = -1\n"), 2, "linux_base must be a non-negative integer");
+    const auto entryWith = [&](const std::string& key, const std::string& value) {
+        std::string body = "[[patch]]\n" + key + " = " + value + "\n";
+        for (const std::string other : {"target = \"main.elf\"", "va = 0", "expected = \"00\"", "value = \"01\""})
+            if (!other.starts_with(key + " ")) body += other + "\n";
+        return header(body);
+    };
+    rejectsText(entryWith("name", "5"), 3, "name must be a nonempty string of [a-z0-9_]: `5`");
+    rejectsText(entryWith("target", "7"), 3, "target must be a nonempty string: `7`");
+    rejectsText(entryWith("va", "-16"), 3, "va must be a nonnegative integer: `-16`");
+    rejectsText(entryWith("output_rva", "0x100000000"), 3, "output_rva must be an integer from 0 to 0xffffffff: `0x100000000`");
+    rejectsText(entryWith("type", "32"), 3, "type must be a string: `32`");
+    rejectsText(entryWith("description", "12"), 3, "description must be a string: `12`");
+}
+
+void rejectedValues() {
+    rejectsText("format = 2\n", 1, "unsupported format: `2`");
+    rejectsText("format = \"1\"\n", 1, "format must be an integer: `1`");
+    rejectsText(header("main_target = 5\n"), 2, "main_target must be a nonempty string: `5`");
+    rejectsText(header("linux_base = -1\n"), 2, "linux_base must be a non-negative integer: `-1`");
+    const auto untyped = [](const std::string& expected, const std::string& value) {
+        return header("[[patch]]\ntarget = \"a\"\nva = 1\nexpected = " + expected + "\nvalue = " + value + "\n");
+    };
+    rejectsText(untyped("0x10", "\"01\""), 5, "expected must be a hex byte string without a type: `0x10`");
+    rejectsText(untyped("\"00\"", "17"), 6, "value must be a hex byte string without a type: `17`");
+    rejectsText(untyped("\"00\"", "\"0102\""), 6, "expected and value must have the same width: `0102`");
+    rejects([] { ParsePatchFile(typedEntry("u8", "256", "0")); }, "expected does not fit u8: `256`");
+    rejects([] { ParsePatchFile(typedEntry("i8", "0", "-129")); }, "value does not fit i8: `-129`");
+    rejects([] { ParsePatchFile(typedEntry("u32", "0", "7", "min = 8\n")); }, "value is below min: `7`");
+    rejects([] { ParsePatchFile(typedEntry("u32", "0", "0x9", "max = 8\n")); }, "value is above max: `0x9`");
+    rejects([] { ParsePatchFile(typedEntry("u32", "0", "8", "align = -4\n")); }, "align must be positive: `-4`");
+    rejects([] { ParsePatchFile(typedEntry("u32", "0", "12", "align = 8\n")); }, "value is not a multiple of align: `12`");
 }
 
 void reservedNames() {
@@ -861,6 +892,7 @@ int main() {
         rangeFailureInVerify();
         verifyWindowsOutput();
         manifest();
+        rejectedValues();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

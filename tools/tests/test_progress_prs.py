@@ -1,3 +1,4 @@
+import os
 import sys
 from datetime import datetime, timezone
 import subprocess
@@ -262,6 +263,34 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertEqual(excluded, {2: "head_unavailable", 3: "dependency_excluded"})
         self.assertEqual(progress_prs.measure(self.root, combined)["done"], 1)
 
+    def test_custom_base_branch_is_forwarded_to_open_prs_and_fetch(self):
+        custom_base = self.branch(1, {"first": "1"})["sha"]
+        self.git("branch", "AnyKyty", custom_base)
+        remote = Path(self.temp.name) / "fixture" / "repo.git"
+        subprocess.run(["git", "clone", "-q", "--mirror", str(self.root), str(remote)], check=True)
+        checkout = Path(self.temp.name) / "checkout"
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        with patch.object(progress_prs, "REMOTE", self.temp.name), \
+                patch.object(progress_prs.pr_overlap, "open_prs", return_value={}) as open_prs:
+            pulls, base = progress_prs.collect_open_prs("fixture/repo", checkout, base="AnyKyty")
+        open_prs.assert_called_once_with("AnyKyty")
+        self.assertEqual(pulls, {})
+        self.assertEqual(base, custom_base)
+
+    def test_cli_base_argument_defaults_to_main_and_accepts_override(self):
+        output = Path(self.temp.name) / "out.json"
+        with patch.object(progress_prs, "estimate", return_value={"available": True}) as estimate:
+            rc = progress_prs.main(["--repo", "simnJS/AnyPS5", "--base", "AnyKyty", "--root", str(self.root),
+                                    "--output", str(output)])
+        self.assertEqual(rc, 0)
+        estimate.assert_called_once_with("simnJS/AnyPS5", self.root, "AnyKyty")
+
+        with patch.dict(progress_prs.os.environ, {}, clear=True), \
+                patch.object(progress_prs, "estimate", return_value={"available": True}) as estimate:
+            rc = progress_prs.main(["--root", str(self.root), "--output", str(output)])
+        self.assertEqual(rc, 0)
+        estimate.assert_called_once_with("boykopovar/AnyPS5", self.root, "main")
+
     def test_unavailable_estimate_keeps_failure_reason(self):
         with patch.object(progress_prs, "collect_open_prs", side_effect=RuntimeError("API unavailable")):
             result = progress_prs.estimate("boykopovar/AnyPS5", self.root)
@@ -449,6 +478,73 @@ class MainTests(unittest.TestCase):
                 progress_prs.main(["--output", directory])
             self.assertEqual(raised.exception.code, 2)
             estimate.assert_not_called()
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def run_closed(self, available):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        output = Path(directory.name) / "progress.json"
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        stream = os.fdopen(write_fd, "w", encoding="utf-8")
+        try:
+            with patch.object(progress_prs, "estimate", return_value={"available": available}), \
+                    patch.object(sys, "stdout", stream):
+                return progress_prs.main(["--root", str(Path(directory.name)), "--output", str(output)])
+        finally:
+            stream.close()
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        for available, expected in ((True, 0), (False, 1)):
+            with self.subTest(available=available):
+                self.assertEqual(self.run_closed(available), expected)
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = progress_prs.sys.stdout
+        try:
+            progress_prs.sys.stdout = None
+            progress_prs.write_stdout("output")
+        finally:
+            progress_prs.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = progress_prs.sys.stdout
+        try:
+            broken = BrokenPipe()
+            progress_prs.sys.stdout = broken
+            with patch.object(progress_prs.os, "open", side_effect=OSError(24, "too many open files")):
+                progress_prs.write_stdout("output")
+            self.assertIsNot(progress_prs.sys.stdout, broken)
+            progress_prs.sys.stdout.flush()
+        finally:
+            progress_prs.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = progress_prs.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            progress_prs.sys.stdout = broken
+            with patch.object(progress_prs.os, "open", return_value=devnull), \
+                    patch.object(progress_prs.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                progress_prs.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(progress_prs.sys.stdout, broken)
+            progress_prs.sys.stdout.flush()
+        finally:
+            progress_prs.sys.stdout = original
 
 
 if __name__ == "__main__":

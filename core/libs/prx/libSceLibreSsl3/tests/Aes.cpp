@@ -10,6 +10,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <source_location>
+#include <string_view>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -39,13 +40,14 @@ void Require(bool condition, std::source_location location = std::source_locatio
     std::abort();
 }
 
-template<typename TAction> void RequireInvalidArgument(TAction action, std::source_location location = std::source_location::current()) {
+template<typename TAction> void RequireFault(TAction action, std::source_location location = std::source_location::current()) {
+    bool faulted = false;
     try {
         action();
-    } catch (const std::invalid_argument&) {
-        return;
+    } catch (const std::runtime_error& error) {
+        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
     }
-    Require(false, location);
+    Require(faulted, location);
 }
 
 Bytes Hex(std::string_view text) {
@@ -160,19 +162,19 @@ void TestInPlace() {
 void TestNullArguments() {
     AesKey key = DecryptKey(Sequence(16));
     Bytes out(Rfc41.size(), 0xCC);
-    RequireInvalidArgument([&] { AES_unwrap_key_nid_postfix(nullptr, nullptr, out.data(), Rfc41.data(), 24); });
-    RequireInvalidArgument([&] { AES_unwrap_key_nid_postfix(&key, nullptr, nullptr, Rfc41.data(), 24); });
-    RequireInvalidArgument([&] { AES_unwrap_key_nid_postfix(&key, nullptr, out.data(), nullptr, 24); });
+    RequireFault([&] { AES_unwrap_key_nid_postfix(nullptr, nullptr, out.data(), Rfc41.data(), 24); });
+    RequireFault([&] { AES_unwrap_key_nid_postfix(&key, nullptr, nullptr, Rfc41.data(), 24); });
+    RequireFault([&] { AES_unwrap_key_nid_postfix(&key, nullptr, out.data(), nullptr, 24); });
     Require(Filled(out.data(), out.size(), 0xCC));
     const auto* const unreadable = reinterpret_cast<const unsigned char*>(0x10);
     errno = 71;
-    RequireInvalidArgument([&] { AES_unwrap_key_nid_postfix(reinterpret_cast<AesKey*>(0x10), nullptr, out.data(), Rfc41.data(), 24); });
-    RequireInvalidArgument([&] { AES_unwrap_key_nid_postfix(&key, nullptr, out.data(), unreadable, 24); });
-    RequireInvalidArgument([&] { AES_unwrap_key_nid_postfix(&key, unreadable, out.data(), Rfc41.data(), 24); });
-    RequireInvalidArgument([&] { AES_unwrap_key_nid_postfix(&key, nullptr, reinterpret_cast<unsigned char*>(0x10), Rfc41.data(), 24); });
+    RequireFault([&] { AES_unwrap_key_nid_postfix(reinterpret_cast<AesKey*>(0x10), nullptr, out.data(), Rfc41.data(), 24); });
+    RequireFault([&] { AES_unwrap_key_nid_postfix(&key, nullptr, out.data(), unreadable, 24); });
+    RequireFault([&] { AES_unwrap_key_nid_postfix(&key, unreadable, out.data(), Rfc41.data(), 24); });
+    RequireFault([&] { AES_unwrap_key_nid_postfix(&key, nullptr, reinterpret_cast<unsigned char*>(0x10), Rfc41.data(), 24); });
     Require(errno == 71 && Filled(out.data(), out.size(), 0xCC));
     const long peakBefore = PeakKilobytes();
-    RequireInvalidArgument([&] { AES_unwrap_key_nid_postfix(&key, nullptr, out.data(), unreadable, 0x7ffffff8u); });
+    RequireFault([&] { AES_unwrap_key_nid_postfix(&key, nullptr, out.data(), unreadable, 0x7ffffff8u); });
     Require(errno == 71 && Filled(out.data(), out.size(), 0xCC));
     Require(PeakKilobytes() - peakBefore < 64 * 1024);
 }
