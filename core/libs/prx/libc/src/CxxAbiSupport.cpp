@@ -7,6 +7,7 @@
 
 #include "prx/libc/include/specifics/itanium/CxxAbi.hpp"
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +27,18 @@
 
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+
+namespace {
+
+void WaitForInitializer(std::condition_variable& changed, std::unique_lock<std::mutex>& lock) {
+    constexpr auto Slice = std::chrono::milliseconds(10);
+    changed.wait_for(lock, Slice);
+    lock.unlock();
+    ReapRaisedDeliveries_nid_no_patch();
+    lock.lock();
+}
+
+}
 
 extern "C" {
 
@@ -134,10 +147,11 @@ int APS5_VABI _ZSt13_Execute_onceRSt9once_flagPFiPvS1_PS1_ES1__nid_postfix(
     static std::unordered_set<int*> running;
     std::unique_lock lock(mutex);
     bool readable = false;
-    changed.wait(lock, [&] {
+    for (;;) {
         readable = readFlag(value);
-        return !readable || value != 0 || !running.contains(flag);
-    });
+        if (!readable || value != 0 || !running.contains(flag)) break;
+        WaitForInitializer(changed, lock);
+    }
     errno = savedErrno;
     if (!readable || value != 0) return 1;
     if (!writeFlag(0)) return 1;
@@ -181,7 +195,7 @@ void APS5_VABI _ZNSt3__111__call_onceERVmPvPFvS2_E_nid_postfix(
         errno = savedErrno;
         if (!readable) throw std::invalid_argument("call_once flag is unreadable");
         if (state == 1) {
-            changed.wait(lock);
+            WaitForInitializer(changed, lock);
             continue;
         }
         if (state != 0) return;
