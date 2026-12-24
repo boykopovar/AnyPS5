@@ -867,6 +867,43 @@ static void CheckVirtualQueryReadsOneState() {
     Require(sceKernelReleaseDirectMemory(phys, page * pages) == 0);
 }
 
+static void CheckVirtualQueryReadsItsNeighboursOnce() {
+    constexpr std::size_t page = 0x4000;
+    constexpr std::size_t pages = 3;
+    constexpr int wantedQueries = 20000;
+    struct Step {
+        std::size_t page;
+        int protection;
+    };
+    constexpr std::array<Step, 4> steps{{{2, 3}, {0, 1}, {0, 3}, {2, 1}}};
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * pages, 0, 0, &phys) == 0);
+    void* mapped = nullptr;
+    Require(sceKernelMapDirectMemory(&mapped, page * pages, 3, 0, phys, 0) == 0);
+    auto* const base = static_cast<unsigned char*>(mapped);
+    Require(sceKernelMprotect(base + page * steps.back().page, page, steps.back().protection) == 0);
+    std::atomic<int> queries{0};
+    std::atomic<int> changes{0};
+    std::thread protector([&] {
+        while (queries.load() < wantedQueries) {
+            const auto& step = steps[static_cast<std::size_t>(changes.load()) % steps.size()];
+            Require(sceKernelMprotect(base + page * step.page, page, step.protection) == 0);
+            changes.fetch_add(1);
+        }
+    });
+    while (changes.load() < 2) std::this_thread::yield();
+    const auto middle = reinterpret_cast<std::uintptr_t>(base) + page;
+    for (; queries.load() < wantedQueries; queries.fetch_add(1)) {
+        VirtualQueryInfo info{};
+        Require(sceKernelVirtualQuery(base + page, 0, &info, sizeof(info)) == 0);
+        Require(info.protection == 3 && info.start <= middle && info.end >= middle + page);
+        Require(info.start != middle || info.end != middle + page);
+    }
+    protector.join();
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * pages) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page * pages) == 0);
+}
+
 static void CheckVirtualQueryOfADirectMapAcrossAllocations() {
     constexpr std::size_t page = 0x4000;
     std::int64_t phys = 0;
@@ -5582,7 +5619,7 @@ static double MapAcrossBackingsSeconds(std::int64_t phys, std::size_t backings) 
         std::uint64_t offset = 0;
         int type = 0;
         Require(QueryNextDirectMapping(last, last + page, &start, &end, &offset) && start == last && end == last + page);
-        Require(QueryDirectMapping(last, &start, &end, &offset, &type) && start == reinterpret_cast<std::uintptr_t>(mapped) && end == last + page);
+        Require(QueryDirectMapping(last, &start, &end, &offset, &type) && start == last && end == last + page);
         Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), page * backings) == 0);
     }
     return best;
@@ -6693,6 +6730,7 @@ int main(int argc, char** argv) {
     CheckVirtualQueryReportsOneRangePerMap();
     CheckVirtualQueryKeepsSeparateMapsApart();
     CheckVirtualQueryReadsOneState();
+    CheckVirtualQueryReadsItsNeighboursOnce();
     CheckVirtualQueryOfADirectMapAcrossAllocations();
     CheckMunmapOverUnmappedPages();
     CheckPageTableStats();

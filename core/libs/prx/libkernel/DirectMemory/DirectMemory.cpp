@@ -2496,7 +2496,7 @@ void GuestPageTableUsage(std::uint64_t granularity, std::uint64_t* cpuEntries, s
     *gpuEntries = gpu;
 }
 
-bool QueryDirectMapping(std::uintptr_t address, std::uintptr_t* start, std::uintptr_t* end, std::uint64_t* offset, int* memoryType) {
+bool QueryDirectMapping(std::uintptr_t address, std::uintptr_t* start, std::uintptr_t* end, std::uint64_t* offset, int* memoryType, std::uintptr_t mapStart, std::uintptr_t mapEnd) {
     std::uint64_t phys;
     {
         std::lock_guard lock(g_directLock);
@@ -2513,10 +2513,7 @@ bool QueryDirectMapping(std::uintptr_t address, std::uintptr_t* start, std::uint
             const auto& [pieceStart, piece] = *std::prev(after);
             return at < piece.end && piece.phys + (at - pieceStart) + address == phys + at;
         };
-        std::uintptr_t mapStart = 0;
-        std::uintptr_t mapEnd = 0;
-        int prot = 0;
-        if (GuestMapRange(address, &mapStart, &mapEnd, &prot) && sameRun(mapStart) && sameRun(mapEnd - 1)) {
+        if (mapStart < mapEnd && sameRun(mapStart) && sameRun(mapEnd - 1)) {
             *start = mapStart;
             *end = mapEnd;
         }
