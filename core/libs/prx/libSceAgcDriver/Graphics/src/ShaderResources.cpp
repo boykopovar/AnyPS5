@@ -1527,7 +1527,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
                 if (gpuWritePending) counters.pendingReads.fetch_add(1, std::memory_order_relaxed);
                 const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::TextureCompare);
                 if (it->slabs.has_value()) return equalsCommittedSlabs(address, *it->slabs, it->bytes);
-                if (const auto known = TakePrecompared(it->serial); known.has_value() && !gpuWritePending && !GuestWritesQueuedIn(address, bytes)) {
+                if (const auto known = snapshotGeneration == 0 ? TakePrecompared(it->serial) : std::nullopt; known.has_value() && !gpuWritePending && !GuestWritesQueuedIn(address, bytes)) {
                     GuestMemory::FlushGpuWrites(address, bytes);
                     if (digested) counters.digestCompares.fetch_add(1, std::memory_order_relaxed);
                     counters.precompareUsed.fetch_add(1, std::memory_order_relaxed);
