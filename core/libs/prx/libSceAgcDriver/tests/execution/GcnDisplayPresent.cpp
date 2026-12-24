@@ -187,6 +187,27 @@ void CheckScreenshot(const std::filesystem::path& path, const std::vector<std::b
     Require(worst <= 1, std::string(what) + ": the screenshot differs from the expected pixels by " + std::to_string(worst));
 }
 
+void CheckHdrScreenshot(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    const std::vector<std::uint8_t> png((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    const auto header = Decoder::Png::ParseHeader(png);
+    Require(header && header->width == Width && header->height == Height && header->bitDepth == 16 &&
+            header->colorType == Decoder::Png::ColorType::Rgb, "the window screenshot is a 16-bit RGB PNG at the buffer extent");
+    const auto rgba = Decoder::Png::DecodeRgba16(png);
+    Require(rgba.size() == PixelBytes, "the HDR window screenshot does not decode");
+    for (std::uint32_t y = 0; y < Height; ++y) {
+        for (std::uint32_t x = 0; x < Width; ++x) {
+            const auto word = PqTexel(x, y);
+            const auto index = (static_cast<std::size_t>(y) * Width + x) * 4;
+            for (std::uint32_t channel = 0; channel < 3; ++channel) {
+                const auto code = (word >> (channel * 10u)) & 1023u;
+                Require(rgba[index + channel] == (code * 65535u + 511u) / 1023u, "the window screenshot changed a PQ code");
+            }
+        }
+    }
+    std::printf("HDR_WINDOW_PNG pq_pixels=%zu\n", rgba.size() / 4);
+}
+
 int Run(bool fileTrigger) {
     SetEnvironment("APS5_DUMP_FRAMES", "3");
     SetEnvironment("APS5_DUMP_SCALE", "1");
@@ -307,7 +328,8 @@ int Run(bool fileTrigger) {
     CheckScreenshot(sdrScreenshot, ExpectedBgra8(), "SDR presentation of the 8-bit buffer");
     if (hdr) {
         FindDump(dumps, hdrPq, "CPU dump of the HDR10 presentation");
-        CheckScreenshot(hdrScreenshot, hdrPq, "HDR10 presentation of the PQ buffer");
+        if (AgcDriver::Screenshot::HdrRequested()) CheckHdrScreenshot(hdrScreenshot);
+        else CheckScreenshot(hdrScreenshot, hdrPq, "HDR10 presentation of the PQ buffer");
     }
     std::puts(hdr ? "PS4 display presentation tests passed, SDR and HDR10" : "PS4 display presentation tests passed, SDR only");
     return 0;

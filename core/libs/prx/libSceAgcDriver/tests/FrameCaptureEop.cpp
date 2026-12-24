@@ -15,6 +15,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -36,6 +37,7 @@
 #include <io.h>
 #include <windows.h>
 #else
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -540,6 +542,45 @@ void finishedWithin(const std::function<void()>& call, const char* what) {
     finished.get();
 }
 
+class RefusedSnapshotWrites {
+public:
+    static constexpr std::uint32_t WritableBytes = 64;
+
+    explicit RefusedSnapshotWrites(const std::filesystem::path& directory) {
+        std::filesystem::create_directories(directory);
+#ifdef _WIN32
+        file = CreateFileW((directory / FrameCaptureWriter::MemoryName).c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        OVERLAPPED from{};
+        from.Offset = WritableBytes;
+        check(file != INVALID_HANDLE_VALUE && LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, 0, &from), "could not lock the memory file");
+#else
+        previousSignal = std::signal(SIGXFSZ, SIG_IGN);
+        check(getrlimit(RLIMIT_FSIZE, &previous) == 0, "could not read the file size limit");
+        rlimit limit = previous;
+        limit.rlim_cur = WritableBytes;
+        check(setrlimit(RLIMIT_FSIZE, &limit) == 0, "could not limit the file size");
+#endif
+    }
+    RefusedSnapshotWrites(const RefusedSnapshotWrites&) = delete;
+    RefusedSnapshotWrites& operator=(const RefusedSnapshotWrites&) = delete;
+    ~RefusedSnapshotWrites() {
+#ifdef _WIN32
+        CloseHandle(file);
+#else
+        setrlimit(RLIMIT_FSIZE, &previous);
+        std::signal(SIGXFSZ, previousSignal);
+#endif
+    }
+
+private:
+#ifdef _WIN32
+    HANDLE file = INVALID_HANDLE_VALUE;
+#else
+    rlimit previous{};
+    void (*previousSignal)(int) = SIG_DFL;
+#endif
+};
+
 void testRecorderBeforeFirstSubmission(const std::string& mode) {
     auto* const recorder = AgcDriver::FrameRecorder::Active();
     check(recorder != nullptr, "the frame recorder is not active");
@@ -574,6 +615,29 @@ void testRecorderBeforeFirstSubmission(const std::string& mode) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> changed;
         AgcDriver::GuestMemory::ChangedComparedPages(page, PageBytes, changed);
         check(changed.empty(), "failed capture startup left page comparison enabled");
+        return;
+    }
+    if (mode == "before_write_failure") {
+        constexpr std::size_t CommandPageBytes = 4096;
+        std::uint32_t noise = 0x9e3779b9u;
+        for (std::size_t at = CommandPageBytes; at < BlockBytes; ++at) {
+            noise ^= noise << 13u;
+            noise ^= noise >> 17u;
+            noise ^= noise << 5u;
+            block[at] = static_cast<std::byte>(noise);
+        }
+        bool failed = false;
+        bool accepted = false;
+        {
+            const RefusedSnapshotWrites refused(directory);
+            try {
+                recorder->Submit(packet, 0, [&] { accepted = true; });
+            } catch (const std::runtime_error& failure) {
+                failed = std::string_view(failure.what()).find(FrameCaptureWriter::MemoryName) != std::string_view::npos;
+            }
+        }
+        check(failed && !accepted, "a capture startup whose snapshot could not be written was accepted");
+        check(!AgcDriver::FrameRecorder::NotingGpuStoresForTest(), "failed capture startup left GPU-store tracking enabled");
         return;
     }
     if (mode == "before_prior") {
@@ -1003,7 +1067,7 @@ void testBusyStartBesideHeldWriter() {
     check(std::atomic_ref<std::uint32_t>(*next).load() == 1, "the REWIND tail released after the parked start did not run");
     const FrameCaptureReader reader(directory);
     check(!reader.Truncated() && reader.Header().find("stopped") == std::string::npos, "the capture started with a queue parked did not finish: " + reader.Header());
-    check(reader.Version() == AgcDriver::FrameCaptureWriter::CallsVersionResumed, "a capture that resumes submissions before its frame start was written as calls format " + std::to_string(reader.Version()) + ", which older replays run once and repeat wrongly");
+    check(reader.Version() == AgcDriver::FrameCaptureWriter::CallsVersion, "a capture that resumes submissions before its frame start was written as calls format " + std::to_string(reader.Version()));
     check(reader.Header().find("\"in_flight_at_start\":3,\"frames\":1,") != std::string::npos, "the capture header does not record one frame started with three submissions in flight: " + reader.Header());
     const auto& calls = reader.Calls();
     const auto frameStart = std::find_if(calls.begin(), calls.end(), [](const auto& call) { return call.kind == FrameCallKind::FrameStart; });
@@ -1115,6 +1179,7 @@ void testSnapshotRefusesReleasedWait() {
                   static_cast<unsigned long long>(addressOf(control)));
     const bool refused = refusedLog.find(expected) != std::string::npos;
     check(refused, "the capture started although the title released the parked REWIND while the snapshot was read:\n" + refusedLog);
+    check(!AgcDriver::FrameRecorder::NotingGpuStoresForTest(), "a refused start still notes GPU stores");
     const FrameCaptureReader previous(directory);
     check(!previous.Truncated() && previous.Header().find("\"previous\":true") != std::string::npos, "a refused start discarded the previous capture");
     check(previous.Calls().size() == 1 && previous.Calls().front().kind == AgcDriver::FrameCallKind::End, "a refused start lost the previous End call");
@@ -1213,6 +1278,7 @@ void testSnapshotRefusesReleasedWait() {
     AgcDriver::FrameRecorder::SetBeforeSnapshotValidationForTest({});
     std::filesystem::remove(trigger);
     check(snapshotFailed, "startup did not propagate the original snapshot exception");
+    check(!AgcDriver::FrameRecorder::NotingGpuStoresForTest(), "a failed start still notes GPU stores");
     check(std::distance(std::filesystem::directory_iterator(directory), {}) == 3, "a snapshot exception left staging files behind");
     check(FrameCaptureReader(directory).Header().find("\"previous\":true") != std::string::npos, "a snapshot exception discarded the previous capture");
 
@@ -1222,7 +1288,7 @@ void testSnapshotRefusesReleasedWait() {
     AgcDriverWaitIdle_nid_postfix();
     const FrameCaptureReader reader(directory);
     check(!reader.Truncated() && reader.Header().find("stopped") == std::string::npos, "the capture started after an abandoned start did not finish: " + reader.Header());
-    check(reader.Version() == 2 && reader.Header().find("\"in_flight_at_start\":0,\"frames\":1,") != std::string::npos, "the capture started with nothing in flight is not calls format 2 with one frame: " + reader.Header());
+    check(reader.Version() == FrameCaptureWriter::CallsVersion && reader.Header().find("\"in_flight_at_start\":0,\"frames\":1,") != std::string::npos, "the capture started with nothing in flight is not calls format " + std::to_string(FrameCaptureWriter::CallsVersion) + " with one frame: " + reader.Header());
     const auto ranges = std::ranges::count_if(reader.Chunks(), [&](const auto& chunk) { return chunk.kind == FrameMemoryKind::Range && chunk.address == addressOf(block); });
     check(ranges == 1, "the capture lists the range of the abandoned start " + std::to_string(ranges) + " times");
     const bool snapshotted = std::ranges::any_of(reader.Chunks(), [&](const auto& chunk) {
