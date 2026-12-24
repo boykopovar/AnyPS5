@@ -784,8 +784,8 @@ void TestMalformedResponderName() {
     }
 }
 
-void TestResponderNameAllocationFailures() {
-    auto* response = Decode(Response(NamedBasic(PlainName)));
+void RequireResponderNameAllocationFailures(const Bytes& name, int unreported) {
+    auto* response = Decode(Response(NamedBasic(name)));
     const std::size_t before = live.size();
     allocations = 0;
     auto* basic = OCSP_response_get1_basic_nid_postfix(response);
@@ -799,7 +799,7 @@ void TestResponderNameAllocationFailures() {
     bufferGrow.insert(bufferGrow.end(), outer.begin(), outer.end());
     int bufferNews = 0;
     int bufferGrows = 0;
-    int canonicals = 0;
+    int withoutReason = 0;
     for (int index = 0; index < total; ++index) {
         ERR_clear_error_nid_postfix();
         allocations = 0;
@@ -810,12 +810,18 @@ void TestResponderNameAllocationFailures() {
         const auto errors = Errors();
         if (errors == bufferNew) ++bufferNews;
         else if (errors == bufferGrow) ++bufferGrows;
-        else if (errors == outer) ++canonicals;
+        else if (errors == outer) ++withoutReason;
         else Require(errors.size() >= 2 && errors.front() == Asn1(65) && errors.back() == Asn1(110));
     }
-    Require(bufferNews == 1 && bufferGrows == 1 && canonicals == 1);
+    Require(bufferNews == 1 && bufferGrows == 1 && withoutReason == unreported);
     OCSP_RESPONSE_free_nid_postfix(response);
     Require(live.empty());
+}
+
+void TestResponderNameAllocationFailures() {
+    RequireResponderNameAllocationFailures(PlainName, 1);
+    const Bytes attribute = Attribute(3, Tlv(0x0c, {Text("A")}));
+    RequireResponderNameAllocationFailures(Tlv(0x30, {Tlv(0x31, {attribute, attribute, attribute, attribute, attribute})}), 2);
 }
 
 template<typename TAction> void RequireRejected(TAction action, std::source_location location = std::source_location::current()) {
