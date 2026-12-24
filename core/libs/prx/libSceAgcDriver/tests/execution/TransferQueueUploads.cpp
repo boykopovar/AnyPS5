@@ -3,7 +3,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
-#include "prx/libc/include/GuestAllocations.hpp"
 #include "VulkanTestDevice.hpp"
 #include "BatchHold.hpp"
 #include "../WatchedBlock.hpp"
@@ -442,7 +441,7 @@ void mirroredInputs(AgcDriver::VulkanDevice& device, Recorder& recorder, bool tr
     const auto address = reinterpret_cast<std::uint64_t>(block);
     const auto generation = AgcDriver::GuestMemory::CollectWrites(address, bytes);
     Require(generation != 0, "the watched block has no generation");
-    const auto registry = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    const auto forgetSerial = AgcDriver::GuestMemory::ForgetSerial();
     const auto before = Recorder::TransferCounts();
     std::vector<std::shared_ptr<Buffer>> readbacks;
     constexpr std::size_t inputs = 4;
@@ -453,7 +452,7 @@ void mirroredInputs(AgcDriver::VulkanDevice& device, Recorder& recorder, bool tr
             const auto at = address + input * span;
             auto host = std::make_shared<Buffer>(context, span, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
             std::memcpy(host->Bytes().data(), reinterpret_cast<const void*>(at), span);
-            recorder.KeepDrawSnapshot(at, span, generation, registry, host, Use::Vertex);
+            recorder.KeepDrawSnapshot(at, span, generation, forgetSerial, host, Use::Vertex);
             const auto mirror = recorder.ReusableDrawSnapshot(at, span, Use::Vertex, nullptr, 0, nullptr, 0, nullptr, true);
             Require(mirror != nullptr && mirror != host && !mirror->Mapped(), "a reused draw input came back without its device-local mirror");
             if (!transferQueue) RecordMemoryBarrier(context, recorder.Commands(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
