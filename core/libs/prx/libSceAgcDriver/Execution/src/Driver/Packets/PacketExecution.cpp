@@ -126,7 +126,7 @@ bool sealsWriteOnly(std::span<const std::uint32_t> packet, std::uint32_t opcode)
     if (opcode == 0x58) return true;
     if (opcode != 0x46 || packet.size() < 2) return false;
     switch (packet[1] & 0x3fu) {
-        case 0x07: case 0x0f: case 0x10: case 0x16: case 0x2a: case 0x2c: case 0x2e: case 0x31: return true;
+        case 0x06: case 0x07: case 0x0f: case 0x10: case 0x16: case 0x2a: case 0x2c: case 0x2e: case 0x31: return true;
         default: return false;
     }
 }
