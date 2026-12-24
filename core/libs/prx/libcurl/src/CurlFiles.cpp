@@ -92,14 +92,14 @@ extern char* (*Curl_cstrdup)(const char*);
 #endif
 
 int CurlRename_nid_no_patch(const char* source, const char* destination) {
+    int result = 1;
     try {
         const auto written = HostPath(destination);
-        const int result = CurlHostRename_nid_no_patch(source, destination);
+        result = CurlHostRename_nid_no_patch(source, destination);
         if (result == 0) RecordWrittenPath_nid_no_patch(written);
-        return result;
     } catch (const std::bad_alloc&) {
-        return 1;
     }
+    return result;
 }
 
 #ifdef _WIN32
