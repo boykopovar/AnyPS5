@@ -55,6 +55,7 @@ constexpr std::uint8_t Sentinel = 0xc7;
 constexpr std::array<std::uint32_t, 3> Indices{0, 1, 2};
 constexpr std::size_t VertexOffset = 0x2000;
 constexpr std::uint32_t ComputeQueue = 0x30;
+constexpr std::uint32_t Signalled = 1;
 
 std::byte* ColorMemory = nullptr;
 std::byte* Pool = nullptr;
@@ -221,9 +222,15 @@ void Submit(const std::vector<std::uint32_t>& words, const char* what) {
     Require(sceAgcDriverSubmitDcb(&packet) == 0, std::string("queued indirect read: the submission failed for ") + what);
 }
 
+std::vector<std::uint32_t> WaitRegMem(std::uint64_t address, std::uint32_t reference) {
+    return {0xc0053c00u, 0x13u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), reference, 0xffffffffu, 0u};
+}
+
 void WriteImageBehindQueuedDraw(const char* what) {
-    const auto words = ImageWrite();
-    Packet packet{const_cast<std::uint32_t*>(words.data()), static_cast<std::uint32_t>(words.size()), 0, {}};
+    auto words = WaitRegMem(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&Signalled)), Signalled);
+    const auto write = ImageWrite();
+    words.insert(words.end(), write.begin(), write.end());
+    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
     AgcDriver::Submit(&packet, ComputeQueue);
     const auto poolAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Pool));
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> poolRange{{{poolAddress, poolAddress + PoolBytes}}};
@@ -244,10 +251,6 @@ void RequireCopiedImage(std::size_t bytes, const char* phase) {
     std::size_t differing = 0;
     for (std::size_t i = 0; i < bytes; ++i) differing += Copied[i] != Pool[i] ? 1u : 0u;
     Require(differing == 0, std::string("queued indirect read: ") + phase + ": " + std::to_string(differing) + " of " + std::to_string(bytes) + " copied bytes miss the image's results over the copy source");
-}
-
-std::vector<std::uint32_t> WaitRegMem(std::uint64_t address, std::uint32_t reference) {
-    return {0xc0053c00u, 0x13u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), reference, 0xffffffffu, 0u};
 }
 
 bool IndicesIntact() {

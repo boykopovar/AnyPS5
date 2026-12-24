@@ -55,9 +55,12 @@ constexpr std::uint8_t Sentinel = 0xc7;
 constexpr std::array<std::uint32_t, 3> Indices{0, 1, 2};
 constexpr std::size_t VertexOffset = 0x2000;
 constexpr std::uint32_t ComputeQueue = 0x30;
+constexpr std::uint32_t Signalled = 1;
 constexpr std::size_t ConstantTexelWord = 4;
 constexpr std::uint32_t ConstantTexelValue = 0x3c004700u;
 constexpr std::uint32_t StoredWord = 0x5ca1ab1eu;
+constexpr std::uint32_t RawBounds = 0x30000000u;
+constexpr std::uint32_t DrawnWord = 0xffffffffu;
 
 std::byte* ColorMemory = nullptr;
 std::byte* Pool = nullptr;
@@ -193,8 +196,8 @@ std::vector<std::uint32_t> ImageWrite() {
     return words;
 }
 
-std::vector<std::uint32_t> Draw(const void* vertices, std::size_t count, const void* indices, const RegisteredShader& pixel, std::span<const std::uint32_t> pixelData) {
-    const auto colorAddress = reinterpret_cast<std::uintptr_t>(ColorMemory);
+std::vector<std::uint32_t> Draw(const void* vertices, std::size_t count, const void* indices, const RegisteredShader& pixel, std::span<const std::uint32_t> pixelData, const std::byte* target) {
+    const auto colorAddress = reinterpret_cast<std::uintptr_t>(target);
     const auto indexAddress = reinterpret_cast<std::uintptr_t>(indices);
     const auto vertexAddress = reinterpret_cast<std::uintptr_t>(VertexCode.data());
     const auto pixelAddress = reinterpret_cast<std::uintptr_t>(pixel.shader.code);
@@ -231,7 +234,7 @@ std::vector<std::uint32_t> Draw(const void* vertices, std::size_t count, const v
 }
 
 std::vector<std::uint32_t> Draw(const void* vertices, std::size_t count) {
-    return Draw(vertices, count, Pool, PixelShader, {});
+    return Draw(vertices, count, Pool, PixelShader, {}, ColorMemory);
 }
 
 void Submit(const std::vector<std::uint32_t>& words, const char* what) {
@@ -239,9 +242,15 @@ void Submit(const std::vector<std::uint32_t>& words, const char* what) {
     Require(sceAgcDriverSubmitDcb(&packet) == 0, std::string("queued index read: the submission failed for ") + what);
 }
 
+std::vector<std::uint32_t> WaitRegMem(std::uint64_t address, std::uint32_t reference) {
+    return {0xc0053c00u, 0x13u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), reference, 0xffffffffu, 0u};
+}
+
 void WriteImageBehindQueuedDraw(const char* what) {
-    const auto words = ImageWrite();
-    Packet packet{const_cast<std::uint32_t*>(words.data()), static_cast<std::uint32_t>(words.size()), 0, {}};
+    auto words = WaitRegMem(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&Signalled)), Signalled);
+    const auto write = ImageWrite();
+    words.insert(words.end(), write.begin(), write.end());
+    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
     AgcDriver::Submit(&packet, ComputeQueue);
     const auto poolAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Pool));
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> poolRange{{{poolAddress, poolAddress + PoolBytes}}};
@@ -262,10 +271,6 @@ void RequireCopiedImage(std::size_t bytes, const char* phase) {
     std::size_t differing = 0;
     for (std::size_t i = 0; i < bytes; ++i) differing += Copied[i] != Pool[i] ? 1u : 0u;
     Require(differing == 0, std::string("queued index read: ") + phase + ": " + std::to_string(differing) + " of " + std::to_string(bytes) + " copied bytes miss the image's results over the copy source");
-}
-
-std::vector<std::uint32_t> WaitRegMem(std::uint64_t address, std::uint32_t reference) {
-    return {0xc0053c00u, 0x13u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), reference, 0xffffffffu, 0u};
 }
 
 bool IndicesIntact() {
@@ -353,6 +358,11 @@ void RequireHeldRange(std::uint64_t address, std::size_t bytes, const char* what
     Require(held, std::string("queued index read: the queued draw holds no read of its ") + what + " range");
 }
 
+std::array<std::uint32_t, 5> PoolBufferAnd(std::uint32_t word) {
+    const auto buffer = BufferDescriptor(Pool, 0u, static_cast<std::uint32_t>(PoolBytes));
+    return {buffer[0], buffer[1], buffer[2], buffer[3] | RawBounds, word};
+}
+
 void DrawOverEarlierImage(const RegisteredShader& pixel, std::uint32_t word, const char* phase) {
     ResetPool();
     std::memcpy(Copied, Indices.data(), Indices.size() * sizeof(std::uint32_t));
@@ -361,9 +371,32 @@ void DrawOverEarlierImage(const RegisteredShader& pixel, std::uint32_t word, con
     Require(AgcDriver::Graphics::StorageTexture::AnyPending(), std::string("queued index read: ") + phase + ": the image write left no pending result to order against");
     GateUntilQueued();
     std::fill_n(ColorMemory, ColorBytes, std::byte{0});
-    const auto buffer = BufferDescriptor(Pool, 0u, static_cast<std::uint32_t>(PoolBytes));
-    const std::array<std::uint32_t, 5> pixelData{buffer[0], buffer[1], buffer[2], buffer[3], word};
-    Submit(Draw(Vertices.data(), Vertices.size(), Copied, pixel, pixelData), phase);
+    Submit(Draw(Vertices.data(), Vertices.size(), Copied, pixel, PoolBufferAnd(word), ColorMemory), phase);
+    WaitForCommits();
+    AgcDriverWaitIdle_nid_postfix();
+    RequireTriangle(phase);
+    AgcDriver::GuestMemory::FlushGpuWrites(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Pool)), PoolBytes);
+    AgcDriverWaitIdle_nid_postfix();
+}
+
+std::vector<std::uint32_t> FlushColorCaches() {
+    return {0xc0004600u, 0x410u, 0xc0065800u, 0x06007fc0u, 0xffffffffu, 0xffu, 0u, 0u, 10u, 0xc3b0u};
+}
+
+void DrawOverEarlierTarget(std::uint32_t earlierDraws, const char* phase) {
+    ResetPool();
+    std::memcpy(Copied, Indices.data(), Indices.size() * sizeof(std::uint32_t));
+    std::fill_n(ColorMemory, ColorBytes, std::byte{0});
+    std::vector<std::uint32_t> words;
+    const auto append = [&](const std::vector<std::uint32_t>& packets) { words.insert(words.end(), packets.begin(), packets.end()); };
+    for (std::uint32_t i = 0; i < earlierDraws; ++i) append(Draw(Vertices.data(), Vertices.size(), Copied, PixelShader, {}, Pool));
+    append(FlushColorCaches());
+    append(Draw(Vertices.data(), Vertices.size(), Copied, PixelLoadShader, PoolBufferAnd(DrawnWord), ColorMemory));
+    GateOpen = false;
+    GateUntilQueued();
+    Submit(words, phase);
+    RequireHeldRange(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Pool)), sizeof(DrawnWord) + ConstantTexelWord, "buffer");
+    GateOpen = true;
     WaitForCommits();
     AgcDriverWaitIdle_nid_postfix();
     RequireTriangle(phase);
@@ -489,6 +522,8 @@ int main() {
         DrawOverEarlierImage(PixelStoreShader, StoredWord, "the draw that stores into the earlier image's memory");
         Require(PoolWord(ConstantTexelWord) == StoredWord, "queued index read: the earlier image's results landed over the draw's buffer store");
         Require(PoolWord(ConstantTexelWord + 8) == ConstantTexelValue, "queued index read: the earlier image's results beside the draw's buffer store were lost");
+        DrawOverEarlierTarget(1, "the draw that loads an earlier draw's color target through a buffer");
+        DrawOverEarlierTarget(2, "the draw that loads the color target of two earlier draws through a buffer");
         std::puts("queued index read vs. deferred storage write-back tests passed");
         AgcDriverShutdown_nid_postfix();
         return 0;
