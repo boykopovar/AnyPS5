@@ -62,7 +62,6 @@ public:
         appendFallbacks(key, request);
         appendMesh(key, request);
         appendTessellation(key, request);
-        if (request.target.bindlessImages) append(key, request.graphics && request.graphics->mesh);
         std::uint64_t hash = 0xcbf29ce484222325ull;
         for (const auto value : key) {
             hash ^= value;
@@ -111,7 +110,6 @@ private:
         appendMesh(key, request);
         appendTessellation(key, request);
         append(key, request.target);
-        if (request.target.bindlessImages) append(key, request.graphics && request.graphics->mesh);
         append(key, DebugProbeActive());
         append(key, RayTracingStrict());
         append(key, RayTracingMiss());
