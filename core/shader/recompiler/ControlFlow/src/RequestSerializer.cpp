@@ -930,7 +930,8 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteU32(0x41505335u);
     const bool heapOptions = request.target.bindlessImages || !request.target.bindlessFragmentSubgroups;
     const bool gcnOption = request.gcnGuestShaders.has_value();
-    writer.WriteU32(heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
+    const bool pointSprite = request.context.pixel.has_value() && request.context.pixel->pointSpriteControl != 0u;
+    writer.WriteU32(pointSprite ? 90u : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -998,11 +999,13 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.float16HostNans);
     writer.WriteBool(request.target.meshInlineFunctions);
     writer.WriteBool(request.target.splitWaveGroups);
-    if (request.gcnGuestShaders.has_value()) writer.WriteU8(*request.gcnGuestShaders ? 2u : 1u);
-    if (heapOptions) {
+    if (gcnOption) writer.WriteU8(*request.gcnGuestShaders ? 2u : 1u);
+    else if (pointSprite) writer.WriteU8(0u);
+    if (heapOptions || pointSprite) {
         writer.WriteBool(request.target.bindlessImages);
         writer.WriteBool(request.target.bindlessFragmentSubgroups);
     }
+    if (pointSprite) writer.WriteU32(request.context.pixel->pointSpriteControl);
     if (request.graphics.has_value() && request.graphics->emulateBarycentrics) writer.WriteBool(true);
     return base64Encode(buffer);
 }
@@ -1012,7 +1015,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || (version > 69u && version != 74u && version != 82u) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || (version > 69u && version != 74u && version != 82u && version != 90u) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
@@ -1107,14 +1110,19 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.target.meshInlineFunctions = reader.ReadBool();
     }
     if (version >= 68u) result.request.target.splitWaveGroups = reader.ReadBool();
-    if (version == 69u || version == 82u) {
+    if (version == 69u || version == 82u || version == 90u) {
         const auto gcnGuestShaders = reader.ReadU8();
         if (gcnGuestShaders > 2u) throw std::runtime_error("RequestSerializer: invalid gcnGuestShaders value");
         if (gcnGuestShaders != 0u) result.request.gcnGuestShaders = gcnGuestShaders == 2u;
     }
-    if (version == 74u || version == 82u) {
+    if (version == 74u || version == 82u || version == 90u) {
         result.request.target.bindlessImages = reader.ReadBool();
         result.request.target.bindlessFragmentSubgroups = reader.ReadBool();
+    }
+    if (version == 90u) {
+        const auto pointSpriteControl = reader.ReadU32();
+        if (result.request.context.pixel.has_value()) result.request.context.pixel->pointSpriteControl = pointSpriteControl;
+        else if (pointSpriteControl != 0u) throw std::runtime_error("RequestSerializer: point sprite control without pixel info");
     }
     if (version >= 63u && reader.Remaining() != 0u) {
         if (!reader.ReadBool()) throw std::runtime_error("RequestSerializer: a written emulated barycentrics flag is clear");

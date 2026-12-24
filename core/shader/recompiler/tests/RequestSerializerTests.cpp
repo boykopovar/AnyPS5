@@ -1576,6 +1576,37 @@ void VerifyBindlessGcnGuestShaders() {
     }
 }
 
+void VerifyPointSpriteControl() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    for (const bool options : {false, true}) {
+        ShaderRecompiler::RecompileRequest request{};
+        request.context.pixel = ShaderRecompiler::ShaderPixelStageInfo{};
+        const auto plain = serializer.Serialize(request);
+        Require(DecodeBase64(plain)[4] == 68u);
+        request.context.pixel->pointSpriteControl = 0x486au;
+        if (options) {
+            request.gcnGuestShaders = true;
+            request.target.bindlessImages = true;
+        }
+        const auto encoded = serializer.Serialize(request);
+        const auto bytes = DecodeBase64(encoded);
+        Require(bytes[4] == 90u);
+        const auto replay = serializer.Deserialize(encoded);
+        Require(replay.request.context.pixel.has_value() && replay.request.context.pixel->pointSpriteControl == 0x486au);
+        Require(replay.request.gcnGuestShaders == request.gcnGuestShaders && replay.request.target.bindlessImages == options);
+        Require(serializer.Serialize(replay.request) == encoded);
+        auto truncated = bytes;
+        truncated.pop_back();
+        bool rejected = false;
+        try {
+            static_cast<void>(serializer.Deserialize(EncodeBase64(truncated)));
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        Require(rejected);
+    }
+}
+
 int main() {
     VerifyBindlessGcnGuestShaders();
     VerifyBindlessTargetFlags();
@@ -1585,5 +1616,6 @@ int main() {
     VerifyReplayOptions();
     VerifySingleSampleVersion63();
     VerifyTargetOptions();
+    VerifyPointSpriteControl();
     return VerifyVersion56Compatibility();
 }
