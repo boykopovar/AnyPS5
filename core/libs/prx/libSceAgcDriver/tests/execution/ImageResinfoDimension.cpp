@@ -23,9 +23,11 @@ constexpr std::uint32_t Threads = 32;
 constexpr std::uint32_t Size = 8;
 constexpr std::uint32_t Format32UInt = 20;
 constexpr std::uint32_t Format32Float = 22;
+constexpr std::uint32_t Type1D = 8;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type3D = 10;
 constexpr std::uint32_t TypeCube = 11;
+constexpr std::uint32_t Type1DArray = 12;
 constexpr std::uint32_t Type2DArray = 13;
 constexpr std::uint32_t Type2DMsaa = 14;
 constexpr std::uint32_t Type2DMsaaArray = 15;
@@ -67,13 +69,15 @@ std::array<std::uint32_t, 8> Descriptor(std::uint32_t type, std::uint32_t depth,
     };
 }
 
+using Result = std::array<std::uint32_t, 4>;
+
 std::string Words(const std::array<std::uint32_t, 8>& texture) {
     char text[128];
     std::snprintf(text, sizeof(text), " (T# %08x %08x %08x %08x %08x %08x %08x %08x)", texture[0], texture[1], texture[2], texture[3], texture[4], texture[5], texture[6], texture[7]);
     return text;
 }
 
-std::array<std::uint32_t, 4> Query(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::array<std::uint32_t, 8>& texture) {
+void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::array<std::uint32_t, 8>& texture) {
     Output.fill(0xdeadbeefu);
     std::vector<std::uint32_t> userData(16, 0u);
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(Output.size() * 4u));
@@ -91,6 +95,10 @@ std::array<std::uint32_t, 4> Query(AgcDriver::VulkanDevice& device, std::span<co
     const auto result = ShaderRecompiler::Recompile(request);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
+}
+
+std::array<std::uint32_t, 4> Query(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::array<std::uint32_t, 8>& texture) {
+    Run(device, code, texture);
     for (std::uint32_t tid = 1; tid < Threads; ++tid) {
         Require(std::equal(Output.begin(), Output.begin() + 4, Output.begin() + tid * 4u), "image_get_resinfo: lanes disagree" + Words(texture));
     }
@@ -114,13 +122,61 @@ std::string Text(const std::array<std::uint32_t, 4>& value) {
     return std::to_string(value[0]) + "x" + std::to_string(value[1]) + "x" + std::to_string(value[2]) + " levels " + std::to_string(value[3]);
 }
 
-using Result = std::array<std::uint32_t, 4>;
-
 void Check(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> native, const std::array<std::uint32_t, 8>& texture, const char* what, const Result& own, const Result& oneDimensional) {
     const auto nativeResult = Query(device, native, texture);
     Require(nativeResult == own, std::string("image_get_resinfo: the ") + what + " query returned " + Text(nativeResult) + ", RDNA 2 returns " + Text(own) + Words(texture));
     const auto lineResult = Query(device, Query1D, texture);
     Require(lineResult == oneDimensional, std::string("image_get_resinfo: DIM 1D on a ") + what + " T# returned " + Text(lineResult) + ", RDNA 2 returns " + Text(oneDimensional) + Words(texture));
+}
+
+struct View {
+    const char* name;
+    std::uint32_t type;
+    std::uint32_t firstLevel;
+    std::uint32_t lastLevel;
+    std::uint32_t firstSlice;
+    std::uint32_t lastSlice;
+    std::uint32_t minLod = 0u;
+};
+
+std::uint32_t HeightOf(const View& view) {
+    if (view.type == Type1D || view.type == Type1DArray) return 1u;
+    return view.type == TypeCube ? Size : Size / 2u;
+}
+
+Result ExpectedSize(std::uint32_t dim, const View& view, std::uint32_t mip) {
+    const bool multisampled = view.type == Type2DMsaa || view.type == Type2DMsaaArray;
+    const auto firstLevel = multisampled ? 0u : view.firstLevel;
+    const auto levels = multisampled ? 1u : view.lastLevel - view.firstLevel + 1u;
+    if (mip >= levels || firstLevel + mip < view.minLod / 256u) return {0u, 0u, 0u, levels};
+    const auto atLevel = [&](std::uint32_t size) { return std::max(size >> (firstLevel + mip), 1u); };
+    const bool layeredDim = dim != 0u && dim != 1u && dim != 6u;
+    const bool layeredType = view.type == TypeCube || view.type == Type1DArray || view.type == Type2DArray || view.type == Type2DMsaaArray;
+    const auto layers = view.type == Type3D ? atLevel(view.lastSlice + 1u) : !layeredDim ? 0u : layeredType ? view.lastSlice - view.firstSlice + 1u : 1u;
+    if (view.type == Type1D || view.type == Type1DArray) return {atLevel(Size), layers, 0u, levels};
+    return {atLevel(Size), atLevel(HeightOf(view)), layers, levels};
+}
+
+void CheckEveryDimension(AgcDriver::VulkanDevice& device, const View& view) {
+    auto texture = Descriptor(view.type, view.lastSlice + 1u, view.lastLevel, Format32Float, Size, HeightOf(view));
+    texture[1] |= view.minLod << 8u;
+    texture[3] |= view.firstLevel << 12u;
+    texture[4] |= view.firstSlice << 16u;
+    for (std::uint32_t dim = 0u; dim < 8u; ++dim) {
+        alignas(256) const std::array<std::uint32_t, 8> code{0x34060084u, 0x7e020300u, 0xf0380f00u | (dim << 3u), 0x00010a01u, 0xbf8c3f70u, 0xe0781000u, 0x80000a03u, 0xbf810000u};
+        const auto what = "image_get_resinfo: DIM " + std::to_string(dim) + " on a " + view.name + " T#";
+        try {
+            Run(device, code, texture);
+        } catch (const std::exception& error) {
+            throw std::runtime_error(what + " threw: " + error.what());
+        }
+        for (std::uint32_t mip = 0u; mip < Threads; ++mip) {
+            const Result actual{Output[mip * 4u], Output[mip * 4u + 1u], Output[mip * 4u + 2u], Output[mip * 4u + 3u]};
+            const auto expected = ExpectedSize(dim, view, mip);
+            Require(actual == expected, what + " at mip " + std::to_string(mip) + " returned " + Text(actual) + ", RDNA 1 and RDNA 2 return " + Text(expected) + Words(texture));
+        }
+    }
+    AgcDriver::Graphics::RetireResidentImagesOver_nid_no_patch(reinterpret_cast<std::uintptr_t>(Texels.data()), Texels.size());
 }
 
 void CheckMsaa(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> native, const std::array<std::uint32_t, 8>& texture, const std::string& what) {
@@ -169,6 +225,29 @@ int main() {
             CheckMsaaArray(*device, 1u, 3u, log2Fragments);
             CheckMsaaArray(*device, 0u, 3u, log2Fragments);
         }
+        for (const auto& view : {
+                 View{"1D", Type1D, 0u, 3u, 0u, 0u},
+                 View{"1D", Type1D, 1u, 2u, 0u, 0u},
+                 View{"2D", Type2D, 0u, 3u, 0u, 0u},
+                 View{"2D", Type2D, 1u, 2u, 0u, 0u},
+                 View{"3D", Type3D, 0u, 2u, 0u, 4u},
+                 View{"3D", Type3D, 1u, 2u, 0u, 4u},
+                 View{"cube", TypeCube, 0u, 2u, 0u, 5u},
+                 View{"3-face cube", TypeCube, 0u, 2u, 0u, 2u},
+                 View{"1D array", Type1DArray, 0u, 3u, 0u, 4u},
+                 View{"1D array", Type1DArray, 1u, 2u, 2u, 4u},
+                 View{"2D array", Type2DArray, 0u, 3u, 0u, 4u},
+                 View{"2D array", Type2DArray, 1u, 2u, 2u, 4u},
+                 View{"2D with MIN_LOD 0.99", Type2D, 0u, 3u, 0u, 0u, 255u},
+                 View{"2D with MIN_LOD 2", Type2D, 0u, 3u, 0u, 0u, 512u},
+                 View{"2D array with MIN_LOD 2.5", Type2DArray, 1u, 3u, 1u, 4u, 640u},
+                 View{"3D with MIN_LOD past the last level", Type3D, 0u, 2u, 0u, 4u, 0xfffu},
+                 View{"one-fragment 2D MSAA", Type2DMsaa, 0u, 0u, 0u, 0u},
+                 View{"4-fragment 2D MSAA", Type2DMsaa, 0u, 2u, 0u, 0u},
+                 View{"one-fragment 2D MSAA array", Type2DMsaaArray, 0u, 0u, 0u, 2u},
+                 View{"4-fragment 2D MSAA array", Type2DMsaaArray, 0u, 2u, 0u, 2u},
+                 View{"4-fragment 2D MSAA array", Type2DMsaaArray, 0u, 2u, 1u, 2u},
+             }) CheckEveryDimension(*device, view);
         auto nullArray = Descriptor(Type2DMsaaArray, 4u, 2u);
         nullArray[0] = 0u;
         nullArray[1] &= ~0xffu;
