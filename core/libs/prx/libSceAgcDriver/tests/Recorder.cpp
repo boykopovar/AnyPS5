@@ -2112,8 +2112,11 @@ void reachListTests(const Device& device, Recorder& recorder) {
     const auto over = recorder.PendingWritesOver(0x14ff00, 0x200);
     Require(over.size() == 1 && over[0].begin == 0x140000 && over[0].end == 0x150000 && over[0].note == firstNote && over[0].value == Recorder::ReachValue, "PendingWritesOver missed shared reach list range");
     std::vector<std::pair<std::uint64_t, std::uint64_t>> allRanges;
-    recorder.PendingWriteRanges(allRanges);
-    Require(allRanges.size() == 2 && allRanges[0] == std::pair<std::uint64_t, std::uint64_t>{0x140000, 0x150000} && allRanges[1] == std::pair<std::uint64_t, std::uint64_t>{0x180000, 0x184000}, "PendingWriteRanges missed shared reach list entries");
+    const auto listedOnce = [&] {
+        recorder.PendingWriteRanges(allRanges);
+        return allRanges.size() == list->size() + 4 && std::all_of(list->begin(), list->end(), [&](const auto& range) { return std::count(allRanges.begin(), allRanges.end(), range) == 1; });
+    };
+    Require(listedOnce(), "PendingWriteRanges did not hold the four labels and each shared reach list entry once");
     const auto described = recorder.DescribePendingWrite(0x180100, 4, true);
     Require(described.has_value() && described->open && described->reachOnly && described->reachBytes == 0x4000 && described->writer.program == program && described->writer.indirect, "DescribePendingWrite lost shared reach list attribution");
     Recorder::LabelRefusal hitRefusal = Recorder::LabelRefusal::None;
@@ -2130,8 +2133,7 @@ void reachListTests(const Device& device, Recorder& recorder) {
     }
     const auto secondNote = recorder.NewestWriteNote(0x140100, 0x10);
     Require(secondNote > firstNote, "deduplicated shared reach list did not advance note serial");
-    recorder.PendingWriteRanges(allRanges);
-    Require(allRanges.size() == 2, "deduplicated shared reach list duplicated batch entries");
+    Require(listedOnce(), "deduplicated shared reach list duplicated batch entries");
     recorder.Submit();
     recorder.NotePendingReachList(list);
     Require(recorder.PendingWriteOverlaps(0x140100, 0x10), "shared reach list across batches lost overlap");
