@@ -487,6 +487,7 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
     commands.insert(commands.begin() + static_cast<std::ptrdiff_t>(segment.start), expanded.commands.begin(), expanded.commands.end());
     submission.scanAll = true;
     shiftKeys(submission.flips, segment.start, end, delta);
+    shiftKeys(submission.flipHandles, segment.start, end, delta);
     shiftKeys(submission.renderingWaits, segment.start, end, delta);
     for (auto& [cursor, wait] : expanded.renderingWaits) submission.renderingWaits.emplace(segment.start + cursor, std::move(wait));
     submission.registerLists.replace(segment.start, end, delta, std::move(expanded.registerLists));
