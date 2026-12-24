@@ -113,6 +113,13 @@ std::vector<DetileWindow> OversizedBands(const Context& context, TextureTileMode
 
 }
 
+bool TextureDetiler::MovesWholeMip(const Context& context, TextureTileMode tileMode, std::uint32_t elementBytes, const TileMipLayout& layout, bool thick) {
+    const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
+    const std::uint64_t limit = context.limits.maxStorageBufferRange;
+    if (limit > alignment + 4u && layout.tiledSize <= limit - alignment - 4u) return true;
+    return !OversizedBands(context, tileMode, elementBytes, layout, thick, false, {}).empty();
+}
+
 TextureDetiler::TextureDetiler(const Context& context) : context(context) {
     try {
         std::array<VkDescriptorSetLayoutBinding, 2> bindings{};
