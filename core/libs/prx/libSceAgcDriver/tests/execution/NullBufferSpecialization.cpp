@@ -102,7 +102,8 @@ RuntimeFields FormattedReadOnlyFields() {
 }
 
 RuntimeFields FormattedWrittenFields() {
-    return {RuntimeRawField("APS5_NO_RUNTIME_BUFFER_STRIDE"), false, RuntimeRawField("APS5_NO_RUNTIME_BUFFER_ALIGNMENT") && std::getenv("APS5_RUNTIME_WRITTEN_BUFFER_ALIGNMENT") != nullptr};
+    const bool word3 = RuntimeRawField("APS5_NO_RUNTIME_BUFFER_FORMAT") && std::getenv("APS5_RUNTIME_FORMATTED_BUFFER_FORMAT") != nullptr && std::getenv("APS5_RUNTIME_WRITTEN_FORMATTED_BUFFER_FORMAT") != nullptr;
+    return {RuntimeRawField("APS5_NO_RUNTIME_BUFFER_STRIDE"), word3, RuntimeRawField("APS5_NO_RUNTIME_BUFFER_ALIGNMENT") && std::getenv("APS5_RUNTIME_WRITTEN_BUFFER_ALIGNMENT") != nullptr};
 }
 
 bool SameKeyedFields(const std::array<std::uint32_t, 4>& left, const std::array<std::uint32_t, 4>& right, const RuntimeFields& runtime) {
