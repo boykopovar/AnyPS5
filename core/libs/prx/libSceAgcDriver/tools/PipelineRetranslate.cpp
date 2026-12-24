@@ -14,7 +14,6 @@
 #include <cstdio>
 #include <exception>
 #include <fstream>
-#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -88,8 +87,8 @@ struct Recipe {
 };
 
 bool StoreComplete(const Graphics::PipelineInputsContents& store) {
-    return store.headerValid && store.validBytes == store.bytes && std::ranges::all_of(store.skipped, [](const auto& entry) {
-        return entry.first == "duplicate: record held twice";
+    return store.headerValid && store.validBytes == store.bytes && std::ranges::all_of(store.skipped, [&](const auto& entry) {
+        return entry.first == "duplicate: record held twice" || Graphics::SkipsOnlyPortableInputs(store, entry.first);
     });
 }
 
@@ -97,7 +96,7 @@ bool TargetStoreRecoverable(const Graphics::PipelineInputsContents& store) {
     if (!store.present) return store.skipped.empty();
     if (store.recordErrors || (!store.headerValid && !store.repairableHeader)) return false;
     return std::ranges::all_of(store.skipped, [&](const auto& entry) {
-        return entry.first == "duplicate: record held twice" ||
+        return entry.first == "duplicate: record held twice" || Graphics::SkipsOnlyPortableInputs(store, entry.first) ||
                (store.headerValid && entry.first == "unreadable: torn tail") ||
                (store.repairableHeader && entry.first == "unreadable: file header missing");
     });
@@ -184,8 +183,7 @@ void CarryComputeInputs(const std::filesystem::path& path, const Graphics::Pipel
     std::ofstream out(path, std::ios::binary | std::ios::app);
     if (!out) throw std::runtime_error("could not open the target pipeline input store");
     try {
-        const auto limit = std::min(Graphics::PipelineSwitch("APS5_PIPELINE_INPUTS_MAX_MIB", 1024u),
-                                    std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
+        const auto limit = Graphics::PipelineInputsMaxBytes();
         const std::uint64_t holdLimit = Graphics::PipelineInputsReadHoldLimit();
         auto bytes = existing.validBytes;
         auto held = existing.heldBytes;
@@ -296,6 +294,9 @@ RetranslateReport RetranslateComputeInputs(const Graphics::PipelineInputsContent
         carried.push_back(recipe);
     }
     CarryComputeInputs(outputPath, existing, sourcePath, carried);
+    const auto portable = Graphics::CarryPortableInputs(sourcePath, outputPath);
+    report.portableCarried = portable.carried + portable.alreadyStored;
+    report.portableLost = portable.lost;
     device.SavePipelineCache();
     return report;
 }

@@ -383,9 +383,13 @@ int Run(const Options& options) {
     if (captured) {
         std::fprintf(stdout, "[pipeline-retranslate] compute records: %zu verified, %zu deferred, %zu uncovered; %zu build jobs\n",
                      retranslated.verified, retranslated.deferred, retranslated.uncovered, retranslated.builds);
+        if (retranslated.portableCarried != 0 || retranslated.portableLost != 0) {
+            std::fprintf(stdout, "[pipeline-retranslate] portable records: %zu carried without building, %zu lost to the target store's size limit\n",
+                         retranslated.portableCarried, retranslated.portableLost);
+        }
         if (samplingFailed) return Failed;
         if (stopped || retranslated.memoryRefused) return Memory;
-        if (retranslated.uncovered != 0) return Uncovered;
+        if (retranslated.uncovered != 0 || retranslated.portableLost != 0) return Uncovered;
         return retranslated.deferred == 0 ? Done : Deferred;
     }
     const auto journal = AgcDriver::Graphics::PipelineJournalTotals();
