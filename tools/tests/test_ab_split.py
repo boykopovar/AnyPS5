@@ -783,5 +783,23 @@ class AbRotationTests(unittest.TestCase):
         rows = {row["metric"]: row for row in ab_split.split(lines)["metrics"]}
         self.assertEqual(rows["GPU busy ms/frame"]["noise"]["n"], 2)
 
+class ClosedOutputPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "capture.txt"
+            path.write_text("".join(log()), encoding="utf-8")
+            for flags in ([], ["--json"]):
+                with self.subTest(flags=flags):
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        completed = subprocess.run([sys.executable, str(Path(ab_split.__file__)), str(path), *flags],
+                                                   stdout=write_fd, stderr=subprocess.PIPE)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(completed.returncode, 0, completed.stderr)
+                    self.assertEqual(completed.stderr, b"")
+
+
 if __name__ == "__main__":
     unittest.main()

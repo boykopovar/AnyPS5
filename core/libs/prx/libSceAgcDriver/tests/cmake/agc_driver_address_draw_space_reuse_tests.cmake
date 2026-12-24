@@ -52,6 +52,12 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_address_draw_space_reuse_held PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_driver_address_draw_space_reuse_queued COMMAND agc_driver_address_draw_space_reuse_tests --queued)
+    set_tests_properties(agc_driver_address_draw_space_reuse_queued PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(agc_driver_address_draw_space_reuse_queued PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     foreach(gate IN ITEMS "committer|on" "finisher|on|APS5_DRAW_PIPELINE=1" "inline|off|APS5_PIPELINED_DRAWS=0" "switched_off|off|APS5_NO_EPOCH_PROOFS=1")
         string(REPLACE "|" ";" fields "${gate}")
         list(GET fields 0 name)

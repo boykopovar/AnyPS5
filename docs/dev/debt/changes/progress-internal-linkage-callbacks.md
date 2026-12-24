@@ -37,7 +37,6 @@
 
 ## add Functional
 
-- [JSON writeJSON slots](../../../core/libs/prx/libSceNKWebKit/src/WtfJson.cpp) (libSceNKWebKit) - the `ValueWriteJSON` and `ArrayWriteJSON` vtable slots throw because `writeJSON` serialization is not implemented; `ObjectWriteJSON` in [WtfJsonObject.cpp](../../../core/libs/prx/libSceNKWebKit/src/WtfJsonObject.cpp) does the same. Closes when: JSON serialization is implemented.
 - [TrackPrivateBase destructors](../../../core/libs/prx/libSceNKWebKit/src/TrackPrivateBase.cpp) (libSceNKWebKit) - the vtable `CompleteDestructor` and `DeletingDestructor` forward to the `TrackPrivateBase` D1 and D0 exports, which are not implemented. Closes when: those destructors are implemented.
 
 # libSceNpCppWebApi
