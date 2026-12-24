@@ -1033,6 +1033,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.largePixelFunctionLdsBuffer = request.target.largePixelFunctionLdsBuffer;
     targetOptions.pixelFunctionStorageDwords = request.target.pixelFunctionStorageDwords;
     targetOptions.meshBarycentricPixel = request.shader.stage == ShaderStage::Fragment && request.graphics && request.graphics->mesh;
+    if (request.shader.stage == ShaderStage::Mesh && request.graphics) targetOptions.meshLayerLocation = request.graphics->meshLayerLocation;
     if (request.shader.stage == ShaderStage::Mesh && request.graphics && request.graphics->meshBarycentrics) {
         const auto& paired = *request.graphics->meshBarycentrics;
         const auto emulated = DescribeEmulatedInterface(paired.parameters, paired.emulation, true);
@@ -1059,12 +1060,33 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
             if (output.kind == StageOutputKind::CullDistance) use.cullDistances = std::max(use.cullDistances, output.index + 1u);
             if (output.kind == StageOutputKind::Layer) use.layer = true;
         }
+        use.layerLocation = request.graphics->meshLayerLocation != BarycentricEmulationLayout::NoLocation;
+        flatLocations.erase(request.graphics->meshLayerLocation);
         use.flatParameters = static_cast<std::uint32_t>(flatLocations.size());
         use.perVertexParameters = static_cast<std::uint32_t>(perVertexParameters);
         use.clipVaryings = emulated.barycentrics;
         const auto budget = MeshBarycentricOutputBudget(config, limits, use);
         if (budget.components > limits.maxOutputComponents) throw std::runtime_error("barycentric emulation on the mesh path needs " + std::to_string(budget.components) + " mesh output components (" + std::to_string(budget.vertexLocations) + " per-vertex and " + std::to_string(budget.primitiveLocations) + " per-primitive locations), the device allows " + std::to_string(limits.maxOutputComponents));
         if (budget.bytes > limits.maxOutputMemoryBytes) throw std::runtime_error("barycentric emulation on the mesh path needs " + std::to_string(budget.bytes) + " bytes of mesh output memory, the device allows " + std::to_string(limits.maxOutputMemoryBytes));
+    }
+    if (request.shader.stage == ShaderStage::Mesh && request.graphics && !request.graphics->meshBarycentrics && request.graphics->meshLayerLocation != BarycentricEmulationLayout::NoLocation && request.graphics->mesh && request.target.mesh) {
+        MeshOutputUse use;
+        std::set<std::uint32_t> flatLocations;
+        for (const auto& output : program.Info().outputs) {
+            if (output.kind == StageOutputKind::Parameter) flatLocations.insert(output.location);
+            if (output.kind == StageOutputKind::ClipDistance) use.clipDistances = std::max(use.clipDistances, output.index + 1u);
+            if (output.kind == StageOutputKind::CullDistance) use.cullDistances = std::max(use.cullDistances, output.index + 1u);
+            if (output.kind == StageOutputKind::Layer) use.layer = true;
+            if (output.kind == StageOutputKind::PointSize) use.pointSize = true;
+            if (output.kind == StageOutputKind::ViewportIndex) use.viewportIndex = true;
+        }
+        flatLocations.erase(request.graphics->meshLayerLocation);
+        use.flatParameters = static_cast<std::uint32_t>(flatLocations.size());
+        use.layerLocation = true;
+        const auto& limits = *request.target.mesh;
+        const auto budget = MeshBarycentricOutputBudget(*request.graphics->mesh, limits, use);
+        if (budget.components > limits.maxOutputComponents) throw std::runtime_error("passing Layer to the pixel shader at a per-primitive location needs " + std::to_string(budget.components) + " mesh output components, the device allows " + std::to_string(limits.maxOutputComponents));
+        if (budget.bytes > limits.maxOutputMemoryBytes) throw std::runtime_error("passing Layer to the pixel shader at a per-primitive location needs " + std::to_string(budget.bytes) + " bytes of mesh output memory, the device allows " + std::to_string(limits.maxOutputMemoryBytes));
     }
     targetOptions.waveLdsMemoryBarriers = request.target.waveLdsMemoryBarriers;
     targetOptions.deviceScopeLdsMemoryBarriers = request.target.deviceScopeLdsMemoryBarriers;
@@ -1144,6 +1166,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     result.dispatchThreadLimit = bindings.layout.dispatchThreadLimit;
     result.splitStateLanes = emitted.splitStateLanes;
     result.scratchPoolSlotDwords = emitted.scratchPoolSlotDwords;
+    result.meshLayerLocation = emitted.meshLayerLocation;
     result.geometryItemDwords = program.Metadata().tessellationGeometryItemDwords;
     result.vertexOffsetSgpr = program.Info().vertexOffsetSgpr;
     result.instanceOffsetSgpr = program.Info().instanceOffsetSgpr;
@@ -1914,6 +1937,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .fragmentParameters = artifact.fragmentParameters,
         .barycentricEmulation = artifact.barycentricEmulation,
         .meshBarycentrics = artifact.meshBarycentrics,
+        .meshLayerLocation = artifact.meshLayerLocation,
         .stencilReferences = artifact.stencilReferences,
         .stencilReplaySafe = artifact.stencilReplaySafe,
         .bdaWrites = artifact.bdaWrites,
@@ -2150,8 +2174,8 @@ SharedSpirv InternSpirv(std::vector<std::uint32_t> words) {
 MeshOutputBudget MeshBarycentricOutputBudget(const MeshConfiguration& mesh, const MeshTargetLimits& limits, const MeshOutputUse& use) {
     const auto alignUp = [](std::uint64_t value, std::uint64_t granularity) { return granularity <= 1u ? value : (value + granularity - 1u) / granularity * granularity; };
     MeshOutputBudget budget;
-    budget.vertexLocations = 1u + use.flatParameters + use.clipVaryings + (use.clipDistances + 3u) / 4u + (use.cullDistances + 3u) / 4u;
-    budget.primitiveLocations = (use.clipVaryings != 0u ? 3u : 0u) + 3u * use.perVertexParameters + 1u + (use.layer ? 1u : 0u);
+    budget.vertexLocations = 1u + use.flatParameters + use.clipVaryings + (use.clipDistances + 3u) / 4u + (use.cullDistances + 3u) / 4u + (use.pointSize ? 1u : 0u);
+    budget.primitiveLocations = (use.clipVaryings != 0u ? 3u : 0u) + 3u * use.perVertexParameters + 1u + (use.layer ? 1u : 0u) + (use.layerLocation ? 1u : 0u) + (use.viewportIndex ? 1u : 0u);
     budget.components = 4ull * (budget.vertexLocations + budget.primitiveLocations);
     budget.bytes = 16ull * (budget.vertexLocations * alignUp(mesh.maxVertices, limits.outputPerVertexGranularity) + budget.primitiveLocations * alignUp(mesh.maxPrimitives, limits.outputPerPrimitiveGranularity));
     return budget;

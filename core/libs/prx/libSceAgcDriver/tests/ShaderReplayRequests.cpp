@@ -50,6 +50,15 @@ int main(int argc, char** argv) try {
         file << RequestSerializer{}.Serialize(request);
         if (!file) throw std::runtime_error("cannot write synthetic replay request");
     }
+    {
+        srt[20] = 0u;
+        auto layered = request;
+        layered.graphics.emplace();
+        layered.graphics->meshLayerLocation = 3u;
+        std::ofstream file(directory / "layer.req", std::ios::binary);
+        file << RequestSerializer{}.Serialize(layered);
+        if (!file) throw std::runtime_error("cannot write synthetic replay request");
+    }
     const std::array<std::uint32_t, 19> ldsCode{
         0x34040082u, 0x4a020081u, 0xd8340000u, 0x00000102u, 0xbf8cc07fu, 0xbf8a0000u, 0x7da800ffu, 0x00000080u,
         0xbf880006u, 0xd8d80200u, 0x03000002u, 0xbf8cc07fu, 0x4a020701u, 0xd8340000u, 0x00000102u, 0xbefe03c1u,

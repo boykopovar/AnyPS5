@@ -31,6 +31,7 @@ alignas(256) constexpr std::array<std::array<float, 8>, 4> Vertices{{
     {-0.9f, -0.8f, 0, 1, 1, 0, 0, 1}, {-0.1f, -0.8f, 0, 1, 0, 1, 0, 1}, {-0.5f, 0.8f, 0, 1, 0, 0, 1, 1}, {0.3f, 0.8f, 0, 1, 1, 1, 0, 1}
 }};
 alignas(256) constexpr std::array<std::uint32_t, 7> FlatPixelCode{0xc8120002u, 0xc8160102u, 0xc81a0202u, 0xc81e0302u, 0xf800180fu, 0x07060504u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 3> BarycentricPixelCode{0xf800180fu, 0x01000100u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 11> SmoothPixelCode{0xc8100000u, 0xc8110001u, 0xc8140100u, 0xc8150101u, 0xc8180200u, 0xc8190201u, 0xc81c0300u, 0xc81d0301u, 0xf800180fu, 0x07060504u, 0xbf810000u};
 
 constexpr std::array<std::uint32_t, 3> LoadBufferDescriptor{0xf4080204u, 0xfa000000u, 0xbf8cc07fu};
@@ -51,6 +52,7 @@ struct Header {
 Header GeometryHeader{};
 Header FlatPixelHeader{};
 Header SmoothPixelHeader{};
+Header BarycentricPixelHeader{};
 
 void Register(Header& header, const std::uint32_t* code, std::size_t size, std::uint8_t type) {
     header.shader.file_header = 0x34333231u;
@@ -195,8 +197,40 @@ void SmoothInputs() {
 
 }
 
-int main() {
+int EmulatedBarycentrics() {
+    {
+        const auto device = OpenVulkanTestDevice();
+        if (!device) return VulkanTestSkipped;
+        if (!TargetHasCapability(device->Target(), spv::CapabilityMeshShadingEXT)) {
+            std::puts("skipped, the device has no VK_EXT_mesh_shader");
+            return VulkanTestSkipped;
+        }
+        if (device->DeviceName().starts_with("llvmpipe")) {
+            std::puts("skipped, the device has no mesh shader compiler that handles these programs (llvmpipe)");
+            return VulkanTestSkipped;
+        }
+        Require(!TargetHasCapability(device->Target(), spv::CapabilityFragmentBarycentricKHR), "the emulated barycentrics test needs APS5_NO_FRAGMENT_SHADER_BARYCENTRIC=1");
+    }
+    const auto vertices = reinterpret_cast<std::uintptr_t>(Vertices.data());
+    Descriptor = {static_cast<std::uint32_t>(vertices), static_cast<std::uint32_t>(vertices >> 32u) | (32u << 16u), static_cast<std::uint32_t>(Vertices.size()), 0x01016facu};
+    Register(GeometryHeader, GeometryCode.data(), sizeof(GeometryCode), 2);
+    Register(BarycentricPixelHeader, BarycentricPixelCode.data(), sizeof(BarycentricPixelCode), 1);
+    const auto image = Draw(BarycentricPixelCode.data(), false, false);
+    for (const auto& [x, y] : Inside) {
+        const auto i = Channel(image, x, y, 0);
+        const auto j = Channel(image, x, y, 1);
+        Require(i > 0u && j > 0u && i + j <= 257u && Channel(image, x, y, 2) == i && Channel(image, x, y, 3) == j, "emulated barycentrics through a submitted mesh draw: pixel (" + std::to_string(x) + ", " + std::to_string(y) + ") reads I/J " + std::to_string(i) + "/" + std::to_string(j) + ", not a point inside the triangle");
+    }
+    Require(Channel(image, 48, 48, 3) == 0, "emulated barycentrics through a submitted mesh draw: the draw wrote outside its triangle");
+    AgcDriverShutdown_nid_postfix();
+    std::cout << "a mesh draw submitted with emulated barycentrics reads I/J inside its triangle\n";
+    return 0;
+}
+
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string(argv[1]) == "--emulated-barycentrics") return EmulatedBarycentrics();
+        Require(argc == 1, "usage: mesh provoking vertex [--emulated-barycentrics]");
         bool smooth = false;
         {
             const auto device = OpenVulkanTestDevice();

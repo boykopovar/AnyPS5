@@ -921,7 +921,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u, 71u, 72u, 73u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 83u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u, 71u, 72u, 73u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 83u, 86u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1576,7 +1576,34 @@ void VerifyBindlessGcnGuestShaders() {
     }
 }
 
+void VerifyMeshLayerLocation() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    for (const auto [heap, gcn] : {std::pair{false, false}, std::pair{false, true}, std::pair{true, false}, std::pair{true, true}}) {
+        for (const bool barycentrics : {false, true}) {
+            ShaderRecompiler::RecompileRequest request{};
+            request.target.bindlessImages = heap;
+            request.graphics.emplace();
+            request.graphics->meshLayerLocation = 5u;
+            request.graphics->emulateBarycentrics = barycentrics;
+            if (gcn) request.gcnGuestShaders = true;
+            const auto encoded = serializer.Serialize(request);
+            const auto bytes = DecodeBase64(encoded);
+            Require(bytes[4] == (heap ? 85u : 84u));
+            const auto replay = serializer.Deserialize(encoded);
+            Require(replay.request.graphics.has_value() && replay.request.graphics->meshLayerLocation == 5u && replay.request.graphics->emulateBarycentrics == barycentrics);
+            Require(replay.request.gcnGuestShaders == (gcn ? std::optional<bool>(true) : std::nullopt));
+            Require(replay.request.target.bindlessImages == heap);
+            Require(serializer.Serialize(replay.request) == encoded);
+        }
+    }
+    ShaderRecompiler::RecompileRequest unset{};
+    unset.graphics.emplace();
+    const auto replay = serializer.Deserialize(serializer.Serialize(unset));
+    Require(DecodeBase64(serializer.Serialize(unset))[4] == 68u && replay.request.graphics->meshLayerLocation == 0xffffffffu);
+}
+
 int main() {
+    VerifyMeshLayerLocation();
     VerifyBindlessGcnGuestShaders();
     VerifyBindlessTargetFlags();
     VerifyGcnGuestShadersOption();
