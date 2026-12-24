@@ -12,10 +12,16 @@
 #include <cstring>
 #include <locale>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 
 
@@ -223,6 +229,44 @@ template<typename Call> static bool Faults(Call call) {
     return false;
 }
 
+template<typename Call> static bool GuestFaults(Call call, const char* name) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strncmp(message, name, std::strlen(name)) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
+static unsigned char* MapPage() {
+#ifdef _WIN32
+    void* page = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(page != nullptr);
+#else
+    void* page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(page != MAP_FAILED);
+#endif
+    return static_cast<unsigned char*>(page);
+}
+
+static void ProtectReadOnly(void* page) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(page, 4096, PROT_READ) == 0);
+#endif
+}
+
+static void UnmapPage(void* page) {
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(page, 4096) == 0);
+#endif
+}
+
 static void NullHandles() {
     errno = 71;
     Require(Faults([] { JSStringRetain_nid_postfix(nullptr); }) && errno == 71);
@@ -242,6 +286,8 @@ static void UnmappedHandles() {
     Require(JSStringGetLength_nid_postfix(unmapped) == 0 && errno == 71);
     errno = 71;
     Require(JSStringGetCharactersPtr_nid_postfix(unmapped) == nullptr && errno == 71);
+    errno = 71;
+    Require(GuestFaults([unmapped] { JSStringRelease_nid_postfix(unmapped); }, "JSStringRelease_nid_postfix") && errno == 71);
     auto* string = JSStringCreateWithUTF8CString_nid_postfix("ok");
     errno = 71;
     Require(JSStringRetain_nid_postfix(string) == string && errno == 71);
@@ -252,6 +298,25 @@ static void UnmappedHandles() {
     Require(characters != nullptr && characters[0] == 'o' && characters[1] == 'k' && errno == 71);
     JSStringRelease_nid_postfix(string);
     JSStringRelease_nid_postfix(string);
+}
+
+static void ReadOnlyHandle() {
+    auto* page = MapPage();
+    auto* string = new (page) GuestJSString();
+    string->references.store(2, std::memory_order_relaxed);
+    string->characters.push_back(0);
+    ProtectReadOnly(page);
+    errno = 71;
+    Require(GuestFaults([string] { JSStringRelease_nid_postfix(string); }, "JSStringRelease_nid_postfix") && errno == 71);
+    Require(string->references.load(std::memory_order_relaxed) == 2);
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READWRITE, &previous) != 0);
+#else
+    Require(mprotect(page, 4096, PROT_READ | PROT_WRITE) == 0);
+#endif
+    string->~GuestJSString();
+    UnmapPage(page);
 }
 
 static void References() {
@@ -335,6 +400,7 @@ int main() {
     NullText();
     NullHandles();
     UnmappedHandles();
+    ReadOnlyHandle();
     References();
     Limits();
     MaximumSize();

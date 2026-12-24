@@ -106,9 +106,9 @@ void APS5_VABI _ZN7WebCore16TrackPrivateBaseC2Ev(void* self) {
     const bool writable = guard.Open() && GuestWritable_nid_no_patch(self, sizeof(TrackPrivateBase));
     errno = savedErrno;
     if (!writable) throw std::invalid_argument("WebCore::TrackPrivateBase::TrackPrivateBase: unwritable object");
-    auto& base = *static_cast<TrackPrivateBase*>(self);
-    base.vptr = &TrackPrivateBaseVtableInstance.dispatch;
-    base.refCount = 1;
+    const TrackPrivateBase base{&TrackPrivateBaseVtableInstance.dispatch, 1};
+    if (!GuestCopyOut_nid_no_patch(self, &base, offsetof(TrackPrivateBase, refCount) + sizeof(std::uint32_t)))
+        throw std::invalid_argument("WebCore::TrackPrivateBase::TrackPrivateBase: unwritable object");
 }
 
 NKWebKit::WtfAbi::AtomString APS5_VABI _ZNK7WebCore16TrackPrivateBase2idEv(const void*) {

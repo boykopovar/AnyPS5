@@ -218,6 +218,16 @@ bool IsNullSampledTextureResource(std::span<const std::uint32_t> words) {
     return format == 0u || format == 0x1ffu;
 }
 
+void ClearIgnoredTextureFields(std::span<std::uint32_t, 8> words) {
+    const auto typeRaw = (words[3] >> 28u) & 0xfu;
+    const auto format = (words[1] >> 20u) & 0x1ffu;
+    if (ShaderRecompiler::GcnGuestShaders() || (typeRaw != 8u && typeRaw != 9u) || ShaderRecompiler::IsFmaskTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(format))) return;
+    words[4] &= ~(0x1fffu << 16u);
+    if (typeRaw != 8u) return;
+    words[2] &= ~(0x3fffu << 14u);
+    words[4] &= ~0x1fffu;
+}
+
 GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descriptor) {
     Require(descriptor.size() == 8, "guest texture descriptor must contain 8 dwords");
     const bool gcn = ShaderRecompiler::GcnGuestShaders();
@@ -225,6 +235,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     std::copy(descriptor.begin(), descriptor.end(), local.begin());
     const auto gcnTiling = gcn ? local[7] : 0u;
     if (gcn) local[6] = local[7] = 0u;
+    ClearIgnoredTextureFields(local);
     const std::span<const std::uint32_t> words(local);
 
     auto baseAddress = descriptorBase(words) << 8u;

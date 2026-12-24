@@ -263,6 +263,30 @@ class AuditDumpTests(unittest.TestCase):
                 self.assertEqual(command[1:3 + len(expected)], ["--registry", "--windows", *expected])
                 self.assertEqual(command.count("--to-intel"), len(expected))
 
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        self.module("sce_module/libc.prx")
+        self.module("lapy.elf", PAYLOAD)
+        work = self.root / "work"
+        commands, relink = self.refusing(work, "lapy.elf")
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        stream = os.fdopen(write_fd, "w", encoding="utf-8")
+        errors = io.StringIO()
+        try:
+            with mock.patch.object(subprocess, "run", side_effect=relink), \
+                    mock.patch.object(audit_dump.import_audit, "main", return_value=0), \
+                    mock.patch.object(sys, "stdout", stream), mock.patch.object(sys, "stderr", errors):
+                code = audit_dump.main([str(self.dump), "--relinker", str(self.relinker), "--libs", "libs", "--work", str(work)])
+            stream.close()
+            self.assertEqual(code, 0)
+            self.assertEqual(errors.getvalue(), "")
+        finally:
+            if not stream.closed:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
     def run_main(self, *arguments):
         errors = io.StringIO()
         printed = io.StringIO()
@@ -1291,6 +1315,54 @@ class AuditDirectoriesTests(unittest.TestCase):
             with mock.patch.object(audit_dump.os, "link", side_effect=OSError("no links")):
                 audited = audit_dump.audit_directories([source], source)
             self.assertEqual((audited[0] / "a.prx").read_bytes(), b"a")
+
+
+class WriteStdoutTests(unittest.TestCase):
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = audit_dump.sys.stdout
+        try:
+            audit_dump.sys.stdout = None
+            audit_dump.write_stdout("output")
+        finally:
+            audit_dump.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = audit_dump.sys.stdout
+        try:
+            broken = BrokenPipe()
+            audit_dump.sys.stdout = broken
+            with mock.patch.object(audit_dump.os, "open", side_effect=OSError(24, "too many open files")):
+                audit_dump.write_stdout("output")
+            self.assertIsNot(audit_dump.sys.stdout, broken)
+            audit_dump.sys.stdout.flush()
+        finally:
+            audit_dump.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = audit_dump.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            audit_dump.sys.stdout = broken
+            with mock.patch.object(audit_dump.os, "open", return_value=devnull), \
+                    mock.patch.object(audit_dump.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                audit_dump.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(audit_dump.sys.stdout, broken)
+            audit_dump.sys.stdout.flush()
+        finally:
+            audit_dump.sys.stdout = original
 
 
 if __name__ == "__main__":

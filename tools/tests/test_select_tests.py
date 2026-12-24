@@ -1049,6 +1049,30 @@ class ReferenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 select_tests.test_references(directory, "probe", None)
 
+    def test_references_include_test_headers_and_c_fixtures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            header = "core/libs/tests/SharedFixture.hpp"
+            c_header = "core/libs/prx/libA/tests/Helper.h"
+            c_source = "core/libs/prx/libA/tests/Fixture.c"
+            production_header = "core/libs/prx/libA/include/Public.hpp"
+            for name, text in [(header, "probe();\n"), (c_header, "int probe(void);\n"),
+                               (c_source, "int call(void) { return probe(); }\n"),
+                               (production_header, "int probe(void);\n")]:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            subprocess.run(["git", "add", "core"], cwd=root, check=True)
+            graph = {"tests": {"unit": {"target": "bin/unit"}, "other": {"target": "bin/other"}},
+                     "closures": {"bin/unit": [header, c_source], "bin/other": [header]}}
+            report = select_tests.test_references(root, "probe", graph)
+            self.assertEqual(report["references"], [
+                {"path": c_source, "lines": [1], "executables": [{"output": "bin/unit", "tests": ["unit"]}]},
+                {"path": c_header, "lines": [1], "executables": []},
+                {"path": header, "lines": [1], "executables": [
+                    {"output": "bin/other", "tests": ["other"]}, {"output": "bin/unit", "tests": ["unit"]}]}])
+
 
 class GitChangedPathTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("git"), "needs git")

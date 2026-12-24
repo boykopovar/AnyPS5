@@ -436,18 +436,18 @@ int main() {
         expectReads(test, false, true, 64, {}, 128);
         expectReads(test, false, true, 60, {}, 32);
         expectReads(test, false, true, 8, {}, 64, 0, false);
-        expectReads(test, true, true, 64, {Unreachable, Unreachable}, 128);
-        expectReads(test, true, true, 60, {Unreachable, Unreachable}, 32);
-        expectReads(test, true, true, 8, {Unreachable, Unreachable}, 64, 0, false);
+        expectReads(test, true, true, 64, {Unreachable}, 128);
+        expectReads(test, true, true, 60, {Unreachable}, 32);
+        expectReads(test, true, true, 8, {Unreachable}, 64, 0, false);
     });
     run("coherent buffer high word", [] {
         const LoadCase test{ResourceKind::Buffer, IrOpcode::LoadBufferU32, IrType::U32};
         expectReads(test, false, true, 8, {2});
         expectReads(test, false, true, 8, {2}, 64, 1);
         expectReads(test, false, true, 60, {15}, 64, 1);
-        expectReads(test, true, true, 8, {2, 2});
-        expectReads(test, true, true, 8, {2, 2}, 64, 1);
-        expectReads(test, true, true, 60, {15, 15}, 64, 1);
+        expectReads(test, true, true, 8, {2});
+        expectReads(test, true, true, 8, {2}, 64, 1);
+        expectReads(test, true, true, 60, {15}, 64, 1);
     });
     run("exact robust loads read what the checked variant reads", [] {
         const LoadCase test{ResourceKind::Buffer, IrOpcode::LoadBufferU32, IrType::U32};

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 import argparse
 import bisect
+import errno
 import functools
+import io
 import itertools
 import os
 import re
@@ -671,6 +673,32 @@ def parse_arguments(argv):
     return args
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -693,17 +721,17 @@ def main(argv=None):
         namer = Namer(db)
         if args.symbols_ghidra:
             for line in ghidra_symbols(Module(Path(args.module).read_bytes()), namer):
-                print(line)
+                write_stdout(line + "\n")
         elif args.symbols_json:
             module = Module(Path(args.module).read_bytes())
             exports, thread_local = module.exports()
             def entries(values):
                 return [{"address": address, "symbol": symbol, "name": namer.resolve(symbol)}
                         for address in sorted(values) for symbol in values[address]]
-            print(json.dumps({"imports": entries({address: [symbol] for address, symbol in module.imports().items()}), "exports": entries(exports),
-                              "tls_exports": entries(thread_local)}, ensure_ascii=False, indent=2))
+            write_stdout(json.dumps({"imports": entries({address: [symbol] for address, symbol in module.imports().items()}), "exports": entries(exports),
+                              "tls_exports": entries(thread_local)}, ensure_ascii=False, indent=2) + "\n")
         else:
-            print(annotate(args.module, args.out or args.module, namer))
+            write_stdout(annotate(args.module, args.out or args.module, namer) + "\n")
     except (ModuleError, OSError, UnicodeError) as error:
         sys.exit("%s: %s" % (args.module, error))
     return 0

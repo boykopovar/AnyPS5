@@ -523,7 +523,9 @@ def test_references(root, symbol, graph):
         raise ValueError("expected one C++ identifier")
     result = subprocess.run(["git", "grep", "--no-color", "--no-textconv", "--full-name", "--no-column",
                              "--no-heading", "--no-break", "--no-recurse-submodules", "-n", "-z", "-I",
-                             "-F", "-w", "-e", symbol, "--", ":(glob)core/**/tests/**/*.cpp"],
+                             "-F", "-w", "-e", symbol, "--",
+                             ":(glob)core/**/tests/**/*.cpp", ":(glob)core/**/tests/**/*.hpp",
+                             ":(glob)core/**/tests/**/*.h", ":(glob)core/**/tests/**/*.c"],
                             cwd=root, capture_output=True)
     if result.returncode not in (0, 1) or result.stderr:
         raise ValueError(result.stderr.decode("utf-8", "replace").strip() or f"git grep failed ({result.returncode})")
@@ -548,7 +550,7 @@ def test_references(root, symbol, graph):
     return {"symbol": symbol, "references": [
         {"path": path, "lines": lines[path], "executables": matches[path] if graph is not None else None}
         for path in sorted(lines)],
-        "limits": "Text matches in tracked core/**/tests/**/*.cpp include comments and strings. "
+        "limits": "Text matches in tracked core/**/tests/**/*.{c,cpp,h,hpp} include comments and strings. "
                   "Saved executable inputs do not establish execution or behavioral coverage."}
 
 

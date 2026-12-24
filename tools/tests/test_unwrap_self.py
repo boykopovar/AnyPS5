@@ -2081,6 +2081,75 @@ class RecordReadTests(unittest.TestCase):
                          [(0x800, 0x100), (0xA00, 0x80), (0xA40, 0x10)])
 
 
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        container = build_container(default_segments(), default_records(), default_payloads())
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "input.self"
+            source.write_bytes(container)
+            for options in ([], ["--verbose"]):
+                with self.subTest(options=options):
+                    output = Path(directory) / ("verbose.elf" if options else "plain.elf")
+                    if output.exists():
+                        output.unlink()
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        result = subprocess.run([sys.executable, str(Path(unwrap_self.__file__)),
+                                                 str(source), str(output), *options],
+                                                stdout=write_fd, stderr=subprocess.PIPE)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = unwrap_self.sys.stdout
+        try:
+            unwrap_self.sys.stdout = None
+            unwrap_self.write_stdout("output")
+        finally:
+            unwrap_self.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = unwrap_self.sys.stdout
+        try:
+            broken = BrokenPipe()
+            unwrap_self.sys.stdout = broken
+            with mock.patch.object(unwrap_self.os, "open", side_effect=OSError(24, "too many open files")):
+                unwrap_self.write_stdout("output")
+            self.assertIsNot(unwrap_self.sys.stdout, broken)
+            unwrap_self.sys.stdout.flush()
+        finally:
+            unwrap_self.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = unwrap_self.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            unwrap_self.sys.stdout = broken
+            with mock.patch.object(unwrap_self.os, "open", return_value=devnull), \
+                    mock.patch.object(unwrap_self.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                unwrap_self.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(unwrap_self.sys.stdout, broken)
+            unwrap_self.sys.stdout.flush()
+        finally:
+            unwrap_self.sys.stdout = original
+
+
 if __name__ == "__main__":
     selected_test = os.environ.get("UNWRAP_SELF_TEST")
     unittest.main(argv=[sys.argv[0], selected_test] if selected_test else None)

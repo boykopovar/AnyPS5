@@ -58,7 +58,9 @@ void APS5_VABI _ZN7WebCore27AuthenticationChallengeBase7nullifyEv(Authentication
     const bool writable = guard.Open() && GuestWritable_nid_no_patch(self, sizeof(*self));
     errno = savedErrno;
     if (!writable) throw std::invalid_argument("unwritable WebCore::AuthenticationChallenge");
-    self->isNull = 1;
+    const unsigned char isNull = 1;
+    if (!GuestCopyOut_nid_no_patch(self, &isNull, sizeof(isNull)))
+        throw std::invalid_argument("unwritable WebCore::AuthenticationChallenge");
 }
 
 void* APS5_VABI _ZNK7WebCore23AuthenticationChallenge20authenticationClientEv(const AuthenticationChallenge*) {
