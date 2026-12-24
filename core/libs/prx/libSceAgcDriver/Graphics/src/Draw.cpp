@@ -6503,6 +6503,7 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
         const auto resident = CachedStorageSurface(context, SurfaceForTarget(destination));
         Require(resident->Attachable(), "storage format cannot be a color attachment");
         resident->RequireDccKeysWritableForFirstWrite();
+        PrepareMultisampleTargetForDraw_nid_no_patch(context, *pass.source);
         ResolveMultisampleTarget(context, *pass.source, *resident, destination.format, destination.mip);
         return;
     }
