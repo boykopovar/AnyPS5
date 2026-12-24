@@ -2632,6 +2632,24 @@ void HostNotFound(int ssl) {
     AfterFailedSend(client, static_cast<int>(0x804101E6));
 }
 
+void OverriddenHost(int ssl) {
+#ifdef _WIN32
+    Require(_putenv_s("ANYPS5_DNS_OVERRIDE", "service.override.invalid=127.0.0.1") == 0, "DNS override environment");
+#else
+    Require(setenv("ANYPS5_DNS_OVERRIDE", "service.override.invalid=127.0.0.1", 1) == 0, "DNS override environment");
+#endif
+    Server server(Mode::Http1Plain);
+    Client client(ssl, 1, 0, 2);
+    client.Create(server.Url("service.override.invalid"));
+    Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "a request to an overridden name reaches its address");
+    std::array<char, 64> buffer;
+    while (sceHttp2ReadData(client.request, buffer.data(), buffer.size()) > 0) {}
+    server.Join();
+    const auto& headers = server.Headers();
+    Require(headers.count("host") == 1 && headers.find("host")->second.starts_with("service.override.invalid:"), "a request to an overridden name keeps the name in its Host header");
+    HostNotFound(ssl);
+}
+
 void Refused(int ssl) {
     mbedtls_net_context listener;
     mbedtls_net_init(&listener);
@@ -2902,6 +2920,7 @@ int DelayedConnect(int, const void*, std::uint32_t) {
 
 std::string resetWriteHeaders;
 std::size_t resetWriteLimit = 16384;
+int resetWriteErrno = 54;
 unsigned resetWriteCalls = 0;
 unsigned resetWriteFailures = 0;
 
@@ -2913,8 +2932,8 @@ std::int64_t ResetWrite(int socket, const void* data, std::size_t size, int flag
         return count;
     }
     ++resetWriteFailures;
-    *sceNetErrnoLoc() = 54;
-    return static_cast<int>(0x80410136);
+    *sceNetErrnoLoc() = resetWriteErrno;
+    return static_cast<int>(0x80410100u | static_cast<unsigned>(resetWriteErrno));
 }
 
 unsigned pendingConnectCalls = 0;
@@ -2953,13 +2972,14 @@ void InjectedConnectTimeout(int ssl, bool overall, bool pending) {
     AfterFailedSend(client, expected);
 }
 
-void InjectedWriteReset(int ssl, std::size_t maximumWrite) {
+void InjectedWriteReset(int ssl, std::size_t maximumWrite, int error) {
     Server server(Mode::Http11StallRequest, "/another", 302, {}, false, true);
     Client client(ssl, 1, 0, 2);
     const std::string upload(65536, 'u');
     client.Create(server.Url(), "POST", upload.size());
     resetWriteHeaders.clear();
     resetWriteLimit = maximumWrite;
+    resetWriteErrno = error;
     resetWriteCalls = resetWriteFailures = 0;
     Http2SetWriteHook_nid_no_patch(ResetWrite);
     const int result = sceHttp2SendRequest(client.request, upload.data(), upload.size());
@@ -2976,7 +2996,9 @@ void Http1Cleartext(int ssl) {
         InjectedConnectTimeout(ssl, false, pending);
         InjectedConnectTimeout(ssl, true, pending);
     }
-    for (const std::size_t maximumWrite : {std::size_t{1}, std::size_t{16384}}) InjectedWriteReset(ssl, maximumWrite);
+    for (const std::size_t maximumWrite : {std::size_t{1}, std::size_t{16384}}) {
+        for (const int error : {54, 32}) InjectedWriteReset(ssl, maximumWrite, error);
+    }
     PlainFailedSend(ssl, Mode::Http11StallHeaders, static_cast<int>(0x817b1222), 1);
     PlainFailedSend(ssl, Mode::Http11StallHeaders, static_cast<int>(0x817b1068), 3);
     PlainFailedSend(ssl, Mode::Http11StallRequest, static_cast<int>(0x817b1223), 2);
@@ -3372,6 +3394,8 @@ int main(int argc, char** argv) {
     } else if (argc == 2 && std::string_view(argv[1]) == "--dns-first") {
         FirstNetworkRequest(ssl);
 #endif
+    } else if (argc == 2 && std::string_view(argv[1]) == "--dns-override") {
+        OverriddenHost(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--http1-gzip") {
         Http1Gzip(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--strip-gzip-headers") {
