@@ -167,8 +167,12 @@ AgcDriver::Mutex threadSyncsMutex;
 // of its own work and reads the difference to learn how much of it was waiting for the GPU.
 struct ThreadWaitedSlot {};
 
-void CountThreadSync(int source, double ms) {
+void CountThreadWaited(double ms) {
     HostThreadSlot<double, ThreadWaitedSlot>::Set(HostThreadSlot<double, ThreadWaitedSlot>::Get() + ms);
+}
+
+void CountThreadSync(int source, double ms) {
+    CountThreadWaited(ms);
     const auto tag = GuestMemory::GpuLockThreadTag();
     std::lock_guard lock(threadSyncsMutex);
     auto it = std::find_if(threadSyncs.begin(), threadSyncs.end(), [&](const ThreadSyncs& thread) { return thread.tag == tag; });
@@ -6022,6 +6026,8 @@ void Recorder::Submit() {
     const bool holdsQueries = batch->queries != VK_NULL_HANDLE || batch->samples != VK_NULL_HANDLE || !batch->endedSamples.empty() || batch->segments != VK_NULL_HANDLE;
     if (context.queryBatchesNeedFence && batch->fence == VK_NULL_HANDLE && holdsQueries) batch->fence = takeFence();
     DestroyDeferredAtIdle(context);
+    std::shared_ptr<std::atomic<bool>> cpuWork;
+    if (activeRecorder == this && UnlockedSettleEnabled()) cpuWork = std::make_shared<std::atomic<bool>>(BatchCpuWork(batch->writeBackCompletionCount, batch->completionStoreCount, batch->completionLabelCount, batch->validationCount) || !batch->completionLabelRanges.empty());
     const auto submitStart = std::chrono::steady_clock::now();
     batch->submitStarted.store(true, std::memory_order_release);
     faultBatchProgress.NoteAttempted(serial);
@@ -6072,7 +6078,7 @@ void Recorder::Submit() {
         }
         progressWatcher->Submitted(batch->serial);
     }
-    if (activeRecorder == this && UnlockedSettleEnabled()) batch->cpuWork = std::make_shared<std::atomic<bool>>(BatchCpuWork(batch->writeBackCompletionCount, batch->completionStoreCount, batch->completionLabelCount, batch->validationCount) || !batch->completionLabelRanges.empty());
+    batch->cpuWork = std::move(cpuWork);
     inFlight.push_back(std::move(batch));
     inFlightKeptBytes += inFlight.back()->keptBytes;
     publishSubmitted(*inFlight.back());
@@ -6175,6 +6181,7 @@ bool SettledWithoutLock(std::uint64_t address, std::size_t bytes, bool counted) 
             const auto result = WaitTimeline(table->device, table->timeline, table->wait, table->read, *table->progress, target);
             const auto waited = std::chrono::steady_clock::now() - start;
             AgcDriver::PerformanceTrace::WaitedForGpuWrite(waited);
+            CountThreadWaited(std::chrono::duration<double, std::milli>(waited).count());
             if (profile) {
                 settleWaits.fetch_add(1, std::memory_order_relaxed);
                 settleWaitedUs.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(waited).count()), std::memory_order_relaxed);
