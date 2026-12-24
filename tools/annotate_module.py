@@ -670,6 +670,8 @@ def parse_arguments(argv):
     if (args.symbols_json or args.symbols_ghidra) and args.out is not None:
         mode = "--symbols-json" if args.symbols_json else "--symbols-ghidra"
         parser.error("%s cannot be combined with --out" % mode)
+    if args.no_names and args.db is not None:
+        parser.error("--no-names cannot be combined with --db")
     return args
 
 

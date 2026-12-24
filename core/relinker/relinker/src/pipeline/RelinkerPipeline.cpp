@@ -199,6 +199,8 @@ RelinkResult RelinkerPipeline::Relink() {
         case DT_OS_RELAENT: name = "DT_OS_RELAENT"; break;
         case DT_RELAENT: name = "DT_RELAENT"; break;
         case DT_OS_SYMTABSZ: name = "DT_OS_SYMTABSZ"; break;
+        case DT_HASH: name = "DT_HASH"; break;
+        case DT_GNU_HASH: name = "DT_GNU_HASH"; break;
         case DT_PREINIT_ARRAY: name = "DT_PREINIT_ARRAY"; break;
         case DT_PREINIT_ARRAYSZ: name = "DT_PREINIT_ARRAYSZ"; break;
         }
