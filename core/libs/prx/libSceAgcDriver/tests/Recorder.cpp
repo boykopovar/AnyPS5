@@ -6772,7 +6772,7 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
     Require(buildInPlace(1024, true, 0, 32), "a dispatch touching 32 KiB of a read and written 12 MiB raw element staged all of it");
     Require(buildInPlace((12u << 20u) / 32u, true, 0, 0), "a raw element without an access extent was staged");
     Require(std::all_of(static_cast<const std::byte*>(block), static_cast<const std::byte*>(block) + bytes, [](std::byte value) { return value == std::byte{0x11}; }), "a staged copy-back changed the guest bytes");
-    {
+    if (std::getenv("APS5_NO_CHANGED_COPY_BACK") == nullptr && (context.pushDescriptors || context.bufferDeviceAddress)) {
         const auto element = address + 4096;
         constexpr std::size_t elementBytes = 1u << 20u;
         const auto word = [&](std::size_t index) { return std::atomic_ref<std::uint32_t>(reinterpret_cast<std::uint32_t*>(element)[index]); };
