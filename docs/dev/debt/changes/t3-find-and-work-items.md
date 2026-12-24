@@ -53,3 +53,9 @@
 ## add Functional
 
 - [sceAudioPropagationSystemDestroy, sceAudioPropagationSystemQueryInfo, sceAudioPropagationSystemSetAttributes, sceAudioPropagationSystemGetRays, sceAudioPropagationSourceCreate, sceAudioPropagationSourceSetAttributes, sceAudioPropagationSourceRender and sceAudioPropagationSourceSetAudioPath](../../../core/libs/prx/libSceAudioPropagation/Export.cpp) (libSceAudioPropagation) - system state stored at the CPU memory address is read through checked guest copies, and clearing its magic on destroy uses a checked guest copy; unreadable system memory answers `0x8A700002` while an unwritable state on destroy returns `0x8A700003` and preserves `errno` with the system kept. Console behavior on inaccessible system memory is unmeasured.
+
+# libSceHidControl
+
+## add Functional
+
+- [sceHidControlPswUpdateGetDeviceFirmwareUpdateTelemetryData](../../../core/libs/prx/libSceHidControl/Export.cpp) (libSceHidControl) - writing the 0x40-byte telemetry record through `GuestCopyOut_nid_no_patch` and returning `0x803b3001` with `errno` preserved for an unwritable output is a host-safety fallback; console behavior on inaccessible memory is unmeasured. The ioctl still runs before the output copy.
