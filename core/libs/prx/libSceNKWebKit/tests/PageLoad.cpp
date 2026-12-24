@@ -120,7 +120,7 @@ void RunUntilIdle() {
 constexpr const char* kStateNames[] = {"wLoad", "dLoad", "wTitle", "dTitle", "wAct", "dAct", "wSec", "dSec", "wProg", "dProg", "wBack", "dBack", "wFwd", "dFwd",
     "wNet", "dNet", "wCert", "dCert", "wResp", "dResp", "swap"};
 
-enum StateEvent { LoadingChanged = 1, TitleChanged = 3, SecurityChanged = 7, ProgressChanged = 9 };
+enum StateEvent { LoadingChanged = 1, TitleChanged = 3, SecurityChanged = 7, ProgressChanged = 9, ProcessesSwapped = 20 };
 
 enum Event { Start, Commit, Parsed, Finish, Fail, FrameStart, FrameCommit, FrameFinish, FrameFail, Policy, Terminated };
 constexpr const char* kEventNames[] = {"start", "commit", "parsed", "finish", "fail", "frame start", "frame commit", "frame finish", "frame fail", "policy", "terminated"};
@@ -1003,6 +1003,19 @@ returned active - prov - comm - pend - title '' prog 0.00 | no frame)");
         scene.Turn();
         RequireEvents(scene, "");
         Require(!WKPageGetMainFrame(scene.page) && WKPageGetProcessIdentifier(scene.page) == 0);
+    }
+    {
+        Scene scene("terminate a process that has just been assigned");
+        scene.stateHooks[ProcessesSwapped] = [](Scene& at) { WKPageTerminate(at.page); };
+        scene.Load("<title>x</title>");
+        RequireEvents(scene, "\n. swap\nterminated\n. wLoad wAct wProg dProg dAct dLoad");
+        scene.Turn();
+        RequireEvents(scene, "");
+        Require(PageText(scene.page) == "active 'H/a' prov - comm - pend 'H/a' title '' prog 0.10 | no frame");
+        Require(WKPageGetProcessIdentifier(scene.page) == 0);
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        Require(scene.TakeEvents().ends_with(kLoad) && WKPageGetProcessIdentifier(scene.page) != 0);
     }
     {
         Scene scene("terminate with an open question");
