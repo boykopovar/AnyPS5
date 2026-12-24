@@ -72,7 +72,7 @@ void* APS5_VABI _Ttotm_nid_postfix(void* time, std::int64_t seconds, int isdst) 
         static_cast<std::int32_t>(static_cast<std::uint32_t>(days)),
         isdst,
     };
-    if (!GuestCopyOut_nid_no_patch(time, fields.data(), sizeof(fields))) throw std::invalid_argument("_Ttotm: an unwritable time structure");
+    if (!GuestCopyOut_nid_no_patch(time, fields.data(), sizeof(fields))) GuestFault_nid_no_patch(__func__);
     return time;
 }
 

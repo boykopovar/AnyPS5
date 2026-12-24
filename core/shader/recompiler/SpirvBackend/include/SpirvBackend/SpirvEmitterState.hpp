@@ -21,6 +21,7 @@
 namespace ShaderRecompiler {
 
 inline constexpr std::uint32_t NoImageComponent = 0xffffffffu;
+inline constexpr std::uint32_t CondxchgScratchStride = 1u;
 
 struct SpirvInputBinding : StageInput {
     std::uint32_t variableId = 0;
@@ -113,7 +114,6 @@ struct SpirvBindlessProbe {
     std::uint32_t samplerWords = 0;
     std::uint32_t extra = 0;
     std::uint32_t result = 0;
-    std::uint32_t uniform = 0;
     std::uint32_t invalid = 0;
     std::uint32_t base = 0;
     std::uint32_t unreadable = 0;
@@ -177,6 +177,9 @@ struct SpirvEmitterState {
     std::uint32_t splitWaves = 1;
     bool allowBdaLookupUnroll = false;
     std::uint32_t spannedExchangeVariable = 0;
+    std::uint32_t condxchgScratchVariable = 0;
+    std::uint32_t condxchgBaseVariable = 0;
+    std::uint32_t condxchgResultVariable = 0;
     std::uint32_t spannedBallotVariable = 0;
     std::uint32_t spannedBallotParityVariable = 0;
     bool narrowSubgroupClock = false;
@@ -357,12 +360,12 @@ struct SpirvEmitterState {
     std::uint32_t tableSamplerVariable = 0;
     std::uint32_t tableMapVariable = 0;
     bool bindlessImages = false;
+    bool reuseBindlessProbes = false;
     std::vector<SpirvTableImageVariable> bindlessImageVariables;
     std::uint32_t bindlessSamplerVariable = 0;
     std::uint32_t bindlessHeaderVariable = 0;
     std::array<std::uint32_t, 2> bindlessProbeFunctions {};
     std::array<std::uint32_t, 2> bindlessLookupFunctions {};
-    bool bindlessWaveUniform = false;
     bool bindlessQuadUniform = false;
     bool bindlessHoistPlanned = false;
     std::unordered_map<const IrBlock*, const IrBlock*> bindlessDominators;
