@@ -868,6 +868,7 @@ PipelineLibraryPath libraryRefusal(const Context& context, const State& state, s
     if (state.stages.tessellation && !context.tessellationPipelineCache) return Path::TessellationWithoutCache;
     if (state.depthBiasPerFace) return Path::DepthBiasPerFace;
     if (state.rectList) return Path::RectList;
+    if (DrawsLinePrimitives(state)) return Path::LinePrimitives;
     if (BarycentricPatches(state, shaders)) return Path::BarycentricPatches;
     if (SplitsAlternateAlpha(state)) return Path::AlternateAlpha;
     if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->functionLdsBuffer; })) return Path::FunctionLdsBuffer;
