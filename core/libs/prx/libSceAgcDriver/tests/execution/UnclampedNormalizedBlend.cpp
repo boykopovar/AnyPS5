@@ -564,8 +564,12 @@ void RunReversed(AgcDriver::VulkanDevice& device, bool floating, std::uint32_t s
     auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
     Require(color.format == (floating ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM) && color.componentMapping == (swap == 2u ? 0x1bu : 0x93u) && color.bytes == block.bytes, "the reversed color target did not decode as expected");
     color.mergeClampsSource = !floating;
-    const std::uint32_t half = floating ? 0x3800u : 128u;
-    for (std::size_t at = 0; at < block.bytes; at += channelBytes) std::memcpy(block.data + at, &half, channelBytes);
+    std::array<std::uint32_t, 4> initial{};
+    for (std::uint32_t channel = 0; channel < 4u; ++channel) {
+        const bool alpha = ((color.componentMapping >> (2u * channel)) & 3u) == 3u;
+        initial[channel] = floating ? (alpha ? 0x3800u : 0x3400u) : (alpha ? 128u : 64u);
+    }
+    for (std::size_t at = 0; at < block.bytes; at += channelBytes) std::memcpy(block.data + at, &initial[at / channelBytes % 4u], channelBytes);
     const BlendCase blend{VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, 0xf, {}, false};
     Draw(device, color, blend, Float32Export, Float32Program({2.0f, 0.5f, 0.25f, 1.5f}));
     const std::array<std::uint32_t, 4> blended = floating ? std::array<std::uint32_t, 4>{0x3c00u, 0x3400u, 0x3000u, 0x3e00u} : std::array<std::uint32_t, 4>{128u, 64u, 32u, 255u};
@@ -575,7 +579,7 @@ void RunReversed(AgcDriver::VulkanDevice& device, bool floating, std::uint32_t s
             for (std::uint32_t channel = 0; channel < 4u; ++channel) {
                 std::uint32_t got = 0;
                 std::memcpy(&got, stored.data() + layout.Offset(x, y) + channel * channelBytes, channelBytes);
-                const auto want = x < ScissorWidth ? blended[(color.componentMapping >> (2u * channel)) & 3u] : half;
+                const auto want = x < ScissorWidth ? blended[(color.componentMapping >> (2u * channel)) & 3u] : initial[channel];
                 if (got == want) continue;
                 char detail[192];
                 std::snprintf(detail, sizeof(detail), "a DST_ALPHA blend into a reversed %s target with COMP_SWAP %u: pixel (%u, %u) channel %u holds 0x%x, expected 0x%x", floating ? "16_16_16_16 float" : "8_8_8_8 UNORM BLEND_CLAMP", swap, x, y, channel, got, want);
