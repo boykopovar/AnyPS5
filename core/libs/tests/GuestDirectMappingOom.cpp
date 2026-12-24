@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <new>
 #include <source_location>
+#include <unistd.h>
 
 static std::atomic<long> failAt{0};
 
@@ -63,7 +64,57 @@ static void FailEveryAllocation(bool mappedElsewhere) {
     Require(failures > 0);
 }
 
+static bool Mapped(const unsigned char* address) {
+    VirtualQueryInfo info{};
+    return sceKernelVirtualQuery(address, 0, &info, sizeof(info)) == 0;
+}
+
+static bool Readable(const unsigned char* address) {
+    int ends[2];
+    Require(pipe(ends) == 0);
+    const bool readable = write(ends[1], address, 1) == 1;
+    close(ends[0]);
+    close(ends[1]);
+    return readable;
+}
+
+static void FailEveryAllocationOfAFixedRemap() {
+    constexpr std::size_t page = 0x4000;
+    constexpr std::size_t pages = 4;
+    constexpr int readWrite = 3;
+    constexpr int fixed = 0x10;
+    int failures = 0;
+    for (long failure = 1;; ++failure) {
+        std::int64_t before = 0;
+        std::int64_t after = 0;
+        Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * pages, 0, 0, &before) == 0);
+        Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 2, 0, 0, &after) == 0);
+        void* mapped = nullptr;
+        Require(sceKernelMapDirectMemory(&mapped, page * pages, readWrite, 0, before, 0) == 0);
+        auto* const base = static_cast<unsigned char*>(mapped);
+        void* target = base + page;
+        bool threw = false;
+        failAt.store(failure, std::memory_order_relaxed);
+        try {
+            Require(sceKernelMapDirectMemory(&target, page * 2, readWrite, fixed, after, 0) == 0);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        const bool everyAllocationWorked = failAt.exchange(0, std::memory_order_relaxed) > 0;
+        failures += threw ? 1 : 0;
+
+        Require(Readable(base) && Readable(base + page * 3));
+        for (std::size_t index = 1; index < 3; ++index) Require(Mapped(base + page * index) == Readable(base + page * index));
+        Require(sceKernelReleaseDirectMemory(after, page * 2) == 0);
+        Require(sceKernelReleaseDirectMemory(before, page * pages) == 0);
+        for (std::size_t index = 0; index < pages; ++index) Require(!Readable(base + page * index) && !Mapped(base + page * index));
+        if (everyAllocationWorked) break;
+    }
+    Require(failures > 0);
+}
+
 int main() {
     FailEveryAllocation(false);
     FailEveryAllocation(true);
+    FailEveryAllocationOfAFixedRemap();
 }
