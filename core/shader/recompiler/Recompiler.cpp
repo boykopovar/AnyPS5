@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
+#include "BindlessImageAbi.hpp"
 #include "CacheKey.hpp"
 #include "CompiledVariant.hpp"
 #include "VertexInputSpecialization.hpp"
@@ -207,9 +208,16 @@ std::uint32_t NarrowWaveExchangeBytes(const RecompileRequest& request, std::uint
     if (computeDerivatives || (waveSize != 32u && waveSize != 64u) || subgroupSize <= 1u || subgroupSize >= 32u) return 0u;
     return threads > subgroupSize && threads <= waveSize ? 64u * 4u : 0u;
 }
+std::uint32_t OrderedLdsScratchBytes(const RecompileRequest& request, const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives, bool hasOrderedExchange) {
+    if (!hasOrderedExchange || request.shader.stage != ShaderStage::Compute) return 0u;
+    const std::uint32_t waveSize = request.context.waveSize;
+    const std::uint32_t hostSubgroup = workgroup.hostSubgroupSize;
+    const std::uint32_t laneCount = waveSize == 64u && hostSubgroup == 32u ? 2u : 1u;
+    return OrderedLdsScratchDwords(workgroup, waveSize, hostSubgroup, laneCount, computeDerivatives, false, true, IrShaderStage::Compute) * 4u;
+}
 
 bool BindlessLowering(const RecompileRequest& request) {
-    return request.target.bindlessImages && !(request.graphics && request.graphics->mesh);
+    return request.target.bindlessImages;
 }
 
 bool HardwareFloat32Flush(const RecompileRequest& request) {
@@ -314,6 +322,9 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     const auto inputInfo = RequestInputInfo(request);
     const auto& decoded = frontend->decoded;
     const auto& cfg = frontend->cfg;
+    const bool hasOrderedExchange = stageKind == ShaderStageKind::Compute && std::any_of(decoded.instructions.begin(), decoded.instructions.end(), [](const RdnaInstruction& instruction) {
+        return instruction.op == RdnaOpcode::DsCondxchg32RtnB64;
+    });
 
     TranslateOptions translateOptions {};
     translateOptions.stage = stageKind;
@@ -326,7 +337,8 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     const auto sharedVectors = GuestSharedVectorRegisters(request.context);
     translateOptions.sharedVectorBase = sharedVectors.base;
     translateOptions.sharedVectorCount = sharedVectors.count;
-    translateOptions.sharedMemoryBytes = DeviceMemoryLdsBytes(request);
+    const auto orderedScratchBytes = inputInfo.compute == nullptr ? 0u : OrderedLdsScratchBytes(request, *inputInfo.compute, false, hasOrderedExchange);
+    translateOptions.sharedMemoryBytes = DeviceMemoryLdsBytes(request, orderedScratchBytes);
     const bool hostInterpolationFirst = stageKind == ShaderStageKind::Pixel && request.target.fragmentShaderBarycentricEnabled && request.target.hostInterpolationFirst;
     const bool emulatedBarycentrics = stageKind == ShaderStageKind::Pixel && request.graphics.has_value() && request.graphics->emulateBarycentrics;
     translateOptions.fragmentShaderBarycentricEnabled = emulatedBarycentrics || (request.target.fragmentShaderBarycentricEnabled && !hostInterpolationFirst);
@@ -441,7 +453,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         }
     }
     const auto invocations = inputInfo.compute == nullptr ? 0u : WorkgroupInvocations(program, *inputInfo.compute, computeDerivatives);
-    const auto exchangeBytes = (liveReadFirstLane ? NarrowReadFirstLaneExchangeBytes(request, invocations) : 0u) + NarrowWaveExchangeBytes(request, invocations, computeDerivatives);
+    const auto exchangeBytes = (liveReadFirstLane ? NarrowReadFirstLaneExchangeBytes(request, invocations) : 0u) + NarrowWaveExchangeBytes(request, invocations, computeDerivatives) + (inputInfo.compute == nullptr ? 0u : OrderedLdsScratchBytes(request, *inputInfo.compute, computeDerivatives, hasOrderedExchange));
     if (translateOptions.sharedMemoryBytes == 0u && exchangeBytes != 0u && DeviceMemoryLdsBytes(request, exchangeBytes) != 0u) {
         translateOptions.sharedMemoryBytes = DeviceMemoryLdsBytes(request, exchangeBytes);
         program = translator.Translate(decoded, cfg, translateOptions);
@@ -1607,7 +1619,11 @@ std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& 
         key.push_back(descriptor.dwordCount);
         key.push_back(descriptor.dwords[0] != 0u || (descriptor.dwords[1] & 0xffu) != 0u);
         key.push_back(descriptor.dwords[1] & ~0xffu);
-        for (std::size_t word = 2; word < 8; ++word) key.push_back(descriptor.dwords[word]);
+        for (std::size_t word = 2; word < 8; ++word) key.push_back(BindlessImageAbi::MaskedDescriptorWord(static_cast<std::uint32_t>(word), descriptor.dwords[word]));
+    }
+    for (std::uint32_t index = 0; index < variant.info.info.images.size(); ++index) {
+        const auto storage = ResourceMaterializer::StorageReadImage(variant.info.info, index);
+        if (storage != NoTable) key.push_back(snapshot.images.at(index) == snapshot.images.at(storage));
     }
     for (std::size_t index = 0; index < variant.info.info.samplers.size(); ++index) {
         const auto& descriptor = snapshot.samplers.at(index);
