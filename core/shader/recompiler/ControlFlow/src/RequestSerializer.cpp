@@ -928,7 +928,9 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     std::string buffer;
     Writer writer(buffer);
     writer.WriteU32(0x41505335u);
-    writer.WriteU32(request.gcnGuestShaders.has_value() ? 69u : 68u);
+    const bool texelOffsetLimits = request.target.texelOffsetLimits != TexelOffsetLimits{};
+    const std::uint32_t version = texelOffsetLimits ? 70u : request.gcnGuestShaders.has_value() ? 69u : 68u;
+    writer.WriteU32(version);
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -996,7 +998,11 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.float16HostNans);
     writer.WriteBool(request.target.meshInlineFunctions);
     writer.WriteBool(request.target.splitWaveGroups);
-    if (request.gcnGuestShaders.has_value()) writer.WriteU8(*request.gcnGuestShaders ? 2u : 1u);
+    if (version >= 69u) writer.WriteU8(!request.gcnGuestShaders.has_value() ? 0u : *request.gcnGuestShaders ? 2u : 1u);
+    if (texelOffsetLimits) {
+        const auto& limits = request.target.texelOffsetLimits;
+        for (const auto limit : {limits.minSample, limits.maxSample, limits.minGather, limits.maxGather}) writer.WriteU32(static_cast<std::uint32_t>(limit));
+    }
     if (request.graphics.has_value() && request.graphics->emulateBarycentrics) writer.WriteBool(true);
     return base64Encode(buffer);
 }
@@ -1006,7 +1012,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || version > 69u || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || version > 70u || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
@@ -1105,6 +1111,10 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         const auto gcnGuestShaders = reader.ReadU8();
         if (gcnGuestShaders > 2u) throw std::runtime_error("RequestSerializer: invalid gcnGuestShaders value");
         if (gcnGuestShaders != 0u) result.request.gcnGuestShaders = gcnGuestShaders == 2u;
+    }
+    if (version >= 70u) {
+        auto& limits = result.request.target.texelOffsetLimits;
+        for (auto* limit : {&limits.minSample, &limits.maxSample, &limits.minGather, &limits.maxGather}) *limit = static_cast<std::int32_t>(reader.ReadU32());
     }
     if (version >= 63u && reader.Remaining() != 0u) {
         if (!reader.ReadBool()) throw std::runtime_error("RequestSerializer: a written emulated barycentrics flag is clear");

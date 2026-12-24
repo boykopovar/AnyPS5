@@ -3,6 +3,7 @@
 
 #include "RuntimeAbi.hpp"
 #include "BindlessImageAbi.hpp"
+#include "TexelOffsetLimits.hpp"
 #include "PipelineSpecialization.hpp"
 #include "ImageOverwrite.hpp"
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
@@ -417,6 +418,7 @@ struct SpirvTarget {
     bool twoLaneSpanReadInline = false;
     bool runtimeBufferDescriptors = false;
     bool allowBdaLookupUnroll = false;
+    TexelOffsetLimits texelOffsetLimits{};
 };
 
 struct BindingLayout {

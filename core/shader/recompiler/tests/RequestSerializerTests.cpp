@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <source_location>
 #include <stdexcept>
 #include <string>
@@ -254,6 +255,18 @@ std::vector<std::uint8_t> Version63Bytes(std::vector<std::uint8_t> bytes) {
     bytes.erase(at, at + 8);
     bytes[4] = 63u;
     return bytes;
+}
+
+void VerifyTexelOffsetLimits() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    for (const auto gcn : {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+        ShaderRecompiler::RecompileRequest request{};
+        request.gcnGuestShaders = gcn;
+        request.target.texelOffsetLimits = {-8, 7, -16, 15};
+        const auto replay = serializer.Deserialize(serializer.Serialize(request));
+        Require(replay.request.target.texelOffsetLimits == request.target.texelOffsetLimits);
+        Require(replay.request.gcnGuestShaders == gcn);
+    }
 }
 
 void VerifySampleContexts() {
@@ -921,7 +934,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 71u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1500,6 +1513,7 @@ void VerifyGcnGuestShadersOption() {
 int main() {
     VerifyGcnGuestShadersOption();
     VerifySplitState();
+    VerifyTexelOffsetLimits();
     VerifySampleContexts();
     VerifyReplayOptions();
     VerifySingleSampleVersion63();

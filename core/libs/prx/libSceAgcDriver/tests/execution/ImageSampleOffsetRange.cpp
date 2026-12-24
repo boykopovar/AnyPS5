@@ -1,0 +1,377 @@
+#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#include "Optimization/ResourceProgram.hpp"
+#include "Recompiler.hpp"
+#include "VulkanTestDevice.hpp"
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <iostream>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace {
+
+using AgcDriver::Graphics::Require;
+using ShaderRecompiler::ShaderStage;
+
+constexpr std::uint32_t Threads = 32;
+constexpr std::uint32_t Words = 128;
+constexpr std::uint32_t ResultWord = 8;
+constexpr std::uint32_t Size = 16;
+constexpr std::uint32_t Levels = 5;
+constexpr std::uint32_t Width = 64;
+constexpr std::uint32_t Format8888UNorm = 56;
+constexpr std::uint32_t Type2D = 9;
+constexpr std::uint32_t Wrapped = 0;
+constexpr std::uint32_t Mirrored = 1;
+constexpr std::uint32_t LastTexel = 2;
+constexpr std::uint32_t Border = 6;
+
+using Offset = std::array<std::int32_t, 2>;
+constexpr std::array<Offset, 8> Offsets{{{31, 0}, {-32, 0}, {8, 0}, {15, -16}, {5, 9}, {-9, -9}, {3, -2}, {-8, 7}}};
+constexpr Offset FixedOffset{-12, 9};
+
+constexpr std::uint32_t Packed(const Offset& offset) {
+    return (static_cast<std::uint32_t>(offset[0]) & 0x3fu) | ((static_cast<std::uint32_t>(offset[1]) & 0x3fu) << 8u);
+}
+
+alignas(256) std::array<std::uint32_t, Threads * Words> Buffer{};
+alignas(256) std::array<std::uint8_t, 16384> Texels{};
+alignas(256) std::array<std::byte, Width * Size * 4> Pixels{};
+
+alignas(256) constexpr std::array<std::uint32_t, 6> VertexCode{
+    0xe0382000, 0x80000005, 0xbf8c3f70, 0xf80008cf, 0x03020100, 0xbf810000,
+};
+
+constexpr std::array<std::array<float, 4>, 3> Triangle{{{-1.0f, -1.0f, 0.5f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f}}};
+
+enum Opcode : std::uint32_t { SampleDO = 0x32, SampleO = 0x30, SampleBO = 0x35, SampleLO = 0x34, SampleLzO = 0x37, Gather4LzO = 0x57 };
+
+struct Assembler {
+    std::vector<std::uint32_t> words;
+    std::uint32_t result = ResultWord;
+
+    void Load(std::uint32_t vgpr, std::uint32_t word) {
+        words.insert(words.end(), {0xe0301000u | (word * 4u), 0x80000001u | (vgpr << 8u)});
+    }
+
+    void Move(std::uint32_t vgpr, std::uint32_t literal) {
+        words.insert(words.end(), {0x7e0002ffu | (vgpr << 17u), literal});
+    }
+
+    void Image(Opcode opcode, std::uint32_t address, std::uint32_t data, std::uint32_t dmask = 0xfu) {
+        words.insert(words.end(), {0xf0000008u | (static_cast<std::uint32_t>(opcode) << 18u) | (dmask << 8u), 0x00610000u | (data << 8u) | address});
+    }
+
+    void Sample(Opcode opcode, std::uint32_t address, std::uint32_t dmask = 0xfu) {
+        Image(opcode, address, 12u, dmask);
+        for (std::uint32_t component = 0; component < 4u; ++component, ++result) {
+            words.insert(words.end(), {0xe0701000u | (result * 4u), 0x80000001u | ((12u + component) << 8u)});
+        }
+    }
+};
+
+std::vector<std::uint32_t> ComputeCode() {
+    Assembler code;
+    code.words.push_back(0x34020089u);
+    for (const auto& [vgpr, word] : std::initializer_list<std::pair<std::uint32_t, std::uint32_t>>{{21, 0}, {22, 1}, {30, 7}, {31, 0}, {32, 1}, {34, 7}, {35, 2}, {36, 3}, {37, 4}, {40, 7}, {41, 5}, {42, 6}, {43, 6}, {44, 5}, {45, 2}, {46, 3}, {51, 2}, {52, 3}, {53, 4}}) code.Load(vgpr, word);
+    code.words.push_back(0xbf8c3f70u);
+    for (const auto& offset : Offsets) {
+        code.Move(20u, Packed(offset));
+        code.Sample(SampleLzO, 20u);
+    }
+    code.Sample(SampleLzO, 30u);
+    code.Sample(SampleLO, 34u);
+    code.Sample(SampleO, 30u);
+    code.Sample(SampleDO, 40u);
+    code.Move(50u, Packed(FixedOffset));
+    code.Sample(SampleLO, 50u);
+    code.Sample(Gather4LzO, 30u, 0x2u);
+    code.Sample(Gather4LzO, 30u, 0x4u);
+    code.words.push_back(0xbf810000u);
+    return code.words;
+}
+
+std::vector<std::uint32_t> PixelCode(Opcode opcode, const Offset& offset) {
+    Assembler code;
+    code.words.insert(code.words.end(), {0x100a0010u, 0x100c0210u});
+    code.Move(4u, Packed(offset));
+    if (opcode == SampleBO) {
+        code.words.insert(code.words.end(), {0x7e0e0306u, 0x7e0c0305u});
+        code.Move(5u, 0u);
+    }
+    code.Image(opcode, 4u, 9u);
+    code.words.insert(code.words.end(), {0xbf8c3f70u, 0xf800180fu, 0x0c0b0a09u, 0xbf810000u});
+    return code.words;
+}
+
+std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t stride, std::uint32_t count) {
+    const auto address = reinterpret_cast<std::uintptr_t>(data);
+    return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (stride << 16u), count, stride == 0u ? 0x31016facu : 0x01016facu};
+}
+
+std::array<std::uint32_t, 8> TextureDescriptor() {
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Texels.data()));
+    return {
+        static_cast<std::uint32_t>(address >> 8u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format8888UNorm << 20u) | (((Size - 1u) & 3u) << 30u),
+        ((Size - 1u) >> 2u) | ((Size - 1u) << 14u),
+        0xfacu | ((Levels - 1u) << 16u) | (Type2D << 28u),
+        0u,
+        (Levels - 1u) << 4u,
+        0u,
+        0u,
+    };
+}
+
+std::array<std::uint32_t, 4> SamplerDescriptor(std::uint32_t clamp) {
+    return {clamp | (clamp << 3u), 0xfffu << 12u, 1u << 26u, 0u};
+}
+
+void FillTexture() {
+    const auto mips = AgcDriver::Graphics::ComputeMipLayout(AgcDriver::Graphics::TextureTileMode::kLinear, Format8888UNorm, Size, Size, Levels);
+    Require(AgcDriver::Graphics::ComputeSurfaceSize(mips, 1) <= Texels.size(), "image sample offset range: the mip chain does not fit the texel storage");
+    Texels.fill(0xeeu);
+    for (std::uint32_t level = 0; level < Levels; ++level) {
+        const auto& mip = mips[level];
+        for (std::uint32_t y = 0; y < mip.height; ++y) {
+            for (std::uint32_t x = 0; x < mip.width; ++x) {
+                auto* texel = &Texels[mip.tiledOffset + static_cast<std::uint64_t>(y) * mip.pitchBytes + x * 4u];
+                texel[0] = static_cast<std::uint8_t>(level + 1u);
+                texel[1] = static_cast<std::uint8_t>(x + 1u);
+                texel[2] = static_cast<std::uint8_t>(y + 1u);
+                texel[3] = 255u;
+            }
+        }
+    }
+}
+
+std::optional<std::int32_t> Address(std::int32_t index, std::int32_t extent, std::uint32_t clamp) {
+    if (clamp == Wrapped) return ((index % extent) + extent) % extent;
+    if (clamp == Mirrored) {
+        const auto period = ((index % (2 * extent)) + 2 * extent) % (2 * extent);
+        return period < extent ? period : 2 * extent - 1 - period;
+    }
+    if (clamp == Border && (index < 0 || index >= extent)) return std::nullopt;
+    return std::clamp(index, 0, extent - 1);
+}
+
+std::array<std::uint32_t, 4> Texel(std::uint32_t level, std::int32_t x, std::int32_t y, const Offset& offset, std::uint32_t clamp) {
+    const auto extent = static_cast<std::int32_t>(Size >> level);
+    const auto column = Address(x + offset[0], extent, clamp);
+    const auto row = Address(y + offset[1], extent, clamp);
+    if (!column || !row) return {0u, 0u, 0u, 0u};
+    return {level + 1u, static_cast<std::uint32_t>(*column) + 1u, static_cast<std::uint32_t>(*row) + 1u, 255u};
+}
+
+std::int32_t ThreadX(std::uint32_t tid, std::uint32_t level) {
+    return static_cast<std::int32_t>((tid * 7u + 3u) % (Size >> level));
+}
+
+std::int32_t ThreadY(std::uint32_t tid, std::uint32_t level) {
+    return static_cast<std::int32_t>((tid * 5u + 1u) % (Size >> level));
+}
+
+void FillInput() {
+    Buffer.fill(0xdeadbeefu);
+    const auto centre = [](std::int32_t texel, std::uint32_t level) { return std::bit_cast<std::uint32_t>((static_cast<float>(texel) + 0.5f) / static_cast<float>(Size >> level)); };
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        const std::array<std::uint32_t, ResultWord> input{centre(ThreadX(tid, 0u), 0u), centre(ThreadY(tid, 0u), 0u), centre(ThreadX(tid, 1u), 1u), centre(ThreadY(tid, 1u), 1u), std::bit_cast<std::uint32_t>(1.0f), std::bit_cast<std::uint32_t>(2.0f / Size), 0u, Packed(Offsets[tid % Offsets.size()])};
+        std::copy(input.begin(), input.end(), Buffer.begin() + tid * Words);
+    }
+}
+
+void RequireTexel(const std::string& label, const std::array<std::uint32_t, 4>& read, const std::array<std::uint32_t, 4>& expected) {
+    if (read == expected) return;
+    std::string text = label + " read";
+    for (const auto value : read) text += " " + std::to_string(value);
+    text += ", expected";
+    for (const auto value : expected) text += " " + std::to_string(value);
+    Require(false, text);
+}
+
+void RunCompute(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::uint32_t clamp, const std::string& label, std::vector<std::uint32_t>* spirv = nullptr) {
+    alignas(256) std::array<std::uint32_t, 256> code{};
+    const auto words = ComputeCode();
+    Require(words.size() <= code.size(), "image sample offset range: the compute program does not fit");
+    std::copy(words.begin(), words.end(), code.begin());
+    const auto program = std::span<const std::uint32_t>(code).first(words.size());
+    FillInput();
+    std::vector<std::uint32_t> userData(16, 0u);
+    const auto buffer = BufferDescriptor(Buffer.data(), 0u, static_cast<std::uint32_t>(Buffer.size() * 4u));
+    const auto texture = TextureDescriptor();
+    const auto sampler = SamplerDescriptor(clamp);
+    std::copy(buffer.begin(), buffer.end(), userData.begin());
+    std::copy(texture.begin(), texture.end(), userData.begin() + 4);
+    std::copy(sampler.begin(), sampler.end(), userData.begin() + 12);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(program)}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), program, 0, {}},
+        {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        target,
+        {0, 0, 0, 128}
+    };
+    if (spirv != nullptr) {
+        const auto prepared = ShaderRecompiler::PrepareShader(request);
+        const auto words = ShaderRecompiler::GetPreparedArtifact(*prepared).spirv.Words();
+        spirv->assign(words.begin(), words.end());
+        return;
+    }
+    request.useCache = false;
+    const auto result = ShaderRecompiler::Recompile(request);
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    device.WaitIdle();
+
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        std::uint32_t word = tid * Words + ResultWord;
+        const auto read = [&] {
+            std::array<std::uint32_t, 4> values{};
+            for (auto& value : values) value = static_cast<std::uint32_t>(std::lround(std::bit_cast<float>(Buffer[word++]) * 255.0f));
+            return values;
+        };
+        const auto check = [&](const std::string& name, std::uint32_t level, const Offset& offset) {
+            RequireTexel(label + " " + name + " (" + std::to_string(offset[0]) + ", " + std::to_string(offset[1]) + ") thread " + std::to_string(tid), read(), Texel(level, ThreadX(tid, level), ThreadY(tid, level), offset, clamp));
+        };
+        const auto computed = Offsets[tid % Offsets.size()];
+        for (const auto& offset : Offsets) check("image_sample_lz_o constant", 0u, offset);
+        check("image_sample_lz_o computed", 0u, computed);
+        check("image_sample_l_o computed", 1u, computed);
+        check("image_sample_o computed", 0u, computed);
+        check("image_sample_d_o computed", 1u, computed);
+        check("image_sample_l_o constant", 1u, FixedOffset);
+        for (const std::uint32_t component : {1u, 2u}) {
+            const auto x = ThreadX(tid, 0u);
+            const auto y = ThreadY(tid, 0u);
+            const std::array<std::array<std::int32_t, 2>, 4> footprint{{{x, y + 1}, {x + 1, y + 1}, {x + 1, y}, {x, y}}};
+            std::array<std::uint32_t, 4> expected{};
+            for (std::uint32_t index = 0; index < 4u; ++index) expected[index] = Texel(0u, footprint[index][0], footprint[index][1], computed, clamp)[component];
+            RequireTexel(label + " image_gather4_lz_o component " + std::to_string(component) + " thread " + std::to_string(tid), read(), expected);
+        }
+    }
+}
+
+void Draw(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::span<const std::uint32_t> pixelCode, float scale, std::uint32_t clamp) {
+    Pixels.fill(std::byte{0xcd});
+    std::vector<std::uint32_t> vertexUserData(4, 0u);
+    const auto vertexBuffer = BufferDescriptor(Triangle.data(), 16u, static_cast<std::uint32_t>(Triangle.size()));
+    std::copy(vertexBuffer.begin(), vertexBuffer.end(), vertexUserData.begin());
+    const std::array<ShaderRecompiler::MemoryRegion, 1> vertexMemory{{{reinterpret_cast<std::uintptr_t>(VertexCode.data()), std::as_bytes(std::span(VertexCode))}}};
+    ShaderRecompiler::RecompileRequest vertex{
+        {ShaderStage::Vertex, reinterpret_cast<std::uintptr_t>(VertexCode.data()), VertexCode, 0, {}},
+        {64, 0, vertexUserData, std::nullopt, std::nullopt, ShaderRecompiler::ShaderVertexStageInfo{}, vertexMemory},
+        target,
+        {0, 0, 0, 64}
+    };
+    vertex.useCache = false;
+    const auto vertexResult = ShaderRecompiler::Recompile(vertex);
+    const auto vertexPush = static_cast<std::uint32_t>(vertexResult.pushConstants.size());
+
+    ShaderRecompiler::ShaderPixelStageInfo pixel{};
+    pixel.wave32 = false;
+    pixel.inputAddr = ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::PositionX) | ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::PositionY);
+    pixel.posX = true;
+    pixel.posY = true;
+    pixel.targetOutputMode[0] = 9;
+    pixel.targetExportMapping.fill(0xe4u);
+    std::vector<std::uint32_t> pixelUserData(24, 0u);
+    const auto texture = TextureDescriptor();
+    const auto sampler = SamplerDescriptor(clamp);
+    std::copy(texture.begin(), texture.end(), pixelUserData.begin() + 4);
+    std::copy(sampler.begin(), sampler.end(), pixelUserData.begin() + 12);
+    pixelUserData[16] = std::bit_cast<std::uint32_t>(scale);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> pixelMemory{{{reinterpret_cast<std::uintptr_t>(pixelCode.data()), std::as_bytes(pixelCode)}}};
+    ShaderRecompiler::RecompileRequest fragment{
+        {ShaderStage::Fragment, reinterpret_cast<std::uintptr_t>(pixelCode.data()), pixelCode, 0, {}},
+        {64, 0, pixelUserData, std::nullopt, pixel, std::nullopt, pixelMemory},
+        target,
+        PixelPushLayout(vertexPush, target)
+    };
+    fragment.useCache = false;
+    const auto pixelResult = ShaderRecompiler::Recompile(fragment);
+    const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
+        {ShaderStage::Vertex, &vertexResult, 0},
+        {ShaderStage::Fragment, &pixelResult, PixelPushOffset(vertexPush, target)}
+    }};
+
+    AgcDriver::Graphics::State state{};
+    state.stages = {AgcDriver::Graphics::ShaderPath::Vertex, 0u, 64u, 64u, std::nullopt, std::nullopt};
+    state.color = {reinterpret_cast<std::uintptr_t>(Pixels.data()), {Width, Size}, VK_FORMAT_R8G8B8A8_UNORM, Pixels.size(), 0xe4u};
+    state.colors = {state.color};
+    state.hasColorTarget = true;
+    state.renderExtent = {Width, Size};
+    state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    state.viewport = {0, 0, static_cast<float>(Width), static_cast<float>(Size), 0, 1};
+    state.negativeOneToOne = false;
+    state.scissor = {{0, 0}, {Width, Size}};
+    state.cullMode = VK_CULL_MODE_NONE;
+    state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    state.blend.colorWriteMask = 15;
+    state.blends = {state.blend};
+    state.blendConstants = {};
+    const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(Triangle.size()), 0, 1, 0, false};
+    device.Draw(state, draw, shaders);
+    device.WaitIdle();
+}
+
+void RunPixel(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::uint32_t clamp, const std::string& label) {
+    for (const auto opcode : {SampleO, SampleBO}) {
+        for (const auto& offset : {Offsets[0], Offsets[3], Offsets[6]}) {
+            for (std::uint32_t level = 0; level < 2u; ++level) {
+                const auto words = PixelCode(opcode, offset);
+                alignas(256) std::array<std::uint32_t, 64> code{};
+                std::copy(words.begin(), words.end(), code.begin());
+                Draw(device, target, std::span<const std::uint32_t>(code).first(words.size()), static_cast<float>(1u << level) / Size, clamp);
+                for (std::uint32_t pixel = 0; pixel < Width * Size; ++pixel) {
+                    const auto x = pixel % Width;
+                    const auto y = pixel / Width;
+                    std::array<std::uint32_t, 4> read{};
+                    for (std::uint32_t component = 0; component < 4u; ++component) read[component] = std::to_integer<std::uint32_t>(Pixels[pixel * 4u + component]);
+                    RequireTexel(label + (opcode == SampleO ? " image_sample_o" : " image_sample_b_o") + " (" + std::to_string(offset[0]) + ", " + std::to_string(offset[1]) + ") level " + std::to_string(level) + " pixel " + std::to_string(x) + "," + std::to_string(y), read, Texel(level, static_cast<std::int32_t>(x), static_cast<std::int32_t>(y), offset, clamp));
+                }
+            }
+        }
+    }
+}
+
+}
+
+int main() {
+    try {
+        const auto device = OpenVulkanTestDevice();
+        if (!device) return VulkanTestSkipped;
+        if (!TargetHasCapability(device->Target(), spv::CapabilityImageGatherExtended) || !device->Target().nonConstantImageOffsets) {
+            std::puts("skipped, the device has no VK_KHR_maintenance8 and shaderImageGatherExtended");
+            return VulkanTestSkipped;
+        }
+        FillTexture();
+        auto narrow = device->Target();
+        narrow.texelOffsetLimits = {-8, 7, -8, 7};
+        auto wide = device->Target();
+        wide.texelOffsetLimits = {};
+        std::vector<std::uint32_t> wideSpirv;
+        std::vector<std::uint32_t> narrowSpirv;
+        RunCompute(*device, narrow, LastTexel, "cached narrow:", &narrowSpirv);
+        RunCompute(*device, wide, LastTexel, "cached wide:", &wideSpirv);
+        Require(wideSpirv != narrowSpirv, "image sample offset range: the cache returned the narrow module for a wide target");
+        for (const auto& [target, name] : {std::pair{device->Target(), std::string("device limits")}, std::pair{narrow, std::string("-8..7 limits")}}) {
+            for (const auto clamp : {LastTexel, Wrapped, Mirrored, Border}) {
+                const auto label = name + ", clamp mode " + std::to_string(clamp) + ":";
+                RunCompute(*device, target, clamp, label);
+                RunPixel(*device, target, clamp, label);
+            }
+        }
+        std::puts("image sample offset range tests passed");
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
