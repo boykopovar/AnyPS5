@@ -53,6 +53,7 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
 
 namespace {
@@ -61,26 +62,28 @@ constexpr std::uint64_t EphemeralSessionMask = 0x8000000000000000;
 constexpr std::uint64_t DefaultSessionID = 1;
 constexpr std::uint64_t LegacyPrivateSessionID = DefaultSessionID | EphemeralSessionMask;
 
+std::mutex sessionIDMutex;
 std::uint64_t currentPersistentID = DefaultSessionID;
 std::uint64_t currentEphemeralID = LegacyPrivateSessionID;
 bool generationProtectionEnabled = false;
 
-void RequireGenerationAllowed() {
+PAL::SessionID GenerateSessionID(std::uint64_t& current) {
+    std::lock_guard lock(sessionIDMutex);
     if (generationProtectionEnabled) throw std::logic_error("PAL::SessionID: generation is protected");
+    return {++current};
 }
 
 }
 
 extern "C" PAL::SessionID APS5_VABI _ZN3PAL9SessionID27generatePersistentSessionIDEv() {
-    RequireGenerationAllowed();
-    return {++currentPersistentID};
+    return GenerateSessionID(currentPersistentID);
 }
 
 extern "C" PAL::SessionID APS5_VABI _ZN3PAL9SessionID26generateEphemeralSessionIDEv() {
-    RequireGenerationAllowed();
-    return {++currentEphemeralID};
+    return GenerateSessionID(currentEphemeralID);
 }
 
 extern "C" void APS5_VABI _ZN3PAL9SessionID26enableGenerationProtectionEv() {
+    std::lock_guard lock(sessionIDMutex);
     generationProtectionEnabled = true;
 }

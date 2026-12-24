@@ -9,10 +9,12 @@
 #include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -32,11 +34,41 @@ extern std::uint64_t _ZNSt8numpunctIcE2idE_nid_postfix;
 
 namespace {
 
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() { errno = saved; }
+};
+
+struct GuestWriteScope {
+    ErrnoGuard savedErrno;
+    GuestArena::HostWrite write;
+    bool ok = false;
+
+    GuestWriteScope(void* address, std::size_t size) : write(address, size) {
+        ok = address != nullptr && write.Open() && GuestWritable_nid_no_patch(address, size);
+    }
+};
+
+template<typename T>
+bool CopyIn(const void* source, T& out) {
+    if (source == nullptr) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, sizeof(T));
+    return GuestReadable_nid_no_patch(source, sizeof(T)) && GuestCopyIn_nid_no_patch(&out, source, sizeof(T));
+}
+
+template<typename T>
+bool CopyOut(void* destination, const T& value) {
+    const GuestWriteScope scope(destination, sizeof(T));
+    return scope.ok && GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
+}
+
 constexpr std::int32_t IosEofBit = 0x1;
 constexpr std::int32_t IosFailBit = 0x2;
 constexpr std::int32_t IosOct = 0x20;
 constexpr std::int32_t IosHex = 0x40;
 constexpr std::int32_t IosBaseField = 0x70;
+constexpr std::int32_t IosBoolAlpha = 0x8000;
 constexpr std::size_t MaxIntDigits = 32;
 constexpr int MaxSigDigV1 = 36;
 constexpr int MaxSigDigV2 = 768;
@@ -150,7 +182,7 @@ bool InputEnded(InputIteratorState<TChar>& first, InputIteratorState<TChar>& las
     return (first.buffer == nullptr) == (last.buffer == nullptr);
 }
 
-const GuestLocale::Facet* FindFacet(const GuestLocale::IosBase* stream, std::uint64_t& id) {
+const GuestLocale::Facet* FindFacet(const GuestLocale::IosBase* stream, std::uint64_t& id, GuestLocale::GlobalLocaleHold& hold) {
     std::atomic_ref<std::uint64_t> slot(id);
     if (slot.load() == 0) {
         _Locksyslock_nid_postfix();
@@ -161,8 +193,7 @@ const GuestLocale::Facet* FindFacet(const GuestLocale::IosBase* stream, std::uin
     const GuestLocale::Implementation* locale = *stream->locale;
     const GuestLocale::Facet* facet = index < locale->facetCount ? locale->facets[index] : nullptr;
     if (facet != nullptr || !locale->transparent) return facet;
-    const GuestLocale::Implementation* global = _ZNSt6locale16_GetgloballocaleEv_nid_postfix();
-    return index < global->facetCount ? global->facets[index] : nullptr;
+    return hold.Find(index);
 }
 
 template<typename TPunct>
@@ -191,7 +222,8 @@ PunctInfo<TChar> ReadPunctInfo(const GuestLocale::IosBase* stream);
 
 template<>
 PunctInfo<char> ReadPunctInfo<char>(const GuestLocale::IosBase* stream) {
-    const GuestLocale::Facet* punct = FindFacet(stream, _ZNSt8numpunctIcE2idE_nid_postfix);
+    GuestLocale::GlobalLocaleHold hold;
+    const GuestLocale::Facet* punct = FindFacet(stream, _ZNSt8numpunctIcE2idE_nid_postfix, hold);
     if (punct == nullptr) return {"", '.', '\0'};
     const auto& vtable = *reinterpret_cast<const GuestLocale::NumpunctVtable*>(punct->vtable);
     std::string grouping = TakePunctString(vtable.grouping, punct);
@@ -202,7 +234,8 @@ PunctInfo<char> ReadPunctInfo<char>(const GuestLocale::IosBase* stream) {
 
 template<>
 PunctInfo<std::uint16_t> ReadPunctInfo<std::uint16_t>(const GuestLocale::IosBase* stream) {
-    const GuestLocale::Facet* punct = FindFacet(stream, _ZNSt8numpunctIwE2idE_nid_postfix);
+    GuestLocale::GlobalLocaleHold hold;
+    const GuestLocale::Facet* punct = FindFacet(stream, _ZNSt8numpunctIwE2idE_nid_postfix, hold);
     if (punct == nullptr) return {"", u'.', 0};
     const auto& vtable = *reinterpret_cast<const GuestLocale::WideNumpunctVtable*>(punct->vtable);
     std::string grouping = TakePunctString(vtable.grouping, punct);
@@ -216,7 +249,8 @@ void WidenAtoms(const GuestLocale::IosBase* stream, const char (&src)[TSize], TC
 
 template<std::size_t TSize>
 void WidenAtoms(const GuestLocale::IosBase* stream, const char (&src)[TSize], char (&atoms)[TSize]) {
-    if (const GuestLocale::Facet* ctype = FindFacet(stream, _ZNSt5ctypeIcE2idE_nid_postfix)) {
+    GuestLocale::GlobalLocaleHold hold;
+    if (const GuestLocale::Facet* ctype = FindFacet(stream, _ZNSt5ctypeIcE2idE_nid_postfix, hold)) {
         reinterpret_cast<const GuestLocale::CtypeVtable*>(ctype->vtable)->widenRange(ctype, src, src + TSize, atoms);
         return;
     }
@@ -225,7 +259,8 @@ void WidenAtoms(const GuestLocale::IosBase* stream, const char (&src)[TSize], ch
 
 template<std::size_t TSize>
 void WidenAtoms(const GuestLocale::IosBase* stream, const char (&src)[TSize], std::uint16_t (&atoms)[TSize]) {
-    if (const GuestLocale::Facet* ctype = FindFacet(stream, _ZNSt5ctypeIwE2idE_nid_postfix)) {
+    GuestLocale::GlobalLocaleHold hold;
+    if (const GuestLocale::Facet* ctype = FindFacet(stream, _ZNSt5ctypeIwE2idE_nid_postfix, hold)) {
         using WideWidenRange = const char* (APS5_VABI*)(const GuestLocale::Facet*, const char*, const char*, std::uint16_t*);
         const auto& vtable = *reinterpret_cast<const GuestLocale::WideCtypeVtable*>(ctype->vtable);
         WideWidenRange widenRange{};
@@ -720,17 +755,160 @@ GuestLocale::Facet* APS5_VABI ReleaseNumGetFacet(GuestLocale::Facet* self) {
     return std::atomic_ref<std::uint32_t>(self->references).fetch_sub(1) == 1 ? self : nullptr;
 }
 
-GuestLocale::InputIterator APS5_VABI UnimplementedCharNumGetBool(const GuestLocale::Facet*, GuestLocale::InputIterator, GuestLocale::InputIterator, GuestLocale::IosBase*, std::int32_t*, bool*) {
-    NotImplemented_nid_no_patch("_ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERb_nid_postfix");
+GuestLocale::InputIterator APS5_VABI CharNumGetBool(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, bool* value) {
+    ValidateNumGetArgs(stream, state, value);
+    auto inFirst = FromGuestIterator<char>(first);
+    auto inLast = FromGuestIterator<char>(last);
+
+    if ((stream->flags & IosBoolAlpha) == 0) {
+        char digits[MaxIntDigits];
+        const auto parsed = ParseIntField(digits, inFirst, inLast, stream);
+        if (parsed.base < 0) {
+            *value = false;
+            *state = IosFailBit;
+        } else {
+            char* end = nullptr;
+            int error = 0;
+            int& guestErrno = *__error_nid_postfix();
+            const int savedErrno = guestErrno;
+            const std::int64_t parsedValue = _Stolx_nid_postfix(digits, &end, parsed.base, &error);
+            guestErrno = savedErrno;
+
+            if (parsed.badGrouping || end == digits || error != 0) {
+                *value = true;
+                *state = IosFailBit;
+            } else {
+                *value = parsedValue != 0;
+                if (parsedValue < 0 || parsedValue > 1) *state = IosFailBit;
+            }
+        }
+    } else {
+        GuestLocale::GlobalLocaleHold hold;
+        const GuestLocale::Facet* punct = FindFacet(stream, _ZNSt8numpunctIcE2idE_nid_postfix, hold);
+        if (punct == nullptr) throw std::invalid_argument("num_get::do_get(bool): missing numpunct facet");
+
+        const auto& vtable = *reinterpret_cast<const GuestLocale::NumpunctVtable*>(punct->vtable);
+        const std::string falseName = TakePunctString(vtable.falsename, punct);
+        const std::string trueName = TakePunctString(vtable.truename, punct);
+
+        std::size_t falseOffset = 0;
+        std::size_t trueOffset = 0;
+        bool falsePossible = true;
+        bool truePossible = true;
+
+        while (!InputEnded(inFirst, inLast)) {
+            const char character = PeekChar(inFirst);
+            const bool falseMatches =
+                falsePossible &&
+                falseOffset < falseName.size() &&
+                falseName[falseOffset] == character;
+            const bool trueMatches =
+                truePossible &&
+                trueOffset < trueName.size() &&
+                trueName[trueOffset] == character;
+
+            if (!falseMatches && !trueMatches) break;
+
+            falsePossible = falseMatches;
+            truePossible = trueMatches;
+            if (falseMatches) ++falseOffset;
+            if (trueMatches) ++trueOffset;
+            AdvanceChar(inFirst);
+
+            const bool falseComplete = falsePossible && falseOffset == falseName.size();
+            const bool trueComplete = truePossible && trueOffset == trueName.size();
+            const bool falseContinues = falsePossible && falseOffset < falseName.size();
+            const bool trueContinues = truePossible && trueOffset < trueName.size();
+
+            if ((falseComplete || trueComplete) && !falseContinues && !trueContinues) break;
+        }
+
+        const bool falseMatch = falsePossible && falseOffset == falseName.size();
+        const bool trueMatch = truePossible && trueOffset == trueName.size();
+
+        *value = trueMatch && !falseMatch;
+        if (falseMatch == trueMatch) *state = IosFailBit;
+    }
+
+    if (InputEnded(inFirst, inLast)) *state |= IosEofBit;
+    return ToGuestIterator(inFirst);
 }
 
-GuestLocale::InputIterator APS5_VABI UnimplementedCharNumGetPointer(const GuestLocale::Facet*, GuestLocale::InputIterator, GuestLocale::InputIterator, GuestLocale::IosBase*, std::int32_t*, void**) {
-    NotImplemented_nid_no_patch("_ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERPv_nid_postfix");
+GuestLocale::InputIterator APS5_VABI CharNumGetPointer(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, void** value) {
+    ValidateNumGetArgs(stream, state, value);
+    auto inFirst = FromGuestIterator<char>(first);
+    auto inLast = FromGuestIterator<char>(last);
+    GuestLocale::IosBase pointerStream = *stream;
+    pointerStream.flags = (pointerStream.flags & ~IosBaseField) | IosHex;
+    char digits[MaxIntDigits];
+    const auto parsed = ParseIntField(digits, inFirst, inLast, &pointerStream);
+    if (parsed.base < 0) {
+        *state = IosFailBit;
+        *value = nullptr;
+    } else {
+        char* end = nullptr;
+        int error = 0;
+        int& guestErrno = *__error_nid_postfix();
+        const int savedErrno = guestErrno;
+        const auto parsedValue = _Stoullx_nid_postfix(digits, &end, parsed.base, &error);
+        guestErrno = savedErrno;
+        if (end == digits || error != 0) {
+            *state = IosFailBit;
+            *value = nullptr;
+        } else {
+            const auto pointerValue = static_cast<std::uintptr_t>(parsedValue);
+            if (static_cast<unsigned long long>(pointerValue) != parsedValue) {
+                *state = IosFailBit;
+                *value = nullptr;
+            } else {
+                *value = reinterpret_cast<void*>(pointerValue);
+                if (parsed.badGrouping) *state = IosFailBit;
+            }
+        }
+    }
+    if (InputEnded(inFirst, inLast)) *state |= IosEofBit;
+    return ToGuestIterator(inFirst);
+}
+
+GuestLocale::InputIterator APS5_VABI WcharNumGetPointer(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, void** value) {
+    ValidateNumGetArgs(stream, state, value);
+    auto inFirst = FromGuestIterator<std::uint16_t>(first);
+    auto inLast = FromGuestIterator<std::uint16_t>(last);
+    GuestLocale::IosBase pointerStream = *stream;
+    pointerStream.flags = (pointerStream.flags & ~IosBaseField) | IosHex;
+    char digits[MaxIntDigits];
+    const auto parsed = ParseIntField(digits, inFirst, inLast, &pointerStream);
+    if (parsed.base < 0) {
+        *state = IosFailBit;
+        *value = nullptr;
+    } else {
+        char* end = nullptr;
+        int error = 0;
+        int& guestErrno = *__error_nid_postfix();
+        const int savedErrno = guestErrno;
+        const auto parsedValue = _Stoullx_nid_postfix(digits, &end, parsed.base, &error);
+        guestErrno = savedErrno;
+        if (end == digits || error != 0) {
+            *state = IosFailBit;
+            *value = nullptr;
+        } else {
+            const auto pointerValue = static_cast<std::uintptr_t>(parsedValue);
+            if (static_cast<unsigned long long>(pointerValue) != parsedValue) {
+                *state = IosFailBit;
+                *value = nullptr;
+            } else {
+                *value = reinterpret_cast<void*>(pointerValue);
+                if (parsed.badGrouping) *state = IosFailBit;
+            }
+        }
+    }
+    if (InputEnded(inFirst, inLast)) *state |= IosEofBit;
+    return ToGuestIterator(inFirst);
 }
 
 const GuestLocale::NumGetVtable g_charNumGetVtable{
     {DestroyNumGetFacet, DeleteNumGetFacet, RetainNumGetFacet, ReleaseNumGetFacet},
-    UnimplementedCharNumGetBool,
+    CharNumGetBool,
     _ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERt_nid_postfix,
     _ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERj_nid_postfix,
     _ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERl_nid_postfix,
@@ -740,7 +918,7 @@ const GuestLocale::NumGetVtable g_charNumGetVtable{
     _ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERf_nid_postfix,
     _ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERd_nid_postfix,
     _ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix,
-    UnimplementedCharNumGetPointer};
+    CharNumGetPointer};
 
 }
 
@@ -856,6 +1034,11 @@ GuestLocale::InputIterator APS5_VABI sceLibcInternalWideNumGetPointer_nid_no_pat
 }
 APS5_EXPORT("zomvAQ5RFdA", sceLibcInternalWideNumGetPointer_nid_no_patch);
 
+GuestLocale::InputIterator APS5_VABI sceLibcInternalWideNumGetDoGetPointer_nid_no_patch(const GuestLocale::Facet* self, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, void** value) {
+    return WcharNumGetPointer(self, first, last, stream, state, value);
+}
+APS5_EXPORT("BNZq-mRvDS8", sceLibcInternalWideNumGetDoGetPointer_nid_no_patch);
+
 GuestLocale::InputIterator APS5_VABI _ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERd_nid_postfix(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, double* value) {
     return DoGetFloat<char>(first, last, stream, state, value, _Stodx_nid_postfix);
 }
@@ -883,6 +1066,12 @@ GuestLocale::InputIterator APS5_VABI _ZNKSt7num_getIcSt19istreambuf_iteratorIcSt
 GuestLocale::InputIterator APS5_VABI _ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERm_nid_postfix(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, std::uint64_t* value) {
     return DoGetFullInt<char>(first, last, stream, state, value, _Stoulx_nid_postfix);
 }
+
+GuestLocale::InputIterator APS5_VABI _ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERPv_nid_no_patch(const GuestLocale::Facet* self, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, void** value) {
+    return CharNumGetPointer(self, first, last, stream, state, value);
+}
+
+APS5_EXPORT("VKdXFE7ualw", _ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERPv_nid_no_patch);
 
 GuestLocale::InputIterator APS5_VABI _ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERx_nid_postfix(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, std::int64_t* value) {
     return DoGetFullInt<char>(first, last, stream, state, value, _Stollx_nid_postfix);
@@ -937,10 +1126,29 @@ int APS5_VABI _ZNKSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE8_Get
 }
 
 std::size_t APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const*) {
-    if (facet != nullptr && *facet == nullptr) {
-        auto* object = static_cast<GuestLocale::Facet*>(_Znwm_nid_postfix(sizeof(GuestLocale::Facet)));
-        *object = {&g_charNumGetVtable.facet, 0, 0};
-        *facet = object;
+    if (facet != nullptr) {
+        GuestLocale::Facet* existing = nullptr;
+        if (!CopyIn(facet, existing)) throw std::invalid_argument("num_get<char>::_Getcat: unreadable facet pointer");
+        if (existing == nullptr) {
+            const GuestWriteScope facetWrite(facet, sizeof(*facet));
+            if (!facetWrite.ok) throw std::invalid_argument("num_get<char>::_Getcat: unwritable facet pointer");
+            struct FacetGuard {
+                void* ptr;
+                ~FacetGuard() noexcept {
+                    if (ptr != nullptr) {
+                        try {
+                            _ZdlPv_nid_postfix(ptr);
+                        } catch (...) {
+                        }
+                    }
+                }
+            } guard{_Znwm_nid_postfix(sizeof(GuestLocale::Facet))};
+            const GuestLocale::Facet value{&g_charNumGetVtable.facet, 0, 0};
+            if (!CopyOut(guard.ptr, value)) throw std::invalid_argument("num_get<char>::_Getcat: unwritable facet object");
+            auto* object = static_cast<GuestLocale::Facet*>(guard.ptr);
+            if (!CopyOut(facet, object)) throw std::invalid_argument("num_get<char>::_Getcat: unwritable facet pointer");
+            guard.ptr = nullptr;
+        }
     }
     return 4;
 }

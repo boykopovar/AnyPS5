@@ -11,11 +11,13 @@
 #include FT_TYPE1_TABLES_H
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,6 +33,17 @@ static void Require(bool condition, std::source_location location = std::source_
         std::fprintf(stderr, "FreeType output guard check failed at line %u\n", location.line());
         std::abort();
     }
+}
+
+template <typename TCall>
+static void RequireGuestFault(TCall call, std::source_location location = std::source_location::current()) {
+    bool faulted = false;
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    }
+    Require(faulted, location);
 }
 
 static std::vector<unsigned char> NamedFont() {
@@ -120,6 +133,14 @@ public:
         Require(std::memcmp(mapping, before.data(), before.size()) == 0, location);
     }
 
+    template <typename TCall>
+    void Fault(TCall call, std::source_location location = std::source_location::current()) const {
+        const auto* bytes = static_cast<const unsigned char*>(mapping);
+        const std::vector<unsigned char> before(bytes, bytes + Page * 2);
+        RequireGuestFault(call, location);
+        Require(std::memcmp(mapping, before.data(), before.size()) == 0, location);
+    }
+
 private:
     std::int64_t physical = 0;
     void* mapping = nullptr;
@@ -205,13 +226,112 @@ static void CheckPostScript(GuestFaceRec* face) {
     output.Reject([&] { return FT_Get_PS_Font_Info_nid_postfix(nullptr, info); }, FT_Get_PS_Font_Info(nullptr, &nativeInfo));
     output.Protect(0, 3);
 #endif
+    static const GuestPSFontInfo readOnlyInfo{nullptr, nullptr, nullptr, nullptr, nullptr, 123, 0, -10, 5};
+    errno = 71;
+    Require(FT_Get_PS_Font_Info_nid_postfix(face, const_cast<GuestPSFontInfo*>(&readOnlyInfo)) == FT_Err_Invalid_Argument);
+    Require(errno == 71 && readOnlyInfo.italicAngle == 123 && readOnlyInfo.underlinePosition == -10);
+    errno = 71;
+    Require(FT_Get_PS_Font_Info_nid_postfix(face, reinterpret_cast<GuestPSFontInfo*>(std::uintptr_t{0x10})) == FT_Err_Invalid_Argument);
+    Require(errno == 71);
     Require(FT_Get_PS_Font_Info_nid_postfix(face, info) == 0);
     Require(info->fullName != nullptr && std::strcmp(info->fullName, "AnyPS5 Guard") == 0);
     Require(info->underlinePosition == -100 && info->underlineThickness == 50);
 }
 
+static void CheckFaceOutput() {
+    GuestLibrary library{};
+    Require(FT_Init_FreeType(&library.host) == 0);
+    const std::vector<unsigned char> font = NamedFont();
+    GuestOutput output;
+    Require(font.size() + 16 <= GuestOutput::Page);
+    auto* fontBytes = output.At<unsigned char>(1);
+    std::copy(font.begin(), font.end(), fontBytes);
+    auto* face = output.At<GuestFaceRec*>(0);
+    auto* args = reinterpret_cast<GuestOpenArgs*>(fontBytes + 0x800);
+    args->flags = FT_OPEN_MEMORY;
+    args->memory_base = fontBytes;
+    args->memory_size = static_cast<std::int64_t>(font.size());
+    output.Protect(0, 1);
+    output.Fault([&] { return FT_New_Memory_Face_nid_postfix(&library, fontBytes, static_cast<std::int64_t>(font.size()), 0, face); });
+    Require(library.faces.empty());
+    output.Fault([&] { return FT_Open_Face_nid_postfix(&library, args, 0, face); });
+    Require(library.faces.empty());
+    output.Fault([&] { return FT_New_Memory_Face_nid_postfix(&library, fontBytes, static_cast<std::int64_t>(font.size()), 0, reinterpret_cast<GuestFaceRec**>(std::uintptr_t{0x10})); });
+    Require(library.faces.empty());
+    output.Protect(0, 3);
+    Require(FT_New_Memory_Face_nid_postfix(&library, fontBytes, static_cast<std::int64_t>(font.size()), 0, face) == 0 && *face != nullptr);
+    Require(library.faces.size() == 1);
+    Require(FT_Done_Face_nid_postfix(*face) == 0);
+    Require(library.faces.empty());
+    Require(FT_Open_Face_nid_postfix(&library, args, 0, face) == 0 && *face != nullptr);
+    Require(library.faces.size() == 1);
+    Require(FT_Done_Face_nid_postfix(*face) == 0);
+    Require(library.faces.empty());
+    Require(FT_Done_FreeType(library.host) == 0);
+}
+
+static int streamCloses = 0;
+
+static void APS5_VABI CloseStream(GuestStreamRec*) {
+    ++streamCloses;
+}
+
+namespace {
+
+std::uintptr_t watchedOutput = 0;
+unsigned char* watchedPage = nullptr;
+bool watchedProtectionApplied = false;
+
+void ProtectWatchedOutput(std::uintptr_t address, std::size_t) {
+    if (watchedProtectionApplied || address != watchedOutput) return;
+    watchedProtectionApplied = true;
+    sceKernelMprotect(watchedPage, GuestOutput::Page, 1);
+}
+
+}
+
+static void CheckFaceRollback() {
+    GuestLibrary library{};
+    Require(FT_Init_FreeType(&library.host) == 0);
+    const std::vector<unsigned char> font = NamedFont();
+    GuestOutput output;
+    auto* fontBytes = output.At<unsigned char>(1);
+    std::copy(font.begin(), font.end(), fontBytes);
+    auto* stream = reinterpret_cast<GuestStreamRec*>(fontBytes + 0x400);
+    *stream = GuestStreamRec{};
+    stream->base = fontBytes;
+    stream->size = font.size();
+    stream->close = CloseStream;
+    auto* args = reinterpret_cast<GuestOpenArgs*>(fontBytes + 0x800);
+    *args = GuestOpenArgs{};
+    args->flags = FT_OPEN_STREAM;
+    args->stream = stream;
+    auto* face = output.At<GuestFaceRec*>(0);
+    *face = nullptr;
+    watchedOutput = reinterpret_cast<std::uintptr_t>(face);
+    watchedPage = reinterpret_cast<unsigned char*>(face) - 16;
+    watchedProtectionApplied = false;
+    streamCloses = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ProtectWatchedOutput);
+    RequireGuestFault([&] { return FT_Open_Face_nid_postfix(&library, args, 0, face); });
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(watchedProtectionApplied);
+    Require(library.faces.empty());
+    Require(*face == nullptr);
+    Require(streamCloses == 1);
+    output.Protect(0, 3);
+    Require(FT_Open_Face_nid_postfix(&library, args, 0, face) == 0 && *face != nullptr);
+    Require(library.faces.size() == 1);
+    Require(FT_Done_Face_nid_postfix(*face) == 0);
+    Require(library.faces.empty());
+    Require(streamCloses == 2);
+    Require(FT_Done_FreeType(library.host) == 0);
+}
+
 int main() {
     CheckInit();
+    CheckFaceOutput();
+    CheckFaceRollback();
     GuestLibrary library{};
     Require(FT_Init_FreeType(&library.host) == 0);
     {
