@@ -831,6 +831,7 @@ struct VulkanDevice::State {
     Graphics::DescriptorHeap* LayoutHeap() const { return bindlessTable ? &bindlessTable->Heap() : heapLayouts.get(); }
     std::unique_ptr<Graphics::TextureService> textureService;
     VkPhysicalDeviceDescriptorIndexingPropertiesEXT descriptorIndexingProperties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES_EXT};
+    bool recordsAfterBindLimits = false;
     bool imageInt64Atomics = false;
     bool bufferInt64Atomics = false;
     bool viewportIndexLayer = false;
@@ -2653,7 +2654,8 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         state->runtimeDescriptorArray = descriptorIndexingFeatures.runtimeDescriptorArray == VK_TRUE;
         state->storageImageUpdateAfterBind = descriptorIndexingFeatures.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE;
         state->updateUnusedWhilePending = descriptorIndexingFeatures.descriptorBindingUpdateUnusedWhilePending == VK_TRUE;
-        if (state->storageBufferUpdateAfterBind || state->sampledImageUpdateAfterBind || (compileOnly && state->storageImageUpdateAfterBind) || Graphics::BindlessImagesRequested()) {
+        state->recordsAfterBindLimits = state->storageBufferUpdateAfterBind || state->sampledImageUpdateAfterBind || Graphics::BindlessImagesRequested();
+        if (state->recordsAfterBindLimits || (compileOnly && state->storageImageUpdateAfterBind)) {
             VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &state->descriptorIndexingProperties};
             state->InstanceFunction<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")(selected, &properties);
         }
@@ -6057,7 +6059,7 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
         tables.limits = limits;
         describeDescriptorIndexing(tables);
         const auto heap = state->bindlessImages ? Graphics::DescriptorHeap::DeviceCapacities(tables) : Graphics::DescriptorHeap::Capacities{};
-        const auto& afterBind = state->descriptorIndexingProperties;
+        const auto afterBind = state->recordsAfterBindLimits ? state->descriptorIndexingProperties : VkPhysicalDeviceDescriptorIndexingPropertiesEXT{};
         const auto missingPlaceholders = Graphics::MissingPlaceholderHeaps(state->nullDescriptor, state->storageImageMultisample, state->imageInt64Atomics, [&](const Graphics::PlaceholderImageShape& shape) { return Graphics::PlaceholderImageSupported(tables, shape); });
         target.descriptorLimits = ShaderRecompiler::DescriptorTargetLimits{limits.maxPerStageResources, limits.maxPerStageDescriptorStorageBuffers, limits.maxPerStageDescriptorSampledImages, limits.maxPerStageDescriptorStorageImages, limits.maxPerStageDescriptorSamplers, limits.maxDescriptorSetStorageBuffers, limits.maxDescriptorSetSampledImages, limits.maxDescriptorSetStorageImages, limits.maxDescriptorSetSamplers, tables.imageTableCapacity, Graphics::StorageTableCapacity(tables), tables.samplerTableCapacity,
             heap.samplers, heap.sampledImages, heap.storageImages, afterBind.maxPerStageUpdateAfterBindResources, afterBind.maxPerStageDescriptorUpdateAfterBindStorageBuffers, afterBind.maxPerStageDescriptorUpdateAfterBindSampledImages, afterBind.maxPerStageDescriptorUpdateAfterBindStorageImages, afterBind.maxPerStageDescriptorUpdateAfterBindSamplers,
