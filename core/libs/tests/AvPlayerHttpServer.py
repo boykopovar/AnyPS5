@@ -53,6 +53,13 @@ date_validators = {
     "date-minimum-year": "Mon, 01 Jan 1900 00:00:00 GMT",
     **{name: fields[2] for name, fields in legacy_dates.items()},
 }
+folded_fields = {
+    "fold-space": b"X-Note: first\r\n second\r\n",
+    "fold-tab": b"X-Note: first\r\n\tsecond\r\n",
+    "fold-mixed": b"X-Note: first \r\n \t second\r\n \r\n\tthird: x\r\n",
+    "fold-split": b"X-Note: first\r\n second\r\n",
+    "fold-leading": b" second\r\nX-Note: first\r\n",
+}
 trailer_full_responses = {"etag-200-trailer", "etag-200-mixed-trailer"}
 trailer_responses = {
     "etag-initial-trailer", "etag-206-trailer", "etag-206-trailer-framing",
@@ -606,6 +613,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         status_line = b"HTTP/1.1 200 OK\r\n" if full else b"HTTP/1.1 206 Partial Content\r\n"
         prefix = b""
         extra_headers = b""
+        content_range = b"Content-Range: bytes "
         if name == "info-100":
             prefix = b"HTTP/1.1 100 Continue\r\n\r\n"
         elif name == "info-multiple":
@@ -635,24 +643,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
             prefix = b"HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
         elif name in {"both-200", "both-206"} or (name == "both-late" and start > 0):
             extra_headers = f"Transfer-Encoding: chunked\r\nContent-Length: {len(body)}\r\n".encode()
-        elif name == "both-late":
+        elif name in {"both-late", "fold-trailer"}:
             extra_headers = b"Transfer-Encoding: chunked\r\n"
+        elif name in folded_fields:
+            status_line += folded_fields[name]
+        elif name == "fold-content-range":
+            content_range = b"Content-Range: bytes\r\n "
         else:
             raise AssertionError(name)
         headers = bytearray()
         headers.extend(prefix)
         headers.extend(status_line)
         if not full:
-            headers.extend(f"Content-Range: bytes {start}-{end - 1}/{len(content)}\r\n".encode())
-        headers.extend(b'ETag: "framing-v1"\r\n')
+            headers.extend(content_range + f"{start}-{end - 1}/{len(content)}\r\n".encode())
+        if name != "fold-trailer":
+            headers.extend(b'ETag: "framing-v1"\r\n')
         if extra_headers:
             headers.extend(extra_headers)
         else:
             headers.extend(f"Content-Length: {len(body)}\r\n".encode())
         headers.extend(b"Connection: close\r\n\r\n")
+        if name == "fold-split":
+            split = headers.index(b"\r\n second") + 2
+            self.wfile.write(headers[:split])
+            time.sleep(0.05)
+            del headers[:split]
         self.wfile.write(headers)
         if b"Transfer-Encoding: chunked" in extra_headers:
-            self.wfile.write(f"{len(body):X}\r\n".encode() + body + b"\r\n0\r\n\r\n")
+            trailer = b'X-Note: first\r\n second\r\nETag:\r\n\t"framing-v1"\r\n' if name == "fold-trailer" else b""
+            self.wfile.write(f"{len(body):X}\r\n".encode() + body + b"\r\n0\r\n" + trailer + b"\r\n")
         else:
             self.wfile.write(body)
         self.wfile.flush()

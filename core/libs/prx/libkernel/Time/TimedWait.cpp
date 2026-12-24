@@ -181,13 +181,20 @@ private:
     HANDLE handle;
 };
 
+LARGE_INTEGER RelativeTimerDue(std::uint64_t nanos) {
+    LARGE_INTEGER due{};
+    const std::uint64_t ticks100ns = nanos / 100ULL;
+    constexpr std::uint64_t maxRelativeTicks = static_cast<std::uint64_t>(std::numeric_limits<LONGLONG>::max());
+    due.QuadPart = -static_cast<LONGLONG>(ticks100ns > maxRelativeTicks ? maxRelativeTicks : ticks100ns);
+    if (due.QuadPart == 0) due.QuadPart = -1;
+    return due;
+}
+
 bool TimerWait(unsigned kind, std::uint64_t nanos) {
     SleepTimer lease(kind);
     const HANDLE timer = lease.Get();
     if (!timer) return false;
-    LARGE_INTEGER due{};
-    due.QuadPart = -static_cast<LONGLONG>(nanos / 100ULL);
-    if (due.QuadPart == 0) due.QuadPart = -1;
+    LARGE_INTEGER due = RelativeTimerDue(nanos);
     if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) return false;
     return AlertableWait(1, &timer, INFINITE) == WAIT_OBJECT_0;
 }
@@ -199,7 +206,8 @@ DWORD WholeMilliseconds(std::uint64_t nanos) {
 
 void SleepNanosCoarse(std::uint64_t nanos) {
     if (TimerWait(0, nanos)) return;
-    AlertableSleep(static_cast<DWORD>((nanos + 999999ULL) / 1000000ULL));
+    const std::uint64_t millis = nanos / 1000000ULL + (nanos % 1000000ULL != 0 ? 1ULL : 0ULL);
+    AlertableSleep(static_cast<DWORD>(millis > 0xFFFFFFFEULL ? 0xFFFFFFFEULL : millis));
 }
 
 #endif
@@ -216,10 +224,12 @@ struct Waiter {
     Waiter* next = nullptr;
     Waiter* nested = nullptr;
     const void* key = nullptr;
+    Condition* condition = nullptr;
     HANDLE wake = nullptr;
     std::uint64_t shortSleepRunStartNanos = 0;
     std::uint64_t shortSleepEndNanos = 0;
     bool queued = false;
+    bool broadcast = false;
     bool busy = false;
 
     ~Waiter() {
@@ -328,8 +338,7 @@ bool WaitEventUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
         const std::uint64_t remaining = deadlineNanos - now;
         if (remaining > lead) {
             const std::uint64_t bulk = remaining - lead;
-            LARGE_INTEGER due{};
-            due.QuadPart = -static_cast<LONGLONG>(bulk / 100ULL);
+            LARGE_INTEGER due = RelativeTimerDue(bulk);
             if (waiter->timer && SetWaitableTimer(waiter->timer, &due, 0, nullptr, nullptr, FALSE)) {
                 HANDLE handles[2] = {waiter->event, waiter->timer};
                 const DWORD result = AlertableWait(2, handles, INFINITE);
@@ -360,6 +369,8 @@ void QueueLock::unlock() noexcept {
 Waiter* Condition::enqueue() {
     Waiter* waiter = AcquireWaiter();
     std::lock_guard lock(queueLock);
+    waiter->condition = this;
+    waiter->broadcast = false;
     waiter->queued = true;
     waiter->next = nullptr;
     waiter->previous = tail;
@@ -418,9 +429,20 @@ void Condition::NotifyAll() {
     }
     std::lock_guard lock(queueLock);
     while (Waiter* waiter = head) {
+        waiter->broadcast = true;
         unlink(waiter);
         SetEvent(waiter->event);
     }
+}
+
+void Condition::abandon(Waiter* waiter) {
+    bool passOn;
+    {
+        std::lock_guard lock(queueLock);
+        passOn = !waiter->queued && !waiter->broadcast;
+        if (waiter->queued) unlink(waiter);
+    }
+    if (passOn) NotifyOne();
 }
 
 DeliveryDeferral::DeliveryDeferral() {
@@ -472,6 +494,25 @@ bool LeavePark(ParkBucket& bucket, Waiter* waiter) {
     return signaled;
 }
 
+void WakeParked(ParkBucket& bucket, const void* key) {
+    for (Waiter* waiter = bucket.head; waiter; waiter = waiter->next) {
+        if (waiter->key != key) continue;
+        UnlinkParked(bucket, waiter);
+        SetEvent(waiter->event);
+        return;
+    }
+}
+
+void AbandonPark(Waiter* waiter) {
+    auto& bucket = ParkBucketFor(waiter->key);
+    {
+        std::lock_guard lock(bucket.lock);
+        if (waiter->queued) UnlinkParked(bucket, waiter);
+        else WakeParked(bucket, waiter->key);
+    }
+    bucket.parked.fetch_sub(1, std::memory_order_seq_cst);
+}
+
 void ReleaseParked(ParkBucket& bucket, Waiter* waiter) {
     bucket.parked.fetch_sub(1, std::memory_order_seq_cst);
     waiter->busy = false;
@@ -491,6 +532,7 @@ Waiter* BeginPark(const void* key) {
         DeliveryDeferral deferral;
         waiter = AcquireWaiter();
         waiter->key = key;
+        waiter->condition = nullptr;
         bucket.parked.fetch_add(1, std::memory_order_seq_cst);
         std::lock_guard lock(bucket.lock);
         waiter->queued = true;
@@ -525,14 +567,20 @@ void Unpark(const void* key) {
     {
         DeliveryDeferral deferral;
         std::lock_guard lock(bucket.lock);
-        for (Waiter* waiter = bucket.head; waiter; waiter = waiter->next) {
-            if (waiter->key != key) continue;
-            UnlinkParked(bucket, waiter);
-            SetEvent(waiter->event);
-            break;
-        }
+        WakeParked(bucket, key);
     }
     DrainApcs();
+}
+
+void ReleaseAbandonedWaits() {
+    DeliveryDeferral deferral;
+    for (Waiter* waiter = WindowsThreadLocal<Waiter>::Find(); waiter; waiter = waiter->nested) {
+        if (!waiter->busy) continue;
+        if (waiter->condition) waiter->condition->abandon(waiter);
+        else AbandonPark(waiter);
+        WaitForSingleObject(waiter->event, 0);
+        waiter->busy = false;
+    }
 }
 
 #else
@@ -813,9 +861,7 @@ bool SleepNanosUnlessChanged(std::uint64_t nanos, const std::atomic<std::uint64_
     if (deadlineNanos > now + lead) {
         SleepTimer timer(1);
         const HANDLE handles[2] = {timer.Get(), waiter->wake};
-        LARGE_INTEGER due{};
-        due.QuadPart = -static_cast<LONGLONG>((deadlineNanos - now - lead) / 100ULL);
-        if (due.QuadPart == 0) due.QuadPart = -1;
+        LARGE_INTEGER due = RelativeTimerDue(deadlineNanos - now - lead);
         if (handles[0] && SetWaitableTimer(handles[0], &due, 0, nullptr, nullptr, FALSE)) {
             const DWORD result = AlertableWait(2, handles, INFINITE);
             if (result == WAIT_OBJECT_0) RecordTimerLate(deadlineNanos - lead);
