@@ -1858,6 +1858,22 @@ struct StorageReadAlias {
     std::vector<std::uint32_t> modes;
 };
 
+std::uint32_t StorageReadSwizzled(SpirvEmitterState& state, std::uint32_t resource, std::uint32_t texel, IrTextureNumericClass numericClass) {
+    const auto u32 = TypeU32(state);
+    const auto words = numericClass == IrTextureNumericClass::Uint ? texel : Unary(state, spv::OpBitcast, TypeU32Vector(state, 4), texel);
+    std::array<std::uint32_t, 4> channels{};
+    for (std::uint32_t channel = 0u; channel < 4u; ++channel) {
+        channels[channel] = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, u32, channels[channel], words, channel);
+    }
+    const auto one = ConstantU32(state, numericClass == IrTextureNumericClass::Float ? 0x3f800000u : 1u);
+    std::array<std::uint32_t, 4> selected{};
+    for (std::uint32_t component = 0u; component < 4u; ++component) selected[component] = RuntimeSwizzledComponent(state, SwizzleSelectorOf(state, resource, component), channels, one);
+    const auto swizzled = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), swizzled, selected[0], selected[1], selected[2], selected[3]);
+    return numericClass == IrTextureNumericClass::Uint ? swizzled : Unary(state, spv::OpBitcast, ImageVectorType(state, numericClass, 4), swizzled);
+}
+
 StorageReadAlias StorageReadAliasFor(SpirvEmitterState& state, const ImageEmitAccess& access) {
     if (state.registrationModules || access.mem.imagePacked || access.mem.imageHasMip || access.mem.imageDimension != access.image.dimension || access.image.table != NoTable) return {};
     const bool formatless = std::ranges::find(state.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityStorageImageReadWithoutFormat)) != state.supportedCapabilities.end();
@@ -1902,7 +1918,7 @@ std::uint32_t StorageReadTexel(SpirvEmitterState& state, std::uint32_t image, co
     state.module.EmitCapability(spv::CapabilityStorageImageReadWithoutFormat);
     const auto raw = state.module.AllocateId();
     state.module.AddFunction(spv::OpImageRead, ImageVectorType(state, mode.numericClass, 4), raw, descriptor, coord);
-    if (mode.conversionFormat == IrBufferFormat::Invalid || GetImageFormatInfo(mode.conversionFormat).packedBitfield) return raw;
+    if (mode.conversionFormat == IrBufferFormat::Invalid || (numericClass == IrTextureNumericClass::Uint && GetImageFormatInfo(mode.conversionFormat).packedBitfield)) return raw;
     const auto format = GetFormatInfo(mode.conversionFormat);
     const bool sint = numericClass == IrTextureNumericClass::Sint;
     const auto scalar = sint ? TypeI32(state) : TypeF32(state);
@@ -1912,8 +1928,14 @@ std::uint32_t StorageReadTexel(SpirvEmitterState& state, std::uint32_t image, co
             components[component] = sint ? ConstantI32(state, component == 3u ? 1 : 0) : ConstantF32Value(state, component == 3u ? 1.0f : 0.0f);
             continue;
         }
-        const auto word = state.module.AllocateId();
-        state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), word, raw, component);
+        auto word = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), word, raw, format.packedBitfield ? 0u : component);
+        if (format.packedBitfield) {
+            const auto bits = format.componentBits[component];
+            const auto field = state.module.AllocateId();
+            state.module.AddFunction(spv::OpBitFieldUExtract, TypeU32(state), field, word, ConstantU32(state, format.componentBitOffset[component]), ConstantU32(state, bits));
+            word = Binary(state, spv::OpShiftLeftLogical, TypeU32(state), field, ConstantU32(state, 15u - bits));
+        }
         if (sint) {
             const auto shift = ConstantU32(state, 32u - format.componentBits[component]);
             const auto value = Unary(state, spv::OpBitcast, scalar, word);
@@ -1989,7 +2011,10 @@ void EmitReadOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
         auto texel = color;
         for (const auto mode : alias.modes) {
             const auto chosen = Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, mode + 1u));
-            texel = EmitValueOrDefaultIfCondition(state, chosen, vector, texel, [&]() { return StorageReadTexel(state, alias.image, modes[mode], coord, numericClass); });
+            texel = EmitValueOrDefaultIfCondition(state, chosen, vector, texel, [&]() {
+                const auto stored = StorageReadTexel(state, alias.image, modes[mode], coord, numericClass);
+                return modes[mode].atomic64 || access.image.conversionFormat != IrBufferFormat::Invalid ? stored : StorageReadSwizzled(state, access.mem.resource, stored, numericClass);
+            });
         }
         return LoadedTexelResult(ctx, access, texel, numericClass);
     }));
