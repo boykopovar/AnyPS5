@@ -449,7 +449,7 @@ std::uint32_t PixelFaultCalls(GuestBlock& guest, std::span<const std::uint32_t> 
         static_cast<std::uint32_t>(output), static_cast<std::uint32_t>((output >> 32u) & 0xffffu), Threads * OutputStride, Format | Raw,
     };
     const std::array<ShaderRecompiler::MemoryRegion, 1> regions{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
-    target.fragmentSubgroups = fragmentSubgroups;
+    target.bindlessFragmentSubgroups = fragmentSubgroups;
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Fragment, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {32, 0, userData, std::nullopt, std::nullopt, std::nullopt, regions},

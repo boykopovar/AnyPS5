@@ -14,7 +14,15 @@
 #include <string_view>
 #include <utility>
 #include <vector>
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <sys/mman.h>
 #endif
 
@@ -341,8 +349,16 @@ static void RunUnmappedArrayViewTests() {
         GuestAllocations::Mutation mutation;
         mutation.Add(registered, registeredBytes, true, false, true);
     }
+    constexpr std::size_t reservedBytes = std::size_t{1} << 37u;
+#ifdef _WIN32
+    void* const reserved = VirtualAlloc(nullptr, reservedBytes, MEM_RESERVE, PAGE_NOACCESS);
+    Require(reserved != nullptr, "the unmapped view test could not reserve its address range");
+#else
+    void* const reserved = mmap(nullptr, reservedBytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    Require(reserved != MAP_FAILED, "the unmapped view test could not reserve its address range");
+#endif
     GuestTextureResource view{};
-    view.baseAddress = 0x7e0000000000ull;
+    view.baseAddress = (reinterpret_cast<std::uintptr_t>(reserved) + 65535u) & ~std::uintptr_t{65535u};
     view.width = 2560;
     view.height = 1440;
     view.format = 20;
@@ -366,6 +382,7 @@ static void RunUnmappedArrayViewTests() {
     Require(UnmappedArrayViewSlice(keyed).dccAddress == keyed.dccAddress + 64u * alignedKeys, "a huge pipe-aligned DCC array view read as one slice did not keep the keys of that slice");
     auto mipped = keyed;
     mipped.mipCount = 2;
+    Require(SurfaceGuestBytes(mipped) <= reservedBytes - 65536u, "the unmapped view test reserved less than its largest view");
     const auto mippedSlice = UnmappedArrayViewSlice(mipped);
     Require(mippedSlice.baseAddress == mipped.baseAddress && mippedSlice.baseArray == 64u && mippedSlice.dccAddress == mipped.dccAddress, "a huge DCC array view with mip levels was rebased");
     auto small = view;
@@ -404,6 +421,11 @@ static void RunUnmappedArrayViewTests() {
     plain.baseArray = 0;
     plain.depthOrLastArray = 0;
     Require(UnmappedArrayViewSlice(plain).depthOrLastArray == 0u, "a 2D view was changed by the unmapped array view clamp");
+#ifdef _WIN32
+    VirtualFree(reserved, 0, MEM_RELEASE);
+#else
+    munmap(reserved, reservedBytes);
+#endif
     GuestAllocations::Mutation mutation;
     mutation.Remove(registered);
 }
@@ -1176,10 +1198,13 @@ void RunGuestTextureResourceTests() {
     auto gcnNullBase = gcnTexture;
     gcnNullBase[0] = 0u;
     ShaderRecompiler::SetGcnGuestShaders(true);
-    const auto gcnResult = DecodeTextureResource(ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(gcnTexture)));
+    const auto gcnWords = ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(gcnTexture));
+    const auto gcnResult = DecodeTextureResource(gcnWords);
+    const auto narrowGcn = DecodeTextureResource(R128TextureWords(gcnWords));
     const bool gcnNull = IsNullTextureResource(ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(gcnNullBase)));
     const auto gcnAllocation = TextureResourceAllocationAddress(ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(gcnTexture)));
     ShaderRecompiler::SetGcnGuestShaders(false);
+    Require(narrowGcn.tileMode == gcnResult.tileMode && narrowGcn.gcnPitch == gcnResult.gcnPitch, "R128 normalization changed GCN tiling or pitch");
     Require(gcnResult.baseAddress == 0x100000u, "a PS4 T# took MTYPE_L2 above its 38-bit base as address bits");
     Require(gcnNull, "a PS4 T# with a zero base and MTYPE_L2 set was not classified as null");
     Require(gcnAllocation && *gcnAllocation == gcnResult.baseAddress, "a PS4 T# with MTYPE_L2 set looked up its allocation at an address other than its 38-bit base");

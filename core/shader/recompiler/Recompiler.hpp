@@ -145,7 +145,8 @@ enum class ColorExportPacking : std::uint8_t {
     UintMask16,
     UintClamp10_10_10_2,
     UintMask10_10_10_2,
-    Sint
+    Sint,
+    Unorm4_4_4_4Truncated
 };
 
 enum class RasterPrimitive : std::uint8_t {
@@ -382,7 +383,6 @@ struct SpirvTarget {
     std::uint32_t registrationWordLimit = 200000u;
     bool vertexSubgroups = true;
     bool tessellationEvaluationSubgroups = true;
-    bool fragmentSubgroups = true;
     bool pixelWave32Subgroups = false;
     bool float16DenormPreserve = false;
     bool spannedWaves = false;
@@ -414,6 +414,7 @@ struct SpirvTarget {
     bool spannedUnreachableStays = false;
     bool spannedUnreachableVerify = false;
     bool bindlessImages = false;
+    bool bindlessFragmentSubgroups = true;
     bool twoLaneSpanReadInline = false;
     bool runtimeBufferDescriptors = false;
     bool allowBdaLookupUnroll = false;

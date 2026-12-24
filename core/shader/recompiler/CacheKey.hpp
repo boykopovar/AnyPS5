@@ -384,7 +384,6 @@ private:
         append(key, value.registrationWordLimit);
         append(key, value.vertexSubgroups);
         append(key, value.tessellationEvaluationSubgroups);
-        append(key, value.fragmentSubgroups);
         append(key, value.pixelWave32Subgroups);
         append(key, value.float16DenormPreserve);
         append(key, value.spannedWaves);
@@ -414,6 +413,7 @@ private:
         append(key, value.spannedUnreachableStays);
         append(key, value.spannedUnreachableVerify);
         append(key, value.bindlessImages);
+        append(key, value.bindlessFragmentSubgroups);
         append(key, value.twoLaneSpanReadInline);
         if (value.runtimeBufferDescriptors) append(key, 0x72746276ull);
         append(key, value.allowBdaLookupUnroll);

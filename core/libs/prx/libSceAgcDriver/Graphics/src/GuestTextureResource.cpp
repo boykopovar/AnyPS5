@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cstdio>
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
@@ -134,7 +135,7 @@ std::optional<std::array<std::uint32_t, 8>> R128ResidentLevelWords(std::span<con
     const auto lastLevel = (words[3] >> 16u) & 0xfu;
     const auto typeRaw = (words[3] >> 28u) & 0xfu;
     if (baseLevel == 0u || baseLevel > lastLevel || (typeRaw != 8u && typeRaw != 9u)) return std::nullopt;
-    const std::array<std::uint32_t, 8> chainWords{words[0], words[1], words[2], words[3], 0u, lastLevel << 4u, 0u, 0u};
+    const std::array<std::uint32_t, 8> chainWords{words[0], words[1], words[2], words[3], 0u, lastLevel << 4u, 0u, ShaderRecompiler::GcnGuestShaders() ? words[7] : 0u};
     const auto levels = lastLevel - baseLevel;
     const auto rebased = ViewedLevelsAsSurface(chainWords);
     try {
@@ -198,7 +199,7 @@ std::optional<std::uint64_t> TextureResourceAllocationAddress(std::span<const st
 
 std::array<std::uint32_t, 8> R128TextureWords(std::span<const std::uint32_t> words) {
     Require(words.size() == 8, "guest texture descriptor must contain 8 dwords");
-    const std::array<std::uint32_t, 8> chain{words[0], words[1], words[2], words[3], 0u, ((words[3] >> 16u) & 0xfu) << 4u, 0u, 0u};
+    const std::array<std::uint32_t, 8> chain{words[0], words[1], words[2], words[3], 0u, ((words[3] >> 16u) & 0xfu) << 4u, 0u, ShaderRecompiler::GcnGuestShaders() ? words[7] : 0u};
     if (IsNullTextureResource(chain)) return chain;
     if (const auto resident = R128ResidentLevelWords(words)) return *resident;
     return chain;
@@ -286,9 +287,8 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     // reports which mips were wanted. Nothing is reported back here, which only affects what the title
     // chooses to stream, not what this access returns.
     if (minLodWarn != 0 || mipStatsCntId != 0 || mipStatsCntEn) {
-        static bool reported = false;
-        if (!reported) {
-            reported = true;
+        static std::atomic_flag reported;
+        if (!reported.test_and_set(std::memory_order_relaxed)) {
             std::fprintf(stderr, "[gpu] texture streaming feedback (LOD warning / mip statistics) is not reported\n");
         }
     }
@@ -302,9 +302,8 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     // only the fast-clear keys in DCC metadata change what a read returns (see DccMetadata.hpp).
     static_cast<void>(writeCompress);
     if (dccColorTransf) {
-        static bool reported = false;
-        if (!reported) {
-            reported = true;
+        static std::atomic_flag reported;
+        if (!reported.test_and_set(std::memory_order_relaxed)) {
             std::fprintf(stderr, "[gpu] texture DCC color transform is ignored (word6=0x%08x word7=0x%08x)\n", words[6], words[7]);
         }
     }
