@@ -98,16 +98,31 @@ def load_known(path):
             continue
         fields = line.split("\t")
         if len(fields) < 2 or fields[1] not in KINDS:
-            raise SystemExit(f"{path}:{number}: expected 'id<TAB>kind<TAB>reason' with kind one of {', '.join(KINDS)}")
-        known[fields[0]] = (fields[1], fields[2] if len(fields) > 2 else "")
+            raise SystemExit(f"{path}:{number}: expected 'id<TAB>kind<TAB>reason<TAB>values' with kind one of {', '.join(KINDS)}")
+        known[fields[0]] = (*fields[1:4], "", "")[:3]
     return known
+
+
+def different_values(detail):
+    return " ".join(f"{field}={value}" for field, value in re.findall(r" (retn?|a\d+) console=\S+ anyps5=(\S+)", detail))
+
+
+def is_known(entry, kind, detail):
+    if entry is None or FAULTS.get(entry[0], entry[0]) != FAULTS.get(kind, kind):
+        return False
+    if kind != "diff":
+        return True
+    values = re.escape(entry[2]).replace(r"\*", r"\S*")
+    return bool(values) and re.fullmatch(values, different_values(detail)) is not None
 
 
 def write_known(path, known, findings, ran_cases):
     rows = {key: value for key, value in known.items() if value[0] == "skip" or key not in ran_cases}
-    for case, (kind, _) in findings.items():
-        rows[case] = (kind, known.get(case, (kind, ""))[1])
-    lines = [f"{case}\t{kind}\t{reason}".rstrip("\t") for case, (kind, reason) in sorted(rows.items())]
+    for case, (kind, detail) in findings.items():
+        entry = known.get(case)
+        values = entry[2] if is_known(entry, kind, detail) else different_values(detail) if kind == "diff" else ""
+        rows[case] = (kind, entry[1] if entry else "", values)
+    lines = ["\t".join((case, *row)).rstrip("\t") for case, row in sorted(rows.items())]
     with path.open("w", encoding="utf-8", newline="\n") as output:
         output.write("".join(line + "\n" for line in lines))
 
@@ -175,8 +190,9 @@ def classify(known, findings, ran_cases):
     new, expected, stale = [], [], []
     for case, (kind, detail) in sorted(findings.items()):
         entry = known.get(case)
-        (expected if entry and FAULTS.get(entry[0], entry[0]) == FAULTS.get(kind, kind) else new).append((case, kind, detail, entry[1] if entry else ""))
-    for case, (kind, reason) in sorted(known.items()):
+        note = f"{' '.join(filter(None, (entry[0], entry[2])))}: {entry[1]}" if entry else ""
+        (expected if is_known(entry, kind, detail) else new).append((case, kind, detail, note))
+    for case, (kind, reason, _) in sorted(known.items()):
         if kind != "skip" and case not in findings and case in ran_cases:
             stale.append((case, kind, reason))
     return new, expected, stale
@@ -257,7 +273,7 @@ def main(argv=None):
     modules = args.modules or args.build / "core" / "libs" / "libs" / "unpatched"
     binary = args.replay or default_replay(args.build)
     known = load_known(args.known)
-    skip = {case for case, (kind, _) in known.items() if kind == "skip"}
+    skip = {case for case, (kind, *_) in known.items() if kind == "skip"}
     cache = cache_directory(os.environ)
     findings, ran_cases, offline, idle = {}, set(), [], []
     for family in families:
@@ -285,8 +301,8 @@ def main(argv=None):
         print(f"wrote {len(findings)} findings to {args.known}")
         return SKIPPED if offline else 0
     new, expected, stale = classify(known, findings, ran_cases)
-    for case, kind, detail, reason in new:
-        print(f"NEW {kind}\t{case}\t{detail}" + (f"\t(known as something else: {reason})" if reason else ""))
+    for case, kind, detail, note in new:
+        print(f"NEW {kind}\t{case}\t{detail}" + (f"\t(known as something else, {note})" if note else ""))
     for case, kind, reason in stale:
         print(f"NOW MATCHES\t{case}\t(known {kind}: {reason}); remove it from {args.known.name}")
     print(f"{len(expected)} known findings, {len(new)} new, {len(stale)} now matching")
