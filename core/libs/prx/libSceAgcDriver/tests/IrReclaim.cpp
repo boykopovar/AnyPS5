@@ -1,3 +1,4 @@
+#include "IntermediateRepresentation/IdMap.hpp"
 #include "IntermediateRepresentation/IrBuilder.hpp"
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/DeadCodeEliminator.hpp"
@@ -24,6 +25,23 @@ static void CheckDeadPhiInputFromLaterBlock() {
     DeadCodeEliminator{}.Eliminate(program);
     if (phi.Parent() != nullptr || !header.Instructions().empty()) throw std::runtime_error("an unused phi was not eliminated");
     if (step.Parent() != nullptr || !body.Instructions().empty()) throw std::runtime_error("the input of an eliminated phi from a later block was not eliminated");
+}
+
+static void CheckIdMap() {
+    const IrValue first(IrOpcode::Identity, IrType::U32, 7u);
+    const IrValue sameId(IrOpcode::Identity, IrType::U32, 7u);
+    const IrValue absent(IrOpcode::Identity, IrType::U32, 7u);
+    IdMap<IrValue, std::uint32_t> table;
+    if (table.Contains(&first) || !table.Emplace(&first, 1u) || !table.Emplace(&sameId, 2u)) throw std::runtime_error("an id table refused a new value");
+    if (table.Emplace(&first, 3u) || table.Emplace(&sameId, 3u)) throw std::runtime_error("an id table replaced a value it already held");
+    if (table.At(&first) != 1u || table.At(&sameId) != 2u || table.Contains(&absent)) throw std::runtime_error("an id table mixed up two values with one id");
+    bool rejected = false;
+    try {
+        static_cast<void>(table.At(&absent));
+    } catch (const std::out_of_range&) {
+        rejected = true;
+    }
+    if (!rejected) throw std::runtime_error("an id table returned a value it does not hold");
 }
 
 int main() {
@@ -123,15 +141,19 @@ int main() {
             user.AddArgument(&source);
             users.push_back(&user);
         }
-        cached.ReleaseUseArena();
-        if (source.OperandUses().get_allocator().Arena() != nullptr || users.front()->OperandUses().get_allocator().Arena() != nullptr) throw std::runtime_error("releasing the use arena left a use list in it");
-        if (source.UseCount() != users.size()) throw std::runtime_error("releasing the use arena lost a use");
+        const auto* grownArena = source.OperandUses().get_allocator().Arena();
+        cached.PackUseArena();
+        const auto* packedArena = source.OperandUses().get_allocator().Arena();
+        if (packedArena == nullptr || packedArena == grownArena || users.front()->OperandUses().get_allocator().Arena() != packedArena) throw std::runtime_error("packing the use arena left a use list in the old one");
+        if (source.OperandUses().capacity() != users.size()) throw std::runtime_error("packing the use arena kept unused capacity");
+        if (source.UseCount() != users.size()) throw std::runtime_error("packing the use arena lost a use");
         for (std::size_t index = 0; index < users.size(); ++index) {
-            if (source.OperandUses()[index].user != users[index] || users[index]->Argument(0) != &source) throw std::runtime_error("releasing the use arena reordered a use list");
+            if (source.OperandUses()[index].user != users[index] || users[index]->Argument(0) != &source) throw std::runtime_error("packing the use arena reordered a use list");
         }
         auto& late = cached.CreateValue(IrOpcode::IAdd32, IrType::U32);
         late.AddArgument(&source);
-        if (late.OperandUses().get_allocator().Arena() == nullptr || source.UseCount() != users.size() + 1u || source.OperandUses().back().user != &late) throw std::runtime_error("a value created after releasing the use arena did not get a new one");
+        if (late.OperandUses().get_allocator().Arena() != packedArena || source.UseCount() != users.size() + 1u || source.OperandUses().back().user != &late) throw std::runtime_error("a value created after packing the use arena did not draw from it");
+        CheckIdMap();
         IrProgram moved = std::move(program);
         if (value.Id() != id || value.ImmediateU32() != 42u || moved.ReclaimUnusedValues() != 1u) throw std::runtime_error("moving a program invalidated its allocation owner");
         IrProgram assigned;

@@ -379,6 +379,22 @@ void BackgroundCreateFallback(AgcDriver::VulkanDevice& device) {
     Require(device.ComputeBuildsInFlight().empty(), "a compute pipeline build was still listed in flight after the dispatch created its pipeline");
 }
 
+void CompileReserveTest(AgcDriver::VulkanDevice& device) {
+    device.WaitForPipelineJournalReplay();
+    Block output(BlockBytes);
+    std::memset(output.data, NarrowConstantStoreFixture::Fill, output.bytes);
+    const auto code = ComputeCode(0);
+    const auto shader = CompileCompute(device, code, AddressWords(output), 32);
+    const auto address = reinterpret_cast<std::uintptr_t>(code.data());
+    device.PrebuildComputePipeline(shader, address);
+    Require(!device.HasComputePipeline(shader), "a background pipeline was built without enough host memory to leave the configured reserve");
+    device.Dispatch(shader, 1, 1, 1, {}, address);
+    device.WaitIdle();
+    Require(device.HasComputePipeline(shader), "the configured background reserve held up a foreground build");
+    ExpectConstantStore(output, "the foreground pipeline did not run");
+    AgcDriver::Graphics::FlushPipelineJournal();
+}
+
 void KeepVulkanDriversLoaded() {
 #if defined(__GLIBC__)
     static const VkInstance instance = [] {
@@ -1372,6 +1388,19 @@ int PipelineCacheSwitchTests() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string(argv[1]) == "--recipe-codec") {
+            using namespace AgcDriver::Graphics;
+            GraphicsPipelineRecipe recipe{};
+            recipe.stages.push_back({ShaderStage::Vertex, {}, 0u, false});
+            recipe.vertexInput.bindings.push_back({0u, 16u, VK_VERTEX_INPUT_RATE_VERTEX});
+            recipe.vertexInput.attributes.push_back({0u, 0u, VK_FORMAT_R32G32B32A32_SFLOAT, 0u});
+            const auto bytes = EncodeGraphicsPipelineRecipe(recipe);
+            GraphicsPipelineRecipe decoded;
+            Require(DecodeGraphicsPipelineRecipe(bytes, decoded) && EncodeGraphicsPipelineRecipe(decoded) == bytes, "a valid graphics recipe does not round trip");
+            recipe.vertexInput.bindings.front().inputRate = VK_VERTEX_INPUT_RATE_MAX_ENUM;
+            Require(!DecodeGraphicsPipelineRecipe(EncodeGraphicsPipelineRecipe(recipe), decoded), "a graphics recipe with an unsupported vertex input rate decodes");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--fingerprint") {
             DeviceFingerprintTests();
             std::puts("pipeline journal device fingerprint passed");
@@ -1407,6 +1436,22 @@ int main(int argc, char** argv) {
             }
         } cleanup{directory};
         KeepVulkanDriversLoaded();
+        if (argc == 2 && std::string(argv[1]) == "--compile-reserve") {
+            {
+                const auto device = OpenVulkanTestDevice();
+                if (!device) return VulkanTestSkipped;
+                CompileReserveTest(*device);
+            }
+            const auto before = Snapshot().journal;
+            const auto replayDevice = OpenVulkanTestDevice();
+            Require(replayDevice != nullptr, "the replay device could not be opened");
+            replayDevice->WaitForPipelineJournalReplay();
+            const auto after = Snapshot().journal;
+            Require(after.replayMemoryRefused == before.replayMemoryRefused + 1, "the journal did not count the replay refused for host memory");
+            Require(after.replayPresent == before.replayPresent && after.replayedCompute == before.replayedCompute, "the refused replay counted as present or built");
+            std::puts("pipeline compile reserve and replay totals passed");
+            return 0;
+        }
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;

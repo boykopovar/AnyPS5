@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HandoffSpin.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileCounter.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
@@ -126,6 +127,14 @@ std::uint64_t DrawPipeline::PipelinedMetadataPasses() {
 
 std::uint64_t DrawPipeline::CommitClockReads() {
     return commitClockReads.Sum();
+}
+
+FrameTiming* DrawPipeline::BackgroundTiming() {
+    return FrameTiming::Async();
+}
+
+FrameTiming* DrawPipeline::ThreadTiming() {
+    return PerformanceContext::Current();
 }
 
 void DrawPipeline::CountPipelinedMetadataPass() {
@@ -690,6 +699,9 @@ void DrawPipeline::run() {
         ~CommitterScope() { committerPipeline = nullptr; }
     } const committerScope{this};
     PerformanceTrace::BindThread("draw committer");
+#if APS5_ENABLE_TIMING_LOG
+    PerformanceContext timingContext(BackgroundTiming());
+#endif
     ReserveCommitterCore();
     StartCommitterSampler();
     static const bool timed = std::getenv("APS5_PROFILE_DRAW") != nullptr || std::getenv("APS5_PIPELINE_STATS") != nullptr;

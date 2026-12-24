@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <climits>
 #include <cstdint>
@@ -9,6 +10,12 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 using NKWebKit::ProxyAbi::ProxyServer;
 using NKWebKit::ProxyAbi::ProxyServerVector;
@@ -66,6 +73,31 @@ template<typename TAction> bool ThrowsInvalidArgument(TAction action) {
         return false;
     }
     return false;
+}
+
+unsigned char* MapReadOnlyPage() {
+#ifdef _WIN32
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr);
+    std::memset(page, 0xa5, 4096);
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+    void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* page = static_cast<unsigned char*>(mapped);
+    std::memset(page, 0xa5, 4096);
+    Require(mprotect(page, 4096, PROT_READ) == 0);
+#endif
+    return page;
+}
+
+void UnmapPage(unsigned char* page) {
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(page, 4096) == 0);
+#endif
 }
 
 void TestEmpty() {
@@ -186,10 +218,59 @@ void TestWidth() {
     Require(Text(text) == std::u16string(u"PROXY n:1; SOCKS ab:2; PROXY ") + char16_t(0xE9) + u":3; DIRECT" && !Is8Bit(text));
 }
 
+template<typename TAction> bool ThrowsLengthError(TAction action) {
+    try {
+        action();
+    } catch (const std::length_error&) {
+        return true;
+    } catch (...) {
+        return false;
+    }
+    return false;
+}
+
+std::uintptr_t g_rangeAddress = 0;
+std::size_t g_rangeBytes = 0;
+bool g_rangeSeen = false;
+
+void RangeReadHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_rangeAddress && bytes == g_rangeBytes) g_rangeSeen = true;
+}
+
+void TestLongHost() {
+    const std::string longNarrow(5000, 'a');
+    StringImpl narrow{2, static_cast<unsigned>(longNarrow.size()), longNarrow.data(), 4};
+    std::vector<ProxyServer> servers{{NKWebKit::ProxyAbi::ProxyTypeHTTP, &narrow, 80}};
+    g_rangeAddress = reinterpret_cast<std::uintptr_t>(narrow.data);
+    g_rangeBytes = longNarrow.size();
+    g_rangeSeen = false;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&RangeReadHook);
+    const String text = Convert(servers);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(g_rangeSeen);
+    Require(Text(text) == u"PROXY " + std::u16string(longNarrow.begin(), longNarrow.end()) + u":80" && Is8Bit(text));
+
+    std::u16string longWide(5000, u'b');
+    longWide[2500] = char16_t(0x0100);
+    StringImpl wide{2, static_cast<unsigned>(longWide.size()), longWide.data(), 0};
+    servers[0].hostName = &wide;
+    const String wideText = Convert(servers);
+    Require(Text(wideText) == u"PROXY " + longWide + u":80" && !Is8Bit(wideText));
+}
+
 void TestInvalid() {
     Require(ThrowsInvalidArgument([] { String text = ToString(nullptr); }));
     ProxyServerVector broken{nullptr, 0, 2};
     Require(ThrowsInvalidArgument([&] { String text = ToString(&broken); }));
+    Require(ThrowsInvalidArgument([] { String text = ToString(reinterpret_cast<const ProxyServerVector*>(std::uintptr_t{0x10})); }));
+    ProxyServerVector unreadableBuffer{reinterpret_cast<ProxyServer*>(std::uintptr_t{0x10}), 1, 1};
+    Require(ThrowsInvalidArgument([&] { String text = ToString(&unreadableBuffer); }));
+    StringImpl badHost{2, 3, reinterpret_cast<const void*>(std::uintptr_t{0x10}), 4};
+    std::vector<ProxyServer> servers{{NKWebKit::ProxyAbi::ProxyTypeHTTP, &badHost, 80}};
+    Require(ThrowsInvalidArgument([&] { String text = Convert(servers); }));
+    StringImpl hugeHost{2, 0x7fffffff, "abc", 0};
+    std::vector<ProxyServer> hugeServers{{NKWebKit::ProxyAbi::ProxyTypeHTTP, &hugeHost, 80}};
+    Require(ThrowsLengthError([&] { String text = Convert(hugeServers); }));
 }
 
 void TestProxyServersForURL() {
@@ -206,6 +287,10 @@ void TestProxyServersForURL() {
     const String text = ToString(&result);
     Require(Text(text) == u"DIRECT");
     Require(ThrowsInvalidArgument([&] { ForURL(nullptr, &url); }));
+    unsigned char* page = MapReadOnlyPage();
+    auto* readOnly = reinterpret_cast<ProxyServerVector*>(page);
+    Require(ThrowsInvalidArgument([&] { ForURL(readOnly, &url); }));
+    UnmapPage(page);
 }
 
 }
@@ -216,6 +301,7 @@ int main() {
     TestList();
     TestHostAndPort();
     TestWidth();
+    TestLongHost();
     TestInvalid();
     TestProxyServersForURL();
     return 0;

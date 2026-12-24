@@ -677,13 +677,22 @@ int main(int argc, char** argv) {
     moduleResult = -1;
     Require(sceSysmoduleLoadModuleByNameInternal("libSceFiber", 0, nullptr, 0, &moduleResult) > 0);
     moduleResult = -1;
+    KernelModule byNameFlagged = sceSysmoduleLoadModuleByNameInternal("libSceFiber", 0, nullptr, 0x10000, &moduleResult);
+    Require(byNameFlagged > 0);
+    Require(moduleResult == 0);
+    moduleResult = -1;
+    Require(sceSysmoduleLoadModuleByNameInternal("libSceFiber", 0, nullptr, 1, &moduleResult) == kKernelEinval && moduleResult == -1);
+    moduleResult = -1;
     Require(sceSysmoduleLoadModuleByNameInternal("libSceNoSuchModule", 0, nullptr, 0, &moduleResult) < 0);
+    moduleResult = -1;
+    Require(sceSysmoduleLoadModuleByNameInternal("libSceNoSuchModule", 0, nullptr, 0x10000, &moduleResult) < 0);
     int invalidResult = 0x5a5a5a5a;
     int kernelResult = 0x5a5a5a5a;
     Require(sceSysmoduleUnloadModuleByNameInternal(0x7fffffff, 0, nullptr, 0, &invalidResult) == sceKernelStopUnloadModule(0x7fffffff, 0, nullptr, 0, nullptr, &kernelResult));
     Require(invalidResult == kernelResult);
     Require(sceSysmoduleIsCameraPreloaded() == 0);
     Require(sceKernelStopUnloadModule(byName, 0, nullptr, 0, nullptr, nullptr) == 0);
+    Require(sceKernelStopUnloadModule(byNameFlagged, 0, nullptr, 0, nullptr, nullptr) == 0);
     CheckPs4Process(argv[0]);
 
     int libcHandle = 0x5a5a5a5a;

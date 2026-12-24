@@ -1,0 +1,5 @@
+# libSceIpmi
+
+## change [libSceIpmi config constructors]
+
+- [libSceIpmi config constructors](../../../core/libs/prx/libSceIpmi/PendingExports.cpp) - the meaning of the fields is unknown. The `Client::Config`, `MsgQueueConfig`, `SyncMethodInvocationConfig`, `AsyncMethodInvocationConfig` and `Server::Config` constructors write the defaults firmware 13.42's module writes (read from disassembly, not run): 1, 0xf00 and 0xf00 at 0x00, 0x08 and 0x10 for both invocation configs; 0 at 0x00 and 0x100 zero bytes from 0x08 for `MsgQueueConfig`; 0xf00, 0xf00 and 0 at 0x00, 0x08 and 0x10 plus 16-bit zeroes at 0x18 and 0x32 for `Server::Config`; and for `Client::Config` zero bytes at 0x00 and 0x19, 0 at 0x1c, invocation configs at 0x20 and 0x38 and a `MsgQueueConfig` at 0x50. Bytes they don't write keep their value. A null, unmapped, read-only or straddling-unmapped `this` calls `GuestFault_nid_no_patch`; the console faults on those stores, not measured. `MsgQueueConfig::estimateMsgQueueSize` returns `(size + 0x10) * count` in 64 bits.

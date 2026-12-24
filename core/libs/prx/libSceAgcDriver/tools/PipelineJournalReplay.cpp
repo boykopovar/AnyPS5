@@ -64,6 +64,15 @@ std::string Quote(std::string_view text) {
     return result.str();
 }
 
+const char* ReplayStatusName(AgcDriver::Graphics::ComputePipelineReplayStatus status) {
+    switch (status) {
+    case AgcDriver::Graphics::ComputePipelineReplayStatus::Built: return "built";
+    case AgcDriver::Graphics::ComputePipelineReplayStatus::Present: return "present";
+    case AgcDriver::Graphics::ComputePipelineReplayStatus::MemoryRefused: return "memory_refused";
+    }
+    return "unknown";
+}
+
 void Environment(const char* name, const char* value) {
 #ifdef _WIN32
     if (_putenv_s(name, value) != 0) throw std::runtime_error("could not set environment");
@@ -149,9 +158,9 @@ int run(int argc, TChar** argv) {
                     const auto started = std::chrono::steady_clock::now();
                     write("compute_begin", 0, "started");
                     try {
-                        const auto built = device->ReplayComputePipeline(shader, push);
-                        write("compute_end", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), built ? "built" : "present");
-                        return built;
+                        const auto status = device->ReplayComputePipeline(shader, push);
+                        write("compute_end", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), ReplayStatusName(status));
+                        return status;
                     } catch (...) {
                         write("compute_end", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), "failed");
                         throw;

@@ -8,6 +8,7 @@
 #endif
 
 #include "Transport.hpp"
+#include "common/DnsOverride.hpp"
 #include "Cookies.hpp"
 #include "GuestAccess.hpp"
 #include "prx/libSceHttp/include/Http.hpp"
@@ -299,7 +300,7 @@ private:
                 const auto service = std::to_string(job->port);
                 const auto hook = LookupHookSlot().load(std::memory_order_acquire);
                 const int hooked = hook != nullptr ? hook(job->host.c_str()) : 0;
-                const int result = hooked != 0 ? hooked : getaddrinfo(job->host.c_str(), service.c_str(), &hints, &raw);
+                const int result = hooked != 0 ? hooked : getaddrinfo(DnsOverride::LookupNode(job->host).c_str(), service.c_str(), &hints, &raw);
                 std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(raw, freeaddrinfo);
                 if (result != 0) job->error = result == EAI_AGAIN ? static_cast<int>(0x804101e2) : static_cast<int>(0x804101e6);
                 for (auto* entry = raw; entry; entry = entry->ai_next) {

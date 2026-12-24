@@ -205,6 +205,22 @@ class ConfigureSeedPathTests(unittest.TestCase):
         self.assertEqual(self.cache.read_bytes(), self.original)
         self.assertEqual(Path(seed).read_bytes(), self.original)
 
+    def test_path_inspection_error_is_reported_without_traceback(self):
+        import contextlib
+        import io
+
+        seed = self.root / "seed.cmake"
+        errors = io.StringIO()
+        failure = OSError(36, "File name too long", str(self.cache))
+        with mock.patch.object(Path, "exists", side_effect=failure), \
+                contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+            configure_seed.main([str(self.cache), str(seed)])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn(self.cache.name, errors.getvalue())
+        self.assertIn("File name too long", errors.getvalue())
+        self.assertNotIn("Traceback", errors.getvalue())
+        self.assertFalse(seed.exists())
+
     def test_unreadable_cache_is_reported_without_a_traceback(self):
         missing = self.root / "no cache dir" / "CMakeCache.txt"
         result = subprocess.run([sys.executable, str(TOOL), str(missing), str(self.root / "seed.cmake")],

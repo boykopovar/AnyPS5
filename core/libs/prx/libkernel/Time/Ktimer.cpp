@@ -39,6 +39,7 @@ using Nanoseconds = __int128;
 
 struct Ktimer {
     bool live = false;
+    bool reserved = false;
     int clock = ClockRealtime;
     Nanoseconds value = 0;
     Nanoseconds interval = 0;
@@ -172,17 +173,21 @@ int APS5_VABI ktimer_create_nid_postfix(int clock, const GuestSigevent* event, i
     auto& state = Ktimers();
     {
         std::lock_guard lock(state.lock);
-        while (id < TimerMax && state.timers[id].live) ++id;
+        while (id < TimerMax && (state.timers[id].live || state.timers[id].reserved)) ++id;
         if (id == TimerMax) return static_cast<int>(Fail(GuestEagain));
         if (timerid == nullptr) return static_cast<int>(Fail(GuestEfault));
-        if (event == nullptr) request.value = id;
-        const std::int64_t thread = request.notify == SigevThreadId ? static_cast<std::int32_t>(request.extra[0]) : 0;
-        state.timers[id] = {true, clock, 0, 0, request.notify, request.signo, request.value, thread};
+        state.timers[id].reserved = true;
     }
     if (!GuestCopyOut_nid_no_patch(timerid, &id, sizeof(id))) {
         std::lock_guard lock(state.lock);
         state.timers[id] = {};
         return static_cast<int>(Fail(GuestEfault));
+    }
+    {
+        std::lock_guard lock(state.lock);
+        if (event == nullptr) request.value = id;
+        const std::int64_t thread = request.notify == SigevThreadId ? static_cast<std::int32_t>(request.extra[0]) : 0;
+        state.timers[id] = {true, false, clock, 0, 0, request.notify, request.signo, request.value, thread};
     }
     return 0;
 }

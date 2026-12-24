@@ -67,7 +67,7 @@ public:
     explicit SamplerCache(std::size_t capacity = 1024);
     SamplerCache(const SamplerCache&) = delete;
     SamplerCache& operator=(const SamplerCache&) = delete;
-    std::shared_ptr<Sampler> Get(const Context& context, std::span<const std::uint32_t> words, bool compareEnable, bool unnormalizedProven = false, bool forceDegammaPaired = false, bool integerBorder = false, const std::optional<BorderComponentMapping>& borderMapping = std::nullopt, const BorderColor* tableColor = nullptr);
+    std::shared_ptr<Sampler> Get(const Context& context, std::span<const std::uint32_t> words, bool compareEnable, bool unnormalizedProven = false, bool forceDegammaPaired = false, bool integerBorder = false, const std::optional<BorderComponentMapping>& borderMapping = std::nullopt, const BorderColor* tableColor = nullptr, bool scaledUnnormalized = false);
     // APS5_PROFILE_DRAW counters: lookups served by an existing sampler, and samplers created.
     std::uint64_t Hits() const { return hits; }
     std::uint64_t Misses() const { return misses; }
@@ -78,7 +78,7 @@ private:
         std::uint64_t lastUse;
     };
     AgcDriver::Mutex mutex;
-    std::map<std::array<std::uint32_t, 9>, Entry> entries;
+    std::map<std::array<std::uint32_t, 10>, Entry> entries;
     std::uint64_t clock = 0;
     std::size_t capacity;
     std::uint64_t hits = 0;

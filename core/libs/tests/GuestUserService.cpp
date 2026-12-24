@@ -52,7 +52,7 @@ void VerifyLoggedOutUser(int userId) {
     int32_t privacy = 0x5a5a;
     Require(sceUserServiceGetPlatformPrivacyWs1(userId, &privacy) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
     Require(privacy == 0x5a5a);
-    Require(sceUserServiceGetPlatformPrivacyWs1(userId, nullptr) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
+    Require(sceUserServiceGetPlatformPrivacyWs1(userId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
 
     std::uint64_t accountId = 0xdeadbeefu;
     Require(sceUserServiceGetNpAccountId(userId, &accountId) == USER_SERVICE_ERROR_NO_SUCH_USER);

@@ -38,6 +38,8 @@ int main() {
         {{0xd51f0002u, 0x60020300u}, RdnaOpcode::VMacF32, "VOP3 v_mac_f32 with negated sources"},
         {{0xd5368302u, 0x68020300u}, RdnaOpcode::VFmacF16, "VOP3 v_fmac_f16 with source modifiers, clamp and mul:2"},
         {{0xd5360402u, 0x80020300u}, RdnaOpcode::VFmacF16, "VOP3 v_fmac_f16 with accumulator modifiers"},
+        {{0xd53b0202u, 0x40020300u}, RdnaOpcode::VLdexpF16, "VOP3 v_ldexp_f16 with a negated absolute exponent"},
+        {{0xd7620202u, 0x40020300u}, RdnaOpcode::VLdexpF32, "VOP3 v_ldexp_f32 with a negated absolute exponent"},
     };
     const std::vector<Refused> refused{
         {{0x2a040300u}, "VOP2 opcode is not implemented: opcode 0x15 at program counter 0x00000004 raw word 0x2a040300", "VOP2 opcode 0x15"},
@@ -98,6 +100,19 @@ int main() {
     } catch (const std::exception& error) {
         std::fprintf(stderr, "VOP3 v_fmac_f32 with accumulator modifiers was refused: %s\n", error.what());
         ++failures;
+    }
+    for (const std::uint32_t ldexp : {0xd53b0202u, 0xd7620202u}) {
+        try {
+            const std::vector<std::uint32_t> code{ldexp, 0x40020300u, 0xbf810000u};
+            const RdnaInstruction instruction = RdnaInstructionDecoder{}.Decode(code).instructions.at(0);
+            if (!instruction.source1.absolute || !instruction.source1.negate || instruction.source0.absolute || instruction.source0.negate) {
+                std::fprintf(stderr, "VOP3 ldexp 0x%08x does not carry only its exponent modifiers\n", ldexp);
+                ++failures;
+            }
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "VOP3 ldexp 0x%08x with exponent modifiers was refused: %s\n", ldexp, error.what());
+            ++failures;
+        }
     }
     return failures == 0 ? 0 : 1;
 }

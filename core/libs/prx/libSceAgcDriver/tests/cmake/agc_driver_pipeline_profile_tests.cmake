@@ -23,6 +23,15 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
     endif()
     set_property(TEST agc_driver_pipeline_untimed APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_PROFILE_DRAW=unset:" "APS5_PIPELINE_STATS=unset:")
+    if(APS5_ENABLE_TIMING_LOG)
+        add_test(NAME agc_driver_committer_timing COMMAND agc_driver_pipeline_profile_tests committer-timing)
+        set_tests_properties(agc_driver_committer_timing PROPERTIES TIMEOUT 20
+            ENVIRONMENT "APS5_DRAW_PIPELINE=1;APS5_PIPELINED_DRAWS=8")
+        if(WIN32)
+            set_tests_properties(agc_driver_committer_timing PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
+        endif()
+    endif()
     add_test(NAME agc_driver_pipeline_enqueue_report COMMAND agc_driver_pipeline_profile_tests enqueue-report)
     set_tests_properties(agc_driver_pipeline_enqueue_report PROPERTIES TIMEOUT 20
         ENVIRONMENT "APS5_PIPELINE_STATS=1;APS5_PIPELINED_DRAWS=8")

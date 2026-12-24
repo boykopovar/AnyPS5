@@ -121,8 +121,10 @@ if(BUILD_TESTING)
             add_test(NAME guest_nk_req_jpeg_diagnostic_output COMMAND guest_nk_req_jpeg_tests --diagnostic-output)
             set_tests_properties(guest_nk_req_jpeg_diagnostic_output PROPERTIES
                 TIMEOUT 30 PASS_REGULAR_EXPRESSION "Corrupt JPEG data: 1 extraneous bytes before marker")
+            add_test(NAME guest_nk_req_jpeg_create_object COMMAND guest_nk_req_jpeg_tests --create-object)
+            set_tests_properties(guest_nk_req_jpeg_create_object PROPERTIES TIMEOUT 30)
             if(WIN32)
-                set_tests_properties(guest_nk_req_jpeg_diagnostic_output PROPERTIES ENVIRONMENT_MODIFICATION
+                set_tests_properties(guest_nk_req_jpeg_diagnostic_output guest_nk_req_jpeg_create_object PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNKWebKitRequirements>")
             endif()
         endif()

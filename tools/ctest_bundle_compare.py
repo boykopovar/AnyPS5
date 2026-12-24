@@ -1,6 +1,8 @@
 import argparse
 import collections
+import errno
 import hashlib
+import io
 import json
 import math
 import os
@@ -562,6 +564,32 @@ def render_ctest_bundle_comparison(report):
     return "\n".join(lines)
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -585,8 +613,8 @@ def main(argv=None):
         baseline = load(args.baseline, args.expect_baseline_head)
         candidate = load(args.candidate, args.expect_candidate_head)
         report = compare_ctest_bundles(baseline, candidate)
-        print(json.dumps(report, ensure_ascii=False, sort_keys=True, allow_nan=False) if args.json else
-              render_ctest_bundle_comparison(report))
+        write_stdout((json.dumps(report, ensure_ascii=False, sort_keys=True, allow_nan=False) if args.json else
+                      render_ctest_bundle_comparison(report)) + "\n")
     except (OSError, ValueError, TypeError, RecursionError) as error:
         print(f"CTest bundle comparison: {error}", file=sys.stderr)
         return 2

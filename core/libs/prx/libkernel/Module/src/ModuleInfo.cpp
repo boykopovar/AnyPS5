@@ -568,7 +568,7 @@ extern "C" {
 
 int APS5_VABI sceKernelGetModuleInfoFromAddr_nid_no_patch(std::uint64_t address, int flags, ModuleInfoEx* info) {
     if (flags != 1 && flags != 2) {
-        if (!info) GuestFault_nid_no_patch(__func__);
+        if (!info) GuestFault_nid_no_patch(Caller);
         ModuleInfoEx empty{};
         if (!GuestCopyOut_nid_no_patch(info, &empty, sizeof(empty))) return SCE_KERNEL_ERROR_EFAULT;
         return SCE_KERNEL_ERROR_EINVAL;

@@ -244,6 +244,7 @@ private:
     TextureRepack copyRepack = TextureRepack::Float10_11_11;
     std::uint32_t copyWidth = 0, copyHeight = 0, copyLevels = 0, copyLayers = 0, copyElementBytes = 0;
     std::uint32_t copyTexelsPerElement = 4;
+    std::uint32_t copyDepth = 1;
 };
 
 VkFormat AttachmentProxyFormat(const Context& context, VkFormat format);
@@ -875,7 +876,7 @@ private:
     // With `layerShift`, an array image tracked per layer also accepts a pending image that is
     // whole array layers of it (the same format, extent, mips, tile mode and samples, its base
     // this base plus *layerShift layers): its unit j is this image's unit *layerShift + j.
-    std::shared_ptr<StorageTexture> pendingAlias(std::uint32_t* layerShift = nullptr) const;
+    std::shared_ptr<StorageTexture> pendingAlias(std::uint32_t* layerShift = nullptr, bool shorter = false) const;
     // Per unit of this image, whether anything stamped the alias's unit there since the alias's
     // generation of it (GuestMemory::BlockWritten, also for units the alias does not cover);
     // false when the alias's memory is not tracked.
@@ -899,6 +900,7 @@ private:
     // Whether the results the last hook skip left pending over its access (AccessKeptByCpu) are
     // still the pending ones and a write-back for the range would store them.
     bool skippedResultsInside(std::uint64_t address, std::size_t bytes) const;
+    bool unitInside(const StorageTexture& source, std::uint32_t unit) const;
     std::uint64_t borrowUnits(StorageTexture& source, const std::vector<bool>& units, std::uint32_t shift);
     void forgetBorrowed(std::uint32_t first, std::uint32_t count);
     bool clearByKeysFill(DccKeys keys, std::uint8_t key);

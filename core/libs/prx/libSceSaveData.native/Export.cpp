@@ -605,6 +605,9 @@ int APS5_VABI sceSaveDataCommit(const SaveDataCommitParam* param) {
         if (!slot.transaction_dir.empty() && slot.resource == local.resource) mounts.push_back(&slot);
     }
     const int rc = publish_transactions(mounts);
+    for (auto& slot : g_slots) {
+        if (!slot.transaction_dir.empty() && slot.resource == local.resource) slot.committed = rc == SAVE_DATA_OK;
+    }
     SAVEDATA_TRACE("commit resource=%d mode=0x%x mounts=%zu -> 0x%08x", local.resource, local.commit_mode, mounts.size(), static_cast<unsigned>(rc));
     return rc;
 }
@@ -1619,13 +1622,20 @@ static int getSaveDataMemory2(SaveDataMemoryGet2* get_param, int* traceUser = nu
             return SAVE_DATA_ERROR_INTERNAL;
         }
         f.seekg(static_cast<std::streamoff>(localData.offset));
-        const GuestArena::HostWrite destination(localData.buf, localData.buf_size);
-        if (!destination.Open()) {
-            throw std::runtime_error("SaveData: the memory buffer is not writable");
-        }
-        f.read(static_cast<char*>(localData.buf), static_cast<std::streamsize>(localData.buf_size));
-        if (!f) {
-            return SAVE_DATA_ERROR_INTERNAL;
+        try {
+            std::vector<char> staged(localData.buf_size);
+            f.read(staged.data(), static_cast<std::streamsize>(localData.buf_size));
+            if (!f) {
+                return SAVE_DATA_ERROR_INTERNAL;
+            }
+            const bool copiedBuf = GuestCopyOut_nid_no_patch(localData.buf, staged.data(), localData.buf_size);
+            errno = savedErrno;
+            if (!copiedBuf) {
+                return SAVE_DATA_ERROR_PARAMETER;
+            }
+        } catch (const std::bad_alloc&) {
+            errno = savedErrno;
+            return SAVE_DATA_ERROR_PARAMETER;
         }
     }
     if (localParam.param != nullptr) {
@@ -1874,7 +1884,7 @@ int APS5_VABI sceSaveDataPrepare(const SaveDataMountPoint* mount_point, const Sa
     if (!copy_mount_point(mount_point, &point) || (param != nullptr && !readGuest(param, local))) {
         return SAVE_DATA_ERROR_PARAMETER;
     }
-    if (local.prepare_mode != 0) NotImplemented_nid_no_patch(__func__);
+    if ((local.prepare_mode & ~SAVE_DATA_PREPARE_MODE_MASK) != 0) NotImplemented_nid_no_patch(__func__);
     std::lock_guard lock(g_slots_mutex);
     const int slot = find_slot_by_mount_point(point.data);
     if (slot < 0) return SAVE_DATA_ERROR_NOT_MOUNTED;
@@ -1882,7 +1892,12 @@ int APS5_VABI sceSaveDataPrepare(const SaveDataMountPoint* mount_point, const Sa
     if (recovery != SAVE_DATA_OK) return recovery;
     auto& mount = g_slots[slot];
     const auto resource = param == nullptr ? mount.resource : local.resource;
-    if (!mount.transaction_dir.empty()) return mount.resource == resource ? SAVE_DATA_OK : SAVE_DATA_ERROR_BUSY;
+    if (!mount.transaction_dir.empty()) {
+        if (mount.resource != resource && !mount.committed) return SAVE_DATA_ERROR_BUSY;
+        mount.resource = resource;
+        mount.committed = false;
+        return SAVE_DATA_OK;
+    }
     try {
         require_plain_paths(std::filesystem::path(mount.real_path).filename().string(), {SAVE_DIR});
         TransactionDirectory working;

@@ -202,7 +202,7 @@ void CheckAccessibilityAndPresets(GuardedPage& guard) {
     }, "Keyremap throws NotImplemented");
 
     for (auto fn : {sceUserServiceGetAccessibilityPressAndHoldDelay, sceUserServiceGetAccessibilityZoomEnabled, sceUserServiceGetPlatformPrivacyWs1}) {
-        Require(fn(USER_SERVICE_USER_ID_INVALID, nullptr) == USER_SERVICE_ERROR_NOT_LOGGED_IN, "setting invalid user before null");
+        Require(fn(USER_SERVICE_USER_ID_INVALID, nullptr) == (fn == sceUserServiceGetPlatformPrivacyWs1 ? USER_SERVICE_ERROR_INVALID_ARGUMENT : USER_SERVICE_ERROR_NOT_LOGGED_IN), "setting invalid user before null");
         Require(fn(USER_SERVICE_INITIAL_USER_ID + 1, &value) == USER_SERVICE_ERROR_NOT_LOGGED_IN, "setting unlogged user");
         Require(fn(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "setting null");
         Require(RequireErrno(0x1301, [&] { return fn(USER_SERVICE_INITIAL_USER_ID, guard.UnmappedPtr<std::int32_t>()); }, "setting unmapped errno") == USER_SERVICE_ERROR_INVALID_ARGUMENT, "setting unmapped");
@@ -224,6 +224,41 @@ void CheckAccessibilityAndPresets(GuardedPage& guard) {
     std::memset(&presets, 0x5A, sizeof(presets));
     Require(RequireErrno(0x1306, [&] { return sceUserServiceGetGamePresets(USER_SERVICE_INITIAL_USER_ID, &presets); }, "GamePresets valid errno") == USER_SERVICE_OK, "GamePresets valid");
     Require(presets.display_sub_titles <= 2u, "GamePresets subtitles preset");
+
+    const char* priorPtr = std::getenv("ANYPS5_SUBTITLES");
+    const bool hadPrior = priorPtr != nullptr;
+    const std::string_view priorText = hadPrior ? std::string_view(priorPtr) : std::string_view();
+    char saved[64]{};
+    if (hadPrior && priorText.size() < sizeof(saved)) std::memcpy(saved, priorText.data(), priorText.size());
+    auto setSubtitles = [](const char* value) {
+#ifdef _WIN32
+        _putenv_s("ANYPS5_SUBTITLES", value ? value : "");
+#else
+        if (value) ::setenv("ANYPS5_SUBTITLES", value, 1);
+        else ::unsetenv("ANYPS5_SUBTITLES");
+#endif
+    };
+    setSubtitles(nullptr);
+    std::memset(&presets, 0x5A, sizeof(presets));
+    Require(sceUserServiceGetGamePresets(USER_SERVICE_INITIAL_USER_ID, &presets) == USER_SERVICE_OK && presets.display_sub_titles == 0u, "GamePresets subtitles unset");
+    setSubtitles("");
+    std::memset(&presets, 0x5A, sizeof(presets));
+    Require(sceUserServiceGetGamePresets(USER_SERVICE_INITIAL_USER_ID, &presets) == USER_SERVICE_OK && presets.display_sub_titles == 0u, "GamePresets subtitles empty");
+    setSubtitles("ON");
+    std::memset(&presets, 0x5A, sizeof(presets));
+    Require(sceUserServiceGetGamePresets(USER_SERVICE_INITIAL_USER_ID, &presets) == USER_SERVICE_OK && presets.display_sub_titles == 2u, "GamePresets subtitles on");
+    setSubtitles("off");
+    std::memset(&presets, 0x5A, sizeof(presets));
+    Require(sceUserServiceGetGamePresets(USER_SERVICE_INITIAL_USER_ID, &presets) == USER_SERVICE_OK && presets.display_sub_titles == 1u, "GamePresets subtitles off");
+    setSubtitles("maybe");
+    bool threw = false;
+    try {
+        static_cast<void>(sceUserServiceGetGamePresets(USER_SERVICE_INITIAL_USER_ID, &presets));
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    Require(threw, "GamePresets subtitles invalid throws");
+    setSubtitles(hadPrior ? saved : nullptr);
 }
 
 void CheckUserNameBounds(GuardedPage& guard) {

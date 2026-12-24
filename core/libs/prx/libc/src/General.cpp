@@ -707,9 +707,21 @@ std::filesystem::path Resolve(WorkingDirectory& state, const char* path, const A
     constexpr std::size_t MaxPath = 1024;
     constexpr std::size_t MaxName = 255;
     if (text.size() >= MaxPath) throw std::filesystem::filesystem_error("Guest path is too long", std::make_error_code(std::errc::filename_too_long));
+#ifdef _WIN32
+    const bool native = [&] {
+        try {
+            return std::filesystem::path(text).has_root_name();
+        } catch (const std::filesystem::filesystem_error&) {
+            const auto letter = [](char character) { return (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z'); };
+            return text.size() > 1 && letter(text[0]) && text[1] == ':';
+        }
+    }();
+#else
+    constexpr bool native = false;
+#endif
     std::size_t name = 0;
     for (std::size_t index = 0; index < text.size(); ++index) {
-        name = text[index] == '/' || text[index] == '\\' ? 0 : name + 1;
+        name = text[index] == '/' || (native && text[index] == '\\') ? 0 : name + 1;
         if (name <= MaxName) continue;
         const std::size_t end = index + 1 - name;
         std::error_code status;

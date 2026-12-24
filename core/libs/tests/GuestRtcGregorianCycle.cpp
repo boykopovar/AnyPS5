@@ -22,9 +22,7 @@ int main() {
     const std::uint32_t sdk = 0x01000051;
     std::memcpy(process.data() + 16, &sdk, sizeof(sdk));
     using namespace std::chrono;
-    const sys_days first = year{2000}/January/1;
-    const sys_days last = year{2400}/January/1;
-    for (sys_days current = first; current < last; current += days{1}) {
+    const auto check = [](sys_days current) {
         const year_month_day date{current};
         const auto y = static_cast<int>(date.year());
         const auto m = static_cast<unsigned>(date.month());
@@ -41,5 +39,11 @@ int main() {
         Require(result.year == input.year && result.month == input.month && result.day == input.day &&
                 result.hour == input.hour && result.minute == input.minute && result.second == input.second &&
                 result.microsecond == input.microsecond);
+    };
+    const sys_days first = year{2000}/January/1;
+    const sys_days last = year{2400}/January/1;
+    for (sys_days current = first; current < last; current += days{1}) check(current);
+    for (int y = 1; y <= 9999; ++y) {
+        for (const auto date : {January/1, February/28, March/1, December/31}) check(sys_days{year{y}/date});
     }
 }

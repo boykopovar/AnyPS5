@@ -979,17 +979,28 @@ void testMouseGyro() {
     keyboard.Advance(start);
     SDL_Event motion{};
     motion.type = SDL_MOUSEMOTION;
-    motion.motion.xrel = 10;
-    motion.motion.yrel = -5;
-    keyboard.HandleEvent(motion, start);
-    keyboard.Advance(start + std::chrono::milliseconds(10));
-    const auto moving = keyboard.Compose(PadInputState{});
-    check(moving.hasMotion && near(moving.gyro[2], 1.0) && near(moving.gyro[1], -0.5), "a mouse drag in mouse mode turns the gyro by counts per second");
-    keyboard.Advance(start + std::chrono::milliseconds(20));
+    const auto drag = [&](int right, int down, int ms, const PadInputState& controller) {
+        motion.motion.xrel = right;
+        motion.motion.yrel = down;
+        keyboard.HandleEvent(motion, start);
+        keyboard.Advance(start + std::chrono::milliseconds(ms));
+        return keyboard.Compose(controller);
+    };
+    const auto turned = [&](const PadInputState& state, double pitch, double yaw, double roll) {
+        return state.hasMotion && near(state.gyro[0], pitch) && near(state.gyro[1], yaw) && near(state.gyro[2], roll);
+    };
+    check(turned(drag(10, 0, 10, PadInputState{}), 0.0, -1.0, 0.0), "a drag to the right turns the pad right about its y axis");
+    check(turned(drag(0, -10, 20, PadInputState{}), 1.0, 0.0, 0.0), "a drag up tilts the pad up about its x axis");
+    check(turned(drag(10, -5, 30, PadInputState{}), 0.5, -1.0, 0.0), "a mouse drag in mouse mode turns the gyro by counts per second");
+    PadInputState controller;
+    controller.hasMotion = true;
+    controller.gyro = {0.25f, -0.5f, 0.75f};
+    check(turned(drag(10, -5, 40, controller), 0.75, -1.5, 0.75), "a mouse drag adds to the controller's own rotation about the same axes");
+    keyboard.Advance(start + std::chrono::milliseconds(50));
     check(!keyboard.Compose(PadInputState{}).hasMotion, "a still mouse leaves the gyro idle");
     keyboard.SetMouseGyro(false);
     keyboard.HandleEvent(motion, start);
-    keyboard.Advance(start + std::chrono::milliseconds(30));
+    keyboard.Advance(start + std::chrono::milliseconds(60));
     check(!keyboard.Compose(PadInputState{}).hasMotion, "the gyro option off leaves the mouse off the gyro");
 }
 

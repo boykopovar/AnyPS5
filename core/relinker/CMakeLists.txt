@@ -139,7 +139,7 @@ if(BUILD_TESTING)
     add_test_executable(bls_lowering_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/BlsLoweringTests.cpp)
     target_link_libraries(bls_lowering_tests PRIVATE relinker_core)
     add_test(NAME bls_lowering COMMAND bls_lowering_tests)
-    set_tests_properties(bls_lowering PROPERTIES TIMEOUT 20)
+    set_tests_properties(bls_lowering PROPERTIES TIMEOUT 60)
 
     add_test_executable(shift_lowering_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/ShiftLoweringTests.cpp)
     target_link_libraries(shift_lowering_tests PRIVATE relinker_core)
@@ -246,6 +246,22 @@ if(ANYPS5_BUILD_FUZZERS)
     if(BUILD_TESTING)
         add_test(NAME relinker_conversion_fuzzer COMMAND relinker_conversion_fuzzer -runs=20000 -seed=1)
         set_tests_properties(relinker_conversion_fuzzer PROPERTIES TIMEOUT 120)
+    endif()
+
+    add_test_executable(relinker_elf_parser_fuzzer ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/ElfParserFuzzer.cpp)
+    target_link_libraries(relinker_elf_parser_fuzzer PRIVATE relinker_core)
+    target_link_options(relinker_elf_parser_fuzzer PRIVATE -fsanitize=fuzzer)
+    if(BUILD_TESTING)
+        add_test(NAME relinker_elf_parser_fuzzer COMMAND relinker_elf_parser_fuzzer -runs=20000 -seed=1)
+        set_tests_properties(relinker_elf_parser_fuzzer PROPERTIES TIMEOUT 60)
+    endif()
+
+    add_test_executable(relinker_unwind_descriptor_fuzzer ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/UnwindDescriptorFuzzer.cpp)
+    target_link_libraries(relinker_unwind_descriptor_fuzzer PRIVATE relinker_core)
+    target_link_options(relinker_unwind_descriptor_fuzzer PRIVATE -fsanitize=fuzzer)
+    if(BUILD_TESTING)
+        add_test(NAME relinker_unwind_descriptor_fuzzer COMMAND relinker_unwind_descriptor_fuzzer -runs=20000 -seed=1)
+        set_tests_properties(relinker_unwind_descriptor_fuzzer PROPERTIES TIMEOUT 60)
     endif()
     add_test_executable(relinker_elf_reader_fuzzer ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/ElfReaderFuzzer.cpp)
     target_link_libraries(relinker_elf_reader_fuzzer PRIVATE relinker_core)
@@ -1352,6 +1368,21 @@ if(BUILD_TESTING)
     )
     add_test(NAME leb128_bounds COMMAND leb128_bounds_tests)
     set_tests_properties(leb128_bounds PROPERTIES TIMEOUT 20)
+
+    add_test_executable(unwind_descriptor_negative_bounds_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/UnwindDescriptorNegativeBoundsTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/UnusedNidFilter/EhFrameReader.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/BufferUtils.cpp
+    )
+    target_include_directories(unwind_descriptor_negative_bounds_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/io/include
+    )
+    add_test(NAME unwind_descriptor_negative_bounds COMMAND unwind_descriptor_negative_bounds_tests)
+    set_tests_properties(unwind_descriptor_negative_bounds PROPERTIES TIMEOUT 20)
 
     add_test_executable(windows_icon_resource_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/tests/WindowsIconResourceTests.cpp

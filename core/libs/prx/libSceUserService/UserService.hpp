@@ -3,6 +3,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
@@ -582,6 +586,17 @@ int APS5_VABI sceUserServiceGetGlsCameraEffect(void);
 int APS5_VABI sceUserServiceGetPbtcSundayHoursEnd(void);
 int APS5_VABI sceUserServiceGetIsSpartacusEnabled(std::int32_t userId, bool* enabled);
 int APS5_VABI libSceUserServiceUnknown_ErTMkmSho4E_nid_no_patch(std::uint32_t userId, char* path, std::size_t size);
+}
+
+inline std::string_view UserServiceUserName(std::string_view caller) {
+    const char* configured = std::getenv("ANYPS5_USER_NAME");
+    if (configured == nullptr || configured[0] == '\0') return USER_SERVICE_INITIAL_USER_NAME;
+    const std::string_view name(configured);
+    if (name.size() > USER_SERVICE_MAX_USER_NAME_LENGTH) {
+        throw std::runtime_error(std::string(caller) + ": ANYPS5_USER_NAME must be at most " + std::to_string(USER_SERVICE_MAX_USER_NAME_LENGTH) +
+            " bytes, not " + std::to_string(name.size()));
+    }
+    return name;
 }
 
 #endif

@@ -96,6 +96,40 @@ class TargetReachedSourcesTests(unittest.TestCase):
         target = self.target(sources=[{"path": "/elsewhere/a.cpp"}])
         self.assertEqual(build_mingw_host_only_tests.target_reached_sources(target, {"t": target}, self.ROOT), set())
 
+    def write_sources(self, root, sources):
+        for path, text in sources.items():
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text(text, encoding="utf-8")
+
+    def test_follows_included_sources_through_include_directories_and_nested_includes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            self.write_sources(root, {
+                "core/libs/tests/SslContextLifetime.cpp": '#include "prx/libSceSsl/Export.cpp"\n',
+                "core/libs/prx/libSceSsl/Export.cpp": '#include "Session.cpp"\n#include "Missing.cpp"\n',
+                "core/libs/prx/libSceSsl/Session.cpp": "",
+            })
+            target = self.target(sources=[{"path": "core/libs/tests/SslContextLifetime.cpp", "compileGroupIndex": 0}])
+            target["compileGroups"] = [{"includes": [{"path": (root / "core/libs").as_posix()}]}]
+            self.assertEqual(build_mingw_host_only_tests.target_reached_sources(target, {"t": target}, root),
+                             {"core/libs/tests/SslContextLifetime.cpp", "core/libs/prx/libSceSsl/Export.cpp",
+                              "core/libs/prx/libSceSsl/Session.cpp"})
+            del target["compileGroups"]
+            self.assertEqual(build_mingw_host_only_tests.target_reached_sources(target, {"t": target}, root),
+                             {"core/libs/tests/SslContextLifetime.cpp"})
+
+    def test_ignores_commented_includes_and_sources_outside_the_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "root"
+            self.write_sources(root, {
+                "core/libs/tests/a.cpp": '/* #include "b.cpp" */\n// #include "b.cpp"\n#include "../../../../outside.cpp"\n',
+                "core/libs/tests/b.cpp": "",
+            })
+            self.write_sources(root.parent, {"outside.cpp": ""})
+            target = self.target(sources=[{"path": "core/libs/tests/a.cpp"}])
+            self.assertEqual(build_mingw_host_only_tests.target_reached_sources(target, {"t": target}, root),
+                             {"core/libs/tests/a.cpp"})
+
     def test_walks_object_library_dependencies(self):
         object_library = self.target("obj", kind="OBJECT_LIBRARY", source_dir="core/libs/prx/libX",
                                      sources=[{"path": "core/libs/prx/libX/a.cpp"}])

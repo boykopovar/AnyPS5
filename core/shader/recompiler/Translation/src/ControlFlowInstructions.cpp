@@ -9,9 +9,6 @@
 namespace ShaderRecompiler {
 
 void TranslationContext::sSubvectorLoop(const RdnaInstruction& inst, bool begin) {
-    if (program.WaveSize() != 64u) {
-        throw std::runtime_error(std::string(begin ? "s_subvector_loop_begin" : "s_subvector_loop_end") + " in a wave" + std::to_string(program.WaveSize()) + " shader is not measured, only wave64 subvector loops are supported");
-    }
     if (inst.destination.kind != RdnaOperandKind::ScalarRegister) {
         throw std::runtime_error(std::string(begin ? "s_subvector_loop_begin" : "s_subvector_loop_end") + " with a destination that is not an SGPR is not measured");
     }
@@ -312,7 +309,7 @@ void TranslationContext::scalarSelectMask64(const RdnaInstruction& inst) {
     const RdnaOperand& trueSource = sourceAt(inst, 0u);
     const RdnaOperand& falseSource = sourceAt(inst, 1u);
     IrValue& valid = ir.LogicalAnd(readMaskValid(trueSource).Value(), readMaskValid(falseSource).Value());
-    IrValue& bit = ir.Emit(IrOpcode::SelectU1, IrType::U1, {&ir.GetScc(), &readMask(trueSource).Value(), &readMask(falseSource).Value()});
+    IrValue& bit = ir.Emit(IrOpcode::SelectU1, IrType::U1, {&ir.GetScc(), &readMask(trueSource, true).Value(), &readMask(falseSource, true).Value()});
     scalarSelect64(inst, falseSource);
     const auto dst = static_cast<ScalarReg>(inst.destination.reg);
     ir.SetThreadBitScalarReg(dst, bit);
@@ -337,7 +334,7 @@ void TranslationContext::sMovB64(const RdnaInstruction& inst) {
         writeU32Pair(inst.destination, value);
         return;
     }
-    const IrU1 lane = readMask(source);
+    const IrU1 lane = readMask(source, true);
     const IrU1 valid = readMaskValid(source);
     writeU32Pair(inst.destination, value);
     writeMaskLanes(inst.destination, lane, valid);

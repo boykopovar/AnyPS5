@@ -77,7 +77,7 @@ void APS5_VABI sceLibcInternalBacktraceForGame_nid_postfix(const char* heapName)
 }
 
 void APS5_VABI sceLibcInternalHeapErrorReportForGame_nid_postfix(void* heap, void* block, std::uint32_t error) {
-    if (heap == nullptr) throw std::invalid_argument("sceLibcInternalHeapErrorReportForGame: null heap");
+    if (heap == nullptr) GuestFault_nid_no_patch("sceLibcInternalHeapErrorReportForGame");
     const auto* state = static_cast<const char*>(heap);
     std::uint32_t number = 0;
     std::memcpy(&number, state + MspaceNumberOffset, sizeof(number));

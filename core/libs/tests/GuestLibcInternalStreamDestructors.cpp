@@ -234,8 +234,6 @@ void CheckStream(const Exports& exports) {
         Require(ThrowsGuestFault([&] { destructor(&unreadableVtable.stream.ios); }, item.function), "a virtual base whose vtable cannot be read faults under the thunk's own name");
     }
 
-    // A thunk that adjusts a valid virtual base to a stream whose primary vtable is not usable: the
-    // failure is in the inner destructor, so the fault names that destructor, not the thunk.
     Guarded<TStream> innerNullVtable;
     Prepare(innerNullVtable.stream, primary, secondary);
     innerNullVtable.stream.vtable = nullptr;
