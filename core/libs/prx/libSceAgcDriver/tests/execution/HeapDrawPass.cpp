@@ -219,9 +219,11 @@ void Run(AgcDriver::VulkanDevice& device) {
     Draw(device, reader, output);
     Require(PassesBegun() == begun + 1u, "heap draw pass: a draw reading a target through the heap continued the pass that renders it");
     const auto forced = Breaks(PassBreak::Forced);
+    begun = PassesBegun();
     Draw(device, reader, output);
     Draw(device, reader, output);
     Require(Breaks(PassBreak::Forced) == forced, "heap draw pass: reading the bindless heap forced the open pass closed");
+    Require(PassesBegun() == begun, "heap draw pass: a repeated heap draw did not continue the open pass");
 
     const std::array<AgcDriver::Graphics::PassAttachment, 1> rendersSampled{{{TargetImage(sampled), true, 0u, 0u, 1u}}};
     const std::array<AgcDriver::Graphics::PassAttachment, 1> rendersUnrelated{{{TargetImage(unrelated), true, 0u, 0u, 1u}}};
