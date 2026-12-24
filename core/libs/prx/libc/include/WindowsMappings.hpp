@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstddef>
 #include <cstdint>
@@ -408,9 +410,10 @@ public:
     }
 
     bool BeginHostWrite(std::uintptr_t address, std::size_t bytes, bool store = true) {
-        std::lock_guard lock(mutex);
-        const auto first = views.lower_bound(address & ~(pageBytes - 1));
+        std::unique_lock lock(mutex);
         const auto end = address + bytes;
+        if (store) waitForPointerImports(lock, address, end);
+        const auto first = views.lower_bound(address & ~(pageBytes - 1));
         for (auto it = first; it != views.end() && it->first < end; ++it) {
             if (!writable(it->second.protection)) return false;
         }
@@ -457,6 +460,31 @@ public:
             if (store) invalidate(it->first, it->second, subpagesOf(it->first, address, end));
             else if (it->second.resident) forgetClean(it->first, it->first + pageBytes);
         }
+    }
+
+    bool HostStoresOverlap(std::uintptr_t address, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        if (ownedHostStores.empty() && waitingHostStores.empty()) return false;
+        return hostStoresOverlap(pointerImportSpans(address, address + bytes));
+    }
+
+    bool BeginPointerImport(std::uintptr_t address, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        const auto end = address + bytes;
+        auto spans = pointerImportSpans(address, end);
+        if (hostStoresOverlap(spans)) return false;
+        openPointerImports.push_back({GetCurrentThreadId(), address, end, std::move(spans)});
+        return true;
+    }
+
+    void EndPointerImport(std::uintptr_t address, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        const auto thread = GetCurrentThreadId();
+        const auto end = address + bytes;
+        const auto found = std::find_if(openPointerImports.rbegin(), openPointerImports.rend(), [&](const PointerImport& open) { return open.thread == thread && open.address == address && open.end == end; });
+        if (found == openPointerImports.rend()) return;
+        openPointerImports.erase(std::next(found).base());
+        pointerImportsDone.notify_all();
     }
 
     static std::vector<bool> TouchedPages(std::uintptr_t start, std::size_t pages, void* const* written, std::size_t count) {
@@ -1039,6 +1067,85 @@ private:
     static bool ownedRange(std::uintptr_t address, std::size_t bytes, std::size_t count) {
         if (address == 0 || bytes == 0 || address >= (std::uintptr_t{1} << 47) || bytes > (std::uintptr_t{1} << 47) - address) return false;
         return count == ((address + bytes - 1) / ownedBlockBytes - address / ownedBlockBytes + 1);
+    }
+
+    struct WaitingHostStore {
+        DWORD thread;
+        std::uintptr_t address;
+        std::uintptr_t end;
+    };
+
+    struct PointerImport {
+        DWORD thread;
+        std::uintptr_t address;
+        std::uintptr_t end;
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> spans;
+    };
+
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> pointerImportSpans(std::uintptr_t address, std::uintptr_t end) const {
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> spans{{address, end}};
+        for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
+            if (it->second.resident || it->second.page == nullptr) continue;
+            const auto from = std::max(address, it->first) - it->first;
+            const auto to = std::min(end, it->first + pageBytes) - it->first;
+            for (const auto alias : it->second.page->aliases) {
+                if (alias == it->first) continue;
+                if (spans.size() > 1 && spans.back().second == alias + from) spans.back().second = alias + to;
+                else spans.emplace_back(alias + from, alias + to);
+            }
+        }
+        return spans;
+    }
+
+    bool hostStoresOverlap(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& spans) const {
+        return std::any_of(spans.begin(), spans.end(), [&](const auto& span) {
+            return overlapsOwnedRange(ownedHostStores, span.first, span.second) || std::any_of(waitingHostStores.begin(), waitingHostStores.end(), [&](const WaitingHostStore& waiting) { return waiting.address < span.second && span.first < waiting.end; });
+        });
+    }
+
+    bool waitsForPointerImport(std::uintptr_t address, std::uintptr_t end, DWORD thread) const {
+        const auto stored = pointerImportSpans(address, end);
+        return std::any_of(openPointerImports.begin(), openPointerImports.end(), [&](const PointerImport& open) {
+            return open.thread != thread && std::any_of(open.spans.begin(), open.spans.end(), [&](const auto& span) {
+                return std::any_of(stored.begin(), stored.end(), [&](const auto& store) { return span.first < store.second && store.first < span.second; });
+            });
+        });
+    }
+
+    class WaitingHostStoreEntry {
+    public:
+        WaitingHostStoreEntry(std::vector<WaitingHostStore>& waiting, WaitingHostStore store) : waiting(waiting), store(store) {
+            waiting.push_back(store);
+        }
+
+        ~WaitingHostStoreEntry() {
+            const auto found = std::find_if(waiting.begin(), waiting.end(), [&](const WaitingHostStore& entry) { return entry.thread == store.thread && entry.address == store.address && entry.end == store.end; });
+            if (found != waiting.end()) waiting.erase(found);
+        }
+
+        WaitingHostStoreEntry(const WaitingHostStoreEntry&) = delete;
+        WaitingHostStoreEntry& operator=(const WaitingHostStoreEntry&) = delete;
+
+    private:
+        std::vector<WaitingHostStore>& waiting;
+        WaitingHostStore store;
+    };
+
+    void waitForPointerImports(std::unique_lock<Lock>& lock, std::uintptr_t address, std::uintptr_t end) {
+        if (openPointerImports.empty()) return;
+        const auto thread = GetCurrentThreadId();
+        if (!waitsForPointerImport(address, end, thread)) return;
+        const WaitingHostStoreEntry entry(waitingHostStores, {thread, address, end});
+        const auto started = std::chrono::steady_clock::now();
+        auto report = started + std::chrono::seconds(2);
+        while (waitsForPointerImport(address, end, thread)) {
+            pointerImportsDone.wait_until(lock, report);
+            const auto now = std::chrono::steady_clock::now();
+            if (now < report) continue;
+            report = now + std::chrono::seconds(2);
+            const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(now - started).count();
+            std::fprintf(stderr, "[mappings] host write 0x%llx+0x%llx has waited %lld ms for a host-pointer import of the same pages\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(end - address), static_cast<long long>(waited));
+        }
     }
 
     static bool overlapsOwnedRange(const OwnedRanges& ranges, std::uintptr_t first, std::uintptr_t end) {
@@ -1998,6 +2105,9 @@ private:
     OwnedRanges ownedPins;
     OwnedRanges ownedHostAccess;
     OwnedRanges ownedHostStores;
+    std::vector<PointerImport> openPointerImports;
+    std::vector<WaitingHostStore> waitingHostStores;
+    std::condition_variable_any pointerImportsDone;
     std::uint64_t nextOwned = 1;
     Ranges cleanRanges;
     Ranges collectableRanges;
