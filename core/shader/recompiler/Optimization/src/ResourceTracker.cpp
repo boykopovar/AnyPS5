@@ -1002,6 +1002,8 @@ private:
         std::uint32_t descriptorOffset = 0;
         const auto runtimeAddress = [&] {
             if (!dynamic) return false;
+            plan.hopReads.clear();
+            plan.hopMemory.clear();
             DescriptorSource direct;
             MakeSource(handle, width, sampler, false, direct);
             std::uint32_t badDword = 0;
@@ -2707,7 +2709,9 @@ private:
                 }
                 const auto memory = m_program.Resources().memoryInfo[flags.index];
                 IrValue& image = *inst->Argument(0)->Resolve();
-                const bool dynamic = m_bindlessHandles && imageInfo.resourceClass == ImageResourceClass::Sampled;
+                const auto stage = m_program.Resources().stage;
+                const bool dynamic = m_bindlessHandles && imageInfo.resourceClass == ImageResourceClass::Sampled &&
+                    stage != IrShaderStage::Unknown && stage != IrShaderStage::Fetch;
                 if (std::ranges::none_of(directImages, [&](const IrValue* handle) { return SameHandle(*handle, image); })) {
                     static_cast<void>(PlanTableColumn(image, false, memory.imageR128, dynamic));
                 }
@@ -2914,12 +2918,12 @@ private:
                 continue;
             }
             image.table = next++;
-            image.nestedTable = TableSource(m_sources[image.source].tableColumn->heapSource);
+            image.nestedTable = TableSource(m_sources[image.source].tableColumn->heapSource) || m_sources[image.source].tableColumn->pointerKeyed;
         }
         for (auto& sampler : m_info.samplers) {
             if (TableSource(sampler.source)) {
                 sampler.table = next++;
-                sampler.nestedTable = TableSource(m_sources[sampler.source].tableColumn->heapSource);
+                sampler.nestedTable = TableSource(m_sources[sampler.source].tableColumn->heapSource) || m_sources[sampler.source].tableColumn->pointerKeyed;
             }
         }
     }
@@ -3147,6 +3151,7 @@ private:
         ImageResource image = key;
         image.singleMipPlaneBiasCompatible = m_program.Resources().stage == IrShaderStage::Pixel;
         image.volumeArraySampleCompatible = true;
+        image.dimensionQueryOnly = true;
         image.firstUsePc = pc;
         image.optionalDescriptor = memory.descriptorWebArm;
         bool pairedStoresOnly = false;
