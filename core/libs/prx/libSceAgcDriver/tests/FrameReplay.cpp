@@ -1544,10 +1544,7 @@ void testBusyStart(const std::filesystem::path& tool) {
     const auto report = capture / "repeat.json";
     const auto dump = capture / "repeat.bin";
     auto command = "\"" + tool.string() + "\" \"" + capture.string() + "\" --strict --verify-reset --repeat 2 --dump " + std::to_string(at(gates)) + ":" + std::to_string(DumpWords * sizeof(std::uint32_t)) + ":\"" + dump.string() + "\" > \"" + report.string() + "\"";
-#ifdef _WIN32
-    command = "\"" + command + "\"";
-#endif
-    const auto code = std::system(command.c_str());
+    const auto code = runTool(command);
     check(code == 0, "agc_frame_replay --repeat 2 --verify-reset exited with " + std::to_string(code));
     const auto reported = readFile(report);
     const std::string repeated(reinterpret_cast<const char*>(reported.data()), reported.size());
