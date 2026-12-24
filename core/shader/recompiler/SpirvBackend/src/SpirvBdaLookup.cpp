@@ -47,7 +47,7 @@ void EmitBdaMarkWritten(SpirvEmitterState& state, std::uint32_t permissions, std
         const auto maskOf = [&](std::uint32_t index) { return binary(spv::OpShiftLeftLogical, u32, constant(1u), binary(spv::OpBitwiseAnd, u32, index, constant(31u))); };
         const auto loadWord = [&](std::uint32_t pointer) {
             const auto value = state.module.AllocateId();
-            state.module.AddFunction(spv::OpLoad, u32, value, pointer);
+            state.module.AddFunction(spv::OpAtomicLoad, u32, value, pointer, scope, relaxed);
             return value;
         };
         const auto dirtyPointer = BdaWord(state, state.faultBufferVariable, constant(BdaAbi::WrittenDirtyWord));
@@ -358,6 +358,11 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
     });
     const bool storePages = state.bdaStorePageFunction != 0;
     const auto flagged = [&](std::uint32_t flags) { return binary(spv::OpINotEqual, boolean, binary(spv::OpBitwiseAnd, u32, permissions, constant(flags)), constant(0u)); };
+    if (!recordFaults && !rangeResult && tracksWrites) {
+        const auto last = binary(spv::OpUGreaterThanEqual, boolean, index, count);
+        const auto next = BdaLoadAddress(state, binary(spv::OpIAdd, u32, constant(4), binary(spv::OpIMul, u32, Select(state, u32, last, binary(spv::OpISub, u32, index, constant(1)), index), constant(8))));
+        fail(binary(spv::OpLogicalAnd, boolean, Unary(state, spv::OpLogicalNot, boolean, last), binary(spv::OpUGreaterThan, boolean, end, next)), BdaAbi::FaultReason::Unmapped);
+    }
     if (rangeResult) {
         const auto last = binary(spv::OpUGreaterThanEqual, boolean, index, count);
         const auto next = BdaLoadAddress(state, binary(spv::OpIAdd, u32, constant(4), binary(spv::OpIMul, u32, Select(state, u32, last, binary(spv::OpISub, u32, index, constant(1)), index), constant(8))));

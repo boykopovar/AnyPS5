@@ -807,6 +807,8 @@ std::uint32_t EmitAnchoredBdaAtomic(SpirvEmitterState& state, const IrValue& ins
     std::uint32_t translated = 0;
     std::uint32_t guest = 0;
     auto direct = BdaAnchorHolds(state, anchor, anchor.writeSize, low, immediate, bytes, translated, &guest);
+    const auto readable = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, TypeU32(state), anchor.permissions, ConstantU32(state, BdaAbi::Read)), ConstantU32(state, 0u));
+    direct = Binary(state, spv::OpLogicalAnd, boolean, direct, readable);
     const auto alignMask = BdaConstant(state, bytes - 1u);
     const auto guestAligned = Binary(state, spv::OpIEqual, boolean, Binary(state, spv::OpBitwiseAnd, u64, guest, alignMask), BdaConstant(state, 0u));
     const auto deviceAligned = Binary(state, spv::OpIEqual, boolean, Binary(state, spv::OpBitwiseAnd, u64, translated, alignMask), BdaConstant(state, 0u));

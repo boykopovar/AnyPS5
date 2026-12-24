@@ -995,9 +995,10 @@ static void RunBdaAnchoredWriteTests(const Context& context) {
     Buffer control(context, (16u + lanes) * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     Buffer fault(context, Abi::FaultBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     const auto shader = MakeBdaAnchoredWriteTestShader(lanes, true);
+    const auto singleLaneShader = MakeBdaAnchoredWriteTestShader(1u, false);
     const std::string_view text(reinterpret_cast<const char*>(shader.data()), shader.size() * sizeof(std::uint32_t));
     Require(text.find("bda_anchor_range") != std::string_view::npos && text.find("bda_last_marked_bit") != std::string_view::npos, "anchored write test shader is missing bda_anchor_range or bda_last_marked_bit");
-    const auto run = [&](const std::vector<Abi::Range>& ranges, std::uint64_t base, std::uint32_t mode, std::uint32_t value, std::uint32_t stride, std::uint32_t secondOffset = 0u) {
+    const auto run = [&](const std::vector<Abi::Range>& ranges, std::uint64_t base, std::uint32_t mode, std::uint32_t value, std::uint32_t stride, std::uint32_t secondOffset = 0u, bool singleLane = false) {
         auto annotated = ranges;
         Require(Abi::AssignWrittenBlocks(annotated.data(), annotated.size()), "anchored write ranges did not fit written-page pool");
         Buffer table(context, sizeof(Abi::Header) + annotated.size() * sizeof(Abi::Range), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -1015,7 +1016,7 @@ static void RunBdaAnchoredWriteTests(const Context& context) {
         words[4] = stride;
         words[5] = secondOffset;
         std::memcpy(control.Bytes().data(), words.data(), words.size() * sizeof(std::uint32_t));
-        Pipeline pipeline(context, shader, {&table, &fault, &control});
+        Pipeline pipeline(context, singleLane ? singleLaneShader : shader, {&table, &fault, &control});
         pipeline.Run(1);
         std::vector<std::uint32_t> faultWords(Abi::FaultBufferBytes / sizeof(std::uint32_t));
         std::memcpy(faultWords.data(), fault.Bytes().data(), faultWords.size() * sizeof(std::uint32_t));
@@ -1079,7 +1080,7 @@ static void RunBdaAnchoredWriteTests(const Context& context) {
         checkMapBits(faultWords, pages);
     }
     {
-        const auto [annotated, faultWords] = run(single, guest + 0xffeu, 2u, 0xdeadbeefu, 0u);
+        const auto [annotated, faultWords] = run(single, guest + 0xffeu, 2u, 0xdeadbeefu, 0u, 0u, true);
         Require(readFault(faultWords).state == Abi::FaultState::Empty && faultWords[Abi::WrittenDirtyWord] == 1u, "anchored straddling store faulted");
         const auto pages = writtenPages(annotated, faultWords);
         Require(pages == (std::set<std::uint64_t>{guest >> Abi::WrittenPageShift, (guest + 0x1000u) >> Abi::WrittenPageShift}), "anchored straddling store did not mark both pages");
@@ -1094,22 +1095,30 @@ static void RunBdaAnchoredWriteTests(const Context& context) {
         std::uint32_t total = 0;
         std::memcpy(&total, primary.Bytes().data(), 4u);
         Require(total == lanes * 3u, "anchored 32-bit atomic produced wrong sum: " + std::to_string(total));
+        std::vector<std::uint32_t> controlWords(16u + lanes, 0u);
+        std::memcpy(controlWords.data(), control.Bytes().data(), controlWords.size() * sizeof(std::uint32_t));
+        std::multiset<std::uint32_t> returned(controlWords.begin() + 16, controlWords.end());
+        std::multiset<std::uint32_t> expected;
+        for (std::uint32_t lane = 0; lane < lanes; ++lane) expected.insert(lane * 3u);
+        Require(returned == expected, "anchored 32-bit atomic returned wrong old values");
         const auto pages = writtenPages(annotated, faultWords);
         Require(pages == std::set<std::uint64_t>{guest >> Abi::WrittenPageShift}, "anchored atomic recorded wrong written page");
         checkMapBits(faultWords, pages);
     }
     {
         const std::vector<Abi::Range> sharedPage{
-            {guest, guest + 128u, primary.DeviceAddress(), rw, 0},
-            {guest + 128u, guest + 256u, secondary.DeviceAddress(), rw, 0},
+            {guest, guest + 256u, primary.DeviceAddress(), rw, 0},
+            {guest + 256u, guest + 512u, secondary.DeviceAddress(), rw, 0},
         };
-        const auto [annotated, faultWords] = run(sharedPage, guest, 7u, 0x22334455u, 0u, 128u);
+        const auto [annotated, faultWords] = run(sharedPage, guest, 7u, 0x22334455u, 4u, 256u);
         Require(readFault(faultWords).state == Abi::FaultState::Empty && faultWords[Abi::WrittenDirtyWord] == 1u, "shared-page two-range store faulted");
-        std::uint32_t firstWord = 0;
-        std::uint32_t secondWord = 0;
-        std::memcpy(&firstWord, primary.Bytes().data(), 4u);
-        std::memcpy(&secondWord, secondary.Bytes().data(), 4u);
-        Require(firstWord == 0x22334455u && secondWord == 0x22335566u, "shared-page two-range store wrote wrong values");
+        for (std::uint32_t lane = 0; lane < lanes; ++lane) {
+            std::uint32_t firstWord = 0;
+            std::uint32_t secondWord = 0;
+            std::memcpy(&firstWord, primary.Bytes().data() + lane * 4u, 4u);
+            std::memcpy(&secondWord, secondary.Bytes().data() + lane * 4u, 4u);
+            Require(firstWord == 0x22334455u && secondWord == 0x22335566u, "shared-page two-range store wrote wrong values at lane " + std::to_string(lane));
+        }
         for (const auto& range : annotated) {
             std::set<std::uint64_t> rangePages;
             Require(Abi::ForEachWrittenPage(faultWords.data(), faultWords.size(), range, [&](std::uint64_t address, std::size_t bytes) {
@@ -1124,6 +1133,7 @@ static void RunBdaAnchoredWriteTests(const Context& context) {
         const auto report = readFault(faultWords);
         Require(report.state == Abi::FaultState::Ready && report.reason == Abi::FaultReason::Permission, "anchored write to read-only range did not fault with Permission");
         Require(faultWords[Abi::WrittenDirtyWord] == 0u, "failed anchored write marked WrittenDirtyWord");
+        Require(std::all_of(primary.Bytes().begin(), primary.Bytes().end(), [](std::byte byte) { return byte == std::byte{0}; }), "rejected anchored write modified read-only destination");
     }
     {
         for (const auto flags : {Abi::Spill, Abi::Masked}) {
@@ -1146,6 +1156,18 @@ static void RunBdaAnchoredWriteTests(const Context& context) {
         std::uint32_t firstTail = 0;
         std::memcpy(&firstTail, primary.Bytes().data() + 0x100, 4u);
         Require(firstTail == 0u, "anchored write wrote into shadowed prefix of first overlapping range");
+        const auto [straddleAnnotated, straddleFaults] = run(overlapping, guest + 0xfeu, 2u, 0x11223344u, 0u, 0u, true);
+        Require(readFault(straddleFaults).state == Abi::FaultState::Empty, "store straddling overlap boundary faulted");
+        Require(primary.Bytes()[0xfeu] == std::byte{0x44} && primary.Bytes()[0xffu] == std::byte{0x33}, "store straddling overlap boundary wrote wrong bytes in first range");
+        Require(primary.Bytes()[0x100u] == std::byte{0x00} && primary.Bytes()[0x101u] == std::byte{0x00}, "store straddling overlap boundary modified shadowed bytes in first range");
+        Require(secondary.Bytes()[0x00u] == std::byte{0x22} && secondary.Bytes()[0x01u] == std::byte{0x11}, "store straddling overlap boundary wrote wrong bytes in second range");
+        for (const auto& range : straddleAnnotated) {
+            std::set<std::uint64_t> rangePages;
+            Require(Abi::ForEachWrittenPage(straddleFaults.data(), straddleFaults.size(), range, [&](std::uint64_t address, std::size_t bytes) {
+                for (auto page = address >> Abi::WrittenPageShift; page <= (address + bytes - 1u) >> Abi::WrittenPageShift; ++page) rangePages.insert(page);
+            }, [](std::uint64_t, std::size_t) {}), "overlap-straddling range record invalid");
+            Require(rangePages == std::set<std::uint64_t>{guest >> Abi::WrittenPageShift}, "overlap-straddling store did not mark both ranges written");
+        }
     }
 }
 
