@@ -8716,6 +8716,44 @@ void verifyBindlessHeapLowering() {
     require(refusal.find("its descriptor address is known only at run time") != std::string::npos, ("bindless heap fallback: a runtime T# address paired with a nested sampler table was not refused by the resource analysis: " + refusal).c_str());
 }
 
+void verifyMeshRuntimeImageAddress() {
+    using namespace ShaderRecompiler;
+    static TableTexture texture;
+    alignas(256) static std::array<std::uint32_t, 8> image{};
+    alignas(256) static std::array<std::uint64_t, 2> pointers{};
+    alignas(256) static std::array<std::uint32_t, 4> root{};
+    image = TableT(texture.bytes.data(), TableFormat8888UNorm, TableType2D);
+    pointers.fill(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(image.data())));
+    root = TableV(pointers.data(), 0u, static_cast<std::uint32_t>(sizeof(pointers)));
+    static const std::vector<std::uint32_t> code{
+        0xf4080404u, 0xfa000000u, 0xbf8cc07fu, 0x361c0a81u, 0x341c1c83u, 0xe0341000u, 0x80040c0eu, 0xbf8c0070u, 0x7e28050cu, 0x7e2a050du,
+        0xf40c090au, 0xfa000000u, 0xbf8cc07fu, 0x7e020280u, 0x7e040280u, 0xf0000f08u, 0x00090401u, 0xbf8c3f70u, 0xf80008cfu, 0x07060504u, 0xbf810000u,
+    };
+    std::array<std::uint32_t, 10> userData{};
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(root.data()));
+    userData[8] = static_cast<std::uint32_t>(address);
+    userData[9] = static_cast<std::uint32_t>(address >> 32u);
+    static constexpr std::array<std::uint32_t, 5> capabilities{29u, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityMeshShadingEXT};
+    static constexpr std::array<std::string_view, 3> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage", "SPV_EXT_mesh_shader"};
+    auto request = TableRequest(code, {});
+    request.shader.stage = ShaderStage::Mesh;
+    request.context.userData = userData;
+    request.context.compute.reset();
+    request.context.vertex = ShaderVertexStageInfo{};
+    request.graphics = GraphicsCompileContext{0u, {}, MeshConfiguration{4u, 4u, 12u, 12u, 4u, 64u, 1024u, 0u, 4u}, std::nullopt, {}};
+    request.target.spirvVersion = 0x00010400u;
+    request.target.supportedCapabilities = capabilities;
+    request.target.supportedExtensions = extensions;
+    request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
+    request.target.maxWorkgroupInvocations = 1024u;
+    request.target.maxWorkgroupSharedMemoryBytes = 32768u;
+    request.target.mesh = MeshTargetLimits{{128u, 1u, 1u}, 128u, 32768u, 256u, 256u, 128u, 32768u, 1u, 1u};
+    request.target.bindlessImages = true;
+    const auto compiled = CompileTable(request);
+    require(compiled.result && compiled.result->bindlessHeap, "mesh runtime image address: a T# behind a runtime pointer was not read through the bindless heap");
+    require(compiled.result->bindlessTables.empty() && TableBinding(*compiled.result, DescriptorRole::ImageTable) == nullptr, "mesh runtime image address: a T# without a table registered one or kept an image table binding");
+}
+
 void verifyDescriptorPhis() {
     using namespace ShaderRecompiler;
     {
@@ -9563,6 +9601,129 @@ void verifyEntryLaneProofRetry() {
     require(failures.empty(), failures.c_str());
 }
 
+enum class LoopMask : std::uint8_t { Join, JoinLeaking, CarriedBit, CarriedWords };
+
+std::vector<std::uint32_t> emitLoopJoinMask(LoopMask shape, std::uint32_t readLane) {
+    using namespace ShaderRecompiler;
+    const bool leaking = shape == LoopMask::JoinLeaking;
+    const bool carried = shape == LoopMask::CarriedBit || shape == LoopMask::CarriedWords;
+    IrProgram program;
+    IrBuilder builder{program};
+    program.SetWaveSize(64);
+    program.Resources().stage = IrShaderStage::Pixel;
+    program.Resources().srtPlanComplete = true;
+    program.Resources().resourceTrackingComplete = true;
+    program.Metadata().shaderInfoComplete = true;
+    program.Metadata().bindingLayoutComplete = true;
+    auto& entry = program.CreateBlock();
+    auto& header = program.CreateBlock();
+    auto& chosen = program.CreateBlock();
+    auto& other = program.CreateBlock();
+    auto& join = program.CreateBlock();
+    auto& latch = program.CreateBlock();
+    auto& exit = program.CreateBlock();
+    program.SetEntryBlock(entry);
+    for (IrBlock* block : {&entry, &header, &chosen, &other, &join, &latch, &exit}) {
+        program.BlockOrder().push_back(block);
+        program.Metadata().blockInfo.emplace_back().id = block->Id();
+    }
+    const auto branch = [&](IrBlock& from, IrBlock& to) {
+        auto& info = program.Metadata().blockInfo[from.Id()];
+        info.terminator.kind = TerminatorKind::Branch;
+        info.terminator.trueBlock = to.Id();
+        from.AddBranch(&to);
+    };
+    const auto split = [&](IrBlock& from, IrValue& condition, IrBlock& taken, IrBlock& skipped, IrBlock& merge, IrBlock* continueBlock, bool loopHeader) {
+        auto& info = program.Metadata().blockInfo[from.Id()];
+        info.condition = &condition;
+        info.terminator.kind = TerminatorKind::ConditionalBranch;
+        info.terminator.trueBlock = taken.Id();
+        info.terminator.falseBlock = skipped.Id();
+        info.terminator.mergeBlock = merge.Id();
+        if (continueBlock != nullptr) info.terminator.continueBlock = continueBlock->Id();
+        info.terminator.loopHeader = loopHeader;
+        from.AddBranch(&taken);
+        from.AddBranch(&skipped);
+    };
+    builder.SetInsertionPoint(entry);
+    auto& lane = builder.Emit(IrOpcode::LaneId, IrType::U32, {});
+    auto& runtime = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(16u)});
+    auto& helper = builder.Emit(IrOpcode::GetBuiltin, IrOpcodeType(IrOpcode::GetBuiltin), {&builder.Constant(static_cast<std::uint32_t>(StageInputKind::HelperInvocation)), &builder.Constant(0u)});
+    auto& zero = builder.Constant(0u);
+    auto& active = builder.IEqual(helper, zero);
+    auto& yes = builder.ConstantBool(true);
+    auto& no = builder.ConstantBool(false);
+    auto& activeBallot = builder.Emit(IrOpcode::Ballot, IrType::U32x4, {&active});
+    auto& activeLow = builder.CompositeExtract(activeBallot, 0u);
+    auto& activeHigh = builder.CompositeExtract(activeBallot, 1u);
+    auto& fullBallot = builder.Emit(IrOpcode::Ballot, IrType::U32x4, {&yes});
+    auto& fullLow = builder.CompositeExtract(fullBallot, 0u);
+    auto& fullHigh = builder.CompositeExtract(fullBallot, 1u);
+    branch(entry, header);
+    split(header, runtime, chosen, exit, exit, &latch, true);
+    split(chosen, runtime, join, other, join, nullptr, false);
+    branch(other, join);
+    branch(join, latch);
+    branch(latch, header);
+    auto& junction = carried ? header : join;
+    auto* const first = carried ? &entry : &chosen;
+    auto* const second = carried ? &latch : &other;
+    builder.SetInsertionPoint(junction);
+    auto& tag = builder.Emit(IrOpcode::Phi, IrType::Bool, {});
+    auto& copy = builder.Emit(IrOpcode::Phi, IrType::Bool, {});
+    auto& low = builder.Emit(IrOpcode::Phi, IrType::U32, {});
+    auto& high = builder.Emit(IrOpcode::Phi, IrType::U32, {});
+    tag.AddPhiOperand(first, &yes);
+    tag.AddPhiOperand(second, &no);
+    copy.AddPhiOperand(first, &active);
+    copy.AddPhiOperand(second, &yes);
+    const auto carriedFrom = [&](IrType type, IrValue& before, IrValue& after) -> IrValue& {
+        auto& value = builder.Emit(IrOpcode::Phi, type, {});
+        value.AddPhiOperand(first, &before);
+        value.AddPhiOperand(second, &after);
+        return value;
+    };
+    low.AddPhiOperand(first, leaking || carried ? &activeLow : &fullLow);
+    low.AddPhiOperand(second, carried ? &carriedFrom(IrType::U32, fullLow, zero) : leaking ? &fullLow : &activeLow);
+    high.AddPhiOperand(first, leaking || carried ? &activeHigh : &fullHigh);
+    high.AddPhiOperand(second, carried ? &carriedFrom(IrType::U32, fullHigh, zero) : leaking ? &fullHigh : &activeHigh);
+    auto* const carriedBit = shape == LoopMask::CarriedBit ? &carriedFrom(IrType::Bool, active, carriedFrom(IrType::Bool, yes, no)) : nullptr;
+    auto& below = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(32u)});
+    auto& word = builder.Emit(IrOpcode::SelectU32, IrType::U32, {&below, &low, &high});
+    auto& index = builder.Emit(IrOpcode::BitwiseAnd32, IrType::U32, {&lane, &builder.Constant(31u)});
+    auto& shifted = builder.Emit(IrOpcode::ShiftRightLogical32, IrType::U32, {&word, &index});
+    auto& one = builder.Emit(IrOpcode::BitwiseAnd32, IrType::U32, {&shifted, &builder.Constant(1u)});
+    auto& stored = builder.Emit(IrOpcode::INotEqual32, IrType::Bool, {&one, &zero});
+    auto& mask = builder.Emit(IrOpcode::SelectU1, IrType::Bool, {&tag, &copy, carriedBit != nullptr ? carriedBit : &stored});
+    auto& key = builder.Emit(IrOpcode::SelectU32, IrType::U32, {&mask, &lane, &zero});
+    IrValue* scan = &key;
+    for (const auto control : {0x111u, 0x112u, 0x114u, 0x118u}) {
+        DppMoveFlags flags{};
+        flags.control = control;
+        auto& moved = builder.Emit(IrOpcode::DppMoveU32, IrType::U32, {scan, &yes}, flags);
+        auto& combined = builder.Emit(IrOpcode::BitwiseOr32, IrType::U32, {&moved, scan});
+        scan = &builder.Emit(IrOpcode::DppUpdateU32, IrType::U32, {&combined, scan, &yes}, flags);
+    }
+    PermlaneFlags crossing{};
+    crossing.x16 = true;
+    auto& crossed = builder.Emit(IrOpcode::Permlane16U32, IrType::U32, {scan, &builder.Constant(0xffffffffu), &builder.Constant(0xffffffffu), &yes, scan}, crossing);
+    auto& total = builder.Emit(IrOpcode::BitwiseOr32, IrType::U32, {scan, &crossed});
+    auto& read = builder.Emit(IrOpcode::ReadLane, IrType::U32, {&total, &builder.Constant(readLane)});
+    static_cast<void>(builder.Emit(IrOpcode::ReferenceU32, IrType::Void, {&read}));
+    static constexpr std::array<std::uint32_t, 4> capabilities{spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic};
+    ShaderPixelInputInfo pixel;
+    ShaderStageInputInfo inputs;
+    inputs.pixel = &pixel;
+    CompiledBindingLayout bindings;
+    bindings.layout = program.Metadata().bindings;
+    SpirvTargetOptions target{};
+    target.vulkanVersion = 0x00401000u;
+    target.spirvVersion = 0x00010300u;
+    target.subgroupSize = 32u;
+    target.supportedCapabilities = capabilities;
+    return SpirvEmitter().Emit(program, inputs, bindings, target);
+}
+
 void verifyHalfWaveReduction() {
     using namespace ShaderRecompiler;
     verifyEntryLaneProofRetry();
@@ -9680,6 +9841,10 @@ void verifyHalfWaveReduction() {
     };
     require(reductions(pixel(retaggedLoop(0xbe860310u, 0xbe870311u), 32u, true), spv::OpGroupNonUniformBitwiseOr) == 1u, "half-wave reduction: a loop OR scan whose mask register holds the entry EXEC copy on entry and its saved words, written by s_mov_b32, on the back edge did not read lane 31 as a subgroup OR on 32 lanes");
     expectFailure([&] { static_cast<void>(pixel(retaggedLoop(0xbe8603c1u, 0xbe8703c1u), 32u, true)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose mask register holds -1, written by s_mov_b32, on the back edge was proven to exclude helper lanes");
+    require(reductions(emitLoopJoinMask(LoopMask::Join, 31u), spv::OpGroupNonUniformBitwiseOr) == 1u, "half-wave reduction: a loop OR scan whose mask joins the saved EXEC bit and the stored mask words on Phis outside the loop header did not read lane 31 as a subgroup OR on 32 lanes");
+    expectFailure([] { static_cast<void>(emitLoopJoinMask(LoopMask::JoinLeaking, 63u)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose stored mask words hold an active lane on the stored-mask edge was proven to exclude helper lanes");
+    expectFailure([] { static_cast<void>(emitLoopJoinMask(LoopMask::CarriedBit, 63u)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose stored mask bit comes from the previous iteration, where it held every lane, was proven to exclude helper lanes");
+    expectFailure([] { static_cast<void>(emitLoopJoinMask(LoopMask::CarriedWords, 63u)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose stored mask words come from the previous iteration, where they held every lane, was proven to exclude helper lanes");
     auto comparedScan = scan(0u, 0x38000000u, 0x88000000u);
     *std::find(comparedScan.begin(), comparedScan.end(), 0xbe98047eu) = 0x8a986a7eu;
     comparedScan.insert(comparedScan.begin(), 0x7c080080u);
@@ -17117,6 +17282,7 @@ int main(int argc, char** argv) {
             verifyWaterfallImageTable();
             verifySplitWaterfallImageTable();
             verifyBindlessHeapLowering();
+            verifyMeshRuntimeImageAddress();
             std::cout << "Image table keys, maps, records and registration passed\n";
             return 0;
         }
@@ -17256,6 +17422,7 @@ int main(int argc, char** argv) {
         verifyWaterfallImageTable();
         verifySplitWaterfallImageTable();
         verifyBindlessHeapLowering();
+        verifyMeshRuntimeImageAddress();
         verifyDescriptorPhis();
         verifyUniformTableImage();
         verifyUndefinedImageFormats();
