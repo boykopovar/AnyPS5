@@ -31,6 +31,7 @@
 #include <limits>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -399,7 +400,13 @@ void XorTest(AgcDriver::VulkanDevice& device, const TargetFormat& target, const 
     std::memset(block.data, 0x96, block.bytes);
     const std::vector<std::uint8_t> before(block.data, block.data + block.bytes);
     const bool words = exported.format == ExportSInt16ABGR.format;
-    Draw(device, color, exported, Program(vgprs, words), {}, 0x5au);
+    try {
+        Draw(device, color, exported, Program(vgprs, words), {}, 0x5au);
+    } catch (const std::exception& error) {
+        Require(std::string_view(error.what()).find("device does not support color logic operations") != std::string_view::npos, std::string("unexpected rejection: ") + error.what());
+        std::printf("skipped an XOR draw into a %s target, the device has no logicOp feature\n", target.name);
+        return;
+    }
     auto expected = words ? Int16Expected(target, vgprs) : vgprs;
     const auto mask = target.channelBytes == 4u ? 0xffffffffu : (1u << (8u * target.channelBytes)) - 1u;
     for (auto& value : expected) value ^= 0x96969696u & mask;
