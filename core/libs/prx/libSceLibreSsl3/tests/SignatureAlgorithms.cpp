@@ -28,7 +28,7 @@
 
 namespace {
 
-constexpr std::array<std::array<int, 3>, 33> Expected = {{
+constexpr std::array<std::array<int, 3>, 51> Expected = {{
     {7, 3, 6},
     {8, 4, 6},
     {42, 41, 6},
@@ -62,6 +62,24 @@ constexpr std::array<std::array<int, 3>, 33> Expected = {{
     {948, 941, 811},
     {949, 942, 811},
     {952, 0, 952},
+    {980, 64, 990},
+    {981, 675, 990},
+    {982, 672, 990},
+    {983, 673, 990},
+    {984, 674, 990},
+    {985, 64, 991},
+    {986, 675, 991},
+    {987, 672, 991},
+    {988, 673, 991},
+    {989, 674, 991},
+    {1045, 1031, 408},
+    {1046, 1032, 408},
+    {1047, 1033, 408},
+    {1048, 1034, 408},
+    {1049, 1031, 6},
+    {1050, 1032, 6},
+    {1051, 1033, 6},
+    {1052, 1034, 6},
 }};
 
 std::size_t checks = 0;
@@ -120,9 +138,6 @@ void RunCase(int signatureNid) {
 }
 
 void CreatedObjects() {
-    constexpr std::array<int, 18> collidingIds = {
-        980, 981, 982, 983, 984, 985, 986, 987, 988, 989, 1045, 1046, 1047, 1048, 1049, 1050, 1051, 1052
-    };
     std::array<int, 100> allocated{};
     OBJ_cleanup_nid_postfix();
     ERR_clear_error_nid_postfix();
@@ -144,8 +159,6 @@ void CreatedObjects() {
             RunCase(row[0]);
     }
     Require(allocated[24] == 980);
-    for (int nid : collidingIds)
-        RunCase(nid);
     Require(ERR_get_error_nid_postfix() == error);
     Require(ERR_get_error_nid_postfix() == 0);
     const int repeated = OBJ_create_nid_postfix("1.3.6.1.4.1.55555.24", nullptr, nullptr);
@@ -155,16 +168,12 @@ void CreatedObjects() {
     OBJ_cleanup_nid_postfix();
     for (int nid : allocated)
         RunCase(nid);
-    for (int nid : collidingIds)
-        RunCase(nid);
     for (const auto& row : Expected)
         RunCase(row[0]);
     const int afterCleanup = OBJ_create_nid_postfix("1.3.6.1.4.1.55555.24", nullptr, nullptr);
     ++customObjects;
     Require(afterCleanup == repeated + 1);
     RunCase(afterCleanup);
-    for (int nid : collidingIds)
-        RunCase(nid);
     Require(ERR_get_error_nid_postfix() == 0);
     OBJ_cleanup_nid_disambig1_nid_postfix();
     const int moduleCreated = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.55555.200", "customModuleSig", nullptr);
@@ -175,8 +184,6 @@ void CreatedObjects() {
     RunCase(moduleCreated);
     OBJ_cleanup_nid_disambig1_nid_postfix();
     RunCase(moduleCreated);
-    for (int nid : collidingIds)
-        RunCase(nid);
     for (const auto& row : Expected)
         RunCase(row[0]);
     Require(ERR_get_error_nid_postfix() == 0);
