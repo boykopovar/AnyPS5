@@ -1,5 +1,6 @@
 #include "Optimization/SrtWalker/SrtEvaluator.hpp"
 #include "Optimization/SrtWalker/SrtAddressArithmetic.hpp"
+#include "Optimization/SrtWalker/SrtFloatArithmetic.hpp"
 #include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
 #include "IntermediateRepresentation/IrBuilder.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
@@ -786,18 +787,7 @@ bool BasicEvaluator<TNode>::EvaluateInst(const TNode& inst, std::uint64_t& resul
             for (std::size_t index = 0; index < values.size(); ++index) {
                 if (!Arg(inst, index, values[index])) return false;
             }
-            const auto isNan = [](std::uint32_t bits) { return (bits & 0x7fffffffu) > 0x7f800000u; };
-            const auto flags = static_cast<std::uint32_t>(values[1]);
-            const bool quiet = (flags & 1u) != 0u;
-            const auto count = std::min<std::uint32_t>(flags >> 1u, 3u);
-            auto bits = static_cast<std::uint32_t>(values[0]);
-            if (isNan(bits)) bits = 0xffc00000u;
-            for (auto index = count; index-- > 0u;) {
-                const auto source = static_cast<std::uint32_t>(values[3u + index]);
-                const bool invalid = index == 2u && count == 3u && values[2] != 0u;
-                if (isNan(source) && !invalid) bits = quiet ? source | 0x400000u : source;
-            }
-            result = bits;
+            result = PropagateNanF32(values);
             return true;
         }
         case IrOpcode::FPTrunc32:
