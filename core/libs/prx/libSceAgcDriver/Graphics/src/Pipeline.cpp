@@ -35,6 +35,7 @@
 #include <spirv/unified1/GLSL.std.450.h>
 #include <spirv/unified1/spirv.hpp>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1107,7 +1108,6 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         layoutInfo.setLayoutCount = meshWindow ? 4u : pixelLds ? 3u : resources.split ? 2u : 1u;
         heapStages = BindlessHeapStages(shaders);
         if (heapStages != 0u) {
-            Require(!meshWindow, "a draw that reads the bindless heap cannot also bind the mesh window");
             Require(context.bindlessTable != nullptr, "a bindless image draw needs the device's descriptor heap (APS5_BINDLESS_IMAGES=1 on a device that supports it)");
             auto& heap = context.bindlessTable->Heap();
             for (std::uint32_t set = 0; set < ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet; ++set) {
@@ -2143,6 +2143,7 @@ struct DeferredPipelineBuild {
     std::vector<CompiledShader> shaders;
     VkImageLayout attachmentLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     std::uint64_t hash = 0;
+    std::stop_source stop;
 };
 
 struct DeferredPipelineBuilds {
@@ -2152,6 +2153,7 @@ struct DeferredPipelineBuilds {
     std::deque<std::unique_ptr<DeferredPipelineBuild>> queue;
     std::unordered_set<std::uint64_t> pending;
     std::unordered_set<std::uint64_t> failed;
+    std::vector<DeferredPipelineBuild*> active;
     unsigned running = 0;
     bool started = false;
 };
@@ -2188,6 +2190,7 @@ void runDeferredBuilds() {
             builds.wake.wait(lock, [&] { return !builds.queue.empty(); });
             job = std::move(builds.queue.front());
             builds.queue.pop_front();
+            builds.active.push_back(job.get());
             ++builds.running;
         }
         bool failed = false;
@@ -2195,7 +2198,7 @@ void runDeferredBuilds() {
         try {
             std::uint64_t spirvBytes = 0;
             for (const auto& program : job->programs) spirvBytes += program.spirv.size() * sizeof(std::uint32_t);
-            const CompileMemory::Background admission(PipelineCompileMemory(), spirvBytes);
+            const CompileMemory::Background admission(PipelineCompileMemory(job->context.compileMemory), spirvBytes, job->stop.get_token());
             failed = !admission.Admitted();
             if (!failed) {
                 const PipelineSetLayouts layouts{job->mainLayout, job->fragmentLayout, job->split, job->mainKey, job->fragmentKey};
@@ -2211,6 +2214,7 @@ void runDeferredBuilds() {
             std::lock_guard lock(builds.mutex);
             builds.pending.erase(job->hash);
             if (failed) builds.failed.insert(job->hash);
+            std::erase(builds.active, job.get());
             job.reset();
             --builds.running;
         }
@@ -2228,6 +2232,9 @@ void awaitDeferredBuilds(VkDevice device) {
         }
         builds.pending.erase((*it)->hash);
         it = builds.queue.erase(it);
+    }
+    for (auto* job : builds.active) {
+        if (job->context.device == device) job->stop.request_stop();
     }
     builds.idle.wait(lock, [&] { return builds.running == 0; });
     builds.failed.clear();
@@ -2297,6 +2304,7 @@ std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context
         if (!builds.started) {
             builds.started = true;
             const auto workers = std::max(2u, std::thread::hardware_concurrency() / 4u);
+            builds.active.reserve(workers);
             for (unsigned worker = 0; worker < workers; ++worker) std::thread(runDeferredBuilds).detach();
         }
     }

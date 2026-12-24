@@ -15,6 +15,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <stop_token>
 #include <utility>
 #include <vector>
 
@@ -129,10 +130,10 @@ public:
     [[nodiscard]] virtual bool Done() const = 0;
 };
 
-enum class ComputePipelineReplayStatus { Built, Present, MemoryRefused, Skipped };
+enum class ComputePipelineReplayStatus { Built, Present, MemoryRefused, Cancelled, Skipped };
 
 struct PipelineJournalHooks {
-    std::function<ComputePipelineReplayStatus(const ShaderRecompiler::RecompileResult& shader, bool pushConstants)> compute;
+    std::function<ComputePipelineReplayStatus(const ShaderRecompiler::RecompileResult& shader, bool pushConstants, std::stop_token stop)> compute;
     bool computeOnly = false;
 };
 
