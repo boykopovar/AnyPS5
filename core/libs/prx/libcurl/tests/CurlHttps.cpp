@@ -466,7 +466,7 @@ void TestSessionReuseKeepsHostCheck(const GuestFiles& files) {
         for (int round = 0; round < 2; ++round) RequireResult(client.Perform(), CURLE_PEER_FAILED_VERIFICATION);
     }
     server.Finish();
-    Require(server.accepted == 3 && server.requests.size() == 1);
+    Require(server.accepted == 3 && server.requests.size() == 1 && server.resumed == 1);
 }
 
 void TestShutdown(const GuestFiles& files) {
