@@ -14,7 +14,15 @@
 #include <string_view>
 #include <utility>
 #include <vector>
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <sys/mman.h>
 #endif
 
@@ -147,6 +155,23 @@ static void RunR128TextureTests() {
     const auto view = DecodeTextureResource(streamed);
     Require(view.baseAddress == 0xa0c1880000ull && view.format == 173u && view.tileMode == TextureTileMode::kStandard4KB && view.width == 512u && view.height == 512u && view.baseLevel == 0u && view.lastLevel == 9u && view.mipCount == 10u && view.allocatedMipCount == 10u && view.minLod == 0u,
         "a 128-bit BC3 T# (2048x2048, levels 2..11, words 4-7 zero) must read as the 512x512 chain of its 10 resident levels, got " + std::to_string(view.width) + "x" + std::to_string(view.height) + " levels " + std::to_string(view.baseLevel) + ".." + std::to_string(view.lastLevel) + " of " + std::to_string(view.mipCount));
+    for (const auto ignored : {0x00010000u, 0x1fff0000u}) {
+        auto layered = streamed;
+        layered[4] = ignored;
+        const auto layeredView = DecodeTextureResource(layered);
+        Require(layeredView.baseAddress == view.baseAddress && layeredView.width == view.width && layeredView.height == view.height && layeredView.baseLevel == view.baseLevel && layeredView.lastLevel == view.lastLevel && layeredView.mipCount == view.mipCount && layeredView.baseArray == 0u,
+            "BASE_ARRAY on the streamed 2D T# must still read as its 512x512 chain of resident levels");
+        auto oneD = layered;
+        oneD[3] = (oneD[3] & ~(0xfu << 28u)) | (8u << 28u);
+        oneD[4] |= 2u;
+        auto oneDPlain = streamed;
+        oneDPlain[3] = oneD[3];
+        oneDPlain[2] &= ~(0x3fffu << 14u);
+        const auto oneDView = DecodeTextureResource(oneD);
+        const auto oneDPlainView = DecodeTextureResource(oneDPlain);
+        Require(oneDView.dimension == TextureDimension::k1D && oneDView.width == oneDPlainView.width && oneDView.height == 1u && oneDView.baseLevel == oneDPlainView.baseLevel && oneDView.mipCount == oneDPlainView.mipCount && oneDView.baseAddress == oneDPlainView.baseAddress,
+            "BASE_ARRAY, DEPTH and HEIGHT on a streamed 1D T# must decode as the same T# without them");
+    }
     auto pitched = streamed;
     pitched[5] = 1u;
     const auto pitchedView = DecodeTextureResource(pitched);
@@ -324,8 +349,16 @@ static void RunUnmappedArrayViewTests() {
         GuestAllocations::Mutation mutation;
         mutation.Add(registered, registeredBytes, true, false, true);
     }
+    constexpr std::size_t reservedBytes = std::size_t{1} << 37u;
+#ifdef _WIN32
+    void* const reserved = VirtualAlloc(nullptr, reservedBytes, MEM_RESERVE, PAGE_NOACCESS);
+    Require(reserved != nullptr, "the unmapped view test could not reserve its address range");
+#else
+    void* const reserved = mmap(nullptr, reservedBytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    Require(reserved != MAP_FAILED, "the unmapped view test could not reserve its address range");
+#endif
     GuestTextureResource view{};
-    view.baseAddress = 0x7e0000000000ull;
+    view.baseAddress = (reinterpret_cast<std::uintptr_t>(reserved) + 65535u) & ~std::uintptr_t{65535u};
     view.width = 2560;
     view.height = 1440;
     view.format = 20;
@@ -349,6 +382,7 @@ static void RunUnmappedArrayViewTests() {
     Require(UnmappedArrayViewSlice(keyed).dccAddress == keyed.dccAddress + 64u * alignedKeys, "a huge pipe-aligned DCC array view read as one slice did not keep the keys of that slice");
     auto mipped = keyed;
     mipped.mipCount = 2;
+    Require(SurfaceGuestBytes(mipped) <= reservedBytes - 65536u, "the unmapped view test reserved less than its largest view");
     const auto mippedSlice = UnmappedArrayViewSlice(mipped);
     Require(mippedSlice.baseAddress == mipped.baseAddress && mippedSlice.baseArray == 64u && mippedSlice.dccAddress == mipped.dccAddress, "a huge DCC array view with mip levels was rebased");
     auto small = view;
@@ -387,6 +421,11 @@ static void RunUnmappedArrayViewTests() {
     plain.baseArray = 0;
     plain.depthOrLastArray = 0;
     Require(UnmappedArrayViewSlice(plain).depthOrLastArray == 0u, "a 2D view was changed by the unmapped array view clamp");
+#ifdef _WIN32
+    VirtualFree(reserved, 0, MEM_RELEASE);
+#else
+    munmap(reserved, reservedBytes);
+#endif
     GuestAllocations::Mutation mutation;
     mutation.Remove(registered);
 }
@@ -533,8 +572,22 @@ void RunGuestTextureResourceTests() {
     oneD.height = 1;
     result = DecodeTextureResource(pack(oneD));
     Require(result.dimension == TextureDimension::k1D, "1D descriptor did not decode to 1D dimension");
-    oneD.height = 2;
-    rejectFields(oneD, "nonzero height, depth or base array");
+    oneD.baseArray = 1;
+    result = DecodeTextureResource(pack(oneD));
+    Require(result.dimension == TextureDimension::k1D && result.baseArray == 0 && result.depthOrLastArray == 0, "1D descriptor did not ignore its base array");
+    const auto oneDBytes = DescribeSurface(result).guestBytes;
+    oneD.height = 4;
+    oneD.depth = 2;
+    result = DecodeTextureResource(pack(oneD));
+    Require(result.dimension == TextureDimension::k1D && result.height == 1 && result.depthOrLastArray == 0 && DescribeSurface(result).guestBytes == oneDBytes, "1D descriptor did not ignore its height and depth");
+    ShaderRecompiler::SetGcnGuestShaders(true);
+    try {
+        rejectFields(oneD, "nonzero height, depth or base array");
+    } catch (...) {
+        ShaderRecompiler::SetGcnGuestShaders(false);
+        throw;
+    }
+    ShaderRecompiler::SetGcnGuestShaders(false);
 
     Fields twoD = base;
     twoD.depth = 1;
@@ -577,8 +630,11 @@ void RunGuestTextureResourceTests() {
     pitched.lastLevel = 1;
     rejectFields(pitched, "pitch on a block-compressed, mipmapped or base-array surface");
     twoD = base;
-    twoD.baseArray = 1;
-    rejectFields(twoD, "nonzero depth or base array");
+    for (const auto baseArray : {1u, 3u, 0x1fffu}) {
+        twoD.baseArray = baseArray;
+        result = DecodeTextureResource(pack(twoD));
+        Require(result.dimension == TextureDimension::k2D && result.baseArray == 0 && result.depthOrLastArray == 0 && DescribeSurface(result).guestBytes == DescribeSurface(DecodeTextureResource(pack(base))).guestBytes, "2D descriptor did not ignore its base array");
+    }
 
     Fields array = base;
     array.typeRaw = 13;
@@ -760,6 +816,9 @@ void RunGuestTextureResourceTests() {
     rejectFields(offsetLevel, "same sample count");
     Fields multisampledSlice = multisampled;
     multisampledSlice.depth = 1;
+    rejectFields(multisampledSlice, "nonzero depth or base array");
+    multisampledSlice.depth = 0;
+    multisampledSlice.baseArray = 1;
     rejectFields(multisampledSlice, "nonzero depth or base array");
     Fields multisampledArray = multisampled;
     multisampledArray.typeRaw = 15;
@@ -1091,6 +1150,23 @@ void RunGuestTextureResourceTests() {
         one.*field = 1;
         Require(SampledTexturesShareEntry(pack(base), pack(one)), "a T# differing in one streaming-feedback field must share a sampled texture entry");
     }
+    Fields layeredTwoD = base;
+    layeredTwoD.baseArray = 1;
+    Require(SampledTexturesShareEntry(pack(base), pack(layeredTwoD)), "2D T#s differing only in the ignored BASE_ARRAY must share a sampled texture entry");
+    Fields line = base;
+    line.typeRaw = 8;
+    line.height = 1;
+    Fields tallLine = line;
+    tallLine.height = 4;
+    tallLine.depth = 2;
+    tallLine.baseArray = 1;
+    Require(SampledTexturesShareEntry(pack(line), pack(tallLine)), "1D T#s differing only in the ignored HEIGHT, DEPTH and BASE_ARRAY must share a sampled texture entry");
+    Fields slices = base;
+    slices.typeRaw = 13;
+    slices.depth = 2;
+    Fields laterSlice = slices;
+    laterSlice.baseArray = 1;
+    Require(!SampledTexturesShareEntry(pack(slices), pack(laterSlice)), "2D array T#s with different BASE_ARRAY must not share a sampled texture entry");
     Fields moved = streamed;
     moved.base40 = base.base40 + 1;
     Require(!SampledTexturesShareEntry(pack(base), pack(moved)), "T#s with different base addresses must not share a sampled texture entry");
@@ -1122,10 +1198,13 @@ void RunGuestTextureResourceTests() {
     auto gcnNullBase = gcnTexture;
     gcnNullBase[0] = 0u;
     ShaderRecompiler::SetGcnGuestShaders(true);
-    const auto gcnResult = DecodeTextureResource(ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(gcnTexture)));
+    const auto gcnWords = ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(gcnTexture));
+    const auto gcnResult = DecodeTextureResource(gcnWords);
+    const auto narrowGcn = DecodeTextureResource(R128TextureWords(gcnWords));
     const bool gcnNull = IsNullTextureResource(ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(gcnNullBase)));
     const auto gcnAllocation = TextureResourceAllocationAddress(ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(gcnTexture)));
     ShaderRecompiler::SetGcnGuestShaders(false);
+    Require(narrowGcn.tileMode == gcnResult.tileMode && narrowGcn.gcnPitch == gcnResult.gcnPitch, "R128 normalization changed GCN tiling or pitch");
     Require(gcnResult.baseAddress == 0x100000u, "a PS4 T# took MTYPE_L2 above its 38-bit base as address bits");
     Require(gcnNull, "a PS4 T# with a zero base and MTYPE_L2 set was not classified as null");
     Require(gcnAllocation && *gcnAllocation == gcnResult.baseAddress, "a PS4 T# with MTYPE_L2 set looked up its allocation at an address other than its 38-bit base");
