@@ -2,6 +2,7 @@
 #include "prx/libSceNKWebKit/src/BackForwardList.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
+#include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <cstdint>
@@ -1107,6 +1108,150 @@ returned active - prov - comm - pend - title '' prog 0.00 | no frame)");
     }
 }
 
+std::uint64_t RelatedPages(const void* page) {
+    return WKArrayGetSize(Owned(WKPageCopyRelatedPages(page)).Get());
+}
+
+struct EndedPages {
+    explicit EndedPages(const char* name) : first(name), second(name, false, first.page), third(name, false, second.page) {
+        WKPageTerminate(first.page);
+        first.TakeEvents();
+        second.TakeEvents();
+        third.TakeEvents();
+    }
+
+    Scene first;
+    Scene second;
+    Scene third;
+};
+
+void TestCallsWhileAPageWaitsForAProcess() {
+    {
+        EndedPages pages("close the page that waits");
+        auto& [first, second, third] = pages;
+        first.stateHooks[ProcessesSwapped] = [&second](Scene&) { WKPageClose(second.page); };
+        second.Load("<title>x</title>");
+        RequireEvents(first, "\n. swap");
+        RequireEvents(second, kNextLoadCall);
+        Require(PageText(second.page) == "active 'H/a' prov - comm - pend 'H/a' title '' prog 0.10 | no frame");
+        Require(RelatedPages(first.page) == 0);
+        WKRelease(std::exchange(second.view, nullptr));
+        first.Load("<title>x</title>");
+        first.Turn();
+        RequireEvents(first, std::string(kNextLoadCall) + kLoad);
+        WKPageTerminate(first.page);
+    }
+    {
+        EndedPages pages("close the page between two others");
+        auto& [first, second, third] = pages;
+        first.stateHooks[ProcessesSwapped] = [&second](Scene&) { WKPageClose(second.page); };
+        third.Load("<title>x</title>");
+        third.Turn();
+        RequireEvents(first, "\n. swap");
+        RequireEvents(second, "");
+        RequireEvents(third, std::string(kLoadCall) + kLoad);
+        Require(RelatedPages(first.page) == 1 && RelatedPages(third.page) == 1);
+    }
+    {
+        EndedPages pages("close the page that keeps the related page");
+        auto& [first, second, third] = pages;
+        const Owned inspector(WKRetain(WKPageGetInspector(first.page)));
+        WKRelease(std::exchange(first.view, nullptr));
+        first.stateHooks[ProcessesSwapped] = [&](Scene& at) {
+            WKPageClose(second.page);
+            Require(WKInspectorGetPage(inspector.Get()) == at.page);
+        };
+        second.Load("<title>x</title>");
+        Require(first.stateHooks[ProcessesSwapped] == nullptr && !WKInspectorGetPage(inspector.Get()));
+    }
+    for (const bool closes : {false, true}) {
+        EndedPages pages(closes ? "close the related page" : "terminate the related page");
+        auto& [first, second, third] = pages;
+        first.stateHooks[ProcessesSwapped] = [closes](Scene& at) { closes ? WKPageClose(at.page) : WKPageTerminate(at.page); };
+        second.Load("<title>x</title>");
+        second.Turn();
+        RequireEvents(first, closes ? "\n. swap" : "\n. swap\nterminated");
+        RequireEvents(second, kLoadCall);
+        second.Load("<title>x</title>", "https://example.test/2");
+        WKPageTerminate(second.page);
+        second.Turn();
+        RequireEvents(second, "\n. wAct dAct");
+        Require(PageText(second.page) == "active 'H/2' prov - comm - pend 'H/2' title '' prog 0.10 | no frame");
+        Require(RelatedPages(second.page) == (closes ? 0u : 1u));
+    }
+    for (const bool closes : {false, true}) {
+        const char* name = closes ? "close the related page of a new view" : "terminate the related page of a new view";
+        Scene first(name);
+        first.stateHooks[ProcessesSwapped] = [closes](Scene& at) { closes ? WKPageClose(at.page) : WKPageTerminate(at.page); };
+        Scene second(name, false, first.page);
+        RequireEvents(first, closes ? "\n. swap" : "\n. swap\nterminated");
+        second.Load("<title>x</title>");
+        second.Turn();
+        RequireEvents(first, closes ? "" : "\n. swap");
+        RequireEvents(second, std::string(kLoadCall) + kLoad);
+    }
+    {
+        EndedPages pages("load the page that waits");
+        auto& [first, second, third] = pages;
+        const void* frame = nullptr;
+        first.stateHooks[ProcessesSwapped] = [&](Scene& at) {
+            second.Load("<title>x</title>");
+            second.Turn();
+            frame = WKPageGetMainFrame(second.page);
+            WKPageClose(at.page);
+        };
+        second.Load("<title>x</title>", "https://example.test/2");
+        RequireEvents(second, std::string(kLoadCall) + kLoad + " swap wLoad wAct wProg dProg dAct dLoad");
+        second.Turn();
+        Require(second.TakeEvents().ends_with("\nfinish\n. wTitle dTitle"));
+        Require(frame && WKPageGetMainFrame(second.page) == frame && RelatedPages(second.page) == 0 && RelatedPages(first.page) == 1);
+    }
+    {
+        EndedPages pages("move the page that waits");
+        auto& [first, second, third] = pages;
+        first.stateHooks[ProcessesSwapped] = [&](Scene& at) {
+            third.Load("<title>x</title>");
+            WKPageTerminate(at.page);
+            at.Load("<title>x</title>");
+        };
+        second.Load("<title>x</title>");
+        Require(RelatedPages(first.page) == 1 && RelatedPages(third.page) == 0);
+        second.Turn();
+        Require(second.TakeEvents().ends_with(kLoad));
+    }
+}
+
+class LifetimeProbe final : public NKWebKit::ObjectOf<NKWebKit::ObjectType::Null> {
+public:
+    explicit LifetimeProbe(bool& ended) : ended(ended) {}
+    ~LifetimeProbe() override { ended = true; }
+
+private:
+    bool& ended;
+};
+
+void TestListenerReplacedWhileItAnswers() {
+    Scene scene("a listener replaced while it answers");
+    scene.ListenToNavigation(true);
+    scene.Load("<title>x</title>");
+    scene.Turn();
+    bool ended = false;
+    auto* listener = static_cast<NKWebKit::FramePolicyListener*>(const_cast<void*>(std::exchange(scene.listener, nullptr)));
+    listener->policies = NKWebKit::Make<LifetimeProbe>(ended);
+    WKRelease(listener);
+    scene.stateHooks[LoadingChanged] = [&ended](Scene& at) {
+        at.Load("<title>x</title>", "https://example.test/2");
+        at.Turn();
+        Require(at.listener && !ended);
+    };
+    scene.TakeEvents();
+    WKFramePolicyListenerIgnore(listener);
+    Require(ended && !scene.stateHooks[LoadingChanged]);
+    WKFramePolicyListenerUse(scene.listener);
+    scene.Turn();
+    Require(scene.TakeEvents().ends_with("\nfinish\n. wTitle dTitle"));
+}
+
 void TestProcesses() {
     for (const bool single : {false, true}) {
         currentScene = "web processes";
@@ -1398,6 +1543,8 @@ int main() {
     TestClose();
     TestRelatedPages();
     TestTerminate();
+    TestCallsWhileAPageWaitsForAProcess();
+    TestListenerReplacedWhileItAnswers();
     TestStateCallbacks();
     TestProcesses();
     TestProcessSwapPreference();

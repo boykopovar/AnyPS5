@@ -447,9 +447,9 @@ void PageLoader::launchProcess(const char* function) {
     const auto& bundlePath = pool.configuration->injectedBundlePath;
     if (bundlePath && !bundlePath->empty()) NotImplemented_nid_no_patch((std::string(function) + ": a context with an injected bundle").c_str());
 
-    auto* related = static_cast<Page*>(page.configuration->relatedPage.Get());
-    auto launched = related && !related->isClosed ? Of(related, function).EnsureRunningProcess(function) : nullptr;
     leaveProcess();
+    const auto related = Retained<Page>::Share(static_cast<Page*>(page.configuration->relatedPage.Get()));
+    auto launched = related && !related->isClosed ? Of(related.Get(), function).EnsureRunningProcess(function) : nullptr;
     std::erase_if(pool.webProcesses, [](const auto& candidate) { return candidate.expired(); });
     for (const auto& candidate : pool.webProcesses) {
         const auto running = candidate.lock();
@@ -464,10 +464,13 @@ void PageLoader::launchProcess(const char* function) {
             if (launched->running) launched->identifier = NextProcessIdentifier();
         });
     }
+    if (process != launched) leaveProcess();
     process = std::move(launched);
-    process->pages.push_back(&page);
+    if (page.isClosed) return;
+    const bool hasJoined = std::ranges::find(process->pages, &page) != process->pages.end();
+    if (!hasJoined) process->pages.push_back(&page);
     isAttachedToProcess = true;
-    InitializeWebPage();
+    if (!hasJoined) InitializeWebPage();
     page.inspector->page = &page;
     pageLoadState.DidSwapWebProcesses();
 }
@@ -518,6 +521,7 @@ void PageLoader::setUpPolicyListener(const Load& load, FramePolicyListener& list
     activeListener = Retained<FramePolicyListener>::Share(&listener);
     listener.completionHandler = [link = link, load](FramePolicyListener& answered) {
         const auto protectedPage = Retained<Page>::Share(link->page);
+        const auto protectedListener = Retained<FramePolicyListener>::Share(&answered);
         auto& loader = *protectedPage->loader;
         loader.receivedPolicyDecision(load, answered);
         if (loader.activeListener.Get() == &answered) loader.activeListener = nullptr;
