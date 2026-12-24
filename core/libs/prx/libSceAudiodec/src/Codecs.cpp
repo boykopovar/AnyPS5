@@ -420,17 +420,25 @@ public:
             layouts = {layout};
             sbr = highEfficiency ? Sbr::Implicit : Sbr::Absent;
             programConfigPending = !layout.programConfigElement.empty();
+            layoutUncertain = false;
             if (!tryReopen(audioSpecificConfig(layout, sbr, 0))) return {DecodeStatus::InvalidData};
         }
+        const bool carriesProgramConfig = block != data + headerBytes;
+        const bool sendProgramConfig = programConfigPending || (layoutUncertain && carriesProgramConfig);
         std::vector<std::uint8_t> configured;
-        if (programConfigPending) {
+        if (sendProgramConfig) {
             configured = programConfig.element;
             configured.insert(configured.end(), block, block + blockBytes);
             block = configured.data();
             blockBytes = configured.size();
         }
         DecodeResult result = decodeAccessUnit(block, blockBytes, pcm, pcmSize);
-        if (result.channels != 0) programConfigPending = false;
+        if (result.channels != 0) {
+            const bool severalBlocks = (data[6] & 3) != 0;
+            const bool layoutChanged = severalBlocks || result.channels != programConfig.channels;
+            layoutUncertain = layoutChanged || (layoutUncertain && !sendProgramConfig);
+            programConfigPending = false;
+        }
         result.consumed = frameBytes;
         return result;
     }
@@ -504,6 +512,7 @@ private:
     std::vector<AacLayout> layouts;
     AacProgramConfig programConfig;
     bool programConfigPending = false;
+    bool layoutUncertain = false;
 };
 
 class At9Decoder final : public Decoder {

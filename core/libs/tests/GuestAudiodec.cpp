@@ -702,6 +702,42 @@ void TestSeveralProgramConfigs() {
     for (const auto& block : mono) RequireSameOutput(actual, AdtsFrame(HEAAC_V2_MONO, 0, programs, block), expected, AdtsFrame(HEAAC_V2_MONO, 1, {}, block));
 }
 
+void TestLayoutChangeInsideFrame(bool monoFirst, bool highEfficiency) {
+    const std::vector<std::uint8_t> monoProgram = ProgramConfigElement({{0}, {}, {}, {}}, 6);
+    const std::vector<std::uint8_t> stereoProgram = ProgramConfigElement({{pairElement}, {}, {}, {}}, 6);
+    const std::vector<std::uint8_t> mono = AdtsBlocks(HEAAC_V2_MONO, sizeof(HEAAC_V2_MONO))[0];
+    const std::vector<std::uint8_t> stereo = AdtsBlocks(HEAAC_STEREO, sizeof(HEAAC_STEREO))[0];
+    const std::vector<std::uint8_t>& firstProgram = monoFirst ? monoProgram : stereoProgram;
+    const std::vector<std::uint8_t>& secondProgram = monoFirst ? stereoProgram : monoProgram;
+    const std::vector<std::uint8_t>& first = monoFirst ? mono : stereo;
+    const std::vector<std::uint8_t>& second = monoFirst ? stereo : mono;
+    const std::uint32_t firstChannels = monoFirst ? 1 : 2;
+    const std::uint32_t samples = highEfficiency ? 2048 : 1024;
+    std::vector<std::uint8_t> payload = first;
+    payload.insert(payload.end(), secondProgram.begin(), secondProgram.end());
+    payload.insert(payload.end(), second.begin(), second.end());
+    std::vector<std::uint8_t> twoBlocks = AdtsFrame(HEAAC_STEREO, 0, firstProgram, payload);
+    twoBlocks[6] = static_cast<std::uint8_t>((twoBlocks[6] & 0xFC) | 1);
+    AacDecoder decoder(6, 2, highEfficiency);
+    decoder.Pcm(AdtsFrame(HEAAC_STEREO, 0, firstProgram, first));
+    Require(decoder.Pcm(twoBlocks).size() == samples * 3);
+    Require(decoder.Pcm(AdtsFrame(HEAAC_STEREO, 0, {}, second)).size() == samples * (3 - firstChannels));
+    for (int frame = 0; frame < 2; ++frame) {
+        Require(decoder.Pcm(AdtsFrame(HEAAC_STEREO, 0, firstProgram, first)).size() == samples * firstChannels);
+        Require(decoder.info.ui_number_of_channels == firstChannels);
+    }
+}
+
+void TestProgramConfigElementTag() {
+    AacDecoder actual(6, 1, true);
+    AacDecoder expected(6, 1, true);
+    for (const auto& block : AdtsBlocks(HEAAC_V2_MONO, sizeof(HEAAC_V2_MONO))) {
+        std::vector<std::uint8_t> tagged = block;
+        tagged[0] |= 3 << 1;
+        RequireSameOutput(actual, AdtsFrame(HEAAC_V2_MONO, 0, ProgramConfigElement({{3}, {}, {}, {}}, 6), tagged), expected, AdtsFrame(HEAAC_V2_MONO, 1, {}, block));
+    }
+}
+
 void TestProgramConfigFrameOfBlocks(bool withCrc) {
     const std::vector<std::uint8_t> program = ProgramConfigElement({{pairElement}, {}, {}, {}}, 3);
     const std::vector<std::uint8_t> merged = AdtsFrameOfBlocks(2, withCrc);
@@ -731,6 +767,10 @@ void TestProgramConfig() {
     for (const bool highEfficiency : {false, true}) TestProgramConfigThreeChannels(highEfficiency);
     TestProgramConfigChanges();
     TestSeveralProgramConfigs();
+    TestProgramConfigElementTag();
+    for (const bool monoFirst : {false, true}) {
+        for (const bool highEfficiency : {false, true}) TestLayoutChangeInsideFrame(monoFirst, highEfficiency);
+    }
     for (const bool withCrc : {false, true}) TestProgramConfigFrameOfBlocks(withCrc);
     TestMalformedProgramConfig();
 }
