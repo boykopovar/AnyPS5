@@ -1220,10 +1220,12 @@ std::string LockHolderReadBeforeLabel(const Scene& scene) {
     if (failure.empty()) failure = scene.Wait(label);
     const auto labelled = delta.Now();
     if (failure.empty()) failure = NodeMismatches(scene.nodes, true, false);
+    const auto read = delta.Now();
     if (!failure.empty()) failure = "a read after the label that followed a read by the device lock's holder: " + failure;
     if (failure.empty() && scene.CountsChecked() && scene.traps) {
         if (trapped.trapped != 1 || trapped.owed != 1) failure = "the label after the storing draw did not keep the owed shadow behind a read trap: " + Describe(trapped);
-        else if (labelled.landedLabel != 1 || labelled.owed != 0) failure = "the label after a read opened a page of the trap kept the shadow owed instead of copying it back: " + Describe(labelled);
+        else if (labelled.landedLabel != 0 || labelled.owed != 1) failure = "the label after a read opened a page of the trap did not close the page again and keep the shadow owed: " + Describe(labelled);
+        else if (read.landedAccess != 1 || read.owed != 0) failure = "the read of the page the label closed again did not copy the shadow back: " + Describe(read);
     }
     scene.Release();
     const auto counts = delta.Now();
