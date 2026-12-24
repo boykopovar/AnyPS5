@@ -3,6 +3,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include "prx/libkernel/Time/include/TimeScaleConfig.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libkernel/Pthread/include/Cancel.hpp"
@@ -110,9 +111,9 @@ static std::uint64_t RawMonotonicNanos() {
 // title running far below its frame rate sees plausible frame times. Sleeps still take real time.
 static double TimeScale() {
     static const double scale = [] {
-        const char* value = std::getenv("APS5_TIME_SCALE");
-        const double parsed = value ? std::strtod(value, nullptr) : 1.0;
-        return parsed > 0.0 ? parsed : 1.0;
+        const auto parsed = KernelTime::ParseTimeScale(std::getenv("APS5_TIME_SCALE"));
+        if (!parsed.warning.empty()) std::fprintf(stderr, "%s\n", parsed.warning.c_str());
+        return parsed.scale;
     }();
     return scale;
 }
@@ -527,6 +528,7 @@ static void SleepUntilComplete(std::uint64_t nanos) {
     ThreadCancel::Check();
     const auto deadline = SleepDeadline(TimedWait::NowNanos(), nanos);
     SleepWake::Sleep(nanos);
+    ParkCurrentGuestThread_nid_no_patch();
     HoldForHostStall(nanos, deadline, false);
     ThreadCancel::Check();
 }
@@ -774,13 +776,11 @@ static int ReadClock(int clockId, KernelTimespec* tp) {
     if (clockId == SLOW_CLOCK_ID) {
         KernelTimespec monotonic{};
         if (ReadClock(4, &monotonic) != 0) return -1;
-        constexpr std::int64_t rateDivisor = 64;
         constexpr std::int64_t ticksPerSecond = 32768;
-        constexpr std::int64_t monotonicTicksPerSecond = ticksPerSecond / rateDivisor;
-        const auto ticks = (monotonic.tv_sec % rateDivisor) * monotonicTicksPerSecond
-            + monotonic.tv_nsec * monotonicTicksPerSecond / 1000000000;
-        tp->tv_sec = monotonic.tv_sec / rateDivisor;
-        tp->tv_nsec = (ticks * 1000000 / ticksPerSecond) * 1000;
+        const auto ticks = monotonic.tv_sec * ticksPerSecond
+            + monotonic.tv_nsec * ticksPerSecond / 1000000000;
+        tp->tv_sec = ticks / ticksPerSecond;
+        tp->tv_nsec = (ticks % ticksPerSecond) * 1000000 / ticksPerSecond * 1000;
         return 0;
     }
     if (IsCpuClock(clockId)) {
@@ -1136,6 +1136,14 @@ void ResetGuestTimezone_nid_no_patch() {
     std::lock_guard lock(guestTimezoneMutex);
     guestTimezoneStored = false;
     guestTimezone = KernelTimezone{};
+}
+
+bool StoredGuestTimezone_nid_no_patch(std::int32_t* minutesEast, std::int32_t* daylightMinutes) {
+    std::lock_guard lock(guestTimezoneMutex);
+    if (!guestTimezoneStored) return false;
+    if (minutesEast != nullptr) *minutesEast = guestTimezone.tz_minuteswest;
+    if (daylightMinutes != nullptr) *daylightMinutes = guestTimezone.tz_dsttime;
+    return true;
 }
 
 int APS5_VABI sceKernelGettimezone(KernelTimezone* tz) {

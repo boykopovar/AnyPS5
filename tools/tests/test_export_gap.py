@@ -1215,5 +1215,92 @@ class LoadConsoleNidsTests(unittest.TestCase):
             self.assertEqual([c[3] for c in calls], [1, 2, 2])
 
 
+class ClosedPipeTests(unittest.TestCase):
+    def run_closed(self, with_out):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root, prx, tables = tree(directory.name)
+        write_module(prx, MODULE, {"Export.cpp": "int unrelated(void) { return 0; }\n"})
+        nid = nid_of("sceExamplePlaceholder")
+        write_table(tables, MODULE, [nid])
+        db = write_db(directory.name, [(nid, "sceExamplePlaceholder")])
+        out = Path(directory.name) / "out.txt"
+        arguments = ["--module", MODULE, "--export-table", str(tables), "--db", str(db)]
+        if with_out:
+            arguments += ["--out", str(out)]
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        stream = os.fdopen(write_fd, "w", encoding="utf-8")
+        errors = io.StringIO()
+        try:
+            with patch.object(export_gap, "ROOT", root), patch.object(export_gap, "PRX", prx), \
+                    patch.object(sys, "stdout", stream), patch.object(sys, "stderr", errors):
+                code = export_gap.main(arguments)
+            stream.close()
+            return code, errors.getvalue()
+        finally:
+            if not stream.closed:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        for with_out in (True, False):
+            with self.subTest(with_out=with_out):
+                code, errors = self.run_closed(with_out)
+                self.assertEqual(code, 0)
+                if with_out:
+                    self.assertEqual(errors, "")
+                else:
+                    self.assertNotEqual(errors, "")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = export_gap.sys.stdout
+        try:
+            export_gap.sys.stdout = None
+            export_gap.write_stdout("output")
+        finally:
+            export_gap.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = export_gap.sys.stdout
+        try:
+            broken = BrokenPipe()
+            export_gap.sys.stdout = broken
+            with patch.object(export_gap.os, "open", side_effect=OSError(24, "too many open files")):
+                export_gap.write_stdout("output")
+            self.assertIsNot(export_gap.sys.stdout, broken)
+            export_gap.sys.stdout.flush()
+        finally:
+            export_gap.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = export_gap.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            export_gap.sys.stdout = broken
+            with patch.object(export_gap.os, "open", return_value=devnull), \
+                    patch.object(export_gap.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                export_gap.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(export_gap.sys.stdout, broken)
+            export_gap.sys.stdout.flush()
+        finally:
+            export_gap.sys.stdout = original
+
+
 if __name__ == "__main__":
     unittest.main()

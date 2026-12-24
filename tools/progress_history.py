@@ -1,5 +1,6 @@
 import argparse
 import csv
+import errno
 import hashlib
 import io
 import json
@@ -60,7 +61,12 @@ def daily_commits(ref):
     return sorted(seen.items())
 
 
-def measure(sha):
+def ref_has_shader_tree(ref):
+    tip = git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode("utf-8").strip()
+    return bool(git("ls-tree", "--name-only", tip, "--", "core/shader").decode("utf-8").strip())
+
+
+def measure(sha, require_shaders=True):
     candidate_paths = [
         progress.PRX.relative_to(progress.ROOT).as_posix(),
         progress.OPCODES.relative_to(progress.ROOT).as_posix(),
@@ -69,11 +75,11 @@ def measure(sha):
     ]
     tree = git("ls-tree", "-r", "--name-only", sha, "--", *candidate_paths).decode("utf-8").splitlines()
     tree = set(tree)
-    required_paths = candidate_paths[:2]
+    required_paths = candidate_paths[:2] if require_shaders else candidate_paths[:1]
     if any(not any(name == path or name.startswith(path + "/") for name in tree) for path in required_paths):
         return None
     paths = required_paths + [
-        path for path in candidate_paths[2:]
+        path for path in candidate_paths[len(required_paths):]
         if any(name == path or name.startswith(path + "/") for name in tree)
     ]
     with tempfile.TemporaryDirectory() as directory:
@@ -84,14 +90,15 @@ def measure(sha):
         else:
             archive.extractall(root)
         saved = progress.PRX, progress.OPCODES
-        progress.PRX, progress.OPCODES = root / paths[0], root / paths[1]
+        progress.PRX, progress.OPCODES = root / paths[0], root / candidate_paths[1]
+        legacy = None
         try:
             libraries = progress.collect_libraries()
             try:
                 shader_source = progress.collect_shader_source(root)
             except (OSError, AttributeError, progress.shader_scan.ScanError):
                 shader_source = None
-            if not shader_source:
+            if not shader_source and (require_shaders or progress.OPCODES.exists()):
                 legacy = progress.collect_shaders()
         except (OSError, AttributeError):
             return None
@@ -104,12 +111,17 @@ def measure(sha):
             "total": instructions["total"],
             "percent": progress.shader_source_percent(shader_source),
         }
-    else:
+        metric = "decoded"
+    elif legacy is not None:
         shaders = {key: legacy[key] for key in ("done", "total", "percent")}
+        metric = "legacy"
+    else:
+        shaders = None
+        metric = None
     result = {
         "libraries": {key: libraries[key] for key in ("done", "total", "percent")},
         "shaders": shaders,
-        "shader_metric": "decoded" if shader_source else "legacy",
+        "shader_metric": metric,
     }
     profile = shader_source.get("profiles", {}).get("gfx1013") if shader_source else None
     if profile:
@@ -121,7 +133,7 @@ def measure(sha):
     return result
 
 
-def cache_signature():
+def cache_signature(require_shaders=True):
     digest = hashlib.sha256(repr(sys.version_info[:3]).encode("ascii"))
     for path in (
         Path(__file__),
@@ -142,6 +154,8 @@ def cache_signature():
         progress.shader_scan.RECOMPILER,
         progress.shader_scan.AGC_DRIVER,
     )).encode("utf-8"))
+    if not require_shaders:
+        digest.update(b"optional-shaders")
     return digest.hexdigest()
 
 
@@ -166,11 +180,16 @@ def load_cache(path, signature):
         required = {"libraries", "shaders", "shader_metric"}
         if not isinstance(counts, dict) or not required <= counts.keys() <= required | {"gfx1013"}:
             raise ValueError(f"{path}: invalid cached counts for {sha}")
-        if not isinstance(counts["shader_metric"], str) or counts["shader_metric"] not in SHADER_METRICS:
-            raise ValueError(f"{path}: invalid cached shader metric for {sha}")
-        metrics = [counts["libraries"], counts["shaders"]]
-        if "gfx1013" in counts:
-            metrics.append(counts["gfx1013"])
+        if counts["shader_metric"] is None:
+            if counts["shaders"] is not None or "gfx1013" in counts:
+                raise ValueError(f"{path}: invalid cached counts for {sha}")
+            metrics = [counts["libraries"]]
+        else:
+            if not isinstance(counts["shader_metric"], str) or counts["shader_metric"] not in SHADER_METRICS:
+                raise ValueError(f"{path}: invalid cached shader metric for {sha}")
+            metrics = [counts["libraries"], counts["shaders"]]
+            if "gfx1013" in counts:
+                metrics.append(counts["gfx1013"])
         for metric in metrics:
             if not isinstance(metric, dict) or metric.keys() != {"done", "total", "percent"}:
                 raise ValueError(f"{path}: invalid cached metric for {sha}")
@@ -210,14 +229,16 @@ def utc_day(value):
 
 
 def collect(ref, cache=None, since=None, until=None):
-    signature = cache_signature() if cache is not None else None
+    commits = daily_commits(ref)
+    require_shaders = ref_has_shader_tree(ref) if commits else True
+    signature = cache_signature(require_shaders) if cache is not None else None
     records = load_cache(cache, signature) if cache is not None else {}
     points, changed = [], False
-    for day, sha in daily_commits(ref):
+    for day, sha in commits:
         if (since is not None and day < since) or (until is not None and day > until):
             continue
         if sha not in records:
-            records[sha] = measure(sha)
+            records[sha] = measure(sha) if require_shaders else measure(sha, require_shaders=False)
             changed = True
         counts = records[sha]
         if counts:
@@ -442,6 +463,32 @@ def same_location(first, second):
     return os.path.normcase(os.path.realpath(first)) == os.path.normcase(os.path.realpath(second))
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -489,13 +536,15 @@ def main(argv=None):
                                                       for key in fields] + ["shader_metric"] +
                                 [f"gfx1013_{key}" for key in fields])
                 for point in points:
-                    gfx1013 = point.get("gfx1013", {})
+                    shaders = point.get("shaders") or {}
+                    gfx1013 = point.get("gfx1013") or {}
                     writer.writerow([point["date"], point["commit"]] +
-                                    [point[name][key] for name in ("libraries", "shaders") for key in fields] +
+                                    [point["libraries"][key] for key in fields] +
+                                    [shaders.get(key) for key in fields] +
                                     [shader_metric(point)] + [gfx1013.get(key) for key in fields])
     except OSError as error:
         parser.error(f"{error.filename or args.output}: {error.strerror or error}")
-    print(f"{len(points)} days, {points[0]['date']} .. {points[-1]['date']}")
+    write_stdout(f"{len(points)} days, {points[0]['date']} .. {points[-1]['date']}\n")
 
 
 if __name__ == "__main__":

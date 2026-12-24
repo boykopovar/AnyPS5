@@ -32,6 +32,7 @@ struct CertificateFields {
 static_assert(sizeof(CertificateFields) == 24);
 static_assert(sizeof(LibreSsl3Asn1String) == sizeof(Asn1String));
 static_assert(sizeof(LibreSsl3X509Validity) == 2 * sizeof(void*));
+static_assert(sizeof(LibreSslAsn1Object) == sizeof(Asn1Object_nid_no_patch));
 
 template <typename Value>
 Value CopyIn(const Value* source, const char* function) {
@@ -138,21 +139,6 @@ bool PrintVersion(LibreSsl::Bio* bio, const void* guestVersion) {
     return WriteText(bio, text) > 0;
 }
 
-int WriteAlgorithmName(LibreSsl::Bio* bio, const void* guestObject) {
-    if (!guestObject) return WriteLiteral(bio, "NULL");
-    const LibreSslAsn1Object object = CopyIn(static_cast<const LibreSslAsn1Object*>(guestObject), "X509_print");
-    if (!object.data) return WriteLiteral(bio, "NULL");
-    const int nid = LibreSsl3::ObjectNid(&object);
-    if (nid != 0) {
-        const LibreSslAsn1Object* entry = LibreSsl3::ObjectByNid(nid);
-        if (entry) {
-            const char* name = entry->longName ? entry->longName : entry->shortName;
-            if (name) return WriteText(bio, name);
-        }
-    }
-    return i2a_ASN1_OBJECT_nid_disambig1_nid_postfix(bio, &object);
-}
-
 bool PrintSignatureDump(LibreSsl::Bio* bio, const LibreSsl3Asn1String* guestSignature) {
     const LibreSsl3Asn1String signature = CopyIn(guestSignature, "X509_print");
     if (signature.length < 0) throw std::invalid_argument("X509_print: negative signature length");
@@ -177,7 +163,9 @@ bool PrintSignatureAlgorithm(LibreSsl::Bio* bio, const LibreSsl3X509Algor* guest
     if (!guestAlgorithm) throw std::invalid_argument("X509_print: null signature algorithm");
     const LibreSsl3X509Algor algorithm = CopyIn(guestAlgorithm, "X509_print");
     if (WriteLiteral(bio, "    Signature Algorithm: ") <= 0) return false;
-    if (WriteAlgorithmName(bio, algorithm.algorithm) <= 0) return false;
+    if (i2a_ASN1_OBJECT_nid_disambig1_nid_postfix(
+            bio, static_cast<const LibreSslAsn1Object*>(algorithm.algorithm)) <= 0)
+        return false;
     int signatureNid = 0;
     if (algorithm.algorithm)
         signatureNid = LibreSsl3::ObjectNid(static_cast<const LibreSslAsn1Object*>(algorithm.algorithm));
@@ -254,6 +242,31 @@ bool PrintValidity(LibreSsl::Bio* bio, const void* guestValidity) {
     return WriteLiteral(bio, "\n") > 0;
 }
 
+int APS5_VABI WriteExtensionHeading(LibreSsl::Bio* bio, const LibreSslAsn1Object* object) {
+    if (!bio) return 0;
+    if (!object || !object->data) return WriteLiteral(bio, "NULL");
+    std::string text;
+    if (LibreSsl3::CopyObjectName(object, text)) {
+        if (text.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) return -1;
+        return WriteText(bio, text);
+    }
+    const auto* const asn1Object = reinterpret_cast<const Asn1Object_nid_no_patch*>(object);
+    int capacity = 256;
+    text.resize(static_cast<std::size_t>(capacity));
+    int length = OBJ_obj2txt_nid_postfix(text.data(), capacity, asn1Object, 1);
+    if (length < 0) return -1;
+    if (length >= capacity) {
+        if (length == std::numeric_limits<int>::max()) return -1;
+        capacity = length + 1;
+        text.resize(static_cast<std::size_t>(capacity));
+        length = OBJ_obj2txt_nid_postfix(text.data(), capacity, asn1Object, 1);
+        if (length < 0 || length >= capacity) return -1;
+    }
+    if (length == 0) return WriteLiteral(bio, "<INVALID>");
+    text.resize(static_cast<std::size_t>(length));
+    return WriteText(bio, text);
+}
+
 }
 
 extern "C" int APS5_VABI X509_print_nid_postfix(LibreSsl::Bio* bio, const LibreSsl3Certificate* certificate) {
@@ -271,4 +284,10 @@ extern "C" int APS5_VABI X509_print_nid_postfix(LibreSsl::Bio* bio, const LibreS
     if (!PrintName(bio, info.subject, "        Subject: ")) return 0;
     if (!PrintSignatureAlgorithm(bio, fields.sigAlg, fields.signature)) return 0;
     return 1;
+}
+
+extern "C" int APS5_VABI X509_print_ex_nid_disambig1_nid_postfix(LibreSsl::Bio* bio,
+    const LibreSsl3Certificate* certificate, std::uint64_t nameFlags, std::uint64_t certFlags) {
+    return LibreSslX509PrintEx_nid_no_patch(
+        bio, reinterpret_cast<const LibreSslX509*>(certificate), nameFlags, certFlags, &WriteExtensionHeading);
 }

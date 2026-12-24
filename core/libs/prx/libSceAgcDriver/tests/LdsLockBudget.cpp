@@ -1,3 +1,4 @@
+#include "BdaAbi.hpp"
 #include "Recompiler.hpp"
 #include "SpirvBackend/SpirvEmitterHelpers.hpp"
 #include <spirv/unified1/spirv.hpp>
@@ -129,7 +130,7 @@ RecompileResult compile(std::uint32_t waveSize, std::uint32_t limit, bool int64A
     request.target.vulkanVersion = 0x00403000u;
     request.target.spirvVersion = 0x00010600u;
     request.target.subgroupSize = 32;
-    request.target.bdaAbiVersion = 1;
+    request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
     request.target.supportedCapabilities = std::span(capabilities).first(int64Atomics ? 8u : 7u);
     request.target.supportedExtensions = extensions;
     request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
@@ -151,7 +152,7 @@ void verify(std::uint32_t waveSize, std::uint32_t limit, bool int64Atomics) {
     const bool native = int64Atomics && limit < 68u;
     require(widths.contains(64u) == native, native ? "device-memory LDS did not use a 64-bit compare exchange" : "a 64-bit compare exchange appeared without device-memory LDS and shaderBufferInt64Atomics");
     require(widths.contains(32u) != native, native ? "device-memory LDS with shaderBufferInt64Atomics kept the workgroup lock" : "the 64-bit LDS atomic lost its workgroup lock");
-    require(result.bdaAbiVersion == 1u, "a 64-bit LDS atomic did not get the fault buffer for a misaligned address at limit " + std::to_string(limit));
+    require(result.bdaAbiVersion == ShaderRecompiler::BdaAbi::Version, "a 64-bit LDS atomic did not get the fault buffer for a misaligned address at limit " + std::to_string(limit));
 }
 
 void verifyNarrowReadFirstLaneBudget() {
@@ -164,33 +165,37 @@ void verifyNarrowReadFirstLaneBudget() {
         spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle};
     constexpr std::uint32_t threads = 128u;
     constexpr std::uint32_t ldsDwords = 8064u;
-    constexpr std::uint32_t exchangeDwords = threads + (threads + 31u) / 32u;
     constexpr std::uint32_t reservedDwords = 1u;
-    constexpr std::uint32_t combinedBoundary = (ldsDwords + exchangeDwords + reservedDwords) * 4u;
-    const auto compile = [&](std::uint32_t limit) {
-        RecompileRequest request{};
-        request.shader = {ShaderStage::Compute, 0x21000u, code, 0, {}};
-        request.context.waveSize = 32u;
-        request.context.compute = ShaderComputeStageInfo{{threads, 1u, 1u}, ldsDwords, {false, false, false}, false, 1u};
-        request.target.vulkanVersion = 0x00403000u;
-        request.target.spirvVersion = 0x00010600u;
-        request.target.subgroupSize = 8u;
-        request.target.supportedCapabilities = capabilities;
-        request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
-        request.target.maxWorkgroupInvocations = 1024u;
-        request.target.maxWorkgroupSharedMemoryBytes = limit;
-        request.layout = {0, 0, 0, 128};
-        request.useCache = false;
-        return Recompile(request);
-    };
-    const auto fits = compile(combinedBoundary);
-    require(fits.workgroupMemoryDwords == 0u, "narrow readfirstlane budget: guest LDS left Workgroup memory at the combined boundary");
-    require(workgroupBytes(fits.spirv.Words()) <= combinedBoundary, "narrow readfirstlane budget: combined-boundary module exceeds its Workgroup limit");
-    require(namedWorkgroupBytes(fits.spirv.Words(), "wave32_readfirstlane_exchange") == exchangeDwords * 4u, "narrow readfirstlane budget: combined-boundary module lost the 528-byte exchange");
-    const auto spills = compile(32768u);
-    require(spills.workgroupMemoryDwords == ((ldsDwords + 2u) & ~1u), "narrow readfirstlane budget: guest LDS did not move to device memory when the exchange would exceed 32 KiB");
-    require(workgroupBytes(spills.spirv.Words()) <= 32768u, "narrow readfirstlane budget: 32 KiB module still exceeds its Workgroup limit");
-    require(namedWorkgroupBytes(spills.spirv.Words(), "wave32_readfirstlane_exchange") == exchangeDwords * 4u, "narrow readfirstlane budget: spilled module lost the 528-byte exchange");
+    for (const std::uint32_t waveSize : {32u, 64u}) {
+        const std::string name = "wave" + std::to_string(waveSize) + "_readfirstlane_exchange";
+        const std::string what = "narrow readfirstlane budget wave" + std::to_string(waveSize) + ": ";
+        const std::uint32_t exchangeDwords = threads + threads / waveSize;
+        const std::uint32_t combinedBoundary = (ldsDwords + exchangeDwords + reservedDwords) * 4u;
+        const auto compile = [&](std::uint32_t limit) {
+            RecompileRequest request{};
+            request.shader = {ShaderStage::Compute, 0x21000u, code, 0, {}};
+            request.context.waveSize = waveSize;
+            request.context.compute = ShaderComputeStageInfo{{threads, 1u, 1u}, ldsDwords, {false, false, false}, false, 1u};
+            request.target.vulkanVersion = 0x00403000u;
+            request.target.spirvVersion = 0x00010600u;
+            request.target.subgroupSize = 8u;
+            request.target.supportedCapabilities = capabilities;
+            request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
+            request.target.maxWorkgroupInvocations = 1024u;
+            request.target.maxWorkgroupSharedMemoryBytes = limit;
+            request.layout = {0, 0, 0, 128};
+            request.useCache = false;
+            return Recompile(request);
+        };
+        const auto fits = compile(combinedBoundary);
+        require(fits.workgroupMemoryDwords == 0u, what + "guest LDS left Workgroup memory at the combined boundary");
+        require(workgroupBytes(fits.spirv.Words()) <= combinedBoundary, what + "combined-boundary module exceeds its Workgroup limit");
+        require(namedWorkgroupBytes(fits.spirv.Words(), name) == exchangeDwords * 4u, what + "combined-boundary module lost the exchange");
+        const auto spills = compile(32768u);
+        require(spills.workgroupMemoryDwords == ((ldsDwords + 2u) & ~1u), what + "guest LDS did not move to device memory when the exchange would exceed 32 KiB");
+        require(workgroupBytes(spills.spirv.Words()) <= 32768u, what + "32 KiB module still exceeds its Workgroup limit");
+        require(namedWorkgroupBytes(spills.spirv.Words(), name) == exchangeDwords * 4u, what + "spilled module lost the exchange");
+    }
 
     ShaderWorkgroupInputInfo derivativeWorkgroup{};
     derivativeWorkgroup.threadsNum[0] = 128u;
