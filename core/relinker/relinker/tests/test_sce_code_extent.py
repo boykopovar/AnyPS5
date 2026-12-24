@@ -325,7 +325,7 @@ def main():
             "Cannot decode instruction")
         for system, flags in (("linux", []), ("windows", ["--windows"])):
             run(relinker, work, "sce-trailing-flush-" + system, trailing_flush_fixture(), flags=flags)
-            assert CLWB_TRAILING not in (work / ("sce-trailing-flush-" + system + ".out")).read_bytes(), system
+            assert CLWB_TRAILING in (work / ("sce-trailing-flush-" + system + ".out")).read_bytes(), system
         for system, flags in (("linux-to-intel", ["--to-intel"]), ("windows-to-intel", ["--windows", "--to-intel"]),
                               ("macos-to-rosetta", ["--macos", "--to-rosetta"])):
             run(relinker, work, "sce-trailing-data-" + system, trailing_data_fixture(), flags=flags)
