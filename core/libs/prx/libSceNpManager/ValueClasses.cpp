@@ -137,7 +137,8 @@ void APS5_VABI _ZN3sce2np10NpOnlineIdC2ERK13SceNpOnlineId(NpOnlineIdObject* self
 
 void APS5_VABI _ZN3sce2np10NpOnlineId5ClearEv(NpOnlineIdObject* self) {
     const NpOnlineIdObject object{};
-    StoreBytes(self->data, object.data, OnlineIdFieldBytes - offsetof(NpOnlineIdObject, data), __func__);
+    StoreBytes(GuestFieldAddress(self, offsetof(NpOnlineIdObject, data)), object.data,
+               OnlineIdFieldBytes - offsetof(NpOnlineIdObject, data), __func__);
 }
 
 int APS5_VABI _ZN3sce2np10NpOnlineId16SetNpOnlineIdStrEPKc(NpOnlineIdObject* self, const char* text) {
@@ -250,7 +251,7 @@ void APS5_VABI _ZN3sce2np4NpIdC2ERK7SceNpId(NpIdObject* self, const SceNpId* sou
 
 void APS5_VABI _ZN3sce2np4NpId5ClearEv(NpIdObject* self) {
     const SceNpId id{};
-    StoreBytes(&self->id, &id, sizeof(id), __func__);
+    StoreBytes(GuestFieldAddress(self, offsetof(NpIdObject, id)), &id, sizeof(id), __func__);
 }
 
 void APS5_VABI _ZN3sce2np4UserC1Ev(UserObject* self) {
@@ -390,7 +391,7 @@ void APS5_VABI _ZN3sce2np12NpTitleTokenC2ERKS1_(NpTitleTokenObject* self, const 
 
 void APS5_VABI _ZN3sce2np12NpTitleToken5ClearEv(NpTitleTokenObject* self) {
     const NpTitleTokenObject object{};
-    StoreBytes(self->data, object.data, sizeof(object.data), __func__);
+    StoreBytes(GuestFieldAddress(self, offsetof(NpTitleTokenObject, data)), object.data, sizeof(object.data), __func__);
 }
 
 const char* APS5_VABI _ZNK3sce2np12NpTitleToken6GetStrEv(const NpTitleTokenObject* self) {
@@ -435,7 +436,7 @@ void APS5_VABI _ZN3sce2np13NpAccessTokenC2ERK16SceNpAccessToken(NpAccessTokenObj
 
 void APS5_VABI _ZN3sce2np13NpAccessToken5ClearEv(NpAccessTokenObject* self) {
     const NpAccessTokenObject object{};
-    StoreBytes(self->data, object.data, sizeof(object.data), __func__);
+    StoreBytes(GuestFieldAddress(self, offsetof(NpAccessTokenObject, data)), object.data, sizeof(object.data), __func__);
 }
 
 bool APS5_VABI _ZNK3sce2np13NpAccessToken7IsEmptyEv(const NpAccessTokenObject* self) {
