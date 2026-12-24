@@ -3,8 +3,10 @@
 #include "SceTypes.hpp"
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <source_location>
 #include <stdexcept>
 
 static constexpr int SCE_OK = 0;
@@ -15,7 +17,11 @@ static constexpr std::uintptr_t APPLICATION_AREA_END = 0x000000FC00000000ull;
 #endif
 static int global = 0;
 
-static void Require(bool value) { if (!value) std::abort(); }
+static void Require(bool value, std::source_location location = std::source_location::current()) {
+    if (value) return;
+    std::fprintf(stderr, "GuestKernelIsStack failed at %s:%u\n", location.file_name(), static_cast<unsigned>(location.line()));
+    std::abort();
+}
 
 template <typename Call>
 static bool Faults(Call call) {
@@ -79,6 +85,7 @@ int main() {
     Require(context.result == SCE_OK);
     Require(context.start <= context.local && context.local < context.end);
     Require(context.regionResult == SCE_OK);
+    Require(context.region.is_stack == 1 && context.region.is_flexible == 1 && context.region.is_committed == 1 && context.region.is_direct == 0);
     Require(context.region.start <= reinterpret_cast<std::uintptr_t>(context.local) && reinterpret_cast<std::uintptr_t>(context.local) < context.region.end);
 #if defined(__linux__) || defined(__APPLE__)
     Require(reinterpret_cast<std::uintptr_t>(context.local) < APPLICATION_AREA_END);
@@ -89,12 +96,15 @@ int main() {
     void* workerEnd = nullptr;
     Require(sceKernelIsStack(context.local, &workerStart, &workerEnd) == SCE_OK);
     Require(workerStart == context.start && workerEnd == context.end);
+    VirtualQueryInfo region{};
+    Require(sceKernelVirtualQuery(context.local, 0, &region, sizeof(region)) == SCE_OK && region.is_stack == 1);
     context.release.store(true);
     Require(scePthreadJoin(thread, nullptr) == SCE_OK);
 
     constexpr std::size_t page = 0x4000;
     void* mapped = nullptr;
     Require(sceKernelMapFlexibleMemory(&mapped, page, 3, 0) == SCE_OK);
+    Require(sceKernelVirtualQuery(mapped, 0, &region, sizeof(region)) == SCE_OK && region.is_stack == 0);
     Require(sceKernelIsStack(mapped, &start, &end) == SCE_OK);
     Require(start == nullptr && end == nullptr);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), page) == SCE_OK);
