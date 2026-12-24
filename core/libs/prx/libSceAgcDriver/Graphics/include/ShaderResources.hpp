@@ -355,6 +355,7 @@ public:
     std::shared_ptr<DrawBindings> PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved = {}, bool movedOnly = false, const BdaResources* faultRecord = nullptr) const;
     std::optional<std::vector<MovedBuffer>> MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target) const;
     static std::uint64_t GuestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element);
+    std::uint64_t guestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) const;
     static std::uint64_t BytesUpToTarget(std::uint64_t address, std::uint64_t bytes, std::uint64_t stride, const ColorTarget* target);
     static std::uint64_t BoundReadBytes(const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t element, std::uint64_t declared, bool written);
     // The bytes addGuestBuffer sizes a guest buffer V# to before its read bound (guestBufferBytes):
@@ -663,7 +664,6 @@ private:
     // same way but is left out of the write set (no write-back, no pending-write note). `atomic`
     // is its bufferAtomic (see GuestBufferMemory::AddWritable).
     std::size_t addGuestBuffer(const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t element, const ColorTarget* target, std::uint64_t indexAddress, std::size_t indexBytes, bool written, bool atomic, bool read, std::uint32_t extent);
-    std::uint64_t guestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) const;
     std::size_t addDataBuffer(std::span<const std::uint32_t> words);
     void requireGuestBuffers(std::span<const MovedBuffer> moved = {}) const;
     bool movedInPlace(Recorder& recorder, const Allocation& item, std::uint64_t address, std::uint64_t size, MovedBuffer& entry, bool counted = true) const;
@@ -903,6 +903,7 @@ private:
         bool compareEnable = false;
         bool unnormalized = false;
         bool integerBorder = false;
+        bool scaled = false;
         bool singleLevelImage = false;
         bool mipmappedImage = false;
         std::optional<std::uint32_t> pinnedLod;
