@@ -5823,6 +5823,7 @@ bool ShaderResources::stalePlanesRead() {
 }
 
 bool ShaderResources::imagesRemapped(std::uint64_t generation) {
+    if (GuestAllocations::GuestAllocationsRetiring_nid_no_patch()) return true;
     if (generation == mappingsClean || !directRegions.empty()) return false;
     if (flushUnscoped) return true;
     struct ChangedTag {};

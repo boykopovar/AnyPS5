@@ -27,6 +27,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -42,6 +43,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace AgcDriver {
@@ -848,6 +850,58 @@ void EpochExitRetiredSurfaceCase(AgcDriver::VulkanDevice& device, GuestBlock& bl
     resources.reset();
 }
 
+void EpochExitRetiringRangeCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
+    using AgcDriver::Graphics::ShaderResources;
+    constexpr std::size_t otherBytes = 65536;
+    auto* base = block.At(EpochSurfaceOffset);
+    const Shape shape{Format32Float, 128, 128, Type2D, 0, Swizzle64KbZX};
+    FillSlice(base, SliceBytes, Bits(0.75f), 4u);
+    const auto program = CompileLoad(device, base, shape, 0, output);
+    const AgcDriver::Graphics::CompiledShader shader{ShaderStage::Compute, &program, 0};
+    ImportGuestBlockByUnrelatedLoad(device, block, output);
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    GuestBlock other(otherBytes, false);
+    std::jthread mutation;
+    std::atomic<bool> mutationFailed{false};
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    AgcDriver::GuestMemory::MarkProofThread();
+    Require(ShaderResources::EpochProofs(), "retiring range epoch exit: epoch proofs are off");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto resources = std::make_shared<ShaderResources>(context, shader);
+    Require(resources->Reusable(), "retiring range epoch exit: the sampling build is not reusable");
+    Require(resources->Revalidate(shader), "retiring range epoch exit: the sampling build did not prove current");
+    const auto exits = [&] {
+        const auto before = AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum();
+        Require(resources->Revalidate(shader), "retiring range epoch exit: an unchanged sampling build was refused");
+        return AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum() != before;
+    };
+    Require(exits(), "retiring range epoch exit: an unchanged sampling build did not take the epoch exit");
+    auto pin = GuestAllocations::GuestAllocationsPinReadable_nid_no_patch(reinterpret_cast<std::uintptr_t>(other.At(0)), otherBytes);
+    Require(pin != nullptr, "retiring range epoch exit: cannot pin the range a mutation waits for");
+    const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    mutation = std::jthread([&] {
+        try {
+            GuestAllocations::Mutation().RequireUnpinned(other.At(0), otherBytes);
+        } catch (...) {
+            mutationFailed.store(true);
+        }
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!GuestAllocations::GuestAllocationsRetiring_nid_no_patch() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    Require(GuestAllocations::GuestAllocationsRetiring_nid_no_patch(), "retiring range epoch exit: a mutation waiting for a pinned range did not mark it retiring");
+    const bool exited = exits();
+    const bool advanced = GuestAllocations::GuestAllocationsGeneration_nid_postfix() != generation;
+    pin.reset();
+    gpu.unlock();
+    mutation.join();
+    gpu.lock();
+    Require(!mutationFailed.load(), "retiring range epoch exit: the mutation waiting for a pinned range failed");
+    Require(!advanced, "retiring range epoch exit: the allocation generation moved while the range was retiring, so the case tests nothing");
+    Require(!exited, "retiring range epoch exit: the exit was taken while a range was retiring");
+    Require(resources->Revalidate(shader), "retiring range epoch exit: the sampling build was refused after an unrelated mutation ended");
+    Require(exits(), "retiring range epoch exit: the exit was not taken again after a proof that followed the mutation");
+}
+
 void EpochExitAuditCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
     using AgcDriver::Graphics::ShaderResources;
     auto* base = block.At(EpochSurfaceOffset);
@@ -1208,6 +1262,11 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string(argv[1]) == "--epoch-exit-retired") {
             EpochExitRetiredSurfaceCase(*device, block, std::span<std::uint32_t>(reinterpret_cast<std::uint32_t*>(block.At(OutputOffset)), Threads));
             std::puts("retired depth surface epoch exit tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "--epoch-exit-retiring") {
+            EpochExitRetiringRangeCase(*device, block, epochOutput);
+            std::puts("retiring range epoch exit tests passed");
             return 0;
         }
         if (argc > 1 && std::string(argv[1]) == "--epoch-exit-audit") {

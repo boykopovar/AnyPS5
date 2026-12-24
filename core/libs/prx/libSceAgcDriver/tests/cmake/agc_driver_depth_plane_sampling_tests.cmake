@@ -39,6 +39,12 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_depth_plane_epoch_exit_retired PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_driver_depth_plane_epoch_exit_retiring COMMAND agc_driver_depth_plane_sampling_tests --epoch-exit-retiring)
+    set_tests_properties(agc_driver_depth_plane_epoch_exit_retiring PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(agc_driver_depth_plane_epoch_exit_retiring PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_driver_depth_plane_epoch_exit_audit COMMAND agc_driver_depth_plane_sampling_tests --epoch-exit-audit)
     set_tests_properties(agc_driver_depth_plane_epoch_exit_audit PROPERTIES ENVIRONMENT "APS5_TEMPLATE_AUDIT_ALWAYS=1;APS5_TEMPLATE_AUDIT_MS=600000" SKIP_RETURN_CODE 77 TIMEOUT 60)
     if(WIN32)
