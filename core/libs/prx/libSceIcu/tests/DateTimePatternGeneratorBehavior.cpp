@@ -141,16 +141,20 @@ void CheckCapacities(std::u16string_view expected, TQuery query) {
         Require(query(buffer.data(), capacity, &status) == size);
         Require(status == expectedStatus);
     };
+    const auto untouchedFrom = [&](std::size_t start) {
+        return std::all_of(buffer.begin() + static_cast<std::ptrdiff_t>(start), buffer.end(),
+                           [](char16_t unit) { return unit == Sentinel; });
+    };
     for (const std::int32_t capacity : {0, 1, size - 1}) {
         run(capacity, 0, BufferOverflow);
-        Require(std::all_of(buffer.begin(), buffer.end(), [](char16_t unit) { return unit == Sentinel; }));
+        Require(untouchedFrom(0));
     }
     run(size, 0, NotTerminated);
     RequireText({buffer.data(), expected.size()}, expected);
-    Require(buffer[expected.size()] == Sentinel);
+    Require(untouchedFrom(expected.size()));
     run(size + 1, NotTerminated, 0);
     RequireText({buffer.data(), expected.size()}, expected);
-    Require(buffer[expected.size()] == 0 && buffer[expected.size() + 1] == Sentinel);
+    Require(buffer[expected.size()] == 0 && untouchedFrom(expected.size() + 1));
 }
 
 void CheckSkeletons() {
