@@ -287,7 +287,8 @@ private:
     static void patchForwardedWord(ShaderRecompiler::RecompileResult& result, std::uint32_t slot, std::uint32_t value);
     void learnPendingRelocation(std::uint64_t key);
     void learnPendingRelocation(const DrawRelocationPending& pending);
-    void relocateDrawEntry(const QueueState& queue, std::uint64_t alias, std::shared_ptr<DrawEntry>& entry, std::shared_ptr<const DrawDecode>& decode, std::vector<DrawUserPatch>& patches);
+    void findRelocationDonor(const QueueState& queue, std::uint64_t alias, std::shared_ptr<DrawEntry>& donor, std::shared_ptr<const DrawDecode>& decode, std::vector<DrawUserPatch>& patches);
+    static std::shared_ptr<DrawEntry> relocateDrawEntry(const std::shared_ptr<DrawEntry>& donor, std::span<const DrawUserPatch> patches, std::uint64_t& refused);
     void reportDrawRelocation();
     static bool dispatchRelocationEnabled();
     void learnDispatchRelocation(std::uint64_t identity, std::uint64_t key, const DispatchVariant& variant, std::span<const std::uint32_t> userData);
@@ -310,6 +311,7 @@ private:
     static std::uint32_t drawUserWord(const DrawProgram& program, std::int32_t sgpr);
     DrawVerdict draw(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::size_t packetOffset, std::string& rejected, DrawSplit& split);
     DrawVerdict drawLateTestMergeSplit(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::size_t packetOffset, const DrawSplit& split, std::string& rejected);
+    void resolveDrawStages(DrawTail& tail);
     DrawVerdict finishDraw(DrawTail& tail, PerformanceTimer& timing);
     void restartFinishedDraw(DrawTail& tail);
     void addDriverPhases(DispatchClass which, const std::array<double, DriverPhaseCount>& ms, bool hit, bool validated);

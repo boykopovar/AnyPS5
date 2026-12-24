@@ -203,6 +203,7 @@ void FinisherIsNotDrainedToLearnRelocations(bool libraries) {
     Require(!finisherTimedOut, mode + ": the worker waited for the draw finisher to finish a missed draw before it looked up the next draw of the packet");
     Require(packet.lookups - taught.lookups == 3, mode + ": the packet of three draws made " + std::to_string(packet.lookups - taught.lookups) + " lookups");
     Require(packet.hits - taught.hits == 2, mode + ": the two draws of the packet whose data moved made " + std::to_string(packet.hits - taught.hits) + " hits behind a missed draw the finisher still held, expected 2");
+    Require(packet.deferredLookups - taught.deferredLookups == 2, mode + ": the draw finisher validated " + std::to_string(packet.deferredLookups - taught.deferredLookups) + " of the packet's two relocated draws, expected both");
 }
 
 void EvictedEntriesServeNoRelocation(bool libraries) {

@@ -272,7 +272,7 @@ void Driver::learnPendingRelocation(const DrawRelocationPending& pending) {
     drawAliases[pending.alias] = pending.key;
 }
 
-void Driver::relocateDrawEntry(const QueueState& queue, std::uint64_t alias, std::shared_ptr<DrawEntry>& entry, std::shared_ptr<const DrawDecode>& decode, std::vector<DrawUserPatch>& patches) {
+void Driver::findRelocationDonor(const QueueState& queue, std::uint64_t alias, std::shared_ptr<DrawEntry>& donor, std::shared_ptr<const DrawDecode>& decode, std::vector<DrawUserPatch>& patches) {
     auto& counters = drawRelocationCounters;
     ++counters.lookups;
     const auto found = drawAliases.find(alias);
@@ -283,23 +283,30 @@ void Driver::relocateDrawEntry(const QueueState& queue, std::uint64_t alias, std
         return;
     }
     if (cached->second->decode == nullptr) return;
-    const auto donor = cached->second;
-    const auto& programs = donor->decode->programs;
-    if (donor->stages.size() != programs.size()) return;
+    const auto& programs = cached->second->decode->programs;
+    if (cached->second->stages.size() != programs.size()) return;
+    patches.clear();
+    for (std::size_t i = 0; i < programs.size(); ++i) {
+        const auto& program = programs[i];
+        for (std::uint32_t index = program.hiddenUserWords; index < program.userData.size(); ++index) {
+            const auto current = readUserData(queue.shader, program.userDataBase + index - program.hiddenUserWords);
+            if (current != program.userData[index]) patches.push_back({i, index, current});
+        }
+    }
+    if (patches.empty()) return;
+    ++counters.donors;
+    donor = cached->second;
+    decode = donor->decode;
+}
+
+std::shared_ptr<DrawEntry> Driver::relocateDrawEntry(const std::shared_ptr<DrawEntry>& donor, std::span<const DrawUserPatch> patches, std::uint64_t& refused) {
     struct Move {
         std::size_t program;
         std::uint32_t index, from, to;
     };
     std::vector<Move> moves;
-    for (std::size_t i = 0; i < programs.size(); ++i) {
-        const auto& program = programs[i];
-        for (std::uint32_t index = program.hiddenUserWords; index < program.userData.size(); ++index) {
-            const auto current = readUserData(queue.shader, program.userDataBase + index - program.hiddenUserWords);
-            if (current != program.userData[index]) moves.push_back({i, index, program.userData[index], current});
-        }
-    }
-    if (moves.empty()) return;
-    ++counters.donors;
+    moves.reserve(patches.size());
+    for (const auto& patch : patches) moves.push_back({patch.program, patch.index, donor->decode->programs[patch.program].userData[patch.index], patch.value});
     auto relocated = std::make_shared<DrawEntry>();
     relocated->decode = donor->decode;
     relocated->donor = donor->donor != nullptr ? donor->donor : donor;
@@ -314,7 +321,7 @@ void Driver::relocateDrawEntry(const QueueState& queue, std::uint64_t alias, std
             if (variant == nullptr || variant->compiled == nullptr) continue;
             const bool allowed = std::all_of(moves.begin(), moves.end(), [&](const Move& move) { return move.program != i || (move.index < 64 && (variant->forwardedWords >> move.index & 1u) != 0) || (move.index < 64 && move.from != 0 && move.to != 0 && ((((variant->relocatableWords | variant->calleeWords) >> move.index & 1u) != 0 && ((move.from ^ move.to) & 3u) == 0) || (variant->valueWords >> move.index & 1u) != 0)); });
             if (!allowed) {
-                ++counters.refused;
+                ++refused;
                 continue;
             }
             auto copy = std::make_shared<DispatchVariant>();
@@ -350,10 +357,7 @@ void Driver::relocateDrawEntry(const QueueState& queue, std::uint64_t alias, std
             relocated->stages[i].push_back(std::move(copy));
         }
     }
-    patches.clear();
-    for (const auto& move : moves) patches.push_back({move.program, move.index, move.to});
-    entry = std::move(relocated);
-    decode = donor->decode;
+    return relocated;
 }
 
 void Driver::applyShaderDataPatches(DispatchVariant& variant, const std::vector<std::uint32_t>* dataWords) {
