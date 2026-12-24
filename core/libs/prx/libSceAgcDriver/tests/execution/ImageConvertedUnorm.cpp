@@ -1236,14 +1236,12 @@ void CheckDepth32(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
     Run(device, LoadXyzw, TextureDescriptor(texels, 146u, SwizzleXYZW, LoadWidth), {}, LoadGroups);
     for (std::uint32_t index = 0; index < LoadWidth; ++index) {
         const std::uint32_t depth = 0x3f000000u | (LoadTexel(index) & 0x7fffffu);
-        Require(Output[index * 4u] == depth, "image_load of X24_8_32_FLOAT reads the wrong depth for format 146: " + Hex(Output[index * 4u]) + " for texel " + Hex(depth));
-        Require(Output[index * 4u + 1u] == 0u && Output[index * 4u + 2u] == 0u && Output[index * 4u + 3u] == 0x3f800000u, "image_load of X24_8_32_FLOAT must give G=0 B=0 A=1 for format 146");
+        for (std::uint32_t component = 0; component < 4u; ++component) Require(Output[index * 4u + component] == depth, "image_load of X24_8_32_FLOAT must repeat the depth: component " + std::to_string(component) + " is " + Hex(Output[index * 4u + component]) + " for texel " + Hex(depth));
     }
     Run(device, SampleLz, TextureDescriptor(texels, 146u, SwizzleXYZW, LoadWidth), PointSampler, 1);
     const auto depth = 0x3f000000u | (LoadTexel(0) & 0x7fffffu);
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
-        Require(Output[tid * 4u] == depth, "image_sample_lz of X24_8_32_FLOAT reads the wrong depth for format 146");
-        Require(Output[tid * 4u + 1u] == 0u && Output[tid * 4u + 2u] == 0u && Output[tid * 4u + 3u] == 0x3f800000u, "image_sample_lz of X24_8_32_FLOAT must give G=0 B=0 A=1 for format 146");
+        for (std::uint32_t component = 0; component < 4u; ++component) Require(Output[tid * 4u + component] == depth, "image_sample_lz of X24_8_32_FLOAT must repeat the depth: component " + std::to_string(component) + " is " + Hex(Output[tid * 4u + component]));
     }
 }
 
