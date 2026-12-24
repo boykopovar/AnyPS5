@@ -6988,10 +6988,15 @@ const GuestBufferMemory::Region* GuestBufferMemory::owner(std::uint64_t address,
         const auto found = std::upper_bound(list.begin(), list.end(), address, [](std::uint64_t value, const Region& region) { return value < region.begin; });
         if (found == list.begin()) return nullptr;
         if (overlapping) {
+            const Region* fallback = nullptr;
             for (auto it = found; it != list.begin();) {
                 --it;
-                if (end <= it->end) return &*it;
+                if (end <= it->end) {
+                    if (it->overlay) return &*it;
+                    if (fallback == nullptr) fallback = &*it;
+                }
             }
+            if (fallback != nullptr) return fallback;
         }
         return &*std::prev(found);
     };
@@ -6999,6 +7004,7 @@ const GuestBufferMemory::Region* GuestBufferMemory::owner(std::uint64_t address,
     const auto* shared = space != nullptr ? candidate(space->base, false) : nullptr;
     const auto holds = [end](const Region* region) { return region != nullptr && end <= region->end; };
     if (holds(own) != holds(shared)) return holds(own) ? own : shared;
+    if (holds(own) && own->overlay) return own;
     if (own == nullptr || (shared != nullptr && shared->begin > own->begin)) return shared;
     return own;
 }
@@ -7020,6 +7026,34 @@ bool mirrorOverlaps(const Regions& base, std::uint64_t begin, std::uint64_t end)
     return false;
 }
 
+bool mergedImportExceedsBudget(const Context& context, std::uint64_t mergedBytes) {
+    if (context.hostImportAlignment == 0) return false;
+    auto& state = Imports();
+    std::lock_guard lock(state.mutex);
+    const auto budget = effectiveBudget(context, state);
+    if (budget == 0) return false;
+    const auto pinned = pinnedTotal(state);
+    const auto remaining = budget > pinned ? budget - pinned : 0;
+    return mergedBytes > remaining;
+}
+
+template<typename Regions>
+bool partialBaseOverlayable(const Context& context, const Regions& base, std::uint64_t begin, std::uint64_t end) {
+    auto found = std::upper_bound(base.begin(), base.end(), begin, [](std::uint64_t value, const auto& region) { return value < region.begin; });
+    if (found == base.begin()) return false;
+    --found;
+    if (found->end <= begin) return false;
+    const auto mergedBegin = found->begin;
+    auto mergedEnd = found->end;
+    std::uint64_t covered = begin;
+    for (; found != base.end() && covered < end; ++found) {
+        if (found->begin > covered || found->direct == nullptr || found->mirror != nullptr || found->sparse) return false;
+        covered = std::max(covered, found->end);
+        mergedEnd = std::max(mergedEnd, found->end);
+    }
+    return covered >= end && mergedImportExceedsBudget(context, mergedEnd - mergedBegin);
+}
+
 }
 
 void GuestBufferMemory::addDescriptorRegion(std::uint64_t address, std::size_t bytes, bool atomic, bool swept, bool readOnly) {
@@ -7028,6 +7062,7 @@ void GuestBufferMemory::addDescriptorRegion(std::uint64_t address, std::size_t b
     const auto end = begin == address ? address + bytes : (address + bytes + 3) & ~std::uint64_t{3};
     const Region* inside = nullptr;
     bool overlay = false;
+    bool partialOverlay = false;
     switch (baseOverlap(begin, end, &inside)) {
         case BaseOverlap::Inside:
             if (!servesView(*inside, begin)) {
@@ -7045,6 +7080,11 @@ void GuestBufferMemory::addDescriptorRegion(std::uint64_t address, std::size_t b
                 readsOverBase.emplace_back(begin, end);
                 break;
             }
+            if (overlayStagingAvailable(readOnly) && partialBaseOverlayable(context, space->base, begin, end) && GuestMemory::DescribeCommitted(begin, static_cast<std::size_t>(end - begin)).whole) {
+                overlay = true;
+                partialOverlay = true;
+                break;
+            }
             Spaces().dissolvedOverlap.fetch_add(1, std::memory_order_relaxed);
             dissolveSpace(false);
             break;
@@ -7058,6 +7098,7 @@ void GuestBufferMemory::addDescriptorRegion(std::uint64_t address, std::size_t b
     region.swept = swept;
     region.lastView = begin;
     region.overlay = overlay;
+    region.partialOverlay = partialOverlay;
     auto committed = GuestMemory::DescribeCommitted(begin, static_cast<std::size_t>(end - begin));
     if (!committed.whole) {
         // A GPU heap bound whole while the guest commits its pages on demand, or a descriptor left
@@ -8275,8 +8316,12 @@ GuestBufferMemory::StagingWindow GuestBufferMemory::stagingWindow(const Region& 
     return context.memoryPolicy.residentOnlyStaging && !region.swept && !region.overlay && bytes >= ResidentMinBytes && bytes <= residentWrittenMax() && changedCopyBacks(context) && region.begin % 4u == 0 ? StagingWindow::ResidentOnly : StagingWindow::None;
 }
 
+bool GuestBufferMemory::overlayStagingAvailable(bool readOnly) const {
+    return !readOnly && bdaStagingEnabled() && stagingAllowed && addressStaging && gpuCopiesEnabled() && writtenShadowEnabled() && Recorder::Active() != nullptr;
+}
+
 bool GuestBufferMemory::overlayCandidate(const Region& inside, bool readOnly) const {
-    return !readOnly && bdaStagingEnabled() && stagingAllowed && addressStaging && gpuCopiesEnabled() && writtenShadowEnabled() && inside.direct != nullptr && inside.mirror == nullptr && !inside.sparse && Recorder::Active() != nullptr;
+    return overlayStagingAvailable(readOnly) && inside.direct != nullptr && inside.mirror == nullptr && !inside.sparse;
 }
 
 void GuestBufferMemory::resolveOverlays() {
@@ -8287,25 +8332,65 @@ void GuestBufferMemory::resolveOverlays() {
     if (members.empty()) return;
     std::vector<bool> drop(regions.size(), false);
     if (space == nullptr) {
-        for (const auto member : members) drop[member] = true;
+        for (const auto member : members) {
+            if (regions[member].partialOverlay) {
+                regions[member].overlay = false;
+                regions[member].partialOverlay = false;
+            } else {
+                drop[member] = true;
+            }
+        }
     }
     std::sort(members.begin(), members.end(), [&](std::size_t left, std::size_t right) { return regions[left].begin < regions[right].begin; });
+    bool dissolve = false;
     for (std::size_t first = 0; space != nullptr && first < members.size();) {
         Region cluster{regions[members[first]].begin, regions[members[first]].end, true, {}, nullptr};
         cluster.overlay = true;
+        bool hasPartial = false;
         auto last = first;
         for (; last < members.size() && (last == first || regions[members[last]].begin < cluster.end); ++last) {
             cluster.end = std::max(cluster.end, regions[members[last]].end);
             cluster.atomic = cluster.atomic || regions[members[last]].atomic;
             cluster.swept = cluster.swept || regions[members[last]].swept;
+            hasPartial = hasPartial || regions[members[last]].partialOverlay;
         }
         const auto crosses = [&](std::uint64_t begin, std::uint64_t end) { return begin < cluster.end && cluster.begin < end && (begin < cluster.begin || end > cluster.end); };
-        const Region* inside = nullptr;
-        bool keep = baseOverlap(cluster.begin, cluster.end, &inside) == BaseOverlap::Inside && inside != nullptr && inside->direct != nullptr && inside->mirror == nullptr && stagingEligible(cluster, true);
-        keep = keep && std::none_of(servedInsideBase.begin(), servedInsideBase.end(), [&](const auto& range) { return crosses(range.first, range.second); });
-        keep = keep && std::none_of(regions.begin(), regions.end(), [&](const Region& region) { return !region.overlay && region.begin < cluster.end && cluster.begin < region.end; });
+        const auto overlaps = [&](std::uint64_t begin, std::uint64_t end) { return begin < cluster.end && cluster.begin < end; };
+        bool keep = false;
+        if (hasPartial) {
+            keep = overlayStagingAvailable(false) && partialBaseOverlayable(context, space->base, cluster.begin, cluster.end);
+            keep = keep && std::none_of(servedInsideBase.begin(), servedInsideBase.end(), [&](const auto& range) { return overlaps(range.first, range.second); });
+            keep = keep && std::none_of(regions.begin(), regions.end(), [&](const Region& region) { return !region.overlay && overlaps(region.begin, region.end); });
+            keep = keep && std::none_of(readsOverBase.begin(), readsOverBase.end(), [&](const auto& range) { return overlaps(range.first, range.second); });
+            if (!keep) {
+                dissolve = true;
+                break;
+            }
+        } else {
+            const Region* inside = nullptr;
+            keep = baseOverlap(cluster.begin, cluster.end, &inside) == BaseOverlap::Inside && inside != nullptr && inside->direct != nullptr && inside->mirror == nullptr && stagingEligible(cluster, true);
+            keep = keep && std::none_of(servedInsideBase.begin(), servedInsideBase.end(), [&](const auto& range) { return crosses(range.first, range.second); });
+            keep = keep && std::none_of(regions.begin(), regions.end(), [&](const Region& region) { return !region.overlay && region.begin < cluster.end && cluster.begin < region.end; });
+        }
         for (auto member = first; member < last; ++member) drop[members[member]] = !keep;
         first = last;
+    }
+    if (dissolve) {
+        dissolveSpace(false);
+        Spaces().dissolvedOverlap.fetch_add(1, std::memory_order_relaxed);
+        std::size_t kept = 0;
+        for (std::size_t index = 0; index < regions.size(); ++index) {
+            if (regions[index].partialOverlay) {
+                regions[index].overlay = false;
+                regions[index].partialOverlay = false;
+            } else if (regions[index].overlay) {
+                continue;
+            }
+            if (kept != index) regions[kept] = std::move(regions[index]);
+            ++kept;
+        }
+        regions.erase(regions.begin() + static_cast<std::ptrdiff_t>(kept), regions.end());
+        return;
     }
     std::size_t kept = 0;
     for (std::size_t index = 0; index < regions.size(); ++index) {
@@ -8318,8 +8403,8 @@ void GuestBufferMemory::resolveOverlays() {
 
 void GuestBufferMemory::UploadPrepare(bool addressable) {
     Require(!prepared && !uploaded, "guest memory was already uploaded");
-    prepared = true;
     resolveOverlays();
+    prepared = true;
     servedInsideBase.clear();
     const bool orderedDisjoint = std::adjacent_find(regions.begin(), regions.end(), [](const Region& previous, const Region& next) {
         return previous.begin >= next.begin || previous.end > next.begin;
@@ -8786,7 +8871,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
             StorageTexture::PublishShadowsOnly(heapsBegin, queried, PublishScope::Whole, "address-based heaps");
         }
     }
-    if (!gpuCopies.empty()) recordGpuCopies(gpuCopies, addressable);
+    if (!gpuCopies.empty()) recordGpuCopies(gpuCopies, addressable, true);
     addAddressStoreSpans();
     if (!shadowOverlays.empty() && space != nullptr && writes.empty() && regions.empty()) {
         const auto digest = hashShadowOverlays(shadowOverlays);
@@ -9177,6 +9262,10 @@ bool carriedShadowsEnabled() {
 }
 
 
+struct CarriedShadow;
+using CarriedMap = std::map<std::pair<std::uint64_t, std::uint64_t>, CarriedShadow>;
+using CarriedRecency = std::list<CarriedMap::iterator>;
+
 struct CarriedShadow {
     std::shared_ptr<Buffer> buffer;
     VkDevice device = VK_NULL_HANDLE;
@@ -9186,13 +9275,15 @@ struct CarriedShadow {
     std::uint64_t generation = 0;
     std::uint64_t aliasGeneration = 0;
     GuestTopology topology;
+    CarriedRecency::iterator recent{};
 };
 
 struct CarriedShadows {
-    static constexpr std::size_t MaxEntries = 256;
+    static constexpr std::size_t MaxEntries = 1024;
     static constexpr std::uint64_t MaxBytes = std::uint64_t{512} << 20u;
     AgcDriver::Mutex mutex;
-    std::map<std::pair<std::uint64_t, std::uint64_t>, CarriedShadow> entries;
+    CarriedMap entries;
+    CarriedRecency recency;
     std::uint64_t bytes = 0;
 };
 
@@ -9210,6 +9301,7 @@ void clearCarriedShadows(VkDevice device) {
             continue;
         }
         shadows.bytes -= entry->first.second - entry->first.first;
+        shadows.recency.erase(entry->second.recent);
         entry = shadows.entries.erase(entry);
     }
 }
@@ -9224,6 +9316,7 @@ CarriedShadow takeCarriedShadow(const Context& context, const Recorder& recorder
         if (found == shadows.entries.end()) return {};
         shadow = std::move(found->second);
         shadows.bytes -= end - begin;
+        shadows.recency.erase(shadow.recent);
         shadows.entries.erase(found);
     }
     const auto bytes = static_cast<std::size_t>(end - begin);
@@ -9637,7 +9730,11 @@ void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder, std::span<c
     auto& shadows = Carried();
     const auto forget = [&](const Region& region) {
         std::lock_guard lock(shadows.mutex);
-        if (shadows.entries.erase({region.begin, region.end}) != 0) shadows.bytes -= region.end - region.begin;
+        const auto found = shadows.entries.find({region.begin, region.end});
+        if (found == shadows.entries.end()) return;
+        shadows.bytes -= region.end - region.begin;
+        shadows.recency.erase(found->second.recent);
+        shadows.entries.erase(found);
     };
     std::uint64_t generation = 0;
     for (const auto& region : regions) {
@@ -9660,17 +9757,30 @@ void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder, std::span<c
         }
         const auto note = newestViewNote(recorder, topology.views);
         std::lock_guard lock(shadows.mutex);
-        auto [entry, inserted] = shadows.entries.try_emplace({region.begin, region.end});
-        if (inserted) shadows.bytes += bytes;
-        entry->second = {region.buffer, context.device, recorder.Id(), serial, note, generation, region.carriedAliasGeneration.value_or(generation), std::move(topology)};
-        if (shadows.entries.size() > CarriedShadows::MaxEntries || shadows.bytes > CarriedShadows::MaxBytes) {
-            shadows.entries.clear();
-            shadows.bytes = 0;
+        const std::pair<std::uint64_t, std::uint64_t> key{region.begin, region.end};
+        const auto aliasGeneration = region.carriedAliasGeneration.value_or(generation);
+        if (const auto entry = shadows.entries.find(key); entry != shadows.entries.end()) {
+            const auto recent = entry->second.recent;
+            shadows.recency.splice(shadows.recency.end(), shadows.recency, recent);
+            entry->second = {region.buffer, context.device, recorder.Id(), serial, note, generation, aliasGeneration, std::move(topology), recent};
+        } else {
+            CarriedRecency node;
+            node.emplace_back();
+            const auto [inserted, added] = shadows.entries.try_emplace(key, CarriedShadow{region.buffer, context.device, recorder.Id(), serial, note, generation, aliasGeneration, std::move(topology), node.begin()});
+            node.front() = inserted;
+            shadows.recency.splice(shadows.recency.end(), node);
+            shadows.bytes += bytes;
+        }
+        while (!shadows.recency.empty() && (shadows.entries.size() > CarriedShadows::MaxEntries || shadows.bytes > CarriedShadows::MaxBytes)) {
+            const auto oldest = shadows.recency.front();
+            shadows.recency.pop_front();
+            shadows.bytes -= oldest->first.second - oldest->first.first;
+            shadows.entries.erase(oldest);
         }
     }
 }
 
-void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool addressable) {
+void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool addressable, bool fresh) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     static const bool capture = std::getenv("APS5_CAPTURE_GPU_COPIES") != nullptr;
     Require(!capture || CaptureTrace::Enabled(), "GPU copy capture requires APS5_CAPTURE_TRACE");
@@ -9753,8 +9863,8 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
                 expected.assign(snapshotBytes.begin(), snapshotBytes.end());
             }
         }
-        recorder->Keep(region->buffer);
         if (region->resident && region->deviceLocal && residentCurrent(region->begin, region->end, region->buffer, *recorder, pendingWriter)) {
+            recorder->Keep(region->buffer);
             copiedBytes -= bytes;
             region->snapshot.clear();
             if (residentCopyHook != nullptr) residentCopyHook(region->begin, region->end, false);
@@ -9765,11 +9875,18 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
         region->carriedAliasGeneration = carried.buffer != nullptr ? std::optional{carried.aliasGeneration} : std::nullopt;
         if (carried.buffer != nullptr) {
             carriedShadowCopies.fetch_add(1, std::memory_order_relaxed);
-            if (carried.buffer->Handle() != region->buffer->Handle()) {
-                CopyBuffer(context, commands, carried.buffer->Handle(), 0, region->buffer->Handle(), 0, bytes);
+            if (carried.buffer->Handle() == region->buffer->Handle()) {
+                recorder->Keep(region->buffer);
+            } else if (fresh && (!addressable || carried.buffer->HasDeviceAddress()) && carried.buffer->Size() >= bytes) {
+                region->buffer = carried.buffer;
+                recorder->Keep(region->buffer);
+            } else {
                 recorder->Keep(carried.buffer);
+                recorder->Keep(region->buffer);
+                CopyBuffer(context, commands, carried.buffer->Handle(), 0, region->buffer->Handle(), 0, bytes);
             }
         } else {
+            recorder->Keep(region->buffer);
             CopyBuffer(context, commands, copySource, copyOffset, region->buffer->Handle(), 0, bytes);
             AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::StagingCopyIn, bytes);
         }
@@ -9812,13 +9929,13 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
     for (auto* region : copies) {
         const auto bytes = static_cast<std::size_t>(region->end - region->begin);
         const bool addressed = addressedChangedCopyBacks(context);
-        if (!changedCopyBacks(context) || (addressed && region->buffer->DeviceAddress() == 0) || !WritesOverlap(region->begin, bytes)) {
+        if (!changedCopyBacks(context) || (addressed && !region->buffer->HasDeviceAddress()) || !WritesOverlap(region->begin, bytes)) {
             region->shadowCopy = nullptr;
             continue;
         }
         if (region->shadowCopy == nullptr) region->shadowCopy = region->releasedShadowCopy.lock();
         if (region->shadowCopy == nullptr) region->shadowCopy = changedCopySnapshot(context, bytes, addressed);
-        if (region->shadowCopy == nullptr || (addressed && region->shadowCopy->DeviceAddress() == 0)) {
+        if (region->shadowCopy == nullptr || (addressed && !region->shadowCopy->HasDeviceAddress())) {
             region->shadowCopy = nullptr;
             continue;
         }
@@ -10075,7 +10192,11 @@ std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::AddressRanges() 
     } else if (regionsOverlap) {
         std::vector<ShaderRecompiler::BdaAbi::Range> live;
         std::vector<ShaderRecompiler::BdaAbi::Range> copies;
-        for (const auto& region : regions) (region.direct != nullptr || region.mirror != nullptr ? live : copies).push_back(addressRange(region));
+        std::vector<ShaderRecompiler::BdaAbi::Range> overlays;
+        for (const auto& region : regions) {
+            if (region.overlay) overlays.push_back(addressRange(region));
+            else (region.direct != nullptr || region.mirror != nullptr ? live : copies).push_back(addressRange(region));
+        }
         std::vector<ShaderRecompiler::BdaAbi::Range> liveParts;
         AppendDisjoint(live, liveParts);
         std::vector<ShaderRecompiler::BdaAbi::Range> copyParts;
@@ -10083,6 +10204,15 @@ std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::AddressRanges() 
         std::vector<ShaderRecompiler::BdaAbi::Range> uncovered;
         AppendUncovered(copyParts, liveParts, uncovered);
         result = MergeByBegin(liveParts, uncovered);
+        if (!overlays.empty()) {
+            std::sort(overlays.begin(), overlays.end(), [](const auto& left, const auto& right) { return left.begin < right.begin; });
+            std::vector<ShaderRecompiler::BdaAbi::Range> overlayParts;
+            AppendDisjoint(overlays, overlayParts);
+            std::vector<ShaderRecompiler::BdaAbi::Range> cut;
+            cut.reserve(result.size() + overlayParts.size());
+            AppendUncovered(result, overlayParts, cut);
+            result = MergeByBegin(cut, overlayParts);
+        }
     } else {
         result.reserve(regions.size());
         for (const auto& region : regions) result.push_back(addressRange(region));
@@ -10964,7 +11094,7 @@ void GuestBufferMemory::RecordStagingCopies(Recorder& recorder) {
         flushStorageOverViews(region->begin, region->end, "cached copied buffer region");
     }
     if (profile) Copies().stagedReused.fetch_add(copies.size(), std::memory_order_relaxed);
-    recordGpuCopies(copies, false);
+    recordGpuCopies(copies, false, false);
 }
 
 std::uint64_t ImageMirrorSerial(const Context& context, std::uint64_t address, std::size_t bytes) {
