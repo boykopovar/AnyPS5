@@ -142,7 +142,7 @@ static unsigned long NativeScriptedRead(FT_Stream stream, unsigned long offset, 
                                                    stream->size, offset, output, count));
 }
 
-static bool SameSeekResult(GuestLibrary& library, FT_Library native, const std::vector<unsigned char>& font, int rejected, std::uint64_t failure, int& seeks) {
+static bool OpensWithSameSeekResult(GuestLibrary& library, FT_Library native, const std::vector<unsigned char>& font, int rejected, std::uint64_t failure, int& seeks) {
     SeekScript guestScript{0, 0, rejected, failure};
     SeekScript nativeScript{0, 0, rejected, 1};
     GuestStreamRec guestStream{};
@@ -159,13 +159,14 @@ static bool SameSeekResult(GuestLibrary& library, FT_Library native, const std::
     FT_Open_Args nativeArgs{FT_OPEN_STREAM, nullptr, 0, nullptr, &nativeStream, nullptr, 0, nullptr};
     GuestFaceRec* face = nullptr;
     FT_Face expected = nullptr;
-    FT_Error error = FT_Open_Face(native, &nativeArgs, 0, &expected);
+    const FT_Error error = FT_Open_Face(native, &nativeArgs, 0, &expected);
     Require(FT_Open_Face_nid_postfix(&library, &guestArgs, 0, &face) == error);
     Require((face != nullptr) == (expected != nullptr) && (error == 0) == (face != nullptr));
     if (face) {
         SameFace(face, expected, true);
-        error = FT_Load_Glyph(expected, 1, FT_LOAD_NO_SCALE);
-        Require(FT_Load_Glyph_nid_postfix(face, 1, FT_LOAD_NO_SCALE) == error);
+        const FT_Error loadError = FT_Load_Glyph(expected, 1, FT_LOAD_NO_SCALE);
+        Require(rejected >= 0 || loadError == 0);
+        Require(FT_Load_Glyph_nid_postfix(face, 1, FT_LOAD_NO_SCALE) == loadError);
         Require(FT_Done_Face_nid_postfix(face) == 0 && FT_Done_Face(expected) == 0);
     }
     Require(guestScript.seeks == nativeScript.seeks && guestScript.reads == nativeScript.reads && guestScript.reads > 0);
@@ -175,15 +176,15 @@ static bool SameSeekResult(GuestLibrary& library, FT_Library native, const std::
 
 static void CheckStreamSeeks(GuestLibrary& library, FT_Library native, const std::vector<unsigned char>& font) {
     int total = 0;
-    Require(SameSeekResult(library, native, font, -1, 1, total) && total > 0);
+    Require(OpensWithSameSeekResult(library, native, font, -1, 1, total) && total > 0);
     for (const std::uint64_t failure : {std::uint64_t{1}, std::uint64_t{1} << 32, ~std::uint64_t{0}}) {
-        int failures = 0;
+        int openFailures = 0;
         for (int rejected = 0; rejected < total; ++rejected) {
             int seeks = 0;
-            if (!SameSeekResult(library, native, font, rejected, failure, seeks)) ++failures;
+            if (!OpensWithSameSeekResult(library, native, font, rejected, failure, seeks)) ++openFailures;
             Require(seeks > rejected);
         }
-        Require(failures > 0);
+        Require(openFailures > 0);
     }
 }
 
