@@ -89,6 +89,7 @@ public:
         remove(_ranges, begin, end);
         remove(_fresh, begin, end);
         cut(begin, end);
+        _topology.fetch_add(1, std::memory_order_release);
         uffdio_register registration{};
         registration.range.start = begin;
         registration.range.len = end - begin;
@@ -105,18 +106,20 @@ public:
         }
         insert(_ranges, begin, end);
         insert(_fresh, begin, end);
+        _topology.fetch_add(1, std::memory_order_release);
     }
 
     static const char* RegistrationFailure() {
         return t_registrationFailure;
     }
 
-    bool Unregister(std::uintptr_t begin, std::uintptr_t end) {
+    bool Unregister(std::uintptr_t begin, std::uintptr_t end, bool keepAliases) {
         if (!Available() || end <= begin) return false;
         std::unique_lock lock(_lock);
         const bool watched = remove(_ranges, begin, end);
         remove(_fresh, begin, end);
-        cut(begin, end);
+        if (!keepAliases) cut(begin, end);
+        _topology.fetch_add(1, std::memory_order_release);
         return watched;
     }
 
@@ -126,6 +129,76 @@ public:
         if (!covers(first, first + bytes) || !covers(second, second + bytes)) return false;
         link(first, first + bytes, second);
         link(second, second + bytes, first);
+        for (const auto view : {first, second}) {
+            remove(_fresh, view, view + bytes);
+            insert(_fresh, view, view + bytes);
+        }
+        return true;
+    }
+
+    std::uint64_t Topology() const {
+        return _topology.load(std::memory_order_acquire);
+    }
+
+    std::uint64_t LinkVersion() const {
+        return _linkVersion.load(std::memory_order_acquire);
+    }
+
+    bool AliasRanges(std::uintptr_t begin, std::uintptr_t end, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count, std::uint64_t* stamp) {
+        *count = 0;
+        if (!Available() || end <= begin || capacity == 0) return false;
+        std::shared_lock lock(_lock);
+        if (!covers(begin, end) && translations(begin, end).empty()) return false;
+        if (stamp != nullptr) *stamp = _linkVersion.load(std::memory_order_relaxed);
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> found{{begin, end}};
+        const auto limit = 4 * capacity;
+        for (std::size_t next = 0; next < found.size(); ++next) {
+            const auto [from, to] = found[next];
+            if (!covers(from, to)) {
+                ranges[0] = begin;
+                ranges[1] = end;
+                *count = 1;
+                return false;
+            }
+            for (const auto& [left, right, partner] : translations(from, to)) {
+                std::vector<std::pair<std::uintptr_t, std::uintptr_t>> pieces{{partner, partner + (right - left)}};
+                for (const auto& [low, high] : found) {
+                    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> remaining;
+                    for (const auto& [first, last] : pieces) {
+                        if (high <= first || last <= low) {
+                            remaining.emplace_back(first, last);
+                            continue;
+                        }
+                        if (first < low) remaining.emplace_back(first, low);
+                        if (high < last) remaining.emplace_back(high, last);
+                    }
+                    pieces = std::move(remaining);
+                }
+                for (const auto& piece : pieces) {
+                    if (found.size() == limit) {
+                        *count = capacity;
+                        return false;
+                    }
+                    found.push_back(piece);
+                }
+            }
+        }
+        std::sort(found.begin(), found.end());
+        std::size_t merged = 0;
+        for (const auto& [first, last] : found) {
+            if (merged != 0 && first <= ranges[2 * merged - 1]) {
+                ranges[2 * merged - 1] = std::max<std::uintptr_t>(ranges[2 * merged - 1], last);
+                continue;
+            }
+            if (merged == capacity) {
+                *count = capacity;
+                return false;
+            }
+            ranges[2 * merged] = first;
+            ranges[2 * merged + 1] = last;
+            ++merged;
+        }
+        *count = merged;
         return true;
     }
 
@@ -306,6 +379,7 @@ private:
         _links.emplace(begin, Link{end, partner});
         _linkBytes = std::max(_linkBytes, end - begin);
         _linkVersion.fetch_add(1, std::memory_order_release);
+        _topology.fetch_add(1, std::memory_order_release);
     }
 
     void cut(std::uintptr_t begin, std::uintptr_t end) {
@@ -329,6 +403,7 @@ private:
             const auto partner = it->second.partner;
             _links.erase(it);
             _linkVersion.fetch_add(1, std::memory_order_release);
+            _topology.fetch_add(1, std::memory_order_release);
             std::vector<std::pair<std::uintptr_t, std::uintptr_t>> pieces{{0, bytes}};
             for (const auto base : {from, partner}) {
                 const auto low = std::min(bytes, begin > base ? begin - base : 0);
@@ -537,6 +612,7 @@ private:
     std::multimap<std::uintptr_t, Link> _links;
     std::uintptr_t _linkBytes = 0;
     std::atomic<std::uint64_t> _linkVersion{0};
+    std::atomic<std::uint64_t> _topology{1};
 };
 
 const bool g_opened = (Watch::Get(), true);
@@ -728,6 +804,29 @@ public:
         if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.first < last && first < trap.last; })) return false;
         _hostWrites.emplace_back(first, last);
         return true;
+    }
+
+    int TrapProtection(std::uintptr_t address, std::uintptr_t limit, std::uintptr_t* runEnd) {
+        *runEnd = limit;
+        if (!_trapping.load(std::memory_order_acquire)) return -1;
+        const auto page = pageStart(address);
+        const std::lock_guard lock(_lock);
+        if (!closed(page)) {
+            for (const auto& trap : _traps) {
+                for (auto at = std::max(trap.first, page); at < trap.last && at < *runEnd; at += PageBytes) {
+                    if (trap.open[(at - trap.first) / PageBytes] == 0) {
+                        *runEnd = at;
+                        break;
+                    }
+                }
+            }
+            return -1;
+        }
+        const bool known = protectionIs(page, page + PageBytes, PROT_READ | PROT_WRITE);
+        auto end = page + PageBytes;
+        while (end < limit && closed(end) && protectionIs(end, end + PageBytes, PROT_READ | PROT_WRITE) == known) end += PageBytes;
+        *runEnd = std::min(end, limit);
+        return known ? PROT_READ | PROT_WRITE : -1;
     }
 
 private:
@@ -1159,7 +1258,9 @@ public:
     }
 
     bool HandleFault(std::uintptr_t address) {
-        return _available && record(address);
+        if (!_available) return false;
+        if (readTrapped(address)) return resolveTrap(address, false);
+        return record(address);
     }
 
     enum class Take { All, Armed, Fresh };
@@ -1312,6 +1413,11 @@ public:
         _bypass.store(bypass, std::memory_order_release);
     }
 
+    void SetReadTrapLock(void (*acquire)(), void (*release)()) {
+        _lockAcquire.store(acquire, std::memory_order_release);
+        _lockRelease.store(release, std::memory_order_release);
+    }
+
     bool TrapReads(std::uintptr_t begin, std::uintptr_t end) {
         if (!_available || end <= begin || _resolver.load(std::memory_order_acquire) == nullptr) return false;
         const auto first = pageStart(begin);
@@ -1341,6 +1447,36 @@ public:
             });
         }
         for (const auto& [runBegin, runEnd] : runs) trapped(context, runBegin, runEnd);
+    }
+
+    bool ResolveReadTrapsLater(std::uintptr_t begin, std::uintptr_t end) {
+        if (!_available || end <= begin || !_trapping.load(std::memory_order_acquire)) return false;
+        std::vector<std::uintptr_t> firsts;
+        {
+            const Lock lock(_lock);
+            std::uintptr_t previous = 0;
+            forEachPage(pageStart(begin), pageEnd(end), [&](std::uintptr_t page, std::uint8_t& state) {
+                if ((state & ReadTrapped) == 0) return;
+                if (firsts.empty() || previous + _page != page) firsts.push_back(page);
+                previous = page;
+            });
+        }
+        for (const auto page : firsts) {
+            Slot* slot = nullptr;
+            for (auto& candidate : _slots) {
+                unsigned expected = Free;
+                if (candidate.state.compare_exchange_strong(expected, Claimed, std::memory_order_acq_rel)) {
+                    slot = &candidate;
+                    break;
+                }
+            }
+            if (slot == nullptr) break;
+            slot->page = page;
+            slot->detached = true;
+            slot->state.store(Queued, std::memory_order_release);
+            semaphore_signal(_wake);
+        }
+        return !firsts.empty();
     }
 
     void ReleaseReads(std::uintptr_t begin, std::uintptr_t end) {
@@ -1513,6 +1649,13 @@ private:
         return mach_vm_read_overwrite(mach_task_self(), address, sizeof(value), reinterpret_cast<mach_vm_address_t>(&value), &copied) == KERN_SUCCESS && copied == sizeof(value);
     }
 
+    bool readTrapped(std::uintptr_t address) {
+        if (!_trapping.load(std::memory_order_acquire)) return false;
+        const FaultLock lock(_lock);
+        const auto* state = pageState(pageStart(address));
+        return state != nullptr && (*state & ReadTrapped) != 0;
+    }
+
     bool resolveTrap(std::uintptr_t address, bool write) {
         if (!_trapping.load(std::memory_order_acquire)) return false;
         const auto page = pageStart(address);
@@ -1587,11 +1730,17 @@ private:
                 unsigned expected = Queued;
                 if (!slot.state.compare_exchange_strong(expected, Running, std::memory_order_acq_rel)) continue;
                 const auto page = slot.page;
+                const bool detached = slot.detached;
                 waitForResolving(page, page + _page);
-                resolve(page, page + _page);
+                resolve(page, page + _page, _lockAcquire.load(std::memory_order_acquire), _lockRelease.load(std::memory_order_acquire));
                 {
                     const Lock lock(_lock);
                     untrap(page, page + _page);
+                }
+                if (detached) {
+                    slot.detached = false;
+                    slot.state.store(Free, std::memory_order_release);
+                    continue;
                 }
                 if (slot.detached) {
                     slot.detached = false;
@@ -1604,7 +1753,8 @@ private:
         }
     }
 
-    void resolve(std::uintptr_t begin, std::uintptr_t end) {
+    void resolve(std::uintptr_t begin, std::uintptr_t end, void (*acquire)() = nullptr, void (*release)() = nullptr) {
+        if (acquire != nullptr) acquire();
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> taken;
         const auto self = pthread_self();
         {
@@ -1612,6 +1762,7 @@ private:
             taken = takeTraps(begin, end);
             for (const auto& [first, last] : taken) _resolving.push_back({first, last, self});
         }
+        if (release != nullptr) release();
         if (taken.empty()) return;
         const auto resolver = _resolver.load(std::memory_order_acquire);
         for (const auto& [first, last] : taken) resolver(first, last);
@@ -1848,6 +1999,8 @@ private:
     std::atomic<bool> _trapping{false};
     std::atomic<void (*)(std::uintptr_t, std::uintptr_t)> _resolver{nullptr};
     std::atomic<bool (*)()> _bypass{nullptr};
+    std::atomic<void (*)()> _lockAcquire{nullptr};
+    std::atomic<void (*)()> _lockRelease{nullptr};
     std::once_flag _resolverStarted;
     std::atomic<bool> _resolverRunning{false};
     pthread_t _resolverThread{};
@@ -1894,7 +2047,10 @@ public:
                 ++it;
             }
         }
-        for (const auto& trap : dropped) restore(trap);
+        for (auto& trap : dropped) {
+            clearOpened(trap);
+            restore(trap);
+        }
         if (!dropped.empty()) _dropped.fetch_add(1, std::memory_order_release);
     }
 
@@ -1959,8 +2115,9 @@ public:
         const std::lock_guard lock(_lock);
         const auto found = std::find_if(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner == 0 && trap.begin == begin && trap.end == end; });
         if (found == _traps.end()) return;
-        const auto released = std::move(*found);
+        auto released = std::move(*found);
         _traps.erase(found);
+        clearOpened(released);
         _dropped.fetch_add(1, std::memory_order_release);
         restore(released);
     }
@@ -1975,8 +2132,14 @@ public:
             if (!closed(page)) return retryOpen(page);
             const auto bypass = _bypass.load(std::memory_order_acquire);
             if (self == _resolverThread.load(std::memory_order_acquire) || ownedBy(page, self) || (bypass != nullptr && bypass())) {
-                for (auto& trap : _traps)
-                    if (trap.first <= page && page < trap.last) trap.open[(page - trap.first) / PageBytes] = 1;
+                for (auto& trap : _traps) {
+                    if (page < trap.first || page >= trap.last) continue;
+                    trap.open[(page - trap.first) / PageBytes] = 1;
+                    if (!trap.opened) {
+                        trap.opened = true;
+                        _openedTraps.fetch_add(1, std::memory_order_release);
+                    }
+                }
                 ++_generation;
                 return protect(page, page + PageBytes, PAGE_READWRITE);
             }
@@ -2000,6 +2163,25 @@ public:
         slot->thread.store(0, std::memory_order_release);
         slot->state.store(Free, std::memory_order_release);
         return true;
+    }
+
+    void Rearm() {
+        if (_openedTraps.load(std::memory_order_acquire) == 0) return;
+        const std::lock_guard lock(_lock);
+        for (auto it = _traps.begin(); it != _traps.end();) {
+            if (!it->opened || it->owner != 0) {
+                ++it;
+            } else if (closeOpened(*it)) {
+                clearOpened(*it);
+                ++it;
+            } else {
+                auto released = std::move(*it);
+                it = _traps.erase(it);
+                clearOpened(released);
+                _dropped.fetch_add(1, std::memory_order_release);
+                restore(released);
+            }
+        }
     }
 
     bool Awaits(DWORD thread) const {
@@ -2051,6 +2233,7 @@ private:
         DWORD owner;
         std::uint64_t batch;
         std::vector<std::uint8_t> open;
+        bool opened = false;
     };
 
     struct KeepErrors {
@@ -2159,7 +2342,13 @@ private:
         }
         if (taken.empty()) return;
         const auto resolver = _resolver.load(std::memory_order_acquire);
-        for (const auto& [first, last] : taken) resolver(first, last);
+        std::size_t stored = 0;
+        try {
+            for (; stored < taken.size(); ++stored) resolver(taken[stored].first, taken[stored].second);
+        } catch (...) {
+            abandon(batch, taken, stored);
+            throw;
+        }
         const std::lock_guard lock(_lock);
         std::vector<Trap> resolved;
         for (auto it = _traps.begin(); it != _traps.end();) {
@@ -2170,7 +2359,74 @@ private:
                 ++it;
             }
         }
-        for (const auto& trap : resolved) restore(trap);
+        for (auto& trap : resolved) {
+            clearOpened(trap);
+            restore(trap);
+        }
+    }
+
+    void abandon(std::uint64_t batch, const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& taken, std::size_t stored) noexcept {
+        const std::lock_guard lock(_lock);
+        const auto storedEnd = taken.begin() + static_cast<std::ptrdiff_t>(stored);
+        for (auto it = _traps.begin(); it != _traps.end();) {
+            if (it->batch != batch) {
+                ++it;
+                continue;
+            }
+            if (std::find(taken.begin(), storedEnd, std::pair{it->begin, it->end}) != storedEnd) {
+                auto removed = std::move(*it);
+                it = _traps.erase(it);
+                clearOpened(removed);
+                restore(removed);
+                continue;
+            }
+            for (std::size_t page = 0; page < it->open.size(); ++page) {
+                if (it->open[page] == 0) continue;
+                closeAgain(it->first + page * PageBytes);
+                it->open[page] = 0;
+            }
+            clearOpened(*it);
+            it->owner = 0;
+            it->batch = 0;
+            ++it;
+        }
+        ++_generation;
+    }
+
+    bool closeOpened(Trap& trap) {
+        bool all = true;
+        bool changed = false;
+        for (auto run = trap.open.begin(); run != trap.open.end();) {
+            run = std::find(run, trap.open.end(), 1);
+            if (run == trap.open.end()) break;
+            const auto stop = std::find(run, trap.open.end(), 0);
+            const auto first = trap.first + static_cast<std::uintptr_t>(run - trap.open.begin()) * PageBytes;
+            const auto last = trap.first + static_cast<std::uintptr_t>(stop - trap.open.begin()) * PageBytes;
+            if (protect(first, last, PAGE_NOACCESS)) {
+                std::fill(run, stop, std::uint8_t{0});
+                changed = true;
+            } else {
+                protect(first, last, PAGE_READWRITE);
+                all = false;
+            }
+            run = stop;
+        }
+        if (changed) ++_generation;
+        return all;
+    }
+
+    void clearOpened(Trap& trap) {
+        if (!trap.opened) return;
+        trap.opened = false;
+        _openedTraps.fetch_sub(1, std::memory_order_release);
+    }
+
+    static void closeAgain(std::uintptr_t page) noexcept {
+        if (protect(page, page + PageBytes, PAGE_NOACCESS)) return;
+        MEMORY_BASIC_INFORMATION memory{};
+        if (VirtualQuery(reinterpret_cast<const void*>(page), &memory, sizeof(memory)) == sizeof(memory) && (memory.State != MEM_COMMIT || memory.Protect == PAGE_NOACCESS)) return;
+        std::fprintf(stderr, "read traps: cannot close page %p again after a failed resolution\n", reinterpret_cast<void*>(page));
+        std::abort();
     }
 
     void waitForResolving(std::uintptr_t begin, std::uintptr_t end) {
@@ -2258,6 +2514,7 @@ private:
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _hostWrites;
     std::uint64_t _generation = 0;
     std::uint64_t _batches = 0;
+    std::atomic<std::size_t> _openedTraps{0};
     std::atomic<bool> _trapping{false};
     std::atomic<void (*)(std::uintptr_t, std::uintptr_t)> _resolver{nullptr};
     std::atomic<bool (*)()> _bypass{nullptr};
@@ -2302,13 +2559,17 @@ void GuestWriteWatchRegister_nid_postfix(const void* pointer, std::size_t bytes)
 #endif
 }
 
-bool GuestWriteWatchUnregister_nid_postfix(const void* pointer, std::size_t bytes) {
+bool GuestWriteWatchUnregister_nid_postfix(const void* pointer, std::size_t bytes, [[maybe_unused]] bool keepAliases) {
 #ifdef APS5_GUEST_WRITE_WATCH
     const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
 #if defined(APS5_LINUX_READ_TRAPS)
     ReadTraps::Get().Forget(begin, begin + bytes);
 #endif
+#if defined(APS5_LINUX_READ_TRAPS)
+    return Watch::Get().Unregister(begin, begin + bytes, keepAliases);
+#else
     return Watch::Get().Unregister(begin, begin + bytes);
+#endif
 #elif defined(APS5_WINDOWS_READ_TRAPS)
     const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
     ReadTraps::Get().Forget(begin, begin + bytes);
@@ -2328,6 +2589,40 @@ bool GuestWriteWatchAlias_nid_postfix(const void* first, const void* second, std
     static_cast<void>(second);
     static_cast<void>(bytes);
     return false;
+#endif
+}
+
+bool GuestWriteWatchAliasRanges_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count, std::uint64_t* stamp) {
+    *count = 0;
+    if (stamp != nullptr) *stamp = 0;
+    if (bytes == 0 || address + bytes < address || capacity == 0) return false;
+#if defined(__linux__) && defined(PAGEMAP_SCAN) && defined(UFFD_FEATURE_WP_ASYNC)
+    return Watch::Get().AliasRanges(address, address + bytes, ranges, capacity, count, stamp);
+#elif defined(APS5_GUEST_WRITE_WATCH)
+    if (!Watch::Get().Covers(address, address + bytes)) return false;
+    ranges[0] = address;
+    ranges[1] = address + bytes;
+    *count = 1;
+    return true;
+#else
+    static_cast<void>(ranges);
+    return false;
+#endif
+}
+
+std::uint64_t GuestWriteWatchAliasSerial_nid_postfix() {
+#if defined(__linux__) && defined(PAGEMAP_SCAN) && defined(UFFD_FEATURE_WP_ASYNC)
+    return Watch::Get().Topology();
+#else
+    return 0;
+#endif
+}
+
+std::uint64_t GuestWriteWatchLinkSerial_nid_postfix() {
+#if defined(__linux__) && defined(PAGEMAP_SCAN) && defined(UFFD_FEATURE_WP_ASYNC)
+    return Watch::Get().LinkVersion();
+#else
+    return 0;
 #endif
 }
 
@@ -2464,6 +2759,8 @@ int GuestWriteWatchProtect_nid_postfix(void* pointer, std::size_t bytes, int pro
 int GuestWriteWatchProtection_nid_postfix(std::uintptr_t address, std::uintptr_t limit, std::uintptr_t* runEnd) {
 #if defined(__APPLE__)
     return Watch::Get().Protection(address, limit, runEnd);
+#elif defined(APS5_LINUX_READ_TRAPS)
+    return ReadTraps::Get().TrapProtection(address, limit, runEnd);
 #else
     static_cast<void>(address);
     *runEnd = limit;
@@ -2524,6 +2821,15 @@ void GuestWriteWatchSetReadTrapBypass_nid_postfix(bool (*bypass)()) {
 #endif
 }
 
+void GuestWriteWatchSetReadTrapLock_nid_postfix(void (*acquire)(), void (*release)()) {
+#if defined(__APPLE__)
+    Watch::Get().SetReadTrapLock(acquire, release);
+#else
+    static_cast<void>(acquire);
+    static_cast<void>(release);
+#endif
+}
+
 bool GuestWriteWatchTrapReads_nid_postfix(std::uintptr_t address, std::size_t bytes) {
 #if defined(__APPLE__)
     return bytes != 0 && address + bytes > address && Watch::Get().TrapReads(address, address + bytes);
@@ -2549,6 +2855,16 @@ void GuestWriteWatchReadTraps_nid_postfix(std::uintptr_t address, std::size_t by
 #endif
 }
 
+bool GuestWriteWatchResolveReadTrapsLater_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+#if defined(__APPLE__)
+    return bytes != 0 && address + bytes > address && Watch::Get().ResolveReadTrapsLater(address, address + bytes);
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    return false;
+#endif
+}
+
 void GuestWriteWatchReleaseReads_nid_postfix(std::uintptr_t address, std::size_t bytes) {
 #if defined(__APPLE__)
     if (bytes != 0 && address + bytes > address) Watch::Get().ReleaseReads(address, address + bytes);
@@ -2557,6 +2873,12 @@ void GuestWriteWatchReleaseReads_nid_postfix(std::uintptr_t address, std::size_t
 #else
     static_cast<void>(address);
     static_cast<void>(bytes);
+#endif
+}
+
+void GuestWriteWatchRearmReadTraps_nid_postfix() {
+#if defined(APS5_WINDOWS_READ_TRAPS)
+    ReadTraps::Get().Rearm();
 #endif
 }
 

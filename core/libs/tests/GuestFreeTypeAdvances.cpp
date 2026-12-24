@@ -217,8 +217,32 @@ static std::vector<unsigned char> OtfCffFont() {
     return font;
 }
 
+static void CheckFastOnlyKeepsGuestSlot(Fixture& fixture) {
+    for (const std::int32_t flags : std::array<std::int32_t, 3>{FT_ADVANCE_FLAG_FAST_ONLY, FT_ADVANCE_FLAG_FAST_ONLY | FT_LOAD_NO_SCALE,
+             FT_ADVANCE_FLAG_FAST_ONLY | FT_LOAD_NO_SCALE | FT_LOAD_VERTICAL_LAYOUT}) {
+        fixture.Load(1);
+        auto* slot = fixture.guest->glyph;
+        Require(slot->outline.n_points > 0);
+        slot->outline.points[0].x += 137;
+        slot->outline.flags ^= 2;
+        const auto point = slot->outline.points[0].x;
+        const auto outlineFlags = slot->outline.flags;
+        const auto slotBefore = *slot;
+        std::array<FT_Fixed, 2> expected{};
+        Require(FT_Get_Advance(fixture.native, 1, flags, expected.data()) == FT_Err_Unimplemented_Feature);
+        Require(FT_Get_Advances(fixture.native, 0, 2, flags, expected.data()) == FT_Err_Unimplemented_Feature);
+        std::array<std::int64_t, 2> actual{Sentinel, Sentinel};
+        Require(FT_Get_Advance_nid_postfix(fixture.guest, 1, flags, actual.data()) == FT_Err_Unimplemented_Feature);
+        Require(FT_Get_Advances_nid_postfix(fixture.guest, 0, 2, flags, actual.data()) == FT_Err_Unimplemented_Feature);
+        Require(actual[0] == Sentinel && actual[1] == Sentinel);
+        Require(std::memcmp(&slotBefore, slot, sizeof(slotBefore)) == 0);
+        Require(slot->outline.points[0].x == point && slot->outline.flags == outlineFlags);
+    }
+}
+
 static void CheckCff() {
     Fixture fixture(CffFont());
+    CheckFastOnlyKeepsGuestSlot(fixture);
     for (const std::int32_t flags : std::array<std::int32_t, 4>{FT_LOAD_NO_SCALE, FT_LOAD_NO_HINTING,
              FT_ADVANCE_FLAG_FAST_ONLY | FT_LOAD_NO_SCALE, FT_LOAD_DEFAULT}) {
         CheckSingle(fixture, 1, flags);

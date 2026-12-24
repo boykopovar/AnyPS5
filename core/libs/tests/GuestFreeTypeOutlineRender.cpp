@@ -161,6 +161,53 @@ static void CompareSpans(GuestLibrary& library, FT_Library native, const Shape& 
     Require(params.clipBox.xMax == nativeParams.clip_box.xMax && params.clipBox.yMax == nativeParams.clip_box.yMax);
 }
 
+static void CompareIgnoringUnusedCallbacks(GuestLibrary& library, FT_Library native, const Shape& shape, std::int32_t flags) {
+    std::vector<GuestVector> guestPoints;
+    for (const FT_Vector& point : shape.points) guestPoints.push_back({point.x, point.y});
+    std::vector<FT_Vector> nativePoints = shape.points;
+    std::vector<unsigned char> tags = shape.tags;
+    std::vector<unsigned short> contours = shape.contours;
+    const auto count = static_cast<std::uint16_t>(shape.points.size());
+    GuestOutline guest{1, count, guestPoints.data(), tags.data(), contours.data(), 0};
+    FT_Outline expected{1, count, nativePoints.data(), tags.data(), contours.data(), 0};
+    const bool mono = (flags & FT_RASTER_FLAG_AA) == 0;
+    const std::int32_t pitch = mono ? 2 : 12;
+    std::vector<unsigned char> guestPixels(static_cast<std::size_t>(pitch) * 12, 0);
+    std::vector<unsigned char> nativePixels = guestPixels;
+    const unsigned char mode = mono ? FT_PIXEL_MODE_MONO : FT_PIXEL_MODE_GRAY;
+    const GuestBitmap guestBitmap{12, 12, pitch, guestPixels.data(), static_cast<std::uint16_t>(mono ? 2 : 256), mode, 0, nullptr};
+    FT_Bitmap nativeBitmap{12, 12, pitch, nativePixels.data(), guestBitmap.num_grays, mode, 0, nullptr};
+    std::vector<Span> guestSpans;
+    std::vector<Span> nativeSpans;
+    void* const blackSpans = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    void* const bitTest = reinterpret_cast<void*>(std::uintptr_t{0x20});
+    void* const bitSet = reinterpret_cast<void*>(std::uintptr_t{0x30});
+    GuestRasterParams params{};
+    params.target = &guestBitmap;
+    params.flags = flags;
+    params.blackSpans = blackSpans;
+    params.bitTest = bitTest;
+    params.bitSet = bitSet;
+    FT_Raster_Params nativeParams{};
+    nativeParams.target = &nativeBitmap;
+    nativeParams.flags = flags;
+    nativeParams.black_spans = reinterpret_cast<FT_SpanFunc>(blackSpans);
+    nativeParams.bit_test = reinterpret_cast<FT_Raster_BitTest_Func>(bitTest);
+    nativeParams.bit_set = reinterpret_cast<FT_Raster_BitSet_Func>(bitSet);
+    if (flags & FT_RASTER_FLAG_DIRECT) {
+        params.graySpans = reinterpret_cast<void*>(&Collect);
+        params.user = &guestSpans;
+        nativeParams.gray_spans = NativeCollect;
+        nativeParams.user = &nativeSpans;
+    }
+    errno = 71;
+    Require(FT_Outline_Render_nid_postfix(&library, &guest, &params) == FT_Outline_Render(native, &expected, &nativeParams));
+    Require(errno == 71 && params.source == &guest);
+    Require(params.blackSpans == blackSpans && params.bitTest == bitTest && params.bitSet == bitSet);
+    Require(guestPixels == nativePixels && guestSpans == nativeSpans);
+    Require((flags & FT_RASTER_FLAG_DIRECT) ? !guestSpans.empty() : std::any_of(guestPixels.begin(), guestPixels.end(), [](unsigned char value) { return value != 0; }));
+}
+
 static void CheckInvalidOutlinePreservesOutputs(GuestLibrary& library, FT_Library native) {
     Shape shape = Square();
     shape.points[1].x = 0x1000001;
@@ -325,6 +372,8 @@ int main() {
         for (const unsigned char mode : {static_cast<unsigned char>(FT_PIXEL_MODE_GRAY), static_cast<unsigned char>(FT_PIXEL_MODE_MONO)}) CompareNegativePitchBitmap(library, native, make(), mode);
         CompareSpans(library, native, make(), false);
         CompareSpans(library, native, make(), true);
+        for (const std::int32_t flags : {0, FT_RASTER_FLAG_AA, FT_RASTER_FLAG_AA | FT_RASTER_FLAG_DIRECT})
+            CompareIgnoringUnusedCallbacks(library, native, make(), flags);
     }
     Shape square = Square();
     std::vector<GuestVector> points;

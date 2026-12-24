@@ -2,6 +2,7 @@
 #include <elfpatcher/macos/MacOsImage.hpp>
 #include <domain/ImportModule.hpp>
 #include <elfpatcher/general/ElfConstants.hpp>
+#include <elfpatcher/general/ProcessParameterRecord.hpp>
 #include <elfpatcher/windows/WindowsLoadImage.hpp>
 #include <elfpatcher/windows/WindowsRelocationBuilder.hpp>
 #include <io/BufferUtils.hpp>
@@ -66,17 +67,18 @@ std::vector<std::uint8_t> MacOsMachOPatcher::Patch(std::vector<std::uint8_t> sou
     Windows::WindowsLoadImage image(sourceElf, originalHeaders, true, fixedBase ? *fixedBase - Windows::LoadRva : Windows::ImageBase);
     if (originalPltGotVaddr != 0)
         image.GetRva(originalPltGotVaddr, 8);
-    const auto relocations = Windows::WindowsRelocationBuilder().Apply(image, dynamicSection, originalHeaders);
+    const auto relocations = Windows::WindowsRelocationBuilder().Apply(image, dynamicSection, originalHeaders, true);
     const auto needed = ReadNeededLibraries(dynamicSection);
     if (traceImports && std::find(needed.begin(), needed.end(), "libc.prx") == needed.end())
         throw Domain::RelinkerException("--trace-imports requires libc.prx among the libraries");
 
+    const auto recordedHeaders = WithProcessParameterRecord(originalHeaders);
     MacOsImageInput input;
     input.Executable = true;
     input.Identifier = identifier;
     input.FunctionSymbolRoots = functionSymbolRoots;
     input.Source = &sourceElf;
-    input.Headers = &originalHeaders;
+    input.Headers = &recordedHeaders;
     input.Image = &image;
     input.Message = message;
     for (std::size_t offset = 24; offset < dynamicSection.DynSymData.size(); offset += 24) {
@@ -96,9 +98,11 @@ std::vector<std::uint8_t> MacOsMachOPatcher::Patch(std::vector<std::uint8_t> sou
         }
     }
     input.Rebases = relocations.BaseRelocations;
+    input.TlsModuleSlots = relocations.TlsModuleRelocations;
     for (const auto& import : relocations.Imports) {
-        input.Binds.push_back({"_" + import.Name, import.TargetRva, static_cast<std::int64_t>(import.Addend), import.Weak});
-        if (traceImports && import.Function && !import.Weak && import.Addend == 0 && !import.Name.empty())
+        const auto name = import.Name == "vNe1w4diLCs" ? std::string("Aps5GuestTlsGetAddr_nid_no_patch") : import.Name;
+        input.Binds.push_back({"_" + name, import.TargetRva, static_cast<std::int64_t>(import.Addend), import.Weak});
+        if (traceImports && import.Function && import.Addend == 0 && !import.Name.empty())
             input.Traced.push_back({import.TargetRva, import.Name, import.Library});
     }
     input.TraceImports = traceImports;

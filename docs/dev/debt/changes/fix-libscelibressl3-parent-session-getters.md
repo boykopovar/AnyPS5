@@ -1,0 +1,5 @@
+# libSceLibreSsl3
+
+## add Functional
+
+- [SSL_get1_session and SSL_get_peer_certificate](../../../core/libs/prx/libSceLibreSsl3/src/Ssl.cpp) (libSceLibreSsl3) - nothing is checked on the console. The module's `SSL_new` forwards to libSceLibreSsl and returns that library's connection layout, so a connection with a method other than this module's `TLS_method` reads the session at offset 128 of that layout. Without a session both return null, as `SSL_get_peer_certificate` does without a peer certificate; with one, the parent-layout path throws before taking a reference because this module's retain/release and libSceLibreSsl's `X509_free` assume different layouts. Connections with this module's `TLS_method` now return the 4.0-layout session and peer certificate with their counts raised through `SSL_SESSION_up_ref` and `X509_up_ref`, and null when absent; unmeasured on console. On the console this module's `SSL_new` builds LibreSSL 3.x; that layout difference is not measured. Closes when: compared with the console.

@@ -1,5 +1,7 @@
 import argparse
 import difflib
+import errno
+import io
 import os
 import posixpath
 import re
@@ -11,7 +13,7 @@ from check_conventions import DEBT as INDEX, debt_name
 
 DEBT_DIR = "docs/dev/debt"
 HEADING = re.compile(r"^(#{1,6}) (.+?)\s*$")
-LINK = re.compile(r"\]\((?:<((?:[^<>\n\\]|\\.)*)>|([^)\s<][^)\s]*))\)")
+LINK = re.compile(r"\]\((?:<((?:[^<>\n\\]|\\.)*)>|([^)\s<][^)\s]*))(\s+(?:\"(?:[^\"\n\\]|\\.)*\"|'(?:[^'\n\\]|\\.)*'|\((?:[^)\n\\]|\\.)*\))\s*)?\)")
 
 
 def parse(text):
@@ -60,7 +62,8 @@ def relink_unfenced(text, source, destination):
         path, _, anchor = target.partition("#")
         resolved = posixpath.normpath(posixpath.join(posixpath.dirname(source), path)) if path else source
         moved = posixpath.relpath(resolved, posixpath.dirname(destination)) + ("#" + anchor if anchor else "")
-        return "](<" + moved + ">)" if angled else "](" + moved + ")"
+        title = match.group(3) or ""
+        return "](<" + moved + ">" + title + ")" if angled else "](" + moved + title + ")"
 
     runs = list(re.finditer(r"`+", text))
     result = []
@@ -254,7 +257,7 @@ def command_split(root):
     if index_note() not in index:
         index.insert(1, index_note())
     write_lf(root / INDEX, render_index(index))
-    print("\n".join(sorted(debt_file(name) for name in files)))
+    write_stdout("\n".join(sorted(debt_file(name) for name in files)) + "\n")
 
 
 def git(root, *args, check=True):
@@ -363,7 +366,33 @@ def command_resolve(root):
         sys.exit(str(error))
     write_lf(root / INDEX, ours)
     git(root, "add", "--", INDEX, *touched)
-    print("\n".join(touched))
+    write_stdout("\n".join(touched) + "\n")
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main(argv=None):

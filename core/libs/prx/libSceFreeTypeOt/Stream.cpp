@@ -1,4 +1,5 @@
 #include "prx/libSceFreeTypeOt/include/Stream.hpp"
+#include "prx/libSceFreeTypeOt/include/System.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
@@ -124,6 +125,7 @@ int ReadAt(GuestStreamRec* stream, std::uint64_t pos, std::uint8_t* buffer, std:
     std::uint64_t readBytes;
     if (record.read) {
         readBytes = record.read(stream, pos, buffer, count);
+        if (!count && readBytes && OtIsFileStream(record)) return InvalidStreamOperation;
     } else {
         readBytes = record.size - pos;
         if (readBytes > count) readBytes = count;
@@ -505,6 +507,9 @@ int APS5_VABI FT_Stream_ReadFields_nid_postfix(GuestStreamRec* stream, const Gue
             return finish();
         }
         if (!cursor) refuse("null frame cursor");
+        if (Address(cursor) > Address(record.limit) || bytes > Address(record.limit) - Address(cursor)) {
+            refuse("numeric field exceeds frame");
+        }
         std::uint8_t raw[4]{};
         copyIn(raw, cursor, bytes);
         std::uint64_t value = little ? LittleEndian(raw, bytes) : BigEndian(raw, bytes);
