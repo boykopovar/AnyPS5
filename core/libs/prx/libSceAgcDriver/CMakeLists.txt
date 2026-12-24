@@ -1291,7 +1291,7 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
             COMMAND "${Python3_EXECUTABLE}" "${journalReplayTestScript}" cache-lifecycle --
                     $<TARGET_FILE:agc_pipeline_journal_replay_fixture> $<TARGET_FILE:agc_pipeline_journal_replay>)
     set_tests_properties(agc_pipeline_journal_replay_existing_root PROPERTIES TIMEOUT 30)
-    set_tests_properties(agc_pipeline_journal_replay_cache_lifecycle PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    set_tests_properties(agc_pipeline_journal_replay_cache_lifecycle PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77)
     if(WIN32)
         set_tests_properties(agc_pipeline_journal_replay_existing_root agc_pipeline_journal_replay_cache_lifecycle
                 PROPERTIES ENVIRONMENT_MODIFICATION

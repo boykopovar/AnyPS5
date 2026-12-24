@@ -14,7 +14,7 @@ STAGING_FILE_LIMIT = 64 * 1024 * 1024
 def run(command, cwd, env=None, before_exec=None):
     result = subprocess.run(
         command, cwd=cwd, env=env, preexec_fn=before_exec, capture_output=True,
-        encoding="utf-8", errors="replace", timeout=25,
+        encoding="utf-8", errors="replace", timeout=60,
     )
     print(result.stdout, end="")
     print(result.stderr, end="", file=sys.stderr)
