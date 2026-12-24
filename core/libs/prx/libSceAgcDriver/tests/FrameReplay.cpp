@@ -25,6 +25,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -881,7 +882,7 @@ void appendRegister(std::vector<std::uint32_t>& commands, std::uint32_t opcode, 
     commands.insert(commands.end(), {0xc0010000u | (opcode << 8u), offset, value});
 }
 
-void appendDepthDraw(std::vector<std::uint32_t>& commands, const std::uint32_t* vertex, const std::uint32_t* pixel, const float* color, std::uint64_t depth, std::uint64_t htile, bool depthCopy, std::uint32_t copySample = 0, std::uint32_t samplesLog2 = DepthSamplesLog2) {
+void appendDepthDraw(std::vector<std::uint32_t>& commands, const std::uint32_t* vertex, const std::uint32_t* pixel, const float* color, std::uint64_t depth, std::uint64_t htile, bool depthCopy, std::uint32_t copySample = 0, std::uint32_t samplesLog2 = DepthSamplesLog2, std::span<const std::pair<std::uint32_t, std::uint32_t>> changed = {}) {
     const auto colorAddress = at(color);
     const bool multisampled = samplesLog2 != 0u;
     const auto locations = depthCopy || !multisampled ? 0u : StandardLocations4x;
@@ -919,6 +920,7 @@ void appendDepthDraw(std::vector<std::uint32_t>& commands, const std::uint32_t* 
     };
     appendRegister(commands, 0x79, 0x242, 4);
     for (const auto& [offset, value] : context) appendRegister(commands, 0x69, offset, value);
+    for (const auto& [offset, value] : changed) appendRegister(commands, 0x69, offset, value);
     for (const auto& [offset, value] : shader) appendRegister(commands, 0x76, offset, value);
     commands.insert(commands.end(), {0xc0012d00u, 3u, 2u});
 }
@@ -1287,6 +1289,97 @@ std::vector<std::byte> replayed(const std::filesystem::path& tool, const std::fi
     const auto code = runTool(command);
     check(code == 0, "agc_frame_replay exited with " + std::to_string(code));
     return readFile(dump);
+}
+
+std::vector<std::byte> contentsAtFirstSubmit(const FrameCaptureReader& reader, std::uint64_t address, std::size_t bytes) {
+    auto result = snapshotOf(reader, address, bytes);
+    bool started = false;
+    for (const auto& call : reader.Calls()) {
+        started = started || call.kind == FrameCallKind::FrameStart;
+        if (started && call.kind == FrameCallKind::Submit) break;
+        if (call.kind != FrameCallKind::Memory) continue;
+        for (const auto& chunk : reader.Chunks()) {
+            if (chunk.kind != FrameMemoryKind::Delta || chunk.group != call.values.at(0) || chunk.address + chunk.bytes <= address || address + bytes <= chunk.address) continue;
+            const auto piece = reader.Read(chunk);
+            const auto first = std::max(chunk.address, address);
+            const auto last = std::min(chunk.address + chunk.bytes, address + bytes);
+            std::memcpy(result.data() + (first - address), piece.data() + (first - chunk.address), static_cast<std::size_t>(last - first));
+        }
+    }
+    return result;
+}
+
+template <typename Texel>
+std::ptrdiff_t countTexels(const std::vector<std::byte>& bytes, Texel value) {
+    std::vector<Texel> texels(bytes.size() / sizeof(Texel));
+    std::memcpy(texels.data(), bytes.data(), texels.size() * sizeof(Texel));
+    return std::count(texels.begin(), texels.end(), value);
+}
+
+void testDepthDrawnBeforeCapture(const std::filesystem::path& tool, bool sixteenBits) {
+    constexpr std::size_t StencilOffset = 2 * HtileOffset;
+    constexpr std::size_t Bytes = CopyTexels * sizeof(float);
+    constexpr std::uint8_t DrawnStencil = 0x5a;
+    const char* directory = std::getenv("APS5_FRAME_CAPTURE");
+    check(directory != nullptr && *directory != '\0', "APS5_FRAME_CAPTURE is not set");
+    const std::filesystem::path capture(directory);
+    const auto layout = allocate();
+    const auto planes = allocate();
+    auto* const target = reinterpret_cast<float*>(layout.source);
+    std::fill(target, target + CopyTexels, Untouched);
+    auto* const shaders = reinterpret_cast<std::byte*>(layout.secondCommands);
+    const auto* const vertex = registerShader(shaders, DepthVertexCode, 2);
+    const auto* const pixel = registerShader(shaders + 1024, DepthPixelCode, 1);
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+
+    const auto submit = [&](std::uint32_t* words, bool depthCopy) {
+        const auto stencil = at(planes.base + StencilOffset);
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> changed;
+        if (sixteenBits) {
+            changed = {{0x010, 1u | (24u << 4u) | (1u << 20u) | (1u << 29u)}, {0x000, 0u}};
+        } else {
+            changed = {{0x011, 0x20000181u}, {0x013, static_cast<std::uint32_t>(stencil >> 8u)}, {0x015, static_cast<std::uint32_t>(stencil >> 8u)}, {0x01b, static_cast<std::uint32_t>(stencil >> 40u)}, {0x01d, static_cast<std::uint32_t>(stencil >> 40u)}, {0x10b, 3u << 4u}, {0x10c, 0x01ffff00u | DrawnStencil}};
+            if (!depthCopy) changed.emplace_back(0x200, 0x777u);
+        }
+        std::vector<std::uint32_t> commands;
+        appendDepthDraw(commands, vertex, pixel, target, at(planes.base), at(planes.base + HtileOffset), depthCopy, 0, 0, changed);
+        std::copy(commands.begin(), commands.end(), words);
+        Packet packet{words, static_cast<std::uint32_t>(commands.size()), 0, {}};
+        check(sceAgcDriverSubmitDcb(&packet) == 0, depthCopy ? "the recorded draw was not submitted" : "the depth draw was not submitted");
+    };
+    submit(layout.firstCommands, false);
+    AgcDriverWaitIdle_nid_postfix();
+    flip();
+    submit(layout.firstCommands + CommandBytes / 2 / sizeof(std::uint32_t), true);
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+    for (const auto offset : {std::size_t{0}, StencilOffset}) {
+        std::vector<std::byte> plane(HtileOffset);
+        AgcDriver::GuestMemory::ReadCommittedUnsynced(at(planes.base + offset), plane);
+        check(AgcDriver::AllZero(plane), "the recorder changed the title's memory under a depth or stencil plane");
+    }
+    AgcDriver::GuestMemory::FlushGpuWrites(at(target), Bytes);
+    const auto covered = std::count(target, target + CopyTexels, sixteenBits ? 1.0f : DrawnDepth);
+    check(covered != 0 && covered != CopyTexels, "the depth triangle covered " + std::to_string(covered) + " texels, expected an edge through the target");
+    AgcDriverShutdown_nid_postfix();
+
+    const auto verify = [&](const std::vector<std::byte>& depth, const std::vector<std::byte>& stencil, const std::string& where) {
+        const auto texels = sixteenBits ? countTexels(depth, static_cast<std::uint16_t>(std::lrint(DrawnDepth * 65535.0f))) : countTexels(depth, DrawnDepth);
+        check(texels == covered, where + " holds " + std::to_string(texels) + " of the " + std::to_string(covered) + " depth texels drawn before the capture");
+        if (sixteenBits) return;
+        const auto references = countTexels(stencil, DrawnStencil);
+        check(references == covered, where + " holds " + std::to_string(references) + " of the " + std::to_string(covered) + " stencil texels drawn before the capture");
+    };
+    const FrameCaptureReader reader(capture);
+    verify(contentsAtFirstSubmit(reader, at(planes.base), HtileOffset), contentsAtFirstSubmit(reader, at(planes.base + StencilOffset), HtileOffset), "the capture");
+    const auto recorded = std::string("\"depth_planes\":") + (sixteenBits ? "1" : "2") + ",";
+    check(reader.Header().find(recorded) != std::string::npos && reader.Header().find("\"depth_planes_left\":0") != std::string::npos, "the capture header does not count the depth planes: " + reader.Header());
+
+    const auto replay = replayed(tool, capture, planes.base, StencilOffset + HtileOffset, " --verify-reset --repeat 2");
+    check(replay.size() == StencilOffset + HtileOffset, "the replay dumped " + std::to_string(replay.size()) + " bytes of the depth planes");
+    const auto part = [&](std::size_t offset) { return std::vector<std::byte>(replay.begin() + static_cast<std::ptrdiff_t>(offset), replay.begin() + static_cast<std::ptrdiff_t>(offset + HtileOffset)); };
+    verify(part(0), part(StencilOffset), "the replay's memory");
 }
 
 void testCaptureStoppedByFailure(const std::filesystem::path& tool, bool terminated) {
@@ -1855,9 +1948,9 @@ int main(int argc, char** argv) {
         {"capture_driver_failure", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, false); }},
         {"capture_terminated", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, true); }}};
     const std::map<std::string, void (*)(const std::filesystem::path&)> restored{
-        {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_kept_words", testRewindControlsKeptAnywhere}, {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"single_sample_depth", testSingleSampleDepthPasses}};
+        {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_kept_words", testRewindControlsKeptAnywhere}, {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"single_sample_depth", testSingleSampleDepthPasses}, {"depth_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, false); }}, {"depth16_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, true); }}};
     if (argc != 2 && !(argc == 3 && (mode == "concurrent" || mode == "subpage" || mode == "pipelines" || mode == "reservation_error" || mode == "rewind" || mode == "rewind_reuse" || mode == "rewind_shared_tail" || mode == "rewind_settled_tail" || rewound.contains(mode) || restored.contains(mode)))) {
-        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|allocation_ranges|gpu_only|rewind_after_last_call|unfinished_exit|capture_driver_failure|capture_terminated]\n");
+        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|depth_before_capture|depth16_before_capture|allocation_ranges|gpu_only|rewind_after_last_call|unfinished_exit|capture_driver_failure|capture_terminated]\n");
         return 2;
     }
     int status = 0;
