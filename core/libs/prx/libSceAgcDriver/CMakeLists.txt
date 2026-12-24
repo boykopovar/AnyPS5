@@ -1007,7 +1007,7 @@ if(BUILD_TESTING)
     endif()
 
     add_test(NAME agc_driver_lookahead_recompile_refusal_skipped COMMAND agc_driver_lookahead_recompile_refusal_tests)
-    set_tests_properties(agc_driver_lookahead_recompile_refusal_skipped PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_SKIP_REFUSED_DISPATCHES=1;APS5_GROUP_CAPTURE_ALL_QUEUES=1" TIMEOUT 60 SKIP_RETURN_CODE 77 PASS_REGULAR_EXPRESSION "lookahead recompile refusal test passed" FAIL_REGULAR_EXPRESSION "APS5_SKIP_REFUSED_DISPATCHES: skipping")
+    set_tests_properties(agc_driver_lookahead_recompile_refusal_skipped PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_SKIP_REFUSED_DISPATCHES=1;APS5_GROUP_CAPTURE_ALL_QUEUES=1;APS5_NO_PIPELINE_DISPATCH=1" TIMEOUT 60 SKIP_RETURN_CODE 77 PASS_REGULAR_EXPRESSION "lookahead recompile refusal test passed" FAIL_REGULAR_EXPRESSION "APS5_SKIP_REFUSED_DISPATCHES: skipping")
     if(WIN32)
         set_tests_properties(agc_driver_lookahead_recompile_refusal_skipped PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
