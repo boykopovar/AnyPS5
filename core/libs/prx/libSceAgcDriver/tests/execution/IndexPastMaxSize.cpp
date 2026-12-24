@@ -64,6 +64,7 @@ struct Case {
     std::uint32_t indexType = 0;
     bool restart = false;
     bool quadList = false;
+    bool noColorTarget = false;
 };
 
 AgcDriver::Pm4::DrawParameters Resolve(const Case& test) {
@@ -132,6 +133,12 @@ void Draw(AgcDriver::VulkanDevice& device, const Case& test, const std::function
     state.blend.colorWriteMask = 15;
     state.blends = {state.blend};
     state.blendConstants = {};
+    if (test.noColorTarget) {
+        state.hasColorTarget = false;
+        state.color = {};
+        state.colors.clear();
+        state.blends.clear();
+    }
     device.Draw(state, Resolve(test), shaders, {}, nullptr, nullptr, 0, nullptr, std::nullopt, deviceCurrent);
     if (keptBytes != nullptr) *keptBytes = AgcDriver::Graphics::Recorder::Active()->OpenKeptBytes();
     device.WaitIdle();
@@ -175,19 +182,24 @@ int main() {
             Check(test, columns);
         }
         {
-            constexpr std::uint32_t Count = 1u << 20u;
-            const Case waiting{"pending index write", &Points, Point, 1, Count};
+            const Case waiting{"pending index write", &Points, Point, 1, 3};
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             auto* recorder = AgcDriver::Graphics::Recorder::Active();
             Require(recorder != nullptr && recorder->HasTimeline(), "no recorder with a timeline");
             static_cast<void>(recorder->Commands());
             recorder->NotePendingWrite(reinterpret_cast<std::uintptr_t>(Indices16.data()), sizeof(Indices16));
             unsigned resumed = 0;
-            std::size_t kept = 0;
-            Draw(*device, waiting, [&] { ++resumed; return true; }, &kept);
+            Draw(*device, waiting, [&] { ++resumed; return true; });
             Require(resumed == 1, "the padded draw waited for its indices with the GPU mutex held");
-            Require(kept >= Count * sizeof(std::uint16_t), "the zero-padded index buffer was not charged to the recorder's kept bytes");
             Check(waiting, {8, 20});
+        }
+        {
+            constexpr std::uint32_t Count = 1u << 20u;
+            Case charged{"kept zero-padded indices", &Points, Point, 1, Count};
+            charged.noColorTarget = true;
+            std::size_t kept = 0;
+            Draw(*device, charged, {}, &kept);
+            Require(kept >= Count * sizeof(std::uint16_t), "the zero-padded index buffer was not charged to the recorder's kept bytes");
         }
         try {
             Draw(*device, {"INDEX_COUNT far past MAX_SIZE", &Points, Point, 1, 0xffffffffu});
