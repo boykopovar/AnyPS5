@@ -570,7 +570,7 @@ std::filesystem::path MakeSibling(const std::filesystem::path& root, const Conte
     return sibling / FileName();
 }
 
-constexpr std::array<std::string_view, 23> SeedingModes{"seed-housekeeping", "own-file", "seed-missing-root", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-driver-uuid", "seed-truncated", "seed-header-size", "seed-optout", "seed-alloc", "seed-driver-alloc", "seed-unloaded", "seed-concurrent-writer", "seed-fifo", "seed-lost", "seed-save-alloc", "seed-damaged", "seed-link", "seed-no-load", "seed-no-save"};
+constexpr std::array<std::string_view, 24> SeedingModes{"seed-housekeeping", "own-file", "seed-missing-root", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-driver-uuid", "seed-truncated", "seed-header-size", "seed-optout", "seed-alloc", "seed-driver-alloc", "seed-unloaded", "seed-read-only", "seed-concurrent-writer", "seed-fifo", "seed-lost", "seed-save-alloc", "seed-damaged", "seed-link", "seed-no-load", "seed-no-save"};
 
 std::byte CacheByte(VkPipelineCache cache, std::size_t index) {
     std::lock_guard lock(mutex);
@@ -927,6 +927,26 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
         PipelineCache again(context, properties);
         Check(merges == 1 && CacheSize(again.Handle()) == 4096, "seeding did not run once the switch was removed");
         std::puts("seed-optout: the switch disabled seeding and left the folder open to it");
+        return 0;
+    }
+    if (mode == "seed-read-only") {
+        merges = 0;
+        {
+            PipelineCache cache(context, properties, true, true);
+            Check(merges == 0 && CacheSize(cache.Handle()) == 64, "a read-only cache with no sibling was seeded");
+        }
+        Check(!std::filesystem::exists(marker), "a read-only cache with no sibling left a marker");
+        MakeSibling(root, context, properties, older, 4096);
+        merges = 0;
+        {
+            PipelineCache cache(context, properties, true, true);
+            Check(merges == 0 && CacheSize(cache.Handle()) == 64, "a read-only cache was seeded");
+            cache.SaveNow();
+        }
+        Check(!std::filesystem::exists(marker) && !std::filesystem::exists(own), "a read-only cache wrote a marker or its cache file");
+        PipelineCache again(context, properties);
+        Check(merges == 1 && CacheSize(again.Handle()) == 4096, "a read-only cache stopped the next cache from seeding");
+        std::puts("seed-read-only: a read-only cache neither seeded nor wrote and the next cache seeded");
         return 0;
     }
     if (mode == "seed-unloaded") {

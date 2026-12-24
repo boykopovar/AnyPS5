@@ -1,5 +1,7 @@
 import argparse
+import errno
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -134,12 +136,38 @@ def run(args, directory):
         filename = f"{case}.log" if attempt == 1 else f"{case}-{attempt}.log"
         (directory / filename).write_bytes(log)
         results.append({"case": case, "status": status, "returncode": code, "log": filename})
-        print(json.dumps(results[-1]), flush=True)
+        write_stdout(json.dumps(results[-1]) + "\n")
     summary = {"provider": "host" if args.host else "guest", "module_sha256": module_hash,
                "selection": getattr(args, "suite", None) or "custom",
                "excluded_cases": [case for case in CASES if case not in args.cases], "cases": results}
     (directory / "results.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return 0 if all(result["status"] == "passed" for result in results) else 1
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main():
@@ -176,7 +204,7 @@ def main():
         directory = resolve_cli_path(args.output) if args.output else Path(tempfile.mkdtemp(prefix="anyps5-jobmanager-"))
         if args.output:
             directory.mkdir(parents=True, exist_ok=False)
-        print(f"Artifacts: {directory}", flush=True)
+        write_stdout(f"Artifacts: {directory}\n")
         return run(args, directory)
     except (AuditError, OSError, Refused, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(str(error), file=sys.stderr)
