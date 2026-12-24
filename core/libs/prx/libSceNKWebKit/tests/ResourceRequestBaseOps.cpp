@@ -849,6 +849,18 @@ static void TestRemoveCredentials() {
     Require(request.url.userStart == 8 && request.url.userEnd == 12 && request.url.passwordEnd == 17);
     request.url.bits = 3;
 
+    for (const auto& [userStart, passwordEnd, hostEnd] : {std::array<unsigned, 3>{8, 100, 24}, {8, 100, 100}, {30, 31, 24}, {8, 25, 24}}) {
+        request.url.userStart = userStart;
+        request.url.passwordEnd = passwordEnd;
+        request.url.hostEnd = hostEnd;
+        request.platformRequestUpdated = true;
+        Require(Throws([&] { _ZN7WebCore19ResourceRequestBase17removeCredentialsEv(&request); }));
+        Require(request.platformRequestUpdated && request.url.impl == &credentialed && credentialed.refCount == 6);
+    }
+    request.url.userStart = 8;
+    request.url.passwordEnd = 17;
+    request.url.hostEnd = 24;
+
     request.platformRequestUpdated = true;
     _ZN7WebCore19ResourceRequestBase17removeCredentialsEv(&request);
     Require(!request.platformRequestUpdated);
