@@ -3543,6 +3543,57 @@ static void CheckMtypeprotectLeavesAReplacementAllocation() {
     Require(sceKernelReleaseDirectMemory(state.again, page) == 0);
 }
 
+struct ProtectionDuringMap {
+    void* target;
+    std::size_t bytes;
+    int type;
+    int protection;
+    std::thread worker;
+    std::atomic<bool> started{false};
+    std::atomic<bool> done{false};
+    int result = -1;
+};
+
+static ProtectionDuringMap* protectionDuringMap = nullptr;
+
+static void ProtectBeforeTheMapSetsItsType() {
+    auto* state = protectionDuringMap;
+    if (state->started.exchange(true)) return;
+    state->worker = std::thread([state] {
+        state->result = sceKernelMtypeprotect(state->target, state->bytes, state->type, state->protection);
+        state->done = true;
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    while (!state->done && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+}
+
+static void CheckMapDirectMemory2TypeAgainstMtypeprotect() {
+    constexpr std::size_t page = 0x4000;
+    constexpr int fixed = 0x10;
+    constexpr int mapType = 3;
+    constexpr int mapProtection = 3;
+    constexpr int laterType = 5;
+    constexpr int laterProtection = 1;
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &phys) == 0);
+    void* target = nullptr;
+    Require(sceKernelReserveVirtualRange(&target, page, 0, 0) == 0);
+    ProtectionDuringMap state{target, page, laterType, laterProtection};
+    protectionDuringMap = &state;
+    DirectMemoryPauseBeforeRetypeForTest(&ProtectBeforeTheMapSetsItsType);
+    void* mapped = target;
+    const int result = sceKernelMapDirectMemory2(&mapped, page, mapType, mapProtection, fixed, phys, 0);
+    if (state.worker.joinable()) state.worker.join();
+    DirectMemoryPauseBeforeRetypeForTest(nullptr);
+    protectionDuringMap = nullptr;
+    Require(state.started && result == 0 && mapped == target && state.result == 0);
+    VirtualQueryInfo info{};
+    Require(sceKernelVirtualQuery(target, 0, &info, sizeof(info)) == 0 && info.is_direct);
+    Require((info.memory_type == laterType && info.protection == laterProtection) || (info.memory_type == mapType && info.protection == mapProtection));
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(target), page) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page) == 0);
+}
+
 static double ReleaseSecondsOfScatteredViews(std::size_t views) {
     constexpr std::size_t page = 0x4000;
     std::int64_t phys = 0;
@@ -6649,6 +6700,7 @@ int main(int argc, char** argv) {
     CheckDirectMemoryQuery();
     CheckMtypeprotect();
     CheckMapDirectMemory2Type();
+    CheckMapDirectMemory2TypeAgainstMtypeprotect();
     CheckMapUnallocatedDirectMemory();
     CheckMemoryPoolArguments();
     CheckHeapAlignment();

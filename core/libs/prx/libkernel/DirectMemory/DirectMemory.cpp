@@ -1643,8 +1643,13 @@ std::optional<Placement> PlaceMap(GuestAllocations::Mutation& mutation, void* hi
     return placement;
 }
 
-static int MapHeldDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment) {
-    GuestAllocations::Mutation mutation;
+std::atomic<void (*)()> g_retypePause{nullptr};
+
+static void PauseBeforeRetype() {
+    if (const auto pause = g_retypePause.load(std::memory_order_acquire)) pause();
+}
+
+static int MapHeldDirect(GuestAllocations::Mutation& mutation, void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment) {
     const auto placement = PlaceMap(mutation, *addr, len, flags, alignment, physStart);
     if (!placement) return SCE_KERNEL_ERROR_ENOMEM;
     void* placed = placement->address;
@@ -1689,9 +1694,12 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
     const DirectMapHold hold(static_cast<std::uint64_t>(physStart), static_cast<std::uint64_t>(physStart) + len);
     if (!hold) return SCE_KERNEL_ERROR_ENOMEM;
     auto spares = memoryType == KeepMemoryType ? DirectMemoryBlocks{} : DirectMemoryRetypeSpares();
-    const int result = MapHeldDirect(addr, len, prot, flags, physStart, alignment);
-    if (result == 0 && memoryType != KeepMemoryType) DirectMemoryRetypeWithSpares(physStart, len, memoryType, spares);
-    return result;
+    GuestAllocations::Mutation mutation;
+    const int result = MapHeldDirect(mutation, addr, len, prot, flags, physStart, alignment);
+    if (result != 0 || memoryType == KeepMemoryType) return result;
+    PauseBeforeRetype();
+    DirectMemoryRetypeWithSpares(physStart, len, memoryType, spares);
+    return 0;
 }
 
 static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t alignment, bool exclusive, bool zero) {
@@ -2148,8 +2156,6 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart) 
     return 0;
 }
 
-std::atomic<void (*)()> g_retypePause{nullptr};
-
 int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart) {
     const int result = DoMprotect(addr, len, prot, requireMappedStart);
     if (result != 0) return result;
@@ -2167,7 +2173,7 @@ int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requir
         const auto high = std::min(it->second.end, end);
         physical.emplace_back(it->second.phys + low - it->first, high - low);
     }
-    if (const auto pause = g_retypePause.load(std::memory_order_acquire)) pause();
+    PauseBeforeRetype();
     for (const auto& [phys, bytes] : physical) DirectMemoryRetypeLocked(pool, static_cast<int64_t>(phys), bytes, type);
     return result;
 }
