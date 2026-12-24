@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Shaders.hpp"
+#include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -111,7 +112,7 @@ void reportFailure(const char* detail) {
 }
 
 std::uint64_t inputLimit() {
-    static const auto limit = std::max(PipelineSwitch("APS5_PIPELINE_INPUTS_PER_MODULE", 2u), std::uint64_t{1});
+    static const auto limit = PipelineInputsPerPipeline();
     return limit;
 }
 
@@ -249,6 +250,7 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
         std::optional<std::filesystem::file_time_type> stamp;
         std::uint64_t size = 0;
         std::uint64_t validBytes = 0;
+        std::uint32_t format = PipelineInputsFormat;
         const char* rejected = nullptr;
         std::optional<std::uint64_t> generation;
     };
@@ -261,10 +263,11 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
             throw;
         }
     };
-    static const auto maxBytes = std::min(PipelineSwitch("APS5_PIPELINE_INPUTS_MAX_MIB", 1024u),
-        std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
+    static const auto maxBytes = PipelineInputsMaxBytes();
     const auto path = PipelineInputsPath();
     const auto sourceVersion = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+    const CacheFileLock storeLock(PipelineInputsLockPath(path));
+    if (!storeLock.Held()) throw std::runtime_error("could not lock the pipeline input store");
     const auto disk = inputStoreStamp(path);
     const auto size = disk.size;
     const auto stamp = disk.modified;
@@ -304,6 +307,7 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
         }
         current.size = size;
         current.validBytes = previous.validBytes;
+        if (previous.headerValid) current.format = previous.format;
         current.stamp = stamp;
         if (previous.headerValid) current.generation = previous.generation;
         index = std::move(current);
@@ -365,6 +369,14 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
         return refuse("a graphics recipe refers to a stage input the writer did not store");
     }
     if (additions.empty() && !addCompute && !addGraphics) return duplicate();
+    if (index.format != PipelineInputsFormat) {
+        if (index.size != index.validBytes) cutTornTail();
+        UpgradeLockedPipelineInputs(path);
+        const auto written = writtenStamp(path);
+        index.validBytes = index.size = std::filesystem::file_size(path);
+        index.stamp = written;
+        index.format = PipelineInputsFormat;
+    }
     if (index.validBytes == 0) records.push_back(EncodePipelineInputsHeader(*index.generation));
     for (const auto* request : additions) records.push_back(EncodePipelineInputRequest(*request));
     if (addCompute) records.push_back(EncodePipelineInputCompute(*compute));
@@ -375,7 +387,7 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
     if (index.validBytes > limit || bytesToWrite > limit - index.validBytes) {
         return refuse("the pipeline input store reached its size limit");
     }
-    if (size != index.validBytes) cutTornTail();
+    if (index.size != index.validBytes) cutTornTail();
 
     std::ofstream out(path, std::ios::binary | std::ios::app);
     if (!out) throw std::runtime_error("could not open the pipeline input store");
