@@ -263,6 +263,7 @@ void Driver::stop() {
         DrawFinisher::Get().Drain();
     } catch (...) {
     }
+    DrawFinisher::Get().Stop();
     DrawPipeline::Queue0().Stop();
     DrawPipeline::Queue0().ReleaseRetired();
     DrawFinisher::Get().ReleaseRan();
