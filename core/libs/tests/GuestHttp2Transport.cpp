@@ -2632,6 +2632,24 @@ void HostNotFound(int ssl) {
     AfterFailedSend(client, static_cast<int>(0x804101E6));
 }
 
+void OverriddenHost(int ssl) {
+#ifdef _WIN32
+    Require(_putenv_s("ANYPS5_DNS_OVERRIDE", "service.override.invalid=127.0.0.1") == 0, "DNS override environment");
+#else
+    Require(setenv("ANYPS5_DNS_OVERRIDE", "service.override.invalid=127.0.0.1", 1) == 0, "DNS override environment");
+#endif
+    Server server(Mode::Http1Plain);
+    Client client(ssl, 1, 0, 2);
+    client.Create(server.Url("service.override.invalid"));
+    Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "a request to an overridden name reaches its address");
+    std::array<char, 64> buffer;
+    while (sceHttp2ReadData(client.request, buffer.data(), buffer.size()) > 0) {}
+    server.Join();
+    const auto& headers = server.Headers();
+    Require(headers.count("host") == 1 && headers.find("host")->second.starts_with("service.override.invalid:"), "a request to an overridden name keeps the name in its Host header");
+    HostNotFound(ssl);
+}
+
 void Refused(int ssl) {
     mbedtls_net_context listener;
     mbedtls_net_init(&listener);
@@ -3376,6 +3394,8 @@ int main(int argc, char** argv) {
     } else if (argc == 2 && std::string_view(argv[1]) == "--dns-first") {
         FirstNetworkRequest(ssl);
 #endif
+    } else if (argc == 2 && std::string_view(argv[1]) == "--dns-override") {
+        OverriddenHost(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--http1-gzip") {
         Http1Gzip(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--strip-gzip-headers") {
