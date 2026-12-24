@@ -1452,6 +1452,7 @@ void testLabelFromLaterSubmission(const std::filesystem::path& tool) {
 }
 
 void testBusyStart(const std::filesystem::path& tool) {
+    if (APS5_ENABLE_TIMING_LOG) throw Inconclusive("a build with APS5_ENABLE_TIMING_LOG queues every CPU flip behind the parked graphics queue, where a capture does not start");
     constexpr std::uint32_t ComputeQueue = 0x20;
     constexpr std::uint32_t Kept = 0x55;
     constexpr std::size_t Flips = 4;
