@@ -277,12 +277,11 @@ int APS5_VABI tls_config_set_ciphers_nid_postfix(TlsConfig* config, const char* 
         state.error = state.errorText.c_str();
         return -1;
     }
-    std::free(state.ciphers);
-    state.ciphers = nullptr;
     const std::size_t size = std::strlen(resolved) + 1;
     auto* copy = static_cast<char*>(std::malloc(size));
     if (!copy) return -1;
     std::memcpy(copy, resolved, size);
+    std::free(state.ciphers);
     state.ciphers = copy;
     return 0;
 }
