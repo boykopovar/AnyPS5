@@ -1260,7 +1260,9 @@ void Ngs2RenderSystem(Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo
             for (auto& voice : rack->voices) voice.renderedMasteringGain = voice.masteringGain;
         }
     }
-    for (auto* rack : system.racks) {
+    const auto rackCount = system.racks.size();
+    for (std::size_t rackIndex = 0; rackIndex < rackCount; ++rackIndex) {
+        auto* rack = system.racks[rackIndex];
         for (auto& value : rack->voices) {
             auto* voice = &value;
             if (voice->state == Ngs2PlayState::Stopped) voice->state = Ngs2PlayState::Empty;
