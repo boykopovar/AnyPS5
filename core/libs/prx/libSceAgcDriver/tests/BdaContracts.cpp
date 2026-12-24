@@ -532,6 +532,7 @@ bool ReturnsBeforeCall(const std::vector<std::uint32_t>& spirv, const char* call
     std::uint32_t callerId = 0;
     std::uint32_t calleeId = 0;
     std::unordered_map<std::uint32_t, std::uint32_t> constants;
+    std::unordered_set<std::uint32_t> structs;
     std::unordered_map<std::uint32_t, std::uint32_t> lastConstituents;
     for (std::size_t at = 5; at < spirv.size() && (spirv[at] >> 16u) != 0u; at += spirv[at] >> 16u) {
         const auto opcode = spirv[at] & 0xffffu;
@@ -542,7 +543,8 @@ bool ReturnsBeforeCall(const std::vector<std::uint32_t>& spirv, const char* call
             if (std::strcmp(name, callee) == 0) calleeId = spirv[at + 1u];
         }
         if (opcode == spv::OpConstant && words == 4u) constants[spirv[at + 2u]] = spirv[at + 3u];
-        if (opcode == spv::OpConstantComposite && words > 3u) lastConstituents[spirv[at + 2u]] = spirv[at + words - 1u];
+        if (opcode == spv::OpTypeStruct) structs.insert(spirv[at + 1u]);
+        if (opcode == spv::OpConstantComposite && words > 3u && structs.contains(spirv[at + 1u])) lastConstituents[spirv[at + 2u]] = spirv[at + words - 1u];
     }
     const auto stopsInvocation = [&](std::uint32_t value) {
         const auto last = lastConstituents.find(value);
