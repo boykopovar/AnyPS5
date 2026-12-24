@@ -305,6 +305,11 @@ private:
         bool complete = false;
     };
 
+    struct OpenTable {
+        std::u16string section;
+        std::u16string cell;
+    };
+
     [[noreturn]] void stop(std::u16string_view reason) const {
         NotImplemented_nid_no_patch((caller + ": a document with " + EncodeUtf8(reason)).c_str());
     }
@@ -411,21 +416,48 @@ private:
         if (tag.name == u"meta" && looksForEncoding) readMetaEncoding(tag);
         if (tag.name != u"html" && tag.name != u"head") leaveHead(tag.name);
         if (tag.name == u"title") {
-            const auto content = readElementText(tag.name);
-            if (title && titleIsInsideTable) stop(u"a second title in the table that holds the first");
-            if (title) return;
-            title = content;
-            titleIsInsideTable = openTables > 0;
+            insertTitle(readElementText(tag.name));
         } else if (tag.name == u"style") {
             checkStyle(readElementText(tag.name));
         } else if (tag.name == u"table") {
-            ++openTables;
+            if (isDirectlyInTable()) closeTable();
+            openTables.emplace_back();
+        } else if (!openTables.empty()) {
+            startTablePart(openTables.back(), tag.name);
         }
     }
 
-    void endElement(std::u16string_view name) {
-        if (name == u"table" && openTables > 0 && --openTables == 0) titleIsInsideTable = false;
+    void endElement(const std::u16string& name) {
         leaveHead(name);
+        if (openTables.empty()) return;
+        auto& table = openTables.back();
+        if (name == u"table") closeTable();
+        else if (name == table.cell || (name == u"tr" && table.cell != u"caption")) table.cell.clear();
+        else if (name == table.section) table = {};
+    }
+
+    static void startTablePart(OpenTable& table, const std::u16string& name) {
+        if (name == u"tbody" || name == u"thead" || name == u"tfoot") table = {name, {}};
+        else if (name == u"caption") table = {{}, name};
+        else if (name == u"col" || name == u"colgroup") table = {};
+        else if (name == u"tr" || name == u"td" || name == u"th") table = {table.section.empty() ? u"tbody" : table.section, name == u"tr" ? u"" : name};
+    }
+
+    bool isDirectlyInTable() const {
+        return !openTables.empty() && openTables.back().cell.empty();
+    }
+
+    void closeTable() {
+        openTables.pop_back();
+        tablesAroundTitle = std::min(tablesAroundTitle, openTables.size());
+    }
+
+    void insertTitle(std::u16string_view content) {
+        const bool goesBeforeTable = isDirectlyInTable();
+        const auto tablesAround = openTables.size() - goesBeforeTable;
+        if (title && !(goesBeforeTable && tablesAroundTitle > tablesAround)) return;
+        title = content;
+        tablesAroundTitle = tablesAround;
     }
 
     void leaveHead(std::u16string_view name) {
@@ -608,8 +640,8 @@ private:
     const std::string& caller;
     std::size_t position = 0;
     std::optional<std::u16string_view> title;
-    std::size_t openTables = 0;
-    bool titleIsInsideTable = false;
+    std::vector<OpenTable> openTables;
+    std::size_t tablesAroundTitle = 0;
     bool insideHead = true;
     bool looksForEncoding;
     bool foundEncoding = false;
