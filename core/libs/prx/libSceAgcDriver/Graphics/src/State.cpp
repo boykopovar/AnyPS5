@@ -2608,7 +2608,16 @@ ShaderRecompiler::RasterPrimitive RasterPrimitiveOf(const State& state) {
 }
 
 bool DrawsLinePrimitives(const State& state) {
-    return state.polygonMode == VK_POLYGON_MODE_FILL && RasterPrimitiveOf(state) == ShaderRecompiler::RasterPrimitive::Line;
+    return RasterPrimitiveOf(state) == ShaderRecompiler::RasterPrimitive::Line;
+}
+
+State TessellationCapturePass(const State& state) {
+    auto pass = state;
+    pass.stages.path = ShaderPath::Tessellation;
+    pass.stages.tessellationGeometry.reset();
+    pass.rasterizerDiscard = true;
+    pass.lineWidth = 1.0f;
+    return pass;
 }
 
 std::array<std::uint8_t, 8> ExportMappings(const State& state) {

@@ -4018,6 +4018,16 @@ void DepthBoundsBiasTests() {
         queue.userConfig[0x242] = primitive;
         Require(AgcDriver::Graphics::DecodeState(queue).lineWidth == 4.0f, "a line list or strip was not drawn at the PA_SU_LINE_CNTL width");
     }
+    AgcDriver::Graphics::State geometryLines{};
+    geometryLines.stages.path = AgcDriver::Graphics::ShaderPath::TessellationGeometry;
+    geometryLines.stages.tessellationGeometry.emplace().outputPrimitiveSize = 2u;
+    geometryLines.lineWidth = 4.0f;
+    for (const auto mode : {VK_POLYGON_MODE_FILL, VK_POLYGON_MODE_LINE, VK_POLYGON_MODE_POINT}) {
+        geometryLines.polygonMode = mode;
+        Require(AgcDriver::Graphics::DrawsLinePrimitives(geometryLines), "the polygon mode changed how lines of a tessellated geometry stage are drawn");
+    }
+    const auto capturePass = AgcDriver::Graphics::TessellationCapturePass(geometryLines);
+    Require(capturePass.rasterizerDiscard && !capturePass.stages.tessellationGeometry && capturePass.lineWidth == 1.0f && geometryLines.lineWidth == 4.0f, "the discarded pass before a tessellated geometry stage kept the line width");
     queue.context[0x282] = 8u;
     queue.userConfig[0x242] = 2;
     Require(polygonMode(0x8u) == VK_POLYGON_MODE_FILL, "a line list took the point polygon mode of its triangles");

@@ -299,6 +299,7 @@ std::uint32_t LateTestMergeSplitTargets(const Registers& context, const State& s
 std::vector<ShaderRecompiler::TargetMerge> ExportTargetMerges(const State& state);
 ShaderRecompiler::RasterPrimitive RasterPrimitiveOf(const State& state);
 bool DrawsLinePrimitives(const State& state);
+State TessellationCapturePass(const State& state);
 bool PartialSampleMask(const State& state);
 bool UniformSampleMask(const State& state);
 VkSampleMask HostSampleMask(const State& state);
