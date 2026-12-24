@@ -40,6 +40,7 @@ READER_TOKENS = {
     "addWideString": ("addWideString",),
     "MebibytesFromEnvironment": ("MebibytesFromEnvironment",),
     "EnvironmentPath": ("EnvironmentPath",),
+    "ReadVariable": ("ReadVariable",),
     "CapturedEnvironmentEntry": (".first",),
 }
 ALL_READER_TOKENS = tuple(dict.fromkeys(token for tokens in READER_TOKENS.values() for token in tokens))
@@ -54,14 +55,15 @@ INTEGER_READERS = {"kibSetting", "MaskFromEnvironment", "EnvInt", "configured", 
                    "MebibytesFromEnvironment"}
 LITERAL_DEFAULT_READERS = {"kibSetting", "EnvInt", "environmentCount", "MebibytesFromEnvironment"}
 IDENTIFIER_READERS = ("getenv", "IsEnvironmentSet", "MaskFromEnvironment", "kibSetting", "EnvInt", "configured",
-                      "PipelineSwitch", "SwitchOn", "environmentCount", "EnvironmentNumber", "MebibytesFromEnvironment")
-STRING_READERS = {"GetEnvironmentVariableA", "GetEnvironmentVariableW", "addWideString"}
+                      "PipelineSwitch", "SwitchOn", "environmentCount", "EnvironmentNumber", "MebibytesFromEnvironment",
+                      "ReadVariable")
+STRING_READERS = {"GetEnvironmentVariableA", "GetEnvironmentVariableW", "addWideString", "ReadVariable"}
 NULL_TEST = re.compile(r"[!=]=\s*(nullptr|NULL|0)\b|!\s*(?:std::)?_?w?getenv\s*\(")
 INTEGER_TEST = re.compile(r"\b(atoi|strtol|strtoul|strtoll|strtoull|stoi|stol|stoul|from_chars|atoi64|_wtoi|_wtol|_wtoi64)\s*\(")
 INTEGER = r"(?:0[xX][0-9A-Fa-f]+(?:'[0-9A-Fa-f]+)*|[0-9]+(?:'[0-9]+)*)"
 COMPUTED_INTEGER = r"(?:0[bB][01]+(?:'[01]+)*|" + INTEGER + r")(?:[uU](?:ll|LL|[lL])?|(?:ll|LL|[lL])[uU]?)?"
 GREP = (r'(getenv|_wgetenv|wgetenv|IsEnvironmentSet|kibSetting|MaskFromEnvironment|EnvInt|GetEnvironmentVariable[AW]'
-        r'|configured|PipelineSwitch|environmentCount|EnvironmentNumber|MebibytesFromEnvironment|addWideString)'
+        r'|configured|PipelineSwitch|environmentCount|EnvironmentNumber|MebibytesFromEnvironment|addWideString|ReadVariable)'
         r'\([[:space:]]*(u|L)?"(APS5|ANYPS5)_[A-Za-z0-9_]+"')
 GREP = GREP.replace(r"\(", r"[[:space:]]*\(")
 
@@ -83,13 +85,15 @@ def forms(prefixes=PREFIXES):
         ("configured", re.compile(r'\b(?:configured|PipelineSwitch)\(\s*"(?P<name>' + name + r')"'
                                   r'(?:\s*,\s*(?P<default>' + INTEGER + r')[uUlL]*)?')),
         ("environmentCount", re.compile(r'\benvironmentCount\(\s*"(?P<name>' + name + r')"\s*,\s*(?:(?P<default>[+-]?' + INTEGER + r')[uUlL]*\s*(?=[,)]))?')),
-        ("EnvironmentNumber", re.compile(r'\bEnvironmentNumber\(\s*"(?P<name>' + name + r')"\s*\)')),
+        ("EnvironmentNumber", re.compile(r'\bEnvironmentNumber\(\s*"(?P<name>' + name + r')"(?=\s*[,)])'
+                                         r'(?:\s*,\s*(?P<default>[+-]?' + INTEGER + r')[uUlL]*(?=\s*[,)]))?')),
         ("GetEnvironmentVariableA", re.compile(r'GetEnvironmentVariableA\(\s*"(?P<name>' + name + r')"')),
         ("GetEnvironmentVariableW", re.compile(r'GetEnvironmentVariableW\(\s*L"(?P<name>' + name + r')"')),
         ("addWideString", re.compile(r'\baddWideString\(\s*u"(?P<name>' + name + r')"\s*\)')),
         ("MebibytesFromEnvironment", re.compile(r'\bMebibytesFromEnvironment\(\s*"(?P<name>' + name + r')"'
                                                 r'\s*,\s*(?:(?P<default>[+-]?' + INTEGER + r')[uUlL]*\s*(?=[,)]))?')),
         ("EnvironmentPath", re.compile(r'\bEnvironmentPath\(\s*L"(?P<name>' + name + r')"\s*,\s*"(?P=name)"\s*\)')),
+        ("ReadVariable", re.compile(r'\bReadVariable\(\s*"(?P<name>' + name + r')"(?=\s*,)')),
         ("CapturedEnvironmentEntry", re.compile(r'[A-Za-z_]\w*(?:\s*\[\s*[^\]]*\s*\])?\s*\.first\s*==\s*'
                                                 r'"(?P<name>' + name + r')"')),
         ("SwitchOn", re.compile(r'\bSwitchOn\(\s*"(?P<name>' + name + r')"\s*\)')),
@@ -706,6 +710,70 @@ def visible_constants(path, sources, commentless, declared):
     return _visible_constants(path, lambda current: _resolve_includes(current, commentless[current], index), declared)
 
 
+def _enclosing_brace(code, at):
+    depth = 0
+    for index in range(at - 1, -1, -1):
+        if code[index] == "}":
+            depth += 1
+        elif code[index] == "{":
+            if depth == 0:
+                return index
+            depth -= 1
+    return -1
+
+
+_LAMBDA_WRAPPER = re.compile(
+    r'\b(?P<fn>[A-Za-z_]\w*)\s*=\s*\[[^\]]*\]\s*\(\s*(?:const\s+)?char\s*\*\s*(?:const\s+)?(?P<param>[A-Za-z_]\w*)\s*\)\s*\{'
+)
+
+
+def local_constant_reads(commentless, code, prefixes=PREFIXES):
+    decl_form, reader_form = constant_forms(tuple(prefixes))
+    out = []
+    seen = set()
+    for match in decl_form.finditer(commentless):
+        ident = match.group(1)
+        before = match.start(1)
+        while before > 0 and commentless[before - 1].isspace():
+            before -= 1
+        if commentless.endswith((".", "->", "::"), 0, before):
+            continue
+        brace = _enclosing_brace(code, match.start())
+        if brace < 0:
+            continue
+        block_end = _closing(code, brace)
+        name = match.group("name")
+        for call in reader_form.finditer(code, match.end(), block_end):
+            if call.group("ident") != ident:
+                continue
+            if ident in shadowed_names(commentless[match.end():call.start()], prefixes):
+                break
+            key = (call.start(), name)
+            if key not in seen:
+                seen.add(key)
+                out.append((call.group(1), _NamedRead(call, name)))
+    return out
+
+
+def lambda_wrapper_reads(text, code, prefixes=PREFIXES):
+    if "getenv" not in code:
+        return []
+    name = _name(tuple(prefixes))
+    out = []
+    for match in _LAMBDA_WRAPPER.finditer(code):
+        body_start = match.end() - 1
+        body_end = _closing(code, body_start)
+        param = match.group("param")
+        if re.search(r'(?<![\w:])(?:std::)?getenv\s*\(\s*' + re.escape(param) + r'\s*\)', code[body_start:body_end]) is None:
+            continue
+        outer_brace = _enclosing_brace(code, match.start())
+        outer_end = _closing(code, outer_brace) if outer_brace >= 0 else len(code)
+        call_re = re.compile(r'(?<![\w.:>])' + re.escape(match.group("fn")) + r'\s*\(\s*"(?P<name>' + name + r')"\s*\)')
+        for call in call_re.finditer(text, body_end + 1, outer_end):
+            out.append(("getenv", call))
+    return out
+
+
 def identifier_reads(code, constants, shadowed, prefixes=PREFIXES):
     _, reader_form = constant_forms(tuple(prefixes))
     out = []
@@ -797,7 +865,19 @@ def reads_from_sources(raw_sources, prefixes=PREFIXES):
             if constants:
                 text = text_of(path)
                 code = _blank_non_code(text)
-                matches += identifier_reads(code, constants, shadowed_names(commentless_of(path), prefixes), prefixes)
+                commentless = commentless_of(path)
+                found_id = identifier_reads(code, constants, shadowed_names(commentless, prefixes), prefixes)
+                seen_starts = {match.start() for _, match in found_id}
+                matches += found_id
+                for reader, match in local_constant_reads(commentless, code, prefixes):
+                    if match.start() not in seen_starts:
+                        seen_starts.add(match.start())
+                        matches.append((reader, match))
+        if (quoted_prefixes is None or any(prefix in raw for prefix in quoted_prefixes)) and "getenv" in raw:
+            text = text_of(path)
+            if code is None:
+                code = _blank_non_code(text)
+            matches += lambda_wrapper_reads(text, code, prefixes)
         if not matches:
             continue
         text = text_of(path)

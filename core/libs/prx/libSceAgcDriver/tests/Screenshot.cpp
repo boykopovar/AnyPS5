@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -113,6 +114,30 @@ void writesRgbPng(const std::filesystem::path& directory) {
     require(image->pixels == expected, "the screenshot holds the frame's colors as opaque RGB");
 }
 
+void writesHdrPng(const std::filesystem::path& directory) {
+    using AgcDriver::Screenshot::PixelFormat;
+    const std::vector<std::uint16_t> expected{0, 32800, 65535, 65535, 60218, 4100, 64, 65535};
+    for (const auto format : {PixelFormat::Rgb10Pq, PixelFormat::Bgr10Pq}) {
+        const auto pack = [format](std::uint32_t red, std::uint32_t green, std::uint32_t blue) {
+            if (format == PixelFormat::Bgr10Pq) std::swap(red, blue);
+            return red | (green << 10u) | (blue << 20u);
+        };
+        const std::array words{pack(0, 512, 1023), pack(940, 64, 1) | 0x80000000u};
+        const auto path = AgcDriver::Screenshot::Write("HDRTEST01", 2, 1, std::as_bytes(std::span(words)), format);
+        require(path.parent_path() == directory, "the HDR screenshot is written to ANYPS5_SCREENSHOTS");
+        const auto png = readFile(path);
+        const auto header = Decoder::Png::ParseHeader(png);
+        require(header && header->width == 2 && header->height == 1 && header->bitDepth == 16 &&
+                header->colorType == Decoder::Png::ColorType::Rgb && !header->hasTransparency, "the HDR screenshot is a 16-bit RGB PNG");
+        constexpr std::array<std::uint8_t, 12> cicp{0, 0, 0, 4, 'c', 'I', 'C', 'P', 9, 16, 0, 1};
+        require(png.size() >= 49 && std::equal(cicp.begin(), cicp.end(), png.begin() + 33), "the HDR screenshot declares full-range BT.2100 PQ before IDAT");
+        const auto crc = (std::uint32_t{png[45]} << 24u) | (std::uint32_t{png[46]} << 16u) | (std::uint32_t{png[47]} << 8u) | png[48];
+        require(Decoder::Png::CheckChunkCrc(std::span(png).subspan(37, 8), crc), "the HDR metadata CRC is valid");
+        require(Decoder::Png::DecodeRgba16(png) == expected, "the HDR screenshot preserves all 10-bit RGB sample values");
+    }
+    std::puts("HDR_PNG_WRITER both packed formats, BT.2100 PQ metadata and 16-bit samples passed");
+}
+
 void concurrentWritesClaimUniquePaths() {
     constexpr std::size_t writerCount = 32;
     constexpr int attempts = 20;
@@ -168,6 +193,7 @@ int main(int argc, char** argv) try {
         triggerRequests(trigger);
     } else {
         writesRgbPng(directory);
+        writesHdrPng(directory);
         concurrentWritesClaimUniquePaths();
         rejectsInvalidFrames();
     }

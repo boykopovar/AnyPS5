@@ -26,36 +26,48 @@
  */
 
 #include "prx/libSceJsc/include/HandleSetExports.hpp"
+#include "prx/libc/include/General.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 
 namespace {
 
 using Jsc::HandleAbi::HandleNode;
 using Jsc::HandleAbi::HandleNodeList;
+using Jsc::HandleAbi::HandleSet;
 
 constexpr std::uint64_t NotCellMask = 0xfffe000000000000ull | 0x2;
+constexpr const char* HandleMemoryError = "JSC::HandleSet::writeBarrier: unreadable or unwritable handle memory";
 
 bool IsCell(std::uint64_t value) {
     return !(value & NotCellMask);
 }
 
-void Remove(HandleNode* node) {
-    HandleNode* prev = node->prev;
-    HandleNode* next = node->next;
-    prev->next = next;
-    next->prev = prev;
-    node->prev = nullptr;
-    node->next = nullptr;
+std::uintptr_t LoadWord(const unsigned char* address) {
+    std::uint64_t value = 0;
+    if (!GuestCopyIn_nid_no_patch(&value, address, sizeof(value))) throw std::invalid_argument(HandleMemoryError);
+    return static_cast<std::uintptr_t>(value);
 }
 
-void Push(HandleNodeList& list, HandleNode* node) {
-    HandleNode* prev = &list.headSentinel;
-    HandleNode* next = list.headSentinel.next;
-    node->prev = prev;
-    node->next = next;
-    prev->next = node;
-    next->prev = node;
+void StoreWord(unsigned char* address, std::uintptr_t value) {
+    const std::uint64_t raw = value;
+    if (!GuestWritable_nid_no_patch(address, sizeof(raw)) || !GuestCopyOut_nid_no_patch(address, &raw, sizeof(raw)))
+        throw std::invalid_argument(HandleMemoryError);
+}
+
+void RequireWritableWord(const unsigned char* address) {
+    if (!GuestWritable_nid_no_patch(const_cast<unsigned char*>(address), sizeof(std::uintptr_t)))
+        throw std::invalid_argument(HandleMemoryError);
+}
+
+void TryRestoreWord(const unsigned char* address, std::uintptr_t value) {
+    try {
+        const std::uint64_t raw = value;
+        static_cast<void>(GuestCopyOut_nid_no_patch(const_cast<unsigned char*>(address), &raw, sizeof(raw)));
+    } catch (...) {
+    }
 }
 
 } // namespace
@@ -64,13 +76,53 @@ extern "C" {
 
 void APS5_VABI _ZN3JSC9HandleSet12writeBarrierEPNS_7JSValueERKS1_(Jsc::HandleAbi::HandleSet* self, std::uint64_t* slot, const std::uint64_t* value) {
     if (!self || !slot || !value) throw std::invalid_argument("JSC::HandleSet::writeBarrier requires a handle set, slot and value");
-    const std::uint64_t newValue = *value;
-    if (!newValue == !*slot && IsCell(*slot) == IsCell(newValue)) return;
+    const auto newValue = LoadWord(reinterpret_cast<const unsigned char*>(value));
+    const auto oldValue = LoadWord(reinterpret_cast<const unsigned char*>(slot));
+    if (!newValue == !oldValue && IsCell(oldValue) == IsCell(newValue)) return;
 
-    HandleNode* node = reinterpret_cast<HandleNode*>(slot);
-    if (!node->prev || !node->next) throw std::invalid_argument("JSC::HandleSet::writeBarrier: handle is not in a list");
-    Remove(node);
-    Push(!newValue || !IsCell(newValue) ? self->immediateList : self->strongList, node);
+    auto* node = reinterpret_cast<unsigned char*>(slot);
+    const auto prev = LoadWord(node + offsetof(HandleNode, prev));
+    const auto next = LoadWord(node + offsetof(HandleNode, next));
+    if (prev == 0 || next == 0) throw std::invalid_argument("JSC::HandleSet::writeBarrier: handle is not in a list");
+
+    auto* list = reinterpret_cast<unsigned char*>(self) +
+        (newValue && IsCell(newValue) ? offsetof(HandleSet, strongList) : offsetof(HandleSet, immediateList));
+    auto* headLink = list + offsetof(HandleNodeList, headSentinel) + offsetof(HandleNode, next);
+    const auto head = LoadWord(headLink);
+    const auto newHead = prev == reinterpret_cast<std::uintptr_t>(list) ? next : head;
+    auto* prevNext = reinterpret_cast<unsigned char*>(prev) + offsetof(HandleNode, next);
+    auto* nextPrev = reinterpret_cast<unsigned char*>(next) + offsetof(HandleNode, prev);
+    auto* nodePrev = node + offsetof(HandleNode, prev);
+    auto* nodeNext = node + offsetof(HandleNode, next);
+    auto* newHeadPrev = reinterpret_cast<unsigned char*>(newHead) + offsetof(HandleNode, prev);
+    RequireWritableWord(prevNext);
+    RequireWritableWord(nextPrev);
+    RequireWritableWord(nodePrev);
+    RequireWritableWord(nodeNext);
+    RequireWritableWord(headLink);
+    RequireWritableWord(newHeadPrev);
+    const auto oldPrevNext = LoadWord(prevNext);
+    const auto oldNextPrev = LoadWord(nextPrev);
+    const auto oldNodePrev = LoadWord(nodePrev);
+    const auto oldNodeNext = LoadWord(nodeNext);
+    const auto oldNewHeadPrev = LoadWord(newHeadPrev);
+
+    try {
+        StoreWord(prevNext, next);
+        StoreWord(nextPrev, prev);
+        StoreWord(nodePrev, reinterpret_cast<std::uintptr_t>(list));
+        StoreWord(nodeNext, newHead);
+        StoreWord(headLink, reinterpret_cast<std::uintptr_t>(node));
+        StoreWord(newHeadPrev, reinterpret_cast<std::uintptr_t>(node));
+    } catch (...) {
+        TryRestoreWord(newHeadPrev, oldNewHeadPrev);
+        TryRestoreWord(headLink, head);
+        TryRestoreWord(nodeNext, oldNodeNext);
+        TryRestoreWord(nodePrev, oldNodePrev);
+        TryRestoreWord(nextPrev, oldNextPrev);
+        TryRestoreWord(prevNext, oldPrevNext);
+        throw;
+    }
 }
 
 }

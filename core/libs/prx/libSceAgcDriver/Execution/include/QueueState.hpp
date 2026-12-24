@@ -285,6 +285,7 @@ struct Predication {
     std::uint32_t operation = 0;
     bool executeWhenSet = false;
     bool runWhenUnwritten = false;
+    std::optional<bool> snapshot;
 };
 
 struct QueueState {

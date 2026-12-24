@@ -34,6 +34,9 @@ using Http2CookieSendCallback = int (APS5_VABI*)(int requestId, const char* url,
 namespace GuestSceHttp2Test {
 using AsyncPublishHook = void (*)(void*);
 void SetAsyncPublishHookForTests_nid_no_patch(AsyncPublishHook hook, void* data) noexcept;
+enum class AsyncPhase { SubmissionResolved, WaitResolved, WaitPending, Deleting, Completed, HandleRemoved, WorkerStarting, Published, Aborting, Aborted, WorkerEntered, RetirementPending };
+using AsyncPhaseHook = void (*)(int, AsyncPhase, void*);
+void SetAsyncPhaseHookForTests_nid_no_patch(AsyncPhaseHook hook, void* data) noexcept;
 }
 
 extern "C" {

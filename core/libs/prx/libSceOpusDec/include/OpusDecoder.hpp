@@ -8,9 +8,9 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -137,11 +137,11 @@ public:
         if (decoder.destroyed) return error(1);
         if (decoder.unknownFlag != 0) NotImplemented_nid_no_patch(__func__);
         const int frameBytes = decoder.channels * static_cast<int>(sizeof(Sample));
-        const auto decode = [&decoder](const std::uint8_t* packet, int length, Sample* output, int frames) {
+        const auto decode = [&decoder](const std::uint8_t* packetBytes, int length, Sample* output, int frames) {
             if constexpr (std::is_same_v<Sample, float>) {
-                return opus_decode_float(decoder.codec.get(), packet, length, output, frames, 0);
+                return opus_decode_float(decoder.codec.get(), packetBytes, length, output, frames, 0);
             } else {
-                return opus_decode(decoder.codec.get(), packet, length, output, frames, 0);
+                return opus_decode(decoder.codec.get(), packetBytes, length, output, frames, 0);
             }
         };
         int samples;
@@ -152,6 +152,7 @@ public:
                 return decoder.int16Scratch;
             }
         }();
+        std::vector<std::uint8_t> packet;
         if (bytes == 0) {
             const int plcFrameSamples = decoder.sampleRate / 400;
             opus_int32 lastDuration = 0;
@@ -162,16 +163,46 @@ public:
             samples -= samples % plcFrameSamples;
             if (samples == 0) fail("PCM buffer is too small");
             decoded.resize(static_cast<std::size_t>(samples) * decoder.channels);
+            if (!GuestWritable_nid_no_patch(pcm, static_cast<std::size_t>(samples) * static_cast<std::size_t>(frameBytes)))
+                GuestFault_nid_no_patch(__func__);
             samples = decode(nullptr, 0, decoded.data(), samples);
             if (samples < 0) fail("libopus rejected the packet loss concealment duration");
         } else {
-            if (celtOnly && (data[0] >> 3) < 16) fail("SILK and hybrid packets are not implemented");
-            samples = opus_packet_get_nb_samples(data, bytes, decoder.sampleRate);
+            std::uint8_t header[2]{};
+            const int savedHeaderErrno = errno;
+            const bool copiedToc = GuestCopyIn_nid_no_patch(header, data, 1);
+            errno = savedHeaderErrno;
+            if (!copiedToc) GuestFault_nid_no_patch(__func__);
+            if ((header[0] & 0x3) == 0x3 && bytes >= 2) {
+                const int savedFrameErrno = errno;
+                const bool copiedFrameCount = GuestCopyIn_nid_no_patch(header + 1, data + 1, 1);
+                errno = savedFrameErrno;
+                if (!copiedFrameCount) GuestFault_nid_no_patch(__func__);
+            }
+            if (celtOnly && (header[0] >> 3) < 16) fail("SILK and hybrid packets are not implemented");
+            samples = opus_packet_get_nb_samples(header, bytes, decoder.sampleRate);
             if (samples <= 0) fail("invalid packet duration");
-            const int outputBytes = samples * frameBytes;
-            if (capacity < outputBytes) fail("PCM buffer is too small");
+            const int packetOutputBytes = samples * frameBytes;
+            if (capacity < packetOutputBytes) fail("PCM buffer is too small");
+            if (!GuestReadable_nid_no_patch(data, static_cast<std::size_t>(bytes))) GuestFault_nid_no_patch(__func__);
+            if (!GuestWritable_nid_no_patch(pcm, static_cast<std::size_t>(packetOutputBytes))) GuestFault_nid_no_patch(__func__);
+            try {
+                packet.resize(static_cast<std::size_t>(bytes));
+            } catch (const std::bad_alloc&) {
+                throw;
+            }
+            const int savedErrno = errno;
+            const bool copied = GuestCopyIn_nid_no_patch(packet.data(), data, static_cast<std::size_t>(bytes));
+            errno = savedErrno;
+            if (!copied) GuestFault_nid_no_patch(__func__);
+            if (celtOnly && (packet[0] >> 3) < 16) fail("SILK and hybrid packets are not implemented");
+            samples = opus_packet_get_nb_samples(packet.data(), bytes, decoder.sampleRate);
+            if (samples <= 0) fail("invalid packet duration");
+            const int stagedOutputBytes = samples * frameBytes;
+            if (capacity < stagedOutputBytes) fail("PCM buffer is too small");
+            if (!GuestWritable_nid_no_patch(pcm, static_cast<std::size_t>(stagedOutputBytes))) GuestFault_nid_no_patch(__func__);
             decoded.resize(static_cast<std::size_t>(samples) * decoder.channels);
-            const int result = decode(data, bytes, decoded.data(), samples);
+            const int result = decode(packet.data(), bytes, decoded.data(), samples);
             if (result < 0) fail("libopus rejected the packet");
             if (result != samples) fail("unexpected libopus PCM duration");
         }
@@ -181,7 +212,10 @@ public:
         if (opus_decoder_ctl(decoder.codec.get(), OPUS_GET_FINAL_RANGE(&range)) != OPUS_OK) fail("libopus did not report the final range");
         decoder.finalRange = range;
         decoder.decoded = true;
-        std::memcpy(pcm, decoded.data(), static_cast<std::size_t>(outputBytes));
+        const int savedErrno = errno;
+        const bool copiedOut = GuestCopyOut_nid_no_patch(pcm, decoded.data(), static_cast<std::size_t>(outputBytes));
+        errno = savedErrno;
+        if (!copiedOut) GuestFault_nid_no_patch(__func__);
         return outputBytes;
     }
 

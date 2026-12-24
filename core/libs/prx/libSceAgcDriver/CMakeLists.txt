@@ -360,6 +360,26 @@ foreach(agcSampleOrderVariant IN ITEMS "R8;comp;-DTEXEL_FORMAT=r8ui" "R16;comp;-
     )
     list(APPEND agcSampleOrderShaderHeaders ${agcSampleOrderShaderHeader})
 endforeach()
+foreach(agcBarycentricProbeVariant IN ITEMS "Vertex;vert;0;0" "Smooth;frag;0;0" "Linear;frag;1;0" "SmoothFragCoord;frag;0;1" "LinearFragCoord;frag;1;1")
+    list(GET agcBarycentricProbeVariant 0 agcBarycentricProbeName)
+    list(GET agcBarycentricProbeVariant 1 agcBarycentricProbeExtension)
+    list(GET agcBarycentricProbeVariant 2 agcBarycentricProbeLinear)
+    list(GET agcBarycentricProbeVariant 3 agcBarycentricProbeFragCoord)
+    string(TOUPPER "${agcBarycentricProbeName}" agcBarycentricProbeSymbol)
+    set(agcBarycentricProbeShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/BarycentricProbe.${agcBarycentricProbeExtension})
+    set(agcBarycentricProbeShaderSpv ${agcTextureDetileGeneratedDir}/BarycentricProbe${agcBarycentricProbeName}.spv)
+    set(agcBarycentricProbeShaderHeader ${agcTextureDetileGeneratedDir}/BarycentricProbe${agcBarycentricProbeName}_spv.h)
+    add_custom_command(
+            OUTPUT "${agcBarycentricProbeShaderHeader}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${agcTextureDetileGeneratedDir}"
+            COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.1 -DLINEAR=${agcBarycentricProbeLinear} -DFRAG_COORD=${agcBarycentricProbeFragCoord} -o "${agcBarycentricProbeShaderSpv}" "${agcBarycentricProbeShaderSource}"
+            COMMAND ${CMAKE_COMMAND} -DINPUT=${agcBarycentricProbeShaderSpv} -DOUTPUT=${agcBarycentricProbeShaderHeader}
+            -DSYMBOL=BARYCENTRIC_PROBE_${agcBarycentricProbeSymbol}_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
+            DEPENDS "${agcBarycentricProbeShaderSource}" glslang-standalone
+            VERBATIM
+    )
+    list(APPEND agcBarycentricProbeShaderHeaders ${agcBarycentricProbeShaderHeader})
+endforeach()
 foreach(agcFirstSampleClass IN ITEMS Float Uint Sint Packed)
     string(TOUPPER "${agcFirstSampleClass}" agcFirstSampleSymbol)
     set(agcFirstSampleShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/FirstSample.frag)
@@ -501,6 +521,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/VulkanDevice.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Float16NanProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FloatFlushProbe.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FragmentBarycentricProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FloatProbeTolerance.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Float16ConversionProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/AspectFit.cpp
@@ -571,6 +592,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/UnitShadow.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Sampler.cpp
         ${agcSampleOrderShaderHeaders}
+        ${agcBarycentricProbeShaderHeaders}
         ${agcTextureDetileShaderHeader}
         ${agcReadbackHeaders}
         ${agcMultisampleUploadHeader}
@@ -653,6 +675,7 @@ target_link_libraries(libSceAgcDriver PRIVATE
         anyps5_thermal_reader
         jpeg_turbo
         libzstd_static
+        mbedcrypto
         ${CMAKE_DL_LIBS}
 )
 if(WIN32)
@@ -703,6 +726,20 @@ endforeach()
 
 set(agcSampleLodShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/SampleLod.comp)
 set(agcTestShaderGeneratedRoot ${CMAKE_CURRENT_BINARY_DIR}/generated-tests)
+set(agcBindlessLookupSource ${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/BindlessLookup.comp)
+set(agcBindlessLookupSpv ${agcTestShaderGeneratedRoot}/BindlessLookup.spv)
+set(agcBindlessLookupHeader ${agcTestShaderGeneratedRoot}/BindlessLookup_spv.h)
+add_custom_command(
+        OUTPUT "${agcBindlessLookupHeader}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${agcTestShaderGeneratedRoot}"
+        COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.2 -o "${agcBindlessLookupSpv}" "${agcBindlessLookupSource}"
+        COMMAND ${CMAKE_COMMAND} -DINPUT=${agcBindlessLookupSpv} -DOUTPUT=${agcBindlessLookupHeader}
+        -DSYMBOL=BINDLESS_LOOKUP_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
+        DEPENDS "${agcBindlessLookupSource}" "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake" glslang-standalone
+        VERBATIM
+)
+add_custom_target(agc_bindless_lookup_shader DEPENDS "${agcBindlessLookupHeader}")
+
 set(agcSampleLodShaderSpv ${agcTestShaderGeneratedRoot}/SampleLod.spv)
 set(agcSampleLodShaderHeader ${agcTestShaderGeneratedRoot}/SampleLod_spv.h)
 add_custom_command(
@@ -805,7 +842,8 @@ foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
     list(APPEND agcExecutionTestNames "${agcExecutionTestName}")
     if(NOT WIN32 AND (agcExecutionTestName STREQUAL "CommittedReadMapping"
             OR agcExecutionTestName STREQUAL "DepthComparedShared"
-            OR agcExecutionTestName STREQUAL "UploadCacheUnreadablePiece"))
+            OR agcExecutionTestName STREQUAL "UploadCacheUnreadablePiece"
+            OR agcExecutionTestName STREQUAL "TransferBytesSummary"))
         continue()
     endif()
     if(NOT APPLE AND agcExecutionTestName STREQUAL "ImportOverReadTrap")
@@ -926,7 +964,7 @@ endfunction()
 
 if(BUILD_TESTING)
     foreach(agcTest IN LISTS agcExecutionTests)
-        if(agcTest STREQUAL "agc_driver_constant_store_tests" OR agcTest STREQUAL "agc_driver_flat_apertures_tests" OR agcTest STREQUAL "agc_driver_pipeline_optimized_readback_tests" OR agcTest STREQUAL "agc_driver_rcp_hardware_tests" OR agcTest STREQUAL "agc_driver_root_hardware_tests" OR agcTest STREQUAL "agc_driver_transcendental_hardware_tests" OR (NOT WIN32 AND agcTest STREQUAL "agc_driver_submit_cause_summary_tests"))
+        if(agcTest STREQUAL "agc_driver_constant_store_tests" OR agcTest STREQUAL "agc_driver_flat_apertures_tests" OR agcTest STREQUAL "agc_driver_image_packed_signed_tests" OR agcTest STREQUAL "agc_driver_pipeline_optimized_readback_tests" OR agcTest STREQUAL "agc_driver_rcp_hardware_tests" OR agcTest STREQUAL "agc_driver_root_hardware_tests" OR agcTest STREQUAL "agc_driver_transcendental_hardware_tests" OR (NOT WIN32 AND agcTest STREQUAL "agc_driver_submit_cause_summary_tests"))
             continue()
         endif()
         agc_add_default_test(${agcTest})
@@ -1023,12 +1061,19 @@ if(BUILD_TESTING)
     add_test(NAME agc_driver_split_table_call_driver_targets_at COMMAND agc_driver_split_table_call_driver_tests --targets-at)
     add_test(NAME agc_driver_split_table_call_driver_targets_over COMMAND agc_driver_split_table_call_driver_tests --targets-over)
     add_test(NAME agc_driver_split_table_call_driver_written_before_skipped COMMAND agc_driver_split_table_call_driver_tests --written-before)
-    set(splitTableCallDriverModes agc_driver_split_table_call_driver_wide_table agc_driver_split_table_call_driver_wide_table_cpu_rounds agc_driver_split_table_call_driver_straight_over agc_driver_split_table_call_driver_straight_at agc_driver_split_table_call_driver_misaligned_callee agc_driver_split_table_call_driver_straight_over_skipped agc_driver_split_table_call_driver_long_callees agc_driver_split_table_call_driver_table_sequence agc_driver_split_table_call_driver_table_sequence_cpu_rounds agc_driver_split_table_call_driver_targets_at agc_driver_split_table_call_driver_targets_over agc_driver_split_table_call_driver_written_before_skipped)
+    add_test(NAME agc_driver_split_table_call_driver_two_sites COMMAND agc_driver_split_table_call_driver_tests --two-sites)
+    add_test(NAME agc_driver_split_table_call_driver_two_sites_cpu_rounds COMMAND agc_driver_split_table_call_driver_tests --two-sites --cpu-rounds)
+    add_test(NAME agc_driver_split_table_call_driver_two_sites_far COMMAND agc_driver_split_table_call_driver_tests --two-sites-far)
+    add_test(NAME agc_driver_split_table_call_driver_two_sites_scc COMMAND agc_driver_split_table_call_driver_tests --two-sites-scc)
+    set(splitTableCallDriverModes agc_driver_split_table_call_driver_wide_table agc_driver_split_table_call_driver_wide_table_cpu_rounds agc_driver_split_table_call_driver_straight_over agc_driver_split_table_call_driver_straight_at agc_driver_split_table_call_driver_misaligned_callee agc_driver_split_table_call_driver_straight_over_skipped agc_driver_split_table_call_driver_long_callees agc_driver_split_table_call_driver_table_sequence agc_driver_split_table_call_driver_table_sequence_cpu_rounds agc_driver_split_table_call_driver_targets_at agc_driver_split_table_call_driver_targets_over agc_driver_split_table_call_driver_written_before_skipped agc_driver_split_table_call_driver_two_sites agc_driver_split_table_call_driver_two_sites_cpu_rounds agc_driver_split_table_call_driver_two_sites_far agc_driver_split_table_call_driver_two_sites_scc)
     set_tests_properties(${splitTableCallDriverModes} PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" TIMEOUT 120 SKIP_RETURN_CODE 77)
     set_tests_properties(agc_driver_split_table_call_driver_straight_over_skipped PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_SKIP_REFUSED_DISPATCHES=1" PASS_REGULAR_EXPRESSION "APS5_SKIP_REFUSED_DISPATCHES: skipping the dispatches that use shader 0x[0-9a-f]+: AGC driver: compute shader 0x[0-9a-f]+ calls a target loaded from a table at program counter 0x4c, but its call table holds 65 distinct targets, more than the 64 that are linked")
     set_tests_properties(agc_driver_split_table_call_driver_wide_table agc_driver_split_table_call_driver_wide_table_cpu_rounds agc_driver_split_table_call_driver_straight_at agc_driver_split_table_call_driver_targets_at PROPERTIES PASS_REGULAR_EXPRESSION "split table call driver test passed")
     set_tests_properties(agc_driver_split_table_call_driver_written_before_skipped PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_SKIP_REFUSED_DISPATCHES=1;APS5_GROUP_CAPTURE_ALL_QUEUES=1" PASS_REGULAR_EXPRESSION "split table call driver test passed" FAIL_REGULAR_EXPRESSION "APS5_SKIP_REFUSED_DISPATCHES: skipping")
-    set_tests_properties(agc_driver_split_table_call_driver_wide_table_cpu_rounds agc_driver_split_table_call_driver_table_sequence_cpu_rounds PROPERTIES FAIL_REGULAR_EXPRESSION "rounds selected on the GPU")
+    set_tests_properties(agc_driver_split_table_call_driver_two_sites_scc PROPERTIES PASS_REGULAR_EXPRESSION "split table call driver test passed" FAIL_REGULAR_EXPRESSION "merged into one")
+    set_tests_properties(agc_driver_split_table_call_driver_two_sites_far PROPERTIES PASS_REGULAR_EXPRESSION "driver failure: compute shader 0x[0-9a-f]+: the table callees of the call at program counter 0x00000044 lands out of the 16-bit branch range" FAIL_REGULAR_EXPRESSION "merged into one|continuation branch")
+    set_tests_properties(agc_driver_split_table_call_driver_two_sites agc_driver_split_table_call_driver_two_sites_cpu_rounds PROPERTIES PASS_REGULAR_EXPRESSION "2 table call sites merged into one at pc 0x[0-9a-f]+, selecting the site in s[0-9]+.*split table call driver test passed")
+    set_tests_properties(agc_driver_split_table_call_driver_wide_table_cpu_rounds agc_driver_split_table_call_driver_table_sequence_cpu_rounds agc_driver_split_table_call_driver_two_sites_cpu_rounds PROPERTIES FAIL_REGULAR_EXPRESSION "rounds selected on the GPU")
     set_tests_properties(agc_driver_split_table_call_driver_table_sequence agc_driver_split_table_call_driver_table_sequence_cpu_rounds PROPERTIES PASS_REGULAR_EXPRESSION "1100 callees, [0-9]+ state slots.*60 callees, [0-9]+ state slots.*split table call driver test passed")
     set_tests_properties(agc_driver_split_table_call_driver_straight_over PROPERTIES PASS_REGULAR_EXPRESSION "driver failure: compute shader 0x[0-9a-f]+: AGC driver: compute shader 0x[0-9a-f]+ calls a target loaded from a table at program counter 0x4c, but its call table holds 65 distinct targets, more than the 64 that are linked, and the call neither splits")
     set_tests_properties(agc_driver_split_table_call_driver_misaligned_callee PROPERTIES PASS_REGULAR_EXPRESSION "driver failure: compute shader 0x[0-9a-f]+: AGC driver: compute shader 0x[0-9a-f]+ splits the call to a target loaded from a table at program counter 0x4c, but its callee address 0x[0-9a-f]+ is not dword aligned")
@@ -1119,6 +1164,7 @@ if(AGC_BUILD_VISUAL_TEST)
             libc
             libkernel
             jpeg_turbo
+            mbedcrypto
     )
     add_dependencies(agc_driver_visual_test agc_trace_revision)
 
@@ -1180,6 +1226,8 @@ target_include_directories(agc_frame_replay PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(agc_frame_replay PRIVATE libSceAgcDriver libkernel libc libzstd_static)
 if(WIN32)
     target_link_options(agc_frame_replay PRIVATE LINKER:--image-base=0x500000000000)
+elseif(APPLE)
+    target_link_options(agc_frame_replay PRIVATE LINKER:-no_pie LINKER:-image_base,0x500000000000)
 endif()
 set_target_properties(agc_frame_replay PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_frame_replay)
@@ -1269,7 +1317,7 @@ target_include_directories(agc_pipeline_inputs_check PRIVATE
     $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
     ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
 )
-target_link_libraries(agc_pipeline_inputs_check PRIVATE libSceAgcDriver libc libzstd_static)
+target_link_libraries(agc_pipeline_inputs_check PRIVATE libSceAgcDriver libc libzstd_static mbedcrypto)
 set_target_properties(agc_pipeline_inputs_check PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_pipeline_inputs_check)
 if(MINGW)

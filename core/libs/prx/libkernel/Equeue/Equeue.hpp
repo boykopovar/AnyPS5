@@ -42,6 +42,8 @@ static constexpr uint16_t EV_EOF = 0x8000;
 
 static constexpr int EQUEUE_OK = 0;
 
+namespace GuestSockets { struct WakerState; }
+
 struct KernelEqueueEvent;
 class KernelEqueuePrivate;
 
@@ -90,7 +92,7 @@ public:
     void SetName(std::string name) { m_name = std::move(name); }
     std::uint64_t DroppedPendingEvents() const { return m_droppedPendingEvents; }
 
-    int AddEvent(const KernelEqueueEvent& event);
+    int AddEvent(const KernelEqueueEvent& event, bool onlyNew = false);
     int TriggerEvent(uintptr_t ident, int16_t filter, void* triggerData);
     int DeleteEvent(uintptr_t ident, int16_t filter);
     bool HasEvent(uintptr_t ident, int16_t filter);
@@ -122,12 +124,12 @@ private:
     void MeasureFiles(std::unique_lock<std::mutex>& lock);
     void WakePollers();
     void WaitForDescriptors(std::unique_lock<std::mutex>& lock, std::uint64_t deadlineNanos);
-    void GatherInterests(WaitSet& wait, std::uintptr_t waker, bool nested);
-    static void GatherWatched(WaitSet& wait, const std::shared_ptr<KernelEqueuePrivate>& queue, std::uintptr_t waker);
-    static void ReleaseWatched(WaitSet& wait, std::uintptr_t waker);
+    void GatherInterests(WaitSet& wait, GuestSockets::WakerState* waker, bool nested);
+    static void GatherWatched(WaitSet& wait, const std::shared_ptr<KernelEqueuePrivate>& queue, GuestSockets::WakerState* waker);
+    static void ReleaseWatched(WaitSet& wait, GuestSockets::WakerState* waker);
 
     std::list<KernelEqueueEvent> m_events;
-    std::vector<std::uintptr_t> m_pollers;
+    std::vector<std::weak_ptr<GuestSockets::WakerState>> m_pollers;
     std::vector<int> m_measuring;
     std::mutex m_mutex;
     std::condition_variable m_measured;
@@ -153,9 +155,11 @@ KernelEqueueRef FindKqueueDescriptor(int descriptor);
 extern "C" void RegisterDescriptorCloseObserver_nid_no_patch(void (*observer)(int descriptor));
 std::optional<bool> KqueueReadable(int descriptor);
 KernelEqueueEvent EqueueDescriptorEvent(int descriptor, int16_t filter, uint16_t flags, void* udata);
+bool EqueueRegularFile(int descriptor);
+KernelEqueueEvent EqueueFileEvent(int descriptor, int16_t filter, uint16_t flags, void* udata);
 void RequireVnodeNotes(uint32_t fflags);
 void SetVnodeNotes(KernelEqueueEvent& event, uint32_t fflags);
-int AddVnodeEvent(const KernelEqueueRef& queue, int descriptor, uint32_t fflags, uint16_t flags, void* udata);
+int AddVnodeEvent(const KernelEqueueRef& queue, int descriptor, uint32_t fflags, uint16_t flags, void* udata, bool enabled = true);
 extern "C" {
 
 KernelEqueueRef EqueuePin_nid_postfix(KernelEqueue eq);

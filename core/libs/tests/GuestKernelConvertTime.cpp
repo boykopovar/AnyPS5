@@ -3,11 +3,23 @@
 #include "SceTypes.hpp"
 #include <cstdint>
 #include <cstdlib>
+#include <stdexcept>
+#include <string_view>
 
 static void Require(bool condition) {
     if (!condition) {
         std::abort();
     }
+}
+
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
 }
 
 static void TestNullOutputs() {
@@ -60,9 +72,9 @@ static void TestBadPointerReturnsEfault() {
     Require(sceKernelConvertLocaltimeToUtc(0, 0, nullptr, badState, nullptr) == SCE_KERNEL_ERROR_EFAULT);
     Require(sceKernelConvertLocaltimeToUtc(0, 0, nullptr, nullptr, badDst) == SCE_KERNEL_ERROR_EFAULT);
 
-    Require(sceKernelConvertUtcToLocaltime(0, badTime, nullptr, nullptr) == SCE_KERNEL_ERROR_EFAULT);
-    Require(sceKernelConvertUtcToLocaltime(0, nullptr, badState, nullptr) == SCE_KERNEL_ERROR_EFAULT);
-    Require(sceKernelConvertUtcToLocaltime(0, nullptr, nullptr, badDst) == SCE_KERNEL_ERROR_EFAULT);
+    Require(Faults([&] { sceKernelConvertUtcToLocaltime(0, badTime, nullptr, nullptr); }));
+    Require(Faults([&] { sceKernelConvertUtcToLocaltime(0, nullptr, badState, nullptr); }));
+    Require(Faults([&] { sceKernelConvertUtcToLocaltime(0, nullptr, nullptr, badDst); }));
 }
 
 static void TestOutputWriteOrderOnPartialFault() {
@@ -89,19 +101,19 @@ static void TestOutputWriteOrderOnPartialFault() {
     Require(untouchedDst == -12345);
 
     int64_t local = -12345;
-    Require(sceKernelConvertUtcToLocaltime(0, &local, badState, nullptr) == SCE_KERNEL_ERROR_EFAULT);
+    Require(Faults([&] { sceKernelConvertUtcToLocaltime(0, &local, badState, nullptr); }));
     Require(local != -12345);
 
     local = -12345;
     KernelTimesec utcState{-12345, 0xdeadbeefu, 0xdeadbeefu};
-    Require(sceKernelConvertUtcToLocaltime(0, &local, &utcState, badDst) == SCE_KERNEL_ERROR_EFAULT);
+    Require(Faults([&] { sceKernelConvertUtcToLocaltime(0, &local, &utcState, badDst); }));
     Require(local != -12345);
     Require(utcState.t == 0);
     Require(utcState.west_sec != 0xdeadbeefu);
 
     untouchedState = {-12345, 0xdeadbeefu, 0xdeadbeefu};
     untouchedDst = -12345;
-    Require(sceKernelConvertUtcToLocaltime(0, badTime, &untouchedState, &untouchedDst) == SCE_KERNEL_ERROR_EFAULT);
+    Require(Faults([&] { sceKernelConvertUtcToLocaltime(0, badTime, &untouchedState, &untouchedDst); }));
     Require(untouchedState.t == -12345);
     Require(untouchedState.west_sec == 0xdeadbeefu);
     Require(untouchedDst == -12345);

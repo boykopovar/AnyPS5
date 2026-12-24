@@ -1,6 +1,7 @@
 #include <elfpatcher/linux/LinuxElfPatcher.hpp>
 #include <elfpatcher/general/AddressDistance.hpp>
 #include <elfpatcher/general/ElfConstants.hpp>
+#include <elfpatcher/general/ProcessParameterRecord.hpp>
 #include <elfpatcher/general/ProgramHeaderLayoutRequest.hpp>
 #include <elfpatcher/general/SectionHeaderTableRequest.hpp>
 #include <codegen/x86/Amd64OnlySubstitutionTable.hpp>
@@ -886,7 +887,8 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
     std::uint16_t tableSlots = phNum;
     const bool pageZeroLoadRequested = _pageZeroAlias && _fixedBase && *_fixedBase != 0 &&
         std::any_of(originalHeaders.begin(), originalHeaders.end(), [](const Domain::ProgramHeader& ph) { return ph.Type == PT_LOAD && ph.MappedAddress == 0; });
-    if (const auto required = _programHeaderLayoutBuilder->RequiredProgramHeaderCount(originalHeaders) + (pageZeroLoadRequested ? std::size_t{1} : std::size_t{0}); required > phNum && required <= std::numeric_limits<std::uint16_t>::max()) {
+    auto headers = WithProcessParameterRecord(originalHeaders);
+    if (const auto required = _programHeaderLayoutBuilder->RequiredProgramHeaderCount(headers) + (pageZeroLoadRequested ? std::size_t{1} : std::size_t{0}); required > phNum && required <= std::numeric_limits<std::uint16_t>::max()) {
         alignBuf(buf, kPhdrHeaderAlignment);
         tableOff = static_cast<std::uint64_t>(buf.size());
         tableSlots = static_cast<std::uint16_t>(required);
@@ -896,7 +898,6 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
 
     const std::uint64_t extraBlockSize = static_cast<std::uint64_t>(buf.size()) - extraBlockOff;
 
-    auto headers = originalHeaders;
     if (_fixedBase)
         for (const auto& header : headers)
             if (header.Type == PT_LOAD)

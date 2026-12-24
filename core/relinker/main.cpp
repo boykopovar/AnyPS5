@@ -480,7 +480,7 @@ int Run(const int argc, char* argv[]) {
         const auto desktopEntry = args.toWindows || args.toMacos ? std::nullopt : desktopEntryWriter.Prepare(metadataRoot, Io::NativePath(absPath));
         std::vector<std::filesystem::path> metadataInputs;
         if (args.toWindows || desktopEntry) metadataInputs.push_back(metadataRoot / "icon0.png");
-        if (desktopEntry) metadataInputs.push_back(metadataRoot / "param.json");
+        if (desktopEntry) metadataInputs.insert(metadataInputs.end(), {metadataRoot / "param.json", metadataRoot / "param.sfo"});
 
         const auto checkOutputInputs = [&](const std::filesystem::path& path, const char* kind) {
             if (!std::filesystem::exists(path)) return;

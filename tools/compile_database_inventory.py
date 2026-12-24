@@ -23,21 +23,24 @@ def latest_ninja_outputs(log, paths, build_directory):
     key = functools.lru_cache(maxsize=16384)(lambda output: output_key(paths, build_directory, output))
     if not stat.S_ISREG(log.stat().st_mode):
         raise ValueError(f"{log}: Ninja log must be a regular file")
-    with log.open(encoding="utf-8-sig") as source:
-        if source.readline().rstrip("\n") not in NINJA_LOG_HEADERS:
-            raise ValueError(f"{log}: unsupported Ninja build log header")
-        outputs = {}
-        for line_number, line in enumerate(source, 2):
-            try:
-                start, end, _, output, _ = line.rstrip("\n").split("\t")
-                start, end = int(start), int(end)
-                if not output or not 0 <= start <= end:
-                    raise ValueError
-            except ValueError:
-                raise ValueError(f"{log}:{line_number}: invalid Ninja build log record") from None
-            outputs[key(output)] = {
-                "output": output, "duration_ms": end - start,
-            }
+    try:
+        with log.open(encoding="utf-8-sig") as source:
+            if source.readline().rstrip("\n") not in NINJA_LOG_HEADERS:
+                raise ValueError(f"{log}: unsupported Ninja build log header")
+            outputs = {}
+            for line_number, line in enumerate(source, 2):
+                try:
+                    start, end, _, output, _ = line.rstrip("\n").split("\t")
+                    start, end = int(start), int(end)
+                    if not output or not 0 <= start <= end:
+                        raise ValueError
+                except ValueError:
+                    raise ValueError(f"{log}:{line_number}: invalid Ninja build log record") from None
+                outputs[key(output)] = {
+                    "output": output, "duration_ms": end - start,
+                }
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{log}: {error}") from error
     return outputs
 
 
@@ -103,7 +106,10 @@ def main(argv=None):
     try:
         if not stat.S_ISREG(args.database.stat().st_mode):
             raise ValueError(f"{args.database}: compilation database must be a regular file")
-        text = args.database.read_text(encoding="utf-8-sig")
+        try:
+            text = args.database.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError as error:
+            raise ValueError(f"{args.database}: {error}") from error
         try:
             entries = compilation_database(text, args.database)
         except ValueError as error:

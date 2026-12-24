@@ -1,10 +1,13 @@
 import datetime
+import errno
 import gzip
+import io
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
+import sys
 import tarfile
 import tempfile
 import zipfile
@@ -252,6 +255,32 @@ def write_header_archives(entries, staging, names, epoch):
                         archive.addfile(info, content)
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def package(root, output, version):
     if not re.fullmatch(r"v[0-9A-Za-z][0-9A-Za-z._-]*", version) or version.endswith("."):
         raise ValueError(f"Invalid release tag for asset filenames: {version}")
@@ -322,4 +351,4 @@ def package(root, output, version):
     finally:
         if not preserve_staging:
             shutil.rmtree(staging)
-    print(f"Packaged {len(headers)} public headers and recursive dependencies")
+    write_stdout(f"Packaged {len(headers)} public headers and recursive dependencies\n")

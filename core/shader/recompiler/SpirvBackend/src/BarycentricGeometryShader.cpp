@@ -41,7 +41,7 @@ std::uint32_t InputLocationExtent(const EmulatedInterface& emulated, const std::
 
 class BarycentricGeometryEmitter {
 public:
-    explicit BarycentricGeometryEmitter(std::uint32_t version) : builder(version) {
+    BarycentricGeometryEmitter(std::uint32_t version, std::uint32_t clipDistances) : builder(version), clipDistances(clipDistances) {
         builder.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
         voidType = builder.Type(spv::OpTypeVoid);
         uintType = builder.Type(spv::OpTypeInt, 32u, 0u);
@@ -57,6 +57,7 @@ public:
     std::vector<std::uint32_t> Emit(const std::vector<std::uint32_t>& passed, const std::vector<PerVertexParameter>& perVertex, const BarycentricEmulationLayout& layout) {
         builder.EmitCapability(spv::CapabilityShader);
         builder.EmitCapability(spv::CapabilityGeometry);
+        if (clipDistances != 0u) builder.EmitCapability(spv::CapabilityClipDistance);
         main = result(spv::OpFunction, voidType, spv::FunctionControlMaskNone, functionType);
         builder.AddExecutionMode(main, spv::ExecutionModeTriangles);
         builder.AddExecutionMode(main, spv::ExecutionModeInvocations, 1u);
@@ -73,6 +74,16 @@ public:
         }
         const auto position = addInterface(spv::StorageClassOutput, vec4FloatType);
         decorate(position, spv::DecorationBuiltIn, spv::BuiltInPosition);
+        std::uint32_t clipArrayType = 0u;
+        std::uint32_t clipIn = 0u;
+        std::uint32_t clipOut = 0u;
+        if (clipDistances != 0u) {
+            clipArrayType = builder.Type(spv::OpTypeArray, floatType, constant(uintType, clipDistances));
+            clipIn = addInterface(spv::StorageClassInput, builder.Type(spv::OpTypeArray, clipArrayType, constant(uintType, 3u)));
+            decorate(clipIn, spv::DecorationBuiltIn, spv::BuiltInClipDistance);
+            clipOut = addInterface(spv::StorageClassOutput, clipArrayType);
+            decorate(clipOut, spv::DecorationBuiltIn, spv::BuiltInClipDistance);
+        }
         std::vector<std::uint32_t> passedOutputs;
         for (const auto location : passed) {
             passedOutputs.push_back(addInterface(spv::StorageClassOutput, vec4FloatType));
@@ -107,6 +118,7 @@ public:
         for (std::uint32_t vertex = 0; vertex < 3u; ++vertex) {
             const auto clipPosition = load(vec4FloatType, result(spv::OpAccessChain, ptrInputVec4, glIn, constant(intType, vertex), constant(intType, 0u)));
             store(position, clipPosition);
+            if (clipDistances != 0u) store(clipOut, load(clipArrayType, result(spv::OpAccessChain, builder.Type(spv::OpTypePointer, spv::StorageClassInput, clipArrayType), clipIn, constant(intType, vertex))));
             for (std::size_t i = 0; i < passed.size(); ++i) store(passedOutputs[i], values[passed[i]][vertex]);
             const auto weights = result(spv::OpCompositeConstruct, vec3FloatType, vertex == 0u ? one : zero, vertex == 1u ? one : zero, vertex == 2u ? one : zero);
             if (smooth != 0u) store(smooth, weights);
@@ -130,6 +142,7 @@ public:
 
 private:
     SpirvModule builder;
+    std::uint32_t clipDistances;
     std::vector<std::uint32_t> interfaces;
     std::uint32_t main = 0;
     std::uint32_t voidType = 0;
@@ -467,11 +480,13 @@ RecompileResult BuildBarycentricGeometryShader(const RecompileResult& vertex, co
     const auto emulated = CollectEmulatedInterface(vertex, fragment);
     const auto passed = static_cast<std::uint32_t>(emulated.passed.size());
     const auto perVertex = static_cast<std::uint32_t>(emulated.perVertex.size());
-    const auto outputComponents = 4u + 4u * passed + 3u * (emulated.barycentrics + (emulated.layout.reciprocalWLocation != BarycentricEmulationLayout::NoLocation ? 1u : 0u)) + 12u * perVertex;
-    const auto inputComponents = 4u + 4u * emulated.sources;
+    const auto clipDistances = VertexClipDistanceCount(vertex.spirv.Words());
+    require(clipDistances == 0u || std::find(target.supportedCapabilities.begin(), target.supportedCapabilities.end(), spv::CapabilityClipDistance) != target.supportedCapabilities.end(), "the vertex clip distances need shaderClipDistance");
+    const auto outputComponents = 4u + clipDistances + 4u * passed + 3u * (emulated.barycentrics + (emulated.layout.reciprocalWLocation != BarycentricEmulationLayout::NoLocation ? 1u : 0u)) + 12u * perVertex;
+    const auto inputComponents = 4u + clipDistances + 4u * emulated.sources;
     const auto fragmentComponents = 4u * (passed + emulated.barycentrics + 3u * perVertex + (emulated.layout.reciprocalWLocation != BarycentricEmulationLayout::NoLocation ? 1u : 0u));
     require(limits->maxGeometryOutputVertices >= 3u && outputComponents <= limits->maxGeometryOutputComponents && 3u * outputComponents <= limits->maxGeometryTotalOutputComponents && inputComponents <= limits->maxGeometryInputComponents && 4u * InputLocationExtent(emulated, std::nullopt) <= limits->maxGeometryInputComponents && fragmentComponents <= limits->maxFragmentInputComponents, "the emulated barycentric interface exceeds device limits");
-    BarycentricGeometryEmitter emitter(target.spirvVersion);
+    BarycentricGeometryEmitter emitter(target.spirvVersion, clipDistances);
     RecompileResult result;
     result.spirv = emitter.Emit(emulated.passed, emulated.perVertex, emulated.layout);
 #if ANYPS5_ENABLE_SPIRV_TOOLS

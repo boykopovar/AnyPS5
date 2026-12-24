@@ -821,7 +821,7 @@ def report_view(result, options):
             if options.section != "findings" and options.section not in item:
                 item["unavailable"] = options.section
     if options.section in (None, "findings"):
-        result["findings"] = sorted(findings, key=lambda x: (x["severity"], x["id"]))
+        result["findings"] = sorted(findings, key=lambda x: x["severity"])
     if options.command == "findings" or options.section == "findings":
         del result["artifacts"]
     return result if options.full else bounded(result, limit)

@@ -133,7 +133,7 @@ int APS5_VABI libSceVcodecUnknown_X0qscgxx1MI_nid_no_patch(std::uint32_t budget,
 }
 APS5_EXPORT("X0qscgxx1MI", libSceVcodecUnknown_X0qscgxx1MI_nid_no_patch);
 
-int APS5_VABI libSceVcodecUnknown_Ipf4PM5PIHE_nid_no_patch(std::uint64_t* result, const void* config) {
+int APS5_VABI sceVcodecGetHwBudgetSize(std::uint64_t* result, const void* config) {
     const int savedErrno = errno;
     if (result != nullptr) {
         std::uint64_t zero = 0;
@@ -165,7 +165,6 @@ int APS5_VABI libSceVcodecUnknown_Ipf4PM5PIHE_nid_no_patch(std::uint64_t* result
     }
     return status;
 }
-APS5_EXPORT("Ipf4PM5PIHE", libSceVcodecUnknown_Ipf4PM5PIHE_nid_no_patch);
 
 int APS5_VABI sceVcodecSetHwBudgetSize(std::uint32_t budget, std::uint32_t size) {
     Request request{};

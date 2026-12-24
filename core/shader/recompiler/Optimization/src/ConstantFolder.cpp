@@ -713,7 +713,7 @@ bool foldSelect(IrValue& inst) {
     }
     auto& trueValue = resolveArg(inst, 1);
     auto& falseValue = resolveArg(inst, 2);
-    if (trueValue == falseValue) {
+    if (&trueValue == &falseValue || (trueValue.HasImmediate() && falseValue.HasImmediate() && trueValue == falseValue)) {
         replaceWith(inst, trueValue);
         return true;
     }

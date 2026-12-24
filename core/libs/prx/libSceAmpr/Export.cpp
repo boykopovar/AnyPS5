@@ -260,6 +260,11 @@ static void RequireWritableObject(Apr::CommandBufferObject* buffer, std::optiona
     if (!guard->Open() || !UsableObject(buffer)) GuestFault_nid_no_patch(function);
 }
 
+static void LoadConstructibleCommandBuffer(Apr::CommandBufferObject* buffer, Apr::CommandBufferObject& local, const char* function) {
+    if (!CopyGuestIn(local, buffer) || !GuestWritable_nid_no_patch(buffer, sizeof(local))) GuestFault_nid_no_patch(function);
+    if (ReleaseExpandedCommandBuffer(buffer) && !CopyGuestIn(local, buffer)) GuestFault_nid_no_patch(function);
+}
+
 static int AppendNop(Apr::CommandBufferObject& buffer, std::uint32_t header, const std::uint32_t* data) {
     const std::uint64_t bytes = NopBytes(Apr::NopDwords(header));
     if (!buffer.base) return SCE_KERNEL_ERROR_EPERM;
@@ -457,9 +462,11 @@ std::uint64_t APS5_VABI sceAmprMeasureCommandSizeWriteKernelEventQueueOnCompleti
 
 int APS5_VABI sceAmprAprCommandBufferConstructor(Apr::CommandBufferObject* buffer, uint64_t* gatherState, uint64_t* scatterState) {
     if (!buffer || !gatherState || !scatterState) return SCE_KERNEL_ERROR_EINVAL;
-    ReleaseExpandedCommandBuffer(buffer);
-    buffer->type = Apr::BufferType::Apr;
-    buffer->recording &= static_cast<std::uint16_t>(~Apr::HostEncoded);
+    Apr::CommandBufferObject local{};
+    LoadConstructibleCommandBuffer(buffer, local, __func__);
+    local.type = Apr::BufferType::Apr;
+    local.recording &= static_cast<std::uint16_t>(~Apr::HostEncoded);
+    if (!CopyGuestOut(buffer, local)) GuestFault_nid_no_patch(__func__);
     const std::uint64_t zero = 0;
     if (!CopyGuestOut(gatherState, zero) || !CopyGuestOut(scatterState, zero)) return SCE_KERNEL_ERROR_EFAULT;
     return 0;
@@ -908,8 +915,10 @@ std::uint64_t APS5_VABI sceAmprMeasureCommandSizeWriteKernelEventQueue_04_00(std
 
 int APS5_VABI sceAmprAmmCommandBufferConstructor(Apr::CommandBufferObject* buffer) {
     if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
-    ReleaseExpandedCommandBuffer(buffer);
-    buffer->recording &= static_cast<std::uint16_t>(~Apr::HostEncoded);
+    Apr::CommandBufferObject local{};
+    LoadConstructibleCommandBuffer(buffer, local, __func__);
+    local.recording &= static_cast<std::uint16_t>(~Apr::HostEncoded);
+    if (!CopyGuestOut(buffer, local)) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

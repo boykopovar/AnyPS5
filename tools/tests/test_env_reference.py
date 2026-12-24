@@ -1254,6 +1254,65 @@ class ConstantTableTests(unittest.TestCase):
             found = env_reference.reads([root / "core"], BOTH)
         self.assertEqual(set(found), {"APS5_INC_READ", "APS5_TPP_READ"})
 
+    def test_environment_number_accepts_one_or_two_arguments(self):
+        text = (
+            'auto a = EnvironmentNumber("APS5_ONE_ARG");\n'
+            'auto b = EnvironmentNumber("APS5_LITERAL_DEFAULT", 256);\n'
+            'auto c = EnvironmentNumber("APS5_EXPR_DEFAULT", options.commitChunk);\n'
+        )
+        matches = {m.group("name"): (r, env_reference.default_of(m, text, r)) for r, m in env_reference.line_reads(text)}
+        self.assertEqual(matches, {
+            "APS5_ONE_ARG": ("EnvironmentNumber", ""),
+            "APS5_LITERAL_DEFAULT": ("EnvironmentNumber", "256"),
+            "APS5_EXPR_DEFAULT": ("EnvironmentNumber", ""),
+        })
+
+    def test_read_variable_resolves_literal_and_constant_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Log.cpp").write_text(
+                'constexpr const char MaxBytesName[] = "ANYPS5_LOG_MAX_BYTES";\n'
+                'void ReadLimits(std::string& text) {\n'
+                '    ReadVariable(MaxBytesName, text);\n'
+                '    ReadVariable("ANYPS5_LOG_DIRECT", text);\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            found = env_reference.reads([root], BOTH)
+        self.assertEqual(set(found), {"ANYPS5_LOG_MAX_BYTES", "ANYPS5_LOG_DIRECT"})
+        self.assertEqual(found["ANYPS5_LOG_MAX_BYTES"][0][2], "string")
+
+    def test_block_local_constant_read_is_not_hidden_by_parameter_in_another_function(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Cache.cpp").write_text(
+                'void Helper(const char* name) { (void)name; }\n'
+                'void SaveInterval() {\n'
+                '    constexpr auto name = "APS5_LOCAL_INTERVAL";\n'
+                '    if (std::getenv(name) != nullptr) {}\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            found = env_reference.reads([root], BOTH)
+        self.assertEqual(set(found), {"APS5_LOCAL_INTERVAL"})
+
+    def test_local_getenv_lambda_wrapper_reads_its_literal_calls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Service.cpp").write_text(
+                'bool Requested() {\n'
+                '    const auto enabled = [](const char* name) {\n'
+                '        const char* value = std::getenv(name);\n'
+                '        return value != nullptr && value[0] != 0;\n'
+                '    };\n'
+                '    return enabled("APS5_WRAPPER_A") || enabled("APS5_WRAPPER_B");\n'
+                '}\n'
+                'void Unrelated() { enabled("APS5_OUTSIDE_SCOPE"); }\n',
+                encoding="utf-8",
+            )
+            found = env_reference.reads([root], BOTH)
+        self.assertEqual(set(found), {"APS5_WRAPPER_A", "APS5_WRAPPER_B"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,13 +1,16 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "DepthFastClearHarness.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
@@ -339,6 +342,87 @@ void RunCmaskClear(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::u
     }
 }
 
+enum class ClaimPath { Draw, Recipe, Eliminate };
+
+void RunMultisampleClaim(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint8_t* vertices, ClaimPath path, const std::string& what) {
+    constexpr std::uint32_t FirstMultisampled = 2;
+    constexpr std::uint32_t Samples = 2;
+    const auto surface = AddressOf(texels);
+    const auto cmask = AddressOf(Cmask.data());
+    std::fill_n(reinterpret_cast<std::uint32_t*>(texels), SurfaceBytes / 4u, Kept);
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::GuestMemory::Write(cmask, std::vector<std::byte>(Cmask.size(), std::byte{0xff}));
+        AgcDriver::GuestMemory::Write(cmask, std::vector<std::byte>(CmaskSliceBytes, std::byte{0}));
+    }
+    AgcDriver::GuestMemory::CollectWrites(surface, SurfaceBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto prepared = Prepare(device, DecodeColor(surface, Slices - 1u, 1, 3), {{0, 0}, {Side, Side}}, vertices);
+    std::shared_ptr<const AgcDriver::DrawRecipe> recipe;
+    if (path == ClaimPath::Recipe) {
+        device.Draw(prepared->state, prepared->draw, prepared->Shaders(), {}, &recipe);
+        device.WaitIdle();
+        Require(recipe != nullptr, what + ": the first draw built no recipe");
+        AgcDriver::Graphics::StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "layered array multisample claim test");
+        device.WaitIdle();
+    }
+    AgcDriver::Graphics::ColorTarget multisampled{};
+    multisampled.address = surface + FirstMultisampled * SliceBytes;
+    multisampled.surfaceAddress = multisampled.address;
+    multisampled.extent = {Side, Side};
+    multisampled.surfaceExtent = multisampled.extent;
+    multisampled.format = VK_FORMAT_R8G8B8A8_UNORM;
+    multisampled.elementBytes = 4;
+    multisampled.bytes = SliceBytes;
+    multisampled.samples = Samples;
+    multisampled.cmaskAddress = cmask;
+    multisampled.cmaskBytes = CmaskSliceBytes;
+    multisampled.cmaskFastClear = true;
+    multisampled.clearWords = {0x11223344u, 0};
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        device.ColorMetadataPass({AgcDriver::Graphics::ColorMetadataPass::Mode::FmaskDecompress, {multisampled}});
+    }
+    device.WaitIdle();
+    Require(!AgcDriver::Graphics::MultisampleColorTargetOverlaps(surface, FirstMultisampled * SliceBytes), what + ": the multisampled target covers the first layer of the view");
+    Require(AgcDriver::Graphics::MultisampleColorTargetOverlaps(multisampled.address, Samples * SliceBytes), what + ": no multisampled target guards the later layers");
+    if (path == ClaimPath::Draw) device.Draw(prepared->state, prepared->draw, prepared->Shaders());
+    if (path == ClaimPath::Recipe) {
+        Require(device.DrawFromRecipe(prepared->state, prepared->draw, prepared->Shaders(), {}, recipe) == AgcDriver::RecipeOutcome::Recorded, what + ": the second draw was not recorded from the recipe");
+    }
+    if (path == ClaimPath::Eliminate) {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::GuestMemory::Write(cmask, std::vector<std::byte>(Cmask.size(), std::byte{0}));
+        device.ColorMetadataPass({AgcDriver::Graphics::ColorMetadataPass::Mode::EliminateFastClear, {DecodeColor(surface, Slices - 1u, 1, 3, true)}});
+    }
+    device.WaitIdle();
+    AgcDriver::Graphics::StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "layered array multisample claim test");
+    device.WaitIdle();
+    AgcDriver::Graphics::RequireNoMultisampleColorTarget(multisampled.address, Samples * SliceBytes, "a read of the drawn layers");
+    for (std::uint32_t slice = 1; slice < Slices; ++slice) {
+        const auto expected = std::bit_cast<std::uint32_t>(path == ClaimPath::Eliminate ? ClearValue : LayerValue(slice - 1u));
+        const auto* words = reinterpret_cast<const std::uint32_t*>(texels + slice * SliceBytes);
+        const auto found = std::count(words, words + SliceBytes / 4u, expected);
+        Require(found == static_cast<std::ptrdiff_t>(SliceBytes / 4u), what + ": slice " + std::to_string(slice) + " holds " + std::to_string(found) + " of its " + std::to_string(SliceBytes / 4u) + " expected words");
+    }
+}
+
+void RunDepthRetire(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint8_t* vertices, const std::string& what) {
+    constexpr std::uint32_t DepthSlice = 2;
+    const auto surface = AddressOf(texels);
+    const auto plane = surface + DepthSlice * SliceBytes;
+    std::fill_n(reinterpret_cast<std::uint32_t*>(texels), SurfaceBytes / 4u, 0u);
+    AgcDriver::GuestMemory::CollectWrites(surface, SurfaceBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto shaders = DepthFastClearHarness::Compile(device);
+    static_cast<void>(DepthFastClearHarness::Draw(device, shaders, {plane, 0, 0, false, VK_FORMAT_D32_SFLOAT}, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}));
+    Require(AgcDriver::Graphics::DepthSurfaceAt(plane), what + ": the depth draw left no depth surface to reuse");
+    const auto prepared = Prepare(device, DecodeColor(surface, Slices - 1u, 1, 3), {{0, 0}, {Side, Side}}, vertices);
+    device.Draw(prepared->state, prepared->draw, prepared->Shaders());
+    device.WaitIdle();
+    Require(!AgcDriver::Graphics::DepthSurfaceAt(plane), what + ": the depth surface under a later layer was not retired");
+}
+
 std::vector<std::size_t> ChangedWords(const std::uint8_t* texels, std::uint32_t slice) {
     std::vector<std::size_t> changed;
     const auto* words = reinterpret_cast<const std::uint32_t*>(texels + slice * SliceBytes);
@@ -475,6 +559,19 @@ int main() {
             } catch (const std::exception& error) {
                 failures += std::string(error.what()) + "\n";
             }
+        }
+        Require(failures.empty(), "\n" + failures);
+        for (const auto& [path, name] : {std::pair{ClaimPath::Draw, "a layered draw"}, std::pair{ClaimPath::Recipe, "a layered draw replayed from its recipe"}, std::pair{ClaimPath::Eliminate, "a layered fast-clear eliminate"}}) {
+            try {
+                RunMultisampleClaim(*device, array.Data(), vertices.Data(), path, std::string(name) + " whose later layers reuse a multisampled target's memory");
+            } catch (const std::exception& error) {
+                failures += std::string(name) + ": " + error.what() + "\n";
+            }
+        }
+        try {
+            RunDepthRetire(*device, array.Data(), vertices.Data(), "a layered draw whose later layers reuse a depth surface's memory");
+        } catch (const std::exception& error) {
+            failures += std::string(error.what()) + "\n";
         }
         Require(failures.empty(), "\n" + failures);
         std::size_t cases = 0;

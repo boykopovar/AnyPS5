@@ -740,5 +740,41 @@ class ClosedPipeTests(unittest.TestCase):
             run_report_summary.sys.stdout = original
 
 
+class InputErrorPathTests(unittest.TestCase):
+    def test_report_read_errors_name_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bad_json = root / "bad-report.json"
+            bad_json.write_bytes(b"{not json")
+            bad_utf8 = root / "utf16-report.json"
+            bad_utf8.write_bytes(b"\xff\xfe not utf8")
+            for path, expected in ((bad_json, "Expecting property name"), (bad_utf8, "utf-8")):
+                with self.subTest(path=path.name):
+                    result = subprocess.run([sys.executable, str(ROOT / "tools/run_report_summary.py"), str(path)],
+                                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(str(path), result.stderr)
+                    self.assertIn(expected, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+
+    def test_recipe_read_errors_name_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = root / "report.json"
+            report.write_bytes(b"{not json")
+            bad_json = root / "bad-recipe.json"
+            bad_json.write_bytes(b"{not json")
+            bad_utf8 = root / "utf16-recipe.json"
+            bad_utf8.write_bytes(b"\xff\xfe not utf8")
+            for path, expected in ((bad_json, "Expecting property name"), (bad_utf8, "utf-8")):
+                with self.subTest(path=path.name):
+                    result = subprocess.run([sys.executable, str(ROOT / "tools/run_report_summary.py"), "--recipe", str(path), str(report)],
+                                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(str(path), result.stderr)
+                    self.assertIn(expected, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

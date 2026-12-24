@@ -52,8 +52,10 @@ configure_windows_unwind(video_out_mouse_tests)
 if(BUILD_TESTING)
     set_target_properties(video_out_mouse_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
     add_test(NAME video_out_mouse COMMAND video_out_mouse_tests)
+    add_test(NAME video_out_mouse_ignored COMMAND video_out_mouse_tests ignored)
+    set_tests_properties(video_out_mouse_ignored PROPERTIES ENVIRONMENT "APS5_NO_PAD_INPUT=1")
     if(WIN32)
-        set_tests_properties(video_out_mouse PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(video_out_mouse video_out_mouse_ignored PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceVideoOut>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceMouse>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIme>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()

@@ -75,4 +75,15 @@ if(BUILD_TESTING)
         set_tests_properties(guest_videodec2_map_memory PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceVideodec2>")
     endif()
+
+    add_test_executable(guest_videodec2_picture_info_pointers_tests ${LIBS_INCLUDE_DIR}/tests/GuestVideodec2PictureInfoPointers.cpp)
+    target_include_directories(guest_videodec2_picture_info_pointers_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_videodec2_picture_info_pointers_tests PRIVATE libSceVideodec2 libc)
+    configure_windows_unwind(guest_videodec2_picture_info_pointers_tests)
+    add_test(NAME guest_videodec2_picture_info_pointers COMMAND guest_videodec2_picture_info_pointers_tests)
+    set_tests_properties(guest_videodec2_picture_info_pointers PROPERTIES TIMEOUT 10)
+    if(WIN32)
+        set_tests_properties(guest_videodec2_picture_info_pointers PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceVideodec2>")
+    endif()
 endif()

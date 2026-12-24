@@ -1472,6 +1472,7 @@ struct Collector::GameState {
     bool known = false;
     int attempts = 0;
     int pending = 0;
+    bool again = false;
 };
 
 constexpr std::size_t TrackedEntries = 512;
@@ -1520,35 +1521,42 @@ bool Collector::Start() {
 
 void Collector::NoteGame() {
     try {
-        RefreshGame();
+        RefreshGame(false, false);
     } catch (...) {
     }
 }
 
-void Collector::RefreshGame(bool force) {
+void Collector::RefreshGame(bool force, bool wait) {
     const auto current = game;
     std::unique_lock guard(current->mutex);
     if (current->known || !settings.game) return;
     if (current->pending == 0) {
         if (!force && current->attempts >= 5) return;
+        std::thread([provider = settings.game, current] {
+            for (;;) {
+                GameInfo fields;
+                try {
+                    fields = provider();
+                } catch (...) {
+                }
+                std::lock_guard guard(current->mutex);
+                if (fields.titleId) {
+                    current->cache = std::move(fields);
+                    current->known = true;
+                }
+                if (!current->known && std::exchange(current->again, false)) continue;
+                --current->pending;
+                current->done.notify_all();
+                return;
+            }
+        }).detach();
         ++current->attempts;
         ++current->pending;
-        std::thread([provider = settings.game, current] {
-            GameInfo fields;
-            try {
-                fields = provider();
-            } catch (...) {
-            }
-            std::lock_guard guard(current->mutex);
-            if (fields.titleId) {
-                current->cache = std::move(fields);
-                current->known = true;
-            }
-            --current->pending;
-            current->done.notify_all();
-        }).detach();
+        current->again = false;
+    } else {
+        current->again = true;
     }
-    current->done.wait_for(guard, std::chrono::seconds(1), [&current] { return current->pending == 0; });
+    if (wait) current->done.wait_for(guard, std::chrono::seconds(1), [&current] { return current->pending == 0; });
 }
 
 Report Collector::Snapshot(Exit exit, Stop stop, std::optional<std::int64_t> exitCode) const {
@@ -1866,7 +1874,12 @@ void Collector::Finish(Exit exit, Stop stop, std::optional<std::int64_t> exitCod
                 if (quitWithoutWindowClose && !stop.message) stop.message = "The run was asked to quit without its window being closed, for example by SIGTERM from a time cap, Ctrl+C or a Quit command.";
             }
         }
-        if (exit == Exit::Clean) RefreshGame(true);
+        if (exit == Exit::Clean) {
+            RefreshGame(true);
+        } else {
+            std::unique_lock guard(game->mutex);
+            game->done.wait_for(guard, std::chrono::seconds(1), [this] { return game->pending == 0; });
+        }
         try {
             const auto text = Serialize(Snapshot(exit, std::move(stop), exitCode), host);
             Recipe recipe;

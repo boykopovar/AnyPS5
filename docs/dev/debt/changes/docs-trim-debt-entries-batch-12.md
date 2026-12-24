@@ -6,9 +6,7 @@
 
 # libc
 
-## change [sceLibcMspaceReallocalign]
-
-- [sceLibcMspaceReallocalign](../../../core/libs/prx/libc/src/Mspace.cpp) (libSceLibcInternal, in libc) takes `(heap, block, alignment, size)`, matching console `libSceLibcInternal.sprx` (SDK 4.5x `J03950001` `0x13880`). A null block goes to the routine `sceLibcMspaceMemalign` uses, from the internal routine at `0x12390`. Measured on PS5 FW 13.60 payload: a null block with alignment 4096 and size 100 gives a 4096-aligned block; alignment 0 or 3 succeeds and alignment 100 gives a 128 byte aligned block (raised to >= 32, then next power of 2); alignment >= 2^63 returns null leaving block and `errno` untouched; size 0 returns a block (reusing if suitable) instead of freeing. Aligned, large-enough blocks stay in place without shrinking trailing bytes as console does.
+## remove [sceLibcMspaceReallocalign]
 
 ## change [getifaddrs]
 

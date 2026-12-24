@@ -80,6 +80,16 @@ class LabelPlanJsonTests(unittest.TestCase):
                 repo.assert_not_called()
                 gh.assert_not_called()
 
+    def test_base_with_pr_is_rejected_before_access(self):
+        errors = io.StringIO()
+        with patch.object(pr_labels, "repository") as repo, patch.object(pr_labels, "gh") as gh, \
+                contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+            pr_labels.main(["--pr", "42", "--base", "main", "--dry-run"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--base is only used with --all", errors.getvalue())
+        repo.assert_not_called()
+        gh.assert_not_called()
+
     def test_json_requires_dry_run_before_any_access(self):
         with patch.object(pr_labels, "gh", side_effect=AssertionError("unexpected access")), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
             pr_labels.main(["--pr", "42", "--json"])

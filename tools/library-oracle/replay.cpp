@@ -335,6 +335,7 @@ int main(int argc, char** argv) {
                 result = reinterpret_cast<Function>(target)(registers[0], registers[1], registers[2], registers[3], registers[4], registers[5], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
             } catch (const std::exception& error) {
                 thrown = error.what();
+                if (thrown.empty()) thrown = "std::exception";
             } catch (...) {
                 thrown = "unknown exception";
             }

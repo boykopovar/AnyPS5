@@ -19,6 +19,7 @@ def main():
             for label, run_path in (("default", None), ("origin", "$ORIGIN"),
                                     ("custom", "$ORIGIN/host libs"), ("absolute", "/opt/absolute libs"),
                                     ("absolute-root", "/"), ("absolute-list", "/opt/libs:/usr/local/lib"),
+                                    ("origin-dot-libs", "$ORIGIN/./libs"),
                                     ("list", "$ORIGIN/first:$ORIGIN/second"),
                                     ("list-bare", "$ORIGIN:$ORIGIN/libs:$ORIGIN")):
                 case = work / f"{index}-{label}"
@@ -36,7 +37,7 @@ def main():
                 result = subprocess.run([str(relinker), *options, str(source), str(output)],
                                         capture_output=True, text=True, timeout=20)
                 assert result.returncode == 0, (result.stdout, result.stderr)
-                assert ("  |-- libs/\n" in result.stdout) == (label in ("default", "list-bare")), result.stdout
+                assert ("  |-- libs/\n" in result.stdout) == (label in ("default", "list-bare", "origin-dot-libs")), result.stdout
                 for relative in (Path(module_directory) / "needed.prx.guest.prx", Path("sce_module/standard.prx.guest.prx")):
                     artifact = output.parent / "app0" / relative
                     tags, strings = dynamic_strings(artifact.read_bytes())

@@ -757,7 +757,7 @@ int APS5_VABI _ZN6icu_686UStackC2EPFvPvEPFa8UElementS4_ER10UErrorCode_nid_postfi
 int APS5_VABI sceIcuLegacyUnknown_R_minus_IGqgPKnmA_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_R1umz1ZjrK0_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_R1y2_minus__minus_hQVMY_nid_no_patch();
-int APS5_VABI uprv_sortArray_nid_postfix();
+void APS5_VABI uprv_sortArray_nid_postfix(void* array, std::int32_t length, std::int32_t itemSize, std::int32_t (APS5_VABI* cmp)(const void*, const void*, const void*), const void* context, std::int8_t sortStable, std::int32_t* pErrorCode);
 int APS5_VABI _ZN6icu_689UVector324pushEiR10UErrorCode_nid_postfix();
 int APS5_VABI _ZNK6icu_6815MaybeStackArrayIcLi40EE13getArrayLimitEv_nid_postfix();
 std::int32_t APS5_VABI uloc_getDisplayName_nid_postfix(const char*, const char*, char16_t*, std::int32_t, std::int32_t*);
