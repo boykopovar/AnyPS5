@@ -77,6 +77,7 @@ ShaderBufferResource decodeBufferDescriptor(const DescriptorValue& value) {
     for (std::uint32_t i = 0; i < 4u; i++) {
         result.fields[i] = value.dwords[i];
     }
+    if (GcnGuestShaders()) result.fields[1] &= GcnBufferWord1Mask;
     return result;
 }
 
