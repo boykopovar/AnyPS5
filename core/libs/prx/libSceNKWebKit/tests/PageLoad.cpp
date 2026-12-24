@@ -561,6 +561,12 @@ void TestData() {
         Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == (isMarkup ? "'x'" : "''"));
         Require(Quoted(Owned(WKFrameCopyMIMEType(frame))) == "'" + std::string(type) + "'" && !WKFrameIsDisplayingMarkupDocument(frame));
     }
+    for (const auto& [bytes, encoding] : {std::pair{"\x82\xa0"sv, "shift_jis"}, std::pair{"\xff\xc3"sv, "utf-8"}, std::pair{"caf\xe9"sv, static_cast<const char*>(nullptr)}}) {
+        Scene scene("plain text in any encoding");
+        LoadBytes(scene, bytes, "text/plain", encoding);
+        scene.Turn();
+        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
+    }
     Scene scene("data that stops");
     Require(Stopped([&] { LoadBytes(scene, "<title>\xe9</title>", "text/html", nullptr); }) == "WKPageLoadData: data without an encoding that is not plain ASCII not implemented");
     Require(Stopped([&] { LoadBytes(scene, "<title>\xe9</title>", "text/html", "utf-8"); }) == "WKPageLoadData: a document that is not valid UTF-8 not implemented");
@@ -783,6 +789,15 @@ void TestClientVersions() {
     loader.base.version = 6;
     Require(Faults([&] { WKPageSetPageLoaderClient(scene.page, &loader.base); }));
 
+    scene.ListenToFrames();
+    scene.ListenToNavigation();
+    loader.base.version = 7;
+    WKPageSetPageLoaderClient(scene.page, &loader.base);
+    scene.Load("");
+    scene.Turn();
+    const auto events = scene.TakeEvents();
+    Require(events.find("start") == std::string::npos && events.find("\nparsed") != std::string::npos);
+
     WKPageSetPageStateClient(scene.page, nullptr);
     WKPageSetPageNavigationClient(scene.page, nullptr);
     scene.Load("<title>x</title>");
@@ -885,6 +900,10 @@ void TestRelatedPages() {
         return WKPageConfigurationGetRelatedPage(configuration.Get());
     };
     Require(relatedPage() == first.page);
+    Require(ContentsOf(Scene("not related").page) == "''");
+    Require(Stopped([&] { ContentsOf(second.page); }) == "WKPageGetContentsAsString not implemented");
+    Require(Stopped([&] { WKFrameGetMainResourceData(WKPageGetMainFrame(second.page)); }) == "WKFrameGetMainResourceData not implemented");
+    Require(Stopped([&] { WKFrameGetWebArchive(WKPageGetMainFrame(second.page)); }) == "WKFrameGetWebArchive not implemented");
     second.Load("<title>x</title>");
     second.Turn();
     RequireEvents(second, std::string(kNextLoadCall) + kLoad);
@@ -1035,6 +1054,25 @@ returned active - prov - comm - pend - title '' prog 0.00 | no frame)");
         Require(WKPageGetProcessIdentifier(first.page) != 0 && WKPageGetProcessIdentifier(first.page) == WKPageGetProcessIdentifier(second.page));
         RequireEvents(first, "\n. swap");
         RequireEvents(second, std::string(kLoadCall) + kLoad);
+    }
+    {
+        Scene first("load in the terminated callback of another page");
+        Scene second("load in the terminated callback of another page", false, first.page);
+        second.Load("<title>x</title>");
+        second.Turn();
+        second.TakeEvents();
+        first.hooks[Terminated] = [&second](Scene&) { second.Load("<title>x</title>", "https://example.test/2"); };
+        second.hooks[Terminated] = [](Scene& at) { Require(PageText(at.page).starts_with("active 'H/a' prov - comm 'H/a' pend -")); };
+        WKPageTerminate(first.page);
+        Require(second.hooks[Terminated] == nullptr && second.TakeEvents().starts_with("\n. swap\nterminated\n. "));
+        second.Turn();
+        Require(second.TakeEvents().ends_with("\nfinish\n. wTitle dTitle"));
+
+        first.ListenToNavigation();
+        first.hooks[Terminated] = [&second](Scene&) { WKPageSetPageNavigationClient(second.page, nullptr); };
+        WKPageTerminate(second.page);
+        Require(first.hooks[Terminated] == nullptr);
+        Require(second.TakeEvents().find("terminated") == std::string::npos);
     }
 }
 
@@ -1205,6 +1243,33 @@ inside active 'H/a' prov - comm 'H/a' pend - title 'x' prog 1.00 | no frame
     }
 }
 
+void TestProcessSwapPreference() {
+    for (const bool swaps : {false, true}) {
+        currentScene = "process swap set by the last view";
+        const Owned configuration(WKPageConfigurationCreate());
+        const Owned context(WKContextCreate());
+        const Owned preferences(WKPreferencesCreate());
+        const Owned otherPreferences(WKPreferencesCreate());
+        WKPreferencesSetProcessSwapOnNavigationEnabled(preferences.Get(), !swaps);
+        WKPreferencesSetProcessSwapOnNavigationEnabled(otherPreferences.Get(), swaps);
+        WKPageConfigurationSetContext(configuration.Get(), context.Get());
+        WKPageConfigurationSetPreferences(configuration.Get(), preferences.Get());
+        const Owned view(WKViewCreate(configuration.Get()));
+        const auto* page = WKViewGetPage(view.Get());
+        WKPageLoadHTMLString(page, Text("<title>1</title>").Get(), Address("https://example.test/1").Get());
+        RunUntilIdle();
+        WKPageConfigurationSetPreferences(configuration.Get(), otherPreferences.Get());
+        const Owned other(WKViewCreate(configuration.Get()));
+        WKPageLoadHTMLString(page, Text("<title>2</title>").Get(), Address("https://other.test/2").Get());
+        if (swaps) {
+            Require(Stopped(&RunUntilIdle) == "WKFramePolicyListenerUse: a process swap on navigation not implemented");
+        } else {
+            RunUntilIdle();
+            Require(Quoted(Owned(WKPageCopyTitle(page))) == "'2'");
+        }
+    }
+}
+
 bool ForcesCompositing(const void* preferencesRef) {
     return static_cast<const NKWebKit::Preferences*>(preferencesRef)->GetBool(u"ForceCompositingMode");
 }
@@ -1302,6 +1367,7 @@ int main() {
     TestTerminate();
     TestStateCallbacks();
     TestProcesses();
+    TestProcessSwapPreference();
     TestConfiguration();
     TestCallsThatStop();
 }
