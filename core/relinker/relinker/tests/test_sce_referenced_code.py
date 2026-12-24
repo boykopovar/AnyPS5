@@ -652,6 +652,14 @@ def main():
                                            ("tls-displacement", "64 48 8b 04 25 00 01 00 00 c3", "guest TLS load displacement 256 is not in the thread TLS block")):
                     convert(relinker, work, f"{system}-{module}-unsupported-{name}", fixture("entry", bytes.fromhex(body)), system, module=module,
                             warning=None if system == "linux" else reason)
+                counts = []
+                for name, body, reason in (("plain", "b8 01 00 00 00 c3", None), ("tls", "64 8a 04 25 00 00 00 00 c3", "guest TLS instruction")):
+                    image = routed_tail()
+                    image[0x430:0x480] = bytes.fromhex(body).ljust(0x50, b"\x90")
+                    label = f"{system}-{module}-imports-{name}"
+                    convert(relinker, work, label, image, system, module=module, warning=None if system == "linux" else reason)
+                    counts.append((work / label / "output.exe").read_bytes().count(b"pathconf\0"))
+                assert counts[0] == counts[1], (system, module, counts)
                 overlap = fixture("entry", bytes.fromhex("b8 0f 05 c3 00 c3"))
                 struct.pack_into("<qQqQ", overlap, 0x650, 12, TAIL + 1, 0, 0)
                 struct.pack_into("<QQ", overlap, 176 + 32, 112, 112)

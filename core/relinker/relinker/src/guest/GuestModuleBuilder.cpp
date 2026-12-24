@@ -789,7 +789,12 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         std::vector<std::uint8_t> output;
         const auto message = [&](std::string_view text) { progress.Message(text); };
         const auto withTail = [&](const auto& write) { return WriteWithReferencedTail(image.Dynamic, Io::Utf8Path(image.SourcePath), message, write); };
-        if (windows) output = withTail([&](const auto& report) { return Elfpatcher::GuestModuleWriter().WriteWindows(image, runtime, report); });
+        if (windows) output = withTail([&](const auto& report) {
+            auto attempt = runtime;
+            auto written = Elfpatcher::GuestModuleWriter().WriteWindows(image, attempt, report);
+            runtime = std::move(attempt);
+            return written;
+        });
         else {
             std::string guestRunPath = runPath;
             const auto relativeRoot = outputDirectory.lexically_relative(Io::NormalizePath(destination)).generic_string();
