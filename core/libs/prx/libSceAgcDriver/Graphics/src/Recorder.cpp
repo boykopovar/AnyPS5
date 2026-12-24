@@ -4261,8 +4261,9 @@ void Recorder::prepareRetention(std::size_t additional) {
 }
 
 void Recorder::Keep(std::shared_ptr<void> object, std::size_t bytes) {
+    if (object == nullptr) return;
     ensureOpen();
-    open->kept.push_back(std::move(object));
+    Retain(object);
     open->keptBytes += bytes;
 }
 
