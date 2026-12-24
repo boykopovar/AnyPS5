@@ -290,10 +290,11 @@ class MainTests(unittest.TestCase):
             if args[:2] == ("api", "graphql"):
                 if "--explain" in argv:
                     number = int(argv[argv.index("--explain") + 1])
+                    base = argv[argv.index("--base") + 1] if "--base" in argv else "main"
                     self.assertIn("resource(url: $url)", args[3])
                     self.assertEqual(args[-1], f"url=https://github.com/o/r/pull/{number}")
                     match = next((pr for pr in prs if pr["number"] == number), None)
-                    resource = {"state": "OPEN", "baseRefName": "main", **match} if match else None
+                    resource = {"state": "OPEN", "baseRefName": base, **match} if match else None
                     return json.dumps({"data": {"resource": resource}})
                 if any("CLOSED" in arg for arg in args):
                     return json.dumps({"data": {"repository": {"pullRequests": {
@@ -301,13 +302,18 @@ class MainTests(unittest.TestCase):
                         "nodes": [{"number": n} for n in closed]}}}})
                 if "--author" in argv:
                     author = argv[argv.index("--author") + 1]
+                    base = argv[argv.index("--base") + 1] if "--base" in argv else "main"
                     self.assertIn("user(login: $login)", args[3])
-                    self.assertIn('baseRefName: "main"', args[3])
+                    self.assertIn("baseRefName: $base", args[3])
+                    self.assertIn(f"base={base}", args)
                     self.assertIn(f"login={author}", args)
                     nodes = [{"repository": {"nameWithOwner": "O/R"}, **pr} for pr in prs]
                     nodes.append({"repository": {"nameWithOwner": "elsewhere/elsewhere"}, **node(number=3, author=author)})
                     return json.dumps({"data": {"user": {"pullRequests": {
                         "pageInfo": {"hasNextPage": False}, "nodes": nodes}}}})
+                base = argv[argv.index("--base") + 1] if "--base" in argv else "main"
+                self.assertIn("baseRefName: $base", args[3])
+                self.assertIn(f"base={base}", args)
                 return json.dumps(pages.pop(0))
             if args[:2] == ("issue", "view"):
                 return current
@@ -431,6 +437,37 @@ class MainTests(unittest.TestCase):
                 self.assertEqual((code, calls), (2, []))
                 self.assertIn("#7 is not an open pull request to main", err)
 
+    def test_base_flag_queries_and_reports_custom_target_branch(self):
+        calls = []
+        code, out, _ = self.run_main(["--base", "AnyKyty"], [node(number=7)], calls)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [("pr", "edit", "7", "-R", "o/r", "--add-label", "review queue")])
+        self.assertIn("changed #7: +review queue", out)
+        code, out, _ = self.run_main(["--base", "AnyKyty", "--author", "alice"],
+                                     [node(number=7, author="alice", mergeable="CONFLICTING")], [])
+        self.assertEqual((code, out), (0, "#7: conflicts with AnyKyty\n"))
+        code, out, _ = self.run_main(["--base", "AnyKyty", "--author", "dave"], [], [])
+        self.assertEqual((code, out), (0, "dave has no open pull request to AnyKyty\n"))
+        code, _, err = self.run_main(["--base", "AnyKyty", "--explain", "7"],
+                                     [{**node(), "baseRefName": "main"}], [])
+        self.assertEqual(code, 2)
+        self.assertIn("#7 is not an open pull request to AnyKyty", err)
+
+    def test_closed_with_label_passes_numeric_base_as_string(self):
+        captured = []
+        def fake(*args):
+            captured.append(args)
+            return json.dumps({"data": {"repository": {"pullRequests": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": [{"number": 42}]}}}})
+        with patch("pr_ready.pr_labels.gh", side_effect=fake):
+            self.assertEqual(pr_ready.closed_with_label("owner/repo", base="123"), [42])
+        self.assertEqual(len(captured), 1)
+        args = captured[0]
+        pairs = list(zip(args, args[1:]))
+        self.assertIn(("-f", "base=123"), pairs)
+        self.assertNotIn(("-F", "base=123"), pairs)
+
     def test_a_malformed_response_is_an_error(self):
         code, _, err = self.run_main([], [{"number": 7}], [])
         self.assertEqual(code, 2)
@@ -489,6 +526,38 @@ class MainTests(unittest.TestCase):
         self.assertEqual([pr["number"] for pr in prs], [1, 2])
         self.assertIn("after=c1", seen[1])
 
+    def test_open_page_is_retried_if_checks_belong_to_the_previous_head(self):
+        def reply(nodes, cursor=None):
+            return json.dumps({"data": {"repository": {"pullRequests": {
+                "nodes": nodes, "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor}
+            }}}})
+
+        stale = node(number=3, checks=[("conventions", "completed", "success")])
+        stale["headRefOid"] = "new"
+        stale["commits"]["nodes"][0]["commit"]["oid"] = "old"
+        current = node(number=3, checks=[("conventions", "completed", "failure")])
+        current["headRefOid"] = "new"
+        current["commits"]["nodes"][0]["commit"]["oid"] = "new"
+        pages = [reply([node(number=1)], "next"),
+                 reply([node(number=99), stale]), reply([node(number=2), current])]
+        with patch("pr_ready.pr_labels.gh", side_effect=pages) as gh:
+            result = pr_ready.fetch("o/r")
+        self.assertEqual([pr["number"] for pr in result], [1, 2, 3])
+        self.assertIn("failing: conventions", pr_ready.blockers(result[2]))
+        self.assertIn("after=next", gh.call_args_list[1].args)
+        self.assertEqual(gh.call_args_list[1], gh.call_args_list[2])
+
+    def test_persistent_open_page_head_mismatch_fails_closed(self):
+        stale = node()
+        stale["headRefOid"] = "new"
+        stale["commits"]["nodes"][0]["commit"]["oid"] = "old"
+        page = {"data": {"repository": {"pullRequests": {"nodes": [stale],
+                                                        "pageInfo": {"hasNextPage": False}}}}}
+        with patch("pr_ready.pr_labels.gh", return_value=json.dumps(page)) as gh:
+            with self.assertRaisesRegex(ValueError, "#7: head commit changed"):
+                pr_ready.fetch("o/r")
+        self.assertEqual(gh.call_count, 3)
+
     def test_repeated_pull_number_in_open_pages_is_rejected(self):
         replies = [
             {"data": {"repository": {"pullRequests": {"nodes": [node()], "pageInfo": page}}}}
@@ -522,6 +591,18 @@ class MainTests(unittest.TestCase):
             "pageInfo": {"hasNextPage": True, "endCursor": None}, "nodes": [{"number": 5}]}}}}
         with patch("pr_ready.pr_labels.gh", return_value=json.dumps(page)), self.assertRaisesRegex(ValueError, "no cursor"):
             pr_ready.closed_with_label("o/r")
+
+    def test_base_scopes_closed_queue_cleanup(self):
+        seen = []
+
+        def fake(*args):
+            seen.append(args)
+            return json.dumps({"data": {"repository": {"pullRequests": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}})
+
+        with patch("pr_ready.pr_labels.gh", fake):
+            pr_ready.closed_with_label("o/r", "AnyKyty")
+        self.assertIn("base=AnyKyty", seen[0])
 
 
 class AuthorFetchTests(unittest.TestCase):
