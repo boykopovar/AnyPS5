@@ -73,6 +73,10 @@ struct GuestBlock {
     std::byte* Surface() const { return registered + 65536u; }
 };
 
+std::vector<std::byte> GuestBytes(const auto& block) {
+    return {block.registered, block.registered + block.bytes};
+}
+
 std::size_t TexelOffset(const GuestTextureResource& descriptor, const SurfaceGeometry& geometry, ColorTileMode mode, std::uint32_t level, std::uint32_t layer) {
     const auto& mip = geometry.mips.at(level);
     std::uint64_t offset = geometry.GuestLayerOffset(layer) + mip.tiledOffset;
@@ -165,7 +169,7 @@ void CheckCase(AgcDriver::VulkanDevice& device, std::uint32_t width, std::uint32
     Require(geometry.imageLevels < levels, "extra-mip fixture needs levels past the physical chain");
     GuestBlock block(static_cast<std::size_t>(geometry.guestBytes));
     descriptor.baseAddress = reinterpret_cast<std::uintptr_t>(block.Surface());
-    std::vector<std::byte> expected(block.registered, block.registered + block.bytes);
+    auto expected = GuestBytes(block);
     const std::array<std::uint32_t, 3> selected{geometry.imageLevels, geometry.imageLevels - 1u, levels - 1u};
     const auto layer = layers - 1u;
     std::array<std::size_t, 3> offsets{};
@@ -280,7 +284,7 @@ void CheckDraw(AgcDriver::VulkanDevice& device, bool recorded, std::uint32_t lay
     const auto geometry = DescribeSurface(descriptor);
     GuestBlock block(static_cast<std::size_t>(geometry.guestBytes));
     descriptor.baseAddress = reinterpret_cast<std::uintptr_t>(block.Surface());
-    auto expected = std::vector<std::byte>(block.registered, block.registered + block.bytes);
+    auto expected = GuestBytes(block);
     const auto layer = layers - 1u;
     const auto mip = descriptor.lastLevel;
     const auto offset = TexelOffset(descriptor, geometry, ColorTileMode::RenderTarget, mip, layer);
@@ -341,7 +345,7 @@ void CheckPartialMipClears(AgcDriver::VulkanDevice& device) {
         Require(geometry.imageLevels < descriptor.mipCount, "mip clear fixture needs separate backing images");
         GuestBlock block(static_cast<std::size_t>(geometry.guestBytes));
         descriptor.baseAddress = reinterpret_cast<std::uintptr_t>(block.Surface());
-        auto expected = std::vector<std::byte>(block.registered, block.registered + block.bytes);
+        auto expected = GuestBytes(block);
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         Recorder recorder(context);
         recorder.Activate();
@@ -400,7 +404,7 @@ void CheckMirrorPublication(AgcDriver::VulkanDevice& device) {
         const auto geometry = DescribeSurface(descriptor);
         GuestBlock block(static_cast<std::size_t>(geometry.guestBytes));
         descriptor.baseAddress = reinterpret_cast<std::uintptr_t>(block.Surface());
-        auto expected = std::vector<std::byte>(block.registered, block.registered + block.bytes);
+        auto expected = GuestBytes(block);
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         Recorder recorder(context);
         recorder.Activate();
@@ -523,7 +527,7 @@ void CheckLayerBorrow(AgcDriver::VulkanDevice& device) {
     single.baseAddress += geometry.GuestLayerOffset(layer);
     single.dimension = TextureDimension::k2D;
     single.depthOrLastArray = 0u;
-    std::vector<std::byte> expected(block.registered, block.registered + block.bytes);
+    auto expected = GuestBytes(block);
     std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
     Require(AgcDriver::GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(geometry.guestBytes)), "extra-mip layer-borrow fixture needs write-watched layers");
     Require(HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(geometry.guestBytes)) != nullptr, "extra-mip layer-borrow fixture needs a host import");
