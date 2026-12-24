@@ -345,7 +345,7 @@ void PublishRegisteredShader(std::shared_ptr<ShaderRegistry>& registry, const st
 void SubmitRegistrationPreparation(std::function<void()> task, const PreparedShaders* prepared = nullptr);
 void PrioritizeRegistrationPreparation(PreparedShaders& prepared);
 void AwaitRegistrationPreparation();
-void AwaitReferencedPreparations(const ShaderRegistry& registry, std::span<const std::uint64_t> addresses);
+void AwaitReferencedPreparations(const ShaderRegistry& registry, std::span<const std::uint64_t> addresses, const std::function<void()>& beforeWait = {});
 void SubmitLibraryPrebuild(std::function<void()> task, std::uint64_t program = 0);
 void SubmitUrgentLibraryPrebuild(std::function<void()> task);
 bool LibraryPrebuildsWaiting();
