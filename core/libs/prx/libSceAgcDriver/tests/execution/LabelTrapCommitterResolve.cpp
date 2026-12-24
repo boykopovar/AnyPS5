@@ -13,6 +13,9 @@
 #if defined(__linux__)
 #include <sys/mman.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#include "prx/libc/include/GuestArena.hpp"
+#include <windows.h>
 #endif
 
 namespace {
@@ -25,7 +28,7 @@ void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
 constexpr std::uint8_t Unstored = 0x11;
 constexpr std::uint8_t Stored = 0x33;
 
@@ -57,20 +60,30 @@ int CommitterTouchesTrappedPages() {
         return Skipped;
     }
     if (!GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(&ResolveAsTheLabelDoes)) {
-        std::cout << "skipped, the host lacks the userfaultfd write watch read traps need\n";
+        std::cout << "skipped, the host write watch cannot set the read traps this test needs\n";
         return Skipped;
     }
     GuestWriteWatch::GuestWriteWatchSetReadTrapBypass_nid_postfix(&AgcDriver::Graphics::LabelTrapBypassed);
+#if defined(_WIN32)
+    constexpr std::size_t page = 4096;
+    const auto bytes = 4 * page;
+    auto* base = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, 65536));
+    Require(base != nullptr, "cannot reserve the test range in the guest arena");
+    GuestArena::GuestArenaCommit_nid_postfix(base, bytes, PAGE_READWRITE, bytes);
+#else
     const auto page = static_cast<std::size_t>(::getpagesize());
     const auto bytes = 4 * page;
     void* mapped = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     Require(mapped != MAP_FAILED, "cannot map the test range");
     auto* base = static_cast<std::uint8_t*>(mapped);
+#endif
     std::memset(base, Unstored, bytes);
-    GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(base, bytes);
     const auto held = reinterpret_cast<std::uintptr_t>(base);
     const auto free = held + 2 * page;
+#if !defined(_WIN32)
+    GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(base, bytes);
     Require(GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(held, bytes), "the test range is not watched");
+#endif
     Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(held, page), "the page the queued item reads was not trapped");
     Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(free, page), "the page no queued item reads was not trapped");
     std::atomic<int> seenHeld{-1};
@@ -83,8 +96,13 @@ int CommitterTouchesTrappedPages() {
     pipeline.Drain(DrawPipeline::DrainReason::Submission);
     GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(held, page);
     GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(free, page);
+#if defined(_WIN32)
+    GuestArena::GuestArenaReset_nid_postfix(base, bytes);
+    GuestArena::GuestArenaRelease_nid_postfix(base, bytes);
+#else
     GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(base, bytes);
     ::munmap(base, bytes);
+#endif
     Require(!resolverGaveUp.load(std::memory_order_acquire), "the resolver of a page the draw committer touched kept waiting for reads only that blocked committer could clear");
     Require(seenHeld.load(std::memory_order_acquire) == Unstored, "the draw committer did not read the page its own queued item reads as it was");
     Require(seenFree.load(std::memory_order_acquire) == Stored, "the draw committer read a trapped page no queued item reads before it was stored");
@@ -98,10 +116,10 @@ int CommitterTouchesTrappedPages() {
 
 int main() {
     try {
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
         return CommitterTouchesTrappedPages();
 #else
-        std::cout << "skipped, the label read trap resolver this test drives is the Linux one\n";
+        std::cout << "skipped, the label read traps this test drives are Linux and Windows only\n";
         return Skipped;
 #endif
     } catch (const std::exception& error) {

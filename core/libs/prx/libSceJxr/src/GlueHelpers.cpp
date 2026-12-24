@@ -127,8 +127,8 @@ std::int64_t StoreIid(std::int64_t (*lookup)(const char*, std::uint32_t*), const
     if (result < 0) return result;
     if (!iid) throw std::invalid_argument(std::string(function) + " requires an output for a known extension");
     switch (value) {
-    case 101: *iid = &JxrGuest_IID_PKImageWmpEncode_nid_no_patch; break;
-    case 201: *iid = &JxrGuest_IID_PKImageWmpDecode_nid_no_patch; break;
+    case 101: *iid = &IID_PKImageWmpEncode_nid_no_patch; break;
+    case 201: *iid = &IID_PKImageWmpDecode_nid_no_patch; break;
     case ImageUnsupported: *iid = &ImageUnsupported; break;
     default: throw std::logic_error(std::string(function) + ": jxrlib returned an unknown IID " + std::to_string(value) + " for " + extension);
     }
@@ -182,7 +182,7 @@ std::int64_t APS5_VABI PKFormatConverter_InitializeConvert_nid_postfix(JxrGuestF
 }
 
 const void* APS5_VABI GetPixelFormatFromHash_nid_postfix(std::uint8_t hash) {
-    return JxrHashLookup_nid_no_patch(hash);
+    return JxrExportedPixelFormat_nid_no_patch(JxrHashLookup_nid_no_patch(hash));
 }
 
 std::int64_t APS5_VABI GetImageEncodeIID_nid_postfix(const char* extension, const std::uint32_t** iid) {

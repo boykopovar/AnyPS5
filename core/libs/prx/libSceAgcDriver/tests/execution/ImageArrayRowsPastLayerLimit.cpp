@@ -564,11 +564,11 @@ int main() {
         const auto limit = device->graphicsContext().limits.maxImageArrayLayers;
         Require(limit != 0u, "the device reports no maxImageArrayLayers");
         if (limit >= MaxGuestLayers) {
-            std::puts("skipped: the device allows every array a T# can describe");
+            std::printf("skipped, the device reports maxImageArrayLayers %u, which allows every array a T# can describe\n", limit);
             return VulkanTestSkipped;
         }
         if (limit > MaxGuestLayers - 2u) {
-            std::puts("skipped: maxImageArrayLayers + 1 from baseArray 1 exceeds the guest descriptor's 13-bit last-array field");
+            std::printf("skipped, the device reports maxImageArrayLayers %u, and maxImageArrayLayers + 1 from baseArray 1 exceeds the guest descriptor's 13-bit last-array field\n", limit);
             return VulkanTestSkipped;
         }
         const auto stillRowsResult = CaptureStillRowsRegisteredWindow(*device, limit);

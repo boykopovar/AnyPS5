@@ -12,6 +12,10 @@
 #include <fstream>
 #include <limits>
 #include <string>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -20,6 +24,12 @@ constexpr int PosixEfault = 14;
 constexpr int PosixEisdir = 21;
 constexpr int PosixEinval = 22;
 constexpr int PosixEspipe = 29;
+constexpr int PosixEnotty = 25;
+#ifdef _WIN32
+constexpr int PosixEfbig = 27;
+constexpr int PosixEnospc = 28;
+#endif
+constexpr int GuestSeekData = 3;
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -170,6 +180,34 @@ void AuditDescriptorValidation(const std::string& readOnlyPath, const std::strin
         "pread on closed socket must fail with EBADF (9)");
     Require(pwrite_nid_disambig1_nid_postfix(sock, "A", 1, 0) == -1 && *__error_nid_postfix() == PosixEbadf,
         "pwrite on closed socket must fail with EBADF (9)");
+
+    const int nullFd = open_nid_postfix("/dev/null", SCE_KERNEL_O_RDWR, 0);
+    Require(nullFd >= 0, "open /dev/null failed");
+    char nullBuffer[16]{};
+    Require(sceKernelPread(nullFd, nullBuffer, sizeof(nullBuffer), 0) == 0,
+        "sceKernelPread on /dev/null must return 0");
+    Require(sceKernelPwrite(nullFd, nullBuffer, sizeof(nullBuffer), 0) == static_cast<std::int64_t>(sizeof(nullBuffer)),
+        "sceKernelPwrite on /dev/null must return the length");
+    const int dupFd = dup_nid_postfix(nullFd);
+    Require(dupFd >= 0, "dup of /dev/null failed");
+    Require(sceKernelPread(dupFd, nullBuffer, sizeof(nullBuffer), 0) == 0,
+        "sceKernelPread on a duplicate of /dev/null must return 0");
+    Require(sceKernelPwrite(dupFd, nullBuffer, sizeof(nullBuffer), 0) == static_cast<std::int64_t>(sizeof(nullBuffer)),
+        "sceKernelPwrite on a duplicate of /dev/null must return the length");
+    Require(lseek_nid_postfix(dupFd, 0, GuestSeekData) == -1 && *__error_nid_postfix() == PosixEnotty,
+        "SEEK_DATA on a duplicate of /dev/null must fail with ENOTTY, as on the original descriptor");
+    const int targetFd = open_nid_postfix("/dev/null", SCE_KERNEL_O_RDWR, 0);
+    Require(targetFd >= 0, "open /dev/null for dup2 failed");
+    Require(dup2_nid_postfix(nullFd, targetFd) == targetFd, "dup2 of /dev/null failed");
+    Require(sceKernelPwrite(targetFd, nullBuffer, sizeof(nullBuffer), 0) == static_cast<std::int64_t>(sizeof(nullBuffer)),
+        "sceKernelPwrite on a dup2 target of /dev/null must return the length");
+    Require(lseek_nid_postfix(targetFd, 0, GuestSeekData) == -1 && *__error_nid_postfix() == PosixEnotty,
+        "SEEK_DATA on a dup2 target of /dev/null must fail with ENOTTY");
+    Require(close_nid_postfix(targetFd) == 0, "close dup2 target of /dev/null failed");
+    Require(close_nid_postfix(nullFd) == 0, "close /dev/null failed");
+    Require(sceKernelPwrite(dupFd, nullBuffer, sizeof(nullBuffer), 0) == static_cast<std::int64_t>(sizeof(nullBuffer)),
+        "sceKernelPwrite on a duplicate of /dev/null must return the length after the original closes");
+    Require(close_nid_postfix(dupFd) == 0, "close duplicate of /dev/null failed");
 }
 
 void AuditNullBufferValidation(int descriptor) {
@@ -270,6 +308,35 @@ void AuditDirectoryAndLimitBounds(const std::string& directoryPath, int regularF
         "pwrite oversized nbytes must fail with EINVAL (22)");
 }
 
+#ifdef _WIN32
+void AuditWritesPastHostFileLimit(int descriptor, const std::filesystem::path& file) {
+    const auto size = std::filesystem::file_size(file);
+    char byte = 'A';
+    KernelIovec vector{&byte, sizeof(byte)};
+    for (const auto offset : {std::int64_t{1} << 62, std::numeric_limits<std::int64_t>::max()}) {
+        Require(pwrite_nid_disambig1_nid_postfix(descriptor, &byte, 1, offset) == -1 && *__error_nid_postfix() == PosixEfbig,
+            "pwrite past the largest file size must fail with EFBIG (27)");
+        Require(sceKernelPwrite(descriptor, &byte, 1, offset) == SCE_KERNEL_ERROR_EFBIG,
+            "sceKernelPwrite past the largest file size must return SCE_KERNEL_ERROR_EFBIG");
+        Require(sceKernelPread(descriptor, &byte, 1, offset) == 0,
+            "sceKernelPread past the largest file size must return 0");
+        Require(sceKernelPreadv(descriptor, &vector, 1, offset) == 0,
+            "sceKernelPreadv past the largest file size must return 0");
+        Require(sceKernelPwritev(descriptor, &vector, 1, offset) == SCE_KERNEL_ERROR_EFBIG,
+            "sceKernelPwritev past the largest file size must return SCE_KERNEL_ERROR_EFBIG");
+    }
+    constexpr std::int64_t beyondFreeSpace = std::int64_t{1} << 43;
+    const auto attributes = GetFileAttributesW(file.c_str());
+    Require(attributes != INVALID_FILE_ATTRIBUTES, "GetFileAttributesW on the test file failed");
+    const bool allocatesGaps = (attributes & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE)) == 0;
+    if (allocatesGaps && std::filesystem::space(file.parent_path()).free < static_cast<std::uintmax_t>(beyondFreeSpace)) {
+        Require(pwrite_nid_disambig1_nid_postfix(descriptor, &byte, 1, beyondFreeSpace) == -1 && *__error_nid_postfix() == PosixEnospc,
+            "pwrite that needs more than the free space must fail with ENOSPC (28)");
+    }
+    Require(std::filesystem::file_size(file) == size, "a failed positioned write must not change the file size");
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -308,6 +375,9 @@ int main() {
     AuditNullBufferValidation(fd);
     AuditOffsetIndependenceFromCursor(fd);
     AuditDirectoryAndLimitBounds(subDir.string(), fd);
+#ifdef _WIN32
+    AuditWritesPastHostFileLimit(fd, dataFile);
+#endif
 
     Require(close_nid_postfix(fd) == 0, "close dataFile failed");
 

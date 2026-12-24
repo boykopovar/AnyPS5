@@ -43,9 +43,9 @@ fragment Readiness on PullRequest {
 """
 
 QUERY = """
-query($owner: String!, $name: String!, $after: String, $size: Int!) {
+query($owner: String!, $name: String!, $base: String!, $after: String, $size: Int!) {
   repository(owner: $owner, name: $name) {
-    pullRequests(states: OPEN, baseRefName: "main", first: $size, after: $after) {
+    pullRequests(states: OPEN, baseRefName: $base, first: $size, after: $after) {
       pageInfo { hasNextPage endCursor }
       nodes { ...Readiness }
     }
@@ -65,9 +65,9 @@ query($url: URI!) {
 """ + PULL_FIELDS
 
 AUTHOR_QUERY = """
-query($login: String!, $after: String, $size: Int!) {
+query($login: String!, $base: String!, $after: String, $size: Int!) {
   user(login: $login) {
-    pullRequests(states: OPEN, baseRefName: "main", first: $size, after: $after) {
+    pullRequests(states: OPEN, baseRefName: $base, first: $size, after: $after) {
       pageInfo { hasNextPage endCursor }
       nodes { repository { nameWithOwner } ...Readiness }
     }
@@ -76,9 +76,9 @@ query($login: String!, $after: String, $size: Int!) {
 """ + PULL_FIELDS
 
 CLOSED_QUERY = """
-query($owner: String!, $name: String!, $label: String!, $after: String) {
+query($owner: String!, $name: String!, $label: String!, $base: String!, $after: String) {
   repository(owner: $owner, name: $name) {
-    pullRequests(states: [CLOSED, MERGED], labels: [$label], first: 100, after: $after) {
+    pullRequests(states: [CLOSED, MERGED], labels: [$label], baseRefName: $base, first: 100, after: $after) {
       pageInfo { hasNextPage endCursor }
       nodes { number }
     }
@@ -110,6 +110,10 @@ def check_of(node):
             "conclusion": str(node.get("conclusion") or "").lower() or None}
 
 
+class HeadChanged(ValueError):
+    pass
+
+
 def pull(node):
     if not isinstance(node, dict) or type(node.get("number")) is not int or node["number"] < 1:
         raise ValueError("expected a positive pull request number")
@@ -118,7 +122,7 @@ def pull(node):
     commits = listed(node.get("commits"))
     commit = commits[0]["commit"] if commits else {}
     if commits and "headRefOid" in node and commit.get("oid") != node["headRefOid"]:
-        raise ValueError(f"#{node['number']}: head commit changed while reading checks")
+        raise HeadChanged(f"#{node['number']}: head commit changed while reading checks")
     rollup = commit.get("statusCheckRollup")
     contexts = (rollup or {}).get("contexts") or {}
     author = (node.get("author") or {}).get("login") or "ghost"
@@ -154,12 +158,12 @@ def latest_checks(checks):
     return [check for check in latest.values() if check["name"] not in BOT_CHECKS]
 
 
-def blockers(pr):
+def blockers(pr, base="main"):
     reasons = []
     if pr["draft"]:
         reasons.append("draft")
     if pr["mergeable"] == "CONFLICTING" or "needs rebase" in pr["labels"]:
-        reasons.append("conflicts with main")
+        reasons.append(f"conflicts with {base}")
     reasons += [f"label: {label}" for label in sorted(BLOCKING_LABELS - {"needs rebase"} & pr["labels"])]
     checks = latest_checks(pr["checks"])
     conventions = [check for check in checks if check["name"] == CONVENTIONS_CHECK]
@@ -187,8 +191,8 @@ def built(pr):
                if str(check["name"]).split(" (")[0] in BUILD_CHECKS)
 
 
-def ranked(prs):
-    ready = [pr for pr in prs if not blockers(pr)]
+def ranked(prs, base="main"):
+    ready = [pr for pr in prs if not blockers(pr, base)]
     return sorted(ready, key=lambda pr: (UNBLOCKS_LABEL not in pr["labels"], pr["created"], pr["number"]))
 
 
@@ -228,31 +232,40 @@ def unique_pulls(prs):
     return prs
 
 
-def fetch(repo):
+def fetch(repo, base="main"):
     owner, name = repo.split("/", 1)
     prs, after = [], None
     seen = set()
     while True:
-        args = ["api", "graphql", "-f", f"query={QUERY}", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"size={PAGE_SIZE}"]
+        args = ["api", "graphql", "-f", f"query={QUERY}", "-F", f"owner={owner}", "-F", f"name={name}",
+                "-f", f"base={base}", "-F", f"size={PAGE_SIZE}"]
         if after:
             args += ["-f", f"after={after}"]
-        page = json.loads(pr_labels.gh(*args))
-        if page.get("errors"):
-            raise ValueError(str(page["errors"])[:300])
-        connection = page["data"]["repository"]["pullRequests"]
-        prs += [pull(node) for node in listed(connection)]
+        for attempt in range(3):
+            page = json.loads(pr_labels.gh(*args))
+            if page.get("errors"):
+                raise ValueError(str(page["errors"])[:300])
+            connection = page["data"]["repository"]["pullRequests"]
+            try:
+                entries = [pull(node) for node in listed(connection)]
+            except HeadChanged:
+                if attempt == 2:
+                    raise
+            else:
+                prs.extend(entries)
+                break
         if not connection["pageInfo"]["hasNextPage"]:
             return unique_pulls(prs)
         after = pagination_cursor(connection, seen, "open pull request")
 
 
-def fetch_one(repo, number):
+def fetch_one(repo, number, base="main"):
     page = json.loads(pr_labels.gh("api", "graphql", "-f", f"query={EXPLAIN_QUERY}",
                                    "-f", f"url=https://github.com/{repo}/pull/{number}"))
     if page.get("errors"):
         raise ValueError(str(page["errors"])[:300])
     node = page["data"]["resource"]
-    if node and node["state"] == "OPEN" and node["baseRefName"] == "main":
+    if node and node["state"] == "OPEN" and node["baseRefName"] == base:
         return pull(node)
     return None
 
@@ -266,20 +279,21 @@ def missing_user(error):
                                 and item.get("path") == ["user"] for item in errors)
 
 
-def fetch_author(repo, login):
+def fetch_author(repo, login, base="main"):
     if login.casefold() == "ghost":
-        return fetch(repo)
+        return fetch(repo) if base == "main" else fetch(repo, base)
     prs, after = [], None
     seen = set()
     while True:
-        args = ["api", "graphql", "-f", f"query={AUTHOR_QUERY}", "-f", f"login={login}", "-F", f"size={PAGE_SIZE}"]
+        args = ["api", "graphql", "-f", f"query={AUTHOR_QUERY}", "-f", f"login={login}",
+                "-f", f"base={base}", "-F", f"size={PAGE_SIZE}"]
         if after:
             args += ["-f", f"after={after}"]
         try:
             page = json.loads(pr_labels.gh(*args))
         except subprocess.CalledProcessError as error:
             if missing_user(error):
-                return fetch(repo)
+                return fetch(repo) if base == "main" else fetch(repo, base)
             raise
         if page.get("errors"):
             raise ValueError(str(page["errors"])[:300])
@@ -291,13 +305,13 @@ def fetch_author(repo, login):
         after = pagination_cursor(connection, seen, "author pull request")
 
 
-def closed_with_label(repo):
+def closed_with_label(repo, base="main"):
     owner, name = repo.split("/", 1)
     closed, after = [], None
     seen = set()
     while True:
         args = ["api", "graphql", "-f", f"query={CLOSED_QUERY}", "-F", f"owner={owner}",
-                "-F", f"name={name}", "-f", f"label={QUEUE_LABEL}"]
+                "-F", f"name={name}", "-f", f"label={QUEUE_LABEL}", "-f", f"base={base}"]
         if after:
             args += ["-f", f"after={after}"]
         page = json.loads(pr_labels.gh(*args))
@@ -336,19 +350,23 @@ def main(argv=None):
     parser.add_argument("--explain", type=int, metavar="PR", help="print what blocks one pull request and write nothing")
     parser.add_argument("--author", metavar="LOGIN", help="print what blocks each open pull request of one author and write nothing")
     parser.add_argument("--issue", type=int, help="issue whose body lists the queue")
+    parser.add_argument("--base", default="main", help="target base branch to query (default: main)")
     args = parser.parse_args(argv)
+    if args.issue is not None and args.issue < 1:
+        parser.error("--issue must be positive")
     if args.explain is not None and args.author is not None:
         parser.error("--explain and --author cannot be combined")
     try:
         repo = pr_labels.repository()
         if args.explain is not None:
-            pr = fetch_one(repo, args.explain)
+            pr = fetch_one(repo, args.explain, args.base)
             if pr is None:
-                parser.error(f"#{args.explain} is not an open pull request to main")
-            print("\n".join(blockers(pr)) or "nothing blocks it")
+                parser.error(f"#{args.explain} is not an open pull request to {args.base}")
+            print("\n".join(blockers(pr, args.base)) or "nothing blocks it")
             return 0
-        prs = fetch(repo) if args.author is None else fetch_author(repo, args.author)
-        closed = closed_with_label(repo) if args.author is None else []
+        prs = (fetch(repo) if args.base == "main" else fetch(repo, args.base)) if args.author is None else (
+            fetch_author(repo, args.author) if args.base == "main" else fetch_author(repo, args.author, args.base))
+        closed = closed_with_label(repo, args.base) if args.author is None else []
     except subprocess.CalledProcessError as error:
         parser.error((error.stderr or str(error)).strip())
     except (ValueError, KeyError, TypeError, RecursionError) as error:
@@ -356,11 +374,11 @@ def main(argv=None):
     if args.author is not None:
         mine = sorted((pr for pr in prs if pr["author"].casefold() == args.author.casefold()), key=lambda pr: pr["number"])
         for pr in mine:
-            print(f"#{pr['number']}: {'; '.join(blockers(pr)) or 'nothing blocks it'}")
+            print(f"#{pr['number']}: {'; '.join(blockers(pr, args.base)) or 'nothing blocks it'}")
         if not mine:
-            print(f"{args.author} has no open pull request to main")
+            print(f"{args.author} has no open pull request to {args.base}")
         return 0
-    ready = ranked(prs)
+    ready = ranked(prs, args.base)
     queue = ready[:QUEUE_SIZE]
     try:
         apply(repo, prs, queue, args.dry_run, closed)
