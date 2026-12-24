@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "HighPriorityProcess.hpp"
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -20,6 +21,7 @@ static void Require(bool value, const char* message) {
 }
 
 int main() {
+    Require(RaiseProcessPriority(), "raising the process priority failed");
     using Clock = std::chrono::steady_clock;
     for (const std::int64_t micros : {0, 50, 500, 1000, 2000, 16667}) {
         const GuestTimeval limit{0, micros};
