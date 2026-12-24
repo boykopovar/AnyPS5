@@ -11,6 +11,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
 
 namespace {
 
@@ -57,16 +58,14 @@ int AddEvent(KernelEqueue eq, std::uint32_t queue, std::uint32_t queueCount, std
     return 0;
 }
 
-int DeleteEvent(KernelEqueue eq, std::uintptr_t ident, const char* caller) {
+bool DeleteEvent(KernelEqueue eq, std::uintptr_t ident, const char* caller) {
     if (eq == 0 || !EqueuePin_nid_postfix(eq)) {
         throw std::runtime_error(std::string(caller) + ": invalid event queue");
     }
     std::lock_guard lock(g_mutex);
-    if (EqueueDeleteEvent_nid_postfix(eq, ident, EvfiltGraphicsCore) != EQUEUE_OK) {
-        throw std::runtime_error(std::string(caller) + ": event is not registered");
-    }
+    if (EqueueDeleteEvent_nid_postfix(eq, ident, EvfiltGraphicsCore) != EQUEUE_OK) return false;
     std::erase_if(g_registrations, [&](const Registration& r) { return r.eq == eq && r.ident == ident; });
-    return 0;
+    return true;
 }
 
 }
@@ -98,7 +97,10 @@ int APS5_VABI sceAgcDriverDeleteEqEvent(KernelEqueue eq, int id) {
     if (id < 0) {
         throw std::runtime_error(std::string(__func__) + ": negative event id");
     }
-    return DeleteEvent(eq, static_cast<std::uintptr_t>(id), __func__);
+    if (!DeleteEvent(eq, static_cast<std::uintptr_t>(id), __func__)) {
+        throw std::runtime_error(std::string(__func__) + ": event is not registered");
+    }
+    return 0;
 }
 
 }
@@ -113,5 +115,5 @@ extern "C" int AgcDriverAddQueueRangeEqEvent_nid_postfix(KernelEqueue eq, std::u
 }
 
 extern "C" int AgcDriverDeleteQueueEqEvent_nid_postfix(KernelEqueue eq, std::uintptr_t ident) {
-    return DeleteEvent(eq, ident, __func__);
+    return DeleteEvent(eq, ident, __func__) ? 0 : SCE_KERNEL_ERROR_ENOENT;
 }
