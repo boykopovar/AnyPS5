@@ -345,7 +345,6 @@ bool RegisterWriteOpcode(std::uint32_t opcode) {
 void ValidateRegisterWrite(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue) {
     if (IsTagMarker(packet)) return;
     if (opcode != 0x76) require(queue == 0, "graphics packet in compute queue");
-    require(packet.size() >= 3, "register packet has no values");
     if (opcode == 0x7a) require((packet[1] & 0xf0000000u) == 0 || (packet.size() == 3 && (packet[1] == 0x20000243u || packet[1] == 0x10000242u)), "indexed register bank selection is not implemented");
     const auto offset = registerOffset(packet[1]);
     if (offset.has_value()) require(packet.size() - 2 <= 0x10000u - *offset, "register range overflow");
@@ -494,8 +493,7 @@ void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue,
             require(drawLocation(packet[2]) && drawLocation(packet[3]) && drawLocation(packet[4] & 0xffffu), "invalid indirect draw register location");
             require((packet[4] & ~(0xffffu | (1u << 30u) | (1u << 31u))) == 0, "indirect multi-draw control bits are not implemented");
             if ((packet[4] & (1u << 30u)) != 0) require((packet[6] & 3u) == 0 && address(packet[6], packet[7]) != 0 && packet[7] <= 0xffffu, "invalid indirect draw count address");
-            else require(address(packet[6], packet[7]) == 0, "count address without an indirect draw count");
-            require((packet[8] & 3u) == 0 && packet[8] >= (opcode == 0x2c ? 16u : 20u), "invalid indirect draw stride");
+            require(packet[5] <= 1 || ((packet[8] & 3u) == 0 && packet[8] >= (opcode == 0x2c ? 16u : 20u)), "invalid indirect draw stride");
             require((packet[9] & ~0x20u) == (opcode == 0x2c ? 2u : 0u), "unsupported indirect draw initiator");
             break;
         case 0x15: size(5); if ((packet[4] & ~0xa06eu) != 0x1u || (packet[4] & 0x22u) == 0x22u) throw std::runtime_error("dispatch modifiers 0x" + ToHex(packet[4]) + " are not implemented"); break;
@@ -1045,10 +1043,10 @@ DrawParameters resolveIndirectDraw(std::span<const std::uint32_t> packet, const 
     indirect.arguments = queue.drawIndirectBase + packet[1];
     indirect.opcode = opcode;
     indirect.recordBytes = indexed ? 20 : 16;
-    indirect.stride = multi ? packet[8] : indirect.recordBytes;
     indirect.count = multi ? packet[5] : 1;
+    indirect.stride = indirect.count > 1 ? packet[8] : indirect.recordBytes;
     indirect.countIndirect = multi && (packet[4] & (1u << 30u)) != 0;
-    indirect.countAddress = multi ? address(packet[6], packet[7]) : 0;
+    indirect.countAddress = indirect.countIndirect ? address(packet[6], packet[7]) : 0;
     const auto location = [](std::uint32_t value) { return value == 0 ? 0x280u : value; };
     indirect.baseVertexLocation = location(packet[2] & 0xffffu);
     indirect.startInstanceLocation = location(packet[3] & 0xffffu);
