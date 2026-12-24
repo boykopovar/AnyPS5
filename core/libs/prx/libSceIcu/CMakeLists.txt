@@ -1222,14 +1222,11 @@ if(BUILD_TESTING)
         "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata")
     add_test(NAME guest_icu_calendar_late_data COMMAND guest_icu_calendar_behavior_tests
         "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata" late)
-    set_tests_properties(guest_icu_calendar_behavior guest_icu_calendar_late_data PROPERTIES TIMEOUT 20)
-    if(NOT WIN32)
-        add_test(NAME guest_icu_calendar_host_zone COMMAND guest_icu_calendar_behavior_tests
-            "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata" host-zone)
-        set_tests_properties(guest_icu_calendar_host_zone PROPERTIES TIMEOUT 20)
-    endif()
+    add_test(NAME guest_icu_calendar_host_zone COMMAND guest_icu_calendar_behavior_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata" host-zone)
+    set_tests_properties(guest_icu_calendar_behavior guest_icu_calendar_late_data guest_icu_calendar_host_zone PROPERTIES TIMEOUT 20)
     if(WIN32)
-        set_tests_properties(guest_icu_calendar_behavior guest_icu_calendar_late_data PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_icu_calendar_behavior guest_icu_calendar_late_data guest_icu_calendar_host_zone PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
     add_test_executable(guest_icu_number_format_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/NumberFormatBehavior.cpp)

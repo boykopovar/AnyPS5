@@ -8,10 +8,10 @@
 #include "unicode/ures.h"
 #include "uresimp.h"
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -33,15 +33,10 @@ bool HasResource(const char* package, const char* name) {
     return U_SUCCESS(status);
 }
 
-std::string ZoneId(const icu::TimeZone& zone) {
-    icu::UnicodeString id;
-    std::string text;
-    zone.getID(id).toUTF8String(text);
-    return text;
-}
-
 bool IsSystemZone(const icu::TimeZone* zone) {
-    return zone && zone->getDynamicClassID() != icu::SimpleTimeZone::getStaticClassID() && ZoneId(*zone) != UnknownZone;
+    icu::UnicodeString id;
+    return zone && zone->getDynamicClassID() != icu::SimpleTimeZone::getStaticClassID() &&
+           zone->getID(id) != icu::UnicodeString(UnknownZone);
 }
 
 std::string ZoneFromPath(const std::string& path) {
@@ -51,19 +46,21 @@ std::string ZoneFromPath(const std::string& path) {
     constexpr std::string_view Directory = "/zoneinfo/";
     const auto position = target.rfind(Directory);
     if (position == std::string::npos) return "";
-    auto zone = target.substr(position + Directory.size());
+    return target.substr(position + Directory.size());
+}
+
+std::unique_ptr<icu::TimeZone> DetectZone(const char* setting) {
+#ifdef _WIN32
+    if (!setting) return std::unique_ptr<icu::TimeZone>(icu::TimeZone::detectHostTimeZone());
+#endif
+    std::string zone = setting ? setting : LocalTimePath;
+    if (zone.starts_with(':')) zone.erase(0, 1);
+    if (zone.empty() || zone == "UTC0") zone = "Etc/UTC";
+    if (zone.starts_with('/')) zone = ZoneFromPath(zone);
     for (const std::string_view prefix : {"posix/", "right/"}) {
         if (zone.starts_with(prefix)) zone.erase(0, prefix.size());
     }
-    return zone;
-}
-
-std::string ResolveZone(const std::string& id) {
-#ifndef _WIN32
-    const char* host = std::getenv("TZ");
-    if (id == UnknownZone && host && (std::strcmp(host, "") == 0 || std::strcmp(host, ":") == 0)) return "Etc/UTC";
-#endif
-    return id.starts_with('/') ? ZoneFromPath(id) : "";
+    return std::unique_ptr<icu::TimeZone>(icu::TimeZone::createTimeZone(icu::UnicodeString::fromUTF8(zone)));
 }
 
 template<class TAction>
@@ -96,16 +93,15 @@ bool HasLikelySubtags() {
     return U_SUCCESS(status);
 }
 
-bool UseHostZone() {
-    std::unique_ptr<icu::TimeZone> zone(icu::TimeZone::createDefault());
-    if (IsSystemZone(zone.get())) return true;
-    zone.reset(icu::TimeZone::detectHostTimeZone());
-    if (!zone) return false;
-    if (!IsSystemZone(zone.get())) {
-        zone.reset(icu::TimeZone::createTimeZone(icu::UnicodeString::fromUTF8(ResolveZone(ZoneId(*zone)))));
-        if (!IsSystemZone(zone.get())) return false;
-    }
+bool UseHostZone(const char* setting) {
+    static std::mutex mutex;
+    static bool adopted = false;
+    const std::lock_guard lock(mutex);
+    if (adopted) return true;
+    auto zone = DetectZone(setting);
+    if (!IsSystemZone(zone.get())) return false;
     icu::TimeZone::adoptDefault(zone.release());
+    adopted = true;
     return true;
 }
 

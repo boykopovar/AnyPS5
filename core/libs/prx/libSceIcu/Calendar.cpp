@@ -105,7 +105,9 @@ void RequireHostZone(const char* caller) {
 #ifdef _WIN32
     RequireResources({"windowsZones"}, caller);
 #endif
-    if (!Backend::UseHostZone()) NotImplemented_nid_no_patch(caller);
+    std::string setting;
+    const bool present = CopyGuestEnvironment_nid_no_patch("TZ", setting);
+    if (!Backend::UseHostZone(present ? setting.c_str() : nullptr)) NotImplemented_nid_no_patch(caller);
 }
 
 LockedCalendar Acquire(const UCalendar* calendar, const char* caller) {

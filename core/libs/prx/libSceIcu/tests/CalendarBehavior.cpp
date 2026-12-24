@@ -2,6 +2,7 @@
 #include "prx/libSceIcu/include/Availability.hpp"
 #include "prx/libSceIcu/include/InventoryExports.hpp"
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "ucmndata.h"
 #include "udataswp.h"
@@ -18,6 +19,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <vector>
 #ifdef _WIN32
@@ -163,19 +165,36 @@ void LateDataThrows(const std::string& directory) {
     Require(status == 0);
 }
 
-#ifndef _WIN32
+void SetGuestZone(const char* zone) {
+    Require(setenv_nid_postfix("TZ", zone, 1) == 0);
+}
+
 void HostZoneText(const std::string& directory) {
     RegisterData(directory);
     std::array<char16_t, 32> buffer{};
     std::int32_t status = 0;
-    Require(setenv("TZ", "Etc/Unknown", 1) == 0);
-    RequireThrows([&] { ucal_getDefaultTimeZone_nid_postfix(buffer.data(), 32, &status); });
-    RequireThrows([&] { ucal_open_nid_postfix(nullptr, 0, "en_US", DefaultType, &status); });
-    Require(status == 0 && setenv("TZ", "", 1) == 0);
+    for (const char* zone : {"Etc/Unknown", "Nowhere/Unknown", "JST-9", "EST5EDT4,M3.2.0,M11.1.0", "/nowhere/1/zoneinfo/Europe/Paris"}) {
+        SetGuestZone(zone);
+        RequireThrows([&] { ucal_getDefaultTimeZone_nid_postfix(buffer.data(), 32, &status); });
+        RequireThrows([&] { ucal_open_nid_postfix(nullptr, 0, "en_US", DefaultType, &status); });
+        Require(status == 0);
+    }
+    SetGuestZone("");
+    std::array<bool, 8> matches{};
+    std::vector<std::thread> threads;
+    for (bool& match : matches) {
+        threads.emplace_back([&match] {
+            std::array<char16_t, 32> text{};
+            std::int32_t local = 0;
+            match = ucal_getDefaultTimeZone_nid_postfix(text.data(), 32, &local) == 7 && local == 0 &&
+                    std::u16string_view(text.data()) == u"Etc/UTC";
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    Require(std::all_of(matches.begin(), matches.end(), [](bool match) { return match; }));
+    SetGuestZone("Europe/Paris");
     Require(ucal_getDefaultTimeZone_nid_postfix(buffer.data(), 32, &status) == 7 && status == 0);
-    Require(std::u16string_view(buffer.data()) == u"Etc/UTC");
 }
-#endif
 
 UCalendar* Open(const char16_t* zone, const char* locale, std::int32_t type = DefaultType) {
     std::int32_t status = 0;
@@ -441,9 +460,7 @@ void CanonicalZones() {
 
 #ifndef _WIN32
 std::filesystem::path HostZoneDirectory() {
-    auto suffix = std::to_string(getpid());
-    for (char& digit : suffix) digit = static_cast<char>(digit - '0' + 'a');
-    return "/tmp/anyps-icu-calendar-" + suffix;
+    return std::filesystem::temp_directory_path() / ("anyps-icu-calendar-" + std::to_string(getpid()));
 }
 #endif
 
@@ -453,7 +470,7 @@ void SelectHostZone() {
     std::filesystem::create_directories(root / "zoneinfo" / "Europe");
     std::ofstream(root / "zoneinfo" / "Europe" / "Paris").put('x');
     std::filesystem::create_symlink(root / "zoneinfo" / "Europe" / "Paris", root / "localtime");
-    Require(setenv("TZ", (":" + (root / "localtime").string()).c_str(), 1) == 0);
+    SetGuestZone((":" + (root / "localtime").string()).c_str());
 #endif
 }
 
@@ -586,9 +603,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (mode == "host-zone") {
-#ifndef _WIN32
             HostZoneText(argv[1]);
-#endif
             return 0;
         }
         SelectHostZone();
