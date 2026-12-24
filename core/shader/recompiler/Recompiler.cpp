@@ -1422,6 +1422,7 @@ std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifac
     put(target.nonConstantImageOffsets);
     if (target.texelOffsetLimits != TexelOffsetLimits{}) {
         for (const auto limit : {target.texelOffsetLimits.minSample, target.texelOffsetLimits.maxSample, target.texelOffsetLimits.minGather, target.texelOffsetLimits.maxGather}) put(static_cast<std::uint32_t>(limit));
+        put(std::bit_cast<std::uint32_t>(target.texelOffsetLimits.maxLodBias));
     }
     const auto features = RecompileCacheKey::FeatureDigest(target);
     put(features[0]);

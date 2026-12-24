@@ -824,6 +824,17 @@ std::uint32_t QueriedLod(SpirvValueEmitContext& ctx, const ImageEmitAccess& acce
     return Binary(state, spv::OpFAdd, f32, ComponentOf(state, f32, lods, 2u, 1u), bias);
 }
 
+std::uint32_t SamplerClampedLod(SpirvEmitterState& state, std::uint32_t sampler, std::uint32_t lod) {
+    const auto f32 = TypeF32(state);
+    const auto u32 = TypeU32(state);
+    const auto words = state.module.SpecializationConstant(u32, PipelineSpecialization::GatherLodBase + sampler, 4u << 24u);
+    const auto field = [&](std::uint32_t shift, std::uint32_t mask) { return EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, u32, words, ConstantU32(state, shift)), mask); };
+    const auto fixedLod = [&](std::uint32_t shift) { return Binary(state, spv::OpFMul, f32, Unary(state, spv::OpConvertUToF, f32, field(shift, 0xfffu)), ConstantF32(state, 0x3b800000u)); };
+    const auto clamped = ExtInst(state, f32, GLSLstd450NClamp, {lod, fixedLod(0u), fixedLod(12u)});
+    const auto mipNone = Binary(state, spv::OpINotEqual, TypeBool(state), field(30u, 1u), ConstantU32(state, 0u));
+    return Select(state, f32, mipNone, ZeroF32(state), clamped);
+}
+
 std::uint32_t FoldedOffsetCoord(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const SampleSetup& setup) {
     auto& state = ctx.state;
     const auto components = setup.dimensionInfo.spatialComponents;
@@ -3107,7 +3118,7 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
     const bool hasOffset = setup.layout.offset != NoImageComponent;
     const bool foldOffset = hasOffset && FoldsTexelOffsets(state.program.Info().samplers.at(mem.sampler)) && ResourceMaterializer::UnnormalizedSampleMismatch(image) == nullptr;
     const auto foldedMask = operandMask;
-    const auto foldedOperands = operands;
+    auto foldedOperands = operands;
     const bool gatherExtended = std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(spv::CapabilityImageGatherExtended)) != state.supportedCapabilities.end();
     const bool offsetOperand = hasOffset && (constantOffset() != nullptr || (state.nonConstantImageOffsets && gatherExtended));
     if (hasOffset && !offsetOperand && !foldOffset) {
@@ -3154,22 +3165,41 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
     const bool shiftsImplicitLod = excess != 0u && !explicitLod && constantOffset() == nullptr;
     auto operandCoord = setup.coord;
     if (excess != 0u) {
-        std::uint32_t lod = lodOperand;
         const auto f32 = TypeF32(state);
-        const auto samplerBias = biasesInShader ? Unary(state, spv::OpBitcast, f32, biasSelector()) : 0u;
-        const auto withSamplerBias = [&](std::uint32_t value) { return samplerBias == 0u ? value : Binary(state, spv::OpFAdd, f32, value, samplerBias); };
+        std::uint32_t shaderBias = 0;
+        std::uint32_t samplerBias = 0;
+        std::uint32_t beyondLimit = 0;
+        if (biasesInShader) {
+            shaderBias = Unary(state, spv::OpBitcast, f32, biasSelector());
+            samplerBias = Unary(state, spv::OpBitcast, f32, state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::GatherLodBiasBase + mem.sampler, 0u));
+            beyondLimit = Binary(state, spv::OpINotEqual, TypeBool(state), biasSelector(), ConstantU32(state, 0u));
+        }
+        const auto add = [&](std::uint32_t value, std::uint32_t bias) { return bias == 0u ? value : Binary(state, spv::OpFAdd, f32, value, bias); };
+        const auto samplerClamped = [&](std::uint32_t value) { return biasesInShader ? SamplerClampedLod(state, mem.sampler, value) : value; };
+        if ((foldedMask & spv::ImageOperandsBiasMask) != 0u) {
+            const auto raw = foldedOperands.at(0);
+            auto low = ConstantF32(state, std::bit_cast<std::uint32_t>(-limits.maxLodBias));
+            auto high = ConstantF32(state, std::bit_cast<std::uint32_t>(limits.maxLodBias));
+            if (samplerBias != 0u) {
+                low = Binary(state, spv::OpFSub, f32, low, samplerBias);
+                high = Binary(state, spv::OpFSub, f32, high, samplerBias);
+            }
+            auto bias = ExtInst(state, f32, GLSLstd450NClamp, {raw, low, high});
+            if (beyondLimit != 0u) bias = Select(state, f32, beyondLimit, raw, bias);
+            operands.front() = foldedOperands.front() = bias;
+        }
+        std::uint32_t lod = lodOperand;
         if ((foldedMask & spv::ImageOperandsGradMask) != 0u) {
-            lod = clampLod(withSamplerBias(GradientLod(ctx, access, setup, foldedOperands.at(0), foldedOperands.at(1))));
+            lod = clampLod(samplerClamped(add(GradientLod(ctx, access, setup, foldedOperands.at(0), foldedOperands.at(1)), samplerBias)));
         } else if (!explicitLod) {
             const auto bias = (foldedMask & spv::ImageOperandsBiasMask) != 0u ? foldedOperands.at(0) : 0u;
             lod = QueriedLod(ctx, access, setup, bias);
-            if (samplerBias != 0u) {
-                const auto beyondLimit = Binary(state, spv::OpINotEqual, TypeBool(state), biasSelector(), ConstantU32(state, 0u));
-                lod = Select(state, f32, beyondLimit, QueriedLod(ctx, access, setup, bias == 0u ? samplerBias : withSamplerBias(bias)), lod);
-            }
-            lod = clampLod(lod);
-        } else if (samplerBias != 0u && unclampedLod != 0u) {
-            lod = clampLod(withSamplerBias(unclampedLod));
+            if (biasesInShader) lod = Select(state, f32, beyondLimit, QueriedLod(ctx, access, setup, add(shaderBias, bias)), lod);
+            lod = clampLod(samplerClamped(lod));
+        } else {
+            lod = add(lodOperand, samplerBias);
+            if (beyondLimit != 0u && lodOperand != unclampedLod) lod = Select(state, f32, beyondLimit, clampLod(add(unclampedLod, samplerBias)), lod);
+            lod = samplerClamped(lod);
         }
         operandCoord = ShiftedCoord(ctx, access, setup, excess, lod);
     }

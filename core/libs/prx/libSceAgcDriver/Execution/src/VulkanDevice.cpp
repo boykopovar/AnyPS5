@@ -5680,6 +5680,7 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.nonConstantImageOffsets = state->maintenance8;
     const ShaderRecompiler::TexelOffsetLimits guest{};
     target.texelOffsetLimits = {std::max(limits.minTexelOffset, guest.minSample), std::min(static_cast<std::int32_t>(limits.maxTexelOffset), guest.maxSample), std::max(limits.minTexelGatherOffset, guest.minGather), std::min(static_cast<std::int32_t>(limits.maxTexelGatherOffset), guest.maxGather)};
+    if (target.texelOffsetLimits != guest) target.texelOffsetLimits.maxLodBias = limits.maxSamplerLodBias;
     target.shaderImageMinLod = state->shaderImageMinLod;
     target.narrowSubgroupClock = state->narrowSubgroupClock;
     target.float64DenormPreserve = state->float64DenormPreserve;

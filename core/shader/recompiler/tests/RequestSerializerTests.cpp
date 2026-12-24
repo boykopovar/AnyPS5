@@ -275,6 +275,18 @@ void VerifyTexelOffsetLimits() {
             Require(serializer.Serialize(replay.request) == encoded);
         }
     }
+    for (const auto& limits : {ShaderRecompiler::TexelOffsetLimits{7, -8, -8, 7}, ShaderRecompiler::TexelOffsetLimits{-8, 7, 7, -8}, ShaderRecompiler::TexelOffsetLimits{-8, 7, -8, 7, -1.0f}}) {
+        ShaderRecompiler::RecompileRequest request{};
+        request.target.texelOffsetLimits = limits;
+        const auto encoded = serializer.Serialize(request);
+        bool rejected = false;
+        try {
+            static_cast<void>(serializer.Deserialize(encoded));
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        Require(rejected);
+    }
 }
 
 void VerifySampleContexts() {
