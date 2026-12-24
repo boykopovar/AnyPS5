@@ -4,7 +4,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include <array>
 #include <cstdint>
-#include <deque>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -14,7 +13,7 @@ namespace AgcDriver::Graphics {
 
 class DescriptorHeap {
 public:
-    static constexpr std::uint32_t MaxViews = 1u << 5u;
+    static constexpr std::uint32_t MaxViews = 16u;
     enum class Array : std::uint32_t { Samplers, SampledImages, StorageImages, Count };
     struct Capacities {
         std::uint32_t samplers;
@@ -75,7 +74,7 @@ private:
         std::vector<std::uint32_t> generations;
         std::vector<bool> live;
         std::vector<std::uint32_t> free;
-        std::deque<Retired> retired;
+        std::vector<Retired> retired;
     };
     const View& view(VkShaderStageFlags stages);
     std::uint32_t allocate(Array array, const VkDescriptorImageInfo& entry);

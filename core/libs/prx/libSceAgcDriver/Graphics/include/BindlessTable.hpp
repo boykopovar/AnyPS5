@@ -53,7 +53,7 @@ public:
     DeviceImageKeys::Insertion Insert(const Key& key, const DeviceImageValue& value);
     std::optional<DeviceImageValue> Find(const Key& key) const;
     std::uint32_t Retire(const std::function<bool(const Key&, const DeviceImageValue&)>& drop);
-    void Publish(Recorder& recorder, bool exactSamplerLookup = false);
+    void Publish(Recorder& recorder);
     std::vector<DeviceImageMiss> TakeMisses();
     std::shared_ptr<void> HoldRing();
     void ForgetReportedMisses();
@@ -89,6 +89,7 @@ private:
         bool clearSeen = true;
     };
     static void drain(const std::shared_ptr<Rings>& rings, const std::shared_ptr<Buffer>& ring);
+    static void appendMisses(Rings& rings, const std::shared_ptr<Buffer>& drained);
     static void release(const std::shared_ptr<Rings>& rings, const std::shared_ptr<Buffer>& ring);
 
     Context context;
@@ -103,7 +104,6 @@ private:
     std::shared_ptr<Buffer> seen;
     std::shared_ptr<Buffer> ring;
     std::uint64_t ringBatch = 0;
-    bool exactSamplerLookup = false;
     bool republish = false;
     bool batchClearedSeen = false;
     std::uint64_t discardBatch = 0;

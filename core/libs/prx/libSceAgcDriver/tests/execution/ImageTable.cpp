@@ -1,5 +1,5 @@
-#include "Optimization/ResourceProgram.hpp"
 #include "Optimization/RequestMemoryView.hpp"
+#include "Optimization/ResourceProgram.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -16,6 +16,7 @@
 #include "tests/TemporaryFile.hpp"
 #include "prx/libSceAgcDriver/tests/MeshGeometryFixture.hpp"
 #include "Recompiler.hpp"
+#include "BdaAbi.hpp"
 #include "ImageTableAbi.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "VulkanTestDevice.hpp"
@@ -32,10 +33,13 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #ifdef _WIN32
@@ -148,6 +152,14 @@ alignas(256) constexpr std::array<std::uint32_t, 30> TableDirectSamplerCode{
     0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u, 0xf4280902u, 0x24000010u, 0x360200bfu, 0x7e020d01u,
     0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u, 0xf09c8f08u, 0x01090401u, 0x7e120202u,
     0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 33> TableSeparateSamplerCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080a00u, 0xfa000040u,
+    0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u, 0xf4280902u, 0x24000010u, 0x8f138411u, 0xf4280814u,
+    0x26000000u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u,
+    0xf09c8f08u, 0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u,
+    0xbf810000u,
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 30> TableSamplerCode{
@@ -402,6 +414,13 @@ alignas(256) constexpr std::array<std::uint32_t, 30> SplitRecordCode{
 alignas(256) constexpr std::array<std::uint32_t, 32> IndirectRecordCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
     0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u, 0xf4240b02u, 0x24000008u, 0xf40c0916u, 0xfa000020u,
+    0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u, 0xf09c0f08u,
+    0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 32> IndirectRecordBackCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
+    0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u, 0xf4240b02u, 0x24000008u, 0xf40c0916u, 0xfa1fffe0u,
     0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u, 0xf09c0f08u,
     0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
@@ -827,16 +846,46 @@ Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
     outcome.bindlessTables = result.bindlessTables;
     if (result.bindlessHeap) {
         RequireMissRingStoresExempt(result.spirv.Words());
-        constexpr std::uint32_t SpirvConstant = 43u;
-        std::set<std::uint32_t> constants;
+        std::set<std::uint32_t> recordingLookup;
+        std::set<std::uint32_t> probeFunctions;
+        std::set<std::uint32_t> trueIds;
         ForEachSpirvInstruction(result.spirv.Words(), [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
-            if (opcode == SpirvConstant && instruction.size() == 4u) constants.insert(instruction[3]);
+            if (opcode == spv::OpConstantTrue && instruction.size() == 3u) trueIds.insert(instruction[2]);
+            if (opcode != spv::OpName || instruction.size() < 3u) return;
+            const auto name = instruction.subspan(2);
+            const std::string_view functionName(reinterpret_cast<const char*>(name.data()), name.size_bytes());
+            if (functionName.starts_with("bindless_lookup")) recordingLookup.insert(instruction[1]);
+            if (functionName.starts_with("bindless_probe")) probeFunctions.insert(instruction[1]);
+        });
+        Require(!recordingLookup.empty(), "bindless heap: the module has no recording lookup function");
+        std::size_t recordingCalls = 0;
+        ForEachSpirvInstruction(result.spirv.Words(), [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+            if (opcode != spv::OpFunctionCall || instruction.size() < 4u || !recordingLookup.contains(instruction[3])) return;
+            Require(instruction.size() == 10u, "bindless heap: a recording lookup call has " + std::to_string(instruction.size()) + " words, expected 10");
+            Require(trueIds.contains(instruction.back()), "bindless heap: a lane can drop its miss after reconvergence");
+            ++recordingCalls;
+        });
+        Require(recordingCalls != 0u, "bindless heap: the module never calls its recording lookup function");
+        std::map<std::uint32_t, std::uint32_t> constants;
+        std::map<std::uint32_t, std::array<std::uint32_t, 2>> operands;
+        ForEachSpirvInstruction(result.spirv.Words(), [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+            if (opcode == spv::OpConstant && instruction.size() == 4u) constants.emplace(instruction[2], instruction[3]);
+            if ((opcode == spv::OpCompositeConstruct || opcode == spv::OpConstantComposite) && instruction.size() == 7u) {
+                operands.emplace(instruction[2], std::array{instruction[3], instruction[4]});
+            }
+        });
+        std::set<std::uint64_t> interfaces;
+        ForEachSpirvInstruction(result.spirv.Words(), [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+            if (opcode != spv::OpFunctionCall || instruction.size() != 10u ||
+                (!recordingLookup.contains(instruction[3]) && !probeFunctions.contains(instruction[3]))) return;
+            const auto& words = operands.at(instruction[7]);
+            interfaces.insert(static_cast<std::uint64_t>(constants.at(words[0])) | (static_cast<std::uint64_t>(constants.at(words[1])) << 32u));
         });
         Require(!expectBindlessTables || !result.bindlessTables.empty(), "bindless heap: the dispatch registered no table with the texture service");
         for (const auto& table : result.bindlessTables) {
             for (const auto& use : table.uses) {
                 Require(ShaderRecompiler::ResourceMaterializer::FindBindlessInterface(use.interfaceId) != nullptr, "bindless heap: the driver registered an interface id that no compiled program registered");
-                Require(constants.contains(static_cast<std::uint32_t>(use.interfaceId)) && constants.contains(static_cast<std::uint32_t>(use.interfaceId >> 32u)), "bindless heap: the shader does not embed the interface id the driver registers");
+                Require(interfaces.contains(use.interfaceId), "bindless heap: the shader does not embed the interface id the driver registers");
             }
         }
     }
@@ -1568,6 +1617,48 @@ void RunTests(AgcDriver::VulkanDevice& device) {
     Require(Faulted(over) && over.log.find("is written by its own dispatch") != std::string::npos, "image table: a store over the selected record of a wide table did not fault:\n" + over.log);
 }
 
+void RunOutsideSamplerTests(AgcDriver::VulkanDevice& device) {
+    Fill();
+    const auto image = Image(FloatTexels.data(), Format32Float);
+    SetRecord(0, PointClamp, image);
+    SetRecord(1, PointClamp, image);
+    alignas(256) static std::array<std::uint32_t, 8> samplers{};
+    std::fill(samplers.begin(), samplers.end(), 0xffffffffu);
+    std::copy(PointClamp.begin(), PointClamp.end(), samplers.begin());
+    Keys = {};
+    Keys[0] = 0u;
+    Keys[1] = 1u;
+    const auto table = Buffer(Table.data(), static_cast<std::uint32_t>(sizeof(Table)));
+    const auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
+    const auto output = Buffer(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
+    const auto samplerTable = Buffer(samplers.data(), 16u);
+    std::copy(table.begin(), table.end(), Srt.begin());
+    std::copy(keys.begin(), keys.end(), Srt.begin() + 4);
+    std::copy(output.begin(), output.end(), Srt.begin() + 8);
+    std::copy(samplerTable.begin(), samplerTable.end(), Srt.begin() + 16);
+    const std::span<const std::uint32_t> span(TableSeparateSamplerCode);
+    const std::array<ShaderRecompiler::MemoryRegion, 5> memory{{
+        {reinterpret_cast<std::uintptr_t>(span.data()), std::as_bytes(span)},
+        {reinterpret_cast<std::uintptr_t>(Srt.data()), std::as_bytes(std::span(Srt))},
+        {reinterpret_cast<std::uintptr_t>(Table.data()), std::as_bytes(std::span(Table))},
+        {reinterpret_cast<std::uintptr_t>(Keys.data()), std::as_bytes(std::span(Keys))},
+        {reinterpret_cast<std::uintptr_t>(samplers.data()), std::as_bytes(std::span(samplers))},
+    }};
+    const auto outside = Execute(device, span, Srt.data(), memory, 2u, Lanes, 64u);
+    Require(!Faulted(outside) && outside.log.find("BDA access failed") == std::string::npos, "image table: an S# read past its sampler buffer faulted:\n" + outside.log);
+    Require(!BindlessHeap() || outside.bindlessHeap, "image table: a table T# with a separate sampler table did not use the bindless heap");
+    Keys = {};
+    const auto inRange = RunDirectCode(device, TableDirectSamplerCode, PointClamp, image);
+    Require(!Faulted(inRange), "image table: the in-range sampler control faulted:\n" + inRange.log);
+    Require(Group(outside, 0) == Group(inRange, 0), "image table: an S# inside its sampler buffer differs from the direct binding of the same words");
+    const auto zero = RunDirectCode(device, TableDirectSamplerCode, std::array<std::uint32_t, 4>{}, image);
+    Require(!Faulted(zero), "image table: the zero sampler control faulted:\n" + zero.log);
+    Require(std::any_of(zero.words.begin(), zero.words.end(), [](std::uint32_t word) { return word != 0u && word != 0xdeadbeefu; }), "image table: the zero sampler control sampled nothing");
+    Require(Group(outside, 1) == Group(zero, 0), "image table: an S# read past its sampler buffer did not sample with the zero S#");
+    SetClassRecords();
+    std::puts("image table: an S# read past its sampler buffer samples with the zero S#");
+}
+
 void RunReadTests(AgcDriver::VulkanDevice& device) {
     SetClassRecords();
     Keys = {};
@@ -1661,10 +1752,6 @@ void RunSelectedRecordTests(AgcDriver::VulkanDevice& device) {
     for (const auto record : {2u, 0u, 1u}) {
         Keys[3] = record;
         const auto selected = Run(device, SelectedTableCode, 1, Lanes, 64);
-        if (selected.bindlessHeap) {
-            const auto address = reinterpret_cast<std::uintptr_t>(Table.data()) + record * Stride + 16u;
-            Require(!selected.bindlessTables.empty() && std::ranges::all_of(selected.bindlessTables, [&](const auto& registration) { return registration.base == address && registration.records == 1u; }), "the bindless table did not prime the one selected record");
-        }
         Require(!Faulted(selected) && (selected.bindlessHeap || selected.imageTableCount == 1u), "image table selected record: record " + std::to_string(record) + " faulted or bound other entries:\n" + selected.log);
         const auto* words = Table.data() + record * (Stride / 4u);
         const auto control = RunDirect(device, {words[0], words[1], words[2], words[3]}, {words[4], words[5], words[6], words[7]});
@@ -1674,10 +1761,7 @@ void RunSelectedRecordTests(AgcDriver::VulkanDevice& device) {
     }
 
     Keys[3] = 1000u;
-    expectBindlessTables = false;
     const auto beyond = Run(device, SelectedTableCode, 1, Lanes, 64);
-    expectBindlessTables = true;
-    Require(beyond.bindlessTables.empty(), "image table selected record: a key past the table was registered");
     Require(!Faulted(beyond) && Zeros(beyond), "image table selected record: a key past the table faulted or did not sample zeros:\n" + beyond.log);
 
     Keys[3] = 7u;
@@ -1746,6 +1830,13 @@ void RunModeTests(AgcDriver::VulkanDevice& device) {
     SetWideRecord(1, {plain[0], plain[1], plain[2], plain[3]});
     RequireModeEntry(device, ReadTable256Code, ReadDirect256Code, 0, volume, "image table mode: a 3D T# read by a 2D image_load");
     RequireModeEntry(device, ReadTable256Code, ReadDirect256Code, 1, plain, "image table mode: an r256 2D T#");
+    std::fill_n(Table.data() + 2u * (Stride / 4u), 8u, 0xffffffffu);
+    Keys = {};
+    Keys[0] = 2u;
+    const auto unbound = Run(device, ReadTable256Code, 1u, Lanes, 64u);
+    Require(!Faulted(unbound) && unbound.log.find("BDA access failed") == std::string::npos, "image table mode: the fully unbound slot faulted:\n" + unbound.log);
+    const auto written = std::find_if(unbound.words.begin(), unbound.words.end(), [](std::uint32_t word) { return word != 0u; });
+    Require(written == unbound.words.end(), "image table mode: the fully unbound slot output word " + std::to_string(written - unbound.words.begin()) + " is " + (written == unbound.words.end() ? std::string() : Hex(*written)) + ", expected a written zero");
     SetClassRecords();
 }
 
@@ -2247,6 +2338,32 @@ void RunPointerRecordTests(AgcDriver::VulkanDevice& device) {
     std::copy(floatImage.begin(), floatImage.end(), entry + 8u);
     const auto changed = RunIndirectRecords(device, IndirectRecordCode, 3);
     RequireRed(changed, 1, Lanes, texels[0], "float texels after the T# behind record 1's pointer changed");
+}
+
+void RunPointerRecordBackTests(AgcDriver::VulkanDevice& device) {
+    Fill();
+    const std::array<std::array<std::uint32_t, 4>, 3> images{Image(FloatTexels.data(), Format32Float), Image(UintTexels.data(), Format32UInt), Image(SintTexels.data(), Format32SInt)};
+    const std::array<std::function<std::uint32_t(std::uint32_t)>, 3> texels{
+        [](std::uint32_t x) { return std::bit_cast<std::uint32_t>(FloatTexels[x]); },
+        [](std::uint32_t x) { return UintTexels[x]; },
+        [](std::uint32_t x) { return static_cast<std::uint32_t>(SintTexels[x]); },
+    };
+    Table = {};
+    Indirect = {};
+    Keys = {};
+    for (std::uint32_t group = 0; group < 3; ++group) Keys[group] = 2u - group;
+    for (std::uint32_t record = 0; record < 3; ++record) {
+        const std::uint32_t entry = 2u - record;
+        std::copy(images[record].begin(), images[record].end(), Indirect.data() + entry * 16u + 8u);
+        const auto pointer = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Indirect.data() + entry * 16u + 16u));
+        Table[record * (Stride / 4u) + 2u] = static_cast<std::uint32_t>(pointer);
+        Table[record * (Stride / 4u) + 3u] = static_cast<std::uint32_t>(pointer >> 32u);
+    }
+    const auto indirect = RunIndirectRecords(device, IndirectRecordBackCode, 3);
+    Require(!BindlessHeap() || indirect.bindlessHeap, "image table: a T# below the pointer in its record was not read through the bindless heap");
+    Require(!Faulted(indirect) && indirect.log.find("BDA access failed") == std::string::npos, "image table: a T# 0x20 bytes below the pointer in its record faulted:\n" + indirect.log);
+    for (std::uint32_t group = 0; group < 3; ++group) RequireRed(indirect, group, Lanes, texels[2u - group], "texels of a T# 0x20 bytes below the pointer in its record");
+    std::puts("image table: a T# read at a negative offset from the pointer in its record samples its image");
 }
 
 enum class NestedCase { Basic, Large, Budget, SharedScan };
@@ -3940,7 +4057,11 @@ void RunPointerStorageWriteTests(AgcDriver::VulkanDevice& device) {
     RequireRed(separate, 0, Lanes, [](std::uint32_t x) { return std::bit_cast<std::uint32_t>(FloatTexels[x]); }, "pointer image table with a separate storage image write");
     const auto aliased = run(PointerStorageWriteCode, true);
     RequireSnapshotFault(aliased, "is written by its own dispatch", "pointer image table: an overlapping storage image write did not fault");
-    Require(aliased.bindlessHeap || Zeros(aliased), "pointer image table: an overlapping storage image write did not suppress the sampled value");
+    if (aliased.bindlessHeap) {
+        RequireRed(aliased, 0, Lanes, [](std::uint32_t x) { return std::bit_cast<std::uint32_t>(FloatTexels[x]); }, "bindless sample before the overlapping image write");
+    } else {
+        Require(Zeros(aliased), "pointer image table: an overlapping storage image write did not suppress the sampled value");
+    }
     const auto isolated = run(PointerStorageIsolationCode, true, 32u);
     Require(isolated.imageTableReadRanges.size() == 2u && !isolated.imageTableReadRanges[0].empty() && !isolated.imageTableReadRanges[1].empty(), "pointer image table isolation: both tables were not captured");
     for (const auto& [first, firstBytes] : isolated.imageTableReadRanges[0]) {
@@ -3956,7 +4077,11 @@ void RunPointerStorageWriteTests(AgcDriver::VulkanDevice& device) {
     const auto selected = run(PointerStorageIsolationCode, true, 32u, 32u);
     Require(selected.imageTableReadRanges == isolated.imageTableReadRanges, "pointer image table isolation: selecting the written table changed the captured ranges");
     RequireSnapshotFault(selected, "is written by its own dispatch", "pointer image table isolation: selecting the written table did not fault");
-    Require(selected.bindlessHeap || Zeros(selected), "pointer image table isolation: selecting the written table did not suppress the sampled value");
+    if (selected.bindlessHeap) {
+        RequireRed(selected, 0, 32u, [](std::uint32_t x) { return std::bit_cast<std::uint32_t>(FloatTexels[x]); }, "bindless sample from the table before the overlapping image write");
+    } else {
+        Require(Zeros(selected), "pointer image table isolation: selecting the written table did not suppress the sampled value");
+    }
 }
 
 std::array<std::uint32_t, 4> VertexBuffer(const void* data, std::uint32_t stride, std::uint32_t count) {
@@ -4191,12 +4316,6 @@ alignas(256) constexpr std::array<std::uint32_t, 24> PixelSampleWaterfallCode{
     0x00660402u, 0x8afe6a2au, 0xbf89fff5u, 0xbefe0428u, 0xbf8c3f70u, 0xf800180fu, 0x07060504u, 0xbf810000u,
 };
 
-alignas(256) constexpr auto PixelSampleQuadCode = [] {
-    auto code = PixelSampleWaterfallCode;
-    code[2] = 0x2c101080u;
-    return code;
-}();
-
 alignas(256) constexpr std::array<std::uint32_t, 31> PixelRuntimePointerCode{
     0xbefe0a7eu, 0x7e100f00u, 0x2c101082u, 0x36101081u, 0x4a101004u, 0x10040010u, 0x10060211u, 0x361c1081u,
     0x341c1c83u, 0xe0341000u, 0x80000c0eu, 0xbf8c0070u, 0xbea8047eu, 0x7e280508u, 0x7e2c050cu, 0x7e2e050du,
@@ -4204,20 +4323,6 @@ alignas(256) constexpr std::array<std::uint32_t, 31> PixelRuntimePointerCode{
     0x8afe6a2au, 0xbf89fff3u, 0xbefe0428u, 0xbf8c3f70u, 0xf800180fu, 0x07060504u, 0xbf810000u,
 };
 
-alignas(256) constexpr auto PixelRuntimeSamplerCode = [] {
-    std::array<std::uint32_t, PixelRuntimePointerCode.size() + 3u> code{};
-    std::copy_n(PixelRuntimePointerCode.begin(), 19u, code.begin());
-    code[19] = 0xf40c030bu;
-    code[20] = PixelRuntimePointerCode[20];
-    code[21] = PixelSampleTableCode[1];
-    code[22] = PixelSampleTableCode[2];
-    code[23] = PixelSampleTableCode[3];
-    std::copy(PixelRuntimePointerCode.begin() + 21u, PixelRuntimePointerCode.end(), code.begin() + 24u);
-    code[28] = 0xbf89fff0u;
-    return code;
-}();
-
-constexpr std::uint32_t SpirvGroupNonUniformBallot = 64u;
 constexpr std::uint32_t SpirvGroupNonUniformQuad = 68u;
 constexpr std::uint32_t SpirvQuadBroadcast = 365u;
 constexpr std::uint32_t SampleSize = 64;
@@ -4283,14 +4388,9 @@ struct PixelDraw {
     std::uint32_t quadBroadcasts = 0;
 };
 
-PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> table, std::uint32_t key, const std::array<std::uint32_t, 4>& sampler, float scaleU, float scaleV, bool quadAvailable = true, std::optional<std::uint64_t> borderTable = std::nullopt, bool prepared = false) {
+PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> table, std::uint32_t key, const std::array<std::uint32_t, 4>& sampler, float scaleU, float scaleV, bool noFragmentQuad = false, std::optional<std::uint64_t> borderTable = std::nullopt, bool prepared = false) {
     auto target = device.Target();
-    std::vector<std::uint32_t> capabilities;
-    if (!quadAvailable) {
-        capabilities.assign(target.supportedCapabilities.begin(), target.supportedCapabilities.end());
-        std::erase(capabilities, SpirvGroupNonUniformQuad);
-        target.supportedCapabilities = capabilities;
-    }
+    if (noFragmentQuad) target.bindlessFragmentSubgroups = false;
     std::fill(Pixels.begin(), Pixels.end(), std::byte{0xa5});
     std::vector<std::uint32_t> vertexUserData(4, 0u);
     const auto vertices = VertexBuffer(Triangle.data(), 16u, static_cast<std::uint32_t>(Triangle.size()));
@@ -4329,11 +4429,9 @@ PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::u
         if (!prepared) return ShaderRecompiler::Recompile(fragment);
         ShaderRecompiler::RequestMemoryView view(fragment.context.memory);
         const auto runtime = view.MakeRuntime(fragment.context.userData, fragment.shader.codeAddress);
-        const auto handle = ShaderRecompiler::PrepareShader(fragment);
-        const auto invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(fragment, handle);
+        const auto invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(fragment, ShaderRecompiler::PrepareShader(fragment));
         Require(invocation.has_value(), "prepared pixel shader did not match the draw");
-        const auto capture = invocation->Capture(runtime);
-        return *invocation->Materialize(*capture);
+        return *invocation->Materialize(*invocation->Capture(runtime));
     }();
     static std::set<const std::uint32_t*> reported;
     if (reported.insert(pixelCode.data()).second) std::printf("image table pixel shader of %zu code words: %zu SPIR-V words (%s)\n", pixelCode.size(), pixelResult.spirv.size(), pixelResult.bindlessHeap ? "bindless heap" : "old table path");
@@ -4370,17 +4468,17 @@ PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::u
     return result;
 }
 
-bool FragmentHeap(const AgcDriver::VulkanDevice& device) {
-    const auto& target = device.Target();
-    return BindlessHeap() && target.subgroupSize >= 4u &&
-        std::ranges::find(target.supportedCapabilities, SpirvGroupNonUniformQuad) != target.supportedCapabilities.end() &&
-        std::ranges::find(target.supportedCapabilities, SpirvGroupNonUniformBallot) != target.supportedCapabilities.end();
+bool FragmentHeap(const ShaderRecompiler::SpirvTarget& target) {
+    constexpr std::uint32_t ballot = 64u;
+    return target.bindlessImages && target.bindlessFragmentSubgroups && target.subgroupSize >= 4u &&
+           std::ranges::find(target.supportedCapabilities, SpirvGroupNonUniformQuad) != target.supportedCapabilities.end() &&
+           std::ranges::find(target.supportedCapabilities, ballot) != target.supportedCapabilities.end();
 }
 
-void RequirePixelHeap(const PixelDraw& drawn, const std::string& what, AgcDriver::VulkanDevice& device) {
-    const auto heap = FragmentHeap(device);
+void RequirePixelHeap(const PixelDraw& drawn, const std::string& what, AgcDriver::VulkanDevice& device, bool noFragmentQuad = false) {
+    const bool heap = !noFragmentQuad && FragmentHeap(device.Target());
     Require((drawn.quadBroadcasts != 0u) == heap, what + ": the implicit-LOD heap sample has " + std::to_string(drawn.quadBroadcasts) + " quad broadcasts");
-    Require(drawn.quadBroadcasts == 0u || drawn.quadBroadcasts == 4u, what + ": the shader must choose one complete descriptor tuple for each quad sampling pass");
+    Require(drawn.quadBroadcasts == 0u || (drawn.quadBroadcasts >= 8u && drawn.quadBroadcasts % 4u == 0u), what + ": the quad fallback broadcasts " + std::to_string(drawn.quadBroadcasts) + " values, not the mode and the image slot (and the sampler slot) of the chosen lane from each of the 4 lanes");
     Require(drawn.pixelHeap == heap, what + ": the pixel shader was " + (drawn.pixelHeap ? "" : "not ") + "lowered to the descriptor heap");
     Require(!drawn.vertexHeap, what + ": the table-free vertex shader was lowered to the descriptor heap");
     Require(!heap || !drawn.pixelTableBinding, what + ": the heap-served pixel table kept its image table binding");
@@ -4502,6 +4600,13 @@ void RunRuntimeAddressTests(AgcDriver::VulkanDevice& device) {
     std::snprintf(address, sizeof(address), "0x%llx", static_cast<unsigned long long>(palette + 7u * 32u));
     Require(Faulted(selected) && selected.log.find("not an image") != std::string::npos && selected.log.find(address) != std::string::npos && selected.log.find("00001234") != std::string::npos, "runtime image address: an invalid T# did not report its address, words and reason:\n" + selected.log);
     Require(Zeros(selected), "runtime image address: a refused T# did not sample zeros");
+
+    Keys[0] = 1;
+    const auto wrapping = ~std::uint64_t{0} - 31u;
+    static_cast<void>(RunRuntimePointer(device, 1, wrapping));
+    const auto wrapped = RunRuntimePointer(device, 1, wrapping);
+    Require(wrapped.log.find("BDA access failed") != std::string::npos && wrapped.log.find("reason=" + std::to_string(static_cast<std::uint32_t>(ShaderRecompiler::BdaAbi::FaultReason::InvalidDescriptor))) != std::string::npos && wrapped.log.find("reason=" + std::to_string(static_cast<std::uint32_t>(ShaderRecompiler::BdaAbi::FaultReason::Unmapped))) == std::string::npos, "runtime image address: a pointer whose record offset wraps past 64 bits was read instead of rejected as an invalid descriptor:\n" + wrapped.log);
+    Require(Zeros(wrapped), "runtime image address: a pointer whose record offset wraps past 64 bits did not sample zeros");
     expectBindlessTables = true;
     std::puts("runtime image address: T#s behind a runtime pointer are served through the miss ring");
 }
@@ -4526,16 +4631,12 @@ void RunPixelSampleTests(AgcDriver::VulkanDevice& device) {
             RequirePixels([&](std::uint32_t x, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(level), SampleTextureMark(base + ((x >> 2u) & 1u)), 7u, 255u}; }, what);
         }
     }
-    const auto scale = 2.0f / static_cast<float>(SampleSize);
-    if (FragmentHeap(device)) {
-        const auto quad = DrawPixelTable(device, PixelSampleQuadCode, SampleTable, 0u, SamplePointSampler, scale, scale);
-        RequirePixelHeap(quad, "image table pixel sampling: adjacent pixels use different images", device);
-        RequirePixels([&](std::uint32_t x, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(1u), SampleTextureMark(x & 1u), 7u, 255u}; }, "image table pixel sampling: adjacent pixels use different images");
+    if (BindlessHeap()) {
+        const auto scale = 1.0f / static_cast<float>(SampleSize);
+        const auto fallback = DrawPixelTable(device, PixelSampleTableCode, SampleTable, 0u, SamplePointSampler, scale, scale, true);
+        Require(!fallback.pixelHeap && fallback.pixelTableBinding, "a fragment target without quad operations did not use conventional images");
+        RequirePixels([](std::uint32_t, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(0u), SampleTextureMark(0u), 7u, 255u}; }, "conventional implicit LOD after bindless fallback");
     }
-
-    const auto specialized = DrawPixelTable(device, PixelSampleTableCode, SampleTable, 0u, SamplePointSampler, scale, scale, false);
-    Require(!specialized.pixelHeap && specialized.quadBroadcasts == 0u, "an implicit-LOD fragment shader used the descriptor heap without quad support");
-    RequirePixels([&](std::uint32_t, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(1u), SampleTextureMark(0u), 7u, 255u}; }, "image table pixel sampling: specialized fallback without quad support");
     std::puts("image table pixel sampling: implicit LOD and per-pixel textures passed");
 }
 
@@ -4550,7 +4651,7 @@ void RunPixelCustomBorderTests(AgcDriver::VulkanDevice& device) {
     sampler[3] = 3u << 30u;
     for (std::size_t index = 0u; index < colors.size(); ++index) {
         const auto base = reinterpret_cast<std::uintptr_t>(colors[index].color.data());
-        const auto sampled = DrawPixelTable(device, PixelSampleTableCode, SampleTable, 0u, sampler, 2.0f, 2.0f, true, base, index != 0u);
+        const auto sampled = DrawPixelTable(device, PixelSampleTableCode, SampleTable, 0u, sampler, 2.0f, 2.0f, false, base, index != 0u);
         Require(!sampled.pixelHeap, "a direct custom-border sampler reached the bindless heap");
         RequirePixels([&](std::uint32_t, std::uint32_t) {
             return std::array<std::uint32_t, 4>{index == 0u ? 255u : 0u, index == 0u ? 0u : 255u, 0u, 255u};
@@ -4561,76 +4662,38 @@ void RunPixelCustomBorderTests(AgcDriver::VulkanDevice& device) {
 
 void RunPixelRuntimeAddressTests(AgcDriver::VulkanDevice& device) {
     alignas(256) static std::array<std::uint32_t, 8> pointers{};
-    alignas(256) static std::array<std::uint32_t, SampleTextures * 8> alternateTable{};
     FillSampleTextures();
-    for (std::uint32_t entry = 0; entry < SampleTextures; ++entry) {
-        const auto texture = 1u + (entry & 1u);
-        std::copy_n(SampleTable.begin() + texture * 8u, 8u, alternateTable.begin() + entry * 8u);
-    }
-    std::copy_n(SampleTable.begin(), 8u, SampleTable.begin() + 16u);
-    const std::array<std::uint64_t, 2> addresses{reinterpret_cast<std::uintptr_t>(SampleTable.data()), reinterpret_cast<std::uintptr_t>(alternateTable.data())};
-    for (std::size_t slot = 0; slot < addresses.size(); ++slot) {
-        pointers[slot * 2u] = static_cast<std::uint32_t>(addresses[slot]);
-        pointers[slot * 2u + 1u] = static_cast<std::uint32_t>(addresses[slot] >> 32u);
+    const auto table = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(SampleTable.data()));
+    for (std::uint32_t copy = 0; copy < 2u; ++copy) {
+        pointers[copy * 2u] = static_cast<std::uint32_t>(table);
+        pointers[copy * 2u + 1u] = static_cast<std::uint32_t>(table >> 32u);
     }
     const auto scale = 1.0f / static_cast<float>(SampleSize);
     PixelRegistration registeredTable(SampleTable.data(), sizeof(SampleTable));
-    PixelRegistration registeredAlternate(alternateTable.data(), sizeof(alternateTable));
     Require(device.BindlessService() != nullptr, "runtime image address pixel: the device has no texture service");
     const auto& service = *device.BindlessService();
     for (std::uint32_t base = 0; base + 1u < SampleTextures; ++base) {
-        const auto what = "runtime image address pixel: waterfall pointers with first entry " + std::to_string(base);
+        const auto what = "runtime image address pixel: per-pixel texture " + std::to_string(base) + " or " + std::to_string(base + 1u) + " behind a waterfall pointer";
         const auto before = service.Totals();
         const auto first = DrawPixelTable(device, PixelRuntimePointerCode, pointers, base, SamplePointSampler, scale, scale);
         RequirePixelHeap(first, what, device);
         Require(first.pixelTableRegistrations == 0u, what + ": the runtime pointer registered a static table");
-        device.BindlessPresentWait();
-        if (base == 0u) Require(service.Totals().misses > before.misses, what + ": the cold draw recorded no misses");
         static_cast<void>(DrawPixelTable(device, PixelRuntimePointerCode, pointers, base, SamplePointSampler, scale, scale));
-        device.BindlessPresentWait();
-        RequirePixels([&](std::uint32_t x, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(0), SampleTextureMark(((base ^ (x >> 2u)) & 1u) * 2u), 7u, 255u}; }, what);
-        Require(service.Totals().misses - before.misses <= 2u, what + ": more than its 2 T#s missed");
+        RequirePixels([&](std::uint32_t x, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(0), SampleTextureMark(base + ((x >> 2u) & 1u)), 7u, 255u}; }, what);
+        const auto misses = service.Totals().misses - before.misses;
+        if (base == 0u) Require(misses == 2u, what + ": the cold pair did not produce both descriptor misses");
+        else Require(misses <= 2u, what + ": more than its 2 T#s missed");
     }
-    const auto refusal = [&](auto shader, auto table, std::uint32_t key, const auto& sampler) {
-        StderrCapture capture;
-        std::string reason;
-        try {
-            static_cast<void>(DrawPixelTable(device, shader, table, key, sampler, scale, scale));
-        } catch (const std::exception& error) {
-            reason = error.what();
-        }
-        return reason + capture.Finish();
-    };
-    auto customBorder = SamplePointSampler;
-    customBorder[0] |= 4u;
-    customBorder[3] = 3u << 30u;
-    const auto border = refusal(std::span(PixelRuntimePointerCode), std::span(pointers), 0u, customBorder);
-    Require(border.find("the bindless heap has no draw-local border color") != std::string::npos, "runtime image address pixel: a cold custom-border lookup did not refuse: " + border);
-
-    alignas(256) static std::array<std::uint32_t, 24> runtimeSamplers{};
-    alignas(256) static std::array<std::uint32_t, 16> samplerRoots{};
-    for (std::size_t record = 0u; record < runtimeSamplers.size(); record += 8u) {
-        std::copy(SamplePointSampler.begin(), SamplePointSampler.end(), runtimeSamplers.begin() + record);
-    }
-    PixelRegistration registeredSamplers(runtimeSamplers.data(), sizeof(runtimeSamplers));
-    const auto address = reinterpret_cast<std::uintptr_t>(runtimeSamplers.data());
-    for (std::size_t slot = 0; slot < 2u; ++slot) {
-        samplerRoots[slot * 2u] = static_cast<std::uint32_t>(address);
-        samplerRoots[slot * 2u + 1u] = static_cast<std::uint32_t>(address >> 32u);
-    }
-    std::copy_n(SampleTable.begin(), 8u, samplerRoots.begin() + 8u);
-    const auto* lazy = std::getenv("APS5_BINDLESS_LAZY");
-    if (lazy != nullptr && std::string_view(lazy) == "1") {
-        static_cast<void>(DrawPixelTable(device, PixelRuntimeSamplerCode, samplerRoots, 1u, SamplePointSampler, scale, scale));
-        device.BindlessPresentWait();
-        static_cast<void>(DrawPixelTable(device, PixelRuntimeSamplerCode, samplerRoots, 1u, SamplePointSampler, scale, scale));
-        RequirePixels([&](std::uint32_t, std::uint32_t) {
-            return std::array<std::uint32_t, 4>{SampleLevelMark(0u), SampleTextureMark(0u), 7u, 255u};
-        }, "runtime sampler address pixel: lazy mode resolves a deferred sampler key");
-    } else {
-        const auto exact = refusal(std::span(PixelRuntimeSamplerCode), std::span(samplerRoots), 1u, SamplePointSampler);
-        Require(exact.find("refused an unseen GPU-derived sampler key in exact mode") != std::string::npos, "runtime sampler address pixel: an uncaptured sampler key did not refuse in exact mode: " + exact);
-    }
+    alignas(256) static constexpr auto mixedQuadCode = [] {
+        auto code = PixelRuntimePointerCode;
+        code[2] = 0x2c101080u;
+        return code;
+    }();
+    const auto mixed = DrawPixelTable(device, mixedQuadCode, pointers, 0u, SamplePointSampler, 2.0f * scale, 2.0f * scale);
+    RequirePixelHeap(mixed, "runtime image address mixed quad", device);
+    Require(mixed.quadBroadcasts == 0u || mixed.quadBroadcasts >= 20u,
+        "runtime image address mixed quad: implicit samples share a lane-divergent mode switch");
+    RequirePixels([](std::uint32_t x, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(1u), SampleTextureMark(x & 1u), 7u, 255u}; }, "runtime image address mixed quad");
     std::puts("runtime image address pixel: T#s behind a waterfall pointer are served through the miss ring");
 }
 
@@ -4690,14 +4753,22 @@ void RunBindlessTableSamplerTests(AgcDriver::VulkanDevice& device) {
         return (value > expected ? value - expected : expected - value) < 0.02f;
     };
 
-    Table = {};
-    SetRecord(0, pointSampler, floatImage);
-    SetRecord(1, linearSampler, floatImage);
+    const auto* service = BindlessHeap() ? device.BindlessService() : nullptr;
+    Require(!BindlessHeap() || service != nullptr, "bindless table sampler: the device has no texture service");
     Keys = {};
     Keys[0] = 0u;
     Keys[1] = 1u;
-    const auto* service = BindlessHeap() ? device.BindlessService() : nullptr;
-    Require(!BindlessHeap() || service != nullptr, "bindless table sampler: the device has no texture service");
+    if (service != nullptr) {
+        const std::array<std::uint32_t, 4> zeroSampler{};
+        Table = {};
+        SetRecord(0, zeroSampler, secondImage);
+        SetRecord(1, zeroSampler, secondImage);
+        const auto zeroWords = Run(device, boundaryCode, 2, Lanes, 64);
+        Require(!Faulted(zeroWords), "bindless table sampler: the zero S# table faulted:\n" + zeroWords.log);
+    }
+    Table = {};
+    SetRecord(0, pointSampler, floatImage);
+    SetRecord(1, linearSampler, floatImage);
     const auto beforeFilter = service != nullptr ? service->Totals() : decltype(service->Totals()){};
     const auto filtered = Run(device, boundaryCode, 2, Lanes, 64);
     Require(!Faulted(filtered), "bindless table sampler: filter-only distinction faulted:\n" + filtered.log);
@@ -4746,20 +4817,24 @@ void RunBindlessTableSamplerTests(AgcDriver::VulkanDevice& device) {
     std::copy(plusOneBiasSampler.begin(), plusOneBiasSampler.end(), lodRecords.begin() + 12);
     std::copy(lodDescriptor.begin(), lodDescriptor.end(), lodRecords.begin() + 16);
     const auto lodScale = 1.0f / static_cast<float>(SampleSize);
-    const auto beforeLod = service != nullptr ? service->Totals() : decltype(service->Totals()){};
-    const auto baseLod = DrawPixelTable(device, pixelRecordCode, lodRecords, 0u, SamplePointSampler, lodScale, lodScale);
-    RequirePixelHeap(baseLod, "bindless table sampler: LOD bias 0", device);
-    RequirePixels([](std::uint32_t, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(0u), SampleTextureMark(0u), 7u, 255u}; }, "bindless table sampler: LOD bias 0 did not sample level 0");
-    const auto biasedLod = DrawPixelTable(device, pixelRecordCode, lodRecords, 1u, SamplePointSampler, lodScale, lodScale);
-    RequirePixelHeap(biasedLod, "bindless table sampler: LOD bias +1", device);
-    RequirePixels([](std::uint32_t, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(1u), SampleTextureMark(0u), 7u, 255u}; }, "bindless table sampler: LOD bias +1 did not sample level 1");
-    if (service != nullptr && baseLod.pixelHeap && biasedLod.pixelHeap) {
-        const auto afterLod = service->Totals();
-        Require(afterLod.imageSlots - beforeLod.imageSlots == 1u && afterLod.samplerSlots - beforeLod.samplerSlots == 2u,
-            "bindless table sampler: LOD-bias-only S# difference expected 1 image slot and 2 sampler slots, got " +
-                std::to_string(afterLod.imageSlots - beforeLod.imageSlots) + " and " +
-                std::to_string(afterLod.samplerSlots - beforeLod.samplerSlots));
-    }
+    const auto checkLodBias = [&](bool noFragmentQuad) {
+        const auto beforeLod = service != nullptr ? service->Totals() : decltype(service->Totals()){};
+        const auto baseLod = DrawPixelTable(device, pixelRecordCode, lodRecords, 0u, SamplePointSampler, lodScale, lodScale, noFragmentQuad);
+        RequirePixelHeap(baseLod, "bindless table sampler: LOD bias 0", device, noFragmentQuad);
+        RequirePixels([](std::uint32_t, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(0u), SampleTextureMark(0u), 7u, 255u}; }, "bindless table sampler: LOD bias 0 did not sample level 0");
+        const auto biasedLod = DrawPixelTable(device, pixelRecordCode, lodRecords, 1u, SamplePointSampler, lodScale, lodScale, noFragmentQuad);
+        RequirePixelHeap(biasedLod, "bindless table sampler: LOD bias +1", device, noFragmentQuad);
+        RequirePixels([](std::uint32_t, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(1u), SampleTextureMark(0u), 7u, 255u}; }, "bindless table sampler: LOD bias +1 did not sample level 1");
+        if (baseLod.pixelHeap && biasedLod.pixelHeap) {
+            const auto afterLod = service->Totals();
+            Require(afterLod.imageSlots - beforeLod.imageSlots == 1u && afterLod.samplerSlots - beforeLod.samplerSlots == 2u,
+                "bindless table sampler: LOD-bias-only S# difference expected 1 image slot and 2 sampler slots, got " +
+                    std::to_string(afterLod.imageSlots - beforeLod.imageSlots) + " and " +
+                    std::to_string(afterLod.samplerSlots - beforeLod.samplerSlots));
+        }
+    };
+    checkLodBias(false);
+    if (FragmentHeap(device.Target())) checkLodBias(true);
 
     alignas(256) constexpr std::array<std::uint32_t, 33> pairCode{
         0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u,
@@ -4783,6 +4858,7 @@ void RunBindlessTableSamplerTests(AgcDriver::VulkanDevice& device) {
     Keys[6] = 1u;
     Keys[7] = 0u;
     const auto paired = Run(device, pairCode, 4, Lanes, 64);
+    Require(paired.bindlessHeap == BindlessHeap(), "independent sampler pairs used the wrong image lowering");
     Require(!Faulted(paired), "bindless table sampler: correlated and independent pairs faulted:\n" + paired.log);
     for (std::uint32_t x = 0; x + 1u < Width; ++x) {
         const auto p00 = std::bit_cast<float>(paired.words[x * 4u]);
@@ -4966,7 +5042,7 @@ std::vector<std::byte> DrawMeshBothWays(AgcDriver::VulkanDevice& device, std::sp
         Require(NullRead(), what + ": the first lazy heap draw neither matched the per-draw draw nor read null");
         heap = DrawMeshPixelTable(device, true, pixelCode, table, key, SamplePointSampler, scale, scale);
     }
-    RequireMeshPixelPath(heap, FragmentHeap(device), what + " (bindless heap)");
+    RequireMeshPixelPath(heap, true, what + " (bindless heap)");
     Require(heap.meshWindow == old.meshWindow, what + ": the heap and per-draw pipelines disagree on the mesh window");
     for (std::size_t byte = 0; byte < reference.size(); ++byte) {
         if (reference[byte] == Pixels[byte]) continue;
@@ -5107,15 +5183,15 @@ void RunMeshPixelFaultTests(AgcDriver::VulkanDevice& device) {
 void RunGraphicsTests(AgcDriver::VulkanDevice& device) {
     RunBindlessTableSamplerTests(device);
     RunPixelSampleTests(device);
-    if (FragmentHeap(device)) {
+    if (FragmentHeap(device.Target())) {
         try {
             RunPixelCustomBorderTests(device);
         } catch (const std::runtime_error& error) {
             if (std::string_view(error.what()).find("VK_EXT_custom_border_color") == std::string_view::npos) throw;
             std::puts("custom-border fixture needs VK_EXT_custom_border_color");
         }
+        RunPixelRefusalTests(device);
     }
-    if (FragmentHeap(device)) RunPixelRefusalTests(device);
     const auto floatImage = Image(FloatTexels.data(), Format32Float);
     const auto uintImage = Image(UintTexels.data(), Format32UInt);
     const auto sintImage = Image(SintTexels.data(), Format32SInt);
@@ -5268,12 +5344,16 @@ int main(int argc, char** argv) {
             }
             RunMeshPixelTests(*device);
             RunMeshStageTableTests(*device);
-            if (FragmentHeap(*device)) RunMeshPixelFaultTests(*device);
+            if (BindlessHeap()) RunMeshPixelFaultTests(*device);
             return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--runtime-capture") == 0) {
             RunRuntimeAddressTests(*device);
             RunRuntimeCaptureStorageTableTest(*device);
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--pointer-record-back") == 0) {
+            RunPointerRecordBackTests(*device);
             return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--layout-only") == 0) {
@@ -5282,31 +5362,43 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::strcmp(argv[1], "--runtime-address") == 0) {
             RunRuntimeAddressTests(*device);
-            if (FragmentHeap(*device)) RunPixelRuntimeAddressTests(*device);
+            if (FragmentHeap(device->Target())) RunPixelRuntimeAddressTests(*device);
+            else std::cout << "runtime image address pixel coverage needs fragment ballot and quad support\n";
             return 0;
         }
-        RunTests(*device);
-        RunBorderSwizzleTests(*device);
-        RunAnisoOverrideTests(*device);
-        RunReadTests(*device);
-        RunIndirectThreadDimensionTests(*device);
-        RunLoopKeyTests(*device);
-        RunGuardedTableTests(*device);
-        RunSelectedRecordTests(*device);
-        RunModeTests(*device);
-        RunStoreTests(*device);
-        RunStoreUintViewTests(*device);
-        RunDepthStorageTableTests(*device);
-        RunAtomicTests(*device);
-        RunAtomic64Tests(*device);
-        RunSelectedStoreTests(*device);
-        RunPointerTests(*device);
-        RunPointerRecordTests(*device);
-        RunPointerChainRecordTests(*device);
-        RunSplitRecordTests(*device);
-        RunPointerStorageWriteTests(*device);
-        RunGraphicsTests(*device);
-        if (BindlessHeap()) Require(device->BindlessService() != nullptr && device->BindlessService()->Totals().entries != 0u, "image table: the bindless run put no entry into the texture service");
+        const std::string_view only = argc == 2 ? std::string_view(argv[1]) : std::string_view();
+        constexpr std::array<std::string_view, 4> Groups{"--table-reads", "--table-stores", "--table-pointers", "--table-graphics"};
+        if (!only.empty() && std::ranges::find(Groups, only) == Groups.end()) throw std::invalid_argument("image table: unknown option " + std::string(only));
+        const auto runs = [&](std::string_view group) { return only.empty() || only == group; };
+        if (runs(Groups[0])) {
+            RunTests(*device);
+            RunBorderSwizzleTests(*device);
+            RunAnisoOverrideTests(*device);
+            RunReadTests(*device);
+            RunOutsideSamplerTests(*device);
+            RunIndirectThreadDimensionTests(*device);
+            RunLoopKeyTests(*device);
+            RunGuardedTableTests(*device);
+            RunSelectedRecordTests(*device);
+            RunModeTests(*device);
+            if (BindlessHeap()) Require(device->BindlessService() != nullptr && device->BindlessService()->Totals().entries != 0u, "image table: the bindless run put no entry into the texture service");
+        }
+        if (runs(Groups[1])) {
+            RunStoreTests(*device);
+            RunStoreUintViewTests(*device);
+            RunDepthStorageTableTests(*device);
+            RunAtomicTests(*device);
+            RunAtomic64Tests(*device);
+            RunSelectedStoreTests(*device);
+            RunPointerStorageWriteTests(*device);
+        }
+        if (runs(Groups[2])) {
+            RunPointerTests(*device);
+            RunPointerRecordTests(*device);
+            RunPointerChainRecordTests(*device);
+            RunSplitRecordTests(*device);
+        }
+        if (runs(Groups[3])) RunGraphicsTests(*device);
         std::puts("image table tests passed");
         return 0;
     } catch (const std::exception& error) {

@@ -24,15 +24,14 @@ static_assert(static_cast<std::uint32_t>(DescriptorHeap::Array::SampledImages) =
 static_assert(static_cast<std::uint32_t>(DescriptorHeap::Array::StorageImages) == Abi::StorageImageBinding);
 
 struct HeapLayout {
-    static constexpr std::size_t BindingCount = static_cast<std::size_t>(DescriptorHeap::Array::Count) + 1u;
-    std::array<VkDescriptorSetLayoutBinding, BindingCount> bindings{};
-    std::array<VkDescriptorBindingFlags, BindingCount> flags{};
+    std::array<VkDescriptorSetLayoutBinding, std::tuple_size_v<DescriptorHeap::LayoutBindings>> bindings{};
+    std::array<VkDescriptorBindingFlags, std::tuple_size_v<DescriptorHeap::LayoutBindings>> flags{};
     VkDescriptorSetLayoutBindingFlagsCreateInfo bindingFlags{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
     VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &bindingFlags};
 
     HeapLayout(const DescriptorHeap::Capacities& capacities, VkShaderStageFlags stages) {
         const auto described = DescriptorHeap::Bindings(capacities, stages);
-        for (std::size_t index = 0; index < BindingCount; ++index) {
+        for (std::size_t index = 0; index < described.size(); ++index) {
             bindings[index] = described[index].binding;
             flags[index] = described[index].flags;
         }
@@ -42,12 +41,8 @@ struct HeapLayout {
         info.bindingCount = static_cast<std::uint32_t>(bindings.size());
         info.pBindings = bindings.data();
     }
-
-    bool Supported(const Context& context) const {
-        VkDescriptorSetLayoutSupport support{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT};
-        context.Function<PFN_vkGetDescriptorSetLayoutSupport>("vkGetDescriptorSetLayoutSupport")(context.device, &info, &support);
-        return support.supported == VK_TRUE;
-    }
+    HeapLayout(const HeapLayout&) = delete;
+    HeapLayout& operator=(const HeapLayout&) = delete;
 };
 
 std::uint64_t Room(std::uint64_t limit, std::uint64_t reserve) {
@@ -63,7 +58,7 @@ DescriptorHeap::StageReservation DescriptorHeap::PerDrawReservation(const Contex
 DescriptorHeap::Capacities DescriptorHeap::DeviceCapacities(const Context& context) {
     const auto& limits = context.descriptorIndexingLimits;
     const auto own = PerDrawReservation(context);
-    auto samplers = static_cast<std::uint32_t>(std::min({Room(limits.maxDescriptorSetUpdateAfterBindSamplers, own.samplers * PerDrawSets), Room(limits.maxPerStageDescriptorUpdateAfterBindSamplers, own.samplers), std::uint64_t{context.limits.maxSamplerAllocationCount}}));
+    auto samplers = static_cast<std::uint32_t>(std::min({Room(limits.maxDescriptorSetUpdateAfterBindSamplers, own.samplers * PerDrawSets), Room(limits.maxPerStageDescriptorUpdateAfterBindSamplers, own.samplers), std::uint64_t{context.limits.maxSamplerAllocationCount}, std::uint64_t{Abi::SlotMask + 1u}}));
     auto storage = static_cast<std::uint32_t>(std::min({Room(limits.maxDescriptorSetUpdateAfterBindStorageImages, own.storageImages * PerDrawSets), Room(limits.maxPerStageDescriptorUpdateAfterBindStorageImages, own.storageImages), std::uint64_t{Abi::StorageImageSlots}}));
     const auto resources = Room(limits.maxPerStageUpdateAfterBindResources, std::uint64_t{storage} + own.sampledImages + own.storageImages + ReservedStageResources);
     auto sampled = static_cast<std::uint32_t>(std::min({Room(limits.maxDescriptorSetUpdateAfterBindSampledImages, own.sampledImages * PerDrawSets), Room(limits.maxPerStageDescriptorUpdateAfterBindSampledImages, own.sampledImages), std::uint64_t{Abi::SampledImageSlots}, resources}));
@@ -95,7 +90,10 @@ DescriptorHeap::LayoutBindings DescriptorHeap::Bindings(const Capacities& capaci
 }
 
 bool DescriptorHeap::SupportsLayout(const Context& context, const Capacities& capacities, VkShaderStageFlags stages) {
-    return HeapLayout(capacities, stages).Supported(context);
+    const HeapLayout layout(capacities, stages);
+    VkDescriptorSetLayoutSupport support{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT};
+    context.Function<PFN_vkGetDescriptorSetLayoutSupport>("vkGetDescriptorSetLayoutSupport")(context.device, &layout.info, &support);
+    return support.supported == VK_TRUE;
 }
 
 DescriptorHeap::DescriptorHeap(const Context& context, Capacities capacities) : context(context) {
@@ -108,7 +106,6 @@ DescriptorHeap::DescriptorHeap(const Context& context, Capacities capacities) : 
         Require(perSet <= poolLimit, "the descriptor heap's capacities exceed maxUpdateAfterBindDescriptorsInAllPools");
         maxViews = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(poolLimit / perSet, 1u, MaxViews));
     }
-    views.reserve(maxViews);
     const std::array<std::pair<std::uint32_t, VkDescriptorType>, static_cast<std::size_t>(Array::Count)> types{{{capacities.samplers, VK_DESCRIPTOR_TYPE_SAMPLER}, {capacities.sampledImages, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE}, {capacities.storageImages, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}};
     for (std::size_t index = 0; index < arrays.size(); ++index) {
         arrays[index].capacity = types[index].first;
@@ -185,39 +182,31 @@ const DescriptorHeap::View& DescriptorHeap::view(VkShaderStageFlags stages) {
         if (item.stages == stages) return item;
     }
     if (views.size() >= maxViews) Require(false, "the descriptor heap has a view for every one of " + std::to_string(maxViews) + " stage combinations");
-    std::array<std::vector<VkDescriptorImageInfo>, static_cast<std::size_t>(Array::Count)> descriptors;
-    for (std::size_t index = 0; index < arrays.size(); ++index) {
-        const auto& slots = arrays[index];
-        auto& current = descriptors[index];
-        current.resize(slots.entries.size());
-        for (std::size_t slot = 0; slot < current.size(); ++slot) current[slot] = slot == Abi::NullSlot || slots.live[slot] ? slots.entries[slot] : slots.entries[Abi::NullSlot];
-    }
-    const auto allocateSets = context.Function<PFN_vkAllocateDescriptorSets>("vkAllocateDescriptorSets");
-    const auto destroyLayout = context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout");
-    const auto updateSets = context.Function<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets");
+    views.reserve(maxViews);
+    std::vector<VkDescriptorImageInfo> current;
+    for (const auto& slots : arrays) current.resize(std::max(current.size(), slots.entries.size()));
+    const auto updateDescriptors = context.Function<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets");
     View created{stages, VK_NULL_HANDLE, VK_NULL_HANDLE};
-    const HeapLayout definition({Capacity(Array::Samplers), Capacity(Array::SampledImages), Capacity(Array::StorageImages)}, stages);
-    Require(definition.Supported(context), "the device does not support this bindless descriptor set layout");
-    const auto& layoutInfo = definition.info;
-    Check(context.Function<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout")(context.device, &layoutInfo, nullptr, &created.layout), "vkCreateDescriptorSetLayout descriptor heap");
+    const HeapLayout layout({Capacity(Array::Samplers), Capacity(Array::SampledImages), Capacity(Array::StorageImages)}, stages);
+    Check(context.Function<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout")(context.device, &layout.info, nullptr, &created.layout), "vkCreateDescriptorSetLayout descriptor heap");
     VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     allocation.descriptorPool = pool;
     allocation.descriptorSetCount = 1;
     allocation.pSetLayouts = &created.layout;
-    if (const auto result = allocateSets(context.device, &allocation, &created.set); result != VK_SUCCESS) {
-        destroyLayout(context.device, created.layout, nullptr);
+    if (const auto result = context.Function<PFN_vkAllocateDescriptorSets>("vkAllocateDescriptorSets")(context.device, &allocation, &created.set); result != VK_SUCCESS) {
+        context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(context.device, created.layout, nullptr);
         Check(result, "vkAllocateDescriptorSets descriptor heap");
     }
     for (std::size_t index = 0; index < arrays.size(); ++index) {
         const auto& slots = arrays[index];
-        const auto& current = descriptors[index];
+        for (std::size_t slot = 0; slot < slots.entries.size(); ++slot) current[slot] = slot == Abi::NullSlot || slots.live[slot] ? slots.entries[slot] : slots.entries[Abi::NullSlot];
         VkWriteDescriptorSet update{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         update.dstSet = created.set;
         update.dstBinding = static_cast<std::uint32_t>(index);
-        update.descriptorCount = static_cast<std::uint32_t>(current.size());
+        update.descriptorCount = static_cast<std::uint32_t>(slots.entries.size());
         update.descriptorType = slots.type;
         update.pImageInfo = current.data();
-        updateSets(context.device, 1, &update, 0, nullptr);
+        updateDescriptors(context.device, 1, &update, 0, nullptr);
     }
     writeHeader(created);
     return views.emplace_back(created);
@@ -258,12 +247,16 @@ std::uint32_t DescriptorHeap::allocate(Array array, const VkDescriptorImageInfo&
         slots.entries[slot] = entry;
     } else {
         if (slot >= slots.capacity) Require(false, std::string("the descriptor heap has no free ") + ArrayNames[static_cast<std::size_t>(array)] + " slot: " + std::to_string(slots.capacity) + " are live or retiring");
-        if (slots.entries.capacity() <= slot || slots.generations.capacity() <= slot || slots.live.capacity() <= slot) {
-            const auto grown = std::min<std::size_t>(slots.capacity, std::max<std::size_t>(slot + 1u, slots.entries.capacity() * 2u));
-            slots.entries.reserve(grown);
-            slots.generations.reserve(grown);
-            slots.live.reserve(grown);
-        }
+        const auto needed = slots.entries.size() + 1u;
+        const auto reserve = [&](auto& storage) {
+            if (needed <= storage.capacity()) return;
+            storage.reserve(std::min<std::size_t>(slots.capacity, std::max(needed, storage.capacity() * 2u)));
+        };
+        reserve(slots.entries);
+        reserve(slots.generations);
+        reserve(slots.live);
+        reserve(slots.retired);
+        reserve(slots.free);
         slots.entries.push_back(entry);
         slots.generations.push_back(1u);
         slots.live.push_back(false);
@@ -298,16 +291,18 @@ std::uint32_t DescriptorHeap::Collect(std::uint64_t completedSerial) {
     std::uint32_t freed = 0;
     for (std::size_t index = 0; index < arrays.size(); ++index) {
         auto& slots = arrays[index];
-        while (!slots.retired.empty() && slots.retired.front().serial <= completedSerial) {
-            const auto slot = slots.retired.front().slot;
+        const auto pending = std::upper_bound(slots.retired.begin(), slots.retired.end(), completedSerial,
+            [](std::uint64_t serial, const Retired& item) { return serial < item.serial; });
+        for (auto retired = slots.retired.cbegin(); retired != pending; ++retired) {
+            const auto slot = retired->slot;
             slots.free.push_back(slot);
-            slots.retired.pop_front();
             slots.entries[slot] = slots.entries[Abi::NullSlot];
             for (const auto& item : views) write(item, static_cast<Array>(index), slot, 1);
             slots.generations[slot] = (slots.generations[slot] + 1u) & Abi::GenerationMask;
             if (slots.generations[slot] == 0u) slots.generations[slot] = 1u;
             ++freed;
         }
+        slots.retired.erase(slots.retired.begin(), pending);
     }
     return freed;
 }
