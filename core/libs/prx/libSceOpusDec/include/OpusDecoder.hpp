@@ -195,6 +195,12 @@ public:
             const bool copied = GuestCopyIn_nid_no_patch(packet.data(), data, static_cast<std::size_t>(bytes));
             errno = savedErrno;
             if (!copied) GuestFault_nid_no_patch(__func__);
+            if (celtOnly && (packet[0] >> 3) < 16) fail("SILK and hybrid packets are not implemented");
+            samples = opus_packet_get_nb_samples(packet.data(), bytes, decoder.sampleRate);
+            if (samples <= 0) fail("invalid packet duration");
+            const int stagedOutputBytes = samples * frameBytes;
+            if (capacity < stagedOutputBytes) fail("PCM buffer is too small");
+            if (!GuestWritable_nid_no_patch(pcm, static_cast<std::size_t>(stagedOutputBytes))) GuestFault_nid_no_patch(__func__);
             decoded.resize(static_cast<std::size_t>(samples) * decoder.channels);
             const int result = decode(packet.data(), bytes, decoded.data(), samples);
             if (result < 0) fail("libopus rejected the packet");
