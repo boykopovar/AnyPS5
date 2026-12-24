@@ -326,6 +326,24 @@ static void SharedPool() {
     fixture.Destroy(true);
 }
 
+static void SharedPoolWaiter() {
+    Fixture fixture;
+    fixture.Create(1, 2);
+    std::uint64_t first = 111, second = 222, output = 0;
+    CHECK(sceUltQueuePush(&fixture.first, &first) == 0);
+    auto producer = std::async(std::launch::async, [&] { return sceUltQueuePush(&fixture.second, &second); });
+    for (;;) {
+        UltQueueInfo info{};
+        CHECK(sceUltGetQueueInfo(&fixture.second, &info, nullptr, 0) == 0);
+        if (info.waitingPushers == 1) break;
+        std::this_thread::yield();
+    }
+    CHECK(sceUltQueuePop(&fixture.first, &output) == 0 && output == first);
+    CHECK(producer.get() == 0);
+    CHECK(sceUltQueuePop(&fixture.second, &output) == 0 && output == second);
+    fixture.Destroy(true);
+}
+
 static void Finalize() {
     Fixture fixture;
     fixture.Create(1, 2);
@@ -388,6 +406,7 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[1], "guest-pointers") == 0) GuestPointers();
     else if (std::strcmp(argv[1], "blocking") == 0) Blocking();
     else if (std::strcmp(argv[1], "shared-pool") == 0) SharedPool();
+    else if (std::strcmp(argv[1], "shared-pool-waiter") == 0) SharedPoolWaiter();
     else if (std::strcmp(argv[1], "finalize") == 0) Finalize();
     else if (std::strcmp(argv[1], "stress") == 0) Stress();
     else CHECK(false);

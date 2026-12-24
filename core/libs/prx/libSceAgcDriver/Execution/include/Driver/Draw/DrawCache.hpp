@@ -103,6 +103,7 @@ struct DrawEntryCounters {
     std::uint64_t registerKeyLookups = 0, registerKeyHits = 0, decodeSkipped = 0, decodePartial = 0, facadeMismatches = 0, verifyDecodes = 0, verifyDecodeMismatches = 0, restartPatchSkipped = 0;
     double keyUs = 0;
     std::uint64_t absentNewRegisters = 0, absentUserWords = 0, absentEvicted = 0, absentNeverInserted = 0, evictions = 0, byteEvictions = 0;
+    std::uint64_t oversized = 0, oversizedBytes = 0;
     std::array<std::uint64_t, 6> registerKeyMissChanges{};
     std::uint64_t differingSameRuns = 0, differingWords = 0, differingRunsChanged = 0;
     std::uint64_t dataHits = 0, dataStagesReused = 0, dataStagesCompiled = 0, dataVerified = 0;
@@ -174,6 +175,24 @@ struct DrawRelocationTrial {
 
 struct DrawRelocationCounters {
     std::uint64_t lookups = 0, donors = 0, refused = 0, hits = 0, evicted = 0;
+};
+
+struct DispatchDonor {
+    std::uint64_t key = 0;
+    std::vector<std::uint32_t> userData;
+};
+
+struct DispatchUserMove {
+    std::uint32_t index, from, to;
+    bool descriptor = false;
+};
+
+struct DispatchDescriptorMove {
+    std::array<std::uint32_t, 4> from, to;
+};
+
+struct DispatchRelocationCounters {
+    std::uint64_t lookups = 0, relocated = 0, noDonor = 0, donors = 0, refused = 0, contentChanged = 0, descriptorChanged = 0, descriptorSplit = 0, descriptorChained = 0, unreadable = 0, movedDescriptors = 0, recipesDropped = 0, learned = 0, evicted = 0;
 };
 
 bool DecodeProgramsCurrent(const DrawDecode& decode, const ShaderRegistry& registry);

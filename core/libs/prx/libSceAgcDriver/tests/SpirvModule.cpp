@@ -1,3 +1,4 @@
+#include "SpirvBackend/SpirvIdTable.hpp"
 #include "SpirvBackend/SpirvModule.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include "Recompiler.hpp"
@@ -50,6 +51,48 @@ std::size_t declared(const SpirvModule& module, std::uint32_t opcode) {
     const auto counts = opcodeCounts(module.Finalize());
     const auto found = counts.find(opcode);
     return found == counts.end() ? 0 : found->second;
+}
+
+void testIdTableForgetsClearedIds() {
+    SpirvIdTable<std::uint32_t> table;
+    const auto holds = [&](std::uint32_t id, std::uint32_t value) {
+        const auto* found = table.Find(id);
+        return found != nullptr && *found == value;
+    };
+    check(table.Empty() && !table.Contains(7u), "a new id table holds an id");
+    check(table.Emplace(7u, 70u), "an id table refused a new id");
+    check(!table.Emplace(7u, 71u) && holds(7u, 70u), "an id table replaced a value it already holds");
+    table.Set(7u, 72u);
+    check(holds(7u, 72u) && !table.Contains(6u) && !table.Contains(8u), "an id table mixed up its ids");
+    table.Clear();
+    check(table.Empty() && !table.Contains(7u), "a cleared id table still holds an id");
+    check(table.Emplace(7u, 73u) && holds(7u, 73u) && !table.Empty(), "a cleared id table refused an id");
+}
+
+void testDecorationLookupFollowsItsTarget() {
+    SpirvModule module;
+    const auto decorationKey = [&](std::uint32_t id) {
+        std::vector<std::uint32_t> key;
+        module.AppendDecorationKey(id, key);
+        return key;
+    };
+    const auto first = module.AllocateId();
+    const auto second = module.AllocateId();
+    const auto plain = module.AllocateId();
+    module.AddAnnotation(spv::OpDecorate, first, spv::DecorationNonUniform);
+    check(module.Decorated(first, spv::DecorationNonUniform), "a decoration was not found on its target");
+    check(!module.Decorated(second, spv::DecorationNonUniform), "a decoration was found on another target");
+    module.AddAnnotation(spv::OpDecorate, second, spv::DecorationNoContraction);
+    module.AddAnnotation(spv::OpDecorate, first, spv::DecorationNoContraction);
+    module.AddAnnotation(spv::OpDecorate, second, spv::DecorationNonUniform);
+    module.AddAnnotation(spv::OpDecorate, second, spv::DecorationNonUniform);
+    check(module.Decorated(first, spv::DecorationNoContraction) && module.Decorated(first, spv::DecorationNonUniform), "a second decoration hid the first one");
+    check(decorationKey(first) == decorationKey(second), "the order or a repeat of decorations changed the key");
+    check(decorationKey(first) != decorationKey(plain), "a decorated and a plain id share a key");
+    const std::array removed{first};
+    module.RemoveDecorationsAndNames(removed);
+    check(!module.Decorated(first, spv::DecorationNonUniform) && decorationKey(first) == decorationKey(plain), "a removed target kept its decorations");
+    check(module.Decorated(second, spv::DecorationNonUniform), "removing one target dropped the decorations of another");
 }
 
 void testRepeatedTypesShareOneId() {
@@ -345,7 +388,8 @@ void checkFoldedSwitch(const std::vector<std::uint32_t>& words, std::uint32_t de
     }
     const std::string context = std::string(" (") + what + ")";
     check(!counts.contains(spv::OpUnreachable), ("blocks the folded switch left unreachable were kept" + context).c_str());
-    check(counts.at(spv::OpLabel) == 3u, ("the specialized function does not have exactly its three live blocks" + context).c_str());
+    check(counts.at(spv::OpLabel) == 1u && !counts.contains(spv::OpBranch),
+          ("the folded switch did not collapse into one straight-line block" + context).c_str());
     check(storesFolded && constants.contains(14u), ("the folded product the live case stores is missing" + context).c_str());
     check(!constants.contains(deadSum), ("a folded constant without uses was kept" + context).c_str());
 }
@@ -353,6 +397,56 @@ void checkFoldedSwitch(const std::vector<std::uint32_t>& words, std::uint32_t de
 void testFoldingLeavesNoDeadBlocksOrConstants() {
     checkFoldedSwitch(foldedSwitchModule(13u, {1u, 1u, 1u}), 13u, "no literal names a dead id");
     checkFoldedSwitch(foldedSwitchModule(32u, {15u, 16u, 1u}), 32u, "the OpTypeInt width and the LocalSize literals equal the dead ids");
+}
+
+void testEarlyReturnNestedSelectionKeepsOuterMerge() {
+    const auto op = [](std::uint32_t count, spv::Op code) { return (count << 16u) | static_cast<std::uint32_t>(code); };
+    const std::vector<std::uint32_t> words{
+        spv::MagicNumber, 0x00010300u, 0u, 30u, 0u,
+        op(2, spv::OpCapability), spv::CapabilityShader,
+        op(3, spv::OpMemoryModel), spv::AddressingModelLogical, spv::MemoryModelGLSL450,
+        op(6, spv::OpEntryPoint), spv::ExecutionModelGLCompute, 11u, 0x6e69616du, 0u, 9u,
+        op(6, spv::OpExecutionMode), 11u, spv::ExecutionModeLocalSize, 8u, 1u, 1u,
+        op(4, spv::OpDecorate), 9u, spv::DecorationBuiltIn, spv::BuiltInLocalInvocationIndex,
+        op(2, spv::OpTypeVoid), 1u,
+        op(2, spv::OpTypeBool), 2u,
+        op(4, spv::OpTypeInt), 3u, 32u, 0u,
+        op(4, spv::OpTypePointer), 4u, spv::StorageClassInput, 3u,
+        op(4, spv::OpTypePointer), 5u, spv::StorageClassPrivate, 3u,
+        op(3, spv::OpTypeFunction), 6u, 1u,
+        op(4, spv::OpConstant), 3u, 7u, 0u,
+        op(4, spv::OpVariable), 4u, 9u, spv::StorageClassInput,
+        op(4, spv::OpVariable), 5u, 10u, spv::StorageClassPrivate,
+        op(5, spv::OpFunction), 1u, 11u, 0u, 6u,
+        op(2, spv::OpLabel), 12u,
+        op(4, spv::OpLoad), 3u, 13u, 9u,
+        op(5, spv::OpIEqual), 2u, 14u, 13u, 7u,
+        op(3, spv::OpSelectionMerge), 20u, spv::SelectionControlMaskNone,
+        op(5, spv::OpSwitch), 7u, 15u, 1u, 19u,
+        op(2, spv::OpLabel), 15u,
+        op(3, spv::OpSelectionMerge), 17u, spv::SelectionControlMaskNone,
+        op(4, spv::OpBranchConditional), 14u, 16u, 17u,
+        op(2, spv::OpLabel), 16u,
+        op(3, spv::OpStore), 10u, 13u,
+        op(1, spv::OpReturn),
+        op(2, spv::OpLabel), 17u,
+        op(2, spv::OpBranch), 20u,
+        op(2, spv::OpLabel), 19u,
+        op(3, spv::OpStore), 10u, 7u,
+        op(2, spv::OpBranch), 20u,
+        op(2, spv::OpLabel), 20u,
+        op(1, spv::OpReturn),
+        op(1, spv::OpFunctionEnd),
+    };
+    const auto specialized = ShaderRecompiler::SpecializeSpirv(words);
+    const auto counts = opcodeCounts(specialized);
+    check(!counts.contains(spv::OpUnreachable), "dead switch arm left an unreachable block");
+    check(counts.contains(spv::OpSelectionMerge) && counts.at(spv::OpSelectionMerge) == 2u, "early-returning nested selection dropped the outer selection merge");
+    check(counts.contains(spv::OpSwitch) && counts.at(spv::OpSwitch) == 1u, "early-returning nested selection dropped the outer switch");
+    check(counts.contains(spv::OpStore) && counts.at(spv::OpStore) == 1u, "dead switch arm store was kept");
+    check(counts.contains(spv::OpLabel) && counts.at(spv::OpLabel) == 5u, "unexpected block count for early-returning nested selection");
+    check(counts.contains(spv::OpReturn) && counts.at(spv::OpReturn) == 2u, "early return was not preserved");
+    check(ShaderRecompiler::SpecializeSpirv(specialized) == specialized, "early-returning nested selection specialization is not stable");
 }
 
 void testIdsBeyondTheBoundAreRejected() {
@@ -541,6 +635,185 @@ void testInternedSpirvReleasesUnusedWords() {
     check(std::ranges::equal(again.Words(), words) && released.Lock().empty(), "SPIR-V interned again after its release changed its words");
 }
 
+struct SpecializerFixture {
+    SpirvModule module;
+    std::uint32_t voidType = 0u;
+    std::uint32_t boolType = 0u;
+    std::uint32_t wordType = 0u;
+    std::uint32_t floatType = 0u;
+    std::uint32_t input = 0u;
+    std::uint32_t output = 0u;
+    std::uint32_t floatOutput = 0u;
+
+    SpecializerFixture() {
+        module.EmitCapability(spv::CapabilityShader);
+        module.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
+        voidType = module.Type(spv::OpTypeVoid);
+        boolType = module.Type(spv::OpTypeBool);
+        wordType = module.Type(spv::OpTypeInt, 32u, 0u);
+        floatType = module.Type(spv::OpTypeFloat, 32u);
+        input = module.DefineGlobalVariable(module.Type(spv::OpTypePointer, spv::StorageClassInput, wordType), spv::StorageClassInput);
+        output = module.DefineGlobalVariable(module.Type(spv::OpTypePointer, spv::StorageClassPrivate, wordType), spv::StorageClassPrivate);
+        floatOutput = module.DefineGlobalVariable(module.Type(spv::OpTypePointer, spv::StorageClassPrivate, floatType), spv::StorageClassPrivate);
+        module.AddAnnotation(spv::OpDecorate, input, spv::DecorationBuiltIn, spv::BuiltInLocalInvocationIndex);
+        const auto mainId = module.AllocateId();
+        module.EmitEntryPoint(spv::ExecutionModelGLCompute, mainId, "main", {input});
+        module.AddExecutionMode(mainId, spv::ExecutionModeLocalSize, 1u, 1u, 1u);
+        module.AddFunction(spv::OpFunction, voidType, mainId, spv::FunctionControlMaskNone, module.Type(spv::OpTypeFunction, voidType));
+        module.AddFunction(spv::OpLabel, module.AllocateId());
+    }
+
+    std::uint32_t Word(std::uint32_t value) {
+        return module.Constant(spv::OpConstant, wordType, value);
+    }
+
+    template<typename... TOperands>
+    std::uint32_t Value(spv::Op op, std::uint32_t type, const TOperands&... operands) {
+        const auto id = module.AllocateId();
+        module.AddFunction(op, type, id, operands...);
+        return id;
+    }
+
+    void Store(std::uint32_t value) {
+        module.AddFunction(spv::OpStore, output, value);
+    }
+
+    std::map<std::uint32_t, std::size_t> Specialize() {
+        module.AddFunction(spv::OpReturn);
+        module.AddFunction(spv::OpFunctionEnd);
+        const auto specialized = SpecializeSpirv(module.Finalize());
+        check(SpecializeSpirv(specialized) == specialized, "specializing a specialized module changed it");
+        return opcodeCounts(specialized);
+    }
+};
+
+void testUnusedExtendedInstructionsAreRemoved() {
+    SpecializerFixture fixture;
+    auto& module = fixture.module;
+    const auto glsl = module.Import("GLSL.std.450");
+    const auto loaded = fixture.Value(spv::OpLoad, fixture.wordType, fixture.input);
+    const auto reversed = fixture.Value(spv::OpBitReverse, fixture.wordType, loaded);
+    static_cast<void>(fixture.Value(spv::OpExtInst, fixture.wordType, glsl, static_cast<std::uint32_t>(GLSLstd450UMin), reversed, fixture.Word(7u)));
+    fixture.Store(fixture.Value(spv::OpExtInst, fixture.wordType, glsl, static_cast<std::uint32_t>(GLSLstd450UMax), loaded, fixture.Word(7u)));
+    const auto value = fixture.Value(spv::OpConvertUToF, fixture.floatType, loaded);
+    static_cast<void>(fixture.Value(spv::OpExtInst, fixture.floatType, glsl, static_cast<std::uint32_t>(GLSLstd450Modf), value, fixture.floatOutput));
+    auto counts = fixture.Specialize();
+    check(counts[spv::OpBitReverse] == 0u, "an unused GLSL instruction kept its operands alive");
+    check(counts[spv::OpExtInst] == 2u, "specialization kept an unused GLSL instruction, or removed a used one or one that writes through a pointer");
+    check(counts[spv::OpConvertUToF] == 1u, "specialization removed the operand of a GLSL instruction that writes through a pointer");
+}
+
+void testFullMasksAreFolded() {
+    for (const bool maskFirst : {false, true}) {
+        for (const auto mask : {0xffffffffu, 0x7fffffffu}) {
+            SpecializerFixture fixture;
+            const auto loaded = fixture.Value(spv::OpLoad, fixture.wordType, fixture.input);
+            const auto maskValue = fixture.Word(mask);
+            fixture.Store(fixture.Value(spv::OpBitwiseAnd, fixture.wordType, maskFirst ? maskValue : loaded, maskFirst ? loaded : maskValue));
+            check(fixture.Specialize()[spv::OpBitwiseAnd] == (mask == 0xffffffffu ? 0u : 1u), "a mask of all bits was kept, or a narrower mask was removed");
+        }
+    }
+}
+
+void testDominatingValuesAreReused() {
+    SpecializerFixture fixture;
+    auto& module = fixture.module;
+    const auto three = fixture.Word(3u);
+    const auto loaded = fixture.Value(spv::OpLoad, fixture.wordType, fixture.input);
+    const auto emit = [&](spv::Op op) {
+        const auto value = fixture.Value(op, fixture.wordType, loaded, three);
+        fixture.Store(value);
+        return value;
+    };
+    static_cast<void>(emit(spv::OpIMul));
+    static_cast<void>(emit(spv::OpIMul));
+    module.AddAnnotation(spv::OpDecorate, emit(spv::OpIAdd), spv::DecorationRelaxedPrecision);
+    static_cast<void>(emit(spv::OpIAdd));
+    fixture.Store(fixture.Value(spv::OpLoad, fixture.wordType, fixture.output));
+    fixture.Store(fixture.Value(spv::OpLoad, fixture.wordType, fixture.output));
+    const auto condition = fixture.Value(spv::OpULessThan, fixture.boolType, loaded, three);
+    const std::array arms{module.AllocateId(), module.AllocateId()};
+    const auto merge = module.AllocateId();
+    module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+    module.AddFunction(spv::OpBranchConditional, condition, arms[0], arms[1]);
+    for (const auto arm : arms) {
+        module.AddFunction(spv::OpLabel, arm);
+        static_cast<void>(emit(spv::OpIMul));
+        static_cast<void>(emit(spv::OpISub));
+        module.AddFunction(spv::OpBranch, merge);
+    }
+    module.AddFunction(spv::OpLabel, merge);
+    static_cast<void>(emit(spv::OpIMul));
+    static_cast<void>(emit(spv::OpISub));
+    const auto header = module.AllocateId();
+    const auto body = module.AllocateId();
+    const auto next = module.AllocateId();
+    const auto exit = module.AllocateId();
+    module.AddFunction(spv::OpBranch, header);
+    module.AddFunction(spv::OpLabel, header);
+    const auto current = fixture.Value(spv::OpLoad, fixture.wordType, fixture.output);
+    const auto again = fixture.Value(spv::OpUGreaterThan, fixture.boolType, current, three);
+    module.AddFunction(spv::OpLoopMerge, exit, next, spv::LoopControlMaskNone);
+    module.AddFunction(spv::OpBranchConditional, again, body, exit);
+    module.AddFunction(spv::OpLabel, body);
+    static_cast<void>(emit(spv::OpIMul));
+    static_cast<void>(emit(spv::OpUDiv));
+    module.AddFunction(spv::OpBranch, next);
+    module.AddFunction(spv::OpLabel, next);
+    static_cast<void>(emit(spv::OpUDiv));
+    module.AddFunction(spv::OpBranch, header);
+    module.AddFunction(spv::OpLabel, exit);
+    static_cast<void>(emit(spv::OpIMul));
+    static_cast<void>(emit(spv::OpUDiv));
+    auto counts = fixture.Specialize();
+    check(counts[spv::OpIMul] == 1u, "a value was computed again in its own block, a branch, a merge block or a loop it dominates");
+    check(counts[spv::OpISub] == 3u, "a value of one branch was reused in the other branch or after the merge");
+    check(counts[spv::OpUDiv] == 2u, "a loop value was not reused in the loop, or was reused after it");
+    check(counts[spv::OpIAdd] == 2u, "a decorated value was merged with an undecorated one");
+    check(counts[spv::OpLoad] == 4u, "loads around stores were merged");
+}
+
+void testUnreachableMergeBlockBeforeItsHeader() {
+    SpecializerFixture fixture;
+    auto& module = fixture.module;
+    const auto loaded = fixture.Value(spv::OpLoad, fixture.wordType, fixture.input);
+    const auto condition = fixture.Value(spv::OpULessThan, fixture.boolType, loaded, fixture.Word(3u));
+    const auto emit = [&] { fixture.Store(fixture.Value(spv::OpIMul, fixture.wordType, loaded, fixture.Word(3u))); };
+    const auto select = [&](std::uint32_t merge, std::uint32_t taken, std::uint32_t other) {
+        module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+        module.AddFunction(spv::OpBranchConditional, condition, taken, other);
+    };
+    const auto left = module.AllocateId();
+    const auto right = module.AllocateId();
+    const auto end = module.AllocateId();
+    const auto closed = module.AllocateId();
+    const auto open = module.AllocateId();
+    const auto joined = module.AllocateId();
+    const auto unreachable = module.AllocateId();
+    const std::array returns{module.AllocateId(), module.AllocateId()};
+    select(end, left, right);
+    module.AddFunction(spv::OpLabel, left);
+    select(joined, closed, open);
+    module.AddFunction(spv::OpLabel, unreachable);
+    module.AddFunction(spv::OpUnreachable);
+    module.AddFunction(spv::OpLabel, closed);
+    select(unreachable, returns[0], returns[1]);
+    for (const auto label : returns) {
+        module.AddFunction(spv::OpLabel, label);
+        module.AddFunction(spv::OpReturn);
+    }
+    module.AddFunction(spv::OpLabel, open);
+    module.AddFunction(spv::OpBranch, joined);
+    module.AddFunction(spv::OpLabel, joined);
+    emit();
+    module.AddFunction(spv::OpBranch, end);
+    module.AddFunction(spv::OpLabel, right);
+    emit();
+    module.AddFunction(spv::OpBranch, end);
+    module.AddFunction(spv::OpLabel, end);
+    check(fixture.Specialize()[spv::OpIMul] == 2u, "an unreachable merge block before its header let a value of one branch reach the other branch");
+}
+
 std::vector<std::uint32_t> foldedBitcasts(bool separateBlocks, bool differentInput, bool differentType, std::uint32_t nanOpcode, std::uint32_t decorationMask = 0u) {
     SpirvModule module;
     module.EmitCapability(spv::CapabilityShader);
@@ -712,8 +985,7 @@ void testFoldedBitNanTests() {
     check(tests(foldedBitNanTests(false, false)) == Counts{1u, 1u, 1u}, "folding left a repeated NaN bit test or NaN source select of one value in a block");
     check(tests(foldedBitNanTests(false, true)) == Counts{2u, 2u, 2u}, "folding merged NaN bit tests of different input values");
     check(tests(foldedBitNanTests(true, false)) == Counts{2u, 2u, 2u}, "folding reused a NaN bit test from a sibling branch");
-    check(tests(foldedBitNanTests(false, false, 0x7ffffffeu, 0x7f800001u)) == Counts{2u, 2u, 2u}, "folding merged a mask and compare that are not the NaN bit test");
-    check(tests(foldedBitNanTests(false, false, 0x7fffffffu, 0x7f800000u, 0u)) == Counts{1u, 1u, 2u}, "folding merged selects whose other value is not the default NaN");
+    check(tests(foldedBitNanTests(false, false, 0x7ffffffeu, 0x7f800001u)) == Counts{1u, 1u, 1u}, "folding left a repeated mask, compare or select of one value in a block");
 }
 
 void testInstructionLengthBounds() {
@@ -1355,13 +1627,20 @@ int main() {
     testTruncatedNamesAreRejected();
     testUntypedResultsAtTheBoundAreRejected();
     testFoldedBitcastsAndNanTests();
+    testUnusedExtendedInstructionsAreRemoved();
+    testFullMasksAreFolded();
+    testDominatingValuesAreReused();
+    testUnreachableMergeBlockBeforeItsHeader();
     testFoldedBitNanTests();
     testFoldingLeavesNoDeadBlocksOrConstants();
+    testEarlyReturnNestedSelectionKeepsOuterMerge();
     testIdsBeyondTheBoundAreRejected();
     testStructExtractsAreNotShuffled();
     testPrivateCompositeTableLoadFolding();
     testSelectTreeOverSpecializedFormatFolds();
     testSpecializedIdentitiesFold();
+    testIdTableForgetsClearedIds();
+    testDecorationLookupFollowsItsTarget();
     testRepeatedTypesShareOneId();
     testOperandShapesDoNotCollide();
     testOperandKindsAgree();
