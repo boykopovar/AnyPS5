@@ -2,6 +2,7 @@
 
 #include "prx/libSceFios2/include/Types.hpp"
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -9,7 +10,8 @@
 namespace Fios {
 
 struct DecodedBlock {
-    std::uint64_t index = 0;
+    static constexpr std::uint64_t none = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t index = none;
     std::vector<std::uint8_t> bytes;
 };
 

@@ -218,22 +218,21 @@ struct MountedArchive {
                 if (!ReadExactKernel(descriptor, slice, static_cast<std::size_t>(sliceCount), static_cast<std::int64_t>(diskOffset + sliceStart))) return false;
             } else {
                 const bool whole = sliceCount == expectedSize;
-                if (whole || lastBlock.bytes.empty() || lastBlock.index != b) {
+                const bool cached = lastBlock.index == b;
+                if (!cached) {
                     compressed.resize(static_cast<std::size_t>(storedSize));
                     if (!ReadExactKernel(descriptor, compressed.data(), compressed.size(), static_cast<std::int64_t>(diskOffset))) return false;
                     if (!HasZlibHeader(compressed.data(), compressed.size())) return false;
                     if (!whole) {
-                        lastBlock.index = b;
+                        lastBlock.index = DecodedBlock::none;
                         lastBlock.bytes.resize(static_cast<std::size_t>(expectedSize));
                     }
                     uLongf decodedSize = static_cast<uLongf>(expectedSize);
                     const int result = uncompress(whole ? slice : lastBlock.bytes.data(), &decodedSize, compressed.data(), static_cast<uLong>(compressed.size()));
-                    if (result != Z_OK || decodedSize != expectedSize) {
-                        if (!whole) lastBlock.bytes.clear();
-                        return false;
-                    }
+                    if (result != Z_OK || decodedSize != expectedSize) return false;
+                    if (!whole) lastBlock.index = b;
                 }
-                if (!whole) std::memcpy(slice, lastBlock.bytes.data() + sliceStart, static_cast<std::size_t>(sliceCount));
+                if (cached || !whole) std::memcpy(slice, lastBlock.bytes.data() + sliceStart, static_cast<std::size_t>(sliceCount));
             }
             diskOffset += storedSize;
             written += sliceCount;
