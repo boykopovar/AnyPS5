@@ -52,6 +52,7 @@
 
 #include "prx/libSceNKWebKit/include/DeviceMotionDataExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <stdexcept>
 #include <utility>
@@ -88,6 +89,44 @@ T* Allocate() {
     return object;
 }
 
+void ReleaseReference(LegacyDeviceMotionVector* reference) {
+    if (reference == nullptr) return;
+    try {
+        if (!GuestWritable_nid_no_patch(reference, sizeof(LegacyDeviceMotionVector))) return;
+        reference->deref();
+    } catch (...) {
+    }
+}
+
+struct ConsumedReference {
+    LegacyDeviceMotionVector* pointer;
+
+    explicit ConsumedReference(LegacyDeviceMotionVector* value) : pointer(value) {}
+    ConsumedReference(const ConsumedReference&) = delete;
+    ConsumedReference& operator=(const ConsumedReference&) = delete;
+    ~ConsumedReference() { ReleaseReference(pointer); }
+
+    LegacyDeviceMotionVector* Release() {
+        LegacyDeviceMotionVector* released = pointer;
+        pointer = nullptr;
+        return released;
+    }
+};
+
+LegacyDeviceMotionVector* TakeSlot(LegacyDeviceMotionVector** slot) {
+    LegacyDeviceMotionVector* value = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&value, slot, sizeof(value)))
+        throw std::invalid_argument("WTF::RefPtr cannot be moved");
+    if (!GuestWritable_nid_no_patch(slot, sizeof(value)))
+        throw std::invalid_argument("WTF::RefPtr cannot be moved");
+    const LegacyDeviceMotionVector* none = nullptr;
+    if (!GuestCopyOut_nid_no_patch(slot, &none, sizeof(none))) {
+        static_cast<void>(GuestCopyOut_nid_no_patch(slot, &value, sizeof(value)));
+        throw std::invalid_argument("WTF::RefPtr cannot be moved");
+    }
+    return value;
+}
+
 }  // namespace
 
 extern "C" {
@@ -111,10 +150,13 @@ LegacyDeviceRef<LegacyDeviceMotionData> APS5_VABI _ZN7WebCore16DeviceMotionData6
     const LegacyOptionalDouble* interval) {
     if (!acceleration || !accelerationIncludingGravity || !rotationRate) throw std::invalid_argument("null WTF::RefPtr");
     const LegacyOptionalDouble intervalValue = Copy(Checked(interval));
+    ConsumedReference accelerationReference(TakeSlot(acceleration));
+    ConsumedReference accelerationIncludingGravityReference(TakeSlot(accelerationIncludingGravity));
+    ConsumedReference rotationRateReference(TakeSlot(rotationRate));
     auto* data = Allocate<LegacyDeviceMotionData>();
-    data->acceleration = std::exchange(*acceleration, nullptr);
-    data->accelerationIncludingGravity = std::exchange(*accelerationIncludingGravity, nullptr);
-    data->rotationRate = std::exchange(*rotationRate, nullptr);
+    data->acceleration = accelerationReference.Release();
+    data->accelerationIncludingGravity = accelerationIncludingGravityReference.Release();
+    data->rotationRate = rotationRateReference.Release();
     data->interval = intervalValue;
     return LegacyDeviceRef<LegacyDeviceMotionData>(data);
 }
