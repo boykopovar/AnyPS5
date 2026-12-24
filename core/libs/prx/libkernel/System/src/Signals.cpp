@@ -586,6 +586,9 @@ bool Install(int guest, const GuestSigaction& action) {
         static_cast<void>(CurrentSignals());
     }
 #endif
+#ifdef __linux__
+    if (hostHandler == Dispatch && native == SIGSEGV) InstallPastObjectDelivery();
+#endif
     if (std::signal(native, hostHandler) == SIG_ERR) {
         handlers[guest].store(previous);
         return false;
@@ -1283,6 +1286,10 @@ void RaiseBrokenPipeSignal_nid_no_patch() {
 
 bool SiginfoFaultHandlerInstalled(int guest) {
     return guest >= 1 && guest <= MaxSignal && siginfoHandlers[guest].load() > 1 && !SignalBlocked(guest);
+}
+
+bool PlainFaultHandlerInstalled(int guest) {
+    return guest >= 1 && guest <= MaxSignal && reinterpret_cast<std::uintptr_t>(handlers[guest].load()) > 1 && !SignalBlocked(guest);
 }
 
 void RunSiginfoFaultHandler(int guest, std::int32_t code, std::uintptr_t address, std::uint32_t trap, void* ucontext) {

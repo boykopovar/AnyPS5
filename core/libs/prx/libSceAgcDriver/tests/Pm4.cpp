@@ -1426,6 +1426,11 @@ void testWriteChangedChunksOfEveryDensity() {
 }
 
 void testEventWrite() {
+    for (const auto& [eventType, name] : {std::pair{0x06u, "CACHE_FLUSH"}, std::pair{0x0eu, "BREAK_BATCH"}, std::pair{0x35u, "THREAD_TRACE_MARKER"}}) {
+        std::string refusal;
+        try { AgcDriver::Pm4::Validate(makePacket(0x46, {eventType}), 0); } catch (const std::exception& error) { refusal = error.what(); }
+        check(refusal.empty(), ("EVENT_WRITE refused the event " + std::string(name) + ": " + refusal).c_str());
+    }
     for (const auto eventType : {0x07u, 0x0fu, 0x10u}) {
         AgcDriver::Pm4::Validate(makePacket(0x46, {0x400u | eventType}), 0);
         for (std::uint32_t index = 0; index < 8; ++index) {
@@ -1438,7 +1443,7 @@ void testEventWrite() {
             expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x46, {0x400u | eventType}), 0x20); }, "compute queue");
         }
     }
-    for (const auto eventType : {0x16u, 0x31u, 0x2au, 0x2cu, 0x2eu}) {
+    for (const auto eventType : {0x06u, 0x16u, 0x31u, 0x2au, 0x2cu, 0x2eu}) {
         for (const auto index : {0u, 7u}) {
             AgcDriver::Pm4::Validate(makePacket(0x46, {(index << 8u) | eventType}), 0);
         }
@@ -1489,14 +1494,19 @@ void testEventWrite() {
     expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x46, {0x410, 0, 0}), 0); }, "packet size");
     expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x46, {0x13a, 0, 0}), 0); }, "event type 58");
     expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x46, {0x0d}), 0); }, "event type 13");
-    for (const auto eventType : {0x19u, 0x1au, 0x26u}) {
+    for (const auto eventType : {0x19u, 0x1au, 0x26u, 0x35u}) {
         AgcDriver::Pm4::Validate(makePacket(0x46, {eventType}), 0);
         AgcDriver::Pm4::Validate(makePacket(0x46, {eventType}), 0x20);
-        expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x46, {0x100u | eventType}), 0); }, "pipeline statistics or SQ event index");
+        expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x46, {0x100u | eventType}), 0); }, "pipeline statistics, SQ or thread trace marker event index");
     }
-    AgcDriver::Pm4::Validate(makePacket(0x46, {0x24}), 0);
-    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x46, {0x24}), 0x20); }, "compute queue");
-    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x46, {0x424}), 0); }, "VGT_FLUSH event index");
+    for (const auto eventType : {0x0eu, 0x24u}) {
+        AgcDriver::Pm4::Validate(makePacket(0x46, {eventType}), 0);
+        expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x46, {eventType}), 0x20); }, "compute queue");
+        expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x46, {0x400u | eventType}), 0); }, "BREAK_BATCH or VGT_FLUSH event index");
+    }
+    for (const auto eventType : {0x33u, 0x34u, 0x36u, 0x37u}) {
+        expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x46, {eventType}), 0); }, ("event type " + std::to_string(eventType)).c_str());
+    }
     expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x46, {0x1e, 0x1000, 0}), 0); }, "event type 30");
     for (const auto eventType : {0x01u, 0x02u, 0x03u, 0x20u}) {
         AgcDriver::Pm4::Validate(makePacket(0x46, {eventType}), 0);
@@ -1582,6 +1592,11 @@ void testPredication() {
     check(AgcDriver::Pm4::PredicationPasses(state), "non-zero BOOL32 value must run draw-visible packets");
     execute(state, setPredication(0, false, nullptr));
     check(state.predication.operation == 0 && AgcDriver::Pm4::PredicationPasses(state), "clear must end predication");
+    check(AgcDriver::Pm4::SnapshotsPredicate(setPredication(3, true, &flag[0])), "BOOL64 predication must take its value at SET_PREDICATION");
+    for (const std::uint32_t operation : {0u, 1u, 4u}) check(!AgcDriver::Pm4::SnapshotsPredicate(setPredication(operation, true, &flag[0])), "only BOOL64 predication takes its value at SET_PREDICATION");
+    state.predication.snapshot = true;
+    execute(state, setPredication(3, true, &flag[0]));
+    check(!state.predication.snapshot.has_value(), "a new SET_PREDICATION must drop the earlier snapshot");
 
     alignas(16) std::uint64_t counters[AgcDriver::Pm4::SampleDumpBlocks * 2] = {};
     constexpr std::uint64_t ready = 1ull << 63u;
