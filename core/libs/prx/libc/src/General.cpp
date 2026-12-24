@@ -1219,9 +1219,11 @@ extern "C" std::uint64_t PathAliasGeneration_nid_no_patch() {
 }
 
 extern "C" void RecordWrittenPath_nid_no_patch(const std::filesystem::path& path) {
+    auto recorded = path.lexically_normal();
+    if (!recorded.has_filename() && recorded.has_relative_path()) recorded = recorded.parent_path();
     auto& registry = Written();
     std::lock_guard lock(registry.mutex);
-    registry.dirty[path.lexically_normal()] = true;
+    registry.dirty[recorded] = true;
 }
 
 extern "C" std::vector<std::filesystem::path> WrittenPaths_nid_no_patch() {
