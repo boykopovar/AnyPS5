@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <cstdio>
 #include <deque>
 #include <initializer_list>
@@ -71,6 +72,7 @@ struct MockDevice {
     std::uint32_t typeBits = 3;
     std::uint64_t lookups = 0;
     bool anyName = false;
+    std::function<void()> freeing;
 };
 
 MockDevice mock;
@@ -142,6 +144,7 @@ VKAPI_ATTR void VKAPI_CALL mockFreeMemory(VkDevice, VkDeviceMemory memory, const
     mock.memoryBytes.erase(memory);
     mock.hostMemory.erase(memory);
     ++mock.frees;
+    if (const auto hook = std::exchange(mock.freeing, nullptr)) hook();
 }
 
 VKAPI_ATTR VkDeviceAddress VKAPI_CALL mockGetBufferDeviceAddress(VkDevice, const VkBufferDeviceAddressInfo* info) {
@@ -2320,7 +2323,7 @@ void TableLookups() {
 
 VkDeviceSize FloorFromEnvironment() {
     const char* value = std::getenv("APS5_POOL_RETAINED_FLOOR_MIB");
-    return static_cast<VkDeviceSize>(value != nullptr ? std::strtoull(value, nullptr, 10) : 128) * MiB;
+    return static_cast<VkDeviceSize>(value != nullptr ? std::clamp<long long>(std::strtoll(value, nullptr, 10), 0, 1LL << 30) : 128) * MiB;
 }
 
 VkDeviceSize KeptAboveFloor(VkDeviceSize floor, VkDeviceSize slot, VkDeviceSize total) {
@@ -2351,6 +2354,28 @@ void RetainedFloorReclaim() {
         Expect(pool.ReclaimIdleDevice(64 * MiB, start + std::chrono::seconds(2)) == 0, "a later pressure release went below the floor");
     }
     Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "the floor case leaked an allocation");
+}
+
+void RetainedFloorCheckoutDuringReclaim() {
+    mock = MockDevice{};
+    const auto floor = FloorFromEnvironment();
+    {
+        auto context = reclaimContext();
+        std::vector<std::unique_ptr<DeviceBuffer>> live;
+        for (int i = 0; i < 6; ++i) live.push_back(std::make_unique<DeviceBuffer>(context, 2 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+        for (auto& buffer : live) buffer.reset();
+        std::unique_ptr<DeviceBuffer> taken;
+        mock.freeing = [&] { taken = std::make_unique<DeviceBuffer>(context, 2 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT); };
+        auto& pool = *context.bufferPool;
+        const auto start = std::chrono::steady_clock::time_point{std::chrono::seconds(1)};
+        pool.ReclaimIdleDevice(64 * MiB, start);
+        pool.ReclaimIdleDevice(64 * MiB, start + std::chrono::seconds(1));
+        const auto idle = mock.liveBytes - (taken ? 2 * MiB : 0);
+        const auto kept = KeptAboveFloor(floor, 2 * MiB, taken ? 8 * MiB : 12 * MiB);
+        Expect(idle == kept, "a checkout during pressure reclaim left " + std::to_string(idle / MiB) + " MiB idle instead of " + std::to_string(kept / MiB) + " MiB");
+        mock.freeing = nullptr;
+    }
+    Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "the checkout case leaked an allocation");
 }
 
 void RetainedFloorOverBudget() {
@@ -2406,6 +2431,23 @@ void ReleaseHysteresisReuse() {
         Expect(mock.frees != 0 && mock.liveBytes <= 64 * MiB, "the hysteresis kept device buffers over the tier budget while the heap is over its reported budget");
         reportedUsage = 500 * MiB;
     }
+    mock = MockDevice{};
+    {
+        auto context = budgetContext();
+        reportedBudget = 1620 * MiB;
+        reportedUsage = 500 * MiB;
+        std::vector<std::unique_ptr<DeviceBuffer>> live;
+        for (int i = 0; i < 2; ++i) live.push_back(std::make_unique<DeviceBuffer>(context, 24 * MiB, usage));
+        reportedUsage = 1600 * MiB;
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        live.push_back(std::make_unique<DeviceBuffer>(context, 24 * MiB, usage));
+        Expect(mock.memoryTypes.at(MemoryOf(live.back()->Handle())) == 1, "the buffer over the device heap headroom was not host placed");
+        reportedUsage = 1700 * MiB;
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        for (auto& buffer : live) buffer.reset();
+        Expect(mock.frees == 1 && mock.liveBytes == 48 * MiB, "returning a host placed buffer kept device buffers over the tier budget while their heap is over its reported budget");
+        reportedUsage = 500 * MiB;
+    }
 }
 
 void ReleaseHysteresisExpiry() {
@@ -2443,6 +2485,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--retained-floor") {
             RetainedFloorReclaim();
+            RetainedFloorCheckoutDuringReclaim();
             RetainedFloorOverBudget();
             return failures == 0 ? 0 : 1;
         }
