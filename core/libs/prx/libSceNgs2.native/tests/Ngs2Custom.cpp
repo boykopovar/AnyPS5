@@ -135,6 +135,7 @@ static Ngs2CustomMasteringRackOption MasteringRackOption(std::uint32_t channels,
 #endif
     option.custom_rack_option.num_buffers = 1;
     option.custom_rack_option.num_modules = 0;
+    option.custom_rack_option.state_size = SCE_NGS2_CUSTOM_MASTERING_MIN_STATE_SIZE;
     option.max_channels = channels;
     option.max_inputs = inputs;
     return option;
@@ -1838,7 +1839,13 @@ static void TestCustomMastering() {
 #else
     Require(ControlResult(voice, SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_GAIN, Ngs2MasteringVoiceGainParam{{}, 1.0f, 1.0f}) == SCE_NGS2_ERROR_INVALID_VOICE_CONTROL_ID);
 #endif
+#ifdef APS5_NGS2_PS4_LIBRARY
     Control(voice, SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_OUTPUT, Ngs2MasteringVoiceOutputParam{{}, 0, 0});
+#else
+    for (const std::uint32_t id : {0x40030002u, 0x40030003u, 0x40030005u, 0x40030006u}) {
+        Require(ControlResult(voice, id, Ngs2MasteringVoiceOutputParam{{}, 0, 0}) == SCE_NGS2_ERROR_INVALID_VOICE_CONTROL_ID);
+    }
+#endif
     Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
 
     Ngs2VoiceState state{};
@@ -2119,6 +2126,13 @@ static void TestCustomMasteringCreation() {
     const auto system = CreateSystem();
     TestCustomMasteringLimits(system, MasteringRackOption(2, 1));
     TestCustomMasteringLimits(system, TitleRackOption(2));
+    auto bare = MasteringRackOption(2, 1);
+    Require(MasteringQuery(bare) == SCE_NGS2_OK);
+    for (const std::uint32_t state : {0u, SCE_NGS2_CUSTOM_MASTERING_MIN_STATE_SIZE - 1}) {
+        bare.custom_rack_option.state_size = state;
+        Require(MasteringQuery(bare) == SCE_NGS2_ERROR_INVALID_STATE_SIZE);
+        Require(MasteringCreate(system, bare) == SCE_NGS2_ERROR_INVALID_STATE_SIZE);
+    }
     const auto title = [](std::uint32_t state) { return ModulesRackOption(2, state, {{0x17, 0, 0}, {0x18, 16, 156}}); };
     for (const std::uint32_t state : {172u, 176u, 1024u}) Require(MasteringQuery(title(state)) == SCE_NGS2_OK);
     Require(MasteringQuery(title(0)) == SCE_NGS2_ERROR_INVALID_STATE_SIZE);
