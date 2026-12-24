@@ -2,7 +2,7 @@
 
 [**Web converter**](https://boykopovar.github.io/AnyPS5/) - files stay on your device.
 
-The web converter also relinks ELF and fSELF modules directly inside `Media/Modules/` and `Media/Plugins/`, with the same initialization behavior as the native relinker's `--module-dir` option.
+The web converter also relinks ELF and fSELF modules directly inside `Media/Modules/` and `Media/Plugins/`, and `.prx`, `.sprx`, `.suprx` and `.debug_prx` modules beside the executable, with the same initialization behavior as the native relinker's `--module-dir` option.
 
 ### Browser folder output
 
