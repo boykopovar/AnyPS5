@@ -403,6 +403,37 @@ void TestClientCertificate(const GuestFiles& files) {
     }
 }
 
+void TestClientCertificateNeedsVerifiedServer(const GuestFiles& files) {
+    struct Case {
+        const char* host;
+        const std::string* authority;
+        std::int64_t verifyPeer;
+        std::int64_t verifyHost;
+        CURLcode expected;
+    };
+    for (const auto& [host, authority, verifyPeer, verifyHost, expected] : {
+             Case{"localhost", &files.stranger, 1, 2, CURLE_PEER_FAILED_VERIFICATION},
+             Case{"localhost", nullptr, 1, 2, CURLE_PEER_FAILED_VERIFICATION},
+             Case{"localhost", &files.stranger, 1, 0, CURLE_PEER_FAILED_VERIFICATION},
+             Case{"127.0.0.1", &files.root, 1, 2, CURLE_PEER_FAILED_VERIFICATION},
+             Case{"127.0.0.1", &files.root, 1, 0, CURLE_OK},
+             Case{"localhost", &files.stranger, 0, 2, CURLE_OK}}) {
+        Server server({.requireClientCertificate = true});
+        {
+            Client client(server, host);
+            client.Set(CURLOPT_CAINFO, authority ? authority->c_str() : nullptr);
+            client.Set(CURLOPT_SSL_VERIFYPEER, verifyPeer);
+            client.Set(CURLOPT_SSL_VERIFYHOST, verifyHost);
+            client.Set(CURLOPT_SSLCERT, files.certificate.c_str());
+            client.Set(CURLOPT_SSLKEY, files.key.c_str());
+            RequireResult(client.Perform(), expected);
+        }
+        server.Finish();
+        Require(server.accepted == 1 && server.requests.size() == (expected == CURLE_OK ? 1 : 0));
+        Require(server.clientName.empty() == (expected != CURLE_OK));
+    }
+}
+
 void TestPinnedPublicKey(const GuestFiles& files) {
     for (const auto& [pin, expected] : {
              std::pair{files.serverPin, CURLE_OK},
@@ -496,6 +527,7 @@ int main() {
         TestTrustedTransfer(files);
         TestPeerVerification(files);
         TestClientCertificate(files);
+        TestClientCertificateNeedsVerifiedServer(files);
         TestPinnedPublicKey(files);
         TestProtocolVersions(files);
         TestSessionReuse(files);
