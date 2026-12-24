@@ -6,7 +6,7 @@
 
 ## change [scePlayerInvitationDialogInitialize, scePlayerInvitationDialogOpen, scePlayerInvitationDialogTerminate]
 
-- [scePlayerInvitationDialogInitialize, scePlayerInvitationDialogOpen, scePlayerInvitationDialogTerminate](../../../core/libs/prx/libScePlayerInvitationDialog/libScePlayerInvitationDialog.cpp) (libScePlayerInvitationDialog) - the codes `NOT_INITIALIZED`, `ALREADY_INITIALIZED` and `ARG_NULL`, the order of the `Open` checks (param first) and the param checks behind `0x80B8000A` come from the firmware 13.42 module ([report](https://github.com/boykopovar/AnyPS5/pull/9815#issuecomment-6417937062): measured codes, disassembled checks). `Open` checks only those fields: the common dialog base param and the padding at `+0x3C` are not validated, as the report lists no check of them.
+- [scePlayerInvitationDialogOpen base param](../../../core/libs/prx/libScePlayerInvitationDialog/libScePlayerInvitationDialog.cpp) (libScePlayerInvitationDialog) - the common dialog base param is not validated. The [13.42 module report](https://github.com/boykopovar/AnyPS5/pull/9815#issuecomment-6417937062) stubbed the module's `CommonDialogUtil::Client` imports, so a check made there is unverified.
 
 ## change [scePlayerInvitationDialogGetResult and scePlayerInvitationDialogOpen]
 
