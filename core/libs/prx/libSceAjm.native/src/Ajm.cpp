@@ -67,7 +67,7 @@ constexpr std::uint32_t CODEC_SRC = 19;
 constexpr std::uint32_t CODEC_PCM = 23;
 constexpr std::uint32_t CODEC_OPUS = 24;
 constexpr std::uint32_t REGISTERABLE_CODECS = 0x1C0701F;
-constexpr std::uint32_t SYSTEM_CODECS = (1u << CODEC_SRC) | (1u << AJM_CODEC_AC3_ENCODER);
+constexpr std::uint32_t SYSTEM_CODECS = (1u << CODEC_SRC) | (1u << AJM_CODEC_AC3_ENCODER) | (1u << AJM_CODEC_DTS_ENCODER);
 
 constexpr std::uint32_t M4AAC_CONFIG_ADTS = 1;
 constexpr std::uint32_t M4AAC_CONFIG_RAW = 2;
@@ -1985,11 +1985,34 @@ SidebandResult SetupAc3Encoder(Instance& instance, const JobHeader& job, const A
     return {};
 }
 
+SidebandResult SetupDtsEncoder(Instance& instance, const JobHeader& job, const AjmBuffer* inputs) {
+    if (job.flags != AJM_DTS_ENCODER_SETUP_FLAGS || job.inputCount != 1 ||
+        inputs[0].size != sizeof(AjmDtsEncoderSetup) || job.sidebandSize != sizeof(SidebandResult)) {
+        NotImplemented_nid_no_patch("AJM DTS encoder control job other than the setup job");
+    }
+
+    AjmDtsEncoderSetup setup{};
+    CopyBatchIn(&setup, inputs[0].ptr, sizeof(setup), "AJM DTS setup record is unreadable");
+    if (setup.channels != 6 || setup.sampleRate != 48000 || (setup.mode != 0 && setup.mode != 2) ||
+        setup.reserved != 0 || instance.flags != (0x31u | (setup.mode << 7))) {
+        NotImplemented_nid_no_patch("AJM DTS encoder setup parameters");
+    }
+
+    constexpr auto Failed = AJM_RESULT_CODEC_ERROR | AJM_RESULT_FATAL;
+    return {Failed, AVERROR_ENCODER_NOT_FOUND};
+}
+
 void Control(Instance& instance, const JobHeader& job, const AjmBuffer* inputs) {
     if (instance.codec == AJM_CODEC_AC3_ENCODER) {
         const SidebandResult status = SetupAc3Encoder(instance, job, inputs);
         AJM_TRACE("[ajm] instance %u AC-3 setup: result 0x%x, codec result %d\n", job.instance, static_cast<unsigned>(status.result), status.internalResult);
         CopyBatchOut(job.sideband, &status, sizeof(status), "AJM AC-3 setup status is unwritable");
+        return;
+    }
+    if (instance.codec == AJM_CODEC_DTS_ENCODER) {
+        const SidebandResult status = SetupDtsEncoder(instance, job, inputs);
+        AJM_TRACE("[ajm] instance %u DTS setup: result 0x%x, codec result %d\n", job.instance, static_cast<unsigned>(status.result), status.internalResult);
+        CopyBatchOut(job.sideband, &status, sizeof(status), "AJM DTS setup status is unwritable");
         return;
     }
     const std::size_t inputSize = job.inputCount ? inputs[0].size : 0;
