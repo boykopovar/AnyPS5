@@ -605,6 +605,9 @@ int APS5_VABI sceSaveDataCommit(const SaveDataCommitParam* param) {
         if (!slot.transaction_dir.empty() && slot.resource == local.resource) mounts.push_back(&slot);
     }
     const int rc = publish_transactions(mounts);
+    for (auto& slot : g_slots) {
+        if (!slot.transaction_dir.empty() && slot.resource == local.resource) slot.committed = rc == SAVE_DATA_OK;
+    }
     SAVEDATA_TRACE("commit resource=%d mode=0x%x mounts=%zu -> 0x%08x", local.resource, local.commit_mode, mounts.size(), static_cast<unsigned>(rc));
     return rc;
 }
@@ -1874,7 +1877,7 @@ int APS5_VABI sceSaveDataPrepare(const SaveDataMountPoint* mount_point, const Sa
     if (!copy_mount_point(mount_point, &point) || (param != nullptr && !readGuest(param, local))) {
         return SAVE_DATA_ERROR_PARAMETER;
     }
-    if (local.prepare_mode != 0) NotImplemented_nid_no_patch(__func__);
+    if ((local.prepare_mode & ~SAVE_DATA_PREPARE_MODE_MASK) != 0) NotImplemented_nid_no_patch(__func__);
     std::lock_guard lock(g_slots_mutex);
     const int slot = find_slot_by_mount_point(point.data);
     if (slot < 0) return SAVE_DATA_ERROR_NOT_MOUNTED;
@@ -1882,7 +1885,12 @@ int APS5_VABI sceSaveDataPrepare(const SaveDataMountPoint* mount_point, const Sa
     if (recovery != SAVE_DATA_OK) return recovery;
     auto& mount = g_slots[slot];
     const auto resource = param == nullptr ? mount.resource : local.resource;
-    if (!mount.transaction_dir.empty()) return mount.resource == resource ? SAVE_DATA_OK : SAVE_DATA_ERROR_BUSY;
+    if (!mount.transaction_dir.empty()) {
+        if (mount.resource != resource && !mount.committed) return SAVE_DATA_ERROR_BUSY;
+        mount.resource = resource;
+        mount.committed = false;
+        return SAVE_DATA_OK;
+    }
     try {
         require_plain_paths(std::filesystem::path(mount.real_path).filename().string(), {SAVE_DIR});
         TransactionDirectory working;

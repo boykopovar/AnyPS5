@@ -697,6 +697,18 @@ void readsAhAsAByteRegisterNotRsp() {
     }
 }
 
+void refusesRelocatingSegmentJumps() {
+    for (const auto& jump : std::vector<std::vector<std::uint8_t>>{{0x64, 0xff, 0x20}, {0x65, 0xff, 0x67, 0x10}}) {
+        std::vector<std::uint8_t> body = StoreBelowRsp;
+        append(body, LoadBelowRsp);
+        const auto input = image({framelessLeaf({}, body, jump)});
+        Codegen::RedZoneFrameReport report;
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, true);
+        require(sites.empty() && report.Relocated == 0 && report.NotRelocated.at("segment-prefixed operand, which a later pass rewrites in the original code") == 1, "a leaf jumping through an fs or gs pointer was relocated out of reach of the pass that rewrites it");
+    }
+}
+
 void refusesRelocatingRipRelativeBranches() {
     std::vector<std::uint8_t> body = StoreBelowRsp;
     append(body, LoadBelowRsp);
@@ -1127,6 +1139,39 @@ Image calledThenUncalled(const std::vector<std::uint8_t>& called, const std::vec
     return result;
 }
 
+void refusesRelocatingLeavesEnteredMidwayFromElsewhere() {
+    std::vector<std::uint8_t> straight = StoreBelowRsp;
+    append(straight, {0x50, 0x59});
+    append(straight, LoadBelowRsp);
+    std::vector<std::uint8_t> loop = straight;
+    append(loop, {0x75, 0xf9});
+    for (const auto& body : {straight, loop}) {
+        const auto alone = image({framelessLeaf({}, body, Ret)});
+        Codegen::RedZoneFrameReport report;
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        Codegen::FrameRedZoneFunctions(alone.bytes, alone.segments, alone.functions, {}, report, displacements, {}, true);
+        require(report.Relocated == 1, "the leaf was not relocated without a jump or call into its body");
+        for (const std::uint8_t opcode : {std::uint8_t{0xe8}, std::uint8_t{0xe9}}) {
+            const auto input = calledThenUncalled({0x31, 0xc0, opcode, 0x20, 0x00, 0x00, 0x00, 0xc3}, framelessLeaf({}, body, Ret));
+            report = {};
+            const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, true);
+            require(sites.empty() && report.Relocated == 0, "a leaf another function jumps or calls into past its entry was relocated, so that entry still ran the original code unframed");
+            require(report.NotRelocated.at("branch or call from elsewhere into the body") == 1, "the jump or call into the leaf's body was not reported as the reason relocation was refused");
+        }
+    }
+}
+
+void refusesRelocatingSixteenBitPushesAndPops() {
+    std::vector<std::uint8_t> body = StoreBelowRsp;
+    append(body, {0x66, 0x50, 0x66, 0x58});
+    append(body, LoadBelowRsp);
+    const auto input = image({framelessLeaf({}, body, Ret)});
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, true);
+    require(sites.empty() && report.Relocated == 0 && report.NotRelocated.at("pushes or pops 16 bits") == 1, "a leaf pushing and popping 16 bits was relocated with 8-byte slots");
+}
+
 void framesEachFunctionFromItsOwnFde() {
     std::vector<std::uint8_t> body = StoreBelowRsp;
     append(body, LoadBelowRsp);
@@ -1163,30 +1208,6 @@ void skipsLeavesEnteredMidwayFromAnotherFunction() {
     const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
     require(sites.empty() && displacements.empty() && report.Framed == 0, "a leaf another function jumps into past its prologue was framed");
     require(report.Skipped.at("branch from another function into the body") == 1, "the jump from another function into the leaf's body was not reported");
-}
-
-void refusesRelocatingLeavesEnteredMidwayFromElsewhere() {
-    std::vector<std::uint8_t> body = StoreBelowRsp;
-    append(body, LoadBelowRsp);
-    for (const std::uint8_t opcode : {std::uint8_t{0xe9}, std::uint8_t{0xe8}}) {
-        const auto input = calledThenUncalled({0x31, 0xc0, opcode, 0x23, 0x00, 0x00, 0x00, 0xc3}, framelessLeaf(FramelessPrologue, body, FramelessExit));
-        Codegen::RedZoneFrameReport report;
-        std::vector<Codegen::RedZoneDisplacement> displacements;
-        const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, true);
-        require(sites.empty() && report.Framed == 0 && report.Relocated == 0, "a leaf another function jumps or calls into past its entry was relocated, so that entry still ran the original code unframed");
-        require(report.NotRelocated.at("branch or call from elsewhere into the body") == 1, "the jump or call into the leaf's body was not reported as the reason relocation was refused");
-    }
-}
-
-void refusesRelocatingSixteenBitPushesAndPops() {
-    std::vector<std::uint8_t> body = StoreBelowRsp;
-    append(body, {0x66, 0x50, 0x66, 0x58});
-    append(body, LoadBelowRsp);
-    const auto input = image({framelessLeaf({}, body, Ret)});
-    Codegen::RedZoneFrameReport report;
-    std::vector<Codegen::RedZoneDisplacement> displacements;
-    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, true);
-    require(sites.empty() && report.Relocated == 0 && report.NotRelocated.at("pushes or pops 16 bits") == 1, "a leaf pushing and popping 16 bits was relocated with 8-byte slots");
 }
 
 void framesALeafAfterAJumpWithoutInt3FromItsOwnFde() {
@@ -2036,6 +2057,32 @@ void readsAWholeJumpTableWhenTheBoundComparesAnotherRegister() {
     for (const auto& site : sites) require(site.Address >= begin + 63 || site.Address + site.Length <= begin + 40, "a jump table was cut at the bound of a compare on another register");
 }
 
+void readsAWholeJumpTableWhenTheComparedIndexIsOverwritten() {
+    const std::vector<std::pair<std::vector<std::uint8_t>, std::uint64_t>> leaves{
+        {{
+            0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0x89, 0x54, 0x24, 0xe8, 0x83, 0xff, 0x03, 0x77, 0x18, 0x48, 0x8d, 0x0d, 0x29, 0x00, 0x00, 0x00, 0x6b, 0xff, 0x05, 0x48, 0x63, 0x04, 0xb9, 0x48, 0x01, 0xc8,
+            0xff, 0xe0, 0x48, 0x8b, 0x44, 0x24, 0xe0, 0xc3, 0x48, 0x8b, 0x44, 0x24, 0xe0, 0x48, 0x01, 0xf0, 0xe9, 0xf2, 0xff, 0xff, 0xff, 0x48, 0x8b, 0x44, 0x24, 0xe8, 0xe9, 0xe8, 0xff, 0xff, 0xff, 0xe3,
+            0xff, 0xff, 0xff, 0xe3, 0xff, 0xff, 0xff, 0xe3, 0xff, 0xff, 0xff, 0xe3, 0xff, 0xff, 0xff, 0xf6, 0xff, 0xff, 0xff, 0xf6, 0xff, 0xff, 0xff, 0xe9, 0xff, 0xff, 0xff, 0xe3, 0xff, 0xff, 0xff,
+        }, 40},
+        {{
+            0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0x89, 0x54, 0x24, 0xe8, 0x83, 0xff, 0x03, 0x77, 0x1c, 0x48, 0x8d, 0x0d, 0x2d, 0x00, 0x00, 0x00, 0xf3, 0x0f, 0x2c, 0xf8, 0x83, 0xe7, 0x07, 0x48, 0x63, 0x04,
+            0xb9, 0x48, 0x01, 0xc8, 0xff, 0xe0, 0x48, 0x8b, 0x44, 0x24, 0xe0, 0xc3, 0x48, 0x8b, 0x44, 0x24, 0xe0, 0x48, 0x01, 0xf0, 0xe9, 0xf2, 0xff, 0xff, 0xff, 0x48, 0x8b, 0x44, 0x24, 0xe8, 0xe9, 0xe8,
+            0xff, 0xff, 0xff, 0xe3, 0xff, 0xff, 0xff, 0xe3, 0xff, 0xff, 0xff, 0xe3, 0xff, 0xff, 0xff, 0xe3, 0xff, 0xff, 0xff, 0xf6, 0xff, 0xff, 0xff, 0xf6, 0xff, 0xff, 0xff, 0xe9, 0xff, 0xff, 0xff, 0xe3,
+            0xff, 0xff, 0xff,
+        }, 44},
+    };
+    for (const auto& [code, split] : leaves) {
+        auto input = image({code});
+        const auto begin = input.functions.front().Begin;
+        const auto end = begin + code.size() - 32;
+        input.functions = {{begin, begin + split}, {begin + split, end}};
+        Codegen::RedZoneFrameReport report;
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+        for (const auto& site : sites) require(site.Address >= end || site.Address + site.Length <= begin + split, "a jump table was cut at the bound of a compare whose register was overwritten before the table read");
+    }
+}
+
 void readsPastAJumpTableEntryIntoAPartThatJumpsBack() {
     const std::vector<std::uint8_t> code{
         0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0x89, 0x54, 0x24, 0xe8, 0x48, 0x8d, 0x0d, 0x40, 0x00, 0x00, 0x00, 0x83, 0xe7, 0x03, 0x48, 0x63, 0x04, 0xb9, 0x48, 0x01, 0xc8, 0xff, 0xe0, 0x48, 0x8b, 0x44,
@@ -2103,6 +2150,7 @@ int main() {
         skipsFragmentsThatPopWithoutPushing();
         refusesRelocatingPopsIntoRsp();
         refusesRelocatingSegmentOperands();
+        refusesRelocatingSegmentJumps();
         refusesRelocatingRipRelativeBranches();
         relocatesLeavesEndingInTheSdkAssertTrap();
         relocatesLeavesTailJumpingThroughARegister();
@@ -2173,6 +2221,7 @@ int main() {
         skipsPartsOfSplitFunctionsThatAJumpTableEntersMidway();
         readsAWholeJumpTableWhenTheBoundComparesAnotherRegister();
         readsPastAJumpTableEntryIntoAPartThatJumpsBack();
+        readsAWholeJumpTableWhenTheComparedIndexIsOverwritten();
         std::cout << "red-zone framer tests passed\n";
         return 0;
     } catch (const std::exception& error) {
