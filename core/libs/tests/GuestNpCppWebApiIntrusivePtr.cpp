@@ -1,6 +1,7 @@
 #include "prx/libSceNpCppWebApi/include/Api.hpp"
 #include "prx/libSceNpCppWebApi/include/Internal.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libkernel/include/Api.hpp"
 #include "NpCppWebApiFixture.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <atomic>
@@ -726,51 +727,59 @@ static void TestLibContextLifecycle() {
     Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(nullptr) == ExpectedNotInitialized);
 }
 
-static void TestObjectsOutlivingContext() {
+static void TestTerminateReleasesArena() {
     alignas(8) unsigned char params[0x28];
     std::memset(params, 0, sizeof(params));
     _ZN3sce2Np9CppWebApi6Common10InitParamsC1Ev(params);
+    std::size_t baseline = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&baseline) == 0);
+
+    std::uint64_t slots[8] = {};
+    for (std::size_t index = 0; index < 8; ++index) {
+        Require(_ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(&slots[index]) == 0);
+        Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &slots[index]) == 0);
+        std::size_t mapped = 0;
+        Require(sceKernelAvailableFlexibleMemorySize(&mapped) == 0);
+        Require(mapped == baseline - 0x80000);
+        Require(NpCppWebApiContextMspace(&slots[index]) != nullptr);
+        Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&slots[index]) == 0);
+        Require(slots[index] == 0);
+        Require(NpCppWebApiContextMspace(&slots[index]) == nullptr);
+        Require(NpCppWebApiContextReference(&slots[index]) == nullptr);
+        Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&slots[index]) == ExpectedNotInitialized);
+        std::size_t available = 0;
+        Require(sceKernelAvailableFlexibleMemorySize(&available) == 0);
+        Require(available == baseline);
+    }
+
     std::uint64_t context = 0;
-    _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(&context);
     Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &context) == 0);
-
-    MallocManagedSize baseline{};
-    baseline.size = sizeof(baseline);
-    Require(sceLibcMspaceMallocStats_nid_postfix(NpCppWebApiContextMspace(&context), &baseline) == 0);
-
+    void* firstMspace = NpCppWebApiContextMspace(&context);
+    Require(firstMspace != nullptr);
     auto* string = static_cast<CommonString*>(NpCppWebApiContextAllocate(&context, sizeof(CommonString)));
     Require(string != nullptr);
     _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(string, &context);
     Require(_ZN3sce2Np9CppWebApi6Common6String6appendEPKc(string, "terminate") == 0);
     WriteCount(reinterpret_cast<unsigned char*>(string), 0, 1);
     IntrusivePtr stringPointer{string, nullptr, &context};
-
-    auto* body = static_cast<unsigned char*>(NpCppWebApiContextAllocate(&context, ObjectSize));
-    Require(body != nullptr);
-    std::memset(body, 0, ObjectSize);
-    VectorHandleStorage vectorPointerStorage;
-    IntrusivePtr& vectorPointer = *reinterpret_cast<IntrusivePtr*>(vectorPointerStorage.bytes);
-    _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS2_6StringEEEEC1EPS6_PNS2_10LibContextE(&vectorPointer, body, &context);
-
-    Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0);
-    Require(context == 0);
-    Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == ExpectedNotInitialized);
-
     _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6StringEED1Ev(&stringPointer);
     Require(stringPointer.object == nullptr);
-    _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS2_6StringEEEED1Ev(&vectorPointer);
-    Require(vectorPointer.object == nullptr);
-
-    MallocManagedSize after{};
-    after.size = sizeof(after);
-    Require(sceLibcMspaceMallocStats_nid_postfix(NpCppWebApiContextMspace(&context), &after) == 0);
-    Require(after.currentInuseSize == baseline.currentInuseSize);
+    Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0);
+    Require(NpCppWebApiContextMspace(&context) == nullptr);
 
     Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &context) == 0);
+    void* secondMspace = NpCppWebApiContextMspace(&context);
+    Require(secondMspace != nullptr);
+    MallocManagedSize fresh{};
+    fresh.size = sizeof(fresh);
+    Require(sceLibcMspaceMallocStats_nid_postfix(secondMspace, &fresh) == 0);
+    Require(fresh.currentInuseSize == 0);
     auto* reused = static_cast<unsigned char*>(NpCppWebApiContextAllocate(&context, ObjectSize));
     Require(reused != nullptr);
     NpCppWebApiContextDeallocate(&context, reused);
     Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0);
+    std::size_t available = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == baseline);
 }
 
 static void TestReinitializationWaitsForOperations() {
@@ -1392,7 +1401,7 @@ int main(int argc, char** argv) {
     TestDeleterlessStringDestroysAndFrees();
     TestDeleterlessStringVector();
     TestLibContextLifecycle();
-    TestObjectsOutlivingContext();
+    TestTerminateReleasesArena();
     TestReinitializationWaitsForOperations();
     TestStringSetContextMigratesBuffer();
     TestVectorReserveUsesContext();

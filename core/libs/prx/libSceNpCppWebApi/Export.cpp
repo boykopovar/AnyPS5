@@ -1236,16 +1236,6 @@ static LibContextState* AcquireWritableLibContext(void* libContext) {
     return state;
 }
 
-static void ReleaseLibContext(LibContextState* state) {
-    std::lock_guard<std::mutex> lock(g_libContextGuard);
-    --state->operations;
-    if (state->operations == 0 && state->released && !state->destroyed) {
-        state->destroyed = true;
-        ReleaseLibContextArena(state);
-        g_libContextDestroyed.notify_all();
-    }
-}
-
 static void DetachLibContextLocked(LibContextState* state) {
     for (auto it = g_libContextStates.begin(); it != g_libContextStates.end(); ++it) {
         if (*it == state) {
@@ -1253,6 +1243,30 @@ static void DetachLibContextLocked(LibContextState* state) {
             return;
         }
     }
+}
+
+static std::unique_ptr<LibContextState> TakeLibContextOwnedLocked(LibContextState* state) {
+    for (auto it = g_libContextOwned.begin(); it != g_libContextOwned.end(); ++it) {
+        if (it->get() != state) continue;
+        std::unique_ptr<LibContextState> owned = std::move(*it);
+        g_libContextOwned.erase(it);
+        return owned;
+    }
+    return nullptr;
+}
+
+static void DestroyLibContextLocked(LibContextState* state) {
+    state->destroyed = true;
+    ReleaseLibContextArena(state);
+    DetachLibContextLocked(state);
+    g_libContextDestroyed.notify_all();
+    TakeLibContextOwnedLocked(state);
+}
+
+static void ReleaseLibContext(LibContextState* state) {
+    std::lock_guard<std::mutex> lock(g_libContextGuard);
+    --state->operations;
+    if (state->operations == 0 && state->released && !state->destroyed) DestroyLibContextLocked(state);
 }
 
 static void* LibContextAllocate(void* libContext, const std::size_t size) {
@@ -1530,6 +1544,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10
     if (params == nullptr) return LibContextInvalidArgument;
     if (existing != nullptr) {
         DetachLibContextLocked(existing);
+        std::unique_ptr<LibContextState> previous = TakeLibContextOwnedLocked(existing);
         existing->released = true;
         if (existing->operations == 0) {
             existing->destroyed = true;
@@ -1571,6 +1586,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10
     } catch (...) {
         state->destroyed = true;
         ReleaseLibContextArena(state);
+        TakeLibContextOwnedLocked(state);
         throw;
     }
     *context = reinterpret_cast<std::uint64_t>(state);
@@ -2023,7 +2039,9 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(uint64_t*
     LibContextState* state = FindLibContextLocked(context);
     if (state == nullptr || state->terminated) return LibContextNotInitialized;
     state->terminated = true;
+    state->released = true;
     *context = 0;
+    if (state->operations == 0) DestroyLibContextLocked(state);
     return 0;
 }
 
