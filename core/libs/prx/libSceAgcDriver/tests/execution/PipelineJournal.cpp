@@ -22,6 +22,7 @@
 #include "../NarrowConstantStoreFixture.hpp"
 #include "BindlessImageAbi.hpp"
 #include "Recompiler.hpp"
+#include "RuntimeAbi.hpp"
 #include "ShaderDiskCache.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "VulkanTestDevice.hpp"
@@ -1314,6 +1315,136 @@ void FrontEndReturnKeepsRecency() {
     SetEnvironment("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", "");
 }
 
+void FrontEndReturnRefreshesUnchangedRecipes() {
+    using namespace NarrowConstantStoreFixture;
+    Block compute(BlockBytes);
+    const auto words = AddressWords(compute);
+    const auto path = AgcDriver::Graphics::PipelineJournalPath();
+    const auto front = ShaderRecompiler::ShaderDiskCache::FrontVersion();
+    const auto otherFront = front ^ 0x5a5a5a5a00000001ull;
+    ShaderRecompiler::PipelineIdentity returning;
+    ShaderRecompiler::PipelineIdentity other;
+    {
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the device recording two pipelines before the front-end return could not be opened");
+        device->WaitForPipelineJournalReplay();
+        returning = AgcDriver::Graphics::DescribedPipelineIdentity(CompileCompute(*device, ComputeCode(50), words, 32));
+        other = AgcDriver::Graphics::DescribedPipelineIdentity(CompileCompute(*device, ComputeCode(51), words, 32));
+        DispatchCode(*device, words, 50);
+        DispatchCode(*device, words, 51);
+        device->WaitIdle();
+        AgcDriver::Graphics::FlushPipelineJournal();
+    }
+    {
+        const auto file = ReadJournal(path);
+        std::vector<std::byte> forged(file.begin(), file.begin() + JournalHeaderBytes);
+        std::vector<std::byte> returningPayload;
+        std::vector<std::byte> otherPayload;
+        for (const auto& record : ReadJournalRecords(file)) {
+            if (record.kind == JournalModuleRecord) AppendJournalRecord(forged, record.kind, record.payload);
+            if (HoldsComputeRecord(record, returning)) returningPayload = record.payload;
+            if (HoldsComputeRecord(record, other)) otherPayload = record.payload;
+        }
+        Require(!returningPayload.empty() && !otherPayload.empty(), "the two pipelines before the front-end return were not recorded");
+        const auto tagged = [](std::vector<std::byte> payload, std::uint64_t version) {
+            std::memcpy(payload.data() + payload.size() - sizeof(version), &version, sizeof(version));
+            return payload;
+        };
+        AppendJournalRecord(forged, JournalComputeRecord, tagged(returningPayload, front));
+        AppendJournalRecord(forged, JournalComputeRecord, tagged(otherPayload, front));
+        AppendJournalRecord(forged, JournalComputeRecord, tagged(otherPayload, otherFront));
+        WriteJournal(path, forged);
+    }
+    {
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the device using one pipeline after the front-end return could not be opened");
+        device->WaitForPipelineJournalReplay();
+        const auto replayed = Snapshot();
+        DispatchCode(*device, words, 50);
+        device->WaitIdle();
+        AgcDriver::Graphics::FlushPipelineJournal();
+        Require(Snapshot().journal.recordedCompute == replayed.journal.recordedCompute + 1, "a pipeline used after returning to an earlier front end kept its place before a pipeline only the other front end used");
+        const auto records = ReadJournalRecords(ReadJournal(path));
+        Require(!records.empty() && HoldsComputeRecord(records.back(), returning), "the pipeline used after the front-end return is not the newest record");
+        const auto again = CompileCompute(*device, ComputeCode(50), words, 32);
+        AgcDriver::Graphics::RecordComputePipeline(again, false);
+        AgcDriver::Graphics::RecordComputePipeline(again, true);
+        AgcDriver::Graphics::FlushPipelineJournal();
+        Require(ReadJournalRecords(ReadJournal(path)).size() == records.size() + 1, "a pipeline already recorded after the front-end return was recorded again");
+    }
+    SetEnvironment("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", "2");
+    {
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the device replaying two pipelines after the front-end return could not be opened");
+        device->WaitForPipelineJournalReplay();
+        const auto created = device->ComputePipelinesCreated();
+        DispatchCode(*device, words, 50);
+        device->WaitIdle();
+        Require(device->ComputePipelinesCreated() == created, "the replay limit kept a pipeline only the other front end used over the one used last");
+        AgcDriver::Graphics::FlushPipelineJournal();
+    }
+    SetEnvironment("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", "");
+}
+
+void DelayedWriterKeepsAnotherRunsJournal() {
+    using namespace NarrowConstantStoreFixture;
+    Block compute(BlockBytes);
+    const auto words = AddressWords(compute);
+    const auto path = AgcDriver::Graphics::PipelineJournalPath();
+    const std::filesystem::path lock = path.string() + ".lock";
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the device for the delayed writer test could not be opened");
+    device->WaitForPipelineJournalReplay();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    Require(!std::filesystem::exists(path), "a journal exists before the delayed writer's first record");
+    const auto delayed = AgcDriver::Graphics::DescribedPipelineIdentity(CompileCompute(*device, ComputeCode(56), words, 32));
+    std::error_code error;
+    std::filesystem::remove(lock, error);
+    Require(std::filesystem::create_directory(lock, error) && !error, "cannot put a directory where the delayed writer's lock goes");
+    const auto before = Snapshot();
+    DispatchCode(*device, words, 56);
+    device->WaitIdle();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    Require(Snapshot().journal.writeFailures > before.journal.writeFailures, "the delayed writer's first record did not fail");
+    const std::array<std::uint32_t, 4> versions{0x4c4a5041u, AgcDriver::Graphics::PipelineJournalFileFormat(), ShaderRecompiler::RuntimeAbi::Version, 0u};
+    const std::array<std::uint64_t, 2> owner{AgcDriver::Graphics::PipelineJournalSourceVersion(), device->JournalDeviceFingerprint()};
+    std::vector<std::byte> file(JournalHeaderBytes);
+    static_assert(sizeof(versions) + sizeof(owner) == JournalHeaderBytes);
+    std::memcpy(file.data(), versions.data(), sizeof(versions));
+    std::memcpy(file.data() + sizeof(versions), owner.data(), sizeof(owner));
+    for (std::uint64_t low = 2000u; low < 2004u; ++low) AppendJournalRecord(file, JournalComputeRecord, JournalComputePayload(low, 0u));
+    WriteJournal(path, file);
+    std::filesystem::remove(lock, error);
+    Require(!error, "cannot remove the directory at the delayed writer's lock");
+    DispatchCode(*device, words, 57);
+    device->WaitIdle();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    const auto identities = ReadJournalComputeIdentities(path);
+    Require(std::ranges::count_if(identities, [](const auto& identity) { return identity.low >= 2000u && identity.low < 2004u && identity.high == 0u; }) == 4, "a delayed first write erased the journal another run had written meanwhile");
+    Require(std::ranges::find(identities, delayed) != identities.end(), "the delayed writer's record is missing from the journal another run started");
+}
+
+void DeletedJournalStartsOverWithItsModules() {
+    using namespace NarrowConstantStoreFixture;
+    Block compute(BlockBytes);
+    const auto words = AddressWords(compute);
+    const auto path = AgcDriver::Graphics::PipelineJournalPath();
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the device for the deleted journal test could not be opened");
+    device->WaitForPipelineJournalReplay();
+    const auto result = CompileCompute(*device, ComputeCode(58), words, 32);
+    AgcDriver::Graphics::RecordComputePipeline(result, false);
+    AgcDriver::Graphics::FlushPipelineJournal();
+    Require(std::filesystem::exists(path), "no journal was written before it is deleted");
+    std::error_code error;
+    Require(std::filesystem::remove(path, error) && !error, "cannot delete the journal");
+    AgcDriver::Graphics::RecordComputePipeline(result, true);
+    AgcDriver::Graphics::FlushPipelineJournal();
+    const auto records = ReadJournalRecords(ReadJournal(path));
+    Require(std::ranges::count_if(records, [](const auto& record) { return record.kind == JournalComputeRecord; }) == 1, "the pipeline recorded after the journal was deleted is missing");
+    Require(std::ranges::count_if(records, [](const auto& record) { return record.kind == JournalModuleRecord; }) == 1, "a journal started after the old one was deleted lacks the module its pipeline needs");
+}
+
 void FailedAppendIsRetried() {
     using namespace NarrowConstantStoreFixture;
     Block compute(BlockBytes);
@@ -1344,6 +1475,7 @@ void FailedAppendIsRetried() {
     const auto identities = ReadJournalComputeIdentities(path);
     Require(std::ranges::find(identities, later) != identities.end(), "the pipeline recorded after the journal could be locked again is missing");
     Require(std::ranges::find(identities, failed) != identities.end(), "a pipeline whose append failed while the journal could not be locked was not recorded once it could be");
+    Require(std::ranges::find(identities, failed) < std::ranges::find(identities, later), "a retried record was written after a pipeline used later");
 }
 
 void ForeignDeviceHeaderStartsOver() {
@@ -1899,12 +2031,19 @@ int main(int argc, char** argv) {
         if (cacheSwitches) return PipelineCacheSwitchTests();
         if (argc >= 2 && std::string(argv[1]) == "--front-end-return") {
             FrontEndReturnKeepsRecency();
+            FrontEndReturnRefreshesUnchangedRecipes();
             std::puts("pipeline journal front-end return passed");
             return 0;
         }
         if (argc >= 2 && std::string(argv[1]) == "--append-retry") {
             FailedAppendIsRetried();
             std::puts("pipeline journal append retry passed");
+            return 0;
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--delayed-writer") {
+            DelayedWriterKeepsAnotherRunsJournal();
+            DeletedJournalStartsOverWithItsModules();
+            std::puts("pipeline journal delayed writer passed");
             return 0;
         }
         if (argc >= 2 && std::string(argv[1]) == "--foreign-device") {

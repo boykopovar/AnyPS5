@@ -21,6 +21,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <system_error>
@@ -747,6 +748,7 @@ struct RecordSpan {
     std::uint32_t kind = 0;
     std::uint64_t hash = 0;
     std::uint64_t recipe = 0;
+    std::uint64_t front = 0;
     ShaderRecompiler::PipelineIdentity identity{};
     std::vector<ShaderRecompiler::PipelineIdentity> needs;
     bool decodable = false;
@@ -869,6 +871,7 @@ bool scanSpans(const std::filesystem::path& path, std::uint64_t device, SpanScan
         } else if (!graphics.empty()) {
             const auto recipe = recipeBytes(graphics);
             span.recipe = ShaderRecompiler::HashBytes(recipe);
+            span.front = frontTag(graphics);
             if (record.kind == ComputeRecord) {
                 if (recipe.size() >= 16u) {
                     std::memcpy(&span.identity.low, recipe.data(), sizeof(span.identity.low));
@@ -1072,7 +1075,7 @@ private:
         std::size_t inputBytes = 0;
     };
 
-    static constexpr std::size_t MaxRetries = 1024;
+    static constexpr std::size_t MaxBacklog = 1024;
     static constexpr std::chrono::seconds RetryDelay{2};
 
     static std::atomic<Journal*>& created() {
@@ -1177,6 +1180,7 @@ private:
                         if (decoded) loaded.entries.push_back(std::move(entry));
                         else ++dropped;
                     }
+                    if (frontTag(payload) != ShaderRecompiler::ShaderDiskCache::FrontVersion()) loaded.indexRecipes.clear();
                     loaded.indexRecipes[ShaderRecompiler::HashBytes(recipe)] = record.payloadHash;
                     if (spans != nullptr) {
                         RecordSpan span;
@@ -1185,6 +1189,7 @@ private:
                         span.kind = record.kind;
                         span.hash = record.payloadHash;
                         span.recipe = ShaderRecompiler::HashBytes(recipe);
+                        span.front = frontTag(payload);
                         if (record.kind == ComputeRecord) {
                             if (recipe.size() >= 16u) {
                                 std::memcpy(&span.identity.low, recipe.data(), sizeof(span.identity.low));
@@ -1268,51 +1273,56 @@ private:
 
     void run() {
         for (;;) {
-            Pending pending;
+            std::optional<Pending> pending;
             {
                 std::unique_lock lock(mutex);
-                if (retries.empty()) {
-                    wake.wait(lock, [&] { return !queue.empty(); });
-                } else if (!wake.wait_for(lock, RetryDelay, [&] { return !queue.empty(); })) {
-                    for (auto& retry : retries) queue.push_back(std::move(retry));
-                    retries.clear();
+                const auto arrived = [&] { return !queue.empty(); };
+                if (backlog.empty()) wake.wait(lock, arrived);
+                else wake.wait_for(lock, RetryDelay, arrived);
+                if (!queue.empty()) {
+                    pending = std::move(queue.front());
+                    queue.pop_front();
                 }
-                pending = std::move(queue.front());
-                queue.pop_front();
                 writing = true;
             }
-            retryable = false;
-            try {
-                if (pending.input) {
-                    if (Enabled()) {
-                        std::filesystem::create_directories(path.parent_path());
-                        CacheFileLock lock(lockPath);
-                        if (!lock.Held()) throw std::runtime_error("could not lock the pipeline input store");
-                        pending.input();
-                    }
-                } else {
-                    write(pending);
+            const auto inputBytes = pending ? pending->inputBytes : 0u;
+            if (pending && pending->input) {
+                static_cast<void>(attempt([&] {
+                    if (!Enabled()) return;
+                    std::filesystem::create_directories(path.parent_path());
+                    CacheFileLock lock(lockPath);
+                    if (!lock.Held()) throw std::runtime_error("could not lock the pipeline input store");
+                    pending->input();
+                }));
+            } else {
+                if (pending) {
+                    if (backlog.size() == MaxBacklog) backlog.pop_front();
+                    backlog.push_back(std::move(*pending));
                 }
-            } catch (const std::exception& error) {
-                counters.writeFailures.fetch_add(1, std::memory_order_relaxed);
-                if (!pending.input) retryable = true;
-                static std::atomic<std::uint64_t> reported{0};
-                if (reported.fetch_add(1) < 4) std::fprintf(stderr, "[pipeline-journal] cannot write %s: %s\n", path.string().c_str(), error.what());
+                while (!backlog.empty() && attempt([&] { write(backlog.front()); })) backlog.pop_front();
             }
+            pending.reset();
             {
                 std::lock_guard lock(mutex);
-                pending.input = {};
-                queuedInputBytes -= pending.inputBytes;
+                queuedInputBytes -= inputBytes;
                 writing = false;
-                if (retryable) {
-                    if (retries.size() < MaxRetries) retries.push_back(std::move(pending));
-                } else if (!retries.empty()) {
-                    for (auto& retry : retries) queue.push_back(std::move(retry));
-                    retries.clear();
-                }
                 if (queue.empty()) idle.notify_all();
             }
         }
+    }
+
+    template<typename TWork>
+    bool attempt(const TWork& work) {
+        retryable = false;
+        try {
+            work();
+        } catch (const std::exception& error) {
+            counters.writeFailures.fetch_add(1, std::memory_order_relaxed);
+            retryable = true;
+            static std::atomic<std::uint64_t> reported{0};
+            if (reported.fetch_add(1) < 4) std::fprintf(stderr, "[pipeline-journal] cannot write %s: %s\n", path.string().c_str(), error.what());
+        }
+        return !retryable;
     }
 
     // One record per module the file lacks, then the pipeline record; a record whose payload the
@@ -1391,7 +1401,9 @@ private:
             writtenRecipes.clear();
             for (const auto& identity : keptModules) writtenModules.insert(identity);
             for (const auto position : kept) {
-                if (spans[position].kind != ModuleRecord) writtenRecipes[spans[position].recipe] = spans[position].hash;
+                if (spans[position].kind == ModuleRecord) continue;
+                if (spans[position].front != ShaderRecompiler::ShaderDiskCache::FrontVersion()) writtenRecipes.clear();
+                writtenRecipes[spans[position].recipe] = spans[position].hash;
             }
             validBytes = used;
             headerValid = true;
@@ -1468,16 +1480,17 @@ private:
         bool overCap = false;
         {
             std::lock_guard lock(mutex);
-            fresh = !headerValid;
-            if (!fresh) {
+            if (!headerValid) {
+                fresh = !headerOk;
+                replaced = headerOk;
+            } else {
                 const auto size = std::filesystem::file_size(path, error);
-                if (error) fresh = true;
-                else if (size < validBytes || !headerOk) replaced = true;
+                if (error || size < validBytes || !headerOk) replaced = true;
                 else if (size > validBytes) {
                     const auto tail = validTail(path, validBytes, size);
                     if (tail < size) std::filesystem::resize_file(path, tail, error);
-                    if (error) fresh = true;
-                    else validBytes = tail;
+                    if (error) throw std::runtime_error("the journal's torn tail could not be cut");
+                    validBytes = tail;
                 }
             }
             overCap = !fresh && !replaced && validBytes + batchSize > maxBytes;
@@ -1561,7 +1574,7 @@ private:
     std::uint64_t validBytes = 0;
     std::set<ShaderRecompiler::PipelineIdentity> writtenModules;
     std::map<std::uint64_t, std::uint64_t> writtenRecipes;
-    std::deque<Pending> retries;
+    std::deque<Pending> backlog;
     bool retryable = false;
     Counters counters;
     std::atomic<double> loadMs{0};
