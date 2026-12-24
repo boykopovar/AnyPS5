@@ -34,7 +34,7 @@ namespace {
 constexpr std::size_t PageBytes = 0x1000;
 constexpr char16_t Sentinel = 0x5a5a;
 constexpr std::int32_t IllegalArgument = 1;
-constexpr std::int32_t MissingResource = 2;
+constexpr std::int32_t InvalidFormat = 3;
 constexpr std::int32_t BufferOverflow = 15;
 constexpr std::int32_t NotTerminated = -124;
 constexpr std::int32_t UsingDefault = -127;
@@ -230,11 +230,13 @@ void CheckLongInput() {
     });
 }
 
-void CheckMissingData() {
-    for (const char* locale : {"en", "de_DE", "root", static_cast<const char*>(nullptr)}) {
+void CheckBundledData() {
+    for (const char* locale : {"en_US", "fr_FR", "de_DE", "ja_JP", "ar_EG", "th_TH", "zh_Hant_TW", "root", "", "xx_XX",
+                               "en_US@hours=h23", "en_US@calendar=buddhist", "ja_JP@calendar=japanese",
+                               "ja_JP_TRADITIONAL", static_cast<const char*>(nullptr)}) {
         std::int32_t status = 0;
         Require(udatpg_open_nid_postfix(locale, &status) == nullptr);
-        Require(status == MissingResource);
+        Require(status == InvalidFormat);
     }
 }
 
@@ -439,7 +441,7 @@ int main(int argc, char** argv) {
     CheckPageEdges();
     CheckLongInput();
     if (argc == 1) {
-        CheckMissingData();
+        CheckBundledData();
         return 0;
     }
     Require(argc == 3);
