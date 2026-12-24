@@ -58,6 +58,10 @@ int main() {
         sceCesUcsProfileInitIso2022JpRfc1468,
         sceCesUcsProfileInitIso2022JpCp50221,
         sceCesUcsProfileInitIso2022JpCp50222,
+        sceCesUcsProfileInitGbkCp936,
+        sceCesUcsProfileInitGb18030_2000,
+        sceCesUcsProfileInitGb18030_2005,
+        sceCesUcsProfileInitGb18030_2022,
     };
     for (const SheetInit init : sheets) {
         errno = savedErrno;
@@ -294,6 +298,36 @@ int main() {
     Require(sceCesMbcsStrToUcs2Str(mbcsContext, ascii, 1, &stringSourceLen, stringUcs2, 4, &stringTargetLen) == 0 && stringUcs2[0] == 'A' && stringSourceLen == 1 && stringTargetLen == 1);
     Require(sceCesUtf8StrToIso2022Str(isoContext, ascii, 1, &stringSourceLen, stringIso, 16, &stringTargetLen) == 0 && stringIso[0] == 'A' && stringSourceLen == 1 && stringTargetLen == 1);
     Require(sceCesIso2022StrToUtf8Str(isoContext, isoAscii, 1, &stringSourceLen, stringUtf8, 8, &stringTargetLen) == 0 && stringUtf8[0] == 'A' && stringSourceLen == 1 && stringTargetLen == 1);
+
+    alignas(8) uint8_t gbSheet[64] = {};
+    const void* gb18030 = sceCesUcsProfileInitGb18030_2000(gbSheet);
+    Require(gb18030 != nullptr);
+    uint8_t gbUtf8[4] = {};
+    uint32_t gbSize = 0;
+    uint32_t gbUtf8Len = 0;
+    Require(sceCesGbToUtf8(gb18030, ascii, 1, &gbSize, gbUtf8, 4, &gbUtf8Len) == 0 && gbUtf8[0] == 'A' && gbSize == 1 && gbUtf8Len == 1);
+    const uint8_t gbFour[] = {0x81, 0x30, 0x81, 0x30};
+    errno = savedErrno;
+    Require(invalidParameter(sceCesGbToUtf8(UNMAPPED, ascii, 1, &gbSize, gbUtf8, 4, &gbUtf8Len)));
+    errno = savedErrno;
+    Require(invalidParameter(sceCesMbcToUtf8(UNMAPPED, ascii, 1, &size, utf8, 4, nullptr)));
+    errno = savedErrno;
+    Require(invalidParameter(sceCesSJisToUtf8(UNMAPPED, ascii, 1, &size, utf8, 4, nullptr)));
+    alignas(8) uint8_t unmappedProfileContext[64] = {};
+    *reinterpret_cast<void**>(unmappedProfileContext) = UNMAPPED;
+    errno = savedErrno;
+    Require(invalidParameter(sceCesMbcsUcsSetMbcsReplacementCharCode(unmappedProfileContext, 0x20)));
+    errno = savedErrno;
+    Require(invalidParameter(sceCesMbcsUcsSetMbcsReplacementCharUCode(unmappedProfileContext, 0x20)));
+    errno = savedErrno;
+    Require(sceCesSJisUcsProfileSetSbcs(UNMAPPED, sceCesRefersUcsProfileAscii()) == static_cast<int>(0x805C0004) && errno == savedErrno);
+    errno = savedErrno;
+    Require(sceCesGbUcsProfileSetSbcs(UNMAPPED, sceCesRefersUcsProfileAscii()) == static_cast<int>(0x805C0004) && errno == savedErrno);
+    uint32_t jiscsOut = 0;
+    errno = savedErrno;
+    Require(invalidParameter(sceCesJiscsToUcs(UNMAPPED, 0x41, &jiscsOut)));
+    errno = savedErrno;
+    Require(invalidParameter(sceCesUcsToJiscs(0x41, UNMAPPED, &jiscsOut)));
 #ifdef _WIN32
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
@@ -355,6 +389,21 @@ int main() {
     auto* const lastUnit = reinterpret_cast<uint16_t*>(pages + page - 2);
     errno = savedErrno;
     Require(sceCesMbcsStrToUcs2Str(mbcsContext, ascii, 1, &stringSourceLen, lastUnit, 2, &stringTargetLen) == ERR_INVALID_DST_BUFFER && errno == savedErrno && *lastUnit == 'A' && stringSourceLen == 1 && stringTargetLen == 1);
+    uint8_t* const truncatedGb = pages + page - 8;
+    std::memcpy(truncatedGb, gb18030, 8);
+    errno = savedErrno;
+    Require(sceCesGbToUtf8(truncatedGb, ascii, 1, &gbSize, gbUtf8, 4, &gbUtf8Len) == 0 && gbUtf8[0] == 'A' && gbSize == 1 && gbUtf8Len == 1);
+    errno = savedErrno;
+    Require(sceCesGbToUtf8(truncatedGb, gbFour, 4, &gbSize, gbUtf8, 4, &gbUtf8Len) == ERR_UNASSIGNED_CODE && errno == savedErrno);
+    DWORD sheetProtect = 0;
+    Require(VirtualProtect(pages, page, PAGE_READONLY, &sheetProtect) != 0);
+    errno = savedErrno;
+    Require(sceCesUcsProfileInitGb18030_2000(pages) == nullptr && errno == savedErrno);
+    Require(VirtualProtect(pages, page, PAGE_READWRITE, &sheetProtect) != 0);
+    Require(sceCesUcsProfileInitSJis1997Cp932(pages) == pages);
+    Require(VirtualProtect(pages, page, PAGE_READONLY, &sheetProtect) != 0);
+    errno = savedErrno;
+    Require(sceCesSJisUcsProfileSetSbcs(pages, sceCesRefersUcsProfileJisX0201Roman()) == static_cast<int>(0x805C0004) && errno == savedErrno);
     Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
 #elif defined(__linux__) || defined(__APPLE__)
     const long page = sysconf(_SC_PAGESIZE);
@@ -414,6 +463,20 @@ int main() {
     auto* const lastUnit = reinterpret_cast<uint16_t*>(pages + page - 2);
     errno = savedErrno;
     Require(sceCesMbcsStrToUcs2Str(mbcsContext, ascii, 1, &stringSourceLen, lastUnit, 2, &stringTargetLen) == ERR_INVALID_DST_BUFFER && errno == savedErrno && *lastUnit == 'A' && stringSourceLen == 1 && stringTargetLen == 1);
+    uint8_t* const truncatedGb = pages + page - 8;
+    std::memcpy(truncatedGb, gb18030, 8);
+    errno = savedErrno;
+    Require(sceCesGbToUtf8(truncatedGb, ascii, 1, &gbSize, gbUtf8, 4, &gbUtf8Len) == 0 && gbUtf8[0] == 'A' && gbSize == 1 && gbUtf8Len == 1);
+    errno = savedErrno;
+    Require(sceCesGbToUtf8(truncatedGb, gbFour, 4, &gbSize, gbUtf8, 4, &gbUtf8Len) == ERR_UNASSIGNED_CODE && errno == savedErrno);
+    Require(mprotect(pages, page, PROT_READ) == 0);
+    errno = savedErrno;
+    Require(sceCesUcsProfileInitGb18030_2000(pages) == nullptr && errno == savedErrno);
+    Require(mprotect(pages, page, PROT_READ | PROT_WRITE) == 0);
+    Require(sceCesUcsProfileInitSJis1997Cp932(pages) == pages);
+    Require(mprotect(pages, page, PROT_READ) == 0);
+    errno = savedErrno;
+    Require(sceCesSJisUcsProfileSetSbcs(pages, sceCesRefersUcsProfileJisX0201Roman()) == static_cast<int>(0x805C0004) && errno == savedErrno);
     Require(munmap(pages, page * 2) == 0);
 #endif
 
