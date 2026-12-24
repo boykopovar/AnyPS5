@@ -50,6 +50,27 @@ inline std::filesystem::path FinalDirectory_nid_no_patch(const std::filesystem::
     else if (name.rfind(L"\\\\?\\", 0) == 0) name.erase(0, 4);
     return name;
 }
+
+inline bool IsOtherHardLink_nid_no_patch(const std::filesystem::path& left, const std::filesystem::path& right) {
+    const auto identify = [](const std::filesystem::path& path, BY_HANDLE_FILE_INFORMATION& information, std::wstring& name) {
+        const HANDLE handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) return false;
+        name.resize(32768);
+        const DWORD length = GetFinalPathNameByHandleW(handle, name.data(), static_cast<DWORD>(name.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        const bool read = length != 0 && length < name.size() && GetFileInformationByHandle(handle, &information) != 0;
+        CloseHandle(handle);
+        name.resize(read ? length : 0);
+        return read;
+    };
+    BY_HANDLE_FILE_INFORMATION leftInformation{}, rightInformation{};
+    std::wstring leftName, rightName;
+    return identify(left, leftInformation, leftName) && leftInformation.nNumberOfLinks > 1 &&
+        identify(right, rightInformation, rightName) &&
+        leftInformation.dwVolumeSerialNumber == rightInformation.dwVolumeSerialNumber &&
+        leftInformation.nFileIndexHigh == rightInformation.nFileIndexHigh &&
+        leftInformation.nFileIndexLow == rightInformation.nFileIndexLow && leftName != rightName;
+}
 #endif
 
 inline LinkPrefix_nid_no_patch LinkPrefixState_nid_no_patch(const std::filesystem::path& prefix) {
