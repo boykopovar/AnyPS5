@@ -1,0 +1,7 @@
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test_executable(guest_virtual_query_oom_tests ${LIBS_INCLUDE_DIR}/tests/GuestVirtualQueryOom.cpp)
+    target_include_directories(guest_virtual_query_oom_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_virtual_query_oom_tests PRIVATE libkernel libc)
+    add_test(NAME guest_virtual_query_oom COMMAND guest_virtual_query_oom_tests)
+    set_tests_properties(guest_virtual_query_oom PROPERTIES TIMEOUT 60)
+endif()

@@ -840,25 +840,31 @@ static void CheckVirtualQueryKeepsSeparateMapsApart() {
 static void CheckVirtualQueryReadsOneState() {
     constexpr std::size_t page = 0x4000;
     constexpr std::size_t pages = 8;
-    constexpr int changes = 4000;
-    void* mapped = nullptr;
-    Require(sceKernelMapFlexibleMemory(&mapped, page * pages, 3, 0) == 0);
-    auto* const base = static_cast<unsigned char*>(mapped);
-    std::atomic<bool> done{false};
-    std::thread protector([&] {
-        for (int change = 0; change < changes; ++change) Require(sceKernelMprotect(base + page * 2, page * 3, change % 2 == 0 ? 1 : 3) == 0);
-        done.store(true);
-    });
-    const auto start = reinterpret_cast<std::uintptr_t>(base);
-    while (!done.load()) {
-        VirtualQueryInfo info{};
-        Require(sceKernelVirtualQuery(base + page * 3, 0, &info, sizeof(info)) == 0);
-        const bool whole = info.start == start && info.end == start + page * pages;
-        const bool middle = info.start == start + page * 2 && info.end == start + page * 5;
-        Require(info.protection == 3 ? whole : info.protection == 1 && middle);
+    constexpr int wantedQueries = 20000;
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * pages, 0, 0, &phys) == 0);
+    for (const bool direct : {false, true}) {
+        void* mapped = nullptr;
+        Require((direct ? sceKernelMapDirectMemory(&mapped, page * pages, 3, 0, phys, 0) : sceKernelMapFlexibleMemory(&mapped, page * pages, 3, 0)) == 0);
+        auto* const base = static_cast<unsigned char*>(mapped);
+        std::atomic<int> queries{0};
+        std::atomic<int> changes{0};
+        std::thread protector([&] {
+            while (queries.load() < wantedQueries) Require(sceKernelMprotect(base + page * 2, page * 3, changes.fetch_add(1) % 2 == 0 ? 1 : 3) == 0);
+        });
+        while (changes.load() < 2) std::this_thread::yield();
+        const auto start = reinterpret_cast<std::uintptr_t>(base);
+        for (; queries.load() < wantedQueries; queries.fetch_add(1)) {
+            VirtualQueryInfo info{};
+            Require(sceKernelVirtualQuery(base + page * 3, 0, &info, sizeof(info)) == 0);
+            const bool whole = info.start == start && info.end == start + page * pages;
+            const bool middle = info.start == start + page * 2 && info.end == start + page * 5;
+            Require(info.protection == 3 ? whole : info.protection == 1 && middle);
+        }
+        protector.join();
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * pages) == 0);
     }
-    protector.join();
-    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * pages) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page * pages) == 0);
 }
 
 static void CheckVirtualQueryOfADirectMapAcrossAllocations() {

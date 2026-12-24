@@ -1195,6 +1195,8 @@ bool HasContiguousNativeProtection(std::uintptr_t start, std::uintptr_t end, int
 }
 #endif
 
+void ForgetMap(const void* addr, size_t len);
+
 bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t len, int prot, int flags, int64_t physStart = -1, bool zero = false) {
     if (addr == nullptr || (flags & GuestMapFixedFlag) == 0 || (flags & GuestMapNoOverwrite) != 0 || !mutation.Covers(addr, len)) return false;
     ValidateRange(addr, len, PS5_PAGE_SIZE);
@@ -1208,6 +1210,11 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
 #elif defined(_WIN32)
         ErasePastEnd(addr, len);
 #endif
+        const struct ForgetAtEnd {
+            const void* addr;
+            size_t len;
+            ~ForgetAtEnd() { ForgetMap(addr, len); }
+        } forget{addr, len};
         std::lock_guard lock(g_directLock);
         if (physStart >= 0) {
             const auto phys = static_cast<std::uint64_t>(physStart);
@@ -1417,9 +1424,13 @@ void SplitProtection(std::map<std::uintptr_t, ProtectedRange>& protections, std:
 }
 
 void EraseProtections(std::uintptr_t start, std::uintptr_t end, std::map<std::uintptr_t, ProtectedRange>& protections = g_protections) {
-    SplitProtection(protections, start);
-    SplitProtection(protections, end);
-    protections.erase(protections.lower_bound(start), protections.lower_bound(end));
+    try {
+        SplitProtection(protections, end);
+    } catch (const std::bad_alloc&) {
+    }
+    const auto first = protections.lower_bound(start);
+    if (first != protections.begin()) std::prev(first)->second.end = std::min(std::prev(first)->second.end, start);
+    protections.erase(first, protections.lower_bound(end));
 }
 
 void JoinProtections(std::uintptr_t start, std::uintptr_t end) {
@@ -2306,7 +2317,6 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment, bool*
         } while (mutation.WaitedForPins(TargetSpans(*addr, len), deadline));
         if (mutation.Covers(*addr, len)) {
             if ((flags & GuestMapNoOverwrite) == 0 && RemapFixedIntoRegistered(mutation, *addr, len, 0, GuestMapFixedFlag)) {
-                ForgetMap(*addr, len);
                 RecordReservation(*addr, len, ReservationMappingSerial(mutation, *addr, len));
                 return 0;
             }
