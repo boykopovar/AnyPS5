@@ -3,7 +3,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/System/include/ProcessWait.hpp"
 #include <cstdlib>
-#include <cstring>
 #include <initializer_list>
 #include <limits>
 #ifdef __linux__
@@ -15,6 +14,9 @@ constexpr int noChild = 10;
 constexpr int invalidArgument = 22;
 constexpr int untouched = 0x5a5a5a5a;
 static void Require(bool value) { if (!value) std::abort(); }
+#ifdef __linux__
+static bool NotEarlier(const KernelTimeval& later, const KernelTimeval& earlier) { return later.tv_sec != earlier.tv_sec ? later.tv_sec > earlier.tv_sec : later.tv_usec >= earlier.tv_usec; }
+#endif
 static void RequireFailure(int pid, int options, int error) {
     int status = untouched;
     *__error_nid_postfix() = 0;
@@ -48,7 +50,9 @@ int main() {
     GuestResourceUsage reaped{};
     kept = untouched;
     Require(WaitProcess_nid_no_patch(child, &kept, 0, &reaped) == child && kept == 0x700);
-    Require(std::memcmp(&usage, &reaped, sizeof(usage)) == 0);
+    Require(reaped.ru_maxrss == usage.ru_maxrss && reaped.ru_minflt == usage.ru_minflt);
+    // The host can still count the child's last context switch and run time after the first wait returned.
+    Require(reaped.ru_nvcsw >= usage.ru_nvcsw && NotEarlier(reaped.ru_utime, usage.ru_utime) && NotEarlier(reaped.ru_stime, usage.ru_stime));
     RequireFailure(child, 8, noChild);
     RequireFailure(std::numeric_limits<int>::min(), 8, noSuchProcess);
 #endif
