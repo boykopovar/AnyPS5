@@ -14602,6 +14602,16 @@ void unorm4_4_4_4TargetTests() {
             merge.packing == ColorExportPacking::Unorm4_4_4_4 && merge.blendControl == Packing::Encode(0xc6u, replace, add),
             "a full 4_4_4_4 blend did not use its own packed target and separate alpha equation");
 
+        auto truncatingBlend = blending;
+        truncatingBlend.context[0x31c] |= 0x40000u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(truncatingBlend); }, "blending into a truncating (ROUND_MODE) 4_4_4_4 unorm target");
+        truncatingBlend.context[0x1e0] = 0x60010001u;
+        const auto truncatingReplacement = AgcDriver::Graphics::DecodeState(truncatingBlend);
+        Require(!truncatingReplacement.blend.blendEnable && truncatingReplacement.color.mergeBlend == 0u && truncatingReplacement.color.packing == ColorExportPacking::Unorm4_4_4_4Truncated, "a replacement equation into a truncating 4_4_4_4 target must write the truncated export");
+        truncatingBlend.context[0x8e] = 7u;
+        const auto truncatingPartial = AgcDriver::Graphics::ExportTargetMerges(AgcDriver::Graphics::DecodeState(truncatingBlend)).at(0);
+        Require(truncatingPartial.mask == 0x0fffu && truncatingPartial.packing == ColorExportPacking::Unorm4_4_4_4Truncated && truncatingPartial.blendControl == 0u, "a partial write of a truncating 4_4_4_4 target lost its truncation");
+
         blending.context[0x8e] = 7u;
         const auto rgbOnly = AgcDriver::Graphics::DecodeState(blending);
         Require(!rgbOnly.blend.blendEnable && rgbOnly.color.partialWriteMask == 0x0fffu, "a 4_4_4_4 write that excludes alpha must replace RGB and preserve the alpha nibble");
@@ -15017,6 +15027,10 @@ void unorm4_4_4_4TargetTests() {
         const auto keyed = AgcDriver::Graphics::DecodeState(changed);
         Require(keyed.color.format == VK_FORMAT_R16_UINT && keyed.color.packing == ColorExportPacking::Unorm4_4_4_4 && keyed.color.dccAddress == 0x123400u && keyed.color.dccAlphaOnMsb == alphaOnMsb, "a DCC 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " lost its keys or the side its alpha nibble is on");
         Require(AgcDriver::Graphics::ColorTargetDccClearFormat(keyed.color) == VK_FORMAT_R4G4B4A4_UNORM_PACK16 && AgcDriver::Graphics::SurfaceForTarget(keyed.color).dccAddress == 0x123400u, "a DCC 4_4_4_4 unorm target does not expand its clear codes over four nibbles, or its resident surface lost the keys");
+        auto truncatingKeys = changed;
+        truncatingKeys.context[0x31c] |= 0x40000u;
+        const auto truncatingKeyed = AgcDriver::Graphics::DecodeState(truncatingKeys);
+        Require(truncatingKeyed.color.packing == ColorExportPacking::Unorm4_4_4_4Truncated && truncatingKeyed.color.dccAlphaOnMsb == alphaOnMsb && AgcDriver::Graphics::ColorTargetDccClearFormat(truncatingKeyed.color) == VK_FORMAT_R4G4B4A4_UNORM_PACK16, "ROUND_MODE changed how a DCC 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " expands its clear codes");
         struct NibbleClear {
             AgcDriver::Graphics::DccKeys keys;
             std::uint16_t word;
@@ -15066,7 +15080,8 @@ void unorm4_4_4_4TargetTests() {
     expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "DCC-compressed multisampled 4_4_4_4 unorm color targets");
     changed = queue;
     changed.context[0x31c] |= 0x40000u;
-    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "truncating (ROUND_MODE) 4_4_4_4 unorm color targets");
+    const auto truncating = AgcDriver::Graphics::DecodeState(changed);
+    Require(truncating.color.format == state.color.format && truncating.color.componentMapping == state.color.componentMapping && truncating.color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4Truncated, "a 4_4_4_4 unorm target with ROUND_MODE set did not decode as a truncating packed target");
 
     constexpr std::array<std::uint32_t, 3> code{0xf800180fu, 0x07060504u, 0xbf810000u};
     const auto request = packedExportRequest(queue, state, code);
@@ -15218,7 +15233,7 @@ void float11_11_10TargetTests() {
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &packed, 0}}};
     Require(AgcDriver::Graphics::ValidateShaders(shaders, state, subgroup, false) == std::set<std::uint32_t>{0u}, "the packed float export did not reach attachment 0");
     auto invalid = request;
-    invalid.context.pixel->targetExportPacking[0] = static_cast<ColorExportPacking>(static_cast<std::uint8_t>(ColorExportPacking::Sint) + 1u);
+    invalid.context.pixel->targetExportPacking[0] = static_cast<ColorExportPacking>(static_cast<std::uint8_t>(ColorExportPacking::Unorm4_4_4_4Truncated) + 1u);
     expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(invalid)); }, "invalid prepared fragment export packing");
 }
 
