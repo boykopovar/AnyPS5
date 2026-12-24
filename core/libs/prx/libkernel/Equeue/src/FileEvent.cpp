@@ -843,13 +843,19 @@ auto PrepareHostWatch(std::shared_ptr<VnodeWatch> watch, HostWatch host) {
 template <typename Target>
 std::vector<std::shared_ptr<LiveWatch>> WatchesOf(const Target& target) {
     std::vector<std::shared_ptr<LiveWatch>> watches;
-    const std::scoped_lock lock(liveMutex);
-    if (liveWatches.empty()) {
-        return watches;
+    {
+        const std::scoped_lock lock(liveMutex);
+        if (liveWatches.empty()) {
+            return watches;
+        }
     }
     const auto file = Identify(target);
+    if (!file) {
+        return watches;
+    }
+    const std::scoped_lock lock(liveMutex);
     for (const auto& entry : liveWatches) {
-        if (auto live = entry.lock(); file && live && live->file == file) {
+        if (auto live = entry.lock(); live && live->file == file) {
             watches.push_back(std::move(live));
         }
     }
@@ -874,12 +880,30 @@ void DeliverSetattr(LiveWatch& live, std::optional<std::int64_t> length, [[maybe
     DeliverAll(*live.watch, hints);
 }
 
+#ifndef _WIN32
+struct IgnoredWatchStopper {
+    const std::vector<std::shared_ptr<LiveWatch>>& watches;
+    ~IgnoredWatchStopper() {
+        for (const auto& live : watches) {
+            if (live->host.ignored) {
+                live->watch->Stop();
+            }
+        }
+    }
+};
+#endif
+
 template <typename Target>
 int ChangeAttributes(const Target& target, std::optional<std::int64_t> length, const std::function<int()>& change, bool keepsWriteTime) {
     const auto watches = WatchesOf(target);
     std::vector<std::unique_lock<std::mutex>> locks;
     for (const auto& live : watches) {
         locks.emplace_back(live->mutex);
+    }
+#ifndef _WIN32
+    const IgnoredWatchStopper stopper{watches};
+#endif
+    for (const auto& live : watches) {
         DeliverAll(*live->watch, CollectHints(live->host));
     }
     const int result = change();
@@ -888,13 +912,6 @@ int ChangeAttributes(const Target& target, std::optional<std::int64_t> length, c
             DeliverSetattr(*live, length, keepsWriteTime);
         }
     }
-#ifndef _WIN32
-    for (const auto& live : watches) {
-        if (live->host.ignored) {
-            live->watch->Stop();
-        }
-    }
-#endif
     return result;
 }
 
