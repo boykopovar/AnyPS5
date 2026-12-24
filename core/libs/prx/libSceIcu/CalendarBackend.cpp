@@ -33,6 +33,15 @@ bool HasResource(const char* package, const char* name) {
     return U_SUCCESS(status);
 }
 
+bool HasRootEntry(const char* package, const char* path) {
+    if (!HasResource(package, "root")) return false;
+    UErrorCode status = U_ZERO_ERROR;
+    UResourceBundle* root = ures_openDirect(package, "root", &status);
+    ures_close(ures_getByKeyWithFallback(root, path, nullptr, &status));
+    ures_close(root);
+    return U_SUCCESS(status);
+}
+
 bool IsSystemZone(const icu::TimeZone* zone) {
     icu::UnicodeString id;
     return zone && zone->getDynamicClassID() != icu::SimpleTimeZone::getStaticClassID() &&
@@ -82,8 +91,13 @@ bool HasResources(std::initializer_list<const char*> names) {
     return true;
 }
 
+bool HasCalendarNames() {
+    return HasRootEntry(nullptr, "calendar/gregorian/monthNames");
+}
+
 bool HasZoneNames() {
-    return HasResource(U_ICUDATA_NAME U_TREE_SEPARATOR_STRING "zone", "root");
+    return HasRootEntry(U_ICUDATA_NAME U_TREE_SEPARATOR_STRING "zone", "zoneStrings/gmtFormat") &&
+           HasRootEntry(nullptr, "NumberElements/default");
 }
 
 bool HasLikelySubtags() {

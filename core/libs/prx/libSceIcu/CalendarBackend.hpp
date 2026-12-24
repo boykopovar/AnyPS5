@@ -7,6 +7,7 @@ struct UEnumeration;
 namespace Icu::CalendarBackend {
 
 bool HasResources(std::initializer_list<const char*> names);
+bool HasCalendarNames();
 bool HasZoneNames();
 bool HasLikelySubtags();
 bool UseHostZone(const char* setting);

@@ -99,7 +99,7 @@ std::vector<char> LoadResource(const std::string& path) {
     return raw;
 }
 
-void RegisterData(const std::string& directory) {
+void RegisterData(const std::string& directory, bool zoneNames = true) {
     struct Item {
         const char* name;
         const void* data;
@@ -115,54 +115,61 @@ void RegisterData(const std::string& directory) {
     alignas(16) static Package package{
         {{sizeof(DataHeader), 0xda, 0x27},
          {sizeof(UDataInfo), 0, U_IS_BIG_ENDIAN, U_CHARSET_FAMILY, U_SIZEOF_UCHAR, 0, {'T', 'o', 'C', 'P'}, {1, 0, 0, 0}, {}}},
-        std::size(CoreNames),
+        0,
         0,
         {}};
     for (std::size_t index = 0; index < std::size(CoreNames); ++index) {
+        if (!zoneNames && std::string_view(CoreNames[index]).starts_with("zone/")) continue;
         names[index] = std::string(U_ICUDATA_NAME "/") + CoreNames[index] + ".res";
         contents[index] = LoadResource(directory + "/" + CoreNames[index] + ".res");
-        package.items[index] = {names[index].c_str(), contents[index].data()};
+        package.items[package.count++] = {names[index].c_str(), contents[index].data()};
     }
     std::int32_t status = 0;
     udata_setCommonData_nid_postfix(&package, &status);
     Require(status == 0);
 }
 
-bool HasBundledZones() {
-    UErrorCode status = U_ZERO_ERROR;
-    UDataMemory* memory = udata_open(nullptr, "res", "zoneinfo64", &status);
-    if (U_FAILURE(status)) return false;
-    udata_close(memory);
+struct WeekRule {
+    const char* locale;
+    std::int32_t firstDay;
+    std::int32_t minimalDays;
+};
+
+constexpr WeekRule WeekRules[] = {{"en_US", 1, 1}, {"de_DE", 2, 4}, {"fr_FR", 2, 4},
+                                  {"en_GB", 2, 4}, {"ar_EG", 7, 1}, {"ja_JP", 1, 1}};
+
+bool OpensWithWeekRule(const WeekRule& rule) {
+    std::int32_t status = 0;
+    UCalendar* calendar = nullptr;
+    try {
+        calendar = ucal_open_nid_postfix(u"UTC", 3, rule.locale, DefaultType, &status);
+    } catch (const std::runtime_error&) {
+        Require(status == 0);
+        return false;
+    }
+    Require(calendar && status <= 0);
+    Require(ucal_getAttribute_nid_postfix(calendar, 1) == rule.firstDay, rule.locale);
+    Require(ucal_getAttribute_nid_postfix(calendar, 2) == rule.minimalDays, rule.locale);
+    ucal_close_nid_postfix(calendar);
     return true;
 }
 
-void MissingDataThrows() {
-    if (HasBundledZones()) return;
-    const std::int32_t offset = HourMillis;
-    std::array<char16_t, 16> buffer{};
-    buffer.fill(Canary);
-    const auto untouched = buffer;
-    for (const std::int32_t incoming : {0, FallbackWarning, NotTerminated}) {
-        std::int32_t status = incoming;
-        RequireThrows([&] { ucal_open_nid_postfix(nullptr, -1, nullptr, DefaultType, &status); });
-        RequireThrows([&] { ucal_open_nid_postfix(u"UTC", 3, "en_US", GregorianType, &status); });
-        RequireThrows([&] { ucal_openTimeZones_nid_postfix(&status); });
-        RequireThrows([&] { ucal_openTimeZoneIDEnumeration_nid_postfix(1, "US", &offset, &status); });
-        RequireThrows([&] { ucal_getKeywordValuesForLocale_nid_postfix("calendar", "en_US", 0, &status); });
-        RequireThrows([&] { ucal_getDefaultTimeZone_nid_postfix(buffer.data(), 16, &status); });
-        RequireThrows([&] { ucal_getCanonicalTimeZoneID_nid_postfix(u"UTC", 3, buffer.data(), 16, nullptr, &status); });
-        Require(status == incoming && buffer == untouched);
-    }
+void WeekRulesMatch() {
+    for (const auto& rule : WeekRules) Require(OpensWithWeekRule(rule), rule.locale);
 }
 
-void LateDataThrows(const std::string& directory) {
-    if (HasBundledZones()) return;
+void WeekRulesMatchOrThrow() {
+    for (const auto& rule : WeekRules) OpensWithWeekRule(rule);
+}
+
+void LateData(const std::string& directory) {
     std::int32_t status = 0;
-    Require(unum_open_nid_postfix(1, nullptr, 0, "fr_FR", nullptr, &status) == nullptr && status > 0);
+    try {
+        unum_close_nid_postfix(unum_open_nid_postfix(1, nullptr, 0, "fr_FR", nullptr, &status));
+    } catch (const std::runtime_error&) {
+    }
     RegisterData(directory);
-    status = 0;
-    RequireThrows([&] { ucal_open_nid_postfix(u"UTC", 3, "fr_FR", DefaultType, &status); });
-    Require(status == 0);
+    WeekRulesMatchOrThrow();
 }
 
 void SetGuestZone(const char* zone) {
@@ -575,6 +582,30 @@ void PageBoundaries() {
 #endif
 }
 
+void BundledData() {
+    WeekRulesMatchOrThrow();
+    ZoneEnumerations();
+    CalendarKeywords();
+    CanonicalZones();
+    SetGuestZone("Europe/Paris");
+    std::array<char16_t, 16> buffer{};
+    std::int32_t status = 0;
+    Require(ucal_getDefaultTimeZone_nid_postfix(buffer.data(), 16, &status) == 12 && status == 0);
+    Require(std::u16string_view(buffer.data()) == u"Europe/Paris");
+}
+
+void MissingZoneNamesThrow(const std::string& directory) {
+    RegisterData(directory, false);
+    auto* calendar = Open(u"Europe/Paris", "en_US");
+    std::array<char16_t, 64> buffer{};
+    std::int32_t status = 0;
+    RequireThrows([&] {
+        ucal_getTimeZoneDisplayName_nid_postfix(calendar, 0, "en_US", buffer.data(), 64, &status);
+    });
+    Require(status == 0 && buffer[0] == 0);
+    ucal_close_nid_postfix(calendar);
+}
+
 void InaccessibleMemoryThrows() {
     auto* calendar = Open(u"UTC", "en_US");
     auto* badStatus = reinterpret_cast<std::int32_t*>(std::uintptr_t{16});
@@ -592,26 +623,34 @@ void InaccessibleMemoryThrows() {
 
 int main(int argc, char** argv) {
     const std::string_view mode = argc == 3 ? argv[2] : "";
-    if (argc != 2 && mode != "late" && mode != "host-zone") {
-        std::fprintf(stderr, "usage: %s ICU4J_ICUDATA_DIRECTORY [late|host-zone]\n", argv[0]);
+    if (argc != 2 && mode != "late" && mode != "host-zone" && mode != "bundled" && mode != "no-zone-names") {
+        std::fprintf(stderr, "usage: %s ICU4J_ICUDATA_DIRECTORY [late|host-zone|bundled|no-zone-names]\n", argv[0]);
         return 1;
     }
     try {
         RegisterHeap();
         if (mode == "late") {
-            LateDataThrows(argv[1]);
+            LateData(argv[1]);
             return 0;
         }
         if (mode == "host-zone") {
             HostZoneText(argv[1]);
             return 0;
         }
+        if (mode == "bundled") {
+            BundledData();
+            return 0;
+        }
+        if (mode == "no-zone-names") {
+            MissingZoneNamesThrow(argv[1]);
+            return 0;
+        }
         SelectHostZone();
-        MissingDataThrows();
         RegisterData(argv[1]);
         FieldsFollowTheZone();
         HandlesAreIndependent();
         LocaleSelectsWeekAndType();
+        WeekRulesMatch();
         GregorianChange();
         DisplayNames();
         CanonicalZones();

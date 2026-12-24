@@ -286,7 +286,7 @@ std::int32_t APS5_VABI ucal_getTimeZoneDisplayName_nid_postfix(const void* cal, 
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return -1;
     const auto calendar = Acquire(static_cast<const UCalendar*>(cal), __func__);
-    RequireResources({"root", "langInfo", "metaZones", "numberingSystems", "timezoneTypes", "zoneinfo64"}, __func__);
+    RequireResources({"langInfo", "metaZones", "numberingSystems", "timezoneTypes", "zoneinfo64"}, __func__);
     if (!Backend::HasZoneNames()) NotImplemented_nid_no_patch(__func__);
     RequireLikelySubtags(__func__);
     const auto requested = locale ? ReadText(locale, -1, __func__) : std::string();
@@ -306,7 +306,8 @@ std::int32_t APS5_VABI ucal_getTimeZoneDisplayName_nid_postfix(const void* cal, 
 UCalendar* APS5_VABI ucal_open_nid_postfix(const char16_t* zoneId, std::int32_t length, const char* locale, std::int32_t calendarType, std::int32_t* status) {
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return nullptr;
-    RequireResources({"root", "keyTypeData", "langInfo", "supplementalData", "zoneinfo64"}, __func__);
+    RequireResources({"keyTypeData", "langInfo", "supplementalData", "zoneinfo64"}, __func__);
+    if (!Backend::HasCalendarNames()) NotImplemented_nid_no_patch(__func__);
     RequireLikelySubtags(__func__);
     if (!zoneId) RequireHostZone(__func__);
     std::u16string zone;
