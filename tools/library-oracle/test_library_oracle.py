@@ -8,6 +8,7 @@ from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_libc
 import library_oracle
 
 
@@ -72,6 +73,77 @@ class ReplayTests(unittest.TestCase):
         run = Script(Done(139, "", "loader error\n"))
         with self.assertRaises(SystemExit):
             library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, run)
+
+
+class LibcComparisonTests(unittest.TestCase):
+    summary = "SUMMARY\tcompared 1\tmismatched 0\tskipped 0\n"
+    row = "libc_a\tlibSceLibcInternal.sprx\tstrlen\ts:\tr64\tok\t0\t-\n"
+
+    def compare(self, run, rows=None, pin=None):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary, golden = root / "replay", root / "libc.golden.tsv"
+            binary.write_bytes(b"runner")
+            (root / "libc.prx").write_bytes(b"module")
+            golden.write_bytes((rows or self.row).encode())
+            with mock.patch.dict(library_oracle.FAMILIES, libc=pin or check_libc.digest(golden)):
+                return check_libc.compare(binary, root, golden, run)
+
+    def missing(self):
+        return Done(0, "MISSING\tlibc_a\tstrlen\nSUMMARY\tcompared 0\tmismatched 0\tskipped 1\n", "")
+
+    def test_one_terminal_comparison_per_row(self):
+        rows = self.row + self.row.replace("libc_a", "libc_ab")
+        inputs = []
+
+        def replay(command, **kwargs):
+            inputs.append(Path(command[-1]).read_bytes())
+            module = Path(command[1]) / "libc.prx"
+            if len(inputs) == 1:
+                self.assertFalse(module.exists())
+                return Done(0, "MISSING\tlibc_a\tstrlen\nMISSING\tlibc_ab\tstrlen\nSUMMARY\tcompared 0\tmismatched 0\tskipped 2\n", "")
+            self.assertEqual(module.read_bytes(), b"module")
+            return Done(0, self.summary, "RUN\tlibc_a\n" if len(inputs) == 2 else "RUN\tlibc_ab\n")
+
+        result = self.compare(replay, rows)
+        self.assertEqual(inputs, [rows.encode(), *rows.encode().splitlines(keepends=True)])
+        self.assertEqual(result["cases"], [dict(id=key, outcome="passed", exit=0) for key in ("libc_a", "libc_ab")])
+        self.assertEqual(result["module"], hashlib.sha256(b"module").hexdigest())
+        self.assertEqual(result["replay"], hashlib.sha256(b"runner").hexdigest())
+
+    def test_no_retry_or_pass_on_incomplete_or_failed_comparison(self):
+        start = "RUN\tlibc_a\n"
+        for bad in [Done(0, self.summary, ""), Done(0, self.summary, start * 2), Done(0, self.summary, "RUN\tlibc_ab\n"),
+                    Done(0, "", start), Done(0, self.summary * 2, start), Done(3, self.summary, start),
+                    Done(0, "DIFF\tlibc_a\twrong\n" + self.summary, start), self.missing(),
+                    Done(0, "SUMMARY\tcompared 1\tmismatched 1\tskipped 0\n", start), subprocess.TimeoutExpired("replay", 30)]:
+            with self.subTest(bad=bad):
+                run = Script(self.missing(), bad)
+                case, = self.compare(run)["cases"]
+                self.assertNotEqual(case["outcome"], "passed")
+                self.assertEqual(len(run.commands), 2)
+                if isinstance(bad, Done):
+                    self.assertEqual(case["stdout"], bad.stdout.decode().splitlines())
+                    self.assertEqual(case["stderr"], bad.stderr.decode().splitlines())
+
+    def test_a_changed_module_cannot_pass(self):
+        def replay(command, **kwargs):
+            module = Path(command[1]) / "libc.prx"
+            if not module.exists():
+                return self.missing()
+            module.write_bytes(b"different")
+            return Done(0, self.summary, "RUN\tlibc_a\n")
+
+        with self.assertRaises(SystemExit):
+            self.compare(replay)
+
+    def test_rejects_wrong_pin_duplicate_ids_and_fallback_resolution(self):
+        with self.assertRaises(SystemExit):
+            self.compare(Script(), pin="0" * 64)
+        with self.assertRaises(SystemExit):
+            self.compare(Script(), self.row * 2)
+        with self.assertRaises(SystemExit):
+            self.compare(Script(Done(0, self.summary, "RUN\tlibc_a\n")))
 
 
 class KnownTests(unittest.TestCase):
