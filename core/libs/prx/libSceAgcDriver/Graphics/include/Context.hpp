@@ -8,6 +8,7 @@
 #include <vulkan/vulkan.h>
 #include "prx/libc/include/PrimedSharedMutex.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryBudget.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MemoryPolicy.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -23,6 +24,10 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace AgcDriver {
+class CompileMemory;
+}
 
 namespace AgcDriver::Graphics {
 
@@ -108,6 +113,13 @@ inline std::function<void()>& DeviceLostHook() {
     return hook;
 }
 
+inline std::mutex& DeviceLostMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+void SetDeviceLostHook(std::function<void()> hook);
+
 inline const void*& DeviceLostOwner() {
     static const void* owner = nullptr;
     return owner;
@@ -115,7 +127,9 @@ inline const void*& DeviceLostOwner() {
 
 inline void ReportDeviceLost() {
     static std::atomic<bool> reported{false};
-    if (DeviceLostHook() && !reported.exchange(true)) DeviceLostHook()();
+    if (reported.load()) return;
+    const std::unique_lock lock(DeviceLostMutex(), std::try_to_lock);
+    if (lock && DeviceLostHook() && !reported.exchange(true)) DeviceLostHook()();
 }
 
 inline void Check(VkResult result, const char* operation) {
@@ -275,13 +289,9 @@ struct Context {
     VkDeviceSize hostImportAlignment = 0;
     mutable std::vector<std::pair<std::pair<VkFormat, std::uint32_t>, bool>> stencilShadowCopyProbes;
     mutable std::vector<std::pair<std::pair<VkFormat, std::uint32_t>, bool>> depthSampleCopyProbes;
-    bool drawInputsInPlace = true;
-    std::size_t drawInputsInPlaceBelow = 0;
-    bool discreteGpu = false;
-    bool integratedGpu = false;
+    MemoryPolicy memoryPolicy{};
     bool hostPointerImport = true;
     bool dmaBufImport = false;
-    bool readTrapsOverHostPointerImports = false;
     bool sparseBinding = false;
     bool sparseResidencyBuffer = false;
     bool sparseResidencyAliased = false;
@@ -411,6 +421,7 @@ struct Context {
     std::array<VkExtent2D, 4> sampleLocationGridSizes{};
     bool shaderStencilExport = false;
     PipelineCacheSynchronization* pipelineCacheSynchronization = nullptr;
+    CompileMemory* compileMemory = nullptr;
     bool shaderTerminateInvocation = false;
 
     PipelineCacheSynchronization::PipelineUseLock LockPipelineCacheForUse() const {

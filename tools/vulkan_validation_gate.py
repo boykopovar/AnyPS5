@@ -1,8 +1,10 @@
 import argparse
 import collections
 import contextlib
+import errno
 import functools
 import hashlib
+import io
 import json
 import math
 import os
@@ -24,6 +26,7 @@ VALIDATION_ID = re.compile(
     rf"|{DIAGNOSTIC.pattern}\s*\((?:ERROR|WARNING)\s*/")
 MISSING_LAYER = "was not found but was requested by env var VK_INSTANCE_LAYERS"
 INSERTED_LAYER = 'Insert instance layer "VK_LAYER_KHRONOS_validation"'
+DRAIN_SECONDS = 10
 
 if os.name == "nt":
     import ctypes
@@ -66,7 +69,6 @@ if os.name == "nt":
     KILL_ON_JOB_CLOSE, LIMITS, ACCOUNTING = 0x2000, 9, 1
     PROCESS_SET_QUOTA_AND_TERMINATE = 0x0101
     INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-    DRAIN_SECONDS = 10
 
 
 class GateError(Exception):
@@ -225,6 +227,32 @@ def run_in_job(command, log, environment, timeout):
         return code
 
 
+def kill_group(process):
+    deadline = time.monotonic() + DRAIN_SECONDS
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+        return
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        if sys.platform != "darwin":
+            raise
+    with contextlib.suppress(OSError):
+        process.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=max(0.0, deadline - time.monotonic()))
+    while True:
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        if time.monotonic() >= deadline:
+            raise GateError("command process group remains after termination")
+        time.sleep(0.02)
+
+
 def run(command, log, environment, timeout):
     if os.name == "nt":
         return run_in_job(command, log, environment, timeout)
@@ -234,10 +262,7 @@ def run(command, log, environment, timeout):
         try:
             return process.wait(timeout=timeout)
         finally:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            kill_group(process)
             process.wait()
 
 
@@ -353,6 +378,32 @@ def compare(iterations):
 
 def save(output, report):
     (output / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main(argv=None):
@@ -472,7 +523,7 @@ def main(argv=None):
         report.update(compare(report["iterations"]))
         report["status"] = "complete"
         save(output, report)
-        print(f"{len(names)} tests, {args.repeat} iterations per build; report: {output / 'report.json'}")
+        write_stdout(f"{len(names)} tests, {args.repeat} iterations per build; report: {output / 'report.json'}\n")
         return report["exit_code"]
     except (GateError, OSError, RuntimeError, ValueError, KeyError, ET.ParseError, subprocess.SubprocessError) as error:
         report["error"] = str(error)

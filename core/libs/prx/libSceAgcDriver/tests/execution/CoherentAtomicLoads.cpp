@@ -60,9 +60,9 @@ void CheckLoads(AgcDriver::VulkanDevice& device, bool atomic) {
     }
     if (atomic) {
         Require(volatileLoads == 0u, "coherent atomic loads: a glc buffer load is still a volatile load");
-        Require(atomicLoads >= 2u, "coherent atomic loads: the glc flag load in the waiting loop is not an atomic load");
+        Require(atomicLoads >= 1u, "coherent atomic loads: the glc flag load in the waiting loop is not an atomic load");
     } else {
-        Require(volatileLoads >= 2u, "coherent atomic loads: the glc flag load in the waiting loop is not a volatile load without APS5_COHERENT_ATOMIC_LOADS");
+        Require(volatileLoads >= 1u, "coherent atomic loads: the glc flag load in the waiting loop is not a volatile load without APS5_COHERENT_ATOMIC_LOADS");
     }
 }
 

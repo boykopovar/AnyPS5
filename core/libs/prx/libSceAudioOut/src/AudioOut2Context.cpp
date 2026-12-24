@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -40,6 +41,7 @@ static constexpr std::uint64_t CALL_TRACE_FULL = 16;
 static constexpr std::uint32_t CUSHION_MS = 40;
 // Grains the device has not played are not allowed to run further ahead than this; newer ones are dropped.
 static constexpr std::uint32_t MAX_QUEUED_MS = 250;
+static constexpr std::uint32_t UNPUBLISHED_QUEUE_LEVEL = std::numeric_limits<std::uint32_t>::max();
 static constexpr std::uint32_t MAX_GRAIN = AUDIO_OUT2_SAMPLE_RATE * MAX_QUEUED_MS / 1000;
 // A blocking push on a full queue gives up after this long.
 static constexpr std::chrono::milliseconds FULL_WAIT_TIMEOUT{200};
@@ -50,8 +52,6 @@ static constexpr std::uint16_t DEVICE_SAMPLES = 512;
 // intro cutscene (2.1 measured); the device takes float and clips hard, so the mix is attenuated
 // and clamped.
 static constexpr float MASTER_GAIN = 0.5f;
-static constexpr std::size_t OUTPUT_FRAME_BYTES = AUDIO_OUT2_OUTPUT_CHANNELS * sizeof(float);
-static constexpr std::uint32_t OUTPUT_BYTES_PER_MS = AUDIO_OUT2_SAMPLE_RATE * OUTPUT_FRAME_BYTES / 1000;
 static constexpr std::chrono::seconds PAD_PROBE_INTERVAL{2};
 static constexpr std::uint32_t PAD_SLACK_GRAINS = 2;
 
@@ -98,10 +98,6 @@ void AudioOut2DestroyAllContexts() {
 
 static Clock::duration GrainDuration(const AudioOut2Context& context) {
     return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(static_cast<double>(context.grain) / AUDIO_OUT2_SAMPLE_RATE));
-}
-
-static std::uint32_t GrainBytes(const AudioOut2Context& context) {
-    return static_cast<std::uint32_t>(context.grain * OUTPUT_FRAME_BYTES);
 }
 
 static std::uint32_t CushionGrains(const AudioOut2Context& context) {
@@ -202,22 +198,25 @@ static void UpdateMainDevice(AudioOut2Context& context) {
         std::lock_guard lock(context.lock);
         current = context.device;
     }
-    if (current == 0) return;
-    bool replace = SDL_GetAudioDeviceStatus(current) == SDL_AUDIO_STOPPED;
     const auto now = Clock::now();
-    if (!replace && !context.defaultOutput.empty() && now >= context.nextDefaultOutputCheck) {
+    bool replace = current == 0 ? now >= context.nextDeviceRetry : SDL_GetAudioDeviceStatus(current) == SDL_AUDIO_STOPPED;
+    if (!replace && current != 0 && !context.defaultOutput.empty() && now >= context.nextDefaultOutputCheck) {
         context.nextDefaultOutputCheck = now + DEFAULT_OUTPUT_CHECK;
         const auto name = SdlDefaultOutputDeviceName();
         replace = !name.empty() && name != context.defaultOutput;
     }
     if (!replace) return;
-    {
-        std::lock_guard lock(context.lock);
-        context.device = 0;
+    if (current != 0) {
+        {
+            std::lock_guard lock(context.lock);
+            context.device = 0;
+            context.publishedQueueLevel.store(UNPUBLISHED_QUEUE_LEVEL, std::memory_order_release);
+        }
+        CloseDevice(current);
     }
-    CloseDevice(current);
     context.defaultOutput.clear();
     const auto device = OpenDevice(context);
+    if (device == 0) context.nextDeviceRetry = Clock::now() + DEFAULT_OUTPUT_CHECK;
     std::lock_guard lock(context.lock);
     context.device = device;
 }
@@ -244,6 +243,7 @@ static void OpenPadDevice(AudioOut2Context& context) {
             APS5_LOG_ERR("AudioOut2: could not open the controller sound card '%s': %s", name.c_str(), SDL_GetError());
             return;
         }
+        context.hasPadDevice.store(true, std::memory_order_release);
         context.padLayout = layout;
         context.padMix.assign(static_cast<std::size_t>(context.grain) * AUDIO_OUT2_PAD_CHANNELS, 0.0f);
         context.padFrames.assign(static_cast<std::size_t>(context.grain) * layout.channels, 0.0f);
@@ -259,6 +259,7 @@ static void ClosePadDevice(AudioOut2Context& context) {
         SDL_CloseAudioDevice(context.padDevice);
     }
     context.padDevice = 0;
+    context.hasPadDevice.store(false, std::memory_order_release);
 }
 
 static void UpdatePadDevice(AudioOut2Context& context, Clock::time_point now) {
@@ -394,16 +395,17 @@ int APS5_VABI sceAudioOut2ContextAdvance(AudioOut2ContextHandle ctx) try {
     if (!context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
     std::unique_lock lock(context->lock);
     const QueueLevelPublisher publication{*context, lock};
-    if (context->device != 0) {
-        if (!context->advancedMode) {
-            while (!context->pendingGrains.empty()) {
-                Render(*context, context->pendingGrains.front());
-                context->output.insert(context->output.end(), context->mix.begin(), context->mix.end());
-                context->pendingGrains.pop_front();
-                context->pendingSince.pop_front();
-            }
-            context->advancedMode = true;
+    if (context->device != 0 && !context->advancedMode) {
+        while (!context->pendingGrains.empty()) {
+            Render(*context, context->pendingGrains.front());
+            context->output.insert(context->output.end(), context->mix.begin(), context->mix.end());
+            context->pendingGrains.pop_front();
+            context->pendingSince.pop_front();
         }
+        context->advancedMode = true;
+    }
+    if (context->advancedMode) {
+        if (context->device == 0 && context->advancedGrains.size() >= context->queueDepth) context->advancedGrains.pop_front();
         context->advancedGrains.push_back(AudioOut2CaptureGrain(*context, true));
         context->grainReady.notify_one();
     }
@@ -435,7 +437,11 @@ int APS5_VABI sceAudioOut2ContextCreate(const AudioOut2ContextParam* params, voi
         AudioOut2TraceSeconds(), guestParams.max_ports, guestParams.max_object_ports, guestParams.guarantee_object_ports, guestParams.queue_depth, guestParams.num_grains, guestParams.flags, buffer, buffer_size,
         static_cast<void*>(context.get()), context->grain, 1000.0 * context->grain / AUDIO_OUT2_SAMPLE_RATE, context->queueDepth, AUDIO_OUT2_SAMPLE_RATE);
     context->device = OpenDevice(*context);
-    context->deviceBacked = context->device != 0;
+    context->deviceBacked = true;
+    if (context->device == 0) {
+        context->nextDeviceRetry = Clock::now() + DEFAULT_OUTPUT_CHECK;
+        context->publishedQueueLevel.store(UNPUBLISHED_QUEUE_LEVEL, std::memory_order_release);
+    }
     {
         std::lock_guard lock(g_contextsLock);
         g_contexts.insert(context.get());
@@ -485,9 +491,11 @@ int APS5_VABI sceAudioOut2ContextGetQueueLevel(AudioOut2ContextHandle ctx, uint3
     };
     if (context->deviceBacked && !AudioOut2TraceEnabled()) {
         const auto level = context->publishedQueueLevel.load(std::memory_order_acquire);
-        if (!copyOutput(queue_level, level) || !copyOutput(available_queue, context->queueDepth - level))
-            return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
-        return 0;
+        if (level != UNPUBLISHED_QUEUE_LEVEL) {
+            if (!copyOutput(queue_level, level) || !copyOutput(available_queue, context->queueDepth - level))
+                return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+            return 0;
+        }
     }
     std::lock_guard lock(context->lock);
     const auto level = std::min(context->queueDepth, QueueLevel(*context, Now(*context)) + static_cast<std::uint32_t>(context->advancedGrains.size()));
@@ -538,7 +546,7 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
         while (context->pendingGrains.size() >= 2) {
             const auto readAt = context->pendingSince.front() + READ_DELAY;
             if (Clock::now() < readAt) {
-                PublishQueueLevel(*context);
+                if (context->device != 0) PublishQueueLevel(*context);
                 lock.unlock();
                 while (Clock::now() < readAt) std::this_thread::yield();
                 lock.lock();
@@ -564,8 +572,14 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
 int APS5_VABI sceAudioOut2ContextQueryMemory(const AudioOut2ContextParam* params, size_t* memory_size) {
     if (!params) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
     if (!memory_size) return static_cast<int>(0x80268001);
-    const std::size_t size = CONTEXT_MEMORY_BASE + CONTEXT_MEMORY_PER_PORT * params->max_ports;
     const int savedErrno = errno;
+    static_assert(offsetof(AudioOut2ContextParam, max_ports) == 0);
+    std::uint32_t maxPorts = 0;
+    if (!GuestCopyIn_nid_no_patch(&maxPorts, params, sizeof(maxPorts))) {
+        errno = savedErrno;
+        return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+    }
+    const std::size_t size = CONTEXT_MEMORY_BASE + CONTEXT_MEMORY_PER_PORT * maxPorts;
     const bool copied = GuestCopyOut_nid_no_patch(memory_size, &size, sizeof(size));
     errno = savedErrno;
     return copied ? 0 : SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
@@ -585,14 +599,17 @@ int APS5_VABI sceAudioOut2ContextResetParam(AudioOut2ContextParam* params) {
 
 int APS5_VABI sceAudioOut2ContextSetAttributes(AudioOut2ContextHandle ctx, const AudioOut2Attribute* attributes, uint32_t num) {
     auto* context = AudioOut2FindContext(ctx);
-    if (!context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+    if (!context && ctx != 0) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
     constexpr int ErrorInvalidParam = static_cast<int>(0x80268001);
     if (!attributes) return ErrorInvalidParam;
     for (uint32_t index = 0; index < num; index++) {
-        const auto id = attributes[index].attribute_id;
+        AudioOut2Attribute attribute{};
+        const auto address = reinterpret_cast<std::uintptr_t>(attributes) + static_cast<std::size_t>(index) * sizeof(attribute);
+        if (!GuestCopyIn_nid_no_patch(&attribute, reinterpret_cast<const void*>(address), sizeof(attribute))) return ErrorInvalidParam;
+        const auto id = attribute.attribute_id;
         if (id == 0 || id == 3 || id == 4 || id == 0x100 || id == 0xffffffffu) return ErrorInvalidParam;
-        if (id == 2 && (attributes[index].value == nullptr || attributes[index].value_size == 0)) return ErrorInvalidParam;
-        AUDIOOUT2_TRACE("t=%.3f ContextSetAttributes ctx %p: id=0x%x size=%zu value=%p (ignored)\n", AudioOut2TraceSeconds(), static_cast<void*>(context), attributes[index].attribute_id, attributes[index].value_size, attributes[index].value);
+        if (id == 2 && (attribute.value == nullptr || attribute.value_size == 0)) return ErrorInvalidParam;
+        AUDIOOUT2_TRACE("t=%.3f ContextSetAttributes ctx %p: id=0x%x size=%zu value=%p (ignored)\n", AudioOut2TraceSeconds(), static_cast<void*>(context), attribute.attribute_id, attribute.value_size, attribute.value);
     }
     return 0;
 }

@@ -1,4 +1,5 @@
 import argparse
+import functools
 import errno
 import json
 import ntpath
@@ -19,6 +20,7 @@ def output_key(paths, directory, output):
 
 
 def latest_ninja_outputs(log, paths, build_directory):
+    key = functools.lru_cache(maxsize=16384)(lambda output: output_key(paths, build_directory, output))
     if not stat.S_ISREG(log.stat().st_mode):
         raise ValueError(f"{log}: Ninja log must be a regular file")
     with log.open(encoding="utf-8-sig") as source:
@@ -33,7 +35,7 @@ def latest_ninja_outputs(log, paths, build_directory):
                     raise ValueError
             except ValueError:
                 raise ValueError(f"{log}:{line_number}: invalid Ninja build log record") from None
-            outputs[output_key(paths, build_directory, output)] = {
+            outputs[key(output)] = {
                 "output": output, "duration_ms": end - start,
             }
     return outputs
@@ -101,7 +103,13 @@ def main(argv=None):
     try:
         if not stat.S_ISREG(args.database.stat().st_mode):
             raise ValueError(f"{args.database}: compilation database must be a regular file")
-        entries = compilation_database(args.database.read_text(encoding="utf-8-sig"), args.database)
+        text = args.database.read_text(encoding="utf-8-sig")
+        try:
+            entries = compilation_database(text, args.database)
+        except ValueError as error:
+            if str(error).startswith(f"{args.database}: "):
+                raise
+            raise ValueError(f"{args.database}: {error}") from error
         units = {}
         for index, item in enumerate(entries):
             record = {"arguments": item["arguments"]} if "arguments" in item else {"command": item["command"]}

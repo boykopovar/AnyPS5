@@ -1,4 +1,5 @@
 #include "Optimization/ConstantFolder.hpp"
+#include "IntermediateRepresentation/IdMap.hpp"
 #include "IntermediateRepresentation/IrBuilder.hpp"
 #include "IntermediateRepresentation/IrMetadata/StageIO.hpp"
 
@@ -581,20 +582,22 @@ ValueSet possibleValues(const IrValue& value, std::uint32_t depth, std::uint32_t
 class OperandFacts {
 public:
     KnownBits Bits(const IrValue& value) {
-        if (const auto found = bits.find(&value); found != bits.end()) return found->second;
+        if (const auto* found = bits.Find(&value)) return *found;
         std::uint32_t budget = FactBudget;
-        return bits.emplace(&value, knownBits(value, KnownBitsDepth, budget)).first->second;
+        bits.Emplace(&value, knownBits(value, KnownBitsDepth, budget));
+        return bits.At(&value);
     }
 
     const ValueSet& Values(const IrValue& value) {
-        if (const auto found = values.find(&value); found != values.end()) return found->second;
+        if (const auto* found = values.Find(&value)) return *found;
         std::uint32_t budget = FactBudget;
-        return values.emplace(&value, possibleValues(value, ValueSetDepth, budget)).first->second;
+        values.Emplace(&value, possibleValues(value, ValueSetDepth, budget));
+        return values.At(&value);
     }
 
 private:
-    std::unordered_map<const IrValue*, KnownBits> bits;
-    std::unordered_map<const IrValue*, ValueSet> values;
+    IdMap<IrValue, KnownBits> bits;
+    IdMap<IrValue, ValueSet> values;
 };
 
 bool foldEqualityByValueSet(IrBuilder& builder, IrValue& inst, bool equal, OperandFacts& facts) {
@@ -1457,7 +1460,7 @@ void ConstantFolder::Fold(IrProgram& program, std::span<IrBlock* const> blocks) 
         OperandFacts facts;
         for (IrBlock* block : blocks) {
             for (IrValue* inst : block->Instructions()) {
-                const auto success = tryFoldValue(program, *inst, facts);
+                tryFoldValue(program, *inst, facts);
             }
         }
         std::vector<IrValue*> phis;

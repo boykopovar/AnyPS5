@@ -1,4 +1,5 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/GuestTime.hpp"
@@ -585,7 +586,15 @@ static void CheckWcsftime() {
     buffer[0] = u'x';
     Require(wcsftime_nid_postfix(reinterpret_cast<std::uint16_t*>(buffer), 0, reinterpret_cast<const std::uint16_t*>(u"%Y"), &time) == 0 && error == 5 && buffer[0] == u'x', "wcsftime zero size");
     Require(wcsftime_nid_postfix(reinterpret_cast<std::uint16_t*>(buffer), 32, reinterpret_cast<const std::uint16_t*>(u""), &time) == 0 && error == 5 && buffer[0] == 0, "wcsftime empty format");
-    Require(wcsftime_nid_postfix(nullptr, 32, reinterpret_cast<const std::uint16_t*>(u"%Y"), &time) == 0 && error == 5, "wcsftime null buffer");
+    {
+        bool faulted = false;
+        try {
+            wcsftime_nid_postfix(nullptr, 32, reinterpret_cast<const std::uint16_t*>(u"%Y"), &time);
+        } catch (const GuestFaultError&) {
+            faulted = true;
+        }
+        Require(faulted, "wcsftime null buffer faults");
+    }
     Require(wcsftime_nid_postfix(reinterpret_cast<std::uint16_t*>(buffer), 32, reinterpret_cast<const std::uint16_t*>(u"%Y \u20ac"), &time) == 6 && buffer == std::u16string(u"2024 \u20ac"),
         "wcsftime copies a character above 0xff");
     Require(wcsftime_nid_postfix(reinterpret_cast<std::uint16_t*>(buffer), 7, reinterpret_cast<const std::uint16_t*>(u"%Y \u20ac"), &time) == 6, "wcsftime counts wide units");
@@ -654,6 +663,35 @@ static void CheckUnwritableBuffer() {
         "swprintf rejects an unmapped buffer before reporting an encoding error");
 }
 
+#ifdef _WIN32
+static bool ConsoleFaultMessage(const std::runtime_error& error) {
+    return std::string(error.what()).find("called with an input the console module faults on") != std::string::npos;
+}
+
+static void CheckGuestFaultPropagates() {
+    char16_t buffer[16]{};
+    bool bufferFaulted = false;
+    try {
+        (void)vswprintf_nid_postfix(buffer, 16, u"%d", reinterpret_cast<VaList*>(static_cast<std::uintptr_t>(0x10)));
+    } catch (const std::runtime_error& error) {
+        bufferFaulted = ConsoleFaultMessage(error);
+    }
+    Require(bufferFaulted, "vswprintf raises the guest fault for an unreadable argument list");
+
+    auto* stream = fopen_nid_postfix("guest_wide_formatting_fault.tmp", "wb");
+    Require(stream != nullptr, "the guest fault test needs a writable stream");
+    bool streamFaulted = false;
+    try {
+        (void)vfwprintf_nid_postfix(stream, u"%d", reinterpret_cast<VaList*>(static_cast<std::uintptr_t>(0x10)));
+    } catch (const std::runtime_error& error) {
+        streamFaulted = ConsoleFaultMessage(error);
+    }
+    Require(streamFaulted, "vfwprintf raises the guest fault for an unreadable argument list");
+    Require(fclose_nid_postfix(stream) == 0, "the guest fault test closes its stream");
+    std::remove("guest_wide_formatting_fault.tmp");
+}
+#endif
+
 int main() {
     set_constraint_handler_s_nid_postfix(reinterpret_cast<void*>(&RecordViolation));
     CheckAlternateOctalZero();
@@ -682,4 +720,7 @@ int main() {
     Check(u"%.3s", "\xed\xa0\xbd\xed\xb8\x80x", u"\U0001f600x");
     CheckGroupingFlag();
     CheckUnsignedSignFlags();
+#ifdef _WIN32
+    CheckGuestFaultPropagates();
+#endif
 }

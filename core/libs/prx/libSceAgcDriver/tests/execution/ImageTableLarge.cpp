@@ -328,6 +328,22 @@ void RunMixed(AgcDriver::VulkanDevice& device, bool skip) {
     Fill(block, 7, 0.75f);
     const auto watched = SampleOnQueue(device, result, 7, block.Texels(7), "a watched entry the CPU wrote before another queue");
     Require(watched.skipped == 0u, "image table large: a table was reused after the CPU wrote one of its watched entries");
+    if (!skip) return;
+
+    const auto settled = SampleOnQueue(device, result, 102, block.Texels(102), "the rebuilt mixed table on another queue");
+    Require(settled.skipped == shared.skipped, "image table large: the rebuilt mixed table did not skip its unwatched entries");
+    auto* elsewhere = AllocateLoose(PageBytes);
+    Require(elsewhere != nullptr, "image table large: cannot allocate memory outside the table");
+    GuestAllocations::Mutation().Add(elsewhere, PageBytes, true, true, true);
+    const auto disjoint = SampleOnQueue(device, result, 103, block.Texels(103), "the mixed table after a mapping change elsewhere");
+    auto* page = reinterpret_cast<std::uint8_t*>(AddressOf(block.Texels(Records / 2u)) / PageBytes * PageBytes);
+    GuestAllocations::Mutation().Add(page, PageBytes, true, true, true);
+    const auto remapped = SampleOnQueue(device, result, 104, block.Texels(104), "the mixed table after a mapping change over an unwatched entry");
+    GuestAllocations::Mutation().Remove(page);
+    GuestAllocations::Mutation().Remove(elsewhere);
+    ReleaseLoose(elsewhere, PageBytes);
+    Require(disjoint.skipped == settled.skipped, "image table large: a mapping change outside the table stopped the skip");
+    Require(remapped.skipped == 0u, "image table large: a lookup was skipped after a mapping change over its entry");
 }
 
 }
