@@ -1241,6 +1241,36 @@ std::vector<std::uint8_t> RunSingleKeyShape(AgcDriver::VulkanDevice& device, std
     return result;
 }
 
+void RunSingleKeysUnalignedPitch(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
+    constexpr std::uint32_t Width = 32;
+    constexpr std::uint32_t Pitch = 37;
+    constexpr std::size_t Bytes = std::size_t{Pitch} * Width * 4;
+    auto* texels = block;
+    auto* keys = block + KeysOffset;
+    const auto surface = AddressOf(texels);
+    for (std::uint32_t index = 0; index < Bytes / 4; ++index) std::memcpy(texels + index * 4, &index, 4);
+    std::memset(keys, 0x10, KeyBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto resource = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(texels, keys));
+    resource.tileMode = AgcDriver::Graphics::TextureTileMode::kLinear;
+    resource.width = Width;
+    resource.height = Width;
+    resource.linearPitch = Pitch;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    Require(AgcDriver::Graphics::HostImportFor(context, surface, Bytes) != nullptr, "comp-to-single keys over an unaligned row pitch: the surface is not imported");
+    if (!AgcDriver::GuestMemory::Watched(surface, Bytes)) {
+        std::puts("host imports are compared, not watched: comp-to-single keys over an unaligned row pitch are not tested");
+        return;
+    }
+    const auto uploads = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+    const auto image = AgcDriver::Graphics::CachedStorageSurface(context, resource);
+    Require(image != nullptr && image->GuestBytes() == Bytes, "comp-to-single keys over an unaligned row pitch: the surface has no storage image of the expected size");
+    const auto& uploaded = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+    Require(uploaded[LookupOutcomes::UploadDirect] == uploads[LookupOutcomes::UploadDirect] && uploaded[LookupOutcomes::UploadCpu] == uploads[LookupOutcomes::UploadCpu] + 1, "comp-to-single keys over an unaligned row pitch: the surface was not expanded on the CPU");
+    device.WaitIdle();
+}
+
 void RunSingleKeysSampled(AgcDriver::VulkanDevice& device, std::uint8_t* block, std::uint8_t* outputBlock, const char* memory) {
     auto* texels = block;
     auto* keys = block + KeysOffset;
@@ -2132,6 +2162,13 @@ int main(int argc, char** argv) {
 #endif
                 RunGpuSingleKeysBehindWriter(*device, behindWriter->Data(), submitted);
             }
+            std::optional<GuestBlock> unalignedPitch;
+#ifdef _WIN32
+            unalignedPitch.emplace(true, true);
+#else
+            unalignedPitch.emplace(true);
+#endif
+            RunSingleKeysUnalignedPitch(*device, unalignedPitch->Data());
             constexpr std::array singleKeyShapes{
                 SingleKeyShape{1, 1, 1, SingleKeyPending::Writer},
                 SingleKeyShape{Format16Unorm, 2, 1, SingleKeyPending::Writer},
