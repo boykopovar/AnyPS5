@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include <algorithm>
 #include <bit>
 #include <cerrno>
@@ -92,7 +93,11 @@ public:
 
 std::mutex controlMutex;
 std::uintptr_t nextIndex = 0;
-thread_local ThreadInstances instances;
+struct ThreadInstancesStorage {};
+
+ThreadInstances& Instances() {
+    return HostThreadLocal<ThreadInstances, ThreadInstancesStorage>();
+}
 
 }
 
@@ -123,6 +128,7 @@ extern "C" void* APS5_VABI __emutls_get_address_nid_postfix(GuestEmutlsControl* 
 
     const auto alignment = std::max(guest.alignment, static_cast<std::uintptr_t>(sizeof(void*)));
 
+    auto& instances = Instances();
     if (void* found = instances.Find(index)) {
         errno = savedErrno;
         return found;
