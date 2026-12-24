@@ -125,7 +125,7 @@ void TestCopyWhileSourceTerminates() {
     terminator.join();
 
     Require(dest.impl != nullptr, "the copy installs its own live block");
-    Require(dest.impl != source.impl, "the copy does not alias the source block");
+    Require(allocator.blocks.size() == 2 && allocator.blocks[1] == dest.impl, "the copy allocates its own block");
     Require(XmlDom::NodeListLength(&dest) == 1, "the copy holds the source items");
     const XmlNodeId copied = XmlDom::NodeListItem(&dest, 0);
     Require(copied.first == item.first && copied.second == item.second && copied.flag == item.flag, "the copied item matches the source item");
