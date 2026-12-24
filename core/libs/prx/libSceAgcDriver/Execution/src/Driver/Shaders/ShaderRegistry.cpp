@@ -2759,12 +2759,16 @@ public:
         task();
     }
 
+    bool TakesIdle() const {
+        return threads >= budgetedLimit + 2u;
+    }
+
     bool SubmitIdle(std::function<void()> task) {
         {
             std::unique_lock lock(mutex, std::defer_lock);
             if (!GuestMemory::RefusingWaits()) lock.lock();
             else if (!lock.try_lock()) return false;
-            if (closed || threads < budgetedLimit + 2u) return false;
+            if (closed || !TakesIdle()) return false;
             idleTasks.push_back({std::move(task)});
         }
         ready.notify_one();
@@ -3133,6 +3137,11 @@ void SubmitComputePrebuild(std::function<void()> task) {
 
 bool SubmitIdleComputePrebuild(std::function<void()> task) {
     return RegistrationPreparePool::Prebuild().SubmitIdle(std::move(task));
+}
+
+bool IdleComputePrebuildsPossible() {
+    const auto* pool = RegistrationPreparePool::ExistingPrebuild();
+    return pool == nullptr || pool->TakesIdle();
 }
 
 void DropIdleComputePrebuilds() {
