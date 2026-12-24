@@ -26,6 +26,7 @@ constexpr int SaveDataErrorParameter = -2137063424;
 constexpr int SaveDataErrorNotInitialized = -2137063423;
 constexpr int SaveDataErrorBusy = -2137063421;
 constexpr int SaveDataErrorNotFound = -2137063416;
+constexpr int SaveDataErrorMemoryNotReady = -2137063406;
 constexpr std::uint32_t MountReadWrite = 2;
 constexpr std::uint32_t MountCreate2 = 32;
 constexpr std::int32_t User = 7;
@@ -296,6 +297,28 @@ void CheckUmount2WithBackupDelivery(int* firstTag) {
     if (CallCount() >= before + 1) CheckDelivered(before, 1, firstTag, 1, "mounted2", "the umount2 backup event");
 }
 
+void CheckMemorySyncDelivery(int* firstTag) {
+    const auto before = CallCount();
+    SaveDataMemorySync sync{User, 0, 0, {}};
+    SaveDataEvent none{};
+    Check(sceSaveDataSyncSaveDataMemory(&sync) == SaveDataErrorMemoryNotReady, "a sync before the setup is MEMORY_NOT_READY");
+    Check(sceSaveDataGetEventResult(nullptr, &none) == SaveDataErrorNotFound, "a refused sync posts no event");
+    for (std::uint32_t slot = 0; slot < 2; ++slot) {
+        SaveDataMemorySetup2 setup{};
+        setup.user_id = User;
+        setup.memory_size = 64;
+        setup.slot_id = slot;
+        Check(sceSaveDataSetupSaveDataMemory2(&setup, nullptr) == 0, "the save memory is set up");
+        sync.slot_id = slot;
+        Check(sceSaveDataSyncSaveDataMemory(&sync) == 0, "the sync succeeds");
+        Check(WaitForCalls(before + slot + 1), "the sync's completion reaches the callback within 5 s");
+        if (CallCount() > before + slot) CheckDelivered(before + slot, 1, firstTag, 3, slot == 0 ? "sce_sdmemory" : "sce_sdmemory1", "the memory sync event");
+    }
+    sync.option = 1;
+    Check(sceSaveDataSyncSaveDataMemory(&sync) == 0, "the blocking sync succeeds");
+    Check(sceSaveDataGetEventResult(nullptr, &none) == SaveDataErrorNotFound, "a blocking sync posts no event");
+}
+
 void CheckUnregister(int* firstTag, int* secondTag) {
     Check(sceSaveDataUnregisterEventCallback() == 0, "the first callback unregisters");
     const auto before = CallCount();
@@ -479,6 +502,7 @@ int main() {
     CheckBackupDelivery(&firstTag);
     CheckUmountWithBackupDelivery(&firstTag);
     CheckUmount2WithBackupDelivery(&firstTag);
+    CheckMemorySyncDelivery(&firstTag);
     CheckUnregister(&firstTag, &secondTag);
     CheckTerminateFromCallback();
     CheckIdleTerminateAndRestart(&firstTag);
