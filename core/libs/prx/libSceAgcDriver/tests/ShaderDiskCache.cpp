@@ -1069,6 +1069,7 @@ void verifyKeySensitivity() {
     changes("spanned waves kept past an OpUnreachable", [](SampleRequest& sample) { sample.request.target.spannedUnreachableStays = true; });
     changes("the check of spanned waves kept past an OpUnreachable", [](SampleRequest& sample) { sample.request.target.spannedUnreachableVerify = true; });
     changes("inlined span reads in two-lane modules", [](SampleRequest& sample) { sample.request.target.twoLaneSpanReadInline = true; });
+    changes("native f32 min and max", [](SampleRequest& sample) { sample.request.target.nativeMinMaxF32 = true; });
     changes("unrolled address lookup exits", [](SampleRequest& sample) { sample.request.target.allowBdaLookupUnroll = true; });
     changes("NaN repairs kept inline", [](SampleRequest& sample) { sample.request.target.inlineNanRepairs = true; });
     changes("native 64-bit shared memory atomics", [](SampleRequest& sample) { sample.request.target.sharedInt64Atomics = true; });

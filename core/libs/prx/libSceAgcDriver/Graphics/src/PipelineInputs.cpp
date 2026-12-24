@@ -29,7 +29,7 @@ struct TargetFlag {
     bool ShaderRecompiler::SpirvTarget::*member;
 };
 
-constexpr std::array<TargetFlag, 14> targetFlags{{
+constexpr std::array<TargetFlag, 15> targetFlags{{
     {"pixelWave32Subgroups", &ShaderRecompiler::SpirvTarget::pixelWave32Subgroups},
     {"robustBufferAccess2", &ShaderRecompiler::SpirvTarget::robustBufferAccess2},
     {"exactRobustLoads", &ShaderRecompiler::SpirvTarget::exactRobustLoads},
@@ -44,6 +44,7 @@ constexpr std::array<TargetFlag, 14> targetFlags{{
     {"spannedUnreachableStays", &ShaderRecompiler::SpirvTarget::spannedUnreachableStays},
     {"spannedUnreachableVerify", &ShaderRecompiler::SpirvTarget::spannedUnreachableVerify},
     {"twoLaneSpanReadInline", &ShaderRecompiler::SpirvTarget::twoLaneSpanReadInline},
+    {"nativeMinMaxF32", &ShaderRecompiler::SpirvTarget::nativeMinMaxF32},
 }};
 
 constexpr std::array<const char*, 2> storageReadFormatNames{"storageReadFormats0", "storageReadFormats1"};
