@@ -93,6 +93,9 @@ void TestPackets() {
     Require(ExpectFailure([&] { MergeEngines(truncated, {}); }).find("truncated") != std::string::npos, "a truncated type-3 packet did not throw");
     const std::vector<std::uint32_t> rewind{Type3(OpNop, 1), 0u, Type3(OpRewind, 1), 0u, Type3(OpNop, 1), 0u};
     Require(ExpectFailure([&] { MergeEngines(rewind, {}); }).find("a REWIND packet in a submitted draw command buffer") != std::string::npos, "a REWIND packet in a submitted draw command buffer did not throw");
+    const std::vector<std::uint32_t> released{Type3(OpNop, 1), 0x11111111u, Type3(OpRewind, 1), 0x80000000u, Type3(OpNop, 1), 0x22222222u};
+    const std::vector<std::uint32_t> afterRewind{Type3(OpNop, 1), 0x11111111u, Type3(OpNop, 1), 0x22222222u};
+    Require(MergeEngines(released, {}) == afterRewind, "a set-bit REWIND did not let the packets after it run");
     const auto push = [](std::uint32_t* cmd, std::uint32_t size, const char* marker) { return sceGnmInsertPushMarker(cmd, size, marker); };
     const auto set = [](std::uint32_t* cmd, std::uint32_t size, const char* marker) { return sceGnmInsertSetMarker(cmd, size, marker); };
     const auto pushColor = [](std::uint32_t* cmd, std::uint32_t size, const char* marker) { return sceGnmInsertPushColorMarker(cmd, size, marker, 0x11223344u); };
@@ -333,6 +336,18 @@ void EnableSubmitWaitIdle() {
 #endif
 }
 
+void TestTopLevelRewind() {
+    GuestBlock block;
+    auto& labels = block.Data();
+    std::vector<std::uint32_t> draw;
+    WriteData(draw, &labels.first, 1);
+    draw.insert(draw.end(), {Type3(OpRewind, 1), 0x80000000u});
+    WriteData(draw, &labels.second, 2);
+    Require(Submit(draw) == 0, "the submission with a top-level REWIND failed");
+    AgcDriverWaitIdle_nid_postfix();
+    Require(labels.first == 1 && labels.second == 2, "the packets after a set-bit top-level REWIND did not run");
+}
+
 void TestCalledRewind() {
     GuestBlock block;
     auto& labels = block.Data();
@@ -369,6 +384,7 @@ int main(int argc, char** argv) {
         if (!device) return VulkanTestSkipped;
         device.reset();
         EnableSubmitWaitIdle();
+        TestTopLevelRewind();
         TestCalledRewind();
         TestFrameBoundaryWait();
         TestWorkloadSubmit();

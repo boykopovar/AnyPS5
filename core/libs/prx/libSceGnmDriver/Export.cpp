@@ -372,7 +372,8 @@ std::vector<std::uint32_t> MergeEngines(std::span<const std::uint32_t> dcb, std:
                 ++g_drawCounter;
                 break;
             case OpRewind:
-                NotImplemented_nid_no_patch("a REWIND packet in a submitted draw command buffer");
+                if (packet.size() != 2 || (packet[1] & RewindValid) == 0) NotImplemented_nid_no_patch("a REWIND packet in a submitted draw command buffer");
+                break;
             default:
                 Lower(out, packet);
         }
