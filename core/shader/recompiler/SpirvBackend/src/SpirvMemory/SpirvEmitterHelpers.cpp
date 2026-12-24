@@ -299,7 +299,7 @@ void DefineInputs(SpirvEmitterState& state) {
             state.module.AddAnnotation(spv::OpDecorate, state.barycentricReciprocalWVariable, spv::DecorationLocation, emulation.reciprocalWLocation);
         }
     }
-    const bool meshLayer = pixelStage && state.meshBarycentricPixel && std::any_of(state.inputs.begin(), state.inputs.end(), [](const SpirvInputBinding& input) { return input.kind == StageInputKind::Layer; });
+    bool meshLayer = pixelStage && state.meshBarycentricPixel && std::any_of(state.inputs.begin(), state.inputs.end(), [](const SpirvInputBinding& input) { return input.kind == StageInputKind::Layer; });
     if (meshLayer) {
         std::array<bool, 32> used {};
         const auto mark = [&](std::uint32_t location, std::uint32_t count) {
@@ -321,8 +321,8 @@ void DefineInputs(SpirvEmitterState& state) {
         mark(emulation.positionsLocation, 3u);
         mark(emulation.reciprocalWLocation, 1u);
         const auto free = std::find(used.begin(), used.end(), false);
-        if (free == used.end()) throw std::runtime_error("SPIR-V module emission failed: a pixel shader behind a mesh shader reads Layer, and its inputs leave no location to pass it in");
-        state.meshLayerLocation = static_cast<std::uint32_t>(free - used.begin());
+        if (free == used.end()) meshLayer = false;
+        else state.meshLayerLocation = static_cast<std::uint32_t>(free - used.begin());
     }
     for (auto& input : state.inputs) {
         if (pixelStage && input.kind == StageInputKind::Parameter) {

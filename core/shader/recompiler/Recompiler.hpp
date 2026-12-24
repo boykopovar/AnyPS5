@@ -1091,6 +1091,8 @@ struct MeshOutputUse {
     std::uint32_t cullDistances = 0;
     bool layer = false;
     bool layerLocation = false;
+    bool pointSize = false;
+    bool viewportIndex = false;
 };
 
 struct MeshOutputBudget {
