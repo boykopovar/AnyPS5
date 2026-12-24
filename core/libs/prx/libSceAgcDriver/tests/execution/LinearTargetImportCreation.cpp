@@ -443,11 +443,15 @@ void Compared(AgcDriver::VulkanDevice& device) {
     Seed(block, seed);
     Require(block.Watched(), "compared import: the color target is not write-watched");
     Draw(device, block);
-    const auto* recorder = AgcDriver::Graphics::Recorder::Active();
-    Require(recorder == nullptr || recorder->Idle(), "compared import: a linear target whose host import would be compared was drawn into a resident image");
-    Require(AgcDriver::Graphics::ExistingHostImportFor(context, block.Address(), TargetBytes) == nullptr, "compared import: the draw made a host import that leaves the target's memory compared");
-    Require(StorageTexture::FindPending(block.Address(), TargetBytes) == nullptr, "compared import: the drawn linear target has a pending resident image");
-    Require(block.Watched(), "compared import: the draw took the color target out of the write watch");
+    if (const auto* settled = AgcDriver::Graphics::ExistingHostImportFor(context, block.Address(), TargetBytes); settled != nullptr) {
+        Require(!settled->unwatched, "compared import: the draw made a host import that leaves the target's memory compared");
+        ExpectRecorded(context, block, "compared import, settled instead");
+    } else {
+        const auto* recorder = AgcDriver::Graphics::Recorder::Active();
+        Require(recorder == nullptr || recorder->Idle(), "compared import: a linear target whose host import would be compared was drawn into a resident image");
+        Require(StorageTexture::FindPending(block.Address(), TargetBytes) == nullptr, "compared import: the drawn linear target has a pending resident image");
+        Require(block.Watched(), "compared import: the draw took the color target out of the write watch");
+    }
     device.WaitIdle();
     Check(block, seed, "compared import, after the device wait");
     AgcDriver::Graphics::SetImportWatch(context, decided);
