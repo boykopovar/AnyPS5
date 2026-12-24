@@ -1242,13 +1242,11 @@ extern "C" void SyncWrittenPaths_nid_no_patch() {
     auto& registry = Written();
     std::lock_guard serial(registry.syncMutex);
     const auto start = Now();
-    WriteMark mark;
+    const auto mark = registry.mark;
     std::vector<PendingPath> pending;
     {
         std::lock_guard lock(registry.mutex);
         pending.reserve(registry.dirty.size());
-        mark = registry.mark;
-        registry.mark = start;
         for (auto entry = registry.dirty.begin(); entry != registry.dirty.end(); ++entry) {
             pending.push_back({entry, entry->second});
             entry->second = false;
@@ -1274,12 +1272,15 @@ extern "C" void SyncWrittenPaths_nid_no_patch() {
             if (changed && time && flushed.insert(path).second) FlushPath(path);
         });
         if (!changed) continue;
+        bool parentRequired = item.dirty;
         attempt(item, [&] {
-            for (auto ancestor = path.parent_path(); changed && ancestor.has_relative_path() && (item.dirty || !flushed.contains(ancestor));
+            for (auto ancestor = path.parent_path(); changed && ancestor.has_relative_path() && !flushed.contains(ancestor);
                  ancestor = ancestor.parent_path()) {
                 attempt(item, [&] {
-                    changed = item.dirty || ChangedSince(ancestor, mark);
-                    if (changed && flushed.insert(ancestor).second) FlushPath(ancestor);
+                    changed = std::exchange(parentRequired, false) || ChangedSince(ancestor, mark);
+                    if (!changed) return;
+                    flushed.insert(ancestor);
+                    FlushPath(ancestor);
                 });
             }
         });
@@ -1290,6 +1291,7 @@ extern "C" void SyncWrittenPaths_nid_no_patch() {
             if (item.failed) item.entry->second = true;
             else if (item.missing && !item.entry->second) registry.dirty.erase(item.entry);
         }
+        if (!failure) registry.mark = start;
     }
     if (failure) std::rethrow_exception(failure);
 }
