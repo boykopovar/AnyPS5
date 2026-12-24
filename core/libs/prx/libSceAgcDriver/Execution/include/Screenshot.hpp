@@ -5,9 +5,15 @@
 #include <cstdint>
 #include <filesystem>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 
 namespace AgcDriver::Screenshot {
+
+class WriteError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 enum class PixelFormat {
     Bgra8,
