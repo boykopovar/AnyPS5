@@ -289,7 +289,10 @@ void NodeListCopy(XmlHandle* self, const XmlHandle* other) {
         return;
     }
     const std::shared_ptr<NodeListState> source = StateOf(other, localOther, fn);
-    if (source == nullptr) return;
+    if (source == nullptr) {
+        if (oldState == nullptr) WriteGuestHandle(self, XmlHandle{nullptr}, fn);
+        return;
+    }
     Attach(self, source->allocator, source->userData, &source->items, fn);
     if (oldState != nullptr && localSelf.impl != localOther.impl) {
         FreeClaimedBlock(localSelf.impl, ClaimOwnedBlock(localSelf.impl, self, oldState.get()));

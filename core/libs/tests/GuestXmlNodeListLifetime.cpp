@@ -494,6 +494,50 @@ void TestCopyLostSourcePreservesDestinationBeforeBlockRead() {
     Require(CountLivePoolBlocks(allocator) == 0, "the destination block is freed");
 }
 
+void TestCopyLostSourceLeavesUnownedDestinationNull() {
+    TestAllocator allocator{};
+    XmlHandle donor{nullptr};
+    StartListInto(allocator, &donor);
+    const XmlNodeId donorItem{reinterpret_cast<void*>(0x3333), reinterpret_cast<void*>(0x4444), 3};
+    Require(XmlDom::NodeListInsertLast(&donor, donorItem) == 0, "insertLast on the other list");
+    void* const donorBlock = donor.impl;
+
+    XmlHandle dest = donor;
+
+    XmlHandle source{nullptr};
+    StartListInto(allocator, &source);
+    const XmlNodeId sourceItem{reinterpret_cast<void*>(0x5555), reinterpret_cast<void*>(0x6666), 4};
+    Require(XmlDom::NodeListInsertLast(&source, sourceItem) == 0, "insertLast on the source");
+
+    XmlHandle other = source;
+    std::thread terminator = ArmTerminator(&other, source.impl);
+    bool threw = false;
+    try {
+        XmlDom::NodeListCopy(&dest, &other);
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    terminator.join();
+
+    Require(!threw, "a copy whose source terminates during validation does not throw");
+    Require(dest.impl == nullptr, "the copy clears an unowned destination handle");
+    Require(!XmlDom::NodeListIsAvailable(&dest), "the cleared destination is not available");
+    Require(XmlDom::NodeListLength(&donor) == 1, "the other list keeps its item count");
+    const XmlNodeId kept = XmlDom::NodeListItem(&donor, 0);
+    Require(SameItem(kept, donorItem), "the other list keeps its item");
+    Require(CountLiveBlocks(allocator) == 1, "only the other list block remains live");
+    Require(donor.impl == donorBlock, "the other list keeps its block");
+
+    XmlDom::NodeListDestroy(&dest);
+    Require(CountLiveBlocks(allocator) == 1, "destroying the cleared destination frees no block");
+    Require(XmlDom::NodeListLength(&donor) == 1, "the other list still reports its item after the destination destructor");
+    const XmlNodeId survived = XmlDom::NodeListItem(&donor, 0);
+    Require(SameItem(survived, donorItem), "the other list item survives the destination destructor");
+
+    Require(XmlDom::NodeListTerminate(&donor) == 0, "the other list terminates");
+    Require(CountLiveBlocks(allocator) == 0, "the other list block is freed");
+}
+
 }
 
 int main() {
@@ -507,5 +551,6 @@ int main() {
     TestClearStaleHandleReplacedAfterBlockRead();
     TestCopyLostSourcePreservesDestination();
     TestCopyLostSourcePreservesDestinationBeforeBlockRead();
+    TestCopyLostSourceLeavesUnownedDestinationNull();
     return 0;
 }
