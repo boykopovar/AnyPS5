@@ -7,7 +7,7 @@ if(BUILD_TESTING)
     target_include_directories(guest_appcontent_download_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_appcontent_download_tests PRIVATE libSceAppContent libc)
     configure_windows_unwind(guest_appcontent_download_tests)
-    foreach(quota IN ITEMS 0 1 18014398509481983 18014398509481984 18446744073709551615)
+    foreach(quota IN ITEMS 0 1 2 18014398509481983 18014398509481984 18446744073709551615)
         add_test(NAME guest_appcontent_download_${quota} COMMAND guest_appcontent_download_tests ${quota})
         if(WIN32)
             set_tests_properties(guest_appcontent_download_${quota} PROPERTIES ENVIRONMENT_MODIFICATION

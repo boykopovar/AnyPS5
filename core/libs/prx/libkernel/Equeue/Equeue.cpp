@@ -208,13 +208,27 @@ void KernelEqueuePrivate::MeasureFiles(std::unique_lock<std::mutex>& lock) {
     }
 }
 
+static bool SameWaker(const std::weak_ptr<GuestSockets::WakerState>& entry, const GuestSockets::WakerState* waker) {
+    const auto state = entry.lock();
+    return state && state.get() == waker;
+}
+
+static void RemovePoller(std::vector<std::weak_ptr<GuestSockets::WakerState>>& pollers, const GuestSockets::WakerState* waker) {
+    const auto found = std::find_if(pollers.begin(), pollers.end(), [waker](const auto& entry) { return SameWaker(entry, waker); });
+    if (found != pollers.end()) pollers.erase(found);
+}
+
 void KernelEqueuePrivate::WakePollers() {
-    for (const auto waker : m_pollers) {
-        GuestSockets::Wake(waker);
+    for (auto it = m_pollers.begin(); it != m_pollers.end();) {
+        if (!GuestSockets::Wake(*it)) {
+            it = m_pollers.erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 
-void KernelEqueuePrivate::GatherInterests(WaitSet& wait, std::uintptr_t waker, bool nested) {
+void KernelEqueuePrivate::GatherInterests(WaitSet& wait, GuestSockets::WakerState* waker, bool nested) {
     for (const auto& e : m_events) {
         if (!e.enabled) {
             continue;
@@ -238,29 +252,26 @@ void KernelEqueuePrivate::GatherInterests(WaitSet& wait, std::uintptr_t waker, b
     }
 }
 
-void KernelEqueuePrivate::GatherWatched(WaitSet& wait, const std::shared_ptr<KernelEqueuePrivate>& queue, std::uintptr_t waker) {
+void KernelEqueuePrivate::GatherWatched(WaitSet& wait, const std::shared_ptr<KernelEqueuePrivate>& queue, GuestSockets::WakerState* waker) {
     std::lock_guard lock(queue->m_mutex);
     if (queue->m_closed) {
         return;
     }
-    queue->m_pollers.push_back(waker);
+    queue->m_pollers.push_back(waker->weak_from_this());
     wait.queues.push_back(queue);
     queue->GatherInterests(wait, waker, true);
 }
 
-void KernelEqueuePrivate::ReleaseWatched(WaitSet& wait, std::uintptr_t waker) {
+void KernelEqueuePrivate::ReleaseWatched(WaitSet& wait, GuestSockets::WakerState* waker) {
     for (const auto& queue : wait.queues) {
         std::lock_guard lock(queue->m_mutex);
-        const auto found = std::find(queue->m_pollers.begin(), queue->m_pollers.end(), waker);
-        if (found != queue->m_pollers.end()) {
-            queue->m_pollers.erase(found);
-        }
+        RemovePoller(queue->m_pollers, waker);
     }
     wait.queues.clear();
 }
 
 void KernelEqueuePrivate::WaitForDescriptors(std::unique_lock<std::mutex>& lock, std::uint64_t deadlineNanos) {
-    const auto waker = GuestSockets::CurrentWaker();
+    GuestSockets::WakerState* const waker = GuestSockets::CurrentWaker();
     WaitSet wait;
     GatherInterests(wait, waker, false);
     if (wait.repoll) {
@@ -269,11 +280,11 @@ void KernelEqueuePrivate::WaitForDescriptors(std::unique_lock<std::mutex>& lock,
             deadlineNanos = soon;
         }
     }
-    m_pollers.push_back(waker);
+    m_pollers.push_back(waker->weak_from_this());
     if (!wait.queues.empty()) {
         PollEvents();
         if (std::any_of(m_events.begin(), m_events.end(), [](const KernelEqueueEvent& event) { return event.enabled && event.triggered; })) {
-            m_pollers.erase(std::find(m_pollers.begin(), m_pollers.end(), waker));
+            RemovePoller(m_pollers, waker);
             ReleaseWatched(wait, waker);
             return;
         }
@@ -290,11 +301,13 @@ void KernelEqueuePrivate::WaitForDescriptors(std::unique_lock<std::mutex>& lock,
         waited = GuestSockets::WaitAny(wait.interests, deadlineNanos);
     } catch (...) {
         ReleaseWatched(wait, waker);
+        lock.lock();
+        RemovePoller(m_pollers, waker);
         throw;
     }
     ReleaseWatched(wait, waker);
     lock.lock();
-    m_pollers.erase(std::find(m_pollers.begin(), m_pollers.end(), waker));
+    RemovePoller(m_pollers, waker);
     if (!waited) {
         m_cond.WaitUntil(lock, deadlineNanos);
     }
@@ -790,6 +803,23 @@ int APS5_VABI sceKernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int
         return fail(SCE_KERNEL_ERROR_EFAULT);
     }
     if (out == nullptr) GuestFault_nid_no_patch(__func__);
+    const auto writable = [](void* pointer, std::size_t bytes) {
+        const int savedErrno = errno;
+        bool result = false;
+        try {
+            result = GuestWritable_nid_no_patch(pointer, bytes);
+        } catch (...) {
+            result = false;
+        }
+        errno = savedErrno;
+        return result;
+    };
+    if (!writable(ev, sizeof(*ev))) {
+        return fail(SCE_KERNEL_ERROR_EFAULT);
+    }
+    if (!writable(out, sizeof(*out))) {
+        return SCE_KERNEL_ERROR_EFAULT;
+    }
     KernelUseconds localTimo{};
     if (timo != nullptr) {
         const int savedErrno = errno;

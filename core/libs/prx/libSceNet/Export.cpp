@@ -3778,6 +3778,13 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
         std::vector<pollfd> descriptors(watches.size());
         for (std::size_t index = 0; index < descriptors.size(); ++index) {
             descriptors[index].fd = watches[index].native;
+#ifdef __linux__
+            const auto& socket = watches[index].socket;
+            const bool neverConnected = watches[index].kernelOwner
+                ? KernelSocketNeverConnected_nid_no_patch(watches[index].descriptor)
+                : socket.type == NET_SOCK_STREAM && !socket.connectAttempted && !socket.listening;
+            if (neverConnected) descriptors[index].fd = -1;
+#endif
             if (watches[index].registration->events & 1) descriptors[index].events |= POLLIN;
             if (watches[index].registration->events & 2) descriptors[index].events |= POLLOUT;
         }
@@ -4429,7 +4436,7 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = (sockType == NET_SOCK_DGRAM || sockType == NET_SOCK_DGRAM_P2P) ? SOCK_DGRAM : SOCK_STREAM;
         struct addrinfo* list = nullptr;
-        int rc = getaddrinfo(hostStr.c_str(), portStr.c_str(), &hints, &list);
+        int rc = getaddrinfo(DnsOverride::LookupNode(hostStr).c_str(), portStr.c_str(), &hints, &list);
         bool freeNow = false;
         {
             std::lock_guard stateLk(state->mutex);

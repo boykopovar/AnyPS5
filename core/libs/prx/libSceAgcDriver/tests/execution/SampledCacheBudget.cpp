@@ -2249,7 +2249,7 @@ void clampedSliceViewTests(Context context) {
     Require(DescribeSurface(slice).guestBytes >= (1ull << 30u), "the array fixture is smaller than the views that are read as their first slice");
     slice.depthOrLastArray = 0;
     GuestTextureResource gcn{};
-    gcn.baseAddress = 0x7e0000000000ull;
+    gcn.baseAddress = surface.Address();
     gcn.width = side;
     gcn.height = side;
     gcn.format = 20;
