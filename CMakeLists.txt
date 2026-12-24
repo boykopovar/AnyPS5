@@ -800,6 +800,9 @@ if(BUILD_TESTING)
         add_test(NAME relinker_seed_manifest COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_relinker_seed_manifest.py)
         set_tests_properties(relinker_seed_manifest PROPERTIES TIMEOUT 20)
+        add_test(NAME relinker_benchmark_arguments COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_relinker_benchmark_arguments.py)
+        set_tests_properties(relinker_benchmark_arguments PROPERTIES TIMEOUT 20)
         add_test(NAME sanitizer_report COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_sanitizer_report.py)
         set_tests_properties(sanitizer_report PROPERTIES TIMEOUT 20)
@@ -980,6 +983,10 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_errors.py)
         add_test(NAME pr_overlap_branch_scan COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_branch_scan.py BranchScanTests)
+        add_test(NAME pr_overlap_branch_scan_probes COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_branch_scan.py BranchProbeTests)
+        add_test(NAME pr_overlap_branch_scan_cache COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_branch_scan.py BranchCacheTests)
         add_test(NAME pr_overlap_branch_scan_paths COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_branch_scan.py BranchPathTests)
         add_test(NAME pr_overlap_branch_scan_selection COMMAND ${Python3_EXECUTABLE}
@@ -1243,15 +1250,25 @@ if(BUILD_TESTING)
         add_test(NAME presentmon_compare COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_presentmon_compare.py)
         set_tests_properties(presentmon_compare PROPERTIES TIMEOUT 30)
+        add_test(NAME presentmon_manifest_path COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_presentmon_manifest_path.py)
+        set_tests_properties(presentmon_manifest_path PROPERTIES TIMEOUT 30)
         add_test(NAME benchmark_compare COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_benchmark_compare.py)
         set_tests_properties(benchmark_compare PROPERTIES TIMEOUT 30)
         add_test(NAME frame_replay_report COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_replay_report.py)
         set_tests_properties(frame_replay_report PROPERTIES TIMEOUT 30)
-        add_test(NAME frame_replay_compare COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_replay_compare.py)
-        set_tests_properties(frame_replay_compare PROPERTIES TIMEOUT 30)
+        foreach(shard RANGE 0 2)
+            if(shard EQUAL 0)
+                set(frame_replay_compare_test_name frame_replay_compare)
+            else()
+                set(frame_replay_compare_test_name frame_replay_compare_shard_${shard})
+            endif()
+            add_test(NAME ${frame_replay_compare_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_replay_compare.py --shard ${shard}/3)
+            set_tests_properties(${frame_replay_compare_test_name} PROPERTIES TIMEOUT 30)
+        endforeach()
         add_test(NAME title_run COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_title_run.py)
         set_tests_properties(title_run PROPERTIES TIMEOUT 60)
@@ -1271,6 +1288,9 @@ if(BUILD_TESTING)
         add_test(NAME relinker_fuzz_seeds COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_relinker_fuzz_seeds.py)
         set_tests_properties(relinker_fuzz_seeds PROPERTIES TIMEOUT 20)
+        add_test(NAME relinker_benchmark_image COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_relinker_benchmark_image.py)
+        set_tests_properties(relinker_benchmark_image PROPERTIES TIMEOUT 20)
         foreach(ctest_bundle_class Prepare Finish Path Cli CMake Repeat)
             string(TOLOWER "${ctest_bundle_class}" ctest_bundle_group)
             add_test(NAME ctest_bundle_${ctest_bundle_group} COMMAND ${Python3_EXECUTABLE}
