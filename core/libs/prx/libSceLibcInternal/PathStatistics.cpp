@@ -1,4 +1,5 @@
 #include "prx/libSceLibcInternal/include/Api.hpp"
+#include "prx/libSceLibcInternal/include/Statvfs.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/File/include/File.hpp"
@@ -18,13 +19,10 @@
 #include <unistd.h>
 #endif
 #ifdef __APPLE__
-#include "prx/libSceLibcInternal/include/Statvfs.hpp"
 #include <cstring>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #endif
-
-struct LibcStatvfs;
 
 namespace {
 int Fail(int error) {
@@ -51,7 +49,7 @@ int HostError(int error) {
 }
 
 #ifdef __APPLE__
-int PathVolume(const std::filesystem::path& path, bool directory, LibcStatvfs* output) {
+int PathVolume(const std::filesystem::path& path, bool directory, LibcStatvfs& output) {
     struct statvfs host{};
     if (::statvfs(path.c_str(), &host) != 0) return Fail(HostError(errno));
     if (directory) {
@@ -59,7 +57,6 @@ int PathVolume(const std::filesystem::path& path, bool directory, LibcStatvfs* o
         if (::stat(path.c_str(), &file) != 0) return Fail(HostError(errno));
         if (!S_ISDIR(file.st_mode)) return Fail(20);
     }
-    if (output == nullptr) return Fail(14);
     KernelStatfs volume{};
     if (host.f_flag & ST_RDONLY) volume.f_flags |= 0x1;
     if (host.f_flag & ST_NOSUID) volume.f_flags |= 0x8;
@@ -71,8 +68,7 @@ int PathVolume(const std::filesystem::path& path, bool directory, LibcStatvfs* o
     volume.f_files = host.f_files;
     volume.f_ffree = static_cast<std::int64_t>(host.f_favail);
     volume.f_namemax = static_cast<std::uint32_t>(host.f_namemax);
-    const LibcStatvfs result = StatvfsFromStatfs(volume);
-    if (!GuestCopyOut_nid_no_patch(output, &result, sizeof(result))) return Fail(14);
+    output = StatvfsFromStatfs(volume);
     return 0;
 }
 #else
@@ -153,7 +149,7 @@ int OpenMetadata(const std::filesystem::path& path, bool directory) {
 }
 
 extern "C" int APS5_VABI statvfs_nid_postfix(const char* path, LibcStatvfs* output) {
-    if (path == nullptr || output == nullptr) return Fail(14);
+    if (path == nullptr) return Fail(14);
     std::string guestPath;
     if (const int error = CopyGuestPath_nid_no_patch(path, guestPath)) return Fail(error);
     if (guestPath.empty()) return Fail(2);
@@ -162,24 +158,24 @@ extern "C" int APS5_VABI statvfs_nid_postfix(const char* path, LibcStatvfs* outp
     const bool directory = last == '/' || last == '\\' || FinalPathComponentIsDot_nid_no_patch(guestPath.c_str());
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(guestPath.c_str(), native, false, true)) return Fail(error);
+    LibcStatvfs result{};
     KernelStatfs volume{};
     int archiveError = 0;
     if (ArchivePathStatfs_nid_no_patch(native, &volume, &archiveError)) {
         if (archiveError) return Fail(archiveError);
-        const LibcStatvfs result = StatvfsFromStatfs(volume);
-        if (!GuestCopyOut_nid_no_patch(output, &result, sizeof(result))) return Fail(14);
-        errno = saved;
-        return 0;
-    }
+        result = StatvfsFromStatfs(volume);
+    } else {
 #ifdef __APPLE__
-    if (PathVolume(native, directory, output) != 0) return -1;
-    errno = saved;
-    return 0;
+        if (PathVolume(native, directory, result) != 0) return -1;
 #else
-    const int descriptor = OpenMetadata(native, directory);
-    if (descriptor < 0) return -1;
-    const Descriptor owner{descriptor};
-    errno = saved;
-    return fstatvfs_nid_postfix(descriptor, output);
+        const int descriptor = OpenMetadata(native, directory);
+        if (descriptor < 0) return -1;
+        const Descriptor owner{descriptor};
+        if (fstatvfs_nid_postfix(descriptor, &result) != 0) return -1;
 #endif
+    }
+    const bool copied = GuestCopyOut_nid_no_patch(output, &result, sizeof(result));
+    errno = saved;
+    if (!copied) GuestFault_nid_no_patch(__func__);
+    return 0;
 }

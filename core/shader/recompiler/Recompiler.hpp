@@ -144,7 +144,9 @@ enum class ColorExportPacking : std::uint8_t {
     UintMask8,
     UintMask16,
     UintClamp10_10_10_2,
-    UintMask10_10_10_2
+    UintMask10_10_10_2,
+    Sint,
+    Unorm4_4_4_4Truncated
 };
 
 enum class RasterPrimitive : std::uint8_t {
@@ -403,6 +405,7 @@ struct SpirvTarget {
     bool meshWindowBuffer = false;
     bool hostInterpolationFirst = false;
     bool shaderImageMinLod = false;
+    bool nullDescriptor = false;
     bool float16WidenNans = false;
     bool float16NarrowNans = false;
     bool float16HostNans = false;
@@ -412,6 +415,7 @@ struct SpirvTarget {
     bool spannedUnreachableVerify = false;
     bool bindlessImages = false;
     bool twoLaneSpanReadInline = false;
+    bool runtimeBufferDescriptors = false;
     bool allowBdaLookupUnroll = false;
 };
 
@@ -541,6 +545,7 @@ struct RecompileRequest {
     BindingLayout layout;
     std::optional<GraphicsCompileContext> graphics;
     bool useCache = true;
+    std::optional<bool> gcnGuestShaders;
 };
 
 inline std::uint32_t TessellationInstancePatches(const RecompileRequest& request) {
@@ -743,16 +748,19 @@ struct DescriptorBinding {
     // (a producer that does not fill it) must be treated as written.
     ElementFlags bufferWritten;
     ElementFlags samplerUnnormalized;
+    ElementFlags samplerScaledUnnormalized;
     ElementFlags samplerIntegerBorder;
     ElementFlags samplerCoordinatesIgnored;
     ElementFlags imageUnnormalized;
     ElementFlags imageUnnormalizedBaseLevel;
+    ElementFlags imageUnnormalizedScaled;
     std::vector<std::uint64_t> imageSamplers;
     ElementFlags bufferRead;
     std::vector<std::uint32_t> bufferExtent;
     std::vector<std::uint32_t> bufferReadBound;
     std::vector<std::uint32_t> bufferReadExtent;
     std::vector<ImageOverwrite> imageOverwrites;
+    std::vector<std::uint32_t> imageMips;
 };
 
 struct ImageTableEntryPoison {
@@ -964,6 +972,7 @@ struct CompiledShaderArtifact {
     bool dispatchThreadLimit = false;
     std::uint32_t splitStateLanes = 0;
     std::uint32_t scratchPoolSlotDwords = 0;
+    std::uint32_t geometryItemDwords = 0;
     std::vector<std::uint32_t> parameterExports;
     std::vector<FragmentParameter> fragmentParameters;
     BarycentricEmulation barycentricEmulation;
@@ -1091,6 +1100,7 @@ struct MeshOutputBudget {
 
 [[nodiscard]] RecompileResult Recompile(const RecompileRequest& request);
 [[nodiscard]] std::string SpecializationConstantName(std::uint32_t id);
+[[nodiscard]] std::vector<std::uint64_t> SpecializedModuleKey(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants);
 
 struct ResourceCapture;
 [[nodiscard]] std::shared_ptr<const RecompileResult> Recompile(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit = nullptr);
