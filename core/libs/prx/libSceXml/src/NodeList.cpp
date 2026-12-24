@@ -115,13 +115,26 @@ void WriteGuestHandle(XmlHandle* guest, const XmlHandle& value, const char* func
     }
 }
 
-std::shared_ptr<NodeListState> StateOf(const XmlHandle& self, const char* function) {
+bool HandleCleared(const XmlHandle* guest, const char* function) {
+    XmlHandle current{};
+    if (!CopyInGuest(current, guest)) {
+        throw std::logic_error(std::string(function) + ": reading an unreadable object");
+    }
+    return current.impl == nullptr;
+}
+
+std::shared_ptr<NodeListState> StateOf(const XmlHandle* guest, const XmlHandle& self, const char* function) {
     NodeListState* state = nullptr;
     if (!CopyInGuest(state, reinterpret_cast<NodeListState* const*>(self.impl))) {
+        if (HandleCleared(guest, function)) return nullptr;
         throw std::logic_error(std::string(function) + ": reading an unreadable node list block");
     }
-    std::shared_ptr<NodeListState> registeredState = LookupLiveState(self.impl);
-    if (registeredState == nullptr || registeredState.get() != state) {
+    const std::shared_ptr<NodeListState> registeredState = LookupLiveState(self.impl);
+    if (registeredState == nullptr) {
+        if (HandleCleared(guest, function)) return nullptr;
+        throw std::logic_error(std::string(function) + ": invalid node list state");
+    }
+    if (registeredState.get() != state) {
         throw std::logic_error(std::string(function) + ": invalid node list state");
     }
     return registeredState;
@@ -135,7 +148,7 @@ std::shared_ptr<NodeListState> RequireLiveState(const XmlHandle* self, const cha
     RequireHandle(self, function);
     const XmlHandle localSelf = ReadGuestHandle(self, function);
     if (localSelf.impl == nullptr) return nullptr;
-    return StateOf(localSelf, function);
+    return StateOf(self, localSelf, function);
 }
 
 XmlNodeId NullNode() {
@@ -219,7 +232,8 @@ bool DestroyNodeList(XmlHandle* self, const char* function) {
     RequireHandle(self, function);
     const XmlHandle localSelf = ReadGuestHandle(self, function);
     if (localSelf.impl == nullptr) return false;
-    const std::shared_ptr<NodeListState> state = StateOf(localSelf, function);
+    const std::shared_ptr<NodeListState> state = StateOf(self, localSelf, function);
+    if (state == nullptr) return false;
     WriteGuestHandle(self, XmlHandle{nullptr}, function);
     FreeClaimedBlock(localSelf.impl, ClaimLiveBlock(localSelf.impl, state.get()));
     return true;
@@ -259,22 +273,22 @@ void NodeListCopy(XmlHandle* self, const XmlHandle* other) {
     RequireHandle(other, fn);
     const XmlHandle localOther = ReadGuestHandle(other, fn);
     if (self == other) {
-        if (localOther.impl != nullptr) StateOf(localOther, fn);
+        if (localOther.impl != nullptr) StateOf(other, localOther, fn);
         if (!IsGuestWritable(self, sizeof(XmlHandle))) {
             throw std::logic_error(std::string(fn) + ": writing to an unwritable object");
         }
         return;
     }
     const XmlHandle localSelf = ReadGuestHandle(self, fn);
-    const std::shared_ptr<NodeListState> oldState = IsOwnedLiveBlock(localSelf.impl, self) ? StateOf(localSelf, fn) : nullptr;
-    if (localOther.impl == nullptr) {
+    const std::shared_ptr<NodeListState> oldState = IsOwnedLiveBlock(localSelf.impl, self) ? StateOf(self, localSelf, fn) : nullptr;
+    const std::shared_ptr<NodeListState> source = localOther.impl != nullptr ? StateOf(other, localOther, fn) : nullptr;
+    if (source == nullptr) {
         WriteGuestHandle(self, XmlHandle{nullptr}, fn);
         if (oldState != nullptr) {
             FreeClaimedBlock(localSelf.impl, ClaimOwnedBlock(localSelf.impl, self, oldState.get()));
         }
         return;
     }
-    const std::shared_ptr<NodeListState> source = StateOf(localOther, fn);
     Attach(self, source->allocator, source->userData, &source->items, fn);
     if (oldState != nullptr && localSelf.impl != localOther.impl) {
         FreeClaimedBlock(localSelf.impl, ClaimOwnedBlock(localSelf.impl, self, oldState.get()));
