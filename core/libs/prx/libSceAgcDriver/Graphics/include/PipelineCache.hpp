@@ -41,6 +41,12 @@ public:
     static std::uint64_t LoadedBytes();
     static bool AffordsSave(std::uint64_t available, std::uint64_t held, std::uint64_t reserve, std::uint64_t putOffInARow);
     static std::optional<std::uint64_t> ParseSetting(std::string_view text, unsigned shift);
+    void NoteComputeCreate(std::chrono::steady_clock::duration elapsed);
+    bool BackgroundCheckpointActive();
+    void WaitForBackgroundCheckpoint();
+    void DisableBackgroundCheckpoints();
+    void SetBackgroundCheckpointsSuspended(bool suspended);
+    void SetForegroundPrebuildPending(bool pending);
 
     friend struct PipelineCacheTestAccess;
 
@@ -71,6 +77,9 @@ private:
     std::optional<FileHeader> readHeader() const;
     void load(std::vector<std::byte>& initialData);
     void save(bool final, bool waitForPipelines);
+    enum class SaveSkip { None, Pipelines, File };
+    void saveSnapshot(bool final, bool waitForPipelines, bool retried, SaveSkip& skip);
+    void armCheckpointLocked();
     static std::chrono::seconds SaveInterval(std::uint64_t lastSaveBytes);
     void run();
 
@@ -89,6 +98,12 @@ private:
     std::atomic<std::uint64_t> copiedBytes{0};
     std::mutex mutex;
     std::condition_variable wake;
+    unsigned busyAttempts = 0;
+    bool foregroundPrebuildPending = false;
+    bool checkpointsDisabled = false;
+    bool checkpointsSuspended = false;
+    std::chrono::steady_clock::duration pendingComputeTime{};
+    std::chrono::steady_clock::time_point checkpointUntil{};
     bool stopping = false;
     std::atomic<bool> skippedSave{false};
     std::thread saver;

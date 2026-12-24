@@ -30,6 +30,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace AgcDriver::DriverDetail {
@@ -118,15 +119,15 @@ bool SplitWaveCandidate(const ShaderRecompiler::RecompileRequest& request, std::
 bool StartStagedBuild(const std::shared_ptr<VulkanDevice>& device, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& staged, std::uint64_t address) {
     if (device == nullptr) return false;
     if (const auto limit = MaxComputeSpirvWords(); limit != 0 && staged->spirv.size() > limit) return false;
-    const auto ahead = device->ComputePipelineAhead(*staged);
+    const auto ahead = device->ComputePipelineAhead(*staged, true);
     if (ahead != VulkanDevice::PipelineAhead::Start) return ahead == VulkanDevice::PipelineAhead::Building || ahead == VulkanDevice::PipelineAhead::Built;
     const char* form = staged->groupMultiplier > 1u && staged->windowSelects ? "split-wave and window-select" : staged->groupMultiplier > 1u ? "split-wave" : "window-select";
     std::fprintf(stderr, "[staged-form] 0x%llx: building the %s form in the background; its dispatches run the plain form until it is built\n", static_cast<unsigned long long>(address), form);
     try {
-        SubmitComputePrebuild([device, staged, address, form] {
+        SubmitComputePrebuild([device, staged, address, form, submitter = std::this_thread::get_id()] {
             const auto started = std::chrono::steady_clock::now();
             try {
-                device->PrebuildComputePipeline(*staged, address);
+                device->PrebuildComputePipeline(*staged, address, std::this_thread::get_id() != submitter);
                 const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
                 if (device->ComputePipelineReady(*staged)) std::fprintf(stderr, "[staged-form] 0x%llx: the %s form was built in %.0f ms; its dispatches switch to it\n", static_cast<unsigned long long>(address), form, ms);
                 else std::fprintf(stderr, "[staged-form] 0x%llx: the %s form was not built after %.0f ms; its dispatches keep the plain form\n", static_cast<unsigned long long>(address), form, ms);
@@ -912,10 +913,10 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         parked.resolvedAt = std::chrono::steady_clock::now();
         bool reserved = false;
         try {
-            reserved = compiledResult != nullptr && (indirectArguments == 0 || compiledResult->spirv.size() < ColdIndirectCheckWords()) && localDevice->ComputePipelineAhead(*compiledResult) == VulkanDevice::PipelineAhead::Start;
+            reserved = compiledResult != nullptr && (indirectArguments == 0 || compiledResult->spirv.size() < ColdIndirectCheckWords()) && localDevice->ComputePipelineAhead(*compiledResult, true) == VulkanDevice::PipelineAhead::Start;
             if (reserved) {
-                SubmitComputePrebuild([localDevice, compiledResult, address] {
-                    try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (...) {}
+                SubmitComputePrebuild([localDevice, compiledResult, address, submitter = std::this_thread::get_id()] {
+                    try { localDevice->PrebuildComputePipeline(*compiledResult, address, std::this_thread::get_id() != submitter); } catch (...) {}
                 });
             }
         } catch (...) {
