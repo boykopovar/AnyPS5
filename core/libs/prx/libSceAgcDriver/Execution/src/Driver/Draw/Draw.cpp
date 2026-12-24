@@ -684,7 +684,8 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     const bool checkEmpty = emptyIndirectSkip && drawParameters.indirect && !programs.empty();
     const auto known = checkEmpty ? cpuIndirectPrograms.find(programs.front().binary.codeAddress) : cpuIndirectPrograms.end();
     const bool classified = known != cpuIndirectPrograms.end() && known->second.classified;
-    if (checkEmpty && (classified || !AnyRecordSeemsToDraw(*drawParameters.indirect, recordDraws))) {
+    const bool readOnCpu = known != cpuIndirectPrograms.end() && !classified && Graphics::IndirectRecordsReadOnCpu(known->second.variant);
+    if (checkEmpty && !(readOnCpu && AnyRecordSeemsToDraw(*drawParameters.indirect, recordDraws))) {
         const auto settledRecords = [&] {
             const auto& records = *drawParameters.indirect;
             const auto& context = localDevice->graphicsContext();
@@ -697,7 +698,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
             if (Graphics::IndirectRecordsPending(context, records.arguments, argumentBytes)) return false;
             return !records.countIndirect || !Graphics::IndirectRecordsPending(context, records.countAddress, 4);
         };
-        const bool learned = known != cpuIndirectPrograms.end() && !classified && Graphics::IndirectRecordsReadOnCpu(known->second.variant) && settledRecords();
+        const bool learned = readOnCpu && settledRecords();
         if (!classified && !learned) {
             const auto& indirect = *drawParameters.indirect;
             const auto readStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
