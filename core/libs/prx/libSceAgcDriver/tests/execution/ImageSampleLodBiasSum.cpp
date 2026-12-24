@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
+#include <limits>
 #include <span>
 #include <string>
 #include <vector>
@@ -80,12 +81,16 @@ void FillTexture() {
     }
 }
 
-void Draw(AgcDriver::VulkanDevice& device, std::array<std::uint32_t, 8> texture, std::array<std::uint32_t, 4> sampler, float bias) {
+void Draw(AgcDriver::VulkanDevice& device, std::array<std::uint32_t, 8> texture, std::array<std::uint32_t, 4> sampler, float operand, bool explicitLod) {
     const auto& target = device.Target();
     alignas(256) std::array<std::uint32_t, 10> code{};
     std::copy_n(BiasPixelCode.begin(), 3u, code.begin());
-    code[3] = 0x7e020212u;
+    code[3] = explicitLod ? 0x7e080212u : 0x7e020212u;
     std::copy(BiasPixelCode.begin() + 3, BiasPixelCode.end(), code.begin() + 4);
+    if (explicitLod) {
+        code[4] = 0xf0900f08u;
+        code[5] = 0x00610402u;
+    }
     const auto pixelCode = std::span(code).first(10u);
     Pixels.fill(std::byte{0});
 
@@ -115,7 +120,7 @@ void Draw(AgcDriver::VulkanDevice& device, std::array<std::uint32_t, 8> texture,
     std::copy(sampler.begin(), sampler.end(), pixelUserData.begin() + 12);
     pixelUserData[16] = std::bit_cast<std::uint32_t>(CoordinateScale);
     pixelUserData[17] = std::bit_cast<std::uint32_t>(CoordinateScale);
-    pixelUserData[18] = std::bit_cast<std::uint32_t>(bias);
+    pixelUserData[18] = std::bit_cast<std::uint32_t>(operand);
     const std::array<ShaderRecompiler::MemoryRegion, 1> pixelMemory{{{reinterpret_cast<std::uintptr_t>(pixelCode.data()), std::as_bytes(std::span(pixelCode))}}};
     ShaderRecompiler::RecompileRequest fragment{
         {ShaderStage::Fragment, reinterpret_cast<std::uintptr_t>(pixelCode.data()), pixelCode, 0, {}},
@@ -152,12 +157,13 @@ void Draw(AgcDriver::VulkanDevice& device, std::array<std::uint32_t, 8> texture,
 
 struct Case {
     std::uint32_t field;
-    float shaderBias;
+    float operand;
     std::uint32_t level;
+    bool explicitLod = false;
 };
 
 void Check(const Case& sample, bool llvmpipe) {
-    const std::string label = "image sample LOD bias sum: S# field " + std::to_string(sample.field) + " with shader bias " + std::to_string(sample.shaderBias);
+    const std::string label = "image sample LOD bias sum: S# field " + std::to_string(sample.field) + (sample.explicitLod ? " with explicit LOD " : " with shader bias ") + std::to_string(sample.operand);
     std::uint32_t matching = 0;
     for (std::uint32_t pixel = 0; pixel < Width * Height; ++pixel) {
         const auto red = std::to_integer<std::uint32_t>(Pixels[pixel * 4u]);
@@ -178,21 +184,32 @@ int main() {
         if (!device) return VulkanTestSkipped;
         FillTexture();
         const bool llvmpipe = device->DeviceName().find("llvmpipe") != std::string::npos;
-        constexpr std::array<Case, 9> cases{{
+        constexpr std::array<Case, 20> cases{{
             {0u, 0.0f, 2u},
             {0x100u, 0.0f, 3u},
             {0u, 2.0f, 4u},
             {0x1000u, -14.0f, 4u},
-            {0x1facu, -29.0f, 5u},
+            {0x1facu, -29.0f, 6u},
             {0x3000u, 14.0f, 0u},
-            {0x2000u, 32.0f, 2u},
+            {0x2000u, 32.0f, 0u},
             {0x1facu, 0.0f, 6u},
             {0x2000u, 0.0f, 0u},
+            {0x1100u, -20.0f, 3u},
+            {0x1300u, -100.0f, 5u},
+            {0x1100u, -std::numeric_limits<float>::infinity(), 3u},
+            {0x2f00u, 20.0f, 1u},
+            {0x2f00u, std::numeric_limits<float>::infinity(), 1u},
+            {0x1000u, std::numeric_limits<float>::quiet_NaN(), 6u},
+            {0x1100u, -14.0f, 3u, true},
+            {0x1100u, -20.0f, 0u, true},
+            {0x2f00u, 20.0f, 3u, true},
+            {0x2200u, 33.0f, 3u, true},
+            {0x1000u, std::numeric_limits<float>::quiet_NaN(), 6u, true},
         }};
         for (const auto& sample : cases) {
             auto sampler = SamplerDescriptor();
             sampler[2] |= sample.field;
-            Draw(*device, TextureDescriptor(), sampler, sample.shaderBias);
+            Draw(*device, TextureDescriptor(), sampler, sample.operand, sample.explicitLod);
             Check(sample, llvmpipe);
         }
         std::puts("image sample LOD bias sum tests passed");
