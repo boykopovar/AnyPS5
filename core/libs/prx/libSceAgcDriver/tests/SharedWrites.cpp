@@ -275,15 +275,18 @@ void labelPublish() {
     require(GuestArena::GuestArenaWriteSharedBacking_nid_no_patch(label, unchanged.data(), unchanged.size()), "shared writer rejected the label's direct backing");
 #endif
     auto* payload = static_cast<std::uint32_t*>(mapping.data);
+    constexpr std::uint64_t value = Width == sizeof(std::uint64_t) ? 0xa5c3000000000001ull : 1u;
     std::thread writer([&] {
         for (std::uint32_t i = 0; i < 8; ++i) payload[i] = i + 1;
-        const std::uint64_t value = 1;
         StoreOwnBytes(label, std::as_bytes(std::span(&value, 1)).first(Width));
     });
-    while (LoadAlignedLabel(label, Width) != 1) std::this_thread::yield();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (LoadAlignedLabel(label, Width) != value && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    const bool landed = LoadAlignedLabel(label, Width) == value;
     std::array<std::uint32_t, 8> seen{};
     std::memcpy(seen.data(), payload, sizeof(seen));
     writer.join();
+    require(landed, "the label stored over direct backing never held the whole value");
     for (std::uint32_t i = 0; i < 8; ++i) require(seen[i] == i + 1, "a label stored over direct backing was seen before the data written ahead of it");
 }
 
