@@ -1874,7 +1874,9 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
     const DWORD viewProtection = execute ? (access == 2 ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ) : (access == 2 ? PAGE_READWRITE : PAGE_READONLY);
     HANDLE section = nullptr;
     if (filePages != 0) {
-        const HANDLE source = execute ? ReOpenFile(file, GENERIC_READ | GENERIC_EXECUTE | (access == 2 ? GENERIC_WRITE : 0), FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0) : file;
+        const ACCESS_MASK sectionAccess = FILE_READ_DATA | FILE_EXECUTE | (access == 2 ? FILE_WRITE_DATA : 0);
+        const bool reopen = execute && (WindowsHandleAccess_nid_no_patch(file, descriptor, "mmap") & sectionAccess) != sectionAccess;
+        const HANDLE source = reopen ? ReOpenFile(file, GENERIC_READ | GENERIC_EXECUTE | (access == 2 ? GENERIC_WRITE : 0), FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0) : file;
         if (source == INVALID_HANDLE_VALUE) {
             const DWORD error = GetLastError();
             throw std::system_error(error == ERROR_ACCESS_DENIED ? EACCES : EIO, std::generic_category(), "map file: reopen the file with execute access");
@@ -2057,6 +2059,11 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart) 
 #endif
         auto* insidePointer = reinterpret_cast<void*>(inside);
         const auto insideBytes = static_cast<std::size_t>(insideEnd - inside);
+        std::optional<GuestAllocations::Mutation> unreadable;
+        if ((nativeProtection & PROT_READ) == 0) {
+            unreadable.emplace();
+            unreadable->RequireUnpinned(insidePointer, insideBytes);
+        }
 #ifdef _WIN32
         if (nativeProtection != PROT_NONE && hostStack) CommitReservedPages(insidePointer, insideBytes);
         const bool protectedPages = mprotect(insidePointer, insideBytes, nativeProtection) == 0;
@@ -2079,6 +2086,7 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart) 
         const bool protectedPages = mprotect(insidePointer, insideBytes, nativeProtection) == 0;
 #endif
         if (!protectedPages) throw std::system_error(errno, std::generic_category(), "mprotect failed");
+        unreadable.reset();
         if (inside != requested) RecordProtection(requestedPointer, static_cast<std::size_t>(inside - requested), prot);
         NoteGuestStackProtection(inside, insideBytes, (prot & 3) == 3);
         GuestAllocations::GuestAllocationsInvalidate_nid_postfix(inside, insideBytes);
