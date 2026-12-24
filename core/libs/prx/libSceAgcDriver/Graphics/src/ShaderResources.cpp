@@ -672,6 +672,8 @@ struct PrecompareCandidate {
     std::uint64_t bytes;
 };
 
+std::array<std::uint64_t, 4> untrackedKey(std::uint64_t address, std::size_t bytes);
+
 void PrecompareLookups(std::span<const PrecompareCandidate> candidates, std::size_t minimumEntries = ParallelTableMinimumEntries, std::uint64_t minimumBytes = ParallelTableMinimumBytes) {
     const std::uint64_t pendingSerial = StorageTexture::PendingSerial();
     struct Job {
@@ -717,6 +719,12 @@ void PrecompareLookups(std::span<const PrecompareCandidate> candidates, std::siz
         jobs.push_back({entry.serial, candidate.address, static_cast<std::size_t>(candidate.bytes), digested ? &digests : nullptr, digested ? nullptr : &entry.bytes});
         total += candidate.bytes;
     }
+    if (jobs.size() < minimumEntries || total < minimumBytes) return;
+    std::erase_if(jobs, [&](const Job& job) {
+        if (untrackedKey(job.address, job.bytes)[0] == 0) return false;
+        total -= job.bytes;
+        return true;
+    });
     if (jobs.size() < minimumEntries || total < minimumBytes) return;
     std::vector<std::uint8_t> equal(jobs.size(), 2u);
     const std::function<void(std::size_t)> compare = [&](std::size_t index) {

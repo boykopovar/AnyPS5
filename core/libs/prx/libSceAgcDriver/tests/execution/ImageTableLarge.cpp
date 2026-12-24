@@ -262,6 +262,69 @@ void Prove(AgcDriver::VulkanDevice& device, const GuestBlock& block, bool parall
     AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoReresolveCompareAhead, false);
 }
 
+void ProveHinted(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::Graphics::ShaderResources;
+    const GuestBlock block(false);
+    const GuestBlock buffers(false);
+    for (std::uint32_t texture = 0; texture < Records; ++texture) {
+        Fill(block, texture, 0.25f);
+        SetRecord(block, texture, texture);
+    }
+    auto* srt = buffers.Table();
+    auto* output = srt + 64u;
+    auto* keys = srt + 1024u;
+    std::fill(srt, srt + 64u, 0u);
+    for (std::uint32_t record = 0; record < Records; ++record) keys[record] = record;
+    const auto tableView = Buffer(block.Table(), Records * Stride);
+    const auto keyView = Buffer(keys, Records * static_cast<std::uint32_t>(sizeof(std::uint32_t)));
+    const auto outputView = Buffer(output, static_cast<std::uint32_t>(sizeof(Output)));
+    std::copy(tableView.begin(), tableView.end(), srt);
+    std::copy(keyView.begin(), keyView.end(), srt + 4);
+    std::copy(outputView.begin(), outputView.end(), srt + 8);
+    const auto result = Compile(device, block, srt, keys);
+    const AgcDriver::Graphics::CompiledShader shader{ShaderStage::Compute, &result, 0};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto address = AddressOf(block.Texels(0));
+    const auto bytes = RoundUp(static_cast<std::size_t>(Records + Spare) * TextureBytes);
+    AgcDriver::GuestMemory::Unwatch(address, bytes);
+    if (AgcDriver::GuestMemory::UntrackedHint(address, bytes) == 0) {
+#ifdef _WIN32
+        Require(false, "image table large: textures that left the write watch have no untracked hint");
+#endif
+        std::puts("image table large: memory outside the write watch has no untracked hint here, the hinted case is skipped");
+        return;
+    }
+    const auto expectNone = [&](const std::string& what, const auto& step) {
+        const auto before = AgcDriver::Graphics::ImageTableReuses();
+        step();
+        const auto after = AgcDriver::Graphics::ImageTableReuses();
+        const auto compared = after.precompared - before.precompared;
+        const auto used = after.precompareUsed - before.precompareUsed;
+        std::printf("image table large: hinted textures, %s: %llu compared ahead, %llu used\n", what.c_str(), static_cast<unsigned long long>(compared), static_cast<unsigned long long>(used));
+        Require(compared == 0u && used == 0u, "image table large: " + what + " compared textures ahead that have an untracked hint");
+    };
+    std::shared_ptr<ShaderResources> resources;
+    const auto build = [&] { resources = std::make_shared<ShaderResources>(device.graphicsContext(), shader); };
+    const auto prove = [&] { return resources->Revalidate(shader); };
+    expectNone("the first build", build);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    expectNone("a build in the next epoch", build);
+    Require(resources->Reusable(), "image table large: the build over hinted textures is not reusable");
+    for (const char* what : {"a proof of the unchanged table", "a second proof of the unchanged table"}) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        expectNone(what, [&] { Require(prove(), std::string("image table large: ") + what + " failed over hinted textures"); });
+    }
+    for (std::uint32_t texture = 0; texture < Records; ++texture) Fill(block, texture, 0.25f);
+    for (const char* what : {"a proof after the CPU stored the same bytes", "the proof after that"}) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        expectNone(what, [&] { Require(prove(), std::string("image table large: ") + what + " failed over hinted textures"); });
+    }
+    Fill(block, 51, 0.375f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    expectNone("a proof after a CPU write", [&] { Require(!prove(), "image table large: a proof kept a hinted texture the CPU wrote"); });
+}
+
 void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose) {
     AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, !parallel);
     const std::string mode = std::string(loose ? "outside the write watch" : "inside the write watch") + (parallel ? ", parallel compare" : ", sequential compare");
@@ -333,6 +396,7 @@ int main(int argc, char** argv) {
             for (const bool parallel : {true, false}) Run(*device, parallel, loose);
         }
         AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, false);
+        ProveHinted(*device);
         std::puts("image table large tests passed");
         return 0;
     } catch (const std::exception& error) {
