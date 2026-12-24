@@ -380,6 +380,10 @@ static void RunUnmappedArrayViewTests() {
     keyed.dccPipeAligned = true;
     const auto alignedKeys = DccKeyCount(keyed.tileMode, BytesPerElement(keyed.format), keyed.width, keyed.height, layerBytes);
     Require(UnmappedArrayViewSlice(keyed).dccAddress == keyed.dccAddress + 64u * alignedKeys, "a huge pipe-aligned DCC array view read as one slice did not keep the keys of that slice");
+    auto wide = keyed;
+    wide.format = 71;
+    wide.depthOrLastArray = 2600;
+    Require(UnmappedArrayViewSlice(wide).dccAddress == wide.dccAddress + 64u * 122880u, "a huge pipe-aligned 8-byte DCC array view read as one slice did not step by the console's key extent");
     auto mipped = keyed;
     mipped.mipCount = 2;
     Require(SurfaceGuestBytes(mipped) <= reservedBytes - 65536u, "the unmapped view test reserved less than its largest view");

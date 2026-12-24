@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/DisplayBuffer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include <algorithm>
 #include <array>
@@ -161,7 +162,23 @@ void KeyCountTests() {
     Expect(TiledBytes(2560, 1440) / 256 == 61440, "2560x1440 does not fill its meta blocks");
     const auto bytes = TiledBytes(1920, 1080);
     Expect(AgcDriver::Graphics::DccKeyCount(TextureTileMode::kD64KBX, 4, 1920, 1080, bytes) == bytes / 256, "an SW_64KB_D_X surface's DCC left one key per 256 bytes");
-    Expect(AgcDriver::Graphics::DccKeyCount(TextureTileMode::kR64KBX, 8, 1920, 1080, 2 * bytes) == 2 * bytes / 256, "an 8-byte surface's DCC left one key per 256 bytes");
+    const auto wideFormat = AgcDriver::Graphics::FindGuestTextureFormat(VK_FORMAT_R16G16B16A16_SFLOAT, 8).value();
+    for (const auto& extent : {Extent{2560, 1440, 122880}, Extent{2420, 1364, 122880}, Extent{1920, 1080, 81920}, Extent{128, 64, 4096}}) {
+        auto wide = Surface(extent.width, extent.height, 0, true);
+        wide.format = wideFormat;
+        const auto wideBytes = AgcDriver::Graphics::SurfaceGuestBytes(wide);
+        const auto name = std::to_string(extent.width) + "x" + std::to_string(extent.height);
+        const auto keys = AgcDriver::Graphics::DccKeyCount(TextureTileMode::kR64KBX, 8, extent.width, extent.height, wideBytes);
+        const auto aligned = AgcDriver::Graphics::DccKeyCount(wide, wideBytes);
+        wide.dccPipeAligned = false;
+        const auto unaligned = AgcDriver::Graphics::DccKeyCount(wide, wideBytes);
+        Expect(keys == extent.keys && aligned == extent.keys, name + " SW_64KB_R_X 8-byte DCC covers " + std::to_string(keys) + " key bytes and " + std::to_string(aligned) + " from its descriptor, expected " + std::to_string(extent.keys));
+        Expect(unaligned == wideBytes / 256, name + " unaligned 8-byte DCC covers " + std::to_string(unaligned) + " key bytes, expected " + std::to_string(wideBytes / 256));
+    }
+    for (const auto elementBytes : {1u, 2u, 16u}) {
+        const auto elementSurfaceBytes = bytes / 4 * elementBytes;
+        Expect(AgcDriver::Graphics::DccKeyCount(TextureTileMode::kR64KBX, elementBytes, 1920, 1080, elementSurfaceBytes) == elementSurfaceBytes / 256, "a " + std::to_string(elementBytes) + "-byte surface's DCC left one key per 256 bytes");
+    }
     const auto surface = Surface(1920, 1080, 0, true);
     auto shape = surface;
     shape.mipCount = 2;
@@ -170,9 +187,6 @@ void KeyCountTests() {
     shape.dimension = TextureDimension::k2DArray;
     shape.depthOrLastArray = 1;
     Expect(AgcDriver::Graphics::DccKeyCount(shape, 2 * bytes) == 2 * bytes / 256, "a two-layer surface's DCC left one key per 256 bytes");
-    shape = surface;
-    shape.format = AgcDriver::Graphics::FindGuestTextureFormat(VK_FORMAT_R16G16B16A16_SFLOAT, 8).value();
-    Expect(AgcDriver::Graphics::DccKeyCount(shape, 2 * bytes) == 2 * bytes / 256, "an 8-byte surface descriptor's DCC left one key per 256 bytes");
     Expect(AgcDriver::DisplayBufferKeyBytes({65536, 0x8000000000000000ull, 1920, 1080}) == 49152 && AgcDriver::DisplayBufferKeyBytes({65536, 0x8000000000000000ull, 259, 137}) == 4096, "display buffers do not read the console's DCC extent");
 }
 
