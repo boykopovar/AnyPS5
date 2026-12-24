@@ -9,7 +9,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -22,6 +24,8 @@ struct CipherView {
 
 constexpr std::uint64_t NoCipherMatch = 0x14FFF0B9;
 constexpr std::uint64_t MallocFailed = 0x14FFF041;
+constexpr std::uint64_t InvalidCommand = 0x14FFF118;
+const std::string Tls13 = "TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305_SHA256 TLS_AES_128_GCM_SHA256";
 
 int failReallocationAt = 0;
 int reallocations = 0;
@@ -90,6 +94,12 @@ struct Context {
         return names;
     }
 
+    std::string Joined() const {
+        std::string joined;
+        for (const std::string& name : Names()) joined += (joined.empty() ? "" : " ") + name;
+        return joined;
+    }
+
     int ById() const { return static_cast<const LibreSslStack*>(internal.cipherListById)->num; }
 };
 
@@ -112,7 +122,7 @@ void CheckRemovedSuitesSkipped() {
         Context module;
         const std::string rules = std::string(name) + ":AES128-SHA";
         Require(SSL_CTX_set_cipher_list_nid_disambig1_nid_postfix(&module.ctx, rules.c_str()) == 1);
-        Require(module.Names() == std::vector<std::string>{"AES128-SHA"} && module.ById() == 1);
+        Require(module.Joined() == Tls13 + " AES128-SHA" && module.ById() == 4);
     }
     Require(DrainErrors().empty());
 }
@@ -127,28 +137,59 @@ void CheckAliases() {
     }
 }
 
-void CheckFilteredOrder() {
-    for (const char* rules : {"ALL", "DEFAULT", "HIGH", "ALL:@STRENGTH", "COMPLEMENTOFDEFAULT", "CHACHA20:DES"}) {
-        Context parent;
-        Require(SSL_CTX_set_cipher_list_nid_postfix(&parent.ctx, rules) == 1);
-        std::vector<std::string> expected = parent.Names();
-        expected.erase(std::remove_if(expected.begin(), expected.end(), Removed), expected.end());
+void CheckCipherRules() {
+    const std::pair<const char*, std::string> accepted[] = {
+        {"TLSv1.3", Tls13},
+        {"TLSv1.3+AES128", "TLS_AES_128_GCM_SHA256"},
+        {"TLS_AES_128_GCM_SHA256", "TLS_AES_128_GCM_SHA256"},
+        {"TLS_AES_128_GCM_SHA256+bogus:AES128-SHA", "AES128-SHA"},
+        {"ECDHE-RSA-AES128-GCM-SHA256:!TLSv1.3", "ECDHE-RSA-AES128-GCM-SHA256"},
+        {"TLSv1.3+TLSv1.2:AES128-SHA", Tls13 + " AES128-SHA"},
+        {"CHACHA20:-TLSv1.3:@STRENGTH",
+            "ECDHE-ECDSA-CHACHA20-POLY1305 ECDHE-RSA-CHACHA20-POLY1305 DHE-RSA-CHACHA20-POLY1305"},
+        {"MEDIUM+3DES", Tls13 + " ECDHE-RSA-DES-CBC3-SHA ECDHE-ECDSA-DES-CBC3-SHA EDH-RSA-DES-CBC3-SHA "
+            "AECDH-DES-CBC3-SHA ADH-DES-CBC3-SHA DES-CBC3-SHA"},
+        {"AES128-SHA:a_b", Tls13 + " AES128-SHA"},
+        {"AES128-SHA:x=y", Tls13 + " AES128-SHA"},
+        {"AES128-SHA:@SECLEVEL=1", Tls13 + " AES128-SHA"},
+        {"ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:+ECDHE-RSA-AES128-SHA",
+            Tls13 + " ECDHE-RSA-AES256-SHA ECDHE-RSA-AES128-SHA"},
+        {"TLSv1.2+AEAD+ECDHE", Tls13 + " ECDHE-RSA-AES256-GCM-SHA384 ECDHE-ECDSA-AES256-GCM-SHA384 "
+            "ECDHE-ECDSA-CHACHA20-POLY1305 ECDHE-RSA-CHACHA20-POLY1305 ECDHE-RSA-AES128-GCM-SHA256 "
+            "ECDHE-ECDSA-AES128-GCM-SHA256"},
+        {"!TLSv1.3:ALL:-ALL:DES-CBC3-SHA", "DES-CBC3-SHA"},
+    };
+    for (const auto& [rules, names] : accepted) {
         Context module;
         Require(SSL_CTX_set_cipher_list_nid_disambig1_nid_postfix(&module.ctx, rules) == 1);
-        Require(module.Names() == expected && module.ById() == static_cast<int>(expected.size()));
+        Require(module.Joined() == names && module.ById() == static_cast<int>(module.Names().size()));
     }
-    Context parent;
-    Require(SSL_CTX_set_cipher_list_nid_postfix(&parent.ctx, "ALL") == 1);
-    const std::vector<std::string> all = parent.Names();
-    Require(std::count_if(all.begin(), all.end(), Removed) == 20);
     Require(DrainErrors().empty());
+    for (const char* rules : {"", "HIGH+3DES", "AEAD-AES128-GCM-SHA256", "high:!anull", "kGOST+", "DES@"}) {
+        Context module;
+        Require(SSL_CTX_set_cipher_list_nid_disambig1_nid_postfix(&module.ctx, rules) == 0);
+        Require(DrainErrors() == std::vector<std::uint64_t>{NoCipherMatch});
+    }
+    for (const char* rules : {"AES128-SHA:!", "AES128-SHA:@SECLEVEL=6", "AES128-SHA:@BOGUS", "*:@BOGUS:AES128-SHA"}) {
+        Context module;
+        Require(SSL_CTX_set_cipher_list_nid_disambig1_nid_postfix(&module.ctx, rules) == 0);
+        Require(DrainErrors() == std::vector<std::uint64_t>{InvalidCommand});
+    }
+    Context module;
+    bool thrown = false;
+    try {
+        SSL_CTX_set_cipher_list_nid_disambig1_nid_postfix(&module.ctx, "AES128-SHA:@SECLEVEL=2");
+    } catch (const std::runtime_error&) {
+        thrown = true;
+    }
+    Require(thrown);
 }
 
 void CheckKeptSuites() {
     for (const char* name : {"EDH-RSA-DES-CBC3-SHA", "DES-CBC3-SHA", "ECDHE-RSA-CHACHA20-POLY1305", "DHE-RSA-AES128-SHA"}) {
         Context module;
         Require(SSL_CTX_set_cipher_list_nid_disambig1_nid_postfix(&module.ctx, name) == 1);
-        Require(module.Names() == std::vector<std::string>{name});
+        Require(module.Joined() == Tls13 + " " + name);
     }
     Require(DrainErrors().empty());
 }
@@ -161,7 +202,7 @@ void CheckFailedPush() {
     Require(SSL_CTX_set_cipher_list_nid_disambig1_nid_postfix(&module.ctx, "ALL") == 0);
     failReallocationAt = 0;
     Require(DrainErrors() == std::vector<std::uint64_t>{MallocFailed});
-    Require(module.Names() == std::vector<std::string>{"AES128-SHA"} && module.ById() == 1);
+    Require(module.Joined() == Tls13 + " AES128-SHA" && module.ById() == 4);
 }
 
 }
@@ -175,7 +216,7 @@ int main() {
     CheckRemovedSuitesAlone();
     CheckRemovedSuitesSkipped();
     CheckAliases();
-    CheckFilteredOrder();
+    CheckCipherRules();
     CheckKeptSuites();
     CheckFailedPush();
     return 0;

@@ -731,7 +731,7 @@ void TestSystemCaFallback(Server& server) {
     }
 }
 
-std::vector<int> OfferedSuites(Server& server, const char* preset) {
+std::vector<int> OfferedSuites(Server& server, const char* preset, const char* rejected = nullptr) {
     std::vector<unsigned char> hello;
     std::thread thread([&server, &hello] {
         mbedtls_net_context client;
@@ -750,6 +750,7 @@ std::vector<int> OfferedSuites(Server& server, const char* preset) {
     const int sock = OpenGuestSocket(server.port);
     TlsConfig* config = MakeConfig(RootPem, sizeof(RootPem) - 1);
     Check(tls_config_set_ciphers_nid_postfix(config, preset) == 0);
+    if (rejected) Check(tls_config_set_ciphers_nid_postfix(config, rejected) == -1);
     TlsContext* client = tls_client_nid_postfix();
     Check(client != nullptr);
     Check(tls_configure_nid_postfix(client, config) == 0);
@@ -802,6 +803,15 @@ void TestPresetCiphers(Server& server) {
     Check(OfferedSuites(server, "insecure") == all);
 }
 
+void TestCustomCiphers(Server& server) {
+    const char* mixed = "ADH:RC4-MD5:NULL-SHA:ECDHE-RSA-AES128-GCM-SHA256:AES128-SHA";
+    const auto expected = Negotiable({0x1302, 0x1303, 0x1301, 0xC02F, 0x002F});
+    Check(OfferedSuites(server, mixed) == expected);
+    Check(OfferedSuites(server, mixed, "bogus") == expected);
+    Check(OfferedSuites(server, "ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:+ECDHE-RSA-AES128-SHA:!TLSv1.3") ==
+        Negotiable({0xC014, 0xC013}));
+}
+
 void TestReset(Server& server) {
     auto thread = server.Spawn(ServerMode::Reset);
     const int sock = OpenGuestSocket(server.port);
@@ -841,6 +851,7 @@ int main() {
     TestErrors(server);
     TestSystemCaFallback(server);
     TestPresetCiphers(server);
+    TestCustomCiphers(server);
     TestReset(server);
     std::puts("libtls transport tests passed");
     return 0;
