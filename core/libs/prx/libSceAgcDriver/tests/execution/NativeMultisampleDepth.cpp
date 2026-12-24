@@ -4622,7 +4622,7 @@ void CheckSeparateStencilPublication(Context context) {
     Require(std::all_of(metadata.Data(), metadata.Data() + metadataBytes, [](std::byte value) { return value == std::byte{0}; }), "a publication overwrote the HTILE the guest cleared");
     Require(std::equal(expected.begin(), expected.end(), stencil.Data()), "a publication beside an undecided byte lost stencil samples its next import reads");
     const auto before = DepthSurfacesSerial();
-    Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE && DepthSurfacesSerial() == before + 1u, "a published target with a separate stencil plane was not imported again");
+    Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE && DepthSurfacesSerial() == before + 2u, "a published target with a separate stencil plane was not retired and imported again");
     Require(CachedSampledTexture(context, StencilSampleWords(target)) != nullptr, "the published uneven separate stencil plane was not sampled natively");
     std::puts("Native D32S8 with a separate stencil plane published beside an undecided byte and imported again");
 }
