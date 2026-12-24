@@ -1,4 +1,6 @@
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
@@ -29,7 +31,13 @@ constexpr std::uint32_t R8UInt = 5;
 constexpr std::uint32_t R16UInt = 11;
 constexpr std::uint32_t Rg8UInt = 18;
 constexpr std::uint32_t R32UInt = 20;
+constexpr std::uint32_t Identity = 0xfacu;
+constexpr std::uint32_t Z64KBX = 24;
+constexpr std::size_t ZBytes = 65536;
+constexpr std::array<std::uint32_t, 6> Swizzles{0xf2eu, 0x977u, 0x924u, 0x000u, 0x249u, 0xde5u};
 alignas(256) std::array<std::uint8_t, Bytes> Texels{};
+alignas(256) std::array<std::uint8_t, ZBytes * 2u> ZStorage{};
+const std::span<std::uint8_t, ZBytes> ZTexels(ZStorage.data() + ((ZBytes - reinterpret_cast<std::uintptr_t>(ZStorage.data()) % ZBytes) % ZBytes), ZBytes);
 alignas(256) std::array<std::uint32_t, Threads * 4> Input{};
 alignas(256) std::array<std::uint32_t, Threads * 4> Output{};
 
@@ -54,10 +62,10 @@ std::vector<std::uint32_t> Code(std::uint32_t opcode, std::uint32_t dmask) {
     return code;
 }
 
-std::array<std::uint32_t, 8> Descriptor(std::uint32_t format, std::uint32_t swizzle) {
-    const auto address = reinterpret_cast<std::uintptr_t>(Texels.data());
+std::array<std::uint32_t, 8> Descriptor(std::uint32_t format, std::uint32_t swizzle, const void* base = Texels.data(), std::uint32_t levels = Levels, std::uint32_t swizzleMode = 0u) {
+    const auto address = reinterpret_cast<std::uintptr_t>(base);
     return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>(address >> 40u) | (format << 20u) | (((Width - 1u) & 3u) << 30u),
-        ((Width - 1u) >> 2u) | ((Height - 1u) << 14u), swizzle | ((Levels - 1u) << 16u) | (9u << 28u), 0u, 1u << 4u, 0u, 0u};
+        ((Width - 1u) >> 2u) | ((Height - 1u) << 14u), swizzle | ((levels - 1u) << 16u) | (swizzleMode << 20u) | (9u << 28u), 0u, (levels - 1u) << 4u, 0u, 0u};
 }
 
 std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t bytes) {
@@ -118,11 +126,10 @@ void FillStoreInput() {
     }
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::uint32_t opcode, std::uint32_t format, std::uint32_t dmask, std::uint32_t swizzle = 0xfacu) {
+void Run(AgcDriver::VulkanDevice& device, std::uint32_t opcode, const std::array<std::uint32_t, 8>& descriptor, std::uint32_t dmask) {
     const auto code = Code(opcode, dmask);
     std::vector<std::uint32_t> userData(16, 0u);
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
-    const auto descriptor = Descriptor(format, swizzle);
     const auto input = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(sizeof(Input)));
     std::copy(output.begin(), output.end(), userData.begin());
     std::copy(descriptor.begin(), descriptor.end(), userData.begin() + 4);
@@ -139,16 +146,20 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t opcode, std::uint32_t fo
     device.WaitIdle();
 }
 
-void Check(AgcDriver::VulkanDevice& device, std::uint32_t opcode, const Format& format, std::uint32_t dmask) {
+void Run(AgcDriver::VulkanDevice& device, std::uint32_t opcode, std::uint32_t format, std::uint32_t dmask, std::uint32_t swizzle = Identity) {
+    Run(device, opcode, Descriptor(format, swizzle), dmask);
+}
+
+void Check(AgcDriver::VulkanDevice& device, std::uint32_t opcode, const Format& format, std::uint32_t dmask, std::uint32_t swizzle = Identity) {
     const auto elements = (opcode & 1u) != 0u ? 4u : 2u;
     const bool mip = (opcode & 8u) != 0u;
     const auto dwords = static_cast<std::uint32_t>(std::popcount(dmask));
-    const auto name = "image BY opcode " + std::to_string(opcode) + " format " + std::to_string(format.id) + " dmask " + std::to_string(dmask);
+    const auto name = "image BY opcode " + std::to_string(opcode) + " format " + std::to_string(format.id) + " dmask " + std::to_string(dmask) + " swizzle " + std::to_string(swizzle);
     FillTexels(format);
     FillInput();
     const auto initial = Texels;
     Output.fill(0xdeadbeefu);
-    Run(device, opcode, format.id, dmask);
+    Run(device, opcode, format.id, dmask, swizzle);
     for (std::uint32_t thread = 0; thread < Threads; ++thread) {
         const auto x = Input[thread * 4u + 0u];
         const auto y = Input[thread * 4u + 1u];
@@ -165,6 +176,32 @@ void Check(AgcDriver::VulkanDevice& device, std::uint32_t opcode, const Format& 
         }
     }
     Require(Texels == initial, name + ": the load changed the texture");
+}
+
+void CheckDepthBits(AgcDriver::VulkanDevice& device, std::uint32_t swizzle) {
+    const auto name = "image BY2 of a 64KB_Z_X 16_UINT image with swizzle " + std::to_string(swizzle);
+    const AgcDriver::Graphics::ColorTargetLayout layout(Width, Height, AgcDriver::Graphics::ColorTileMode::Z64KBX, 2u);
+    Require(layout.Bytes() <= ZTexels.size(), name + ": surface size");
+    std::ranges::fill(ZTexels, std::uint8_t{0xeeu});
+    for (std::uint32_t y = 0; y < Height; ++y) {
+        for (std::uint32_t x = 0; x < Width; ++x) {
+            const auto value = TexelValue(0u, x, y, 0u, 2u);
+            std::memcpy(ZTexels.data() + layout.Offset(x, y), &value, 2u);
+        }
+    }
+    FillInput();
+    Output.fill(0xdeadbeefu);
+    Run(device, 0x42u, Descriptor(R16UInt, swizzle, ZTexels.data(), 1u, Z64KBX), 0x3u);
+    for (std::uint32_t thread = 0; thread < Threads; ++thread) {
+        const auto x = Input[thread * 4u + 0u];
+        const auto y = Input[thread * 4u + 1u];
+        const bool inside = x < Width && Width - x >= 2u && y < Height;
+        for (std::uint32_t index = 0; index < 4u; ++index) {
+            const auto expected = index >= 2u ? FillValue(index) : inside ? TexelValue(0u, (x & ~1u) + index, y, 0u, 2u) : 0u;
+            const auto actual = Output[thread * 4u + index];
+            Require(actual == expected, name + ": thread " + std::to_string(thread) + " (x " + std::to_string(x) + ", y " + std::to_string(y) + ") v" + std::to_string(10u + index) + " is " + std::to_string(actual) + ", expected " + std::to_string(expected));
+        }
+    }
 }
 
 void CheckStore(AgcDriver::VulkanDevice& device, std::uint32_t opcode, const Format& format, std::uint32_t dmask) {
@@ -238,6 +275,8 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         GuestAllocations::Mutation().Add(Texels.data(), Bytes, true, true, true);
+        GuestAllocations::Mutation().Add(ZStorage.data(), ZStorage.size(), true, true, true);
+        AgcDriver::GuestMemory::CollectWrites(reinterpret_cast<std::uintptr_t>(ZTexels.data()), ZBytes);
         constexpr Format r8{R8UInt, 1u, 1u};
         constexpr Format r16{R16UInt, 2u, 1u};
         constexpr Format rg8{Rg8UInt, 1u, 2u};
@@ -247,12 +286,21 @@ int main() {
             Check(*device, opcode, rg8, 0xfu);
         }
         for (const auto opcode : {0x43u, 0x4bu}) Check(*device, opcode, r8, 0xfu);
+        for (const auto swizzle : Swizzles) {
+            for (const auto opcode : {0x42u, 0x4au}) {
+                Check(*device, opcode, r8, 0x3u, swizzle);
+                Check(*device, opcode, r16, 0x3u, swizzle);
+                Check(*device, opcode, rg8, 0xfu, swizzle);
+            }
+            for (const auto opcode : {0x43u, 0x4bu}) Check(*device, opcode, r8, 0xfu, swizzle);
+        }
+        CheckDepthBits(*device, Identity);
+        for (const auto swizzle : Swizzles) CheckDepthBits(*device, swizzle);
         constexpr auto layout = "elements fill one dword";
         Refused(*device, 0x42u, R32UInt, 0x3u, 0xfacu, layout);
         Refused(*device, 0x42u, R8UInt, 0xfu, 0xfacu, layout);
         Refused(*device, 0x43u, R16UInt, 0xfu, 0xfacu, layout);
         Refused(*device, 0x43u, Rg8UInt, 0xfu, 0xfacu, layout);
-        Refused(*device, 0x42u, R16UInt, 0x3u, 0xf2eu, layout);
         for (const auto opcode : {0x52u, 0x5au}) {
             CheckStore(*device, opcode, r8, 0x3u);
             CheckStore(*device, opcode, r16, 0x3u);
@@ -264,6 +312,7 @@ int main() {
         Refused(*device, 0x53u, R16UInt, 0xfu, 0xfacu, layout);
         Refused(*device, 0x53u, Rg8UInt, 0xfu, 0xfacu, layout);
         Refused(*device, 0x52u, R16UInt, 0x3u, 0xf2eu, layout);
+        GuestAllocations::Mutation().Remove(ZStorage.data());
         GuestAllocations::Mutation().Remove(Texels.data());
         std::cout << "image BY2/BY4 execution tests passed\n";
         return 0;

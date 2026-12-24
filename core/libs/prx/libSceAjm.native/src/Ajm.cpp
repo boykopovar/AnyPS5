@@ -600,7 +600,11 @@ std::int32_t InitializeInstance(Instance& instance, const std::uint8_t* paramete
     }
     if (instance.codec == CODEC_M4AAC) return InitializeAac(instance, parameters, size);
     if (instance.codec != CODEC_AT9) {
+        if (instance.mp3) avcodec_flush_buffers(instance.mp3);
         instance.initialized = true;
+        instance.totalDecodedSamples = 0;
+        instance.segmentSamples = 0;
+        instance.gapless.skippedSamples = 0;
         return 0;
     }
     if (size < ATRAC9_CONFIG_DATA_SIZE) return AJM_RESULT_INVALID_PARAMETER;
@@ -866,6 +870,15 @@ void ResamplerProduce(Instance& instance, PcmOutputs& outputs, std::size_t chann
     commit(position, ratio);
 }
 
+std::size_t EmittedSamples(const Instance& instance, std::size_t samples) {
+    if (instance.gapless.skippedSamples < instance.gapless.skipSamples) samples -= std::min<std::size_t>(samples, instance.gapless.skipSamples - instance.gapless.skippedSamples);
+    if (instance.gapless.totalSamples != 0) {
+        const std::uint64_t remaining = instance.gapless.totalSamples > instance.segmentSamples ? instance.gapless.totalSamples - instance.segmentSamples : 0;
+        samples = static_cast<std::size_t>(std::min<std::uint64_t>(samples, remaining));
+    }
+    return samples;
+}
+
 void EmitFrame(Instance& instance, PcmOutputs& outputs, const std::uint8_t* pcm, std::size_t samples, std::size_t channels, std::size_t sampleBytes) {
     std::size_t first = 0;
     std::size_t count = samples;
@@ -986,7 +999,7 @@ void RunAt9(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
     for (;;) {
         if (instance.superframeRemaining == 0) consumed += RiffDataOffset(input, consumed);
         const std::size_t needed = instance.superframeRemaining == 0 ? superframeSize : instance.superframeRemaining;
-        const bool roomForFrame = segmentEnded() || (Resampling(instance) ? pcmOutputs.Room() >= channels * sampleBytes : pcmOutputs.Room() >= frameBytes);
+        const bool roomForFrame = segmentEnded() || (Resampling(instance) ? pcmOutputs.Room() >= channels * sampleBytes : pcmOutputs.Room() >= EmittedSamples(instance, frameSamples) * channels * sampleBytes);
         // A PS4 reports which side ran out (probe runs of a title's ATRAC9 stream through libSceAjm's
         // builders): PARTIAL_INPUT when the input ran out, on a superframe boundary or not, with room
         // left; NOT_ENOUGH_ROOM when the room ran out with input left, after however many frames (and
@@ -1273,7 +1286,8 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
             }
             ClearResampler(instance);
         }
-        if (pcmOutputs.Room() < (Resampling(instance) ? 1 : frame.samples) * frame.channels * sampleBytes) {
+        const auto outputSamples = Resampling(instance) ? 1 : EmittedSamples(instance, frame.samples);
+        if (pcmOutputs.Room() < outputSamples * frame.channels * sampleBytes) {
             if (frames == 0 && pcmOutputs.produced == 0) result |= AJM_RESULT_NOT_ENOUGH_ROOM;
             break;
         }
@@ -1731,15 +1745,6 @@ bool ParseAdtsHeader(const std::uint8_t* data, AdtsHeader& header) {
     header.frameBytes = ((std::size_t{data[3]} & 3u) << 11u) | (std::size_t{data[4]} << 3u) | (data[5] >> 5u);
     header.rawBlocks = data[6] & 3u;
     return header.frameBytes >= ((data[1] & 1u) ? ADTS_HEADER_BYTES : ADTS_HEADER_BYTES + 2);
-}
-
-std::size_t EmittedSamples(const Instance& instance, std::size_t samples) {
-    if (instance.gapless.skippedSamples < instance.gapless.skipSamples) samples -= std::min<std::size_t>(samples, instance.gapless.skipSamples - instance.gapless.skippedSamples);
-    if (instance.gapless.totalSamples != 0) {
-        const std::uint64_t remaining = instance.gapless.totalSamples > instance.segmentSamples ? instance.gapless.totalSamples - instance.segmentSamples : 0;
-        samples = static_cast<std::size_t>(std::min<std::uint64_t>(samples, remaining));
-    }
-    return samples;
 }
 
 bool AacLayoutImplemented(const AVChannelLayout& layout) {
@@ -2579,9 +2584,9 @@ int APS5_VABI sceAjmMemoryUnregister(uint32_t context, void* ptr) {
 
 int APS5_VABI sceAjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t flags, uint32_t* instance) {
     if (!instance) return SCE_AJM_ERROR_INVALID_PARAMETER;
-    if (!Registerable(codec) && !SystemCodec(codec)) NotImplemented_nid_no_patch("sceAjmInstanceCreate (a codec id sceAjmModuleRegister refuses)");
     if ((flags & 0x380u) >= 0x180u || (flags & 0x2400u) == 0x2000u || (flags & INSTANCE_RESERVED_FLAGS) != 0) return SCE_AJM_ERROR_INVALID_FLAGS;
     if (context == 0 || context >= g_nextContext.load(std::memory_order_relaxed)) return SCE_AJM_ERROR_INVALID_CONTEXT;
+    if (!Registerable(codec) && !SystemCodec(codec)) NotImplemented_nid_no_patch("sceAjmInstanceCreate (a codec id sceAjmModuleRegister refuses)");
     std::lock_guard lock(g_lock);
     if (!SystemCodec(codec) && !Registered(context, codec)) return SCE_AJM_ERROR_CODEC_NOT_REGISTERED;
     auto created = std::make_unique<Instance>();

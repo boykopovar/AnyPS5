@@ -1,19 +1,39 @@
 import { BlobReader, Uint8ArrayReader, ZipReader, ZipWriter, configure } from "https://cdn.jsdelivr.net/npm/@zip.js/zip.js@2.7.57/lib/zip-no-worker.js/+esm";
-import { batchMemoryEstimate, batchOutputDirectory, MEMORY_LIMIT, memoryEstimate } from "./batch.mjs";
+import { batchMemoryEstimate, batchOutputDirectory, CONVERSION_LIMIT, MEMORY_LIMIT, memoryEstimate } from "./batch.mjs";
 import { translate } from "./i18n.mjs";
 
 configure({ useWebWorkers: false, useCompressionStream: false, chunkSize: 65536 });
 
-export { batchMemoryEstimate, batchOutputDirectory, memoryEstimate, MEMORY_LIMIT };
-export const CONVERSION_LIMIT = 256 * 1024 * 1024;
+export { batchMemoryEstimate, batchOutputDirectory, memoryEstimate, CONVERSION_LIMIT, MEMORY_LIMIT };
 export const ICON_LIMIT = 16 * 1024 * 1024;
 const MAX_ENTRIES = 100000;
 const moduleDirs = ["sce_module", "sce_modules", "prx"];
 const unityDirs = ["Media/Modules", "Media/Plugins"];
 
+let relinker;
+
+export async function loadRelinker() {
+  if (!relinker) {
+    const { default: createRelinker } = await import("./native/relinker_wasm.mjs");
+    relinker = await createRelinker();
+  }
+  return relinker;
+}
+
 function isModulePath(name) {
   const parent = name.substring(0, name.lastIndexOf("/"));
   return moduleDirs.includes(parent) || unityDirs.includes(parent);
+}
+
+function isRootModulePath(name) {
+  return !name.includes("/") && /\.(?:prx|sprx|suprx|debug_prx)$/u.test(name);
+}
+
+function splitRoot(items) {
+  const programs = items.filter(item => !isRootModulePath(item.name));
+  const candidates = programs.length ? programs : items;
+  const unwrapped = candidates.filter(item => !item.self);
+  return { executables: unwrapped.length ? unwrapped : candidates, modules: items.filter(item => !candidates.includes(item)) };
 }
 
 class BoundedBlobReader extends BlobReader {
@@ -103,21 +123,22 @@ function isSelf(header) {
   return header !== null && SELF_MAGICS.some(magic => magic.every((byte, index) => header[index] === byte));
 }
 
-async function boundedBytes(entry, limit, locale) {
+function isSelfInput(header, entry) {
+  return isSelf(header) && entry.uncompressedSize >= 0x400;
+}
+
+async function boundedBytes(entry, limit, locale, buffer = null) {
   if (entry.uncompressedSize > limit) throw new Error(translate(locale, "memoryLimitExceeded", { name: entry.filename }));
   let size = 0;
-  const chunks = [];
+  const bytes = buffer ? null : new Uint8Array(entry.uncompressedSize);
   await entry.getData(new WritableStream({
     write(chunk) {
       size += chunk.byteLength;
       if (size > limit || size > entry.uncompressedSize) throw new Error(translate(locale, "unexpectedSize", { name: entry.filename }));
-      chunks.push(chunk);
+      (buffer ? buffer.View() : bytes).set(chunk, size - chunk.byteLength);
     }
   }), { checkSignature: true });
   if (size !== entry.uncompressedSize) throw new Error(translate(locale, "incorrectSize", { name: entry.filename }));
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
   return bytes;
 }
 
@@ -213,16 +234,16 @@ export class Archive {
         const hasMetadata = files.some(entry => entry.filename.startsWith(wrapper + "sce_sys/"));
         const pickedRoot = prefix === "" && this.reader instanceof FolderReader;
         if (!hasMetadata && !pickedRoot) break;
-        let executableCount = 0;
-        let executableName;
+        const root = [];
         for (const entry of files) {
           const name = entry.filename.slice(wrapper.length);
-          if (!name.includes("/") && isElf(await headerBytes(entry))) {
-            executableName = name;
-            if (++executableCount > 1) break;
-          }
+          if (name.includes("/")) continue;
+          const header = await headerBytes(entry);
+          const self = isSelfInput(header, entry);
+          if (self || isElf(header)) root.push({ name, self });
         }
-        if (executableCount !== 1 || (!hasMetadata && executableName.toLowerCase() !== "eboot.bin")) break;
+        const { executables } = splitRoot(root);
+        if (executables.length !== 1 || (!hasMetadata && executables[0].name.toLowerCase() !== "eboot.bin")) break;
       }
       prefix = wrapper;
     }
@@ -230,7 +251,7 @@ export class Archive {
     this.files = this.entries.filter(entry => entry.filename.startsWith(prefix) && entry.filename !== prefix).map(entry => ({ entry, name: entry.filename.slice(prefix.length) }));
     const present = directory => this.files.some(item => item.name.startsWith(directory + "/"));
     if (present("sce_module") && present("sce_modules")) throw new Error(translate(locale, "duplicateModuleDirs"));
-    const executables = [];
+    const root = [];
     this.modules = [];
     const selfContainers = [];
     const selfModules = [];
@@ -240,17 +261,19 @@ export class Archive {
       if (item.entry.directory || item.name.startsWith("sce_sys/")) continue;
       const module = isModulePath(item.name);
       if (!module && item.name.includes("/")) continue;
-      if (module && item.name.endsWith(".guest.prx")) continue;
+      if ((module || isRootModulePath(item.name)) && item.name.endsWith(".guest.prx")) continue;
       const header = await headerBytes(item.entry);
+      item.self = isSelfInput(header, item.entry);
       if (module) {
-        if (isElf(header)) this.modules.push(item);
+        if (isElf(header) || item.self) this.modules.push(item);
         else if (isSelf(header)) selfModules.push(item.name);
-      } else if (isElf(header)) {
-        executables.push(item);
+      } else if (isElf(header) || item.self) {
+        root.push(item);
       } else if (isSelf(header)) {
         selfContainers.push(item.name);
       }
     }
+    const { executables, modules: rootModules } = splitRoot(root);
     if (executables.length !== 1) {
       if (selfContainers.length > 0) throw new Error(translate(locale, "selfNotElf", { names: selfContainers.join(", ") }));
       if (executables.length === 0 && !this.files.some(item => item.name.startsWith("sce_sys/"))) throw new Error(translate(locale, "notPs5App"));
@@ -258,9 +281,12 @@ export class Archive {
       throw new Error(translate(locale, "multipleExecutables", { count: executables.length, names: executables.map(item => item.name).join(", ") }));
     }
     this.executable = executables[0];
+    this.modules.push(...rootModules);
+    selfModules.push(...selfContainers.filter(isRootModulePath));
     if (this.executable.name.includes("/")) throw new Error(translate(locale, "executableNested"));
     this.icon = this.files.find(item => item.name === "sce_sys/icon0.png" && !item.entry.directory);
-    this.selectedBytes = [this.executable, ...this.modules].reduce((sum, item) => sum + item.entry.uncompressedSize, 0);
+    const confirmed = this.modules.filter(item => !item.self);
+    this.selectedBytes = confirmed.reduce((total, item) => total + item.entry.uncompressedSize, this.executable.entry.uncompressedSize);
     this.windowsSelectedBytes = this.selectedBytes + (this.icon?.entry.uncompressedSize ?? 0);
     if (this.selectedBytes > CONVERSION_LIMIT) throw new Error(translate(locale, "conversionTooLargeStatic"));
     const warnings = [];
@@ -269,7 +295,8 @@ export class Archive {
     if (!this.modules.length && !moduleDirs.some(present)) warnings.push({ key: "warnModulesMissing" });
     if (selfModules.length > 0) warnings.push({ key: "warnSelfModuleSkipped", values: { names: selfModules.join(", ") } });
     this.totalBytes = total;
-    return { name: this.executable.name, files: files.length, modules: this.modules.length, totalBytes: total, selectedBytes: this.selectedBytes, windowsSelectedBytes: this.windowsSelectedBytes, windowsIconTooLarge: (this.icon?.entry.uncompressedSize ?? 0) > ICON_LIMIT, root: prefix, warnings };
+    const pendingModules = confirmed.length !== this.modules.length;
+    return { pendingSelf: this.executable.self || pendingModules, pendingModules, name: this.executable.name, files: files.length, modules: confirmed.length, totalBytes: total, selectedBytes: this.selectedBytes, windowsSelectedBytes: this.windowsSelectedBytes, windowsIconTooLarge: (this.icon?.entry.uncompressedSize ?? 0) > ICON_LIMIT, root: prefix, warnings };
   }
 
   selectedBytesForTarget(target) {
@@ -280,21 +307,57 @@ export class Archive {
 
   async conversionInput(target, toIntel, report) {
     const locale = this.locale;
-    let remaining = CONVERSION_LIMIT;
     const selectedBytes = this.selectedBytesForTarget(target);
     if (selectedBytes > CONVERSION_LIMIT) throw new Error(translate(locale, "selectedTooLarge", { target }));
+    let reserved = selectedBytes;
+    let raw = 0;
+    let expanded = 0;
+    const unavailableModules = [];
     const read = async item => {
       report({ phase: translate(locale, "phaseReadingInput"), phaseKey: "phaseReadingInput", input: item.name });
-      const bytes = await boundedBytes(item.entry, remaining, locale);
-      remaining -= bytes.length;
-      return bytes;
+      const optional = item.self && item !== this.executable;
+      const length = item.entry.uncompressedSize;
+      if (!optional) reserved -= length;
+      const remaining = CONVERSION_LIMIT - raw - reserved;
+      if (!item.self) {
+        const bytes = await boundedBytes(item.entry, remaining, locale);
+        raw += bytes.length;
+        expanded += bytes.length;
+        if (expanded > CONVERSION_LIMIT) throw new Error(translate(locale, "selectedTooLarge", { target }));
+        return bytes;
+      }
+      const native = await loadRelinker();
+      const buffer = length <= remaining ? new native.SelfInputBuffer(length) : null;
+      try {
+        const view = buffer?.View();
+        if (view) await boundedBytes(item.entry, remaining, locale, buffer);
+        const measured = view ? buffer.Measure() : null;
+        const size = typeof measured === "number" && measured > CONVERSION_LIMIT - expanded - reserved ? null : measured;
+        if (typeof size !== "number") {
+          const reason = size ?? translate(locale, "memoryLimitExceeded", { name: item.name });
+          if (!optional) throw new Error(reason);
+          if (size === null) unavailableModules.push(item.name.split("/").at(-1));
+          report({ message: size === null ? reason : translate(locale, "warnSelfModuleSkipped", { names: item.name }) });
+          return null;
+        }
+        raw += length;
+        expanded += size;
+        return buffer.View().slice();
+      } finally {
+        buffer?.delete();
+      }
     };
     const name = this.executable.name;
     const stem = name.includes(".") ? name.slice(0, name.lastIndexOf(".")) : name;
     const outputName = (stem || "app") + (target === "windows" ? ".exe" : ".elf");
     const input = { name, outputName, target, toIntel, executable: await read(this.executable), modules: [], icon: null };
-    for (const item of this.modules) input.modules.push({ name: item.name, bytes: await read(item) });
+    for (const item of this.modules) {
+      const bytes = await read(item);
+      if (bytes) input.modules.push({ name: item.name, bytes });
+    }
     if (this.icon && target === "windows") input.icon = await read(this.icon);
+    input.selectedBytes = Math.max(raw, expanded);
+    input.unavailableModules = unavailableModules;
     return input;
   }
 
@@ -414,7 +477,8 @@ export async function packageArchive(archive, converted, outputName, libraryFile
     if (options.receipt) claim(receiptName);
     if (converted.diagnostics) claim("windows-diagnostics-imports.txt");
     for (const module of converted.modules) {
-      if (!module.name.startsWith("app0/") || !isModulePath(module.name.slice("app0/".length))) throw new Error(translate(locale, "invalidModulePath"));
+      const source = module.name.slice("app0/".length);
+      if (!module.name.startsWith("app0/") || !(isModulePath(source) || isRootModulePath(source))) throw new Error(translate(locale, "invalidModulePath"));
       claim(module.name);
     }
     const outputEntries = [
