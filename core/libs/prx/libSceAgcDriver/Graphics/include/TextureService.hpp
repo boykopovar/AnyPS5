@@ -65,6 +65,8 @@ struct BindlessResolution {
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
     std::uint64_t generation = 0;
+    VkImage storageImage = VK_NULL_HANDLE;
+    bool externalImage = false;
     bool perUse = false;
     bool dcc = false;
 };
@@ -185,6 +187,7 @@ public:
     void Revalidate(Recorder& recorder);
     std::optional<DeviceImageValue> Find(const DeviceImageKeys::Key& key) const;
     std::shared_ptr<void> Owner(const DeviceImageKeys::Key& key) const;
+    bool AppendStorageImages(std::vector<std::pair<VkImage, bool>>& out) const;
     std::optional<std::string> Rejection(std::uint32_t fault) const;
     Counts Totals() const;
     std::string TakeFrameLine(std::uint64_t oldPathNanoseconds);
@@ -261,6 +264,7 @@ private:
     void retireNow(Recorder& recorder);
     std::size_t queueDepth() const;
     void hostBytes(Counts& counts) const;
+    void pinOwner(const BindlessResolution& resolution);
 
     BindlessTable& table;
     std::shared_ptr<BindlessResolver> resolver;
@@ -277,6 +281,8 @@ private:
     std::map<VkImageView, SlotRef> imageSlots;
     std::map<VkSampler, SlotRef> samplerSlots;
     std::map<const void*, OwnerRef> owners;
+    std::map<VkImage, std::uint32_t> storageImages;
+    std::size_t externalImages = 0;
     std::set<DeviceImageKeys::Key> retiring;
     std::set<DeviceImageKeys::Key> perUseKeys;
     std::set<DeviceImageKeys::Key> permanentRefusals;

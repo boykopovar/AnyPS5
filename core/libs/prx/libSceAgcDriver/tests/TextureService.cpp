@@ -568,6 +568,8 @@ public:
         resolution.address = prepared.address;
         resolution.bytes = prepared.bytes;
         resolution.generation = prepared.generation;
+        if (storage.contains(image)) resolution.storageImage = StorageImage(image);
+        resolution.externalImage = external.contains(image);
         resolution.dcc = dcc.contains(image);
         resolution.perUse = resolution.dcc;
         return resolution;
@@ -582,11 +584,15 @@ public:
     }
     std::uint64_t Surface(std::uint32_t image) const { return surfaces + static_cast<std::uint64_t>(image) * TextureService::PageBytes; }
 
+    static VkImage StorageImage(std::uint32_t image) { return reinterpret_cast<VkImage>(std::uintptr_t{image} + 1u); }
+
     std::atomic<std::uint64_t> prepares{0};
     std::atomic<std::uint64_t> commits{0};
     std::atomic<std::uint64_t> refreshes{0};
     std::set<std::uint32_t> reused;
     std::set<std::uint32_t> dcc;
+    std::set<std::uint32_t> storage;
+    std::set<std::uint32_t> external;
 
 private:
     const Images& images;
@@ -1122,6 +1128,8 @@ void sharedBudgetTests(const Device& device) {
     Fixture fixture(device);
     fixture.records[7].image = 0u;
     fixture.write(7u, false);
+    fixture.resolver->storage = {0u};
+    fixture.resolver->external = {1u};
     Recorder recorder(fixture.context, device.Timeline());
     recorder.Activate();
     std::uint64_t live = 8u * TextureService::PageBytes;
@@ -1144,6 +1152,9 @@ void sharedBudgetTests(const Device& device) {
     draw(7u);
     const auto before = service.Totals();
     Require(before.entries == 8u && before.pinnedBytes == 7u * TextureService::PageBytes, "the two keys did not share an image");
+    std::vector<std::pair<VkImage, bool>> reachable;
+    const std::vector<std::pair<VkImage, bool>> shared{{TestResolver::StorageImage(0u), false}};
+    Require(!service.AppendStorageImages(reachable) && reachable == shared, "the heap did not list its storage image once or missed its external image");
     live = 6u * TextureService::PageBytes;
     service.Revalidate(recorder);
     const auto trimmed = service.Totals();
@@ -1158,6 +1169,8 @@ void sharedBudgetTests(const Device& device) {
     service.Revalidate(recorder);
     const auto empty = service.Totals();
     Require(empty.pinnedBytes == 0u && empty.entries == 0u && empty.evicted == 8u, "an idle shared image could not be reclaimed with its last key");
+    reachable.clear();
+    Require(service.AppendStorageImages(reachable) && reachable.empty(), "an empty heap still lists an image");
     recorder.Sync();
     service.Publish(recorder);
 }

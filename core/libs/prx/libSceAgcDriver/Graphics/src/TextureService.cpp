@@ -490,10 +490,22 @@ void TextureService::releaseResolution(const BindlessResolution& resolution, Rec
         if (found != owners.end() && --found->second.references == 0u) {
             pinnedBytes -= std::min(pinnedBytes, found->second.bytes);
             owners.erase(found);
+            if (resolution.externalImage) --externalImages;
+            if (const auto image = storageImages.find(resolution.storageImage); image != storageImages.end() && --image->second == 0u) storageImages.erase(image);
         }
         recorder.Keep(resolution.owner);
     }
     if (resolution.samplerOwner != nullptr) recorder.Keep(resolution.samplerOwner);
+}
+
+void TextureService::pinOwner(const BindlessResolution& resolution) {
+    if (resolution.owner == nullptr) return;
+    auto& owner = owners[resolution.owner.get()];
+    if (owner.references++ != 0u) return;
+    owner.bytes = resolution.bytes;
+    pinnedBytes += resolution.bytes;
+    if (resolution.storageImage != VK_NULL_HANDLE) ++storageImages[resolution.storageImage];
+    if (resolution.externalImage) ++externalImages;
 }
 
 void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder) {
@@ -525,13 +537,7 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
         releaseResolution(partial, recorder);
         throw;
     }
-    if (resolution.owner != nullptr) {
-        auto& owner = owners[resolution.owner.get()];
-        if (owner.references++ == 0u) {
-            owner.bytes = resolution.bytes;
-            pinnedBytes += resolution.bytes;
-        }
-    }
+    pinOwner(resolution);
     const bool perUse = resolution.perUse;
     entries[key] = Entry{value, std::move(resolution), lastUsed, frame};
     ++surfaceEpoch;
@@ -634,13 +640,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     }
     found = entries.find(key);
     Require(found != entries.end(), "the texture service lost the entry being replaced");
-    if (fresh.owner != nullptr) {
-        auto& owner = owners[fresh.owner.get()];
-        if (owner.references++ == 0u) {
-            owner.bytes = fresh.bytes;
-            pinnedBytes += fresh.bytes;
-        }
-    }
+    pinOwner(fresh);
     if (refusal.empty()) permanentRefusals.erase(key);
     auto old = std::move(found->second.resolution);
     const bool perUse = fresh.perUse;
@@ -1223,6 +1223,12 @@ std::shared_ptr<void> TextureService::Owner(const DeviceImageKeys::Key& key) con
     const auto found = entries.find(key);
     if (found == entries.end()) return nullptr;
     return found->second.resolution.owner;
+}
+
+bool TextureService::AppendStorageImages(std::vector<std::pair<VkImage, bool>>& out) const {
+    std::lock_guard lock(mutex);
+    for (const auto& [image, references] : storageImages) out.emplace_back(image, false);
+    return externalImages == 0u;
 }
 
 std::optional<std::string> TextureService::Rejection(std::uint32_t fault) const {
