@@ -9,6 +9,7 @@
 #include "prx/libkernel/Time/include/Time.hpp"
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -66,7 +67,7 @@ namespace {
         std::uint32_t pressedSinceRead = 0;
         std::uint8_t pressedAnalogL2 = 0;
         std::uint8_t pressedAnalogR2 = 0;
-        std::uint64_t pressedAt = 0;
+        std::array<std::uint64_t, 32> pressedAt{};
         std::uint64_t lastReadAt = 0;
         std::uint64_t readInterval = 0;
         bool connected = false;
@@ -493,7 +494,12 @@ void Pad::ReadState(int port, PadData& data) {
     const bool withdrawn = WithdrawnPort(port, slot);
     if (withdrawn) FillWithdrawnData(data, slot.timestamp);
     else FillData(data, slot, slot.state, now, now, injected, port);
-    if (!withdrawn && !slot.state.intercepted && slot.pressedSinceRead != 0 && now - slot.pressedAt <= LatchExpiry(slot)) {
+    if (!withdrawn && !slot.state.intercepted && slot.pressedSinceRead != 0) {
+        const auto expiry = LatchExpiry(slot);
+        for (auto bits = slot.pressedSinceRead; bits != 0; bits &= bits - 1) {
+            const auto index = std::countr_zero(bits);
+            if (now - slot.pressedAt[index] > expiry) slot.pressedSinceRead &= ~(1u << index);
+        }
         data.buttons |= slot.pressedSinceRead;
         if (slot.pressedSinceRead & 0x100u) data.analog_buttons_l2 = std::max(data.analog_buttons_l2, slot.pressedAnalogL2);
         if (slot.pressedSinceRead & 0x200u) data.analog_buttons_r2 = std::max(data.analog_buttons_r2, slot.pressedAnalogR2);
@@ -769,7 +775,20 @@ void Pad::SetMotionEnabled(bool enabled) {
 void Pad::SetConnected(int port, bool connected) {
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
     std::lock_guard lock(stateMutex);
-    slots[port].connected = connected;
+    auto& slot = slots[port];
+    if (slot.connected == connected) return;
+    slot.connected = connected;
+    if (connected) return;
+    slot.state = PadInputState{};
+    slot.queue.clear();
+    slot.timestamp = sceKernelGetProcessTime();
+    slot.pressedSinceRead = 0;
+    slot.pressedAnalogL2 = 0;
+    slot.pressedAnalogR2 = 0;
+    slot.prevTouchActive[0] = slot.prevTouchActive[1] = false;
+    slot.orientation = Quat{};
+    slot.biasIntegral[0] = slot.biasIntegral[1] = slot.biasIntegral[2] = 0.0f;
+    slot.lastFuseTime = 0;
 }
 
 bool Pad::IsConnected(int port) {
@@ -797,13 +816,8 @@ extern "C" void PadPublishInputForPort_nid_postfix(int port, const PadInputState
     } else {
         const std::uint32_t pressed = input.buttons & ~slot.state.buttons;
         if (pressed != 0) {
-            if (slot.pressedSinceRead != 0 && slot.timestamp - slot.pressedAt > LatchExpiry(slot)) {
-                slot.pressedSinceRead = 0;
-                slot.pressedAnalogL2 = 0;
-                slot.pressedAnalogR2 = 0;
-            }
+            for (auto bits = pressed; bits != 0; bits &= bits - 1) slot.pressedAt[std::countr_zero(bits)] = slot.timestamp;
             slot.pressedSinceRead |= pressed;
-            slot.pressedAt = slot.timestamp;
             if (pressed & 0x100u) slot.pressedAnalogL2 = input.analogButtonsL2;
             if (pressed & 0x200u) slot.pressedAnalogR2 = input.analogButtonsR2;
         }
