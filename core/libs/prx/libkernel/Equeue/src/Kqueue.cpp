@@ -596,6 +596,18 @@ int ModifyKnote(const KernelEqueueRef& queue, KernelEvent& change, bool setDefau
     }));
 }
 
+#ifdef _WIN32
+void DropReplacedWatch(const KernelEqueueRef& queue, const KernelEvent& change) {
+    bool replaced = false;
+    queue->EditEvent(change.ident, change.filter, [&replaced](KernelEqueueEvent& event) {
+        replaced = event.filter.pollFunc == PollEdge && static_cast<EdgeWatch::Watch*>(event.filter.data)->Replaced();
+    });
+    if (replaced) {
+        queue->DeleteEvent(change.ident, change.filter);
+    }
+}
+#endif
+
 int Register(const KernelEqueueRef& queue, int kqueueDescriptor, KernelEvent& change) {
     if ((change.flags & (EV_ENABLE | EV_DISABLE)) == (EV_ENABLE | EV_DISABLE)) {
         return GUEST_EINVAL;
@@ -643,6 +655,11 @@ int Register(const KernelEqueueRef& queue, int kqueueDescriptor, KernelEvent& ch
             return error;
         }
     }
+#ifdef _WIN32
+    if ((change.flags & EV_ADD) != 0 && (change.filter == EVFILT_READ || change.filter == EVFILT_WRITE)) {
+        DropReplacedWatch(queue, change);
+    }
+#endif
     if (!queue->HasEvent(change.ident, change.filter)) {
         if ((change.flags & EV_ADD) == 0) {
             return GUEST_ENOENT;

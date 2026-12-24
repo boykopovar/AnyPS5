@@ -202,6 +202,7 @@ std::shared_ptr<Watch> Watch::Open(std::intptr_t, std::intptr_t guestDescriptor,
         }
         watch->m_pipe = WatchPipe(watch->m_pipeIdentity);
         g_watchedPipeCount.fetch_add(1);
+        RunRaceHook();
     }
     return watch;
 }
@@ -210,6 +211,14 @@ Watch::~Watch() {
     if (m_pipe) {
         g_watchedPipeCount.fetch_sub(1);
     }
+}
+
+bool Watch::Replaced() const {
+    if (!m_pipe) {
+        return !GuestSockets::IsOpen(m_guestDescriptor);
+    }
+    std::int64_t identity = 0;
+    return !PipeIdentity(m_guestDescriptor, identity) || identity != m_pipeIdentity;
 }
 
 GuestSockets::Traffic Watch::Measure() const {
@@ -239,14 +248,14 @@ std::optional<bool> Watch::TakeEdge() {
         m_wasReady = false;
         m_sawEof = false;
         m_unsettledSince.reset();
+        m_seen = {};
         return false;
     }
-    std::int64_t identity = 0;
-    if (m_pipe && (!PipeIdentity(m_guestDescriptor, identity) || identity != m_pipeIdentity)) {
+    if (m_pipe && Replaced()) {
         return std::nullopt;
     }
     auto traffic = Measure();
-    if (!traffic.settled) {
+    if (!traffic.settled && m_wasReady && !eof) {
         const auto now = std::chrono::steady_clock::now();
         if (!m_unsettledSince) {
             m_unsettledSince = now;
@@ -259,7 +268,7 @@ std::optional<bool> Watch::TakeEdge() {
     const bool resized = traffic.unsizedReceives != m_seen.unsizedReceives;
     const bool moved = resized || traffic.arrived > m_seen.arrived || traffic.refusedSends != m_seen.refusedSends;
     const bool edge = eof ? !m_sawEof : !m_wasReady || moved;
-    if (!resized) {
+    if (!resized && !traffic.settled) {
         traffic.arrived = std::max(traffic.arrived, m_seen.arrived);
     }
     m_seen = traffic;

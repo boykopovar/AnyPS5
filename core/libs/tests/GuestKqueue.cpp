@@ -2567,13 +2567,12 @@ static int EventsAroundReceive(int kq, void (*hook)(), TReceive receive) {
     return racingEvents;
 }
 
-static void ExpectOneArrival(int kq, int duringReceive, const char* step) {
+static void ExpectEventAtOnce(int kq, int duringReceive, const char* step) {
     KernelEvent events[4]{};
-    const int first = Poll(kq, events, 4);
-    const int second = Poll(kq, events, 4);
-    if (duringReceive + first + second == 1) return;
+    const int again = Poll(kq, events, 4);
+    if (duringReceive == 1 && Poll(kq, events, 4) == 0) return;
     ++missedEdges;
-    std::fprintf(stderr, "kqueue edges: %d events instead of 1 for %s\n", duringReceive + first + second, step);
+    std::fprintf(stderr, "kqueue edges: %d events at once and %d later for %s\n", duringReceive, again, step);
 }
 
 static void UncountedReceiveEdges() {
@@ -2586,9 +2585,19 @@ static void UncountedReceiveEdges() {
     Require(connect_nid_postfix(sender, name.data(), static_cast<std::uint32_t>(name.size())) == 0);
     Require(Apply(kq, Change(static_cast<std::uintptr_t>(receiver), EvfiltRead, EvAdd | EvClear)) == 0);
     Require(send_nid_postfix(sender, "abcde", 5, 0) == 5 && send_nid_postfix(sender, "fghij", 5, 0) == 5);
-    ExpectOneArrival(kq, EventsAroundReceive(kq, PollInRace, receive), "datagrams seen while one is received but not counted");
+    ExpectEventAtOnce(kq, EventsAroundReceive(kq, PollInRace, receive), "datagrams seen while one is received but not counted");
     receive();
     ExpectEvents(kq, 0, "a drained datagram socket");
+    Require(send_nid_postfix(sender, "abcde", 5, 0) == 5 && send_nid_postfix(sender, "fghij", 5, 0) == 5);
+    const int seen = EventsAroundReceive(kq, PollInRace, receive);
+    receive();
+    if (seen != 1) {
+        ++missedEdges;
+        std::fprintf(stderr, "kqueue edges: no event for a datagram that was drained after the look\n");
+    }
+    ExpectEvents(kq, 0, "a datagram that was seen and drained");
+    Require(send_nid_postfix(sender, "abcde", 5, 0) == 5);
+    ExpectEvents(kq, 1, "a datagram before two more");
     Require(send_nid_postfix(sender, "klmno", 5, 0) == 5 && send_nid_postfix(sender, "pqrst", 5, 0) == 5);
     if (EventsAroundReceive(kq, WaitInRace, receive) != 1) {
         ++missedEdges;
@@ -2605,7 +2614,7 @@ static void UncountedPipeReadEdges() {
     Require(Apply(kq, Change(static_cast<std::uintptr_t>(pipe[0]), EvfiltRead, EvAdd | EvClear)) == 0);
     Require(write_nid_postfix(pipe[1], "abcde", 5) == 5);
     const int during = EventsAroundReceive(kq, PollInRace, [&] { Require(read_nid_postfix(pipe[0], buffer, 3) == 3); });
-    ExpectOneArrival(kq, during, "pipe bytes seen while some are read but not counted");
+    ExpectEventAtOnce(kq, during, "pipe bytes seen while some are read but not counted");
     Require(close_nid_postfix(pipe[0]) == 0 && close_nid_postfix(pipe[1]) == 0 && close_nid_postfix(kq) == 0);
 }
 
@@ -2620,6 +2629,53 @@ static void PipeClosedWhileRegistering() {
     Require(kevent_nid_postfix(kq, &change, 1, &event, 1, nullptr) == 1);
     Require((event.flags & EvError) != 0 && event.data == GuestEbadf);
     Require(close_nid_postfix(pipe[1]) == 0 && close_nid_postfix(kq) == 0);
+}
+
+static void ReadsOutsideTheLibraryKeepLaterEdges() {
+    const int kq = kqueue_nid_postfix();
+    int pipe[2];
+    char buffer[8]{};
+    Require(pipe_nid_postfix(pipe) == 0);
+    Require(Apply(kq, Change(static_cast<std::uintptr_t>(pipe[0]), EvfiltRead, EvAdd | EvClear)) == 0);
+    for (const bool looked : {true, false}) {
+        Require(write_nid_postfix(pipe[1], "abcde", 5) == 5);
+        ExpectEvents(kq, 1, "bytes that are read outside the library");
+        Require(::_read(pipe[0], buffer, 5) == 5);
+        if (looked) ExpectEvents(kq, 0, "a pipe drained outside the library");
+        Require(write_nid_postfix(pipe[1], "f", 1) == 1);
+        ExpectEvents(kq, looked ? 1 : 0, looked ? "the first byte after such a read" : "fewer bytes than before without a look between");
+        Require(write_nid_postfix(pipe[1], "g", 1) == 1);
+        ExpectEvents(kq, 1, looked ? "the second byte after such a read" : "more bytes after a read that no look saw");
+        Require(read_nid_postfix(pipe[0], buffer, 2) == 2);
+        ExpectEvents(kq, 0, "a drained pipe");
+    }
+    Require(close_nid_postfix(pipe[0]) == 0 && close_nid_postfix(pipe[1]) == 0 && close_nid_postfix(kq) == 0);
+}
+
+static int replacingPipe = -1;
+static int registrationSteps = 0;
+
+static void ReplaceAfterOpening() {
+    if (++registrationSteps != 2) return;
+    EdgeWatchRaceForTests_nid_no_patch(nullptr);
+    Require(dup2_nid_postfix(replacingPipe, racingDescriptor) == racingDescriptor);
+}
+
+static void PipeReplacedWhileRegistering() {
+    const int kq = kqueue_nid_postfix();
+    int pipe[2];
+    int other[2];
+    Require(pipe_nid_postfix(pipe) == 0 && pipe_nid_postfix(other) == 0);
+    racingDescriptor = pipe[0];
+    replacingPipe = other[0];
+    registrationSteps = 0;
+    const auto change = Change(static_cast<std::uintptr_t>(pipe[0]), EvfiltRead, EvAdd | EvClear);
+    EdgeWatchRaceForTests_nid_no_patch(ReplaceAfterOpening);
+    Require(Apply(kq, change) == 0 && registrationSteps == 2);
+    Require(Apply(kq, change) == 0 && write_nid_postfix(other[1], "a", 1) == 1);
+    ExpectEvents(kq, 1, "a byte on the pipe that replaced a watched one, registered again");
+    ExpectEvents(kq, 0, "no further byte on that pipe");
+    for (const int descriptor : {pipe[0], pipe[1], other[0], other[1], kq}) Require(close_nid_postfix(descriptor) == 0);
 }
 
 static void ReplacedPipeEdges() {
@@ -2654,6 +2710,8 @@ int main(int argc, char** argv) {
         UncountedReceiveEdges();
         UncountedPipeReadEdges();
         PipeClosedWhileRegistering();
+        ReadsOutsideTheLibraryKeepLaterEdges();
+        PipeReplacedWhileRegistering();
         ReplacedPipeEdges();
 #endif
         return missedEdges == 0 ? 0 : 1;

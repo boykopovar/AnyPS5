@@ -43,6 +43,9 @@ public:
     Watch& operator=(const Watch&) = delete;
 
     std::optional<bool> TakeEdge();
+#ifdef _WIN32
+    bool Replaced() const;
+#endif
     int Descriptor() const { return m_descriptor; }
 
     bool armed = true;
