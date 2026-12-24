@@ -20,6 +20,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | `ANYPS5_POSIX_SPAWN_ROLE` | string | `core/libs/tests/GuestPosixSpawn.cpp` |  | role of the test's own copy spawned as a `posix_spawn` child, which exits or sleeps on it and otherwise fails |
 | `ANYPS5_SUBTITLES` | string | `core/libs/prx/libSceUserService/Export.cpp` | unset | the player's subtitles game preset returned by sceUserServiceGetGamePresets: unset or empty leaves it at 0 (not specified), `on` reports 2 (show subtitles), `off` reports 1 (hide them), in any letter case; any other value throws |
 | `ANYPS5_TEST_QUOTED_ARGV0` | presence | `core/libs/tests/GuestLoadExecHost.cpp` |  | makes the load-exec test's first argument one with quotes, a backslash and non-ASCII text |
+| `ANYPS5_DEBUG_NIDS` | string | `core/libs/prx/libc/src/DebugNidBreakpoints.cpp` |  | comma-separated NIDs (11 base64 characters, as `ComputeNid` prints them) read once; malformed entries are reported with their text and skipped; the table holds 256 NIDs. Only the table is built: nothing pauses or reads commands yet |
 | `APS5_EBOOT` | string | `core/libs/prx/libSceSystemService/Export.cpp` |  | host path of the executable launched for /app0/eboot.bin; unset or empty means the running executable |
 | `APS5_IMAGE_SLABS` | boolean | `core/libs/prx/libSceAgcDriver/Graphics/src/BufferPool.cpp` | unset | when set to a non-empty value other than 0, suballocates small optimal-tiled sampled and storage images from shared blocks; off by default since #22216 (DEVICE_LOST in PPSA06866 on NVIDIA) |
 | `APS5_KEEP_SPECIALIZED_MIB` | integer | `core/shader/recompiler/Recompiler.cpp` | 0 | MiB of the most recently specialized SPIR-V modules held in memory, so a variant materialized again soon after its last result was released is not specialized again; unset or `0` holds none and releases a module's words with its last result; a value that is not a whole number throws, and a value too large to shift into bytes is capped |
@@ -914,6 +915,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 |------|------|--------|---------|-------------|
 | `ANYPS5_DATE_FORMAT` | string | `core/libs/prx/libSceSystemService/DateTimeLocale.hpp` | 1 | console date format returned by sceSystemServiceParamGetInt parameter 2: 0 year, month, day; 1 day, month, year (the default); 2 month, day, year; `auto` (any letter case) maps the host's short date pattern once per process and falls back to 1 with one stderr line; any other value throws |
 | `ANYPS5_LANGUAGE` | integer | `core/libs/prx/libSceSystemService/SystemService.hpp` | auto | console language number from 0 to 30 returned by sceSystemServiceParamGetInt; unset, empty or `auto` (any letter case) maps the host's locale to a console language once per process and falls back to English US with one stderr line; any other value throws |
+| `ANYPS5_NOTICE_SKIP_PERSIST` | string | `core/libs/prx/libSceSystemService/NoticeScreenSkipStore.hpp` | 1 | `1`, empty or unset keeps the notice screen skip flag a title raises with `sceSystemServiceSetNoticeScreenSkipFlag` from one launch to the next, in `anyps5-notice-skip/<title ID>` in the directory the title runs from (a file holding `1`, written when the flag is raised; delete it to lower the flag), so the title's next `sceSystemServiceGetNoticeScreenSkipFlag` reports it raised from the start, as the console does for a title that raised it; `0` keeps it only for the running process, always lowered at launch, and reads and writes no file; any other value throws. A record that cannot be written leaves the flag raised for the running process and prints one stderr line |
 | `ANYPS5_OPEN_URLS` | string | `core/libs/prx/libSceSystemService/HostUrlPolicy.hpp` |  | `never`, `ask` or `always`: whether `sceSystemServiceLaunchWebBrowser` opens a valid http or https address in the host's default browser; unset, empty and `never` keep the call failing, `ask` shows the address in a confirmation box first, `always` opens it without asking; any other value throws |
 | `ANYPS5_TIME_FORMAT` | string | `core/libs/prx/libSceSystemService/DateTimeLocale.hpp` | 1 | console time format returned by sceSystemServiceParamGetInt parameter 3: 0 for 12-hour, 1 for 24-hour (the default); `auto` or `host` (any letter case) maps the host's time pattern once per process and falls back to 1 with one stderr line; any other value throws |
 
@@ -922,6 +924,12 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | Name | Kind | Source | Default | Description |
 |------|------|--------|---------|-------------|
 | `APS5_USB_STORAGE_PASSTHROUGH` | presence | `core/libs/prx/libSceUsbStorage/src/HostVolumes.cpp` |  | passes the FAT and exFAT volumes the host mounted from USB mass-storage devices through to the guest, read-only where the host mounted them read-only; unset, no host volume is scanned and the guest sees no USB storage device |
+
+### libSceUserService
+
+| Name | Kind | Source | Default | Description |
+|------|------|--------|---------|-------------|
+| `ANYPS5_USER_NAME` | string | `core/libs/prx/libSceUserService/UserService.hpp` | Player | user name returned by sceUserServiceGetUserName, at most 16 bytes |
 
 ### libSceVideoOut
 
