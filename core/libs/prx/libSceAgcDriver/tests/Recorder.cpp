@@ -3178,6 +3178,27 @@ PFN_vkVoidFunction VKAPI_CALL settleWaitDeviceProc(VkDevice device, const char* 
     return settleWaitFailure->resolve(device, name);
 }
 
+struct ImportProbeFailure {
+    PFN_vkGetDeviceProcAddr resolve;
+    VkDevice device = VK_NULL_HANDLE;
+    VkResult submitResult = VK_SUCCESS;
+    unsigned submits = 0;
+};
+
+ImportProbeFailure* importProbeFailure = nullptr;
+
+VKAPI_ATTR VkResult VKAPI_CALL importProbeQueueSubmit(VkQueue queue, std::uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
+    auto& failure = *importProbeFailure;
+    ++failure.submits;
+    if (failure.submitResult != VK_SUCCESS) return failure.submitResult;
+    return reinterpret_cast<PFN_vkQueueSubmit>(failure.resolve(failure.device, "vkQueueSubmit"))(queue, count, submits, fence);
+}
+
+PFN_vkVoidFunction VKAPI_CALL importProbeDeviceProc(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkQueueSubmit") == 0) return reinterpret_cast<PFN_vkVoidFunction>(importProbeQueueSubmit);
+    return importProbeFailure->resolve(device, name);
+}
+
 #ifdef _WIN32
 bool deferredSettleTests(const Device& device) {
     using namespace AgcDriver::GuestMemory;
@@ -4311,6 +4332,7 @@ bool dmaBufSettleFailureTests(const Device& device) {
     SettleWaitFailure failure{};
     failure.resolve = base.deviceProc;
     failure.device = base.device;
+    std::mutex settleMutex;
     struct Backing {
         const Context& base;
         SettleWaitFailure& failure;
@@ -4320,12 +4342,12 @@ bool dmaBufSettleFailureTests(const Device& device) {
             failure.result = VK_SUCCESS;
             failure.submitResult = VK_SUCCESS;
             failure.idleResult = VK_SUCCESS;
-            settleWaitFailure = nullptr;
             try {
                 ClearHostImports(base.device);
             } catch (const std::exception& error) {
                 std::cerr << "dma-buf settle failure cleanup did not finish: " << error.what() << '\n';
             }
+            settleWaitFailure = nullptr;
             if (block != nullptr) sceKernelMunmap(reinterpret_cast<std::uint64_t>(block), bytes);
             if (physical >= 0) sceKernelReleaseDirectMemory(physical, bytes);
         }
@@ -4341,7 +4363,6 @@ bool dmaBufSettleFailureTests(const Device& device) {
     }
     ClearHostImports(base.device);
     auto context = base;
-    std::mutex settleMutex;
     context.deviceProc = settleWaitDeviceProc;
     context.functions = nullptr;
     context.settleQueue = base.queue;
@@ -4378,11 +4399,72 @@ bool dmaBufSettleFailureTests(const Device& device) {
         Check(base.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(base.device), "vkDeviceWaitIdle after an injected settle failure");
         ClearHostImports(base.device);
     }
+    {
+        auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+        GuestAllocations::Mapped mapped;
+        for (const auto& range : lease) if (range->address == address) mapped.emplace_back(range);
+        Require(!mapped.empty(), "the dma-buf settle failure backing is not a mapped guest range");
+        failure.result = VK_ERROR_DEVICE_LOST;
+        failure.submitResult = VK_SUCCESS;
+        failure.idleResult = VK_SUCCESS;
+        std::string error;
+        try {
+            Require(ImportMappedRanges(context, mapped, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), true), "the map-time import pass swallowed a device-lost dma-buf settle");
+        } catch (const std::exception& caught) {
+            error = caught.what();
+        }
+        failure.result = VK_SUCCESS;
+        Require(error == "AGC graphics: vkWaitForFences (settle): Vulkan result -4", "the map-time import pass did not propagate a device-lost dma-buf settle");
+        Check(base.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(base.device), "vkDeviceWaitIdle after an injected map-time settle failure");
+        ClearHostImports(base.device);
+    }
     std::cout << "dma-buf settle failures preserve device loss and its first failing step\n";
     return true;
 #endif
 }
 
+
+bool importProbeDeviceLostTests(const Device& device) {
+    using namespace AgcDriver::GuestMemory;
+    const auto& base = device.GetContext();
+#ifdef _WIN32
+    if (base.settleQueue == VK_NULL_HANDLE || base.settleQueueMutex == nullptr) {
+        std::cout << "skipped, no settle queue is available for the import probe\n";
+        return false;
+    }
+#endif
+    if (base.hostImportAlignment == 0 || !WriteWatched()) {
+        std::cout << "skipped, host imports or write watching are unavailable for the import probe\n";
+        return false;
+    }
+    std::unique_lock gpu(GpuMutex());
+    PrepareImportWatch(base);
+    ImportProbeFailure failure{};
+    failure.resolve = base.deviceProc;
+    failure.device = base.device;
+    failure.submitResult = VK_ERROR_DEVICE_LOST;
+    importProbeFailure = &failure;
+    struct Reset {
+        ~Reset() { importProbeFailure = nullptr; }
+    } reset;
+    auto context = base;
+    context.deviceProc = importProbeDeviceProc;
+    context.functions = nullptr;
+    std::string error;
+    try {
+        static_cast<void>(ProbeImportWriteProtection(context));
+    } catch (const std::exception& caught) {
+        error = caught.what();
+    }
+    failure.submitResult = VK_SUCCESS;
+    Require(failure.submits != 0, "the import probe never submitted its queue work");
+    Require(error.find("vkQueueSubmit") != std::string::npos && error.find("Vulkan result -4") != std::string::npos,
+        std::string("the import probe reported '") + error + "' instead of a vkQueueSubmit device loss");
+    Check(base.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(base.device), "vkDeviceWaitIdle after an injected probe device loss");
+    ClearHostImports(base.device);
+    std::cout << "import probe device losses reach the caller\n";
+    return true;
+}
 
 bool multisampleUseCollectTests(const Device& device) {
     using namespace AgcDriver::GuestMemory;
@@ -23564,6 +23646,9 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--dma-buf-settle-failure-only") {
             return dmaBufSettleFailureTests(device) ? 0 : 77;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--import-probe-device-lost-only") {
+            return importProbeDeviceLostTests(device) ? 0 : 77;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--idle-publish-wait-only") {
             if (!AgcDriver::Graphics::UnitShadowEnabled() || device.GetContext().hostImportAlignment == 0) {
