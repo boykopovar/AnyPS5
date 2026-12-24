@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -123,6 +124,19 @@ void CheckRangeUnits(const std::string& base) {
         std::printf("Content-Range unit open, size and range read passed: %s\n", unit);
     }
     Check(opened, "case-insensitive Content-Range unit rejected");
+}
+
+void CheckOverriddenHost(const std::string& base) {
+#ifdef _WIN32
+    Check(_putenv_s("ANYPS5_DNS_OVERRIDE", "media.override.invalid=127.0.0.1") == 0, "DNS override environment failed");
+#else
+    Check(setenv("ANYPS5_DNS_OVERRIDE", "media.override.invalid=127.0.0.1", 1) == 0, "DNS override environment failed");
+#endif
+    const auto port = base.substr(base.rfind(':'));
+    auto client = Create();
+    Check(Aps5HttpClient_Open_nid_postfix(client.get(), ("http://media.override.invalid" + port + "/range/payload.bin").c_str()) == 1, "overridden name did not open");
+    Read(client.get(), 0, 100000);
+    End(client.get());
 }
 
 void CheckBodies(const std::string& base) {
@@ -586,12 +600,18 @@ void CheckFoldedFields(const std::string& base) {
 
 int main(int argc, char** argv) {
     try {
-        Check(argc == 2 || (argc == 3 && std::string(argv[2]) == "--transformed"), "invalid server arguments");
+        const std::string mode = argc == 3 ? argv[2] : "";
+        Check(argc == 2 || mode == "--transformed" || mode == "--dns-override", "invalid server arguments");
         std::filesystem::create_directories("app0");
         Write("payload.bin", 100000);
         Write("alternate.bin", 777, true);
         Write("empty.bin", 0);
         const std::string base = argv[1];
+        if (mode == "--dns-override") {
+            CheckOverriddenHost(base);
+            std::puts("HTTP client DNS override tests passed");
+            return 0;
+        }
         if (argc == 3) {
             CheckRepresentations(base + "/transformed");
             std::puts("HTTP 203 representation tests passed");
