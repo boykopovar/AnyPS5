@@ -237,6 +237,12 @@ void testEopFramesCountOnce() {
     checkCapturedFrames(directory);
 }
 
+void submitWords(std::span<const std::uint32_t> words, std::byte* at) {
+    std::memcpy(at, words.data(), words.size_bytes());
+    Packet packet{reinterpret_cast<std::uint32_t*>(at), static_cast<std::uint32_t>(words.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "a submission was refused");
+}
+
 void testClockHeldWhileStoring() {
     constexpr std::size_t StoredBlocks = 96;
     const auto directory = captureDirectory();
@@ -267,6 +273,9 @@ void testClockHeldWhileStoring() {
         const auto titleMicros = static_cast<std::int64_t>(clock.back() - title);
         check(titleMicros * 2 < hostMicros, "the title's clock ran " + std::to_string(titleMicros) + " us of the " + std::to_string(hostMicros) + " us in which the recorder stored memory at frame " + std::to_string(frame));
     };
+    const std::array<std::uint32_t, 2> nop{0xc0001000u, 0};
+    submitWords(nop, block + 2048);
+    AgcDriverWaitIdle_nid_postfix();
     for (std::size_t frame = 0; frame <= CapturedFrames; ++frame) submit(frame);
     AgcDriverWaitIdle_nid_postfix();
     for (std::size_t frame = 1; frame < clock.size(); ++frame) {
@@ -373,12 +382,6 @@ void testSettledHoldsAdmissions() {
     submitter.join();
     AgcDriverWaitIdle_nid_postfix();
     check(held, "the driver admitted a submission while a settled hold was taken on an idle driver");
-}
-
-void submitWords(std::span<const std::uint32_t> words, std::byte* at) {
-    std::memcpy(at, words.data(), words.size_bytes());
-    Packet packet{reinterpret_cast<std::uint32_t*>(at), static_cast<std::uint32_t>(words.size()), 0, {}};
-    check(sceAgcDriverSubmitDcb(&packet) == 0, "a submission was refused");
 }
 
 void testWaitingRecorderAdmitsBesideBlockedFlip() {
