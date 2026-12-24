@@ -130,6 +130,16 @@ if(BUILD_TESTING)
         set_tests_properties(guest_safe_errors PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test_executable(guest_debug_nid_breakpoints_tests ${LIBS_INCLUDE_DIR}/tests/GuestDebugNidBreakpoints.cpp)
+    target_include_directories(guest_debug_nid_breakpoints_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_debug_nid_breakpoints_tests PRIVATE libc)
+    configure_windows_unwind(guest_debug_nid_breakpoints_tests)
+    add_test(NAME guest_debug_nid_breakpoints COMMAND guest_debug_nid_breakpoints_tests)
+    set_tests_properties(guest_debug_nid_breakpoints PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_debug_nid_breakpoints PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test_executable(guest_radix64_tests ${LIBS_INCLUDE_DIR}/tests/GuestRadix64.cpp)
     target_include_directories(guest_radix64_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_radix64_tests PRIVATE libc)
@@ -325,6 +335,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxSto.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxWideStringGrow.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Radix64.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/DebugNidBreakpoints.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Queue.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringErase.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxPlainMutex.cpp
@@ -2776,6 +2787,7 @@ if(BUILD_TESTING)
     add_test(NAME application_heap_scripting COMMAND application_heap_tests scripting)
     add_test(NAME application_heap_lazy COMMAND application_heap_tests lazy)
     add_test(NAME application_heap_threads COMMAND application_heap_tests threads)
+    add_test(NAME application_heap_without_parameters COMMAND application_heap_tests none)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_library(guest_sdk_heap_fixture MODULE ${LIBS_INCLUDE_DIR}/tests/GuestSdkHeap.cpp)
         add_library(guest_sdk_heap_partial_fixture MODULE ${LIBS_INCLUDE_DIR}/tests/GuestSdkHeap.cpp)
@@ -2787,10 +2799,7 @@ if(BUILD_TESTING)
         add_test(NAME application_heap_guest_sdk_default COMMAND application_heap_tests sdk-default $<TARGET_FILE:guest_sdk_heap_fixture>)
     endif()
     if(WIN32)
-        set_tests_properties(application_heap_replacement application_heap_invalid_metadata application_heap_default application_heap_exit_order application_heap_scripting application_heap_lazy application_heap_threads
-            PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
-        add_test(NAME application_heap_without_parameters COMMAND application_heap_tests none)
-        set_tests_properties(application_heap_without_parameters
+        set_tests_properties(application_heap_replacement application_heap_invalid_metadata application_heap_default application_heap_exit_order application_heap_scripting application_heap_lazy application_heap_threads application_heap_without_parameters
             PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test_executable(guest_wide_copy_extent_tests ${LIBS_INCLUDE_DIR}/tests/GuestWideCopyExtent.cpp)

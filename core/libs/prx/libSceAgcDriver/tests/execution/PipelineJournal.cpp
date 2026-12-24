@@ -417,6 +417,24 @@ std::array<std::uint32_t, 2> AddressWords(const Block& block) {
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)};
 }
 
+void CompileReserveTest(AgcDriver::VulkanDevice& device) {
+    device.WaitForPipelineJournalReplay();
+    Block output(BlockBytes);
+    std::memset(output.data, NarrowConstantStoreFixture::Fill, output.bytes);
+    const auto code = ComputeCode(0);
+    const auto shader = CompileCompute(device, code, AddressWords(output), 32);
+    const auto address = reinterpret_cast<std::uintptr_t>(code.data());
+    Require(device.ComputePipelineAhead(shader) == AgcDriver::VulkanDevice::PipelineAhead::Start, "the first compute prebuild was not queued");
+    device.PrebuildComputePipeline(shader, address);
+    Require(!device.HasComputePipeline(shader), "a background pipeline was built without enough host memory to leave the configured reserve");
+    Require(device.ComputePipelineAhead(shader) == AgcDriver::VulkanDevice::PipelineAhead::Unavailable, "the refused background pipeline was queued again instead of falling back to first use");
+    device.Dispatch(shader, 1, 1, 1, {}, address);
+    device.WaitIdle();
+    Require(device.HasComputePipeline(shader), "the configured background reserve held up a foreground build");
+    ExpectConstantStore(output, "the foreground pipeline did not run");
+    AgcDriver::Graphics::FlushPipelineJournal();
+}
+
 void BackgroundCreateFallback(AgcDriver::VulkanDevice& device) {
     using AgcDriver::VulkanDevice;
     Block output(BlockBytes);
@@ -460,22 +478,6 @@ void BackgroundCreateFallback(AgcDriver::VulkanDevice& device) {
     const auto after = VulkanDevice::ComputePipelineCounts();
     Require(after.joined == before.joined + 1 && after.backgroundFallbacks == before.backgroundFallbacks + 1 && after.created == before.created + 1 && after.ahead == before.ahead, "the dispatch did not join the background build and create exactly one foreground pipeline");
     Require(device.ComputeBuildsInFlight().empty(), "a compute pipeline build was still listed in flight after the dispatch created its pipeline");
-}
-
-void CompileReserveTest(AgcDriver::VulkanDevice& device) {
-    device.WaitForPipelineJournalReplay();
-    Block output(BlockBytes);
-    std::memset(output.data, NarrowConstantStoreFixture::Fill, output.bytes);
-    const auto code = ComputeCode(0);
-    const auto shader = CompileCompute(device, code, AddressWords(output), 32);
-    const auto address = reinterpret_cast<std::uintptr_t>(code.data());
-    device.PrebuildComputePipeline(shader, address);
-    Require(!device.HasComputePipeline(shader), "a background pipeline was built without enough host memory to leave the configured reserve");
-    device.Dispatch(shader, 1, 1, 1, {}, address);
-    device.WaitIdle();
-    Require(device.HasComputePipeline(shader), "the configured background reserve held up a foreground build");
-    ExpectConstantStore(output, "the foreground pipeline did not run");
-    AgcDriver::Graphics::FlushPipelineJournal();
 }
 
 void KeepVulkanDriversLoaded() {
@@ -1144,6 +1146,26 @@ void ComputeInputIdentityTests() {
     }
     const auto streamed = check();
     Require(streamed.readable && streamed.matched == 1, "unrelated decoded requests hid a matching compute input");
+    writeStore(true);
+    {
+        const std::array portableCode{0xbf810000u};
+        const std::vector<std::byte> portableMemory(64u * 1024u);
+        const std::array regions{ShaderRecompiler::MemoryRegion{0x70000, portableMemory}};
+        ShaderRecompiler::RecompileRequest portable{};
+        portable.shader = {ShaderRecompiler::ShaderStage::Compute, 0x3000, portableCode, 0, {}};
+        portable.context.waveSize = 64;
+        portable.context.compute.emplace();
+        portable.context.memory = regions;
+        Require(Inputs::AppendPortableComputeInput(inputsPath, Inputs::MakePortableComputeInput(portable, portable.shader, {}, false, false)),
+                "the portable record fixture could not be appended");
+    }
+    const auto withPortable = check();
+    Require(withPortable.readable && withPortable.matched == 1 && withPortable.portable == 1, "a portable record hid a matching compute input or was not reported");
+    Inputs::SetPipelineInputsReadLimitForTest(4096u);
+    const auto displacedPortable = check();
+    Inputs::SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
+    Require(displacedPortable.readable && displacedPortable.matched == 1 && displacedPortable.portable == 1,
+            "a portable record above the read limit made the store unreadable or was not reported");
     writeStore(true, true);
     Require(check().matched == 1, "a repeated compute record hid its matching request");
     recipe.pushConstants = !pushConstants;
