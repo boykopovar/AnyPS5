@@ -19,6 +19,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <initializer_list>
@@ -241,9 +242,9 @@ void readTrappableImportTests(const Context& context) {
         Require(import != nullptr, "the registered range was not imported");
         Require(!import->dmaBuf, "plain host memory was imported as a dma-buf");
         auto hostPointerTraps = importing;
-        hostPointerTraps.readTrapsOverHostPointerImports = true;
+        hostPointerTraps.memoryPolicy.readTrapsOverHostPointerImports = true;
         auto noHostPointerTraps = importing;
-        noHostPointerTraps.readTrapsOverHostPointerImports = false;
+        noHostPointerTraps.memoryPolicy.readTrapsOverHostPointerImports = false;
         Require(ReadTrappableHostImportCovers(hostPointerTraps, first + 3 * page, page, page), "an imported range was not trappable where host pointer imports keep read traps");
         Require(!ReadTrappableHostImportCovers(noHostPointerTraps, first + 3 * page, page, page), "a host pointer import was trappable on a driver whose host pointer imports cannot keep read traps");
         Require(!ReadTrappableHostImportCovers(hostPointerTraps, first + 3 * page, page, 3 * page), "a page size that is not a power of two was accepted");
@@ -251,7 +252,7 @@ void readTrappableImportTests(const Context& context) {
     }
     registry(false);
     auto afterImport = importing;
-    afterImport.readTrapsOverHostPointerImports = true;
+    afterImport.memoryPolicy.readTrapsOverHostPointerImports = true;
     Require(!ReadTrappableHostImportCovers(afterImport, first, page, page), "a range was trappable after its import was gone");
     ::operator delete(block, std::align_val_t{half});
 }
@@ -542,6 +543,33 @@ void spaceWritableWritesTests(const Context& context) {
     for (const auto& range : once.ranges) {
         if (range.begin == writableBegin) Require((range.permissions & ShaderRecompiler::BdaAbi::Write) != 0u, "the writable import lost its write permission");
         if (range.begin == readOnlyBegin) Require((range.permissions & ShaderRecompiler::BdaAbi::Write) == 0u, "the read-only import gained write permission");
+    }
+    const auto bind = [&](bool stores) {
+        namespace Abi = ShaderRecompiler::BdaAbi;
+        GuestBufferMemory leased(importing);
+        if (stores) leased.AllowAddressStores();
+        leased.AcquireRegistered();
+        leased.Upload(true);
+        auto resources = std::make_unique<BdaResources>(importing, leased);
+        const auto bytes = resources->TableBytes();
+        bool found = false;
+        for (auto offset = sizeof(Abi::Header); offset + sizeof(Abi::Range) <= bytes.size(); offset += sizeof(Abi::Range)) {
+            Abi::Range range{};
+            std::memcpy(&range, bytes.data() + offset, sizeof(range));
+            if (range.begin != writableBegin) continue;
+            Require((range.permissions & Abi::Write) != 0, "BDA table dropped the writable import's permission");
+            Require((range.written != 0) == stores, "BDA write tracking does not match the shader's address stores");
+            found = true;
+        }
+        Require(found, "BDA table lost the writable import");
+        Require(resources->Fault().range >= Abi::FaultBufferBytes, "BDA fault slot lost its guard fields");
+        leased.WriteBack();
+        return resources;
+    };
+    {
+        const auto reader = bind(false);
+        const auto writer = bind(true);
+        bind(false);
     }
     change(writable, false, true);
     change(readOnly, false, false);
@@ -1137,7 +1165,7 @@ void failedJoinDissolvedOverlayTests(const Context& context, const BdaTestAccess
         Require(low != nullptr && low->buffer == firstBuffer && high != nullptr && high->buffer == secondBuffer && ExistingHostImportFor(importing, second - 16, 32) == nullptr, "the join over the import limit retired the imports it would have replaced before it failed");
         memory.WriteBack();
     }
-    SetHostImportBudget(2 * large);
+    SetHostImportBudget(4 * large);
     Require(HostImportFor(importing, first, 16) != nullptr && HostImportFor(importing, second, 16) != nullptr, "the ranges of the failed join were not imported apart again");
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -1147,7 +1175,9 @@ void failedJoinDissolvedOverlayTests(const Context& context, const BdaTestAccess
         memory.AllowDeviceStaging();
         memory.AcquireRegistered();
         memory.AddWritable(written, 32);
+        const auto dissolved = AddressSpaceCounters().dissolvedOverlap;
         memory.AddWritable(second - 16, 32);
+        Require(!AddressSpaceCounters().enabled || AddressSpaceCounters().dissolvedOverlap == dissolved + 1, "a written view across a failed join within the import budget did not dissolve the space");
         memory.Upload(true);
         std::uint32_t adjustment = 0;
         const auto view = memory.Descriptor(written, 32, adjustment);
@@ -1160,6 +1190,163 @@ void failedJoinDissolvedOverlayTests(const Context& context, const BdaTestAccess
     std::uint32_t kept = 0;
     std::memcpy(&kept, block + large + 128, sizeof(kept));
     Require(kept == stored, "a write through a view staged in a space that a crossing view dissolved was lost");
+    access.limitImports(std::nullopt);
+    ClearHostImports(importing.device);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(block);
+        mutation.Remove(block + large);
+    }
+    SetHostImportBudget(0);
+    SetHostImportWindow(0);
+    ::operator delete(block, std::align_val_t{2 * piece});
+}
+
+void partialOverlayUnderBudgetTests(const Context& context, const BdaTestAccess& access) {
+    if (!AddressSpaceCounters().enabled) return;
+    constexpr std::size_t piece = 65536;
+    constexpr std::size_t large = 3 * piece;
+    constexpr std::uint32_t low = 0x10a1e5edu;
+    constexpr std::uint32_t high = 0x2ba5e0ffu;
+    auto* block = static_cast<std::uint8_t*>(::operator new(2 * large, std::align_val_t{2 * piece}));
+    std::memset(block, 0x5a, 2 * large);
+    const auto first = reinterpret_cast<std::uintptr_t>(block);
+    const auto second = first + large;
+    const auto crossing = second - 16;
+    auto importing = context;
+    importing.hostImportAlignment = piece;
+    ClearHostImports(importing.device);
+    SetHostImportWindow(2 * piece);
+    SetHostImportBudget(2 * large);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, large, true, false, true);
+        mutation.Add(block + large, large, true, false, true);
+    }
+    Require(HostImportFor(importing, first, 16) != nullptr && HostImportFor(importing, second, 16) != nullptr && HostImportLiveBytes() == 2 * large, "the partial overlay fixture did not import its two ranges apart");
+    const auto firstBuffer = HostImportFor(importing, first, 16)->buffer;
+    const auto secondBuffer = HostImportFor(importing, second, 16)->buffer;
+    access.limitImports(large);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Recorder recorder(importing);
+        recorder.Activate();
+        GuestBufferMemory memory(importing);
+        memory.AllowDeviceStaging();
+        memory.AcquireRegistered();
+        const auto dissolved = AddressSpaceCounters().dissolvedOverlap;
+        memory.AddWritable(crossing, 32);
+        memory.Upload(true);
+        Require(AddressSpaceCounters().dissolvedOverlap == dissolved, "a written view across two imports dissolved the space with the import budget spent");
+        std::uint32_t adjustment = 0;
+        const auto view = memory.Descriptor(crossing, 32, adjustment);
+        Require(view.buffer != firstBuffer && view.buffer != secondBuffer && view.range >= 32, "a written view across two imports is not bound to its overlay");
+        auto* bound = access.bytes(view.buffer).data() + view.offset + adjustment;
+        const auto ranges = memory.AddressRanges();
+        const auto covering = std::find_if(ranges.begin(), ranges.end(), [&](const auto& range) { return range.begin <= crossing && crossing + 32 <= range.end; });
+        Require(covering != ranges.end() && (covering->permissions & ShaderRecompiler::BdaAbi::Write) != 0u, "no writable BDA range covers the partial overlay");
+        Require(access.addressBytes(covering->deviceAddress + (crossing - covering->begin)).data() == bound, "the BDA table and the descriptor of a partial overlay resolve to different bytes");
+        std::memcpy(bound, &low, sizeof(low));
+        std::memcpy(bound + 16, &high, sizeof(high));
+        memory.WriteBack();
+    }
+    std::uint32_t keptLow = 0;
+    std::uint32_t keptHigh = 0;
+    std::memcpy(&keptLow, block + large - 16, sizeof(keptLow));
+    std::memcpy(&keptHigh, block + large, sizeof(keptHigh));
+    Require(keptLow == low && keptHigh == high, "a write through a partial overlay across two imports did not reach guest memory");
+    constexpr std::uint32_t lateLow = 0x31a7e101u;
+    constexpr std::uint32_t lateHigh = 0x41a7e202u;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Recorder recorder(importing);
+        recorder.Activate();
+        GuestBufferMemory memory(importing);
+        memory.AllowDeviceStaging();
+        memory.AcquireRegistered();
+        memory.AddWritable(crossing, 32);
+        memory.UploadPrepare(true);
+        ClearHostImports(importing.device);
+        const auto* newFirst = HostImportFor(importing, first, 16);
+        const auto* newSecond = HostImportFor(importing, second, 16);
+        Require(newFirst != nullptr && newSecond != nullptr && HostImportLiveBytes() == 2 * large, "the late-dissolve partial overlay fixture did not re-import its two ranges apart");
+        const auto dissolvedImports = AddressSpaceCounters().dissolvedImports;
+        memory.UploadFinish(true);
+        Require(AddressSpaceCounters().dissolvedImports == dissolvedImports + 1, "an import-epoch change between UploadPrepare and UploadFinish did not dissolve the space");
+        std::uint32_t adjustment = 0;
+        const auto view = memory.Descriptor(crossing, 32, adjustment);
+        Require(view.buffer != newFirst->buffer && view.buffer != newSecond->buffer && view.range >= 32, "a partial overlay after a late dissolve is not bound to its own buffer");
+        auto* bound = access.bytes(view.buffer).data() + view.offset + adjustment;
+        std::uint32_t highAdjustment = 0;
+        const auto highView = memory.Descriptor(second, 16, highAdjustment);
+        Require(highView.buffer == view.buffer && access.bytes(highView.buffer).data() + highView.offset + highAdjustment == bound + 16, "a view on the high side of a partial overlay after a late dissolve bound the base import instead of the overlay");
+        const auto ranges = memory.AddressRanges();
+        const auto covering = std::find_if(ranges.begin(), ranges.end(), [&](const auto& range) { return range.begin <= crossing && crossing + 32 <= range.end; });
+        Require(covering != ranges.end() && (covering->permissions & ShaderRecompiler::BdaAbi::Write) != 0u, "no writable BDA range covers the partial overlay after a late dissolve");
+        Require(access.addressBytes(covering->deviceAddress + (crossing - covering->begin)).data() == bound, "after a late dissolve, the BDA table and descriptor of a partial overlay resolve to different bytes");
+        std::memcpy(bound, &lateLow, sizeof(lateLow));
+        std::memcpy(bound + 16, &lateHigh, sizeof(lateHigh));
+        memory.WriteBack();
+    }
+    keptLow = 0;
+    keptHigh = 0;
+    std::memcpy(&keptLow, block + large - 16, sizeof(keptLow));
+    std::memcpy(&keptHigh, block + large, sizeof(keptHigh));
+    Require(keptLow == lateLow && keptHigh == lateHigh, "a write through a partial overlay after a late dissolve did not reach guest memory");
+    constexpr std::uint32_t earlyLow = 0x5ea17101u;
+    constexpr std::uint32_t earlyHigh = 0x6ea17202u;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto* earlyFirst = HostImportFor(importing, first, 16);
+        const auto* earlySecond = HostImportFor(importing, second, 16);
+        Require(earlyFirst != nullptr && earlySecond != nullptr, "the early-dissolve partial overlay fixture lost its base imports");
+        Recorder recorder(importing);
+        recorder.Activate();
+        GuestBufferMemory memory(importing);
+        memory.AllowDeviceStaging();
+        memory.AcquireRegistered();
+        const auto dissolved = AddressSpaceCounters().dissolvedOverlap;
+        memory.AddWritable(crossing, 32);
+        Require(AddressSpaceCounters().dissolvedOverlap == dissolved, "a written view across two imports dissolved the space before the conflicting read");
+        memory.AddReadable(crossing, 32);
+        Require(AddressSpaceCounters().dissolvedOverlap == dissolved + 1, "a conflicting read over a partial overlay did not dissolve the space before UploadPrepare");
+        memory.Upload(true);
+        std::uint32_t adjustment = 0;
+        const auto view = memory.Descriptor(crossing, 32, adjustment);
+        Require(view.buffer != earlyFirst->buffer && view.buffer != earlySecond->buffer && view.range >= 32, "a partial overlay dissolved before UploadPrepare is bound to a base import");
+        auto* bound = access.bytes(view.buffer).data() + view.offset + adjustment;
+        std::uint32_t highAdjustment = 0;
+        const auto highView = memory.Descriptor(second, 16, highAdjustment);
+        Require(highView.buffer == view.buffer && access.bytes(highView.buffer).data() + highView.offset + highAdjustment == bound + 16, "a view on the high side of a partial overlay dissolved before UploadPrepare bound the base import");
+        const auto ranges = memory.AddressRanges();
+        const auto baseRange = std::find_if(ranges.begin(), ranges.end(), [&](const auto& range) { return range.begin == first; });
+        const auto covering = std::find_if(ranges.begin(), ranges.end(), [&](const auto& range) { return range.begin <= crossing && crossing + 32 <= range.end; });
+        Require(baseRange != ranges.end() && covering != ranges.end() && (covering->permissions & ShaderRecompiler::BdaAbi::Write) != 0u, "no writable BDA range covers a partial overlay dissolved before UploadPrepare");
+        Require(covering->deviceAddress == baseRange->deviceAddress + (covering->begin - baseRange->begin), "after a dissolve before UploadPrepare, the writable BDA slice is not contiguous with the coalesced buffer");
+        Require(access.addressBytes(baseRange->deviceAddress).data() + (crossing - baseRange->begin) == bound, "after a dissolve before UploadPrepare, the BDA table and descriptor resolve to different bytes");
+        std::memcpy(bound, &earlyLow, sizeof(earlyLow));
+        std::memcpy(bound + 16, &earlyHigh, sizeof(earlyHigh));
+        memory.WriteBack();
+    }
+    keptLow = 0;
+    keptHigh = 0;
+    std::memcpy(&keptLow, block + large - 16, sizeof(keptLow));
+    std::memcpy(&keptHigh, block + large, sizeof(keptHigh));
+    Require(keptLow == earlyLow && keptHigh == earlyHigh, "a write through a partial overlay dissolved before UploadPrepare did not reach guest memory");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Recorder recorder(importing);
+        recorder.Activate();
+        GuestBufferMemory memory(importing);
+        memory.AcquireRegistered();
+        const auto dissolved = AddressSpaceCounters().dissolvedOverlap;
+        memory.AddWritable(crossing, 32);
+        Require(AddressSpaceCounters().dissolvedOverlap == dissolved + 1, "a written view across two imports became a partial overlay without device staging");
+        memory.Upload(true);
+        std::uint32_t adjustment = 0;
+        Require(memory.Descriptor(crossing, 32, adjustment).range >= 32, "the written view of a dissolved space has no owner covering it");
+        memory.WriteBack();
+    }
     access.limitImports(std::nullopt);
     ClearHostImports(importing.device);
     {
@@ -4151,6 +4338,31 @@ void heapMirrorTests(const Context& context, const BdaTestAccess& access) {
             const BdaResources keep(unpooled);
             const auto slotsBefore = BdaResources::FaultSlots(context.device);
             auto storing = std::make_unique<BdaResources>(unpooled, leased, false);
+            {
+                namespace Abi = ShaderRecompiler::BdaAbi;
+                const auto fault = storing->Fault();
+                auto* words = reinterpret_cast<std::uint32_t*>(access.bytes(fault.buffer).data() + fault.offset);
+                const auto poolAddress = std::uint64_t{words[Abi::StorePagesWord]} | (std::uint64_t{words[Abi::StorePagesWord + 1]} << 32u);
+                auto* pool = reinterpret_cast<std::uint32_t*>(access.addressBytes(poolAddress).data());
+                const auto slots = words[Abi::StorePageSlotsWord];
+                pool[0] = 1;
+                pool[Abi::StoreMaskWord(slots, 0)] = 1u << 16u;
+                auto* data = reinterpret_cast<std::byte*>(pool + Abi::StorePageWord(slots, 0));
+                data[16] = std::byte{0x6d};
+                storing->CheckFault();
+                storing->CheckFault();
+                auto collected = storing->TakeStorePages();
+                Require(collected.size() == 1 && collected[0].address == address && collected[0].data[16] == std::byte{0x6d} && collected[0].mask[0] == (1u << 16u), "repeated BDA fault checks discarded a stored page or its byte mask");
+                Require(storing->TakeStorePages().empty(), "a stored page was consumed twice");
+                storing->CheckFault();
+                Require(storing->TakeStorePages().empty(), "a repeated BDA fault check replayed a consumed page");
+                auto overflowed = std::make_unique<BdaResources>(unpooled, leased, false);
+                const auto overflowFault = overflowed->Fault();
+                auto* overflowWords = reinterpret_cast<std::uint32_t*>(access.bytes(overflowFault.buffer).data() + overflowFault.offset);
+                overflowWords[Abi::StorePageOverflowWord] = 1;
+                reject([&] { overflowed->CheckFault(); }, "more pages of resident heap mirrors");
+                reject([&] { overflowed->CheckFault(); }, "more pages of resident heap mirrors");
+            }
             const auto slotsHeld = BdaResources::FaultSlots(context.device);
             Require(storing->HoldsFaultSlot() && slotsHeld.slots == slotsBefore.slots + 1 && slotsHeld.chunks == slotsBefore.chunks + 1 && slotsHeld.held == slotsBefore.held + 1, "a build that stores through addresses into " + what + " did not take a fault chunk of its own");
             storing.reset();
@@ -4662,11 +4874,18 @@ bool RunSparseBufferHoleTests(const Context& context, const BdaTestAccess& acces
     constexpr std::size_t unit = 65536;
     constexpr std::size_t copied = 3 * unit;
     bool passed = true;
+    const bool compared = std::getenv("APS5_COMPARE_SPARSE_UPLOADS") != nullptr;
     for (const bool writable : {false, true}) {
-        for (const std::string shape : {"interior", "shortened", "committed"}) {
+        if (writable && compared) {
+            std::cout << "sparse buffer holes: the writable cases do not take the compared upload and run without APS5_COMPARE_SPARSE_UPLOADS\n";
+            continue;
+        }
+        for (const std::string shape : {"interior", "shortened", "committed", "decommitted", "hollowed"}) {
             const auto name = std::string(writable ? "writable " : "readable ") + shape;
             try {
-                const bool whole = shape == "committed";
+                ClearUploadCopies(context.device);
+                const bool hollowed = shape == "hollowed";
+                const bool whole = shape == "committed" || hollowed;
                 const auto reserved = shape == "shortened" ? 4 * unit : copied;
                 struct Reservation {
                     std::size_t bytes;
@@ -4690,9 +4909,36 @@ bool RunSparseBufferHoleTests(const Context& context, const BdaTestAccess& acces
                     seeded = seed.Handle();
                 }
                 const auto base = reinterpret_cast<std::uintptr_t>(reservation.data);
+                const bool released = shape == "decommitted";
+                if (released) {
+                    GuestBufferMemory warm(context);
+                    if (writable) warm.AddWritable(base, reserved);
+                    else warm.AddReadable(base, reserved);
+                    warm.Upload(false);
+                    std::uint32_t warmAdjustment = 0;
+                    const auto warmed = warm.Descriptor(base, reserved, warmAdjustment);
+                    warm.WriteBack();
+                    const auto poisoned = access.bytes(warmed.buffer);
+                    std::fill(poisoned.begin(), poisoned.end(), std::byte{0xa5});
+                    seeded = warmed.buffer;
+                }
                 GuestBufferMemory memory(context);
                 if (writable) memory.AddWritable(base, reserved);
                 else memory.AddReadable(base, reserved);
+                if (released) {
+#ifdef _WIN32
+                    Require(VirtualFree(reservation.data + 2 * unit, unit, MEM_DECOMMIT) != 0, "cannot decommit the sparse heap tail");
+#else
+                    Require(mprotect(reservation.data + 2 * unit, unit, PROT_NONE) == 0, "cannot decommit the sparse heap tail");
+#endif
+                }
+                if (hollowed) {
+#ifdef _WIN32
+                    Require(VirtualFree(reservation.data + unit, unit, MEM_DECOMMIT) != 0, "cannot decommit the middle of the committed heap");
+#else
+                    Require(mprotect(reservation.data + unit, unit, PROT_NONE) == 0, "cannot decommit the middle of the committed heap");
+#endif
+                }
                 memory.Upload(false);
                 std::uint32_t adjustment = 0;
                 const auto view = memory.Descriptor(base, reserved, adjustment);
@@ -4702,14 +4948,16 @@ bool RunSparseBufferHoleTests(const Context& context, const BdaTestAccess& acces
                 const auto equals = [](std::span<const std::byte> part, std::byte value) {
                     return std::all_of(part.begin(), part.end(), [value](std::byte byte) { return byte == value; });
                 };
-                Require(equals(bytes.first(unit), std::byte{0x31}) && equals(bytes.subspan(2 * unit, unit), std::byte{0x72}), "committed GPU bytes changed during upload");
-                const bool holeZero = equals(bytes.subspan(unit, unit), whole ? std::byte{0x3c} : std::byte{});
+                Require(equals(bytes.first(unit), std::byte{0x31}) && equals(bytes.subspan(2 * unit, unit), released ? std::byte{} : std::byte{0x72}), released ? "a piece decommitted after its registration did not upload as zeros" : "committed GPU bytes changed during upload");
+                const bool holeZero = equals(bytes.subspan(unit, unit), whole && !hollowed ? std::byte{0x3c} : std::byte{});
                 bytes[8] = std::byte{0x19};
-                bytes[unit + 8] = std::byte{0xd4};
-                bytes[2 * unit + 8] = std::byte{0x27};
+                if (!hollowed) bytes[unit + 8] = std::byte{0xd4};
+                if (!released) bytes[2 * unit + 8] = std::byte{0x27};
                 memory.WriteBack();
-                Require(reservation.data[8] == (writable ? std::byte{0x19} : std::byte{0x31}) && reservation.data[2 * unit + 8] == (writable ? std::byte{0x27} : std::byte{0x72}), "sparse write-back did not preserve its writable ranges");
-                if (whole) Require(reservation.data[unit + 8] == (writable ? std::byte{0xd4} : std::byte{0x3c}), "committed middle write-back changed permissions");
+                Require(reservation.data[8] == (writable ? std::byte{0x19} : std::byte{0x31}) && (released || reservation.data[2 * unit + 8] == (writable ? std::byte{0x27} : std::byte{0x72})), "sparse write-back did not preserve its writable ranges");
+                if (released) Require(!AgcDriver::GuestMemory::Accessible(reservation.data + 2 * unit, unit), "sparse write-back committed a piece the guest had decommitted");
+                if (hollowed) Require(!AgcDriver::GuestMemory::Accessible(reservation.data + unit, unit), "write-back committed the middle the guest had decommitted");
+                else if (whole) Require(reservation.data[unit + 8] == (writable ? std::byte{0xd4} : std::byte{0x3c}), "committed middle write-back changed permissions");
                 Require(holeZero, "uncommitted GPU bytes retain prior buffer contents");
                 std::cout << "sparse buffer holes: " << name << " passed\n";
             } catch (const std::exception& error) {
@@ -4718,6 +4966,7 @@ bool RunSparseBufferHoleTests(const Context& context, const BdaTestAccess& acces
             }
         }
     }
+    ClearUploadCopies(context.device);
     return passed;
 }
 
@@ -6386,6 +6635,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     failedImportJoinProbeBudgetTests(context, access);
     failedJoinWrittenViewTests(context, access);
     failedJoinDissolvedOverlayTests(context, access);
+    partialOverlayUnderBudgetTests(context, access);
     importWholeRangeOverWindowTests(context);
     importMappedFailureGenerationTests(context);
     importStaleProbeTests(context, access);
