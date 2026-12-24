@@ -396,7 +396,8 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
             return;
         }
         const auto captured = shaderMemory->Regions();
-        std::uint64_t copied = 0;
+        const auto& source = invocation.Request();
+        std::uint64_t copied = source.context.linkedCallFallbacks.size_bytes() + (std::max(source.shader.code.size(), code.size()) - code.size()) * sizeof(std::uint32_t);
         for (const auto& region : captured) copied += region.bytes.size();
         if (!ticket->Reserve(copied)) {
             state.overBudget.Add();
@@ -404,7 +405,7 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
             return;
         }
         ticket->BeginJob();
-        const auto owned = std::shared_ptr<const OwnedRecompileRequest>(OwnRecompileRequest(invocation.Request(), captured));
+        const auto owned = std::shared_ptr<const OwnedRecompileRequest>(OwnRecompileRequest(source, captured));
         const auto rebound = std::make_shared<const ShaderRecompiler::PreparedShaderInvocation>(invocation.Rebound(owned->request));
         std::function<void()> job = [ticket, localDevice, owned, rebound, capture, shaderMemory, address] { RunPrebuild(ticket, localDevice, *rebound, capture, address); };
         ticket.reset();
