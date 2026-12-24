@@ -1,4 +1,5 @@
 add_library(libkernel SHARED EXCLUDE_FROM_ALL
+        ${CMAKE_CURRENT_SOURCE_DIR}/LibKernelSysProviders.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Unimplemented.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/SysExports.Mapper.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/SysExports.cpp
@@ -557,7 +558,7 @@ if(BUILD_TESTING)
     endif()
     add_test_executable(guest_file_timestamp_tests ${LIBS_INCLUDE_DIR}/tests/GuestFileTimestamps.cpp)
     target_include_directories(guest_file_timestamp_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_file_timestamp_tests PRIVATE libkernel libc)
+    target_link_libraries(guest_file_timestamp_tests PRIVATE libkernel_sys libkernel libc)
     configure_windows_unwind(guest_file_timestamp_tests)
     add_test(NAME guest_file_timestamps COMMAND guest_file_timestamp_tests)
     if(WIN32)
@@ -1714,7 +1715,8 @@ if(BUILD_TESTING)
         target_include_directories(guest_blocked_signal_allocator_tests PRIVATE ${LIBS_INCLUDE_DIR})
         target_link_libraries(guest_blocked_signal_allocator_tests PRIVATE libkernel libc)
         add_test(NAME guest_blocked_signal_allocator COMMAND guest_blocked_signal_allocator_tests)
-        set_tests_properties(guest_blocked_signal_allocator PROPERTIES TIMEOUT 30)
+        add_test(NAME guest_first_signal_allocator COMMAND guest_blocked_signal_allocator_tests --first-signal)
+        set_tests_properties(guest_blocked_signal_allocator guest_first_signal_allocator PROPERTIES TIMEOUT 30)
     endif()
     if(WIN32)
         add_test_executable(guest_broken_pipe_tests ${LIBS_INCLUDE_DIR}/tests/GuestBrokenPipe.cpp)
@@ -2400,7 +2402,7 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
         target_include_directories(guest_named_shm_windows_tests PRIVATE ${LIBS_INCLUDE_DIR} ${LIBS_INCLUDE_DIR}/nid/include)
         target_link_libraries(guest_named_shm_windows_tests PRIVATE libkernel libc advapi32)
         configure_windows_unwind(guest_named_shm_windows_tests)
-        foreach(part IN ITEMS basic reuse resize_read resize_write)
+        foreach(part IN ITEMS basic reuse resize_read resize_write unlinked_file)
             set(named_shm_suffix "_${part}")
             if(part STREQUAL "basic")
                 set(named_shm_suffix "")
@@ -2754,6 +2756,11 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
         endif()
     endforeach()
+    if(WIN32)
+        add_test(NAME guest_kernel_app_archive_short COMMAND guest_kernel_app_archive_tests short)
+        set_tests_properties(guest_kernel_app_archive_short PROPERTIES TIMEOUT 20 ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
     add_test_executable(guest_socket_on_non_socket_tests ${LIBS_INCLUDE_DIR}/tests/GuestSocketOnNonSocket.cpp)
     target_include_directories(guest_socket_on_non_socket_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_socket_on_non_socket_tests PRIVATE libkernel libc)

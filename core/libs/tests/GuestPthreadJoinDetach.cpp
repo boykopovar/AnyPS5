@@ -105,6 +105,8 @@ static void CheckBadPointers() {
     UnreadablePage page;
     void* const bad[] = {reinterpret_cast<void*>(0x10), page.Address()};
 
+    Require(Faults([] { scePthreadCreate(nullptr, nullptr, Wait, nullptr, "null handle"); }), "a null handle pointer faults");
+
     Joinee waiting;
     Require(scePthreadCreate(&waiting.thread, nullptr, Wait, &waiting, "waiting") == SCE_OK, "create a thread to time out on");
     for (void* pointer : bad) {
