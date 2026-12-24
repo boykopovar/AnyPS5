@@ -2261,7 +2261,7 @@ void validateCompressedSIntExports(SourceEntry& source, const RecompileRequest& 
     if (std::ranges::none_of(packings, [](ColorExportPacking packing) { return packing == ColorExportPacking::Sint; })) return;
     const auto mask = compressedMrtMask(source, request);
     for (std::uint32_t i = 0; i < packings.size(); ++i) {
-        if (((mask >> i) & 1u) != 0u && packings[i] == ColorExportPacking::Sint) {
+        if (((mask >> i) & 1u) != 0u && packings[i] == ColorExportPacking::Sint && request.context.pixel->targetOutputMode[i] != 8u) {
             throw std::runtime_error("ShaderRecompiler: a compressed export into a signed integer color target is unsupported");
         }
     }

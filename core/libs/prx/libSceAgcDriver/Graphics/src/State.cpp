@@ -1185,6 +1185,10 @@ ShaderRecompiler::ColorExportPacking NarrowUintPacking(VkFormat format, ShaderRe
     return ShaderRecompiler::ColorExportPacking::Uint;
 }
 
+bool NarrowSintFormat(VkFormat format) {
+    return format == VK_FORMAT_R8_SINT || format == VK_FORMAT_R8G8_SINT || format == VK_FORMAT_R8G8B8A8_SINT || format == VK_FORMAT_R16_SINT || format == VK_FORMAT_R16G16_SINT || format == VK_FORMAT_R16G16B16A16_SINT;
+}
+
 bool WordPacked(ShaderRecompiler::ColorExportPacking packing) {
     return packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || NibblePacked(packing);
 }
@@ -1206,6 +1210,7 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
             if (number == unorm) return single(VK_FORMAT_R8_UNORM, 1);
             if (number == snorm) return single(VK_FORMAT_R8_SNORM, 1);
             if (number == uint) return single(VK_FORMAT_R8_UINT, 1);
+            if (number == sint) return single(VK_FORMAT_R8_SINT, 1);
             if (number == srgb && swap == 0) return single(VK_FORMAT_R8_SRGB, 1);
             return fail();
         case 2:
@@ -1213,6 +1218,7 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
             if (number == snorm) return single(VK_FORMAT_R16_SNORM, 2);
             if (number == floating) return single(VK_FORMAT_R16_SFLOAT, 2);
             if (number == uint) return single(VK_FORMAT_R16_UINT, 2);
+            if (number == sint) return single(VK_FORMAT_R16_SINT, 2);
             return fail();
         case 3: {
             if (swap > 1) return fail();
@@ -1220,6 +1226,7 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
             if (number == unorm) return {VK_FORMAT_R8G8_UNORM, 2, mapping};
             if (number == snorm) return {VK_FORMAT_R8G8_SNORM, 2, mapping};
             if (number == uint) return {VK_FORMAT_R8G8_UINT, 2, mapping};
+            if (number == sint) return {VK_FORMAT_R8G8_SINT, 2, mapping};
             return fail();
         }
         case 4:
@@ -1234,6 +1241,7 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
             if (number == unorm) return {VK_FORMAT_R16G16_UNORM, 4, mapping};
             if (number == snorm) return {VK_FORMAT_R16G16_SNORM, 4, mapping};
             if (number == uint) return {VK_FORMAT_R16G16_UINT, 4, mapping};
+            if (number == sint) return {VK_FORMAT_R16G16_SINT, 4, mapping};
             return fail();
         }
         case 6:
@@ -1255,6 +1263,7 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
             if (number == snorm) return {alternate ? VK_FORMAT_B8G8R8A8_SNORM : VK_FORMAT_R8G8B8A8_SNORM, 4, reversed};
             if (number == srgb) return {alternate ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_R8G8B8A8_SRGB, 4, reversed};
             if (number == uint && !alternate) return {VK_FORMAT_R8G8B8A8_UINT, 4, reversed};
+            if (number == sint && !alternate) return {VK_FORMAT_R8G8B8A8_SINT, 4, reversed};
             return fail();
         }
         case 11:
@@ -1268,6 +1277,7 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
             if (number == unorm) return {VK_FORMAT_R16G16B16A16_UNORM, 8, rgbaMapping};
             if (number == snorm) return {VK_FORMAT_R16G16B16A16_SNORM, 8, rgbaMapping};
             if (number == uint) return {VK_FORMAT_R16G16B16A16_UINT, 8, rgbaMapping};
+            if (number == sint) return {VK_FORMAT_R16G16B16A16_SINT, 8, rgbaMapping};
             return fail();
         case 14:
             if (swap != 0) return fail();
@@ -2068,8 +2078,9 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         // Export formats only matter for the targets the draw writes.
         const auto slotExport = (exportFormat >> (4u * index)) & 0xfu;
         if (slotExport == 0) continue;
-        if (slotExport == 8 || slotExport > 9) throw std::runtime_error("AGC graphics: color export format " + std::to_string(slotExport) + " is unsupported");
+        if (slotExport > 9) throw std::runtime_error("AGC graphics: color export format " + std::to_string(slotExport) + " is unsupported");
         auto color = DecodeColorBuffer(cx, slot);
+        if (slotExport == 8 && !NarrowSintFormat(color.format)) throw std::runtime_error("AGC graphics: color export format 8 (SINT16_ABGR) into a target that is not an 8- or 16-bit signed integer is unsupported");
         if (slotExport == 7 && ((read(cx, 0x31c + slot * 0xfu) >> 8u) & 7u) != 4u) {
             const auto alias = Uint16ExportAlias(color.format);
             if (alias == VK_FORMAT_UNDEFINED) throw std::runtime_error("AGC graphics: color export format 7 (UINT16_ABGR) into a target that is not unsigned integer is unsupported");
@@ -2372,7 +2383,8 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         }
         if (color.packing == ShaderRecompiler::ColorExportPacking::Sint) {
             const auto slotExport = (exportFormat >> (4u * color.exportIndex)) & 0xfu;
-            if (slotExport != 1u && slotExport != 2u && slotExport != 3u && slotExport != 9u) throw std::runtime_error("AGC graphics: color export format " + std::to_string(slotExport) + " into a signed integer target is unsupported");
+            const bool accepted = NarrowSintFormat(color.format) ? slotExport == 8u : slotExport == 1u || slotExport == 2u || slotExport == 3u || slotExport == 9u;
+            if (!accepted) throw std::runtime_error("AGC graphics: color export format " + std::to_string(slotExport) + " into a signed integer target is unsupported");
         }
         if (state.blendEnable && !reversed && (secondSource(state.srcColorBlendFactor) || secondSource(state.dstColorBlendFactor) || secondSource(state.srcAlphaBlendFactor) || secondSource(state.dstAlphaBlendFactor))) {
             const auto supported = [](VkBlendOp op, VkBlendFactor source, VkBlendFactor destination) {

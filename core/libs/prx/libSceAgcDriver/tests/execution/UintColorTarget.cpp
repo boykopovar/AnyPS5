@@ -62,6 +62,12 @@ constexpr TargetFormat R32G32{"R32G32_UINT", 0x42cu, VK_FORMAT_R32G32_UINT, 2, 4
 constexpr TargetFormat R32G32B32A32{"R32G32B32A32_UINT", 0x438u, VK_FORMAT_R32G32B32A32_UINT, 4, 4};
 constexpr TargetFormat R32G32SInt{"R32G32_SINT", 0x52cu, VK_FORMAT_R32G32_SINT, 2, 4, ShaderRecompiler::ColorExportPacking::Sint};
 constexpr TargetFormat R32G32B32A32SInt{"R32G32B32A32_SINT", 0x538u, VK_FORMAT_R32G32B32A32_SINT, 4, 4, ShaderRecompiler::ColorExportPacking::Sint};
+constexpr TargetFormat R8SInt{"R8_SINT", 0x504u, VK_FORMAT_R8_SINT, 1, 1, ShaderRecompiler::ColorExportPacking::Sint};
+constexpr TargetFormat R16SInt{"R16_SINT", 0x508u, VK_FORMAT_R16_SINT, 1, 2, ShaderRecompiler::ColorExportPacking::Sint};
+constexpr TargetFormat R8G8SInt{"R8G8_SINT", 0x50cu, VK_FORMAT_R8G8_SINT, 2, 1, ShaderRecompiler::ColorExportPacking::Sint};
+constexpr TargetFormat R16G16SInt{"R16G16_SINT", 0x514u, VK_FORMAT_R16G16_SINT, 2, 2, ShaderRecompiler::ColorExportPacking::Sint};
+constexpr TargetFormat R8G8B8A8SInt{"R8G8B8A8_SINT", 0x528u, VK_FORMAT_R8G8B8A8_SINT, 4, 1, ShaderRecompiler::ColorExportPacking::Sint};
+constexpr TargetFormat R16G16B16A16SInt{"R16G16B16A16_SINT", 0x530u, VK_FORMAT_R16G16B16A16_SINT, 4, 2, ShaderRecompiler::ColorExportPacking::Sint};
 constexpr TargetFormat R8{"R8_UINT", 0x404u, VK_FORMAT_R8_UINT, 1, 1};
 constexpr TargetFormat R16{"R16_UINT", 0x408u, VK_FORMAT_R16_UINT, 1, 2};
 constexpr TargetFormat R8G8{"R8G8_UINT", 0x40cu, VK_FORMAT_R8G8_UINT, 2, 1};
@@ -83,6 +89,7 @@ constexpr ExportCase Export32R{"32_R", 1, VK_COLOR_COMPONENT_R_BIT};
 constexpr ExportCase Export32GR{"32_GR", 2, VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT};
 constexpr ExportCase Export32AR{"32_AR", 3, VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_A_BIT};
 constexpr ExportCase Export32ABGR{"32_ABGR", 9, VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT};
+constexpr ExportCase ExportSInt16ABGR{"SINT16_ABGR", 8, VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT};
 constexpr ExportCase ExportFp16ABGR{"FP16_ABGR", 4, VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT};
 
 alignas(256) constexpr std::array<std::uint32_t, 6> VertexCode{
@@ -353,11 +360,18 @@ std::array<std::uint32_t, 4> HalfExpected(ShaderRecompiler::ColorExportPacking p
     return expected;
 }
 
+std::array<std::uint32_t, 4> Int16Expected(const TargetFormat& target, const std::array<std::uint32_t, 4>& vgprs) {
+    std::array<std::uint32_t, 4> expected{};
+    for (std::uint32_t channel = 0; channel < expected.size(); ++channel) expected[channel] = (vgprs[channel / 2u] >> (16u * (channel % 2u))) & (target.channelBytes == 1u ? 0xffu : 0xffffu);
+    return expected;
+}
+
 void TargetTests(AgcDriver::VulkanDevice& device, const TargetFormat& target, const ExportCase& exported, std::span<const std::array<std::uint32_t, 4>> values, ColorTileMode mode, const char* kind, ShaderRecompiler::ColorExportPacking packing) {
     const ColorTargetLayout layout(Width, Height, mode, ElementBytes(target));
     Block block((layout.Bytes() + BlockBytes - 1) / BlockBytes * BlockBytes);
     const auto color = DecodeTarget(block, layout.Bytes(), target, mode == ColorTileMode::Linear ? LinearAttrib3 : TiledAttrib3, packing);
-    const bool halves = exported.format == ExportFp16ABGR.format;
+    const bool words = exported.format == ExportSInt16ABGR.format;
+    const bool halves = exported.format == ExportFp16ABGR.format || words;
     auto before = Fill(block);
     std::uint64_t variant = 0;
     for (const auto& vgprs : values) {
@@ -367,7 +381,7 @@ void TargetTests(AgcDriver::VulkanDevice& device, const TargetFormat& target, co
         variant = drawn;
         char what[192];
         std::snprintf(what, sizeof(what), "a %s export of 0x%08x 0x%08x 0x%08x 0x%08x into a %s %s target with packing %u", exported.name, vgprs[0], vgprs[1], vgprs[2], vgprs[3], kind, target.name, static_cast<unsigned>(packing));
-        ExpectSurface(device, block, target, layout, before, exported, halves ? HalfExpected(packing, vgprs) : Expected(exported, vgprs, packing), what);
+        ExpectSurface(device, block, target, layout, before, exported, words ? Int16Expected(target, vgprs) : halves ? HalfExpected(packing, vgprs) : Expected(exported, vgprs, packing), what);
         before = ReadBack(device, block);
     }
 }
@@ -493,6 +507,10 @@ int main() {
         FormatTests(*device, R32G32SInt, Export32GR, wide, ColorExportPacking::Sint);
         FormatTests(*device, R32G32B32A32SInt, Export32AR, wide, ColorExportPacking::Sint);
         FormatTests(*device, R32G32B32A32SInt, Export32ABGR, wide, ColorExportPacking::Sint);
+        constexpr std::array<std::array<std::uint32_t, 4>, 3> int8Range{{{0xff80007fu, 0x0001ffffu}, {0x00000042u, 0xffc0003fu}, {0x007f0000u, 0xfffeff81u}}};
+        constexpr std::array<std::array<std::uint32_t, 4>, 3> int16Range{{{0x80007fffu, 0x0001ffffu}, {0x1234fedcu, 0x00800100u}, {0x00000000u, 0xff7f8001u}}};
+        for (const auto& target : {R8SInt, R8G8SInt, R8G8B8A8SInt}) FormatTests(*device, target, ExportSInt16ABGR, int8Range, ColorExportPacking::Sint);
+        for (const auto& target : {R16SInt, R16G16SInt, R16G16B16A16SInt}) FormatTests(*device, target, ExportSInt16ABGR, int16Range, ColorExportPacking::Sint);
         CompressedSintInvocationTests(*device);
         std::puts("UINT and SINT color target tests passed");
         return 0;
