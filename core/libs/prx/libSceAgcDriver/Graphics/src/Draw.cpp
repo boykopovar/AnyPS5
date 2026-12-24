@@ -875,7 +875,7 @@ bool materializeCmaskClearOf(const Context& context, const ColorTarget& color, c
         return false;
     }
     if (color.dccAddress != 0) {
-        const auto keys = CurrentDccKeys(color.dccAddress, color.bytes);
+        const auto keys = CurrentDccKeys(color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
         if (IsDccClear(keys) && std::memcmp(clearTexel(color, keys).data(), clearTexel(color, DccKeys::ClearRegister).data(), color.elementBytes) == 0) {
             const std::vector<std::byte> expanded(bytes, std::byte{0xff});
             GuestMemory::Write(color.cmaskAddress, expanded, CmaskLayout::Alignment);
@@ -913,6 +913,7 @@ bool materializeCmaskClear(const Context& context, const ColorTarget& color, con
         one.arraySlice += layer;
         if (ColorTileModeIsXor(color.tileMode)) one.pipeBankXor ^= ColorSliceXor(color, color.arraySlice + layer);
         one.cmaskAddress += layer * color.cmaskSliceBytes;
+        if (color.dccAddress != 0) one.dccAddress += layer * (color.dccPipeAligned ? DccKeyCount(ColorTextureTileMode(color.tileMode), color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, sliceBytes) : DccKeyBytes(sliceBytes));
         one.cmaskSlice = color.cmaskSlice + layer;
         filled = materializeCmaskClearOf(context, one, resident) || filled;
     }
@@ -3010,20 +3011,23 @@ std::shared_ptr<StorageTexture> refreshResidentTarget(const Context& context, co
     const auto lookupStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto walkedBefore = profile ? GuestMemory::ThreadCollectedBytes() : 0;
     std::shared_ptr<StorageTexture> resident;
-    try {
-        resident = lookup();
-        if (resident != nullptr) {
-            resident->RequireDccKeysWritableForFirstWrite();
-            materializeRegisterClear(context, color, *resident);
+    const auto attempt = [&](const auto& step) {
+        try {
+            step();
+        } catch (const std::exception& error) {
+            resident = nullptr;
+            static AgcDriver::Mutex reportMutex;
+            static std::set<std::uint64_t> reported;
+            std::lock_guard lock(reportMutex);
+            if (reported.insert(color.address).second) std::fprintf(stderr, "[gpu] color target 0x%llx stays non-resident: %s\n", static_cast<unsigned long long>(color.address), error.what());
         }
-    } catch (const std::exception& error) {
-        resident = nullptr;
-        static AgcDriver::Mutex reportMutex;
-        static std::set<std::uint64_t> reported;
-        std::lock_guard lock(reportMutex);
-        if (reported.insert(color.address).second) std::fprintf(stderr, "[gpu] color target 0x%llx stays non-resident: %s\n", static_cast<unsigned long long>(color.address), error.what());
-    }
+    };
+    attempt([&] {
+        resident = lookup();
+        if (resident != nullptr) resident->RequireDccKeysWritableForFirstWrite();
+    });
     if (resident != nullptr) materializeCmaskClear(context, color, resident);
+    if (resident != nullptr) attempt([&] { materializeRegisterClear(context, color, *resident); });
     if (resident != nullptr) materializeMipClear(context, color, resident);
     if (profile) {
         const auto lookupUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - lookupStart).count();
