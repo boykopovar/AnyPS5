@@ -58,6 +58,7 @@ static constexpr char SAVE_DIR[] = "_sd";
 static constexpr char TRANSACTION_DIR[] = "_sd_transaction";
 static constexpr char PUBLICATION_DIR[] = "_sd_transaction/publication";
 static constexpr char PUBLICATION_LOCK[] = "_sd_transaction/publication.lock";
+static constexpr char WORKING_COPIES_LOCK[] = "_sd_transaction/working.lock";
 
 static std::atomic<std::int32_t> g_transaction_counter{1};
 static std::atomic<int> g_initializations{0};
@@ -828,12 +829,60 @@ private:
 #endif
 };
 
+static void remove_abandoned_working_copies() {
+    std::error_code error;
+    std::filesystem::directory_iterator entry(TRANSACTION_DIR, error);
+    for (; !error && entry != std::filesystem::directory_iterator{}; entry.increment(error)) {
+        const std::string name = entry->path().filename().string();
+        const auto status = entry->symlink_status(error);
+        if (error) return;
+        if (name.find_first_not_of("0123456789") != std::string::npos || is_link(entry->path(), status) || !std::filesystem::is_directory(status)) continue;
+        std::error_code ignored;
+        RemoveTree(entry->path(), ignored);
+    }
+}
+
+class WorkingCopiesLease {
+public:
+    WorkingCopiesLease() {
+#ifdef _WIN32
+        const HANDLE handle = CreateFileW(std::filesystem::path(WORKING_COPIES_LOCK).c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) refuse(std::error_code(static_cast<int>(GetLastError()), std::system_category()));
+        OVERLAPPED range{};
+        if (LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &range)) {
+            remove_abandoned_working_copies();
+            UnlockFileEx(handle, 0, 1, 0, &range);
+        }
+        if (LockFileEx(handle, 0, 0, 1, 0, &range)) return;
+        const auto error = static_cast<int>(GetLastError());
+        CloseHandle(handle);
+        refuse(std::error_code(error, std::system_category()));
+#else
+        const int descriptor = ::open(WORKING_COPIES_LOCK, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (descriptor < 0) refuse(std::error_code(errno, std::generic_category()));
+        if (::flock(descriptor, LOCK_EX | LOCK_NB) == 0) remove_abandoned_working_copies();
+        while (::flock(descriptor, LOCK_SH) != 0) {
+            if (errno == EINTR) continue;
+            const int error = errno;
+            ::close(descriptor);
+            refuse(std::error_code(error, std::generic_category()));
+        }
+#endif
+    }
+
+private:
+    [[noreturn]] static void refuse(std::error_code error) {
+        throw std::filesystem::filesystem_error("SaveData: cannot hold the working copies", WORKING_COPIES_LOCK, error);
+    }
+};
+
 struct TransactionDirectory {
     std::string path;
 
     TransactionDirectory() {
         static std::uint64_t next = 0;
         ensure_transaction_directory();
+        static const WorkingCopiesLease lease;
         do {
             path = std::string(TRANSACTION_DIR) + "/" + std::to_string(++next);
         } while (!std::filesystem::create_directory(path));
