@@ -885,6 +885,7 @@ private:
     };
     std::vector<StorageBindingKeys> storageKeys;
     std::vector<bool> storageFirstLayer;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> storageLayers;
     std::vector<bool> storageLayered;
     std::vector<bool> storageWritten;
     std::vector<bool> storageAtomic;
