@@ -60,6 +60,8 @@ constexpr TargetFormat R32{"R32_UINT", 0x410u, VK_FORMAT_R32_UINT, 1, 4};
 constexpr TargetFormat R32SInt{"R32_SINT", 0x510u, VK_FORMAT_R32_SINT, 1, 4, ShaderRecompiler::ColorExportPacking::Sint};
 constexpr TargetFormat R32G32{"R32G32_UINT", 0x42cu, VK_FORMAT_R32G32_UINT, 2, 4};
 constexpr TargetFormat R32G32B32A32{"R32G32B32A32_UINT", 0x438u, VK_FORMAT_R32G32B32A32_UINT, 4, 4};
+constexpr TargetFormat R32G32SInt{"R32G32_SINT", 0x52cu, VK_FORMAT_R32G32_SINT, 2, 4, ShaderRecompiler::ColorExportPacking::Sint};
+constexpr TargetFormat R32G32B32A32SInt{"R32G32B32A32_SINT", 0x538u, VK_FORMAT_R32G32B32A32_SINT, 4, 4, ShaderRecompiler::ColorExportPacking::Sint};
 constexpr TargetFormat R8{"R8_UINT", 0x404u, VK_FORMAT_R8_UINT, 1, 1};
 constexpr TargetFormat R16{"R16_UINT", 0x408u, VK_FORMAT_R16_UINT, 1, 2};
 constexpr TargetFormat R8G8{"R8G8_UINT", 0x40cu, VK_FORMAT_R8G8_UINT, 2, 1};
@@ -488,6 +490,9 @@ int main() {
         FormatTests(*device, R32G32B32A32, ExportFp16ABGR, packed, ColorExportPacking::UintClamp10_10_10_2);
         FormatTests(*device, R32SInt, Export32R, single, ColorExportPacking::Sint);
         FormatTests(*device, R32SInt, Export32ABGR, wide, ColorExportPacking::Sint);
+        FormatTests(*device, R32G32SInt, Export32GR, wide, ColorExportPacking::Sint);
+        FormatTests(*device, R32G32B32A32SInt, Export32AR, wide, ColorExportPacking::Sint);
+        FormatTests(*device, R32G32B32A32SInt, Export32ABGR, wide, ColorExportPacking::Sint);
         CompressedSintInvocationTests(*device);
         std::puts("UINT and SINT color target tests passed");
         return 0;
