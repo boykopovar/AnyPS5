@@ -1341,6 +1341,8 @@ std::vector<std::uint32_t> UseIncoherentReadOnlyLoads(std::span<const std::uint3
     std::vector<bool> boolType(bound, false);
     std::vector<std::uint32_t> intWidth(bound, 0u);
     std::vector<std::int8_t> known(bound, -1);
+    std::vector<bool> pastEveryBuffer(bound, false);
+    std::vector<bool> discardsStores(bound, false);
     std::vector<std::uint32_t> derivedFrom(bound, none);
     std::vector<std::uint32_t> storageBuffers;
     std::map<std::uint32_t, Block> blocks;
@@ -1413,6 +1415,7 @@ std::vector<std::uint32_t> UseIncoherentReadOnlyLoads(std::span<const std::uint3
         case spv::OpTypeImage: imageDim[checkId(operand(1u))] = operand(3u); break;
         case spv::OpConstantTrue: known[checkId(operand(2u))] = 1; break;
         case spv::OpConstantFalse: known[checkId(operand(2u))] = 0; break;
+        case spv::OpConstant: pastEveryBuffer[checkId(operand(2u))] = intWidth[checkId(operand(1u))] == 32u && operand(3u) == UINT32_MAX; break;
         case spv::OpVariable:
             if (function == none && operand(3u) == spv::StorageClassStorageBuffer) storageBuffers.push_back(operand(2u));
             break;
@@ -1461,6 +1464,9 @@ std::vector<std::uint32_t> UseIncoherentReadOnlyLoads(std::span<const std::uint3
             if (boolType[checkId(operand(1u))]) {
                 const auto chosen = value(operand(3u));
                 known[checkId(operand(2u))] = chosen == 1 ? value(operand(4u)) : chosen == 0 ? value(operand(5u)) : value(operand(4u)) == value(operand(5u)) ? value(operand(4u)) : std::int8_t{-1};
+            } else {
+                const auto chosen = value(operand(3u));
+                pastEveryBuffer[checkId(operand(2u))] = (chosen == 0 || pastEveryBuffer[checkId(operand(4u))]) && (chosen == 1 || pastEveryBuffer[checkId(operand(5u))]);
             }
             if (derived(operand(4u)) || derived(operand(5u))) abandon = true;
             break;
@@ -1468,6 +1474,7 @@ std::vector<std::uint32_t> UseIncoherentReadOnlyLoads(std::span<const std::uint3
         case spv::OpInBoundsAccessChain:
         case spv::OpPtrAccessChain:
         case spv::OpInBoundsPtrAccessChain:
+            discardsStores[checkId(operand(2u))] = op == spv::OpAccessChain && count > 4u && pointerClass[checkId(operand(1u))] == spv::StorageClassStorageBuffer && pastEveryBuffer[checkId(operand(count - 1u))];
             if (derived(operand(3u))) derivedFrom[checkId(operand(2u))] = derivedFrom[operand(3u)];
             else if (std::ranges::find(storageBuffers, operand(3u)) != storageBuffers.end()) {
                 derivedFrom[checkId(operand(2u))] = operand(3u);
@@ -1491,6 +1498,8 @@ std::vector<std::uint32_t> UseIncoherentReadOnlyLoads(std::span<const std::uint3
             }
             break;
         case spv::OpStore:
+            if (bufferPointer(operand(1u)) && !discardsStores[operand(1u)]) blocks[label].writes = true;
+            break;
         case spv::OpCopyMemory:
         case spv::OpCopyMemorySized:
             if (bufferPointer(operand(1u))) blocks[label].writes = true;

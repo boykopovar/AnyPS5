@@ -1606,7 +1606,7 @@ void testUntypedResultsAtTheBoundAreRejected() {
     check(!normalizedOrEmpty(module, "an OpTypeVoid at bound - 1 was not normalized").empty(), "an OpTypeVoid at bound - 1 was rejected");
 }
 
-enum class CoherentLoadCase { NoStore, DeadStore, LiveStore, PhysicalStore, LoopLoad, NestedLoopLoad };
+enum class CoherentLoadCase { NoStore, DeadStore, LiveStore, DeadIndexStore, LiveIndexStore, PhysicalStore, LoopLoad, NestedLoopLoad };
 
 std::vector<std::uint32_t> coherentLoadModule(CoherentLoadCase shape, std::uint32_t& plain, std::uint32_t& coherent) {
     SpirvModule module;
@@ -1640,6 +1640,7 @@ std::vector<std::uint32_t> coherentLoadModule(CoherentLoadCase shape, std::uint3
     const auto flag = module.DefineGlobalVariable(privateBool, spv::StorageClassPrivate);
     const auto zero = module.Constant(spv::OpConstant, wordType, 0u);
     const auto one = module.Constant(spv::OpConstant, wordType, 1u);
+    const auto outside = module.Constant(spv::OpConstant, wordType, 0xffffffffu);
     const auto falseValue = module.Constant(spv::OpConstantFalse, boolType);
     const auto address = module.Constant(spv::OpConstant, longType, 0x10000u, 0u);
     const auto mainId = module.AllocateId();
@@ -1649,16 +1650,16 @@ std::vector<std::uint32_t> coherentLoadModule(CoherentLoadCase shape, std::uint3
     module.AddFunction(spv::OpLabel, module.AllocateId());
     const auto unknown = module.AllocateId();
     module.AddFunction(spv::OpLoad, boolType, unknown, flag);
-    const auto element = [&](std::uint32_t slot) {
+    const auto element = [&](std::uint32_t slot, std::uint32_t index) {
         const auto chain = module.AllocateId();
         module.AddFunction(spv::OpAccessChain, blockPointer, chain, coherent, slot);
         const auto word = module.AllocateId();
-        module.AddFunction(spv::OpAccessChain, wordPointer, word, chain, zero, zero);
+        module.AddFunction(spv::OpAccessChain, wordPointer, word, chain, zero, index);
         return word;
     };
     const auto load = [&] {
         const auto value = module.AllocateId();
-        module.AddFunction(spv::OpLoad, wordType, value, element(zero), spv::MemoryAccessVolatileMask);
+        module.AddFunction(spv::OpLoad, wordType, value, element(zero, zero), spv::MemoryAccessVolatileMask);
         module.AddFunction(spv::OpStore, output, value);
     };
     if (shape == CoherentLoadCase::LoopLoad) {
@@ -1712,9 +1713,19 @@ std::vector<std::uint32_t> coherentLoadModule(CoherentLoadCase shape, std::uint3
         module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
         module.AddFunction(spv::OpBranchConditional, guard, store, merge);
         module.AddFunction(spv::OpLabel, store);
-        module.AddFunction(spv::OpStore, element(one), one, spv::MemoryAccessVolatileMask);
+        module.AddFunction(spv::OpStore, element(one, zero), one, spv::MemoryAccessVolatileMask);
         module.AddFunction(spv::OpBranch, merge);
         module.AddFunction(spv::OpLabel, merge);
+    }
+    if (shape == CoherentLoadCase::DeadIndexStore || shape == CoherentLoadCase::LiveIndexStore) {
+        auto guard = unknown;
+        if (shape == CoherentLoadCase::DeadIndexStore) {
+            guard = module.AllocateId();
+            module.AddFunction(spv::OpLogicalAnd, boolType, guard, unknown, falseValue);
+        }
+        const auto index = module.AllocateId();
+        module.AddFunction(spv::OpSelect, wordType, index, guard, zero, outside);
+        module.AddFunction(spv::OpStore, element(one, index), one, spv::MemoryAccessVolatileMask);
     }
     if (shape == CoherentLoadCase::PhysicalStore) {
         const auto pointer = module.AllocateId();
@@ -1736,6 +1747,8 @@ void testIncoherentReadOnlyLoads() {
         Shape{CoherentLoadCase::NoStore, true, "a coherent load in a program without stores stayed coherent"},
         Shape{CoherentLoadCase::DeadStore, true, "a coherent load stayed coherent although the only store is behind a false guard"},
         Shape{CoherentLoadCase::LiveStore, false, "a coherent load became incoherent in a program that stores to a buffer"},
+        Shape{CoherentLoadCase::DeadIndexStore, true, "a coherent load stayed coherent although a false guard puts the only store at the index past every buffer"},
+        Shape{CoherentLoadCase::LiveIndexStore, false, "a coherent load became incoherent in a program whose store index has a live guard"},
         Shape{CoherentLoadCase::PhysicalStore, false, "a coherent load became incoherent in a program that stores through a buffer address"},
         Shape{CoherentLoadCase::LoopLoad, false, "a coherent load inside a loop became incoherent"},
         Shape{CoherentLoadCase::NestedLoopLoad, false, "a coherent load after an inner loop whose header has the lower id became incoherent inside the outer loop"}};
