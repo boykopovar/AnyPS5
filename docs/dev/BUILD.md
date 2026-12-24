@@ -523,6 +523,20 @@ ctest --test-dir build/edge-watch --output-on-failure
 
 On Windows MinGW frees `thread_local` objects before their destructors run, so the Tracy client is built without `thread_local` destructors and never destroys its event queue: a thread that emitted a zone and ended keeps its event blocks (2 MiB each) until the process exits.
 
+## Shader request comparison
+
+`tools/shader_compare.py` replays captured shader requests with the `agc_shader_replay` of two build folders and compares the SPIR-V, without a GPU or a title. Record the requests once with `APS5_DUMP_SHADERS=1` and `APS5_DUMP_GRAPHICS_SHADERS=1`, then build the base commit and the change into two folders:
+
+```sh
+cmake --build build-base --target agc_shader_replay
+cmake --build build --target agc_shader_replay
+python3 tools/shader_compare.py dumps --baseline build-base --candidate build
+```
+
+The report counts the requests whose module is identical, changed with the same number of each SPIR-V operation, changed with other operations, newly translating, failing in both builds with the same or with another message and newly failing, lists the largest size differences and groups the failures by message. Requests of several titles in one folder each, as in `dumps/TITLE/*.req`, get a line per folder as well. Exit code 1 means that a request newly fails, 2 that the comparison says nothing: no request, a base that translates none of a sample or differs from itself. `--expect-identical` also returns 1 for every difference, for a change that must keep the modules. `--replay-arg=--robust2` passes an option to both replays, `--every N` takes every Nth request, `--json FILE` writes the result of each request. The last line compares the replay time of the two builds; for a measurement use `--runs 3`, which takes the fastest of three runs of each batch, and compare a build with itself once to see the noise. The tool puts each build's `core/libs/libs/unpatched` on the `PATH` of its replay; on Windows the compiler's `bin` directory must be on it too.
+
+A changed module is not a wrong one: the tool shows which shaders to look at. A request holds only the guest memory that the recording build read, so a build that reads more of it fails here with `failed to evaluate runtime sources` and works in the title. `APS5_SRT_DEBUG=1 agc_shader_replay FILE` then names the missing address, and `--replay-arg=--prepare` compares such requests without guest memory. The driver's `.req` files contain the title's shader code: do not attach them to a pull request.
+
 ## Compute pipeline replay
 
 Build `agc_compute_pipeline_replay` in the full build with `-DANYPS5_ENABLE_SPIRV_TOOLS=ON`; replay validates the captured module before calling Vulkan. Set `APS5_DUMP_COMPUTE_PIPELINES` to a dedicated empty directory before starting a title to save each uncached compute pipeline's final SPIR-V, descriptor layouts, push constant ranges, specialization values, subgroup size and creation flags before compilation. Files are named `compute-<identity>/capture.aps5cp`; identical records are deduplicated. The pipelines of the start-up f32 denormal flush, f16 conversion and f16 NaN probes are not captured. At 128 records or 256 MiB in total, capture turns itself off for the rest of the run after a `[compute-capture] optional capture disabled` line and the title keeps running; a single record over 36 MiB (at most 8,388,608 SPIR-V words, or 32 MiB of shader code) is an error. Capture files contain shader code and device metadata, but no guest buffers or textures; review them before sharing.
