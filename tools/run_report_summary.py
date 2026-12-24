@@ -1,7 +1,10 @@
 import argparse
 from collections import Counter, defaultdict
+import errno
+import io
 import json
 import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -363,6 +366,13 @@ def read_report(path):
     return json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_object)
 
 
+def read_named_report(path):
+    try:
+        return read_report(path)
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"{path}: {error}") from error
+
+
 def triage(paths):
     seen = {}
     groups = defaultdict(list)
@@ -392,6 +402,32 @@ def triage(paths):
     }
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -409,10 +445,10 @@ def main():
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(encoding="utf-8")
         if args.triage:
-            print(json.dumps(triage(args.report), indent=2))
+            write_stdout(json.dumps(triage(args.report), indent=2) + "\n")
         else:
-            recipe = read_report(args.recipe) if args.recipe is not None else None
-            print(render(read_report(args.report[0]), recipe=recipe))
+            recipe = read_named_report(args.recipe) if args.recipe is not None else None
+            write_stdout(render(read_named_report(args.report[0]), recipe=recipe) + "\n")
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError, AttributeError, KeyError, RecursionError) as error:
         print(f"run_report_summary: {error}", file=sys.stderr)
         return 2

@@ -191,6 +191,21 @@ void includeInstructionVectorRegisters(const RdnaInstruction& instruction, std::
         case RdnaOpcode::DsWriteB128:
             includeVector(instruction.source1, instruction.dataDwordCount);
             break;
+        case RdnaOpcode::DsAddSrc2U64:
+        case RdnaOpcode::DsSubSrc2U64:
+        case RdnaOpcode::DsRsubSrc2U64:
+        case RdnaOpcode::DsIncSrc2U64:
+        case RdnaOpcode::DsDecSrc2U64:
+        case RdnaOpcode::DsMinSrc2I64:
+        case RdnaOpcode::DsMaxSrc2I64:
+        case RdnaOpcode::DsMinSrc2U64:
+        case RdnaOpcode::DsMaxSrc2U64:
+        case RdnaOpcode::DsAndSrc2B64:
+        case RdnaOpcode::DsOrSrc2B64:
+        case RdnaOpcode::DsXorSrc2B64:
+        case RdnaOpcode::DsWriteSrc2B64:
+        case RdnaOpcode::DsMinSrc2F64:
+        case RdnaOpcode::DsMaxSrc2F64:
         case RdnaOpcode::DsWrite2B32:
         case RdnaOpcode::DsWrite2st64B32:
         case RdnaOpcode::DsWrite2B64:
@@ -208,6 +223,18 @@ void includeInstructionVectorRegisters(const RdnaInstruction& instruction, std::
     }
     for (std::uint32_t index = 0; index + 1u < instruction.imageAddressComponents && index < MaxRdnaImageNsaAddressComponents; index++) {
         vectorLimit = std::min(NumVectorRegs, std::max(vectorLimit, instruction.imageNsaVectorRegisters[index] + 1u));
+    }
+}
+
+bool readsOtherLanes(const RdnaInstruction& instruction) {
+    switch (instruction.op) {
+        case RdnaOpcode::VReadlaneB32:
+        case RdnaOpcode::VPermlane16B32:
+        case RdnaOpcode::VPermlanex16B32:
+        case RdnaOpcode::DsSwizzleB32:
+        case RdnaOpcode::DsBpermuteB32:
+        case RdnaOpcode::DsPermuteB32: return true;
+        default: return instruction.source0.dpp || instruction.source1.dpp;
     }
 }
 
@@ -248,7 +275,7 @@ std::unordered_set<std::uint32_t> vectorWindowRegion(const ControlFlowGraph& cfg
     return region;
 }
 
-void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateOptions& options, bool vectorWindowActive) {
+void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateOptions& options, bool vectorWindowActive, bool laneReads) {
     IrBuilder entryIr(program);
     entryIr.SetInsertionPoint(entryBlock);
     entryIr.SetVectorWindowActive(vectorWindowActive);
@@ -294,7 +321,9 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
     const auto* workgroup = shaderWorkgroupInput(options.stage, options.inputInfo);
     if (workgroup != nullptr) {
         totalThreads = std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u);
-        if (options.waveSize == 64u && workgroup->hostSubgroupSize == 32u && totalThreads % 64u != 0u) {
+        const bool splitWave = options.waveSize == 64u && workgroup->hostSubgroupSize == 32u;
+        program.Metadata().wholeWaveWorkgroup = options.stage == ShaderStageKind::Compute && options.splitState == nullptr && totalThreads % options.waveSize != 0u && !splitWave && laneReads;
+        if (program.Metadata().wholeWaveWorkgroup || (splitWave && totalThreads % 64u != 0u)) {
             initialExec = &entryIr.ULessThan(builtin(StageInputKind::LocalInvocationIndex), entryIr.Constant(totalThreads));
         }
     }
@@ -624,6 +653,7 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
     }
 
     std::uint32_t vectorLimit = 1u;
+    bool laneReads = false;
     for (const auto& cfgBlock : cfg.blocks) {
         for (std::uint32_t index = cfgBlock.instructionBegin; index < cfgBlock.instructionEnd; index++) {
             if (index >= decoded.instructions.size()) {
@@ -634,6 +664,7 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
                 continue;
             }
             includeInstructionVectorRegisters(instruction, vectorLimit);
+            laneReads = laneReads || readsOtherLanes(instruction);
             if (cfg.hasFetchCall && instruction.programCounter == cfg.fetchCallProgramCounter) {
                 forEachExternalFetchLoad(instruction, options.inputInfo.vertex, [&](std::uint32_t, const RdnaInstruction& fetch) {
                     vectorLimit = std::min(NumVectorRegs, std::max(vectorLimit, fetch.destination.reg + fetch.dataDwordCount));
@@ -849,7 +880,7 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
     }
     blocks.front()->AddBranch(blocks[blockIndices.at(cfg.blocks.front().id)]);
 
-    emitEntryPrologue(program, *blocks.front(), options, !scopedWindow);
+    emitEntryPrologue(program, *blocks.front(), options, !scopedWindow, laneReads);
     if (program.Metadata().vectorWindowSize != 0u) {
         vectorLimit = program.Metadata().vectorWindowBase + program.Metadata().vectorWindowSize;
     }

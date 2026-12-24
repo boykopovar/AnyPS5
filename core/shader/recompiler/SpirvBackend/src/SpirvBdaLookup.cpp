@@ -15,7 +15,7 @@ namespace ShaderRecompiler {
 
 namespace {
 
-void EmitBdaMarkWritten(SpirvEmitterState& state, std::uint32_t written, std::uint32_t begin, std::uint32_t address, std::uint32_t end) {
+void EmitBdaMarkWritten(SpirvEmitterState& state, std::uint32_t permissions, std::uint32_t written, std::uint32_t begin, std::uint32_t address, std::uint32_t end) {
     if (state.faultBufferVariable == 0) throw std::runtime_error("BDA writes need the fault buffer for the written-page record");
     const auto u32 = TypeU32(state);
     const auto u64 = TypeScalarU64(state);
@@ -24,12 +24,16 @@ void EmitBdaMarkWritten(SpirvEmitterState& state, std::uint32_t written, std::ui
     const auto binary = [&](std::uint32_t op, std::uint32_t type, std::uint32_t left, std::uint32_t right) { return Binary(state, op, type, left, right); };
     const auto scope = constant(spv::ScopeDevice);
     const auto relaxed = constant(spv::MemorySemanticsMaskNone);
-    const auto block = binary(spv::OpBitwiseAnd, u32, written, constant((1u << BdaAbi::WrittenBlockBits) - 1u));
-    const auto shift = Unary(state, spv::OpUConvert, u64, binary(spv::OpShiftRightLogical, u32, written, constant(BdaAbi::WrittenBlockBits)));
-    const auto origin = binary(spv::OpShiftRightLogical, u64, begin, shift);
-    const auto granule = [&](std::uint32_t at) { return Unary(state, spv::OpUConvert, u32, binary(spv::OpISub, u64, binary(spv::OpShiftRightLogical, u64, at, shift), origin)); };
-    const auto first = granule(address);
-    const auto last = granule(binary(spv::OpISub, u64, end, BdaConstant(state, 1u)));
+    const auto offset = Unary(state, spv::OpUConvert, u64, binary(spv::OpShiftRightLogical, u32, permissions, constant(BdaAbi::WrittenOffsetShift)));
+    const auto pageShift = BdaConstant(state, BdaAbi::WrittenPageShift);
+    const auto page = [&](std::uint32_t at) { return binary(spv::OpShiftRightLogical, u64, at, pageShift); };
+    const auto firstPage = page(address);
+    const auto lastPage = page(binary(spv::OpISub, u64, end, BdaConstant(state, 1u)));
+    const auto origin = page(begin);
+    const auto bit = [&](std::uint32_t at) { return binary(spv::OpIAdd, u64, offset, binary(spv::OpISub, u64, at, origin)); };
+    const auto first = bit(firstPage);
+    const auto last = bit(lastPage);
+    const auto narrow = [&](std::uint32_t value) { return Unary(state, spv::OpUConvert, u32, value); };
     const auto maskOf = [&](std::uint32_t bit) { return binary(spv::OpShiftLeftLogical, u32, constant(1u), binary(spv::OpBitwiseAnd, u32, bit, constant(31u))); };
     const auto setBits = [&](std::uint32_t firstWord, std::uint32_t first, std::uint32_t lastWord, std::uint32_t last) {
         const auto shared = binary(spv::OpIEqual, boolean, firstWord, lastWord);
@@ -39,16 +43,15 @@ void EmitBdaMarkWritten(SpirvEmitterState& state, std::uint32_t written, std::ui
             state.module.AddFunction(spv::OpAtomicOr, u32, state.module.AllocateId(), BdaWord(state, state.faultBufferVariable, lastWord), scope, relaxed, maskOf(last));
         });
     };
-    const auto blockWord = [&](std::uint32_t bit) { return binary(spv::OpIAdd, u32, block, binary(spv::OpShiftRightLogical, u32, bit, constant(5u))); };
-    const auto pageShift = BdaConstant(state, BdaAbi::WrittenPageShift);
-    const auto firstPage = Unary(state, spv::OpUConvert, u32, binary(spv::OpShiftRightLogical, u64, address, pageShift));
-    const auto lastPage = Unary(state, spv::OpUConvert, u32, binary(spv::OpShiftRightLogical, u64, binary(spv::OpISub, u64, end, BdaConstant(state, 1u)), pageShift));
+    const auto blockWord = [&](std::uint32_t index) { return binary(spv::OpIAdd, u32, written, narrow(binary(spv::OpShiftRightLogical, u64, index, BdaConstant(state, 5u)))); };
+    const auto firstMapPage = narrow(firstPage);
+    const auto lastMapPage = narrow(lastPage);
     const auto mapWord = [&](std::uint32_t page) {
         return binary(spv::OpIAdd, u32, constant(BdaAbi::WrittenPageMapWord), binary(spv::OpBitwiseAnd, u32, binary(spv::OpShiftRightLogical, u32, page, constant(5u)), constant(BdaAbi::WrittenPageMapWords - 1u)));
     };
     state.module.AddFunction(spv::OpAtomicStore, BdaWord(state, state.faultBufferVariable, constant(BdaAbi::WrittenDirtyWord)), scope, relaxed, constant(1u));
-    setBits(blockWord(first), first, blockWord(last), last);
-    setBits(mapWord(firstPage), firstPage, mapWord(lastPage), lastPage);
+    setBits(blockWord(first), narrow(first), blockWord(last), narrow(last));
+    setBits(mapWord(firstMapPage), firstMapPage, mapWord(lastMapPage), lastMapPage);
 }
 
 std::uint32_t LoadFaultWord(SpirvEmitterState& state, std::uint32_t index) {
@@ -313,10 +316,10 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
         });
         const auto unpaged = binary(spv::OpLogicalAnd, boolean, paged, Unary(state, spv::OpLogicalNot, boolean, enabled));
         fail(binary(spv::OpLogicalOr, boolean, binary(spv::OpIEqual, boolean, pointer, BdaConstant(state, 0u)), unpaged), BdaAbi::FaultReason::StorePages);
-        if (tracksWrites) EmitBdaMarkWritten(state, written, begin, address, end);
+        if (tracksWrites) EmitBdaMarkWritten(state, permissions, written, begin, address, end);
         leave(pointer);
     } else {
-        if (tracksWrites) EmitBdaMarkWritten(state, written, begin, address, end);
+        if (tracksWrites) EmitBdaMarkWritten(state, permissions, written, begin, address, end);
         leave(result);
     }
     EmitLabel(state, outerContinue);
