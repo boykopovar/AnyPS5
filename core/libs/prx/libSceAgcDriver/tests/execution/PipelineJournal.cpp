@@ -1124,6 +1124,7 @@ void ComputeBenchTests() {
     Require(entries.size() == 1u && entries.front().identity == AgcDriver::Graphics::DescribedPipelineIdentity(recorded), "the journal reader did not find exactly the recorded compute pipeline: " + std::to_string(entries.size()) + " found");
     const auto module = AgcDriver::Graphics::ReadJournalComputeModule(path, entries.front());
     Require(module->spirv.Copy() == recorded.spirv.Copy() && module->specialization.size() == recorded.specialization.size() && module->bindings.size() == recorded.bindings.size(), "the journal reader's module differs from the recorded one");
+    Require(!module->spirv.Mapped(), "the journal reader's module SPIR-V reports a mapped file view although it lives in a heap buffer");
     AgcDriver::VulkanDevice device(AgcDriver::VulkanDevice::CompileOnly{});
     const auto capture = device.DescribeComputePipeline(*module, entries.front().pushConstants);
     Require(capture.spirv == recorded.spirv.Copy() && capture.pushConstants.size() == (entries.front().pushConstants ? 1u : 0u) && capture.specialization.size() == recorded.specialization.size(), "the described pipeline does not carry the module, push constants and specialization");

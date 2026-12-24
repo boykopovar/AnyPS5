@@ -1,3 +1,4 @@
+#include "ShaderDiskCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/InlineList.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
@@ -108,6 +109,10 @@ void writeBuildStart(const std::string& line) {
     std::fflush(stderr);
 }
 
+void releaseSpirv(std::span<const CompiledShader> shaders) {
+    for (const auto& shader : shaders) ShaderRecompiler::ShaderDiskCache::ReleaseMapped(shader.program->spirv);
+}
+
 }
 
 std::string PipelineBuildStartLine(std::uint64_t thread, std::string_view kind, std::span<const CompiledShader> shaders) {
@@ -122,6 +127,7 @@ std::string ComputePipelineBuildStartLine(std::uint64_t thread, const ShaderReco
 
 void LogPipelineBuildStart(std::string_view kind, std::span<const CompiledShader> shaders) {
     writeBuildStart(PipelineBuildStartLine(currentThreadHash(), kind, shaders));
+    releaseSpirv(shaders);
 }
 
 void LogComputePipelineBuildStart(const ShaderRecompiler::RecompileResult& shader) {
@@ -1206,6 +1212,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         PipelineLibraryKeys keys;
         narrowLibraryKeys = narrowLibraryKeysNow();
         const auto libraryPath = libraryKeys(keys, context, state, vertexInput, resources, shaders, narrowLibraryKeys);
+        releaseSpirv(shaders);
         libraries = libraryPath == PipelineLibraryPath::Library;
         std::vector<VkDynamicState> dynamicStates{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
         if (state.stencilReplayReference && !staticDiscard) dynamicStates.push_back(VK_DYNAMIC_STATE_STENCIL_REFERENCE);

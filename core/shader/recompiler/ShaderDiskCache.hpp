@@ -66,7 +66,7 @@ void BuildKey(const RecompileRequest& request, std::uint32_t hostSubgroupSize, s
 [[nodiscard]] std::filesystem::path SeedMarker(const std::filesystem::path& pipelineCacheFile);
 
 void EncodeResult(const RecompileResult& result, std::vector<std::byte>& out);
-[[nodiscard]] bool DecodeResult(std::span<const std::byte> bytes, RecompileResult& result, std::shared_ptr<const void> owner = nullptr);
+[[nodiscard]] bool DecodeResult(std::span<const std::byte> bytes, RecompileResult& result);
 [[nodiscard]] bool ValidateCachedSpirv(std::span<const std::uint32_t> words, bool nonConstantImageOffsets);
 
 [[nodiscard]] std::vector<std::byte> EncodeEntry(std::span<const std::byte> key, const CompiledVariant& variant);
