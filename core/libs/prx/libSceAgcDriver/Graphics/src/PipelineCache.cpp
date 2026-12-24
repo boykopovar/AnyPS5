@@ -491,10 +491,10 @@ void PipelineCache::save(bool final, bool waitForPipelines, bool periodic) try {
     copiedBytes.store(0, std::memory_order_relaxed);
     const bool retried = skippedSave.exchange(false, std::memory_order_acq_rel);
     const auto skipped = [&] {
-        skippedExplicitSave = final || waitForPipelines || !periodic;
         if (waitForPipelines) return;
         {
             std::lock_guard guard(mutex);
+            skippedExplicitSave = skippedExplicitSave || !periodic;
             skippedSave.store(true, std::memory_order_release);
         }
         wake.notify_all();
@@ -796,7 +796,6 @@ void PipelineCache::run() {
     const auto woken = [&] { return stopping || skippedSave.load(std::memory_order_acquire); };
     for (;;) {
         const bool retry = skippedSave.load(std::memory_order_acquire);
-        const bool retryExplicit = skippedExplicitSave;
         if (retry) {
             static_cast<void>(wake.wait_for(lock, SkippedSaveBackoff(), [&] { return stopping; }));
         } else {
@@ -807,6 +806,7 @@ void PipelineCache::run() {
             if (interrupted && !stopping) continue;
         }
         if (stopping) break;
+        const bool retryExplicit = skippedExplicitSave;
         lock.unlock();
         save(false, false, !retryExplicit);
         lock.lock();
