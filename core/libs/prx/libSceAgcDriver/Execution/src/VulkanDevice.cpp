@@ -1404,6 +1404,7 @@ struct VulkanDevice::State {
     }
 
     ~State() {
+        if (textureService != nullptr) textureService->StopAndJoinWorker();
         if (journalReplay != nullptr) {
             journalReplay->Cancel();
             journalReplay->Wait();
@@ -1460,8 +1461,8 @@ struct VulkanDevice::State {
                 }
             }
             Graphics::DestroyShadows(device);
-            textureService.reset();
             recorder.reset();
+            textureService.reset();
             // Cached graphics pipelines (with their framebuffers, modules, render passes and layouts)
             // belong to this device and must be destroyed while it lives.
             Graphics::ClearCachedPipelines(device);
@@ -1959,7 +1960,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         APS5_LOG_OUT("Wave LDS barriers driver=%d version=0x%08x subgroupControlBarriers=%d", static_cast<int>(driver.driverID), state->properties.driverVersion, state->subgroupControlBarriers ? 1 : 0);
         state->workgroupScopeFences = WorkgroupScopeFenceUsable(driver.driverID);
         state->ldsLockFences = LdsLockFencesRequired(driver.driverID);
-        state->deviceAtomicWorkgroupMemoryBarriers = DeviceAtomicWorkgroupMemoryBarriersRequired(driver.driverID);
+        state->deviceAtomicWorkgroupMemoryBarriers = DeviceAtomicWorkgroupMemoryBarriersRequired(driver.driverID, driver.driverInfo);
     }
     {
         const auto driverText = state->driverInfo.empty() ? std::to_string(state->properties.driverVersion) : state->driverInfo;
@@ -2946,7 +2947,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         }
     }
     if (Graphics::BindlessImagesRequested()) {
-        const Graphics::BindlessFeatureSupport support{true, robustness2.nullDescriptor == VK_TRUE, state->runtimeDescriptorArray, state->descriptorBindingPartiallyBound, state->descriptorIndexing, state->descriptorIndexing, state->sampledImageUpdateAfterBind, state->storageImageUpdateAfterBind, state->updateUnusedWhilePending, state->properties.limits.maxBoundDescriptorSets};
+        const Graphics::BindlessFeatureSupport support{true, robustness2.nullDescriptor == VK_TRUE, state->runtimeDescriptorArray, state->descriptorBindingPartiallyBound, state->descriptorIndexing, state->descriptorIndexing, state->sampledImageUpdateAfterBind, state->storageImageUpdateAfterBind, state->updateUnusedWhilePending, enabled.shaderSampledImageArrayDynamicIndexing == VK_TRUE, state->properties.limits.maxBoundDescriptorSets};
         Graphics::Context limits{};
         limits.limits = state->properties.limits;
         limits.descriptorIndexing = state->descriptorIndexing;
@@ -3565,7 +3566,7 @@ struct PipelineWaitClockPause {
 VulkanDevice::ComputePrebuildOutcome VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress, ComputePrebuildOptions options) {
     std::optional<ComputePipelineKey> key;
     const auto settle = [&](bool failed) {
-        if (!options.settleAhead || !key || key->identity.Empty()) return;
+        if (!options.background || !options.settleAhead || !key || key->identity.Empty()) return;
         std::lock_guard pipelines(state->computePipelinesMutex);
         state->computePipelinesQueued.erase(*key);
         if (failed) state->computePipelinesFailed.insert(*key);
@@ -3587,53 +3588,57 @@ VulkanDevice::ComputePrebuildOutcome VulkanDevice::PrebuildComputePipeline(const
         const auto existing = [&]() -> std::optional<ComputePrebuildOutcome> {
             std::lock_guard pipelines(state->computePipelinesMutex);
             if (state->computePipelines.contains(*key)) return ComputePrebuildOutcome::Present;
-            if (state->computePipelinesBuilding.contains(*key)) return ComputePrebuildOutcome::Pending;
+            if (options.background && state->computePipelinesBuilding.contains(*key)) return ComputePrebuildOutcome::Pending;
             return std::nullopt;
         };
         if (const auto outcome = existing()) {
             settle(false);
             return *outcome;
         }
-        const auto stop = state->prebuildStop.get_token();
-        const CompileBudget::Hold hold(BackgroundCompileBudget(state->driverId), shader.spirv.size() * sizeof(std::uint32_t), stop);
+        std::optional<CompileBudget::Hold> hold;
         std::optional<CompileMemory::Background> admission;
-        {
-            struct AdmissionWait {
-                State& state;
-                const ComputePipelineKey& key;
-                void Blocked() {
-                    std::lock_guard pipelines(state.computePipelinesMutex);
-                    state.computePipelinesAdmitting.insert(key);
-                }
-                ~AdmissionWait() {
-                    std::lock_guard pipelines(state.computePipelinesMutex);
-                    state.computePipelinesAdmitting.erase(key);
-                }
-            } waiting{*state, *key};
-            admission.emplace(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t), stop, [&] { waiting.Blocked(); });
-        }
-        if (stop.stop_requested()) {
-            settle(false);
-            return ComputePrebuildOutcome::Pending;
-        }
-        if (const auto outcome = existing()) {
-            settle(false);
-            return *outcome;
-        }
-        if (!admission->Admitted()) {
-            settle(true);
-            return ComputePrebuildOutcome::Pending;
+        if (options.background) {
+            const auto stop = state->prebuildStop.get_token();
+            hold.emplace(BackgroundCompileBudget(state->driverId), shader.spirv.size() * sizeof(std::uint32_t), stop);
+            {
+                struct AdmissionWait {
+                    State& state;
+                    const ComputePipelineKey& key;
+                    void Blocked() {
+                        std::lock_guard pipelines(state.computePipelinesMutex);
+                        state.computePipelinesAdmitting.insert(key);
+                    }
+                    ~AdmissionWait() {
+                        std::lock_guard pipelines(state.computePipelinesMutex);
+                        state.computePipelinesAdmitting.erase(key);
+                    }
+                } waiting{*state, *key};
+                admission.emplace(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t), stop, [&] { waiting.Blocked(); });
+            }
+            if (stop.stop_requested()) {
+                settle(false);
+                return ComputePrebuildOutcome::Pending;
+            }
+            if (const auto outcome = existing()) {
+                settle(false);
+                return *outcome;
+            }
+            if (!admission->Admitted()) {
+                settle(true);
+                return ComputePrebuildOutcome::Pending;
+            }
         }
         const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
-        buildingAhead = true;
+        const auto previous = std::exchange(buildingAhead, options.background);
         auto outcome = ComputePrebuildOutcome::Failed;
         try {
-            computePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushStages, programAddress, &outcome);
+            const auto built = computePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushStages, programAddress, options.background ? &outcome : nullptr);
+            if (!options.background && built != nullptr) outcome = ComputePrebuildOutcome::Built;
         } catch (...) {
-            buildingAhead = false;
+            buildingAhead = previous;
             throw;
         }
-        buildingAhead = false;
+        buildingAhead = previous;
         settle(outcome == ComputePrebuildOutcome::Failed);
         return outcome;
     } catch (...) {
@@ -5833,6 +5838,7 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.spannedWaves = state->spannedWaves;
     target.spannedAnySubgroup = state->spannedAnySubgroup;
     target.bindlessImages = state->bindlessImages;
+    target.bindlessFragmentSubgroups = (state->subgroup.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0;
     target.depthRangeRemap = !state->depthRangeUnrestricted;
     target.fixedPushSlots = state->graphicsPipelineLibrary;
     target.registrationModules = state->graphicsPipelineLibrary;
@@ -7222,12 +7228,6 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     };
     if (recorder.HasQueuedKeyStores() && (resources.HoldsLease() || recorder.AnyQueuedKeyStore(touches))) recorder.FlushKeyStores();
     if (recorder.HasQueuedStores() && (resources.HoldsLease() || recorder.AnyQueuedStore(touches))) recorder.FlushStores();
-    if (record.shader->program->bindlessHeap) {
-        require(context.bindlessTable != nullptr && context.textureService != nullptr, "a bindless image dispatch needs the device's descriptor heap and texture service");
-        std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
-        if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
-        Graphics::ServeBindlessTables(context, recorder, record.shader->program->bindlessTables);
-    }
     static_cast<void>(Graphics::StorageTexture::StoreDrawnLinearTouching("dispatch access", touches, resources.HoldsLease()));
     resources.RequireGuestBuffers();
     static_cast<void>(resources.RefreshStorageChangedOutsideWatch());
@@ -7246,6 +7246,12 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     VkAccessFlags covered = 0;
     bool overlapped = false;
     const std::array<const void*, 2> runOwners{record.resources.get(), resources.MemoryOwner()};
+    if (record.shader->program->bindlessHeap) {
+        require(context.bindlessTable != nullptr && context.textureService != nullptr, "a bindless image dispatch needs the device's descriptor heap and texture service");
+        std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
+        if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
+        Graphics::ServeBindlessTables(context, recorder, record.shader->program->bindlessTables);
+    }
     const auto commands = overlapCapable && unordered ? recorder.OverlapCommands(overlapQueue, runOwners, runAccesses, &covered, overlapped, Graphics::PassBreak::Dispatch) : recorder.Commands(Graphics::PassBreak::Dispatch, &covered);
     constexpr VkAccessFlags runLeadingCovered = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     if (overlapCapable && !overlapped && (covered & runLeadingCovered) != runLeadingCovered) covered = 0;
@@ -7745,6 +7751,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
         }
         computePipelinesJoined.fetch_add(1, std::memory_order_relaxed);
         const PipelineWaitClockPause pause;
+        const CompileBudget::Idle slot;
         const CompileMemory::Idle idle;
         const HostStall::Scope stall(!buildingAhead);
         if (buildingAhead || !other.background) return other.result.get();
