@@ -1,0 +1,13 @@
+execute_process(COMMAND "${EXECUTABLE}" abnormal-termination-without-info
+                RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
+set(text "${output}${error}")
+if(text MATCHES "sceSystemServiceReportAbnormalTermination returned")
+    message(FATAL_ERROR "sceSystemServiceReportAbnormalTermination returned for a null argument:\n${text}")
+endif()
+if(result EQUAL 0)
+    message(FATAL_ERROR "the process ended with status 0:\n${text}")
+endif()
+if(NOT text MATCHES "\\[libc\\] abort\\(\\) called")
+    message(FATAL_ERROR "the process ended (${result}) without calling abort:\n${text}")
+endif()
+message(STATUS "a null argument ended the process through abort (${result})")

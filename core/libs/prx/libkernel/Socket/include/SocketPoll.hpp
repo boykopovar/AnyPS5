@@ -75,6 +75,9 @@ extern "C" bool KernelFindSocketNative_nid_no_patch(int descriptor, std::shared_
 extern "C" void KernelReapRaisedDeliveries_nid_no_patch();
 extern "C" bool KernelLookupSocketNative_nid_no_patch(int descriptor, std::shared_ptr<void>* owner, std::uintptr_t* native);
 extern "C" bool KernelSocketUrgentPending_nid_no_patch(std::uintptr_t native);
+#ifdef __linux__
+extern "C" bool KernelSocketNeverConnected_nid_no_patch(int descriptor);
+#endif
 extern "C" int KernelReserveSocketNumber_nid_no_patch(std::uintptr_t native);
 extern "C" void KernelReleaseSocketNumber_nid_no_patch(int number);
 extern "C" bool KernelDescribeSocket_nid_no_patch(int descriptor, KernelSocketPoll::Description* description);
