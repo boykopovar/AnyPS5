@@ -3888,6 +3888,7 @@ void verifyEntryRefresh() {
     CompiledVariant stale;
     file = readEntry(path);
     require(DecodeEntry(file, key, stale) == LoadStatus::Stale && stale.artifact.spirv == variant.artifact.spirv && stale.finalStepInput == variant.finalStepInput, "an entry left with one run's header over another run's metadata is not offered as stale with its words");
+    secondRefresh.reset();
     require(firstRefresh == nullptr, "the run whose header ended over the other run's metadata reported a plain hit");
     require(Persist(key, first) != nullptr && DecodeEntry(readEntry(path), key, decoded) == LoadStatus::Loaded, "the run that saw the mixed entry did not write it whole");
     requireSameVariant(first, decoded, "whole write after two refreshes");
@@ -3943,17 +3944,23 @@ void verifyEntryRefresh() {
     requireSameVariant(longest, decoded, "refresh over slack");
     require(Persist(key, variant) != nullptr && readEntry(path).size() == EncodeEntry(key, variant).size(), "a whole write did not remove the slack");
 
-    require(WriteFileAtomically(path, older), "cannot write the stale entry to be replaced");
-    auto replacement = variant;
-    replacement.artifact.descriptorFaults += 7u;
-    const auto replacementFile = EncodeEntry(key, replacement);
-    SetRefreshProbe([&](const std::filesystem::path& patched) { require(WriteFileAtomically(patched, replacementFile), "cannot replace the entry during its refresh"); });
-    const auto raced = Refresh(key, variant);
-    SetRefreshProbe({});
+    bool replacesOpenEntries = true;
 #ifdef _WIN32
-    if (!PosixReplaceUnsupported(path.parent_path()))
+    if (PosixReplaceUnsupported(path.parent_path())) {
+        std::fprintf(stderr, "shader disk cache: %s has no POSIX rename (ERROR_INVALID_PARAMETER), so an entry cannot be replaced while a refresh patches it; skipping those cases\n", path.parent_path().string().c_str());
+        replacesOpenEntries = false;
+    }
 #endif
-    require(raced == nullptr && readEntry(path) == replacementFile, "a refresh of an entry replaced while it was patched reported success");
+    if (replacesOpenEntries) {
+        require(WriteFileAtomically(path, older), "cannot write the stale entry to be replaced");
+        auto replacement = variant;
+        replacement.artifact.descriptorFaults += 7u;
+        const auto replacementFile = EncodeEntry(key, replacement);
+        SetRefreshProbe([&](const std::filesystem::path& patched) { require(WriteFileAtomically(patched, replacementFile), "cannot replace the entry during its refresh"); });
+        const auto raced = Refresh(key, variant);
+        SetRefreshProbe({});
+        require(raced == nullptr && readEntry(path) == replacementFile, "a refresh of an entry replaced while it was patched reported success");
+    }
 
     const std::vector<std::byte> specializedKey{std::byte{0x73}, std::byte{0x70}, std::byte{0x65}, std::byte{0x63}, std::byte{0x52}};
     const std::vector<std::uint32_t> specializedWords{0x07230203u, 0x00010600u, 0u, 16u, 0u, 0x00020011u, 5u};
@@ -3976,6 +3983,7 @@ void verifyEntryRefresh() {
     require(WriteFileAtomically(specializedPath, damagedSpecialized), "cannot write the specialized entry with damaged words");
     require(!RefreshSpecialized(specializedKey, specializedWords, {0x99u, 0xaau}) && readEntry(specializedPath) == damagedSpecialized, "a specialized refresh patched the header over words damaged on disk");
 
+    if (!replacesOpenEntries) return;
     auto otherSpecializedWords = specializedWords;
     otherSpecializedWords.back() = 6u;
     StoreSpecialized(specializedKey, otherSpecializedWords, {0x99u, 0xabu});
@@ -3985,9 +3993,6 @@ void verifyEntryRefresh() {
     SetRefreshProbe([&](const std::filesystem::path& patched) { require(WriteFileAtomically(patched, replacementSpecialized), "cannot replace the specialized entry during its refresh"); });
     const bool racedSpecialized = RefreshSpecialized(specializedKey, specializedWords, {0x99u, 0xaau});
     SetRefreshProbe({});
-#ifdef _WIN32
-    if (!PosixReplaceUnsupported(specializedPath.parent_path()))
-#endif
     require(!racedSpecialized && readEntry(specializedPath) == replacementSpecialized, "a specialized refresh of an entry replaced while it was patched reported success");
 }
 
