@@ -889,7 +889,8 @@ void RegistrationRetry() {
     Require(AgcDriver::DriverDetail::RegisteredHeader(*previous, &header.shader) == failed && failed->prepared->failure != nullptr, "registration retry modified an earlier snapshot");
 }
 
-void RegistrationWithoutSpecials() {    alignas(256) std::array<std::uint32_t, 1> code{0xbf810000u};
+void RegistrationWithoutSpecials() {
+    alignas(256) std::array<std::uint32_t, 1> code{0xbf810000u};
     struct Header {
         Shader shader{};
         std::array<ShaderRegister, 7> registers{};
