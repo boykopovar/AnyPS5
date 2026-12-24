@@ -220,7 +220,7 @@ const void* APS5_VABI WKPageGetMainFrame(const void* pageRef) {
 
 std::uint32_t APS5_VABI WKPageGetPageCount(const void* pageRef) {
     const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
-    if (page->loader && page->paginationMode) page->loader->RequireNoDocument(__func__);
+    if (page->loader) page->loader->RequireNoPages(__func__);
     return 0;
 }
 
@@ -231,9 +231,7 @@ const void* APS5_VABI WKPageGetPageGroup(const void* pageRef) {
 
 std::uint64_t APS5_VABI WKPageGetRenderTreeSize(const void* pageRef) {
     const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
-    if (!page->loader) return 0;
-    page->loader->RequireNoDocument(__func__);
-    page->loader->RequireNoWebPage(__func__);
+    if (page->loader) page->loader->RequireNoRenderTree(__func__);
     return 0;
 }
 

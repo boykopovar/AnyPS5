@@ -113,6 +113,8 @@ public:
     void Terminate();
     void RequireNoWebPage(const char* function) const;
     void RequireNoDocument(const char* function) const;
+    void RequireNoRenderTree(const char* function) const;
+    void RequireNoPages(const char* function) const;
     std::shared_ptr<WebProcess> EnsureRunningProcess(const char* function);
     std::vector<Page*> RelatedPages() const;
     std::int32_t ProcessIdentifier() const;
@@ -167,6 +169,8 @@ private:
     std::optional<WKPageLoaderClientV6> loaderClient;
     std::shared_ptr<WebProcess> process;
     bool isAttachedToProcess = false;
+    bool lostDocument = false;
+    bool lostPagedDocument = false;
     std::shared_ptr<Link> link;
     Retained<FramePolicyListener> activeListener;
     std::uint64_t lastNavigationID = 0;

@@ -194,6 +194,17 @@ struct Scene {
 
 Scene& SceneOf(const void* clientInfo) { return *const_cast<Scene*>(static_cast<const Scene*>(clientInfo)); }
 
+void APS5_VABI TakeContents(const void* contents, const void* error, void* context) {
+    Require(!error);
+    *static_cast<std::string*>(context) = Quoted(Owned(WKRetain(contents)));
+}
+
+std::string ContentsOf(const void* page) {
+    std::string contents;
+    WKPageGetContentsAsString(page, &contents, &TakeContents);
+    return contents;
+}
+
 std::string ErrorText(const void* error) {
     Require(WKGetTypeID(error) == WKErrorGetTypeID());
     return " " + Quoted(Owned(WKErrorCopyDomain(error))) + " " + std::to_string(WKErrorGetErrorCode(error)) + " "
@@ -912,7 +923,9 @@ returned active - prov - comm - pend - title '' prog 0.00 | no frame)");
         Require(WKPageGetInspector(scene.page) == inspector.Get() && !WKInspectorGetPage(inspector.Get()));
         Require(!WKPageIsClosed(scene.page) && WKPageGetProcessIdentifier(scene.page) == process);
         Require(!static_cast<const NKWebKit::Page*>(scene.page)->activeDOMObjectsAndAnimationsSuspended);
-        Require(WKPageGetRenderTreeSize(scene.page) == 0);
+        Require(!WKPageHasVerticalScrollbar(scene.page) && WKPageIsPinnedToTopSide(scene.page) && WKPageGetPageCount(scene.page) == 0);
+        Require(Stopped([&] { WKPageGetRenderTreeSize(scene.page); }) == "WKPageGetRenderTreeSize not implemented");
+        Require(ContentsOf(scene.page) == "''");
         WKPageTerminate(scene.page);
         WKPageStopLoading(scene.page);
         scene.Turn();
@@ -929,6 +942,15 @@ returned active - prov - comm - pend - title '' prog 0.00 | no frame)");
         scene.Load("<title>x</title>", "https://example.test/a#x");
         scene.Turn();
         Require(scene.TakeEvents().ends_with(kLoad));
+    }
+    {
+        Scene scene("terminate a document in pages");
+        WKPageSetPaginationMode(scene.page, 1);
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        WKPageTerminate(scene.page);
+        WKPageSetPaginationMode(scene.page, 0);
+        Require(Stopped([&] { WKPageGetPageCount(scene.page); }) == "WKPageGetPageCount not implemented");
     }
     {
         Scene scene("inspector made after terminating");

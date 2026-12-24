@@ -401,6 +401,17 @@ void PageLoader::RequireNoDocument(const char* function) const {
     if (pageLoadState.CommittedURL()) NotImplemented_nid_no_patch(function);
 }
 
+void PageLoader::RequireNoRenderTree(const char* function) const {
+    if (lostDocument) NotImplemented_nid_no_patch(function);
+    RequireNoDocument(function);
+    RequireNoWebPage(function);
+}
+
+void PageLoader::RequireNoPages(const char* function) const {
+    if (lostPagedDocument) NotImplemented_nid_no_patch(function);
+    if (page.paginationMode) RequireNoDocument(function);
+}
+
 std::shared_ptr<WebProcess> PageLoader::EnsureRunningProcess(const char* function) {
     if (!hasRunningProcess()) launchProcess(function);
     return process;
@@ -474,6 +485,10 @@ void PageLoader::disconnectFrame() {
 
 void PageLoader::resetStateAfterProcessExited() {
     if (!hasRunningProcess()) return;
+    if (pageLoadState.CommittedURL()) {
+        lostDocument = true;
+        if (page.paginationMode) lostPagedDocument = true;
+    }
     isAttachedToProcess = false;
     page.activeDOMObjectsAndAnimationsSuspended = false;
     page.mainFrame = nullptr;
