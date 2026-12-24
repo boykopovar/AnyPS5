@@ -5,13 +5,18 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <source_location>
 #include <vector>
 
 namespace {
 
-void Require(bool value) {
-    if (!value) std::abort();
+void Require(bool value, const std::source_location location = std::source_location::current()) {
+    if (!value) {
+        std::fprintf(stderr, "DTS assertion failed at line %u\n", location.line());
+        std::abort();
+    }
 }
 
 constexpr int invalidHandle = static_cast<int>(0x80FA0001u);
