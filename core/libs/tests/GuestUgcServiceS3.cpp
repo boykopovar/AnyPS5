@@ -16,7 +16,7 @@ constexpr int noClient = static_cast<int>(0x81b70002u);
 int main() {
     const std::array<decltype(&sceUgcServiceS3CreateRequest), 12> checked{
         sceUgcServiceS3CreateRequest,
-        sceUgcServiceS3Unknown02,
+        sceUgcServiceS3DeleteRequest,
         sceUgcServiceS3CancelRequest,
         sceUgcServiceS3Unknown03,
         sceUgcServiceS3Unknown04,
