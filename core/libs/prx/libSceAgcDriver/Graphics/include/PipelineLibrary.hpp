@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <stop_token>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -59,6 +60,7 @@ struct OptimizedPipeline {
     PFN_vkDestroyPipeline destroy = nullptr;
     std::atomic<VkPipeline> handle{VK_NULL_HANDLE};
     std::atomic<bool> released{false};
+    std::stop_source stop;
     // The relink of a pipeline the journal replay built waits for the first draw that binds it
     // (Schedule), so the relink thread serves the title's own pipelines first and a replayed
     // pipeline the title never draws is never relinked.
