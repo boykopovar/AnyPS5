@@ -133,6 +133,7 @@ The same file also accepts these settings, each at most once, in the form `Setti
 | Setting | Value | Default |
 |---------|-------|---------|
 | `LeftStickDeadzone`, `RightStickDeadzone` | Whole percentage from 0 to 90 of the controller stick's travel that reads as centered. Outside it the travel is rescaled, so the stick still reaches its full range. Keyboard and mouse stick bindings are not affected. | `0` |
+| `LeftStickSaturation`, `RightStickSaturation` | Percentage from 50 to 100 of the controller stick's range beyond its deadzone needed for full deflection. For example, 80 lets a stick reach full deflection after 80% of that range. Applies after controller axis remapping. | `100` |
 | `MouseSensitivity` | Number greater than 0 and at most 10. At 1, moving the mouse 3000 counts per second tilts the stick fully, about 5 cm per second at 1600 DPI; a larger number needs less movement. | `1` |
 | `MouseStickTarget` | `Left` or `Right`. Selects which analog stick is controlled by mouse movement when `ToggleMouse` is enabled. | `Right` |
 | `MouseVerticalScale` | Number from 0.1 to 10 that multiplies vertical mouse speed, for games that pitch slower or faster than they turn. | `1` |

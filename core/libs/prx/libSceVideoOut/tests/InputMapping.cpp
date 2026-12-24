@@ -616,6 +616,26 @@ void deadzoneShapesSticks() {
     require(rejected, "an out-of-range deadzone is rejected");
 }
 
+void saturationShapesControllerSticks() {
+    useConfig("leftsticksaturation = 80.5\nRightStickSaturation = 90\n");
+    const auto settings = Pad::LoadInputMapping().settings;
+    require(settings.leftStickSaturationPercent == 80.5 && settings.rightStickSaturationPercent == 90.0,
+            "left and right controller saturation are parsed independently");
+    require(rejects("LeftStickSaturation = 49.9\n"), "saturation below 50 is rejected");
+    require(rejects("RightStickSaturation = 100.1\n"), "saturation above 100 is rejected");
+    require(rejects("RightStickSaturation = nan\n"), "non-finite saturation is rejected");
+    require(Pad::StickWithDeadzone(3000, -3000, 20, settings.leftStickSaturationPercent) == std::array<std::uint8_t, 2>{128, 128},
+            "saturation preserves the neutral deadzone");
+    require(Pad::StickWithDeadzone(28000, 0, 20, settings.leftStickSaturationPercent) == std::array<std::uint8_t, 2>{255, 128},
+            "a worn stick reaches full positive deflection sooner");
+    require(Pad::StickWithDeadzone(-30000, 0, 0, settings.rightStickSaturationPercent) == std::array<std::uint8_t, 2>{0, 128},
+            "saturation works with negative travel and without an inner deadzone");
+    const auto fullRange = Pad::StickWithDeadzone(16000, 8000, 15);
+    const auto limitedRange = Pad::StickWithDeadzone(16000, 8000, 15, settings.leftStickSaturationPercent);
+    require(limitedRange[0] > fullRange[0] && limitedRange[1] > fullRange[1] && limitedRange[0] < 255,
+            "saturation smoothly increases diagonal deflection before clipping");
+}
+
 void snapshotSwap() {
     Pad::InputConfiguration first;
     first.settings.mouseSensitivity = 2.0;
@@ -854,6 +874,7 @@ int main() try {
     nonAsciiPaths();
     deadzoneOffMatchesRawSticks();
     deadzoneShapesSticks();
+    saturationShapesControllerSticks();
     snapshotSwap();
     parserValidText();
     parserInvalidText();
