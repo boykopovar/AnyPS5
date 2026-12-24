@@ -10,6 +10,7 @@
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <stop_token>
 #include <syncstream>
 
 namespace {
@@ -69,6 +70,7 @@ const char* ReplayStatusName(AgcDriver::Graphics::ComputePipelineReplayStatus st
     case AgcDriver::Graphics::ComputePipelineReplayStatus::Built: return "built";
     case AgcDriver::Graphics::ComputePipelineReplayStatus::Present: return "present";
     case AgcDriver::Graphics::ComputePipelineReplayStatus::MemoryRefused: return "memory_refused";
+    case AgcDriver::Graphics::ComputePipelineReplayStatus::Cancelled: return "cancelled";
     }
     return "unknown";
 }
@@ -142,7 +144,7 @@ int run(int argc, TChar** argv) {
         discardUnstagedCache = false;
         {
             auto replay = AgcDriver::Graphics::StartPipelineJournalReplay(device->graphicsContext(), header.device,
-                {[&](const ShaderRecompiler::RecompileResult& shader, bool push) {
+                {[&](const ShaderRecompiler::RecompileResult& shader, bool push, std::stop_token stop) {
                     const auto hash = shader.spirv.ContentHash();
                     const auto identity = shader.Identity();
                     const auto write = [&](const char* event, double elapsed, const char* status) {
@@ -158,7 +160,7 @@ int run(int argc, TChar** argv) {
                     const auto started = std::chrono::steady_clock::now();
                     write("compute_begin", 0, "started");
                     try {
-                        const auto status = device->ReplayComputePipeline(shader, push);
+                        const auto status = device->ReplayComputePipeline(shader, push, stop);
                         write("compute_end", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), ReplayStatusName(status));
                         return status;
                     } catch (...) {

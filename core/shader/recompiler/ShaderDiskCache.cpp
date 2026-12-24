@@ -98,7 +98,7 @@ static_assert(sizeof(ShaderInvocation) == 264, "ShaderInvocation changed: update
 #if defined(__cpp_lib_atomic_shared_ptr)
 static_assert(sizeof(RecompileResult) == 632, "RecompileResult changed: update EncodeResult and DecodeResult");
 #endif
-static_assert(sizeof(DescriptorBinding) == 1016, "DescriptorBinding changed: update the binding encoder");
+static_assert(sizeof(DescriptorBinding) == 1128, "DescriptorBinding changed: update the binding encoder");
 static_assert(sizeof(VertexAttribute) == 32, "VertexAttribute changed: update the attribute encoder");
 static_assert(sizeof(VertexInput) == 16, "VertexInput changed: update the vertex input encoder");
 static_assert(sizeof(FragmentParameter) == 16, "FragmentParameter changed: update the parameter encoder");
@@ -560,8 +560,10 @@ void encodeBinding(Writer& writer, const DescriptorBinding& binding) {
     writer.Flags(binding.bufferAtomic);
     writer.Flags(binding.bufferWritten);
     writer.Flags(binding.samplerUnnormalized);
+    writer.Flags(binding.samplerScaledUnnormalized);
     writer.Flags(binding.imageUnnormalized);
     writer.Flags(binding.imageUnnormalizedBaseLevel);
+    writer.Flags(binding.imageUnnormalizedScaled);
     writer.Flags(binding.samplerIntegerBorder);
     writer.Flags(binding.samplerCoordinatesIgnored);
     writer.Values(std::span<const std::uint64_t>(binding.imageSamplers));
@@ -594,8 +596,10 @@ void decodeBinding(Reader& reader, DescriptorBinding& binding) {
     reader.Flags(binding.bufferAtomic);
     reader.Flags(binding.bufferWritten);
     reader.Flags(binding.samplerUnnormalized);
+    reader.Flags(binding.samplerScaledUnnormalized);
     reader.Flags(binding.imageUnnormalized);
     reader.Flags(binding.imageUnnormalizedBaseLevel);
+    reader.Flags(binding.imageUnnormalizedScaled);
     reader.Flags(binding.samplerIntegerBorder);
     reader.Flags(binding.samplerCoordinatesIgnored);
     reader.Values(binding.imageSamplers);
@@ -645,6 +649,7 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result) {
     writer.Value(result.dispatchThreadLimit);
     writer.Value(result.splitStateLanes);
     writer.Value(result.scratchPoolSlotDwords);
+    writer.Value(result.geometryItemDwords);
     writer.Values(std::span<const std::uint32_t>(result.parameterExports));
     writer.List(result.fragmentParameters, [](Writer& out, const FragmentParameter& parameter) {
         out.Value(parameter.location);
@@ -717,6 +722,7 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
     reader.Value(result.dispatchThreadLimit);
     reader.Value(result.splitStateLanes);
     reader.Value(result.scratchPoolSlotDwords);
+    reader.Value(result.geometryItemDwords);
     reader.Values(result.parameterExports);
     reader.List(result.fragmentParameters, 10, [](Reader& in, FragmentParameter& parameter) {
         in.Value(parameter.location);
@@ -875,6 +881,7 @@ void encodeLayout(Writer& writer, const IrBindingLayout& layout) {
     writer.Value(layout.dispatchThreadLimit);
     writer.Value(layout.runtimeImageCount);
     writer.Value(layout.runtimeStateDwords);
+    writer.Value(layout.sampledImageStateCount);
     writer.Values(std::span<const std::uint32_t>(layout.userDataRegisters));
     writer.List(layout.descriptors, [](Writer& out, const IrDescriptorBinding& descriptor) {
         out.Value(descriptor.kind);
@@ -890,6 +897,7 @@ void decodeLayout(Reader& reader, IrBindingLayout& layout) {
     reader.Value(layout.dispatchThreadLimit);
     reader.Value(layout.runtimeImageCount);
     reader.Value(layout.runtimeStateDwords);
+    reader.Value(layout.sampledImageStateCount);
     reader.Values(layout.userDataRegisters);
     reader.List(layout.descriptors, 12, [](Reader& in, IrDescriptorBinding& descriptor) {
         in.Value(descriptor.kind);
@@ -1798,6 +1806,10 @@ const std::vector<std::byte>& switchKey() {
     return key;
 }
 
+constexpr std::string_view PipelineCachePrefix = "vk-pipelines-";
+constexpr std::string_view PipelineCacheExtension = ".bin";
+constexpr std::string_view SeedMarkerSuffix = ".seeded";
+
 std::string hex(std::uint64_t value) {
     char text[17];
     std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(value));
@@ -2304,8 +2316,14 @@ private:
                 std::filesystem::path path;
                 std::chrono::system_clock::time_point used;
                 bool stamped;
+                bool onlyPipelineCaches;
+            };
+            struct PipelineCacheFile {
+                std::filesystem::path path;
+                std::chrono::system_clock::time_point written;
             };
             std::vector<OtherVersion> others;
+            std::map<std::filesystem::path, PipelineCacheFile> newestPipelineCaches;
             File::ForEachDirectoryEntry(cacheRoot, error, [&](const auto& entry) {
                 const auto name = entry.filename().native();
                 std::error_code entryError;
@@ -2314,22 +2332,63 @@ private:
                 auto used = lastWriteTime(entry / "last-used");
                 const bool stamped = used.has_value();
                 if (!used) used = lastWriteTime(entry);
-                if (used) others.push_back({entry, *used, stamped});
+                if (!used) return;
+                const bool linked = std::filesystem::symlink_status(entry, entryError).type() != std::filesystem::file_type::directory;
+                bool onlyPipelineCaches = true;
+                File::ForEachDirectoryEntry(entry, entryError, [&](const std::filesystem::path& file) {
+                    const auto fileName = file.filename();
+                    if (!IsPipelineCacheFileName(fileName)) {
+                        onlyPipelineCaches = false;
+                        return;
+                    }
+                    std::error_code fileError;
+                    if (linked || std::filesystem::symlink_status(file, fileError).type() != std::filesystem::file_type::regular) return;
+                    const auto written = lastWriteTime(file);
+                    if (!written) return;
+                    const auto newest = newestPipelineCaches.find(fileName);
+                    if (newest == newestPipelineCaches.end()) newestPipelineCaches.emplace(fileName, PipelineCacheFile{file, *written});
+                    else if (*written > newest->second.written || (*written == newest->second.written && file < newest->second.path)) newest->second = {file, *written};
+                });
+                others.push_back({entry, *used, stamped, onlyPipelineCaches && !entryError});
             });
+            std::vector<std::filesystem::path> unseeded;
+            if (!newestPipelineCaches.empty()) {
+                std::vector<std::filesystem::path> markers;
+                File::ForEachDirectoryEntry(active, error, [&](const std::filesystem::path& entry) {
+                    auto marked = entry.filename();
+                    if (marked.extension() != std::filesystem::path(SeedMarkerSuffix)) return;
+                    marked.replace_extension();
+                    if (IsPipelineCacheFileName(marked)) markers.push_back(marked);
+                });
+                for (const auto& [name, file] : newestPipelineCaches) {
+                    if (std::ranges::find(markers, name) != markers.end()) continue;
+                    if (markers.empty() || now - file.written <= std::chrono::hours(24 * 14)) unseeded.push_back(file.path);
+                }
+            }
+            const auto prune = [&](const std::filesystem::path& folder) {
+                std::error_code entryError;
+                if (std::ranges::none_of(unseeded, [&](const auto& file) { return file.parent_path() == folder; })) {
+                    RemoveTree(folder, entryError);
+                    return;
+                }
+                std::vector<std::filesystem::path> removed;
+                File::ForEachDirectoryEntry(folder, entryError, [&](const std::filesystem::path& entry) {
+                    if (std::ranges::find(unseeded, entry) == unseeded.end()) removed.push_back(entry);
+                });
+                for (const auto& entry : removed) RemoveTree(entry, entryError);
+            };
             std::ranges::sort(others, [](const OtherVersion& left, const OtherVersion& right) { return left.stamped != right.stamped ? left.stamped : left.used > right.used; });
             std::vector<OtherVersion> kept;
             for (const auto& version : others) {
-                std::error_code entryError;
-                if (kept.size() < KeptOtherVersions && now - version.used <= std::chrono::hours(24 * 14)) kept.push_back(version);
-                else RemoveTree(version.path, entryError);
+                if (kept.size() < KeptOtherVersions && !(version.onlyPipelineCaches && !version.stamped) && now - version.used <= std::chrono::hours(24 * 14)) kept.push_back(version);
+                else prune(version.path);
             }
             if (const auto cap = CacheCapBytes(); cap != 0 && !kept.empty()) {
                 std::vector<std::uint64_t> sizes;
                 auto total = TreeBytes(active);
                 for (const auto& version : kept) total += sizes.emplace_back(TreeBytes(version.path));
                 for (std::size_t index = kept.size(); index-- > 0 && total > cap;) {
-                    std::error_code entryError;
-                    RemoveTree(kept[index].path, entryError);
+                    prune(kept[index].path);
                     total -= sizes[index];
                 }
             }
@@ -2487,6 +2546,43 @@ void BuildPlanKey(const RecompileRequest& request, std::uint32_t hostSubgroupSiz
 std::string EntryName(std::span<const std::byte> key) {
     const auto hashes = HashBytes<2>(key, {0x5eed0001ull, 0x5eed0002ull});
     return hex(hashes[0]) + hex(hashes[1]) + ".bin";
+}
+
+std::string PipelineCacheFileName(std::uint32_t vendorID, std::uint32_t deviceID, std::uint32_t driverVersion, std::span<const std::uint8_t> uuid) {
+    std::string digits;
+    for (const auto byte : uuid) {
+        char pair[3];
+        std::snprintf(pair, sizeof(pair), "%02x", static_cast<unsigned>(byte));
+        digits += pair;
+    }
+    char ids[32];
+    std::snprintf(ids, sizeof(ids), "%04x-%04x-%08x-", static_cast<unsigned>(vendorID), static_cast<unsigned>(deviceID), static_cast<unsigned>(driverVersion));
+    return std::string(PipelineCachePrefix) + ids + digits + std::string(PipelineCacheExtension);
+}
+
+bool IsPipelineCacheFileName(const std::filesystem::path& name) {
+    const auto& text = name.native();
+    const auto prefix = std::filesystem::path(PipelineCachePrefix).native();
+    const auto extension = std::filesystem::path(PipelineCacheExtension).native();
+    if (text.size() <= prefix.size() + extension.size() || !text.starts_with(prefix) || !text.ends_with(extension)) return false;
+    const auto fields = text.substr(prefix.size(), text.size() - prefix.size() - extension.size());
+    std::size_t groups = 1;
+    bool empty = true;
+    for (const auto character : fields) {
+        if (character == '-') {
+            if (empty) return false;
+            ++groups;
+            empty = true;
+        } else if ((character >= '0' && character <= '9') || (character >= 'a' && character <= 'f')) empty = false;
+        else return false;
+    }
+    return groups == 4 && !empty;
+}
+
+std::filesystem::path SeedMarker(const std::filesystem::path& pipelineCacheFile) {
+    auto marker = pipelineCacheFile;
+    marker += SeedMarkerSuffix;
+    return marker;
 }
 
 void EncodeResult(const RecompileResult& result, std::vector<std::byte>& out) {

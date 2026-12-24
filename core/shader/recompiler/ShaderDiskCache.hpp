@@ -17,7 +17,7 @@ struct NanSpeculationConfig;
 
 namespace ShaderRecompiler::ShaderDiskCache {
 
-inline constexpr std::uint32_t FormatVersion = 126;
+inline constexpr std::uint32_t FormatVersion = 127;
 
 enum class LoadStatus {
     Loaded,
@@ -60,6 +60,10 @@ struct Counters {
 void BuildKey(const RecompileRequest& request, std::uint32_t hostSubgroupSize, std::vector<std::byte>& key);
 
 [[nodiscard]] std::string EntryName(std::span<const std::byte> key);
+
+[[nodiscard]] std::string PipelineCacheFileName(std::uint32_t vendorID, std::uint32_t deviceID, std::uint32_t driverVersion, std::span<const std::uint8_t> uuid);
+[[nodiscard]] bool IsPipelineCacheFileName(const std::filesystem::path& name);
+[[nodiscard]] std::filesystem::path SeedMarker(const std::filesystem::path& pipelineCacheFile);
 
 void EncodeResult(const RecompileResult& result, std::vector<std::byte>& out);
 [[nodiscard]] bool DecodeResult(std::span<const std::byte> bytes, RecompileResult& result, std::shared_ptr<const void> owner = nullptr);

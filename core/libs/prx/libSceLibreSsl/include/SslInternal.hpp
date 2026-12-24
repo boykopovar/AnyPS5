@@ -158,6 +158,9 @@ void LibreSslFreeExData_nid_no_patch(int classIndex, void* object, LibreSslExDat
 
 LibreSslX509VerifyParam* LibreSslNewVerifyParam_nid_no_patch();
 void LibreSslFreeVerifyParam_nid_no_patch(LibreSslX509VerifyParam* param, const char* function);
+int LibreSslX509StoreAddCertificateStrict_nid_no_patch(LibreSslX509Store* store, LibreSslX509* certificate);
+int LibreSslX509StoreAddCertificate_nid_no_patch(LibreSslX509Store* store, LibreSslX509* certificate);
+int LibreSslX509StoreAddCrl_nid_no_patch(LibreSslX509Store* store, LibreSslX509Crl* crl);
 
 LibreSsl::Bio* LibreSslNewSocketBio_nid_no_patch(int descriptor);
 void LibreSslFreeBioChain_nid_no_patch(LibreSsl::Bio* bio);
