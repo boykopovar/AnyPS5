@@ -444,6 +444,101 @@ void ControllerRemapping(PadInput& padInput, DisplayWindow& window, int device, 
     trigger(SDL_JOYSTICK_AXIS_MAX / 2);
     requireButtonsWithA(Cross | R2);
     trigger(SDL_JOYSTICK_AXIS_MIN);
+    writeConfig("ReloadInputMapping = KEY:F1\n");
+    trigger(SDL_JOYSTICK_AXIS_MAX);
+    trigger(SDL_JOYSTICK_AXIS_MIN);
+}
+
+void ControllerAxisRemapping(PadInput& padInput, DisplayWindow& window, int device, const std::filesystem::path& configPath) {
+    constexpr std::uint32_t Cross = 0x4000;
+    constexpr std::uint32_t L2 = 0x0100;
+    constexpr std::uint32_t R2 = 0x0200;
+    constexpr std::uint32_t TouchPad = 0x100000;
+    SDL_Joystick* joystick = SDL_JoystickFromInstanceID(SDL_JoystickGetDeviceInstanceID(device));
+    Require(joystick != nullptr);
+    const auto apply = [&](const char* contents) {
+        {
+            std::ofstream config(configPath, std::ios::trunc);
+            config << "ReloadInputMapping = KEY:F1\n" << contents;
+            Require(config.good());
+        }
+        for (const Uint32 type : {SDL_KEYDOWN, SDL_KEYUP}) {
+            SDL_Event event{};
+            event.type = type;
+            event.key.keysym.scancode = SDL_SCANCODE_F1;
+            padInput.HandleEvent(event, window);
+        }
+    };
+    const auto move = [&](SDL_GameControllerAxis axis, Sint16 value) {
+        Require(SDL_JoystickSetVirtualAxis(joystick, axis, value) == 0);
+        padInput.Update(window);
+    };
+    const auto requireSticks = [](int leftX, int leftY, int rightX, int rightY, std::source_location where = std::source_location::current()) {
+        const auto state = Pad::ReadState(0);
+        Require(state.left_stick_x == leftX && state.left_stick_y == leftY, where);
+        Require(state.right_stick_x == rightX && state.right_stick_y == rightY, where);
+    };
+    const auto requireTriggers = [](std::uint32_t buttons, int l2, int r2, std::source_location where = std::source_location::current()) {
+        const auto state = Pad::ReadState(0);
+        Require(state.buttons == buttons && state.analog_buttons_l2 == l2 && state.analog_buttons_r2 == r2, where);
+    };
+    constexpr Sint16 Low = SDL_JOYSTICK_AXIS_MIN;
+    constexpr Sint16 High = SDL_JOYSTICK_AXIS_MAX;
+
+    apply("");
+    for (const auto axis : {SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY, SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY}) move(axis, 0);
+    for (const auto axis : {SDL_CONTROLLER_AXIS_TRIGGERLEFT, SDL_CONTROLLER_AXIS_TRIGGERRIGHT}) move(axis, Low);
+    requireSticks(128, 128, 128, 128);
+    requireTriggers(0, 0, 0);
+    move(SDL_CONTROLLER_AXIS_LEFTX, High);
+    move(SDL_CONTROLLER_AXIS_RIGHTY, Low);
+    requireSticks(255, 128, 128, 0);
+
+    apply("SDLAxis:leftx = RightStickX\nSDLAxis:lefty = RightStickY\nSDLAxis:rightx = LeftStickX\nSDLAxis:righty = LeftStickY\n");
+    padInput.Update(window);
+    requireSticks(128, 0, 255, 128);
+
+    apply("SDLAxis:leftx = -LeftStickX\nSDLAxis:righty = -RightStickY\n");
+    padInput.Update(window);
+    requireSticks(0, 128, 128, 255);
+
+    apply("SDLAxis:leftx = None\nSDLAxis:righty = LeftStickX\nSDLAxis:rightx = LeftStickX\n");
+    move(SDL_CONTROLLER_AXIS_RIGHTX, High / 2);
+    requireSticks(0, 128, 128, 128);
+    move(SDL_CONTROLLER_AXIS_RIGHTX, 0);
+
+    apply("SDLAxis:leftx = RightStickX\nRightStickDeadzone = 50\n");
+    move(SDL_CONTROLLER_AXIS_RIGHTY, 0);
+    move(SDL_CONTROLLER_AXIS_LEFTX, High / 4);
+    requireSticks(128, 128, 128, 128);
+    move(SDL_CONTROLLER_AXIS_LEFTX, High);
+    requireSticks(128, 128, 255, 128);
+    move(SDL_CONTROLLER_AXIS_LEFTX, 0);
+
+    apply("SDLAxis:lefttrigger = R2\nSDLAxis:righttrigger = L2\n");
+    move(SDL_CONTROLLER_AXIS_TRIGGERLEFT, High);
+    requireTriggers(R2, 0, 255);
+    move(SDL_CONTROLLER_AXIS_TRIGGERLEFT, Low);
+    move(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 0);
+    const auto half = Pad::ReadState(0);
+    Require(half.buttons == L2 && half.analog_buttons_l2 >= 127 && half.analog_buttons_l2 <= 128 && half.analog_buttons_r2 == 0);
+    move(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, Low);
+
+    apply("SDLAxis:lefttrigger = Cross\nSDLAxis:righttrigger = TouchPad\n");
+    move(SDL_CONTROLLER_AXIS_TRIGGERLEFT, Low / 2);
+    requireTriggers(0, 0, 0);
+    move(SDL_CONTROLLER_AXIS_TRIGGERLEFT, High / 2);
+    requireTriggers(Cross, 0, 0);
+    move(SDL_CONTROLLER_AXIS_TRIGGERLEFT, Low);
+    move(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, High);
+    requireTriggers(TouchPad, 0, 0);
+    Require(Pad::ReadState(0).touch_data_touch_num == 1);
+
+    apply("SDLAxis:righttrigger = None\n");
+    padInput.Update(window);
+    requireTriggers(0, 0, 0);
+    move(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, Low);
+    apply("");
 }
 
 }
@@ -459,6 +554,15 @@ int main() {
 #else
     std::fputs("pad_sdl: SDL is built without HIDAPI, so a DualSense gets no light bar, touchpad or trigger effects\n", stderr);
     return 1;
+#endif
+#ifdef __linux__
+    SDL_hid_device* const hidraw = SDL_hid_open_path("/dev/null", 0);
+    if (hidraw == nullptr) {
+        std::fputs("pad_sdl: SDL is built without libudev and has no hidraw backend, so a DualSense gets no light bar, touchpad or trigger effects\n", stderr);
+        return 1;
+    }
+    SDL_hid_close(hidraw);
+    Require(SDL_hid_exit() == 0);
 #endif
 
     const auto commandPath = std::filesystem::temp_directory_path() / ("anyps5-pad-sdl-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -580,6 +684,7 @@ int main() {
     HandOff(padInput, window, dev0);
     ControllerHotkeysAfterModal(padInput, window, dev0, configPath);
     ControllerRemapping(padInput, window, dev0, configPath);
+    ControllerAxisRemapping(padInput, window, dev0, configPath);
 
     const SDL_JoystickID id1 = SDL_JoystickGetDeviceInstanceID(dev1);
     SDL_Event rem1{};

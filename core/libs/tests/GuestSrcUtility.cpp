@@ -13,6 +13,7 @@
 #include <exception>
 #include <initializer_list>
 #include <iterator>
+#include <stdexcept>
 #include <vector>
 
 #ifdef _WIN32
@@ -42,6 +43,17 @@ void Require(bool value, const char* message) {
     if (value) return;
     std::fprintf(stderr, "%s\n", message);
     std::abort();
+}
+
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 void CheckHandleSize() {
@@ -202,6 +214,16 @@ void CheckEarlyAnswers() {
     std::memcpy(plain.data() + 0x9478, &stored, sizeof(stored));
     context = 7;
     Require(sceSrcUtilityGetAjmContext(plain.data(), &context) == 0 && context == stored, "the magic is not checked");
+
+    context = 7;
+    errno = 71;
+    Require(Faults([&] { sceSrcUtilityGetAjmContext(reinterpret_cast<const void*>(0x10), &context); }, "sceSrcUtilityGetAjmContext"),
+            "an unreadable handle faults");
+    Require(errno == 71 && context == 7, "an unreadable handle leaves the output and errno");
+    Require(Faults([&] { sceSrcUtilityGetAjmContext(plain.data(), reinterpret_cast<std::uint32_t*>(0x10)); }, "sceSrcUtilityGetAjmContext"),
+            "an unwritable output faults");
+    Require(errno == 71, "an unwritable output leaves errno");
+    Require(sceSrcUtilityGetAjmContext(reinterpret_cast<const void*>(0x10), nullptr) == 0, "a null output does not read the handle");
 }
 
 void CheckResampleAndFlush() {

@@ -71,6 +71,7 @@ class LibraryPublicationTests(unittest.TestCase):
                     path = libraries / relative
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(contents)
+            (source / "LICENSE").write_bytes(b"project license")
             license_file = source / "3rdparty/vgmstream/COPYING"
             license_file.parent.mkdir(parents=True)
             license_file.write_bytes(b"decoder license")
@@ -119,6 +120,7 @@ class LibraryPublicationTests(unittest.TestCase):
                             {name: packaged.read("libs/" + name + ".prx") for name in modules},
                             modules,
                         )
+                        self.assertEqual(packaged.read("libs/LICENSE"), b"project license")
                         self.assertEqual(packaged.read("libs/licenses/vgmstream.txt"), b"decoder license")
                         self.assertEqual(packaged.read("libs/licenses/libatrac9.txt"), b"ATRAC9 license")
                         self.assertEqual(packaged.read("libs/licenses/mimalloc.txt"), b"allocator license")
@@ -853,6 +855,104 @@ class LoadReleaseTests(unittest.TestCase):
                 build_web.load_release(io.StringIO(deep))
         else:
             self.assertNotIsInstance(build_web.load_release(io.StringIO(deep)), dict)
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory) / "build"
+            native = build / "web" / "native"
+            native.mkdir(parents=True)
+            (native / "relinker_wasm.mjs").write_bytes(b"export default {};\n")
+            (native / "relinker_wasm.wasm").write_bytes(b"\x00asm")
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                result = subprocess.run([sys.executable, str(Path(build_web.__file__)), "--build", str(build)],
+                                        stdout=write_fd, stderr=subprocess.PIPE, timeout=60)
+            finally:
+                os.close(write_fd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, b"")
+            self.assertTrue((build / "web" / "index.html").is_file())
+
+    def test_fallback_paths_exit_zero_without_stderr_in_child_processes(self):
+        child = "\n".join([
+            "import os, sys",
+            f"sys.path.insert(0, {str(Path(build_web.__file__).resolve().parent)!r})",
+            "import build_web",
+            "read_fd, write_fd = os.pipe()",
+            "os.close(read_fd)",
+            "os.dup2(write_fd, 1)",
+            "os.close(write_fd)",
+            "real_open = os.open",
+            "def failing_open(path, flags, *args, **kwargs):",
+            "    if path == os.devnull:",
+            "        raise OSError(24, 'too many open files')",
+            "    return real_open(path, flags, *args, **kwargs)",
+            "def failing_dup2(fd, target):",
+            "    raise OSError(22, 'invalid argument')",
+            "if sys.argv[1] == 'open':",
+            "    os.open = failing_open",
+            "else:",
+            "    os.dup2 = failing_dup2",
+            "build_web.write_stdout('x')",
+            "build_web.write_stdout('y')",
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "fallback.py"
+            script.write_text(child + "\n", encoding="utf-8")
+            for mode in ("open", "dup2"):
+                with self.subTest(mode=mode):
+                    result = subprocess.run([sys.executable, str(script), mode], capture_output=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = build_web.sys.stdout
+        try:
+            build_web.sys.stdout = None
+            build_web.write_stdout("output")
+        finally:
+            build_web.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = build_web.sys.stdout
+        try:
+            broken = BrokenPipe()
+            build_web.sys.stdout = broken
+            with patch.object(build_web.os, "open", side_effect=OSError(24, "too many open files")):
+                build_web.write_stdout("output")
+            self.assertIsNot(build_web.sys.stdout, broken)
+            build_web.sys.stdout.flush()
+        finally:
+            build_web.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = build_web.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            build_web.sys.stdout = broken
+            with patch.object(build_web.os, "open", return_value=devnull), \
+                    patch.object(build_web.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                build_web.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(build_web.sys.stdout, broken)
+            build_web.sys.stdout.flush()
+        finally:
+            build_web.sys.stdout = original
 
 
 if __name__ == "__main__":
