@@ -1330,9 +1330,13 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         stages[1].registeredImageViews = stageCaptures[1].registeredViews.get();
         require(programResults[1]->barycentricEmulation.active && programResults[1]->pushConstants.size() == pushBytes, "emulating barycentrics for a last provoking vertex changed the pixel shader's push constants or left it without emulated barycentrics");
     }
-    const bool meshPair = !graphics.rectList && graphics.stages.mesh && programs.size() == 2u && programs[0].binary.stage == Stage::Mesh && programResults[0] != nullptr && programResults[1] != nullptr;
-    if (meshPair) meshLayerLocation = programResults[1]->meshLayerLocation;
-    else require(programs.empty() || programResults.back() == nullptr || programResults.back()->meshLayerLocation == ShaderRecompiler::BarycentricEmulationLayout::NoLocation, "a pixel shader that reads Layer behind a mesh shader needs exactly one mesh program before it");
+    auto meshIndex = programs.size();
+    for (std::size_t i = 0; i < programs.size() && meshIndex == programs.size(); ++i) {
+        if (programs[i].binary.stage == Stage::Mesh && roles[i] != Role::GeometryBack) meshIndex = i;
+    }
+    const bool meshPair = !graphics.rectList && graphics.stages.mesh && stages.size() == 2u && stages[0].stage == Stage::Mesh && stages[1].stage == Stage::Fragment && meshIndex < programs.size() && programResults[meshIndex] != nullptr && programResults.back() != nullptr;
+    if (meshPair) meshLayerLocation = programResults.back()->meshLayerLocation;
+    else require(programs.empty() || programResults.back() == nullptr || programResults.back()->meshLayerLocation == ShaderRecompiler::BarycentricEmulationLayout::NoLocation, "a pixel shader that reads Layer behind a mesh shader needs exactly one materialized mesh program before it");
     if (!programs.empty() && programResults.back() != nullptr && programResults.back()->barycentricEmulation.active && graphics.stages.path == Graphics::ShaderPath::Geometry) {
         require(localDevice->Target().mesh.has_value(), "a pixel shader on the mesh path reads barycentrics, and this device has neither VK_KHR_fragment_shader_barycentric nor mesh shaders (VK_EXT_mesh_shader), so they cannot be provided or emulated");
         require(!graphics.rectList && graphics.stages.mesh && programs.size() == 2 && programResults[0] != nullptr && programResults[1] != nullptr && stages.size() == 2, "a pixel shader that reads barycentrics needs exactly one mesh program before it to emulate them");
@@ -1369,16 +1373,16 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             }
         }
     }
-    if (meshPair && programResults[0]->meshLayerLocation != meshLayerLocation) {
-        const auto pushBytes = programResults[0]->pushConstants.size();
-        const auto exports = programResults[0]->parameterExports;
-        compiledStages.push_back(materializeDrawStage(0, pushOffsets[0], queue, submission, packetOffset, traceToken, programs, graphics, pixel, vertexInfos, memory, linked, drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, meshLayerLocation));
+    if (meshPair && programResults[meshIndex]->meshLayerLocation != meshLayerLocation) {
+        const auto pushBytes = programResults[meshIndex]->pushConstants.size();
+        const auto exports = programResults[meshIndex]->parameterExports;
+        compiledStages.push_back(materializeDrawStage(meshIndex, pushOffsets[meshIndex], queue, submission, packetOffset, traceToken, programs, graphics, pixel, vertexInfos, memory, linked, drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, meshLayerLocation));
         if (!rejected.empty()) return DrawVerdict::Rejected;
-        programResults[0] = compiledStages.back().get();
-        stages[0].program = programResults[0];
-        stages[0].registeredImageViews = stageCaptures[0].registeredViews.get();
-        require(programResults[0]->pushConstants.size() == pushBytes && programResults[0]->parameterExports == exports, "pairing the mesh program with its pixel shader's Layer input changed the push constants or the parameter exports the pixel shader was built for");
-        require(programResults[0]->meshLayerLocation == meshLayerLocation, "the mesh program was not compiled to pass Layer at its pixel shader's location");
+        programResults[meshIndex] = compiledStages.back().get();
+        stages[0].program = programResults[meshIndex];
+        stages[0].registeredImageViews = stageCaptures[meshIndex].registeredViews.get();
+        require(programResults[meshIndex]->pushConstants.size() == pushBytes && programResults[meshIndex]->parameterExports == exports, "pairing the mesh program with its pixel shader's Layer input changed the push constants or the parameter exports the pixel shader was built for");
+        require(programResults[meshIndex]->meshLayerLocation == meshLayerLocation, "the mesh program was not compiled to pass Layer at its pixel shader's location");
     }
     if (tail.queue != nullptr && tail.queue->splitPrepare) return DrawVerdict::Nothing;
     std::vector<Graphics::GuestMemorySnapshot> snapshots;

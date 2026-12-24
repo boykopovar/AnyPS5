@@ -1065,6 +1065,23 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
         if (budget.components > limits.maxOutputComponents) throw std::runtime_error("barycentric emulation on the mesh path needs " + std::to_string(budget.components) + " mesh output components (" + std::to_string(budget.vertexLocations) + " per-vertex and " + std::to_string(budget.primitiveLocations) + " per-primitive locations), the device allows " + std::to_string(limits.maxOutputComponents));
         if (budget.bytes > limits.maxOutputMemoryBytes) throw std::runtime_error("barycentric emulation on the mesh path needs " + std::to_string(budget.bytes) + " bytes of mesh output memory, the device allows " + std::to_string(limits.maxOutputMemoryBytes));
     }
+    if (request.shader.stage == ShaderStage::Mesh && request.graphics && !request.graphics->meshBarycentrics && request.graphics->meshLayerLocation != BarycentricEmulationLayout::NoLocation && request.graphics->mesh && request.target.mesh) {
+        MeshOutputUse use;
+        std::set<std::uint32_t> flatLocations;
+        for (const auto& output : program.Info().outputs) {
+            if (output.kind == StageOutputKind::Parameter) flatLocations.insert(output.location);
+            if (output.kind == StageOutputKind::ClipDistance) use.clipDistances = std::max(use.clipDistances, output.index + 1u);
+            if (output.kind == StageOutputKind::CullDistance) use.cullDistances = std::max(use.cullDistances, output.index + 1u);
+            if (output.kind == StageOutputKind::Layer) use.layer = true;
+        }
+        flatLocations.erase(request.graphics->meshLayerLocation);
+        use.flatParameters = static_cast<std::uint32_t>(flatLocations.size());
+        use.layerLocation = true;
+        const auto& limits = *request.target.mesh;
+        const auto budget = MeshBarycentricOutputBudget(*request.graphics->mesh, limits, use);
+        if (budget.components > limits.maxOutputComponents) throw std::runtime_error("passing Layer to the pixel shader at a per-primitive location needs " + std::to_string(budget.components) + " mesh output components, the device allows " + std::to_string(limits.maxOutputComponents));
+        if (budget.bytes > limits.maxOutputMemoryBytes) throw std::runtime_error("passing Layer to the pixel shader at a per-primitive location needs " + std::to_string(budget.bytes) + " bytes of mesh output memory, the device allows " + std::to_string(limits.maxOutputMemoryBytes));
+    }
     targetOptions.waveLdsMemoryBarriers = request.target.waveLdsMemoryBarriers;
     targetOptions.deviceScopeLdsMemoryBarriers = request.target.deviceScopeLdsMemoryBarriers;
     targetOptions.ldsLockFences = request.target.ldsLockFences;

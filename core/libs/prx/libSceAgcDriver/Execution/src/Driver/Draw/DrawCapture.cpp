@@ -248,7 +248,8 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDraw
     }
     request.context.memory = memory;
     static const bool dumpGraphics = std::getenv("APS5_DUMP_GRAPHICS_SHADERS") != nullptr;
-    if (dumpGraphics) static_cast<void>(dumpRequest(program.binary.codeAddress, request));
+    const auto captureSuffix = request.graphics && request.graphics->meshLayerLocation != ShaderRecompiler::BarycentricEmulationLayout::NoLocation ? "_layer" + std::to_string(request.graphics->meshLayerLocation) : std::string();
+    if (dumpGraphics) static_cast<void>(dumpRequest(program.binary.codeAddress, request, captureSuffix));
     if (traceCapSync()) traceCapture("draw-capture", program.binary.codeAddress, submission.queue, memory, Graphics::Recorder::ThreadWaitedMs() - waitedBefore);
     if (profile) {
         ++captures;
@@ -261,13 +262,13 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDraw
         if (dumpTarget != 0) {
 
         const auto slot0 = (static_cast<std::uint64_t>(readRegister(queue.context, 0x390)) << 40u) | (static_cast<std::uint64_t>(readRegister(queue.context, 0x318)) << 8u);
-        if ((graphics.hasColorTarget && graphics.color.address == dumpTarget) || slot0 == dumpTarget || program.binary.codeAddress == dumpTarget) static_cast<void>(dumpRequest(program.binary.codeAddress, request));
+        if ((graphics.hasColorTarget && graphics.color.address == dumpTarget) || slot0 == dumpTarget || program.binary.codeAddress == dumpTarget) static_cast<void>(dumpRequest(program.binary.codeAddress, request, captureSuffix));
         }
         if (dumpSlot1 != 0) {
         const auto value = [&](std::uint32_t offset) -> std::uint64_t { const auto it = queue.context.find(offset); return it == queue.context.end() ? 0u : it->second; };
         const auto slot1 = (value(0x391) << 40u) | (value(0x327) << 8u);
         if (slot1 == dumpSlot1) {
-            static_cast<void>(dumpRequest(program.binary.codeAddress, request));
+            static_cast<void>(dumpRequest(program.binary.codeAddress, request, captureSuffix));
             if (std::FILE* file = std::fopen("draw_slot1.regs", "w")) {
                 for (const auto& [offset, value] : queue.context) std::fprintf(file, "context %x %08x\n", offset, value);
                 for (const auto& [offset, value] : queue.userConfig) std::fprintf(file, "uconfig %x %08x\n", offset, value);
