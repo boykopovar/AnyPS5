@@ -843,6 +843,7 @@ void frameSegment(
     const std::vector<Domain::CodeRange>& data,
     const std::vector<TrampolineSite>& existing,
     const std::vector<Domain::ProgramHeader>& codeSegments,
+    const std::vector<Domain::ProgramHeader>& tableSegments,
     std::vector<TrampolineSite>& sites,
     std::vector<RedZoneDisplacement>& displacements,
     RedZoneFrameReport& report,
@@ -952,9 +953,60 @@ void frameSegment(
     };
     std::vector<std::pair<std::size_t, std::size_t>> reserved;
     std::vector<bool> starts(seg.size());
-    std::vector<std::tuple<std::size_t, std::uint64_t, std::optional<std::uint64_t>>> tableLoads;
+    const auto retarget = [&](std::set<std::uint8_t>& copies, const std::size_t at, const DecodedInstructionInfo& info) {
+        if (!info.HasModRm) {
+            if (!info.IsTwoByteOpcode && info.Opcode >= 0xb8 && info.Opcode <= 0xbf) copies.erase(static_cast<std::uint8_t>((info.Opcode & 7) | ((info.RexPrefix & 1) << 3)));
+            if (!info.IsTwoByteOpcode && (info.Opcode == 0x98 || info.Opcode == 0x99)) copies.erase(info.Opcode == 0x98 ? 0 : 2);
+            return;
+        }
+        const auto modrm = seg[at + info.ModRmOffset];
+        const auto reg = static_cast<std::uint8_t>(((modrm >> 3) & 7) | ((info.RexPrefix & 4) << 1));
+        const auto rm = static_cast<std::uint8_t>((modrm & 7) | ((info.RexPrefix & 1) << 3));
+        const bool direct = (modrm >> 6) == 3;
+        const auto op = info.Opcode;
+        std::optional<std::uint8_t> written;
+        std::optional<std::uint8_t> source;
+        if (!info.IsTwoByteOpcode) {
+            if (op == 0x8b || op == 0x8a || op == 0x63) {
+                written = reg;
+                if (direct && op != 0x8a) source = rm;
+            } else if (op == 0x8d) {
+                written = reg;
+            } else if ((op == 0x89 || op == 0x88) && direct) {
+                written = rm;
+                if (op == 0x89) source = reg;
+            } else if (op < 0x40 && (op & 7) < 4 && (op >> 3) != 4 && (op >> 3) != 7) {
+                if ((op & 2) != 0) written = reg;
+                else if (direct) written = rm;
+            } else if ((op == 0x80 || op == 0x81 || op == 0x83) && direct && ((modrm >> 3) & 7) != 4 && ((modrm >> 3) & 7) != 7) {
+                written = rm;
+            } else if (op == 0xf6 || op == 0xf7) {
+                const auto form = (modrm >> 3) & 7;
+                if (form >= 4) {
+                    copies.erase(0);
+                    copies.erase(2);
+                } else if (form >= 2 && direct) {
+                    written = rm;
+                }
+            } else if ((op == 0xc0 || op == 0xc1 || op == 0xd0 || op == 0xd1 || op == 0xd2 || op == 0xd3 || op == 0x87 || op == 0x86) && direct) {
+                written = rm;
+                if (op == 0x87 || op == 0x86) copies.erase(reg);
+            } else if ((op == 0xfe || op == 0xff) && direct && ((modrm >> 3) & 7) < 2) {
+                written = rm;
+            }
+        } else if (op == 0xb6 || op == 0xb7 || op == 0xbe || op == 0xbf || op == 0xaf || (op >= 0x40 && op <= 0x4f)) {
+            written = reg;
+            if (direct && (op == 0xb6 || op == 0xb7)) source = rm;
+        }
+        if (!written) return;
+        if (source && copies.count(*source) != 0) copies.insert(*written);
+        else copies.erase(*written);
+    };
+    std::vector<std::tuple<std::size_t, std::uint64_t, std::optional<std::uint64_t>, std::set<std::uint8_t>>> tableLoads;
     std::optional<std::uint64_t> compared;
+    std::optional<std::uint8_t> comparedRegister;
     std::optional<std::uint64_t> bound;
+    std::set<std::uint8_t> boundCopies;
     MakeInstructionScanner({}, codeRanges)->VisitCodeSection(seg, 0, seg.size(), [&](const InstructionMatch& match) {
         const auto at = static_cast<std::size_t>(match.Offset);
         if (at > decodedTo) decodeEveryOffset(decodedTo);
@@ -962,14 +1014,21 @@ void frameSegment(
         addTarget(at, info);
         starts[at] = true;
         const bool above = info.FlowKind == ControlFlowKind::ConditionalBranch && (info.IsTwoByteOpcode ? (info.Opcode == 0x87 || info.Opcode == 0x83) : (info.Opcode == 0x77 || info.Opcode == 0x73));
-        if (above && compared && at == decodedTo) bound = *compared + ((info.Opcode & 0xf) == 7 ? 1 : 0);
-        else if (info.FlowKind != ControlFlowKind::Sequential || at != decodedTo) bound.reset();
+        if (above && compared && at == decodedTo) {
+            bound = *compared + ((info.Opcode & 0xf) == 7 ? 1 : 0);
+            boundCopies = {*comparedRegister};
+        } else if (info.FlowKind != ControlFlowKind::Sequential || at != decodedTo) {
+            bound.reset();
+            boundCopies.clear();
+        }
         if (info.HasRipRelativeDisp && !info.IsTwoByteOpcode && info.Opcode == 0x8d && info.SegmentPrefix == 0 && info.RipRelativeDispOffset + 4 <= info.Length) {
             std::int32_t displacement = 0;
             std::memcpy(&displacement, seg.data() + at + info.RipRelativeDispOffset, sizeof(displacement));
-            tableLoads.emplace_back(at, ph.MappedAddress + at + info.Length + static_cast<std::uint64_t>(static_cast<std::int64_t>(displacement)), bound);
+            tableLoads.emplace_back(at, ph.MappedAddress + at + info.Length + static_cast<std::uint64_t>(static_cast<std::int64_t>(displacement)), bound, boundCopies);
         }
+        if (bound && info.FlowKind == ControlFlowKind::Sequential) retarget(boundCopies, at, info);
         compared.reset();
+        comparedRegister.reset();
         const bool word = legacyPp(seg.data() + at, Insn{at, info.Length, info}) == 1;
         const bool register7 = info.HasModRm && (info.ModRmByte >> 6) == 3 && ((info.ModRmByte >> 3) & 7) == 7;
         const auto immediate = [&](const std::size_t bytes) {
@@ -980,6 +1039,7 @@ void frameSegment(
         if (!info.IsTwoByteOpcode && info.FlowKind == ControlFlowKind::Sequential) {
             if (info.Opcode == 0x3c || (info.Opcode == 0x80 && register7) || (info.Opcode == 0x83 && register7 && seg[at + info.Length - 1] < 0x80)) compared = immediate(1);
             else if (info.Opcode == 0x3d || (info.Opcode == 0x81 && register7)) compared = immediate(word ? 2 : 4);
+            if (compared) comparedRegister = info.HasModRm ? static_cast<std::uint8_t>((info.ModRmByte & 7) | ((info.RexPrefix & 1) << 3)) : std::uint8_t{0};
         }
         if (compared && *compared >= 4096) compared.reset();
         if (info.SegmentPrefix == 0x64 && info.Length < kJumpBytes) {
@@ -997,7 +1057,7 @@ void frameSegment(
     });
     if (decodedTo < seg.size()) decodeEveryOffset(decodedTo);
     for (const auto& range : dataRanges) decodeEveryOffset(static_cast<std::size_t>(range.Begin));
-    const auto feedsTable = [&](const std::size_t at) {
+    const auto feedsTable = [&](const std::size_t at, std::set<std::uint8_t>& copies) {
         const auto lea = decoder.DecodeInstruction(seg.data() + at, seg.size() - at);
         const auto loaded = static_cast<std::uint8_t>(((lea.ModRmByte >> 3) & 7) | ((lea.RexPrefix & 4) << 1));
         auto next = at + lea.Length;
@@ -1010,19 +1070,51 @@ void frameSegment(
             }
             if (!info.IsTwoByteOpcode && info.Opcode == 0x63 && (info.RexPrefix & 8) != 0 && info.HasModRm && (info.ModRmByte >> 6) != 3 && (info.ModRmByte & 7) == 4) {
                 const auto sib = seg[next + info.ModRmOffset + 1];
-                if ((sib >> 6) == 2 && static_cast<std::uint8_t>((sib & 7) | ((info.RexPrefix & 1) << 3)) == loaded) return true;
+                if ((sib >> 6) == 2 && static_cast<std::uint8_t>((sib & 7) | ((info.RexPrefix & 1) << 3)) == loaded) {
+                    if (copies.count(static_cast<std::uint8_t>(((sib >> 3) & 7) | ((info.RexPrefix & 2) << 2))) == 0) copies.clear();
+                    return true;
+                }
             }
             if (info.FlowKind != ControlFlowKind::Sequential && info.FlowKind != ControlFlowKind::ConditionalBranch) return false;
+            retarget(copies, next, info);
             next += info.Length;
         }
         return false;
     };
-    for (const auto& [at, table, count] : tableLoads) {
-        if (!feedsTable(at)) continue;
-        const auto holder = std::find_if(codeSegments.begin(), codeSegments.end(), [&](const Domain::ProgramHeader& header) {
+    std::map<std::pair<std::size_t, std::size_t>, bool> partsReturning;
+    const auto returnsInto = [&](const std::size_t part, const std::size_t function) {
+        const std::pair key{part, function};
+        if (const auto known = partsReturning.find(key); known != partsReturning.end()) return known->second;
+        const auto bounds = [&](const std::size_t begin) {
+            const auto found = std::lower_bound(owners.begin(), owners.end(), std::pair{begin, std::size_t{0}});
+            return found != owners.end() && found->first == begin ? found->second : begin;
+        };
+        const auto partEnd = bounds(part);
+        const auto functionEnd = bounds(function);
+        bool returns = false;
+        for (auto at = part; at < partEnd && !returns && at < seg.size();) {
+            if (!starts[at]) {
+                ++at;
+                continue;
+            }
+            const auto info = decoder.DecodeInstruction(seg.data() + at, seg.size() - at);
+            at += info.Length;
+            if (!info.HasBranchTarget || info.HasRipRelativeDisp || info.FlowKind == ControlFlowKind::Call) continue;
+            const auto target = static_cast<std::int64_t>(at) + info.BranchDisp;
+            returns = target >= static_cast<std::int64_t>(function) && target < static_cast<std::int64_t>(functionEnd);
+        }
+        partsReturning.emplace(key, returns);
+        return returns;
+    };
+    std::vector<Domain::ProgramHeader> tableHolders = codeSegments;
+    tableHolders.insert(tableHolders.end(), tableSegments.begin(), tableSegments.end());
+    for (auto [at, table, count, copies] : tableLoads) {
+        if (!feedsTable(at, copies)) continue;
+        if (copies.empty()) count.reset();
+        const auto holder = std::find_if(tableHolders.begin(), tableHolders.end(), [&](const Domain::ProgramHeader& header) {
             return table >= header.MappedAddress && table - header.MappedAddress < header.FileSize && header.Offset <= fileBytes.size() && header.FileSize <= fileBytes.size() - header.Offset;
         });
-        if (holder == codeSegments.end()) continue;
+        if (holder == tableHolders.end()) continue;
         const auto from = static_cast<std::size_t>(holder->Offset + (table - holder->MappedAddress));
         const auto available = static_cast<std::size_t>(holder->Offset + holder->FileSize) - from;
         for (std::size_t entry = 0; entry < count.value_or(4096) && (entry + 1) * 4 <= available; ++entry) {
@@ -1034,7 +1126,7 @@ void frameSegment(
             if (into == owner(at) || into == static_cast<std::size_t>(target)) continue;
             targets.insert(static_cast<std::size_t>(target));
             foreignTargets.insert(static_cast<std::size_t>(target));
-            if (!count) break;
+            if (!count && !returnsInto(into, owner(at))) break;
         }
     }
     const auto dataStart = [&](const std::size_t begin, const std::size_t end) {
@@ -1415,10 +1507,11 @@ std::vector<TrampolineSite> FrameRedZoneFunctions(
     RedZoneFrameReport& report,
     std::vector<RedZoneDisplacement>& displacements,
     const std::vector<Domain::CodeRange>& data,
-    const bool relocateRefused
+    const bool relocateRefused,
+    const std::vector<Domain::ProgramHeader>& tableSegments
 ) {
     std::vector<TrampolineSite> sites;
-    for (const auto& ph : codeSegments) frameSegment(fileBytes, ph, functions, data, existing, codeSegments, sites, displacements, report, relocateRefused);
+    for (const auto& ph : codeSegments) frameSegment(fileBytes, ph, functions, data, existing, codeSegments, tableSegments, sites, displacements, report, relocateRefused);
     return sites;
 }
 

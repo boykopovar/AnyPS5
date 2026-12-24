@@ -12,6 +12,8 @@ namespace Relinker {
 std::vector<Codegen::RedZoneDisplacement> FrameImageRedZone(std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::vector<Domain::CodeRange>& tables, std::vector<Codegen::TrampolineSite>& trampolines, RedZoneCoverage& coverage, const std::function<void(std::string_view)>& message, const std::string& label, const bool required) {
     std::vector<Domain::ProgramHeader> codeSegments;
     for (const auto& header : headers) if (header.Type == 1 && (header.Flags & 1) != 0) codeSegments.push_back(header);
+    std::vector<Domain::ProgramHeader> tableSegments;
+    for (const auto& header : headers) if (header.Type == 1 && (header.Flags & 1) == 0) tableSegments.push_back(header);
     std::vector<Codegen::RedZoneFunction> functions;
     for (const auto& region : UnusedNidFilter::ReadExceptionFunctions(bytes, headers, {}, {}))
         if (std::any_of(codeSegments.begin(), codeSegments.end(), [&](const Domain::ProgramHeader& segment) { return region.Begin >= segment.MappedAddress && region.End > region.Begin && region.End - segment.MappedAddress <= segment.FileSize; }))
@@ -24,7 +26,7 @@ std::vector<Codegen::RedZoneDisplacement> FrameImageRedZone(std::vector<std::uin
     }
     Codegen::RedZoneFrameReport report;
     std::vector<Codegen::RedZoneDisplacement> displacements;
-    auto framed = Codegen::FrameRedZoneFunctions(bytes, codeSegments, functions, trampolines, report, displacements, tables, std::getenv("APS5_RELINK_RELOCATE_RED_ZONE") != nullptr);
+    auto framed = Codegen::FrameRedZoneFunctions(bytes, codeSegments, functions, trampolines, report, displacements, tables, std::getenv("APS5_RELINK_RELOCATE_RED_ZONE") != nullptr, tableSegments);
     for (const auto& moved : displacements) {
         if (moved.Offset > bytes.size() || moved.Bytes.size() > bytes.size() - moved.Offset)
             throw Domain::RelinkerException("Red-zone displacement exceeds source image", moved.Offset);

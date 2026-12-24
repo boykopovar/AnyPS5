@@ -49,7 +49,8 @@ std::vector<TrampolineSite> FrameRedZoneFunctions(
     RedZoneFrameReport& report,
     std::vector<RedZoneDisplacement>& displacements,
     const std::vector<Domain::CodeRange>& data = {},
-    bool relocateRefused = false
+    bool relocateRefused = false,
+    const std::vector<Domain::ProgramHeader>& tableSegments = {}
 );
 
 }
