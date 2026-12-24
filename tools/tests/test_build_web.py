@@ -52,6 +52,16 @@ class LibraryPublicationTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"duplicate JSON field.*{key}"):
                 build_web.load_release(io.BytesIO(data))
 
+    def test_reserved_console_and_space_padded_device_names_are_rejected(self):
+        valid = library_zip([("libs/libc.prx", b"valid")])
+        for name in ("libs/CONIN$", "libs/conout$.prx", "libs/CoNiN$/libc.prx",
+                     "libs/con .prx", "libs/NUL  .bin", "libs/COM1 .log",
+                     "libs/lpt1 .x/libc.prx", "libs/CONIN$ .x", "libs/LPT\u00b2 .txt"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "archive layout"):
+                self.publish(library_zip([("libs/libc.prx", b"valid"), (name, b"runtime")]), valid)
+            self.assertEqual(self.manifest.read_bytes(), self.previous)
+            self.assertEqual(list(self.libraries.iterdir()), [self.existing])
+
     def test_browser_unsafe_paths_do_not_publish_library_archives(self):
         valid = library_zip([("libs/libc.prx", b"valid")])
         for name in ("libs/NUL.prx", "libs/file:stream.prx", "libs/trailing./libc.prx",
