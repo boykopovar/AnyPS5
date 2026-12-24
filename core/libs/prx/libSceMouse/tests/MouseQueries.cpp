@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -21,6 +22,7 @@ constexpr int InvalidArg = static_cast<int>(0x80df0001u);
 constexpr int InvalidHandle = static_cast<int>(0x80df0003u);
 constexpr int NotInitialized = static_cast<int>(0x80df0005u);
 constexpr int NoHandle = static_cast<int>(0x80df0008u);
+constexpr int ErrorVirtualDeviceParameter = static_cast<int>(0x803b0001u);
 
 using GetHandleFn = int (APS5_VABI*)(int, std::int32_t, std::int32_t);
 using DeviceInfoFn = int (APS5_VABI*)(std::int32_t, void*);
@@ -36,6 +38,16 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "Mouse queries: %s\n", message);
     std::abort();
+}
+
+template <typename TFunction>
+bool Throws(TFunction function, const char* message) {
+    try {
+        function();
+    } catch (const std::exception& error) {
+        return std::strstr(error.what(), message) != nullptr;
+    }
+    return false;
 }
 
 class ProtectedPosition {
@@ -119,8 +131,37 @@ int main() {
     Require(setConfig(1, config.data()) == NotInitialized, "ExtensionSetConfig answered before sceMouseInit");
     Require(setCursor(1, 0) == NotInitialized && getCursor(1, buffer.data()) == NotInitialized, "the cursor calls answered before sceMouseInit");
     Require(scale(&position, 1920) == NotInitialized && position == 100, "ExtensionScalePosition scaled before sceMouseInit");
+    Require(sceMouseDisconnectAll() == NotInitialized, "DisconnectAll answered before sceMouseInit");
+    Require(sceMouseVirtualDeviceAddDevice(nullptr, nullptr) == NotInitialized, "VirtualDeviceAddDevice answered before sceMouseInit");
+    Require(sceMouseVirtualDeviceDeleteDevice(0) == NotInitialized, "VirtualDeviceDeleteDevice answered before sceMouseInit");
+    Require(sceMouseVirtualDeviceGetCursor(0, nullptr) == NotInitialized, "VirtualDeviceGetCursor answered before sceMouseInit");
 
     Require(sceMouseInit() == Ok, "sceMouseInit failed");
+    std::array<std::uint8_t, 8> virtualParam{};
+    std::array<std::uint8_t, 0x10> virtualOut{};
+    Require(sceMouseVirtualDeviceAddDevice(nullptr, virtualOut.data()) == InvalidArg, "VirtualDeviceAddDevice took a null param");
+    Require(sceMouseVirtualDeviceAddDevice(virtualParam.data(), nullptr) == InvalidArg, "VirtualDeviceAddDevice took a null output");
+    virtualParam[4] = 1;
+    Require(sceMouseVirtualDeviceAddDevice(virtualParam.data(), virtualOut.data()) == ErrorVirtualDeviceParameter,
+            "VirtualDeviceAddDevice took a non-zero byte 4");
+    virtualParam[4] = 0;
+    errno = 71;
+    Require(Throws([&] { sceMouseVirtualDeviceAddDevice(virtualParam.data(), virtualOut.data()); }, "not implemented"),
+            "VirtualDeviceAddDevice didn't stop at the driver call");
+    Require(errno == 71, "VirtualDeviceAddDevice changed errno before the driver call");
+    errno = 71;
+    Require(Throws([] { sceMouseDisconnectAll(); }, "not implemented"), "DisconnectAll didn't stop at the driver call");
+    Require(errno == 71, "DisconnectAll changed errno before the driver call");
+    Require(Throws([] { sceMouseVirtualDeviceDeleteDevice(0); }, "not implemented"),
+            "VirtualDeviceDeleteDevice didn't stop at the driver call");
+    Require(sceMouseVirtualDeviceGetCursor(0, nullptr) == InvalidArg, "VirtualDeviceGetCursor took a null output");
+    Require(Throws([] { sceMouseVirtualDeviceGetCursor(0, reinterpret_cast<void*>(0x10)); }, "not implemented"),
+            "VirtualDeviceGetCursor didn't stop at the driver call");
+    errno = 71;
+    Require(Throws([] { sceMouseVirtualDeviceAddDevice(reinterpret_cast<const void*>(0x10), reinterpret_cast<void*>(0x10)); },
+                   "called with an input the console module faults on"),
+            "VirtualDeviceAddDevice didn't fault on an unreadable param");
+    Require(errno == 71, "VirtualDeviceAddDevice changed errno on an unreadable param");
     Require(getHandle(1, 0, 0) == NoHandle, "GetHandle found a handle before sceMouseOpen");
     const int handle = sceMouseOpen(1, 0, 0, nullptr);
     Require(handle > 0, "sceMouseOpen failed");

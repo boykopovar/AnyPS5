@@ -16439,7 +16439,7 @@ void verifyShortCubeMode() {
     require(modes[ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)].cube, "a loaded cube with five slices did not select a cube runtime mode");
     require(ResourceMaterializer::ShortCubeFaceLimit(descriptor) == 5u, "a cube with five slices reported a face limit other than 5");
     image.shortCubeCompatible = false;
-    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)); }, "fewer than six slices is implemented only for sampling", "a cube with five slices loaded at a mip was accepted");
+    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)); }, "fewer than six slices is not implemented for BY2 and BY4 accesses", "a cube with five slices read by a BY2 load was accepted");
     image.shortCubeCompatible = true;
     for (const auto range : {0u, 5u, 5u | (5u << 16u), 6u}) {
         descriptor.dwords[4] = range;
@@ -16451,7 +16451,7 @@ void verifyShortCubeMode() {
     const auto tableSampledModes = ResourceMaterializer::RuntimeImageModes(image);
     require(tableSampledModes[ResourceMaterializer::RuntimeImageMode(image, descriptor, tableSampledModes)].cube, "a sampled cube with five slices selected through an image table did not select a cube runtime mode");
     image.sampledOnly = false;
-    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, ResourceMaterializer::RuntimeImageModes(image))); }, "fewer than six slices is implemented only for sampling", "a loaded cube with five slices selected through an image table was accepted");
+    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, ResourceMaterializer::RuntimeImageModes(image))); }, "fewer than six slices is not implemented for BY2 and BY4 accesses", "a loaded cube with five slices selected through an image table was accepted");
     image.sampledOnly = true;
     image.table = NoTable;
     const auto directModes = ResourceMaterializer::RuntimeImageModes(image);
@@ -16459,7 +16459,11 @@ void verifyShortCubeMode() {
     image.resourceClass = ImageResourceClass::Storage;
     image.written = true;
     descriptor.dwords[4] = 3u | (1u << 16u);
-    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, ResourceMaterializer::RuntimeImageModes(image))); }, "fewer than six slices is implemented only for sampling", "a stored cube with three slices was accepted");
+    const auto storedModes = ResourceMaterializer::RuntimeImageModes(image);
+    require(storedModes[ResourceMaterializer::RuntimeImageMode(image, descriptor, storedModes)].cube, "a stored cube with three slices did not select a cube runtime mode");
+    require(ResourceMaterializer::ShortCubeFaceLimit(descriptor) == 3u, "a stored cube with three slices reported a face limit other than 3");
+    image.table = 0u;
+    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, ResourceMaterializer::RuntimeImageModes(image))); }, "fewer than six slices is not implemented for BY2 and BY4 accesses", "a stored cube with three slices selected through an image table was accepted");
 }
 
 void verifyShortCubeQueryMode() {

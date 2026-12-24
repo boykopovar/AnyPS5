@@ -426,7 +426,11 @@ int main(int argc, char** argv) {
             MipTargets(*device);
             return 0;
         }
-        if (meshExecution && (!target.mesh.has_value() || (target.subgroupSize != 32u && target.subgroupSize != 64u))) {
+        if (meshExecution && !target.mesh.has_value()) {
+            std::puts("skipped, the device has no usable mesh shader support");
+            return VulkanTestSkipped;
+        }
+        if (meshExecution && target.subgroupSize != 32u && target.subgroupSize != 64u) {
             std::puts("skipped, mesh execution requires a supported 32- or 64-lane host subgroup layout");
             return VulkanTestSkipped;
         }

@@ -1695,7 +1695,9 @@ CodeKind FrozenCode(HANDLE native, DWORD64& image) {
     CONTEXT context{};
     context.ContextFlags = CONTEXT_CONTROL;
     if (!GetThreadContext(native, &context) || RestoringContext(context.Rip)) return CodeKind::Host;
-    return RunningCode(context.Rip, image);
+    const auto kind = RunningCode(context.Rip, image);
+    if (kind == CodeKind::Guest && image == 0 && !GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(context.Rip), 1)) return CodeKind::Host;
+    return kind;
 }
 
 }

@@ -120,11 +120,13 @@ void EraseRangeNames(uintptr_t start, uintptr_t end) {
  auto it = g_rangeNames.lower_bound(start);
  if (it != g_rangeNames.begin() && std::prev(it)->second.end > start) --it;
  while (it != g_rangeNames.end() && it->first < end) {
-  const auto rangeStart = it->first;
-  const auto range = it->second;
-  it = g_rangeNames.erase(it);
-  if (rangeStart < start) g_rangeNames.emplace(rangeStart, NamedRange{start, range.name});
-  if (range.end > end) it = g_rangeNames.emplace(end, NamedRange{range.end, range.name}).first;
+  if (it->second.end > end) g_rangeNames.emplace(end, NamedRange{it->second.end, it->second.name});
+  if (it->first < start) {
+   it->second.end = start;
+   ++it;
+  } else {
+   it = g_rangeNames.erase(it);
+  }
  }
 }
 
@@ -316,6 +318,11 @@ void ForgetLockedRange(uintptr_t start, uintptr_t end) {
 
 void ReleaseFlexibleMappingRange(std::uintptr_t address, size_t len) {
     _releaseFlexible(address, len);
+}
+
+void DropRangeNames(std::uintptr_t address, size_t len) {
+ std::lock_guard lock(g_rangeNameLock);
+ EraseRangeNames(address, address + len);
 }
 
 size_t DirectMemorySize() {
