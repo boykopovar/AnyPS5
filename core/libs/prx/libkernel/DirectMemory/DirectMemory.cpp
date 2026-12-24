@@ -1258,6 +1258,7 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
         }
     });
     if (gpu) mutation.NoteGpuMapping(addr, len);
+    DropRangeNames(reinterpret_cast<std::uintptr_t>(addr), len);
     return true;
 }
 
@@ -1615,6 +1616,7 @@ void UnmapRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t le
     EraseReservations(addr, len);
     RecordProtection(addr, len, -1);
     SetSharedMapping(addr, len, false);
+    DropRangeNames(reinterpret_cast<std::uintptr_t>(addr), len);
 }
 
 void ClearFixedTarget(GuestAllocations::Mutation& mutation, void* addr, size_t len, int flags) {
@@ -1831,6 +1833,7 @@ int DoMapAnon(void** addr, size_t len, int prot, int flags, size_t alignment, bo
             }
             g_protections.swap(replacement);
             EraseSharedMappingsLocked(start, start + len);
+            DropRangeNames(start, len);
             result = 0;
             return true;
         });
