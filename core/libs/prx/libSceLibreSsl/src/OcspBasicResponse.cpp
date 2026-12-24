@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include "prx/libSceLibreSsl/libSceLibreSsl.hpp"
 #include "prx/libSceLibreSsl/include/OcspResponse.hpp"
@@ -42,20 +43,21 @@ static_assert(offsetof(LibreSslX509, references) == 28);
 
 constexpr std::int32_t MinimumNodes = 4;
 
+struct GuestFree {
+    void operator()(void* pointer) const { free_nid_postfix(pointer); }
+};
+
 LibreSslStack* NewCertificateStack() {
-    auto* const stack = static_cast<LibreSslStack*>(malloc_nid_postfix(sizeof(LibreSslStack)));
+    std::unique_ptr<LibreSslStack, GuestFree> stack(static_cast<LibreSslStack*>(malloc_nid_postfix(sizeof(LibreSslStack))));
     if (!stack) return nullptr;
     stack->data = static_cast<char**>(realloc_nid_postfix(nullptr, MinimumNodes * sizeof(char*)));
-    if (!stack->data) {
-        free_nid_postfix(stack);
-        return nullptr;
-    }
+    if (!stack->data) return nullptr;
     std::fill_n(stack->data, MinimumNodes, nullptr);
     stack->comp = nullptr;
     stack->numAlloc = MinimumNodes;
     stack->num = 0;
     stack->sorted = 0;
-    return stack;
+    return stack.release();
 }
 
 template <typename T>

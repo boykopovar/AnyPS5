@@ -353,6 +353,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -590,14 +591,20 @@ bool DecodeInteger(Asn1String*& slot, const unsigned char* content, std::int64_t
     return true;
 }
 
+struct ObjectMemoryFree {
+    void operator()(LibreSslAsn1Object* object) const { free_nid_postfix(object); }
+};
+
 bool DecodeObject(LibreSslAsn1Object*& slot, const unsigned char* content, std::int64_t length) {
     if (length <= 0 || length > INT_MAX || !content || (content[length - 1] & 0x80)) return Fail(InvalidObjectEncoding);
     for (std::int64_t index = 0; index < length; ++index)
         if (content[index] == 0x80 && (!index || !(content[index - 1] & 0x80))) return Fail(InvalidObjectEncoding);
     LibreSslAsn1Object* target = slot;
+    std::unique_ptr<LibreSslAsn1Object, ObjectMemoryFree> created;
     if (!target || !(target->flags & ObjectDynamic)) {
-        target = static_cast<LibreSslAsn1Object*>(malloc_nid_postfix(sizeof(LibreSslAsn1Object)));
-        if (!target) return Fail(MallocFailure);
+        created.reset(static_cast<LibreSslAsn1Object*>(malloc_nid_postfix(sizeof(LibreSslAsn1Object))));
+        if (!created) return Fail(MallocFailure);
+        target = created.get();
         *target = {nullptr, nullptr, 0, 0, nullptr, ObjectDynamic};
     }
     if (target->data) {
@@ -608,12 +615,9 @@ bool DecodeObject(LibreSslAsn1Object*& slot, const unsigned char* content, std::
     free_nid_postfix(const_cast<unsigned char*>(target->data));
     target->data = nullptr;
     auto* data = static_cast<unsigned char*>(malloc_nid_postfix(static_cast<std::size_t>(length)));
-    if (!data) {
-        Fail(MallocFailure);
-        if (target != slot) free_nid_postfix(target);
-        return false;
-    }
+    if (!data) return Fail(MallocFailure);
     std::memcpy(data, content, static_cast<std::size_t>(length));
+    created.release();
     target->data = data;
     target->length = static_cast<int>(length);
     target->shortName = nullptr;

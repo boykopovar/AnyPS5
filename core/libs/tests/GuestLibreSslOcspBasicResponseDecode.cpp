@@ -718,6 +718,27 @@ void RequireCanonicalValue(const Bytes& value, const Bytes& canonical, std::sour
     RequireName(Tlv(0x30, {Tlv(0x31, {Attribute(3, value)})}), {0}, Tlv(0x31, {Attribute(3, canonical)}), location);
 }
 
+void RequireThrowReleases(LibreSslOcspResponse* response, std::source_location location = std::source_location::current()) {
+    const std::size_t before = live.size();
+    bool thrown = false;
+    try { OCSP_response_get1_basic_nid_postfix(response); } catch (const std::runtime_error&) { thrown = true; }
+    throwAt = -1;
+    Require(thrown && live.size() == before, location);
+}
+
+void TestUnimplementedContents() {
+    const Bytes certificates = Tlv(0xa0, {Tlv(0x30, {{0x30, 0x00}})});
+    const Bytes bits {0x03, 0x02, 0x20, 0xaa};
+    const Bytes nameWithBits = Tlv(0x30, {Tlv(0x31, {Attribute(6, Tlv(0x13, {Text("US")})), Attribute(3, bits)})});
+    for (const auto& basic : {Basic(Tlv(0xa1, {PlainName}), GoodSingle, certificates), Basic(KeyId, GoodSingle, certificates), NamedBasic(nameWithBits)}) {
+        ERR_clear_error_nid_postfix();
+        auto* response = Decode(Response(basic));
+        RequireThrowReleases(response);
+        OCSP_RESPONSE_free_nid_postfix(response);
+        Require(live.empty());
+    }
+}
+
 void TestResponderName() {
     RequireName(PlainName, {0, 1}, Join({Tlv(0x31, {Attribute(6, Tlv(0x0c, {Text("us")}))}), Tlv(0x31, {Attribute(3, Tlv(0x0c, {Text("responder")}))})}));
     RequireName({0x30, 0x00}, {}, {});
@@ -802,7 +823,6 @@ void RequireResponderNameAllocationFailures(const Bytes& name, int unreported) {
     int bufferNews = 0;
     int bufferGrows = 0;
     int withoutReason = 0;
-    int canonicalAt = -1;
     for (int index = 0; index < total; ++index) {
         ERR_clear_error_nid_postfix();
         allocations = 0;
@@ -813,28 +833,15 @@ void RequireResponderNameAllocationFailures(const Bytes& name, int unreported) {
         const auto errors = Errors();
         if (errors == bufferNew) ++bufferNews;
         else if (errors == bufferGrow) ++bufferGrows;
-        else if (errors == outer) {
-            ++withoutReason;
-            canonicalAt = index;
-        }
+        else if (errors == outer) ++withoutReason;
         else Require(errors.size() >= 2 && errors.front() == Asn1(65) && errors.back() == Asn1(110));
     }
     Require(bufferNews == 1 && bufferGrows == 1 && withoutReason == unreported);
-    const std::unordered_map<void*, std::size_t> kept = live;
-    allocations = 0;
-    throwAt = canonicalAt;
-    bool thrown = false;
-    try { OCSP_response_get1_basic_nid_postfix(response); } catch (const std::runtime_error&) { thrown = true; }
-    throwAt = -1;
-    Require(thrown);
-    const std::size_t capacity = (name.size() + 3) / 3 * 4;
-    std::vector<void*> abandoned;
-    for (const auto& [pointer, size] : live) {
-        if (kept.contains(pointer)) continue;
-        Require(size != capacity || std::memcmp(pointer, name.data(), name.size()) != 0);
-        abandoned.push_back(pointer);
+    for (int index = 0; index < total; ++index) {
+        allocations = 0;
+        throwAt = index;
+        RequireThrowReleases(response);
     }
-    for (void* pointer : abandoned) Free(pointer);
     OCSP_RESPONSE_free_nid_postfix(response);
     Require(live.empty());
 }
@@ -961,6 +968,7 @@ int main() {
     TestResponderName();
     TestMalformedResponderName();
     TestResponderNameAllocationFailures();
+    TestUnimplementedContents();
     TestUnreadablePointers();
     OCSP_BASICRESP_free_nid_postfix(nullptr);
     std::puts("libSceLibreSsl OCSP basic response decode tests passed");
