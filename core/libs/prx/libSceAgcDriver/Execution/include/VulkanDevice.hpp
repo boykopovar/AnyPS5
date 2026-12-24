@@ -97,7 +97,7 @@ public:
     enum class ColdIndirectResult : std::uint8_t { Empty, NonEmpty, Unreadable };
     ColdIndirectResult CheckColdIndirectArguments(std::uint64_t arguments, std::array<std::uint32_t, 3>& counts);
     bool ComputePipelineReady(const ShaderRecompiler::RecompileResult& shader) const;
-    void PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress = 0);
+    void PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress = 0, bool background = true);
     enum class PipelineAhead { Built, Building, Start, Unavailable };
     PipelineAhead ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
     void AbandonComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);

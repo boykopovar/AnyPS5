@@ -2777,7 +2777,14 @@ std::int64_t APS5_VABI recv_nid_postfix(int descriptor, void* buffer, std::uint6
     if (result < 0 && (socket->type == 2 || socket->type == 5) && WSAGetLastError() == WSAEMSGSIZE) return static_cast<std::int64_t>(limit);
     if (result < 0) return Fail(ReceiveError(*socket));
 #endif
-    return result < 0 ? Fail(NativeError()) : result;
+    if (result < 0) {
+        const int error = NativeError();
+#ifdef __APPLE__
+        if (error == 14) DropFaultedDatagram(*socket, flags);
+#endif
+        return Fail(error);
+    }
+    return result;
 }
 int APS5_VABI bind_nid_postfix(int descriptor, const void* address, std::uint32_t length) {
     if (const int error = AddressLengthError(address, length)) return Fail(error);
@@ -3958,8 +3965,17 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
     if (native.empty() && pipes.empty() && kqueues.empty()) {
         if (ready || timeout == 0) return ready;
         if (timeout < 0) return pause_nid_postfix();
+#ifdef _WIN32
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
+        for (;;) {
+            PreciseSleepUntil(std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(SocketCloseCheckMilliseconds)));
+            if (TimedWait::ReapDeliveryDrain()) return Fail(4);
+            if (std::chrono::steady_clock::now() >= deadline) return 0;
+        }
+#else
         PreciseSleepUs(static_cast<unsigned long long>(timeout) * 1000);
         return 0;
+#endif
     }
     const ReadWatch watch(readers);
     const std::size_t watched = native.size();
@@ -4176,6 +4192,7 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
             readinessDropped = false;
 #ifdef _WIN32
             for (std::size_t i = 0; i < watched; ++i) collect(i, false);
+            if (!ready && expired && timeout > 0 && TimedWait::ReapDeliveryDrain()) return Fail(4);
 #else
             for (std::size_t i = 0; i < watched; ++i) collect(i, i >= socketCount);
 #endif
@@ -4184,6 +4201,9 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
             const auto wake = std::chrono::steady_clock::now() + std::chrono::milliseconds(step);
             PreciseSleepUntil(timeout < 0 ? wake : std::min(deadline, wake));
         }
+#ifdef _WIN32
+        if (TimedWait::ReapDeliveryDrain()) return Fail(4);
+#endif
     }
 }
 
