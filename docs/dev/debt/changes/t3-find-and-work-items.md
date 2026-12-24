@@ -71,3 +71,9 @@
 ## add Functional
 
 - [_ZNK4IPMI6Server6Config29estimateTempWorkingMemorySizeEv](../../../core/libs/prx/libSceIpmi/PendingExports.cpp) (libSceIpmi) - reading the two 64-bit configuration fields through `GuestCopyIn_nid_no_patch` and raising a guest fault for a null or unreadable record is a host-safety fallback that preserves `errno`; console behavior on inaccessible memory is unmeasured.
+
+# libSceNgs2.native
+
+## add Functional
+
+- [sceNgs2ParseWaveformData](../../../core/libs/prx/libSceNgs2.native/src/Atrac9.cpp) (libSceNgs2.native) - reading the guest waveform bytes through bounded `GuestCopyIn_nid_no_patch` chunks and returning `SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA` with `errno` preserved for an unreadable input is a host-safety fallback; console behavior on inaccessible waveform memory is unmeasured.

@@ -1,5 +1,6 @@
 #include "prx/libSceNgs2.native/tests/Ngs2Test.hpp"
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +30,7 @@ static constexpr std::size_t FMT_EXTENSIBLE_SIZE = 40;
 static constexpr std::size_t FMT_GUID_OFFSET = 24;
 static constexpr std::size_t FMT_CONFIG_OFFSET = 44;
 static constexpr std::size_t FACT_ATRAC9_SIZE = 12;
+static constexpr std::size_t SAMPLER_LOOP_SIZE = 52;
 static constexpr std::uint32_t MAX_SAMPLE_RATE = 192000;
 static constexpr std::uint32_t WAVEFORM_TYPE_PCM_FIRST = 0x10;
 static constexpr std::uint32_t WAVEFORM_TYPE_PCM_LAST = 0x1b;
@@ -321,11 +323,17 @@ static int ParseVag(std::size_t size, TRead&& read, Ngs2WaveformInfo& info) {
         if (info.num_samples < VAG_FRAME_SAMPLES) throw std::runtime_error("NGS2: a VAG waveform shorter than one frame is not implemented");
         info.num_samples -= VAG_FRAME_SAMPLES;
     } else if (dataSize != 0) {
-        const auto* frames = read(VAG_HEADER_SIZE, static_cast<std::size_t>(scanBytes));
-        for (std::uint64_t frame = 0; frame <= lastFrame; frame++) {
-            const std::uint8_t flag = frames[frame * frameBytes + 1] & 0xfu;
-            if (flag == VAG_FLAG_LOOP_END) info.loop_end_position = static_cast<std::uint32_t>(frame + 1) * VAG_FRAME_SAMPLES;
-            else if (flag == VAG_FLAG_LOOP_START) info.loop_begin_position = static_cast<std::uint32_t>(frame) * VAG_FRAME_SAMPLES;
+        const std::size_t frameCount = static_cast<std::size_t>(lastFrame) + 1;
+        const std::size_t batchFrames = std::max<std::size_t>(1, 4096 / frameBytes);
+        for (std::size_t first = 0; first < frameCount; first += batchFrames) {
+            const std::size_t count = std::min(batchFrames, frameCount - first);
+            const auto* frames = read(VAG_HEADER_SIZE + first * frameBytes, count * frameBytes);
+            for (std::size_t index = 0; index < count; ++index) {
+                const std::uint64_t frame = first + index;
+                const std::uint8_t flag = frames[index * frameBytes + 1] & 0xfu;
+                if (flag == VAG_FLAG_LOOP_END) info.loop_end_position = static_cast<std::uint32_t>(frame + 1) * VAG_FRAME_SAMPLES;
+                else if (flag == VAG_FLAG_LOOP_START) info.loop_begin_position = static_cast<std::uint32_t>(frame) * VAG_FRAME_SAMPLES;
+            }
         }
     }
     const std::uint32_t begin = info.loop_begin_position;
@@ -342,10 +350,13 @@ static int ParseVag(std::size_t size, TRead&& read, Ngs2WaveformInfo& info) {
 }
 
 struct RiffChunks {
+    std::array<std::uint8_t, FMT_ATRAC9_SIZE> formatBytes{};
     const std::uint8_t* format = nullptr;
     std::size_t formatSize = 0;
+    std::array<std::uint8_t, FACT_ATRAC9_SIZE> factBytes{};
     const std::uint8_t* fact = nullptr;
     std::size_t factSize = 0;
+    std::array<std::uint8_t, SAMPLER_LOOP_SIZE> samplerBytes{};
     const std::uint8_t* sampler = nullptr;
     std::size_t samplerSize = 0;
     std::size_t dataOffset = 0;
@@ -373,13 +384,19 @@ static int ReadChunks(std::size_t size, TRead&& read, RiffChunks& chunks) {
         }
         if (chunkSize > end - payload) return SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA;
         if (std::memcmp(chunk, "fmt ", 4) == 0) {
-            chunks.format = read(payload, chunkSize);
+            const std::size_t copy = std::min(chunkSize, chunks.formatBytes.size());
+            if (copy != 0) std::memcpy(chunks.formatBytes.data(), read(payload, copy), copy);
+            chunks.format = chunks.formatBytes.data();
             chunks.formatSize = chunkSize;
         } else if (std::memcmp(chunk, "fact", 4) == 0) {
-            chunks.fact = read(payload, chunkSize);
+            const std::size_t copy = std::min(chunkSize, chunks.factBytes.size());
+            if (copy != 0) std::memcpy(chunks.factBytes.data(), read(payload, copy), copy);
+            chunks.fact = chunks.factBytes.data();
             chunks.factSize = chunkSize;
         } else if (std::memcmp(chunk, "smpl", 4) == 0) {
-            chunks.sampler = read(payload, chunkSize);
+            const std::size_t copy = std::min(chunkSize, chunks.samplerBytes.size());
+            if (copy != 0) std::memcpy(chunks.samplerBytes.data(), read(payload, copy), copy);
+            chunks.sampler = chunks.samplerBytes.data();
             chunks.samplerSize = chunkSize;
         }
         offset = payload + chunkSize + (chunkSize & 1);
@@ -521,6 +538,8 @@ static int ParseWaveform(const RiffChunks& chunks, std::size_t size, Ngs2Wavefor
     return SCE_NGS2_ERROR_UNKNOWN_WAVEFORM_FORMAT;
 }
 
+struct WaveformReadError {};
+
 #pragma GCC visibility push(default)
 
 extern "C" {
@@ -531,14 +550,24 @@ int APS5_VABI sceNgs2ParseWaveformData(const void* data, size_t data_size, Ngs2W
     if (!WriteGuest(info, local)) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
     if (data == nullptr) return SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA;
     const auto* bytes = static_cast<const std::uint8_t*>(data);
-    const auto readBytes = [bytes](std::size_t at, std::size_t) { return bytes + at; };
+    std::vector<std::vector<std::uint8_t>> pieces;
+    const auto readBytes = [&](std::size_t at, std::size_t count) -> const std::uint8_t* {
+        if (at > data_size || count > data_size - at) throw WaveformReadError{};
+        auto& piece = pieces.emplace_back(std::max<std::size_t>(count, 1));
+        if (count != 0 && !GuestCopyIn_nid_no_patch(piece.data(), bytes + at, count)) throw WaveformReadError{};
+        return piece.data();
+    };
     int result;
-    if (IsVag(data_size, bytes)) {
-        result = ParseVag(data_size, readBytes, local);
-    } else {
-        RiffChunks chunks;
-        result = ReadChunks(data_size, readBytes, chunks);
-        if (result == SCE_NGS2_OK) result = ParseWaveform(chunks, data_size, local);
+    try {
+        if (IsVag(data_size, data_size >= 4 ? readBytes(0, 4) : nullptr)) {
+            result = ParseVag(data_size, readBytes, local);
+        } else {
+            RiffChunks chunks;
+            result = ReadChunks(data_size, readBytes, chunks);
+            if (result == SCE_NGS2_OK) result = ParseWaveform(chunks, data_size, local);
+        }
+    } catch (const WaveformReadError&) {
+        return SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA;
     }
     return WriteGuest(info, local) ? result : SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
 }
