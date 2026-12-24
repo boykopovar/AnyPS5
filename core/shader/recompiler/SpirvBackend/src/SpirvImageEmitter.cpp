@@ -250,6 +250,9 @@ std::uint32_t CoordF32(SpirvValueEmitContext& ctx, const ImageEmitAccess& access
     if (!gradient && access.image.depthCompare && (access.image.remappedDepth1D || access.mem.imageDimension == RdnaImageDimension::Dim1D || access.mem.imageDimension == RdnaImageDimension::Dim1DArray)) {
         y = ConstantF32(ctx.state, 0x3f000000u);
     }
+    if (gradient && access.image.remappedDepth1D) {
+        y = ZeroF32(ctx.state);
+    }
     const auto result = ctx.state.module.AllocateId();
     if (components == 3u) {
         auto z = (access.image.depthCompare && (access.mem.imageDimension == RdnaImageDimension::Dim1DArray || (access.image.remappedDepth1D && access.image.dimension == RdnaImageDimension::Dim2DArray))) ? component(1u) : component(2u);

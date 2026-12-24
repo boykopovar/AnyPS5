@@ -3636,6 +3636,14 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
             modes.push_back(mode);
         }
     }
+    if (volumeCompare(image) && !table && !image.gathered && (image.emulatedCompare & EmulatedCompare::NativeOffsetUnsupported) == 0u) {
+        auto line = image;
+        line.numericClass = IrTextureNumericClass::Float;
+        line.dimension = RdnaImageDimension::Dim2D;
+        line.remappedDepth1D = true;
+        line.shaderSwizzle = ShaderImageIdentitySwizzle;
+        modes.push_back(line);
+    }
     if (image.srgbDecodeFormats != 0u && image.srgbDecodeCompatible && !image.depthCompare && !storage && !image.packed) {
         const auto count = modes.size();
         for (std::size_t index = 0; index < count; ++index) {
@@ -3727,7 +3735,7 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
     if (inspected.reason.has_value()) return reject(*inspected.reason, inspected.detail);
     const auto& decoded = inspected.decoded;
     const auto format = rawImageFormat(descriptor);
-    const bool emulated = volumeCompare(image) || (image.depthCompare && format != IrBufferFormat::Format32Float && format != IrBufferFormat::Format16UNorm && !IsDepthBitsTexture(descriptor.dwords[1], descriptor.dwords[3]));
+    const bool emulated = (volumeCompare(image) && rawImageType(descriptor) != ImageType::Color1D) || (image.depthCompare && format != IrBufferFormat::Format32Float && format != IrBufferFormat::Format16UNorm && !IsDepthBitsTexture(descriptor.dwords[1], descriptor.dwords[3]));
     if (!emulated && (image.emulatedCompare & EmulatedCompare::NativeOffsetUnsupported) != 0u) return reject(PoisonReason::UnsupportedOperation, "native comparison with a nonconstant texel offset requires VK_KHR_maintenance8 and shaderImageGatherExtended");
     if (image.packed && decoded.packedFormat != IrBufferFormat::Invalid) {
         const auto packedFormat = GetImageFormatInfo(decoded.packedFormat);
@@ -3845,7 +3853,7 @@ std::uint32_t ResourceMaterializer::VolumeCompareState(const ShaderInfo& info, c
     const auto& descriptor = snapshot.images[index];
     if (image.table != NoTable) throw std::runtime_error("a 3D depth comparison of an image table entry is not implemented");
     if (descriptor.dwordCount != 8u) throw std::runtime_error("a 3D depth comparison of an image without an 8-dword descriptor is not implemented");
-    if (nullImageDescriptor(image, descriptor)) return 0u;
+    if (nullImageDescriptor(image, descriptor) || rawImageType(descriptor) == ImageType::Color1D) return 0u;
     if ((image.emulatedCompare & EmulatedCompare::RequiresSingleLevel) != 0u && ((descriptor.dwords[3] >> 12u) & 0xfu) != ((descriptor.dwords[3] >> 16u) & 0xfu)) throw std::runtime_error("a 3D depth comparison at a LOD that is not 0 requires a single mip level");
     const auto format = rawImageFormat(descriptor);
     const bool unorm = format == IrBufferFormat::Format16UNorm;
