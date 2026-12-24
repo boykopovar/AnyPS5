@@ -2023,6 +2023,11 @@ void CheckUnsupportedKeys() {
     fixture.SetAlgorithm(Sha256WithRsaEncryption, Sha256WithRsa);
     AllowUnsupported([&] { X509_sign_nid_postfix(&fixture.certificate, ec, EVP_sha256_nid_postfix()); });
     Require(fixture.signature.length == 0);
+    Fixture unfilled;
+    const auto* sha3 = static_cast<const EvpMd*>(EVP_get_digestbyname_nid_postfix("SHA3-224"));
+    Require(sha3 != nullptr);
+    Require(X509_sign_nid_postfix(&unfilled.certificate, ec, sha3) == 0);
+    Require(unfilled.signature.length == 0);
     EVP_PKEY_free_nid_disambig1_nid_postfix(ec);
 
     const unsigned char secret[3] {0x01, 0x02, 0x03};
