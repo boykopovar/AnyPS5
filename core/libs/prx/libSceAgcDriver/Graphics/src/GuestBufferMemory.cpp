@@ -9448,7 +9448,7 @@ void recordStagedCopyBack(const Context& context, Recorder& recorder, VkCommandB
     recorder.Keep(staged.buffer);
 }
 
-struct ResidentShadow {
+struct ResidentShadow : std::enable_shared_from_this<ResidentShadow> {
     struct CopyIn {
         std::uint64_t note = 0;
         std::uint64_t generation = 0;
@@ -9473,6 +9473,7 @@ struct ResidentShadow {
         std::optional<Context> context;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reach;
         std::uint64_t reachSerial = 0;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> filtered;
         bool counted = false;
         bool trapped = false;
         bool landing = false;
@@ -9505,6 +9506,7 @@ struct Registry {
     AgcDriver::Mutex mutex;
     std::map<Range, std::shared_ptr<ResidentShadow>> entries;
     std::vector<std::shared_ptr<ResidentShadow>> detached;
+    std::vector<std::shared_ptr<ResidentShadow>> live;
     std::map<Range, SharedBuffer> shared;
     std::vector<Range> aliasing;
     VkDevice promotedDevice = VK_NULL_HANDLE;
@@ -9518,6 +9520,32 @@ Registry& Shadows() {
     return *registry;
 }
 
+class OwedFilter {
+public:
+    void Add(const std::vector<Range>& ranges, std::uint32_t delta) {
+        for (const auto& [begin, end] : ranges) {
+            for (std::uint64_t granule = begin >> GranuleBits, probes = 0; granule <= (end - 1) >> GranuleBits && probes < Slots; ++granule, ++probes) counts[granule % Slots].fetch_add(delta, std::memory_order_release);
+        }
+    }
+
+    bool MayOverlap(std::uint64_t address, std::uint64_t end) const {
+        if (end <= address) return false;
+        const auto first = address >> GranuleBits;
+        const auto last = (end - 1) >> GranuleBits;
+        if (last - first >= MaxProbes) return true;
+        for (auto granule = first; granule <= last; ++granule) {
+            if (counts[granule % Slots].load(std::memory_order_acquire) != 0) return true;
+        }
+        return false;
+    }
+
+private:
+    static constexpr unsigned GranuleBits = 20;
+    static constexpr std::uint64_t Slots = 4096;
+    static constexpr std::uint64_t MaxProbes = 64;
+    std::array<std::atomic<std::uint32_t>, Slots> counts{};
+};
+
 constexpr std::size_t ResidentLimit = 32;
 constexpr std::uint32_t ResidentPromoteAfter = 8;
 constexpr std::uint32_t ResidentRefused = std::numeric_limits<std::uint32_t>::max();
@@ -9530,6 +9558,9 @@ std::atomic<std::uint64_t> passShadowsDeferred{0};
 std::atomic<std::uint64_t> passShadowsLanded{0};
 std::atomic<std::uint64_t> passShadowsShared{0};
 std::atomic<std::uint64_t> owedShadows{0};
+OwedFilter owedFilter;
+std::atomic<std::uint64_t> owedReachSerial{0};
+constexpr std::uint64_t MixedReachSerial = std::numeric_limits<std::uint64_t>::max();
 std::atomic<std::size_t> entryCap{Registry::MaxEntries};
 std::array<std::atomic<std::uint64_t>, 6> landedBy{};
 std::atomic<std::uint64_t> trappedShadows{0};
@@ -9642,16 +9673,42 @@ void forEachTracked(const Registry& registry, Visit&& visit) {
 }
 
 template <typename Test>
-bool anyTracked(const Registry& registry, Test&& test) {
-    bool found = false;
-    forEachTracked(registry, [&](const std::shared_ptr<ResidentShadow>& shadow) { found = found || test(*shadow); });
-    return found;
+bool anyLive(const Registry& registry, Test&& test) {
+    return std::any_of(registry.live.begin(), registry.live.end(), [&](const std::shared_ptr<ResidentShadow>& shadow) { return test(*shadow); });
+}
+
+void retrack(ResidentShadow& shadow) {
+    auto& registry = Shadows();
+    const auto wanted = shadow.back.counted ? shadow.back.reach : std::vector<Range>{};
+    if (wanted != shadow.back.filtered) {
+        owedFilter.Add(wanted, 1u);
+        owedFilter.Add(shadow.back.filtered, ~0u);
+        shadow.back.filtered = wanted;
+    }
+    std::optional<std::uint64_t> common;
+    const auto note = [&](const ResidentShadow& other) {
+        if (other.back.counted) common = !common.has_value() || *common == other.back.reachSerial ? other.back.reachSerial : MixedReachSerial;
+    };
+    const auto listed = std::find_if(registry.live.begin(), registry.live.end(), [&](const auto& entry) { return entry.get() == &shadow; });
+    for (const auto& entry : registry.live) note(*entry);
+    if (listed == registry.live.end()) note(shadow);
+    if (common.has_value()) owedReachSerial.store(*common, std::memory_order_release);
+    const bool live = shadow.back.counted || shadow.back.trapped;
+    if (live && listed == registry.live.end()) registry.live.push_back(shadow.shared_from_this());
+    else if (!live && listed != registry.live.end()) registry.live.erase(listed);
+}
+
+bool mayBeOwed(std::uint64_t address, std::uint64_t end) {
+    const auto serial = GuestAliasSerial();
+    if (serial != 0 && serial != owedReachSerial.load(std::memory_order_acquire)) return true;
+    return owedFilter.MayOverlap(address, end);
 }
 
 void uncount(ResidentShadow& shadow) {
     if (!shadow.back.counted) return;
     shadow.back.counted = false;
     owedShadows.fetch_sub(1, std::memory_order_acq_rel);
+    retrack(shadow);
 }
 
 void releaseTrap(ResidentShadow& shadow) {
@@ -9660,6 +9717,7 @@ void releaseTrap(ResidentShadow& shadow) {
 #ifdef _WIN32
     GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(static_cast<std::uintptr_t>(shadow.begin), static_cast<std::size_t>(shadow.end - shadow.begin));
 #endif
+    retrack(shadow);
 }
 
 void drop(ResidentShadow& shadow) {
@@ -9684,6 +9742,7 @@ void assignReach(ResidentShadow& shadow, const GuestTopology& topology) {
         if (view != Range{shadow.begin, shadow.end}) shadow.back.reach.push_back(view);
     }
     shadow.back.reachSerial = topology.serial;
+    retrack(shadow);
 }
 
 void refreshReach() {
@@ -9693,9 +9752,9 @@ void refreshReach() {
     auto& registry = Shadows();
     {
         std::lock_guard lock(registry.mutex);
-        forEachTracked(registry, [&](const std::shared_ptr<ResidentShadow>& shadow) {
+        for (const auto& shadow : registry.live) {
             if (shadow->back.counted && shadow->back.reachSerial != serial) stale.push_back(shadow);
-        });
+        }
     }
     for (const auto& shadow : stale) {
         const auto topology = guestTopology(shadow->begin, shadow->end);
@@ -9706,13 +9765,18 @@ void refreshReach() {
 
 std::vector<std::shared_ptr<ResidentShadow>> owedOver(std::uint64_t address, std::uint64_t end, bool honourExempt) {
     std::vector<std::shared_ptr<ResidentShadow>> found;
-    if (owedShadows.load(std::memory_order_acquire) == 0) return found;
+    if (owedShadows.load(std::memory_order_acquire) == 0 || !mayBeOwed(address, end)) return found;
     refreshReach();
     auto& registry = Shadows();
     std::lock_guard lock(registry.mutex);
-    forEachTracked(registry, [&](const std::shared_ptr<ResidentShadow>& shadow) {
+    for (const auto& shadow : registry.live) {
         if (shadow->back.counted && reachOverlaps(*shadow, address, end) && !(honourExempt && joinExempt(*shadow))) found.push_back(shadow);
-    });
+    }
+    const auto order = [&](const std::shared_ptr<ResidentShadow>& shadow) {
+        const auto listed = registry.entries.find({shadow->begin, shadow->end});
+        return std::tuple{listed == registry.entries.end() || listed->second != shadow, shadow->begin, shadow->end};
+    };
+    std::sort(found.begin(), found.end(), [&](const auto& left, const auto& right) { return order(left) < order(right); });
     return found;
 }
 
@@ -9817,6 +9881,7 @@ void oweAgain(const std::shared_ptr<ResidentShadow>& shadow, const std::vector<R
     dropCopyIn(*shadow);
     if (!shadow->back.counted) {
         shadow->back.counted = true;
+        retrack(*shadow);
         owedShadows.fetch_add(1, std::memory_order_acq_rel);
     }
     const auto listed = registry.entries.find({shadow->begin, shadow->end});
@@ -10083,7 +10148,7 @@ bool residentOwedOn(VkDevice device, VkBuffer buffer) {
     if (owedShadows.load(std::memory_order_acquire) == 0) return false;
     auto& registry = Shadows();
     std::lock_guard lock(registry.mutex);
-    return anyTracked(registry, [&](const ResidentShadow& shadow) { return shadow.back.counted && shadow.device == device && shadow.back.source == buffer; });
+    return anyLive(registry, [&](const ResidentShadow& shadow) { return shadow.back.counted && shadow.device == device && shadow.back.source == buffer; });
 }
 
 void landResidentForRetire(VkDevice device, VkBuffer buffer, const std::function<bool(std::uint64_t, std::uint64_t)>& registered) {
@@ -10092,9 +10157,9 @@ void landResidentForRetire(VkDevice device, VkBuffer buffer, const std::function
     {
         auto& registry = Shadows();
         std::lock_guard lock(registry.mutex);
-        forEachTracked(registry, [&](const std::shared_ptr<ResidentShadow>& shadow) {
+        for (const auto& shadow : registry.live) {
             if (shadow->back.counted && shadow->device == device && shadow->back.source == buffer) owed.push_back(shadow);
-        });
+        }
     }
     auto* recorder = GuestMemory::GpuMutex().HeldByThisThread() && !Recorder::InCompletion() ? Recorder::Active() : nullptr;
     for (const auto& shadow : owed) {
@@ -10236,6 +10301,7 @@ void settlePassShadow(Recorder& recorder, const Context& context, const std::sha
         assignReach(*shadow, topology);
         if (shadow->back.counted) return;
         shadow->back.counted = true;
+        retrack(*shadow);
         owedShadows.fetch_add(1, std::memory_order_acq_rel);
         return;
     }
@@ -10278,7 +10344,7 @@ ResidentAliasFence::ResidentAliasFence(std::uint64_t base, std::uint64_t bytes) 
     span = *widened;
     auto& registry = Shadows();
     std::lock_guard lock(registry.mutex);
-    if (anyTracked(registry, [&](const ResidentShadow& shadow) { return shadow.back.trapped && pagesOverlap({shadow.begin, shadow.end}, span); })) {
+    if (anyLive(registry, [&](const ResidentShadow& shadow) { return shadow.back.trapped && pagesOverlap({shadow.begin, shadow.end}, span); })) {
         held = false;
         return;
     }
@@ -10302,12 +10368,12 @@ GuestBufferMemory::PassStagingCounts GuestBufferMemory::PassStagingTotals() {
 }
 
 bool ResidentShadowsOverlap(std::uint64_t address, std::size_t bytes) {
-    if (owedShadows.load(std::memory_order_acquire) == 0 || bytes == 0) return false;
+    if (owedShadows.load(std::memory_order_acquire) == 0 || bytes == 0 || !mayBeOwed(address, address + bytes)) return false;
     const auto end = address + bytes;
     const auto serial = GuestAliasSerial();
     auto& registry = Shadows();
     std::lock_guard lock(registry.mutex);
-    return anyTracked(registry, [&](const ResidentShadow& shadow) { return shadow.back.counted && ((serial != 0 && shadow.back.reachSerial != serial) || reachOverlaps(shadow, address, end)); });
+    return anyLive(registry, [&](const ResidentShadow& shadow) { return shadow.back.counted && ((serial != 0 && shadow.back.reachSerial != serial) || reachOverlaps(shadow, address, end)); });
 }
 
 bool ResidentTrapsShareBlocks(std::uint64_t address, std::size_t bytes) {
@@ -10317,7 +10383,7 @@ bool ResidentTrapsShareBlocks(std::uint64_t address, std::size_t bytes) {
     const auto last = (address + bytes + TrapBlock - 1) & ~(TrapBlock - 1);
     auto& registry = Shadows();
     std::lock_guard lock(registry.mutex);
-    return anyTracked(registry, [&](const ResidentShadow& shadow) { return shadow.back.trapped && (shadow.begin & ~(TrapBlock - 1)) < last && first < ((shadow.end + TrapBlock - 1) & ~(TrapBlock - 1)); });
+    return anyLive(registry, [&](const ResidentShadow& shadow) { return shadow.back.trapped && (shadow.begin & ~(TrapBlock - 1)) < last && first < ((shadow.end + TrapBlock - 1) & ~(TrapBlock - 1)); });
 }
 
 bool LandResidentShadows(std::uint64_t address, std::size_t bytes, ResidentLand cause, bool wait, VkDevice device) {
@@ -10384,7 +10450,7 @@ void SettleResidentShadowsAtLabel(bool (*trap)(std::uint64_t address, std::size_
                     recheck = !keep;
                 } else {
                     const auto [first, last] = blocks(*shadow);
-                    claimed = !anyTracked(registry, [&](const ResidentShadow& other) {
+                    claimed = !anyLive(registry, [&](const ResidentShadow& other) {
                         if (&other == shadow.get() || (!other.back.counted && !other.back.trapped)) return false;
                         const auto [otherFirst, otherLast] = blocks(other);
                         return otherFirst < last && first < otherLast;
@@ -10392,6 +10458,7 @@ void SettleResidentShadowsAtLabel(bool (*trap)(std::uint64_t address, std::size_
                     if (claimed) {
                         shadow->back.trapped = true;
                         trapsLive.fetch_add(1, std::memory_order_acq_rel);
+                        retrack(*shadow);
                     }
                 }
             }
@@ -10404,6 +10471,7 @@ void SettleResidentShadowsAtLabel(bool (*trap)(std::uint64_t address, std::size_
                     if (claimed) trappedShadows.fetch_add(1, std::memory_order_relaxed);
                 } else if (claimed && std::exchange(shadow->back.trapped, false)) {
                     trapsLive.fetch_sub(1, std::memory_order_acq_rel);
+                    retrack(*shadow);
                 }
             }
             keep = keep && trapPagesClosed(*shadow);
