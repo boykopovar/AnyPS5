@@ -366,6 +366,8 @@ int main(int argc, char** argv) {
                     }
                     return false;
                 };
+                Draw(*device, alternating, exported, replace(), 3u, 1u, false, depthOnlyState);
+                idle();
                 auto begun = RenderingsBegun.load();
                 auto& recordingPool = AgcDriver::Graphics::DeviceRecordingPool(AgcDriver::VulkanDeviceTestAccess::ContextOf(*device));
                 recordingPool.FailNextRecordingsForTest(1);
