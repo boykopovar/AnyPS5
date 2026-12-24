@@ -46,6 +46,7 @@ struct WriterMeta {
     std::vector<std::string> order;
     bool clearPathScratch = false;
     std::string expectedPath;
+    std::string chdirTarget;
 };
 struct ReaderMeta {
     const std::uintptr_t* table;
@@ -99,6 +100,8 @@ int APS5_VABI GetField(WriterMeta* meta, const GuestString* key, GuestValue* val
         std::memset(g_pathScratch, 0, g_pathScratchSize);
         g_pathScratchCleared = true;
     }
+    if (meta->order.size() == 1 && !meta->chdirTarget.empty())
+        Require(chdir_nid_postfix(meta->chdirTarget.c_str()) == 0, "getter chdir");
     const auto it = std::find(kKeys.begin(), kKeys.end(), name);
     Require(it != kKeys.end(), "unexpected getter key");
     if (const int rc = meta->results[static_cast<std::size_t>(it - kKeys.begin())]) return rc;
@@ -511,6 +514,47 @@ int main() {
         Require(lifetimeFields.at("title") == Field{std::string("Lifetime Title\0", 15)} &&
                 lifetimeFields.at("comment") == Field{std::string("Still updated\0", 14)},
                 "path scratch roundtrip");
+        const auto getGuestCwd = [] {
+            std::array<char, 1024> buffer{};
+            Require(getcwd_nid_postfix(buffer.data(), buffer.size()) == buffer.data(), "get guest cwd");
+            return std::string(buffer.data());
+        };
+        const std::string prevGuestCwd = getGuestCwd();
+        struct GuestCwdGuard {
+            std::string path;
+            bool active = true;
+            ~GuestCwdGuard() {
+                if (active) static_cast<void>(chdir_nid_postfix(path.c_str()));
+            }
+        } cwdGuard{prevGuestCwd};
+        const std::filesystem::path dirA("writer_cwd_a");
+        const std::filesystem::path dirB("writer_cwd_b");
+        const std::filesystem::path fileA = dirA / "same.jpg";
+        const std::filesystem::path fileB = dirB / "same.jpg";
+        Require(std::filesystem::create_directory(dirA) && std::filesystem::create_directory(dirB),
+                "create cwd test directories");
+        const auto srcA = MakeJpeg(suffix, MakeExif(true, ZRaw("DirA"), 1, {}, {}));
+        const auto srcB = MakeJpeg(suffix, MakeExif(true, ZRaw("DirB"), 3, "KeepB", {}));
+        SaveFile(fileA, srcA);
+        SaveFile(fileB, srcB);
+        Require(chdir_nid_postfix("/writer_cwd_a") == 0, "enter guest dir A");
+        Require(getGuestCwd() == "/writer_cwd_a", "guest cwd is A");
+        WriterMeta cwdMeta{slots.data(),
+            {{"title", "Moved Title"}, {"comment", "Moved comment"}}, {0, 1, 0, 1, 1}, {}, false, {}, "/writer_cwd_b"};
+        Require(callWriter("same.jpg", cwdMeta) == 0, "writer succeeded after getter chdir");
+        checkOrder(cwdMeta);
+        Require(getGuestCwd() == "/writer_cwd_b", "getter changed guest cwd to B");
+        Require(!std::filesystem::exists(tempPath), "temp removed");
+        CheckExif(suffix, ReadFile(fileA), true, ZRaw("Moved Title"), 1, {},
+                  MakeMakerNote({{"GDSC", "Moved comment"}}, true), before, after);
+        Require(ReadFile(fileB) == srcB, "dir B fixture unchanged");
+        const auto movedFields = readFields("/writer_cwd_a/same.jpg");
+        Require(movedFields.at("title") == Field{std::string("Moved Title\0", 12)} &&
+                movedFields.at("comment") == Field{std::string("Moved comment\0", 14)},
+                "cwd chdir roundtrip");
+        cwdGuard.active = false;
+        Require(chdir_nid_postfix(prevGuestCwd.c_str()) == 0 && getGuestCwd() == prevGuestCwd,
+                "restore guest cwd");
         parser.active = false;
         Require(_ZN23sceMetadataReaderWriter10jpegParser18jpegParserFinalizeEv() == 0, "parser finalize");
         Require(g_zeroAllocs > 0 && g_allocs + g_zeroAllocs == g_frees, "allocator balance");

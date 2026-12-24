@@ -1,5 +1,6 @@
 #include "MetadataState.hpp"
 #include "prx/libSceRtc/include/Rtc.hpp"
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
@@ -38,6 +39,7 @@ constexpr std::size_t kMaxTiffSize = kMaxApp1Length - 8;
 constexpr std::size_t kMaxMakerNoteFrames = 0x7fff;
 constexpr std::size_t kMaxMakerNoteFramePayload = 0x10008;
 constexpr std::size_t kCopyChunkSize = 65536;
+constexpr std::size_t kGuestPathMax = 1024;
 constexpr std::string_view kExifSignature("Exif\0\0", 6);
 constexpr std::string_view kMakerSignature("SONY PS\0\0\0\0\0SCE", 15);
 constexpr const char* kTemporaryDirectory = "/user/av_contents/content_tmp";
@@ -284,6 +286,40 @@ int ParseJpeg(const OpenFile& file, SourceLayout& layout) {
 
 bool IsMissingPath(int error) {
     return error == SCE_KERNEL_ERROR_ENOENT || error == SCE_KERNEL_ERROR_ENOTDIR;
+}
+
+bool IsAbsoluteGuestPath(std::string_view path) {
+    if (path.empty() || path.front() == '/' || path.front() == '\\')
+        return true;
+#ifdef _WIN32
+    const char drive = path.front();
+    const bool asciiLetter = (drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z');
+    if (path.size() > 1 && asciiLetter && path[1] == ':')
+        return true;
+#endif
+    return false;
+}
+
+int AnchorGuestPath(const char* path, std::string& anchored) {
+    if (!path || IsAbsoluteGuestPath(path))
+        return 0;
+    std::array<char, kGuestPathMax> current{};
+    int& guestErrno = *__error_nid_postfix();
+    const int saved = guestErrno;
+    const char* cwd = getcwd_nid_postfix(current.data(), current.size());
+    const int error = cwd ? 0 : guestErrno;
+    guestErrno = saved;
+    if (!cwd) {
+        if (IsMissingPath(SceKernelError(error))) return kInvalidFile;
+        throw std::runtime_error("JPEG metadata writer: cannot get working directory");
+    }
+    anchored.assign(cwd);
+    if (anchored.empty())
+        throw std::runtime_error("JPEG metadata writer: cannot get working directory");
+    if (anchored.back() != '/' && anchored.back() != '\\')
+        anchored.push_back('/');
+    anchored.append(path);
+    return 0;
 }
 
 bool IsRegularFile(const FileStat& stat) {
@@ -861,12 +897,16 @@ void WriteApp1Segment(const OpenFile& destination, Bytes tiff) {
 } // namespace
 
 int JpegParser::WriteFields_nid_no_patch(const char* path, const void* metadata, Allocate allocate, Free release) {
+    std::string anchoredPath;
+    if (const int error = AnchorGuestPath(path, anchoredPath); error != 0)
+        return error;
+    const char* targetPath = anchoredPath.empty() ? path : anchoredPath.c_str();
     FileStat temporary{};
     static_cast<void>(sceKernelStat(kTemporaryPath, &temporary));
     SourceLayout initial;
     {
         OpenFile source;
-        if (const int error = OpenAndParse(path, source, initial); error != 0)
+        if (const int error = OpenAndParse(targetPath, source, initial); error != 0)
             return error;
     }
     ValidateLayout(initial);
@@ -877,7 +917,7 @@ int JpegParser::WriteFields_nid_no_patch(const char* path, const void* metadata,
     const std::lock_guard lock(g_writerMutex);
     OpenFile source;
     SourceLayout current;
-    if (const int error = OpenAndParse(path, source, current); error != 0)
+    if (const int error = OpenAndParse(targetPath, source, current); error != 0)
         throw std::runtime_error("JPEG metadata writer: source changed before update");
     ValidateLayout(current);
     if (!SameSource(initial, current))
@@ -894,6 +934,6 @@ int JpegParser::WriteFields_nid_no_patch(const char* path, const void* metadata,
     if (tail < 0) throw std::runtime_error("JPEG metadata writer: source verification read failed");
     if (tail != 0) throw std::runtime_error("JPEG metadata writer: source grew during update");
     source.Close();
-    output.Commit(path, current.stat.st_mode);
+    output.Commit(targetPath, current.stat.st_mode);
     return 0;
 }
