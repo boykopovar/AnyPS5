@@ -23,8 +23,11 @@ def read_input(path):
         source = gzip.GzipFile(fileobj=stream) if compressed else stream
         data = source.read(4194305)
     if len(data) > 4194304:
-        raise ValueError("input exceeds 4 MiB")
-    return data.decode("utf-8-sig")
+        raise ValueError(f"{path}: input exceeds 4 MiB")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path}: {error}") from error
 
 
 def tracker_rows(text):
