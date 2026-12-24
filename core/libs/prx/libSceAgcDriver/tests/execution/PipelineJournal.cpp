@@ -1172,6 +1172,26 @@ void ComputeInputIdentityTests() {
     writeStore(true);
     const auto matched = check();
     Require(matched.readable && matched.compute == 1 && matched.matched == 1, "the recorded compute input did not match its journal recipe");
+    writeStore(true);
+    {
+        const std::array portableCode{0xbf810000u};
+        const std::vector<std::byte> portableMemory(64u * 1024u);
+        const std::array regions{ShaderRecompiler::MemoryRegion{0x70000, portableMemory}};
+        ShaderRecompiler::RecompileRequest portable{};
+        portable.shader = {ShaderRecompiler::ShaderStage::Compute, 0x3000, portableCode, 0, {}};
+        portable.context.waveSize = 64;
+        portable.context.compute.emplace();
+        portable.context.memory = regions;
+        Require(Inputs::AppendPortableComputeInput(inputsPath, Inputs::MakePortableComputeInput(portable, portable.shader, {}, false, false)),
+                "the portable record fixture could not be appended");
+    }
+    const auto withPortable = check();
+    Require(withPortable.readable && withPortable.matched == 1 && withPortable.portable == 1, "a portable record hid a matching compute input or was not reported");
+    Inputs::SetPipelineInputsReadLimitForTest(4096u);
+    const auto displacedPortable = check();
+    Inputs::SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
+    Require(displacedPortable.readable && displacedPortable.matched == 1 && displacedPortable.portable == 1,
+            "a portable record above the read limit made the store unreadable or was not reported");
     writeStore(true, true);
     Require(check().matched == 1, "a repeated compute record hid its matching request");
     recipe.pushConstants = !pushConstants;
