@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include "CompiledVariant.hpp"
 #include "ShaderDiskCache.hpp"
 #include <array>
@@ -270,8 +271,7 @@ void ShutdownJoinsDrawFinisher() {
     auto released = releasing->get_future();
     bool queuedRan = false;
     finisher.Enqueue([&started, opened, releasing] {
-        thread_local ThreadState state;
-        state.released = releasing;
+        HostThreadLocal<ThreadState, ThreadState>().released = releasing;
         started.set_value(std::this_thread::get_id());
         opened.wait();
     });
