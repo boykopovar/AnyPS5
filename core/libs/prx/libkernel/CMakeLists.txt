@@ -1,4 +1,5 @@
 add_library(libkernel SHARED EXCLUDE_FROM_ALL
+        ${CMAKE_CURRENT_SOURCE_DIR}/LibKernelSysProviders.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Unimplemented.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/SysExports.Mapper.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/SysExports.cpp
@@ -193,9 +194,9 @@ if(BUILD_TESTING)
     target_include_directories(guest_apr_read_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_apr_read_tests PRIVATE libkernel libc)
     configure_windows_unwind(guest_apr_read_tests)
-    set(aprReadCases host direct eof errors streams resolve priorities order completion_store)
+    set(aprReadCases host direct eof errors streams resolve priorities order completion_store concurrent)
     if(WIN32)
-        list(APPEND aprReadCases fault stack longeof)
+        list(APPEND aprReadCases fault stack guard armed longeof)
     endif()
     list(APPEND aprReadCases queries)
     foreach(aprReadCase IN LISTS aprReadCases)
@@ -209,6 +210,15 @@ if(BUILD_TESTING)
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
         endif()
     endforeach()
+    if(WIN32)
+        set(aprReadRun ${CMAKE_CURRENT_BINARY_DIR}/apr_read_direct_error)
+        file(MAKE_DIRECTORY ${aprReadRun})
+        add_test(NAME guest_apr_read_direct_error COMMAND guest_apr_read_tests direct
+            WORKING_DIRECTORY ${aprReadRun})
+        set_tests_properties(guest_apr_read_direct_error PROPERTIES TIMEOUT 20
+            ENVIRONMENT "APS5_APR_DIRECT_READ_ERROR=1784"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
     add_test_executable(guest_apr_archive_tests ${LIBS_INCLUDE_DIR}/tests/GuestAprArchive.cpp)
     target_include_directories(guest_apr_archive_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_apr_archive_tests PRIVATE libkernel libc zarchive)
@@ -392,6 +402,11 @@ if(BUILD_TESTING)
         add_test(NAME guest_runtime_lifecycle COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_SOURCE_DIR}/core/relinker/relinker/tests/test_guest_runtime_lifecycle.py
             $<TARGET_FILE:relinker> $<TARGET_FILE:guest_runtime_lifecycle_tests> $<TARGET_FILE_DIR:libkernel>)
+        add_test_executable(guest_linux_deferred_loader_tests ${LIBS_INCLUDE_DIR}/tests/GuestLinuxDeferredLoader.cpp)
+        target_include_directories(guest_linux_deferred_loader_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_linux_deferred_loader_tests PRIVATE libkernel libc ${CMAKE_DL_LIBS})
+        set_target_properties(guest_linux_deferred_loader_tests PROPERTIES ENABLE_EXPORTS ON)
+        add_dependencies(guest_linux_deferred_loader_tests relinker guest_module_args_host)
     endif()
     add_library(guest_module_fixture SHARED ${LIBS_INCLUDE_DIR}/tests/GuestModuleFixture.cpp)
     target_include_directories(guest_module_fixture PRIVATE ${LIBS_INCLUDE_DIR})
@@ -1130,6 +1145,16 @@ if(BUILD_TESTING)
         set_tests_properties(guest_pthread_attr_errors PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
+    add_test_executable(guest_pthread_create_pointers_tests ${LIBS_INCLUDE_DIR}/tests/GuestPthreadCreatePointers.cpp)
+    target_include_directories(guest_pthread_create_pointers_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_pthread_create_pointers_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_pthread_create_pointers_tests)
+    add_test(NAME guest_pthread_create_pointers COMMAND guest_pthread_create_pointers_tests)
+    set_tests_properties(guest_pthread_create_pointers PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_pthread_create_pointers PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
     add_test_executable(guest_pthread_stack_tests ${LIBS_INCLUDE_DIR}/tests/GuestPthreadStack.cpp)
     target_include_directories(guest_pthread_stack_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_pthread_stack_tests PRIVATE libkernel libc)
@@ -1490,9 +1515,18 @@ if(BUILD_TESTING)
         add_test(NAME guest_semaphore_trace COMMAND ${Python3_EXECUTABLE}
             ${LIBS_INCLUDE_DIR}/tests/test_semaphore_trace.py $<TARGET_FILE:semaphore_trace_tests>)
         set_tests_properties(guest_semaphore_trace PROPERTIES TIMEOUT 20)
+        add_test_executable(semaphore_trace_ring_tests
+            ${LIBS_INCLUDE_DIR}/tests/SemaphoreTraceRing.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/Semaphore/src/Semaphore.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/Time/TimedWait.cpp)
+        target_include_directories(semaphore_trace_ring_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(semaphore_trace_ring_tests PRIVATE Threads::Threads libc)
+        add_test(NAME guest_semaphore_trace_ring COMMAND ${Python3_EXECUTABLE}
+            ${LIBS_INCLUDE_DIR}/tests/test_semaphore_trace_ring.py $<TARGET_FILE:semaphore_trace_ring_tests>)
+        set_tests_properties(guest_semaphore_trace_ring PROPERTIES TIMEOUT 20)
     endif()
     if(WIN32)
-        set_tests_properties(guest_semaphore guest_semaphore_trace PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_semaphore guest_semaphore_trace guest_semaphore_trace_ring PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
     add_test_executable(guest_pthread_timed_locks_tests ${LIBS_INCLUDE_DIR}/tests/GuestPthreadTimedLocks.cpp)
@@ -1681,7 +1715,8 @@ if(BUILD_TESTING)
         target_include_directories(guest_blocked_signal_allocator_tests PRIVATE ${LIBS_INCLUDE_DIR})
         target_link_libraries(guest_blocked_signal_allocator_tests PRIVATE libkernel libc)
         add_test(NAME guest_blocked_signal_allocator COMMAND guest_blocked_signal_allocator_tests)
-        set_tests_properties(guest_blocked_signal_allocator PROPERTIES TIMEOUT 30)
+        add_test(NAME guest_first_signal_allocator COMMAND guest_blocked_signal_allocator_tests --first-signal)
+        set_tests_properties(guest_blocked_signal_allocator guest_first_signal_allocator PROPERTIES TIMEOUT 30)
     endif()
     if(WIN32)
         add_test_executable(guest_broken_pipe_tests ${LIBS_INCLUDE_DIR}/tests/GuestBrokenPipe.cpp)
@@ -2721,6 +2756,11 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
         endif()
     endforeach()
+    if(WIN32)
+        add_test(NAME guest_kernel_app_archive_short COMMAND guest_kernel_app_archive_tests short)
+        set_tests_properties(guest_kernel_app_archive_short PROPERTIES TIMEOUT 20 ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
     add_test_executable(guest_socket_on_non_socket_tests ${LIBS_INCLUDE_DIR}/tests/GuestSocketOnNonSocket.cpp)
     target_include_directories(guest_socket_on_non_socket_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_socket_on_non_socket_tests PRIVATE libkernel libc)

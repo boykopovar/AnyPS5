@@ -1,11 +1,8 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include <cstddef>
-#include <stdexcept>
-#include <string>
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include <atomic>
-#include <cstring>
 
 static_assert(sizeof(LibreSslCertKey) == 24);
 static_assert(offsetof(LibreSslCertKey, privatekey) == 8);
@@ -37,6 +34,22 @@ extern "C" {
 
 LibreSslSession* APS5_VABI SSL_get_session_nid_postfix(const LibreSslSsl* ssl) {
     return Session(ssl, __func__);
+}
+
+LibreSslSession* APS5_VABI SSL_get1_session_nid_postfix(LibreSslSsl* ssl) {
+    LibreSslSession* session = Session(ssl, __func__);
+    if (session) std::atomic_ref<std::int32_t>(session->references).fetch_add(1);
+    return session;
+}
+
+LibreSslX509* APS5_VABI SSL_get_peer_certificate_nid_postfix(const LibreSslSsl* ssl) {
+    if (!ssl) return nullptr;
+    const LibreSslSession* session = Session(ssl, __func__);
+    if (!session) return nullptr;
+    auto* peer = static_cast<LibreSslX509*>(session->peer);
+    if (!peer) return nullptr;
+    std::atomic_ref<std::int32_t>(peer->references).fetch_add(1);
+    return peer;
 }
 
 void APS5_VABI SSL_SESSION_free_nid_postfix(LibreSslSession* session) {

@@ -122,10 +122,9 @@ static bool TryAcquire(PosixSemaphore* semaphore) {
     return false;
 }
 
-static int WaitFor(PosixSemaphore* semaphore, const KernelUseconds* usec) {
+static int WaitUntil(PosixSemaphore* semaphore, std::optional<std::uint64_t> deadlineNanos) {
     ThreadCancel::Check();
     if (TryAcquire(semaphore)) return 0;
-    const std::optional<std::uint64_t> deadline = usec ? std::optional<std::uint64_t>(TimedWait::DeadlineNanos(*usec)) : std::nullopt;
     std::unique_lock lock(semaphore->lock);
     struct WaiterGuard {
         PosixSemaphore* semaphore;
@@ -158,7 +157,7 @@ static int WaitFor(PosixSemaphore* semaphore, const KernelUseconds* usec) {
     } guard(semaphore);
     for (;;) {
         if (TryAcquire(semaphore)) return 0;
-        const bool signaled = ThreadCancel::Wait(semaphore->available, lock, deadline);
+        const bool signaled = ThreadCancel::Wait(semaphore->available, lock, deadlineNanos);
         if (ThreadCancel::Requested()) {
             guard.Retire();
             semaphore->available.NotifyOne();
@@ -200,7 +199,7 @@ int APS5_VABI sem_destroy_nid_postfix(void* sem) {
 int APS5_VABI sem_wait_nid_postfix(void* sem) {
     auto* semaphore = Get(sem);
     if (!semaphore) return Fail(PosixThread::GUEST_EINVAL);
-    return WaitFor(semaphore, nullptr);
+    return WaitUntil(semaphore, std::nullopt);
 }
 
 int APS5_VABI sem_trywait_nid_postfix(void* sem) {
@@ -215,17 +214,16 @@ int APS5_VABI sem_timedwait_nid_postfix(void* sem, const KernelTimespec* abstime
     if (!semaphore) return Fail(PosixThread::GUEST_EINVAL);
     ThreadCancel::Check();
     if (TryAcquire(semaphore)) return 0;
-    if (!abstime) return WaitFor(semaphore, nullptr);
-    KernelUseconds usec = 0;
-    if (!PosixThread::RelativeMicroseconds(GUEST_REALTIME_CLOCK, abstime, &usec)) return Fail(PosixThread::GUEST_EINVAL);
-    return WaitFor(semaphore, &usec);
+    if (!abstime) return WaitUntil(semaphore, std::nullopt);
+    std::uint64_t deadlineNanos = 0;
+    if (!PosixThread::AbsoluteDeadlineNanos(GUEST_REALTIME_CLOCK, abstime, &deadlineNanos)) return Fail(PosixThread::GUEST_EINVAL);
+    return WaitUntil(semaphore, deadlineNanos);
 }
 
 int APS5_VABI sem_reltimedwait_np_nid_postfix(void* sem, uint32_t usec) {
     auto* semaphore = Get(sem);
     if (!semaphore) return Fail(PosixThread::GUEST_EINVAL);
-    const KernelUseconds timeout = usec;
-    return WaitFor(semaphore, &timeout);
+    return WaitUntil(semaphore, TimedWait::DeadlineNanos(usec));
 }
 
 int APS5_VABI sem_post_nid_postfix(void* sem) {
@@ -262,7 +260,7 @@ int APS5_VABI sem_getvalue_nid_postfix(void* sem, int* value) {
 }
 
 int APS5_VABI sem_setname_nid_postfix(void* sem, const char* name) {
-    if (!sem) throw std::invalid_argument("sem_setname: null semaphore");
+    if (!sem) GuestFault_nid_no_patch(__func__);
     auto* semaphore = Get(sem);
     if (!semaphore) return Fail(GUEST_EAGAIN);
     std::lock_guard lock(semaphore->lock);
