@@ -80,16 +80,27 @@ GnuHashLayout ReadGnuHashLayout(const std::vector<std::uint8_t>& elf, std::size_
     return layout;
 }
 
-void ValidateGnuHash(const std::vector<std::uint8_t>& elf, std::size_t offset, std::size_t size, std::size_t symCount) {
+bool GnuHashListsNoSymbols(const std::vector<std::uint8_t>& elf, const GnuHashLayout& layout, std::size_t dynSymOffset, std::size_t symCount) {
+    using namespace Internal;
+    for (std::size_t bucket = 0u; bucket < layout.NBuckets; ++bucket)
+        if (Read<std::uint32_t>(elf, layout.BucketsOffset + bucket * 4u) != 0u) return false;
+    for (std::size_t index = layout.SymOffset; index < symCount; ++index)
+        if (Read<Elf64_Sym>(elf, dynSymOffset + index * sizeof(Elf64_Sym)).st_shndx != kShnUndef) return false;
+    return true;
+}
+
+bool ValidateGnuHash(const std::vector<std::uint8_t>& elf, std::size_t offset, std::size_t size, std::size_t dynSymOffset, std::size_t symCount) {
     if (offset > elf.size() || size > elf.size() - offset || size < 16u)
         throw std::runtime_error("invalid gnu.hash section range");
     const auto layout = ReadGnuHashLayout(elf, offset);
     if (layout.SymOffset > symCount || !layout.BloomSize || (layout.BloomSize & (layout.BloomSize - 1u)) ||
         layout.BloomShift >= 32u || (!layout.NBuckets && layout.SymOffset != symCount))
         throw std::runtime_error("invalid gnu.hash geometry");
-    const std::uint64_t required = 16u + std::uint64_t{layout.BloomSize} * 8u +
-        std::uint64_t{layout.NBuckets} * 4u + (symCount - layout.SymOffset) * 4u;
-    if (required > size) throw std::runtime_error("gnu.hash section too small to rebuild in place");
+    const std::uint64_t tables = 16u + std::uint64_t{layout.BloomSize} * 8u + std::uint64_t{layout.NBuckets} * 4u;
+    if (tables + (symCount - layout.SymOffset) * 4u <= size) return true;
+    if (tables > size || !GnuHashListsNoSymbols(elf, layout, dynSymOffset, symCount))
+        throw std::runtime_error("gnu.hash section too small to rebuild in place");
+    return false;
 }
 
 void ReorderDynSymForGnuHash(
@@ -525,6 +536,7 @@ void ElfNidPatcher::PatchNids(std::vector<std::uint8_t>& elf, const std::string&
     bool hasDynSym = false;
     std::vector<std::uint32_t> verneedLinks;
     std::uint32_t gnuHashSymOffset = 0u;
+    bool rebuildsGnuHash = false;
     for (std::uint16_t i = 0u; i < ehdr.e_shnum; ++i) {
         const std::size_t shOffset = static_cast<std::size_t>(ehdr.e_shoff) + i * sizeof(Elf64_Shdr);
         const auto shdr = Read<Elf64_Shdr>(elf, shOffset);
@@ -592,7 +604,7 @@ void ElfNidPatcher::PatchNids(std::vector<std::uint8_t>& elf, const std::string&
     }
     if (gnuHashOffset != 0u) {
         if (gnuHashLink != dynSymSectionIndex) throw std::runtime_error("invalid gnu.hash symbol table link");
-        ValidateGnuHash(elf, gnuHashOffset, gnuHashSize, symCount);
+        rebuildsGnuHash = ValidateGnuHash(elf, gnuHashOffset, gnuHashSize, dynSymOffset, symCount);
         gnuHashSymOffset = Read<std::uint32_t>(elf, gnuHashOffset + 4u);
     }
 
@@ -911,7 +923,7 @@ void ElfNidPatcher::PatchNids(std::vector<std::uint8_t>& elf, const std::string&
     RemapDynamicNameOffsets(elf, ehdr, preservedToNewOffset);
     RemapVerneedOffsets(elf, ehdr, preservedToNewOffset);
 
-    if (gnuHashOffset != 0u) {
+    if (rebuildsGnuHash) {
         const auto bucketCount = Read<std::uint32_t>(elf, gnuHashOffset);
         std::vector<std::uint32_t> oldToNewIndex(symCount);
         ReorderDynSymForGnuHash(elf, dynSymOffset, symCount, gnuHashSymOffset, bucketCount, newSymbolNames, oldToNewIndex, versymOffset);
