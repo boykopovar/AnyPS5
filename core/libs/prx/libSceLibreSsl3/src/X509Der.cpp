@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/X509EncodingInternal.hpp"
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
@@ -198,9 +199,15 @@ void AppendAlgorithm(std::vector<unsigned char>& output, const LibreSsl3X509Algo
 
 void AppendCertificateInfo(std::vector<unsigned char>& output, const LibreSsl3CertificateInfo* guestInfo) {
     if (!guestInfo) return;
-    const auto encoding = CopyIn(reinterpret_cast<const Encoding*>(guestInfo->encoding), __LINE__);
-    if (encoding.modified != 0)
-        NotImplementedAt_nid_no_patch("i2d_X509: re-encoding a modified certificate info", __FILE__, __LINE__);
+    const auto info = CopyIn(guestInfo, __LINE__);
+    const auto encoding = CopyIn(reinterpret_cast<const Encoding*>(info.encoding), __LINE__);
+    if (encoding.modified != 0) {
+        std::vector<unsigned char> algorithm;
+        AppendAlgorithm(algorithm, static_cast<const LibreSsl3X509Algor*>(info.signature));
+        const auto encoded = LibreSsl3Internal::EncodeCertificateInfo_nid_no_patch(guestInfo, algorithm);
+        output.insert(output.end(), encoded.begin(), encoded.end());
+        return;
+    }
     AppendGuestBytes(output, encoding.bytes, encoding.length, "cached certificate info");
 }
 

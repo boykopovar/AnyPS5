@@ -167,5 +167,85 @@ Version needs section '.gnu.version_r' contains 2 entries:
                     self.assertEqual(result.stdout.count("checked 1 runtime libraries"), 2)
 
 
+class ClosedPipeTests(unittest.TestCase):
+    def run_main_with_closed_stdout(self, listing):
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory) / "prx-linux.tar.gz"
+            make_archive(bundle, {"libs/libc.prx": b"guest runtime"})
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            stream = os.fdopen(write_fd, "w", encoding="utf-8")
+            errors = io.StringIO()
+            try:
+                with patch.object(check_linux_release_abi, "read_version_info", return_value=listing), \
+                        patch.object(sys, "stdout", stream), patch.object(sys, "stderr", errors):
+                    code = check_linux_release_abi.main([str(bundle)])
+                return code, errors.getvalue()
+            finally:
+                stream.close()
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        clean = "No version information found in this file."
+        problem = (
+            "Version needs section '.gnu.version_r' contains 1 entry:\n"
+            "  000000: Version: 1 File: libm.so.6 Cnt: 1\n"
+            "  0x0010: Name: GLIBC_2.43 Flags: none Version: 2\n"
+        )
+        for listing, expected in ((clean, 0), (problem, 1)):
+            with self.subTest(expected=expected):
+                code, errors = self.run_main_with_closed_stdout(listing)
+                self.assertEqual(code, expected)
+                if expected:
+                    self.assertIn("GLIBC_2.43", errors)
+                else:
+                    self.assertEqual(errors, "")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = check_linux_release_abi.sys.stdout
+        try:
+            check_linux_release_abi.sys.stdout = None
+            check_linux_release_abi.write_stdout("output")
+        finally:
+            check_linux_release_abi.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = check_linux_release_abi.sys.stdout
+        try:
+            broken = BrokenPipe()
+            check_linux_release_abi.sys.stdout = broken
+            with patch.object(check_linux_release_abi.os, "open", side_effect=OSError(24, "too many open files")):
+                check_linux_release_abi.write_stdout("output")
+            self.assertIsNot(check_linux_release_abi.sys.stdout, broken)
+            check_linux_release_abi.sys.stdout.flush()
+        finally:
+            check_linux_release_abi.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = check_linux_release_abi.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            check_linux_release_abi.sys.stdout = broken
+            with patch.object(check_linux_release_abi.os, "open", return_value=devnull), \
+                    patch.object(check_linux_release_abi.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                check_linux_release_abi.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(check_linux_release_abi.sys.stdout, broken)
+            check_linux_release_abi.sys.stdout.flush()
+        finally:
+            check_linux_release_abi.sys.stdout = original
+
+
 if __name__ == "__main__":
     unittest.main()

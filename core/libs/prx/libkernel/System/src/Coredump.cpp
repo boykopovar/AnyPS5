@@ -62,7 +62,9 @@ int APS5_VABI sceKernelDebugWriteCppExceptionInfo(const void* exception, uint64_
 int APS5_VABI sceCoredumpAttachUserFile(std::uint32_t userValue, const char* path) {
     if (!path || !validUserFileFlags(userValue)) return SCE_COREDUMP_ERROR_INVALID_ARGUMENT;
     std::string guestPath;
-    if (const int copied = CopyGuestPath_nid_no_patch(path, guestPath); copied != 0 && copied != 63) return SCE_COREDUMP_ERROR_INVALID_ARGUMENT;
+    const int copied = CopyGuestPath_nid_no_patch(path, guestPath);
+    if (copied == 14) GuestFault_nid_no_patch(__func__);
+    if (copied != 0 && copied != 63) return SCE_COREDUMP_ERROR_INVALID_ARGUMENT;
     return userFileResult();
 }
 
@@ -75,7 +77,12 @@ int APS5_VABI sceCoredumpGetStopInfoGpu_Agc(void* info, size_t size) {
 int APS5_VABI sceCoredumpAttachMemoryRegionAsUserFile(std::uint32_t userValue, const void* mem, std::int32_t size, const char* name) {
     (void)mem;
     if (!name || !validUserFileFlags(userValue)) return SCE_COREDUMP_ERROR_INVALID_ARGUMENT;
-    return size < 0 ? 0 : userFileResult();
+    if (size < 0) return 0;
+    std::string guestName;
+    const int copied = CopyGuestPath_nid_no_patch(name, guestName);
+    if (copied == 14) GuestFault_nid_no_patch(__func__);
+    if (copied != 0 && copied != 63) return SCE_COREDUMP_ERROR_INVALID_ARGUMENT;
+    return userFileResult();
 }
 
 int APS5_VABI sceCoredumpSetUserDataType(std::int32_t type) {

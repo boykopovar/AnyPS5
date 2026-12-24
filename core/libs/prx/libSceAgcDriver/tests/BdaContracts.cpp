@@ -165,6 +165,150 @@ void HeapHeaderStore(ScanWords& m, std::uint32_t binding, bool headerHigh) {
     m.Op(spv::OpStore, {IdBody + 11u, IdOne});
 }
 
+struct StorePagesShape {
+    std::uint32_t low = ShaderRecompiler::BdaAbi::StorePagesWord;
+    std::uint32_t high = ShaderRecompiler::BdaAbi::StorePagesWord + 1u;
+    std::uint32_t highShift = 32u;
+    std::uint32_t highShiftAbove = 0u;
+    std::uint32_t highBuffer = IdBody + 1u;
+};
+
+void StorePagesStore(ScanWords& m, const StorePagesShape& shape) {
+    m.Op(spv::OpVariable, {IdPointerFunction, IdBody + 1u, spv::StorageClassStorageBuffer});
+    m.Op(spv::OpVariable, {IdPointerFunction, IdBody + 2u, spv::StorageClassStorageBuffer});
+    m.Op(spv::OpConstant, {IdUint, IdBody + 3u, shape.low});
+    m.Op(spv::OpConstant, {IdUint, IdBody + 4u, shape.high});
+    m.Op(spv::OpConstant, {IdUlong, IdBody + 5u, shape.highShift, shape.highShiftAbove});
+    m.Op(spv::OpAccessChain, {IdPointerFunction, IdBody + 6u, IdBody + 1u, IdNoSemantics, IdBody + 3u});
+    m.Op(spv::OpLoad, {IdUint, IdBody + 7u, IdBody + 6u});
+    m.Op(spv::OpAccessChain, {IdPointerFunction, IdBody + 8u, shape.highBuffer, IdNoSemantics, IdBody + 4u});
+    m.Op(spv::OpLoad, {IdUint, IdBody + 9u, IdBody + 8u});
+    m.Op(spv::OpUConvert, {IdUlong, IdBody + 10u, IdBody + 7u});
+    m.Op(spv::OpUConvert, {IdUlong, IdBody + 11u, IdBody + 9u});
+    m.Op(spv::OpShiftLeftLogical, {IdUlong, IdBody + 12u, IdBody + 11u, IdBody + 5u});
+    m.Op(spv::OpBitwiseOr, {IdUlong, IdBody + 13u, IdBody + 10u, IdBody + 12u});
+    m.Op(spv::OpIAdd, {IdUlong, IdBody + 14u, IdBody + 13u, IdAddress});
+    m.Op(spv::OpConvertUToPtr, {IdUintPointer, IdBody + 15u, IdBody + 14u});
+    m.Op(spv::OpAtomicOr, {IdUint, IdBody + 16u, IdBody + 15u, IdDeviceScope, IdNoSemantics, IdOne});
+}
+
+enum ClampedId : std::uint32_t {
+    ClampedLookup = IdBody + 40u, ClampedLookupType, ClampedLookupAddress, ClampedLookupBytes, ClampedLookupSite, ClampedLookupLabel, ClampedPrivate, ClampedShared, ClampedBounds, ClampedShift, ClampedValue, ClampedLow, ClampedActive, ClampedBelow, ClampedMinimum, ClampedAbove, ClampedMaximum, ClampedSum, ClampedLess, ClampedMedian, ClampedHigh, ClampedWrite, ClampedMerge, ClampedWideLow, ClampedWideHigh, ClampedShifted, ClampedAddress, ClampedFound, ClampedPointer, ClampedHelper, ClampedHelperType, ClampedHelperAddress, ClampedHelperLabel, ClampedHelperIndex, ClampedHelperWide, ClampedHelperSum, ClampedHelperFound, ClampedHelperPointer, ClampedCall, ClampedOtherCall
+};
+
+struct ClampedShape {
+    std::uint32_t privateHigh = 0x70000000u;
+    std::uint32_t sharedHigh = 0x80000000u;
+    std::uint32_t boundsError = 0u;
+    std::uint32_t shift = 32u;
+    std::uint32_t minimumOf = ClampedValue;
+    bool minimumBelow = true;
+    bool inactive = false;
+    bool afterMerge = false;
+    bool enteredAgain = false;
+    bool bytes = false;
+    bool otherCaller = false;
+};
+
+void ClampedStore(ScanWords& m, const ClampedShape& shape) {
+    m.Op(spv::OpTypeFunction, {ClampedLookupType, IdUlong, IdUlong, IdUint, IdUint});
+    m.Op(spv::OpTypeFunction, {ClampedHelperType, IdVoid, IdUlong});
+    m.Op(spv::OpConstant, {IdUint, ClampedPrivate, shape.privateHigh});
+    m.Op(spv::OpConstant, {IdUint, ClampedShared, shape.sharedHigh});
+    m.Op(spv::OpConstant, {IdUint, ClampedBounds, shape.privateHigh + shape.sharedHigh + shape.boundsError});
+    m.Op(spv::OpConstant, {IdUint, ClampedShift, shape.shift});
+    m.Op(spv::OpLoad, {IdUint, ClampedValue, IdPointer});
+    m.Op(spv::OpLoad, {IdUint, ClampedLow, IdPointer});
+    m.Op(spv::OpINotEqual, {IdBool, ClampedActive, ClampedLow, IdOne});
+    m.Op(shape.minimumBelow ? spv::OpULessThan : spv::OpUGreaterThan, {IdBool, ClampedBelow, ClampedPrivate, shape.minimumOf});
+    m.Op(spv::OpSelect, {IdUint, ClampedMinimum, ClampedBelow, ClampedPrivate, shape.minimumOf});
+    m.Op(spv::OpUGreaterThan, {IdBool, ClampedAbove, ClampedShared, ClampedValue});
+    m.Op(spv::OpSelect, {IdUint, ClampedMaximum, ClampedAbove, ClampedShared, ClampedValue});
+    m.Op(spv::OpIAdd, {IdUint, ClampedSum, ClampedBounds, ClampedValue});
+    m.Op(spv::OpISub, {IdUint, ClampedLess, ClampedSum, ClampedMinimum});
+    m.Op(spv::OpISub, {IdUint, ClampedMedian, ClampedLess, ClampedMaximum});
+    m.Op(spv::OpSelect, {IdUint, ClampedHigh, ClampedActive, ClampedMedian, ClampedValue});
+    if (!shape.enteredAgain) m.Op(spv::OpSelectionMerge, {ClampedMerge, spv::SelectionControlMaskNone});
+    if (shape.inactive) m.Op(spv::OpBranchConditional, {ClampedActive, ClampedMerge, ClampedWrite});
+    else m.Op(spv::OpBranchConditional, {ClampedActive, ClampedWrite, ClampedMerge});
+    const auto store = [&] {
+        m.Op(spv::OpUConvert, {IdUlong, ClampedWideLow, ClampedLow});
+        m.Op(spv::OpUConvert, {IdUlong, ClampedWideHigh, ClampedHigh});
+        m.Op(spv::OpShiftLeftLogical, {IdUlong, ClampedShifted, ClampedWideHigh, ClampedShift});
+        m.Op(spv::OpBitwiseOr, {IdUlong, ClampedAddress, ClampedWideLow, ClampedShifted});
+        if (shape.bytes) {
+            m.Op(spv::OpFunctionCall, {IdVoid, ClampedCall, ClampedHelper, ClampedAddress});
+            return;
+        }
+        m.Op(spv::OpFunctionCall, {IdUlong, ClampedFound, ClampedLookup, ClampedAddress, IdOne, IdOne});
+        m.Op(spv::OpConvertUToPtr, {IdUintPointer, ClampedPointer, ClampedFound});
+        m.Op(spv::OpStore, {ClampedPointer, IdOne});
+    };
+    m.Op(spv::OpLabel, {ClampedWrite});
+    if (!shape.afterMerge) store();
+    m.Op(spv::OpBranch, {ClampedMerge});
+    m.Op(spv::OpLabel, {ClampedMerge});
+    if (shape.afterMerge) store();
+    if (shape.otherCaller) m.Op(spv::OpFunctionCall, {IdVoid, ClampedOtherCall, ClampedHelper, IdAddress});
+    if (shape.enteredAgain) {
+        m.Op(spv::OpBranch, {ClampedWrite});
+        m.Op(spv::OpLabel, {ClampedOtherCall});
+    }
+}
+
+void ClampedFunctions(ScanWords& m) {
+    m.Op(spv::OpFunction, {IdUlong, ClampedLookup, spv::FunctionControlMaskNone, ClampedLookupType});
+    m.Op(spv::OpFunctionParameter, {IdUlong, ClampedLookupAddress});
+    m.Op(spv::OpFunctionParameter, {IdUint, ClampedLookupBytes});
+    m.Op(spv::OpFunctionParameter, {IdUint, ClampedLookupSite});
+    m.Op(spv::OpLabel, {ClampedLookupLabel});
+    m.Op(spv::OpReturnValue, {ClampedLookupAddress});
+    m.Op(spv::OpFunctionEnd, {});
+    m.Op(spv::OpFunction, {IdVoid, ClampedHelper, spv::FunctionControlMaskNone, ClampedHelperType});
+    m.Op(spv::OpFunctionParameter, {IdUlong, ClampedHelperAddress});
+    m.Op(spv::OpLabel, {ClampedHelperLabel});
+    m.Op(spv::OpLoad, {IdUint, ClampedHelperIndex, IdPointer});
+    m.Op(spv::OpUConvert, {IdUlong, ClampedHelperWide, ClampedHelperIndex});
+    m.Op(spv::OpIAdd, {IdUlong, ClampedHelperSum, ClampedHelperAddress, ClampedHelperWide});
+    m.Op(spv::OpFunctionCall, {IdUlong, ClampedHelperFound, ClampedLookup, ClampedHelperSum, IdOne, IdOne});
+    m.Op(spv::OpConvertUToPtr, {IdUintPointer, ClampedHelperPointer, ClampedHelperFound});
+    m.Op(spv::OpStore, {ClampedHelperPointer, IdOne});
+    m.Op(spv::OpReturn, {});
+    m.Op(spv::OpFunctionEnd, {});
+}
+
+void RunClampedStoreScanTests() {
+    using AgcDriver::Graphics::Require;
+    const auto stores = [](const ClampedShape& shape, bool guestStore = false) {
+        return ScanStores([&](ScanWords& m) {
+            ClampedStore(m, shape);
+            if (guestStore) m.Op(spv::OpStore, {IdPointer, IdOne});
+        }, shape.bytes || shape.otherCaller ? std::function<void(ScanWords&)>(ClampedFunctions) : [](ScanWords& m) {
+            ScanWords both;
+            ClampedFunctions(both);
+            std::size_t helper = 0;
+            for (std::size_t at = 0; at < both.words.size(); at += both.words[at] >> 16u) {
+                if ((both.words[at] & 0xffffu) == spv::OpFunction && both.words[at + 2u] == ClampedHelper) helper = at;
+            }
+            m.words.insert(m.words.end(), both.words.begin(), both.words.begin() + static_cast<std::ptrdiff_t>(helper));
+        });
+    };
+    Require(!stores({}), "store scan: a store whose high address word is clamped between the private and the shared aperture was taken for a guest store");
+    Require(!stores({.bytes = true}), "store scan: a byte store through a helper whose only caller passes a clamped address was taken for a guest store");
+    Require(stores({}, true), "store scan: a guest store next to a clamped one was missed");
+    Require(stores({.bytes = true, .otherCaller = true}), "store scan: a guest store through a helper that a clamped store also calls was missed");
+    Require(stores({.boundsError = 1u}), "store scan: a sum that is not the median of its three terms was taken for a clamped address");
+    Require(stores({.minimumOf = ClampedLow}), "store scan: a minimum of another value was taken for a clamped address");
+    Require(stores({.minimumBelow = false}), "store scan: two maxima were taken for a clamped address");
+    Require(stores({.privateHigh = 0x80000000u, .sharedHigh = 0x70000000u}), "store scan: crossed bounds were taken for a clamped address");
+    Require(stores({.privateHigh = 0xffffu}), "store scan: an address clamped to a range that begins in guest memory was taken for one outside it");
+    Require(!stores({.privateHigh = 0x10000u}), "store scan: an address clamped to a range right past guest memory was taken for one inside it");
+    Require(stores({.shift = 8u}), "store scan: a clamped word that is not the high address word was taken for one");
+    Require(stores({.inactive = true}), "store scan: the store of the lanes whose address is not clamped was missed");
+    Require(stores({.afterMerge = true}), "store scan: a store reached by lanes whose address is not clamped was missed");
+    Require(stores({.enteredAgain = true}), "store scan: a block that a later block also enters was taken for one that only lanes with a clamped address reach");
+}
+
 void LockTableUpdate(ScanWords& m, std::uint32_t firstSpecId, bool maskedSlot = true) {
     m.Op(spv::OpDecorate, {IdBody, spv::DecorationSpecId, firstSpecId});
     m.Op(spv::OpDecorate, {IdBody + 1u, spv::DecorationSpecId, firstSpecId + 1u});
@@ -241,6 +385,13 @@ bool TranslatedLockedImageAtomicStores(std::span<const std::uint32_t> setup, std
 
 void RunAddressStoreScanTests() {
     using AgcDriver::Graphics::Require;
+    RunClampedStoreScanTests();
+    Require(!ScanStores([](ScanWords& m) { StorePagesStore(m, {}); }), "store scan: marking a page of the driver's store page pool was taken for a guest store");
+    Require(ScanStores([](ScanWords& m) { StorePagesStore(m, {.low = ShaderRecompiler::BdaAbi::StorePagesWord - 1u}); }), "store scan: a store whose low address word is not the store page pool's was taken for a mark in it");
+    Require(ScanStores([](ScanWords& m) { StorePagesStore(m, {.high = ShaderRecompiler::BdaAbi::StorePagesWord}); }), "store scan: a store whose high address word is not the store page pool's was taken for a mark in it");
+    Require(ScanStores([](ScanWords& m) { StorePagesStore(m, {.highShift = 31u}); }), "store scan: a store with a misplaced high pool word was taken for a mark in the store page pool");
+    Require(ScanStores([](ScanWords& m) { StorePagesStore(m, {.highShiftAbove = 1u}); }), "store scan: a 64-bit shift of more than 32 was taken for 32");
+    Require(ScanStores([](ScanWords& m) { StorePagesStore(m, {.highBuffer = IdBody + 2u}); }), "store scan: a store through words of two buffers was taken for a mark in the store page pool");
     Require(!ScanStores([](ScanWords& m) { HeapHeaderStore(m, ShaderRecompiler::BindlessImageAbi::HeaderBinding, true); }), "store scan: a store into the heap's miss ring, through the address in its header, was taken for a guest store");
     Require(ScanStores([](ScanWords& m) { HeapHeaderStore(m, ShaderRecompiler::BindlessImageAbi::HeaderBinding + 1u, true); }), "store scan: a store through an address read from another binding was taken for a heap header store");
     Require(ScanStores([](ScanWords& m) { HeapHeaderStore(m, ShaderRecompiler::BindlessImageAbi::HeaderBinding, false); }), "store scan: a store whose high address word is not from the heap header was taken for a heap header store");

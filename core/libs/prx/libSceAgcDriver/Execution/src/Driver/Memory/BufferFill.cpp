@@ -41,8 +41,7 @@ bool matchesDwordPatternFillKernel(std::span<const std::uint32_t> code) {
     return std::equal(compares.begin(), compares.end(), kernel.begin() + comparesAt) || std::equal(compares.begin(), compares.end(), comparesSwapped.begin());
 }
 
-std::optional<Graphics::MemoryValueFill> matchGcnMemoryValueFill(std::span<const std::uint32_t> packet, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, const ShaderRecompiler::ShaderComputeStageInfo& compute) {
-    static constexpr std::array<std::uint32_t, 13> kernel{0xbeeb03ffu, 0x00000009u, 0xc2020500u, 0x936ac008u, 0xd2ba0000u, 0x0401006au, 0xbf8c007fu, 0x7e020204u, 0xd1a80004u, 0x00020002u, 0xe0102000u, 0x80000100u, 0xbf810000u};
+std::optional<Graphics::MemoryValueFill> matchGcnMemoryValueKernel(std::span<const std::uint32_t> packet, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> kernel, std::uint64_t inputBytes) {
     if (compute.numThreads != std::array<std::uint32_t, 3>{64u, 1u, 1u} || compute.threadIdComponentCount == 0u || packet[2] != 1u || packet[3] != 1u) return std::nullopt;
     if (code.size() < kernel.size() || !std::equal(kernel.begin(), kernel.end(), code.begin())) return std::nullopt;
     const auto stride = (userData[1] >> 16u) & 0x3fffu;
@@ -52,12 +51,21 @@ std::optional<Graphics::MemoryValueFill> matchGcnMemoryValueFill(std::span<const
     const auto dataFormat = (userData[3] >> 15u) & 0xfu;
     const auto valueStride = (userData[5] >> 16u) & 0x3fffu;
     const auto valueBytes = valueStride == 0 ? static_cast<std::uint64_t>(userData[6]) : static_cast<std::uint64_t>(userData[6]) * valueStride;
-    if (type != 0 || stride != 4 || swizzled || addTid || dataFormat != 4u || valueBytes < 4u) return std::nullopt;
+    if (type != 0 || stride != 4 || swizzled || addTid || dataFormat != 4u || valueBytes < inputBytes) return std::nullopt;
     const auto dwords = std::min<std::uint64_t>(static_cast<std::uint64_t>(packet[1]) * 64u, userData[2]);
     const auto address = userData[0] | (static_cast<std::uint64_t>(userData[1] & 0xfffu) << 32u);
     const auto valueAddress = userData[4] | (static_cast<std::uint64_t>(userData[5] & 0xfffu) << 32u);
     if (dwords == 0 || valueAddress == 0 || (valueAddress & 3u) != 0) return std::nullopt;
     return Graphics::MemoryValueFill{address, static_cast<std::size_t>(dwords * 4u), valueAddress};
+}
+
+std::optional<Graphics::MemoryValueFill> matchGcnMemoryValueFill(std::span<const std::uint32_t> packet, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, const ShaderRecompiler::ShaderComputeStageInfo& compute) {
+    static constexpr std::array<std::uint32_t, 13> kernel{0xbeeb03ffu, 0x00000009u, 0xc2020500u, 0x936ac008u, 0xd2ba0000u, 0x0401006au, 0xbf8c007fu, 0x7e020204u, 0xd1a80004u, 0x00020002u, 0xe0102000u, 0x80000100u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 14> countedKernel{0xbeeb03ffu, 0x0000000au, 0x936ac008u, 0xc2420500u, 0x4a00006au, 0xbf8c007fu, 0x7da80005u, 0xbf880005u, 0x7e020204u, 0xd1a80004u, 0x00020002u, 0xe0102000u, 0x80000100u, 0xbf810000u};
+    if (auto fill = matchGcnMemoryValueKernel(packet, code, userData, compute, kernel, 4u)) return fill;
+    auto fill = matchGcnMemoryValueKernel(packet, code, userData, compute, countedKernel, 8u);
+    if (fill) fill->countAddress = fill->valueAddress + 4u;
+    return fill;
 }
 
 }
@@ -295,15 +303,23 @@ bool Driver::fillBuffer(QueueState& queue, std::uint32_t queueId, std::span<cons
         bytes = dwordFill->bytes;
         pattern = dwordFill->pattern;
     } else if (memoryFill) {
-        drainPendingInputWrites(queueId, {{memoryFill->valueAddress, 4}});
+        const std::size_t inputBytes = memoryFill->countAddress != 0 ? 8u : 4u;
+        drainPendingInputWrites(queueId, {{memoryFill->valueAddress, inputBytes}});
         GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Fill);
         inputLock.lock();
         recordLabelsForPacket(localDevice.get(), queueId);
-        if (!GuestMemory::Accessible(reinterpret_cast<const void*>(memoryFill->valueAddress), 4)) return false;
+        if (!GuestMemory::Accessible(reinterpret_cast<const void*>(memoryFill->valueAddress), inputBytes)) return false;
         GuestMemory::Read(memoryFill->valueAddress, std::as_writable_bytes(std::span(pattern).first(1)), 4);
         std::fill(pattern.begin() + 1, pattern.end(), pattern[0]);
         base = memoryFill->address;
         bytes = memoryFill->bytes;
+        if (memoryFill->countAddress != 0) {
+            std::uint32_t count = 0;
+            GuestMemory::Read(memoryFill->countAddress, std::as_writable_bytes(std::span(&count, 1)), 4);
+            bytes = std::min<std::size_t>(bytes, static_cast<std::size_t>(count) * 4u);
+            if (bytes == 0) return true;
+            if (bytes % 16u != 0) return false;
+        }
     } else if (MatchesPatternFillKernel(code, userData, compute) || MatchesGcnPatternFillKernel(code, userData, compute)) {
         const auto range = MatchesGcnPatternFillKernel(code, userData, compute) ? DecodeGcnPatternFillRange(userData, packet) : DecodePatternFillRange(userData, packet);
         if (!range) return false;

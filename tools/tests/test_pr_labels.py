@@ -4,6 +4,7 @@ import copy
 from functools import lru_cache
 import io
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -729,6 +730,84 @@ class DefaultBaseBranchTests(unittest.TestCase):
 
         with patch.object(pr_labels.subprocess, "run", side_effect=fake_run):
             self.assertEqual(pr_labels._advertised_remote_head_branch("origin"), "release")
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def run_closed(self, argv):
+        data = {"number": 42, "title": "perf(core): reduce work", "body": "", "labels": [], "state": "open"}
+
+        def gh(*args):
+            if args == ("api", "repos/test/repo/pulls/42"):
+                return json.dumps(data)
+            if args[:2] == ("api", "--paginate"):
+                return "0"
+            raise AssertionError(args)
+
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        stream = os.fdopen(write_fd, "w", encoding="utf-8")
+        errors = io.StringIO()
+        try:
+            with patch.object(pr_labels, "repository", return_value="test/repo"), \
+                    patch.object(pr_labels, "gh", side_effect=gh), \
+                    patch.object(sys, "stdout", stream), patch.object(sys, "stderr", errors):
+                code = pr_labels.main(list(argv))
+            return code, errors.getvalue()
+        finally:
+            stream.close()
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        for argv in (["--pr", "42", "--dry-run"], ["--pr", "42", "--dry-run", "--json"]):
+            with self.subTest(argv=argv):
+                code, errors = self.run_closed(argv)
+                self.assertEqual(code, 0)
+                self.assertEqual(errors, "")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = pr_labels.sys.stdout
+        try:
+            pr_labels.sys.stdout = None
+            pr_labels.write_stdout("output")
+        finally:
+            pr_labels.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = pr_labels.sys.stdout
+        try:
+            broken = BrokenPipe()
+            pr_labels.sys.stdout = broken
+            with patch.object(pr_labels.os, "open", side_effect=OSError(24, "too many open files")):
+                pr_labels.write_stdout("output")
+            self.assertIsNot(pr_labels.sys.stdout, broken)
+            pr_labels.sys.stdout.flush()
+        finally:
+            pr_labels.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = pr_labels.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            pr_labels.sys.stdout = broken
+            with patch.object(pr_labels.os, "open", return_value=devnull), \
+                    patch.object(pr_labels.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                pr_labels.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(pr_labels.sys.stdout, broken)
+            pr_labels.sys.stdout.flush()
+        finally:
+            pr_labels.sys.stdout = original
 
 
 if __name__ == "__main__":

@@ -97,9 +97,18 @@ std::int64_t APS5_VABI WriteWS_List_nid_postfix(Jxr::Stream* stream, const void*
 std::int64_t APS5_VABI ReadWS_List_nid_postfix(Jxr::Stream* stream, void* data, std::size_t size) {
     auto& state = State(stream, __func__);
     if (state[Position] + size < state[Position]) return BufferOverflow;
-    if (state[Capacity] < state[Position] + PacketLength * state[Packets] + size)
-        size = state[Capacity] - state[Position] - PacketLength * state[Packets];
     if (state[Position] > PacketLength) throw std::invalid_argument("ReadWS_List: position beyond the packet");
+    if (state[Packets] > state[Capacity] / PacketLength) {
+        size = 0;
+    } else {
+        const std::size_t packetBytes = PacketLength * state[Packets];
+        if (state[Position] > state[Capacity] - packetBytes) {
+            size = 0;
+        } else {
+            const std::size_t remaining = state[Capacity] - packetBytes - state[Position];
+            if (size > remaining) size = remaining;
+        }
+    }
     if (size && !data) throw std::invalid_argument("ReadWS_List: null destination");
     auto* target = static_cast<std::uint8_t*>(data);
     while (size) {

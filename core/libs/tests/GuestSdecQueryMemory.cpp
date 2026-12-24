@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 namespace {
 
@@ -17,6 +18,17 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "Sdec query memory: %s\n", message);
     std::abort();
+}
+
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 struct SizeRow {
@@ -146,6 +158,7 @@ void CheckQueryRefusals() {
     const SdecRecord record = Record(1, 0);
     SdecMemory memory = Filled();
     Require(Query(Config(40, 120, 68, -1), record, &memory, nullptr) == Invalid && IsFilled(memory), "a query without a DPB output was accepted");
+    Require(sceSdecQueryMemorySw(reinterpret_cast<const SdecConfig*>(0x10), &record, &memory, nullptr) == Invalid, "a null DPB output read the configuration first");
 
     std::uint32_t dpbFrames = Untouched;
     SdecConfig reserved = Config(40, 120, 68, -1);
@@ -157,7 +170,12 @@ void CheckQueryRefusals() {
     Require(Refused(Config(40, 0, 68, 3), record, &dpbFrames) == Invalid && dpbFrames == 3, "a zero width was accepted");
     dpbFrames = Untouched;
     Require(Refused(Config(40, 120, 0, 3), record, &dpbFrames) == Invalid && dpbFrames == 3, "a zero height was accepted");
-    Require(Refused(Config(40, 0, 68, -1), record, &dpbFrames) == Invalid, "a zero width with no frame override was accepted");
+    dpbFrames = Untouched;
+    Require(Faults([&] { Query(Config(40, 0, 68, -1), record, &memory, &dpbFrames); }, "sceSdecQueryMemorySw"), "a zero width with no frame override did not fault");
+    Require(dpbFrames == Untouched && IsFilled(memory), "a zero width with no frame override changed the outputs");
+    dpbFrames = Untouched;
+    Require(Faults([&] { Query(Config(40, 120, 0, -1), record, &memory, &dpbFrames); }, "sceSdecQueryMemorySw"), "a zero height with no frame override did not fault");
+    Require(dpbFrames == Untouched && IsFilled(memory), "a zero height with no frame override changed the outputs");
 
     for (const std::uint32_t level : {0u, 9u, 14u, 23u, 52u, 110u, 112u}) {
         dpbFrames = Untouched;
@@ -175,17 +193,30 @@ void CheckQueryRefusals() {
     SdecConfig negative = Config(40, -120, 68, -1);
     negative.reserved0 = 1;
     Require(Refused(negative, record, &dpbFrames) == Invalid && dpbFrames == 16, "a negative width did not give 16 frames");
-    Require(Refused(Config(40, -120, 0, -1), record, &dpbFrames) == Invalid, "a negative width with a zero height was accepted");
+    dpbFrames = Untouched;
+    Require(Refused(Config(40, -120, 0, -1), record, &dpbFrames) == Invalid && dpbFrames == 16, "a negative width with a zero height did not write 16 frames");
     Require(Refused(Config(52, 120, -68, -1), record, &dpbFrames) == Invalid, "a negative height with an unknown level was accepted");
 
+    const SdecConfig config = Config(40, 120, 68, -1);
     errno = 71;
     dpbFrames = Untouched;
-    Require(sceSdecQueryMemorySw(reinterpret_cast<const SdecConfig*>(0x10), &record, &memory, &dpbFrames) == Invalid, "an unmapped configuration was accepted");
-    const SdecConfig config = Config(40, 120, 68, -1);
-    Require(sceSdecQueryMemorySw(&config, reinterpret_cast<const SdecRecord*>(0x10), &memory, &dpbFrames) == Invalid, "an unmapped record was accepted");
-    Require(sceSdecQueryMemorySw(&config, &record, &memory, reinterpret_cast<std::uint32_t*>(0x10)) == Invalid, "an unwritable DPB output was accepted");
-    Require(sceSdecQueryMemorySw(&config, &record, reinterpret_cast<SdecMemory*>(0x10), &dpbFrames) == Invalid, "an unwritable memory record was accepted");
-    Require(errno == 71, "errno changed across unmapped queries");
+    Require(Faults([&] { sceSdecQueryMemorySw(reinterpret_cast<const SdecConfig*>(0x10), &record, &memory, &dpbFrames); }, "sceSdecQueryMemorySw"), "an unmapped configuration did not fault");
+    Require(errno == 71 && dpbFrames == Untouched && IsFilled(memory), "an unmapped configuration changed the outputs or errno");
+    errno = 71;
+    Require(Faults([&] { sceSdecQueryMemorySw(&config, reinterpret_cast<const SdecRecord*>(0x10), &memory, &dpbFrames); }, "sceSdecQueryMemorySw"), "an unmapped record did not fault");
+    Require(errno == 71 && dpbFrames == Untouched && IsFilled(memory), "an unmapped record changed the outputs or errno");
+    errno = 71;
+    Require(Faults([&] { sceSdecQueryMemorySw(&config, &record, &memory, reinterpret_cast<std::uint32_t*>(0x10)); }, "sceSdecQueryMemorySw"), "an unwritable DPB output did not fault");
+    Require(errno == 71 && IsFilled(memory), "an unwritable DPB output changed the memory record or errno");
+    errno = 71;
+    dpbFrames = Untouched;
+    Require(Faults([&] { sceSdecQueryMemorySw(&config, &record, reinterpret_cast<SdecMemory*>(0x10), &dpbFrames); }, "sceSdecQueryMemorySw"), "an unwritable memory record did not fault");
+    Require(errno == 71 && dpbFrames == 4, "an unwritable memory record changed errno or did not write the DPB count");
+    errno = 71;
+    Require(Faults([&] { sceSdecQueryMemorySw(nullptr, &record, &memory, &dpbFrames); }, "sceSdecQueryMemorySw"), "a null configuration did not fault");
+    Require(Faults([&] { sceSdecQueryMemorySw(&config, nullptr, &memory, &dpbFrames); }, "sceSdecQueryMemorySw"), "a null record did not fault");
+    Require(Faults([&] { sceSdecQueryMemorySw(&config, &record, nullptr, &dpbFrames); }, "sceSdecQueryMemorySw"), "a null memory record did not fault");
+    Require(errno == 71, "a null query changed errno");
 }
 
 SdecMemory Queried(const SdecConfig& config, const SdecRecord& record) {
