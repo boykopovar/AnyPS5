@@ -21587,7 +21587,11 @@ int pipelineCacheFileTests(const Device& device) {
     }
     {
         std::filesystem::remove_all(directory);
+#ifdef _WIN32
+        _putenv_s("APS5_PIPELINE_CACHE_SAVE_RETRY_MS", "50");
+#else
         setenv("APS5_PIPELINE_CACHE_SAVE_RETRY_MS", "50", 1);
+#endif
         PipelineCache retry(context, properties);
         build(retry.Handle(), 0);
         retry.SaveNow();
