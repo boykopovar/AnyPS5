@@ -31,6 +31,7 @@ struct Op {
     std::uint32_t store;
     std::uint32_t bytes;
     std::uint32_t components;
+    std::uint32_t format = 22u;
 };
 
 constexpr Op FormatX{0u, 4u, 4u, 1u};
@@ -39,6 +40,8 @@ constexpr Op Ushort{10u, 26u, 2u, 1u};
 constexpr Op Dword{12u, 28u, 4u, 1u};
 constexpr Op Dwordx2{13u, 29u, 4u, 2u};
 constexpr Op Dwordx4{14u, 30u, 4u, 4u};
+constexpr Op FormatXy{1u, 5u, 4u, 2u, 64u};
+constexpr Op FormatXyzw{3u, 7u, 4u, 4u, 77u};
 
 struct Case {
     Op op;
@@ -136,7 +139,7 @@ void Dispatch(AgcDriver::VulkanDevice& device, const Case& test, std::uint32_t w
     std::copy(program.begin(), program.end(), Code.begin());
     std::array<std::uint32_t, 8> userData{};
     const void* memoryUnderTest = test.store ? static_cast<const void*>(Target.data()) : static_cast<const void*>(Source.data());
-    const auto tested = Descriptor(memoryUnderTest, Records, test.stride, test.swizzle ? 0x80000000u : 0u, StructuredFormat | (test.indexStride << 21u) | (test.addTid ? AddTid : 0u));
+    const auto tested = Descriptor(memoryUnderTest, Records, test.stride, test.swizzle ? 0x80000000u : 0u, (StructuredFormat & ~(0x7fu << 12u)) | (test.op.format << 12u) | (test.indexStride << 21u) | (test.addTid ? AddTid : 0u));
     const auto output = Descriptor(Output.data(), Threads * 16u, 0u, 0u, RawFormat);
     std::copy(tested.begin(), tested.end(), userData.begin());
     std::copy(output.begin(), output.end(), userData.begin() + 4u);
@@ -227,6 +230,10 @@ void AddWithoutIndex(std::vector<Case>& cases) {
     cases.push_back(Load(Dword, false, false, 0u, 16u, 0u, true, 4u));
     cases.push_back(Load(Dword, false, false, 0u, 16u, 1u, true, 8u));
     cases.push_back(Load(Dwordx4, false, false, 0u, 16u, 0u, true));
+    for (std::uint32_t indexStride = 0u; indexStride < 4u; ++indexStride) {
+        cases.push_back(Load(FormatXy, true, true, 4u, 16u, indexStride));
+        cases.push_back(Load(FormatXyzw, true, true, 0u, 16u, indexStride));
+    }
     cases.push_back(Load(FormatX, true, true, 4u, 16u, 0u));
     cases.push_back(Load(FormatX, true, true, 8u, 16u, 1u));
     cases.push_back(Load(FormatX, false, true, 4u, 16u, 0u));
@@ -245,6 +252,8 @@ std::vector<Case> Cases() {
         cases.push_back(Store(Dwordx4, 0u, 16u, indexStride));
         cases.push_back(Store(Ubyte, 5u, 16u, indexStride));
         cases.push_back(Store(Ushort, 6u, 16u, indexStride));
+        cases.push_back(Store(FormatXy, 8u, 16u, indexStride));
+        cases.push_back(Store(FormatXyzw, 0u, 16u, indexStride));
     }
     return cases;
 }
