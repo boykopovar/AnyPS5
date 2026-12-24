@@ -6829,7 +6829,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
 bool StorageTexture::flushPending(std::uint64_t address, std::size_t bytes, const StorageTexture* except, const char* reason, PublishScope scope, bool* published, bool waited, VkDevice device, bool gpuAccess) {
     if (!FlushDepthPlanes(address, bytes, DepthPlaneScope::Overlapped, scope).empty()) waitForIdlePublish(reason);
     if (published != nullptr) *published = false;
-    const bool landed = LandResidentShadows(address, bytes, ResidentLand::Access, !GpuOrderedFlush(), device);
+    const bool landed = LandResidentShadows(address, bytes, ResidentLand::Access, false, device);
     const auto nothingToStore = [&] {
         auto& pending = Pending();
         if (const auto hook = flushingCheckHookForTest.load(std::memory_order_acquire)) hook(address, bytes);
