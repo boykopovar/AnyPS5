@@ -2,7 +2,7 @@
 
 ## add Functional
 
-- [Common::LibContext arena lifetime](../../../core/libs/prx/libSceNpCppWebApi/Export.cpp) (libSceNpCppWebApi) - `Common::terminate` destroys the mspace, unmaps the flexible mapping and drops the host-side state record, the arena release the module bundled with PPSA21564/PPSA23732 is recorded to perform on terminate; when an arena operation is still in flight the release runs when the last one completes, and `initialize` on the same `LibContext` waits for those operations to drain before mapping a new arena. A `String`, `Vector` body or title-provided object that outlives `terminate` finds no context record when released, and touching memory of the released arena faults on the host. Console behavior for an object used after `terminate` is unverified.
+- [Common::LibContext arena lifetime](../../../core/libs/prx/libSceNpCppWebApi/Export.cpp) (libSceNpCppWebApi) - Console behavior for an object used after `terminate` is unverified: the module bundled with PPSA21564/PPSA23732 releases the context arena on terminate, so a `String`, `Vector` body or title-provided object that outlives it finds no context record when released and touching the released arena memory faults on the host; what the console does with such an object is unmeasured.
 
 ## change [sce::Np::CppWebApi::Common::String]
 

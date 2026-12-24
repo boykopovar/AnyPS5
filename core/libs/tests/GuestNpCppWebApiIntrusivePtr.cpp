@@ -808,6 +808,85 @@ static void TestReinitializationWaitsForOperations() {
     Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0);
 }
 
+static std::atomic<int> g_stringCopyPhase{0};
+
+static void PauseStringCopyBeforeMemcpy() {
+    g_stringCopyPhase.store(1, std::memory_order_release);
+    while (g_stringCopyPhase.load(std::memory_order_acquire) != 2) std::this_thread::yield();
+}
+
+static void TestTerminateDuringStringCopyKeepsArena() {
+    alignas(8) unsigned char params[0x28];
+    std::memset(params, 0, sizeof(params));
+    _ZN3sce2Np9CppWebApi6Common10InitParamsC1Ev(params);
+    std::size_t baseline = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&baseline) == 0);
+    std::uint64_t context = 0;
+    _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(&context);
+    Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &context) == 0);
+
+    CommonString string {};
+    _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(&string, &context);
+    g_stringCopyPhase.store(0, std::memory_order_release);
+    NpCppWebApiSetStringCopyStartForTests_nid_no_patch(&PauseStringCopyBeforeMemcpy);
+    bool terminated = false;
+    std::thread terminator([&] {
+        while (g_stringCopyPhase.load(std::memory_order_acquire) != 1) std::this_thread::yield();
+        terminated = _ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0;
+        g_stringCopyPhase.store(2, std::memory_order_release);
+    });
+    const int result = _ZN3sce2Np9CppWebApi6Common6String8copyFromEPKc(&string, "arena-lifetime");
+    terminator.join();
+    NpCppWebApiSetStringCopyStartForTests_nid_no_patch(nullptr);
+    Require(result == 0);
+    Require(terminated);
+    std::size_t available = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0);
+    Require(available == baseline);
+}
+
+static void TestReinitializationDrainKeepsLiveState() {
+    alignas(8) unsigned char params[0x28];
+    std::memset(params, 0, sizeof(params));
+    _ZN3sce2Np9CppWebApi6Common10InitParamsC1Ev(params);
+    std::size_t baseline = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&baseline) == 0);
+    std::uint64_t context = 0;
+    _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(&context);
+    Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &context) == 0);
+    void* reference = NpCppWebApiContextReference(&context);
+    Require(reference != nullptr);
+    Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0);
+
+    std::atomic<bool> finished {false};
+    int drainedResult = -1;
+    std::thread draining([&] {
+        drainedResult = _ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &context);
+        finished.store(true, std::memory_order_release);
+    });
+    while (NpCppWebApiContextMspace(&context) != nullptr) std::this_thread::yield();
+    const int freshResult = _ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &context);
+    Require(freshResult == 0);
+    const std::uint64_t liveContext = context;
+    Require(liveContext != 0);
+    Require(!finished.load(std::memory_order_acquire));
+    std::size_t mapped = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&mapped) == 0);
+    Require(mapped == baseline - 2 * 0x80000);
+
+    NpCppWebApiContextDereference(reference);
+    draining.join();
+    Require(finished.load(std::memory_order_acquire));
+    Require(drainedResult == ExpectedAlreadyInitialized);
+    Require(context == liveContext);
+    std::size_t available = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0);
+    Require(available == baseline - 0x80000);
+    Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0);
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0);
+    Require(available == baseline);
+}
+
 static void TestStringSetContextMigratesBuffer() {
     NpCppWebApiTest::LibContext first;
     NpCppWebApiTest::LibContext second;
@@ -1403,6 +1482,8 @@ int main(int argc, char** argv) {
     TestLibContextLifecycle();
     TestTerminateReleasesArena();
     TestReinitializationWaitsForOperations();
+    TestTerminateDuringStringCopyKeepsArena();
+    TestReinitializationDrainKeepsLiveState();
     TestStringSetContextMigratesBuffer();
     TestVectorReserveUsesContext();
     TestVectorCopyFromKeepsHostStorage();

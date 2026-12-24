@@ -1194,15 +1194,18 @@ static std::vector<std::unique_ptr<LibContextState>> g_libContextOwned;
 
 static void ReleaseLibContextArena(LibContextState* state) {
     if (state == nullptr) return;
-    void* mspace = state->mspace;
-    void* mapping = state->mapping;
-    const std::uint64_t mappingSize = state->mappingSize;
-    state->mspace = nullptr;
-    state->mapping = nullptr;
-    state->mappingSize = 0;
-    if (mspace != nullptr) sceLibcMspaceDestroy_nid_postfix(mspace);
-    if (mapping != nullptr && mappingSize != 0) {
-        sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), static_cast<std::size_t>(mappingSize));
+    if (state->mspace != nullptr) {
+        void* mspace = state->mspace;
+        state->mspace = nullptr;
+        sceLibcMspaceDestroy_nid_postfix(mspace);
+    }
+    if (state->mapping != nullptr && state->mappingSize != 0) {
+        const int result = sceKernelMunmap(reinterpret_cast<std::uint64_t>(state->mapping),
+                                           static_cast<std::size_t>(state->mappingSize));
+        if (result == 0) {
+            state->mapping = nullptr;
+            state->mappingSize = 0;
+        }
     }
 }
 
@@ -1213,6 +1216,15 @@ static LibContextState* FindLibContextLocked(void* libContext) {
     for (LibContextState* state : g_libContextStates) {
         if (state->magic != LibContextMagic || state->context != libContext) continue;
         if (state->terminated || state == stored) return state;
+    }
+    return nullptr;
+}
+
+static LibContextState* FindLiveLibContextLocked(void* libContext) {
+    if (libContext == nullptr) return nullptr;
+    for (LibContextState* state : g_libContextStates) {
+        if (state->magic != LibContextMagic || state->context != libContext) continue;
+        if (!state->terminated && !state->destroyed) return state;
     }
     return nullptr;
 }
@@ -1257,10 +1269,10 @@ static std::unique_ptr<LibContextState> TakeLibContextOwnedLocked(LibContextStat
 
 static void DestroyLibContextLocked(LibContextState* state) {
     state->destroyed = true;
-    ReleaseLibContextArena(state);
     DetachLibContextLocked(state);
     g_libContextDestroyed.notify_all();
-    TakeLibContextOwnedLocked(state);
+    std::unique_ptr<LibContextState> owned = TakeLibContextOwnedLocked(state);
+    ReleaseLibContextArena(state);
 }
 
 static void ReleaseLibContext(LibContextState* state) {
@@ -1269,22 +1281,44 @@ static void ReleaseLibContext(LibContextState* state) {
     if (state->operations == 0 && state->released && !state->destroyed) DestroyLibContextLocked(state);
 }
 
+struct LibContextOperation {
+    LibContextState* state = nullptr;
+    LibContextOperation() = default;
+    LibContextOperation(const LibContextOperation&) = delete;
+    LibContextOperation& operator=(const LibContextOperation&) = delete;
+    ~LibContextOperation() { Reset(); }
+
+    void Reset() {
+        if (state == nullptr) return;
+        LibContextState* held = state;
+        state = nullptr;
+        ReleaseLibContext(held);
+    }
+
+    void Hold(void* libContext, const char* message) {
+        if (state != nullptr || libContext == nullptr) return;
+        state = AcquireWritableLibContext(libContext);
+        if (state == nullptr) throw std::runtime_error(message);
+    }
+};
+
 static void* LibContextAllocate(void* libContext, const std::size_t size) {
     if (libContext == nullptr) return std::malloc(size);
-    LibContextState* state = AcquireWritableLibContext(libContext);
-    if (state == nullptr) throw std::runtime_error("libSceNpCppWebApi allocates through an uninitialized or terminated LibContext");
-    void* block = sceLibcMspaceMalloc_nid_postfix(state->mspace, size);
-    ReleaseLibContext(state);
-    return block;
+    LibContextOperation operation;
+    operation.Hold(libContext, "libSceNpCppWebApi allocates through an uninitialized or terminated LibContext");
+    return sceLibcMspaceMalloc_nid_postfix(operation.state->mspace, size);
 }
 
-static void* LibContextReallocate(void* libContext, void* object, const std::size_t size) {
+static void* LibContextAllocatePinned(void* libContext, const std::size_t size, LibContextOperation& operation) {
+    if (libContext == nullptr) return std::malloc(size);
+    operation.Hold(libContext, "libSceNpCppWebApi allocates through an uninitialized or terminated LibContext");
+    return sceLibcMspaceMalloc_nid_postfix(operation.state->mspace, size);
+}
+
+static void* LibContextReallocatePinned(void* libContext, void* object, const std::size_t size, LibContextOperation& operation) {
     if (libContext == nullptr) return std::realloc(object, size);
-    LibContextState* state = AcquireWritableLibContext(libContext);
-    if (state == nullptr) throw std::runtime_error("libSceNpCppWebApi reallocates through an uninitialized or terminated LibContext");
-    void* block = sceLibcMspaceRealloc_nid_postfix(state->mspace, object, size);
-    ReleaseLibContext(state);
-    return block;
+    operation.Hold(libContext, "libSceNpCppWebApi reallocates through an uninitialized or terminated LibContext");
+    return sceLibcMspaceRealloc_nid_postfix(operation.state->mspace, object, size);
 }
 
 static void LibContextDeallocate(void* libContext, void* object) {
@@ -1299,12 +1333,12 @@ static void LibContextDeallocate(void* libContext, void* object) {
     ReleaseLibContext(state);
 }
 
-static void* AllocateContextOrHost(void* libContext, const std::size_t size) {
-    return LibContextAllocate(libContext, size);
+static void* AllocateContextOrHost(void* libContext, const std::size_t size, LibContextOperation& operation) {
+    return LibContextAllocatePinned(libContext, size, operation);
 }
 
-static void* ReallocateContextOrHost(void* libContext, void* object, const std::size_t size) {
-    return LibContextReallocate(libContext, object, size);
+static void* ReallocateContextOrHost(void* libContext, void* object, const std::size_t size, LibContextOperation& operation) {
+    return LibContextReallocatePinned(libContext, object, size, operation);
 }
 
 static void DeallocateContextOrHost(void* libContext, void* object) {
@@ -1345,6 +1379,13 @@ void* NpCppWebApiContextReference(void* libContext) {
 void NpCppWebApiContextDereference(void* reference) {
     if (reference != nullptr) ReleaseLibContext(static_cast<LibContextState*>(reference));
 }
+
+static std::atomic<void (*)()> g_stringCopyStartForTests{nullptr};
+
+extern "C" void NpCppWebApiSetStringCopyStartForTests_nid_no_patch(void (*hook)()) noexcept {
+    g_stringCopyStartForTests.store(hook, std::memory_order_release);
+}
+
 int APS5_VABI _ZN3sce2Np9CppWebApi17TitleCloudStorage2V129SetDataInfoRequestBodyFactory6createEPNS1_6Common10LibContextEPvmPNS5_12IntrusivePtrINS3_22SetDataInfoRequestBodyEEE(void* self) {
     (void)self;
     return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
@@ -1552,6 +1593,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10
         } else {
             g_libContextDestroyed.wait(lock, [existing] { return existing->destroyed; });
         }
+        if (FindLiveLibContextLocked(context) != nullptr) return LibContextAlreadyInitialized;
     }
 
     std::uint64_t mode = 0;
@@ -1925,8 +1967,10 @@ static void APS5_VABI DestroyString(void* object) {
 static int AssignString(CommonString* self, const char* text) {
     if (text == nullptr) return StringInvalidArgument;
     const std::size_t length = std::strlen(text) + 1;
-    char* buffer = static_cast<char*>(LibContextAllocate(self->libContext, length));
+    LibContextOperation operation;
+    char* buffer = static_cast<char*>(LibContextAllocatePinned(self->libContext, length, operation));
     if (buffer == nullptr) return StringOutOfMemory;
+    if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
     std::memcpy(buffer, text, length);
     LibContextDeallocate(self->libContext, self->buffer);
     self->buffer = buffer;
@@ -1966,7 +2010,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String8copyFromERKS3_(CommonString* se
         return 0;
     }
     if (source->buffer == nullptr) return StringInvalidArgument;
-    char* buffer = static_cast<char*>(LibContextAllocate(allocationContext, source->bufferSize));
+    LibContextOperation operation;
+    char* buffer = static_cast<char*>(LibContextAllocatePinned(allocationContext, source->bufferSize, operation));
     if (buffer == nullptr) return StringOutOfMemory;
     std::memcpy(buffer, source->buffer, source->bufferSize);
     LibContextDeallocate(previousContext, self->buffer);
@@ -2005,7 +2050,8 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common6String10setContextEPNS2_10LibContextE
         self->libContext = libContext;
         return;
     }
-    char* migrated = static_cast<char*>(LibContextAllocate(libContext, self->bufferSize));
+    LibContextOperation operation;
+    char* migrated = static_cast<char*>(LibContextAllocatePinned(libContext, self->bufferSize, operation));
     if (migrated == nullptr) throw std::bad_alloc();
     std::memcpy(migrated, self->buffer, self->bufferSize);
     LibContextDeallocate(self->libContext, self->buffer);
@@ -2386,8 +2432,9 @@ static VectorBody* VectorBodyFor(IntrusivePtr* self, const std::int32_t elementK
     if (body == nullptr) {
         const bool live = LibContextLive(self->libContext);
         if (self->libContext != nullptr && !live) throw std::runtime_error("libSceNpCppWebApi allocates through an uninitialized or terminated LibContext");
+        LibContextOperation operation;
         body = live
-            ? static_cast<VectorBody*>(LibContextAllocate(self->libContext, sizeof(VectorBody)))
+            ? static_cast<VectorBody*>(LibContextAllocatePinned(self->libContext, sizeof(VectorBody), operation))
             : static_cast<VectorBody*>(std::calloc(1, sizeof(VectorBody)));
         if (body == nullptr) return nullptr;
         std::memset(body, 0, sizeof(VectorBody));
@@ -2426,11 +2473,11 @@ static VectorBody* VectorBodyFor(IntrusivePtr* self, const std::int32_t elementK
     return body;
 }
 
-static bool VectorGrow(VectorBody* body, const std::size_t elementSize) {
+static bool VectorGrow(VectorBody* body, const std::size_t elementSize, LibContextOperation& operation) {
     if (body->size < body->capacity) return true;
     const std::uint64_t capacity = body->capacity != 0 ? body->capacity * 2 : 4;
     void* elements = ReallocateContextOrHost(body->libContext, body->elements,
-                                             static_cast<std::size_t>(capacity) * elementSize);
+                                             static_cast<std::size_t>(capacity) * elementSize, operation);
     if (elements == nullptr) return false;
     body->elements = elements;
     body->capacity = capacity;
@@ -2462,7 +2509,8 @@ static int VectorPushBackIntrusivePtr(IntrusivePtr* self, const IntrusivePtr* el
     VectorBody* body = VectorBodyFor(self, 1, __func__);
     if (body == nullptr) return StringOutOfMemory;
     const IntrusivePtr copy = *element;
-    if (!VectorGrow(body, sizeof(IntrusivePtr))) return StringOutOfMemory;
+    LibContextOperation operation;
+    if (!VectorGrow(body, sizeof(IntrusivePtr), operation)) return StringOutOfMemory;
     auto* elements = static_cast<IntrusivePtr*>(body->elements);
     elements[body->size] = copy;
     if (copy.object != nullptr) ReferenceCount(copy.object, ReferenceCountOffset).fetch_add(1);
@@ -2478,14 +2526,15 @@ static int VectorPushBackString(IntrusivePtr* self, const CommonString* element)
     copy.buffer = nullptr;
     copy.bufferSize = 0;
     copy.libContext = body->libContext;
+    LibContextOperation operation;
     if (element->buffer != nullptr) {
         const std::size_t length = std::strlen(element->buffer) + 1;
-        copy.buffer = static_cast<char*>(AllocateContextOrHost(body->libContext, length));
+        copy.buffer = static_cast<char*>(AllocateContextOrHost(body->libContext, length, operation));
         if (copy.buffer == nullptr) return StringOutOfMemory;
         std::memcpy(copy.buffer, element->buffer, length);
         copy.bufferSize = length;
     }
-    if (!VectorGrow(body, sizeof(CommonString))) {
+    if (!VectorGrow(body, sizeof(CommonString), operation)) {
         DeallocateContextOrHost(body->libContext, copy.buffer);
         return StringOutOfMemory;
     }
@@ -2574,12 +2623,12 @@ static bool HostIteratorNotEqual(const void* self, const void* other) {
     return static_cast<const CommonIterator*>(self)->element != static_cast<const CommonIterator*>(other)->element;
 }
 
-static bool VectorReserve(VectorBody* body, const std::size_t elementSize, const std::uint64_t count) {
+static bool VectorReserve(VectorBody* body, const std::size_t elementSize, const std::uint64_t count, LibContextOperation& operation) {
     if (body->capacity >= count) return true;
     std::uint64_t capacity = body->capacity != 0 ? body->capacity : 4;
     while (capacity < count) capacity *= 2;
     void* elements = ReallocateContextOrHost(body->libContext, body->elements,
-                                             static_cast<std::size_t>(capacity) * elementSize);
+                                             static_cast<std::size_t>(capacity) * elementSize, operation);
     if (elements == nullptr) return false;
     body->elements = elements;
     body->capacity = capacity;
@@ -2612,7 +2661,8 @@ static int HostVectorCopyFrom(IntrusivePtr* self, const IntrusivePtr* source, co
     body->size = 0;
     const std::uint64_t count = sourceBody != nullptr ? sourceBody->size : 0;
     if (count == 0) return 0;
-    if (!VectorReserve(body, sizeof(IntrusivePtr), count)) return ParameterOutOfMemory;
+    LibContextOperation operation;
+    if (!VectorReserve(body, sizeof(IntrusivePtr), count, operation)) return ParameterOutOfMemory;
     elements = static_cast<IntrusivePtr*>(body->elements);
     const auto* sourceElements = static_cast<const IntrusivePtr*>(sourceBody->elements);
     for (std::uint64_t index = 0; index < count; ++index) {
@@ -2673,7 +2723,8 @@ static int HostVectorCopyFromStrings(IntrusivePtr* self, const IntrusivePtr* sou
     body->size = 0;
     const std::uint64_t count = sourceBody != nullptr ? sourceBody->size : 0;
     if (count == 0) return 0;
-    if (!VectorReserve(body, sizeof(CommonString), count)) return ParameterOutOfMemory;
+    LibContextOperation operation;
+    if (!VectorReserve(body, sizeof(CommonString), count, operation)) return ParameterOutOfMemory;
     elements = static_cast<CommonString*>(body->elements);
     const auto* sourceElements = static_cast<const CommonString*>(sourceBody->elements);
     for (std::uint64_t index = 0; index < count; ++index) {
@@ -2684,7 +2735,7 @@ static int HostVectorCopyFromStrings(IntrusivePtr* self, const IntrusivePtr* sou
         copy.libContext = body->libContext;
         if (sourceElements[index].buffer != nullptr) {
             const std::size_t length = std::strlen(sourceElements[index].buffer) + 1;
-            copy.buffer = static_cast<char*>(AllocateContextOrHost(body->libContext, length));
+            copy.buffer = static_cast<char*>(AllocateContextOrHost(body->libContext, length, operation));
             if (copy.buffer == nullptr) {
                 body->size = index;
                 return ParameterOutOfMemory;
@@ -2859,7 +2910,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String6appendEPKc(CommonString* self, 
         ? static_cast<std::size_t>(self->bufferSize - 1) : 0;
     const std::size_t textLength = std::strlen(text);
     const std::size_t newSize = oldLength + textLength + 1;
-    char* buffer = static_cast<char*>(LibContextAllocate(self->libContext, newSize));
+    LibContextOperation operation;
+    char* buffer = static_cast<char*>(LibContextAllocatePinned(self->libContext, newSize, operation));
     if (buffer == nullptr) return StringOutOfMemory;
     if (oldLength != 0) std::memcpy(buffer, self->buffer, oldLength);
     std::memcpy(buffer + oldLength, text, textLength + 1);
@@ -7493,7 +7545,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE7reserveEi(Intrusi
     auto* body = VectorBodyFor(self, 2, __func__);
     if (body == nullptr) return VectorOutOfMemory;
     if (body->size > static_cast<std::uint64_t>(count)) return 0;
-    if (!VectorReserve(body, sizeof(CommonString), static_cast<std::uint64_t>(count))) return VectorOutOfMemory;
+    LibContextOperation operation;
+    if (!VectorReserve(body, sizeof(CommonString), static_cast<std::uint64_t>(count), operation)) return VectorOutOfMemory;
     return 0;
 }
 
