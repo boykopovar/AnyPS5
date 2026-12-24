@@ -587,7 +587,9 @@ static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info
   int memoryType = 0;
   const bool direct = QueryDirectMapping(std::max<uintptr_t>(address, info->start), &directStart, &directEnd, &physicalOffset, &memoryType);
   info->is_direct = direct ? 1u : 0u;
-  info->is_flexible = direct ? 0u : 1u;
+  const bool pooled = GuestPoolCommit(std::max<uintptr_t>(address, info->start));
+  info->is_pooled = pooled ? 1u : 0u;
+  info->is_flexible = direct || pooled ? 0u : 1u;
   if (direct) {
    info->start = std::max(info->start, directStart);
    info->end = std::min(info->end, directEnd);
