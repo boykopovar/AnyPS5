@@ -258,7 +258,9 @@ void ShutdownJoinsDrawFinisher() {
     struct ThreadState {
         std::shared_ptr<std::promise<void>> released;
         ~ThreadState() {
-            if (released != nullptr) released->set_value();
+            if (released == nullptr) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            released->set_value();
         }
     };
     auto& finisher = DrawFinisher::Get();
