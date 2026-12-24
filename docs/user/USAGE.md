@@ -84,7 +84,7 @@ relinker [options] <input> <output>
 
 ### Module directories without a standard name
 
-An explicit `--module-dir` also works when the module parent has no `sce_module`, `sce_modules` or `prx` directory. For a homebrew bundle with shared libraries beside its executable, use `--module-dir .`. No empty standard directory is needed. Without an explicit module directory, the standard-directory requirement remains.
+An explicit `--module-dir` also works when the module parent has no `sce_module`, `sce_modules` or `prx` directory. For a homebrew bundle with shared libraries beside its executable, use `--module-dir .`. No empty standard directory is needed. A file in a module directory that is an ELF or fSELF but not a module, such as the original `eboot.bin` beside an unwrapped `eboot.elf`, is skipped with a message unless its name ends in a module suffix (`.prx`, `.sprx`, `.suprx` or `.debug_prx`). Without an explicit module directory, the standard-directory requirement remains.
 
 Use `--dry-run-json` in place of `--dry-run` for scripts. A successful conversion plan writes one UTF-8 JSON object to stdout. Progress and warnings go to stderr. Conversion failures keep the dry-run exit code and leave stdout empty. Paths in the plan must be valid UTF-8. A stdout write error exits nonzero and may leave a partial JSON document.
 
