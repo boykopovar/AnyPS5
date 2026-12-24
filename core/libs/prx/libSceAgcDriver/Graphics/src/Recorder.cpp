@@ -734,7 +734,10 @@ std::atomic<std::uint64_t> validationFaults{0};
 
 bool UnlockedSettleEnabled() {
 #ifdef _WIN32
-    static const bool enabled = std::getenv("APS5_NO_UNLOCKED_HOOK_SETTLE") == nullptr;
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_UNLOCKED_HOOK_SETTLE");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
     return enabled;
 #else
     return false;
