@@ -87,6 +87,7 @@ struct ColorTarget {
     bool uintExport = false;
     bool volume = false;
     std::uint32_t pipeBankXor = 0;
+    std::uint32_t gcnBaseSwizzle = 0;
     std::uint32_t samples = 1;
     std::uint32_t coverageSamples = 1;
     std::uint32_t dccControl = 0;
@@ -113,7 +114,7 @@ struct ColorTarget {
             surfaceExtent.height == other.surfaceExtent.height && mipCount == other.mipCount && mip == other.mip && mipTail == other.mipTail &&
             clearWords == other.clearWords && slot == other.slot && depth == other.depth && depthSlice == other.depthSlice &&
             arrayAddress == other.arrayAddress && arrayLastSlice == other.arrayLastSlice && arraySlice == other.arraySlice && layers == other.layers &&
-            exportIndex == other.exportIndex && uintExport == other.uintExport && volume == other.volume && pipeBankXor == other.pipeBankXor &&
+            exportIndex == other.exportIndex && uintExport == other.uintExport && volume == other.volume && pipeBankXor == other.pipeBankXor && gcnBaseSwizzle == other.gcnBaseSwizzle &&
             samples == other.samples && coverageSamples == other.coverageSamples && dccControl == other.dccControl &&
             fmaskAddress == other.fmaskAddress && fmaskPipeBankXor == other.fmaskPipeBankXor && gcnFmaskBytes == other.gcnFmaskBytes &&
             partialWriteMask == other.partialWriteMask && mergeBlend == other.mergeBlend && staged == other.staged && stagedMask == other.stagedMask && stagedFormat == other.stagedFormat;
