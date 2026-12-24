@@ -98,6 +98,14 @@ def output_bytes(image, system, address, size):
     raise AssertionError(hex(address))
 
 
+def refusal(root, system):
+    if system != "linux" and root == "symbol":
+        return "Code analysis: invalid function range"
+    if system != "linux" and root in ("init-array", "fini-array"):
+        return "Code analysis: initializer lies outside code"
+    return None
+
+
 def convert(relinker, work, name, image, system, error=None, module=False, flags=(), warning=None):
     case = work / name
     case.mkdir()
@@ -387,7 +395,7 @@ def main():
                     for delta in (7, 12, 13):
                         name = f"{system}-{module}-route-alias-{info}-{delta}"
                         converted = convert(relinker, work, name, route_alias(info, delta), system,
-                                            "Syscall route would overwrite an interior reference" if delta < 13 else None,
+                                            warning="Syscall route would overwrite an interior reference" if delta < 13 else None,
                                             module=module)
                         if delta == 13:
                             assert output_bytes(converted.read_bytes(), system, 0x105D, 6) == bytes.fromhex("b8 25 00 00 00 c3"), name
@@ -458,7 +466,7 @@ def main():
                 run = subprocess.run([str(converted)], capture_output=True, timeout=10)
                 assert run.returncode == 37, (run.returncode, run.stderr)
             convert(relinker, work, system + "-lea-observer-overlap", lea_observer(True), system,
-                    None if system == "linux" else "Code analysis: invalid function range",
+                    refusal("symbol", system),
                     warning="Code analysis: reference enters an analyzed instruction")
             if system != "linux":
                 for plt in (0x180, 0x210):
@@ -478,7 +486,7 @@ def main():
                 for stale in (0, 0xDEADBEEF):
                     for root in ("init-array", "indirect"):
                         name = f"{system}-null-{indexed}-{stale}-{root}"
-                        convert(relinker, work, name + "-syscall", null_symbol(root, indexed, stale, SYSCALL), system,
+                        convert(relinker, work, name + "-syscall", null_symbol(root, indexed, stale, SYSCALL), system, refusal(root, system) if stale else None,
                                 warning="Forbidden syscall instruction at code offset 0x1030")
                         converted = convert(relinker, work, name, null_symbol(root, indexed, stale), system)
                         actual = output_bytes(converted.read_bytes(), system, TAIL, len(TLS))
@@ -573,7 +581,7 @@ def main():
                         assert run.returncode == 42, (root, run.returncode, run.stderr)
                 for root in ("entry", "init", "fini", "init-array", "fini-array", "symbol", "branch", "indirect"):
                     name = f"{system}-{module}-{root}"
-                    convert(relinker, work, name + "-syscall", fixture(root, SYSCALL, relocated=root.endswith("array")), system,
+                    convert(relinker, work, name + "-syscall", fixture(root, SYSCALL, relocated=root.endswith("array")), system, refusal(root, system),
                             warning="Forbidden syscall instruction at code offset 0x1030", module=module)
                     converted = convert(relinker, work, name, fixture(root, relocated=root.endswith("array")), system, module=module)
                     data = converted.read_bytes()
