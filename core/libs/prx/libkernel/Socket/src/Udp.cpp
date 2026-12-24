@@ -165,6 +165,7 @@ struct Socket : KernelSocketPoll::NativeOwner {
     bool connecting = false;
     int connectFailure = 0;
     std::mutex sendOrder;
+    std::mutex acceptMutex;
     std::mutex passageMutex;
     std::deque<Passage> passages;
     std::uint64_t sentUnits = 0;
@@ -2510,12 +2511,18 @@ static int ConnectStream(Socket& socket, const sockaddr* address, socklen_t size
     ::WSASetLastError(error);
     return error == 0 ? 0 : -1;
 }
-static void WaitForAccept(Socket& listener) {
-    if (SetNonBlockingByGuest(listener) || !Listening(listener)) return;
+static SOCKET AcceptStream(Socket& listener, sockaddr* peer, socklen_t* size) {
+    if (SetNonBlockingByGuest(listener) || !Listening(listener)) return ::accept(listener.value, peer, size);
     NativePollDescriptor entry{};
     entry.fd = listener.value;
     entry.events = POLLRDNORM;
-    while (::WSAPoll(&entry, 1, SocketCloseCheckMilliseconds) == 0) TimedWait::ReapDeliveryDrain();
+    for (;;) {
+        if (::WSAPoll(&entry, 1, SocketCloseCheckMilliseconds) != 0) {
+            std::lock_guard taking(listener.acceptMutex);
+            if (::WSAPoll(&entry, 1, 0) != 0) return ::accept(listener.value, peer, size);
+        }
+        TimedWait::ReapDeliveryDrain();
+    }
 }
 #endif
 int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint32_t length) {
@@ -2672,10 +2679,11 @@ int APS5_VABI accept_nid_postfix(int descriptor, void* address, std::uint32_t* l
     sockaddr_storage peer{};
     socklen_t size = sizeof(peer);
 #ifdef _WIN32
-    WaitForAccept(*listener);
-#endif
+    const auto native = AcceptStream(*listener, address ? reinterpret_cast<sockaddr*>(&peer) : nullptr, address ? &size : nullptr);
+#else
     const auto native = ::accept(listener->value, address ? reinterpret_cast<sockaddr*>(&peer) : nullptr,
         address ? &size : nullptr);
+#endif
     if (native == Invalid) return Fail(NativeError());
     Socket guard(native, listener->family, listener->type);
     try {
