@@ -2989,6 +2989,13 @@ const HostImport* publishPrepared(const Context& context, HostImports& state, st
         dropPrepared(state, it, lease);
         return nullptr;
     }
+#ifdef _WIN32
+    const UntrappedImport untrapped(base, bytes);
+    if (!prepared->settled && !untrapped.Held()) {
+        dropPrepared(state, it, lease);
+        return nullptr;
+    }
+#endif
     forgetPrepared(state, it);
     publish.reserved = state.heapOwedBytes != 0 && (base + bytes <= state.heapOwedBase || base >= state.heapOwedBase + state.heapOwedBytes) ? state.heapOwedBytes : 0;
 #ifdef _WIN32

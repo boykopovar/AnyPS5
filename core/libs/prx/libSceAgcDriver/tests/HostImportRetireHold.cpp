@@ -937,6 +937,35 @@ void PreparedJoinOverALoweredBudgetIsDropped() {
     ClearHostImports(context.device);
 }
 
+void TrappedPreparedJoinIsDropped() {
+    const RestoreBudget restore;
+    const RestorePreparer restorePreparer;
+    if (!HeapsWatched("trapped prepared join")) return;
+    const WatchHeaps watching;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heap;
+    heap.Grow();
+    SetHostImportWindow(Alignment);
+    SetHostImportBudget(4 * RangeBytes);
+    Expect(PrepareJoinAcross(context, heap) == heap.Address(), "the requested join was not prepared");
+    const auto trapped = static_cast<std::uintptr_t>(heap.Address(RangeBytes));
+    if (!GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(+[](std::uintptr_t, std::uintptr_t) {}) || !GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(trapped, 4096)) {
+        std::printf("skipped the trapped prepared join case: reads cannot be trapped here\n");
+        ClearHostImports(context.device);
+        return;
+    }
+    const auto before = PreparedJoinCounters();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Expect(!PublishPreparedJoin(context, heap.Address()), "a prepared join was published over read-trapped pages");
+    }
+    const auto after = PreparedJoinCounters();
+    Expect(after.dropped == before.dropped + 1 && after.published == before.published, "a prepared join over read-trapped pages was not counted as dropped");
+    ClearHostImports(context.device);
+    GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(trapped, 4096);
+}
+
 void ReplacedPreparedJoinStaysUnwatched() {
     const RestoreBudget restore;
     const RestorePreparer restorePreparer;
@@ -1057,6 +1086,7 @@ int main() {
         DroppedPreparedJoinRewatches(false);
         DroppedPreparedJoinRewatches(true);
         PreparedJoinOverALoweredBudgetIsDropped();
+        TrappedPreparedJoinIsDropped();
         ReplacedPreparedJoinStaysUnwatched();
         AdoptedImportsRewatchPreparedJoins();
         SwitchedPendingJoinMadeInPlace();
