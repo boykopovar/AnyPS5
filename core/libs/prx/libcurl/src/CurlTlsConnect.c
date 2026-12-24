@@ -8,20 +8,10 @@
 
 CURLcode CurlHostTlsConnect_nid_no_patch(struct Curl_easy* data, struct connectdata* conn, bool isproxy, int sockindex, bool* done);
 
-static int IgnoreHostName(void* state, mbedtls_x509_crt* certificate, int depth, uint32_t* flags) {
-    (void)state;
-    (void)certificate;
-    (void)depth;
-    *flags &= ~(uint32_t)MBEDTLS_X509_BADCERT_CN_MISMATCH;
-    return 0;
-}
-
 static CURLcode RequireVerifiedPeer(CURL* easy, void* config, void* state) {
     const struct connectdata* conn = ((struct Curl_easy*)easy)->conn;
     (void)state;
-    if (!SSL_CONN_CONFIG(verifypeer)) return CURLE_OK;
-    if (!SSL_CONN_CONFIG(verifyhost)) mbedtls_ssl_conf_verify(config, IgnoreHostName, NULL);
-    mbedtls_ssl_conf_authmode(config, MBEDTLS_SSL_VERIFY_REQUIRED);
+    if (SSL_CONN_CONFIG(verifypeer) && SSL_CONN_CONFIG(verifyhost)) mbedtls_ssl_conf_authmode(config, MBEDTLS_SSL_VERIFY_REQUIRED);
     return CURLE_OK;
 }
 

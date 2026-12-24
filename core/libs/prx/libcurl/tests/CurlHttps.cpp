@@ -370,6 +370,7 @@ void TestPeerVerification(const GuestFiles& files) {
              Case{"localhost", nullptr, 0, 2, CURLE_OK},
              Case{"127.0.0.1", &files.root, 0, 2, CURLE_PEER_FAILED_VERIFICATION},
              Case{"127.0.0.1", nullptr, 0, 2, CURLE_PEER_FAILED_VERIFICATION},
+             Case{"localhost", &files.stranger, 1, 0, CURLE_PEER_FAILED_VERIFICATION},
              Case{"127.0.0.1", nullptr, 0, 0, CURLE_OK}}) {
         Server server;
         {
@@ -414,7 +415,6 @@ void TestClientCertificateNeedsVerifiedServer(const GuestFiles& files) {
     for (const auto& [host, authority, verifyPeer, verifyHost, expected] : {
              Case{"localhost", &files.stranger, 1, 2, CURLE_PEER_FAILED_VERIFICATION},
              Case{"localhost", nullptr, 1, 2, CURLE_PEER_FAILED_VERIFICATION},
-             Case{"localhost", &files.stranger, 1, 0, CURLE_PEER_FAILED_VERIFICATION},
              Case{"127.0.0.1", &files.root, 1, 2, CURLE_PEER_FAILED_VERIFICATION},
              Case{"127.0.0.1", &files.root, 1, 0, CURLE_OK},
              Case{"localhost", &files.stranger, 0, 2, CURLE_OK}}) {
