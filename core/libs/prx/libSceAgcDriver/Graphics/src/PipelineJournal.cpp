@@ -1434,6 +1434,7 @@ public:
     void Cancel() override { stop.request_stop(); }
 
     void Wait() override {
+        std::lock_guard lock(waiting);
         for (auto& worker : workers) {
             if (worker.joinable()) worker.join();
         }
@@ -1600,7 +1601,16 @@ private:
                 case ComputePipelineReplayStatus::Cancelled:
                     outcome("cancelled");
                     break;
+                case ComputePipelineReplayStatus::Skipped:
+                    counters.skipped.fetch_add(1, std::memory_order_relaxed);
+                    outcome("skipped", "(compile-only replay)");
+                    break;
             }
+            return;
+        }
+        if (hooks.computeOnly) {
+            counters.skipped.fetch_add(1, std::memory_order_relaxed);
+            outcome("skipped", "(compute-only replay)");
             return;
         }
         std::vector<const std::pair<const ShaderRecompiler::PipelineIdentity, LoadedModule>*> modules;
@@ -1686,6 +1696,7 @@ private:
 
     Context context;
     PipelineJournalHooks hooks;
+    std::mutex waiting;
     std::vector<std::thread> workers;
     std::once_flag loadOnce;
     LoadedJournal loaded;
