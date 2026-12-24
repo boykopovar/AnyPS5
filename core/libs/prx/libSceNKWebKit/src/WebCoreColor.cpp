@@ -82,7 +82,8 @@ bool SameColor(const Color& a, const Color& b, const char* function) {
     OutOfLineComponents second{};
     if (!GuestCopyIn_nid_no_patch(&first, Components(a), sizeof(first))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     if (!GuestCopyIn_nid_no_patch(&second, Components(b), sizeof(second))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    return std::equal(std::begin(first.components), std::end(first.components), std::begin(second.components));
+    const auto same = [](float x, float y) { return x == y || (std::isnan(x) && std::isnan(y)); };
+    return std::equal(std::begin(first.components), std::end(first.components), std::begin(second.components), same);
 }
 
 void RequireWritableRefCount(const Color& c, const char* function) {

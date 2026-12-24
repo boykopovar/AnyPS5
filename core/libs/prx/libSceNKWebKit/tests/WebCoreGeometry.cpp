@@ -576,10 +576,15 @@ static void TestColorOutOfLineCopyAssign() {
     WebCore::Color self = RawColor(OutOfLineBits(none));
     _ZN7WebCore5ColoraSERKS0_(&self, self);
     Require(self.m_colorAndFlags == OutOfLineBits(none) && none->refCount == 1);
+    _ZN7WebCore5ColoraSEOS0_(&self, std::move(self));
+    Require(self.m_colorAndFlags == OutOfLineBits(none) && none->refCount == 1);
+    auto* alsoNone = NewColorComponents(1, 0.3f, std::numeric_limits<float>::quiet_NaN());
+    _ZN7WebCore5ColoraSERKS0_(&self, RawColor(OutOfLineBits(alsoNone)));
+    Require(self.m_colorAndFlags == OutOfLineBits(none) && none->refCount == 1 && alsoNone->refCount == 1);
 
     _ZN7WebCore5ColoraSERKS0_(&self, RawColor(inlineBits));
     Require(self.m_colorAndFlags == inlineBits);
-    for (auto* components : {old, incoming, equal}) _ZN3WTF8fastFreeEPv(components);
+    for (auto* components : {old, incoming, equal, alsoNone}) _ZN3WTF8fastFreeEPv(components);
 }
 
 static void TestColorOutOfLineMoveAssign() {
