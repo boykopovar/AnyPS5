@@ -1,6 +1,7 @@
 import argparse
 import errno
 import hashlib
+import io
 import json
 import math
 import os
@@ -52,6 +53,23 @@ def sha256(path):
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def file_signature(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def cached_sha256(path, cache):
+    signature = file_signature(path)
+    previous = cache.get(path)
+    if previous is not None and previous[0] == signature:
+        return previous[1]
+    digest = sha256(path)
+    if file_signature(path) != signature:
+        raise ValueError(f"{path}: file changed during hashing")
+    cache[path] = (signature, digest)
+    return digest
 
 
 def command_line(arguments):
@@ -162,21 +180,47 @@ def validate_metadata(entry):
     return metadata
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def print_metadata(metadata):
     for field, label in (("id", "ID"), ("name", "Name"), ("category", "Category"),
                          ("description", "Description"), ("revision", "Revision"),
                          ("notes", "Notes"), ("source", "Source")):
         if field in metadata:
-            print(f"  {label}: {metadata[field]}")
+            write_stdout(f"  {label}: {metadata[field]}\n")
     for contributor in metadata.get("contributors", []):
-        print(f"  Contributor: {contributor}")
+        write_stdout(f"  Contributor: {contributor}\n")
     for record in metadata.get("tested", []):
         detail = f"{record['stage']} {record['result']}"
         if "environment" in record:
             detail += f" on {record['environment']}"
         if "date" in record:
             detail += f" ({record['date']})"
-        print(f"  Tested: {detail}: {record['evidence']}")
+        write_stdout(f"  Tested: {detail}: {record['evidence']}\n")
 
 
 def validate_entry(directory, entry):
@@ -243,15 +287,19 @@ def main(argv=None):
     report = {"schemaVersion": 1, "status": "error", "entries": []}
 
     def emit(*values, **options):
-        if not args.json:
+        if args.json:
+            return
+        if options.get("file") is sys.stderr:
             print(*values, **options)
+            return
+        write_stdout(options.get("sep", " ").join(str(value) for value in values) + options.get("end", "\n"))
 
     def finish(code, status, error=None):
         report["status"] = status
         if error is not None:
             report["error"] = str(error)
         if args.json:
-            print(json.dumps(report, sort_keys=True, allow_nan=False))
+            write_stdout(json.dumps(report, sort_keys=True, allow_nan=False) + "\n")
         return code
     prefix = "No verified catalog entries" if args.list_verified else "No recommendation"
     try:
@@ -277,6 +325,7 @@ def main(argv=None):
             confined(root, executable)
         catalog = resolve_path(args.catalog)
         matches = []
+        hash_cache = {}
         entries = load_catalog(catalog, title, version)
         if not entries:
             emit(f"{prefix}: no catalog entry for {title} {version}.")
@@ -296,7 +345,7 @@ def main(argv=None):
             for name, expected in targets.items():
                 try:
                     source = resolve_path(args.input) if name == args.input.name else confined(root, name)
-                    actual = sha256(source)
+                    actual = cached_sha256(source, hash_cache)
                     if actual != expected:
                         errors.append(f"{name}: SHA-256 mismatch ({actual})")
                 except (OSError, ValueError) as error:

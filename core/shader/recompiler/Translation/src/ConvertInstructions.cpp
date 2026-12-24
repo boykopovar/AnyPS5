@@ -119,7 +119,14 @@ void TranslationContext::vCvtF16F32(const RdnaInstruction& inst) {
 
 void TranslationContext::vCvtF32F16(const RdnaInstruction& inst) {
     const IrF32 value = flushF16InputValue(readF16AsF32(sourceAt(inst, 0u)));
-    writeOperand(inst.destination, &value.Value());
+    if (!ieeeMode) {
+        writeOperand(inst.destination, &value.Value());
+        return;
+    }
+    const IrU32 bits(ir.BitCastU32(value.Value()));
+    const IrU1 nan(ir.UGreaterThan(ir.BitwiseAnd(bits.Value(), ir.Constant(0x7fffffffu)), ir.Constant(0x7f800000u)));
+    const IrF32 quieted(ir.BitCastF32(ir.Select(nan.Value(), quietNan32(bits).Value(), bits.Value())));
+    writeOperand(inst.destination, &quieted.Value());
 }
 
 void TranslationContext::vCvtF1616(const RdnaInstruction& inst, bool signedValue) {
@@ -238,7 +245,7 @@ void TranslationContext::vPackB32F16(const RdnaInstruction& inst) {
     const auto half = [&](std::uint32_t index) {
         const IrU32 bits = flushF16Input(readF16Bits(sourceAt(inst, index)));
         const IrU1 nan(ir.UGreaterThan(ir.BitwiseAnd(bits.Value(), ir.Constant(0x7fffu)), ir.Constant(0x7c00u)));
-        return IrU32(ir.Select(nan.Value(), quietNan16(bits).Value(), bits.Value()));
+        return clampF16Bits(inst.destination, IrU32(ir.Select(nan.Value(), quietNan16(bits).Value(), bits.Value())));
     };
     const IrU32 low = half(0u);
     const IrU32 high(ir.ShiftLeftLogical(half(1u).Value(), ir.Constant(16u)));

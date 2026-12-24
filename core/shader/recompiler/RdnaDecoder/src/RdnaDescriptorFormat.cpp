@@ -14,7 +14,7 @@ struct FormatInfo {
     bool sint32;
 };
 
-constexpr std::array<FormatInfo, 103> kFormatInfoTable {{
+constexpr std::array<FormatInfo, 104> kFormatInfoTable {{
     {IrBufferFormat::Format8UNorm, true, false, false},
     {IrBufferFormat::Format8SNorm, true, false, false},
     {IrBufferFormat::Format8UScaled, true, false, false},
@@ -91,6 +91,7 @@ constexpr std::array<FormatInfo, 103> kFormatInfoTable {{
     {IrBufferFormat::Format4_4_4_4UNorm, true, false, false},
     {IrBufferFormat::Format8_24UNorm, true, false, false},
     {IrBufferFormat::Format4_4UNorm, true, false, false},
+    {IrBufferFormat::FormatX24_8_32Float, true, false, false},
     {IrBufferFormat::Fmask8_S2_F1, true, false, false},
     {IrBufferFormat::Fmask8_S4_F1, true, false, false},
     {IrBufferFormat::Fmask8_S8_F1, true, false, false},
@@ -147,8 +148,12 @@ std::optional<FmaskLayout> FmaskLayoutOf(IrBufferFormat format) {
         case IrBufferFormat::Fmask8_S4_F2: return FmaskLayout{4u, 2u, 2u, 8u};
         case IrBufferFormat::Fmask8_S4_F4: return FmaskLayout{4u, 4u, 2u, 8u};
         case IrBufferFormat::Fmask16_S8_F2: return FmaskLayout{8u, 2u, 2u, 16u};
+        case IrBufferFormat::Fmask16_S16_F1: return FmaskLayout{16u, 1u, 1u, 16u};
+        case IrBufferFormat::Fmask32_S16_F2: return FmaskLayout{16u, 2u, 2u, 32u};
         case IrBufferFormat::Fmask32_S8_F4: return FmaskLayout{8u, 4u, 4u, 32u};
         case IrBufferFormat::Fmask32_S8_F8: return FmaskLayout{8u, 8u, 4u, 32u};
+        case IrBufferFormat::Fmask64_S16_F4: return FmaskLayout{16u, 4u, 4u, 64u};
+        case IrBufferFormat::Fmask64_S16_F8: return FmaskLayout{16u, 8u, 4u, 64u};
         default: return std::nullopt;
     }
 }

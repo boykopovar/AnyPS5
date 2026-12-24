@@ -1,6 +1,10 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl/include/Api.hpp"
+#include "prx/libSceLibreSsl3/include/X509.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/general/VabiMacros.hpp"
 
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -8,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -40,17 +45,6 @@ void Require(bool condition, std::source_location location = std::source_locatio
     if (condition) return;
     std::fprintf(stderr, "LibreSSL3 X509_check_akid check failed at line %u\n", location.line());
     std::abort();
-}
-
-template<typename TAction>
-void RequireNotImplemented(TAction action, std::source_location location = std::source_location::current()) {
-    try {
-        action();
-    } catch (const std::runtime_error&) {
-        return;
-    } catch (...) {
-    }
-    Require(false, location);
 }
 
 template<typename TAction>
@@ -221,7 +215,11 @@ void TestIssuerName() {
     LibreSslX509Name modified{nullptr, 1, &encoding, sameCanon.data(), 4};
     Names modifiedName({{DirectoryName, &modified}});
     id.issuer = &modifiedName.stack;
-    RequireNotImplemented([&] { fixture.Check(&id); });
+    RequireInvalidArgument([&] { fixture.Check(&id); });
+    LibreSslX509Name modifiedWithoutEncoding{nullptr, 1, nullptr, sameCanon.data(), 4};
+    Names modifiedWithoutEncodingName({{DirectoryName, &modifiedWithoutEncoding}});
+    id.issuer = &modifiedWithoutEncodingName.stack;
+    RequireInvalidArgument([&] { fixture.Check(&id); });
 
     Names nullEntry({});
     nullEntry.pointers.push_back(nullptr);
@@ -229,6 +227,74 @@ void TestIssuerName() {
     nullEntry.stack.data = nullEntry.pointers.data();
     id.issuer = &nullEntry.stack;
     RequireInvalidArgument([&] { fixture.Check(&id); });
+}
+
+void* APS5_VABI Allocate_nid_no_patch(std::size_t size) { return std::malloc(size == 0 ? 1 : size); }
+void APS5_VABI Free_nid_no_patch(void* pointer) { std::free(pointer); }
+void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) { return std::calloc(count == 0 ? 1 : count, size == 0 ? 1 : size); }
+void* APS5_VABI Reallocate_nid_no_patch(void* pointer, std::size_t size) { return std::realloc(pointer, size == 0 ? 1 : size); }
+void* APS5_VABI UnexpectedAlign_nid_no_patch(std::size_t, std::size_t) { throw std::runtime_error("unexpected aligned allocation"); }
+void* APS5_VABI UnexpectedRealign_nid_no_patch(void*, std::size_t, std::size_t) { throw std::runtime_error("unexpected aligned reallocation"); }
+int APS5_VABI UnexpectedPosixAlign_nid_no_patch(void**, std::size_t, std::size_t) { throw std::runtime_error("unexpected posix_memalign"); }
+
+LibreSslX509Name* DecodeName(const std::vector<unsigned char>& der) {
+    std::span<const unsigned char> input(der);
+    LibreSslX509Name* name = LibreSsl3DecodeX509Name_nid_no_patch(input);
+    Require(name != nullptr && input.empty());
+    return name;
+}
+
+std::vector<unsigned char> CommonNameDer(const char* text) {
+    const std::size_t length = std::strlen(text);
+    std::vector<unsigned char> der{0x30, static_cast<unsigned char>(length + 11), 0x31, static_cast<unsigned char>(length + 9),
+        0x30, static_cast<unsigned char>(length + 7), 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, static_cast<unsigned char>(length)};
+    der.insert(der.end(), text, text + length);
+    return der;
+}
+
+void TestModifiedIssuerName() {
+    Fixture fixture;
+    LibreSslX509Name* issuer = DecodeName(CommonNameDer("Test CA"));
+    fixture.info.issuer = issuer;
+    LibreSslX509Name* name = DecodeName(CommonNameDer("Test CA"));
+    auto* entry = reinterpret_cast<LibreSslX509NameEntry*>(name->entries->data[0]);
+    auto* value = static_cast<Asn1String*>(entry->value);
+    auto* buffer = static_cast<BufMem*>(name->bytes);
+    Names names({{DirectoryName, name}});
+    AuthorityKeyId id{nullptr, &names.stack, nullptr};
+    Require(fixture.Check(&id) == 0);
+
+    std::memcpy(value->data, "TEST CA", 7);
+    name->modified = 1;
+    Require(fixture.Check(&id) == 0);
+    Require(name->modified == 0);
+    const std::vector<unsigned char> upper = CommonNameDer("TEST CA");
+    Require(buffer->length == upper.size() && std::memcmp(buffer->data, upper.data(), upper.size()) == 0);
+    Require(name->canonEnclen == issuer->canonEnclen && std::memcmp(name->canonEnc, issuer->canonEnc, static_cast<std::size_t>(issuer->canonEnclen)) == 0);
+
+    std::memcpy(value->data, "Best CA", 7);
+    Require(fixture.Check(&id) == 0);
+    name->modified = 1;
+    Require(fixture.Check(&id) == 31);
+    Require(name->modified == 0);
+
+    std::memcpy(value->data, "Test CA", 7);
+    entry->set = -1;
+    name->modified = 1;
+    Require(fixture.Check(&id) == 31);
+    Require(ERR_get_error_nid_postfix() == 0x0dfff041u && ERR_get_error_nid_postfix() == 0);
+    Require(name->modified == 1);
+    entry->set = 0;
+    Require(fixture.Check(&id) == 0);
+    Require(name->modified == 0);
+
+    const std::size_t length = buffer->length;
+    buffer->length = std::size_t{0x80000000};
+    Require(fixture.Check(&id) == 0);
+    name->modified = 1;
+    buffer->max = 0;
+    Require(fixture.Check(&id) == 0);
+    Require(buffer->length == length && buffer->max == (length + 3) / 3 * 4);
 }
 
 void TestOrder() {
@@ -244,10 +310,20 @@ void TestOrder() {
 }
 
 int main() {
+    std::array<void*, 10> api{
+        reinterpret_cast<void*>(Allocate_nid_no_patch),
+        reinterpret_cast<void*>(Free_nid_no_patch),
+        reinterpret_cast<void*>(Callocate_nid_no_patch),
+        reinterpret_cast<void*>(Reallocate_nid_no_patch),
+        reinterpret_cast<void*>(UnexpectedAlign_nid_no_patch),
+        reinterpret_cast<void*>(UnexpectedRealign_nid_no_patch),
+        reinterpret_cast<void*>(UnexpectedPosixAlign_nid_no_patch)};
+    ApplicationHeapRegister_nid_no_patch(api.data());
     TestNullAndEmpty();
     TestKeyId();
     TestSerial();
     TestIssuerName();
+    TestModifiedIssuerName();
     TestOrder();
     return 0;
 }
