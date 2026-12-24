@@ -1303,6 +1303,22 @@ struct ComparedSharing {
 void CheckComparedSharingGenerations() {
     {
         ComparedSharing fixture;
+        fixture.Share();
+        const auto neighbour = fixture.base + Block;
+        Require(Watched(fixture.base, ComparedSharing::bytes), "the compared block and its neighbour are not both covered");
+        Require(fixture.Collect(fixture.base) == 0 && fixture.Collect(neighbour) != 0, "only the neighbour of shared compared memory should be collected");
+        const auto since = TrackerGeneration();
+        fixture.memory[Block + 8] = 0x5a;
+        Require(fixture.memory[ComparedSharing::bytes + Block + 8] == 0x5a, "the second mapping does not see the store beside compared memory");
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+        const std::vector<std::pair<std::uint64_t, std::uint64_t>> stored{{neighbour, neighbour + 4096}};
+        const auto next = CollectWrittenBlocks(fixture.base, ComparedSharing::bytes, since, written);
+        Require(written == stored, "a query over shared compared memory and its neighbour did not list exactly the neighbour's store");
+        CollectWrittenBlocks(fixture.base, ComparedSharing::bytes, next, written);
+        Require(written.empty(), "a query over shared compared memory and its neighbour listed a store already collected");
+    }
+    {
+        ComparedSharing fixture;
         const auto g0 = TrackerGeneration();
         Require(UnchangedSince(fixture.base, Block, g0) && !WrittenSince(fixture.base, Block, g0), "rewatched resident direct memory reads as written before any store");
         fixture.memory[16] = 0x21;
@@ -2969,6 +2985,56 @@ void CheckAdoptLatestEpoch() {
     Require(keptOwn, "adopting the newest collect epoch moved a thread off its own");
 }
 
+void CheckBlocksUnchangedSince() {
+    constexpr std::size_t bytes = 3 * Block;
+    auto* memory = static_cast<std::uint8_t*>(AllocateWatched(bytes));
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    std::memset(memory, 0x33, bytes);
+    BumpCollectEpoch();
+    const auto gen0 = CollectWritesUncached(base, bytes);
+    Require(gen0 != 0, "the block-unchanged fixture was not collected");
+
+    std::array<std::uint64_t, 3> gens{gen0, gen0, gen0};
+    std::array<std::uint8_t, 3> changed{};
+    std::array<std::uint8_t, 3> cpu{};
+    std::uint64_t observed = 0;
+    Require(ChangedBlocks(base, bytes, gens, changed, cpu, &observed), "ChangedBlocks with observedGeneration failed");
+    Require(observed >= gen0, "observedGeneration was older than the collected generation");
+    Require(changed[0] == BlockUnchanged && changed[1] == BlockUnchanged && changed[2] == BlockUnchanged, "clean blocks reported written");
+
+    std::array<UnchangedQuery, 3> queries{{{base, Block, observed}, {base + Block, Block, observed}, {base + 2 * Block, Block, observed}}};
+    std::array<std::uint8_t, 3> unchanged{};
+    BlocksUnchangedSince(queries, unchanged);
+    Require(unchanged[0] == 1 && unchanged[1] == 1 && unchanged[2] == 1, "clean blocks did not report unchanged");
+
+    const auto drvGen = MarkWritten(base + Block + 16, 4);
+    Require(drvGen > observed, "driver write did not advance generation");
+    BlocksUnchangedSince(queries, unchanged);
+    Require(unchanged[0] == 1 && unchanged[1] == 0 && unchanged[2] == 1, "driver write did not invalidate only its own block");
+
+    static_cast<volatile std::uint8_t*>(memory)[2 * Block + 8] = 0x44;
+    const auto cpuGen = CollectWritesUncached(base + 2 * Block, Block);
+    Require(cpuGen > drvGen, "CPU collect did not advance generation");
+    BlocksUnchangedSince(queries, unchanged);
+    Require(unchanged[0] == 1 && unchanged[1] == 0 && unchanged[2] == 0, "CPU write did not invalidate its block");
+
+    gens = {gen0, drvGen, cpuGen};
+    std::uint64_t observedAfter = 0;
+    Require(ChangedBlocks(base, bytes, gens, changed, cpu, &observedAfter), "ChangedBlocks after writes failed");
+    Require(observedAfter >= cpuGen && changed[0] == BlockUnchanged && changed[1] == BlockUnchanged && changed[2] == BlockUnchanged, "updated generations were not clean");
+    const std::array<UnchangedQuery, 2> afterQueries{{{base, bytes, observedAfter}, {base, Block, 0}}};
+    std::array<std::uint8_t, 2> afterUnchanged{};
+    BlocksUnchangedSince(afterQueries, afterUnchanged);
+    Require(afterUnchanged[0] == 1 && afterUnchanged[1] == 0, "verified generation query or zero-generation query misbehaved");
+
+    Unwatch(base, Block);
+    std::uint64_t unwatchedObserved = 1;
+    Require(!ChangedBlocks(base, Block, std::span(gens).subspan(0, 1), std::span(changed).subspan(0, 1), std::span(cpu).subspan(0, 1), &unwatchedObserved), "unwatched ChangedBlocks succeeded");
+    Require(unwatchedObserved == 0, "unwatched ChangedBlocks left non-zero observedGeneration");
+    BlocksUnchangedSince(std::span(afterQueries).subspan(0, 1), std::span(afterUnchanged).subspan(0, 1));
+    Require(afterUnchanged[0] == 0, "unwatched range reported unchanged");
+}
+
 void CheckGenerationWrap() {
     constexpr std::uint64_t Wrap = std::uint64_t{1} << 32u;
     constexpr std::size_t bytes = 192 * Block;
@@ -3255,6 +3321,7 @@ int main(int argc, char** argv) {
         CheckUnwatchHooks();
         CheckCommittedRanges();
         CheckAdoptLatestEpoch();
+        CheckBlocksUnchangedSince();
 #ifndef _WIN32
         CheckOwnStoreImages();
 #endif

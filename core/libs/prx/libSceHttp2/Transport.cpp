@@ -8,6 +8,7 @@
 #endif
 
 #include "Transport.hpp"
+#include "common/DnsOverride.hpp"
 #include "Cookies.hpp"
 #include "GuestAccess.hpp"
 #include "prx/libSceHttp/include/Http.hpp"
@@ -55,6 +56,7 @@ constexpr int ConnectTimedOut = static_cast<int>(0x817b1221);
 constexpr int ReceiveTimedOut = static_cast<int>(0x817b1222);
 constexpr int SendTimedOut = static_cast<int>(0x817b1223);
 constexpr int ConnectionReset = static_cast<int>(0x80410136);
+constexpr int BrokenPipe = static_cast<int>(0x80410120);
 constexpr int GoawayReceived = static_cast<int>(0x817b120a);
 constexpr int StreamReset = static_cast<int>(0x817b122a);
 constexpr std::uint32_t MeasuredStreamErrors = 13;
@@ -298,7 +300,7 @@ private:
                 const auto service = std::to_string(job->port);
                 const auto hook = LookupHookSlot().load(std::memory_order_acquire);
                 const int hooked = hook != nullptr ? hook(job->host.c_str()) : 0;
-                const int result = hooked != 0 ? hooked : getaddrinfo(job->host.c_str(), service.c_str(), &hints, &raw);
+                const int result = hooked != 0 ? hooked : getaddrinfo(DnsOverride::LookupNode(job->host).c_str(), service.c_str(), &hints, &raw);
                 std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(raw, freeaddrinfo);
                 if (result != 0) job->error = result == EAI_AGAIN ? static_cast<int>(0x804101e2) : static_cast<int>(0x804101e6);
                 for (auto* entry = raw; entry; entry = entry->ai_next) {
@@ -506,7 +508,7 @@ struct Request::State {
         const int decision = state.InvokeCallback(*state.callbackLock, [&] {
             return state.settings.sslCallback(context, errors, certificates, count, state.settings.sslArgument);
         });
-        return decision == 0 ? 0 : -1;
+        return decision;
     }
 
     void ReceiveCookie(std::string_view value) {
@@ -744,7 +746,7 @@ struct Request::State {
             return WantWrite;
         }
         if (count == WantRead || count == WantWrite) errno = savedErrno;
-        if (!url.secure && count == ConnectionReset) Raise(ConnectionReset, "sceHttp2: connection reset during write");
+        if (!url.secure && (count == ConnectionReset || count == BrokenPipe)) Raise(ConnectionReset, "sceHttp2: connection reset during write");
         Require((count > 0 && static_cast<std::uint64_t>(count) <= size) || count == WantRead || count == WantWrite,
             "sceHttp2: write failed; console error mapping is unknown");
         return static_cast<int>(count);
