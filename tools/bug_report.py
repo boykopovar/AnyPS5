@@ -1,7 +1,9 @@
 import codecs
 import argparse
 from contextlib import suppress
+import ctypes
 import errno
+from functools import lru_cache
 import getpass
 import io
 from io import BytesIO, TextIOWrapper
@@ -53,13 +55,22 @@ class AmbiguousLogEncoding(ValueError):
     pass
 
 
+@lru_cache
+def short_path(path):
+    if sys.platform != "win32" or path[1:2] != ":":
+        return path
+    buffer = ctypes.create_unicode_buffer(32768)
+    return buffer.value if ctypes.windll.kernel32.GetShortPathNameW(path, buffer, len(buffer)) else path
+
+
 def redact(text, *, home, user, host):
     windows_home = re.match(r"^(?:[a-zA-Z]:[\\/]|\\\\)", home or "") is not None
     if home and len(home) >= 3:
         if windows_home:
-            parts = re.split(r"[\\/]", home.rstrip("\\/"))
-            pattern = r"[\\/]".join(re.escape(part) for part in parts)
-            text = re.sub(pattern + r"(?![\w-]|\.+[\w-])", "~", text, flags=re.IGNORECASE)
+            for path in dict.fromkeys((home, short_path(home))):
+                parts = re.split(r"[\\/]", path.rstrip("\\/"))
+                pattern = r"[\\/]".join(re.escape(part) for part in parts)
+                text = re.sub(pattern + r"(?![\w-]|\.+[\w-])", "~", text, flags=re.IGNORECASE)
         elif home.rstrip("/"):
             text = re.sub(re.escape(home.rstrip("/")) + r"(?![\w-]|\.+[\w-])", "~", text)
     if user and len(user) >= 2:

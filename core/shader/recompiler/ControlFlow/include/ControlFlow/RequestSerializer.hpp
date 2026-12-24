@@ -46,13 +46,8 @@ namespace ShaderRecompiler {
         RecompileRequest request{};
     };
 
-    inline constexpr std::uint32_t ReplayOptionsRequestVersion = 68u;
-    inline constexpr std::uint32_t GcnGuestShadersRequestVersion = 69u;
-    inline constexpr std::uint32_t DescriptorLimitsRequestVersion = 74u;
-    inline constexpr std::uint32_t BindlessImagesRequestVersion = 75u;
-    inline constexpr std::uint32_t GraphicsFieldsRequestVersion = 76u;
-    inline constexpr std::uint32_t BindlessGraphicsFieldsRequestVersion = 77u;
-    inline constexpr std::uint32_t GcnGuestShadersVersionOffset = 4u;
+    inline constexpr std::uint32_t DescriptorLimitsRequestVersion = 83u;
+    inline constexpr std::uint32_t GraphicsFieldsRequestVersion = 84u;
     inline constexpr std::uint32_t RuntimeGraphicsFieldsOff = 0u;
     inline constexpr std::uint32_t RuntimeGraphicsFieldsAll = 1u;
     inline constexpr std::uint32_t RuntimeGraphicsFieldsStride = 2u;
