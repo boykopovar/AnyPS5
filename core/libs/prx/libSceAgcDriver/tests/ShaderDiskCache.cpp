@@ -2387,7 +2387,7 @@ void verifySpecializationLiveness() {
     emit(spv::OpLabel, {11u});
     emit(spv::OpLoad, {3u, 12u, 8u});
     emit(spv::OpIMul, {3u, 13u, 12u, 7u});
-    emit(spv::OpIAdd, {3u, 14u, 13u, 7u});
+    emit(spv::OpIAdd, {3u, 14u, 13u, 12u});
     emit(spv::OpCopyObject, {3u, 15u, 12u});
     emit(spv::OpCopyObject, {3u, 16u, 15u});
     emit(spv::OpIAdd, {3u, 17u, 16u, 7u});
