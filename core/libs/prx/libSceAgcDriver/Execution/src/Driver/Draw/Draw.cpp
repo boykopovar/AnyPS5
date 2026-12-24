@@ -1318,7 +1318,8 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         stages.insert(std::next(evaluation), Graphics::CompiledShader{Stage::Geometry, &results.back(), 0});
     }
     const bool lastVertexPatches = programs.size() == 2u && programResults[0] != nullptr && programResults[1] != nullptr && Graphics::LastVertexPatches(graphics, stages, localDevice->ProvokingVertexLast(), localDevice->Target().tessellation.has_value(), localDevice->PrimitiveListRestart(), drawParameters.indexed);
-    if (lastVertexPatches && !programResults[1]->barycentricEmulation.active) {
+    const bool perVertexInputs = lastVertexPatches || (programs.size() == 2u && Graphics::LastVertexPerVertexInputs(graphics, stages, localDevice->ProvokingVertexLast()));
+    if (perVertexInputs && !programResults[1]->barycentricEmulation.active) {
         forcedBarycentrics = true;
         const auto pushBytes = programResults[1]->pushConstants.size();
         pixel = Graphics::DefaultUnexportedInputs(decode->pixel, programResults[0]->parameterExports);

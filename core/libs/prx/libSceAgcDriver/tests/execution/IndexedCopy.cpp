@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/BufferCopy.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
@@ -10,6 +11,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -140,6 +142,8 @@ void ExecuteTests() {
         {"above 16 MiB", LargeGroups, LargeGroups * 64u, 0, 0, LargeGroups * 64u, LargeGroups * 64u, false},
     }};
     const bool hleEnabled = std::getenv("APS5_NO_COPY_HLE") == nullptr;
+    // The copy buffers are normally in cached host memory, where the driver reads them directly.
+    AgcDriver::Graphics::ForceCopyReadback(true);
     for (const auto& item : cases) {
         const bool hle = item.hle && hleEnabled;
         for (std::size_t i = 0; i < Source.size(); ++i) Source[i] = static_cast<std::uint32_t>(i) * 2654435761u + 1u;
@@ -147,6 +151,7 @@ void ExecuteTests() {
         Record = {item.count, item.sourceOffset, item.destinationOffset, 0u};
         const auto taken = Taken();
         const auto refused = copyPathCounts[CopyShape].load();
+        const auto readbackBefore = AgcDriver::Graphics::CopyReadbackBytes();
         const auto words = Commands(UserData(Source.data(), item.sourceRecords, Destination.data(), item.destinationRecords), item.groups);
         Packet packet{const_cast<std::uint32_t*>(words.data()), static_cast<std::uint32_t>(words.size()), 0, {}};
         AgcDriver::Submit(&packet, 0);
@@ -155,6 +160,8 @@ void ExecuteTests() {
         const std::string where = std::string(" (") + item.name + ")";
         Require(Taken() - taken == (hle ? 1u : 0u), (hle ? "the copy did not take the HLE path" : "the copy took the HLE path") + where);
         Require(copyPathCounts[CopyShape].load() - refused == (hle || !hleEnabled ? 0u : 1u), (hle ? "the copy was refused for its shape" : "the copy was not refused for its shape") + where);
+        // A writable copy of 64 KiB or more is written back from a GPU readback, not from the copy buffer.
+        if (!hle) Require((AgcDriver::Graphics::CopyReadbackBytes() - readbackBefore >= 64u * 1024u) == (std::string_view(item.name) == "above 16 MiB"), "the write-back did not take the GPU readback exactly for the large copy" + where);
         const auto elements = std::min(item.groups * 64u, item.count);
         for (std::size_t i = 0; i < Destination.size(); ++i) {
             const auto element = i / 4u;
