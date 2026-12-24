@@ -34,6 +34,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -1429,7 +1430,7 @@ int runSwitchedSpecialized(const std::string& name) {
 void verifySpecializedSwitch(const char* self) {
     ShaderDiskCache::StoreSpecialized(SwitchedSpecializedKey, SwitchedSpecializedWords);
     ShaderDiskCache::Flush();
-    for (const std::string name : {"APS5_NO_NAN_PAYLOAD_ELIMINATION", "APS5_RUNTIME_TYPED_BUFFER_FORMAT", "APS5_RUNTIME_FORMATTED_BUFFER_FORMAT"}) {
+    for (const std::string name : {"APS5_NO_NAN_PAYLOAD_ELIMINATION", "APS5_RUNTIME_TYPED_BUFFER_FORMAT", "APS5_RUNTIME_FORMATTED_BUFFER_FORMAT", "APS5_RUNTIME_WRITTEN_FORMATTED_BUFFER_FORMAT"}) {
         if (std::getenv(name.c_str()) != nullptr) continue;
         setEnvironment(name.c_str(), "1");
         const std::string command = "\"" + std::string(self) + "\" --specialized-switch " + name;
@@ -2040,6 +2041,39 @@ std::vector<std::uint32_t> VertexFetchWords(std::uint32_t stride, std::uint32_t 
         std::copy(shift.begin(), shift.end(), words.begin() + 4);
     }
     return words;
+}
+
+void verifyWrittenFormattedBufferSwitches() {
+    constexpr std::string_view Formatted = "APS5_RUNTIME_FORMATTED_BUFFER_FORMAT";
+    constexpr std::string_view Written = "APS5_RUNTIME_WRITTEN_FORMATTED_BUFFER_FORMAT";
+    const auto environment = [&](const char* written, const char* graphics) {
+        return [&, written, graphics](const char* name) -> const char* {
+            const std::string_view text(name);
+            if (text == Formatted) return "1";
+            if (text == Written) return written;
+            return text == PipelineSpecialization::RuntimeGraphicsFieldsSwitch ? graphics : nullptr;
+        };
+    };
+    const std::set<std::vector<std::byte>> keys{ShaderDiskCache::SwitchKey(environment(nullptr, nullptr)), ShaderDiskCache::SwitchKey(environment("1", nullptr)), ShaderDiskCache::SwitchKey(environment(nullptr, "1")), ShaderDiskCache::SwitchKey(environment("1", "1"))};
+    require(keys.size() == 4u, "the written formatted buffer switch and the run-time graphics field switch do not key the shader cache apart");
+    const bool compute = std::getenv(Formatted.data()) != nullptr && std::getenv(Written.data()) != nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_FORMAT") == nullptr;
+    require(PipelineSpecialization::RuntimeBufferFormat(true, true, true, false) == compute, "the written formatted buffer switches do not decide the run-time format of a written compute buffer");
+    require(!PipelineSpecialization::RuntimeBufferFormat(false, true, true, false), "a written formatted buffer of a graphics stage reads its format at run time");
+    const std::vector<std::uint32_t> program{0x7e000280u, 0xe0002000u, 0x80000100u, 0xbf8c0000u, 0xe0102000u, 0x80000100u, 0xbf810000u};
+    const auto words = [](std::uint32_t format) { return std::array<std::uint32_t, 4>{0x10000000u, 4u << 16u, 0x40u, 0xfacu | (format << 12u) | (1u << 28u)}; };
+    const auto dispatch = [&](std::uint32_t format) {
+        ComputeRequest request(false);
+        const auto userData = words(format);
+        request.code = program;
+        request.request.shader.code = request.code;
+        request.request.context.userData = userData;
+        return Recompile(request.request);
+    };
+    const auto first = dispatch(20u);
+    const auto second = dispatch(22u);
+    require(!first.spirv.empty() && (first.Identity() == second.Identity()) == compute, compute ? "with the written formatted buffer switches, another format gave a compute program that stores to the buffer another identity" : "without the written formatted buffer switches, a compute program that stores to a formatted buffer kept its identity across formats");
+    GraphicsFieldsRequest pixel(ShaderStage::Fragment, program);
+    require(pixel.Compile(words(20u)).Identity() != pixel.Compile(words(22u)).Identity(), "a pixel program that stores to a formatted buffer kept its identity across formats");
 }
 
 void verifyRuntimeGraphicsFields() {
@@ -3798,6 +3832,7 @@ void verifyNarrowSignedSpecialization() {
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--runtime-graphics-fields") {
+            verifyWrittenFormattedBufferSwitches();
             verifyRuntimeGraphicsFields();
             verifyNarrowSignedSpecialization();
             return 0;
