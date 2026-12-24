@@ -73,6 +73,7 @@ struct MockDevice {
     std::set<VkSemaphore> liveSemaphores;
     bool deadSemaphoreUsed = false;
     std::chrono::milliseconds foreignLinger{0};
+    std::chrono::steady_clock::time_point foreignHeldUntil{};
     VkResult submitResult = VK_SUCCESS;
     VkResult createSemaphoreResult = VK_SUCCESS;
     VkResult waitResult = VK_SUCCESS;
@@ -234,7 +235,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mockWaitSemaphores(VkDevice, const VkSemaphoreWai
                 if (mock.timelineValue >= info->pValues[0]) {
                     const auto now = std::chrono::steady_clock::now();
                     if (!reached) reached = now;
-                    if (!flusherThread || now - *reached >= mock.foreignLinger) return VK_SUCCESS;
+                    if (!flusherThread || (now >= mock.foreignHeldUntil && now - *reached >= mock.foreignLinger)) return VK_SUCCESS;
                 }
             }
             if (std::chrono::steady_clock::now() >= deadline) return VK_TIMEOUT;
@@ -1366,7 +1367,7 @@ void FlushReportsAFailureLatchedWhileItWaits(Mode mode) {
     }
     {
         std::lock_guard lock(mockLock);
-        mock.foreignLinger = std::chrono::milliseconds(500);
+        mock.foreignHeldUntil = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     }
     const auto before = ForeignWaits();
     Flush flush = FlushOnThread(30);
@@ -1380,6 +1381,10 @@ void FlushReportsAFailureLatchedWhileItWaits(Mode mode) {
         } catch (const std::runtime_error&) {
             reported = true;
         }
+    }
+    {
+        std::lock_guard lock(mockLock);
+        mock.foreignHeldUntil = {};
     }
     Expect(mode, reported, "the reap did not report the failed validation");
     bool failed = false;
@@ -1408,15 +1413,18 @@ void FlushWaitCountsAsAHookWait(Mode mode) {
         Batch(*recorder, 25, true);
     }
     std::uint64_t waits = 0;
+    double waitedMs = 0;
     Flush flush;
     {
         std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
         const auto before = ForeignWaits();
         const auto syncs = Recorder::HookSyncCount();
-        flush = StartFlusher([&waits] {
+        flush = StartFlusher([&waits, &waitedMs] {
             const auto start = Recorder::ThreadHookWaits();
+            const auto startMs = Recorder::ThreadWaitedMs();
             AgcDriver::GuestMemory::FlushGpuWrites(Address(25), Length);
             waits = Recorder::ThreadHookWaits() - start;
+            waitedMs = Recorder::ThreadWaitedMs() - startMs;
         });
         Expect(mode, WaitForFlusher(before), "the flush of a held batch never waited on the timeline");
         Expect(mode, Recorder::HookSyncCount() == syncs + 1, "a flush waiting on the timeline for its batch was not counted as a hook sync while it waited");
@@ -1426,6 +1434,7 @@ void FlushWaitCountsAsAHookWait(Mode mode) {
     }
     Expect(mode, DriveUntilReturned(flush), "the flush did not return once its batch completed");
     Expect(mode, waits == 1, "a flush that waited on the timeline for its batch counted " + Count(waits) + " hook waits, not one");
+    Expect(mode, waitedMs > 0, "a flush that waited on the timeline for its batch added no time to the thread's GPU wait");
     Retire(recorder);
     ExpectNoLeaks(mode);
 }
