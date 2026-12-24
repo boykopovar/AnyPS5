@@ -91,6 +91,11 @@ std::string describeValueChain(const IrValue* value, std::uint32_t depth) {
     return text;
 }
 
+std::uint64_t knownBufferBytes(const IrValue& handle) {
+    const auto stride = std::max((knownSetBits(handle.Argument(1)) >> 16u) & 0x3fffu, 1u);
+    return static_cast<std::uint64_t>(stride) * knownSetBits(handle.Argument(2));
+}
+
 std::uint32_t possibleU32BitsDepth(const IrValue* value, std::uint32_t depth) {
     value = value->Resolve();
     if (value->HasImmediate()) {
@@ -2306,7 +2311,7 @@ private:
         if (block == nullptr) {
             return GiveUp(web, "a descriptor Phi has no block");
         }
-        if (web.selectors.size() == DescriptorWeb::maxStates) {
+        if (web.selectors.size() >= DescriptorWeb::maxStates) {
             return GiveUp(web, "more than 512 descriptor states");
         }
         const auto& predecessors = block->Predecessors();
@@ -2363,7 +2368,7 @@ private:
         if (block == nullptr || first.ArgumentCount() != (select ? 3u : 2u)) {
             return GiveUp(web, "a per-lane descriptor selection has an unexpected form");
         }
-        if (web.selectors.size() == DescriptorWeb::maxStates) {
+        if (web.selectors.size() >= DescriptorWeb::maxStates) {
             return GiveUp(web, "more than 512 descriptor states");
         }
         IrValue* shared = first.Argument(select ? 0u : 1u);
@@ -2400,11 +2405,17 @@ private:
             return nullptr;
         }
         IrValue& node = m_program.CreateValue(op, IrType::U32, first.Flags<std::uint64_t>());
+        IrValue* rightSelector = nullptr;
         if (select) {
-            IrValue* rightSelector = WebSelector(std::move(right), web, position);
+            rightSelector = WebSelector(std::move(right), web, position);
             if (rightSelector == nullptr) {
                 return nullptr;
             }
+        }
+        if (web.selectors.size() >= DescriptorWeb::maxStates) {
+            return GiveUp(web, "more than 512 descriptor states");
+        }
+        if (select) {
             node.AddArgument(shared);
             node.AddArgument(leftSelector);
             node.AddArgument(rightSelector);
@@ -2921,8 +2932,7 @@ private:
             return false;
         }
         auto& scalarMemory = m_program.Resources().memoryInfo[memoryIndex];
-        if (scalarMemory.kind == ResourceKind::ScalarBuffer &&
-            static_cast<std::uint64_t>((knownSetBits(handle->Argument(1)) >> 16u) & 0x3fffu) * knownSetBits(handle->Argument(2)) > std::numeric_limits<std::uint32_t>::max()) {
+        if (scalarMemory.kind == ResourceKind::ScalarBuffer && knownBufferBytes(*handle) > std::numeric_limits<std::uint32_t>::max()) {
             scalarMemory.gpuDescriptor = true;
             m_info.usesDma = true;
             return true;
@@ -2932,7 +2942,10 @@ private:
         std::uint32_t badDword = 0;
         auto& memory = m_program.Resources().memoryInfo[memoryIndex];
         const auto access = BufferAccessOf(inst.Opcode());
-        if (!m_runtimeBufferDescriptors && ValidateSource(descriptor, badDword)) {
+        const bool coherentPair = memory.coherent && (inst.Opcode() == IrOpcode::LoadBufferU32x2 || inst.Opcode() == IrOpcode::StoreBufferU32x2);
+        const bool wholeWindow = !coherentPair && m_program.Resources().stage == IrShaderStage::Compute && memory.kind == ResourceKind::Buffer && access != BufferAccess::None && knownBufferBytes(*handle) >= std::numeric_limits<std::uint32_t>::max() && (possibleU32Bits(handle->Argument(3)) >> 30u) == 0u;
+        const bool addressed = m_runtimeBufferDescriptors || wholeWindow;
+        if (!addressed && ValidateSource(descriptor, badDword)) {
             const auto source = InternSource(descriptor);
             const auto resource = AddBuffer(source, memory, inst, inst.Flags<MemoryFlags>().pc);
             if (resource == std::numeric_limits<std::uint32_t>::max()) fail("buffer resource limit exceeded");
@@ -2944,7 +2957,7 @@ private:
         memory.gpuDescriptor = true;
         m_info.usesDma = true;
         m_info.bdaWrites = m_info.bdaWrites || access == BufferAccess::Write || access == BufferAccess::Atomic;
-        if (m_runtimeBufferDescriptors && (access == BufferAccess::Write || access == BufferAccess::Atomic)) m_runtimeWrittenBuffers.push_back(handle);
+        if (addressed && (access == BufferAccess::Write || access == BufferAccess::Atomic)) m_runtimeWrittenBuffers.push_back(handle);
         return true;
     }
 

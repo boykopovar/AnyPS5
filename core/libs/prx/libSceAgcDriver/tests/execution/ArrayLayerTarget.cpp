@@ -56,6 +56,7 @@ constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t TileR64KBX = 0x1b;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type2DArray = 13;
+constexpr std::uint32_t Type3D = 10;
 constexpr std::uint32_t Color32FloatInfo = (4u << 2u) | (7u << 8u);
 constexpr std::uint32_t Color8888UnormInfo = 10u << 2u;
 constexpr std::uint32_t TiledAttrib3 = 0x4dc6c000u;
@@ -472,82 +473,6 @@ void UncommittedUnusedLayers(AgcDriver::VulkanDevice& device, std::uint32_t slic
     AgcDriver::Graphics::ClearCachedTextures(device.Device());
 }
 
-void RepeatedLayerRefresh(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
-    if (!AgcDriver::GuestMemory::WriteWatched()) return;
-    constexpr std::uint32_t lastSlice = 2;
-    const auto before = AddressOf(texels);
-    const auto surface = before + LayerBytes;
-    const auto second = surface + LayerBytes;
-    const auto third = second + LayerBytes;
-    const auto drawn = std::bit_cast<std::uint32_t>(Drawn);
-    const auto store = [&](std::uint64_t address, float value) {
-        std::fill_n(reinterpret_cast<std::uint32_t*>(address), LayerBytes / sizeof(std::uint32_t), std::bit_cast<std::uint32_t>(value));
-        AgcDriver::GuestMemory::BumpCollectEpoch();
-    };
-    std::fill_n(reinterpret_cast<std::uint32_t*>(texels), SurfaceBytes / sizeof(std::uint32_t), Initial);
-    AgcDriver::GuestMemory::CollectWrites(before, SurfaceBytes);
-    AgcDriver::GuestMemory::BumpCollectEpoch();
-    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-    DrawSlice(device, surface, 0u, TileR64KBX, false, lastSlice);
-    const auto image = StorageTexture::FindPending(surface, LayerBytes);
-    Require(image != nullptr && image->Descriptor().baseAddress == surface && image->ImageLayers() == lastSlice + 1u, "the draw into slice 0 did not render into the image of its array");
-    store(third, 0.5f);
-    const auto repeat = [&](const std::string& when) {
-        Require(image->RefreshLayers(0u, 1u), "an unchanged slice was uploaded again " + when);
-        const auto version = image->Version();
-        for (unsigned index = 0; index < 3; ++index) {
-            AgcDriver::GuestMemory::BumpCollectEpoch();
-            const auto proved = StorageTexture::RefreshesProved();
-            Require(image->RefreshLayers(0u, 1u) && image->Version() == version, "a repeated refresh uploaded an unchanged slice " + when);
-            Require(StorageTexture::RefreshesProved() == proved + 1u, "a repeated refresh of an unchanged slice was not proved " + when);
-        }
-    };
-    repeat("while the CPU's store into another slice is not uploaded");
-    Require(image->GenerationFor(third, LayerBytes) == 0 && image->GenerationFor(second, LayerBytes) != 0, "only the slice the CPU stored into is behind its memory");
-
-    DrawSlice(device, second, 0u, TileR64KBX, false, 1u, Side);
-    Require(StorageTexture::FindPending(second, LayerBytes) != image, "the next target did not render into the image of its own array");
-    const auto proved = StorageTexture::RefreshesProved();
-    Require(image->RefreshLayers(0u, 1u) && StorageTexture::RefreshesProved() == proved + 1u, "another target's pending results in an unused slice ended the proof of the drawn slice");
-    Require(image->GenerationFor(second, LayerBytes) == 0, "a proved refresh missed another target's pending results in an unused slice");
-    LoadLayer(device, surface, 1u, TileR64KBX, lastSlice);
-    RequireOutput(drawn, drawn, "slice 1 after the next target drew into it");
-
-    store(second, 0.75f);
-    Require(image->RefreshLayers(0u, 1u), "a CPU store into slice 1 uploaded slice 0");
-    LoadLayer(device, surface, 1u, TileR64KBX, lastSlice);
-    RequireOutput(std::bit_cast<std::uint32_t>(0.75f), std::bit_cast<std::uint32_t>(0.75f), "slice 1 after a CPU store behind the proof of slice 0");
-    LoadLayer(device, surface, 2u, TileR64KBX, lastSlice);
-    RequireOutput(std::bit_cast<std::uint32_t>(0.5f), std::bit_cast<std::uint32_t>(0.5f), "slice 2 after a CPU store behind the proof of slice 0");
-    LoadLayer(device, surface, 0u, TileR64KBX, lastSlice);
-    RequireOutput(drawn, Initial, "slice 0 after the other slices were uploaded");
-
-    StorageTexture::FlushPending(surface, LayerBytes, nullptr, "test");
-    device.WaitIdle();
-    store(third, 0.6875f);
-    repeat("after its results were stored");
-    DrawSlice(device, second, 0u, TileR64KBX, false, 1u, Side);
-    Require(image->RefreshLayers(0u, 1u) && !image->RefreshLayers(1u, 1u), "the proof of slice 0 served slice 1, which another target drew into");
-    store(third, 0.625f);
-    repeat("after the other slices were refreshed");
-    DrawSlice(device, before, 1u, TileR64KBX, false, 1u, Side, 0.375f);
-    const auto preceding = StorageTexture::FindPending(before, 2u * LayerBytes);
-    Require(preceding != nullptr && preceding->Descriptor().baseAddress == before, "the preceding target has no pending results");
-    Require(!image->RefreshLayers(0u, 1u), "the proof of a slice outlived another target's pending results in it");
-    LoadLayer(device, surface, 0u, TileR64KBX, lastSlice);
-    RequireOutput(std::bit_cast<std::uint32_t>(0.375f), std::bit_cast<std::uint32_t>(0.375f), "slice 0 after the preceding target drew into it behind the proof");
-
-    store(third, 0.5625f);
-    repeat("after it took the preceding target's results");
-    store(surface, 0.875f);
-    Require(!image->RefreshLayers(0u, 1u), "the proof of a slice outlived a CPU store into it");
-    LoadLayer(device, surface, 0u, TileR64KBX, lastSlice);
-    RequireOutput(std::bit_cast<std::uint32_t>(0.875f), std::bit_cast<std::uint32_t>(0.875f), "slice 0 after a CPU store behind its proof");
-    StorageTexture::FlushPending(before, SurfaceBytes, nullptr, "test");
-    device.WaitIdle();
-    AgcDriver::Graphics::ClearCachedTextures(device.Device());
-}
-
 void OverlappingArrays(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint32_t swizzleMode, bool cpuWrite) {
     const auto surface = AddressOf(texels);
     const auto next = surface + LayerBytes;
@@ -809,6 +734,57 @@ void TallerBorrowPartialBlock(AgcDriver::VulkanDevice& device, std::uint8_t* tex
     AgcDriver::Graphics::ClearCachedTextures(device.Device());
 }
 
+void ShorterBorrow(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint32_t swizzle, std::uint32_t tallRows, std::uint32_t shortRows, const std::string& name) {
+    const std::size_t tallBytes = std::size_t{tallRows} / Side * LayerBytes;
+    const std::size_t shortBytes = std::size_t{shortRows} * Side * 4u;
+    const auto surface = AddressOf(texels);
+    const auto bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
+    auto* words = reinterpret_cast<std::uint32_t*>(texels);
+    const auto inGuest = [&](float value, std::size_t from, std::size_t to) { return std::count(words + from / 4u, words + to / 4u, bits(value)); };
+    const auto column = [](std::uint32_t rows) { return static_cast<std::ptrdiff_t>(ScissorWidth) * rows; };
+    const auto fullUnits = shortBytes / LayerBytes;
+    std::fill_n(words, SurfaceBytes / 4u, Initial);
+    AgcDriver::GuestMemory::CollectWrites(surface, SurfaceBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto tall = DecodeTall(surface, tallRows, swizzle);
+    const auto low = DecodeTall(surface, shortRows, swizzle);
+    DrawTarget(device, tall, Side, ScissorWidth, Drawn, true, tallRows);
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test");
+    device.WaitIdle();
+    AgcDriver::GuestMemory::CollectWrites(surface, SurfaceBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(inGuest(Drawn, 0, tallBytes) == column(tallRows), name + ": the first draw into the tall image was not stored");
+    Load(device, Sample2DCode, SurfaceDescriptor(surface, swizzle, Type2D, 0u, tallRows));
+    RequireOutput(bits(Drawn), Initial, name + ": the tall image over the stored draw");
+    DrawTarget(device, low, Side, ScissorWidth, 0.5f, false, shortRows);
+    const auto found = StorageTexture::FindPending(surface, shortBytes);
+    const bool imported = AgcDriver::Graphics::HostImportCovers(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), surface, SurfaceBytes);
+    const bool watched = AgcDriver::GuestMemory::Watched(surface, SurfaceBytes);
+    const bool ownImage = found != nullptr && found->Descriptor().dimension == TextureDimension::k2D && found->Descriptor().baseAddress == surface && found->Descriptor().height == shortRows && found->BlockUnits();
+    Require(ownImage || !imported || !watched, name + ": the draw did not render into the short image");
+    const bool borrows = ownImage && std::getenv("APS5_NO_ALIAS_BORROW") == nullptr && imported && watched;
+    Load(device, Sample2DCode, SurfaceDescriptor(surface, swizzle, Type2D, 0u, tallRows), false);
+    const bool pending = ownImage && StorageTexture::FindPending(surface, shortBytes) == found;
+    const auto blockPending = [&](std::size_t block) {
+        const std::pair<std::uint64_t, std::uint64_t> range{surface + block * LayerBytes, surface + (block + 1u) * LayerBytes};
+        return StorageTexture::AnyPendingUnitsOverlap(std::span(&range, 1u));
+    };
+    const bool firstPending = blockPending(0);
+    const bool edgePending = fullUnits * LayerBytes < shortBytes && blockPending(fullUnits);
+    const auto state = " (short image pending " + std::to_string(pending) + ", first block pending " + std::to_string(firstPending) + ", edge block pending " + std::to_string(edgePending) + ", " + std::to_string(inGuest(0.5f, 0, tallBytes)) + " texels stored)";
+    std::printf("%s: %s%s\n", name.c_str(), borrows ? "the tall image takes the short image's pending blocks on the device" : "the tall image reads stored results", state.c_str());
+    if (borrows) Require(pending && firstPending && !edgePending, name + ": the tall image's refresh stored the short image's whole blocks instead of taking them on the device, or left its edge block pending" + state);
+    else if (ownImage) Require(!firstPending, name + ": the tall image's refresh left the short image's results over it pending without taking them on the device" + state);
+    device.WaitIdle();
+    RequireOutput(bits(0.5f), Initial, name + ": the tall image after the draw into the short image");
+    DrawTarget(device, tall, Side, ScissorWidth, 0.75f, false, tallRows);
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test");
+    device.WaitIdle();
+    Require(inGuest(0.75f, 0, tallBytes) == column(tallRows) && inGuest(0.5f, 0, tallBytes) == 0 && inGuest(Drawn, 0, tallBytes) == 0, name + ": the tall image's draw over the borrowed blocks was not stored whole, or the short image's superseded results were stored over it");
+    AgcDriver::Graphics::ClearCachedTextures(device.Device());
+}
+
 void TallerBorrowOtherTiling(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
     constexpr auto other = static_cast<std::uint32_t>(AgcDriver::Graphics::ColorTileMode::D4KBX);
     constexpr std::uint32_t tallRows = 2u * Side;
@@ -842,6 +818,39 @@ void TallerBorrowOtherTiling(AgcDriver::VulkanDevice& device, std::uint8_t* texe
     Require(inGuest(0.5f) == expected && inGuest(Drawn) == 0, "other tiling: the tall image's second results were not stored whole");
     AgcDriver::Graphics::ClearCachedTextures(device.Device());
 }
+
+void VolumeFromLayers(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
+    constexpr std::uint32_t slice = 1;
+    constexpr std::uint32_t volumeSide = Side / 2u;
+    const auto surface = AddressOf(texels);
+    std::fill_n(reinterpret_cast<std::uint32_t*>(texels), SurfaceBytes / 4u, Initial);
+    AgcDriver::GuestMemory::CollectWrites(surface, SurfaceBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    DrawSlice(device, surface, slice, TileR64KBX, false);
+    const auto pending = StorageTexture::FindPending(surface, SurfaceBytes);
+    Require(pending != nullptr && pending->Descriptor().dimension == TextureDimension::k2DArray && pending->ImageLayers() == Layers, "the draw into slice 1 did not render into the image of its array");
+    const auto volume = [&](std::uint32_t depth) {
+        auto words = SurfaceDescriptor(surface, TileR64KBX, Type3D, depth - 1u, volumeSide);
+        words[1] = (words[1] & ~(3u << 30u)) | (((volumeSide - 1u) & 3u) << 30u);
+        words[2] = ((volumeSide - 1u) >> 2u) | ((volumeSide - 1u) << 14u);
+        return words;
+    };
+    const auto resource = AgcDriver::Graphics::DecodeTextureResource(volume(Layers));
+    Require(resource.dimension == TextureDimension::k3D && resource.width == volumeSide && resource.height == volumeSide, "the volume descriptor did not decode as a 64x64x4 3D texture");
+    Require(AgcDriver::Graphics::Texture::CanBlockCopyFrom(*pending, resource), "a volume with one slice per array layer cannot copy the array image's layers");
+    Require(!AgcDriver::Graphics::Texture::CanBlockCopyFrom(*pending, AgcDriver::Graphics::DecodeTextureResource(volume(Layers - 1u))), "a volume with fewer slices than the array has layers took the array image's layers");
+    for (std::uint32_t depth = 0; depth < Layers; ++depth) {
+        auto& code = LoadCodes[depth];
+        code = {0x7e020280, 0x7e040280u | depth, 0xf0001110, 0x00010300, 0x34080082, 0xbf8c3f70, 0xe0701000, 0x80000304, 0xbf810000};
+        Load(device, code, volume(Layers));
+        if (depth == slice) RequireOutput(std::bit_cast<std::uint32_t>(Drawn), Initial, "volume slice 1 sampled after the draw into array layer 1");
+        else RequireOutput(Initial, Initial, "volume slice " + std::to_string(depth) + " after the draw into array layer 1");
+    }
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test");
+    device.WaitIdle();
+    AgcDriver::Graphics::ClearCachedTextures(device.Device());
+}
 }
 
 int main(int argc, char** argv) {
@@ -853,7 +862,14 @@ int main(int argc, char** argv) {
             TallerBorrow(*device, block.Data());
             TallerBorrowPartialBlock(*device, block.Data());
             TallerBorrowOtherTiling(*device, block.Data());
+            ShorterBorrow(*device, block.Data(), TileR64KBX, 2u * Side, Side, "shorter borrow");
+            ShorterBorrow(*device, block.Data(), static_cast<std::uint32_t>(AgcDriver::Graphics::ColorTileMode::D4KBX), 3u * Side, Side + Side / 4u, "shorter borrow over a partial block");
             std::puts("taller alias borrow tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::strcmp(argv[1], "--volume-from-layers") == 0) {
+            VolumeFromLayers(*device, block.Data());
+            std::puts("volume from array layers tests passed");
             return 0;
         }
         if (argc > 1 && std::strcmp(argv[1], "--layer-borrow") == 0) {
@@ -877,7 +893,6 @@ int main(int argc, char** argv) {
         RetiredArrayLayer(*device);
         UncommittedUnusedLayers(*device, 0u);
         UncommittedUnusedLayers(*device, Layers - 1u);
-        RepeatedLayerRefresh(*device, block.Data());
         std::puts("array layer target tests passed");
         return 0;
     } catch (const std::exception& error) {

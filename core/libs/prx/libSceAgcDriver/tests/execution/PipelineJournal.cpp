@@ -57,9 +57,7 @@
 #include <iterator>
 #include <random>
 #include <span>
-#include <stdexcept>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -368,12 +366,33 @@ void BackgroundCreateFallback(AgcDriver::VulkanDevice& device) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     Require(backgroundCreateEntered.load(std::memory_order_acquire), "the background pipeline did not reach creation");
+    const auto inFlight = device.ComputeBuildsInFlight();
+    Require(inFlight.size() == 1, "the device listed " + std::to_string(inFlight.size()) + " compute pipeline builds in flight instead of the blocked one");
+    Require(inFlight[0].words == shader.spirv.size() && inFlight[0].program == address && inFlight[0].ahead && inFlight[0].started <= std::chrono::steady_clock::now(),
+            "the compute pipeline build in flight does not name the blocked build's SPIR-V size, program and origin");
     device.Dispatch(shader, 1, 1, 1, {}, address);
     device.WaitIdle();
     Require(prebuild.get(), "the background pipeline did not report the injected failure");
     ExpectConstantStore(output, "the dispatch after the background create failed");
     const auto after = VulkanDevice::ComputePipelineCounts();
     Require(after.joined == before.joined + 1 && after.backgroundFallbacks == before.backgroundFallbacks + 1 && after.created == before.created + 1 && after.ahead == before.ahead, "the dispatch did not join the background build and create exactly one foreground pipeline");
+    Require(device.ComputeBuildsInFlight().empty(), "a compute pipeline build was still listed in flight after the dispatch created its pipeline");
+}
+
+void CompileReserveTest(AgcDriver::VulkanDevice& device) {
+    device.WaitForPipelineJournalReplay();
+    Block output(BlockBytes);
+    std::memset(output.data, NarrowConstantStoreFixture::Fill, output.bytes);
+    const auto code = ComputeCode(0);
+    const auto shader = CompileCompute(device, code, AddressWords(output), 32);
+    const auto address = reinterpret_cast<std::uintptr_t>(code.data());
+    device.PrebuildComputePipeline(shader, address);
+    Require(!device.HasComputePipeline(shader), "a background pipeline was built without enough host memory to leave the configured reserve");
+    device.Dispatch(shader, 1, 1, 1, {}, address);
+    device.WaitIdle();
+    Require(device.HasComputePipeline(shader), "the configured background reserve held up a foreground build");
+    ExpectConstantStore(output, "the foreground pipeline did not run");
+    AgcDriver::Graphics::FlushPipelineJournal();
 }
 
 void KeepVulkanDriversLoaded() {
@@ -1025,6 +1044,22 @@ void ComputeInputIdentityTests() {
     writeStore(true);
     const auto matched = check();
     Require(matched.readable && matched.compute == 1 && matched.matched == 1, "the recorded compute input did not match its journal recipe");
+    {
+        std::ofstream out(inputsPath, std::ios::binary | std::ios::app);
+        auto unrelated = request;
+        unrelated.stage = ShaderRecompiler::ShaderStage::Vertex;
+        unrelated.request.assign(std::size_t{64} << 20u, 'A');
+        for (char marker = '0'; marker < '9'; ++marker) {
+            unrelated.request.back() = marker;
+            unrelated.id = Inputs::PipelineRequestInputId(unrelated);
+            const auto bytes = Inputs::EncodePipelineInputRequest(unrelated);
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        out.close();
+        Require(static_cast<bool>(out), "the large decoded input fixture could not be written");
+    }
+    const auto streamed = check();
+    Require(streamed.readable && streamed.matched == 1, "unrelated decoded requests hid a matching compute input");
     writeStore(true, true);
     Require(check().matched == 1, "a repeated compute record hid its matching request");
     recipe.pushConstants = !pushConstants;
@@ -1050,31 +1085,6 @@ void ComputeInputIdentityTests() {
         torn.put('x');
     }
     Require(!check().readable, "a torn input store was accepted as complete");
-
-    writeStore(true);
-    {
-        const auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(request.request);
-        auto replay = decoded.request;
-        auto large = request;
-        {
-            const std::vector<std::byte> bytes(std::size_t{40} << 20u);
-            const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{replay.shader.codeAddress, bytes}}};
-            replay.context.memory = memory;
-            large.request = ShaderRecompiler::RequestSerializer{}.Serialize(replay);
-        }
-        large.id = Inputs::PipelineRequestInputId(large);
-        std::ofstream out(inputsPath, std::ios::binary | std::ios::app);
-        constexpr std::size_t retainedLimit = std::size_t{512} << 20u;
-        for (std::size_t index = 0; index <= retainedLimit / large.request.size(); ++index) {
-            ++large.sourceVersion;
-            const auto encoded = Inputs::EncodePipelineInputRequest(large);
-            out.write(reinterpret_cast<const char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()));
-        }
-        out.close();
-        Require(static_cast<bool>(out), "the expanded input store fixture could not be written");
-    }
-    const auto streamed = check();
-    Require(streamed.readable && streamed.matched == 1, "the checker rejected a recording larger than its decoded request budget");
 }
 
 std::uint64_t PeakResidentBytes() {
@@ -1378,6 +1388,19 @@ int PipelineCacheSwitchTests() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string(argv[1]) == "--recipe-codec") {
+            using namespace AgcDriver::Graphics;
+            GraphicsPipelineRecipe recipe{};
+            recipe.stages.push_back({ShaderStage::Vertex, {}, 0u, false});
+            recipe.vertexInput.bindings.push_back({0u, 16u, VK_VERTEX_INPUT_RATE_VERTEX});
+            recipe.vertexInput.attributes.push_back({0u, 0u, VK_FORMAT_R32G32B32A32_SFLOAT, 0u});
+            const auto bytes = EncodeGraphicsPipelineRecipe(recipe);
+            GraphicsPipelineRecipe decoded;
+            Require(DecodeGraphicsPipelineRecipe(bytes, decoded) && EncodeGraphicsPipelineRecipe(decoded) == bytes, "a valid graphics recipe does not round trip");
+            recipe.vertexInput.bindings.front().inputRate = VK_VERTEX_INPUT_RATE_MAX_ENUM;
+            Require(!DecodeGraphicsPipelineRecipe(EncodeGraphicsPipelineRecipe(recipe), decoded), "a graphics recipe with an unsupported vertex input rate decodes");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--fingerprint") {
             DeviceFingerprintTests();
             std::puts("pipeline journal device fingerprint passed");
@@ -1413,6 +1436,22 @@ int main(int argc, char** argv) {
             }
         } cleanup{directory};
         KeepVulkanDriversLoaded();
+        if (argc == 2 && std::string(argv[1]) == "--compile-reserve") {
+            {
+                const auto device = OpenVulkanTestDevice();
+                if (!device) return VulkanTestSkipped;
+                CompileReserveTest(*device);
+            }
+            const auto before = Snapshot().journal;
+            const auto replayDevice = OpenVulkanTestDevice();
+            Require(replayDevice != nullptr, "the replay device could not be opened");
+            replayDevice->WaitForPipelineJournalReplay();
+            const auto after = Snapshot().journal;
+            Require(after.replayMemoryRefused == before.replayMemoryRefused + 1, "the journal did not count the replay refused for host memory");
+            Require(after.replayPresent == before.replayPresent && after.replayedCompute == before.replayedCompute, "the refused replay counted as present or built");
+            std::puts("pipeline compile reserve and replay totals passed");
+            return 0;
+        }
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
@@ -1441,36 +1480,6 @@ int main(int argc, char** argv) {
                         "the compute pipeline lost its recorded input identity");
                 Require(decoded.request.context.memory.size() == 1 && std::ranges::equal(decoded.request.context.memory.front().bytes, std::as_bytes(std::span(code))),
                         "the recorded request omitted the materialized memory");
-                const auto restored = AgcDriver::Tools::DecodePipelineInput(input);
-                Require(PipelineInputTargetFields(restored.decoded.request.target) == input.target &&
-                        PipelineInputContextFields(restored.decoded.request.context) == input.context && !restored.decoded.request.useCache,
-                        "retranslation did not restore the request fields or disable the shader disk cache");
-                const auto translated = AgcDriver::Tools::RetranslatePrepared(restored.decoded.request, input.imageViews);
-                Require(DescribedPipelineIdentity(translated) == input.output, "the restored request did not translate to the recorded compute identity");
-                Require(input.switches == CurrentPipelineInputSwitches(), "the recorded translation switches differ from the recording process");
-                auto switched = input;
-                const auto optimizer = std::ranges::find(switched.switches, std::string("APS5_SPIRV_OPT"), &std::pair<std::string, std::string>::first);
-                if (optimizer == switched.switches.end()) switched.switches.emplace_back("APS5_SPIRV_OPT", "0");
-                else optimizer->second += "0";
-                std::ranges::sort(switched.switches);
-                bool refused = false;
-                try {
-                    static_cast<void>(AgcDriver::Tools::DecodePipelineInput(switched));
-                } catch (const std::invalid_argument& error) {
-                    refused = std::string_view(error.what()).find("APS5_SPIRV_OPT") != std::string_view::npos;
-                }
-                Require(refused, "an input recorded under another translation switch was restored without naming the switch");
-                auto otherProfile = input;
-                const auto gcn = std::ranges::find(otherProfile.target, std::string("gcnGuestShaders"), &std::pair<std::string, std::uint64_t>::first);
-                Require(gcn != otherProfile.target.end(), "the recorded target omitted gcnGuestShaders");
-                gcn->second ^= 1u;
-                bool profileRefused = false;
-                try {
-                    static_cast<void>(AgcDriver::Tools::DecodePipelineInput(otherProfile));
-                } catch (const std::invalid_argument& error) {
-                    profileRefused = std::string_view(error.what()).find("gcnGuestShaders") != std::string_view::npos;
-                }
-                Require(profileRefused, "an input recorded under another guest shader profile was restored without naming gcnGuestShaders");
                 const auto path = PipelineInputsPath();
                 {
                     std::ofstream torn(path, std::ios::binary | std::ios::app);

@@ -21,6 +21,8 @@ using namespace ShaderRecompiler;
 constexpr std::uint32_t DsAddU64 = 0xd9000000u;
 constexpr std::uint32_t DsAddU32Hi = 0xd8000004u;
 constexpr std::uint32_t DsIncU32Hi = 0xd80c0004u;
+// ds_add_u32 on dword 4, the trailing dword of a five dword LDS: the only dword outside the 64-bit pairs
+constexpr std::uint32_t DsAddU32Trailing = 0xd8000010u;
 constexpr std::uint32_t DsOperands = 0x00000201u;
 constexpr std::uint32_t DsOperand32 = 0x00000401u;
 constexpr std::uint32_t FlatAtomicAddU32 = 0xdcc90000u;
@@ -424,7 +426,13 @@ void CheckNativeSharedInt64() {
     const auto oddLdsWords = RecompileProgram(makeCode({DsAddU64, DsOperands, DsAddU32Hi, DsOperand32}), false, true, 32u, 32u, false, 0x00010600u, 5u);
     VerifyExplicitLayout(oddLdsWords, "native odd-sized LDS");
     const auto oddLds = Scan(oddLdsWords);
-    Require(oddLds.elects == 0 && oddLds.releases == 0 && oddLds.storeReleases == 0 && oddLds.exchanges >= 2 && oddLds.adds == 1, "native odd-sized LDS did not keep the trailing 32-bit atomic fallback");
+    // dword 1 lies inside a pair, so the constant address folds the trailing-dword fallback away and both atomics go through 64-bit CAS
+    Require(oddLds.elects == 0 && oddLds.releases == 0 && oddLds.storeReleases == 0 && oddLds.exchanges >= 2 && oddLds.adds == 0, "native odd-sized LDS did not serialize the paired 32-bit atomic through 64-bit CAS");
+
+    const auto oddTrailingWords = RecompileProgram(makeCode({DsAddU64, DsOperands, DsAddU32Trailing, DsOperand32}), false, true, 32u, 32u, false, 0x00010600u, 5u);
+    VerifyExplicitLayout(oddTrailingWords, "native odd-sized LDS trailing dword");
+    const auto oddTrailing = Scan(oddTrailingWords);
+    Require(oddTrailing.elects == 0 && oddTrailing.releases == 0 && oddTrailing.storeReleases == 0 && oddTrailing.exchanges >= 1 && oddTrailing.adds == 1, "native odd-sized LDS did not keep the trailing 32-bit atomic fallback");
 
     const auto plainMixedWords = RecompileProgram(makeCode({DsAddU64, DsOperands, 0xd8340000u, 0x00000100u, 0xd8d80000u, 0x0a000001u, 0xd8000004u, 0x00000a01u}), false, true);
     VerifyExplicitLayout(plainMixedWords, "native 64-bit + plain LDS load/store + 32-bit atomic");
@@ -432,7 +440,7 @@ void CheckNativeSharedInt64() {
     Require(CountNamedVariableAtomics(plainMixedWords, "lds_u64", spv::OpAtomicLoad) >= 1u, "native even-sized LDS did not lower ds_read_b32 to 64-bit OpAtomicLoad");
     Require(CountNamedVariableAtomics(plainMixedWords, "lds_u64", spv::OpAtomicCompareExchange) >= 3u, "native even-sized LDS did not serialize ds_add_u64, ds_write_b32, and ds_add_u32 through 64-bit CAS");
 
-    const auto oddPlainWords = RecompileProgram(makeCode({DsAddU64, DsOperands, 0xd8340000u, 0x00000100u, 0xd8d80000u, 0x0a000001u, 0xd8000004u, 0x00000a01u}), false, true, 32u, 32u, false, 0x00010600u, 5u);
+    const auto oddPlainWords = RecompileProgram(makeCode({DsAddU64, DsOperands, 0xd8340010u, 0x00000100u, 0xd8d80010u, 0x0a000001u, DsAddU32Trailing, 0x00000a01u}), false, true, 32u, 32u, false, 0x00010600u, 5u);
     VerifyExplicitLayout(oddPlainWords, "native odd-sized LDS with plain load/store");
     Require(CountNamedVariableAtomics(oddPlainWords, "lds_dwords", spv::OpNop, true) >= 3u, "native odd-sized LDS did not keep trailing load, store, and 32-bit atomic fallback on lds_dwords");
 

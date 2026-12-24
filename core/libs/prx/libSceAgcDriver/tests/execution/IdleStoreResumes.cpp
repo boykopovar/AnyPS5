@@ -36,19 +36,20 @@ std::atomic<std::uint32_t> registryChurnFlushes{0};
 std::atomic<std::uintptr_t> registryChurnAddress{0};
 std::atomic<bool> registryChurnFirstFlush{false};
 std::atomic<bool> registryChurnWaiterQueued{false};
-std::atomic<bool> registryChurnReleaseWaiter{false};
-std::atomic<bool> registryChurnWaiterAcquired{false};
 std::atomic<std::chrono::steady_clock::rep> registryChurnInvalidatedAt{0};
+constexpr auto RegistryChurnDelay = std::chrono::milliseconds(10);
+constexpr auto RegistryChurnWindow = std::chrono::milliseconds(48);
+constexpr auto RegistryRemovalLimit = std::chrono::milliseconds(2);
 
 void RegistryChurnSelected() {
     if (registryChurnFlushes.fetch_add(1, std::memory_order_relaxed) != 0) return;
-    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(registryChurnAddress.load(std::memory_order_relaxed), 0x1000);
-    registryChurnInvalidatedAt.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
     registryChurnFirstFlush.store(true, std::memory_order_release);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (!registryChurnWaiterQueued.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(registryChurnAddress.load(std::memory_order_relaxed), 0x1000);
+    registryChurnInvalidatedAt.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
 }
 
 alignas(256) constexpr std::array<std::uint32_t, 7> StoreCode{
@@ -134,16 +135,20 @@ int main() {
 
         std::vector<std::vector<std::uint32_t>> stores;
         for (std::size_t image = 0; image < Images; ++image) stores.push_back(StoreCommands(first + image * (BlockBytes / 4u)));
-        for (auto& store : stores) submit(store);
-        check(within([&] { return pending() && dormant(); }, std::chrono::seconds(2)), "queue 0 did not wait over the pending storage results");
+        const auto storeUntilDormant = [&](const char* what) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+            for (;;) {
+                for (auto& store : stores) submit(store);
+                if (within([&] { return pending() && dormant(); }, std::chrono::seconds(1))) return;
+                check(within([&] { return !pending(); }, std::chrono::seconds(2)) && std::chrono::steady_clock::now() < deadline, what);
+            }
+        };
+        storeUntilDormant("queue 0 did not wait over the pending storage results");
 
         auto& gpuMutex = AgcDriver::GuestMemory::GpuMutex();
         bool handedOff = false;
         for (int round = 0; round < 40 && !handedOff; ++round) {
-            if (!pending()) {
-                for (auto& store : stores) submit(store);
-                check(within([&] { return pending() && dormant(); }, std::chrono::seconds(2)), "queue 0 did not wait over storage results submitted again");
-            }
+            if (!pending()) storeUntilDormant("queue 0 did not wait over storage results submitted again");
             gpuMutex.lock();
             if (!pending() || !within([&] { return gpuMutex.Waiters() == 1; }, std::chrono::milliseconds(300))
                 || AgcDriver::DriverDetail::DrawPipeline::Queue0().Outstanding() != 0) {
@@ -194,7 +199,7 @@ int main() {
         const auto quietRoundsDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
         const auto quietRoundsLeft = [&] {
             return std::clamp(std::chrono::duration_cast<std::chrono::milliseconds>(quietRoundsDeadline - std::chrono::steady_clock::now()),
-                std::chrono::milliseconds(0), std::chrono::milliseconds(2000));
+                std::chrono::milliseconds(0), std::chrono::milliseconds(500));
         };
         for (int round = 0; round < 40 && !quietWindowObserved && std::chrono::steady_clock::now() < quietRoundsDeadline; ++round) {
             if (!churnMapped) {
@@ -211,80 +216,73 @@ int main() {
             registryChurnAddress.store(reinterpret_cast<std::uintptr_t>(churn), std::memory_order_relaxed);
             registryChurnFirstFlush.store(false, std::memory_order_relaxed);
             registryChurnWaiterQueued.store(false, std::memory_order_relaxed);
-            registryChurnReleaseWaiter.store(false, std::memory_order_relaxed);
-            registryChurnWaiterAcquired.store(false, std::memory_order_relaxed);
             AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(&RegistryChurnSelected);
-            std::thread registryWaiter;
             const bool firstFlushSelected = within([&] { return registryChurnFirstFlush.load(std::memory_order_acquire); }, std::chrono::seconds(2));
             bool waiterCounted = false;
-            bool waiterAcquired = false;
             bool resumedTooEarly = false;
             if (firstFlushSelected) {
-                registryWaiter = std::thread([&] {
+                std::thread registryWaiter([&] {
                     std::lock_guard held(gpuMutex);
-                    registryChurnWaiterAcquired.store(true, std::memory_order_release);
-                    while (!registryChurnReleaseWaiter.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::microseconds(100));
-                });
-                waiterCounted = within([&] { return gpuMutex.Waiters() == 1; }, std::chrono::seconds(2));
-                registryChurnWaiterQueued.store(true, std::memory_order_release);
-                waiterAcquired = within([&] { return registryChurnWaiterAcquired.load(std::memory_order_acquire); }, std::chrono::seconds(2));
-                if (waiterAcquired) {
+                    const auto removeBy = std::chrono::steady_clock::time_point{std::chrono::steady_clock::duration{registryChurnInvalidatedAt.load(std::memory_order_relaxed)}} + RegistryChurnWindow;
+                    while (!dormant() && gpuMutex.Waiters() == 0 && std::chrono::steady_clock::now() < removeBy) std::this_thread::sleep_for(std::chrono::microseconds(100));
+                    std::this_thread::sleep_for(RegistryChurnDelay);
+                    const auto removingAt = std::chrono::steady_clock::now();
                     {
                         GuestAllocations::Mutation mutation;
                         mutation.Remove(churn);
                     }
                     churnMapped = false;
                     const auto removedAt = std::chrono::steady_clock::now();
-                    const auto invalidatedAt = std::chrono::steady_clock::time_point{std::chrono::steady_clock::duration{registryChurnInvalidatedAt.load(std::memory_order_relaxed)}};
-                    const bool removedBeforeQuiet = removedAt - invalidatedAt < std::chrono::milliseconds(48);
-                    const auto checkAt = removedAt + std::chrono::milliseconds(48);
-                    auto lastSampleAt = std::chrono::steady_clock::time_point{};
-                    std::size_t quietWindowSamples = 0;
-                    bool committerWaited = false;
-                    while (removedBeforeQuiet && std::chrono::steady_clock::now() < checkAt) {
-                        const auto waiters = gpuMutex.Waiters();
-                        const bool committerBusy = waiters != 0 && AgcDriver::DriverDetail::DrawPipeline::Queue0().Outstanding() != 0;
-                        const auto observedAt = std::chrono::steady_clock::now();
-                        if (observedAt >= checkAt) break;
-                        ++quietWindowSamples;
-                        lastSampleAt = observedAt;
-                        if (committerBusy) committerWaited = true;
-                        else if (waiters != 0) resumedTooEarly = true;
+                    if (removedAt >= removeBy || removedAt - removingAt > RegistryRemovalLimit) return;
+                    const auto checkAt = removedAt + RegistryChurnWindow;
+                    for (;;) {
+                        const auto sampledAt = std::chrono::steady_clock::now();
+                        if (gpuMutex.Waiters() == 0) {
+                            quietWindowObserved = sampledAt >= checkAt;
+                            if (quietWindowObserved) return;
+                            continue;
+                        }
+                        const auto waiterSeenAt = std::chrono::steady_clock::now();
+                        resumedTooEarly = AgcDriver::DriverDetail::DrawPipeline::Queue0().Outstanding() == 0 && waiterSeenAt < checkAt;
+                        return;
                     }
-                    quietWindowObserved = quietWindowSamples != 0 && !committerWaited
-                        && checkAt - lastSampleAt <= std::chrono::microseconds(100);
-                    registryChurnReleaseWaiter.store(true, std::memory_order_release);
-                    registryWaiter.join();
-                }
+                });
+                waiterCounted = within([&] { return gpuMutex.Waiters() == 1; }, std::chrono::seconds(2));
+                registryChurnWaiterQueued.store(true, std::memory_order_release);
+                registryWaiter.join();
             }
             registryChurnWaiterQueued.store(true, std::memory_order_release);
-            registryChurnReleaseWaiter.store(true, std::memory_order_release);
-            if (registryWaiter.joinable()) registryWaiter.join();
             AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(nullptr);
-            check(firstFlushSelected && waiterCounted && waiterAcquired, "registry-churn handoff did not reach the blocked GPU mutex waiter");
+            check(firstFlushSelected && waiterCounted, "registry-churn handoff did not reach the blocked GPU mutex waiter");
             check(!resumedTooEarly, "queue 0 attempted to resume the idle store before the guest allocation registry had been quiet for 50 ms");
             check(within([&] { return !pending(); }, std::chrono::seconds(2)), "the idle store did not resume after the guest allocation registry settled");
         }
         check(quietWindowObserved, "no registry-churn round in 40 rounds or 8 s changed the registry again within the quiet period and then observed the GPU-mutex waiters continuously until the check time while the queue 0 draw committer had nothing outstanding");
 
-        for (auto& store : stores) submit(store);
-        check(within([&] { return pending() && dormant(); }, std::chrono::seconds(2)), "queue 0 did not wait over the storage results submitted for the contended store");
-
-        std::atomic<bool> contend{true};
-        std::atomic<std::uint64_t> holds{0};
-        std::thread contender([&] {
-            while (contend.load(std::memory_order_relaxed)) {
-                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-                holds.fetch_add(1, std::memory_order_relaxed);
-            }
-        });
-        const bool storedUnderContention = within([&] { return !pending(); }, std::chrono::milliseconds(1000));
-        contend.store(false, std::memory_order_relaxed);
-        contender.join();
-        check(holds.load() != 0, "the contending thread never held the GPU mutex");
-        check(within([&] { return !pending(); }, std::chrono::seconds(2)),
-            "an idle store that yielded to a thread blocked on the GPU mutex left results pending while queue 0 stayed idle");
-        check(storedUnderContention, "the idle store did not finish while another thread kept taking the GPU mutex");
+        bool contended = false;
+        for (int round = 0; round < 10 && !contended; ++round) {
+            storeUntilDormant("queue 0 did not wait over the storage results submitted for the contended store");
+            std::atomic<bool> contend{true};
+            std::atomic<std::uint64_t> holds{0};
+            std::thread contender([&] {
+                while (contend.load(std::memory_order_relaxed)) {
+                    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                    holds.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+            const bool storedUnderContention = within([&] {
+                const bool held = holds.load() != 0;
+                const bool left = pending();
+                contended = contended || (held && left);
+                return !left;
+            }, std::chrono::milliseconds(1000));
+            contend.store(false, std::memory_order_relaxed);
+            contender.join();
+            check(within([&] { return !pending(); }, std::chrono::seconds(2)),
+                "an idle store that yielded to a thread blocked on the GPU mutex left results pending while queue 0 stayed idle");
+            check(storedUnderContention, "the idle store did not finish while another thread kept taking the GPU mutex");
+        }
+        check(contended, "the contending thread never held the GPU mutex while results were pending");
 
         AgcDriverWaitIdle_nid_postfix();
         AgcDriverShutdown_nid_postfix();
