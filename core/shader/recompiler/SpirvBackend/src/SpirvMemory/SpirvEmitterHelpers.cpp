@@ -74,6 +74,25 @@ std::array<std::uint32_t, 3> WorkgroupLocalSize(const SpirvEmitterState& state, 
     return WorkgroupLocalSize(workgroup, state.requirements.computeDerivatives, state.spannedWave, state.laneCount, state.splitWaves);
 }
 
+bool OrderedLdsLanesActive(std::uint32_t waveSize, std::uint32_t hostSubgroupSize, std::uint32_t laneCount) {
+    const std::uint32_t hostSubgroup = hostSubgroupSize == 0u ? waveSize : hostSubgroupSize;
+    const std::uint32_t hostPerWave = std::max(1u, waveSize / laneCount);
+    return laneCount == 1u && hostSubgroup >= hostPerWave && hostSubgroup % hostPerWave == 0u;
+}
+
+bool OrderedLdsLanesActive(const SpirvEmitterState& state) {
+    return OrderedLdsLanesActive(state.program.WaveSize(), state.hostSubgroupSize, state.laneCount);
+}
+
+std::uint32_t OrderedLdsScratchDwords(const ShaderWorkgroupInputInfo& workgroup, std::uint32_t waveSize, std::uint32_t hostSubgroupSize, std::uint32_t laneCount, bool computeDerivatives, bool spannedWave, bool hasOrderedExchange, IrShaderStage stage) {
+    if (!hasOrderedExchange || stage != IrShaderStage::Compute || !OrderedLdsLanesActive(waveSize, hostSubgroupSize, laneCount)) return 0u;
+    const auto localSize = WorkgroupLocalSize(workgroup, computeDerivatives, spannedWave, laneCount);
+    const std::uint32_t hostInvocations = std::max(1u, localSize[0]) * std::max(1u, localSize[1]) * std::max(1u, localSize[2]);
+    const std::uint32_t hostPerWave = std::max(1u, waveSize / laneCount);
+    const std::uint32_t maxWaves = std::max(1u, (hostInvocations + hostPerWave - 1u) / hostPerWave);
+    return maxWaves * CondxchgScratchStride;
+}
+
 std::uint32_t MeshWindowInvocations(const SpirvEmitterState& state) {
     const auto local = WorkgroupLocalSize(state, *ShaderWorkgroupInput(state));
     return local[0] * local[1] * local[2];
@@ -222,6 +241,9 @@ void DefineInputs(SpirvEmitterState& state) {
                 }
             }
         }
+    }
+    if (state.requirements.orderedLdsLanes && OrderedLdsLanesActive(state)) {
+        addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");
     }
     if (state.laneCount == 2u || state.spannedWave || state.narrowReadFirstLaneExchange || state.narrowWave) {
         addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");

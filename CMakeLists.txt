@@ -1256,9 +1256,16 @@ if(BUILD_TESTING)
         add_test(NAME frame_replay_report COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_replay_report.py)
         set_tests_properties(frame_replay_report PROPERTIES TIMEOUT 30)
-        add_test(NAME frame_replay_compare COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_replay_compare.py)
-        set_tests_properties(frame_replay_compare PROPERTIES TIMEOUT 30)
+        foreach(shard RANGE 0 2)
+            if(shard EQUAL 0)
+                set(frame_replay_compare_test_name frame_replay_compare)
+            else()
+                set(frame_replay_compare_test_name frame_replay_compare_shard_${shard})
+            endif()
+            add_test(NAME ${frame_replay_compare_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_replay_compare.py --shard ${shard}/3)
+            set_tests_properties(${frame_replay_compare_test_name} PROPERTIES TIMEOUT 30)
+        endforeach()
         add_test(NAME title_run COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_title_run.py)
         set_tests_properties(title_run PROPERTIES TIMEOUT 60)
