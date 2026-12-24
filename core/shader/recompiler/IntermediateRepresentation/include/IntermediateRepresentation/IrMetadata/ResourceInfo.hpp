@@ -53,6 +53,7 @@ struct MemoryInfo {
     bool flushDenormals = false;
     bool flushDenormalResults = false;
     bool descriptorWebArm = false;
+    bool orderedConditionalExchange = false;
     static constexpr std::uint32_t NoLiftedOffset = 0xffffffffu;
     std::uint32_t liftedOffsetSlot = NoLiftedOffset;
 

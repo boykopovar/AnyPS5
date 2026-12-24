@@ -134,6 +134,7 @@ int main(int argc, char** argv) {
             std::cout << "compute numThreads=" << compute.numThreads[0] << "," << compute.numThreads[1] << "," << compute.numThreads[2] << " ldsSizeDwords=" << compute.ldsSizeDwords << "\n";
         }
 
+        const std::optional<ScopedGcnGuestShadersOverride> gcnOverride = request.gcnGuestShaders ? std::optional<ScopedGcnGuestShadersOverride>(std::in_place, *request.gcnGuestShaders) : std::nullopt;
         RdnaInstructionDecoder decoder;
         const auto decoded = decoder.Decode(request.shader.code);
         const std::string disasm = RdnaProgramToString(decoded);

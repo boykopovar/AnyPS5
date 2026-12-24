@@ -102,7 +102,8 @@ def entries(root, libraries=None):
     try:
         folded, _ = fold(root, write=False)
     except FoldError as error:
-        raise ValueError(str(error)) from error
+        message = re.sub(r"(?m)^(docs/dev/[^\s:]+\.md):", lambda match: f"{root / match.group(1)}:", str(error))
+        raise ValueError(message) from error
     except UnicodeError as error:
         path = _undecodable(root)
         if path is None:
