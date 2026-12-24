@@ -8,6 +8,7 @@
 
 namespace {
 
+constexpr int invalidParameter = static_cast<int>(0x805C0001);
 constexpr int invalidProfile = static_cast<int>(0x805C0004);
 constexpr int invalidEncode = static_cast<int>(0x805C0014);
 constexpr int illegalCode = static_cast<int>(0x805C0015);
@@ -190,5 +191,12 @@ int main() {
     Require(sceCesUcsToJiscs(0x3042, profiles[0], reinterpret_cast<uint32_t*>(0x10)) == invalidDstBuffer);
     Require(errno == 71);
     Require(sceCesJiscsToUcs(nullptr, 0x2422, nullptr) == invalidProfile);
+    const void* const unreadableProfile = reinterpret_cast<const void*>(0x10);
+    std::uint32_t unreadableOut = poison;
+    errno = 71;
+    Require(sceCesJiscsToUcs(unreadableProfile, 0x41, &unreadableOut) == invalidParameter && unreadableOut == 0 && errno == 71);
+    unreadableOut = poison;
+    errno = 71;
+    Require(sceCesUcsToJiscs(0x41, unreadableProfile, &unreadableOut) == invalidParameter && unreadableOut == 0 && errno == 71);
     return 0;
 }

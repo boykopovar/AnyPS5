@@ -2651,7 +2651,7 @@ private:
                 IrValue& image = *inst->Argument(0)->Resolve();
                 const auto stage = m_program.Resources().stage;
                 const bool dynamic = m_bindlessHandles && imageInfo.resourceClass == ImageResourceClass::Sampled &&
-                    stage != IrShaderStage::Unknown && stage != IrShaderStage::Fetch && stage != IrShaderStage::Mesh;
+                    stage != IrShaderStage::Unknown && stage != IrShaderStage::Fetch;
                 if (std::ranges::none_of(directImages, [&](const IrValue* handle) { return SameHandle(*handle, image); })) {
                     static_cast<void>(PlanTableColumn(image, false, memory.imageR128, dynamic));
                 }
