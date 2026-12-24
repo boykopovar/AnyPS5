@@ -909,7 +909,6 @@ void Driver::reserveOutputs(Submission& submission, const std::map<std::uint32_t
         while (nextSegment < submission.indirectSegments.size() && submission.indirectSegments[nextSegment].start <= cursor) prepare(submission.indirectSegments[nextSegment++]);
         const auto* words = submission.commands.data() + cursor;
         if (words[0] == RenderingWaitPacketHeader) {
-            require(closedSince(words[1]) || outputs.contains(words[1]), "rendering wait references an unregistered video output");
             auto wait = capture({words[1], words[2]});
             require(wait != nullptr, "video output returned a null rendering wait");
             submission.renderingWaits.emplace(cursor, std::move(wait));
