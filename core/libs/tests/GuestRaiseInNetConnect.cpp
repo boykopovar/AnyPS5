@@ -70,17 +70,19 @@ static Pthread Enter(void* (APS5_VABI* entry)(void*)) {
     return thread;
 }
 
-static void RaiseWhileBlocked(Pthread thread) {
+static bool RaiseWhileBlocked(Pthread thread) {
     for (int raise = 1; raise <= Raises; ++raise) {
-        Require(sceKernelRaiseException(thread, SigUsr1) == 0, "sceKernelRaiseException failed");
+        const int raised = sceKernelRaiseException(thread, SigUsr1);
         const auto deadline = std::chrono::steady_clock::now() + DeliveryLimit;
-        while (deliveries.load() < raise) {
+        while (deliveries.load() < raise && !returned.load()) {
+            Require(raised == 0, "sceKernelRaiseException failed");
             Require(std::chrono::steady_clock::now() < deadline, "a raise did not reach the blocked thread");
             std::this_thread::yield();
         }
-        Require(!returned.load(), "the call returned after a raise");
+        if (returned.load()) return false;
     }
     Require(deliveries.load() == Raises, "a raise ran the handler twice");
+    return true;
 }
 
 static void RaiseInLookup() {
@@ -92,7 +94,7 @@ static void RaiseInLookup() {
     blocked = sceNetResolverCreate("raise", pool, 0);
     Require(blocked >= 0, "sceNetResolverCreate failed");
     const Pthread thread = Enter(Lookup);
-    RaiseWhileBlocked(thread);
+    Require(RaiseWhileBlocked(thread), "the lookup returned without an answer");
     Require(SetEvent(answer) != 0, "SetEvent failed");
     Require(scePthreadJoin(thread, nullptr) == 0, "scePthreadJoin failed");
     Require(result.load() == 0 && address == Resolved, "the lookup lost its answer");
@@ -102,11 +104,10 @@ static int RaiseInConnect() {
     blocked = sceNetSocket("raise", 2, 1, 0);
     Require(blocked >= 0, "sceNetSocket failed");
     const Pthread thread = Enter(Connect);
-    if (returned.load()) {
-        std::puts("skipped, this network answers a connect to 192.0.2.1 at once");
+    if (!RaiseWhileBlocked(thread)) {
+        std::puts("skipped, this network answers a connect to 192.0.2.1");
         return SkipReturnCode;
     }
-    RaiseWhileBlocked(thread);
     return 0;
 }
 

@@ -48,6 +48,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
@@ -4069,9 +4070,13 @@ HostLookup resolve_host(const std::string& hostname, int family) {
 HostLookup resolve_host_delivering(std::string hostname, int family) {
 #ifdef _WIN32
     constexpr auto slice = std::chrono::milliseconds(10);
-    std::packaged_task<HostLookup()> task([hostname = std::move(hostname), family] { return resolve_host(hostname, family); });
-    auto found = task.get_future();
-    std::thread(std::move(task)).detach();
+    const auto task = std::make_shared<std::packaged_task<HostLookup()>>([hostname = std::move(hostname), family] { return resolve_host(hostname, family); });
+    auto found = task->get_future();
+    try {
+        std::thread([task] { (*task)(); }).detach();
+    } catch (const std::system_error&) {
+        (*task)();
+    }
     while (found.wait_for(slice) == std::future_status::timeout) KernelReapRaisedDeliveries_nid_no_patch();
     return found.get();
 #else
