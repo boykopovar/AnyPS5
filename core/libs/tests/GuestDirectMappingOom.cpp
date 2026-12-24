@@ -103,6 +103,8 @@ static void FailEveryAllocationOfAFixedRemap() {
         const bool everyAllocationWorked = failAt.exchange(0, std::memory_order_relaxed) > 0;
         failures += threw ? 1 : 0;
 
+        VirtualQueryInfo info{};
+        if (!threw) Require(sceKernelVirtualQuery(target, 0, &info, sizeof(info)) == 0 && info.is_direct == 1 && info.offset + (reinterpret_cast<std::uintptr_t>(target) - info.start) == static_cast<std::uint64_t>(after));
         Require(Readable(base) && Readable(base + page * 3));
         for (std::size_t index = 1; index < 3; ++index) Require(Mapped(base + page * index) == Readable(base + page * index));
         Require(sceKernelReleaseDirectMemory(after, page * 2) == 0);
