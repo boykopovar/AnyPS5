@@ -286,6 +286,54 @@ void CheckBypassOnly() {
     Require(Protection(region.base + Page) == PAGE_READWRITE, "a resolved trap did not give back the page a bypass left trapped");
 }
 
+void CheckRearm() {
+    GuestWriteWatchSetReadTrapBypass_nid_postfix(+[] { return bypassing; });
+    Region region(Block);
+    constexpr std::size_t Trapped = 6;
+    const auto require = [&](const std::array<DWORD, Trapped>& expected, const char* message) {
+        for (std::size_t page = 0; page < Trapped; ++page) Require(Protection(region.base + page * Page) == expected[page], message);
+    };
+    constexpr std::array<DWORD, Trapped> closed{PAGE_NOACCESS, PAGE_NOACCESS, PAGE_NOACCESS, PAGE_NOACCESS, PAGE_NOACCESS, PAGE_NOACCESS};
+    constexpr std::array<DWORD, Trapped> opened{PAGE_READWRITE, PAGE_READWRITE, PAGE_READWRITE, PAGE_NOACCESS, PAGE_READWRITE, PAGE_NOACCESS};
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), Trapped * Page), "a read-write range was not trapped");
+    GuestWriteWatchRearmReadTraps_nid_postfix();
+    require(closed, "closing the traps again with nothing open changed a trapped page");
+    std::thread reader([&] {
+        bypassing = true;
+        for (const std::size_t page : {0, 1, 2, 4}) static_cast<void>(static_cast<volatile std::uint8_t*>(region.base)[page * Page + 3]);
+    });
+    reader.join();
+    require(opened, "a bypassing thread did not open exactly the pages it read");
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), Trapped * Page), "setting a held trap again failed");
+    require(opened, "setting a held trap again changed its pages");
+    GuestWriteWatchRearmReadTraps_nid_postfix();
+    require(closed, "the pages a bypass opened were not closed again");
+    Require(Protection(region.base + Trapped * Page) == PAGE_READWRITE, "closing the traps again changed a page outside them");
+    Require(resolved.load() == 0, "closing the traps again ran the resolver");
+    Require(region.ReadFromThread(Page + 3) == Stored, "a read after the trap was closed again did not see the resolver's store");
+    Require(resolved.load() == 1, "the trap was not resolved exactly once");
+    GuestWriteWatchRearmReadTraps_nid_postfix();
+    Require(Protection(region.base) == PAGE_READWRITE && Protection(region.base + 4 * Page) == PAGE_READWRITE, "closing the traps again closed a resolved trap");
+
+    Region failing(Block);
+    Require(GuestWriteWatchTrapReads_nid_postfix(failing.Address(), 2 * Page), "a read-write range was not trapped");
+    std::thread opener([&] {
+        bypassing = true;
+        static_cast<void>(static_cast<volatile std::uint8_t*>(failing.base)[3]);
+    });
+    opener.join();
+    Require(VirtualFree(failing.base, Page, MEM_DECOMMIT) != 0, "cannot decommit the opened page");
+    const auto generation = GuestWriteWatchReadTrapGeneration_nid_postfix();
+    GuestWriteWatchRearmReadTraps_nid_postfix();
+    const bool bumped = GuestWriteWatchReadTrapGeneration_nid_postfix() != generation;
+    const DWORD other = Protection(failing.base + Page);
+    const bool held = GuestWriteWatchTrapReads_nid_postfix(failing.Address(), 2 * Page);
+    Require(VirtualAlloc(failing.base, Page, MEM_COMMIT, PAGE_READWRITE) != nullptr, "cannot commit the page again");
+    Require(bumped, "a failed close kept the generation");
+    Require(other == PAGE_READWRITE, "a trap that could not be closed again kept its other page closed");
+    Require(!held, "a trap that could not be closed again was still held");
+}
+
 std::vector<std::uintptr_t> Written(const Region& region, std::size_t pages) {
     std::vector<void*> written(pages);
     ULONG_PTR count = written.size();
@@ -456,6 +504,7 @@ int main(int argc, char** argv) {
         else if (mode == "store") CheckStore();
         else if (mode == "bypassonly") CheckBypassOnly();
         else if (mode == "releasewatch") CheckReleaseWatch();
+        else if (mode == "rearm") CheckRearm();
         else throw std::runtime_error("unknown mode");
         return 0;
     } catch (const std::exception& error) {
