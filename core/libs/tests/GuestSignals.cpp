@@ -345,6 +345,16 @@ static void CheckSiginfoDelivery() {
     for (const int guest : {6, 30, 31}) Require(sigaction_nid_postfix(guest, &defaults, nullptr) == 0);
     Require(sigprocmask_nid_postfix(3, &none, nullptr) == 0);
 }
+template <typename TCall>
+static bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
 static void CheckSignalPointerFaults() {
     constexpr std::size_t page = 0x4000;
     void* memory = nullptr;
@@ -384,7 +394,9 @@ static void CheckSignalPointerFaults() {
     Require(fails(sigpending_nid_postfix(static_cast<GuestSignalSet*>(readOnly))));
     Require(fails(sigpending_nid_postfix(nullptr)));
     Require(fails(sigsuspend_nid_postfix(static_cast<const GuestSignalSet*>(unreadable))));
-    Require(fails(sigsuspend_nid_postfix(nullptr)));
+    *__error_nid_postfix() = 71;
+    Require(Faults([] { sigsuspend_nid_postfix(nullptr); }, "sigsuspend"));
+    Require(*__error_nid_postfix() == 71);
     Require(fails(_sigsuspend_nid_postfix(static_cast<const GuestSignalSet*>(unreadable))));
     Require(fails(_sigsuspend_nid_postfix(nullptr)));
 }
@@ -565,7 +577,6 @@ int main() {
     Require(sigprocmask_nid_postfix(2, &urgMask, nullptr) == 0);
 
     *__error_nid_postfix() = 0;
-    Require(sigsuspend_nid_postfix(nullptr) == -1 && *__error_nid_postfix() == 14);
     Require(_sigsuspend_nid_postfix(nullptr) == -1 && *__error_nid_postfix() == 14);
     Require(signal_nid_postfix(30, Callback) != invalid);
     const GuestSignalSet user{{1u << 29, 0, 0, 0}};
