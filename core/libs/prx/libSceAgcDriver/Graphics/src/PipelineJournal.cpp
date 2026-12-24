@@ -1,6 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
-#include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
+#include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
@@ -27,6 +27,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <stop_token>
 #include <system_error>
 #include <thread>
 #include <type_traits>
@@ -52,7 +53,7 @@ static_assert(sizeof(VkStencilOpState) == 28, "VkStencilOpState changed: update 
 static_assert(sizeof(VkVertexInputBindingDescription) == 12, "VkVertexInputBindingDescription changed: update the recipe codec");
 static_assert(sizeof(VkVertexInputAttributeDescription) == 16, "VkVertexInputAttributeDescription changed: update the recipe codec");
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
-static_assert(sizeof(State) == 1048, "State changed: update CanonicalPipelineState and the recipe codec");
+static_assert(sizeof(State) == 1072, "State changed: update CanonicalPipelineState and the recipe codec");
 static_assert(sizeof(ShaderStages) == 172, "ShaderStages changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update the recipe codec");
@@ -796,19 +797,19 @@ public:
 
     // Parses the file a record at a time and keeps it open for the replay, fills the dedupe index,
     // and remembers how many bytes parsed so a torn tail is cut before the next append.
-    LoadedJournal Load(const std::atomic<bool>& cancelled, std::atomic<bool>* waitedForLock = nullptr) {
+    LoadedJournal Load(std::stop_token stop, std::atomic<bool>* waitedForLock = nullptr) {
         LoadedJournal loaded;
-        if (cancelled.load(std::memory_order_relaxed) || !Enabled() || !bound.load(std::memory_order_acquire)) return loaded;
+        if (stop.stop_requested() || !Enabled() || !bound.load(std::memory_order_acquire)) return loaded;
         const auto started = std::chrono::steady_clock::now();
         bool read = false;
         {
             std::optional<CacheFileLock> fileLock(std::in_place, lockPath, false);
-            while (fileLock->Busy() && !cancelled.load(std::memory_order_relaxed)) {
+            while (fileLock->Busy() && !stop.stop_requested()) {
                 if (waitedForLock != nullptr) waitedForLock->store(true, std::memory_order_release);
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 fileLock.emplace(lockPath, false);
             }
-            if (!fileLock->Held() || cancelled.load(std::memory_order_relaxed)) return loaded;
+            if (!fileLock->Held() || stop.stop_requested()) return loaded;
             auto file = std::make_shared<const JournalFile>(path);
             read = file->Open() && parse(*file, loaded, true);
             if (read) loaded.file = std::move(file);
@@ -1524,7 +1525,7 @@ public:
         Wait();
     }
 
-    void Cancel() override { cancelled.store(true, std::memory_order_relaxed); }
+    void Cancel() override { stop.request_stop(); }
 
     void Wait() override {
         for (auto& worker : workers) {
@@ -1546,7 +1547,7 @@ private:
 #endif
         std::call_once(loadOnce, [&] {
             try {
-                auto journal = Journal::Instance().Load(cancelled, &waitedForLock);
+                auto journal = Journal::Instance().Load(stop.get_token(), &waitedForLock);
                 const auto graphicsLimit = configured("APS5_PIPELINE_JOURNAL_ENTRIES", 4096u);
                 const auto computeLimit = configured("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", 1024u);
                 const auto compute = static_cast<std::uint64_t>(std::ranges::count_if(journal.entries, [](const LoadedEntry& entry) { return entry.kind == ComputeRecord; }));
@@ -1575,7 +1576,7 @@ private:
             }
         });
         for (;;) {
-            if (cancelled.load(std::memory_order_relaxed)) break;
+            if (stop.stop_requested()) break;
             const auto index = cursor.fetch_add(1, std::memory_order_relaxed);
             if (index >= loaded.entries.size()) break;
             try {
@@ -1644,7 +1645,8 @@ private:
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
-            switch (hooks.compute(*result, entry.pushConstants)) {
+            switch (hooks.compute(*result, entry.pushConstants, stop.get_token())) {
+            case ComputePipelineReplayStatus::Cancelled: break;
             case ComputePipelineReplayStatus::Built: counters.compute.fetch_add(1, std::memory_order_relaxed); break;
             case ComputePipelineReplayStatus::Present: counters.present.fetch_add(1, std::memory_order_relaxed); break;
             case ComputePipelineReplayStatus::MemoryRefused: counters.memoryRefused.fetch_add(1, std::memory_order_relaxed); break;
@@ -1683,16 +1685,19 @@ private:
             shaders.push_back({entry.graphics.stages[index].stage, result.get(), entry.graphics.stages[index].pushConstantOffset});
             results.push_back(std::move(result));
         }
-        std::uint64_t spirvBytes = 0;
-        for (const auto& result : results) spirvBytes += result->spirv.size() * sizeof(std::uint32_t);
-        const CompileMemory::Background admission(PipelineCompileMemory(), spirvBytes);
-        if (!admission.Admitted()) {
-            counters.memoryRefused.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
         const auto layouts = DescribeSetLayouts(context, shaders);
         if (!std::ranges::equal(layouts.mainKey, entry.graphics.mainLayoutKey) || !std::ranges::equal(layouts.fragmentKey, entry.graphics.fragmentLayoutKey) || layouts.layouts.split != entry.graphics.splitSets) {
             counters.rejected.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        std::uint64_t spirvBytes = 0;
+        for (const auto& result : results) spirvBytes += result->spirv.size() * sizeof(std::uint32_t);
+        const CompileBudget::Hold hold(BackgroundCompileBudget(context.driverId), spirvBytes, stop.get_token());
+        if (!hold.Admitted()) return;
+        const CompileMemory::Background admission(PipelineCompileMemory(context.compileMemory), spirvBytes, stop.get_token());
+        if (stop.stop_requested()) return;
+        if (!admission.Admitted()) {
+            counters.memoryRefused.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         bool created = false;
@@ -1710,8 +1715,8 @@ private:
     std::size_t loadedEntries = 0;
     std::atomic<unsigned> active{0};
     std::atomic<bool> finished{false};
-    std::atomic<bool> cancelled{false};
     std::atomic<bool> waitedForLock{false};
+    std::stop_source stop;
     std::chrono::steady_clock::time_point started;
 };
 
