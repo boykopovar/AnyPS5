@@ -209,7 +209,7 @@ std::uint32_t NarrowWaveExchangeBytes(const RecompileRequest& request, const Sha
 }
 
 bool BindlessLowering(const RecompileRequest& request) {
-    if (!request.target.bindlessImages || (request.graphics && request.graphics->mesh)) return false;
+    if (!request.target.bindlessImages) return false;
     if (request.shader.stage != ShaderStage::Fragment) return true;
     const auto supports = [&](spv::Capability capability) {
         return std::ranges::find(request.target.supportedCapabilities, static_cast<std::uint32_t>(capability)) != request.target.supportedCapabilities.end();
@@ -970,7 +970,8 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     const auto fitsDescriptorLimits = [&] {
         const bool compute = program.Resources().stage == IrShaderStage::Compute;
         const auto buffers = DriverStorageBufferCount(program.Info().sharedMemoryBytes != 0u, compute && AnalyzeProgramRequirements(program).functionScratch, compute && program.Metadata().splitState, usesBindlessHeap);
-        return FitsDescriptorLimits(bindings.layout, *request.target.descriptorLimits, buffers, usesBindlessHeap);
+        const bool meshWindow = request.target.meshWindowBuffer && program.Resources().stage == IrShaderStage::Mesh && program.Metadata().vectorWindowSize != 0u;
+        return FitsDescriptorLimits(bindings.layout, *request.target.descriptorLimits, buffers + (meshWindow ? 1u : 0u), usesBindlessHeap);
     };
     const auto runtimeLayoutRefusal = [&]() -> const char* {
         const auto& limits = *request.target.descriptorLimits;
