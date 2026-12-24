@@ -36,6 +36,7 @@ static void CheckStateErrors(int family) {
     Require(sceNetSocketClose(closed) == 0);
     for (const int how : {-1, 3}) RequireError(sceNetShutdown(stream, how), 22);
     RequireError(sceNetShutdown(closed, 1), 9);
+    for (const int how : {-1, 3}) RequireError(sceNetShutdown(closed, how), 9);
     RequireError(sceNetListen(closed, 1), 9);
     RequireError(sceNetListen(datagram, 1), 45);
     RequireError(sceNetAccept(closed, nullptr, nullptr), 9);

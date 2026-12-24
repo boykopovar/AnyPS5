@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 
 using namespace NKWebKit::JscAbi;
 
@@ -95,30 +96,61 @@ static void TestFunctionUnlinked() {
     Require(_ZNK3JSC16ScriptExecutable9endColumnEv(&cell) == 17 + 2 + 1);
 }
 
+static void TestFunctionSourceSwitch() {
+    Cell cell;
+    RareData rare;
+    Unlinked unlinked;
+    Prepare(cell, kFunctionExecutableType, 7, 3);
+
+    const std::uint32_t rareLineCount = 11, rareEndColumn = 61;
+    std::memcpy(rare.bytes + kRareDataLineCountOffset, &rareLineCount, sizeof(rareLineCount));
+    std::memcpy(rare.bytes + kRareDataEndColumnOffset, &rareEndColumn, sizeof(rareEndColumn));
+    unlinked.Set(23, 5, 1);
+
+    cell.Put<const void*>(kFunctionExecutableRareDataOffset, rare.bytes);
+    cell.Put<const void*>(kFunctionExecutableUnlinkedOffset, unlinked.bytes);
+
+    Require(_ZNK3JSC16ScriptExecutable8lastLineEv(&cell) == 7 + 1 + 11);
+    Require(_ZNK3JSC16ScriptExecutable9endColumnEv(&cell) == 61);
+
+    cell.Put<const void*>(kFunctionExecutableRareDataOffset, nullptr);
+    Require(_ZNK3JSC16ScriptExecutable8lastLineEv(&cell) == 7 + 1 + 23);
+    Require(_ZNK3JSC16ScriptExecutable9endColumnEv(&cell) == 5 + 1);
+
+    unlinked.Set(0, 5, 1);
+    Require(_ZNK3JSC16ScriptExecutable8lastLineEv(&cell) == 7 + 1);
+    Require(_ZNK3JSC16ScriptExecutable9endColumnEv(&cell) == 5 + 3 + 1);
+
+    cell.Put<const void*>(kFunctionExecutableRareDataOffset, rare.bytes);
+    Require(_ZNK3JSC16ScriptExecutable8lastLineEv(&cell) == 7 + 1 + 11);
+    Require(_ZNK3JSC16ScriptExecutable9endColumnEv(&cell) == 61);
+}
+
 template <typename F>
-static bool Throws(F function) {
+static bool Faults(F function) {
     try {
         function();
-    } catch (const std::invalid_argument&) {
-        return true;
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
     }
     return false;
 }
 
 static void TestNull() {
-    Require(Throws([] { _ZNK3JSC16ScriptExecutable8lastLineEv(nullptr); }));
-    Require(Throws([] { _ZNK3JSC16ScriptExecutable9endColumnEv(nullptr); }));
+    Require(Faults([] { _ZNK3JSC16ScriptExecutable8lastLineEv(nullptr); }));
+    Require(Faults([] { _ZNK3JSC16ScriptExecutable9endColumnEv(nullptr); }));
 
     Cell cell;
     Prepare(cell, kFunctionExecutableType, 0, 0);
-    Require(Throws([&] { _ZNK3JSC16ScriptExecutable8lastLineEv(&cell); }));
-    Require(Throws([&] { _ZNK3JSC16ScriptExecutable9endColumnEv(&cell); }));
+    Require(Faults([&] { _ZNK3JSC16ScriptExecutable8lastLineEv(&cell); }));
+    Require(Faults([&] { _ZNK3JSC16ScriptExecutable9endColumnEv(&cell); }));
 }
 
 int main() {
     TestGlobalTypes();
     TestFunctionRareData();
     TestFunctionUnlinked();
+    TestFunctionSourceSwitch();
     TestNull();
     std::puts("ScriptExecutableLines ok");
     return 0;

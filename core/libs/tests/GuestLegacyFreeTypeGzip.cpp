@@ -1,10 +1,15 @@
 #include "prx/libfreetype/libfreetype.hpp"
 #include "prx/libfreetype/include/GuestStream.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -51,6 +56,12 @@ constexpr std::array<std::uint8_t, 81> LargeGzip{
 
 constexpr std::array<std::uint8_t, 8> Plain{'n', 'o', 't', ' ', 'g', 'z', 'i', 'p'};
 
+constexpr std::array<std::uint8_t, 5> Stored{0x41, 0x00, 0xff, 0xff, 0x00};
+
+constexpr std::array<std::uint8_t, 21> StoredThenInvalid{
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0x05, 0x00, 0xfa, 0xff, 0x41,
+    0x00, 0xff, 0xff, 0x00, 0x07};
+
 struct Counter {
     int allocations = 0;
     int frees = 0;
@@ -61,6 +72,17 @@ struct Counter {
 
 void Require(bool value) {
     if (!value) std::abort();
+}
+
+std::uintptr_t g_streamAddr = 0;
+std::uintptr_t g_sourceAddr = 0;
+std::size_t g_streamHits = 0;
+std::size_t g_sourceHits = 0;
+
+void StreamHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_streamAddr && bytes == sizeof(LegacyFreeType::GuestStreamRec)) ++g_streamHits;
+    if (address == g_sourceAddr && bytes == sizeof(LegacyFreeType::GuestStreamRec)) ++g_sourceHits;
+    errno = EIO;
 }
 
 template <class F>
@@ -149,6 +171,82 @@ bool Throws(TCall call) {
     return false;
 }
 
+template <class TCall>
+bool ThrowsWith(TCall call, const char* message) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), message) != nullptr;
+    }
+    return false;
+}
+
+template <class TCall>
+bool Faults(TCall call) {
+    return ThrowsWith(call, "called with an input the console module faults on");
+}
+
+template <class TCall>
+bool Unimplemented(TCall call) {
+    return ThrowsWith(call, "not implemented");
+}
+
+class GuardedRecord {
+    void* pages = nullptr;
+    std::size_t pageSize = 4096;
+
+public:
+    explicit GuardedRecord(std::size_t readableBytes, const FreeType::GuestMemoryRec& value) {
+#ifdef _WIN32
+        pages = VirtualAlloc(nullptr, pageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(pages != nullptr);
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(static_cast<char*>(pages) + pageSize, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+        const long configured = sysconf(_SC_PAGESIZE);
+        pageSize = configured > 0 ? static_cast<std::size_t>(configured) : 4096;
+        pages = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(pages != MAP_FAILED);
+        Require(mprotect(static_cast<char*>(pages) + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+        std::memcpy(static_cast<char*>(pages) + pageSize - readableBytes, &value, readableBytes);
+        record = reinterpret_cast<FreeType::GuestMemoryRec*>(static_cast<char*>(pages) + pageSize - readableBytes);
+    }
+
+    ~GuardedRecord() {
+#ifdef _WIN32
+        VirtualFree(pages, 0, MEM_RELEASE);
+#else
+        munmap(pages, pageSize * 2);
+#endif
+    }
+
+    void Hide() const {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(pages, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+        Require(mprotect(pages, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    GuardedRecord(const GuardedRecord&) = delete;
+    GuardedRecord& operator=(const GuardedRecord&) = delete;
+
+    FreeType::GuestMemoryRec* record = nullptr;
+};
+
+const GuardedRecord* hiddenAfterFirstAllocation = nullptr;
+
+void* APS5_VABI GuestAllocThenHide(FreeType::GuestMemoryRec* memory, std::int64_t size) {
+    void* block = GuestAlloc(memory, size);
+    if (hiddenAfterFirstAllocation) {
+        hiddenAfterFirstAllocation->Hide();
+        hiddenAfterFirstAllocation = nullptr;
+    }
+    return block;
+}
+
 void* APS5_VABI GuestRealloc(FreeType::GuestMemoryRec*, std::int64_t, std::int64_t, void*) {
     std::abort();
 }
@@ -166,6 +264,84 @@ void CheckDecodes(const auto& input) {
     Require(Uncompress(counter, input, output.data(), length) == 0);
     Require(length == TextLength && std::memcmp(output.data(), Text, TextLength) == 0);
     Require(counter.allocations > 0 && counter.allocations == counter.frees);
+}
+
+using Output = std::array<std::uint8_t, 64>;
+
+bool Holds(const Output& output, const void* bytes, std::size_t count) {
+    return std::memcmp(output.data(), bytes, count) == 0 &&
+        std::all_of(output.begin() + static_cast<std::ptrdiff_t>(count), output.end(), [](std::uint8_t byte) { return byte == 0x5a; });
+}
+
+void CheckUncompressOutput() {
+    Counter counter;
+    FreeType::GuestMemoryRec memory{&counter, GuestAlloc, GuestFree, GuestRealloc};
+    Output untouched{};
+    untouched.fill(0x5a);
+
+    Output output = untouched;
+    std::uint64_t length = output.size();
+    Require(FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), &length, nullptr, Gzip.size()) == 0);
+    Require(length == output.size() && output == untouched);
+    Require(counter.allocations > 0 && counter.allocations == counter.frees);
+    Require(FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), &length, nullptr, 0) == ArrayTooLarge);
+    Require(length == output.size() && output == untouched && counter.allocations == counter.frees);
+    Counter initFails;
+    initFails.limit = 0;
+    FreeType::GuestMemoryRec failing{&initFails, GuestAlloc, GuestFree, GuestRealloc};
+    Require(FT_Gzip_Uncompress_nid_postfix(&failing, output.data(), &length, nullptr, Gzip.size()) == InvalidArgument);
+    Require(length == output.size() && output == untouched && initFails.frees == 0);
+
+    length = TextLength;
+    Require(Uncompress(counter, Gzip, output.data(), length) == 0);
+    Require(length == TextLength && Holds(output, Text, TextLength));
+
+    output = untouched;
+    length = TextLength - 1;
+    Require(Uncompress(counter, Gzip, output.data(), length) == ArrayTooLarge);
+    Require(length == TextLength - 1 && Holds(output, Text, TextLength - 1));
+    Require(counter.allocations == counter.frees);
+
+    output = untouched;
+    length = 0;
+    Require(Uncompress(counter, Gzip, output.data(), length) == ArrayTooLarge);
+    Require(length == 0 && output == untouched && counter.allocations == counter.frees);
+
+    std::array<std::uint8_t, 30> truncated{};
+    std::copy_n(Gzip.begin(), truncated.size(), truncated.begin());
+    length = output.size();
+    Require(Uncompress(counter, truncated, output.data(), length) == ArrayTooLarge);
+    Require(length == output.size() && Holds(output, Text, 21));
+    Require(counter.allocations == counter.frees);
+
+    auto badCheck = Gzip;
+    badCheck[40] ^= 0xff;
+    output = untouched;
+    length = output.size();
+    Require(Uncompress(counter, badCheck, output.data(), length) == InvalidTable);
+    Require(length == output.size() && Holds(output, Text, TextLength));
+    Require(counter.allocations == counter.frees);
+
+    output = untouched;
+    length = output.size();
+    Require(Uncompress(counter, StoredThenInvalid, output.data(), length) == InvalidTable);
+    Require(length == output.size() && Holds(output, Stored.data(), Stored.size()));
+    Require(counter.allocations == counter.frees);
+
+    Counter windowFails;
+    windowFails.limit = 1;
+    output = untouched;
+    length = TextLength - 1;
+    Require(Uncompress(windowFails, Gzip, output.data(), length) == OutOfMemory);
+    Require(length == TextLength - 1 && Holds(output, Text, TextLength - 1));
+    Require(windowFails.allocations == 1 && windowFails.frees == 1);
+
+    auto corrupt = Gzip;
+    corrupt[10] = 0xff;
+    output = untouched;
+    length = output.size();
+    Require(Uncompress(counter, corrupt, output.data(), length) == InvalidTable);
+    Require(length == output.size() && output == untouched && counter.allocations == counter.frees);
 }
 
 std::uint64_t APS5_VABI ReadSource(LegacyFreeType::GuestStreamRec* stream, std::uint64_t offset, unsigned char* buffer, std::uint64_t count) {
@@ -222,7 +398,7 @@ void CheckUnusedMemory() {
         Require(FT_Stream_OpenGzip_nid_postfix(&output, &source) == InvalidFileFormat);
         Require(Same(output, untouched) && source.pos == 4);
         source = MemorySource(small.data(), small.size(), memory);
-        Require(Throws([&] { FT_Stream_OpenGzip_nid_postfix(&output, &source); }));
+        Require(Faults([&] { FT_Stream_OpenGzip_nid_postfix(&output, &source); }));
         Require(Same(output, untouched));
     }
 
@@ -298,7 +474,7 @@ void CheckFailedAllocation() {
     Require(output.read != nullptr && output.close != nullptr && output.base == nullptr && output.descriptor.pointer == nullptr);
     Require(output.size == TextLength && output.memory == &memory);
     std::array<unsigned char, 4> decoded{};
-    Require(Throws([&] { output.read(&output, 0, decoded.data(), decoded.size()); }));
+    Require(Faults([&] { output.read(&output, 0, decoded.data(), decoded.size()); }));
     output.close(&output);
     auto large = LargeGzip;
     source = CallbackSource(large.data(), large.size(), &memory);
@@ -323,7 +499,7 @@ void CheckFailedAllocation() {
     source = MemorySource(small.data(), small.size(), &failsOnce);
     output = Filled();
     const auto untouched = output;
-    Require(Throws([&] { FT_Stream_OpenGzip_nid_postfix(&output, &source); }));
+    Require(Faults([&] { FT_Stream_OpenGzip_nid_postfix(&output, &source); }));
     Require(Same(output, untouched) && once.allocations == 1 && once.frees == 1 && once.live.empty());
 
     Counter kept;
@@ -331,7 +507,7 @@ void CheckFailedAllocation() {
     FreeType::GuestMemoryRec cannotFree{&kept, GuestAlloc, nullptr, GuestRealloc};
     source = MemorySource(small.data(), small.size(), &cannotFree);
     output = Filled();
-    Require(Throws([&] { FT_Stream_OpenGzip_nid_postfix(&output, &source); }));
+    Require(Faults([&] { FT_Stream_OpenGzip_nid_postfix(&output, &source); }));
     Require(Same(output, untouched) && kept.allocations == 1 && kept.frees == 0 && kept.live.size() == 1);
     ReleaseLeaks(kept);
 }
@@ -347,7 +523,7 @@ void CheckSourceReads() {
     Require(FT_Stream_OpenGzip_nid_postfix(&output, &source) == InvalidStreamOperation);
     Require(Same(output, untouched));
     source.read = ReadTooMuch;
-    Require(Throws([&] { FT_Stream_OpenGzip_nid_postfix(&output, &source); }));
+    Require(Unimplemented([&] { FT_Stream_OpenGzip_nid_postfix(&output, &source); }));
     Require(Same(output, untouched) && counter.allocations == 0);
 }
 
@@ -362,8 +538,70 @@ void CheckOverlappingRecords() {
     Require(FT_Stream_OpenGzip_nid_postfix(output, source) == InvalidFileFormat);
     auto small = Gzip;
     *source = MemorySource(small.data(), small.size(), &memory);
-    Require(Throws([&] { FT_Stream_OpenGzip_nid_postfix(output, source); }));
+    Require(Unimplemented([&] { FT_Stream_OpenGzip_nid_postfix(output, source); }));
     ReleaseLeaks(counter);
+}
+
+void CheckUncompressMemoryRecords() {
+    Output output{};
+    std::uint64_t length = output.size();
+    Counter noAllocCounter;
+    FreeType::GuestMemoryRec noAlloc{&noAllocCounter, nullptr, GuestFree, GuestRealloc};
+    Require(Faults([&] { FT_Gzip_Uncompress_nid_postfix(&noAlloc, output.data(), &length, Gzip.data(), Gzip.size()); }));
+    Require(noAllocCounter.allocations == 0 && noAllocCounter.frees == 0 && length == output.size());
+
+    Counter noFreeCounter;
+    FreeType::GuestMemoryRec noFree{&noFreeCounter, GuestAlloc, nullptr, GuestRealloc};
+    Require(Faults([&] { FT_Gzip_Uncompress_nid_postfix(&noFree, output.data(), &length, Gzip.data(), Gzip.size()); }));
+    Require(noFreeCounter.allocations > 0 && noFreeCounter.frees == 0);
+    Require(length == TextLength && std::memcmp(output.data(), Text, TextLength) == 0);
+    output.fill(0);
+    length = output.size();
+    ReleaseLeaks(noFreeCounter);
+
+    Counter allocHiddenCounter;
+    const GuardedRecord allocHidden(offsetof(FreeType::GuestMemoryRec, alloc), {&allocHiddenCounter, GuestAlloc, GuestFree, GuestRealloc});
+    Require(Faults([&] { FT_Gzip_Uncompress_nid_postfix(allocHidden.record, output.data(), &length, Gzip.data(), Gzip.size()); }));
+    Require(allocHiddenCounter.allocations == 0 && length == output.size());
+
+    Counter freeHiddenCounter;
+    const GuardedRecord freeHidden(offsetof(FreeType::GuestMemoryRec, free), {&freeHiddenCounter, GuestAlloc, GuestFree, GuestRealloc});
+    Require(Faults([&] { FT_Gzip_Uncompress_nid_postfix(freeHidden.record, output.data(), &length, Gzip.data(), Gzip.size()); }));
+    Require(freeHiddenCounter.allocations > 0 && freeHiddenCounter.frees == 0);
+    Require(length == TextLength && std::memcmp(output.data(), Text, TextLength) == 0);
+    output.fill(0);
+    length = output.size();
+    ReleaseLeaks(freeHiddenCounter);
+
+    Counter reallocHiddenCounter;
+    const GuardedRecord reallocHidden(offsetof(FreeType::GuestMemoryRec, realloc), {&reallocHiddenCounter, GuestAlloc, GuestFree, GuestRealloc});
+    output.fill(0);
+    Require(FT_Gzip_Uncompress_nid_postfix(reallocHidden.record, output.data(), &length, Gzip.data(), Gzip.size()) == 0);
+    Require(length == TextLength && std::memcmp(output.data(), Text, TextLength) == 0);
+    Require(reallocHiddenCounter.allocations > 0 && reallocHiddenCounter.allocations == reallocHiddenCounter.frees);
+
+    Counter hiddenLaterCounter;
+    const GuardedRecord hiddenLater(sizeof(FreeType::GuestMemoryRec), {&hiddenLaterCounter, GuestAllocThenHide, GuestFree, GuestRealloc});
+    hiddenAfterFirstAllocation = &hiddenLater;
+    output.fill(0);
+    length = TextLength / 2;
+    Require(Faults([&] { FT_Gzip_Uncompress_nid_postfix(hiddenLater.record, output.data(), &length, Gzip.data(), Gzip.size()); }));
+    Require(hiddenAfterFirstAllocation == nullptr && hiddenLaterCounter.allocations == 1 && hiddenLaterCounter.frees == 0);
+    Require(length == TextLength / 2);
+    length = output.size();
+    ReleaseLeaks(hiddenLaterCounter);
+
+    Counter streamCounter;
+    const GuardedRecord streamAllocHidden(offsetof(FreeType::GuestMemoryRec, alloc), {&streamCounter, GuestAlloc, GuestFree, GuestRealloc});
+    auto small = Gzip;
+    auto source = MemorySource(small.data(), small.size(), streamAllocHidden.record);
+    auto stream = Filled();
+    const auto untouched = stream;
+    Require(Faults([&] { FT_Stream_OpenGzip_nid_postfix(&stream, &source); }));
+    Require(Same(stream, untouched) && streamCounter.allocations == 0);
+    source = MemorySource(small.data(), small.size(), reinterpret_cast<FreeType::GuestMemoryRec*>(std::uintptr_t{0x10}));
+    Require(Faults([&] { FT_Stream_OpenGzip_nid_postfix(&stream, &source); }));
+    Require(Same(stream, untouched));
 }
 
 void CheckStreams() {
@@ -423,6 +661,7 @@ int main() {
     CheckFailedAllocation();
     CheckSourceReads();
     CheckOverlappingRecords();
+    CheckUncompressOutput();
 
     Counter counter;
     FreeType::GuestMemoryRec memory{&counter, GuestAlloc, GuestFree, GuestRealloc};
@@ -463,11 +702,15 @@ int main() {
     auto* badBuffer = reinterpret_cast<std::uint8_t*>(std::uintptr_t{0x10});
     length = output.size();
     Require(Rejects([&] { FT_Gzip_Uncompress_nid_postfix(badMemory, output.data(), &length, Gzip.data(), Gzip.size()); }));
+    Require(Faults([&] { FT_Gzip_Uncompress_nid_postfix(badMemory, output.data(), &length, Gzip.data(), Gzip.size()); }));
     Require(length == output.size());
     Require(Rejects([&] { FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), badLength, Gzip.data(), Gzip.size()); }));
+    Require(Faults([&] { FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), badLength, Gzip.data(), Gzip.size()); }));
     Require(Rejects([&] { FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), &length, badBuffer, Gzip.size()); }));
+    Require(Unimplemented([&] { FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), &length, badBuffer, Gzip.size()); }));
     Require(length == output.size() && counter.allocations == counter.frees);
     Require(Rejects([&] { FT_Gzip_Uncompress_nid_postfix(&memory, badBuffer, &length, Gzip.data(), Gzip.size()); }));
+    Require(Faults([&] { FT_Gzip_Uncompress_nid_postfix(&memory, badBuffer, &length, Gzip.data(), Gzip.size()); }));
     Require(length == output.size() && counter.allocations == counter.frees);
 
     const ReadOnlyPage readOnlyOutput(output.size());
@@ -475,9 +718,67 @@ int main() {
     untouched.fill(0x5a);
     output = untouched;
     Require(Rejects([&] { FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), readOnlyOutput.As<std::uint64_t>(), Gzip.data(), Gzip.size()); }));
-    Require(output == untouched && counter.allocations == counter.frees);
+    Require(Faults([&] { FT_Gzip_Uncompress_nid_postfix(&memory, output.data(), readOnlyOutput.As<std::uint64_t>(), Gzip.data(), Gzip.size()); }));
+    Require(std::memcmp(output.data(), Text, TextLength) == 0 && *readOnlyOutput.As<std::uint64_t>() == output.size());
+    Require(counter.allocations == counter.frees);
+    output = untouched;
     length = output.size();
     Require(Rejects([&] { FT_Gzip_Uncompress_nid_postfix(&memory, readOnlyOutput.As<std::uint8_t>(), &length, Gzip.data(), Gzip.size()); }));
+    Require(Faults([&] { FT_Gzip_Uncompress_nid_postfix(&memory, readOnlyOutput.As<std::uint8_t>(), &length, Gzip.data(), Gzip.size()); }));
     Require(length == output.size() && counter.allocations == counter.frees);
+    CheckUncompressMemoryRecords();
+
+    {
+#ifdef _WIN32
+        const std::size_t pageSize = 4096;
+        void* mapping = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(mapping != nullptr);
+#else
+        const long configuredPageSize = sysconf(_SC_PAGESIZE);
+        const std::size_t pageSize = static_cast<std::size_t>(configuredPageSize > 0 ? configuredPageSize : 4096);
+        void* mapping = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapping != MAP_FAILED);
+#endif
+        auto* base = static_cast<char*>(mapping);
+        auto* mappedStream = reinterpret_cast<LegacyFreeType::GuestStreamRec*>(base);
+        auto* mappedSource = reinterpret_cast<LegacyFreeType::GuestStreamRec*>(base + 256);
+        *mappedStream = {};
+        *mappedSource = {};
+        mappedSource->base = const_cast<std::uint8_t*>(Plain.data());
+        mappedSource->size = Plain.size();
+        mappedSource->memory = &memory;
+        g_streamAddr = reinterpret_cast<std::uintptr_t>(mappedStream);
+        g_sourceAddr = reinterpret_cast<std::uintptr_t>(mappedSource);
+        g_streamHits = 0;
+        g_sourceHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&StreamHostWriteHook);
+        errno = 71;
+        Require(FT_Stream_OpenGzip_nid_postfix(mappedStream, mappedSource) == InvalidFileFormat);
+        const int savedErrno = errno;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(savedErrno == 71);
+        Require(g_streamHits == 1 && g_sourceHits == 1);
+#ifndef _WIN32
+        if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(mapping, pageSize);
+            if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize)) {
+                const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+                *mappedStream = {};
+                *mappedSource = {};
+                mappedSource->base = const_cast<std::uint8_t*>(Gzip.data());
+                mappedSource->size = Gzip.size();
+                mappedSource->memory = &memory;
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize, ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize, ignore, nullptr);
+                Require(FT_Stream_OpenGzip_nid_postfix(mappedStream, mappedSource) == 0);
+                if (mappedStream->close) mappedStream->close(mappedStream);
+            }
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(mapping, pageSize);
+        }
+        munmap(mapping, pageSize);
+#else
+        VirtualFree(mapping, 0, MEM_RELEASE);
+#endif
+    }
     return 0;
 }
