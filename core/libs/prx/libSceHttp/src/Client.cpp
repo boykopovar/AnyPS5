@@ -10,6 +10,7 @@
 #include <unistd.h>
 #endif
 
+#include "common/DnsOverride.hpp"
 #include "prx/libSceHttp/include/Client.hpp"
 #include "prx/libSceHttp/src/ClientParsing.hpp"
 #include "prx/libc/include/General.hpp"
@@ -237,7 +238,7 @@ public:
         addrinfo hint{};
         hint.ai_socktype = SOCK_STREAM;
         addrinfo* raw = nullptr;
-        if (getaddrinfo(url.host.c_str(), url.port.c_str(), &hint, &raw) != 0) throw HttpFailure("HTTP name resolution failed");
+        if (getaddrinfo(DnsOverride::LookupNode(url.host).c_str(), url.port.c_str(), &hint, &raw) != 0) throw HttpFailure("HTTP name resolution failed");
         const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(raw, freeaddrinfo);
         for (auto* address = raw; address != nullptr; address = address->ai_next) {
             socket = ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
@@ -311,6 +312,17 @@ public:
             }
             if (!Receive()) throw HttpFailure("truncated HTTP headers");
         }
+    }
+
+    std::string FieldLine() {
+        auto line = Line();
+        while (!line.empty()) {
+            if (pending.empty() && !Receive()) throw HttpFailure("truncated HTTP headers");
+            if (pending.front() != ' ' && pending.front() != '\t') break;
+            line += ' ';
+            line += Trim(Line());
+        }
+        return line;
     }
 
     void Append(std::vector<std::uint8_t>& body, std::uint64_t size) {
@@ -437,12 +449,17 @@ struct HttpClientState : Aps5HttpClient {
             int status;
             for (;;) {
                 const auto line = connection.Line();
-                if (line.size() < 12 || (!line.starts_with("HTTP/1.1 ") && !line.starts_with("HTTP/1.0 "))) throw HttpFailure("invalid HTTP status line");
+                if (line.size() < 12 || (!line.starts_with("HTTP/1.1 ") && !line.starts_with("HTTP/1.0 ")) ||
+                    (line.size() > 12 && line[12] != ' ')) throw HttpFailure("invalid HTTP status line");
+                for (std::size_t index = 13; index < line.size(); ++index) {
+                    const auto byte = static_cast<unsigned char>(line[index]);
+                    if ((byte < 0x20 && byte != '\t') || byte == 0x7f) throw HttpFailure("invalid HTTP status line");
+                }
                 status = static_cast<int>(Number(std::string_view(line).substr(9, 3)));
                 const auto responseTime = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
                 headers.clear();
                 for (;;) {
-                    const auto field = connection.Line();
+                    const auto field = connection.FieldLine();
                     if (field.empty()) break;
                     auto [name, value] = Field(field);
                     if (name != "content-range" && name != "content-length" && name != "content-encoding" && name != "transfer-encoding" && name != "location" && name != "etag" && name != "last-modified" && name != "date") continue;
@@ -454,6 +471,8 @@ struct HttpClientState : Aps5HttpClient {
                 }
                 if (status < 100 || status >= 200) break;
                 if (status == 101) throw HttpFailure("HTTP upgrade is not a media file");
+                if (line.starts_with("HTTP/1.0 ") || headers.contains("transfer-encoding") || headers.contains("content-length"))
+                    throw HttpFailure("invalid HTTP informational response");
             }
             if (status == 203) status = 200;
             if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
@@ -479,6 +498,7 @@ struct HttpClientState : Aps5HttpClient {
             std::vector<std::uint8_t> body;
             std::optional<std::string> trailerEtag;
             if (headers.contains("transfer-encoding")) {
+                if (headers.contains("content-length")) throw HttpFailure("conflicting HTTP message framing");
                 if (Lower(headers.at("transfer-encoding")) != "chunked") NotImplemented_nid_no_patch("HTTP client HTTP transfer coding");
                 for (;;) {
                     const auto chunk = connection.Line();
@@ -487,7 +507,7 @@ struct HttpClientState : Aps5HttpClient {
                     const auto count = *parsedSize;
                     if (count == 0) {
                         for (;;) {
-                            const auto field = connection.Line();
+                            const auto field = connection.FieldLine();
                             if (field.empty()) break;
                             auto [name, value] = Field(field);
                             if (name != "etag") continue;
@@ -616,9 +636,7 @@ std::int32_t APS5_VABI Aps5HttpClient_Read_nid_postfix(Aps5HttpClient* client, s
     const auto offset = static_cast<std::size_t>(state.position - state.cacheStart);
     const auto count = std::min<std::size_t>(static_cast<std::size_t>(capacity), state.cache.size() - offset);
     if (count == 0) throw HttpFailure("HTTP client read made no progress");
-    const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(destination, state.cache.data() + offset, count);
-    errno = savedErrno;
     if (!copied) throw std::invalid_argument("HTTP client read destination is not writable");
     state.position += count;
     return static_cast<std::int32_t>(count);

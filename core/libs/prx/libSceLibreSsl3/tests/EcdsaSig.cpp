@@ -1,13 +1,16 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "tests/CommandLineArgument.hpp"
 
 #include <array>
 #include <bit>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <source_location>
+#include <string_view>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -54,6 +57,24 @@ void Run(Getter getter) {
         catch (const std::exception&) { threw = true; }
         Require(threw && r == &values[2] && s == &values[2]);
     }
+    const LibreSsl3EcdsaSig sig{&values[0], &values[1]};
+    const auto* const unmappedSig = reinterpret_cast<const LibreSsl3EcdsaSig*>(std::uintptr_t{0x10});
+    const void** const unwritable = reinterpret_cast<const void**>(std::uintptr_t{0x10});
+    const auto throws = [&](const LibreSsl3EcdsaSig* source, const void** first, const void** second) {
+        try {
+            getter(source, first, second);
+        } catch (const std::runtime_error& error) {
+            return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+        }
+        return false;
+    };
+    const void* r = &values[2];
+    const void* s = &values[2];
+    Require(throws(unmappedSig, &r, &s) && r == &values[2] && s == &values[2]);
+    Require(throws(&sig, &r, unwritable) && r == &values[2]);
+    Require(throws(&sig, unwritable, &s) && s == &values[2]);
+    getter(&sig, &r, &s);
+    Require(r == sig.r && s == sig.s);
 }
 
 }
@@ -61,7 +82,7 @@ void Run(Getter getter) {
 int main(int argc, char** argv) {
     Require(argc == 2);
 #ifdef _WIN32
-    const auto library = LoadLibraryExW(std::filesystem::path(argv[1]).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    const auto library = LoadLibraryExW(ArgumentPath(argv, 1).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     Require(library != nullptr);
     const auto getter = std::bit_cast<Getter>(GetProcAddress(library, "z8fsXF8JuL0"));
 #else
