@@ -237,11 +237,10 @@ void TileModeSwitch(AgcDriver::VulkanDevice& device, const DepthFastClearHarness
     const auto sampled = AgcDriver::Graphics::DepthSurfaceTexture(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), words, AgcDriver::Graphics::DecodeTextureResource(words), VkComponentMapping{});
     Require(sampled != nullptr, what + ": the depth surface was not sampled");
     DrawPattern(device, shaders, secondDepth, extent, pixels);
-    const auto serial = AgcDriver::Graphics::DepthSurfacesSerial();
     Draw(device, shaders, firstDepth, {}, extent, pixels);
-    Require(AgcDriver::Graphics::DepthSurfacesSerial() == serial, what + ": the sampled surface of the first tiling was not reused");
     RequirePattern(plane, secondLayout, what + ": the plane drawn in the second tiling, after the reused surface was bound");
     RequireDrawAgainstPlane(pixels, plane, firstLayout, what + ": back in the first tiling on the reused surface");
+    Require(AgcDriver::Graphics::DepthSurfaceTexture(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), words, AgcDriver::Graphics::DecodeTextureResource(words), VkComponentMapping{}) == sampled, what + ": the sampled surface of the first tiling was not reused");
 }
 
 }
