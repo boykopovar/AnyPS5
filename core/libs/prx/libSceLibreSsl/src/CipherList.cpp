@@ -832,8 +832,9 @@ void CollectAliases(std::vector<const Cipher*>& caList, int numberOfGroupAliases
     }
 
     for (int index = 0; index < numberOfGroupAliases; ++index) {
-        if (libreSsl4 && std::find(std::begin(AliasesGoneIn4), std::end(AliasesGoneIn4), Aliases[index].name) !=
-            std::end(AliasesGoneIn4))
+        const std::string_view name = Aliases[index].name;
+        if (libreSsl4 ? std::find(std::begin(AliasesGoneIn4), std::end(AliasesGoneIn4), name) != std::end(AliasesGoneIn4)
+                      : name == "TLSv1.3")
             continue;
 
         const std::uint64_t keyExchange = Aliases[index].keyExchange;
@@ -1028,9 +1029,9 @@ int ProcessRuleString(const char* ruleString, CipherOrder** headOut, CipherOrder
         mac = 0;
         protocol = 0;
         strengthFlags = 0;
-        cipherId = 0;
 
         for (;;) {
+            cipherId = 0;
             ch = *l;
             buf = l;
             buflen = 0;
@@ -1237,7 +1238,13 @@ LibreSslStack* LibreSslCreateCipherList_nid_no_patch(LibreSslStack** cipherList,
 
     const DisabledMasks disabled = GetDisabled();
 
-    const std::vector<const Cipher*> available = AvailableCiphers(libreSsl4);
+    std::vector<const Cipher*> available;
+    try {
+        available = AvailableCiphers(libreSsl4);
+    } catch (const std::bad_alloc&) {
+        LibreSslPutError_nid_no_patch(ErrLibSsl, ErrFunctionNone, MallocFailure, __FILE__, __LINE__);
+        return nullptr;
+    }
     numberOfCiphers = static_cast<int>(available.size());
     if (!AllocateScratch(coList, static_cast<std::size_t>(numberOfCiphers))) {
         LibreSslPutError_nid_no_patch(ErrLibSsl, ErrFunctionNone, MallocFailure, __FILE__, __LINE__);
