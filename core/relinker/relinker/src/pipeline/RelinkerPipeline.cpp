@@ -1227,7 +1227,7 @@ RelinkResult RelinkerPipeline::Relink() {
         }
     }
 
-    dynSection.SyscallContinuations = std::move(referencedTail.Continuations);
+    dynSection.TailEntries = std::move(referencedTail.Continuations);
     patches.insert(patches.end(), std::make_move_iterator(syscallPatches.begin()), std::make_move_iterator(syscallPatches.end()));
     progress.Report({Domain::ProgressStage::Imports, {}, 1, 1});
     return RelinkResult{std::move(entries), std::move(programHeaders), std::move(dynSection), gotVAddr, std::move(patches)};

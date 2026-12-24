@@ -767,7 +767,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             }
             std::copy(patch.Bytes.begin(), patch.Bytes.end(), image.Bytes.begin() + static_cast<std::ptrdiff_t>(patch.Offset));
         }
-        image.Dynamic.SyscallContinuations = std::move(referencedTail.Continuations);
+        image.Dynamic.TailEntries = std::move(referencedTail.Continuations);
         const auto relativeDirectory = appDirectory(image);
         const auto destination = outputDirectory / Io::NativePath(relativeDirectory).make_preferred();
         const auto target = destination / image.OutputName;
@@ -788,7 +788,8 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         if (runtime.DeferInitialization) for (const auto dependency : dependencies[index]) if (deferred(dependency)) runtime.DeferredDependencies.push_back(images[dependency].OutputName);
         std::vector<std::uint8_t> output;
         const auto message = [&](std::string_view text) { progress.Message(text); };
-        if (windows) output = Elfpatcher::GuestModuleWriter().WriteWindows(image, runtime, message);
+        const auto withTail = [&](const auto& write) { return WriteWithReferencedTail(image.Dynamic, Io::Utf8Path(image.SourcePath), message, write); };
+        if (windows) output = withTail([&](const auto& report) { return Elfpatcher::GuestModuleWriter().WriteWindows(image, runtime, report); });
         else {
             std::string guestRunPath = runPath;
             const auto relativeRoot = outputDirectory.lexically_relative(Io::NormalizePath(destination)).generic_string();
@@ -808,7 +809,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                 if (deferLinuxStart && deferredLinuxStart(dependency)) deferredNeeded.push_back(relative);
             }
             needed.insert(needed.end(), moduleHostLibraries[index].begin(), moduleHostLibraries[index].end());
-            output = macos ? Elfpatcher::GuestModuleWriter().WriteMacOs(image, needed, guestRunPath, message) : Elfpatcher::GuestModuleWriter().WriteLinux(image, needed, guestRunPath, deferLinuxStart, deferredNeeded);
+            output = macos ? withTail([&](const auto& report) { return Elfpatcher::GuestModuleWriter().WriteMacOs(image, needed, guestRunPath, report); }) : Elfpatcher::GuestModuleWriter().WriteLinux(image, needed, guestRunPath, deferLinuxStart, deferredNeeded);
         }
         if (windows) {
             for (const auto& [name, provider] : guestNames) {

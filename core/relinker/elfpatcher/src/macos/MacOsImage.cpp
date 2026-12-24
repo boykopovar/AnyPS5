@@ -434,7 +434,7 @@ struct TlsScan {
     std::vector<GsTrap> GsTraps;
 };
 
-TlsScan ScanTls(const std::vector<std::uint8_t>& source, const std::vector<Domain::ProgramHeader>& headers, const Windows::WindowsLoadImage& image, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots, const std::vector<Domain::VirtualAddress>& tailEntries) {
+TlsScan ScanTls(const std::vector<std::uint8_t>& source, const std::vector<Domain::ProgramHeader>& headers, const Windows::WindowsLoadImage& image, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots, const std::optional<std::vector<Domain::VirtualAddress>>& tailEntries) {
     TlsScan scan;
     const Codegen::X64InstructionDecoder decoder;
     std::set<Domain::VirtualAddress> entryRoots;
@@ -602,7 +602,7 @@ std::vector<std::uint8_t> WriteMacOsImage(MacOsImageInput& input) {
     auto& image = *input.Image;
     const auto& headers = *input.Headers;
     const auto imageBase = image.GetImageBase();
-    const auto tls = ScanTls(*input.Source, headers, image, input.Message, input.FunctionSymbolRoots, input.SyscallContinuations);
+    const auto tls = ScanTls(*input.Source, headers, image, input.Message, input.FunctionSymbolRoots, input.TailEntries);
     const bool hasTls = tls.Tls != nullptr && (tls.Tls->MemorySize != 0 || !tls.Accesses.empty());
     if (!hasTls && !tls.Accesses.empty()) throw Domain::RelinkerException("Guest TLS access without a non-empty PT_TLS");
     if (!hasTls && !input.TlsModuleSlots.empty()) throw Domain::RelinkerException("Guest TLS module relocation without a non-empty PT_TLS");

@@ -225,14 +225,7 @@ private:
 
 }
 
-std::string TailCodeException::Describe() const {
-    if (!HasFailureOffset) return what();
-    std::ostringstream text;
-    text << what() << " (address 0x" << std::hex << FailureOffset << ')';
-    return text.str();
-}
-
-static std::vector<Domain::VirtualAddress> collectInstructions(const std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::function<void(std::uint64_t, std::uint64_t)>& progress, std::set<Domain::VirtualAddress>* entryRoots, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots, const std::vector<Domain::VirtualAddress>& tailEntries, std::vector<Domain::CodeRange>* tailRanges, const bool analyzeTail) {
+std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::function<void(std::uint64_t, std::uint64_t)>& progress, std::set<Domain::VirtualAddress>* entryRoots, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots, const std::optional<std::vector<Domain::VirtualAddress>>& tailEntries, std::vector<Domain::CodeRange>* tailRanges) const {
     std::uint64_t lastProgress = 0;
     const auto report = [&](std::uint64_t completed) {
         if (completed <= lastProgress) return;
@@ -324,7 +317,7 @@ static std::vector<Domain::VirtualAddress> collectInstructions(const std::vector
             range(header.Offset, header.FileSize);
             const std::span<const std::uint8_t> segment(bytes.data() + header.Offset, header.FileSize);
             const auto end = FindSceCodeEnd(segment, header.MappedAddress, unwindFunctions, value(3, 0x61000027).value_or(0), value(2, 0x6100002d).value_or(0)).value_or(header.MappedAddress + header.FileSize);
-            if (analyzeTail && end - header.MappedAddress < header.FileSize) {
+            if (tailEntries && end - header.MappedAddress < header.FileSize) {
                 auto tail = header;
                 tail.Offset += end - header.MappedAddress;
                 tail.FileSize -= end - header.MappedAddress;
@@ -346,7 +339,8 @@ static std::vector<Domain::VirtualAddress> collectInstructions(const std::vector
     std::set<std::uint64_t> tailReferences;
     std::set<std::uint64_t> tailAnchors;
     const auto addTailRoot = [&](std::uint64_t address) { if (inTail(address)) tailRoots.insert(address); };
-    for (const auto entry : tailEntries) addTailRoot(entry);
+    if (tailEntries)
+        for (const auto entry : *tailEntries) addTailRoot(entry);
     std::set<std::uint64_t> roots;
     std::set<std::uint64_t> rangeOnlyRoots;
     std::set<std::uint64_t> functionEntries;
@@ -931,19 +925,13 @@ static std::vector<Domain::VirtualAddress> collectInstructions(const std::vector
             const std::span<const std::uint8_t> text(bytes.data() + header.Offset, header.FileSize);
             auto& reached = tailReachable[i];
             if (reached.empty()) reached.resize(header.FileSize);
-            std::vector<Domain::VirtualAddress> added;
-            try {
-                added = UnusedNidFilter::ExtendControlFlowGraph(text, header.MappedAddress, entries.front(), entries, pointers, false, reached);
-            } catch (const Codegen::CodegenException& error) {
-                throw TailCodeException(error.what());
-            }
-            for (const auto address : added) {
+            for (const auto address : UnusedNidFilter::ExtendControlFlowGraph(text, header.MappedAddress, entries.front(), entries, pointers, false, reached)) {
                 const auto offset = address - header.MappedAddress;
                 instructionStarts.Add(address);
                 const auto info = decoder.DecodeInstruction(text.data() + offset, text.size() - offset);
                 addAddressTakenRoot(address, text.data() + offset, info);
                 const auto follow = [&](std::uint64_t target, const char* reason) {
-                    if ((!isCode(target) && !inTail(target)) || inTable(target)) throw TailCodeException(reason, target);
+                    if ((!isCode(target) && !inTail(target)) || inTable(target)) throw Domain::RelinkerException(reason, target);
                     addEntry(target);
                 };
                 const auto next = address + info.Length;
@@ -978,7 +966,7 @@ static std::vector<Domain::VirtualAddress> collectInstructions(const std::vector
         if (progress && checked % 4096 == 0) report(8500 + 1499 * checked / instructions.size());
         ++checked;
         if (address < previousEnd) {
-            if (inTail(address)) throw TailCodeException("Code analysis: overlapping instruction boundaries", address);
+            if (inTail(address)) throw Domain::RelinkerException("Code analysis: overlapping instruction boundaries", address);
             std::uint64_t spanEnd = previousEnd;
             try {
                 if (const auto* header = findCodeHeader(address)) {
@@ -1019,7 +1007,7 @@ static std::vector<Domain::VirtualAddress> collectInstructions(const std::vector
             previousEnd = address + decoder.DecodeInstruction(bytes.data() + header->Offset + offset, header->FileSize - offset).Length;
             if (inTail(address))
                 if (const auto reference = tailReferences.upper_bound(address); reference != tailReferences.end() && *reference < previousEnd)
-                    throw TailCodeException("Code analysis: reference enters an analyzed instruction", *reference);
+                    throw Domain::RelinkerException("Code analysis: reference enters an analyzed instruction", *reference);
         }
     }
     report(10000);
@@ -1047,16 +1035,6 @@ static std::vector<Domain::VirtualAddress> collectInstructions(const std::vector
         }
     }
     return instructionList;
-}
-
-std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::function<void(std::uint64_t, std::uint64_t)>& progress, std::set<Domain::VirtualAddress>* entryRoots, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots, const std::vector<Domain::VirtualAddress>& tailEntries, std::vector<Domain::CodeRange>* tailRanges) const {
-    try {
-        return collectInstructions(bytes, headers, progress, entryRoots, message, functionSymbolRoots, tailEntries, tailRanges, true);
-    } catch (const TailCodeException& error) {
-        if (tailRanges != nullptr) throw;
-        if (message) message("Code after the SCE code end is not converted, as it cannot be analyzed: " + error.Describe() + "\n");
-    }
-    return collectInstructions(bytes, headers, {}, entryRoots, message, functionSymbolRoots, {}, nullptr, false);
 }
 
 }

@@ -98,7 +98,7 @@ def output_bytes(image, system, address, size):
     raise AssertionError(hex(address))
 
 
-def convert(relinker, work, name, image, system, error=None, module=False, flags=(), unanalyzed=None):
+def convert(relinker, work, name, image, system, error=None, module=False, flags=(), warning=None):
     case = work / name
     case.mkdir()
     source, output = case / "input.elf", case / "output.exe"
@@ -116,12 +116,14 @@ def convert(relinker, work, name, image, system, error=None, module=False, flags
         assert not (case / "app0/sce_module/tail.prx.guest.prx").exists(), name
         return
     assert result.returncode == 0, (name, result.stdout, result.stderr)
-    skipped = {line.split(":", 1)[0]: line for line in (result.stdout + result.stderr).splitlines() if line.startswith("Code after the SCE code end is not ")}
-    expected = set() if unanalyzed is None else {"Code after the SCE code end is not checked for syscalls, as it cannot be analyzed"}
-    if expected and system != "linux":
-        expected.add("Code after the SCE code end is not converted, as it cannot be analyzed")
-    assert set(skipped) == expected and all(unanalyzed in line for line in skipped.values()), (name, skipped)
+    warnings = [line for line in result.stdout.splitlines() if "code after the SCE code end" in line]
     converted = case / "app0/sce_module/tail.prx.guest.prx" if module else output
+    if warning is None:
+        assert not warnings, (name, warnings)
+        return converted
+    subject = "tail.prx" if module else "the executable"
+    assert len(warnings) == 1 and subject + ": code after the SCE code end stays as it is: " in warnings[0] and warning in warnings[0], (name, warning, warnings)
+    assert bytes(image[0x430:0x480]) in converted.read_bytes(), name
     return converted
 
 
@@ -395,7 +397,7 @@ def main():
                                 assert run.returncode == 37, (name, run.returncode, run.stderr)
                 for info in (0x00, 0x20):
                     convert(relinker, work, f"{system}-{module}-route-alias-binding-{info}", route_alias(info, 12), system,
-                            "Syscall route would overwrite an interior reference", module=module)
+                            warning="Syscall route would overwrite an interior reference", module=module)
                 converted = convert(relinker, work, f"{system}-{module}-untyped-data-export", route_alias(0x10, -0x30), system, module=module)
                 assert output_bytes(converted.read_bytes(), system, 0x1020, len(LOOKALIKE)) == LOOKALIKE
                 for mixed in (False, True):
@@ -414,7 +416,7 @@ def main():
                             patch = output_bytes(converted.read_bytes(), system, 0x1050, 13)
                             assert patch[:2] == b"\xff\x25" and 0x1056 + struct.unpack_from("<i", patch, 2)[0] == 0x2210, name
                         else:
-                            convert(relinker, work, name, image, system, "missing libkernel pathconf import", module=module)
+                            convert(relinker, work, name, image, system, warning="missing libkernel pathconf import", module=module)
                             converted = convert(relinker, work, name + "-trapped", image, system, module=module,
                                                 flags=("--trap-sdk-syscall-stubs",))
                             assert output_bytes(converted.read_bytes(), system, 0x105A, 2) == b"\x0f\x0b", name
@@ -427,16 +429,16 @@ def main():
                     for relocation in (2, 10):
                         image = routed_tail()
                         struct.pack_into("<QQq", image, 0xA80, 0x2200, (1 << 32) | relocation, 0)
-                        convert(relinker, work, f"route-nonpointer-{relocation}", image, system, "missing libkernel pathconf import")
+                        convert(relinker, work, f"route-nonpointer-{relocation}", image, system, warning="missing libkernel pathconf import")
                 for kind in ("branch", "symbol", "pointer", "lea32"):
                     convert(relinker, work, f"{system}-{module}-route-interior-{kind}", interior_route(kind), system,
-                            "Syscall route would overwrite an interior reference", module=module)
+                            warning="Syscall route would overwrite an interior reference", module=module)
                 image = routed_tail()
                 image[0x450:0x45F] = bytes.fromhex("48 b8 48 c7 c0 bf 00 00 00 49 89 ca 0f 05 c3")
                 image[0x45F] = 0xC3
                 for trap in (False, True):
                     convert(relinker, work, f"{system}-{module}-route-immediate-{trap}", image, system,
-                            "Syscall route starts inside an instruction", module=module,
+                            warning="Syscall route starts inside an instruction", module=module,
                             flags=("--trap-sdk-syscall-stubs",) if trap else ())
                 name = f"{system}-{module}-routed-tail"
                 converted = convert(relinker, work, name, routed_tail(), system, module=module)
@@ -446,7 +448,7 @@ def main():
                 if system != "linux":
                     assert output_bytes(converted.read_bytes(), system, TAIL + 5, 1) == b"\xe9", name
                 convert(relinker, work, name + "-unimported", routed_tail(False), system,
-                        "missing libkernel pathconf import", module=module)
+                        warning="missing libkernel pathconf import", module=module)
                 converted = convert(relinker, work, name + "-trapped", routed_tail(False), system,
                                     module=module, flags=("--trap-sdk-syscall-stubs",))
                 assert output_bytes(converted.read_bytes(), system, 0x105A, 2) == b"\x0f\x0b", name
@@ -455,11 +457,9 @@ def main():
             if os.name == "nt" and system == "windows":
                 run = subprocess.run([str(converted)], capture_output=True, timeout=10)
                 assert run.returncode == 37, (run.returncode, run.stderr)
-            converted = convert(relinker, work, system + "-lea-observer-overlap", lea_observer(True), system,
-                                None if system == "linux" else "Code analysis: invalid function range (offset 0x1050)",
-                                unanalyzed="Code analysis: reference enters an analyzed instruction (address 0x1054)")
-            if system == "linux":
-                assert output_bytes(converted.read_bytes(), system, 0x1050, len(TLS)) == TLS
+            convert(relinker, work, system + "-lea-observer-overlap", lea_observer(True), system,
+                    None if system == "linux" else "Code analysis: invalid function range",
+                    warning="Code analysis: reference enters an analyzed instruction")
             if system != "linux":
                 for plt in (0x180, 0x210):
                     image, _ = plt_fixture(plt_at=plt, tls=True)
@@ -479,7 +479,7 @@ def main():
                     for root in ("init-array", "indirect"):
                         name = f"{system}-null-{indexed}-{stale}-{root}"
                         convert(relinker, work, name + "-syscall", null_symbol(root, indexed, stale, SYSCALL), system,
-                                "Forbidden syscall instruction at code offset 0x1030")
+                                warning="Forbidden syscall instruction at code offset 0x1030")
                         converted = convert(relinker, work, name, null_symbol(root, indexed, stale), system)
                         actual = output_bytes(converted.read_bytes(), system, TAIL, len(TLS))
                         assert (actual == TLS if system == "linux" else actual[:1] == b"\xe9"), name
@@ -494,7 +494,7 @@ def main():
                 for padding in (0x90,):
                     name = f"{system}-{module}-prefix-zeros-{padding}"
                     convert(relinker, work, name + "-syscall", prefix_zeros(SYSCALL, padding), system,
-                            "Forbidden syscall instruction at code offset 0x1010", module)
+                            warning="Forbidden syscall instruction at code offset 0x1010", module=module)
                     converted = convert(relinker, work, name, prefix_zeros(TLS, padding), system, module=module)
                     actual = output_bytes(converted.read_bytes(), system, 0x1010, len(TLS))
                     assert (actual == TLS if system == "linux" else actual[:1] == b"\xe9"), name
@@ -504,7 +504,7 @@ def main():
                 for padding in (0x90,):
                     name = f"{system}-{module}-roundtrip-{padding}"
                     convert(relinker, work, name + "-syscall", flow_roundtrip(padding, SYSCALL), system,
-                            "Forbidden syscall instruction at code offset 0x1040", module)
+                            warning="Forbidden syscall instruction at code offset 0x1040", module=module)
                     converted = convert(relinker, work, name, flow_roundtrip(padding, TLS), system, module=module)
                     actual = output_bytes(converted.read_bytes(), system, 0x1040, len(TLS))
                     assert (actual == TLS if system == "linux" else actual[:1] == b"\xe9"), name
@@ -515,7 +515,7 @@ def main():
                     for padding in (0, 0x90):
                         name = f"{system}-{module}-padded-{kind}-{padding}"
                         converted = convert(relinker, work, name + "-syscall", padded_call(kind, SYSCALL, padding), system,
-                                            "Forbidden syscall instruction at code offset 0x1040" if padding else None, module)
+                                            warning="Forbidden syscall instruction at code offset 0x1040" if padding else None, module=module)
                         if not padding:
                             assert output_bytes(converted.read_bytes(), system, 0x1040, len(SYSCALL)) == SYSCALL, name
                         converted = convert(relinker, work, name, padded_call(kind, TLS, padding), system, module=module)
@@ -544,7 +544,7 @@ def main():
                         assert output_bytes(converted.read_bytes(), system, 0x1030, len(following)) == following, name
                 name = f"{system}-{module}-unreturned-reached"
                 convert(relinker, work, name + "-syscall", unreturned_call("function", True, SYSCALL)[0], system,
-                        "Forbidden syscall instruction at code offset 0x103d", module)
+                        warning="Forbidden syscall instruction at code offset 0x103d", module=module)
                 converted = convert(relinker, work, name, unreturned_call("function", True)[0], system, module=module)
                 actual = output_bytes(converted.read_bytes(), system, 0x103D, len(TLS))
                 assert (actual == TLS if system == "linux" else actual[:1] == b"\xe9"), (name, actual.hex())
@@ -562,7 +562,7 @@ def main():
                 prefix_rules(relinker, work, system, module)
                 for root in ("fallthrough", "conditional"):
                     convert(relinker, work, f"{system}-{module}-{root}-syscall", fixture(root, SYSCALL), system,
-                            "Forbidden syscall instruction at code offset 0x1010", module)
+                            warning="Forbidden syscall instruction at code offset 0x1010", module=module)
                     converted = convert(relinker, work, f"{system}-{module}-{root}", fixture(root), system, module=module)
                     data = converted.read_bytes()
                     actual = output_bytes(data, system, 0x1010, len(TLS))
@@ -574,7 +574,7 @@ def main():
                 for root in ("entry", "init", "fini", "init-array", "fini-array", "symbol", "branch", "indirect"):
                     name = f"{system}-{module}-{root}"
                     convert(relinker, work, name + "-syscall", fixture(root, SYSCALL, relocated=root.endswith("array")), system,
-                            "Forbidden syscall instruction at code offset 0x1030", module)
+                            warning="Forbidden syscall instruction at code offset 0x1030", module=module)
                     converted = convert(relinker, work, name, fixture(root, relocated=root.endswith("array")), system, module=module)
                     data = converted.read_bytes()
                     assert output_bytes(data, system, 0x1020, len(LOOKALIKE)) == LOOKALIKE, name
@@ -612,21 +612,16 @@ def main():
                                     for field in (16, 24):
                                         value = struct.unpack_from("<Q", image, at + field)[0]
                                         struct.pack_into("<Q", image, at + field, value + 0x10000)
-                        converted = convert(relinker, work, f"{system}-{module}-{reference}-interior-{interior}", image, system,
-                                            module=module, unanalyzed="Code analysis: reference enters an analyzed instruction")
-                        assert TLS in converted.read_bytes(), (system, module, reference, interior)
+                        convert(relinker, work, f"{system}-{module}-{reference}-interior-{interior}", image, system,
+                                warning="Code analysis: reference enters an analyzed instruction", module=module)
                 for opcode in ("0f34", "cd80", "0f07"):
                     convert(relinker, work, f"{system}-{module}-forbidden-{opcode}", fixture("entry", bytes.fromhex(opcode) + b"\xc3"), system,
-                            "Forbidden syscall instruction at code offset 0x1030", module)
+                            warning="Forbidden syscall instruction at code offset 0x1030", module=module)
                 truncated = fixture("entry")
                 struct.pack_into("<Q", truncated, 24, 0x10FF)
                 truncated[0x4FF] = 0x0F
-                convert(relinker, work, f"{system}-{module}-truncated", truncated, system, module=module,
-                        unanalyzed="Instruction truncated after two-byte opcode escape")
-                outside = fixture("entry", b"\xe9" + struct.pack("<i", 0x2200 - 0x1035) + TLS)
-                converted = convert(relinker, work, f"{system}-{module}-branch-outside", outside, system, module=module,
-                                    unanalyzed="Code analysis: branch target is not executable and file-backed (address 0x2200)")
-                assert output_bytes(converted.read_bytes(), system, TAIL + 5, len(TLS)) == TLS
+                convert(relinker, work, f"{system}-{module}-truncated", truncated, system,
+                        warning="Instruction truncated after two-byte opcode escape", module=module)
                 inline = bytes.fromhex("49 63 d6 4c 63 d1 4d 63 c0 b8 dd 01 00 00 48 89 de 0f 05 48 89 c1 0f 93 c2 48 f7 d8 84 d2 48 0f 45 c1 48 85 c0")
                 converted = convert(relinker, work, f"{system}-{module}-inline-trap", fixture("entry", inline + TLS), system,
                                     module=module, flags=("--trap-sdk-syscall-stubs",))
@@ -640,19 +635,20 @@ def main():
                 trapped = convert(relinker, work, f"{system}-{module}-trap", fixture("entry", sdk), system,
                                   module=module, flags=("--trap-sdk-syscall-stubs",))
                 assert output_bytes(trapped.read_bytes(), system, TAIL + 10, 3) == bytes.fromhex("0f 0b c3")
+                for front, inside in (("48 b8 64 8b 04 25 00 00 00 00 c3", 2), ("64 48 8b 04 25 00 00 00 00 c3", 1), ("b8 0f 78 90 90 c3", 1)):
+                    front = bytes.fromhex(front)
+                    image = fixture("entry", b"\xe9" + struct.pack("<i", 0x1000 + inside - 0x1035))
+                    image[0x400:0x400 + len(front)] = front
+                    convert(relinker, work, f"{system}-{module}-jump-inside-{front[:3].hex()}", image, system, module=module, warning="")
+                for name, body, reason in (("tls", "64 8a 04 25 00 00 00 00 c3", f"Unsupported {'Windows' if system == 'windows' else 'macOS'} guest TLS instruction (bytes: 64 8a 04 25 00 00 00 00) (offset 0x430)"),
+                                           ("tls-displacement", "64 48 8b 04 25 00 01 00 00 c3", "guest TLS load displacement 256 is not in the thread TLS block")):
+                    convert(relinker, work, f"{system}-{module}-unsupported-{name}", fixture("entry", bytes.fromhex(body)), system, module=module,
+                            warning=None if system == "linux" else reason)
                 overlap = fixture("entry", bytes.fromhex("b8 0f 05 c3 00 c3"))
                 struct.pack_into("<qQqQ", overlap, 0x650, 12, TAIL + 1, 0, 0)
                 struct.pack_into("<QQ", overlap, 176 + 32, 112, 112)
-                converted = convert(relinker, work, f"{system}-{module}-overlap", overlap, system, module=module,
-                                    unanalyzed="Code analysis: overlapping instruction boundaries (address 0x1031)")
-                assert output_bytes(converted.read_bytes(), system, TAIL, 6) == bytes.fromhex("b8 0f 05 c3 00 c3")
-                overlap[0x440:0x440 + len(TLS)] = TLS
-                overlap[0x400:0x405] = b"\xe9" + struct.pack("<i", 0x1040 - 0x1005)
-                converted = convert(relinker, work, f"{system}-{module}-overlap-tls", overlap, system, module=module,
-                                    unanalyzed="Code analysis: overlapping instruction boundaries (address 0x1031)")
-                data = converted.read_bytes()
-                assert output_bytes(data, system, TAIL, 6) == bytes.fromhex("b8 0f 05 c3 00 c3")
-                assert output_bytes(data, system, 0x1040, len(TLS)) == TLS
+                convert(relinker, work, f"{system}-{module}-overlap", overlap, system,
+                        warning="Code analysis: overlapping instruction boundaries", module=module)
                 for root in ("none", "data-pointer"):
                     converted = convert(relinker, work, f"{system}-{module}-{root}", fixture(root, LOOKALIKE, relocated=True), system, module=module)
                     assert output_bytes(converted.read_bytes(), system, TAIL, len(LOOKALIKE)) == LOOKALIKE
