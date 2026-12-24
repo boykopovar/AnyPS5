@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "SceTypes.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 
 static constexpr int SCE_NP_ERROR_SIGNED_OUT = static_cast<int>(0x80550006);
@@ -26,6 +27,7 @@ static constexpr std::size_t MAX_REQUESTS = 256;
 static constexpr int MAX_SLOTS = 64;
 static constexpr int MAX_USERS = 101;
 static constexpr int MAX_FRIENDS = 100;
+static constexpr std::uint32_t FRIENDS_ZERO_SDK_VERSION = 0x05500000;
 static constexpr std::int32_t TSS_MAX_SLOT_ID = 15;
 static constexpr std::uint64_t TSS_MAX_SIZE = 64 * 1024;
 static constexpr std::int32_t OPETYPE_EQUAL = 1;
@@ -87,7 +89,15 @@ struct FriendsOptParam {
     std::uint32_t* hits;
 };
 
-int ValidateFriendsA(std::int32_t slotId, std::int32_t sortType, std::int32_t minSortType, std::int32_t maxSortType, const void* array, std::uint64_t arraySize, int arrayLen, std::uint64_t entrySize, std::uint64_t longEntrySize, const FriendsOptParam* option) {
+bool ZeroFriendsArray(void* array, std::uint64_t size) {
+    static constexpr std::array<std::uint8_t, MAX_FRIENDS * DATA_STATUS_ENTRY_SIZE_LONG> zeros{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(array, zeros.data(), static_cast<std::size_t>(size));
+    errno = savedErrno;
+    return copied;
+}
+
+int ValidateFriendsA(std::int32_t slotId, std::int32_t sortType, std::int32_t minSortType, std::int32_t maxSortType, void* array, std::uint64_t arraySize, int arrayLen, std::uint64_t entrySize, std::uint64_t longEntrySize, const FriendsOptParam* option) {
     if (!array) return SCE_NP_COMMUNITY_ERROR_INSUFFICIENT_ARGUMENT;
     if (arrayLen == 0) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
     if (option) {
@@ -101,6 +111,7 @@ int ValidateFriendsA(std::int32_t slotId, std::int32_t sortType, std::int32_t mi
     if (arrayLen > MAX_FRIENDS) return SCE_NP_COMMUNITY_ERROR_TOO_MANY_NPID;
     const auto count = static_cast<std::uint64_t>(arrayLen);
     if (arrayLen < 0 || (arraySize != count * entrySize && arraySize != count * longEntrySize)) return SCE_NP_COMMUNITY_ERROR_INVALID_ALIGNMENT;
+    if (ApplicationCompiledSdkVersion() >= FRIENDS_ZERO_SDK_VERSION && !ZeroFriendsArray(array, arraySize)) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
     if (slotId < 0) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
     return 0;
 }
