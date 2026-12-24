@@ -6120,6 +6120,7 @@ std::optional<bool> htileHiZPatchForm(std::span<const std::uint32_t> code, std::
     bool loaded = false;
     bool stored = false;
     std::optional<std::uint32_t> skipTarget;
+    HiZSymbol skipExec{};
     std::optional<std::uint32_t> storedForm;
     const auto plain = [](const ShaderRecompiler::RdnaOperand& operand) {
         return operand.sdwaSel == 6u && !operand.sdwaSext && !operand.negate && !operand.absolute && !operand.opSel && !operand.dpp && !operand.dpp8 && operand.omod == 0u;
@@ -6175,11 +6176,12 @@ std::optional<bool> htileHiZPatchForm(std::span<const std::uint32_t> code, std::
             case Op::SNop:
                 break;
             case Op::SEndpgm:
-                if (!stored || (skipTarget && *skipTarget != pc)) return std::nullopt;
+                if (!stored || (skipTarget && (*skipTarget != pc || (skipExec.kind != HiZValue::AllLanes && skipExec != HiZSymbol{HiZValue::Changed, 0xfu, *storedForm})))) return std::nullopt;
                 return *storedForm == Whole ? std::optional{false} : std::optional{true};
             case Op::SCbranchExecz:
                 if (skipTarget) return std::nullopt;
                 skipTarget = instruction.branchTarget;
+                skipExec = exec;
                 break;
             case Op::VLshlAddU32: {
                 if (count != 3u || exec.kind != HiZValue::AllLanes || read(instruction.source0).kind != HiZValue::GroupId || read(instruction.source1) != HiZSymbol{HiZValue::Constant, static_cast<std::uint32_t>(std::countr_zero(groupWidth))} || read(instruction.source2).kind != HiZValue::ThreadId) return std::nullopt;

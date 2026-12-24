@@ -1600,6 +1600,11 @@ void HtileHiZPatchWholeWord(AgcDriver::VulkanDevice& device) {
     narrowed[35] = 0x88fe6a7eu;
     narrowed.insert(narrowed.begin() + 27, 0xbe8e2404u);
     Require(!MatchHtileClearedHiZPatch(narrowed, userData, compute, packet, 0u), "a kernel that compares words after narrowing exec to the lanes where one word changed was recognized as the HTILE Hi-Z patch");
+    std::vector<std::uint32_t> skipsOnOneWord(HtileHiZWholeWordCode.begin(), HtileHiZWholeWordCode.end());
+    skipsOnOneWord[35] = 0xbefe0404u;
+    skipsOnOneWord[36] = 0xbf880003u;
+    skipsOnOneWord.insert(skipsOnOneWord.begin() + 37, 0x88fe6a7eu);
+    Require(!MatchHtileClearedHiZPatch(skipsOnOneWord, userData, compute, packet, 0u), "a kernel that skips its store when no lane changed one word, then widens exec to every changed lane, was recognized as the HTILE Hi-Z patch");
     const std::array<std::uint32_t, 5> wave32Packet{packet[0], packet[1], packet[2], packet[3], packet[4] | 0x8000u};
     const auto indexAround = [](std::initializer_list<std::uint32_t> narrowing) {
         std::vector<std::uint32_t> code(HtileHiZWholeWordCode.begin(), HtileHiZWholeWordCode.end());
