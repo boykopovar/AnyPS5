@@ -24,6 +24,8 @@ static_assert(PipelineSpecialization::MipCountBase + ShaderInfo::MaxImages <= Pi
 static_assert(PipelineSpecialization::CubeFaceLimitBase + ShaderInfo::MaxImages <= PipelineSpecialization::MsaaArrayQueryBase);
 static_assert(PipelineSpecialization::MsaaArrayQueryBase + 4u * ShaderInfo::MaxImages <= PipelineSpecialization::StoreQuantizeBase);
 static_assert(PipelineSpecialization::StoreQuantizeBase + ShaderInfo::MaxImages * PipelineSpecialization::StoreQuantizeWords <= PipelineSpecialization::DescriptorIndexBase);
+static_assert(std::max({RuntimeAbi::SampledHeapCapacity, RuntimeAbi::StorageHeapCapacity, RuntimeAbi::SamplerHeapCapacity}) <= PipelineSpecialization::DescriptorIndexStride);
+static_assert(PipelineSpecialization::DescriptorIndex(static_cast<std::uint32_t>(RuntimeAbi::Binding::Samplers) + 1u, 0u) <= PipelineSpecialization::CompareBase);
 static_assert(PipelineSpecialization::CompareBase + ShaderInfo::MaxImages * PipelineSpecialization::CompareWords <= PipelineSpecialization::FoldOffsetBase);
 static_assert(PipelineSpecialization::FoldOffsetBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::UnnormalizedBaseLevelBase);
 static_assert(PipelineSpecialization::UnnormalizedBaseLevelBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::UnnormalizedScaledBase);
@@ -39,6 +41,8 @@ static_assert(PipelineSpecialization::VolumeGatherBase + ShaderInfo::MaxImages <
 static_assert(PipelineSpecialization::GatherImageShapeBase + ShaderInfo::MaxImages <= PipelineSpecialization::StorageReadBase);
 static_assert(PipelineSpecialization::StorageReadBase + ShaderInfo::MaxImages <= PipelineSpecialization::HalfBorderUnnormalizedBase);
 static_assert(PipelineSpecialization::HalfBorderUnnormalizedBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::ImageComponentBase);
+static_assert(PipelineSpecialization::HalfBorderUnnormalizedBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::GatherBorderBase);
+static_assert(PipelineSpecialization::GatherBorderBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::RectListCullNan);
 static_assert(PipelineSpecialization::ImageComponentBase + ShaderInfo::MaxImages <= PipelineSpecialization::NormalizedImageBase);
 static_assert(PipelineSpecialization::NormalizedImageBase + ShaderInfo::MaxImages <= PipelineSpecialization::CompareReferenceFormatBase);
 static_assert(PipelineSpecialization::NormalizedImageBase + ShaderInfo::MaxImages <= PipelineSpecialization::D16TowardZeroBase);
@@ -591,6 +595,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             const auto bias = static_cast<float>(static_cast<std::int32_t>(((words[2] & 0x3fffu) ^ 0x2000u) - 0x2000u)) / 256.0f;
             plan.specialization.push_back({PipelineSpecialization::GatherLodBase + index, state});
             plan.specialization.push_back({PipelineSpecialization::GatherLodBiasBase + index, std::bit_cast<std::uint32_t>(bias)});
+            plan.specialization.push_back({PipelineSpecialization::GatherBorderBase + index, words[3] >> 30u});
         }
     }
     for (const auto& pair : info.sampledPairs) {
