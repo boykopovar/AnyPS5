@@ -9407,6 +9407,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
     if (usesBda && !bdaReadOnly) {
         guestMemory.AddressStores(reachable);
+        narrowToStoreWindows(recorder, reachable);
         recorder.NotePendingReach(reachable);
     }
     guestMemory.MarkDirectWrites(recorder);

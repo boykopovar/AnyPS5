@@ -715,6 +715,7 @@ private:
     void forgetDeferredInputs();
     void release() noexcept;
     bool prepareAddressBindings(std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, bool cachedOnly = false);
+    void narrowToStoreWindows(Recorder& recorder, std::vector<std::pair<std::uint64_t, std::uint64_t>>& reachable) const;
     VkDescriptorBufferInfo descriptor(Allocation& allocation);
     VkDescriptorBufferInfo wholeDwordRange(VkDescriptorBufferInfo info, bool written) const;
     void noteReusable();
@@ -821,6 +822,8 @@ private:
     std::vector<BdaResources::SrtGuardFaults> srtGuardFaults;
     bool usesBda = false;
     bool bdaReadOnly = true;
+    std::vector<ShaderRecompiler::StoreTablesSnapshot> storeWindows;
+    std::optional<ShaderRecompiler::StoreTablesSnapshot> storeWindowMissed;
     bool spaceReuse = false;
     bool faultReportOnly = true;
     std::vector<std::uint64_t> multisampleSources;
