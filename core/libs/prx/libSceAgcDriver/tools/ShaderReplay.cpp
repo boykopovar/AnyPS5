@@ -176,12 +176,21 @@ bool Replay(const std::filesystem::path& path) {
                 std::printf("    resource %u: V# %08x %08x %08x %08x, attribute %d, VGPR %d count %d, fetch index %u\n", i, words[0], words[1], words[2], words[3], destination.attrId, destination.registerStart, destination.registersNum, destination.fetchIndex);
             }
         }
+        std::ostringstream address;
+        address << std::hex << request.request.shader.codeAddress;
+        const auto layer = request.request.graphics.has_value() ? request.request.graphics->meshLayerLocation : 0xffffffffu;
+        const auto variant = layer != 0xffffffffu ? "_layer" + std::to_string(layer) : std::string();
         for (const auto& region : context.memory) {
-            char name[96];
-            std::snprintf(name, sizeof(name), "mem_%llx_%llx.bin", static_cast<unsigned long long>(request.request.shader.codeAddress), static_cast<unsigned long long>(region.guestAddress));
-            if (std::FILE* file = std::fopen(name, "wb")) {
-                std::fwrite(region.bytes.data(), 1, region.bytes.size(), file);
-                std::fclose(file);
+            std::ostringstream guest;
+            guest << std::hex << region.guestAddress;
+            const auto memoryName = "mem_" + address.str() + variant + "_" + guest.str() + ".bin";
+            const char* name = memoryName.c_str();
+            std::FILE* file = std::fopen(name, "wb");
+            const bool written = file != nullptr && std::fwrite(region.bytes.data(), 1, region.bytes.size(), file) == region.bytes.size();
+            const bool closed = file != nullptr && std::fclose(file) == 0;
+            if (!written || !closed) {
+                std::printf("  region 0x%llx + 0x%zx: could not write %s\n", static_cast<unsigned long long>(region.guestAddress), region.bytes.size(), name);
+                return false;
             }
             std::printf("  region 0x%llx + 0x%zx -> %s\n", static_cast<unsigned long long>(region.guestAddress), region.bytes.size(), name);
         }
@@ -309,7 +318,7 @@ int main(int argc, char** argv) {
         arguments.push_back(std::move(argument));
     }
     if (arguments.size() < 2) {
-        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--spanned-shuffle-memory] [--two-lane-span-read-inline] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare\n");
+        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--spanned-shuffle-memory] [--two-lane-span-read-inline] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare; with APS5_DUMP_GRAPHICS_SHADERS a mesh request paired with its pixel shader's Layer input is written as shader_<address>_layer<location>.req (request version 84 or 85); each name keeps its first capture, so capture a single draw with the address filter to reproduce it, and each file is replayed on its own, without checking that the stages match\n");
         return 2;
     }
     int failures = 0;

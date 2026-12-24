@@ -221,8 +221,17 @@ void Run(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget
         target,
         PixelPushLayout(geometryPush, target)
     };
+    if (mesh) fragment.graphics = geometry.graphics;
     fragment.useCache = false;
     const auto pixelResult = ShaderRecompiler::Recompile(fragment);
+    if (mesh) {
+        Require((pixelResult.meshLayerLocation != ShaderRecompiler::BarycentricEmulationLayout::NoLocation) == layerField, "a pixel shader behind a mesh program takes Layer from a location exactly when it reads Layer");
+        if (layerField) {
+            geometry.graphics->meshLayerLocation = pixelResult.meshLayerLocation;
+            geometryResult = ShaderRecompiler::Recompile(geometry);
+            Require(geometryResult.meshLayerLocation == pixelResult.meshLayerLocation && geometryResult.pushConstants.size() == geometryPush, "pairing the mesh program with its pixel shader's Layer location changed it");
+        }
+    }
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
         {stage, &geometryResult, 0},
         {ShaderStage::Fragment, &pixelResult, PixelPushOffset(geometryPush, target)}

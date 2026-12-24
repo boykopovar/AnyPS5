@@ -297,6 +297,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.barycentricLinearLocation = target.barycentricLinearLocation;
     state.barycentricPositionsLocation = target.barycentricPositionsLocation;
     state.meshExportedLocations = target.meshExportedLocations;
+    state.meshLayerLocation = target.meshLayerLocation;
     state.meshPerVertexLocations = target.meshPerVertexLocations;
     state.float16DenormPreserve = target.float16DenormPreserve;
     state.robustBufferAccess2 = target.robustBufferAccess2;
@@ -448,6 +449,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         info->splitStateLanes = state.splitState ? state.laneCount * MeshWindowInvocations(state) : 0u;
         info->scratchPoolSlotDwords = ScratchPoolActive(state) ? ScratchPoolSlotDwords(state) : 0u;
         info->anySubgroupSize = state.spannedAnySubgroup;
+        info->meshLayerLocation = state.meshLayerVariable != 0u ? state.meshLayerLocation : 0xffffffffu;
     }
     VerifyScratchPoolReturns(state, words);
     return words;

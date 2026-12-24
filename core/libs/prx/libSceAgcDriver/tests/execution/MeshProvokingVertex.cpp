@@ -31,6 +31,7 @@ alignas(256) constexpr std::array<std::array<float, 8>, 4> Vertices{{
     {-0.9f, -0.8f, 0, 1, 1, 0, 0, 1}, {-0.1f, -0.8f, 0, 1, 0, 1, 0, 1}, {-0.5f, 0.8f, 0, 1, 0, 0, 1, 1}, {0.3f, 0.8f, 0, 1, 1, 1, 0, 1}
 }};
 alignas(256) constexpr std::array<std::uint32_t, 7> FlatPixelCode{0xc8120002u, 0xc8160102u, 0xc81a0202u, 0xc81e0302u, 0xf800180fu, 0x07060504u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 3> BarycentricPixelCode{0xf800180fu, 0x01000100u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 11> SmoothPixelCode{0xc8100000u, 0xc8110001u, 0xc8140100u, 0xc8150101u, 0xc8180200u, 0xc8190201u, 0xc81c0300u, 0xc81d0301u, 0xf800180fu, 0x07060504u, 0xbf810000u};
 
 constexpr std::array<std::uint32_t, 3> LoadBufferDescriptor{0xf4080204u, 0xfa000000u, 0xbf8cc07fu};
@@ -42,6 +43,9 @@ alignas(256) constexpr auto GeometryCode = [] {
 }();
 
 alignas(16) std::array<std::uint32_t, 4> Descriptor{};
+alignas(256) constexpr std::array<std::uint32_t, 1> GeometryBackCode{0xbf810000u};
+alignas(8) constexpr std::array<std::uint32_t, 2> MergedUserData{};
+bool GeometryBack = false;
 
 struct Header {
     Shader shader{};
@@ -49,8 +53,10 @@ struct Header {
 };
 
 Header GeometryHeader{};
+Header GeometryBackHeader{};
 Header FlatPixelHeader{};
 Header SmoothPixelHeader{};
+Header BarycentricPixelHeader{};
 
 void Register(Header& header, const std::uint32_t* code, std::size_t size, std::uint8_t type) {
     header.shader.file_header = 0x34333231u;
@@ -94,12 +100,17 @@ Image Draw(const std::uint32_t* pixelCode, bool flat, bool last, std::uint32_t p
         {0x113, std::bit_cast<std::uint32_t>(1.0f)}, {0x114, 0},
         {0xb4, 0}, {0xb5, std::bit_cast<std::uint32_t>(1.0f)}
     };
-    const std::vector<std::pair<std::uint32_t, std::uint32_t>> shaders{
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> shaders{
         {0xc8, static_cast<std::uint32_t>(geometry >> 8u)}, {0xc9, static_cast<std::uint32_t>(geometry >> 40u)},
         {0x8a, 0x600c0000u}, {0x8b, (8u << 19u) | (3u << 16u) | (2u << 1u)},
         {0x8c, static_cast<std::uint32_t>(table)}, {0x8d, static_cast<std::uint32_t>(table >> 32u)},
         {0x8, static_cast<std::uint32_t>(pixel >> 8u)}, {0x9, static_cast<std::uint32_t>(pixel >> 40u)}, {0xb, 0}
     };
+    if (GeometryBack) {
+        const auto back = reinterpret_cast<std::uintptr_t>(GeometryBackCode.data());
+        const auto merged = reinterpret_cast<std::uintptr_t>(MergedUserData.data());
+        shaders.insert(shaders.end(), {{0x88, static_cast<std::uint32_t>(back >> 8u)}, {0x89, static_cast<std::uint32_t>(back >> 40u)}, {0x82, static_cast<std::uint32_t>(merged)}, {0x83, static_cast<std::uint32_t>(merged >> 32u)}});
+    }
     std::vector<std::uint32_t> commands;
     Write(commands, 0x79, 0x242, primitive);
     Write(commands, 0x79, 0x24b, restart ? 1u : 0u);
@@ -180,6 +191,11 @@ void FanRestartFlatInputs() {
     Require(Channel(first, 48, 48, 3) == 0, "triangle fans split by a restart, first provoking vertex: the draw wrote outside its triangles");
 }
 
+void RegisterGeometry() {
+    Register(GeometryHeader, GeometryCode.data(), sizeof(GeometryCode), GeometryBack ? 4 : 2);
+    if (GeometryBack) Register(GeometryBackHeader, GeometryBackCode.data(), sizeof(GeometryBackCode), 6);
+}
+
 void SmoothInputs() {
     const auto first = Draw(SmoothPixelCode.data(), false, false);
     for (const auto& [x, y] : Inside) {
@@ -195,8 +211,42 @@ void SmoothInputs() {
 
 }
 
-int main() {
+int EmulatedBarycentrics() {
+    {
+        const auto device = OpenVulkanTestDevice();
+        if (!device) return VulkanTestSkipped;
+        if (!TargetHasCapability(device->Target(), spv::CapabilityMeshShadingEXT)) {
+            std::puts("skipped, the device has no VK_EXT_mesh_shader");
+            return VulkanTestSkipped;
+        }
+        if (device->DeviceName().starts_with("llvmpipe")) {
+            std::puts("skipped, the device has no mesh shader compiler that handles these programs (llvmpipe)");
+            return VulkanTestSkipped;
+        }
+        Require(!TargetHasCapability(device->Target(), spv::CapabilityFragmentBarycentricKHR), "the emulated barycentrics test needs APS5_NO_FRAGMENT_SHADER_BARYCENTRIC=1");
+    }
+    const auto vertices = reinterpret_cast<std::uintptr_t>(Vertices.data());
+    Descriptor = {static_cast<std::uint32_t>(vertices), static_cast<std::uint32_t>(vertices >> 32u) | (32u << 16u), static_cast<std::uint32_t>(Vertices.size()), 0x01016facu};
+    RegisterGeometry();
+    Register(BarycentricPixelHeader, BarycentricPixelCode.data(), sizeof(BarycentricPixelCode), 1);
+    const auto image = Draw(BarycentricPixelCode.data(), false, false);
+    for (const auto& [x, y] : Inside) {
+        const auto i = Channel(image, x, y, 0);
+        const auto j = Channel(image, x, y, 1);
+        Require(i > 0u && j > 0u && i + j <= 257u && Channel(image, x, y, 2) == i && Channel(image, x, y, 3) == j, "emulated barycentrics through a submitted mesh draw: pixel (" + std::to_string(x) + ", " + std::to_string(y) + ") reads I/J " + std::to_string(i) + "/" + std::to_string(j) + ", not a point inside the triangle");
+    }
+    Require(Channel(image, 48, 48, 3) == 0, "emulated barycentrics through a submitted mesh draw: the draw wrote outside its triangle");
+    AgcDriverShutdown_nid_postfix();
+    std::cout << "a mesh draw submitted with emulated barycentrics" << (GeometryBack ? " behind a type 4 geometry front with a back program" : "") << " reads I/J inside its triangle\n";
+    return 0;
+}
+
+int main(int argc, char** argv) {
     try {
+        std::vector<std::string> options(argv + 1, argv + argc);
+        GeometryBack = std::erase(options, "--geometry-back") != 0;
+        if (options.size() == 1 && options[0] == "--emulated-barycentrics") return EmulatedBarycentrics();
+        Require(options.empty(), "usage: mesh provoking vertex [--geometry-back] [--emulated-barycentrics]");
         bool smooth = false;
         {
             const auto device = OpenVulkanTestDevice();
@@ -217,7 +267,7 @@ int main() {
         }
         const auto vertices = reinterpret_cast<std::uintptr_t>(Vertices.data());
         Descriptor = {static_cast<std::uint32_t>(vertices), static_cast<std::uint32_t>(vertices >> 32u) | (32u << 16u), static_cast<std::uint32_t>(Vertices.size()), 0x01016facu};
-        Register(GeometryHeader, GeometryCode.data(), sizeof(GeometryCode), 2);
+        RegisterGeometry();
         Register(FlatPixelHeader, FlatPixelCode.data(), sizeof(FlatPixelCode), 1);
         Register(SmoothPixelHeader, SmoothPixelCode.data(), sizeof(SmoothPixelCode), 1);
         FlatInputs();
@@ -226,6 +276,7 @@ int main() {
         FanRestartFlatInputs();
         if (smooth) SmoothInputs();
         AgcDriverShutdown_nid_postfix();
+        if (GeometryBack) std::cout << "behind a type 4 geometry front with a back program, ";
         std::cout << "geometry-program triangles take flat inputs from vertex 0 with the first provoking vertex and from vertex 2 with the last, the second triangle of a strip takes them from vertex 1 with the first and vertex 3 with the last, a fan around vertex 1 takes them from vertices 0 and 2 with the first and vertices 2 and 3 with the last, and after a restart a fan around vertex 2 takes them from vertex 3 with the first and vertex 1 with the last" << (smooth ? ", and interpolate smooth inputs the same in both modes\n" : "; smooth inputs skipped without fragment shader barycentrics\n");
         return 0;
     } catch (const std::exception& error) {
