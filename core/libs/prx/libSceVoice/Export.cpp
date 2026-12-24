@@ -1,15 +1,14 @@
 #include "prx/libSceVoice/include/Api.hpp"
+#include <array>
+#include <bit>
+#include <cerrno>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
 #include <cmath>
-#include <deque>
-#include <map>
 #include <mutex>
-#include <set>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -51,9 +50,13 @@ struct Voice {
     bool everStarted = false;
     std::int32_t appType = 0;
     bool mutedAll = false;
-    std::deque<std::uint32_t> freePorts;
-    std::map<std::uint32_t, Port> ports;
-    std::set<std::pair<std::uint32_t, std::uint32_t>> connections;
+    std::array<std::uint32_t, 128> freeRing{};
+    std::uint32_t freeHead = 0;
+    std::uint32_t freeTail = 0;
+    std::uint32_t freeCount = 0;
+    std::array<Port, 128> ports{};
+    std::array<std::uint64_t, 2> activePorts{};
+    std::array<std::array<std::uint64_t, 2>, 128> connections{};
     float vadAdjustment[2] = {};
     float vadPvtAdjustment[4] = {};
     bool qaRecording = false;
@@ -70,29 +73,31 @@ Voice& State() {
 
 template <typename T>
 bool ReadGuest(const T* guest, T& local) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(&local, guest, sizeof(local));
-    errno = savedErrno;
-    return copied;
+    return GuestCopyIn_nid_no_patch(&local, guest, sizeof(local));
 }
 
 template <typename T>
 bool WriteGuest(T* guest, const T& local) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(guest, &local, sizeof(local));
-    errno = savedErrno;
-    return copied;
+    return GuestCopyOut_nid_no_patch(guest, &local, sizeof(local));
 }
 
 bool IsThreadSetting(std::int32_t priority, std::uint64_t affinity) {
     return priority >= ThreadPriorityHighest && priority <= ThreadPriorityLowest && affinity != 0 && (affinity & ~ThreadAffinityAll) == 0;
 }
 
+bool IsActivePort(const Voice& voice, std::uint32_t id) {
+    return id < 128 && (voice.activePorts[id >> 6] & (std::uint64_t{1} << (id & 63))) != 0;
+}
+
+Port* FindPort(Voice& voice, std::uint32_t id) {
+    return IsActivePort(voice, id) ? &voice.ports[id] : nullptr;
+}
+
 Port& RequirePort(Voice& voice, std::uint32_t id, const char* function) {
     if (!voice.initialized) Fail(function, "library not initialized");
-    const auto found = voice.ports.find(id);
-    if (found == voice.ports.end()) Fail(function, "unknown port " + std::to_string(id));
-    return found->second;
+    auto* port = FindPort(voice, id);
+    if (!port) Fail(function, "unknown port " + std::to_string(id));
+    return *port;
 }
 
 bool IsInput(std::int32_t type) { return type == PortInDevice || type == PortInPcm || type == PortInVoice; }
@@ -117,14 +122,21 @@ bool VoiceFrame(std::int32_t bitrate, std::uint16_t& frameSize, std::uint16_t& f
 extern "C" {
 
 int APS5_VABI sceVoiceInit(const VoiceInitParam* param, std::int32_t version) {
+    static_assert(offsetof(VoiceInitParam, app_type) == 0);
     auto& voice = State();
     std::lock_guard lock(voice.mutex);
     if (voice.initialized) return static_cast<std::int32_t>(0x804e0802u);
     if (!param || version != 100) return InvalidArgument;
-    if (param->app_type != 4 && param->app_type != 0x08000000 && param->app_type != 0x10000000 && param->app_type != 0x20000000) return InvalidArgument;
-    voice.appType = param->app_type;
-    voice.freePorts.clear();
-    for (std::uint32_t id = 0; id < 128; ++id) voice.freePorts.push_back(id);
+    std::int32_t appType = 0;
+    if (!ReadGuest(reinterpret_cast<const std::int32_t*>(param), appType)) return InvalidArgument;
+    if (appType != 4 && appType != 0x08000000 && appType != 0x10000000 && appType != 0x20000000) return InvalidArgument;
+    voice.appType = appType;
+    voice.activePorts = {};
+    voice.connections = {};
+    for (std::uint32_t id = 0; id < 128; ++id) voice.freeRing[id] = id;
+    voice.freeHead = 0;
+    voice.freeTail = 0;
+    voice.freeCount = 128;
     voice.initialized = true;
     return 0;
 }
@@ -173,8 +185,11 @@ int APS5_VABI sceVoiceEnd_nid_postfix(void) {
     auto& voice = State();
     std::lock_guard lock(voice.mutex);
     if (!voice.initialized) return NotInitialized;
-    voice.ports.clear();
-    voice.connections.clear();
+    voice.activePorts = {};
+    voice.connections = {};
+    voice.freeHead = 0;
+    voice.freeTail = 0;
+    voice.freeCount = 0;
     voice.started = false;
     voice.everStarted = false;
     voice.appType = 0;
@@ -202,15 +217,18 @@ int APS5_VABI sceVoiceCreatePort(std::uint32_t* portId, const VoicePortParam* pa
         if (!VoiceFrame(local.voice.bitrate, frameSize, frameDuration)) return InvalidArgument;
     }
     constexpr auto resourceFull = static_cast<std::int32_t>(0x804e0808u);
-    if (voice.freePorts.empty()) return resourceFull;
+    if (voice.freeCount == 0) return resourceFull;
     std::uint32_t count = 0;
     std::uint32_t pcmCount = 0;
     std::uint32_t pcmBytes = 0;
-    for (const auto& [id, port] : voice.ports) {
-        if (port.type == type) ++count;
-        if (port.type == PortInPcm || port.type == PortOutPcm) {
-            ++pcmCount;
-            pcmBytes += 2u * port.bufferSize;
+    for (std::size_t word = 0; word < voice.activePorts.size(); ++word) {
+        for (std::uint64_t bits = voice.activePorts[word]; bits != 0; bits &= bits - 1) {
+            const auto& port = voice.ports[(word << 6) | static_cast<std::size_t>(std::countr_zero(bits))];
+            if (port.type == type) ++count;
+            if (port.type == PortInPcm || port.type == PortOutPcm) {
+                ++pcmCount;
+                pcmBytes += 2u * port.bufferSize;
+            }
         }
     }
     std::uint16_t bufferSize = 2048;
@@ -231,11 +249,13 @@ int APS5_VABI sceVoiceCreatePort(std::uint32_t* portId, const VoicePortParam* pa
         const std::uint32_t limit = voice.appType == 4 ? 0 : type == PortOutVoice ? 4 : voice.appType == 0x20000000 ? 7 : 15;
         if (count == limit) return resourceFull;
     }
-    const auto id = voice.freePorts.front();
+    const auto id = voice.freeRing[voice.freeHead];
     const bool voicePort = type == PortInVoice || type == PortOutVoice;
     if (!WriteGuest(portId, id)) return InvalidArgument;
-    voice.ports.emplace(id, Port{type, local.volume, voicePort ? static_cast<std::uint32_t>(local.voice.bitrate) : 0u, bufferSize, frameSize, local.mute != 0});
-    voice.freePorts.pop_front();
+    voice.ports[id] = Port{type, local.volume, voicePort ? static_cast<std::uint32_t>(local.voice.bitrate) : 0u, bufferSize, frameSize, local.mute != 0};
+    voice.activePorts[id >> 6] |= std::uint64_t{1} << (id & 63);
+    voice.freeHead = (voice.freeHead + 1u) & 127u;
+    --voice.freeCount;
     return 0;
 }
 
@@ -244,28 +264,42 @@ int APS5_VABI sceVoiceDeletePort(uint32_t port_id) {
     std::lock_guard lock(voice.mutex);
     if (!voice.initialized) return NotInitialized;
     if (port_id > 127) return InvalidPort;
-    if (!voice.ports.contains(port_id)) return PortNotFound;
-    std::erase_if(voice.connections, [port_id](const auto& link) { return link.first == port_id || link.second == port_id; });
-    voice.ports.erase(port_id);
-    voice.freePorts.push_back(port_id);
+    if (!IsActivePort(voice, port_id)) return PortNotFound;
+    voice.connections[port_id] = {};
+    const unsigned word = port_id >> 6;
+    const std::uint64_t keepMask = ~(std::uint64_t{1} << (port_id & 63));
+    for (std::size_t w = 0; w < voice.activePorts.size(); ++w) {
+        for (std::uint64_t bits = voice.activePorts[w]; bits != 0; bits &= bits - 1) {
+            voice.connections[(w << 6) | static_cast<std::size_t>(std::countr_zero(bits))][word] &= keepMask;
+        }
+    }
+    voice.activePorts[word] &= keepMask;
+    voice.freeRing[voice.freeTail] = port_id;
+    voice.freeTail = (voice.freeTail + 1u) & 127u;
+    ++voice.freeCount;
     return 0;
 }
 
 int APS5_VABI sceVoiceConnectIPortToOPort(uint32_t input_port_id, uint32_t output_port_id) {
     auto& voice = State();
     std::lock_guard lock(voice.mutex);
+    if (!voice.initialized) return NotInitialized;
     if (!IsInput(RequirePort(voice, input_port_id, __func__).type)) Fail(__func__, "first port is not an input port");
     if (IsInput(RequirePort(voice, output_port_id, __func__).type)) Fail(__func__, "second port is not an output port");
-    voice.connections.emplace(input_port_id, output_port_id);
+    voice.connections[input_port_id][output_port_id >> 6] |= std::uint64_t{1} << (output_port_id & 63);
     return 0;
 }
 
 int APS5_VABI sceVoiceDisconnectIPortFromOPort(uint32_t input_port_id, uint32_t output_port_id) {
     auto& voice = State();
     std::lock_guard lock(voice.mutex);
+    if (!voice.initialized) return NotInitialized;
     RequirePort(voice, input_port_id, __func__);
     if (output_port_id > 127) Fail(__func__, "the result for a second port id above 127 is unknown");
-    if (!voice.ports.contains(output_port_id) || voice.connections.erase({input_port_id, output_port_id}) == 0) return PortNotFound;
+    const unsigned word = output_port_id >> 6;
+    const std::uint64_t bit = std::uint64_t{1} << (output_port_id & 63);
+    if (!IsActivePort(voice, output_port_id) || (voice.connections[input_port_id][word] & bit) == 0) return PortNotFound;
+    voice.connections[input_port_id][word] &= ~bit;
     return 0;
 }
 
@@ -275,14 +309,11 @@ int APS5_VABI sceVoiceGetBitRate(std::uint32_t portId, std::uint32_t* bitrate) {
     if (!voice.initialized) return NotInitialized;
     if (portId > 127) return InvalidPort;
     if (!bitrate) return InvalidArgument;
-    const auto found = voice.ports.find(portId);
-    if (found == voice.ports.end()) return PortNotFound;
-    const auto& port = found->second;
-    if (port.type != PortInVoice && port.type != PortOutVoice) return PortNotFound;
-    const std::uint32_t localBitrate = port.bitrate;
-    const int savedErrno = errno;
+    const auto* port = FindPort(voice, portId);
+    if (!port) return PortNotFound;
+    if (port->type != PortInVoice && port->type != PortOutVoice) return PortNotFound;
+    const std::uint32_t localBitrate = port->bitrate;
     const bool copied = GuestCopyOut_nid_no_patch(bitrate, &localBitrate, sizeof(localBitrate));
-    errno = savedErrno;
     if (!copied) return InvalidArgument;
     return 0;
 }
@@ -292,9 +323,9 @@ int APS5_VABI sceVoiceSetVolume(std::uint32_t portId, float volume) {
     std::lock_guard lock(voice.mutex);
     if (!voice.initialized) return NotInitialized;
     if (portId > 127) return InvalidPort;
-    const auto found = voice.ports.find(portId);
-    if (found == voice.ports.end()) return PortNotFound;
-    found->second.volume = std::isfinite(volume) ? volume : 0.0f;
+    auto* port = FindPort(voice, portId);
+    if (!port) return PortNotFound;
+    port->volume = std::isfinite(volume) ? volume : 0.0f;
     return 0;
 }
 
@@ -304,12 +335,10 @@ int APS5_VABI sceVoiceGetVolume(std::uint32_t portId, float* volume) {
     if (!voice.initialized) return NotInitialized;
     if (portId > 127) return InvalidPort;
     if (!volume) return InvalidArgument;
-    const auto found = voice.ports.find(portId);
-    if (found == voice.ports.end()) return PortNotFound;
-    const float localVolume = found->second.volume;
-    const int savedErrno = errno;
+    const auto* port = FindPort(voice, portId);
+    if (!port) return PortNotFound;
+    const float localVolume = port->volume;
     const bool copied = GuestCopyOut_nid_no_patch(volume, &localVolume, sizeof(localVolume));
-    errno = savedErrno;
     if (!copied) return InvalidArgument;
     return 0;
 }
@@ -372,15 +401,13 @@ int APS5_VABI sceVoiceGetPortAttr(std::uint32_t portId, std::int32_t attr, void*
         return InvalidArgument;
     }
     if (size != expectedSize) return InvalidArgument;
-    const auto found = voice.ports.find(portId);
-    if (found == voice.ports.end()) return InvalidPort;
+    const auto* found = FindPort(voice, portId);
+    if (!found) return InvalidPort;
     const auto requiredType = attr == 1003 ? PortOutDevice : PortInDevice;
-    if (found->second.type != requiredType) return InvalidArgument;
+    if (found->type != requiredType) return InvalidArgument;
     if (attr == 1001) {
         const std::uint8_t zero = 0;
-        const int savedErrno = errno;
         const bool copied = GuestCopyOut_nid_no_patch(value, &zero, sizeof(zero));
-        errno = savedErrno;
         if (!copied) return InvalidArgument;
         return 0;
     }
@@ -417,9 +444,9 @@ int APS5_VABI sceVoiceSetMuteFlag(std::uint32_t portId, std::uint8_t muted) {
     std::lock_guard lock(voice.mutex);
     if (!voice.initialized) return NotInitialized;
     if (portId > 127) return InvalidPort;
-    const auto found = voice.ports.find(portId);
-    if (found == voice.ports.end()) return PortNotFound;
-    found->second.muted = muted != 0;
+    auto* found = FindPort(voice, portId);
+    if (!found) return PortNotFound;
+    found->muted = muted != 0;
     return 0;
 }
 
@@ -429,12 +456,10 @@ int APS5_VABI sceVoiceGetMuteFlag(std::uint32_t portId, bool* muted) {
     if (!voice.initialized) return NotInitialized;
     if (portId > 127) return InvalidPort;
     if (!muted) return InvalidArgument;
-    const auto found = voice.ports.find(portId);
-    if (found == voice.ports.end()) return PortNotFound;
-    const bool localMuted = found->second.muted || voice.mutedAll;
-    const int savedErrno = errno;
+    const auto* found = FindPort(voice, portId);
+    if (!found) return PortNotFound;
+    const bool localMuted = found->muted || voice.mutedAll;
     const bool copied = GuestCopyOut_nid_no_patch(muted, &localMuted, sizeof(localMuted));
-    errno = savedErrno;
     if (!copied) return InvalidArgument;
     return 0;
 }
@@ -459,9 +484,7 @@ int APS5_VABI sceVoiceGetResourceInfo(VoiceResourceInfo* info) {
     default:
         Fail(__func__, "unsupported initialization mode");
     }
-    const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo));
-    errno = savedErrno;
     if (!copied) return InvalidArgument;
     return 0;
 }
@@ -478,9 +501,9 @@ int APS5_VABI sceVoiceResetPort(std::uint32_t portId) {
     std::lock_guard lock(voice.mutex);
     if (!voice.initialized) return NotInitialized;
     if (portId > 127) return InvalidPort;
-    const auto found = voice.ports.find(portId);
-    if (found == voice.ports.end()) return PortNotFound;
-    if (voice.started && (found->second.type == PortInDevice || found->second.type == PortOutDevice)) Fail(__func__, "device reset backend is not implemented");
+    const auto* found = FindPort(voice, portId);
+    if (!found) return PortNotFound;
+    if (voice.started && (found->type == PortInDevice || found->type == PortOutDevice)) Fail(__func__, "device reset backend is not implemented");
     return 0;
 }
 
@@ -489,9 +512,9 @@ int APS5_VABI sceVoicePausePort(std::uint32_t portId) {
     std::lock_guard lock(voice.mutex);
     if (!voice.initialized) return NotInitialized;
     if (portId > 127) return InvalidPort;
-    const auto found = voice.ports.find(portId);
-    if (found == voice.ports.end()) return PortNotFound;
-    found->second.paused = true;
+    auto* found = FindPort(voice, portId);
+    if (!found) return PortNotFound;
+    found->paused = true;
     return 0;
 }
 
@@ -500,9 +523,9 @@ int APS5_VABI sceVoiceResumePort(std::uint32_t portId) {
     std::lock_guard lock(voice.mutex);
     if (!voice.initialized) return NotInitialized;
     if (portId > 127) return InvalidPort;
-    const auto found = voice.ports.find(portId);
-    if (found == voice.ports.end()) return PortNotFound;
-    found->second.paused = false;
+    auto* found = FindPort(voice, portId);
+    if (!found) return PortNotFound;
+    found->paused = false;
     return 0;
 }
 
@@ -523,9 +546,7 @@ int APS5_VABI sceVoiceGetMemorySize(std::uint32_t, std::uint32_t, std::uint32_t,
     if (!voice.initialized) return NotInitialized;
     if (!size) return InvalidArgument;
     const std::uint32_t localSize = 0;
-    const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(size, &localSize, sizeof(localSize));
-    errno = savedErrno;
     if (!copied) return InvalidArgument;
     return MemorySizeVersion;
 }
@@ -538,9 +559,9 @@ int APS5_VABI sceVoiceDeviceInCustomerData(std::uint32_t portId, const void* dat
     float localGain = 0.0f;
     if (!ReadGuest(gain, localGain)) return InvalidArgument;
     if (!std::isfinite(localGain) || localGain < 0.0f) return InvalidArgument;
-    const auto port = voice.ports.find(portId);
-    if (port == voice.ports.end()) return InvalidPort;
-    if (port->second.type != PortInDevice) Fail(__func__, "a port that is not an input device port");
+    const auto* port = FindPort(voice, portId);
+    if (!port) return InvalidPort;
+    if (port->type != PortInDevice) Fail(__func__, "a port that is not an input device port");
     return PortWithoutDevice;
 }
 
@@ -585,9 +606,9 @@ int APS5_VABI sceVoiceSetBitRate(std::uint32_t portId, std::uint32_t bitrate) {
     std::lock_guard lock(voice.mutex);
     if (!voice.initialized) return NotInitialized;
     if (portId > 127) return InvalidPort;
-    const auto found = voice.ports.find(portId);
-    if (found == voice.ports.end()) return PortNotFound;
-    auto& port = found->second;
+    auto* found = FindPort(voice, portId);
+    if (!found) return PortNotFound;
+    auto& port = *found;
     if (port.type != PortInVoice && port.type != PortOutVoice) Fail(__func__, "port does not carry encoded voice");
     std::uint16_t frameSize = 0;
     std::uint16_t frameDuration = 0;
@@ -603,11 +624,11 @@ int APS5_VABI sceVoiceUpdatePort(std::uint32_t portId, const VoicePortParam* par
     if (!voice.initialized) return NotInitialized;
     if (portId > 127) return InvalidPort;
     if (!param) Fail(__func__, "null port parameters");
-    const auto found = voice.ports.find(portId);
-    if (found == voice.ports.end()) return PortNotFound;
+    auto* found = FindPort(voice, portId);
+    if (!found) return PortNotFound;
     VoicePortParam local{};
     if (!ReadGuest(param, local)) return InvalidArgument;
-    auto& port = found->second;
+    auto& port = *found;
     if (local.port_type != port.type) Fail(__func__, "port type " + std::to_string(local.port_type) + " differs from the port's " + std::to_string(port.type));
     std::uint16_t frameSize = port.frameSize;
     std::uint16_t frameDuration = 0;

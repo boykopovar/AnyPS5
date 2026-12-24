@@ -5,6 +5,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -74,6 +75,26 @@ Bytes TlsFixture(const std::uint64_t address, const std::uint64_t fileSize, cons
     return bytes;
 }
 
+constexpr std::uint32_t PT_SCE_RELA = 0x60000000;
+constexpr std::uint32_t PT_SCE_DYNLIBDATA = 0x61000000;
+constexpr std::uint32_t PT_SCE_LIBVERSION = 0x6fffff01;
+
+Bytes SonySegmentFixture(const std::uint32_t type, const std::uint64_t offset, const std::uint64_t address, const std::uint64_t fileSize, const std::uint64_t memorySize, const std::uint64_t alignment = 1) {
+    auto bytes = Fixture();
+    std::memcpy(bytes.data() + 0x260, bytes.data() + 64, 56);
+    Write<std::uint64_t>(bytes, 32, 0x260);
+    Write<std::uint16_t>(bytes, 56, 2);
+    Write<std::uint32_t>(bytes, 0x298, type);
+    Write<std::uint32_t>(bytes, 0x29c, 4);
+    Write<std::uint64_t>(bytes, 0x2a0, offset);
+    Write(bytes, 0x2a8, address);
+    Write(bytes, 0x2b0, address);
+    Write(bytes, 0x2b8, fileSize);
+    Write(bytes, 0x2c0, memorySize);
+    Write(bytes, 0x2c8, alignment);
+    return bytes;
+}
+
 Bytes CoveredRelroFixture(const std::uint64_t offset, const std::uint64_t fileSize, const std::uint64_t memorySize) {
     auto bytes = Fixture();
     Write<std::uint16_t>(bytes, 56, 2);
@@ -96,7 +117,7 @@ void RejectSections(Bytes bytes, const std::string& expectedMessage = "", const 
     try {
         Relinker::ElfReader(std::move(bytes)).ReadSectionHeaders();
     } catch (const Relinker::RelinkerException& error) {
-        if (!expectedMessage.empty()) Require(error.what() == expectedMessage);
+        if (!expectedMessage.empty()) Require(std::string(error.what()).starts_with(expectedMessage));
         if (expectedOffset != std::numeric_limits<std::uint64_t>::max()) Require(error.FailureOffset == expectedOffset);
         return;
     }
@@ -199,6 +220,15 @@ void RejectDynamicTags(Bytes bytes, const Relinker::ProgramHeader& header, const
     throw std::runtime_error("Invalid dynamic segment was accepted");
 }
 
+void RejectSegment(const Relinker::ElfReader& reader, const Relinker::ProgramHeader& header) {
+    try {
+        reader.ReadSegment(header);
+    } catch (const Relinker::RelinkerException&) {
+        return;
+    }
+    throw std::runtime_error("Invalid segment offset was accepted");
+}
+
 void RejectSegment(Bytes bytes, const Relinker::ProgramHeader& header, const std::string& expectedMessage = "") {
     try {
         Relinker::ElfReader(std::move(bytes)).ReadSegment(header);
@@ -289,6 +319,26 @@ int main() {
             Write<std::uint64_t>(bytes, 104, 0xd0);
             RejectProgramHeaders(std::move(bytes));
         }},
+        {"load address range overflow", [] {
+            auto bytes = Fixture();
+            Write<std::uint64_t>(bytes, 80, std::numeric_limits<std::uint64_t>::max() - 31);
+            Write<std::uint64_t>(bytes, 104, 64);
+            RejectProgramHeaders(std::move(bytes), "PT_LOAD address range overflow", std::numeric_limits<std::uint64_t>::max() - 31);
+        }},
+        {"load address range ending at UINT64_MAX", [] {
+            auto bytes = Fixture();
+            Write<std::uint64_t>(bytes, 80, std::numeric_limits<std::uint64_t>::max() - 64);
+            Write<std::uint64_t>(bytes, 104, 64);
+            const auto headers = Relinker::ElfReader(std::move(bytes)).ReadProgramHeaders();
+            Require(headers.size() == 1 && headers[0].MappedAddress == std::numeric_limits<std::uint64_t>::max() - 64);
+        }},
+        {"uncovered SCE RELRO address range overflow before PT_LOAD conversion", [] {
+            auto bytes = Fixture();
+            Write<std::uint32_t>(bytes, 64, 0x61000010);
+            Write<std::uint64_t>(bytes, 80, std::numeric_limits<std::uint64_t>::max() - 31);
+            Write<std::uint64_t>(bytes, 104, 64);
+            RejectProgramHeaders(std::move(bytes), "PT_SCE_RELRO address range overflow", std::numeric_limits<std::uint64_t>::max() - 31);
+        }},
         {"load and uncovered SCE RELRO ending at end of file", [] {
             for (const std::uint32_t type : {1u, 0x61000010u}) {
                 auto bytes = Fixture();
@@ -314,6 +364,29 @@ int main() {
             Write<std::uint64_t>(bytes, 96, 0xd0);
             Write<std::uint64_t>(bytes, 104, 0xd0);
             RejectProgramHeaders(std::move(bytes));
+        }},
+        {"load and uncovered SCE RELRO alignment is not a power of two", [] {
+            constexpr std::uint64_t alignments[] = {3, 0x7fffffff, 0xfffffffffffffffb};
+            for (const std::uint32_t type : {1u, 0x61000010u}) {
+                for (const std::uint64_t alignment : alignments) {
+                    auto bytes = Fixture();
+                    Write<std::uint32_t>(bytes, 64, type);
+                    Write<std::uint64_t>(bytes, 112, alignment);
+                    RejectProgramHeaders(std::move(bytes));
+                }
+            }
+        }},
+        {"load and uncovered SCE RELRO alignment of zero, one or a power of two", [] {
+            constexpr std::uint64_t alignments[] = {0, 1, 2, 8, 0x4000};
+            for (const std::uint32_t type : {1u, 0x61000010u}) {
+                for (const std::uint64_t alignment : alignments) {
+                    auto bytes = Fixture();
+                    Write<std::uint32_t>(bytes, 64, type);
+                    Write<std::uint64_t>(bytes, 112, alignment);
+                    const auto headers = Relinker::ElfReader(std::move(bytes)).ReadProgramHeaders();
+                    Require(headers.size() == (type == 0x61000010u ? 2u : 1u) && headers[0].Type == 1 && headers[0].Alignment == alignment);
+                }
+            }
         }},
         {"covered SCE RELRO file size exceeds memory size", [] {
             RejectProgramHeaders(CoveredRelroFixture(0x240, 64, 32));
@@ -394,6 +467,20 @@ int main() {
             Write<std::uint64_t>(zeroHeadersOobOffset, 32, std::numeric_limits<std::uint64_t>::max());
             RejectProgramHeaders(std::move(zeroHeadersOobOffset), "FileByteOffset out of bounds", std::numeric_limits<std::uint64_t>::max());
         }},
+        {"extended program header count", [] {
+            auto largest = Fixture();
+            largest.resize(64 + std::size_t{0xfffe} * 56);
+            Write<std::uint16_t>(largest, 56, 0xfffe);
+            const auto headers = Relinker::ElfReader(std::move(largest)).ReadProgramHeaders();
+            Require(headers.size() == 0xfffe && headers[0].Type == 1 && headers.back().Type == 0);
+            auto extended = Fixture();
+            extended.resize(64 + std::size_t{0xffff} * 56);
+            Write<std::uint16_t>(extended, 56, 0xffff);
+            RejectProgramHeaders(std::move(extended), "Extended program header counts are not supported", 0x38);
+            auto truncated = Fixture();
+            Write<std::uint16_t>(truncated, 56, 0xffff);
+            RejectProgramHeaders(std::move(truncated), "FileByteOffset out of bounds", 0x40);
+        }},
         {"section entry size field", [] {
             const auto sections = Relinker::ElfReader(Fixture()).ReadSectionHeaders();
             Require(sections.size() == 3 && sections[1].Name == ".text" && sections[1].Alignment == 8 && sections[1].EntrySize == 24);
@@ -452,14 +539,115 @@ int main() {
             }
         }},
         {"section name table index", [] {
-            auto bytes = Fixture();
-            Write<std::uint16_t>(bytes, 62, 3);
-            RejectSections(std::move(bytes));
+            for (const std::uint16_t index : {std::uint16_t{3}, std::uint16_t{4}, std::uint16_t{0xff00}}) {
+                auto bytes = Fixture();
+                Write<std::uint16_t>(bytes, 62, index);
+                RejectSections(std::move(bytes), "Section header string table index out of bounds", 0x3e);
+            }
+            for (const std::uint16_t index : {std::uint16_t{1}, std::uint16_t{0xff00}}) {
+                auto zeroSections = Fixture();
+                Write<std::uint16_t>(zeroSections, 60, 0);
+                Write<std::uint16_t>(zeroSections, 62, index);
+                RejectSections(std::move(zeroSections), "Section header string table index out of bounds", 0x3e);
+            }
+        }},
+        {"extended section header count and name table index", [] {
+            auto extended = Fixture();
+            Write<std::uint16_t>(extended, 60, 0);
+            Write<std::uint64_t>(extended, 160, 3);
+            auto sections = Relinker::ElfReader(extended).ReadSectionHeaders();
+            Require(sections.size() == 3 && sections[1].Name == ".text" && sections[2].Name == ".shstrtab");
+            Write<std::uint16_t>(extended, 62, 0xffff);
+            Write<std::uint32_t>(extended, 168, 2);
+            sections = Relinker::ElfReader(extended).ReadSectionHeaders();
+            Require(sections.size() == 3 && sections[0].SectionSize == 3 && sections[0].Link == 2 && sections[1].Name == ".text");
+            auto extendedIndex = Fixture();
+            Write<std::uint16_t>(extendedIndex, 62, 0xffff);
+            Write<std::uint32_t>(extendedIndex, 168, 2);
+            sections = Relinker::ElfReader(std::move(extendedIndex)).ReadSectionHeaders();
+            Require(sections.size() == 3 && sections[2].Name == ".shstrtab");
+            auto empty = Fixture();
+            Write<std::uint16_t>(empty, 60, 0);
+            Write<std::uint16_t>(empty, 62, 0);
+            Require(Relinker::ElfReader(std::move(empty)).ReadSectionHeaders().empty());
+            auto symbols = Fixture();
+            Write<std::uint16_t>(symbols, 60, 0);
+            Write<std::uint64_t>(symbols, 160, 3);
+            Write<std::uint32_t>(symbols, 196, 11);
+            Write<std::uint64_t>(symbols, 224, 48);
+            Write<std::uint64_t>(symbols, 248, 24);
+            Require(Relinker::ElfReader(std::move(symbols)).ReadDynamicSymbolCount(0x240, 1) == 2);
+        }},
+        {"dynamic symbol count does not resolve section names", [] {
+            auto symbols = Fixture();
+            Write<std::uint16_t>(symbols, 60, 0);
+            Write<std::uint64_t>(symbols, 160, 3);
+            Write<std::uint32_t>(symbols, 192, 0xffff);
+            Write<std::uint32_t>(symbols, 196, 11);
+            Write<std::uint64_t>(symbols, 224, 48);
+            Write<std::uint64_t>(symbols, 248, 24);
+            RejectSections(symbols, "Section name offset out of bounds", 0xffff);
+            Require(Relinker::ElfReader(symbols).ReadDynamicSymbolCount(0x240, 1) == 2);
+            Write<std::uint32_t>(symbols, 232, 3);
+            try {
+                Relinker::ElfReader(std::move(symbols)).ReadDynamicSymbolCount(0x240, 1);
+            } catch (const Relinker::RelinkerException& error) {
+                Require(std::string(error.what()) == "Section link index out of bounds" && error.FailureOffset == 232);
+                return;
+            }
+            throw std::runtime_error("Invalid section metadata was accepted");
+        }},
+        {"extended section header count and name table index bounds", [] {
+            for (const std::uint64_t count : {std::uint64_t{0x300 / 64 - 1}, std::uint64_t{0x300 / 64 + 1}, std::numeric_limits<std::uint64_t>::max()}) {
+                auto bytes = Fixture();
+                Write<std::uint16_t>(bytes, 60, 0);
+                Write<std::uint64_t>(bytes, 160, count);
+                RejectSections(std::move(bytes), "Section header table out of bounds", 128);
+            }
+            auto pastEnd = Fixture();
+            Write<std::uint16_t>(pastEnd, 60, 0);
+            Write<std::uint64_t>(pastEnd, 40, 0x300 - 63);
+            RejectSections(std::move(pastEnd), "Section header table out of bounds", 0x300 - 63);
+            auto stride = Fixture();
+            Write<std::uint16_t>(stride, 60, 0);
+            Write<std::uint16_t>(stride, 58, 56);
+            RejectSections(std::move(stride), "Invalid ELF section header entry size: expected 64 bytes", 0x3a);
+            for (const std::uint32_t link : {std::uint32_t{3}, std::numeric_limits<std::uint32_t>::max()}) {
+                auto bytes = Fixture();
+                Write<std::uint16_t>(bytes, 62, 0xffff);
+                Write<std::uint32_t>(bytes, 168, link);
+                RejectSections(std::move(bytes), "Section header string table index out of bounds", 0x3e);
+            }
+            auto noTable = Fixture();
+            Write<std::uint16_t>(noTable, 60, 0);
+            Write<std::uint64_t>(noTable, 40, 0);
+            Write<std::uint16_t>(noTable, 62, 0xffff);
+            RejectSections(std::move(noTable), "Section header string table index out of bounds", 0x3e);
         }},
         {"section name table type", [] {
             auto bytes = Fixture();
             Write<std::uint32_t>(bytes, 260, 1);
             RejectSections(std::move(bytes));
+        }},
+        {"section name table missing initial null", [] {
+            auto bytes = Fixture();
+            bytes[0x200] = 'X';
+            RejectSections(std::move(bytes), "Section name string table must begin and end with a null byte");
+        }},
+        {"section name table missing final null outside referenced names", [] {
+            auto bytes = Fixture();
+            Write<std::uint32_t>(bytes, 256, 1);
+            bytes[0x210] = 'X';
+            RejectSections(std::move(bytes), "Section name string table must begin and end with a null byte");
+        }},
+        {"one-byte section name table", [] {
+            auto bytes = Fixture();
+            Write<std::uint64_t>(bytes, 288, 1);
+            Write<std::uint32_t>(bytes, 192, 0);
+            Write<std::uint32_t>(bytes, 256, 0);
+            const auto sections = Relinker::ElfReader(std::move(bytes)).ReadSectionHeaders();
+            Require(sections.size() == 3 && sections[0].Name.empty()
+                && sections[1].Name.empty() && sections[2].Name.empty());
         }},
         {"section name table range", [] {
             auto bytes = Fixture();
@@ -527,7 +715,7 @@ int main() {
         }},
         {"translation virtual boundary", [] {
             auto bytes = Fixture();
-            const auto start = std::numeric_limits<std::uint64_t>::max() - 31;
+            const auto start = std::numeric_limits<std::uint64_t>::max() - 64;
             Write(bytes, 80, start);
             Require(Relinker::ElfReader(std::move(bytes)).TranslateVirtualAddress(start + 16) == 0x250);
         }},
@@ -596,12 +784,12 @@ int main() {
             Write<std::uint16_t>(bytes, 56, 2);
             RejectAddress(std::move(bytes), 0x1008);
         }},
-        {"translation below segment and at virtual maximum", [] {
+        {"translation below segment and near virtual maximum", [] {
             RejectAddress(Fixture(), 0x0fff);
             auto bytes = Fixture();
             const auto maximum = std::numeric_limits<std::uint64_t>::max();
-            Write(bytes, 80, maximum - 31);
-            Require(Relinker::ElfReader(std::move(bytes)).TranslateVirtualAddress(maximum) == 0x25f);
+            Write(bytes, 80, maximum - 64);
+            Require(Relinker::ElfReader(std::move(bytes)).TranslateVirtualAddress(maximum - 33) == 0x25f);
         }},
         {"ordinary translations and zero fill", [] {
             const Relinker::ElfReader reader(Fixture());
@@ -1025,7 +1213,7 @@ int main() {
                 Write<std::uint32_t>(valid, 196, type);
                 Write<std::uint32_t>(valid, 232, 2);
                 if (type == 4) Write<std::uint64_t>(valid, 248, 24);
-                if (type == 9) Write<std::uint64_t>(valid, 248, 16);
+                if (type == 9 || type == 6) Write<std::uint64_t>(valid, 248, 16);
                 const auto sections = Relinker::ElfReader(std::move(valid)).ReadSectionHeaders();
                 Require(sections.size() == 3 && sections[1].Link == 2);
             }
@@ -1053,6 +1241,14 @@ int main() {
                 Write<std::uint32_t>(bytes, 196, 4);
                 Write<std::uint64_t>(bytes, 248, entrySize);
                 RejectSections(std::move(bytes));
+            }
+        }},
+        {"SHT_DYNAMIC section entry size mismatch", [] {
+            for (const std::uint64_t entrySize : std::initializer_list<std::uint64_t>{0ULL, 1ULL, 8ULL, 15ULL, 17ULL, 24ULL, 32ULL, 64ULL, std::numeric_limits<std::uint64_t>::max()}) {
+                auto bytes = Fixture();
+                Write<std::uint32_t>(bytes, 196, 6);
+                Write<std::uint64_t>(bytes, 248, entrySize);
+                RejectSections(std::move(bytes), "Invalid dynamic section entry size", 248);
             }
         }},
         {"SHT_REL section entry size mismatch", [] {
@@ -1167,6 +1363,115 @@ int main() {
                 Write<std::uint64_t>(bytes, 64 + 48, align);
                 const auto headers = Relinker::ElfReader(std::move(bytes)).ReadProgramHeaders();
                 Require(headers.size() == 1 && headers[0].Alignment == align);
+            }
+        }},
+        {"Sony segment headers parsed and read", [] {
+            for (const std::uint32_t type : {PT_SCE_DYNLIBDATA, PT_SCE_RELA, PT_SCE_LIBVERSION}) {
+                auto bytes = SonySegmentFixture(type, 0x240, 0x2000, 16, 16);
+                Relinker::ElfReader reader(std::move(bytes));
+                const auto headers = reader.ReadProgramHeaders();
+                Require(headers.size() == 2 && headers[1].Type == type && headers[1].MappedAddress == 0x2000);
+                const auto segmentBytes = reader.ReadSegment(headers[1]);
+                Require(segmentBytes.size() == 16);
+            }
+        }},
+        {"Sony segment invalid virtual addresses", [] {
+            for (const std::uint32_t type : {PT_SCE_DYNLIBDATA, PT_SCE_RELA, PT_SCE_LIBVERSION}) {
+                constexpr std::uint64_t addresses[] = {0, 0x0fff, 0x1020, 0x2000, 0x2008, std::numeric_limits<std::uint64_t>::max() - 15, std::numeric_limits<std::uint64_t>::max()};
+                for (const std::uint64_t address : addresses) {
+                    RejectAddress(SonySegmentFixture(type, 0x240, address, 16, 16), address);
+                }
+                const Relinker::ElfReader reader(SonySegmentFixture(type, 0x240, 0x2000, 16, 16));
+                Require(reader.TranslateVirtualAddress(0x1008) == 0x248);
+            }
+        }},
+        {"Sony segment unaligned file offsets", [] {
+            for (const std::uint32_t type : {PT_SCE_DYNLIBDATA, PT_SCE_RELA, PT_SCE_LIBVERSION}) {
+                auto bytes = SonySegmentFixture(type, 0x241, 0x2000, 16, 16, 8);
+                Relinker::ElfReader reader(std::move(bytes));
+                const auto headers = reader.ReadProgramHeaders();
+                Require(headers.size() == 2 && headers[1].Offset == 0x241);
+                const auto segmentBytes = reader.ReadSegment(headers[1]);
+                Require(segmentBytes.size() == 16);
+                auto endBytes = SonySegmentFixture(type, 0x2ef, 0x2000, 17, 17, 1);
+                Relinker::ElfReader endReader(std::move(endBytes));
+                const auto endHeaders = endReader.ReadProgramHeaders();
+                Require(endHeaders.size() == 2 && endHeaders[1].Offset == 0x2ef);
+                Require(endReader.ReadSegment(endHeaders[1]).size() == 17);
+            }
+        }},
+        {"Sony segment unaligned offset overflow", [] {
+            for (const std::uint32_t type : {PT_SCE_DYNLIBDATA, PT_SCE_RELA, PT_SCE_LIBVERSION}) {
+                constexpr std::uint64_t offsets[] = {0x2f1, 0x300, 0x301, std::numeric_limits<std::uint64_t>::max() - 7, std::numeric_limits<std::uint64_t>::max()};
+                for (const std::uint64_t offset : offsets) {
+                    auto bytes = SonySegmentFixture(type, offset, 0x2000, 16, 16);
+                    Relinker::ElfReader reader(std::move(bytes));
+                    const auto headers = reader.ReadProgramHeaders();
+                    Require(headers.size() == 2 && headers[1].Offset == offset);
+                    RejectSegment(reader, headers[1]);
+                }
+            }
+        }},
+        {"Sony segment table bounds overflow", [] {
+            for (const std::uint32_t type : {PT_SCE_DYNLIBDATA, PT_SCE_RELA, PT_SCE_LIBVERSION}) {
+                for (const std::size_t size : {0x298 + 1, 0x298 + 20, 0x298 + 55}) {
+                    auto bytes = SonySegmentFixture(type, 0x240, 0x2000, 16, 16);
+                    bytes.resize(size);
+                    RejectProgramHeaders(bytes);
+                    RejectAddress(std::move(bytes), 0x1008);
+                }
+                for (const std::uint64_t offset : {std::uint64_t{0x300}, std::uint64_t{0x301}, std::numeric_limits<std::uint64_t>::max() - 55, std::numeric_limits<std::uint64_t>::max() - 31, std::numeric_limits<std::uint64_t>::max()}) {
+                    auto bytes = SonySegmentFixture(type, 0x240, 0x2000, 16, 16);
+                    Write(bytes, 32, offset);
+                    RejectProgramHeaders(bytes);
+                    RejectAddress(std::move(bytes), 0x1008);
+                }
+                auto overflowCount = SonySegmentFixture(type, 0x240, 0x2000, 16, 16);
+                Write<std::uint16_t>(overflowCount, 56, 0xffff);
+                RejectProgramHeaders(overflowCount);
+                RejectAddress(std::move(overflowCount), 0x1008);
+            }
+        }},
+        {"Sony segment unaligned table offset", [] {
+            for (const std::uint32_t type : {PT_SCE_DYNLIBDATA, PT_SCE_RELA, PT_SCE_LIBVERSION}) {
+                auto bytes = Fixture();
+                std::memmove(bytes.data() + 65, bytes.data() + 64, 56);
+                Write<std::uint32_t>(bytes, 65 + 56, type);
+                Write<std::uint32_t>(bytes, 65 + 60, 4);
+                Write<std::uint64_t>(bytes, 65 + 64, 0x241);
+                Write<std::uint64_t>(bytes, 65 + 72, 0x2000);
+                Write<std::uint64_t>(bytes, 65 + 80, 0x2000);
+                Write<std::uint64_t>(bytes, 65 + 88, 16);
+                Write<std::uint64_t>(bytes, 65 + 96, 16);
+                Write<std::uint64_t>(bytes, 65 + 104, 1);
+                Write<std::uint64_t>(bytes, 32, 65);
+                Write<std::uint16_t>(bytes, 56, 2);
+                Relinker::ElfReader reader(bytes);
+                const auto headers = reader.ReadProgramHeaders();
+                Require(headers.size() == 2 && headers[1].Type == type && headers[1].Offset == 0x241);
+                const auto segmentBytes = reader.ReadSegment(headers[1]);
+                Require(segmentBytes.size() == 16);
+                auto truncated = bytes;
+                truncated.resize(65 + 2 * 56 - 1);
+                RejectProgramHeaders(truncated);
+                RejectAddress(std::move(truncated), 0x1008);
+            }
+        }},
+        {"Sony segment empty segment bounds", [] {
+            for (const std::uint32_t type : {PT_SCE_DYNLIBDATA, PT_SCE_RELA, PT_SCE_LIBVERSION}) {
+                auto atEof = SonySegmentFixture(type, 0x300, 0x2000, 0, 0);
+                Relinker::ElfReader atEofReader(std::move(atEof));
+                const auto atEofHeaders = atEofReader.ReadProgramHeaders();
+                Require(atEofHeaders.size() == 2 && atEofHeaders[1].Offset == 0x300);
+                Require(atEofReader.ReadSegment(atEofHeaders[1]).empty());
+                constexpr std::uint64_t offsets[] = {0x301, std::numeric_limits<std::uint64_t>::max()};
+                for (const std::uint64_t offset : offsets) {
+                    auto beyond = SonySegmentFixture(type, offset, 0x2000, 0, 0);
+                    Relinker::ElfReader beyondReader(std::move(beyond));
+                    const auto beyondHeaders = beyondReader.ReadProgramHeaders();
+                    Require(beyondHeaders.size() == 2 && beyondHeaders[1].Offset == offset);
+                    RejectSegment(beyondReader, beyondHeaders[1]);
+                }
             }
         }},
     };

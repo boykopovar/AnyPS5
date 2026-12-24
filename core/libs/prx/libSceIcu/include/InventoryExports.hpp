@@ -5,7 +5,6 @@
 extern "C" {
 
 int APS5_VABI ubrk_setUText();
-int APS5_VABI ucnv_cbFromUWriteBytes();
 int APS5_VABI ucnv_close();
 int APS5_VABI ucnv_convertEx();
 int APS5_VABI ucnv_fromUnicode();
@@ -14,20 +13,15 @@ int APS5_VABI ucnv_getName();
 int APS5_VABI ucnv_open();
 int APS5_VABI ucnv_reset();
 int APS5_VABI ucnv_setFallback();
-int APS5_VABI ucnv_setFromUCallBack();
 int APS5_VABI ucnv_setSubstChars();
-int APS5_VABI ucnv_setToUCallBack();
 int APS5_VABI ucnv_toUChars();
 int APS5_VABI ucnv_toUnicode();
 int APS5_VABI ucurr_getName();
 int APS5_VABI ucurr_openISOCurrencies();
-int APS5_VABI uloc_addLikelySubtags();
 std::int32_t APS5_VABI uloc_canonicalize(const char* locale, char* result, std::int32_t capacity, std::int32_t* status);
-int APS5_VABI uloc_countAvailable();
 std::int32_t APS5_VABI uloc_forLanguageTag(const char* langtag, char* localeID, std::int32_t capacity, std::int32_t* parsedLength, std::int32_t* status);
-int APS5_VABI uloc_getAvailable();
 std::int32_t APS5_VABI uloc_getBaseName(const char* locale, char* result, std::int32_t capacity, std::int32_t* status);
-int APS5_VABI uloc_getCharacterOrientation();
+std::int32_t APS5_VABI uloc_getCharacterOrientation(const char* localeId, std::int32_t* status);
 std::int32_t APS5_VABI uloc_getCountry(const char* locale, char* result, std::int32_t capacity, std::int32_t* status);
 const char* APS5_VABI uloc_getDefault();
 const char* APS5_VABI uloc_getISO3Country(const char* locale);
@@ -41,7 +35,6 @@ std::int32_t APS5_VABI uloc_getParent(const char* locale, char* result, std::int
                                                   std::int32_t* status);
 std::int32_t APS5_VABI uloc_getScript(const char* locale, char* result, std::int32_t capacity, std::int32_t* status);
 std::int8_t APS5_VABI uloc_isRightToLeft_nid_postfix(const char* locale);
-int APS5_VABI uloc_minimizeSubtags();
 void APS5_VABI uloc_setDefault_nid_postfix(const char* newDefaultLocale, std::int32_t* status);
 const char* APS5_VABI uloc_toLegacyKey_nid_postfix(const char* keyword);
 const char* APS5_VABI uloc_toUnicodeLocaleKey_nid_postfix(const char* keyword);
@@ -55,7 +48,5 @@ int APS5_VABI ures_getByKey();
 int APS5_VABI ures_getStringByKey();
 int APS5_VABI ures_open();
 int APS5_VABI utext_openConstUnicodeString();
-int APS5_VABI utext_openUChars();
-int APS5_VABI utext_setup();
 
 }

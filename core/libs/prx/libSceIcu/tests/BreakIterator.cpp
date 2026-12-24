@@ -74,6 +74,16 @@ void Check(void* iterator, const std::u16string& text, const std::vector<std::in
     }
 }
 
+template <typename Call>
+bool Faults(Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).find("faults on") != std::string::npos;
+    }
+    return false;
+}
+
 void* Open(std::int32_t type, const char* locale = "en") {
     std::int32_t status = 0;
     auto* iterator = ubrk_open(type, locale, nullptr, 0, &status);
@@ -229,14 +239,10 @@ void Api() {
     const auto count = ubrk_countAvailable();
     Expect(count > 100, "locale availability");
     for (const auto index : {-1, count}) {
-        bool threw = false;
-        try {
-            ubrk_getAvailable(index);
-        } catch (const std::invalid_argument&) {
-            threw = true;
-        }
-        Expect(threw, "locale bounds throw where ICU reads outside its array");
+        Expect(Faults([index] { ubrk_getAvailable(index); }), "locale bounds fault where ICU reads outside its array");
     }
+    Expect(Faults([] { ubrk_first(nullptr); }), "null iterator faults");
+    Expect(Faults([] { ubrk_open(0, "en", nullptr, 0, nullptr); }), "null open status faults");
     Expect(!ubrk_getAvailable(count + 1), "locale index beyond count returns null");
     bool en = false;
     bool th = false;
@@ -265,6 +271,37 @@ void Api() {
     second.join();
 }
 
+void GuestDefault() {
+    Context = "guest default locale";
+    std::int32_t status = 0;
+    uloc_setDefault_nid_postfix("el", &status);
+    Expect(status <= 0, "set Greek guest default");
+    const std::u16string greek = u"\u0391\u03b2; \u0393\u03b4.";
+    for (const char* locale : {static_cast<const char*>(nullptr), "el"}) {
+        void* iterator = Open(3, locale);
+        Check(iterator, greek, {0, 4, 7});
+        ubrk_close(iterator);
+    }
+    void* iterator = Open(3, "");
+    Check(iterator, greek, {0, 7});
+    ubrk_close(iterator);
+    status = 0;
+    uloc_setDefault_nid_postfix("en_US", &status);
+    Expect(status <= 0, "set English guest default");
+    for (const char* locale : {static_cast<const char*>(nullptr), "en_US"}) {
+        iterator = Open(1, locale);
+        Check(iterator, u"a.b", {0, 3});
+        ubrk_close(iterator);
+    }
+    iterator = Open(1, "en_US_POSIX");
+    Check(iterator, u"a.b", {0, 1, 2, 3});
+    ubrk_close(iterator);
+    status = 15;
+    Expect(!ubrk_open(3, nullptr, greek.data(), static_cast<std::int32_t>(greek.size()), &status),
+           "null locale open preserves failure");
+    Equal(status, 15, "null locale failure status");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -272,5 +309,6 @@ int main(int argc, char** argv) {
     else {
         SourceExamples();
         Api();
+        GuestDefault();
     }
 }

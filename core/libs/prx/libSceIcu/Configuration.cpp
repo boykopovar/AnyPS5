@@ -11,8 +11,6 @@
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
-#include "unicode/uclean.h"
-#include <cstddef>
 #include <cstring>
 #include <cstdint>
 #include <mutex>
@@ -30,7 +28,6 @@ struct MemoryFunctions {
     Icu::MemoryFree release = nullptr;
 };
 
-std::mutex NativeLock;
 std::mutex MemoryLock;
 MemoryFunctions Memory;
 const std::int32_t ZeroMemory[] = {0, 0, 0, 0, 0, 0};
@@ -51,22 +48,6 @@ void Release(void* memory) {
     if (functions.release) functions.release(functions.context, memory);
     else free_nid_postfix(memory);
 }
-
-void* U_CALLCONV NativeAllocate(const void*, std::size_t size) {
-    const MemoryFunctions functions = CurrentMemory();
-    return functions.allocate(functions.context, size);
-}
-
-void* U_CALLCONV NativeReallocate(const void*, void* pointer, std::size_t size) {
-    const MemoryFunctions functions = CurrentMemory();
-    return functions.reallocate(functions.context, pointer, size);
-}
-
-void U_CALLCONV NativeRelease(const void*, void* pointer) {
-    const MemoryFunctions functions = CurrentMemory();
-    functions.release(functions.context, pointer);
-}
-
 std::mutex DirectoryLock;
 std::string DataDirectory;
 std::string TimeZoneDirectory;
@@ -103,16 +84,40 @@ char* DuplicateSource(const char* source, std::size_t length, const char* functi
     return duplicate;
 }
 
+std::string ReadSource(const char* source, const char* function) {
+    std::size_t length = 0;
+    std::string text;
+    if (SourceLength(source, length)) {
+        text.resize(length);
+        if (CopySource(text.data(), source, length)) return text;
+    }
+    throw std::invalid_argument(std::string(function) + ": unreadable source");
+}
+
+std::int32_t ReadStatus(const std::int32_t* status, const char* function) {
+    Icu::RequireStatus(status);
+    std::int32_t value = 0;
+    if (!CopySource(&value, status, sizeof(value))) throw std::invalid_argument(std::string(function) + ": unreadable status");
+    return value;
+}
+
+void WriteStatus(std::int32_t* status, std::int32_t value, const char* function) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(status, &value, sizeof(value));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument(std::string(function) + ": unwritable status");
+}
+
 }
 
 extern "C" {
 
 void APS5_VABI u_setMutexFunctions_nid_postfix(const void*, const void*, const void*, const void*, const void*, std::int32_t* status) {
-    if (!Icu::Failure(status)) *status = Icu::UnsupportedError;
+    if (ReadStatus(status, __func__) <= 0) WriteStatus(status, Icu::UnsupportedError, __func__);
 }
 
 void APS5_VABI u_setAtomicIncDecFunctions_nid_postfix(const void*, const void*, const void*, std::int32_t* status) {
-    if (!Icu::Failure(status)) *status = Icu::UnsupportedError;
+    if (ReadStatus(status, __func__) <= 0) WriteStatus(status, Icu::UnsupportedError, __func__);
 }
 
 
@@ -123,12 +128,8 @@ void APS5_VABI u_setMemoryFunctions_nid_postfix(const void* context, Icu::Memory
         *status = Icu::IllegalArgument;
         return;
     }
-    const std::lock_guard native(NativeLock);
     const std::lock_guard lock(MemoryLock);
-    auto nativeStatus = static_cast<UErrorCode>(*status);
-    u_setMemoryFunctions(nullptr, NativeAllocate, NativeReallocate, NativeRelease, &nativeStatus);
-    *status = nativeStatus;
-    if (U_SUCCESS(nativeStatus)) Memory = {context, allocate, reallocate, release};
+    Memory = {context, allocate, reallocate, release};
 }
 
 
@@ -138,34 +139,28 @@ const char* APS5_VABI u_getDataDirectory_nid_postfix() {
 }
 
 void APS5_VABI u_setDataDirectory_nid_postfix(const char* directory) {
-    std::string copy = directory ? directory : "";
+    std::string copy = directory ? ReadSource(directory, __func__) : "";
     const std::lock_guard lock(DirectoryLock);
     DataDirectory = std::move(copy);
 }
 
 
 const char* APS5_VABI u_getTimeZoneFilesDirectory_nid_postfix(std::int32_t* status) {
-    if (Icu::Failure(status)) return "";
+    if (ReadStatus(status, __func__) > 0) return "";
     const std::lock_guard lock(DirectoryLock);
     return TimeZoneDirectory.c_str();
 }
 
 void APS5_VABI u_setTimeZoneFilesDirectory_nid_postfix(const char* path, std::int32_t* status) {
-    if (Icu::Failure(status)) return;
+    if (ReadStatus(status, __func__) > 0) return;
+    std::string copy = path ? ReadSource(path, __func__) : "";
     const std::lock_guard lock(DirectoryLock);
-    TimeZoneDirectory.clear();
-    if (!path) {
-        *status = Icu::IllegalArgument;
-        return;
-    }
-    TimeZoneDirectory = path;
+    TimeZoneDirectory = std::move(copy);
 }
 
 
 void APS5_VABI u_cleanup_nid_postfix() {
     {
-        const std::lock_guard native(NativeLock);
-        u_cleanup();
         const std::lock_guard lock(MemoryLock);
         Memory = {};
     }

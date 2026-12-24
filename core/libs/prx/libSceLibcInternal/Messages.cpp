@@ -1,14 +1,46 @@
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "SceTypes.hpp"
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
 
 namespace {
+
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() { errno = saved; }
+};
+
+struct GuestWriteScope {
+    ErrnoGuard savedErrno;
+    GuestArena::HostWrite write;
+    bool ok = false;
+
+    GuestWriteScope(void* address, std::size_t size) : write(address, size) {
+        ok = address != nullptr && write.Open() && GuestWritable_nid_no_patch(address, size);
+    }
+};
+
+template<typename T>
+bool CopyIn(const void* source, T& out) {
+    if (source == nullptr) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, sizeof(T));
+    return GuestReadable_nid_no_patch(source, sizeof(T)) && GuestCopyIn_nid_no_patch(&out, source, sizeof(T));
+}
+
+template<typename T>
+bool CopyOut(void* destination, const T& value) {
+    const GuestWriteScope scope(destination, sizeof(T));
+    return scope.ok && GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
+}
 
 void APS5_VABI DestroyWideMessages_nid_no_patch(GuestLocale::Facet*) {}
 
@@ -66,6 +98,40 @@ void ConstructFrom(void* self, const GuestLocale::LocinfoStorage* locinfo, const
     Construct(self, vtable, references, function);
 }
 
+std::size_t Getcat(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale, const GuestLocale::FacetVtable* vtable, const char* function) {
+    if (facet != nullptr) {
+        GuestLocale::Facet* existing = nullptr;
+        if (!CopyIn(facet, existing)) throw std::invalid_argument(std::string(function) + ": unreadable facet pointer");
+        if (existing == nullptr) {
+            if (locale == nullptr) throw std::invalid_argument(std::string(function) + ": null locale");
+            const GuestLocale::Implementation* implementation = nullptr;
+            if (!CopyIn(locale, implementation)) throw std::invalid_argument(std::string(function) + ": unreadable locale pointer");
+            if (implementation == nullptr) throw std::invalid_argument(std::string(function) + ": null locale");
+            const char* name = "";
+            if (!CopyIn(&implementation->name, name)) throw std::invalid_argument(std::string(function) + ": unreadable locale name");
+            if (name == nullptr) name = "";
+            const GuestWriteScope facetWrite(facet, sizeof(*facet));
+            if (!facetWrite.ok) throw std::invalid_argument(std::string(function) + ": unwritable facet pointer");
+            struct FacetGuard {
+                void* pointer;
+                ~FacetGuard() noexcept {
+                    if (pointer != nullptr) {
+                        try {
+                            _ZdlPv_nid_postfix(pointer);
+                        } catch (...) {
+                        }
+                    }
+                }
+            } guard{_Znwm_nid_postfix(sizeof(GuestLocale::Facet))};
+            ConstructNamed(guard.pointer, name, vtable, 0, function);
+            auto* object = static_cast<GuestLocale::Facet*>(guard.pointer);
+            if (!CopyOut(facet, object)) throw std::invalid_argument(std::string(function) + ": unwritable facet pointer");
+            guard.pointer = nullptr;
+        }
+    }
+    return 6;
+}
+
 }
 
 extern "C" {
@@ -86,6 +152,14 @@ void APS5_VABI _ZNSt8messagesIcEC2Em_nid_postfix(void* self, std::size_t referen
     Construct(self, NarrowVtable(), references, "messages<char>::messages");
 }
 
+void APS5_VABI _ZNSt8messagesIcEC1Em_nid_postfix(void* self, std::size_t references) {
+    Construct(self, NarrowVtable(), references, "messages<char>::messages");
+}
+
+void APS5_VABI _ZNSt8messagesIcEC2EPKcm_nid_postfix(void* self, const char* localeName, std::size_t references) {
+    ConstructNamed(self, localeName, NarrowVtable(), references, "messages<char>::messages");
+}
+
 void APS5_VABI _ZNSt8messagesIwEC1EPKcm_nid_postfix(void* self, const char* localeName, std::size_t references) {
     ConstructNamed(self, localeName, &g_wideMessagesVtable.facet, references, "messages<wchar_t>::messages");
 }
@@ -96,6 +170,26 @@ void APS5_VABI _ZNSt8messagesIwEC1ERKSt8_Locinfom_nid_postfix(void* self, const 
 
 void APS5_VABI _ZNSt8messagesIwEC2Em_nid_postfix(void* self, std::size_t references) {
     Construct(self, &g_wideMessagesVtable.facet, references, "messages<wchar_t>::messages");
+}
+
+void APS5_VABI _ZNSt8messagesIwEC1Em_nid_postfix(void* self, std::size_t references) {
+    Construct(self, &g_wideMessagesVtable.facet, references, "messages<wchar_t>::messages");
+}
+
+void APS5_VABI _ZNSt8messagesIwEC2EPKcm_nid_postfix(void* self, const char* localeName, std::size_t references) {
+    ConstructNamed(self, localeName, &g_wideMessagesVtable.facet, references, "messages<wchar_t>::messages");
+}
+
+void APS5_VABI _ZNSt8messagesIwEC2ERKSt8_Locinfom_nid_postfix(void* self, const GuestLocale::LocinfoStorage* locinfo, std::size_t references) {
+    ConstructFrom(self, locinfo, &g_wideMessagesVtable.facet, references, "messages<wchar_t>::messages");
+}
+
+std::size_t APS5_VABI _ZNSt8messagesIcE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale) {
+    return Getcat(facet, locale, NarrowVtable(), "messages<char>::_Getcat");
+}
+
+std::size_t APS5_VABI _ZNSt8messagesIwE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale) {
+    return Getcat(facet, locale, &g_wideMessagesVtable.facet, "messages<wchar_t>::_Getcat");
 }
 
 }

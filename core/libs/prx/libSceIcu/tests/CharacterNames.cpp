@@ -176,8 +176,8 @@ struct CharacterSet {
     std::int32_t other;
 };
 
-void APS5_VABI Add(void* set, std::int32_t character) {
-    auto& characters = *static_cast<CharacterSet*>(set);
+void APS5_VABI Add(USet* set, std::int32_t character) {
+    auto& characters = *reinterpret_cast<CharacterSet*>(set);
     Expect(characters.self == set, "uprv_getCharNameCharacters set");
     if (character >= 0 && character < 128) {
         characters.ascii.set(character);
@@ -194,7 +194,7 @@ void TestNameSet() {
 
     CharacterSet characters{};
     characters.self = &characters;
-    const Icu::SetAdder adder{&characters, Add, nullptr, nullptr, nullptr, nullptr};
+    const Icu::SetAdder adder{reinterpret_cast<USet*>(&characters), Add, nullptr, nullptr, nullptr, nullptr};
     uprv_getCharNameCharacters_nid_postfix(&adder);
     for (const char character : std::string("AZ09 -<>control")) {
         Expect(characters.ascii.test(static_cast<unsigned char>(character)), "uprv_getCharNameCharacters contains");

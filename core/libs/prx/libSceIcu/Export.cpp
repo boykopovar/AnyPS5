@@ -26,52 +26,8 @@ int APS5_VABI _ZN6icu_6813BreakIterator22createSentenceInstanceERKNS_6LocaleER10
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI res_countArrayItems_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI res_getAlias_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI res_getArrayItem_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI res_getBinaryNoTrace_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI res_getIntVectorNoTrace_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI res_getResource_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI res_getStringNoTrace_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI res_getTableItemByIndex_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI res_getTableItemByKey_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI res_read_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 
 int APS5_VABI ubrk_setUText() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI ucnv_cbFromUWriteBytes() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -103,15 +59,7 @@ int APS5_VABI ucnv_setFallback() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI ucnv_setFromUCallBack() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI ucnv_setSubstChars() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI ucnv_setToUCallBack() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -131,26 +79,6 @@ int APS5_VABI ucurr_openISOCurrencies() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI uloc_addLikelySubtags() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI uloc_countAvailable() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI uloc_getAvailable() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI uloc_getCharacterOrientation() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI uloc_minimizeSubtags() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI ures_getByKey() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -164,14 +92,6 @@ int APS5_VABI ures_open() {
 }
 
 int APS5_VABI utext_openConstUnicodeString() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI utext_openUChars() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI utext_setup() {
     NotImplemented_nid_no_patch(__func__);
 }
 
