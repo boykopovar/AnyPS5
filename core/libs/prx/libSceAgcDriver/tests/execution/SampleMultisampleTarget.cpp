@@ -1552,13 +1552,18 @@ std::vector<std::uint32_t> HtileHiZUserData(std::uint64_t address, std::uint32_t
     return {static_cast<std::uint32_t>(address), (static_cast<std::uint32_t>(address >> 32u) & 0xffffu) | (16u << 16u), records, 0x01016facu, value};
 }
 
-void DispatchHtileHiZWholeWord(AgcDriver::VulkanDevice& device, std::uint64_t address, std::uint32_t records, std::uint32_t value) {
+template <std::size_t Words>
+void DispatchHtileHiZ(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, Words>& code, std::uint64_t address, std::uint32_t records, std::uint32_t value) {
     const ShaderRecompiler::ShaderComputeStageInfo compute{{32u, 1u, 1u}, 0u, {true, false, false}, false, 1u};
     const auto userData = HtileHiZUserData(address, records, value);
-    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(HtileHiZWholeWordCode.data()), std::as_bytes(std::span(HtileHiZWholeWordCode))}}};
-    ShaderRecompiler::RecompileRequest request{{ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(HtileHiZWholeWordCode.data()), HtileHiZWholeWordCode, 0u, {}}, {32u, 0u, userData, compute, std::nullopt, std::nullopt, memory}, device.Target(), {0u, 0u, 0u, 128u}};
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(std::span(code))}}};
+    ShaderRecompiler::RecompileRequest request{{ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0u, {}}, {32u, 0u, userData, compute, std::nullopt, std::nullopt, memory}, device.Target(), {0u, 0u, 0u, 128u}};
     request.useCache = false;
     device.Dispatch(ShaderRecompiler::Recompile(request), records / 32u, 1u, 1u);
+}
+
+void DispatchHtileHiZWholeWord(AgcDriver::VulkanDevice& device, std::uint64_t address, std::uint32_t records, std::uint32_t value) {
+    DispatchHtileHiZ(device, HtileHiZWholeWordCode, address, records, value);
 }
 
 void HtileHiZPatchWholeWord(AgcDriver::VulkanDevice& device) {
@@ -1857,6 +1862,39 @@ int HtileHiZPatchAfterClear(AgcDriver::VulkanDevice& device) {
     const auto finishedCounts = HtileHiZPatchCounts();
     std::printf("the CPU stored expanded words after a fill of 0 finished on the GPU, before its batch was reaped and the Hi-Z patch was recorded: known=%d took=%d cleared=%d waited=%d first=0x%08x, patches refused over a finished write %llu\n", storedAfterFill.known, storedAfterFill.took, storedAfterFill.cleared, storedAfterFill.waited, storedAfterFill.first, static_cast<unsigned long long>(finishedCounts.finishedWrite - beforeFinished.finishedWrite));
     Require(!storedAfterFill.known && !storedAfterFill.took && !storedAfterFill.cleared && storedAfterFill.first == CpuWord && finishedCounts.finishedWrite == beforeFinished.finishedWrite + 1u, "an HTILE Hi-Z patch inferred its before-state from a fill that had finished on the GPU, over words the CPU stored after it, or did not name that refusal");
+    constexpr std::uint32_t VrsWord = 0x00000c00u;
+    const auto keptVrs = [&](std::uint32_t vrsEncoding) {
+        Block depth(BlockBytes);
+        Block stencil(BlockBytes);
+        Block htile(BlockBytes);
+        const Harness::Surface surface{depth.Address(), stencil.Address(), htile.Address(), true, VK_FORMAT_D32_SFLOAT_S8_UINT, 0u, 0u, 0u, vrsEncoding};
+        Require(Harness::Draw(device, shaders, surface, {.depthWrite = true}) == Harness::Covered, "a new depth and stencil surface was not cleared to DB_DEPTH_CLEAR (1.0)");
+        Require(Harness::Draw(device, shaders, surface, {}) == 0u, "a draw at depth 0.5 passed LESS against the 0.5 written before it on a depth and stencil surface");
+        Outcome outcome;
+        std::optional<HtileMaskClear> after;
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Require(device.FillBuffer(htile.Address(), bytes, std::array<std::uint32_t, 4>{VrsWord, VrsWord, VrsWord, VrsWord}), "the HTILE fill with VRS bits before the Hi-Z patch was not recorded on the GPU");
+            after = HtileHiZPatchAfter(context, HtileClearedHiZPatch{htile.Address(), bytes, 0u, true});
+        }
+        outcome.known = after.has_value();
+        DispatchHtileHiZ(device, HtileHiZPatchCode, htile.Address(), bytes / 16u, 0u);
+        if (after.has_value()) device.NoteHtileMask(*after);
+        const auto waits = Recorder::ThreadHookWaits();
+        const auto taken = HtileHiZPatchCounts().taken;
+        outcome.cleared = Harness::Draw(device, shaders, surface, {.depthWrite = true}) == Harness::Covered;
+        outcome.waited = Recorder::ThreadHookWaits() != waits;
+        outcome.took = HtileHiZPatchCounts().taken != taken;
+        device.WaitIdle();
+        outcome.first = *reinterpret_cast<const std::uint32_t*>(htile.data);
+        ClearDepthSurfaces(context.device);
+        return outcome;
+    };
+    const auto twoBitVrs = keptVrs(1u);
+    const auto noVrs = keptVrs(0u);
+    std::printf("a keep-low-12 Hi-Z patch over a pending fill of 0x%08x on a depth and stencil HTILE: with the two-bit VRS encoding known=%d took=%d cleared=%d first=0x%08x; without VRS known=%d took=%d cleared=%d first=0x%08x\n", VrsWord, twoBitVrs.known, twoBitVrs.took, twoBitVrs.cleared, twoBitVrs.first, noVrs.known, noVrs.took, noVrs.cleared, noVrs.first);
+    Require(twoBitVrs.known && twoBitVrs.took && twoBitVrs.cleared && twoBitVrs.first == 0xffffffffu, "a depth bind that took a keep-low-12 HTILE Hi-Z after-state on a target with the two-bit VRS encoding did not keep the VRS bits 10-11 the patch kept, or did not take the clear");
+    Require(noVrs.known && noVrs.took && noVrs.cleared && noVrs.first == 0xfffff3ffu, "a depth bind that took a keep-low-12 HTILE Hi-Z after-state on a depth and stencil target without VRS did not store the expanded cleared word, or did not take the clear");
     std::puts("a depth bind after an HTILE Hi-Z patch over a known pending fill or mask clear, or over current memory with no write pending, takes the patched words without a GPU wait, cleared or not; an unregistered after-state, one with no patch write after it, or one read before another write reads the HTILE back");
     return 0;
 }
