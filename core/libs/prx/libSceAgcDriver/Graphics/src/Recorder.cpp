@@ -557,6 +557,7 @@ std::atomic<std::uint64_t> publishGeneration{0};
 std::atomic<std::uint64_t> completionLabels{0};
 std::atomic<std::uint64_t> completionStores{0};
 std::atomic<std::uint64_t> writeBackCompletions{0};
+std::atomic<std::uint64_t> parkSleeps{0};
 std::atomic<std::uint64_t> validationCompletions{0};
 std::atomic<std::uint64_t> completionStoresSkipped{0};
 std::atomic<std::uint64_t> completionStoresRun{0};
@@ -1667,6 +1668,14 @@ std::uint64_t Recorder::PendingCompletionStores() {
 
 std::uint64_t Recorder::PendingWriteBackCompletions() {
     return writeBackCompletions.load(std::memory_order_acquire) + validationCompletions.load(std::memory_order_acquire);
+}
+
+std::uint64_t Recorder::ParkSleeps() {
+    return parkSleeps.load(std::memory_order_relaxed);
+}
+
+void Recorder::NoteParkSleep() {
+    parkSleeps.fetch_add(1, std::memory_order_relaxed);
 }
 
 std::uint64_t Recorder::RecordedWorkSinceSubmit() {
