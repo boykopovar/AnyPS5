@@ -235,16 +235,16 @@ bool TranslationContext::packedInteger16MinMax(const RdnaInstruction& inst, IrOp
     return true;
 }
 
-IrU1 TranslationContext::u64MaskBinary(const RdnaInstruction& inst, IrOpcode opcode, bool negateRhs, bool negateResult) {
-    const IrU1 lhs = readMask(sourceAt(inst, 0u));
-    const IrU1 rhsRaw = readMask(sourceAt(inst, 1u));
+IrU1 TranslationContext::maskBinary(const RdnaInstruction& inst, IrOpcode opcode, bool negateRhs, bool negateResult, bool wide) {
+    const IrU1 lhs = readMask(sourceAt(inst, 0u), wide);
+    const IrU1 rhsRaw = readMask(sourceAt(inst, 1u), wide);
     IrValue& rhs = negateRhs ? ir.LogicalNot(rhsRaw.Value()) : rhsRaw.Value();
     const IrU1 result(ir.Emit(opcode, IrType::U1, {&lhs.Value(), &rhs}));
     return negateResult ? IrU1(ir.LogicalNot(result.Value())) : result;
 }
 
 bool TranslationContext::sU64Mask(const RdnaInstruction& inst, IrOpcode logicalOpcode, IrOpcode bitOpcode, bool negateRhs, bool negateResult, bool unary) {
-    const IrU1 invocationResult = unary ? IrU1(ir.LogicalNot(readMask(sourceAt(inst, 0u)).Value())) : u64MaskBinary(inst, logicalOpcode, negateRhs, negateResult);
+    const IrU1 invocationResult = unary ? IrU1(ir.LogicalNot(readMask(sourceAt(inst, 0u), true).Value())) : maskBinary(inst, logicalOpcode, negateRhs, negateResult, true);
     const auto isExec = [](const RdnaOperand& operand) { return operand.kind == RdnaOperandKind::ExecLo || operand.kind == RdnaOperandKind::ExecHi; };
     const auto isVcc = [](const RdnaOperand& operand) { return operand.kind == RdnaOperandKind::VccLo || operand.kind == RdnaOperandKind::VccHi; };
     if (isExec(inst.destination)) {
