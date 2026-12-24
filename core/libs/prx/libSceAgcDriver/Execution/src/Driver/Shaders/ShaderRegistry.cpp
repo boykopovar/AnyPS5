@@ -3633,7 +3633,6 @@ void Driver::RegisterShader(const Shader* shader) {
     BindTitleThread();
     PerformanceContext timingContext(FrameTiming::Preparation());
     PerformanceTimer timing("Shader.Register");
-    ShaderPreparationTransaction transaction;
     CheckFailure();
     GuestMemory::CheckRange(shader, sizeof(Shader), 1);
     Shader fields;
@@ -3651,7 +3650,7 @@ void Driver::RegisterShader(const Shader* shader) {
     snapshot.header.resize(fields.header_size);
     std::memcpy(snapshot.header.data(), static_cast<const void*>(shader), fields.header_size);
 
-    transaction.Hold();
+    std::shared_ptr<const ShaderSnapshot> duplicate;
     {
         std::lock_guard lock(mutex);
         rethrowFailure();
@@ -3660,15 +3659,28 @@ void Driver::RegisterShader(const Shader* shader) {
             if (found != shaders->end()) {
                 for (const auto& current : found->second) {
                     if (current->headerAddress == snapshot.headerAddress && current->type == snapshot.type && current->code == snapshot.code && current->header == snapshot.header && !RegisteredPreparationFailed(*current)) {
-                        const auto identical = current;
-                        PublishRegisteredShader(shaders, identical);
-                        transaction.Commit();
-                        return;
+                        duplicate = current;
+                        break;
                     }
                 }
             }
         }
     }
+    if (duplicate != nullptr) {
+        ShaderPreparationTransaction reuse;
+        reuse.Hold();
+        std::lock_guard lock(mutex);
+        rethrowFailure();
+        if (shaders != nullptr) {
+            const auto found = shaders->find(snapshot.codeAddress);
+            if (found != shaders->end() && std::ranges::find(found->second, duplicate) != found->second.end() && !RegisteredPreparationFailed(*duplicate)) {
+                PublishRegisteredShader(shaders, duplicate);
+                reuse.Commit();
+                return;
+            }
+        }
+    }
+    ShaderPreparationTransaction transaction;
 
     std::shared_ptr<VulkanDevice> localDevice = device.Load();
     if (localDevice == nullptr) {
@@ -3728,9 +3740,22 @@ void Driver::RegisterShader(const Shader* shader) {
         std::fprintf(stderr, "\n");
     }
     const auto published = std::make_shared<const ShaderSnapshot>(std::move(snapshot));
+    transaction.Hold();
     std::lock_guard lock(mutex);
     rethrowFailure();
     try {
+        if (shaders != nullptr) {
+            const auto found = shaders->find(published->codeAddress);
+            if (found != shaders->end()) {
+                for (const auto& current : found->second) {
+                    if (current->headerAddress == published->headerAddress && current->type == published->type && current->code == published->code && current->header == published->header && !RegisteredPreparationFailed(*current)) {
+                        PublishRegisteredShader(shaders, current);
+                        transaction.Commit();
+                        return;
+                    }
+                }
+            }
+        }
         PublishRegisteredShader(shaders, published);
         if (shaders->find(NullPixelProgramAddress()) == shaders->end()) {
             PublishRegisteredShader(shaders, std::make_shared<const ShaderSnapshot>(PrepareNullPixelProgram(*localDevice)));
