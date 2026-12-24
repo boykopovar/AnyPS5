@@ -79,6 +79,7 @@ struct DrawParameters {
     std::optional<IndirectDraw> indirect;
     std::uint32_t indexLimit = std::numeric_limits<std::uint32_t>::max();
     std::uint32_t GuestIndexCount() const { return std::min(indexCount, indexLimit); }
+    std::uint32_t PatchIndexCount(std::uint32_t controlPoints) const { return indexCount % controlPoints == 0 ? indexCount : GuestIndexCount(); }
 };
 
 // One indirect draw record as the CP reads it (firstVertexOrIndex is startVertex for the
