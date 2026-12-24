@@ -65,6 +65,7 @@ constexpr std::uint32_t Format8Sint = 6;
 constexpr std::uint32_t Format16Unorm = 7;
 constexpr std::uint32_t Format16Uint = 11;
 constexpr std::uint32_t Format32Uint = 20;
+constexpr std::uint32_t Format32Sint = 21;
 constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t TypeCube = 11;
@@ -121,11 +122,11 @@ constexpr std::uint32_t DrawnD16Bits = 13107;
 
 constexpr std::array<std::uint32_t, 3> LoadDims{1u, 3u, 5u};
 
-std::array<std::uint32_t, 11> LoadCode(std::uint32_t dim) {
+std::array<std::uint32_t, 11> LoadCode(std::uint32_t dim, std::uint32_t channel = 0u) {
     return {
         0x7e02020d,
         0x7e04020c,                        // v_mov_b32 v2, s12 (slice or face)
-        0xf0001100u | (dim << 3u),         // image_load v3, v[0:2], s[4:11] dmask:0x1 unorm, dim 2D / CUBE / 2D_ARRAY
+        0xf0001000u | (0x100u << channel) | (dim << 3u),
         0x00010300,
         0xbf8c3f70,                        // s_waitcnt vmcnt(0)
         0x34080082,                        // v_lshlrev_b32 v4, 2, v0
@@ -140,6 +141,44 @@ std::array<std::uint32_t, 11> LoadCode(std::uint32_t dim) {
 alignas(256) std::array<std::uint32_t, 11> Load2D = LoadCode(LoadDims[0]);
 alignas(256) std::array<std::uint32_t, 11> LoadCube = LoadCode(LoadDims[1]);
 alignas(256) std::array<std::uint32_t, 11> LoadArray = LoadCode(LoadDims[2]);
+alignas(256) std::array<std::uint32_t, 11> Load2DGreen = LoadCode(LoadDims[0], 1u);
+alignas(256) std::array<std::uint32_t, 11> Load2DBlue = LoadCode(LoadDims[0], 2u);
+alignas(256) std::array<std::uint32_t, 11> Load2DAlpha = LoadCode(LoadDims[0], 3u);
+
+enum class Gather { None, LevelZero, BorderAtLevel };
+
+struct alignas(256) GatherProgram {
+    std::array<std::uint32_t, 11> words;
+};
+
+GatherProgram GatherCode(Gather gather, std::uint32_t channel) {
+    constexpr std::uint32_t movHalf = 0x7e0002f0u;
+    constexpr std::uint32_t movMinusHalf = 0x7e0002f1u;
+    constexpr std::uint32_t gatherLevelZero = 0xf11c0008u;
+    constexpr std::uint32_t gatherAtLevel = 0xf1100008u;
+    const bool border = gather == Gather::BorderAtLevel;
+    const auto move = border ? movMinusHalf : movHalf;
+    return {{
+        move | (1u << 17u),
+        move | (2u << 17u),
+        0x7e060280,
+        (border ? gatherAtLevel : gatherLevelZero) | (0x100u << channel),
+        0x00610301,
+        0xbf8c3f70,
+        0x34080082,
+        0xe0701000,
+        0x80000304,
+        0xbf810000,
+        0xbf810000,
+    }};
+}
+
+std::array<GatherProgram, 4> GatherPrograms(Gather gather) {
+    return {GatherCode(gather, 0u), GatherCode(gather, 1u), GatherCode(gather, 2u), GatherCode(gather, 3u)};
+}
+
+std::array<GatherProgram, 4> LevelZeroGathers = GatherPrograms(Gather::LevelZero);
+std::array<GatherProgram, 4> BorderGathers = GatherPrograms(Gather::BorderAtLevel);
 
 alignas(256) std::array<std::byte, 320 * 320 * 4> Pixels{};
 
@@ -196,7 +235,17 @@ struct Shape {
     std::uint32_t lastArray;
     std::uint32_t swizzle;
     std::uint32_t baseArray = 0;
+    std::uint32_t select = 0xfacu;
+    std::uint32_t channel = 0;
+    Gather gather = Gather::None;
+    std::uint32_t borderColor = 0;
 };
+
+const std::array<std::uint32_t, 11>& LoadProgram(const Shape& shape, bool shaderImage2D) {
+    if (shape.gather != Gather::None) return (shape.gather == Gather::BorderAtLevel ? BorderGathers : LevelZeroGathers).at(shape.channel).words;
+    if (shape.channel != 0u) return *std::array{&Load2D, &Load2DGreen, &Load2DBlue, &Load2DAlpha}.at(shape.channel);
+    return shaderImage2D ? Load2D : shape.type == TypeCube ? LoadCube : shape.type == Type2DArray ? LoadArray : Load2D;
+}
 
 std::array<std::uint32_t, 8> TextureDescriptor(const void* data, const Shape& shape) {
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data));
@@ -204,7 +253,7 @@ std::array<std::uint32_t, 8> TextureDescriptor(const void* data, const Shape& sh
         static_cast<std::uint32_t>(address >> 8u),
         static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (shape.format << 20u) | (((shape.width - 1u) & 3u) << 30u),
         ((shape.width - 1u) >> 2u) | ((shape.height - 1u) << 14u),
-        0xfacu | (shape.swizzle << 20u) | (shape.type << 28u),
+        shape.select | (shape.swizzle << 20u) | (shape.type << 28u),
         shape.lastArray | (shape.baseArray << 16u),
         0u, 0u, 0u,
     };
@@ -307,7 +356,7 @@ void DrawColor(AgcDriver::VulkanDevice& device, std::uint64_t address, VkExtent2
 }
 
 ShaderRecompiler::RecompileResult CompileLoad(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Shape& shape, std::uint32_t slice, std::span<std::uint32_t> output, bool shaderImage2D = false, std::uint32_t row = 0, std::uintptr_t metadata = 0, bool metadataPipeAligned = false) {
-    const auto& code = shaderImage2D ? Load2D : shape.type == TypeCube ? LoadCube : shape.type == Type2DArray ? LoadArray : Load2D;
+    const auto& code = LoadProgram(shape, shaderImage2D);
     std::vector<std::uint32_t> userData(16, 0u);
     const auto out = std::array<std::uint32_t, 4>{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(output.data())), static_cast<std::uint32_t>((reinterpret_cast<std::uintptr_t>(output.data()) >> 32u) & 0xffffu), static_cast<std::uint32_t>(output.size_bytes()), 0x31016facu};
     auto texture = TextureDescriptor(texels, shape);
@@ -320,6 +369,7 @@ ShaderRecompiler::RecompileResult CompileLoad(AgcDriver::VulkanDevice& device, s
     std::copy(texture.begin(), texture.end(), userData.begin() + 4);
     userData[12] = slice;
     userData[13] = row;
+    userData[15] = shape.borderColor << 30u;
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(std::span(code))}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -333,7 +383,7 @@ ShaderRecompiler::RecompileResult CompileLoad(AgcDriver::VulkanDevice& device, s
 }
 
 void DispatchLoad(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, const Shape& shape, std::span<std::uint32_t> output, bool shaderImage2D = false) {
-    const auto& code = shaderImage2D ? Load2D : shape.type == TypeCube ? LoadCube : shape.type == Type2DArray ? LoadArray : Load2D;
+    const auto& code = LoadProgram(shape, shaderImage2D);
     std::fill(output.begin(), output.end(), 0xdeadbeefu);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
@@ -526,6 +576,48 @@ void GuestDepthBitsCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std:
         char what[96];
         std::snprintf(what, sizeof(what), "32-bit depth-bits read of guest memory holding 0x%08x", values[index]);
         Expect(output, values[index], what);
+    }
+}
+
+void DepthBitsSelectCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
+    constexpr std::uint32_t selectX = 4;
+    constexpr std::uint32_t borderClamp = 6u | (6u << 3u);
+    constexpr std::uint32_t borderColors = 3;
+    constexpr std::uint32_t opaqueWhite = 2;
+    constexpr std::uint32_t stored = 0x12345678u;
+    auto* guest = block.At(GuestDepthBitsOffset);
+    auto* drawn = block.At(DepthBitsOffset);
+    FillSlice(guest, SliceBytes, stored, 4u);
+    DrawDepth(device, reinterpret_cast<std::uintptr_t>(drawn), {256, 128}, VK_FORMAT_D16_UNORM, DrawnD16Depth);
+    struct Source {
+        std::uint8_t* texels;
+        Shape shape;
+        std::uint32_t value;
+    };
+    const std::array<Source, 3> sources{{
+        {guest, {Format32Uint, 128, 128, Type2D, 0, Swizzle64KbZX}, stored},
+        {guest, {Format32Sint, 128, 128, Type2D, 0, Swizzle64KbZX}, stored},
+        {drawn, {Format16Uint, 256, 128, Type2D, 0, Swizzle64KbZX}, DrawnD16Bits},
+    }};
+    constexpr std::array<std::array<std::uint32_t, 4>, 3> selects{{{selectX, selectX, selectX, selectX}, {1u, 1u, selectX, 0u}, {0u, selectX, 0u, 1u}}};
+    for (const auto& source : sources) {
+        for (const auto& select : selects) {
+            for (std::uint32_t access = 0; access < 3u * select.size(); ++access) {
+                const auto channel = access % static_cast<std::uint32_t>(select.size());
+                const auto gather = std::array{Gather::None, Gather::LevelZero, Gather::BorderAtLevel}.at(access / select.size());
+                const bool border = gather == Gather::BorderAtLevel;
+                auto shape = source.shape;
+                shape.select = select[0] | (select[1] << 3u) | (select[2] << 6u) | (select[3] << 9u);
+                shape.channel = channel;
+                shape.gather = gather;
+                shape.borderColor = border ? channel % borderColors : 0u;
+                const auto texel = border ? (shape.borderColor == opaqueWhite ? 1u : 0u) : source.value;
+                Load(device, source.texels, shape, border ? borderClamp : 0u, output);
+                char what[96];
+                std::snprintf(what, sizeof(what), "depth-bits %s of format %u, DST_SEL 0x%03x, channel %u", border ? "border gather" : gather == Gather::LevelZero ? "gather" : "load", shape.format, shape.select, channel);
+                Expect(output, select[channel] == selectX ? texel : select[channel], what);
+            }
+        }
     }
 }
 
@@ -984,6 +1076,8 @@ int main(int argc, char** argv) {
         DepthBitsBaseSliceCase(*device, block, output);
         present();
         GuestDepthBitsCase(*device, block, output);
+        present();
+        DepthBitsSelectCase(*device, block, output);
         present();
         const bool guestWriteChecked = GuestWriteAfterDrawCase(*device, block, output);
         present();
