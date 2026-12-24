@@ -1654,6 +1654,12 @@ public:
             const auto bytes = std::min(pageBytes, depth.bytes - offset);
             if (GuestMemory::CpuUnchangedSinceLastCollect(depth.address + offset, bytes, depth.generation) || GuestMemory::StoreUnchangedSinceLastCollect(depth.address + offset, bytes, depth.generation)) return false;
         }
+        for (std::size_t index = 1u; index < sampling.initial.size(); ++index) {
+            const auto& range = sampling.initial[index];
+            if (range.bytes == 0u) continue;
+            GuestMemory::CollectWritesForGpuUse(range, samplingObservations[index]);
+            if (!GuestMemory::UnchangedSince(range.address, range.bytes, range.generation)) return false;
+        }
         return true;
     }
 
@@ -5335,6 +5341,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         if (stencilBytes != 0u) RequireNoResidentDepthRead_nid_no_patch(target.stencilAddress, static_cast<std::size_t>(stencilBytes), std::nullopt, true, DepthReadCause::Attachment);
         if (metadataBytes != 0u) RequireNoResidentDepthRead_nid_no_patch(target.htileAddress, static_cast<std::size_t>(metadataBytes), std::nullopt, true, DepthReadCause::Attachment);
         auto sampling = target.samples == 1u ? DepthSamplingState{} : prepareDepthSampling(context, target);
+        if (rewritten) Require(sampling.refusal.empty(), sampling.refusal);
         if (sampling.unevenPlanes && overwrittenStencil) {
             sampling.overwriteStencil = overwrittenStencil;
             sampling.initialStencil = static_cast<std::uint8_t>(~*overwrittenStencil);

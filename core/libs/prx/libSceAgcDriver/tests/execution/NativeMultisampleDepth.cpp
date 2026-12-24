@@ -4961,7 +4961,7 @@ void CheckExpandedHtilePlanes(Context context, std::uint32_t samples, bool withS
     std::printf("Native depth samples=%u stencil=%u: planes with expanded HTILE imported sample by sample, after a write-back and from guest memory; partly expanded HTILE refused\n", samples, withStencil);
 }
 
-enum class RewrittenDepthUse { Draw, OverwritingDraw, Read, HeldTexture, SparseRead, PartialDraw, PartialRead, BlockRead };
+enum class RewrittenDepthUse { Draw, StencilToo, HtileToo, RefusedImport, OverwritingDraw, Read, HeldTexture, SparseRead, PartialDraw, PartialRead, BlockRead };
 
 void CheckDrawnDepthRewrittenByCpu(Context context, VkExtent2D extent, std::uint32_t samples, bool withStencil, RewrittenDepthUse use) {
     const auto depthBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, samples));
@@ -5027,7 +5027,21 @@ void CheckDrawnDepthRewrittenByCpu(Context context, VkExtent2D extent, std::uint
         layout.Tile(std::as_bytes(std::span(linear)), std::span(tiled));
         std::memcpy(memory.Data(), tiled.data(), depthBytes);
     }
+    if (use == RewrittenDepthUse::StencilToo || use == RewrittenDepthUse::HtileToo) {
+        auto* plane = reinterpret_cast<volatile std::byte*>(use == RewrittenDepthUse::StencilToo ? stencil.Data() : metadata.Data());
+        *plane = static_cast<std::byte>(~std::to_integer<unsigned>(*plane));
+        TargetRefuses([&] { DepthSurfaceView(context, target); }, guestDepthWriteRefusal);
+        TargetRefuses([&] { CachedSampledTexture(context, words); }, guestDepthWriteRefusal);
+        return;
+    }
+    if (use == RewrittenDepthUse::RefusedImport) {
+        auto other = target;
+        other.clearDepth = 0.5f;
+        TargetRefuses([&] { DepthSurfaceView(context, other); }, "native multisample depth initial clear value is not implemented");
+        return;
+    }
     const auto before = DepthSurfacesSerial();
+    if (use == RewrittenDepthUse::HeldTexture) Require(held != nullptr, "the drawn depth target gave no texture to hold");
     if (use == RewrittenDepthUse::HeldTexture) Require(!DepthSurfaceHolds(context, DecodeTextureResource(words), held.get()), "a texture over a depth plane the CPU rewrote still counts as current");
     if (use == RewrittenDepthUse::Draw) Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "a drawn depth target whose plane the CPU rewrote has no attachment view");
     if (use == RewrittenDepthUse::OverwritingDraw) {
@@ -7572,7 +7586,8 @@ int main(int argc, char** argv) {
                 for (const auto& [extent, samples] : {std::pair{VkExtent2D{129u, 67u}, 2u}, std::pair{VkExtent2D{129u, 67u}, 4u}, std::pair{VkExtent2D{129u, 67u}, 8u}, std::pair{VkExtent2D{512u, 512u}, 4u}, std::pair{VkExtent2D{1024u, 1024u}, 4u}}) {
                     const auto imports = UnevenPlaneImports(importing, extent, samples);
                     if (HostDepthFormat(importing, format) != format || !DepthSupported(importing, format, samples) || !imports.depth || (withStencil && (!imports.stencil || (importing.limits.framebufferStencilSampleCounts & importing.limits.sampledImageStencilSampleCounts & samples) == 0u))) { ++unavailable; continue; }
-                    for (const auto use : {RewrittenDepthUse::Draw, RewrittenDepthUse::OverwritingDraw, RewrittenDepthUse::Read, RewrittenDepthUse::HeldTexture, RewrittenDepthUse::SparseRead, RewrittenDepthUse::PartialDraw, RewrittenDepthUse::PartialRead, RewrittenDepthUse::BlockRead}) CheckDrawnDepthRewrittenByCpu(importing, extent, samples, withStencil, use);
+                    if (withStencil) CheckDrawnDepthRewrittenByCpu(importing, extent, samples, withStencil, RewrittenDepthUse::StencilToo);
+                    for (const auto use : {RewrittenDepthUse::Draw, RewrittenDepthUse::HtileToo, RewrittenDepthUse::RefusedImport, RewrittenDepthUse::OverwritingDraw, RewrittenDepthUse::Read, RewrittenDepthUse::HeldTexture, RewrittenDepthUse::SparseRead, RewrittenDepthUse::PartialDraw, RewrittenDepthUse::PartialRead, RewrittenDepthUse::BlockRead}) CheckDrawnDepthRewrittenByCpu(importing, extent, samples, withStencil, use);
                     ++checked;
                 }
             }
