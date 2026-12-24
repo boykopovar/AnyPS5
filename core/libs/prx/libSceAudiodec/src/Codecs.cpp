@@ -253,10 +253,97 @@ public:
     }
 };
 
+class BitReader {
+public:
+    BitReader(const std::uint8_t* data, std::size_t size) : data(data), bits(size * 8) {}
+
+    std::uint32_t Get(std::size_t width) {
+        if (width > bits - position) {
+            exhausted = true;
+            position = bits;
+            return 0;
+        }
+        std::uint32_t value = 0;
+        for (; width > 0; --width, ++position) value = value << 1 | (data[position / 8] >> (7 - position % 8) & 1u);
+        return value;
+    }
+
+    void Align() { position = (position + 7) / 8 * 8; }
+    std::size_t Bytes() const { return position / 8; }
+    bool Exhausted() const { return exhausted; }
+
+private:
+    const std::uint8_t* data;
+    std::size_t bits;
+    std::size_t position = 0;
+    bool exhausted = false;
+};
+
+class BitWriter {
+public:
+    void Put(std::uint32_t value, int width) {
+        for (int bit = width - 1; bit >= 0; --bit, ++bits) {
+            if (bits % 8 == 0) bytes.push_back(0);
+            bytes.back() |= static_cast<std::uint8_t>((value >> bit & 1) << (7 - bits % 8));
+        }
+    }
+
+    void Align() { bits = bytes.size() * 8; }
+    std::vector<std::uint8_t> Take() { return std::move(bytes); }
+
+private:
+    std::vector<std::uint8_t> bytes;
+    std::size_t bits = 0;
+};
+
+constexpr std::uint32_t AAC_PROGRAM_CONFIG_ELEMENT = 5;
+
+struct AacProgramConfig {
+    std::uint32_t channels = 0;
+    std::vector<std::uint8_t> element;
+};
+
+std::size_t parseProgramConfigElement(const std::uint8_t* data, std::size_t size, AacProgramConfig& program) {
+    BitReader reader(data, size);
+    BitWriter writer;
+    const auto copy = [&](int width) {
+        const std::uint32_t value = reader.Get(static_cast<std::size_t>(width));
+        writer.Put(value, width);
+        return value;
+    };
+    if (copy(3) != AAC_PROGRAM_CONFIG_ELEMENT) return 0;
+    copy(4 + 2 + 4);
+    const std::uint32_t front = copy(4);
+    const std::uint32_t side = copy(4);
+    const std::uint32_t back = copy(4);
+    const std::uint32_t lowFrequency = copy(2);
+    const std::uint32_t associatedData = reader.Get(3);
+    writer.Put(0, 3);
+    const std::uint32_t coupling = copy(4);
+    for (const std::size_t mixdownBits : {4, 4, 3}) {
+        if (reader.Get(1) != 0) reader.Get(mixdownBits);
+        writer.Put(0, 1);
+    }
+    program.channels = lowFrequency;
+    for (std::uint32_t index = 0; index < front + side + back; ++index) program.channels += 1 + (copy(5) >> 4);
+    for (std::uint32_t index = 0; index < lowFrequency; ++index) copy(4);
+    reader.Get(associatedData * 4);
+    for (std::uint32_t index = 0; index < coupling; ++index) copy(5);
+    reader.Align();
+    writer.Align();
+    const std::uint32_t commentBytes = reader.Get(8);
+    writer.Put(0, 8);
+    for (std::uint32_t index = 0; index < commentBytes; ++index) reader.Get(8);
+    if (reader.Exhausted() || program.channels == 0) return 0;
+    program.element = writer.Take();
+    return reader.Bytes();
+}
+
 struct AacLayout {
     std::uint32_t objectType;
     std::uint32_t samplingIndex;
     std::uint32_t channelConfiguration;
+    std::vector<std::uint8_t> programConfigElement;
     bool operator==(const AacLayout&) const = default;
 };
 
@@ -267,19 +354,13 @@ enum class Sbr {
 };
 
 std::vector<std::uint8_t> audioSpecificConfig(const AacLayout& layout, Sbr sbr, std::uint32_t sbrSampleRate) {
-    std::vector<std::uint8_t> bytes;
-    std::size_t bits = 0;
-    const auto put = [&](std::uint32_t value, int width) {
-        for (int bit = width - 1; bit >= 0; --bit, ++bits) {
-            if (bits % 8 == 0) bytes.push_back(0);
-            bytes.back() |= static_cast<std::uint8_t>((value >> bit & 1) << (7 - bits % 8));
-        }
-    };
+    BitWriter writer;
+    const auto put = [&](std::uint32_t value, int width) { writer.Put(value, width); };
     put(layout.objectType, 5);
     put(layout.samplingIndex, 4);
     put(layout.channelConfiguration, 4);
     put(0, 3);
-    if (sbr == Sbr::Implicit) return bytes;
+    if (sbr == Sbr::Implicit) return writer.Take();
     put(0x2B7, 11);
     put(5, 5);
     put(sbr == Sbr::WithoutParametricStereo, 1);
@@ -294,7 +375,7 @@ std::vector<std::uint8_t> audioSpecificConfig(const AacLayout& layout, Sbr sbr, 
         put(0x548, 11);
         put(0, 1);
     }
-    return bytes;
+    return writer.Take();
 }
 
 class AacDecoder final : public FfmpegDecoder {
@@ -325,20 +406,31 @@ public:
             result.consumed = frameBytes;
             return result;
         }
-        const AacLayout layout{(data[2] >> 6) + 1u, data[2] >> 2 & 15u, (data[2] & 1u) << 2 | data[3] >> 6};
+        const std::uint8_t* block = data + headerBytes;
+        std::size_t blockBytes = frameBytes - headerBytes;
+        AacLayout layout{(data[2] >> 6) + 1u, data[2] >> 2 & 15u, (data[2] & 1u) << 2 | data[3] >> 6, {}};
         if (layout.channelConfiguration == 0) {
-            if (!layouts.empty()) {
-                layouts.clear();
-                if (!tryReopen({})) return {DecodeStatus::InvalidData};
-            }
-            return decodePacket(data, frameBytes, pcm, pcmSize);
+            if (!takeProgramConfig(block, blockBytes)) return {DecodeStatus::InvalidData};
+            layout.channelConfiguration = programConfig.channels == 1 ? 1 : 2;
+            layout.programConfigElement = programConfig.element;
+        } else {
+            programConfig = {};
         }
         if (layouts.empty() || layouts.front() != layout) {
             layouts = {layout};
             sbr = highEfficiency ? Sbr::Implicit : Sbr::Absent;
+            programConfigPending = !layout.programConfigElement.empty();
             if (!tryReopen(audioSpecificConfig(layout, sbr, 0))) return {DecodeStatus::InvalidData};
         }
-        DecodeResult result = decodeAccessUnit(data + headerBytes, frameBytes - headerBytes, pcm, pcmSize);
+        std::vector<std::uint8_t> configured;
+        if (programConfigPending) {
+            configured = programConfig.element;
+            configured.insert(configured.end(), block, block + blockBytes);
+            block = configured.data();
+            blockBytes = configured.size();
+        }
+        DecodeResult result = decodeAccessUnit(block, blockBytes, pcm, pcmSize);
+        if (result.channels != 0) programConfigPending = false;
         result.consumed = frameBytes;
         return result;
     }
@@ -352,6 +444,21 @@ public:
 private:
     static bool adtsSync(const std::uint8_t* data) { return data[0] == 0xFF && (data[1] & 0xF6) == 0xF0; }
     static std::size_t adtsFrameBytes(const std::uint8_t* data) { return static_cast<std::size_t>((data[3] & 3) << 11 | data[4] << 3 | data[5] >> 5); }
+
+    bool takeProgramConfig(const std::uint8_t*& block, std::size_t& blockBytes) {
+        AacProgramConfig first;
+        while (blockBytes != 0 && block[0] >> 5 == AAC_PROGRAM_CONFIG_ELEMENT) {
+            AacProgramConfig next;
+            const std::size_t elementBytes = parseProgramConfigElement(block, blockBytes, next);
+            if (elementBytes == 0) return false;
+            if (first.channels == 0) first = std::move(next);
+            block += elementBytes;
+            blockBytes -= elementBytes;
+        }
+        if (blockBytes == 0) return false;
+        if (first.channels != 0) programConfig = std::move(first);
+        return programConfig.channels != 0;
+    }
 
     static std::vector<std::uint8_t> withoutBlockChecks(const std::uint8_t* data, std::size_t frameBytes) {
         const std::size_t extraBlocks = data[6] & 3;
@@ -395,6 +502,8 @@ private:
     Sbr sbr;
     std::vector<AacLayout> createdLayouts;
     std::vector<AacLayout> layouts;
+    AacProgramConfig programConfig;
+    bool programConfigPending = false;
 };
 
 class At9Decoder final : public Decoder {
@@ -494,9 +603,9 @@ std::unique_ptr<Decoder> CreateAac(std::int32_t wordSize, bool adts, std::uint32
     std::vector<AacLayout> layouts;
     if (!adts) {
         const std::uint32_t lowComplexity = 2;
-        layouts.push_back({lowComplexity, samplingFreqIndex, channels < 2 ? 1u : 2u});
+        layouts.push_back({lowComplexity, samplingFreqIndex, channels < 2 ? 1u : 2u, {}});
         for (std::uint32_t channelConfiguration = 3; channelConfiguration <= 7; ++channelConfiguration) {
-            if ((channelConfiguration == 7 ? 8 : channelConfiguration) <= channels) layouts.push_back({lowComplexity, samplingFreqIndex, channelConfiguration});
+            if ((channelConfiguration == 7 ? 8 : channelConfiguration) <= channels) layouts.push_back({lowComplexity, samplingFreqIndex, channelConfiguration, {}});
         }
     }
     return std::make_unique<AacDecoder>(wordSize, adts, highEfficiency, std::move(layouts));

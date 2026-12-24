@@ -1,0 +1,7 @@
+# libSceAudiodec
+
+## add Unknown function info
+
+- [sceAudiodecDecode program config elements](../../../core/libs/prx/libSceAudiodec/src/Codecs.cpp) (libSceAudiodec) - an ADTS stream with channel configuration 0 takes its layout from the program config element that starts a raw data block, and SBR and Parametric Stereo then follow the non-zero configurations. Not measured on the console: a frame without the element keeps the last layout, also after `sceAudiodecClearContext`; before any element, after a header with a non-zero configuration, or when the element is truncated or names no channel, the frame is answered with `M4AAC_RESULT_DECODE_ERROR` (-4) and `ERROR_API_FAIL`; of several leading elements the first is used; the output channel order is FFmpeg's
+
+## remove an ADTS stream with channel configuration 0 (layout in a program config element) is still parsed by FFmpeg
