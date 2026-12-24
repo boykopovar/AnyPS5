@@ -42,6 +42,8 @@ static constexpr uint16_t EV_EOF = 0x8000;
 
 static constexpr int EQUEUE_OK = 0;
 
+namespace GuestSockets { struct WakerState; }
+
 struct KernelEqueueEvent;
 class KernelEqueuePrivate;
 
@@ -122,12 +124,12 @@ private:
     void MeasureFiles(std::unique_lock<std::mutex>& lock);
     void WakePollers();
     void WaitForDescriptors(std::unique_lock<std::mutex>& lock, std::uint64_t deadlineNanos);
-    void GatherInterests(WaitSet& wait, std::uintptr_t waker, bool nested);
-    static void GatherWatched(WaitSet& wait, const std::shared_ptr<KernelEqueuePrivate>& queue, std::uintptr_t waker);
-    static void ReleaseWatched(WaitSet& wait, std::uintptr_t waker);
+    void GatherInterests(WaitSet& wait, GuestSockets::WakerState* waker, bool nested);
+    static void GatherWatched(WaitSet& wait, const std::shared_ptr<KernelEqueuePrivate>& queue, GuestSockets::WakerState* waker);
+    static void ReleaseWatched(WaitSet& wait, GuestSockets::WakerState* waker);
 
     std::list<KernelEqueueEvent> m_events;
-    std::vector<std::uintptr_t> m_pollers;
+    std::vector<std::weak_ptr<GuestSockets::WakerState>> m_pollers;
     std::vector<int> m_measuring;
     std::mutex m_mutex;
     std::condition_variable m_measured;
