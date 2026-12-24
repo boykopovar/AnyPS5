@@ -387,6 +387,14 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     const auto remappedFormat = storage ? RemapStorageTextureFormat(format) : RemapTextureFormat(format);
     const bool alphaFloat = format == IrBufferFormat::Format6E4Float;
     decoded.conversionFormat = remappedFormat != format && !nativeRepacked ? format : IrBufferFormat::Invalid;
+    if (IsConvertedSignedTextureFormat(format)) {
+        if (!base.srgbDecodeCompatible || base.depthCompare || table || base.packed || base.byElements != 0u) return rejectImage(PoisonReason::Conversion, "converted signed images require direct unpacked image loads or stores");
+        if (format != IrBufferFormat::Format2_10_10_10SNorm && format != IrBufferFormat::Format2_10_10_10SInt) {
+            for (std::uint32_t component = 0u; component < 4u; ++component) {
+                if (((descriptorImageSwizzle(descriptor) >> (component * 3u)) & 7u) == 7u) return rejectImage(PoisonReason::Conversion, "selects a channel the converted image format does not have");
+            }
+        }
+    }
     if (IsConvertedUnormTextureFormat(format) || alphaFloat || ((format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format11_11_10Float) && !nativeRepacked)) {
         const bool floating = alphaFloat || format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format11_11_10Float;
         if (alphaFloat && (base.written || base.packed)) return rejectImage(PoisonReason::Conversion, "writes or packs a 10_10_10_2 float image, which is not implemented");
@@ -3201,7 +3209,7 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
     mix(image.mipCount);
     mix(static_cast<std::uint64_t>(image.conversionFormat));
     mix(image.shaderSwizzle);
-    mix((image.read ? 1u : 0u) | (image.written ? 2u : 0u) | (image.atomic ? 4u : 0u) | (image.atomic64 ? 8u : 0u) | (image.depthCompare ? 16u : 0u) | (image.cube ? 32u : 0u) | (image.r128 ? 64u : 0u) | (image.srgbDecode ? 128u : 0u));
+    mix((image.read ? 1u : 0u) | (image.written ? 2u : 0u) | (image.atomic ? 4u : 0u) | (image.atomic64 ? 8u : 0u) | (image.depthCompare ? 16u : 0u) | (image.cube ? 32u : 0u) | (image.r128 ? 64u : 0u) | (image.srgbDecode ? 128u : 0u) | (image.narrowAtomicCompatible ? 256u : 0u));
     mix((image.srgbDecodeCompatible ? 1u : 0u) | (image.depthBits ? 2u : 0u) | (image.depthUnorm16 ? 4u : 0u) | (image.packed ? 8u : 0u) | (image.fmaskCompatible ? 16u : 0u) | (image.depthBitsCompatible ? 32u : 0u) | (image.constantSwizzle ? 64u : 0u) | (image.constantSwizzleCompatible ? 128u : 0u));
     mix((image.flatVolumeCompatible ? 1u : 0u) | (image.flatLineCompatible ? 2u : 0u) | (image.foldTexelOffsetsOnly ? 4u : 0u) | (image.table != NoTable ? 8u : 0u) | (image.cubeFaceCompatible ? 16u : 0u) | (image.singleMipPlaneBiasCompatible ? 32u : 0u) | (image.flatVolumeLineCompatible ? 64u : 0u) | (image.volumeArraySampleCompatible ? 128u : 0u));
     mix((image.adjustedSample ? 1u : 0u) | (image.dimensionQueryOnly ? 2u : 0u) | (image.sampledOnly ? 4u : 0u) | (image.convertedSamples ? 8u : 0u) | (image.remappedDepth1D ? 16u : 0u) | (image.gathered ? 32u : 0u) | (image.layerRowsCompatible ? 64u : 0u) | (image.layerRows ? 128u : 0u) | (image.cubeTexelOffsetsOnly ? 256u : 0u));
@@ -3372,7 +3380,7 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
         }
         if (!image.sampledOnly) tableUses.insert(Bindless::TableUse{id, Bindless::NoSamplerClass, {}});
     }
-    std::map<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t>, std::set<Bindless::TableUse>> runs;
+    std::map<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t>, Bindless::TableUses> runs;
     for (const auto& [table, tableUses] : uses) {
         if (tableUses.empty()) continue;
         const auto& column = columns[table];
@@ -3380,10 +3388,18 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
         if (dwords == 0u || dwords > Bindless::Table::DescriptorWords) continue;
         const bool linear = !column.indirect && column.stride >= dwords * 4u && column.stride % 4u == 0u;
         const auto stride = linear ? column.stride : DescriptorBytes;
+        const Bindless::TableUses shared(std::vector<Bindless::TableUse>(tableUses.begin(), tableUses.end()));
         std::uint64_t first = 0;
         std::uint32_t count = 0;
         const auto flush = [&] {
-            if (count != 0u) runs[{first, count, stride, dwords}].insert(tableUses.begin(), tableUses.end());
+            if (count != 0u) {
+                const auto [run, inserted] = runs.try_emplace({first, count, stride, dwords}, shared);
+                if (!inserted && run->second != shared) {
+                    std::vector<Bindless::TableUse> combined;
+                    std::ranges::set_union(run->second.Values(), shared.Values(), std::back_inserter(combined));
+                    run->second = Bindless::TableUses(std::move(combined));
+                }
+            }
             count = 0;
         };
         for (std::uint32_t key = 0; key < column.codes.size(); ++key) {
@@ -3404,7 +3420,7 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
     }
     std::vector<Bindless::TableRegistration> out;
     out.reserve(runs.size());
-    for (const auto& [run, runUses] : runs) out.push_back({std::get<0>(run), std::get<1>(run), std::get<2>(run), std::vector<Bindless::TableUse>(runUses.begin(), runUses.end()), std::get<3>(run)});
+    for (const auto& [run, runUses] : runs) out.push_back({std::get<0>(run), std::get<1>(run), std::get<2>(run), runUses, std::get<3>(run)});
     return out;
 }
 
@@ -3427,6 +3443,7 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
         mode.mipCount = mode.mipMode == ImageMipMode::DynamicStorage ? RuntimeAbi::StorageMipSlots : 1u;
         mode.shaderSwizzle = ShaderImageIdentitySwizzle;
         if (conversion == IrBufferFormat::Format11_11_10UNorm || conversion == IrBufferFormat::Format10_11_11UNorm || conversion == IrBufferFormat::Format11_11_10Float || conversion == IrBufferFormat::Format10_11_11Float) mode.shaderSwizzle = 0x2acu;
+        if (IsConvertedSignedTextureFormat(conversion) && conversion != IrBufferFormat::Format2_10_10_10SNorm && conversion != IrBufferFormat::Format2_10_10_10SInt) mode.shaderSwizzle = 0x2acu;
         modes.push_back(mode);
         if (gcn) {
             if (depth || conversion == FmaskExpansion || packed != IrBufferFormat::Invalid || image.byElements != 0u) return;
@@ -3584,6 +3601,11 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
                 append(IrTextureNumericClass::Uint, IrBufferFormat::Format11_11_10Float, IrBufferFormat::Invalid, false, false);
                 append(IrTextureNumericClass::Uint, IrBufferFormat::Format10_11_11Float, IrBufferFormat::Invalid, false, false);
                 if (!image.written) append(IrTextureNumericClass::Uint, IrBufferFormat::Format6E4Float, IrBufferFormat::Invalid, false, false);
+                if (!table && image.byElements == 0u) {
+                    for (const auto format : {IrBufferFormat::Format11_11_10SNorm, IrBufferFormat::Format11_11_10SInt, IrBufferFormat::Format10_11_11SNorm, IrBufferFormat::Format10_11_11SInt, IrBufferFormat::Format2_10_10_10SNorm, IrBufferFormat::Format2_10_10_10SInt}) {
+                        append(IrTextureNumericClass::Uint, format, IrBufferFormat::Invalid, false, false);
+                    }
+                }
             }
             if (storage) {
                 for (const auto format : {IrBufferFormat::Format5_6_5UNorm, IrBufferFormat::Format5_5_5_1UNorm, IrBufferFormat::Format1_5_5_5UNorm, IrBufferFormat::Format4_4_4_4UNorm}) {
