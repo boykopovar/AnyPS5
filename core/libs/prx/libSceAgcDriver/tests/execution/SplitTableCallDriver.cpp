@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -283,6 +285,31 @@ std::vector<std::vector<std::uint64_t>> TableStages(Mode mode, const std::array<
 void WriteGuest(std::uint64_t address, std::span<const std::byte> bytes) {
     AgcDriver::GuestMemory::Write(address, bytes);
 }
+
+class HeldBackgroundSlot {
+public:
+    explicit HeldBackgroundSlot(VkDriverId driver) {
+        std::jthread holder([this, driver](std::stop_token stop) {
+            const AgcDriver::CompileBudget::Hold hold(AgcDriver::BackgroundCompileBudget(driver), 1);
+            active.store(true);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+            while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            expired.store(!stop.stop_requested());
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!active.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Require(active.load(), "the test did not take the background compile slot");
+        worker = std::move(holder);
+    }
+
+    bool Expired() const { return expired.load(); }
+
+private:
+    std::atomic<bool> active{false};
+    std::atomic<bool> expired{false};
+    std::jthread worker;
+};
+
 }
 
 int main(int argc, char** argv) {
@@ -290,10 +317,12 @@ int main(int argc, char** argv) {
         Mode mode = Mode::Loop;
         bool cpuRounds = false;
         bool queued = false;
+        bool holdBackground = false;
         for (int index = 1; index < argc; ++index) {
             const std::string_view argument(argv[index]);
             if (argument == "--cpu-rounds") cpuRounds = true;
             else if (argument == "--queued") queued = true;
+            else if (argument == "--held-background") holdBackground = true;
             else if (argument == "--two-sites") mode = Mode::TwoSites;
             else if (argument == "--two-sites-far") mode = Mode::TwoSitesFar;
             else if (argument == "--two-sites-scc") mode = Mode::TwoSitesScc;
@@ -316,7 +345,12 @@ int main(int argc, char** argv) {
             setenv("APS5_PIPELINED_DRAWS", "1", 1);
             for (const char* name : {"APS5_NO_PIPELINE_DISPATCH", "APS5_DRAW_DRAIN", "APS5_DRAIN_ALL", "APS5_LOCKED_DRAW_PREPARE"}) unsetenv(name);
         }
-        if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+        VkDriverId driver = VK_DRIVER_ID_MAX_ENUM;
+        {
+            const auto probe = OpenVulkanTestDevice();
+            if (!probe) return VulkanTestSkipped;
+            driver = probe->DriverId();
+        }
         if (queued) {
             Require(AgcDriver::DriverDetail::DrawPipeline::Depth() != 0, "split table call driver: the draw pipeline is off");
             Require(!AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::NoPipelineDispatch), "split table call driver: pipelined dispatch is off");
@@ -360,6 +394,8 @@ int main(int argc, char** argv) {
         const auto userBlock = Address(block + UserBlockOffset);
         userData[12] = static_cast<std::uint32_t>(userBlock);
         userData[13] = static_cast<std::uint32_t>(userBlock >> 32u);
+        std::optional<HeldBackgroundSlot> held;
+        if (holdBackground) held.emplace(driver);
         for (std::size_t stage = 0; stage < stages.size(); ++stage) {
             const auto& entries = stages[stage];
             Require(entries.size() * 16u <= BlockBytes, "split table call driver: the call table does not fit its block");
@@ -392,6 +428,7 @@ int main(int argc, char** argv) {
             AppendDispatch(packet, Address(callerBlock), userData);
             if (queued) SubmitBehindHeldCommitter(packet, table, targets[2]);
             else Submit(packet);
+            Require(!held || !held->Expired(), "the active split dispatch waited for a background compile slot");
             AgcDriver::GuestMemory::Read(Address(output), std::as_writable_bytes(std::span(output, Lanes * Groups)));
             if (mode == Mode::WrittenBefore) {
                 AgcDriver::GuestMemory::Read(Address(writerOutput), std::as_writable_bytes(std::span(writerOutput, Lanes * Groups)));
