@@ -609,6 +609,7 @@ bool ProcTable() {
 AgcDriver::Mutex labelTableMutex;
 std::atomic<unsigned> injectedSubmitFailures{0};
 std::atomic<unsigned> injectedOpenFailures{0};
+std::atomic<void (*)()> settleHookForTest{nullptr};
 std::atomic<unsigned> injectedDiscardRegistrationFailures{0};
 std::atomic<unsigned> injectedSecondaryRetentionFailures{0};
 Recorder* labelTableOwner = nullptr;
@@ -5213,12 +5214,13 @@ bool Recorder::OwesCpuWork(std::uint64_t serial) const {
 bool Recorder::SettleSubmitted(std::uint64_t serial, const void* site) {
     if (!UnlockedFlipSettleEnabled() || timeline == VK_NULL_HANDLE || activeRecorderId.load(std::memory_order_acquire) != id || OwesCpuWork(serial)) return false;
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Wait);
+    if (const auto hook = settleHookForTest.load(std::memory_order_acquire)) hook();
     std::unique_lock gpu(GuestMemory::GpuMutex(), std::try_to_lock);
     if (gpu.owns_lock()) {
         AnnounceSyncSite(site);
         FinishUpTo(serial);
     }
-    return true;
+    return gpu.owns_lock() || !OwesCpuWork(serial);
 }
 
 void Recorder::markCpuWork(Batch& batch) {
@@ -6019,6 +6021,10 @@ void Recorder::HoldNextSubmit(VkSemaphore semaphore, std::uint64_t value) {
 
 bool Recorder::SubmitHeld() const {
     return submitHold != VK_NULL_HANDLE || (heldSerial != 0 && unsignaled(heldSerial));
+}
+
+void Recorder::SetSettleHookForTest(void (*hook)()) {
+    settleHookForTest.store(hook, std::memory_order_release);
 }
 
 void Recorder::FailNextSubmitsForTest(unsigned count) {

@@ -1521,6 +1521,48 @@ void FlipWaitWithoutCpuWorkLeavesTheMutex(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
+std::atomic<bool> settleWindowEntered{false};
+std::atomic<bool> settleWindowReleased{false};
+
+void HoldSettleWindow() {
+    settleWindowEntered.store(true);
+    while (!settleWindowReleased.load()) std::this_thread::yield();
+}
+
+void SettleSeesWorkMarkedBeforeItsTryLock(Mode mode) {
+    Begin(mode);
+    auto recorder = MakeActive(mode);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Batch(*recorder, 4);
+    }
+    std::atomic<bool> ran{false};
+    {
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        settleWindowEntered.store(false);
+        settleWindowReleased.store(false);
+        Recorder::SetSettleHookForTest(HoldSettleWindow);
+        std::atomic<bool> settled{true};
+        Flush settle = StartFlusher([&] { settled.store(recorder->SettleSubmitted(1)); });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!settleWindowEntered.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        Expect(mode, settleWindowEntered.load(), "a settle of a batch without CPU work never reached its try_lock");
+        recorder->OnWriteComplete(Address(4), Length, [&] { ran.store(true); });
+        settleWindowReleased.store(true);
+        Expect(mode, DriveUntilReturned(settle), "the settle did not return");
+        Recorder::SetSettleHookForTest(nullptr);
+        Expect(mode, !settled.load(), "a settle reported a batch settled that was given CPU work before the try_lock failed");
+    }
+    CompleteAll();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder->FinishUpTo(1);
+    }
+    Expect(mode, ran.load(), "the locked path left the completion pending");
+    Retire(recorder);
+    ExpectNoLeaks(mode);
+}
+
 void FlipWaitTakesTheMutexWithoutTheSwitch(Mode mode) {
     Begin(mode);
     auto recorder = MakeActive(mode);
@@ -1861,6 +1903,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
             TeardownWhileAFlushWaits(mode);
             FlushUnderTheMutexReapsTheBatch(mode);
             FlipWaitWithoutCpuWorkLeavesTheMutex(mode);
+            SettleSeesWorkMarkedBeforeItsTryLock(mode);
             FlipWaitReturnsAfterTheCompletionRan(mode);
             FlipWaitWaitsForACompletionAnotherThreadRuns(mode);
             FlipWaitOnAValidationTakesTheMutex(mode);

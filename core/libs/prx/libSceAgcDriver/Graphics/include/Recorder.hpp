@@ -662,6 +662,7 @@ public:
     static void FailNextOpensForTest(unsigned count);
     static void FailNextDiscardRegistrationsForTest(unsigned count);
     static void FailNextSecondaryRetentionsForTest(unsigned count);
+    static void SetSettleHookForTest(void (*hook)());
     // Whether the lock-free pending-write snapshot (open, in-flight and finishing batches) overlaps
     // the range: false means no recorded work writes it, so a wait on it has nothing to submit.
     static bool SnapshotWriteOverlaps(std::uint64_t address, std::size_t bytes);
