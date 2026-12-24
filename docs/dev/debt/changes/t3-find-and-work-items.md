@@ -65,3 +65,9 @@
 ## add Functional
 
 - [sceVideoOutConfigureOutputMode_](../../../core/libs/prx/libSceVideoOut/InventoryExports.cpp) (libSceVideoOut) - copying the 0x20-byte mode record through `GuestBytes::CopyIn` and returning `VIDEO_OUT_ERROR_INVALID_ADDRESS` with `errno` preserved for an unreadable record is a host-safety fallback; console behavior on inaccessible memory is unmeasured.
+
+# libSceIpmi
+
+## add Functional
+
+- [_ZNK4IPMI6Server6Config29estimateTempWorkingMemorySizeEv](../../../core/libs/prx/libSceIpmi/PendingExports.cpp) (libSceIpmi) - reading the two 64-bit configuration fields through `GuestCopyIn_nid_no_patch` and raising a guest fault for a null or unreadable record is a host-safety fallback that preserves `errno`; console behavior on inaccessible memory is unmeasured.
