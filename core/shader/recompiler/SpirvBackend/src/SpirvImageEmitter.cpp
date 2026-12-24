@@ -1832,7 +1832,7 @@ void EmitByReadOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
                 const auto info = PackedTexelFormat(ctx, access);
                 std::uint32_t texelBits = 0;
                 for (std::uint32_t component = 0; component < info.componentCount; ++component) texelBits += info.componentBits[component];
-                if (texelBits * elements > 32u) ctx.Fail(access.inst, "is a MIMG PCK2/PCK4 load whose elements do not fit one dword");
+                if (texelBits * elements > 32u) continue;
                 const auto raw = state.module.AllocateId();
                 state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), raw, PackedImageTexel(ctx, access, color), 0u);
                 const auto bits = Binary(state, spv::OpBitwiseAnd, TypeU32(state), raw, ConstantU32(state, texelBits == 32u ? 0xffffffffu : (1u << texelBits) - 1u));

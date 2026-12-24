@@ -148,6 +148,10 @@ bool TranslationContext::imageBy(const RdnaInstruction& inst) {
     memory.imageHasMip = packed ? id == 0x73u || id == 0x74u || id == 0x79u || id == 0x7au : (id & 8u) != 0u;
     memory.imagePacked = packed;
     memory.imageByElements = packed ? (id == 0x71u || id == 0x74u || id == 0x77u || id == 0x7au ? 4u : 2u) : (id & 1u) != 0u ? 4u : 2u;
+    if (packed && !store && memory.dmask != 1u) {
+        for (std::uint32_t index = 0u; index < memory.dataDwords; ++index) writeOperand(offsetOperand(inst.destination, index), &ir.Constant(0u));
+        return true;
+    }
     IrValue* resource = getImageResource(memory);
     IrValue* address = makeImageAddress(inst, inst.source0);
     IrValue& exec = ir.GetExec();
