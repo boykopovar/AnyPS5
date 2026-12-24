@@ -43,6 +43,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include "prx/libc/include/general/ThreadName.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "tests/TemporaryFile.hpp"
 #include "ResidentPresent.hpp"
@@ -10734,6 +10735,21 @@ bool PageInaccessible(const void* page) {
 }
 #endif
 
+bool onReadTrapThread() {
+#ifdef _WIN32
+    using GetThreadDescriptionFunction = HRESULT(WINAPI*)(HANDLE, PWSTR*);
+    static const auto getThreadDescription = ThreadName::Resolve<GetThreadDescriptionFunction>("GetThreadDescription");
+    PWSTR description = nullptr;
+    if (getThreadDescription == nullptr || FAILED(getThreadDescription(GetCurrentThread(), &description)) || description == nullptr) return false;
+    const bool matches = std::wstring_view(description) == L"read traps";
+    LocalFree(description);
+    return matches;
+#else
+    std::array<char, 64> name{};
+    return pthread_getname_np(pthread_self(), name.data(), name.size()) == 0 && std::string_view(name.data()).find("read traps") != std::string_view::npos;
+#endif
+}
+
 bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
     using namespace AgcDriver::GuestMemory;
     constexpr std::size_t unit = 65536;
@@ -10920,8 +10936,7 @@ bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
                 blockedFlag->store(true, std::memory_order_release);
                 return;
             }
-            std::array<char, 64> name{};
-            if (pthread_getname_np(pthread_self(), name.data(), name.size()) == 0 && std::string_view(name.data()).find("read traps") != std::string_view::npos) resolverBlocked.store(true, std::memory_order_release);
+            if (onReadTrapThread()) resolverBlocked.store(true, std::memory_order_release);
         });
         std::thread flusher([&] {
             blockedFlag = &flusherBlocked;
