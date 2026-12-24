@@ -47,7 +47,7 @@ namespace ShaderRecompiler {
     };
 
     inline constexpr std::uint32_t DescriptorLimitsRequestVersion = 83u;
-    inline constexpr std::uint32_t GraphicsFieldsRequestVersion = 84u;
+    inline constexpr std::uint32_t GraphicsFieldsRequestVersion = 93u;
     inline constexpr std::uint32_t RuntimeGraphicsFieldsOff = 0u;
     inline constexpr std::uint32_t RuntimeGraphicsFieldsAll = 1u;
     inline constexpr std::uint32_t RuntimeGraphicsFieldsStride = 2u;
