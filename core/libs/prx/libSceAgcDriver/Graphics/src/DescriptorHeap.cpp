@@ -239,6 +239,8 @@ std::uint32_t DescriptorHeap::allocate(Array array, const VkDescriptorImageInfo&
         reserve(slots.entries);
         reserve(slots.generations);
         reserve(slots.live);
+        reserve(slots.retired);
+        reserve(slots.free);
         slots.entries.push_back(entry);
         slots.generations.push_back(1u);
         slots.live.push_back(false);
@@ -273,16 +275,18 @@ std::uint32_t DescriptorHeap::Collect(std::uint64_t completedSerial) {
     std::uint32_t freed = 0;
     for (std::size_t index = 0; index < arrays.size(); ++index) {
         auto& slots = arrays[index];
-        while (!slots.retired.empty() && slots.retired.front().serial <= completedSerial) {
-            const auto slot = slots.retired.front().slot;
+        const auto pending = std::upper_bound(slots.retired.begin(), slots.retired.end(), completedSerial,
+            [](std::uint64_t serial, const Retired& item) { return serial < item.serial; });
+        for (auto retired = slots.retired.cbegin(); retired != pending; ++retired) {
+            const auto slot = retired->slot;
             slots.free.push_back(slot);
-            slots.retired.pop_front();
             slots.entries[slot] = slots.entries[Abi::NullSlot];
             for (const auto& item : views) write(item, static_cast<Array>(index), slot, 1);
             slots.generations[slot] = (slots.generations[slot] + 1u) & Abi::GenerationMask;
             if (slots.generations[slot] == 0u) slots.generations[slot] = 1u;
             ++freed;
         }
+        slots.retired.erase(slots.retired.begin(), pending);
     }
     return freed;
 }

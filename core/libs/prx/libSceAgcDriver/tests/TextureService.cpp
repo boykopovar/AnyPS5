@@ -26,6 +26,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -114,7 +115,12 @@ public:
             info.ppEnabledExtensionNames = &portability;
 #endif
             const auto instanceResult = function<PFN_vkCreateInstance>("vkCreateInstance")(&info, nullptr, &instance);
-            if (instanceResult == VK_ERROR_INCOMPATIBLE_DRIVER) throw AgcDriver::VulkanUnavailable("vkCreateInstance: Vulkan result " + std::to_string(instanceResult));
+#ifdef __APPLE__
+            const bool unavailable = instanceResult == VK_ERROR_INCOMPATIBLE_DRIVER || instanceResult == VK_ERROR_EXTENSION_NOT_PRESENT;
+#else
+            const bool unavailable = instanceResult == VK_ERROR_INCOMPATIBLE_DRIVER;
+#endif
+            if (unavailable) throw AgcDriver::VulkanUnavailable("vkCreateInstance: Vulkan result " + std::to_string(instanceResult));
             Check(instanceResult, "vkCreateInstance");
             std::uint32_t count = 0;
             const auto enumerate = function<PFN_vkEnumeratePhysicalDevices>("vkEnumeratePhysicalDevices");
@@ -145,6 +151,7 @@ public:
                 if (extensions(physical, nullptr, &extCount, candidateExtensions.data()) != VK_SUCCESS) continue;
                 const auto candidateHas = [&](const char* name) { return std::any_of(candidateExtensions.begin(), candidateExtensions.end(), [&](const VkExtensionProperties& item) { return std::strcmp(item.extensionName, name) == 0; }); };
                 if (!candidateHas(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME)) continue;
+                if (!candidateHas(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) continue;
                 VkPhysicalDeviceRobustness2FeaturesEXT robustness{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
                 VkPhysicalDeviceVulkan12Features features12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &robustness};
                 VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &features12};
@@ -152,9 +159,16 @@ public:
                 const AgcDriver::Graphics::BindlessFeatureSupport support{features12.bufferDeviceAddress == VK_TRUE, robustness.nullDescriptor == VK_TRUE, features12.runtimeDescriptorArray == VK_TRUE, features12.descriptorBindingPartiallyBound == VK_TRUE, features12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE, features12.shaderStorageImageArrayNonUniformIndexing == VK_TRUE, features12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE, features12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE, features12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE, features.features.shaderSampledImageArrayDynamicIndexing == VK_TRUE, candidate.limits.maxBoundDescriptorSets};
                 if (AgcDriver::Graphics::BindlessUnsupported(support).has_value() || features.features.shaderInt64 != VK_TRUE) continue;
                 VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
-                VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &subgroup};
+                VkPhysicalDeviceDescriptorIndexingPropertiesEXT indexingLimits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES_EXT, &subgroup};
+                VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &indexingLimits};
                 physicalProperties2(physical, &props2);
                 if ((subgroup.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) == 0u) continue;
+                Context probeContext{};
+                probeContext.limits = candidate.limits;
+                probeContext.descriptorIndexingLimits = indexingLimits;
+                probeContext.imageTableCapacity = AgcDriver::Graphics::ImageTableCapacity(probeContext);
+                probeContext.samplerTableCapacity = AgcDriver::Graphics::SamplerTableCapacity(probeContext);
+                if (DescriptorHeap::Unfit(DescriptorHeap::DeviceCapacities(probeContext)).has_value()) continue;
                 std::uint32_t queueCount = 0;
                 queues(physical, &queueCount, nullptr);
                 std::vector<VkQueueFamilyProperties> families(queueCount);
@@ -191,13 +205,14 @@ public:
             VkPhysicalDeviceFeatures enabled{};
             enabled.shaderInt64 = VK_TRUE;
             enabled.shaderInt16 = supported.features.shaderInt16;
+            enabled.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
             const float priority = 1;
             VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
             queue.queueFamilyIndex = family;
             queue.queueCount = 1;
             queue.pQueuePriorities = &priority;
             std::vector<const char*> extensionNames{VK_EXT_ROBUSTNESS_2_EXTENSION_NAME};
-            if (hasExtension(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) extensionNames.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+            extensionNames.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
             if (enabled12.timelineSemaphore == VK_TRUE) extensionNames.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
             VkDeviceCreateInfo device{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &enabled12};
             device.queueCreateInfoCount = 1;
@@ -477,8 +492,16 @@ private:
 class HostMemory final : public BindlessMemory {
 public:
     bool Read(std::uint64_t address, std::span<std::uint32_t> words) override {
-        std::lock_guard lock(mutex);
-        if (std::exchange(failRead, false)) throw std::runtime_error("injected texture table read failure");
+        std::unique_lock lock(mutex);
+        if (std::exchange(stallNext, false)) {
+            stalled = true;
+            readState.notify_all();
+            readState.wait(lock, [&] { return !stalled; });
+        }
+        if (failReads != 0u) {
+            --failReads;
+            throw std::runtime_error("injected texture table read failure");
+        }
         reads += words.size();
         if (!mappedLocked(address, words.size() * 4u)) return false;
         std::memcpy(words.data(), reinterpret_cast<const void*>(address), words.size() * 4u);
@@ -524,9 +547,26 @@ public:
         holes.clear();
         ++mapping;
     }
-    void FailNextRead() {
+    void StallNextRead() {
         std::lock_guard lock(mutex);
-        failRead = true;
+        stallNext = true;
+    }
+    bool WaitForStalledRead() {
+        std::unique_lock lock(mutex);
+        return readState.wait_for(lock, std::chrono::seconds(10), [&] { return stalled; });
+    }
+    void ResumeRead() {
+        std::lock_guard lock(mutex);
+        stalled = false;
+        stallNext = false;
+        readState.notify_all();
+    }
+    void FailNextRead() {
+        FailReads(1u);
+    }
+    void FailReads(std::uint32_t count) {
+        std::lock_guard lock(mutex);
+        failReads = count;
     }
     std::uint64_t Reads() {
         std::lock_guard lock(mutex);
@@ -544,7 +584,10 @@ private:
     std::uint64_t generation = 1;
     std::uint64_t mapping = 1;
     std::uint64_t reads = 0;
-    bool failRead = false;
+    std::uint32_t failReads = 0;
+    bool stallNext = false;
+    bool stalled = false;
+    std::condition_variable readState;
 };
 
 class TestResolver final : public BindlessResolver {
@@ -569,6 +612,15 @@ public:
     BindlessResolution Commit(const BindlessPrepared& prepared) override {
         ++commits;
         auto image = *std::static_pointer_cast<std::uint32_t>(prepared.state);
+        if (failCommits != 0u && image == failImage) {
+            --failCommits;
+            Check(VK_ERROR_OUT_OF_DEVICE_MEMORY, "injected heap allocation");
+        }
+        if (auto hook = std::exchange(onCommit, nullptr); hook != nullptr) hook();
+        if (std::exchange(remapDuringCommit, false)) {
+            memory.Remap();
+            throw std::runtime_error("AGC graphics: the test surface moved while it was committed");
+        }
         if (reused.contains(image)) image = (image + Remapped) % DistinctImages;
         BindlessResolution resolution;
         resolution.value = DeviceImageValue{0u, prepared.key[2] & 0xffu, 0u, 0u};
@@ -592,6 +644,10 @@ public:
     }
     std::uint64_t Surface(std::uint32_t image) const { return surfaces + static_cast<std::uint64_t>(image) * TextureService::PageBytes; }
 
+    std::uint32_t failCommits = 0;
+    std::uint32_t failImage = 0;
+    bool remapDuringCommit = false;
+    std::function<void()> onCommit;
     std::atomic<std::uint64_t> prepares{0};
     std::atomic<std::uint64_t> commits{0};
     std::atomic<std::uint64_t> refreshes{0};
@@ -870,7 +926,6 @@ void serviceTests(const Device& device) {
     const auto refused = service.Find(fixture.Key(6u));
     Require(refused.has_value() && refused->fault != 0u && service.Totals().misses == afterMiss.misses, "a T# over an unmapped surface did not become a cached refusal");
     fixture.memory->Remap();
-    service.Revalidate(recorder);
     service.Serve(served, recorder);
     fixture.Dispatch(recorder, 0x501u);
     recorder.Submit();
@@ -928,7 +983,7 @@ void stormTests(const Device& device) {
         const auto before = fixture.table->Totals();
         service.Serve(served, recorder);
         fixture.Dispatch(recorder, 0x800u);
-        AgcDriver::Graphics::RecordMemoryBarrier(fixture.context, recorder.Commands(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+        AgcDriver::Graphics::RecordMemoryBarrier(fixture.context, recorder.Commands(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         fixture.Dispatch(recorder, 0x801u);
         Present(service, recorder);
         const auto ring = fixture.table->Totals();
@@ -959,7 +1014,7 @@ void stormTests(const Device& device) {
         const auto createdBefore = service.Totals().created;
         service.Serve(served, recorder);
         fixture.Dispatch(recorder, 0x900u + frames * 2u);
-        AgcDriver::Graphics::RecordMemoryBarrier(fixture.context, recorder.Commands(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+        AgcDriver::Graphics::RecordMemoryBarrier(fixture.context, recorder.Commands(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         fixture.Dispatch(recorder, 0x901u + frames * 2u);
         Present(service, recorder);
         const auto after = fixture.table->Totals();
@@ -1012,6 +1067,42 @@ void fullTests(const Device& device) {
     Require(refused, "a table larger than the key table was not refused when every entry is in use");
     recorder.Sync();
     std::cout << "full key table: " << afterSecond.evicted << " idle entries evicted for the served table, the evicted table completed again on its next use, an oversized table refused\n";
+}
+
+void serveSubmitTests(const Device& device) {
+    Fixture fixture(device, 64u, 64u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 10u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    const std::array<std::uint64_t, 1> idle{service.Register(fixture.Registration(100u, 10u))};
+    service.Serve(idle, recorder);
+    Advance(recorder);
+    const auto grown = service.Register(fixture.Registration(200u, 16u));
+    std::uint64_t submitted = 0;
+    fixture.resolver->onCommit = [&] {
+        static_cast<void>(recorder.Commands());
+        recorder.Submit();
+        submitted = recorder.OpenSerial();
+    };
+    const auto before = recorder.OpenSerial();
+    const std::array<std::uint64_t, 2> both{older[0], grown};
+    service.Serve(both, recorder);
+    const auto counts = service.Totals();
+    Require(submitted == before + 1u, "the resolver did not submit inside the serve");
+    Require(counts.fullEvictions != 0u && counts.evicted != 0u, "the served tables did not overflow the key table");
+    for (std::uint32_t record = 0; record < 10u; ++record) Require(service.Find(fixture.Key(record)).has_value(), "a submit inside a serve let eviction take a table served earlier in the same call");
+    for (std::uint32_t record = 200u; record < 216u; ++record) Require(service.Find(fixture.Key(record)).has_value(), "the table being served lost an entry to eviction");
+    std::uint32_t evictedIdle = 0;
+    for (std::uint32_t record = 100u; record < 110u; ++record) evictedIdle += service.Find(fixture.Key(record)).has_value() ? 0u : 1u;
+    Require(evictedIdle == counts.evicted, "eviction inside the serve took entries other than the idle table's");
+    recorder.Sync();
+    std::cout << "submit inside a serve: " << counts.evicted << " idle entries evicted, both tables of the serve kept\n";
 }
 
 void perUseTests(const Device& device) {
@@ -1108,6 +1199,7 @@ void descriptorReuseTests(const Device& device) {
 
 void budgetTests(const Device& device) {
     Fixture fixture(device);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
     Recorder recorder(fixture.context, device.Timeline());
     recorder.Activate();
     TextureService::Options options;
@@ -1115,9 +1207,11 @@ void budgetTests(const Device& device) {
     options.budgetBytes = 16u * TextureService::PageBytes;
     options.idleSubmits = 1u;
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
-    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
-    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 40u))};
-    service.Serve(served, recorder);
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.Registration(28u, 12u))};
+    service.Serve(newer, recorder);
     Require(service.Totals().pinnedBytes == 40u * TextureService::PageBytes, "pinned bytes do not count one surface per image");
     service.Revalidate(recorder);
     Require(service.Totals().evicted == 0u, "entries used by the open batch were evicted");
@@ -1126,15 +1220,18 @@ void budgetTests(const Device& device) {
     service.Revalidate(recorder);
     const auto counts = service.Totals();
     Require(counts.evicted == 28u && counts.pinnedBytes == 12u * TextureService::PageBytes, "budget eviction did not drop the oldest idle entries down to three quarters of the budget: " + std::to_string(counts.evicted) + " evicted, " + std::to_string(counts.pinnedBytes) + " bytes pinned");
+    for (std::uint32_t record = 0; record < 40u; ++record) Require(service.Find(fixture.Key(record)).has_value() == (record >= 28u), "budget eviction did not keep the 12 most recently served entries");
     const auto pending = fixture.table->Heap().PendingReleases();
     recorder.Sync();
     service.Publish(recorder);
+    recorder.Sync();
     Require(pending != 0u && fixture.table->Heap().PendingReleases() == 0u, "evicted slots were not freed after their retire serial");
     std::cout << "budget eviction: " << counts.evicted << " idle entries evicted to " << counts.pinnedBytes / TextureService::PageBytes << " pinned surfaces\n";
 }
 
 void liveBudgetTests(const Device& device) {
     Fixture fixture(device);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
     Recorder recorder(fixture.context, device.Timeline());
     recorder.Activate();
     std::uint64_t live = 64u * TextureService::PageBytes;
@@ -1144,9 +1241,11 @@ void liveBudgetTests(const Device& device) {
     options.budgetSource = [&live] { return live; };
     options.idleSubmits = 1u;
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
-    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
-    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 40u))};
-    service.Serve(served, recorder);
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.Registration(28u, 12u))};
+    service.Serve(newer, recorder);
     Advance(recorder);
     Advance(recorder);
     service.Revalidate(recorder);
@@ -1156,11 +1255,13 @@ void liveBudgetTests(const Device& device) {
     service.Revalidate(recorder);
     counts = service.Totals();
     Require(counts.evicted == 28u && counts.pinnedBytes == 12u * TextureService::PageBytes && counts.budgetBytes == live, "a smaller live budget did not evict the oldest idle entries down to three quarters of it: " + std::to_string(counts.evicted) + " evicted, " + std::to_string(counts.pinnedBytes) + " bytes pinned");
+    for (std::uint32_t record = 0; record < 40u; ++record) Require(service.Find(fixture.Key(record)).has_value() == (record >= 28u), "a smaller live budget did not keep the 12 most recently served entries");
     live = 0u;
     service.Revalidate(recorder);
     Require(service.Totals().budgetBytes == 16u * TextureService::PageBytes, "a live budget source with no reading did not keep the last budget");
     recorder.Sync();
     service.Publish(recorder);
+    recorder.Sync();
     std::cout << "live budget: nothing evicted under 64 surfaces, " << counts.evicted << " idle entries evicted when it fell to 16\n";
 }
 
@@ -1311,6 +1412,25 @@ void driverTests(const Device& device) {
     AgcDriver::Graphics::TextureDetiler detiler(context);
     context.detiler = &detiler;
     GuestBlock block;
+    {
+        AgcDriver::Graphics::GuestBindlessMemory memory;
+        const auto address = reinterpret_cast<std::uintptr_t>(block.memory);
+        std::array<std::uint32_t, 1> words{};
+        bool deferred = false;
+        {
+            std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+            std::thread background([&] {
+                try {
+                    static_cast<void>(memory.Read(address, words));
+                } catch (const std::runtime_error& error) {
+                    deferred = std::string_view(error.what()) == "bindless descriptor read deferred while the GPU lock is busy";
+                }
+            });
+            background.join();
+            Require(deferred, "a background descriptor read did not defer under the GPU lock");
+        }
+        Require(memory.Read(address, words), "a deferred descriptor read did not recover when the GPU lock was released");
+    }
     ShaderRecompiler::ImageResource image{};
     image.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
     image.dimension = ShaderRecompiler::RdnaImageDimension::Dim2D;
@@ -1640,17 +1760,17 @@ void r128Tests(const Device& device) {
     const std::uint64_t WideInterface = ResourceMaterializer::RegisterBindlessInterface(wide, wideModes);
     Require(Interface != WideInterface, "a 128-bit image interface shares its id with the 256-bit one");
     {
-        std::set<std::uint64_t> seen{WideInterface};
+        std::map<std::uint64_t, std::string> seen{{WideInterface, "the 256-bit image"}};
         const auto checkDistinct = [&](auto mutate, const char* label) {
             auto variant = wide;
             mutate(variant);
             const auto sameModesId = ResourceMaterializer::RegisterBindlessInterface(variant, wideModes);
-            Require(seen.insert(sameModesId).second, std::string("bindless interface id collided across ") + label + " with shared modes");
+            Require(seen.emplace(sameModesId, label).second, std::string("bindless interface id collided across ") + label + " with shared modes");
             const auto rebuiltModes = ResourceMaterializer::RuntimeImageModes(variant);
             if (!rebuiltModes.empty()) {
                 const auto rebuiltId = ResourceMaterializer::RegisterBindlessInterface(variant, rebuiltModes);
-                Require(rebuiltId != WideInterface, std::string("bindless interface id collided across ") + label + " with rebuilt modes");
-                seen.insert(rebuiltId);
+                const auto [owner, inserted] = seen.emplace(rebuiltId, label);
+                Require(inserted || owner->second == label, std::string("bindless interface id with rebuilt modes for ") + label + " collided with " + owner->second);
             }
         };
         checkDistinct([](ShaderRecompiler::ImageResource& v) { v.gathered = true; }, "gathered");
@@ -1766,6 +1886,60 @@ void stateConsistencyTests(const Device& device) {
         Fixture fixture(device);
         Recorder recorder(fixture.context, device.Timeline());
         recorder.Activate();
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+        struct ResumeOnExit {
+            HostMemory& memory;
+            ~ResumeOnExit() { memory.ResumeRead(); }
+        } resume{*fixture.memory};
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        fixture.memory->StallNextRead();
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 1u))};
+        Require(fixture.memory->WaitForStalledRead(), "the primer did not begin reading the test table");
+        service.Serve(served, recorder);
+        const auto resident = service.Find(fixture.Key(0u));
+        Require(resident && resident->fault == 0u, "Serve did not take over a blocked primer read");
+        fixture.memory->ResumeRead();
+        recorder.Sync();
+    }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 2u))};
+        fixture.resolver->failImage = fixture.records[0].image;
+        fixture.resolver->failCommits = 2u;
+        service.Serve(served, recorder);
+        const auto other = service.Find(fixture.Key(1u));
+        Require(!service.Find(fixture.Key(0u)).has_value() && other && other->fault == 0u, "a temporary allocation error on one table record failed the draw, was cached as a texture fault or kept the other record out");
+        Require(service.Totals().deferredKeys == 2u, "the record whose allocation failed was not kept for a retry: " + std::to_string(service.Totals().deferredKeys) + " deferred");
+        service.Serve(served, recorder);
+        const auto retried = service.Find(fixture.Key(0u));
+        Require(retried && retried->fault == 0u, "allocation recovery did not retry the pending texture");
+        recorder.Sync();
+    }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 1u))};
+        fixture.resolver->remapDuringCommit = true;
+        service.Serve(served, recorder);
+        const auto resolved = service.Find(fixture.Key(0u));
+        Require(resolved && resolved->fault == 0u && service.Totals().deferredKeys == 1u, "a refusal made while the mapping changed failed the draw or was cached instead of resolved again");
+        recorder.Sync();
+    }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
         TextureService::Options options;
         options.worker = false;
         TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
@@ -1782,6 +1956,16 @@ void stateConsistencyTests(const Device& device) {
         service.Serve(served, recorder);
         const auto resolved = service.Find(fixture.Key(0u));
         Require(resolved && resolved->fault == 0u, "Serve could not retry the failed table read");
+        recorder.Sync();
+    }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+        fixture.memory->FailReads(2u);
+        const auto id = service.Register(fixture.Registration(0u, 1u));
+        Require(service.WaitPrimed(id, 10000u), "the worker did not read a table again after both of its background reads failed");
         recorder.Sync();
     }
     {
@@ -1933,6 +2117,53 @@ void stateConsistencyTests(const Device& device) {
         Require(resident && resident->fault == 0u, "a refusal prepared before remapping was installed after remapping");
         recorder.Sync();
     }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.idleSubmits = 1u;
+        options.maxIdleTables = 2u;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        for (std::uint32_t index = 0u; index < 4u; ++index) {
+            const auto id = service.Register(fixture.Registration(index, 1u));
+            Require(service.WaitPrimed(id, 10000u) && service.Primed(id), "the worker did not finish its unserved table");
+        }
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        service.Revalidate(recorder);
+        Require(service.Registrations().size() == 4u, "the table limit reclaimed recently primed tables");
+        Advance(recorder);
+        Advance(recorder);
+        service.Revalidate(recorder);
+        Require(service.Registrations().size() == options.maxIdleTables, "unserved primed tables could not be reclaimed");
+        recorder.Sync();
+    }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.lazy = true;
+        options.worker = false;
+        options.idleSubmits = 1u;
+        options.maxIdleTables = 2u;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        for (std::uint32_t index = 0u; index < 4u; ++index) static_cast<void>(service.Register(fixture.Registration(index, 1u)));
+        service.Revalidate(recorder);
+        Require(service.Registrations().size() == 4u, "the table limit reclaimed recent lazy registrations");
+        const auto recent = service.Register(fixture.Registration(4u, 1u));
+        Advance(recorder);
+        Advance(recorder);
+        const std::array<std::uint64_t, 1> served{recent};
+        service.Serve(served, recorder);
+        service.Revalidate(recorder);
+        const auto kept = service.Registrations();
+        Require(kept.size() == options.maxIdleTables, "unserved lazy registrations could not be reclaimed: " + std::to_string(kept.size()) + " kept");
+        Require(std::ranges::any_of(kept, [&](const AgcDriver::Graphics::BindlessTableRegistration& registration) { return registration == fixture.Registration(4u, 1u); }), "the table limit reclaimed a lazy registration served in the open batch");
+        Require(service.Register(fixture.Registration(0u, 1u)) != 0u && service.Registrations().size() == options.maxIdleTables + 1u, "a reclaimed lazy registration could not register again");
+        recorder.Sync();
+    }
     std::cout << "state consistency: resident-rewrite surface invalidation, lazy per-use refresh, replacement rollback, unmapped remap, prepared redecode, and idle table reclamation passed\n";
 }
 
@@ -1968,6 +2199,7 @@ int main(int argc, char** argv) {
         lazyTests(*device);
         stormTests(*device);
         fullTests(*device);
+        serveSubmitTests(*device);
         perUseTests(*device);
         descriptorReuseTests(*device);
         budgetTests(*device);

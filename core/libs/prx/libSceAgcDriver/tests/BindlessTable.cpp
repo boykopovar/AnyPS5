@@ -90,7 +90,12 @@ public:
             info.ppEnabledExtensionNames = &portability;
 #endif
             const auto instanceResult = function<PFN_vkCreateInstance>("vkCreateInstance")(&info, nullptr, &instance);
-            if (instanceResult == VK_ERROR_INCOMPATIBLE_DRIVER) throw AgcDriver::VulkanUnavailable("vkCreateInstance: Vulkan result " + std::to_string(instanceResult));
+#ifdef __APPLE__
+            const bool unavailable = instanceResult == VK_ERROR_INCOMPATIBLE_DRIVER || instanceResult == VK_ERROR_EXTENSION_NOT_PRESENT;
+#else
+            const bool unavailable = instanceResult == VK_ERROR_INCOMPATIBLE_DRIVER;
+#endif
+            if (unavailable) throw AgcDriver::VulkanUnavailable("vkCreateInstance: Vulkan result " + std::to_string(instanceResult));
             Check(instanceResult, "vkCreateInstance");
             std::uint32_t count = 0;
             const auto enumerate = function<PFN_vkEnumeratePhysicalDevices>("vkEnumeratePhysicalDevices");
@@ -122,6 +127,7 @@ public:
                 if (extensions(physical, nullptr, &extCount, candidateExtensions.data()) != VK_SUCCESS) continue;
                 const auto candidateHas = [&](const char* name) { return std::any_of(candidateExtensions.begin(), candidateExtensions.end(), [&](const VkExtensionProperties& item) { return std::strcmp(item.extensionName, name) == 0; }); };
                 if (!candidateHas(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME)) continue;
+                if (!candidateHas(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) continue;
                 VkPhysicalDeviceRobustness2FeaturesEXT robustness{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
                 VkPhysicalDeviceVulkan12Features features12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &robustness};
                 VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &features12};
@@ -143,8 +149,11 @@ public:
                 queues(physical, &queueCount, nullptr);
                 std::vector<VkQueueFamilyProperties> families(queueCount);
                 queues(physical, &queueCount, families.data());
-                std::uint32_t candidateFamily = 0;
-                while (candidateFamily < queueCount && (families[candidateFamily].queueFlags & VK_QUEUE_COMPUTE_BIT) == 0) ++candidateFamily;
+                std::uint32_t candidateFamily = queueCount;
+                for (std::uint32_t index = 0; index < queueCount; ++index) {
+                    if ((families[index].queueFlags & VK_QUEUE_COMPUTE_BIT) == 0) continue;
+                    if (candidateFamily == queueCount || (families[candidateFamily].timestampValidBits == 0u && families[index].timestampValidBits != 0u)) candidateFamily = index;
+                }
                 if (candidateFamily >= queueCount) continue;
                 context.physical = physical;
                 properties = candidate;
@@ -180,7 +189,7 @@ public:
             queue.queueCount = 1;
             queue.pQueuePriorities = &priority;
             std::vector<const char*> extensionNames{VK_EXT_ROBUSTNESS_2_EXTENSION_NAME};
-            if (hasExtension(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) extensionNames.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+            extensionNames.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
             if (enabled12.timelineSemaphore == VK_TRUE) extensionNames.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
             VkDeviceCreateInfo device{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &enabled12};
             device.queueCreateInfoCount = 1;
@@ -507,11 +516,11 @@ void keyTests() {
 }
 
 struct Fixture {
-    Fixture(const Device& device, std::uint32_t records, std::uint32_t missing, std::uint32_t list, std::uint32_t workingSet = 0u, std::uint32_t ringCapacity = BindlessTable::DefaultRingCapacity, std::uint32_t peakSlots = 0u) : context(device.GetContext()) {
+    Fixture(const Device& device, std::uint32_t records, std::uint32_t missing, std::uint32_t list, std::uint32_t workingSet = 0u, std::uint32_t ringCapacity = BindlessTable::DefaultRingCapacity, std::uint32_t peakSlots = 0u, std::uint32_t fixedBuckets = 0u) : context(device.GetContext()) {
         const auto capacities = DescriptorHeap::DeviceCapacities(context);
         const auto neededSlots = std::max(peakSlots, records + 1u);
         Require(capacities.sampledImages >= neededSlots, "the device's update-after-bind sampled image limit is below the test's peak slots (" + std::to_string(neededSlots) + "): " + std::to_string(capacities.sampledImages));
-        table = std::make_unique<BindlessTable>(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), capacities.sampledImages, std::min(capacities.storageImages, 64u)}, DeviceImageKeys::InitialBuckets, DeviceImageKeys::MaxBuckets, ringCapacity);
+        table = std::make_unique<BindlessTable>(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), capacities.sampledImages, std::min(capacities.storageImages, 64u)}, fixedBuckets != 0u ? fixedBuckets : DeviceImageKeys::InitialBuckets, fixedBuckets != 0u ? fixedBuckets : DeviceImageKeys::MaxBuckets, ringCapacity);
         images = std::make_unique<Images>(context, DistinctImages);
         pipeline = std::make_unique<LookupPipeline>(context, table->Heap(), images->View(0));
         total = records + missing;
@@ -752,8 +761,14 @@ void discardTests(const Device& device) {
     Require(Mismatches(initial->Bytes(), Threads, [&](std::uint32_t id) { return fixture.Expected(id, Iterations, false, imageOf, modeOf); }, "initial lookup before discard") == 0u, "initial lookup before discard failed");
     Require(!table.TakeMisses().empty(), "missing keys were not reported before ForgetReportedMisses");
     table.ForgetReportedMisses();
-    const auto changed = std::ranges::find_if(fixture.order, [](std::uint32_t key) { return key < Records; });
-    Require(changed != fixture.order.end(), "the discard fixture does not sample a resident key");
+    std::optional<std::uint32_t> changed;
+    for (std::uint32_t id = 0; id < Threads && !changed; ++id) {
+        for (std::uint32_t iteration = 0; iteration < Iterations && !changed; ++iteration) {
+            const auto key = fixture.order[(id * 7u + iteration * 131u) & fixture.listMask];
+            if (key < Records) changed = key;
+        }
+    }
+    Require(changed.has_value(), "the discard fixture does not sample a resident key");
     const auto updated = *changed;
     ++modeOf[updated];
     Require(table.Insert(RecordKey(updated), DeviceImageValue{fixture.slots[updated], modeOf[updated], 0u, 0u}) == DeviceImageKeys::Insertion::Updated,
@@ -931,6 +946,79 @@ void growthTests(const Device& device) {
     failures += Mismatches(results[2]->Bytes(), Threads, [&](std::uint32_t id) { return fixture.Expected(id, Iterations, false, grownImage, grownMode); }, "lookup after a second growth");
     Require(failures == 0u, std::to_string(failures) + " invocations read wrong bindless results across key table growth");
     std::cout << "key table growth across batches in flight passed: " << bucketsAtFirst << " -> " << bucketsAtMiddle << " -> " << bucketsAtEnd << " buckets\n";
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+}
+
+void displacementTests(const Device& device) {
+    constexpr std::uint32_t Buckets = 64u;
+    constexpr std::uint32_t Records = 4096u;
+    constexpr std::uint32_t List = 64u;
+    constexpr std::uint32_t Groups = 1u;
+    constexpr std::uint32_t Threads = Groups * 64u;
+    constexpr std::uint32_t Iterations = 1u;
+    constexpr std::uint32_t Home = 10u;
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    Fixture fixture(device, 0u, Records, List, 0u, BindlessTable::DefaultRingCapacity, Table::ProbeSteps + 2u, Buckets);
+    auto& table = *fixture.table;
+    const auto homeOf = [&](std::uint32_t record) { return Table::Hash(RecordKey(record)) & (Buckets - 1u); };
+    std::vector<std::uint32_t> first;
+    std::vector<std::uint32_t> pushed;
+    std::vector<std::uint32_t> late;
+    for (std::uint32_t record = 0; record < Records; ++record) {
+        const auto home = homeOf(record);
+        if (home == Home && first.empty()) {
+            first.push_back(record);
+        } else if (home == Home && late.empty()) {
+            late.push_back(record);
+        } else if (home == Home + 1u && pushed.size() + 1u < Table::ProbeSteps) {
+            pushed.push_back(record);
+        }
+    }
+    Require(first.size() == 1u && late.size() == 1u && pushed.size() + 1u == Table::ProbeSteps, "no collision fixture for the fixed-size bindless table");
+    std::vector<std::uint32_t> residents = first;
+    residents.insert(residents.end(), pushed.begin(), pushed.end());
+    std::vector<std::uint32_t> all = residents;
+    all.push_back(late[0]);
+    for (std::uint32_t index = 0; index < List; ++index) fixture.order[index] = all[index % all.size()];
+    std::memcpy(fixture.indices->Bytes().data(), fixture.order.data(), fixture.order.size() * 4u);
+    std::array<std::shared_ptr<Buffer>, 2> results;
+    for (auto& result : results) result = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    std::vector<std::uint32_t> imageOf(fixture.total, ~0u);
+    std::vector<std::uint32_t> modeOf(fixture.total, 0u);
+    const auto insert = [&](std::uint32_t record) {
+        const auto slot = table.Heap().AllocateImage(DescriptorHeap::Array::SampledImages, fixture.images->View(record % DistinctImages), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        Require(table.Insert(RecordKey(record), DeviceImageValue{slot, RecordMode(record), 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "a bindless record of the collision fixture was not inserted");
+    };
+    for (const auto record : residents) {
+        insert(record);
+        imageOf[record] = record % DistinctImages;
+        modeOf[record] = RecordMode(record);
+    }
+    table.Publish(recorder);
+    fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results[0], 0x811u), Groups);
+    const auto before = table.Totals();
+    Require(before.uploads == 1u && before.buckets == Buckets, "the first publication of the fixed-size table was not one full upload");
+    insert(late[0]);
+    auto movedImage = imageOf;
+    auto movedMode = modeOf;
+    movedImage[late[0]] = late[0] % DistinctImages;
+    movedMode[late[0]] = RecordMode(late[0]);
+    table.Publish(recorder);
+    const auto after = table.Totals();
+    Require(after.buckets == Buckets, "the fixed-size bindless table grew");
+    Require(after.uploads == before.uploads && after.bucketUpdates >= before.bucketUpdates + 2u, "a displacing insert was not published as bucket updates of the new key's and the moved key's buckets");
+    fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results[1], 0x822u), Groups);
+    recorder.OweHostRead();
+    recorder.Submit();
+    recorder.Sync();
+    std::uint32_t failures = 0;
+    failures += Mismatches(results[0]->Bytes(), Threads, [&](std::uint32_t id) { return fixture.Expected(id, Iterations, false, imageOf, modeOf); }, "lookup before the displacing insert");
+    failures += Mismatches(results[1]->Bytes(), Threads, [&](std::uint32_t id) { return fixture.Expected(id, Iterations, false, movedImage, movedMode); }, "lookup after an incremental publication that moved a resident key");
+    Require(failures == 0u, std::to_string(failures) + " invocations read wrong bindless results after a key moved inside its probe window");
+    std::cout << "probe window displacement passed: " << (after.bucketUpdates - before.bucketUpdates) << " bucket updates, " << Buckets << " buckets\n";
     recorder.Sync();
     recorder.FlushDeferredReleases();
 }
@@ -1113,6 +1201,7 @@ int main(int argc, char** argv) {
         gpuTests(*device);
         dedupTests(*device);
         growthTests(*device);
+        displacementTests(*device);
         discardTests(*device);
         return 0;
     } catch (const std::exception& error) {
