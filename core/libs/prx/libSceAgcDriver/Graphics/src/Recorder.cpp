@@ -4215,6 +4215,7 @@ void Recorder::ReserveKept(std::size_t objects) {
     ensureOpen();
     auto& kept = open->kept;
     if (objects > kept.max_size() - kept.size()) throw std::length_error("recorded owner count exceeds the batch capacity");
+    prepareRetention(objects);
     const auto needed = kept.size() + objects;
     if (needed <= kept.capacity()) return;
     const auto grown = kept.capacity() <= kept.max_size() / 2 ? kept.capacity() * 2 : kept.max_size();
