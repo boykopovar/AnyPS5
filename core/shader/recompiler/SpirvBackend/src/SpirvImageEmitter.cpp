@@ -293,6 +293,36 @@ std::uint32_t LayerRowsCoord(SpirvValueEmitContext& ctx, const ImageEmitAccess& 
     return result;
 }
 
+std::uint32_t LodU32(SpirvValueEmitContext& ctx, const ImageEmitAccess& access);
+
+std::uint32_t HasOwnExtent(SpirvEmitterState& state) {
+    return Binary(state, spv::OpINotEqual, TypeBool(state), Binary(state, spv::OpBitwiseAnd, TypeU32(state), state.tableAccess.ownExtent, ConstantU32(state, ImageTableAbi::OwnExtentFlag)), ConstantU32(state, 0u));
+}
+
+std::uint32_t OwnLevelExtent(SpirvEmitterState& state, std::uint32_t axis, std::uint32_t lod) {
+    const auto u32 = TypeU32(state);
+    const auto last = EmitBitFieldUExtract(state, state.tableAccess.ownExtent, ConstantU32(state, axis * ImageTableAbi::OwnExtentBits), ConstantU32(state, ImageTableAbi::OwnExtentBits));
+    const auto base = Binary(state, spv::OpIAdd, u32, last, ConstantU32(state, 1u));
+    if (lod == 0u) return base;
+    const auto level = Binary(state, spv::OpShiftRightLogical, u32, base, Binary(state, spv::OpBitwiseAnd, u32, lod, ConstantU32(state, 31u)));
+    const auto extent = state.module.AllocateId();
+    state.module.AddFunction(spv::OpExtInst, u32, extent, GlslStd450(state), GLSLstd450UMax, level, ConstantU32(state, 1u));
+    return extent;
+}
+
+std::uint32_t OutsideOwnExtent(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t encoded) {
+    auto& state = ctx.state;
+    const auto boolean = TypeBool(state);
+    const auto lod = access.mem.imageHasMip ? LodU32(ctx, access) : 0u;
+    const auto axes = std::min({encoded, RdnaImageDimensionInfoFor(access.image.dimension).spatialComponents, 2u});
+    std::uint32_t outside = 0u;
+    for (std::uint32_t axis = 0; axis < axes; ++axis) {
+        const auto past = Binary(state, spv::OpUGreaterThanEqual, boolean, AddressU32(ctx, access, axis), OwnLevelExtent(state, axis, lod));
+        outside = outside == 0u ? past : Binary(state, spv::OpLogicalOr, boolean, outside, past);
+    }
+    return Binary(state, spv::OpLogicalAnd, boolean, HasOwnExtent(state), outside);
+}
+
 std::uint32_t CoordU32(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     const auto components = RdnaImageDimensionInfoFor(access.image.dimension).coordinateComponents;
     const auto encoded = std::min(components, AddressDimension(access).coordinateComponents);
@@ -300,7 +330,8 @@ std::uint32_t CoordU32(SpirvValueEmitContext& ctx, const ImageEmitAccess& access
         ctx.Fail(access.inst, "has an image address with too few coordinate components");
     }
     const auto component = [&](std::uint32_t index) { return index < encoded ? AddressU32(ctx, access, index) : ConstantU32(ctx.state, 0); };
-    const auto x = component(0);
+    auto x = component(0);
+    if (ctx.state.tableAccess.ownExtent != 0u && encoded != 0u) x = Select(ctx.state, TypeU32(ctx.state), OutsideOwnExtent(ctx, access, encoded), ConstantU32(ctx.state, 0xffffffffu), x);
     if (components == 1u) {
         return x;
     }
@@ -676,10 +707,12 @@ std::uint32_t QueryDimensions(SpirvValueEmitContext& ctx, const ImageEmitAccess&
         state.module.AddFunction(spv::OpImageQueryLevels, TypeU32(state), levels, image);
     }
     const auto inRange = Binary(state, spv::OpULessThan, TypeBool(state), lod, levels);
+    std::uint32_t level = 0u;
     if (info.multisampled != 0u) {
         state.module.AddFunction(spv::OpImageQuerySize, ImageViewSizeType(state, dimension), size, image);
     } else {
-        state.module.AddFunction(spv::OpImageQuerySizeLod, ImageViewSizeType(state, dimension), size, image, Select(state, TypeU32(state), inRange, lod, ConstantU32(state, 0)));
+        level = Select(state, TypeU32(state), inRange, lod, ConstantU32(state, 0));
+        state.module.AddFunction(spv::OpImageQuerySizeLod, ImageViewSizeType(state, dimension), size, image, level);
     }
     const auto components = info.coordinateComponents;
     std::uint32_t result[4] = {ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0), levels};
@@ -690,6 +723,10 @@ std::uint32_t QueryDimensions(SpirvValueEmitContext& ctx, const ImageEmitAccess&
             result[index] = state.module.AllocateId();
             state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), result[index], size, index);
         }
+    }
+    if (state.tableAccess.ownExtent != 0u) {
+        const auto own = HasOwnExtent(state);
+        for (std::uint32_t axis = 0; axis < std::min(info.spatialComponents, 2u); ++axis) result[axis] = Select(state, TypeU32(state), own, OwnLevelExtent(state, axis, level), result[axis]);
     }
     const auto requested = access.mem.imageDimension;
     if ((dimension == RdnaImageDimension::Dim2D || dimension == RdnaImageDimension::Dim2DMsaa) && (requested == RdnaImageDimension::Dim3D || (ReportsLayers(requested) && !GcnGuestShaders()))) {
@@ -1822,7 +1859,8 @@ void EmitByReadOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
             const auto base = state.module.AllocateId();
             state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), base, size, axis);
             const auto shifted = Binary(state, spv::OpShiftRightLogical, TypeU32(state), base, queryLod);
-            return Select(state, TypeU32(state), Binary(state, spv::OpUGreaterThan, TypeBool(state), shifted, ConstantU32(state, 1)), shifted, ConstantU32(state, 1));
+            const auto extent = Select(state, TypeU32(state), Binary(state, spv::OpUGreaterThan, TypeBool(state), shifted, ConstantU32(state, 1)), shifted, ConstantU32(state, 1));
+            return state.tableAccess.ownExtent == 0u ? extent : Select(state, TypeU32(state), HasOwnExtent(state), OwnLevelExtent(state, axis, queryLod), extent);
         };
         const auto width = levelExtent(0u);
         const auto height = levelExtent(1u);
@@ -3550,6 +3588,7 @@ TableAccessResult EmitTableAccess(SpirvValueEmitContext& ctx, const IrValue& ins
         state.tableAccess.uniform = base.source < sources.size() && sources[base.source].tableColumn.has_value() && sources[base.source].tableColumn->selected;
         if (!state.tableAccess.uniform) DecorateTableNonUniform(state, state.tableAccess.element);
         state.tableAccess.dword3 = dword3;
+        if (inst.Opcode() == IrOpcode::ImageQueryDimensions || inst.Opcode() == IrOpcode::ImageRead) state.tableAccess.ownExtent = driverFault;
         const bool swizzled = inst.Opcode() != IrOpcode::ImageQueryDimensions && inst.Opcode() != IrOpcode::ImageQueryLod && ImageOpcodeInfoOf(inst.Opcode()).access != ImageAccess::Atomic;
         for (std::uint32_t component = 0u; swizzled && component < state.tableAccess.swizzle.size(); ++component) {
             const auto selector = Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, dword3, ConstantU32(state, component * 3u)), ConstantU32(state, 7u));

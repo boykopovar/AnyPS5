@@ -76,9 +76,21 @@ alignas(256) constexpr std::array<std::uint32_t, 23> FetchCode{
     0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 23> FetchPairCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0x8f108202u, 0xf4200444u,
+    0x20000000u, 0x9312b011u, 0xf42c0902u, 0x24000010u, 0x360200bfu, 0x7e040280u, 0xf1080308u, 0x00090401u,
+    0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 23> SizeCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0x8f108202u, 0xf4200444u,
     0x20000000u, 0x9312b011u, 0xf42c0802u, 0x24000000u, 0x360200bfu, 0x7e040280u, 0xf0388308u, 0x00090402u,
+    0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 23> MipSizeCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0x8f108202u, 0xf4200444u,
+    0x20000000u, 0x9312b011u, 0xf42c0902u, 0x24000010u, 0x360200bfu, 0x7e040281u, 0xf0380308u, 0x00090402u,
     0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
 
@@ -359,6 +371,7 @@ void RunWritten(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
 
 void RunFetch(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     Prepare(block);
+    Fill(block.Texels(Sized), 6000.25f);
     SetRecord(block, 0, block.Texels(Sized), Wide);
     SetRecord(block, 1, block.Texels(Sized), Narrow);
     const auto result = Compile(device, block, FetchCode);
@@ -366,7 +379,25 @@ void RunFetch(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     std::vector<std::uint32_t> texels(Lanes);
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) texels[lane] = std::bit_cast<std::uint32_t>(block.Texels(Sized)[lane]);
     Require(Dispatch(device, result, 0, FetchCode.data()) == texels, "image table variants: a texel fetch from the largest variant read the wrong texels");
-    Require(Dispatch(device, result, 1, FetchCode.data()) == texels, "image table variants: a texel fetch from a borrowing entry did not read the texels of the texture it borrows, past its own width");
+    std::fill(texels.begin() + Narrow, texels.end(), 0u);
+    Require(Dispatch(device, result, 1, FetchCode.data()) == texels, "image table variants: a texel fetch from a borrowing entry did not read the texels inside its own width and zero past it");
+}
+
+void RunFetchPair(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    constexpr std::uint32_t format16Uint = 11u;
+    Prepare(block);
+    for (std::uint32_t record = 0; record < Records; ++record) SetRecord(block, record, block.Texels(record), Wide, format16Uint);
+    SetRecord(block, 0, block.Texels(Sized), Wide, format16Uint);
+    SetRecord(block, 1, block.Texels(Sized), Narrow, format16Uint);
+    const std::span stored(reinterpret_cast<std::uint16_t*>(block.Texels(Sized)), Wide);
+    for (std::uint32_t texel = 0; texel < Wide; ++texel) stored[texel] = static_cast<std::uint16_t>(0x100u + texel);
+    const auto result = Compile(device, block, FetchPairCode);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    for (const auto [record, width] : {std::array{0u, Wide}, std::array{1u, Narrow}}) {
+        std::vector<std::uint32_t> texels(Lanes);
+        for (std::uint32_t lane = 0; lane + 2u <= width; ++lane) texels[lane] = stored[lane & ~1u];
+        Require(Dispatch(device, result, record, FetchPairCode.data()) == texels, "image table variants: a two-element fetch from the variant " + std::to_string(width) + " texels wide did not stop at its own width");
+    }
 }
 
 void RunSize(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
@@ -377,7 +408,38 @@ void RunSize(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     AgcDriver::GuestMemory::BumpCollectEpoch();
     Require(Dispatch(device, result, 5, SizeCode.data()) == std::vector<std::uint32_t>(Lanes, Wide), "image table variants: an entry outside the family did not report its own width");
     Require(Dispatch(device, result, 0, SizeCode.data()) == std::vector<std::uint32_t>(Lanes, Wide), "image table variants: the largest variant did not report its own width");
-    Require(Dispatch(device, result, 1, SizeCode.data()) == std::vector<std::uint32_t>(Lanes, Wide), "image table variants: a borrowing entry did not report the width of the texture it borrows");
+    Require(Dispatch(device, result, 1, SizeCode.data()) == std::vector<std::uint32_t>(Lanes, Narrow), "image table variants: a borrowing entry did not report the width in its own T#");
+    const auto reused = AgcDriver::Graphics::ImageTableReuses().reused;
+    Require(Dispatch(device, result, 1, SizeCode.data()) == std::vector<std::uint32_t>(Lanes, Narrow), "image table variants: a borrowing entry of a reused table did not report the width in its own T#");
+    Require(AgcDriver::Graphics::ImageTableReuses().reused != reused, "image table variants: a table whose entries are only asked for their size was resolved again instead of reused");
+    Store(device, block.Texels(Sized), Narrow);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(Dispatch(device, result, 0, SizeCode.data()) == std::vector<std::uint32_t>(Lanes, Wide), "image table variants: a wide entry that borrows the narrow one written last did not report the width in its own T#");
+}
+
+void SetMipmappedRecord(const GuestBlock& table, std::uint32_t record, std::uint32_t width, std::uint32_t height) {
+    SetRecord(table, record, table.Texels(0), Wide);
+    auto* image = table.Table() + record * (Stride / 4u) + 4u;
+    constexpr std::uint32_t format8Unorm = 1u;
+    constexpr std::uint32_t standard64KB = 9u;
+    constexpr std::uint32_t lastLevel = 8u;
+    image[1] = (image[1] & 0xffu) | (format8Unorm << 20u) | (((width - 1u) & 3u) << 30u);
+    image[2] = ((width - 1u) >> 2u) | ((height - 1u) << 14u) | (1u << 31u);
+    image[3] = 0xfacu | (lastLevel << 16u) | (standard64KB << 20u) | (Type2D << 28u);
+    image[5] = lastLevel << 4u;
+}
+
+void RunMipSize(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    Prepare(block);
+    SetMipmappedRecord(block, 0, 256u, 256u);
+    SetMipmappedRecord(block, 1, 256u, 128u);
+    SetMipmappedRecord(block, 2, 64u, 256u);
+    const auto result = Compile(device, block, MipSizeCode);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    for (const auto [record, width, height] : {std::array{0u, 128u, 128u}, std::array{1u, 128u, 64u}, std::array{2u, 32u, 128u}}) {
+        static_cast<void>(Dispatch(device, result, record, MipSizeCode.data()));
+        Require(Output[0] == width && Output[1] == height, "image table variants: mip 1 of variant " + std::to_string(record) + " reported " + std::to_string(Output[0]) + "x" + std::to_string(Output[1]) + ", its own T# holds " + std::to_string(width) + "x" + std::to_string(height));
+    }
 }
 
 void RunDepth(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
@@ -509,7 +571,9 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     RunWritten(device, block);
     RunReusedWritten(device, block);
     RunFetch(device, block);
+    RunFetchPair(device, block);
     RunSize(device, block);
+    RunMipSize(device, block);
     RunDepth(device, block);
     RunRejected(device, block);
     RunThreadDimensions(device, block);
