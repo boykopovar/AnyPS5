@@ -15,6 +15,14 @@ static CURLcode RequireVerifiedPeer(CURL* easy, void* config, void* state) {
     return CURLE_OK;
 }
 
+static void ForgetSession(struct Curl_easy* data, struct connectdata* conn, bool isproxy, int sockindex) {
+    void* session = NULL;
+    if (!SSL_SET_OPTION(primary.sessionid)) return;
+    Curl_ssl_sessionid_lock(data);
+    if (!Curl_ssl_getsessionid(data, conn, isproxy, &session, NULL, sockindex)) Curl_ssl_delsessionid(data, session);
+    Curl_ssl_sessionid_unlock(data);
+}
+
 CURLcode CurlTlsConnect_nid_no_patch(struct Curl_easy* data, struct connectdata* conn, bool isproxy, int sockindex, bool* done) {
     const bool verifyHost = SSL_CONN_CONFIG(verifyhost);
     const curl_ssl_ctx_callback configure = data->set.ssl.fsslctx;
@@ -30,6 +38,7 @@ CURLcode CurlTlsConnect_nid_no_patch(struct Curl_easy* data, struct connectdata*
     }
     if ((flags & MBEDTLS_X509_BADCERT_CN_MISMATCH) == 0) return CURLE_OK;
     failf(data, "Cert verify failed: BADCERT_CN_MISMATCH");
+    ForgetSession(data, conn, isproxy, sockindex);
     conn->ssl[sockindex].use = FALSE;
     return CURLE_PEER_FAILED_VERIFICATION;
 }

@@ -91,6 +91,7 @@ public:
         mbedtls_ssl_conf_read_timeout(&config, TimeoutMilliseconds);
         mbedtls_ssl_conf_authmode(&config, options.requireClientCertificate ? MBEDTLS_SSL_VERIFY_REQUIRED : MBEDTLS_SSL_VERIFY_NONE);
         mbedtls_ssl_conf_ca_chain(&config, &authority, nullptr);
+        mbedtls_ssl_conf_verify(&config, RecordClient, this);
         mbedtls_ssl_conf_session_cache(&config, this, FindSession, StoreSession);
         Require(mbedtls_ssl_conf_own_cert(&config, &certificate, &key) == 0);
         Require(mbedtls_net_bind(&listener, "127.0.0.1", "0", MBEDTLS_NET_PROTO_TCP) == 0);
@@ -142,6 +143,14 @@ private:
     mbedtls_ssl_config config;
     mbedtls_ssl_cache_context cache;
 
+    static int RecordClient(void* opaque, mbedtls_x509_crt* received, int depth, std::uint32_t*) {
+        char name[256];
+        if (depth != 0) return 0;
+        Require(mbedtls_x509_dn_gets(name, sizeof(name), &received->subject) > 0);
+        static_cast<Server*>(opaque)->clientName = name;
+        return 0;
+    }
+
     static int FindSession(void* opaque, const unsigned char* id, std::size_t length, mbedtls_ssl_session* session) {
         auto& server = *static_cast<Server*>(opaque);
         const int result = mbedtls_ssl_cache_get(&server.cache, id, length, session);
@@ -186,11 +195,6 @@ private:
     }
 
     void Exchange(mbedtls_ssl_context& tls) {
-        if (const auto* peer = mbedtls_ssl_get_peer_cert(&tls)) {
-            char name[256];
-            Require(mbedtls_x509_dn_gets(name, sizeof(name), &peer->subject) > 0);
-            clientName = name;
-        }
         for (std::string request; ReadRequest(tls, request); request.clear()) {
             requests.push_back(request);
             for (std::size_t sent = 0; sent < options.reply.size();) {
@@ -493,7 +497,7 @@ void TestSessionReuse(const GuestFiles& files) {
     }
 }
 
-void TestSessionReuseKeepsHostCheck(const GuestFiles& files) {
+void TestRejectedSessionIsNotReused(const GuestFiles& files) {
     Server server({.connections = 3});
     {
         Client client(server, "127.0.0.1");
@@ -505,7 +509,7 @@ void TestSessionReuseKeepsHostCheck(const GuestFiles& files) {
         for (int round = 0; round < 2; ++round) RequireResult(client.Perform(), CURLE_PEER_FAILED_VERIFICATION);
     }
     server.Finish();
-    Require(server.accepted == 3 && server.requests.size() == 1 && server.resumed == 1);
+    Require(server.accepted == 3 && server.requests.size() == 1 && server.resumed == 0);
 }
 
 void TestShutdown(const GuestFiles& files) {
@@ -540,7 +544,7 @@ int main() {
         TestPinnedPublicKey(files);
         TestProtocolVersions(files);
         TestSessionReuse(files);
-        TestSessionReuseKeepsHostCheck(files);
+        TestRejectedSessionIsNotReused(files);
         TestShutdown(files);
     }
     curl_global_cleanup_nid_postfix();
