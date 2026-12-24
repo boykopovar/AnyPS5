@@ -14,11 +14,14 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <memory>
+#include <string>
 #include <system_error>
 #include <vector>
 
 #include <io.h>
+#include <windows.h>
 #endif
 
 namespace {
@@ -84,6 +87,9 @@ int ParseCertificate(mbedtls_x509_crt* chain, const std::filesystem::path& path)
 extern "C" {
 
 int CurlHostRename_nid_no_patch(const char* source, const char* destination);
+#ifdef _WIN32
+extern char* (*Curl_cstrdup)(const char*);
+#endif
 
 int CurlRename_nid_no_patch(const char* source, const char* destination) {
     try {
@@ -103,6 +109,22 @@ int CurlUnlink_nid_no_patch(const char* name) {
     } catch (const std::bad_alloc&) {
         errno = ENOMEM;
         return -1;
+    }
+}
+
+char* CurlHostEnvironment_nid_no_patch(const char* name) {
+    try {
+        const std::wstring variable = HostPath(name).native();
+        std::wstring value;
+        for (DWORD needed = ::GetEnvironmentVariableW(variable.c_str(), nullptr, 0); needed > value.size();
+             needed = ::GetEnvironmentVariableW(variable.c_str(), value.data(), static_cast<DWORD>(value.size())))
+            value.resize(needed);
+        value.resize(std::wcslen(value.c_str()));
+        if (value.empty()) return nullptr;
+        const auto text = std::filesystem::path(value).u8string();
+        return Curl_cstrdup(reinterpret_cast<const char*>(text.c_str()));
+    } catch (const std::bad_alloc&) {
+        return nullptr;
     }
 }
 

@@ -1003,6 +1003,43 @@ static void TestAmbiguousGuestHome() {
 }
 #endif
 
+#ifdef _WIN32
+static void TestNetrcFromHostHome(const std::string& prefix) {
+    const std::string directory = prefix + UniqueSuffix();
+    Require(mkdir_nid_postfix(directory.c_str(), 0755) == 0);
+    const std::wstring saved = [] {
+        std::wstring value(32767, L'\0');
+        value.resize(GetEnvironmentVariableW(L"HOME", value.data(), static_cast<DWORD>(value.size())));
+        return value;
+    }();
+    Require(SetEnvironmentVariableW(L"HOME", ResolvePath_nid_no_patch(directory.c_str()).c_str()) != 0);
+    for (const std::string name : {"/.netrc", "/_netrc"}) {
+        const std::string netrc = directory + name;
+        WriteGuestFile(netrc, "machine 127.0.0.1 login guest password secret\n");
+        auto* easy = curl_easy_init_nid_postfix();
+        Require(easy != nullptr);
+        Server server;
+        const std::string url = "http://127.0.0.1:" + std::to_string(server.port) + "/";
+        std::string responseBody;
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_URL, url.c_str()) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_NOPROXY, "*") == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTP_VERSION, static_cast<std::int64_t>(CURL_HTTP_VERSION_1_0)) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_TIMEOUT, static_cast<std::int64_t>(10)) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_NETRC, static_cast<std::int64_t>(CURL_NETRC_REQUIRED)) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEFUNCTION, Write) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEDATA, &responseBody) == CURLE_OK);
+        Require(curl_easy_perform_nid_postfix(easy) == CURLE_OK);
+        curl_easy_cleanup_nid_postfix(easy);
+        const std::string& request = server.Request();
+        const auto headers = SplitLinesCrlf(request.substr(0, request.find("\r\n\r\n")));
+        Require(HasExactHeader(headers, "Authorization: Basic Z3Vlc3Q6c2VjcmV0"));
+        Require(remove_nid_postfix(netrc.c_str()) == 0);
+    }
+    Require(SetEnvironmentVariableW(L"HOME", saved.empty() ? nullptr : saved.c_str()) != 0);
+    Require(rmdir_nid_postfix(directory.c_str()) == 0);
+}
+#endif
+
 int main() {
 #ifdef _WIN32
     WSADATA data;
@@ -1026,7 +1063,9 @@ int main() {
         TestGuestFileOptions(prefix);
         TestFilesCurlWrites(prefix);
     }
-#ifndef _WIN32
+#ifdef _WIN32
+    for (const std::string prefix : {"/anyps5-curl-home-", "/anyps5-curl-home-\u00e9-", "/anyps5-curl-home-\u0444\u65e5-"}) TestNetrcFromHostHome(prefix);
+#else
     TestInternalLookupsReadGuestEnvironment();
     TestNetrcFromGuestHome();
     TestAmbiguousGuestHome();
