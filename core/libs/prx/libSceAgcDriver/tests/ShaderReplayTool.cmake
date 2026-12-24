@@ -134,11 +134,23 @@ if(NOT code STREQUAL "0" OR NOT output MATCHES "-> mem_([0-9a-f]+)_([0-9a-f]+)\\
 endif()
 set(address "${CMAKE_MATCH_1}")
 set(region "${CMAKE_MATCH_2}")
-file(COPY_FILE "${CAPTURE}/inactive.req" "${directory}/shader_${address}.req")
-file(COPY_FILE "${CAPTURE}/inactive.req" "${directory}/shader_${address}_layer3.req")
+file(COPY_FILE "${CAPTURE}/inactive.req" "${directory}/shader_${address}_layer9.req")
 file(REMOVE "${directory}/mem_${address}_${region}.bin")
-execute_process(COMMAND "${TOOL}" --mem "shader_${address}.req" "shader_${address}_layer3.req"
+execute_process(COMMAND "${TOOL}" --mem "shader_${address}_layer9.req"
     WORKING_DIRECTORY "${directory}" RESULT_VARIABLE code OUTPUT_VARIABLE output ERROR_VARIABLE errors)
-if(NOT code STREQUAL "0" OR NOT EXISTS "${directory}/mem_${address}_${region}.bin" OR NOT EXISTS "${directory}/mem_${address}_layer3_${region}.bin")
-    message(FATAL_ERROR "--mem did not keep the memory of shader_${address}.req and shader_${address}_layer3.req apart: ${code}\n${output}${errors}")
+if(NOT code STREQUAL "0" OR NOT EXISTS "${directory}/mem_${address}_${region}.bin" OR EXISTS "${directory}/mem_${address}_layer9_${region}.bin")
+    message(FATAL_ERROR "--mem named the memory of a request without a Layer location after its file name: ${code}\n${output}${errors}")
+endif()
+execute_process(COMMAND "${TOOL}" --mem "${CAPTURE}/layer.req"
+    WORKING_DIRECTORY "${directory}" RESULT_VARIABLE code OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+if(NOT EXISTS "${directory}/mem_${address}_layer3_${region}.bin" OR NOT EXISTS "${directory}/mem_${address}_${region}.bin")
+    message(FATAL_ERROR "--mem did not keep the memory of a request with Layer location 3 apart: ${code}\n${output}${errors}")
+endif()
+file(REMOVE "${directory}/mem_${address}_${region}.bin")
+file(MAKE_DIRECTORY "${directory}/mem_${address}_${region}.bin")
+execute_process(COMMAND "${TOOL}" --mem "${CAPTURE}/inactive.req"
+    WORKING_DIRECTORY "${directory}" RESULT_VARIABLE code OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+file(REMOVE_RECURSE "${directory}/mem_${address}_${region}.bin")
+if(code STREQUAL "0" OR NOT output MATCHES "could not write mem_${address}_${region}\\.bin")
+    message(FATAL_ERROR "--mem did not report a failed memory write: ${code}\n${output}${errors}")
 endif()
