@@ -118,6 +118,26 @@ static void TestFailedParent() {
     Require(!RecordedHost(child));
     std::filesystem::remove_all(directory);
 }
+static void TestParentChangedBeforeSync() {
+    const std::filesystem::path directory = "kernel_sync_failure";
+    const auto parent = directory / "a_socket";
+    const auto child = parent / "child";
+    std::filesystem::remove_all(directory);
+    std::filesystem::create_directory(directory);
+    CreateSocketFile("kernel_sync_failure/a_socket");
+    PassClockTick();
+    Require(!SyncFails());
+    PassClockTick();
+
+    RecordWrittenPath_nid_no_patch(child);
+    Require(SyncFails());
+    Require(RecordedHost(child));
+
+    Require(std::filesystem::remove(parent));
+    Require(!SyncFails());
+    Require(!RecordedHost(child));
+    std::filesystem::remove_all(directory);
+}
 int main() {
 #ifdef _WIN32
     WSADATA sockets;
@@ -125,6 +145,7 @@ int main() {
 #endif
     TestFailedPath();
     TestFailedParent();
+    TestParentChangedBeforeSync();
     std::filesystem::remove_all("kernel_sync_probe");
     Require(sceKernelMkdir("", 0777) == static_cast<int>(0x80020002u));
     Require(sceKernelMkdir("/", 0777) == static_cast<int>(0x80020011u));
