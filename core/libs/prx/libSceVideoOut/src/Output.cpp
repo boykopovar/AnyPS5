@@ -412,7 +412,7 @@ int APS5_VABI sceVideoOutInitializeOutputOptions(VideoOutOutputOptions* options)
     VideoOutOutputOptions localOptions{};
     localOptions.internalData[0] = VIDEO_OUT_OUTPUT_OPTIONS_FIRST_WORD;
     const bool copied = GuestCopyOut_nid_no_patch(options, &localOptions, sizeof(localOptions));
-    if (!copied) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
