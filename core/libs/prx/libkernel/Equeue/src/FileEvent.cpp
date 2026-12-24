@@ -40,6 +40,7 @@
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -611,8 +612,12 @@ std::uint32_t ModifyHint(HostWatch& host) {
 }
 
 int ReadHostEvents(const HostWatch& host, std::vector<HostEvent>& events) {
+    int queued = 0;
+    if (::ioctl(host.notify, FIONREAD, &queued) != 0) {
+        return errno;
+    }
     alignas(inotify_event) char buffer[16384];
-    for (;;) {
+    while (queued > 0) {
         const auto length = ::read(host.notify, buffer, sizeof(buffer));
         if (length < 0) {
             if (errno == EINTR) {
@@ -623,12 +628,14 @@ int ReadHostEvents(const HostWatch& host, std::vector<HostEvent>& events) {
         if (length == 0) {
             return 0;
         }
+        queued -= static_cast<int>(length);
         for (char* cursor = buffer; cursor < buffer + length;) {
             const auto* event = reinterpret_cast<const inotify_event*>(cursor);
             events.push_back({event->mask, event->cookie});
             cursor += sizeof(inotify_event) + event->len;
         }
     }
+    return 0;
 }
 
 std::unordered_map<std::uint32_t, int> CountMoves(const std::vector<HostEvent>& events) {
@@ -881,6 +888,13 @@ int ChangeAttributes(const Target& target, std::optional<std::int64_t> length, c
             DeliverSetattr(*live, length, keepsWriteTime);
         }
     }
+#ifndef _WIN32
+    for (const auto& live : watches) {
+        if (live->host.ignored) {
+            live->watch->Stop();
+        }
+    }
+#endif
     return result;
 }
 
