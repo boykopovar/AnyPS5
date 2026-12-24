@@ -26,6 +26,7 @@
 #include <system_error>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <zstd.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -52,10 +53,30 @@ static_assert(sizeof(State) == 1072, "State changed: update CanonicalPipelineSta
 static_assert(sizeof(ShaderStages) == 172, "ShaderStages changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update the recipe codec");
-static_assert(sizeof(ShaderRecompiler::CompiledShaderArtifact) == 312, "CompiledShaderArtifact changed: update encodeStage and decodeStage if pipeline creation reads the new field");
-static_assert(sizeof(ShaderRecompiler::ShaderInvocation) == 264, "ShaderInvocation changed: update encodeStage and decodeStage if pipeline creation reads the new field");
-static_assert(sizeof(ShaderRecompiler::DescriptorBinding) == 1016, "DescriptorBinding changed: update encodeStage and decodeStage if pipeline creation reads the new field");
 #endif
+
+struct AnyField {
+    template<typename TField>
+    operator TField() const;
+};
+
+template<typename TStruct, std::size_t... Index>
+constexpr bool bracedWith(std::index_sequence<Index...>) {
+    return requires { TStruct{(static_cast<void>(Index), AnyField{})...}; };
+}
+
+template<typename TStruct, std::size_t Count = 0>
+constexpr std::size_t fieldCount() {
+    if constexpr (bracedWith<TStruct>(std::make_index_sequence<Count + 1>{})) {
+        return fieldCount<TStruct, Count + 1>();
+    } else {
+        return Count;
+    }
+}
+
+static_assert(fieldCount<ShaderRecompiler::CompiledShaderArtifact>() == 40, "CompiledShaderArtifact changed: update encodeStage and decodeStage if pipeline creation reads the new field");
+static_assert(fieldCount<ShaderRecompiler::ShaderInvocation>() == 15, "ShaderInvocation changed: update encodeStage and decodeStage if pipeline creation reads the new field");
+static_assert(fieldCount<ShaderRecompiler::DescriptorBinding>() == 31, "DescriptorBinding changed: update encodeStage and decodeStage if pipeline creation reads the new field");
 
 constexpr std::uint32_t FileMagic = 0x4c4a5041u;
 // Bumped when the recipe codec, CanonicalPipelineState or the store key change in a way the
