@@ -57,7 +57,7 @@ void Require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-std::vector<std::uint32_t> RecompileProgram(std::span<const std::uint32_t> code, bool ldsLockFences, bool sharedInt64Atomics = false, std::uint32_t waveSize = 32u, std::uint32_t subgroupSize = 32u, bool spannedWaves = false, std::uint32_t spirvVersion = 0x00010600u, std::uint32_t ldsSizeDwords = 4u) {
+std::vector<std::uint32_t> RecompileProgram(std::span<const std::uint32_t> code, bool ldsLockFences, bool sharedInt64Atomics = false, std::uint32_t waveSize = 32u, std::uint32_t subgroupSize = 32u, bool spannedWaves = false, std::uint32_t spirvVersion = 0x00010600u, std::uint32_t ldsSizeDwords = 4u, bool deviceScopeBarriers = false) {
     const std::array<std::uint32_t, 9> capabilities{spv::CapabilityShader, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityInt64Atomics, spv::CapabilityWorkgroupMemoryExplicitLayoutKHR};
     const std::array<std::uint32_t, 4> userData{};
     const std::array<std::string_view, 3> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage", "SPV_KHR_workgroup_memory_explicit_layout"};
@@ -79,6 +79,7 @@ std::vector<std::uint32_t> RecompileProgram(std::span<const std::uint32_t> code,
     request.target.ldsLockFences = ldsLockFences;
     request.target.spannedWaves = spannedWaves;
     request.target.sharedInt64Atomics = sharedInt64Atomics;
+    request.target.deviceScopeLdsMemoryBarriers = deviceScopeBarriers;
     request.layout = {0, 0, 0, 128};
     request.useCache = false;
     auto result = Recompile(request);
@@ -312,7 +313,7 @@ void VerifyExplicitLayout(std::span<const std::uint32_t> words, const std::strin
     }
 }
 
-std::size_t CountNamedVariableAtomics(std::span<const std::uint32_t> words, std::string_view variableName, spv::Op requiredOp = spv::OpNop, bool includePlainLoadStore = false, std::uint32_t loadSemantics = 0u) {
+std::size_t CountNamedVariableAtomics(std::span<const std::uint32_t> words, std::string_view variableName, spv::Op requiredOp = spv::OpNop, bool includePlainLoadStore = false, std::uint32_t loadSemantics = 0u, std::uint32_t loadScope = ~0u) {
     std::uint32_t targetVar = 0u;
     std::map<std::uint32_t, std::uint32_t> constants;
     std::set<std::uint32_t> targetPointers;
@@ -369,7 +370,10 @@ std::size_t CountNamedVariableAtomics(std::span<const std::uint32_t> words, std:
                 case spv::OpAtomicLoad:
                     if (count >= 6u && targetPointers.contains(words[cursor + 3u])) {
                         const auto semantics = constants.find(words[cursor + 5u]);
-                        if (loadSemantics == 0u || (semantics != constants.end() && (semantics->second & loadSemantics) == loadSemantics)) ++atomics;
+                        const auto scope = constants.find(words[cursor + 4u]);
+                        const bool semanticsMatch = loadSemantics == 0u || (semantics != constants.end() && (semantics->second & loadSemantics) == loadSemantics);
+                        const bool scopeMatch = loadScope == ~0u || (scope != constants.end() && scope->second == loadScope);
+                        if (semanticsMatch && scopeMatch) ++atomics;
                     }
                     break;
                 case spv::OpAtomicExchange:
@@ -452,6 +456,9 @@ void CheckNativeSharedInt64() {
     VerifyExplicitLayout(orderedWords, "native ordered LDS exchange");
     Require(CountNamedVariableAtomics(orderedWords, "lds_u64", spv::OpAtomicCompareExchange) >= 2u, "native ordered LDS exchange did not serialize the paired 32-bit update through lds_u64");
     Require(CountNamedVariableAtomics(orderedWords, "lds_u64", spv::OpAtomicLoad, false, spv::MemorySemanticsAcquireMask) >= 1u, "native ordered LDS exchange did not load the old value from lds_u64 with acquire semantics");
+    Require(CountNamedVariableAtomics(orderedWords, "lds_u64", spv::OpAtomicLoad, false, spv::MemorySemanticsAcquireMask, spv::ScopeWorkgroup) >= 1u, "native ordered LDS exchange did not load the old value at workgroup scope");
+    const auto orderedDeviceWords = RecompileProgram(makeCode({DsAddU64, DsOperands, DsCondxchg32RtnB64, DsCondxchgOperands}), false, true, 32u, 32u, false, 0x00010600u, 8u, true);
+    Require(CountNamedVariableAtomics(orderedDeviceWords, "lds_u64", spv::OpAtomicLoad, false, spv::MemorySemanticsAcquireMask, spv::ScopeDevice) >= 1u, "native ordered LDS exchange did not load the old value at device scope with deviceScopeLdsMemoryBarriers");
 
     const auto plainMixedWords = RecompileProgram(makeCode({DsAddU64, DsOperands, 0xd8340000u, 0x00000100u, 0xd8d80000u, 0x0a000001u, 0xd8000004u, 0x00000a01u}), false, true);
     VerifyExplicitLayout(plainMixedWords, "native 64-bit + plain LDS load/store + 32-bit atomic");
