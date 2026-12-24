@@ -404,6 +404,14 @@ void TestClientCertificate(const GuestFiles& files) {
     }
 }
 
+void TestMissingClientCertificateKeepsItsError(const GuestFiles& files) {
+    Server server({.requireClientCertificate = true});
+    Client client(server, "127.0.0.1");
+    client.Set(CURLOPT_CAINFO, files.root.c_str());
+    client.Set(CURLOPT_SSL_VERIFYHOST, std::int64_t{0});
+    RequireResult(client.Perform(), CURLE_SSL_CONNECT_ERROR);
+}
+
 void TestClientCertificateNeedsVerifiedServer(const GuestFiles& files) {
     struct Case {
         const char* host;
@@ -527,6 +535,7 @@ int main() {
         TestTrustedTransfer(files);
         TestPeerVerification(files);
         TestClientCertificate(files);
+        TestMissingClientCertificateKeepsItsError(files);
         TestClientCertificateNeedsVerifiedServer(files);
         TestPinnedPublicKey(files);
         TestProtocolVersions(files);

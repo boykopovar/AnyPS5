@@ -16,7 +16,6 @@ static CURLcode RequireVerifiedPeer(CURL* easy, void* config, void* state) {
 }
 
 CURLcode CurlTlsConnect_nid_no_patch(struct Curl_easy* data, struct connectdata* conn, bool isproxy, int sockindex, bool* done) {
-    const bool verifyPeer = SSL_CONN_CONFIG(verifypeer);
     const bool verifyHost = SSL_CONN_CONFIG(verifyhost);
     const curl_ssl_ctx_callback configure = data->set.ssl.fsslctx;
     data->set.ssl.fsslctx = RequireVerifiedPeer;
@@ -25,7 +24,10 @@ CURLcode CurlTlsConnect_nid_no_patch(struct Curl_easy* data, struct connectdata*
     if (result != CURLE_SSL_CONNECT_ERROR && (result != CURLE_OK || !*done || !verifyHost)) return result;
     const mbedtls_ssl_context* context = Curl_ssl->get_internals(&conn->ssl[sockindex], CURLINFO_TLS_SSL_PTR);
     const uint32_t flags = mbedtls_ssl_get_verify_result(context);
-    if (result != CURLE_OK) return verifyPeer && flags != 0 && flags != UINT32_MAX ? CURLE_PEER_FAILED_VERIFICATION : result;
+    if (result != CURLE_OK) {
+        const bool rejected = flags != 0 && flags != UINT32_MAX && context->conf->authmode == MBEDTLS_SSL_VERIFY_REQUIRED;
+        return rejected ? CURLE_PEER_FAILED_VERIFICATION : result;
+    }
     if ((flags & MBEDTLS_X509_BADCERT_CN_MISMATCH) == 0) return CURLE_OK;
     failf(data, "Cert verify failed: BADCERT_CN_MISMATCH");
     conn->ssl[sockindex].use = FALSE;
