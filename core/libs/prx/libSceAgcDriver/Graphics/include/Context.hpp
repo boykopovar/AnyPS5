@@ -9,6 +9,7 @@
 #include "prx/libc/include/PrimedSharedMutex.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/CommandList.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryBudget.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MemoryPolicy.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -25,6 +26,10 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace AgcDriver {
+class CompileMemory;
+}
 
 namespace AgcDriver::Graphics {
 
@@ -288,13 +293,9 @@ struct Context {
     VkDeviceSize hostImportAlignment = 0;
     mutable std::vector<std::pair<std::pair<VkFormat, std::uint32_t>, bool>> stencilShadowCopyProbes;
     mutable std::vector<std::pair<std::pair<VkFormat, std::uint32_t>, bool>> depthSampleCopyProbes;
-    bool drawInputsInPlace = true;
-    std::size_t drawInputsInPlaceBelow = 0;
-    bool discreteGpu = false;
-    bool integratedGpu = false;
+    MemoryPolicy memoryPolicy{};
     bool hostPointerImport = true;
     bool dmaBufImport = false;
-    bool readTrapsOverHostPointerImports = false;
     bool sparseBinding = false;
     bool sparseResidencyBuffer = false;
     bool sparseResidencyAliased = false;
@@ -424,6 +425,8 @@ struct Context {
     std::array<VkExtent2D, 4> sampleLocationGridSizes{};
     bool shaderStencilExport = false;
     PipelineCacheSynchronization* pipelineCacheSynchronization = nullptr;
+    CompileMemory* compileMemory = nullptr;
+    VkDriverId driverId = VK_DRIVER_ID_MAX_ENUM;
     bool shaderTerminateInvocation = false;
 
     PipelineCacheSynchronization::PipelineUseLock LockPipelineCacheForUse() const {

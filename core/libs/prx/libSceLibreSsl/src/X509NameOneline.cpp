@@ -134,11 +134,24 @@ const NameEntry* EntryAt(const Stack& entries, int index, const char* function) 
     return reinterpret_cast<const NameEntry*>(CopyGuestInPreservingErrno(entries.data + index, function));
 }
 
+bool ParentNeedsData(const LibreSslAsn1Object* object) {
+    return object && object->nid == 0;
+}
+
+bool ParentShortName(const LibreSslAsn1Object* object, std::string& output) {
+    const int nid = LibreSslObjectNid_nid_no_patch(object);
+    if (nid == 0) return false;
+    const char* shortName = LibreSslObjectShortName_nid_no_patch(nid);
+    if (!shortName) return false;
+    output = shortName;
+    return true;
+}
+
 int ParentText(char* buffer, int length, const LibreSslAsn1Object* object) {
     return i2t_ASN1_OBJECT_nid_postfix(buffer, length, object);
 }
 
-constexpr LibreSslObjectNaming ParentNaming{&LibreSslObjectNid_nid_no_patch, &LibreSslObjectShortName_nid_no_patch, &ParentText};
+constexpr LibreSslObjectNaming ParentNaming{&ParentNeedsData, &ParentShortName, &ParentText};
 
 } // namespace
 
@@ -194,14 +207,16 @@ char* LibreSslX509NameOneline_nid_no_patch(const void* name, char* buffer, int l
             objectData = CopyGuestBytesInPreservingErrno(object.data, object.length, __func__);
             object.data = objectData.data();
         };
-        if (object.nid == 0) copyObjectData();
-        const int nid = naming->nid(copied);
+        if (naming->needsData(copied)) copyObjectData();
+        std::string shortNameBuffer;
         const char* shortName = nullptr;
-        char text[80];
-        if (nid == 0 || !(shortName = naming->shortName(nid))) {
+        char text[80]{};
+        if (!naming->shortName(copied, shortNameBuffer)) {
             copyObjectData();
             naming->text(text, sizeof(text), copied);
             shortName = text;
+        } else {
+            shortName = shortNameBuffer.c_str();
         }
         const int nameLength = static_cast<int>(std::strlen(shortName));
         const Asn1String value = CopyGuestInPreservingErrno(entry.value, __func__);
