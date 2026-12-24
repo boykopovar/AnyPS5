@@ -3958,8 +3958,17 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
     if (native.empty() && pipes.empty() && kqueues.empty()) {
         if (ready || timeout == 0) return ready;
         if (timeout < 0) return pause_nid_postfix();
+#ifdef _WIN32
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
+        for (;;) {
+            PreciseSleepUntil(std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(SocketCloseCheckMilliseconds)));
+            if (TimedWait::ReapDeliveryDrain()) return Fail(4);
+            if (std::chrono::steady_clock::now() >= deadline) return 0;
+        }
+#else
         PreciseSleepUs(static_cast<unsigned long long>(timeout) * 1000);
         return 0;
+#endif
     }
     const ReadWatch watch(readers);
     const std::size_t watched = native.size();
@@ -4176,6 +4185,7 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
             readinessDropped = false;
 #ifdef _WIN32
             for (std::size_t i = 0; i < watched; ++i) collect(i, false);
+            if (!ready && expired && timeout > 0 && TimedWait::ReapDeliveryDrain()) return Fail(4);
 #else
             for (std::size_t i = 0; i < watched; ++i) collect(i, i >= socketCount);
 #endif
@@ -4184,6 +4194,9 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
             const auto wake = std::chrono::steady_clock::now() + std::chrono::milliseconds(step);
             PreciseSleepUntil(timeout < 0 ? wake : std::min(deadline, wake));
         }
+#ifdef _WIN32
+        if (TimedWait::ReapDeliveryDrain()) return Fail(4);
+#endif
     }
 }
 

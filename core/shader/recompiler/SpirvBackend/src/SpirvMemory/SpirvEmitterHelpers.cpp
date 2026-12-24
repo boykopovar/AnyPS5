@@ -70,8 +70,13 @@ std::array<std::uint32_t, 3> WorkgroupLocalSize(const ShaderWorkgroupInputInfo& 
     return size;
 }
 
+std::array<std::uint32_t, 3> WholeWaveLocalSize(const std::array<std::uint32_t, 3>& size, std::uint32_t waveSize) {
+    return {(size[0] * size[1] * size[2] + waveSize - 1u) / waveSize * waveSize, 1u, 1u};
+}
+
 std::array<std::uint32_t, 3> WorkgroupLocalSize(const SpirvEmitterState& state, const ShaderWorkgroupInputInfo& workgroup) {
-    return WorkgroupLocalSize(workgroup, state.requirements.computeDerivatives, state.spannedWave, state.laneCount, state.splitWaves);
+    const auto size = WorkgroupLocalSize(workgroup, state.requirements.computeDerivatives, state.spannedWave, state.laneCount, state.splitWaves);
+    return state.wholeWaveWorkgroup ? WholeWaveLocalSize(size, state.program.WaveSize()) : size;
 }
 
 bool OrderedLdsLanesActive(std::uint32_t waveSize, std::uint32_t hostSubgroupSize, std::uint32_t laneCount) {
@@ -245,7 +250,7 @@ void DefineInputs(SpirvEmitterState& state) {
     if (state.requirements.orderedLdsLanes && OrderedLdsLanesActive(state)) {
         addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");
     }
-    if (state.laneCount == 2u || state.spannedWave || state.narrowReadFirstLaneExchange || state.narrowWave) {
+    if (state.laneCount == 2u || state.spannedWave || state.wholeWaveWorkgroup || state.narrowReadFirstLaneExchange || state.narrowWave) {
         addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");
         if (state.splitWaves > 1u) {
             std::erase_if(state.inputs, [](const SpirvInputBinding& input) {
