@@ -176,7 +176,7 @@ def publish_libraries(output, release=None):
                     parts = file.filename.removesuffix("/").split("/")
                     if (file.orig_filename != file.filename or not file.filename.startswith("libs/")
                             or any(ord(char) < 32 or char in '\\<>:"|?*' for char in file.filename)
-                            or any(part in ("..", ".", "") or part.endswith((".", " "))
+                            or any(part in ("..", ".", "") or len(part.encode("utf-8")) > 255 or part.endswith((".", " "))
                                    or re.match(r"(?:con|conin\$|conout\$|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]) *(?:\.|$)", part, re.IGNORECASE)
                                    for part in parts)):
                         raise ValueError("Invalid library archive layout")

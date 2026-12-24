@@ -62,6 +62,17 @@ class LibraryPublicationTests(unittest.TestCase):
             self.assertEqual(self.manifest.read_bytes(), self.previous)
             self.assertEqual(list(self.libraries.iterdir()), [self.existing])
 
+    def test_overlong_path_component_is_rejected_before_publication(self):
+        valid = library_zip([("libs/libc.prx", b"valid")])
+        for name in ("libs/" + "a" * 252 + ".prx", "libs/" + "\u00e9" * 126 + ".prx"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "archive layout"):
+                self.publish(library_zip([("libs/libc.prx", b"valid"), (name, b"runtime")]), valid)
+            self.assertEqual(self.manifest.read_bytes(), self.previous)
+            self.assertEqual(list(self.libraries.iterdir()), [self.existing])
+        boundary = library_zip([("libs/libc.prx", b"valid"), ("libs/" + "a" * 251 + ".prx", b"ok")])
+        self.publish(boundary, boundary)
+        self.assertEqual(json.loads(self.manifest.read_text(encoding="utf-8"))["tag"], "v1")
+
     def test_browser_unsafe_paths_do_not_publish_library_archives(self):
         valid = library_zip([("libs/libc.prx", b"valid")])
         for name in ("libs/NUL.prx", "libs/file:stream.prx", "libs/trailing./libc.prx",
