@@ -135,7 +135,9 @@ static void CheckContract(const void* address) {
         Require(sceKernelGetModuleInfoForUnwind(found, flags, &info) == static_cast<int>(0x80020016), "flags other than 1 or 2 must return EINVAL");
         Require(AllBytes(info, 0, 0), "flags other than 1 or 2 must clear the structure");
     }
-    Require(FailureText(found, 0, nullptr) == "sceKernelGetModuleInfoForUnwind: a null output with flags other than 1 or 2, which the console clears without checking", "a null output with bad flags must throw");
+    for (const int flags : {0, 3, -1}) {
+        Require(FailureText(found, flags, nullptr).rfind("sceKernelGetModuleInfoForUnwind called with an input the console module faults on", 0) == 0, "a null output with bad flags must fault");
+    }
     Require(sceKernelGetModuleInfoForUnwind(found, 1, nullptr) == static_cast<int>(0x8002000e), "a null output must return EFAULT");
     for (const std::uint64_t size : {std::uint64_t{0}, std::uint64_t{0x12f}}) {
         auto info = Filled(size);
