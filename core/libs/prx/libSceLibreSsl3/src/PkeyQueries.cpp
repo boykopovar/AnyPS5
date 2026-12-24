@@ -70,7 +70,8 @@ int APS5_VABI EVP_PKEY_size_nid_postfix(const LibreSsl3EvpPkey* key) {
         return 0;
     const auto guestKey = CopyKey(key, __func__);
     if (!guestKey.method)
-        return 0;
+        return guestKey.type == LibreSsl3PkeyEc && guestKey.key
+            ? ECDSA_size_nid_postfix(static_cast<const EcKey*>(guestKey.key)) : 0;
     const auto size = ReadCallback_nid_no_patch<PkeyQuery>(guestKey.method, 96, __func__);
     return size ? size(key) : 0;
 }

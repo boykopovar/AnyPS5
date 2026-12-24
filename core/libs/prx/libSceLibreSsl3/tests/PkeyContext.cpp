@@ -2643,6 +2643,15 @@ void EcSignatures() {
     constexpr std::size_t MaximumSignature = 72;
     auto* key = NewEcPkey(NewEcKey("C88F01F510D9AC3F70A292DAA2316DE544E9AAB8AFE84049C62A9C57862D1433", P256));
     std::array<unsigned char, MaximumSignature> signature {};
+    Require(EVP_PKEY_size_nid_postfix(key) == MaximumSignature);
+
+    auto* final = EVP_MD_CTX_new_nid_postfix();
+    Require(EVP_DigestInit_nid_postfix(final, static_cast<const LibreSsl3::DigestMethod*>(static_cast<const void*>(EVP_sha256_nid_postfix()))) == 1);
+    Require(final->update(final, MessageBytes(), MessageLength) == 1);
+    unsigned int written = 0;
+    Require(EVP_SignFinal_nid_postfix(final, signature.data(), &written, key) == 1);
+    Require(written > 0 && EVP_VerifyFinal_nid_postfix(final, signature.data(), written, key) == 1);
+    EVP_MD_CTX_free_nid_postfix(final);
 
     auto* context = EVP_PKEY_CTX_new_nid_postfix(key, nullptr);
     Require(context != nullptr && EVP_PKEY_sign_init_nid_postfix(context) == 1);
