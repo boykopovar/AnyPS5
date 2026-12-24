@@ -211,13 +211,14 @@ int APS5_VABI scePadDeviceClassParseData(int handle, const PadData* data, PadDev
   const int savedErrno = errno;
   const bool copiedIn = GuestCopyIn_nid_no_patch(&connected, &data->connected, sizeof(connected));
   errno = savedErrno;
-  if (!copiedIn) return PAD_ERROR_INVALID_ARG;
+  if (!copiedIn) GuestFault_nid_no_patch(__func__);
   local.dataValid = connected;
  }
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(class_data, &local, sizeof(local));
  errno = savedErrno;
- return copied ? PAD_OK : PAD_ERROR_INVALID_ARG;
+ if (!copied) GuestFault_nid_no_patch(__func__);
+ return PAD_OK;
 }
 
 int APS5_VABI scePadGetControllerInformation(int handle, PadControllerInformation* info) {
@@ -514,7 +515,7 @@ int APS5_VABI scePadSetLightBar(int handle, const PadLightBarParam* param) {
  const int savedErrno = errno;
  const bool copied = GuestCopyIn_nid_no_patch(&local, param, sizeof(local));
  errno = savedErrno;
- if (!copied) return PAD_ERROR_INVALID_ARG;
+ if (!copied) GuestFault_nid_no_patch(__func__);
  Pad::SetLightBar(PortOf(handle), true, local.r, local.g, local.b);
  return PAD_OK;
 }
@@ -567,7 +568,7 @@ int APS5_VABI scePadSetVibration(int handle, const PadVibrationParam* param) {
  const int savedErrno = errno;
  const bool copied = GuestCopyIn_nid_no_patch(&local, param, sizeof(local));
  errno = savedErrno;
- if (!copied) return PAD_ERROR_INVALID_ARG;
+ if (!copied) GuestFault_nid_no_patch(__func__);
  Pad::SetVibration(PortOf(handle), local.large_motor, local.small_motor);
  return PAD_OK;
 }
@@ -607,7 +608,7 @@ int APS5_VABI scePadSetVolumeGain(int handle, const PadVolumeGain* gain) {
  const int savedErrno = errno;
  const bool copied = GuestCopyIn_nid_no_patch(&local, gain, sizeof(local));
  errno = savedErrno;
- if (!copied) return PAD_ERROR_INVALID_ARG;
+ if (!copied) GuestFault_nid_no_patch(__func__);
  Pad::SetVolumeGain(PortOf(handle), local.speakerVolume, local.headsetVolume, local.micGain);
  return PAD_OK;
 }
@@ -916,7 +917,7 @@ int APS5_VABI scePadSetVibrationForce(std::int32_t handle, const PadVibrationPar
     const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(&local, param, sizeof(local));
     errno = savedErrno;
-    if (!copied) return PAD_ERROR_INVALID_ARG;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     Pad::SetVibration(port, local.large_motor, local.small_motor);
     return PAD_OK;
 }

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <vector>
 #include <set>
+#include <stdexcept>
 #include <atomic>
 #include <array>
 #include <chrono>
@@ -22,6 +23,17 @@
 #include <utility>
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template <typename TCall>
+static bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
 
 static void CheckTrackerLightBar(int handle) {
     std::uint32_t sequence = 0;
@@ -582,28 +594,28 @@ static void CheckHandleQueries(int user, int handle) {
 
 static void CheckSetParameterGuestMemory(int handle) {
     errno = 91;
-    Require(scePadSetVibration(handle, reinterpret_cast<const PadVibrationParam*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadSetVibration(handle, reinterpret_cast<const PadVibrationParam*>(0x10)); }, "scePadSetVibration"));
     Require(errno == 91);
     errno = 92;
-    Require(scePadSetVibrationForce(handle, reinterpret_cast<const PadVibrationParam*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadSetVibrationForce(handle, reinterpret_cast<const PadVibrationParam*>(0x10)); }, "scePadSetVibrationForce"));
     Require(errno == 92);
     errno = 93;
-    Require(scePadSetLightBar(handle, reinterpret_cast<const PadLightBarParam*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadSetLightBar(handle, reinterpret_cast<const PadLightBarParam*>(0x10)); }, "scePadSetLightBar"));
     Require(errno == 93);
     errno = 94;
-    Require(scePadSetVolumeGain(handle, reinterpret_cast<const PadVolumeGain*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadSetVolumeGain(handle, reinterpret_cast<const PadVolumeGain*>(0x10)); }, "scePadSetVolumeGain"));
     Require(errno == 94);
     PadDeviceClassData classData;
     std::memset(&classData, 0xaa, sizeof(classData));
     errno = 95;
-    Require(scePadDeviceClassParseData(handle, reinterpret_cast<const PadData*>(0x10), &classData) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadDeviceClassParseData(handle, reinterpret_cast<const PadData*>(0x10), &classData); }, "scePadDeviceClassParseData"));
     Require(errno == 95);
     for (std::size_t index = 0; index < sizeof(classData); ++index) {
         Require(reinterpret_cast<const std::uint8_t*>(&classData)[index] == 0xaa);
     }
     const PadData padData{};
     errno = 96;
-    Require(scePadDeviceClassParseData(handle, &padData, reinterpret_cast<PadDeviceClassData*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadDeviceClassParseData(handle, &padData, reinterpret_cast<PadDeviceClassData*>(0x10)); }, "scePadDeviceClassParseData"));
     Require(errno == 96);
     const PadVibrationParam vibration{9, 10};
     const PadLightBarParam color{11, 12, 13};
