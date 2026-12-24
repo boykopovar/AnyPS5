@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Shaders.hpp"
+#include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "PipelineSpecialization.hpp"
@@ -186,6 +187,7 @@ std::uint64_t writeInputs(const PipelineInputRequest* request, const PipelineInp
         std::optional<std::filesystem::file_time_type> stamp;
         std::uint64_t size = 0;
         std::uint64_t validBytes = 0;
+        std::uint32_t format = PipelineInputsFormat;
         const char* rejected = nullptr;
     };
     static Index& index = *new Index;
@@ -197,9 +199,10 @@ std::uint64_t writeInputs(const PipelineInputRequest* request, const PipelineInp
             throw;
         }
     };
-    static const auto maxBytes = std::min(PipelineSwitch("APS5_PIPELINE_INPUTS_MAX_MIB", 1024u),
-        std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
+    static const auto maxBytes = PipelineInputsMaxBytes();
     const auto path = PipelineInputsPath();
+    const CacheFileLock storeLock(PipelineInputsLockPath(path));
+    if (!storeLock.Held()) throw std::runtime_error("could not lock the pipeline input store");
     const auto disk = inputStoreStamp(path);
     const auto size = disk.size;
     const auto stamp = disk.modified;
@@ -224,6 +227,7 @@ std::uint64_t writeInputs(const PipelineInputRequest* request, const PipelineInp
         for (const auto& entry : previous.compute) current.compute.emplace(entry.id, entry.output, entry.pushConstants);
         current.size = size;
         current.validBytes = previous.validBytes;
+        if (previous.headerValid) current.format = previous.format;
         current.stamp = stamp;
         index = std::move(current);
     }
@@ -248,6 +252,14 @@ std::uint64_t writeInputs(const PipelineInputRequest* request, const PipelineInp
         reportFailure("a graphics recipe refers to a stage input the writer did not store");
         return GraphicsWriteFailed;
     }
+    if (index.format != PipelineInputsFormat) {
+        if (index.size != index.validBytes) std::filesystem::resize_file(path, index.validBytes);
+        UpgradeLockedPipelineInputs(path);
+        const auto written = writtenStamp(path);
+        index.validBytes = index.size = std::filesystem::file_size(path);
+        index.stamp = written;
+        index.format = PipelineInputsFormat;
+    }
     const auto header = index.validBytes == 0 ? EncodePipelineInputsHeader() : std::vector<std::byte>{};
     const auto requestBytes = addRequest ? EncodePipelineInputRequest(*request) : std::vector<std::byte>{};
     const auto computeBytes = addCompute ? EncodePipelineInputCompute(*compute) : std::vector<std::byte>{};
@@ -257,7 +269,7 @@ std::uint64_t writeInputs(const PipelineInputRequest* request, const PipelineInp
         reportFailure("the pipeline input store reached its size limit");
         return GraphicsWriteFailed;
     }
-    if (size != index.validBytes) std::filesystem::resize_file(path, index.validBytes);
+    if (index.size != index.validBytes) std::filesystem::resize_file(path, index.validBytes);
 
     std::ofstream out(path, std::ios::binary | std::ios::app);
     if (!out) throw std::runtime_error("could not open the pipeline input store");
