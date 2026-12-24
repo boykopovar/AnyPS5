@@ -22,6 +22,7 @@
 
 namespace {
 
+using AgcDriver::DriverDetail::DrawFinisher;
 using AgcDriver::DriverDetail::DrawPipeline;
 
 void check(bool condition, const std::string& what) {
@@ -269,6 +270,24 @@ ShaderRecompiler::ShaderVertexStageInfo DecodeBehindQueuedStore(const void* rang
     return info;
 }
 
+void FinisherDecodeReadsBehindAQueuedStore() {
+    WaitEmpty();
+    std::vector<AgcDriver::Graphics::DecodeRead> reads;
+    ShaderRecompiler::ShaderVertexStageInfo info;
+    bool onFinisher = false;
+    DrawFinisher::Get().Enqueue([&] {
+        onFinisher = DrawFinisher::OnFinisherThread();
+        info = DecodeBehindQueuedStore(BufferTable.data(), 16, [] {
+            BufferTable[0] = 0xd000u;
+            BufferTable[2] = 48u;
+        }, reads);
+    });
+    DrawFinisher::Get().Drain();
+    check(onFinisher, "the decode did not run on the draw finisher");
+    check(info.resources[0].fields[0] == 0xd000u && info.resources[0].fields[2] == 48u, "the draw finisher read the vertex buffer V# before the queued store into the vertex buffer table");
+    WaitEmpty();
+}
+
 }
 
 int main() {
@@ -366,6 +385,7 @@ int main() {
         RetiredItemsAreCheckedAfterTheyLeaveTheQueue();
         MoreRetiredThanQueuedIsWritten();
         ThrowingDecodeReleasesTheWatch();
+        FinisherDecodeReadsBehindAQueuedStore();
 
         StopQueue();
         std::puts("vertex table read order tests passed");
