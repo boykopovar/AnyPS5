@@ -1,0 +1,5 @@
+# libSceNpManager
+
+## change [Unknown NIDs `Gv4cB8leZaU`, `j6YmS-P2zAA`, `b1nDsAsD4Fo`, `BQA2KNZr2H0` and `-OrDVMqLIG4`]
+
+- [Unknown NIDs `Gv4cB8leZaU`, `j6YmS-P2zAA`, `b1nDsAsD4Fo`, `BQA2KNZr2H0` and `-OrDVMqLIG4`](../../../core/libs/prx/libSceNpManager/AdditionalExports.cpp) (libSceNpManager) - names are unknown; parameter and result types come from the bodies, not a prototype, and nothing is claimed about the objects beyond the fields read. Firmware 13.42 `libSceNpManager.sprx` (SHA-256 `da45dc792545b0f9c7422407e832f1700c6c94d6f65a66765506309d03ab000b`), disassembly only, not run on a console: `Gv4cB8leZaU` (`0x5d40`) compares the 32-bit value at `+8` of its first argument with its second; `j6YmS-P2zAA` (`0x5d30`) compares the values at `+8` of both; `b1nDsAsD4Fo` (`0x5e60`) and `BQA2KNZr2H0` (`0x5e90`) compare `+0` of the first with `+8` of the second, equal and not equal; each writes only `al`. `-OrDVMqLIG4` (`0x34f0`) returns the 64-bit value at `+8`. No body checks its pointers, so an unreadable field calls `GuestFault_nid_no_patch`, since the console faults there.
