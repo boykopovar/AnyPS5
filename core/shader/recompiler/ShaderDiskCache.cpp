@@ -151,7 +151,7 @@ constexpr std::size_t fieldCount() {
 
 static_assert(fieldCount<ShaderInfo>() == 24, "ShaderInfo changed: update the info encoder");
 static_assert(fieldCount<BufferResource>() == 16, "BufferResource changed: update the info encoder");
-static_assert(fieldCount<ImageResource>() == 57, "ImageResource changed: update the info encoder");
+static_assert(fieldCount<ImageResource>() == 58, "ImageResource changed: update the info encoder");
 static_assert(fieldCount<SamplerResource>() == 9, "SamplerResource changed: update the info encoder");
 static_assert(fieldCount<SampledResourcePair>() == 4, "SampledResourcePair changed: update the info encoder");
 static_assert(fieldCount<StageInput>() == 5, "StageInput changed: update the info encoder");
@@ -366,6 +366,7 @@ constexpr auto lastEnum(RasterPrimitive) { return RasterPrimitive::Rectangle; }
 constexpr auto lastEnum(IrShaderStage) { return IrShaderStage::TessellationEvaluation; }
 constexpr auto lastEnum(ResourceKind) { return ResourceKind::Sampler; }
 constexpr auto lastEnum(UniformFillKind) { return UniformFillKind::Image; }
+constexpr auto lastEnum(StorageImageFormat) { return StorageImageFormat::Rgba16Snorm; }
 
 template<typename TValue>
 constexpr bool validEnum(std::uint32_t raw, TValue value) {
@@ -984,6 +985,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(image.tableOperation);
         out.Value(image.nestedTable);
         out.Value(image.targetMerge);
+        out.Value(image.storageFormat);
         encodeOverwrite(out, image.overwrite);
     });
     writer.Value(!info.runtimeImageModes.empty());
@@ -1115,6 +1117,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(image.tableOperation);
         in.Value(image.nestedTable);
         in.Value(image.targetMerge);
+        in.Value(image.storageFormat);
         decodeOverwrite(in, image.overwrite);
     });
     bool preparedImageModes = false;

@@ -5,6 +5,7 @@
 #include "ImageOverwrite.hpp"
 #include "IntermediateRepresentation/IrMetadata/ShaderStage.hpp"
 #include "IntermediateRepresentation/IrOpcode.hpp"
+#include "StorageImageFormat.hpp"
 #include "RdnaDecoder/RdnaInstruction.hpp"
 #include <cstdint>
 #include <limits>
@@ -142,6 +143,7 @@ struct ImageResource {
     TableOperation tableOperation = TableOperation::Supported;
     bool nestedTable = false;
     bool targetMerge = false;
+    StorageImageFormat storageFormat = StorageImageFormat::Unknown;
     ImageOverwrite overwrite;
 
     bool operator==(const ImageResource& other) const = default;

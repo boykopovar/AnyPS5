@@ -1,4 +1,5 @@
 #include "ControlFlow/RequestSerializer.hpp"
+#include <algorithm>
 #include <bit>
 #include <stdexcept>
 
@@ -313,7 +314,12 @@ ShaderComputeStageInfo readComputeInfo(Reader& reader) {
     return info;
 }
 
+bool writesMergeStorageFormats(const ShaderPixelStageInfo& info) {
+    return std::ranges::any_of(info.targetMerges, [](const auto& merge) { return merge.storageFormat != StorageImageFormat::Unknown; });
+}
+
 void writePixelInfo(Writer& writer, const ShaderPixelStageInfo& info) {
+    const bool storageFormats = writesMergeStorageFormats(info);
     writer.WriteU32(info.interpolatorCount);
     for (const std::uint32_t value : info.interpolatorSettings) {
         writer.WriteU32(value);
@@ -399,6 +405,7 @@ void writePixelInfo(Writer& writer, const ShaderPixelStageInfo& info) {
         writer.WriteBool(merge.layered);
         writer.WriteU32(merge.firstSlice);
         writer.WriteU32(merge.lastSlice);
+        if (storageFormats) writer.WriteU8(static_cast<std::uint8_t>(merge.storageFormat));
     }
     if (info.depthExportEnable) {
         writer.WriteU32(std::bit_cast<std::uint32_t>(info.depthExportMin));
@@ -512,6 +519,11 @@ ShaderPixelStageInfo readPixelInfo(Reader& reader, std::uint32_t version) {
             merge.layered = reader.ReadBool();
             merge.firstSlice = reader.ReadU32();
             merge.lastSlice = reader.ReadU32();
+            if (version >= 70u) {
+                const auto format = reader.ReadU8();
+                if (format >= StorageImageFormatCount) throw std::runtime_error("invalid recompile request target merge storage format");
+                merge.storageFormat = static_cast<StorageImageFormat>(format);
+            }
         } else if (merge.mask != 0u && !merge.blend.enabled) {
             merge.packing = ColorExportPacking::Unorm4_4_4_4;
         }
@@ -928,7 +940,8 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     std::string buffer;
     Writer writer(buffer);
     writer.WriteU32(0x41505335u);
-    writer.WriteU32(request.gcnGuestShaders.has_value() ? 69u : 68u);
+    const bool mergeStorageFormats = request.context.pixel.has_value() && writesMergeStorageFormats(*request.context.pixel);
+    writer.WriteU32(mergeStorageFormats ? 70u : request.gcnGuestShaders.has_value() ? 69u : 68u);
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -996,7 +1009,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.float16HostNans);
     writer.WriteBool(request.target.meshInlineFunctions);
     writer.WriteBool(request.target.splitWaveGroups);
-    if (request.gcnGuestShaders.has_value()) writer.WriteU8(*request.gcnGuestShaders ? 2u : 1u);
+    if (request.gcnGuestShaders.has_value() || mergeStorageFormats) writer.WriteU8(!request.gcnGuestShaders.has_value() ? 0u : *request.gcnGuestShaders ? 2u : 1u);
     if (request.graphics.has_value() && request.graphics->emulateBarycentrics) writer.WriteBool(true);
     return base64Encode(buffer);
 }
@@ -1006,7 +1019,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || version > 69u || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || version > 70u || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);

@@ -921,7 +921,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 71u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1396,7 +1396,7 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{70u, 3u}}) {
+    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{71u, 3u}}) {
         auto invalid = first;
         invalid[4] = version;
         invalid[ditherByte] = dither;
@@ -1497,7 +1497,50 @@ void VerifyGcnGuestShadersOption() {
     }
 }
 
+void VerifyMergeStorageFormats() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    ShaderRecompiler::RecompileRequest merging{};
+    merging.shader.stage = ShaderRecompiler::ShaderStage::Fragment;
+    merging.context.pixel.emplace();
+    merging.context.pixel->targetMerges = {{.target = 1u, .mask = 0xffffu, .samples = 1u, .descriptor = {0x100u}, .blend = {true, false, 4u, 5u, 0u, 4u, 5u, 0u, 0xfu, {}}, .storageFormat = ShaderRecompiler::StorageImageFormat::Rgba16Snorm}};
+    const auto encoded = serializer.Serialize(merging);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(replay.request.context.pixel->targetMerges == merging.context.pixel->targetMerges);
+    Require(serializer.Serialize(replay.request) == encoded);
+    auto other = merging;
+    other.context.pixel->targetMerges.at(0).storageFormat = ShaderRecompiler::StorageImageFormat::Rgba8Snorm;
+    const auto bytes = DecodeBase64(encoded);
+    const auto otherBytes = DecodeBase64(serializer.Serialize(other));
+    Require(bytes[4] == 70u && bytes.size() == otherBytes.size() && bytes.back() == 0u);
+    std::size_t formatByte = 0u;
+    std::size_t formatDifferences = 0u;
+    for (std::size_t index = 0; index < bytes.size(); ++index) {
+        if (bytes[index] == otherBytes[index]) continue;
+        formatByte = index;
+        ++formatDifferences;
+    }
+    Require(formatDifferences == 1u && bytes[formatByte] == static_cast<std::uint8_t>(ShaderRecompiler::StorageImageFormat::Rgba16Snorm));
+    auto invalid = bytes;
+    invalid[formatByte] = ShaderRecompiler::StorageImageFormatCount;
+    bool invalidRejected = false;
+    try {
+        static_cast<void>(serializer.Deserialize(EncodeBase64(invalid)));
+    } catch (const std::runtime_error& error) {
+        invalidRejected = std::string_view(error.what()) == "invalid recompile request target merge storage format";
+    }
+    Require(invalidRejected);
+    auto unknown = merging;
+    unknown.context.pixel->targetMerges.at(0).storageFormat = ShaderRecompiler::StorageImageFormat::Unknown;
+    auto version68 = bytes;
+    version68.erase(version68.begin() + static_cast<std::ptrdiff_t>(formatByte));
+    version68.pop_back();
+    version68[4] = 68u;
+    Require(version68 == DecodeBase64(serializer.Serialize(unknown)));
+    Require(serializer.Deserialize(EncodeBase64(version68)).request.context.pixel->targetMerges == unknown.context.pixel->targetMerges);
+}
+
 int main() {
+    VerifyMergeStorageFormats();
     VerifyGcnGuestShadersOption();
     VerifySplitState();
     VerifySampleContexts();
