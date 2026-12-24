@@ -53,26 +53,78 @@
 #include "prx/libSceNKWebKit/include/PerspectiveTransformOperationExports.hpp"
 
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/LegacyExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
+#include <cstddef>
 #include <cstring>
 #include <stdexcept>
-
-#include <stdexcept>
+#include <string>
 
 namespace {
 
 using WebCore::LegacyLength;
 using WebCore::LegacyLengthType;
 
+template<typename T>
+T ReadGuestValue(const T* pointer, const char* function) {
+    T value{};
+    if (!GuestCopyIn_nid_no_patch(&value, pointer, sizeof(T)))
+        throw std::invalid_argument(std::string(function) + ": unreadable guest value");
+    return value;
+}
+
+void RequireWritableGuestBytes(void* pointer, std::size_t size, const char* function) {
+    if (!size) return;
+    bool ok = false;
+    {
+        const GuestArena::HostWrite guard(pointer, size);
+        ok = guard.Open() && GuestWritable_nid_no_patch(pointer, size);
+    }
+    if (!ok) throw std::invalid_argument(std::string(function) + ": unwritable guest value");
+}
+
+template<typename T>
+void RequireWritableGuestValue(T* pointer, const char* function) {
+    RequireWritableGuestBytes(pointer, sizeof(T), function);
+}
+
+template<typename T>
+bool TryPublishGuestValue(T* pointer, const T& value, const T& previous, bool canRestore) {
+    if (GuestCopyOut_nid_no_patch(pointer, &value, sizeof(T))) return true;
+    if (canRestore) static_cast<void>(GuestCopyOut_nid_no_patch(pointer, &previous, sizeof(T)));
+    return false;
+}
+
+template<typename T>
+bool TrySnapshotGuestValue(const T* pointer, T& value) {
+    try {
+        return GuestCopyIn_nid_no_patch(&value, pointer, sizeof(T));
+    } catch (const std::runtime_error&) {
+        return false;
+    }
+}
+
+struct FastMallocGuard {
+    void* ptr = nullptr;
+
+    ~FastMallocGuard() {
+        if (ptr) {
+            try {
+                _ZN3WTF8fastFreeEPv(ptr);
+            } catch (...) {
+            }
+        }
+    }
+};
+
 float LengthValue(const LegacyLength& length) {
     return length.m_isFloat ? length.m_floatValue : static_cast<float>(length.m_intValue);
 }
 
-float PerspectiveValue(const WebCore::PerspectiveTransformOperation* self) {
-    const LegacyLength& length = self->m_p;
+float PerspectiveValue(const LegacyLength& length) {
     switch (length.m_type) {
     case LegacyLengthType::Fixed:
         return LengthValue(length);
@@ -126,11 +178,7 @@ const OperationVtableStorage PerspectiveVtable = {
     },
 };
 
-void Construct(WebCore::PerspectiveTransformOperation* self, const LegacyLength* p) {
-    if (!self) throw std::invalid_argument("WebCore::PerspectiveTransformOperation: null this");
-    if (!p) throw std::invalid_argument("WebCore::PerspectiveTransformOperation: null length");
-    if (p->m_type == LegacyLengthType::Calculated) throw std::invalid_argument("calculated WebCore length");
-    const LegacyLength length = *p;
+void ConstructHost(WebCore::PerspectiveTransformOperation* self, const LegacyLength& length) {
     std::memset(self, 0, sizeof(*self));
     self->m_base.m_vptr = const_cast<OperationVtable*>(&PerspectiveVtable.dispatch);
     self->m_base.m_refCount = 1;
@@ -138,35 +186,58 @@ void Construct(WebCore::PerspectiveTransformOperation* self, const LegacyLength*
     self->m_p = length;
 }
 
-WebCore::PerspectiveTransformOperation* Allocate(const LegacyLength* p) {
-    if (!p) throw std::invalid_argument("WebCore::PerspectiveTransformOperation: null length");
-    if (p->m_type == LegacyLengthType::Calculated) throw std::invalid_argument("calculated WebCore length");
+WebCore::PerspectiveTransformOperation* Allocate(const LegacyLength& length) {
+    if (length.m_type == LegacyLengthType::Calculated) throw std::invalid_argument("calculated WebCore length");
     auto* operation = static_cast<WebCore::PerspectiveTransformOperation*>(_ZN3WTF10fastMallocEm(sizeof(WebCore::PerspectiveTransformOperation)));
-    Construct(operation, p);
+    ConstructHost(operation, length);
     return operation;
 }
 
 void Destroy(WebCore::PerspectiveTransformOperation* self) {
     if (!self) throw std::invalid_argument("WebCore::PerspectiveTransformOperation: null this");
-    if (self->m_p.m_type == LegacyLengthType::Calculated) throw std::invalid_argument("calculated WebCore length");
+    const auto local = ReadGuestValue(self, __func__);
+    if (local.m_p.m_type == LegacyLengthType::Calculated) throw std::invalid_argument("calculated WebCore length");
 }
 
-}
+}  // namespace
 
 extern "C" {
 
-WebCore::PerspectiveTransformOperation** APS5_VABI _ZN7WebCore29PerspectiveTransformOperation6createERKNS_6LengthE(WebCore::PerspectiveTransformOperation** result, const LegacyLength* p) {
+WebCore::PerspectiveTransformOperation** APS5_VABI _ZN7WebCore29PerspectiveTransformOperation6createERKNS_6LengthE(
+    WebCore::PerspectiveTransformOperation** result, const LegacyLength* p) {
     if (!result) throw std::invalid_argument("WebCore::PerspectiveTransformOperation::create: null result");
-    *result = Allocate(p);
+    if (!p) throw std::invalid_argument("WebCore::PerspectiveTransformOperation: null length");
+    const LegacyLength length = ReadGuestValue(p, __func__);
+    if (length.m_type == LegacyLengthType::Calculated) throw std::invalid_argument("calculated WebCore length");
+    WebCore::PerspectiveTransformOperation* previous = nullptr;
+    const bool canRestore = TrySnapshotGuestValue(result, previous);
+    RequireWritableGuestValue(result, __func__);
+    WebCore::PerspectiveTransformOperation* created = Allocate(length);
+    FastMallocGuard createdGuard{created};
+    if (!TryPublishGuestValue(result, created, previous, canRestore))
+        throw std::invalid_argument(std::string(__func__) + ": unwritable guest value");
+    createdGuard.ptr = nullptr;
     return result;
 }
 
-void APS5_VABI _ZN7WebCore29PerspectiveTransformOperationC1ERKNS_6LengthE(WebCore::PerspectiveTransformOperation* self, const LegacyLength* p) {
-    Construct(self, p);
+void APS5_VABI _ZN7WebCore29PerspectiveTransformOperationC1ERKNS_6LengthE(WebCore::PerspectiveTransformOperation* self,
+                                                                        const LegacyLength* p) {
+    if (!self) throw std::invalid_argument("WebCore::PerspectiveTransformOperation: null this");
+    if (!p) throw std::invalid_argument("WebCore::PerspectiveTransformOperation: null length");
+    const LegacyLength length = ReadGuestValue(p, __func__);
+    if (length.m_type == LegacyLengthType::Calculated) throw std::invalid_argument("calculated WebCore length");
+    WebCore::PerspectiveTransformOperation previous{};
+    const bool canRestore = TrySnapshotGuestValue(self, previous);
+    RequireWritableGuestValue(self, __func__);
+    WebCore::PerspectiveTransformOperation constructed{};
+    ConstructHost(&constructed, length);
+    if (!TryPublishGuestValue(self, constructed, previous, canRestore))
+        throw std::invalid_argument(std::string(__func__) + ": unwritable guest value");
 }
 
-void APS5_VABI _ZN7WebCore29PerspectiveTransformOperationC2ERKNS_6LengthE(WebCore::PerspectiveTransformOperation* self, const LegacyLength* p) {
-    Construct(self, p);
+void APS5_VABI _ZN7WebCore29PerspectiveTransformOperationC2ERKNS_6LengthE(WebCore::PerspectiveTransformOperation* self,
+                                                                        const LegacyLength* p) {
+    _ZN7WebCore29PerspectiveTransformOperationC1ERKNS_6LengthE(self, p);
 }
 
 void APS5_VABI _ZN7WebCore29PerspectiveTransformOperationD1Ev(WebCore::PerspectiveTransformOperation* self) {
@@ -182,18 +253,32 @@ void APS5_VABI _ZN7WebCore29PerspectiveTransformOperationD0Ev(WebCore::Perspecti
     _ZN3WTF8fastFreeEPv(self);
 }
 
-WebCore::LegacyTransformOperation** APS5_VABI _ZNK7WebCore29PerspectiveTransformOperation5cloneEv(WebCore::LegacyTransformOperation** result, const WebCore::PerspectiveTransformOperation* self) {
+WebCore::LegacyTransformOperation** APS5_VABI _ZNK7WebCore29PerspectiveTransformOperation5cloneEv(
+    WebCore::LegacyTransformOperation** result, const WebCore::PerspectiveTransformOperation* self) {
     if (!result) throw std::invalid_argument("WebCore::PerspectiveTransformOperation::clone: null result");
     if (!self) throw std::invalid_argument("WebCore::PerspectiveTransformOperation::clone: null this");
-    *result = &Allocate(&self->m_p)->m_base;
+    const auto local = ReadGuestValue(self, __func__);
+    if (local.m_p.m_type == LegacyLengthType::Calculated) throw std::invalid_argument("calculated WebCore length");
+    WebCore::LegacyTransformOperation* previous = nullptr;
+    const bool canRestore = TrySnapshotGuestValue(result, previous);
+    RequireWritableGuestValue(result, __func__);
+    WebCore::PerspectiveTransformOperation* copy = Allocate(local.m_p);
+    FastMallocGuard copyGuard{copy};
+    WebCore::LegacyTransformOperation* value = &copy->m_base;
+    if (!TryPublishGuestValue(result, value, previous, canRestore))
+        throw std::invalid_argument(std::string(__func__) + ": unwritable guest value");
+    copyGuard.ptr = nullptr;
     return result;
 }
 
 bool APS5_VABI _ZNK7WebCore29PerspectiveTransformOperation10isIdentityEv(const WebCore::PerspectiveTransformOperation* self) {
-    return !PerspectiveValue(self);
+    if (!self) throw std::invalid_argument("WebCore::PerspectiveTransformOperation::isIdentity: null this");
+    const auto local = ReadGuestValue(self, __func__);
+    return !PerspectiveValue(local.m_p);
 }
 
-bool APS5_VABI _ZNK7WebCore29PerspectiveTransformOperation27isAffectedByTransformOriginEv(const WebCore::PerspectiveTransformOperation* self) {
+bool APS5_VABI _ZNK7WebCore29PerspectiveTransformOperation27isAffectedByTransformOriginEv(
+    const WebCore::PerspectiveTransformOperation* self) {
     return !_ZNK7WebCore29PerspectiveTransformOperation10isIdentityEv(self);
 }
 
@@ -201,21 +286,44 @@ bool APS5_VABI _ZNK7WebCore29PerspectiveTransformOperation19isRepresentableIn2DE
     return false;
 }
 
-LegacyLength* APS5_VABI _ZNK7WebCore29PerspectiveTransformOperation11perspectiveEv(LegacyLength* result, const WebCore::PerspectiveTransformOperation* self) {
-    if (self->m_p.m_type == LegacyLengthType::Calculated) NotImplemented_nid_no_patch(__func__);
-    *result = self->m_p;
+WebCore::LegacyLength* APS5_VABI _ZNK7WebCore29PerspectiveTransformOperation11perspectiveEv(
+    WebCore::LegacyLength* result, const WebCore::PerspectiveTransformOperation* self) {
+    if (!self) throw std::invalid_argument("WebCore::PerspectiveTransformOperation::perspective: null this");
+    const auto local = ReadGuestValue(self, __func__);
+    if (local.m_p.m_type == LegacyLengthType::Calculated) NotImplemented_nid_no_patch(__func__);
+    if (!result) throw std::invalid_argument("WebCore::PerspectiveTransformOperation::perspective: null result");
+    WebCore::LegacyLength previous{};
+    const bool canRestore = TrySnapshotGuestValue(result, previous);
+    RequireWritableGuestValue(result, __func__);
+    if (!TryPublishGuestValue(result, local.m_p, previous, canRestore))
+        throw std::invalid_argument(std::string(__func__) + ": unwritable guest value");
     return result;
 }
 
-bool APS5_VABI _ZNK7WebCore29PerspectiveTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(const WebCore::PerspectiveTransformOperation* self, WebCore::TransformationMatrix& transform, const WebCore::FloatSize&) {
-    _ZN7WebCore20TransformationMatrix16applyPerspectiveEd(&transform, PerspectiveValue(self));
+bool APS5_VABI _ZNK7WebCore29PerspectiveTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(
+    const WebCore::PerspectiveTransformOperation* self, WebCore::TransformationMatrix& transform, const WebCore::FloatSize& size) {
+    (void)size;
+    if (!self) throw std::invalid_argument("WebCore::PerspectiveTransformOperation::apply: null this");
+    const auto local = ReadGuestValue(self, __func__);
+    const float perspective = PerspectiveValue(local.m_p);
+    WebCore::TransformationMatrix localTransform = ReadGuestValue(&transform, __func__);
+    const WebCore::TransformationMatrix previousTransform = localTransform;
+    RequireWritableGuestValue(&transform, __func__);
+    _ZN7WebCore20TransformationMatrix16applyPerspectiveEd(&localTransform, perspective);
+    if (!TryPublishGuestValue(&transform, localTransform, previousTransform, true))
+        throw std::invalid_argument(std::string(__func__) + ": unwritable guest value");
     return false;
 }
 
-bool APS5_VABI _ZNK7WebCore29PerspectiveTransformOperationeqERKNS_18TransformOperationE(const WebCore::PerspectiveTransformOperation* self, const WebCore::LegacyTransformOperation& other) {
-    if (other.m_type != self->m_base.m_type) return false;
-    const LegacyLength& left = self->m_p;
-    const LegacyLength& right = reinterpret_cast<const WebCore::PerspectiveTransformOperation&>(other).m_p;
+bool APS5_VABI _ZNK7WebCore29PerspectiveTransformOperationeqERKNS_18TransformOperationE(
+    const WebCore::PerspectiveTransformOperation* self, const WebCore::LegacyTransformOperation& other) {
+    if (!self) throw std::invalid_argument("WebCore::PerspectiveTransformOperation::operator==: null this");
+    const auto local = ReadGuestValue(self, __func__);
+    const auto otherBase = ReadGuestValue(&other, __func__);
+    if (otherBase.m_type != local.m_base.m_type) return false;
+    const auto otherPerspective = ReadGuestValue(reinterpret_cast<const WebCore::PerspectiveTransformOperation*>(&other), __func__);
+    const LegacyLength& left = local.m_p;
+    const LegacyLength& right = otherPerspective.m_p;
     if (left.m_type != right.m_type || left.m_hasQuirk != right.m_hasQuirk) return false;
     if (left.m_type == LegacyLengthType::Undefined) return true;
     if (left.m_type == LegacyLengthType::Calculated) NotImplemented_nid_no_patch(__func__);
