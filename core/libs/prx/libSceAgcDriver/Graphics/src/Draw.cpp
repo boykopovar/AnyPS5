@@ -33,7 +33,6 @@
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "ThreadOwned.hpp"
 #include "prx/libc/include/General.hpp"
-#include "prx/libc/include/GuestAllocations.hpp"
 #include "Optimization/include/Optimization/ShaderStageInputInfo.hpp"
 #include "SpirvBackend/SpirvAnalysis.hpp"
 #include "ThreadOwned.hpp"
@@ -604,10 +603,44 @@ void requireCmaskCodes(std::uint32_t codes) {
     Require((codes & 1u) == 0, "a CMASK fast clear of a DCC color target, whose clear belongs in its DCC keys, was recorded");
 }
 
+std::optional<std::vector<std::byte>> cmaskAfterPendingFills(const Recorder& recorder, std::uint64_t address, std::size_t bytes) {
+    if (address % 4u != 0 || bytes % 4u != 0) return std::nullopt;
+    auto writes = recorder.PendingWritesOver(address, bytes);
+    std::sort(writes.begin(), writes.end(), [](const Recorder::PendingWrite& a, const Recorder::PendingWrite& b) { return a.note > b.note; });
+    std::vector<std::uint32_t> words(bytes / 4u);
+    std::vector<bool> landed(words.size(), false);
+    for (const auto& write : writes) {
+        const auto from = std::max(write.begin, address) & ~std::uint64_t{3};
+        const auto to = std::min(write.end, address + bytes);
+        for (auto at = from; at < to; at += 4u) {
+            const auto index = static_cast<std::size_t>((at - address) / 4u);
+            if (landed[index]) continue;
+            if (write.word < 0 || at < write.begin || at + 4u > write.end) return std::nullopt;
+            words[index] = static_cast<std::uint32_t>(write.word);
+            landed[index] = true;
+        }
+    }
+    if (std::find(landed.begin(), landed.end(), false) != landed.end()) {
+        if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return std::nullopt;
+        GuestMemory::GuardRead(address, bytes);
+        const auto* guest = reinterpret_cast<const volatile std::uint32_t*>(address);
+        for (std::size_t index = 0; index < words.size(); ++index) {
+            if (!landed[index]) words[index] = guest[index];
+        }
+    }
+    std::vector<std::byte> mask(bytes);
+    std::memcpy(mask.data(), words.data(), bytes);
+    return mask;
+}
+
 std::vector<std::byte> readCmaskBytes(std::uint64_t address, std::size_t bytes, std::size_t alignment) {
+    static_cast<void>(Recorder::RecordQueuedLabelsOver(address, bytes));
     const bool locked = GuestMemory::GpuMutex().HeldByThisThread();
     auto* recorder = Recorder::Active();
     if (locked && recorder != nullptr && recorder->PendingWriteOverlaps(address, bytes)) {
+        if (address % alignment == 0 && !AnyShadowedOverlaps(address, bytes)) {
+            if (auto mask = cmaskAfterPendingFills(*recorder, address, bytes)) return std::move(*mask);
+        }
         Recorder::CountSync(2);
         recorder->SyncThrough(address, bytes);
     }
@@ -726,7 +759,39 @@ std::vector<std::byte> expandGcnCmaskTiles(const GcnCmaskLayout& layout, std::ve
     return mask;
 }
 
-bool materializeGcnCmaskClear(const ColorTarget& color, const std::shared_ptr<StorageTexture>& resident) {
+bool storeExpandedCmaskOnGpu(const Context& context, std::uint64_t address, std::span<const std::byte> mask, std::span<const std::byte> expanded) {
+    if (address % 4u != 0 || expanded.size() % 4u != 0 || mask.size() != expanded.size()) return false;
+    auto* recorder = Recorder::Active();
+    if (recorder == nullptr || !GuestMemory::GpuMutex().HeldByThisThread() || !recorder->PendingWriteOverlaps(address, expanded.size()) || AnyShadowedOverlaps(address, expanded.size())) return false;
+    std::vector<std::pair<std::size_t, std::size_t>> runs;
+    bool open = false;
+    for (std::size_t offset = 0; offset < expanded.size(); offset += 4u) {
+        const auto word = expanded.subspan(offset, 4u);
+        const bool same = std::equal(word.begin(), word.end(), mask.begin() + static_cast<std::ptrdiff_t>(offset));
+        const bool ones = std::all_of(word.begin(), word.end(), [](std::byte value) { return value == std::byte{0xff}; });
+        if (!ones) {
+            if (!same) return false;
+            open = false;
+            continue;
+        }
+        if (same) continue;
+        if (open) runs.back().second = offset + 4u;
+        else runs.emplace_back(offset, offset + 4u);
+        open = true;
+    }
+    if (runs.empty()) return true;
+    const auto* import = HostImportFor(context, address, expanded.size());
+    if (import == nullptr) return false;
+    const VkDeviceSize first = HostImportOffset(*import, address);
+    for (const auto& [begin, end] : runs) {
+        recorder->QueueKeyStore(import->buffer, first + begin, first + end, nullptr, address + begin, address + end);
+        recorder->NotePendingFill(address + begin, end - begin, 0xff);
+        GuestMemory::MarkWritten(address + begin, end - begin);
+    }
+    return true;
+}
+
+bool materializeGcnCmaskClear(const Context& context, const ColorTarget& color, const std::shared_ptr<StorageTexture>& resident) {
     constexpr std::size_t cmaskAlignment = 128;
     const GcnCmaskLayout layout(color.extent.width, color.extent.height);
     const bool ordered = gcnCmaskTileOrdered(color, layout);
@@ -776,14 +841,14 @@ bool materializeGcnCmaskClear(const ColorTarget& color, const std::shared_ptr<St
         GuestMemory::Write(color.address, texels, surface.Alignment());
         if (resident != nullptr) resident->Refresh();
     }
-    GuestMemory::Write(color.cmaskAddress, expanded, cmaskAlignment);
+    if (!storeExpandedCmaskOnGpu(context, color.cmaskAddress, mask, expanded)) GuestMemory::Write(color.cmaskAddress, expanded, cmaskAlignment);
     proveCmask(color.cmaskAddress, bytes, GuestMemory::CollectWrites(color.cmaskAddress, bytes), tileSet);
     return filled;
 }
 
 bool materializeCmaskClearOf(const Context& context, const ColorTarget& color, const std::shared_ptr<StorageTexture>& resident) {
     if (color.cmaskAddress == 0) return false;
-    if (ColorTileModeIsGcn(color.tileMode)) return materializeGcnCmaskClear(color, resident);
+    if (ColorTileModeIsGcn(color.tileMode)) return materializeGcnCmaskClear(context, color, resident);
     if (context.detiler != nullptr) requireCmaskCodes(context.detiler->CmaskErrors());
     const CmaskLayout layout(color.extent.width, color.extent.height);
     const auto bytes = layout.Bytes();
@@ -1488,11 +1553,13 @@ ResourceCache::Key DrawResourceKey(const Context& context, std::span<const Compi
     return key;
 }
 
+}
+
 // The alias checks the build makes for every guest buffer descriptor (ShaderResources::
 // addGuestBuffer), repeated for a cached build whose own checks compared the buffers against
 // another draw's render target and index buffer. The same conditions and messages, so a draw that
 // would have failed its build fails its hit.
-void CheckBufferAliases(std::span<const CompiledShader> shaders, const ColorTarget& target, std::uint64_t indexAddress, std::uint64_t indexBytes) {
+void CheckBufferAliases(const ShaderResources& resources, std::span<const CompiledShader> shaders, const ColorTarget& target, std::uint64_t indexAddress, std::uint64_t indexBytes) {
     const auto overlap = [](std::uint64_t first, std::uint64_t firstSize, std::uint64_t second, std::uint64_t secondSize) { return first < second + secondSize && second < first + firstSize; };
     const auto targetAddress = target.MemoryAddress();
     for (const auto& shader : shaders) {
@@ -1503,7 +1570,7 @@ void CheckBufferAliases(std::span<const CompiledShader> shaders, const ColorTarg
                 const ShaderRecompiler::ShaderBufferResource descriptor{{words[offset], words[offset + 1], words[offset + 2], words[offset + 3]}};
                 const auto address = descriptor.Base48();
                 const bool indexed = descriptor.Type() == 3u;
-                auto size = indexed ? static_cast<std::uint64_t>(descriptor.NumRecords()) : ShaderResources::GuestBufferBytes(binding, offset / 4u);
+                auto size = resources.guestBufferBytes(binding, offset / 4u);
                 if (size == 0 || address == 0) continue;
                 const auto element = offset / 4;
                 const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
@@ -1513,8 +1580,6 @@ void CheckBufferAliases(std::span<const CompiledShader> shaders, const ColorTarg
             }
         }
     }
-}
-
 }
 
 std::array<std::uint32_t, 4> MeshIndexBufferDescriptor(const Pm4::DrawParameters& draw) {
@@ -1853,8 +1918,7 @@ DrawInputCopy CopyDrawInput(const Context& context, Recorder* recorder, std::uin
             return copy;
         }
         const bool keepMirrors = Recorder::KeepInputMirrors() && !DrawPipelineEnabled();
-        copy.registryGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-        if (keepMirrors && GuestMemory::ForgetTracked()) copy.forgetStamp = GuestMemory::ForgetStamp(address, bytes);
+        copy.forgetSerial = GuestMemory::ForgetSerial();
         copy.generation = GuestMemory::CollectWrites(address, bytes);
         if (copy.generation != 0) copy.buffer = recorder->ReusableDrawSnapshot(address, bytes, use, &copy.derived, keepMirrors ? copy.generation : 0, nullptr, from, &copy.lowest, !hostOnly);
         else if (owned) copy.owned = recorder->ArmOwnedDrawInput(address, bytes);
@@ -1864,10 +1928,8 @@ DrawInputCopy CopyDrawInput(const Context& context, Recorder* recorder, std::uin
             return copy;
         }
         if (const auto grown = GrownVertexCopyBytes(bytes, growLimit); copy.generation != 0 && use == Recorder::SnapshotUse::Vertex && grown > bytes && recorder->ShorterDrawSnapshotKept(address, bytes, use) && vertexCopyTailReadable(*recorder, address, bytes, grown)) {
-            const auto forget = copy.forgetStamp.has_value() ? std::optional<std::uint64_t>(GuestMemory::ForgetStamp(address, grown)) : std::nullopt;
             if (const auto generation = GuestMemory::CollectWrites(address, grown); generation != 0) {
                 copy.generation = generation;
-                copy.forgetStamp = forget;
                 copied = grown;
             }
         }
@@ -1880,6 +1942,7 @@ DrawInputCopy CopyDrawInput(const Context& context, Recorder* recorder, std::uin
     GuestMemory::Read(address + from, held.subspan(from, bytes - from), alignment);
     if (copied > bytes) GuestMemory::CopyGuestBytes(held.data() + bytes, reinterpret_cast<const void*>(address + bytes), copied - bytes);
     if (held.size() > copied) std::fill(held.begin() + static_cast<std::ptrdiff_t>(copied), held.end(), std::byte{0});
+    PerformanceTrace::Transferred(TransferReason::DrawInput, copied - from);
     return copy;
 }
 
@@ -1896,7 +1959,7 @@ DrawInputCopy CopyZeroPaddedDrawInput(const Context& context, std::uint64_t addr
     auto* recorder = context.recorder;
     const bool keep = recorder != nullptr && readable != 0 && readable <= std::numeric_limits<std::uint32_t>::max();
     if (keep) {
-        copy.registryGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+        copy.forgetSerial = GuestMemory::ForgetSerial();
         copy.generation = GuestMemory::CollectWrites(address, readable);
         std::uint32_t keptReadable = 0;
         if (copy.generation != 0) copy.buffer = recorder->ReusableDrawSnapshot(address, bytes, Recorder::SnapshotUse::PaddedVertex, &keptReadable);
@@ -1909,8 +1972,9 @@ DrawInputCopy CopyZeroPaddedDrawInput(const Context& context, std::uint64_t addr
     copy.buffer = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
     const auto span = copy.buffer->Bytes();
     GuestMemory::Read(address, span.subspan(0, readable), 1);
+    PerformanceTrace::Transferred(TransferReason::DrawInput, readable);
     std::fill(span.begin() + static_cast<std::ptrdiff_t>(readable), span.end(), std::byte{0});
-    if (keep) recorder->KeepDrawSnapshot(address, bytes, copy.generation, copy.registryGeneration, copy.buffer, Recorder::SnapshotUse::PaddedVertex, static_cast<std::uint32_t>(readable));
+    if (keep) recorder->KeepDrawSnapshot(address, bytes, copy.generation, copy.forgetSerial, copy.buffer, Recorder::SnapshotUse::PaddedVertex, static_cast<std::uint32_t>(readable));
     return copy;
 }
 
@@ -1921,7 +1985,7 @@ void KeepDrawInput(Recorder* recorder, std::uint64_t address, const DrawInputCop
         if (!copy.owned.words.empty() && !RuntimeSwitches::Set(RuntimeSwitch::NoOwnedDrawInputs)) recorder->KeepOwnedDrawInput(address, guestBytes, copy.owned, copy.buffer, use, derived, copy.from, lowest);
         return;
     }
-    recorder->KeepDrawSnapshot(address, guestBytes, copy.generation, copy.registryGeneration, copy.buffer, use, derived, copy.from, lowest, false, copy.forgetStamp);
+    recorder->KeepDrawSnapshot(address, guestBytes, copy.generation, copy.forgetSerial, copy.buffer, use, derived, copy.from, lowest);
 }
 
 const HostImport* InPlaceDrawInput(const Context& context, std::uint64_t address, std::size_t bytes, std::size_t alignment, bool* behindGpuWrite, std::size_t fetched, std::uint64_t reads, std::size_t bindingBytes) {
@@ -2048,14 +2112,14 @@ InPlaceIndices InPlaceIndexRange(Recorder& recorder, std::uint64_t address, std:
         return indices;
     }
     const auto use = indexSize == 2 ? (skipRestart ? Recorder::SnapshotUse::Index16Restart : Recorder::SnapshotUse::Index16) : (skipRestart ? Recorder::SnapshotUse::Index32Restart : Recorder::SnapshotUse::Index32);
-    const auto registryGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    const auto forgetSerial = GuestMemory::ForgetSerial();
     const auto generation = GuestMemory::CollectWrites(address, bytes);
     if (generation != 0 && recorder.KnownHighestIndex(address, bytes, use, indices.highest, &indices.lowest)) {
         indices.reused = true;
         return indices;
     }
     scan();
-    recorder.KeepHighestIndex(address, bytes, use, generation, registryGeneration, indices.highest, indices.lowest);
+    recorder.KeepHighestIndex(address, bytes, use, generation, forgetSerial, indices.highest, indices.lowest);
     return indices;
 }
 
@@ -2615,6 +2679,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         inputs.maxIndex = draw.indexed ? maxIdx : maxIdx + draw.firstVertex;
         if (draw.indexed && minIdx <= maxIdx) inputs.minIndex = minIdx;
         Require(inputs.maxIndex <= context.limits.maxDrawIndexedIndexValue, "index exceeds the device's indexed draw limit");
+        PerformanceTrace::Transferred(TransferReason::DrawInput, expandedIndexBytes);
         inputs.indexHandle = indexCopy->Handle();
         inputs.indexOffset = 0;
         inputs.expandedIndexCount = outputIndexCount;
@@ -2628,6 +2693,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         auto compacted = std::make_shared<Buffer>(context, static_cast<std::size_t>(indexBytes), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
         const auto bytes = compacted->Bytes().first(static_cast<std::size_t>(indexBytes));
         GuestMemory::Read(draw.indexAddress, bytes, draw.indexSize);
+        PerformanceTrace::Transferred(TransferReason::DrawInput, bytes.size());
         const auto primitiveSize = state.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ? 1u : state.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ? 2u : 3u;
         const auto count = draw.indirect ? draw.indexCount : CompactListRestart(bytes, draw.indexSize, primitiveSize);
         const auto kept = bytes.first(static_cast<std::size_t>(count) * draw.indexSize);
@@ -2705,6 +2771,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
                 auto clamped = std::make_shared<Buffer>(context, static_cast<std::size_t>(indexBytes), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
                 const auto bytes = clamped->Bytes().first(static_cast<std::size_t>(indexBytes));
                 GuestMemory::Read(draw.indexAddress, bytes, draw.indexSize);
+                PerformanceTrace::Transferred(TransferReason::DrawInput, bytes.size());
                 const auto clampedBounds = ClampDrawIndices(bytes, draw.indexSize, skipRestart, limit);
                 import = nullptr;
                 copy = DrawInputCopy{};
@@ -3093,7 +3160,7 @@ ResolvedResources resolveDrawResources(const Context& context, const State& stat
             std::optional<std::vector<ShaderResources::MovedBuffer>> moved;
             if (valid && recorder != nullptr) moved = cached->MovedReadOnlyBuffers(shaders, *recorder, &state.color);
             if (moved.has_value()) {
-                if (trimKey) CheckBufferAliases(shaders, state.color, draw.indexAddress, indexBytes);
+                if (trimKey) CheckBufferAliases(*cached, shaders, state.color, draw.indexAddress, indexBytes);
                 if (counted && verifyAddressDrawReuse()) verifyServedSpace(context, state, draw, shaders, snapshots, indexBytes, *cached);
                 static_cast<void>(heldSpace.release());
                 resolved.resources = std::move(cached);
@@ -5105,6 +5172,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                     ReadColorTarget(color, binding.transfer->Bytes());
                 }
             }
+            PerformanceTrace::Transferred(TransferReason::ColorTargetUpload, binding.gpuTiling ? binding.original.size() : binding.transfer->Bytes().size());
             // A fast-cleared DCC target holds its clear value wherever the draw does not write.
             if (color.dccAddress != 0 && !CurrentRenderOverride().disableDcc) {
                 const auto keys = CurrentDccKeys(color.dccAddress, colorLayout.Bytes());
@@ -5238,10 +5306,12 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             Require(!imageRead && !resources->ReadsImage(target.resident.get()) && !resources->ReadsOverlap(target.color.MemoryAddress(), static_cast<std::size_t>(target.color.bytes)) && !inputOverlaps(target.color.MemoryAddress(), target.color.bytes), "stencil replay refuses attachment feedback reads");
         }
         if (state.depth) {
+            const bool layered = state.depth->layers != 1u;
+            const auto layeredBytes = layered ? static_cast<std::size_t>(std::max<std::uint64_t>({state.depth->depthSlicePitch, state.depth->stencilSlicePitch, static_cast<std::uint64_t>(DepthSliceBytes(state.depth->extent, 4u))}) * (state.depth->layers - 1u) + DepthSliceBytes(state.depth->extent, 4u)) : std::size_t{0};
             const auto& depth = *state.depth;
             const bool d16 = depth.format == VK_FORMAT_D16_UNORM || depth.format == VK_FORMAT_D16_UNORM_S8_UINT;
             const auto planeBytes = [&](std::uint32_t bytesPerTexel) { return DepthPlaneBytes(depth, bytesPerTexel); };
-            const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> planes{{{depth.address, planeBytes(d16 ? 2u : 4u)}, {depth.stencilAddress, planeBytes(1u)}}};
+            const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> planes{{{depth.address, layered ? layeredBytes : planeBytes(d16 ? 2u : 4u)}, {depth.stencilAddress, layered ? layeredBytes : planeBytes(1u)}}};
             const auto boundPlane = [&](std::uint64_t address, std::uint64_t length) {
                 return std::ranges::any_of(planes, [&](const auto& plane) { return plane.first != 0u && address < plane.first + plane.second && plane.first < address + length; });
             };
@@ -5929,6 +5999,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
         if (binding.gpuTiling) GuestMemory::WriteChanged(binding.color.address, binding.tiled->Bytes(), binding.original);
         else if (binding.banded) GuestMemory::WriteChanged(binding.color.address + binding.bandOffset, binding.transfer->Bytes(), binding.original);
         else WriteColorTarget(binding.color, binding.transfer->Bytes());
+        PerformanceTrace::Transferred(TransferReason::ColorTargetWriteBack, binding.gpuTiling ? binding.tiled->Bytes().size() : binding.transfer->Bytes().size());
         // The stored texels are the whole target now, so later reads must see them rather than a fast clear.
         const auto targetBytes = ColorTargetLayout(binding.color.extent.width, binding.color.extent.height, binding.color.tileMode, binding.color.elementBytes).Bytes();
         MarkDccUncompressed(binding.color.dccAddress, targetBytes, colorKeyCount(binding.color, targetBytes));
@@ -5995,7 +6066,7 @@ void drawTessellationGeometry(const Context& context, const State& state, const 
     header[2] = 1u;
     header[ShaderRecompiler::MeshCapturedCapacityDword] = capacity;
     std::memcpy(capture->header->Bytes().data(), header.data(), sizeof(header));
-    capture->items = std::make_shared<Buffer>(context, static_cast<std::size_t>(capacity) * 3u * geometry.esgsItemSize * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    capture->items = std::make_shared<Buffer>(context, static_cast<std::size_t>(capacity) * 3u * CapturedItemDwords(geometry, shaders) * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     auto tessellated = state;
     tessellated.stages.path = ShaderPath::Tessellation;
     tessellated.stages.tessellationGeometry.reset();
@@ -6303,7 +6374,7 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         }
         if (state.depth) RequireNoNativeDepthFeedback_nid_no_patch(context, *state.depth, resources->SampledTextures());
     }
-    CheckBufferAliases(shaders, state.color, draw.indexAddress, inputs.indexBytes);
+    CheckBufferAliases(*resources, shaders, state.color, draw.indexAddress, inputs.indexBytes);
     SharedResourceCache().Touch(recipe.key);
     countCache(&DrawProfile::cacheHits);
     timer.phase(PhaseLookup);
