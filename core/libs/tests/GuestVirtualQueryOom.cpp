@@ -35,6 +35,8 @@ static constexpr std::size_t pages = 4;
 static constexpr int readBit = 1;
 static constexpr int writeBit = 2;
 static constexpr int readWrite = readBit | writeBit;
+static constexpr int gpuReadWrite = 0x30;
+static constexpr int mappedProtection = readWrite | gpuReadWrite;
 
 static bool Query(const unsigned char* address, VirtualQueryInfo& info) {
     return sceKernelVirtualQuery(address, 0, &info, sizeof(info)) == 0;
@@ -51,13 +53,21 @@ static int ProtectionOfTheHost(unsigned char* address) {
 
 enum class Change { Unmaps, KeepsMapped };
 
-static void RequireRangesHoldWhatTheySay(unsigned char* base, Change kind, std::source_location location) {
+struct Changed {
+    Change kind;
+    std::size_t first = 0;
+    std::size_t count = 0;
+};
+
+static void RequireRangesHoldWhatTheySay(unsigned char* base, const Changed& changed, std::source_location location) {
     for (std::size_t index = 0; index < pages; ++index) {
         VirtualQueryInfo info{};
         if (!Query(base + index * page, info)) continue;
         const int host = ProtectionOfTheHost(base + index * page);
-        if (kind == Change::Unmaps && host == 0) continue;
-        Require(host == info.protection, location);
+        if (changed.kind == Change::Unmaps && host == 0) continue;
+        Require(host == (info.protection & readWrite), location);
+        const bool replaced = index >= changed.first && index - changed.first < changed.count;
+        Require(replaced || (info.protection & gpuReadWrite) == gpuReadWrite, location);
         for (std::size_t other = 0; other < pages; ++other) {
             const auto address = reinterpret_cast<std::uintptr_t>(base) + other * page;
             if (address < info.start || address >= info.end) continue;
@@ -70,7 +80,7 @@ static void RequireRangesHoldWhatTheySay(unsigned char* base, Change kind, std::
 }
 
 template <typename Map, typename Call>
-static void FailEveryAllocation(Change kind, Map map, Call call, std::source_location location = std::source_location::current()) {
+static void FailEveryAllocation(Changed changed, Map map, Call call, std::source_location location = std::source_location::current()) {
     int failures = 0;
     for (long failure = 1;; ++failure) {
         auto* const base = map();
@@ -80,7 +90,7 @@ static void FailEveryAllocation(Change kind, Map map, Call call, std::source_loc
         } catch (const std::bad_alloc&) {
         }
         const bool failed = failAt.exchange(0, std::memory_order_relaxed) == 0;
-        RequireRangesHoldWhatTheySay(base, kind, location);
+        RequireRangesHoldWhatTheySay(base, changed, location);
         if (!failed) break;
         ++failures;
     }
@@ -95,18 +105,19 @@ int main() {
     };
     const auto mapFlexible = [&] {
         void* mapped = next;
-        Require(sceKernelMapFlexibleMemory(&mapped, page * pages, readWrite, 0) == 0);
+        Require(sceKernelMapFlexibleMemory(&mapped, page * pages, mappedProtection, 0) == 0);
         return keepClearOf(mapped);
     };
-    FailEveryAllocation(Change::Unmaps, mapFlexible, [](unsigned char* base) { sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page); });
-    FailEveryAllocation(Change::Unmaps, mapFlexible, [](unsigned char* base) { sceKernelMunmap(reinterpret_cast<std::uint64_t>(base + page), page); });
+    FailEveryAllocation({Change::Unmaps}, mapFlexible, [](unsigned char* base) { sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page); });
+    FailEveryAllocation({Change::Unmaps}, mapFlexible, [](unsigned char* base) { sceKernelMunmap(reinterpret_cast<std::uint64_t>(base + page), page); });
 
-    Require(sceKernelMprotect(mapFlexible(), page, 1) == 0);
-    FailEveryAllocation(Change::KeepsMapped, mapFlexible, [](unsigned char* base) { sceKernelMprotect(base, page, 1); });
-    FailEveryAllocation(Change::Unmaps, [&] {
+    constexpr int readOnly = readBit | gpuReadWrite;
+    Require(sceKernelMprotect(mapFlexible(), page, readOnly) == 0);
+    FailEveryAllocation({Change::KeepsMapped, 0, 1}, mapFlexible, [](unsigned char* base) { sceKernelMprotect(base, page, readOnly); });
+    FailEveryAllocation({Change::Unmaps}, [&] {
         auto* const base = mapFlexible();
-        Require(sceKernelMprotect(base + page, page, 1) == 0);
-        Require(sceKernelMprotect(base + page, page, readWrite) == 0);
+        Require(sceKernelMprotect(base + page, page, readOnly) == 0);
+        Require(sceKernelMprotect(base + page, page, mappedProtection) == 0);
         return base;
     }, [](unsigned char* base) { sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * 3); });
 
@@ -116,12 +127,13 @@ int main() {
         Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * pages, 0, 0, &phys) == 0);
         Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 2, 0, 0, &replacement) == 0);
         void* mapped = next;
-        Require(sceKernelMapDirectMemory(&mapped, page * pages, readWrite, 0, phys, 0) == 0);
+        Require(sceKernelMapDirectMemory(&mapped, page * pages, mappedProtection, 0, phys, 0) == 0);
         return keepClearOf(mapped);
     };
-    FailEveryAllocation(Change::KeepsMapped, mapDirect, [&](unsigned char* base) {
+    FailEveryAllocation({Change::KeepsMapped, 1, 2}, mapDirect, [&](unsigned char* base) {
         constexpr int fixed = 0x10;
         void* target = base + page;
-        sceKernelMapDirectMemory(&target, page * 2, readWrite, fixed, replacement, 0);
+        sceKernelMapDirectMemory(&target, page * 2, mappedProtection, fixed, replacement, 0);
     });
+    FailEveryAllocation({Change::Unmaps}, mapDirect, [](unsigned char* base) { sceKernelMunmap(reinterpret_cast<std::uint64_t>(base + page), page); });
 }

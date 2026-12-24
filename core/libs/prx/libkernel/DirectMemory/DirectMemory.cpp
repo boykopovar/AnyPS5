@@ -1203,12 +1203,25 @@ struct ForgetMapAtEnd {
     ~ForgetMapAtEnd() { ForgetMap(addr, len); }
 };
 
+class SplitMapsAround {
+public:
+    SplitMapsAround(const void* addr, size_t len);
+    ~SplitMapsAround();
+    SplitMapsAround(const SplitMapsAround&) = delete;
+    SplitMapsAround& operator=(const SplitMapsAround&) = delete;
+
+private:
+    std::uintptr_t start;
+    std::uintptr_t end;
+};
+
 bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t len, int prot, int flags, int64_t physStart = -1, bool zero = false) {
     if (addr == nullptr || (flags & GuestMapFixedFlag) == 0 || (flags & GuestMapNoOverwrite) != 0 || !mutation.Covers(addr, len)) return false;
     ValidateRange(addr, len, PS5_PAGE_SIZE);
     Trace("remap fixed %p+0x%zx prot=0x%x phys=0x%llx", addr, len, prot, static_cast<long long>(physStart));
     const auto nativeProtection = LinuxProtFromSce(prot);
     const bool gpu = RegistersGpu(prot, zero);
+    const SplitMapsAround split{addr, len};
     mutation.Protect(addr, len, (prot & 3) != 0, (prot & 2) != 0, gpu, gpu && (prot & GuestProtGpuWrite) != 0, [&] {
         const auto address = reinterpret_cast<std::uintptr_t>(addr);
 #if defined(__linux__)
@@ -1522,6 +1535,22 @@ void ForgetMap(const void* addr, size_t len) {
     EraseProtections(start, start + len);
 }
 
+SplitMapsAround::SplitMapsAround(const void* addr, size_t len) : start(reinterpret_cast<std::uintptr_t>(addr)), end(start + len) {
+    std::lock_guard lock(g_protectionLock);
+    try {
+        SplitProtection(g_protections, start);
+        SplitProtection(g_protections, end);
+    } catch (...) {
+        JoinProtections(start, end);
+        throw;
+    }
+}
+
+SplitMapsAround::~SplitMapsAround() {
+    std::lock_guard lock(g_protectionLock);
+    JoinProtections(start, end);
+}
+
 void RecordMap(const void* addr, size_t len, int prot) {
     const auto start = reinterpret_cast<std::uintptr_t>(addr);
     std::lock_guard lock(g_protectionLock);
@@ -1617,11 +1646,12 @@ bool Reserved(const void* addr, size_t len) {
 }
 
 void UnmapRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t len) {
+    const SplitMapsAround split{addr, len};
     mutation.Unmap(addr, len, [&](const void* piece, std::size_t pieceBytes, const void* allocation, bool last) {
         auto* pieceAddress = const_cast<void*>(piece);
         std::lock_guard lock(g_directLock);
-        const ForgetMapAtEnd forget{piece, pieceBytes};
         EraseMappings(reinterpret_cast<std::uintptr_t>(piece), reinterpret_cast<std::uintptr_t>(piece) + pieceBytes);
+        const ForgetMapAtEnd forget{piece, pieceBytes};
 #if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
         Unmap(pieceAddress, pieceBytes);
 #else
