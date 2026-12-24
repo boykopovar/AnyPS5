@@ -1947,6 +1947,22 @@ void keepsGuardsOnTheirOwnStoresInPartsAJumpTableEnters() {
     for (const auto& site : sites) require(site.Address >= secondCase || site.Address + site.Length <= secondCase, "a guard in a part that a jump table enters covered a case it had not read");
 }
 
+void keepsGuardsOffCasesWhenTheBoundComparesAnotherRegister() {
+    const std::vector<std::uint8_t> code{
+        0x48, 0x89, 0x74, 0x24, 0xe0, 0x83, 0xfa, 0x01, 0x77, 0x18, 0x83, 0xe7, 0x03, 0x48, 0x8d, 0x0d, 0x14, 0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0xb9, 0x48, 0x01, 0xc8, 0xff, 0xe0, 0x89, 0x32, 0x89,
+        0x72, 0x04, 0x48, 0x8b, 0x44, 0x24, 0xe0, 0xc3, 0xf5, 0xff, 0xff, 0xff, 0xf5, 0xff, 0xff, 0xff, 0x10, 0x00, 0x00, 0x00, 0xf7, 0xff, 0xff, 0xff, 0xc3,
+    };
+    auto input = image({code});
+    const auto begin = input.functions.front().Begin;
+    input.functions = {{begin, begin + 40}};
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, {}, &guards);
+    const auto laterCase = begin + 31;
+    for (const auto& site : sites) require(site.Address >= laterCase || site.Address + site.Length <= laterCase, "a guard covered a case past the bound of a compare on another register");
+}
+
 void keepsIslandsOffCasesOfANeighbouringSwitch() {
     const std::vector<std::uint8_t> leafCode{
         0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0x8b, 0x44, 0x24, 0xe0, 0x48, 0x85, 0xff, 0x74, 0x02, 0x53, 0x5b,
@@ -2214,6 +2230,7 @@ int main() {
         keepsGuardsOffCasesOfASecondSwitchWhoseFirstEntryLeavesTheLeaf();
         keepsGuardsOffCasesOfTwoSwitchesSharingOneDispatch();
         keepsGuardsOnTheirOwnStoresInPartsAJumpTableEnters();
+        keepsGuardsOffCasesWhenTheBoundComparesAnotherRegister();
         keepsIslandsOffTheEntriesOfOtherFunctions();
         leavesSwitchesWhoseIndexChangesAfterItsBoundsCheckUnresolved();
         lowersRspAroundStubsOfOtherPatches();

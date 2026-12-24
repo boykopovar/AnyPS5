@@ -430,7 +430,10 @@ std::optional<std::pair<std::uint8_t, std::uint64_t>> comparedWithImmediate(cons
     if (legacyOneByte(code, insn, 0x3c)) return std::pair{std::uint8_t{0}, last(1)};
     if (legacyOneByte(code, insn, 0x3d)) return std::pair{std::uint8_t{0}, last(word ? 2 : 4)};
     if (!info.HasModRm || (info.ModRmByte >> 6) != 3 || ((info.ModRmByte >> 3) & 7) != 7) return std::nullopt;
-    if (legacyOneByte(code, insn, 0x80)) return std::pair{rmRegister(info), last(1)};
+    if (legacyOneByte(code, insn, 0x80)) {
+        if (info.RexPrefix == 0 && (info.ModRmByte & 7) >= 4) return std::nullopt;
+        return std::pair{rmRegister(info), last(1)};
+    }
     if (legacyOneByte(code, insn, 0x83) && code[insn.Length - 1] < 0x80) return std::pair{rmRegister(info), last(1)};
     if (legacyOneByte(code, insn, 0x81)) {
         const auto value = last(word ? 2 : 4);
@@ -1830,7 +1833,18 @@ void frameSegment(
                         if (info.FlowKind == ControlFlowKind::Sequential) continue;
                         const bool above = info.FlowKind == ControlFlowKind::ConditionalBranch && (info.IsTwoByteOpcode ? (info.Opcode == 0x87 || info.Opcode == 0x83) : (info.Opcode == 0x77 || info.Opcode == 0x73));
                         if (!above || targetInside(body[j - 1].Offset + body[j - 1].Length - 1, body[k].Offset + 1)) break;
-                        if (const auto compared = comparedWithImmediate(at(j - 2), body[j - 2]); compared && compared->second < 4096) bounds.emplace_back(j - 1, k, compared->second + ((info.Opcode & 0xf) == 7 ? 1 : 0));
+                        const auto compared = comparedWithImmediate(at(j - 2), body[j - 2]);
+                        if (!compared || compared->second >= 4096) break;
+                        std::set<std::uint8_t> copies{compared->first};
+                        for (auto i = j; i < k && !copies.empty(); ++i) {
+                            const auto& use = body[i].Info;
+                            if ((use.RexPrefix & 8) != 0 && use.HasModRm && (use.ModRmByte >> 6) != 3 && (use.ModRmByte & 7) == 4 && legacyOneByte(at(i), body[i], 0x63)) {
+                                const auto sib = at(i)[use.ModRmOffset + 1];
+                                if ((sib >> 6) == 2 && copies.contains(static_cast<std::uint8_t>(((sib >> 3) & 7) | ((use.RexPrefix & 2) << 2)))) bounds.emplace_back(j - 1, k, compared->second + ((info.Opcode & 0xf) == 7 ? 1 : 0));
+                                break;
+                            }
+                            retarget(copies, body[i].Offset, use);
+                        }
                         break;
                     }
                 }
