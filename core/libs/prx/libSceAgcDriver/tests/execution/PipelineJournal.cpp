@@ -1,4 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "../../tools/PipelineInputsCheck.hpp"
+#include "ControlFlow/RequestSerializer.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
@@ -6,14 +9,17 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Shaders.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "ShaderCacheDirectory.hpp"
+#include "BindlessImageAbi.hpp"
 #include "ShaderDiskCache.hpp"
 #include "../NarrowConstantStoreFixture.hpp"
 #include "BindlessImageAbi.hpp"
@@ -21,6 +27,7 @@
 #include "ShaderDiskCache.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "VulkanTestDevice.hpp"
+#include "ControlFlow/RequestSerializer.hpp"
 #include "tests/TemporaryFile.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -277,7 +284,7 @@ std::vector<std::vector<std::uint32_t>> ReplayedCodes() {
     return codes;
 }
 
-ShaderRecompiler::RecompileResult CompileCompute(AgcDriver::VulkanDevice& device, const std::vector<std::uint32_t>& code, std::span<const std::uint32_t> userData, std::uint32_t waveSize) {
+ShaderRecompiler::RecompileResult CompileCompute(AgcDriver::VulkanDevice& device, const std::vector<std::uint32_t>& code, std::span<const std::uint32_t> userData, std::uint32_t waveSize, std::string* serialized = nullptr, bool recordInput = false) {
     using namespace ShaderRecompiler;
     const std::span<const std::uint32_t> words(code);
     const std::array<MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(words.data()), std::as_bytes(words)}}};
@@ -287,7 +294,13 @@ ShaderRecompiler::RecompileResult CompileCompute(AgcDriver::VulkanDevice& device
         {waveSize, 0, userData, compute, std::nullopt, std::nullopt, memory},
         device.Target(), {0, 0, 0, 128}, std::nullopt, false,
     };
-    return Recompile(request);
+    if (serialized != nullptr) *serialized = RequestSerializer{}.Serialize(request);
+    auto result = Recompile(request);
+    if (recordInput) {
+        request.context.memory = {};
+        AgcDriver::Graphics::RecordComputePipelineInput(request, memory, result, nullptr);
+    }
+    return result;
 }
 
 std::atomic<bool> backgroundCreateEntered{false};
@@ -323,6 +336,24 @@ std::array<std::uint32_t, 2> AddressWords(const Block& block) {
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)};
 }
 
+void CompileReserveTest(AgcDriver::VulkanDevice& device) {
+    device.WaitForPipelineJournalReplay();
+    Block output(BlockBytes);
+    std::memset(output.data, NarrowConstantStoreFixture::Fill, output.bytes);
+    const auto code = ComputeCode(0);
+    const auto shader = CompileCompute(device, code, AddressWords(output), 32);
+    const auto address = reinterpret_cast<std::uintptr_t>(code.data());
+    Require(device.ComputePipelineAhead(shader) == AgcDriver::VulkanDevice::PipelineAhead::Start, "the first compute prebuild was not queued");
+    device.PrebuildComputePipeline(shader, address);
+    Require(!device.HasComputePipeline(shader), "a background pipeline was built without enough host memory to leave the configured reserve");
+    Require(device.ComputePipelineAhead(shader) == AgcDriver::VulkanDevice::PipelineAhead::Unavailable, "the refused background pipeline was queued again instead of falling back to first use");
+    device.Dispatch(shader, 1, 1, 1, {}, address);
+    device.WaitIdle();
+    Require(device.HasComputePipeline(shader), "the configured background reserve held up a foreground build");
+    ExpectConstantStore(output, "the foreground pipeline did not run");
+    AgcDriver::Graphics::FlushPipelineJournal();
+}
+
 void BackgroundCreateFallback(AgcDriver::VulkanDevice& device) {
     using AgcDriver::VulkanDevice;
     Block output(BlockBytes);
@@ -355,12 +386,17 @@ void BackgroundCreateFallback(AgcDriver::VulkanDevice& device) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     Require(backgroundCreateEntered.load(std::memory_order_acquire), "the background pipeline did not reach creation");
+    const auto inFlight = device.ComputeBuildsInFlight();
+    Require(inFlight.size() == 1, "the device listed " + std::to_string(inFlight.size()) + " compute pipeline builds in flight instead of the blocked one");
+    Require(inFlight[0].words == shader.spirv.size() && inFlight[0].program == address && inFlight[0].ahead && inFlight[0].started <= std::chrono::steady_clock::now(),
+            "the compute pipeline build in flight does not name the blocked build's SPIR-V size, program and origin");
     device.Dispatch(shader, 1, 1, 1, {}, address);
     device.WaitIdle();
     Require(prebuild.get(), "the background pipeline did not report the injected failure");
     ExpectConstantStore(output, "the dispatch after the background create failed");
     const auto after = VulkanDevice::ComputePipelineCounts();
     Require(after.joined == before.joined + 1 && after.backgroundFallbacks == before.backgroundFallbacks + 1 && after.created == before.created + 1 && after.ahead == before.ahead, "the dispatch did not join the background build and create exactly one foreground pipeline");
+    Require(device.ComputeBuildsInFlight().empty(), "a compute pipeline build was still listed in flight after the dispatch created its pipeline");
 }
 
 void KeepVulkanDriversLoaded() {
@@ -652,7 +688,9 @@ int BindlessSwitchTests() {
         const auto device = OpenVulkanTestDevice();
         Require(device != nullptr, "the device recording heap pipelines could not be opened");
         if (device->BindlessService() == nullptr) {
-            std::puts("pipeline journal bindless switch skipped, the device lacks the bindless image heap");
+            const auto& reason = device->BindlessUnsupportedReason();
+            Require(!reason.empty(), "a device that supports the bindless image heap did not initialize it");
+            std::printf("pipeline journal bindless switch skipped, the device lacks %s\n", reason.c_str());
             return VulkanTestSkipped;
         }
         device->WaitForPipelineJournalReplay();
@@ -662,14 +700,25 @@ int BindlessSwitchTests() {
         device->Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
         device->WaitIdle();
         ExpectConstantStore(compute, "heap on: the recorded dispatch");
+        const auto unregisteredCode = ComputeCode(1);
+        auto unregistered = CompileCompute(*device, unregisteredCode, AddressWords(compute), 32);
+        unregistered.bindlessHeap = true;
+        namespace Heap = ShaderRecompiler::BindlessImageAbi;
+        const auto base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(compute.data));
+        unregistered.bindlessTables.push_back({base, 1u, 32u,
+            Heap::TableUses(std::vector<Heap::TableUse>{{0x121e17e51ull, Heap::NoSamplerClass, {}}}), 8u});
+        const std::array<AgcDriver::Graphics::CompiledShader, 1> unregisteredStages{{{ShaderRecompiler::ShaderStage::Compute, &unregistered, 0}}};
+        AgcDriver::Graphics::RecordComputePipeline(unregistered, AgcDriver::Graphics::PushConstantStages(unregisteredStages) != 0u);
         std::memset(target.data, 0, target.bytes);
         Draw(*device, DecodeTarget(target), Program(std::array<float, 4>{1.0f, 0.0f, 0.0f, 1.0f}), false, true);
         device->WaitIdle();
         AgcDriver::Graphics::FlushPipelineJournal();
         const auto recorded = Snapshot();
-        Require(recorded.journal.recordedCompute == 1 && recorded.journal.recordedGraphics == 1, "the heap pipelines were not recorded");
+        Require(recorded.journal.recordedCompute == 2 && recorded.journal.recordedGraphics == 1, "the heap pipelines were not recorded");
     }
-    const auto replay = [](const char* heap, std::uint64_t built, std::uint64_t rejected) {
+    const auto replay = [&](const char* heap, std::uint64_t computeBuilt, std::uint64_t graphicsBuilt, std::uint64_t rejected) {
+        SetEnvironment("APS5_PIPELINE_JOURNAL_ENTRIES", "1");
+        SetEnvironment("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", "2");
         SetEnvironment("APS5_BINDLESS_IMAGES", heap);
         const auto before = Snapshot();
         const auto device = OpenVulkanTestDevice();
@@ -679,10 +728,19 @@ int BindlessSwitchTests() {
         const auto what = "a replay of heap pipelines with APS5_BINDLESS_IMAGES=" + std::string(heap);
         Require(after.journal.replayFailed == before.journal.replayFailed, what + " failed " + std::to_string(after.journal.replayFailed - before.journal.replayFailed) + " pipelines");
         Require(after.journal.replayRejected - before.journal.replayRejected == rejected, what + " did not reject " + std::to_string(rejected) + " pipelines");
-        Require(after.journal.replayedCompute - before.journal.replayedCompute == built && after.journal.replayedGraphics - before.journal.replayedGraphics == built, what + " did not build " + std::to_string(built) + " compute and graphics pipelines");
+        Require(after.journal.replayedCompute - before.journal.replayedCompute == computeBuilt && after.journal.replayedGraphics - before.journal.replayedGraphics == graphicsBuilt, what + " built " + std::to_string(after.journal.replayedCompute - before.journal.replayedCompute) + " compute and " + std::to_string(after.journal.replayedGraphics - before.journal.replayedGraphics) + " graphics pipelines, expected " + std::to_string(computeBuilt) + " and " + std::to_string(graphicsBuilt));
+        Require(device->ComputePipelinesCreated() == computeBuilt, what + " created " + std::to_string(device->ComputePipelinesCreated()) + " compute pipelines, expected " + std::to_string(computeBuilt));
+        if (computeBuilt == 0u) return;
+        std::memset(compute.data, Fill, compute.bytes);
+        auto eligible = CompileCompute(*device, code, AddressWords(compute), 32);
+        eligible.bindlessHeap = true;
+        device->Dispatch(eligible, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device->WaitIdle();
+        ExpectConstantStore(compute, (what + ": the dispatch after replay").c_str());
+        Require(device->ComputePipelinesCreated() == computeBuilt, what + " did not build the recorded heap compute pipeline: its dispatch created another");
     };
-    replay("0", 0, 2);
-    replay("1", 1, 0);
+    replay("0", 0, 0, 3);
+    replay("1", 2, 1, 0);
     std::puts("pipeline journal bindless switch passed");
     return 0;
 }
@@ -967,6 +1025,92 @@ void OversizedRecordKeepsTheJournal() {
         const auto replayed = Snapshot();
         Require(replayed.journal.replayedCompute == before2.journal.replayedCompute + 1, "the record that was in the journal did not survive the oversized one");
     }
+}
+
+void ComputeInputIdentityTests() {
+    using namespace NarrowConstantStoreFixture;
+    namespace Inputs = AgcDriver::Graphics;
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the journal recording device could not be opened");
+    device->WaitForPipelineJournalReplay();
+    Block compute(BlockBytes);
+    const auto code = ComputeCode(0);
+    Inputs::PipelineInputRequest request;
+    const auto result = CompileCompute(*device, code, AddressWords(compute), 32, &request.request);
+    device->Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    device->WaitIdle();
+    Inputs::FlushPipelineJournal();
+    const auto journalPath = Inputs::PipelineJournalPath();
+    const auto journal = Inputs::ReadJournalComputeRecipes(journalPath);
+    Require(journal && journal->keys.size() == 1, "the journal reader did not find the one recorded compute recipe");
+    const auto [identity, pushConstants] = journal->keys.front();
+    Require(identity == Inputs::DescribedPipelineIdentity(result), "the journal reader changed the compute pipeline identity");
+
+    const auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(request.request);
+    request.target = Inputs::PipelineInputTargetFields(decoded.request.target);
+    request.context = Inputs::PipelineInputContextFields(decoded.request.context);
+    request.sourceVersion = journal->sourceVersion;
+    request.output = identity;
+    request.id = Inputs::PipelineRequestInputId(request);
+    Inputs::PipelineInputCompute recipe{Inputs::ComputePipelineInputId(request.id), request.id, pushConstants, identity};
+    const auto inputsPath = journalPath.parent_path() / "compute.inputs";
+    const auto writeStore = [&](bool includeRequest, bool duplicateRecipe = false) {
+        std::ofstream out(inputsPath, std::ios::binary | std::ios::trunc);
+        const auto write = [&](const std::vector<std::byte>& bytes) {
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        };
+        write(Inputs::EncodePipelineInputsHeader());
+        if (includeRequest) write(Inputs::EncodePipelineInputRequest(request));
+        write(Inputs::EncodePipelineInputCompute(recipe));
+        if (duplicateRecipe) write(Inputs::EncodePipelineInputCompute(recipe));
+        out.flush();
+        Require(static_cast<bool>(out), "the input store fixture could not be written");
+    };
+    const auto check = [&] { return AgcDriver::Tools::CheckPipelineInputs({inputsPath, journalPath}); };
+    writeStore(true);
+    const auto matched = check();
+    Require(matched.readable && matched.compute == 1 && matched.matched == 1, "the recorded compute input did not match its journal recipe");
+    {
+        std::ofstream out(inputsPath, std::ios::binary | std::ios::app);
+        auto unrelated = request;
+        unrelated.stage = ShaderRecompiler::ShaderStage::Vertex;
+        unrelated.request.assign(std::size_t{64} << 20u, 'A');
+        for (char marker = '0'; marker < '9'; ++marker) {
+            unrelated.request.back() = marker;
+            unrelated.id = Inputs::PipelineRequestInputId(unrelated);
+            const auto bytes = Inputs::EncodePipelineInputRequest(unrelated);
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        out.close();
+        Require(static_cast<bool>(out), "the large decoded input fixture could not be written");
+    }
+    const auto streamed = check();
+    Require(streamed.readable && streamed.matched == 1, "unrelated decoded requests hid a matching compute input");
+    writeStore(true, true);
+    Require(check().matched == 1, "a repeated compute record hid its matching request");
+    recipe.pushConstants = !pushConstants;
+    writeStore(true);
+    const auto mismatchedPush = check();
+    Require(mismatchedPush.readable && mismatchedPush.compute == 1 && mismatchedPush.matched == 0, "an input with different push constants matched the journal or was not read");
+    recipe.pushConstants = pushConstants;
+    writeStore(false);
+    const auto missingRequest = check();
+    Require(missingRequest.readable && missingRequest.compute == 1 && missingRequest.matched == 0, "a compute input without its request matched the journal or was not read");
+    writeStore(true);
+    const auto journalSize = std::filesystem::file_size(journalPath);
+    {
+        std::ofstream torn(journalPath, std::ios::binary | std::ios::app);
+        torn.put('x');
+        torn.close();
+        Require(static_cast<bool>(torn), "the torn journal fixture could not be written");
+    }
+    Require(!check().readable, "a torn journal was accepted as complete");
+    std::filesystem::resize_file(journalPath, journalSize);
+    {
+        std::ofstream torn(inputsPath, std::ios::binary | std::ios::app);
+        torn.put('x');
+    }
+    Require(!check().readable, "a torn input store was accepted as complete");
 }
 
 std::uint64_t PeakResidentBytes() {
@@ -1270,6 +1414,19 @@ int PipelineCacheSwitchTests() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string(argv[1]) == "--recipe-codec") {
+            using namespace AgcDriver::Graphics;
+            GraphicsPipelineRecipe recipe{};
+            recipe.stages.push_back({ShaderStage::Vertex, {}, 0u, false});
+            recipe.vertexInput.bindings.push_back({0u, 16u, VK_VERTEX_INPUT_RATE_VERTEX});
+            recipe.vertexInput.attributes.push_back({0u, 0u, VK_FORMAT_R32G32B32A32_SFLOAT, 0u});
+            const auto bytes = EncodeGraphicsPipelineRecipe(recipe);
+            GraphicsPipelineRecipe decoded;
+            Require(DecodeGraphicsPipelineRecipe(bytes, decoded) && EncodeGraphicsPipelineRecipe(decoded) == bytes, "a valid graphics recipe does not round trip");
+            recipe.vertexInput.bindings.front().inputRate = VK_VERTEX_INPUT_RATE_MAX_ENUM;
+            Require(!DecodeGraphicsPipelineRecipe(EncodeGraphicsPipelineRecipe(recipe), decoded), "a graphics recipe with an unsupported vertex input rate decodes");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--fingerprint") {
             DeviceFingerprintTests();
             std::puts("pipeline journal device fingerprint passed");
@@ -1291,6 +1448,12 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_PIPELINE_JOURNAL_MAX_MIB", "1");
         const bool cacheSwitches = argc >= 2 && std::string(argv[1]) == "--cache-switches";
         if (cacheSwitches) SetEnvironment("APS5_HEADLESS_PIPELINE_CACHE", "1");
+        const bool recoverInputHeader = argc == 2 && std::string_view(argv[1]) == "--compute-input-recover-header";
+        const bool computeInput = recoverInputHeader || (argc == 2 && std::string_view(argv[1]) == "--compute-input");
+        if (computeInput) {
+            SetEnvironment("APS5_PIPELINE_INPUTS", "1");
+            SetEnvironment("APS5_PIPELINE_INPUTS_MAX_MIB", "4");
+        }
         struct Cleanup {
             std::filesystem::path directory;
             ~Cleanup() {
@@ -1299,12 +1462,72 @@ int main(int argc, char** argv) {
             }
         } cleanup{directory};
         KeepVulkanDriversLoaded();
+        if (argc == 2 && std::string(argv[1]) == "--compile-reserve") {
+            {
+                const auto device = OpenVulkanTestDevice();
+                if (!device) return VulkanTestSkipped;
+                CompileReserveTest(*device);
+            }
+            const auto before = Snapshot().journal;
+            const auto replayDevice = OpenVulkanTestDevice();
+            Require(replayDevice != nullptr, "the replay device could not be opened");
+            replayDevice->WaitForPipelineJournalReplay();
+            const auto after = Snapshot().journal;
+            Require(after.replayMemoryRefused == before.replayMemoryRefused + 1, "the journal did not count the replay refused for host memory");
+            Require(after.replayPresent == before.replayPresent && after.replayedCompute == before.replayedCompute, "the refused replay counted as present or built");
+            std::puts("pipeline compile reserve and replay totals passed");
+            return 0;
+        }
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
+            if (computeInput) {
+                using namespace AgcDriver::Graphics;
+                if (recoverInputHeader) {
+                    const auto path = PipelineInputsPath();
+                    std::filesystem::create_directories(path.parent_path());
+                    std::ofstream partialHeader(path, std::ios::binary);
+                    const auto header = EncodePipelineInputsHeader();
+                    partialHeader.put(static_cast<char>(header.front()));
+                    partialHeader.close();
+                    Require(static_cast<bool>(partialHeader) && std::filesystem::file_size(path) == 1,
+                            "could not seed the incomplete input store header");
+                }
+                Block block(BlockBytes);
+                const auto words = AddressWords(block);
+                const auto code = ComputeCode(0);
+                const auto shader = CompileCompute(*device, code, words, 32, nullptr, true);
+                FlushPipelineInputs();
+                const auto contents = ReadPipelineInputs(PipelineInputsPath());
+                Require(contents.headerValid && contents.requests.size() == 1 && contents.compute.size() == 1, "the input store did not record the compute pipeline");
+                const auto& input = contents.requests.front();
+                const auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(input.request);
+                Require(contents.compute.front().output == DescribedPipelineIdentity(shader) && contents.compute.front().request == input.id,
+                        "the compute pipeline lost its recorded input identity");
+                Require(decoded.request.context.memory.size() == 1 && std::ranges::equal(decoded.request.context.memory.front().bytes, std::as_bytes(std::span(code))),
+                        "the recorded request omitted the materialized memory");
+                const auto path = PipelineInputsPath();
+                {
+                    std::ofstream torn(path, std::ios::binary | std::ios::app);
+                    torn.put('x');
+                    torn.close();
+                    Require(torn.good(), "could not append an incomplete pipeline input record");
+                }
+                static_cast<void>(CompileCompute(*device, code, words, 32, nullptr, true));
+                FlushPipelineInputs();
+                const auto recovered = ReadPipelineInputs(path);
+                Require(recovered.headerValid && recovered.bytes == contents.bytes && recovered.bytes == recovered.validBytes &&
+                        recovered.requests.size() == 1 && recovered.compute.size() == 1,
+                        "an identical compute input did not repair the incomplete tail");
+                return 0;
+            }
         }
         if (argc >= 2 && std::string(argv[1]) == "--benchmark") {
             Benchmark(argc >= 3 ? static_cast<std::uint32_t>(std::strtoul(argv[2], nullptr, 10)) : 24u);
+            return 0;
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--verify-compute-inputs") {
+            ComputeInputIdentityTests();
             return 0;
         }
         if (argc >= 2 && std::string(argv[1]) == "--compute-bench") {

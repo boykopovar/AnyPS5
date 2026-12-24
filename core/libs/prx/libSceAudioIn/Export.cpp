@@ -112,7 +112,6 @@ bool formatOf(std::uint32_t param, Format& format) {
 struct DeviceOpenResult {
     SDL_AudioDeviceID device = 0;
     std::string defaultInput;
-    bool deferred = false;
     std::uint64_t muteState = 0;
     std::optional<std::string> timedOutDefaultInput = std::nullopt;
 };
@@ -138,7 +137,7 @@ DeviceOpenResult openDevice(std::uint32_t freq, std::uint32_t samples, const For
         selection.kind == audioin::detail::CaptureDeviceMatchKind::Ambiguous) return {};
     std::string selectedName;
     const bool named = selection.kind == audioin::detail::CaptureDeviceMatchKind::Found;
-    if (g_openStalled.load(std::memory_order_acquire)) return {0, {}, !named, 0, std::move(timedOutDefaultInput)};
+    if (g_openStalled.load(std::memory_order_acquire)) return {0, {}, 0, std::move(timedOutDefaultInput)};
     if (named) {
         const char* name = SDL_GetAudioDeviceName(selection.index, 1);
         if (!name) return {};
@@ -146,7 +145,7 @@ DeviceOpenResult openDevice(std::uint32_t freq, std::uint32_t samples, const For
     } else {
         selectedName = defaultInputName();
         if (timedOutDefaultInput && (selectedName.empty() || selectedName == *timedOutDefaultInput))
-            return {0, {}, false, 0, std::move(timedOutDefaultInput)};
+            return {0, {}, 0, std::move(timedOutDefaultInput)};
     }
     std::chrono::milliseconds delay{};
     if (const char* stall = std::getenv("ANYPS5_TEST_AUDIO_IN_OPEN_STALL_MS")) {
@@ -172,9 +171,9 @@ DeviceOpenResult openDevice(std::uint32_t freq, std::uint32_t samples, const For
         [] { g_openStalled.store(false, std::memory_order_release); });
     if (opened.device != 0) {
         g_captureMuteGenerations.Observe(opened.device, muteState >> 1);
-        if (!named) return {opened.device, std::move(selectedName), false, muteState};
+        if (!named) return {opened.device, std::move(selectedName), muteState};
     }
-    if (!named && opened.timedOut) return {0, {}, false, 0, std::move(selectedName)};
+    if (!named && opened.timedOut) return {0, {}, 0, std::move(selectedName)};
     return {opened.device};
 }
 
@@ -317,7 +316,7 @@ int openPort(std::uint32_t len, std::uint32_t freq, std::uint32_t param) {
     const auto frameBytes = static_cast<std::uint32_t>(SDL_AUDIO_BITSIZE(format.format) / 8 * format.channels);
     const auto grain = std::chrono::duration_cast<Clock::duration>(std::chrono::microseconds(1000000ull * len / freq));
     g_ports[slot] = {true, false, len, frameBytes, opened.device, grain, {}, g_mode, false, freq, format,
-        std::move(opened.defaultInput), Clock::now() + DEFAULT_INPUT_CHECK, opened.deferred};
+        std::move(opened.defaultInput), Clock::now() + DEFAULT_INPUT_CHECK, opened.device == 0, std::nullopt, std::move(opened.timedOutDefaultInput)};
     return static_cast<int>(HANDLE_BASE + slot);
 }
 
@@ -457,9 +456,7 @@ int32_t APS5_VABI sceAudioInGetGain(int32_t handle, float* gain) {
     if (!gain) return AUDIO_IN_ERROR_INVALID_POINTER;
     constexpr float defaultGain = 1.0f;
     ErrnoGuard errnoGuard;
-    if (!GuestCopyOut_nid_no_patch(gain, &defaultGain, sizeof(defaultGain))) {
-        return AUDIO_IN_ERROR_INVALID_POINTER;
-    }
+    if (!GuestCopyOut_nid_no_patch(gain, &defaultGain, sizeof(defaultGain))) GuestFault_nid_no_patch(__func__);
     std::lock_guard lock(g_mutex);
     Port* port;
     if (const int error = findPort(handle, &port)) return error;

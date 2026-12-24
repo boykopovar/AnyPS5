@@ -2399,8 +2399,8 @@ Bytes DeltaCrlExtension(bool critical) {
     return Extension({0x55, 0x1d, 0x1b}, critical, Tlv(0x02, Bytes{0x07}));
 }
 
-Bytes IssuingDistributionPointExtension() {
-    return Extension({0x55, 0x1d, 0x1c}, true, Sequence({}));
+Bytes IssuingDistributionPointExtension(const Bytes& body = {}) {
+    return Extension({0x55, 0x1d, 0x1c}, true, Tlv(0x30, body));
 }
 
 Bytes FreshestCrlExtension() {
@@ -2485,6 +2485,124 @@ void TestHashOfReencoding() {
     Require(allocations.empty());
 }
 
+struct IdpMirror {
+    const int* distpoint;
+    int onlyuser;
+    int onlyCA;
+    const Asn1String* onlysomereasons;
+    int indirectCRL;
+    int onlyattr;
+};
+
+struct IdpResult {
+    bool present;
+    int flags;
+    int idpFlags;
+    int idpReasons;
+    int distpointType;
+};
+
+IdpResult ParseIdp(const Bytes& body) {
+    DrainErrors();
+    LibreSsl3X509Crl* crl = Parse(CrlWithExtensions(IssuingDistributionPointExtension(body)));
+    Require(crl != nullptr);
+    const auto* idp = static_cast<const IdpMirror*>(crl->idp);
+    const IdpResult result {idp != nullptr, crl->flags, crl->idpFlags, crl->idpReasons,
+        idp && idp->distpoint ? *idp->distpoint : -1};
+    FreeCrlValue(crl);
+    Require(allocations.empty());
+    return result;
+}
+
+void RequireIdp(const Bytes& body, int idpFlags, int idpReasons = 0x807f, int distpointType = -1,
+    std::source_location location = std::source_location::current()) {
+    const IdpResult result = ParseIdp(body);
+    if (!result.present || result.flags != 0 || result.idpFlags != idpFlags || result.idpReasons != idpReasons ||
+        result.distpointType != distpointType) {
+        std::fprintf(stderr, "IDP at line %u: present %d flags %x idp %x reasons %x type %d\n", location.line(),
+            result.present, result.flags, result.idpFlags, result.idpReasons, result.distpointType);
+        std::abort();
+    }
+    RequireQueue({});
+}
+
+void RequireIdpRejected(const Bytes& body, std::source_location location = std::source_location::current()) {
+    const IdpResult result = ParseIdp(body);
+    if (result.present || result.flags != 0 || result.idpFlags != 0 || result.idpReasons != 0x807f) {
+        std::fprintf(stderr, "rejected IDP at line %u: present %d flags %x idp %x\n", location.line(),
+            result.present, result.flags, result.idpFlags);
+        std::abort();
+    }
+}
+
+struct DistPointNameMirror {
+    int type;
+    const void* name;
+    const LibreSslX509Name* dpname;
+};
+
+Bytes NameSet(const char* commonName) {
+    return Tlv(0x31, Sequence({Oid({0x55, 0x04, 0x03}), Tlv(0x0c, Ascii(commonName))}));
+}
+
+void RequireRelativeDistPointName(const Bytes& entries, const Bytes& der, const Bytes& canonical,
+    std::initializer_list<int> sets) {
+    DrainErrors();
+    LibreSsl3X509Crl* crl = Parse(CrlWithExtensions(IssuingDistributionPointExtension(
+        Tlv(0xa0, Tlv(0xa1, entries)))));
+    Require(crl != nullptr && crl->idp != nullptr && crl->flags == 0 && crl->idpFlags == 0x1);
+    const auto* point = reinterpret_cast<const DistPointNameMirror*>(static_cast<const IdpMirror*>(crl->idp)->distpoint);
+    Require(point != nullptr && point->type == 1);
+    RequireNameEncodings(point->dpname, der, canonical);
+    Require(point->dpname->entries->num == static_cast<int>(sets.size()));
+    int index = 0;
+    for (const int set : sets) Require(NameEntry(point->dpname, index++)->set == set);
+    FreeCrlValue(crl);
+    Require(allocations.empty());
+    RequireQueue({});
+}
+
+void TestIssuingDistributionPoint() {
+    RequireIdp({}, 0x1);
+    RequireIdp({0x81, 0x01, 0xff}, 0x5);
+    RequireIdp({0x81, 0x01, 0x00}, 0x1);
+    RequireIdp({0x82, 0x01, 0x01}, 0x9);
+    RequireIdp({0x85, 0x01, 0xff}, 0x11);
+    RequireIdp({0x84, 0x01, 0xff}, 0x21);
+    RequireIdp({0x82, 0x01, 0xff, 0x85, 0x01, 0xff}, 0x1b);
+    RequireIdp({0x81, 0x01, 0xff, 0x82, 0x01, 0xff, 0x84, 0x01, 0xff, 0x85, 0x01, 0xff}, 0x3f);
+    RequireIdp({0x83, 0x02, 0x01, 0x60}, 0x41, 0x60);
+    RequireIdp({0x83, 0x03, 0x07, 0x06, 0x80}, 0x41, 0x8006);
+    RequireIdp({0x83, 0x01, 0x00}, 0x41);
+    RequireIdp({0xa0, 0x05, 0xa0, 0x03, 0x86, 0x01, 0x78}, 0x1, 0x807f, 0);
+    RequireIdp({0xa0, 0x05, 0xa0, 0x03, 0x86, 0x01, 0x78, 0x81, 0x01, 0xff, 0x83, 0x02, 0x00, 0x02}, 0x45, 0x02, 0);
+
+    RequireIdpRejected({0x81, 0x02, 0xff, 0xff});
+    RequireIdpRejected({0xa1, 0x03, 0x01, 0x01, 0xff});
+    RequireIdpRejected({0x82, 0x01, 0xff, 0x81, 0x01, 0xff});
+    RequireIdpRejected({0x85, 0x01, 0xff, 0x05, 0x00});
+    RequireIdpRejected({0x81, 0x01, 0xff, 0x00, 0x00});
+    RequireIdpRejected({0x86, 0x01, 0xff});
+    RequireIdpRejected({0x80, 0x03, 0x86, 0x01, 0x78});
+
+    LibreSsl3X509Crl* crl = Parse(CrlWithExtensions(Extension({0x55, 0x1d, 0x1c}, true, Tlv(0x04, {}))));
+    Require(crl != nullptr && crl->idp == nullptr && crl->flags == 0 && crl->idpFlags == 0);
+    FreeCrlValue(crl);
+    Require(allocations.empty());
+
+    const Bytes issuerCanonical = Hex("3110300e06035504030c0774657374206361");
+    RequireRelativeDistPointName(Sequence({Oid({0x55, 0x04, 0x03}), Tlv(0x0c, Ascii("ab"))}),
+        Sequence({NameSet("Test CA"), NameSet("ab")}), Join({issuerCanonical, Hex("310b300906035504030c026162")}), {0, 1});
+    RequireRelativeDistPointName(Join({Sequence({Oid({0x55, 0x04, 0x03}), Tlv(0x0c, Ascii("ab"))}),
+        Sequence({Oid({0x55, 0x04, 0x03}), Tlv(0x0c, Ascii("CD"))})}),
+        Sequence({NameSet("Test CA"), NameSet("ab"), NameSet("CD")}),
+        Join({issuerCanonical, Hex("310b300906035504030c026162"), Hex("310b300906035504030c026364")}), {0, 1, 2});
+    RequireRelativeDistPointName({}, IssuerName("Test CA"), issuerCanonical, {0});
+    const Bytes uniqueIdentifier = Tlv(0x31, Sequence({Oid({0x55, 0x04, 0x2d}), Tlv(0x03, Bytes{0x00, 0x80})}));
+    RequireRelativeDistPointName(Sequence({Oid({0x55, 0x04, 0x2d}), Tlv(0x03, Bytes{0x00, 0x80})}),
+        Sequence({NameSet("Test CA"), uniqueIdentifier}), Join({issuerCanonical, uniqueIdentifier}), {0, 1});
+}
+
 void TestCachedExtensions() {
     LibreSsl3X509Crl* crl = Parse(CrlWithExtensions(Join({CrlNumberExtension(5), DeltaCrlExtension(true),
         AuthorityKeyIdExtension(false)})));
@@ -2506,7 +2624,9 @@ void TestCachedExtensions() {
     Require(ParsedFlags(CrlWithExtensions(Join({AuthorityKeyIdExtension(true), FreshestCrlExtension()}))) == 0x1000);
     Require(ParsedFlags(CrlWithExtensions(Join({DistributionPointsExtension(true), FreshestCrlExtension()}))) == 0x200);
 
-    RequireNotImplemented([] { Parse(CrlWithExtensions(Join({CrlNumberExtension(5), IssuingDistributionPointExtension()}))); });
+    crl = Parse(CrlWithExtensions(Join({CrlNumberExtension(5), IssuingDistributionPointExtension()})));
+    Require(crl != nullptr && crl->idp != nullptr && crl->flags == 0 && crl->idpFlags == 0x1);
+    FreeCrlValue(crl);
     Require(allocations.empty());
     crl = Parse(CrlWithExtensions(Join({IssuingDistributionPointExtension(), IssuingDistributionPointExtension()})));
     Require(crl != nullptr);
@@ -2636,6 +2756,7 @@ int main() {
     TestPostDecodeDefaults();
     TestHashOfReencoding();
     TestCachedExtensions();
+    TestIssuingDistributionPoint();
     TestEntryReasons();
     Require(allocations.empty());
     std::puts("libSceLibreSsl3 X509_CRL tests passed");

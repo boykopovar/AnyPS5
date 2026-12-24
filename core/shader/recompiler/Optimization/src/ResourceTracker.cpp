@@ -91,6 +91,11 @@ std::string describeValueChain(const IrValue* value, std::uint32_t depth) {
     return text;
 }
 
+std::uint64_t knownBufferBytes(const IrValue& handle) {
+    const auto stride = std::max((knownSetBits(handle.Argument(1)) >> 16u) & 0x3fffu, 1u);
+    return static_cast<std::uint64_t>(stride) * knownSetBits(handle.Argument(2));
+}
+
 std::uint32_t possibleU32BitsDepth(const IrValue* value, std::uint32_t depth) {
     value = value->Resolve();
     if (value->HasImmediate()) {
@@ -119,52 +124,112 @@ std::uint32_t possibleU32Bits(const IrValue* value) {
     return possibleU32BitsDepth(value, 8u);
 }
 
-std::uint32_t possibleU32UpperBoundDepth(const IrValue* value, std::uint32_t depth) {
+enum class UpperSentinel : std::uint8_t {
+    None,
+    AllOnes,
+    Any,
+};
+
+struct U32UpperBound {
+    std::uint32_t value;
+    UpperSentinel sentinel;
+};
+
+U32UpperBound possibleU32UpperBoundDepth(const IrValue* value, std::uint32_t depth) {
     value = value->Resolve();
     if (value->HasImmediate()) {
-        return value->Type() == IrType::U32 ? value->ImmediateU32() : std::numeric_limits<std::uint32_t>::max();
+        return {value->Type() == IrType::U32 ? value->ImmediateU32() : std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
     }
-    if (depth == 0u) return std::numeric_limits<std::uint32_t>::max();
+    if (depth == 0u) return {std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
     const auto add = [](std::uint32_t left, std::uint32_t right) {
         return left > std::numeric_limits<std::uint32_t>::max() - right ? std::numeric_limits<std::uint32_t>::max() : left + right;
     };
+    const auto isNonZeroU32Immediate = [](const IrValue* operand) {
+        const IrValue* resolved = operand->Resolve();
+        return resolved->HasImmediate() && resolved->Type() == IrType::U32 && resolved->ImmediateU32() != 0u;
+    };
+    const auto combineSentinel = [](UpperSentinel left, UpperSentinel right) {
+        return std::max(left, right);
+    };
+    const auto minUpper = [&](const IrValue* first, const IrValue* second) -> U32UpperBound {
+        const auto left = possibleU32UpperBoundDepth(first, depth - 1u);
+        const auto right = possibleU32UpperBoundDepth(second, depth - 1u);
+        if (left.sentinel != UpperSentinel::None && right.sentinel != UpperSentinel::None) return {std::max(left.value, right.value), combineSentinel(left.sentinel, right.sentinel)};
+        if (left.sentinel != UpperSentinel::None) return {right.value, UpperSentinel::None};
+        if (right.sentinel != UpperSentinel::None) return {left.value, UpperSentinel::None};
+        return {std::min(left.value, right.value), UpperSentinel::None};
+    };
     switch (value->Opcode()) {
         case IrOpcode::BitwiseAnd32:
-            return std::min(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u));
-        case IrOpcode::BitwiseOr32:
-            return add(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u));
+            return value->ArgumentCount() == 2u ? minUpper(value->Argument(0), value->Argument(1)) : U32UpperBound{std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
+        case IrOpcode::BitwiseOr32: {
+            if (value->ArgumentCount() != 2u) return {std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
+            const auto left = possibleU32UpperBoundDepth(value->Argument(0), depth - 1u);
+            const auto right = possibleU32UpperBoundDepth(value->Argument(1), depth - 1u);
+            const auto upper = add(left.value, right.value);
+            return {upper, upper == std::numeric_limits<std::uint32_t>::max() ? UpperSentinel::None : combineSentinel(left.sentinel, right.sentinel)};
+        }
         case IrOpcode::ShiftLeftLogical32: {
+            if (value->ArgumentCount() != 2u) return {std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
             const IrValue* shift = value->Argument(1)->Resolve();
-            if (!shift->HasImmediate() || shift->Type() != IrType::U32) return std::numeric_limits<std::uint32_t>::max();
+            if (!shift->HasImmediate() || shift->Type() != IrType::U32) return {std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
             const auto bits = shift->ImmediateU32() & 31u;
-            const auto upper = possibleU32UpperBoundDepth(value->Argument(0), depth - 1u);
-            return bits != 0u && upper > (std::numeric_limits<std::uint32_t>::max() >> bits) ? std::numeric_limits<std::uint32_t>::max() : upper << bits;
+            const auto operand = possibleU32UpperBoundDepth(value->Argument(0), depth - 1u);
+            if (bits == 0u) return operand;
+            if (operand.value > (std::numeric_limits<std::uint32_t>::max() >> bits)) return {std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
+            return {operand.value << bits, operand.sentinel == UpperSentinel::None ? UpperSentinel::None : UpperSentinel::Any};
         }
         case IrOpcode::ReadFirstLane:
-            return value->ArgumentCount() >= 1u ? possibleU32UpperBoundDepth(value->Argument(0), depth - 1u) : std::numeric_limits<std::uint32_t>::max();
-        case IrOpcode::SelectU32:
-            return value->ArgumentCount() == 3u ? (possibleU32UpperBoundDepth(value->Argument(1), depth - 1u) | possibleU32UpperBoundDepth(value->Argument(2), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
+            return value->ArgumentCount() >= 1u ? possibleU32UpperBoundDepth(value->Argument(0), depth - 1u) : U32UpperBound{std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
+        case IrOpcode::SelectU32: {
+            if (value->ArgumentCount() != 3u) return {std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
+            const auto whenTrue = possibleU32UpperBoundDepth(value->Argument(1), depth - 1u);
+            const auto whenFalse = possibleU32UpperBoundDepth(value->Argument(2), depth - 1u);
+            return {whenTrue.value | whenFalse.value, combineSentinel(whenTrue.sentinel, whenFalse.sentinel)};
+        }
         case IrOpcode::UMin32:
-            return value->ArgumentCount() == 2u ? std::min(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
-        case IrOpcode::UMax32:
-            return value->ArgumentCount() == 2u ? std::max(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
-        case IrOpcode::IAdd32:
-            return value->ArgumentCount() == 2u ? add(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
+            return value->ArgumentCount() == 2u ? minUpper(value->Argument(0), value->Argument(1)) : U32UpperBound{std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
+        case IrOpcode::UMax32: {
+            if (value->ArgumentCount() != 2u) return {std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
+            const auto left = possibleU32UpperBoundDepth(value->Argument(0), depth - 1u);
+            const auto right = possibleU32UpperBoundDepth(value->Argument(1), depth - 1u);
+            return {std::max(left.value, right.value), combineSentinel(left.sentinel, right.sentinel)};
+        }
+        case IrOpcode::IAdd32: {
+            if (value->ArgumentCount() != 2u) return {std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
+            const auto left = possibleU32UpperBoundDepth(value->Argument(0), depth - 1u);
+            const auto right = possibleU32UpperBoundDepth(value->Argument(1), depth - 1u);
+            const auto upper = add(left.value, right.value);
+            if (upper == std::numeric_limits<std::uint32_t>::max()) return {upper, UpperSentinel::None};
+            UpperSentinel sentinel = combineSentinel(left.sentinel, right.sentinel);
+            if (left.sentinel == UpperSentinel::AllOnes && right.sentinel == UpperSentinel::AllOnes) {
+                sentinel = UpperSentinel::Any;
+            } else if ((left.sentinel == UpperSentinel::AllOnes && right.sentinel == UpperSentinel::None && isNonZeroU32Immediate(value->Argument(1))) ||
+                       (right.sentinel == UpperSentinel::AllOnes && left.sentinel == UpperSentinel::None && isNonZeroU32Immediate(value->Argument(0)))) {
+                sentinel = UpperSentinel::None;
+            }
+            return {upper, sentinel};
+        }
         case IrOpcode::Phi: {
             std::uint32_t upper = 0;
-            for (std::uint32_t index = 0; index < value->ArgumentCount(); ++index) upper |= possibleU32UpperBoundDepth(value->Argument(index), depth - 1u);
-            return upper;
+            UpperSentinel sentinel = UpperSentinel::None;
+            for (std::uint32_t index = 0; index < value->ArgumentCount(); ++index) {
+                const auto branch = possibleU32UpperBoundDepth(value->Argument(index), depth - 1u);
+                upper |= branch.value;
+                sentinel = combineSentinel(sentinel, branch.sentinel);
+            }
+            return {upper, sentinel};
         }
         case IrOpcode::FindILsb32:
         case IrOpcode::FindUMsb32:
-            return 31u;
+            return {31u, UpperSentinel::AllOnes};
         default:
-            return std::numeric_limits<std::uint32_t>::max();
+            return {std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
     }
 }
 
 std::uint32_t possibleU32UpperBound(const IrValue* value) {
-    return possibleU32UpperBoundDepth(value, 8u);
+    return possibleU32UpperBoundDepth(value, 8u).value;
 }
 
 std::uint32_t byteExtent(const MemoryInfo& memory) {
@@ -176,7 +241,7 @@ std::uint32_t byteExtent(const MemoryInfo& memory) {
 
 class Tracker {
 public:
-    Tracker(IrProgram& program, bool bindlessHandles) : m_program(program), m_info(program.Resources().info), m_builder(program), m_bindlessHandles(bindlessHandles) {
+    Tracker(IrProgram& program, bool bindlessHandles, bool runtimeBufferDescriptors) : m_program(program), m_info(program.Resources().info), m_builder(program), m_bindlessHandles(bindlessHandles), m_runtimeBufferDescriptors(runtimeBufferDescriptors) {
         m_info.buffers.clear();
         m_info.images.clear();
         m_pairedStoresOnly.clear();
@@ -937,6 +1002,8 @@ private:
         std::uint32_t descriptorOffset = 0;
         const auto runtimeAddress = [&] {
             if (!dynamic) return false;
+            plan.hopReads.clear();
+            plan.hopMemory.clear();
             DescriptorSource direct;
             MakeSource(handle, width, sampler, false, direct);
             std::uint32_t badDword = 0;
@@ -2306,7 +2373,7 @@ private:
         if (block == nullptr) {
             return GiveUp(web, "a descriptor Phi has no block");
         }
-        if (web.selectors.size() == DescriptorWeb::maxStates) {
+        if (web.selectors.size() >= DescriptorWeb::maxStates) {
             return GiveUp(web, "more than 512 descriptor states");
         }
         const auto& predecessors = block->Predecessors();
@@ -2363,7 +2430,7 @@ private:
         if (block == nullptr || first.ArgumentCount() != (select ? 3u : 2u)) {
             return GiveUp(web, "a per-lane descriptor selection has an unexpected form");
         }
-        if (web.selectors.size() == DescriptorWeb::maxStates) {
+        if (web.selectors.size() >= DescriptorWeb::maxStates) {
             return GiveUp(web, "more than 512 descriptor states");
         }
         IrValue* shared = first.Argument(select ? 0u : 1u);
@@ -2400,11 +2467,17 @@ private:
             return nullptr;
         }
         IrValue& node = m_program.CreateValue(op, IrType::U32, first.Flags<std::uint64_t>());
+        IrValue* rightSelector = nullptr;
         if (select) {
-            IrValue* rightSelector = WebSelector(std::move(right), web, position);
+            rightSelector = WebSelector(std::move(right), web, position);
             if (rightSelector == nullptr) {
                 return nullptr;
             }
+        }
+        if (web.selectors.size() >= DescriptorWeb::maxStates) {
+            return GiveUp(web, "more than 512 descriptor states");
+        }
+        if (select) {
             node.AddArgument(shared);
             node.AddArgument(leftSelector);
             node.AddArgument(rightSelector);
@@ -2636,7 +2709,9 @@ private:
                 }
                 const auto memory = m_program.Resources().memoryInfo[flags.index];
                 IrValue& image = *inst->Argument(0)->Resolve();
-                const bool dynamic = m_bindlessHandles && imageInfo.resourceClass == ImageResourceClass::Sampled;
+                const auto stage = m_program.Resources().stage;
+                const bool dynamic = m_bindlessHandles && imageInfo.resourceClass == ImageResourceClass::Sampled &&
+                    stage != IrShaderStage::Unknown && stage != IrShaderStage::Fetch;
                 if (std::ranges::none_of(directImages, [&](const IrValue* handle) { return SameHandle(*handle, image); })) {
                     static_cast<void>(PlanTableColumn(image, false, memory.imageR128, dynamic));
                 }
@@ -2827,7 +2902,8 @@ private:
             }
             auto& column = *source.tableColumn;
             const bool written = std::any_of(column.keyDomains.begin(), column.keyDomains.end(), [&](const KeyDomain& domain) {
-                return std::any_of(m_info.buffers.begin(), m_info.buffers.end(), [&](const auto& buffer) { return (buffer.written || buffer.atomic) && buffer.source == domain.source; });
+                return std::any_of(m_info.buffers.begin(), m_info.buffers.end(), [&](const auto& buffer) { return (buffer.written || buffer.atomic) && buffer.source == domain.source; }) ||
+                       std::any_of(m_runtimeWrittenBuffers.begin(), m_runtimeWrittenBuffers.end(), [&](const IrValue* handle) { return SameBufferSource(*handle, domain.source); });
             });
             if (written) {
                 column.keyDomains.clear();
@@ -2842,12 +2918,12 @@ private:
                 continue;
             }
             image.table = next++;
-            image.nestedTable = TableSource(m_sources[image.source].tableColumn->heapSource);
+            image.nestedTable = TableSource(m_sources[image.source].tableColumn->heapSource) || m_sources[image.source].tableColumn->pointerKeyed;
         }
         for (auto& sampler : m_info.samplers) {
             if (TableSource(sampler.source)) {
                 sampler.table = next++;
-                sampler.nestedTable = TableSource(m_sources[sampler.source].tableColumn->heapSource);
+                sampler.nestedTable = TableSource(m_sources[sampler.source].tableColumn->heapSource) || m_sources[sampler.source].tableColumn->pointerKeyed;
             }
         }
     }
@@ -2920,8 +2996,7 @@ private:
             return false;
         }
         auto& scalarMemory = m_program.Resources().memoryInfo[memoryIndex];
-        if (scalarMemory.kind == ResourceKind::ScalarBuffer &&
-            static_cast<std::uint64_t>((knownSetBits(handle->Argument(1)) >> 16u) & 0x3fffu) * knownSetBits(handle->Argument(2)) > std::numeric_limits<std::uint32_t>::max()) {
+        if (scalarMemory.kind == ResourceKind::ScalarBuffer && knownBufferBytes(*handle) > std::numeric_limits<std::uint32_t>::max()) {
             scalarMemory.gpuDescriptor = true;
             m_info.usesDma = true;
             return true;
@@ -2931,9 +3006,12 @@ private:
         std::uint32_t badDword = 0;
         auto& memory = m_program.Resources().memoryInfo[memoryIndex];
         const auto access = BufferAccessOf(inst.Opcode());
-        if (ValidateSource(descriptor, badDword)) {
+        const bool coherentPair = memory.coherent && (inst.Opcode() == IrOpcode::LoadBufferU32x2 || inst.Opcode() == IrOpcode::StoreBufferU32x2);
+        const bool wholeWindow = !coherentPair && m_program.Resources().stage == IrShaderStage::Compute && memory.kind == ResourceKind::Buffer && access != BufferAccess::None && knownBufferBytes(*handle) >= std::numeric_limits<std::uint32_t>::max() && (possibleU32Bits(handle->Argument(3)) >> 30u) == 0u;
+        const bool addressed = m_runtimeBufferDescriptors || wholeWindow;
+        if (!addressed && ValidateSource(descriptor, badDword)) {
             const auto source = InternSource(descriptor);
-            const auto resource = AddBuffer(source, memory, inst.Opcode(), inst.Flags<MemoryFlags>().pc, StaticReadEnd(inst, memory));
+            const auto resource = AddBuffer(source, memory, inst, inst.Flags<MemoryFlags>().pc);
             if (resource == std::numeric_limits<std::uint32_t>::max()) fail("buffer resource limit exceeded");
             AddMemoryPatch(memoryIndex, resource, 0u, false);
             memory.gpuDescriptor = false;
@@ -2943,6 +3021,7 @@ private:
         memory.gpuDescriptor = true;
         m_info.usesDma = true;
         m_info.bdaWrites = m_info.bdaWrites || access == BufferAccess::Write || access == BufferAccess::Atomic;
+        if (addressed && (access == BufferAccess::Write || access == BufferAccess::Atomic)) m_runtimeWrittenBuffers.push_back(handle);
         return true;
     }
 
@@ -2964,27 +3043,60 @@ private:
         return end > std::numeric_limits<std::uint32_t>::max() ? 0u : static_cast<std::uint32_t>(end);
     }
 
-    std::uint32_t AddBuffer(std::uint32_t source, const MemoryInfo& memory, IrOpcode op, std::uint32_t pc, std::uint32_t staticEnd) {
+    std::uint32_t AddBuffer(std::uint32_t source, const MemoryInfo& memory, const IrValue& inst, std::uint32_t pc) {
         for (std::uint32_t i = 0; i < m_info.buffers.size(); i++) {
             if (m_info.buffers[i].source == source) {
-                Merge(m_info.buffers[i], memory, op, pc, staticEnd);
+                Merge(m_info.buffers[i], memory, inst, pc);
                 return i;
             }
         }
         BufferResource resource;
         resource.source = source;
         resource.firstUsePc = pc;
-        Merge(resource, memory, op, pc, staticEnd);
+        resource.baseFormattedReads = true;
+        Merge(resource, memory, inst, pc);
         m_info.buffers.push_back(resource);
         return static_cast<std::uint32_t>(m_info.buffers.size() - 1);
     }
 
-    static void Merge(BufferResource& resource, const MemoryInfo& memory, IrOpcode op, std::uint32_t pc, std::uint32_t staticEnd) {
+    bool ZeroReadOffset(BufferResource& resource, const IrValue* value) const {
+        value = value->Resolve();
+        if (value->Type() != IrType::U32) return false;
+        if (value->HasImmediate()) return value->ImmediateU32() == 0u;
+        std::uint32_t mask = ~0u;
+        if (value->Opcode() == IrOpcode::BitwiseAnd32 && value->ArgumentCount() == 2u) {
+            const auto* left = value->Argument(0u)->Resolve();
+            const auto* right = value->Argument(1u)->Resolve();
+            if (left->Type() == IrType::U32 && left->HasImmediate()) std::swap(left, right);
+            if (right->Type() != IrType::U32 || !right->HasImmediate()) return false;
+            mask = right->ImmediateU32();
+            value = left;
+        }
+        if (value->Opcode() == IrOpcode::ShiftRightLogical32 && value->ArgumentCount() == 2u) {
+            const auto* shift = value->Argument(1u)->Resolve();
+            if (shift->Type() != IrType::U32 || !shift->HasImmediate() || shift->ImmediateU32() >= 32u) return false;
+            mask <<= shift->ImmediateU32();
+            value = value->Argument(0u)->Resolve();
+        }
+        if (value->Type() != IrType::U32 || value->Opcode() != IrOpcode::ReadConst || value->ArgumentCount() != 2u || value->Argument(0u)->Resolve()->Opcode() != IrOpcode::GetSrtResource) return false;
+        const auto* slot = value->Argument(1u)->Resolve();
+        if (slot->Type() != IrType::U32 || !slot->HasImmediate() || slot->ImmediateU32() >= m_program.Resources().srtReads.size()) return false;
+        const auto found = std::ranges::find_if(resource.baseReadZeroMasks, [&](const auto& proof) { return proof.slot == slot->ImmediateU32(); });
+        if (found == resource.baseReadZeroMasks.end()) resource.baseReadZeroMasks.push_back({slot->ImmediateU32(), mask});
+        else found->mask |= mask;
+        return true;
+    }
+
+    void Merge(BufferResource& resource, const MemoryInfo& memory, const IrValue& inst, std::uint32_t pc) {
+        const auto op = inst.Opcode();
+        const auto staticEnd = StaticReadEnd(inst, memory);
         resource.dynamicAccess = resource.dynamicAccess || staticEnd == 0u;
         resource.staticReadExtent = std::max(resource.staticReadExtent, staticEnd);
         const auto access = BufferAccessOf(op);
         const bool atomic = access == BufferAccess::Atomic;
         const bool write = access == BufferAccess::Write || atomic;
+        resource.baseFormattedReads = resource.baseFormattedReads && memory.kind == ResourceKind::Buffer && access == BufferAccess::Read && memory.formatted && !memory.typed && memory.dataBits == 32u && memory.offset == 0u && inst.ArgumentCount() == 5u && ZeroReadOffset(resource, inst.Argument(2u)) && ZeroReadOffset(resource, inst.Argument(3u));
+        if (!resource.baseFormattedReads) resource.baseReadZeroMasks.clear();
         resource.firstUsePc = std::min(resource.firstUsePc, pc);
         resource.maxByteExtent = std::max(resource.maxByteExtent, byteExtent(memory));
         resource.read = resource.read || !write || atomic;
@@ -3039,6 +3151,7 @@ private:
         ImageResource image = key;
         image.singleMipPlaneBiasCompatible = m_program.Resources().stage == IrShaderStage::Pixel;
         image.volumeArraySampleCompatible = true;
+        image.dimensionQueryOnly = true;
         image.firstUsePc = pc;
         image.optionalDescriptor = memory.descriptorWebArm;
         bool pairedStoresOnly = false;
@@ -3088,15 +3201,14 @@ private:
         const bool flatVolumeQuery = op == IrOpcode::ImageQueryDimensions;
         image.volumeGather = image.volumeGather || (op == IrOpcode::ImageGatherRaw && image.dimension == RdnaImageDimension::Dim3D);
         image.flatVolumeCompatible = image.flatVolumeCompatible && (flatVolumeLoad || flatVolumeSample || flatVolumeQuery) && !memory.imagePacked && memory.imageByElements == 0u;
-        const bool flatLineLoad = op == IrOpcode::ImageRead && !memory.imageHasMip && memory.imageSampleFlags == 0u;
+        const bool flatLineLoad = op == IrOpcode::ImageRead && memory.imageSampleFlags == 0u;
         const auto lineSampleFlags = memory.imageSampleFlags & ~RdnaImageSampleFlagCompare;
         const bool flatLineSample = op == IrOpcode::ImageSampleRaw && (lineSampleFlags == RdnaImageSampleFlagLevelZero || lineSampleFlags == 0u);
         const bool flatLineExplicitLod = op == IrOpcode::ImageSampleRaw && memory.imageSampleFlags == RdnaImageSampleFlagLod;
         const bool flatLineLevelZero = op == IrOpcode::ImageSampleRaw && memory.imageSampleFlags == RdnaImageSampleFlagLevelZero;
         const bool flatLineGather = op == IrOpcode::ImageGatherRaw && memory.imageSampleFlags == RdnaImageSampleFlagLevelZero;
         const bool flatLineBiasOrOffset = op == IrOpcode::ImageSampleRaw && (memory.imageSampleFlags & (RdnaImageSampleFlagBias | RdnaImageSampleFlagOffset)) != 0u && (memory.imageSampleFlags & ~(RdnaImageSampleFlagLevelZero | RdnaImageSampleFlagLod | RdnaImageSampleFlagBias | RdnaImageSampleFlagOffset)) == 0u;
-        const bool flatLineMipLoad = op == IrOpcode::ImageRead && memory.imageHasMip && memory.imageSampleFlags == 0u;
-        const bool flatLineAccess = image.dimension == RdnaImageDimension::Dim2DArray ? flatLineLevelZero || flatLineExplicitLod : flatLineLoad || flatLineMipLoad || flatLineSample || flatLineExplicitLod || flatLineGather || flatLineBiasOrOffset;
+        const bool flatLineAccess = image.dimension == RdnaImageDimension::Dim2DArray ? flatLineLevelZero || flatLineExplicitLod : flatLineLoad || flatLineSample || flatLineExplicitLod || flatLineGather || flatLineBiasOrOffset;
         image.flatLineCompatible = image.flatLineCompatible && flatLineAccess && !memory.imagePacked && memory.imageByElements == 0u;
         image.flatVolumeLineCompatible = image.flatVolumeLineCompatible && (flatLineLoad || flatLineSample || flatLineExplicitLod) && !memory.imagePacked && memory.imageByElements == 0u;
         const bool layerRowsSample = op == IrOpcode::ImageSampleRaw && (memory.imageSampleFlags == RdnaImageSampleFlagLevelZero || memory.imageSampleFlags == RdnaImageSampleFlagLod);
@@ -3317,6 +3429,8 @@ private:
     std::vector<bool> m_pairedStoresOnly;
     IrBuilder m_builder;
     bool m_bindlessHandles = false;
+    bool m_runtimeBufferDescriptors = false;
+    std::vector<const IrValue*> m_runtimeWrittenBuffers;
     std::map<IrValue*, std::vector<IrValue*>> m_directSamplerWords;
     std::vector<DescriptorSource> m_sources;
     std::unordered_map<const IrValue*, const IrBlock*> m_readOrigins;
@@ -3346,8 +3460,8 @@ private:
 
 }
 
-void ResourceTracker::Track(IrProgram& program, bool bindlessHandles) const {
-    Tracker(program, bindlessHandles).Run();
+void ResourceTracker::Track(IrProgram& program, bool bindlessHandles, bool runtimeBufferDescriptors) const {
+    Tracker(program, bindlessHandles, runtimeBufferDescriptors).Run();
 }
 
 }

@@ -399,20 +399,20 @@ int APS5_VABI BN_bn2bin_nid_postfix(const Bignum* a, unsigned char* to) {
     return static_cast<int>(length);
 }
 
-int APS5_VABI BN_hex2bn_nid_postfix(Bignum** a, const char* str) {
+int LibreSslHexToBignum_nid_no_patch(Bignum** a, const char* str) {
     if (!str) return 0;
     char first = 0;
-    CopyGuestInPreservingErrno(&first, str, sizeof(first), __func__);
+    CopyGuestInPreservingErrno(&first, str, sizeof(first), "BN_hex2bn_nid_postfix");
     if (!first) return 0;
     const bool negative = first == '-';
-    const std::string digits = CopyGuestHexDigits(str + negative, 0x7FFFFFFF / 4, __func__);
+    const std::string digits = CopyGuestHexDigits(str + negative, 0x7FFFFFFF / 4, "BN_hex2bn_nid_postfix");
     const std::size_t count = digits.size();
     if (count > 0x7FFFFFFF / 4) return 0;
     const int consumed = static_cast<int>(count + negative);
     if (!a) return consumed;
     Bignum* existing = nullptr;
-    CopyGuestInPreservingErrno(&existing, a, sizeof(existing), __func__);
-    RequireGuestWritablePreservingErrno(a, sizeof(existing), __func__);
+    CopyGuestInPreservingErrno(&existing, a, sizeof(existing), "BN_hex2bn_nid_postfix");
+    RequireGuestWritablePreservingErrno(a, sizeof(existing), "BN_hex2bn_nid_postfix");
     Mag m((count + 15) / 16, 0);
     for (std::size_t i = 0; i < count; i++) {
         const std::size_t nibble = count - 1 - i;
@@ -428,12 +428,16 @@ int APS5_VABI BN_hex2bn_nid_postfix(Bignum** a, const char* str) {
     }
     target->neg = negative ? 1 : 0;
     try {
-        CopyGuestOutPreservingErrno(a, &target, sizeof(target), __func__);
+        CopyGuestOutPreservingErrno(a, &target, sizeof(target), "BN_hex2bn_nid_postfix");
     } catch (...) {
         if (owned) FreeBignum(target);
         throw;
     }
     return consumed;
+}
+
+int APS5_VABI BN_hex2bn_nid_postfix(Bignum** a, const char* str) {
+    return LibreSslHexToBignum_nid_no_patch(a, str);
 }
 
 int APS5_VABI BN_set_word_nid_postfix(Bignum* a, std::uint64_t w) {

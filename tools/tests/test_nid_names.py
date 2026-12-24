@@ -619,6 +619,49 @@ class SourceCollectionTests(unittest.TestCase):
                               env={**os.environ, "PYTHONIOENCODING": "cp1252"},
                               capture_output=True, timeout=10)
 
+    def test_invalid_utf8_stdin_names_stdin(self):
+        errors = io.StringIO()
+        stdin = io.TextIOWrapper(io.BytesIO(b"\xff\xfe not utf8"))
+        with patch("sys.stdin", stdin), contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+            nid_names.main(["--from-file", "-", "--json"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("stdin:", errors.getvalue())
+        self.assertIn("utf-8", errors.getvalue())
+        self.assertNotIn("Traceback", errors.getvalue())
+        tools = self.root / "tools"
+        tools.mkdir(exist_ok=True)
+        tool = tools / "nid_names.py"
+        tool.write_bytes(Path(nid_names.__file__).read_bytes())
+        result = subprocess.run([sys.executable, str(tool), "--from-file", "-", "--json"],
+                                input=b"\xff\xfe not utf8", capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"stdin:", result.stderr)
+        self.assertIn(b"utf-8", result.stderr)
+        self.assertNotIn(b"Traceback", result.stderr)
+
+    def test_invalid_utf8_source_names_the_file_in_unknown_scan(self):
+        (self.module / "Bad.cpp").write_bytes(b"\xff\xfe int Bad;\n")
+        with self.assertRaises(ValueError) as raised:
+            nid_names.collect_unknowns()
+        self.assertIn(str(self.module / "Bad.cpp"), str(raised.exception))
+        self.assertIn("can't decode", str(raised.exception))
+
+    def test_invalid_utf8_source_names_the_file_in_name_collection(self):
+        (self.module / "Bad.cpp").write_bytes(b"\xff\xfe int Bad;\n")
+        with self.assertRaises(ValueError) as raised:
+            nid_names.collect_real_names()
+        self.assertIn(str(self.module / "Bad.cpp"), str(raised.exception))
+        self.assertIn("can't decode", str(raised.exception))
+
+    def test_invalid_utf8_source_names_the_file_in_where(self):
+        (self.module / "Bad.cpp").write_bytes(b"\xff\xfe int Bad;\n")
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+            nid_names.main(["--where", "--nid", "6OkOa1SOKuY"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("Bad.cpp", errors.getvalue())
+        self.assertNotIn("Traceback", errors.getvalue())
+
     def test_report_preserves_unicode_paths_with_legacy_stdout(self):
         self.write_source('APS5_EXPORT("P+ssLMT0p9s", exampleUnknown00);\n', "\u8cc7\u6599.cpp")
         database = self.root / "aerolib.csv"

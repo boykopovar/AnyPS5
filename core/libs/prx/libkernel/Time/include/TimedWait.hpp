@@ -42,9 +42,35 @@ public:
 
 void DeliverDeferred();
 
+struct ThreadExitCleanupNode {
+    ThreadExitCleanupNode* next = nullptr;
+    void (*run)(void*) = nullptr;
+    void* argument = nullptr;
+};
+
+void RegisterThreadExitCleanup(ThreadExitCleanupNode* node, void (*run)(void*), void* argument);
+void UnregisterThreadExitCleanup(ThreadExitCleanupNode* node);
+void RunThreadExitCleanup();
+
+class ThreadExitCleanup {
+public:
+    ThreadExitCleanup() = default;
+    ~ThreadExitCleanup() { UnregisterThreadExitCleanup(&node); }
+    ThreadExitCleanup(const ThreadExitCleanup&) = delete;
+    ThreadExitCleanup& operator=(const ThreadExitCleanup&) = delete;
+
+    void Register(void (*run)(void*), void* argument) {
+        RegisterThreadExitCleanup(&node, run, argument);
+    }
+    void Unregister() { UnregisterThreadExitCleanup(&node); }
+
+private:
+    ThreadExitCleanupNode node{};
+};
+
 #ifdef _WIN32
-void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* targetFinished, void (*run)(void*), void* argument);
-void ReapDeliveryDrain();
+void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* targetFinished, bool (*run)(void*), void* argument);
+bool ReapDeliveryDrain();
 std::size_t DeliveryDrainPending();
 void SetDeliveryDrainPostHook(void (*hook)());
 
@@ -55,6 +81,7 @@ Waiter* BeginPark(const void* key);
 bool FinishPark(const void* key, Waiter* waiter, const std::uint64_t* deadlineNanos);
 void CancelPark(const void* key, Waiter* waiter);
 void Unpark(const void* key);
+void ReleaseAbandonedWaits();
 
 template <class TTryLock>
 bool ParkAcquire(const void* key, TTryLock tryLock, const std::uint64_t* deadlineNanos) {
@@ -163,8 +190,11 @@ private:
     };
 
 #ifdef _WIN32
+    friend void ReleaseAbandonedWaits();
+
     Waiter* enqueue();
     void unlink(Waiter* waiter);
+    void abandon(Waiter* waiter);
     void waitSignal(Waiter* waiter);
     bool waitSignalUntil(Waiter* waiter, std::uint64_t deadlineNanos);
 
@@ -180,6 +210,30 @@ private:
 using SingleWaiterCondition = Condition;
 #else
 bool DeferDelivery(int signum);
+bool InSuspendSafeWait();
+
+class SuspendSafeWait {
+public:
+    SuspendSafeWait();
+    ~SuspendSafeWait();
+    SuspendSafeWait(const SuspendSafeWait&) = delete;
+    SuspendSafeWait& operator=(const SuspendSafeWait&) = delete;
+
+private:
+    int depth;
+};
+
+class SuspendSafeWaitHidden {
+public:
+    SuspendSafeWaitHidden();
+    ~SuspendSafeWaitHidden();
+    SuspendSafeWaitHidden(const SuspendSafeWaitHidden&) = delete;
+    SuspendSafeWaitHidden& operator=(const SuspendSafeWaitHidden&) = delete;
+    void ResumeAt(std::uint64_t interruptedRip, std::uint64_t interruptedRsp, std::uint64_t rip, std::uint64_t rsp);
+
+private:
+    int depth;
+};
 
 class SingleWaiterCondition {
 public:

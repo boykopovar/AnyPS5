@@ -26,8 +26,32 @@ static void CheckProtocol(int socket, int expected) {
     }
 }
 
-int main() {
+static int CheckProtocolZero() {
+    int checked = 0;
+    for (const int family : {2, 28}) {
+        const int wildcard = sceNetSocket("raw-protocol-zero", family, 3, 0);
+        if (wildcard < 0) {
+            const int error = *sceNetErrnoLoc();
+            if (error == 1 || error == 13 || error == 43) {
+                std::fprintf(stderr, "the runner cannot create a raw socket with protocol 0 in family %d (errno %d)\n", family, error);
+                continue;
+            }
+            Require(false);
+        }
+        CheckProtocol(wildcard, 255);
+        Require(sceNetSocketClose(wildcard) == 0);
+        ++checked;
+    }
+    if (checked == 0) {
+        std::fprintf(stderr, "skipped, the runner cannot create a raw socket with protocol 0 in any family\n");
+        return 77;
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
     Require(sceNetInit_nid_postfix() == 0);
+    if (argc > 1 && std::strcmp(argv[1], "protocol-zero") == 0) return CheckProtocolZero();
     const int protocol = 1;
     const int socket = sceNetSocket("raw-protocol", 2, 3, protocol);
     if (socket < 0) {
@@ -41,9 +65,9 @@ int main() {
     CheckProtocol(socket, protocol);
     std::uint32_t size = 4;
     int value = 99;
-    Require(sceNetGetsockopt(socket, 0xffff, 0x1016, nullptr, &size) < 0 && *sceNetErrnoLoc() == 22);
-    Require(sceNetGetsockopt(socket, 0xffff, 0x1016, &value, nullptr) < 0 && *sceNetErrnoLoc() == 22);
-    Require(value == 99 && size == 4);
+    Require(sceNetGetsockopt(socket, 0xffff, 0x1016, nullptr, &size) == 0 && size == 0);
+    Require(sceNetGetsockopt(socket, 0xffff, 0x1016, &value, nullptr) < 0 && *sceNetErrnoLoc() == 14);
+    Require(value == 99 && size == 0);
     Require(sceNetSocketClose(socket) == 0);
     const int unlistedProtocol = 17;
     const int unlisted = sceNetSocket("raw-unlisted-protocol", 2, 3, unlistedProtocol);
@@ -58,8 +82,8 @@ int main() {
     CheckProtocol(unlisted, 0);
     std::uint32_t unlistedSize = 4;
     int unlistedValue = 99;
-    Require(sceNetGetsockopt(unlisted, 0xffff, 0x1016, nullptr, &unlistedSize) < 0 && *sceNetErrnoLoc() == 22);
-    Require(sceNetGetsockopt(unlisted, 0xffff, 0x1016, &unlistedValue, nullptr) < 0 && *sceNetErrnoLoc() == 22);
-    Require(unlistedValue == 99 && unlistedSize == 4);
+    Require(sceNetGetsockopt(unlisted, 0xffff, 0x1016, nullptr, &unlistedSize) == 0 && unlistedSize == 0);
+    Require(sceNetGetsockopt(unlisted, 0xffff, 0x1016, &unlistedValue, nullptr) < 0 && *sceNetErrnoLoc() == 14);
+    Require(unlistedValue == 99 && unlistedSize == 0);
     Require(sceNetSocketClose(unlisted) == 0);
 }

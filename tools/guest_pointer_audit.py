@@ -522,7 +522,7 @@ def audit_text(text):
         if internal_linkage(text, match.start(), spans):
             continue
         open_paren = text.index("(", match.start(1))
-        close_paren = text.rindex(")", 0, match.end())
+        close_paren = closing(text, open_paren)
         parameters = pointer_parameters(text[open_paren + 1:close_paren])
         if not parameters:
             continue
@@ -585,7 +585,7 @@ def main(argv=None):
     parser.add_argument("--require-zero", action="store_true", help="exit 1 when any finding is reported")
     args = parser.parse_args(argv)
     available = {path.name for path in PRX.iterdir() if path.is_dir() and not path.is_symlink()}
-    names = args.libraries or sorted(available)
+    names = list(dict.fromkeys(args.libraries)) or sorted(available)
     missing = [name for name in names if name not in available]
     if missing:
         parser.error(f"not a library under core/libs/prx: {', '.join(missing)}")

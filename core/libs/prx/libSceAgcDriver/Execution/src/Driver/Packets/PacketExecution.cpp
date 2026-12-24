@@ -78,6 +78,7 @@ bool keepsDrawPipeline(std::span<const std::uint32_t> packet, std::uint32_t head
     switch (opcode) {
         case 0x11: case 0x12: case 0x13: case 0x20: case 0x26: case 0x2a: case 0x2f: case 0x3f: case 0x42: case 0x58: case 0x59: case 0x69: case 0x76: case 0x79: case 0x7a: case 0x81: case 0x8e: return true;
         case 0x46: return packet.size() >= 2 && (packet[1] & 0x3fu) != 0x39u;
+        case 0x37: return Pm4::WriteDataToRegister(packet);
         case 0x15: return orderedFills();
         case 0x40:
             return packet.size() >= 6 && !Pm4::CopyDataToRegister(packet) && Pm4::CopyDataSource(packet) == Pm4::CopyDataGpuClockSource &&
@@ -125,7 +126,7 @@ bool sealsWriteOnly(std::span<const std::uint32_t> packet, std::uint32_t opcode)
     if (opcode == 0x58) return true;
     if (opcode != 0x46 || packet.size() < 2) return false;
     switch (packet[1] & 0x3fu) {
-        case 0x07: case 0x0f: case 0x10: case 0x16: case 0x2a: case 0x2c: case 0x2e: case 0x31: return true;
+        case 0x06: case 0x07: case 0x0f: case 0x10: case 0x16: case 0x2a: case 0x2c: case 0x2e: case 0x31: return true;
         default: return false;
     }
 }
@@ -162,6 +163,7 @@ std::uint64_t StatePackets() {
 }
 
 void Driver::deliverGuestEopInterrupt(std::uint32_t queue, std::uint32_t context) {
+    GuestMemory::NoteGuestSignal();
     AgcDriverDeliverEopInterrupt(queue, context);
 }
 
@@ -367,13 +369,22 @@ void Driver::execute(Submission& submission) {
             cursor = nextCursor;
             continue;
         }
+        struct StoreGuard {
+            bool set = false;
+            ~StoreGuard() {
+                if (set) DrawFinisher::UnguardStores();
+            }
+        } storeGuard;
         if (submission.queue == 0 && DrawFinisher::Busy() && !keepsDrawFinisher(header, opcode)) {
             const bool queuesLabel = pipelined && !predicated && header != FlipPacketHeader && header != RenderingWaitPacketHeader && !submission.flips.contains(cursor) && labelPacketQueues(packet, opcode);
             const bool heldLabelWait = pipelined && !predicated && orderedWaits && (opcode == 0x3c || opcode == 0x93) && header != RenderingWaitPacketHeader && waitTakesPendingLabel(packet);
-            const bool beside = DrawFinisher::Overlap() && opcode != 0x15 && (queuesLabel || heldLabelWait || keepsDrawPipeline(packet, header, opcode));
+            const bool beside = DrawFinisher::Overlap() && opcode != 0x15 && opcode != 0x16 && opcode != 0x40 && opcode != 0x50 && (queuesLabel || heldLabelWait || keepsDrawPipeline(packet, header, opcode));
             if (!beside) {
                 PerformanceTimer finisherWait("Driver.FinisherDrain");
                 DrawFinisher::Get().Drain();
+            } else {
+                DrawFinisher::GuardStores();
+                storeGuard.set = true;
             }
             if (DrawFinisher::Overlap()) {
                 DrawFinisher::NoteDrain(DrawFinisher::DrainSite::Packet, !beside);
@@ -501,7 +512,9 @@ void Driver::execute(Submission& submission) {
         NoteWorkerPacket(submission.queue, submission.serial, cursor);
         if (header == RenderingWaitPacketHeader) {
             timed(&WorkerProfile::waitMs, [&] { submission.renderingWaits.at(cursor)->Wait(); });
+            gateOpened() = true;
         } else if (submission.flips.contains(cursor)) {
+            gateOpened() = true;
             if (opcode == 0x49) {
                 if (!wroteOnGpu) {
                     if (const auto label = Pm4::ExecuteReleaseMem(packet)) noteLabelStore(label->address, label->Bytes(), ++eventSerial, submission.queue);
@@ -562,10 +575,9 @@ void Driver::execute(Submission& submission) {
             packetCounters.CountDispatch();
             landPendingWaits(submission.queue);
             currentPacketOffset() = cursor;
-            if (gateOpened()) {
-                gateOpened() = false;
-                if (!pipelineDispatch() || submission.queue != 0) timed(&WorkerProfile::dispatchMs, [&] { resolveGroupAhead(submission, queue, cursor); });
-            }
+            const bool gateOpen = gateOpened();
+            gateOpened() = false;
+            if (gateOpen || submission.queue == 0) timed(&WorkerProfile::dispatchMs, [&] { resolveGroupAhead(submission, queue, cursor, gateOpen); });
             const bool ringOverlap = submission.queue != 0 && Graphics::Recorder::DispatchOverlapEnabled();
             if (ringOverlap) Graphics::Recorder::SetDispatchOrder(submission.queue + 1u, ringOrder.afterDispatch);
             struct ClearOrder {

@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstddef>
 #include <cstdint>
@@ -400,31 +402,48 @@ public:
         return blank;
     }
 
-    bool BeginHostWrite(std::uintptr_t address, std::size_t bytes, bool store = true) {
+    std::uint64_t Replacements() const noexcept { return mutex.Replacements(); }
+
+    bool ReplacedSince(std::uint64_t replacements) {
         std::lock_guard lock(mutex);
-        const auto first = views.lower_bound(address & ~(pageBytes - 1));
+        return mutex.Replacements() != replacements;
+    }
+
+    bool BeginHostWrite(std::uintptr_t address, std::size_t bytes, bool store = true) {
+        std::unique_lock lock(mutex);
         const auto end = address + bytes;
+        if (store) waitForPointerImports(lock, address, end);
+        const auto first = views.lower_bound(address & ~(pageBytes - 1));
         for (auto it = first; it != views.end() && it->first < end; ++it) {
             if (!writable(it->second.protection)) return false;
         }
         disown(address, end);
         forgetZero(address, end);
-        ownedHostAccess.emplace(address, end);
-        if (store) ownedHostStores.emplace(address, end);
+        for (auto it = first; it != views.end() && it->first < end; ++it) {
+            auto& view = it->second;
+            const auto written = subpagesOf(it->first, address, end);
+            if (store) invalidate(it->first, view, written);
+            else if (view.resident) forgetClean(it->first, it->first + pageBytes);
+            const auto opened = static_cast<std::uint8_t>((store || view.resident) ? view.armed & written : 0);
+            if (opened == 0) continue;
+            protectSubpages(it->first, opened, view.protection, "open shared memory to a host write", view.viewBytes, &view.armed);
+        }
+        const auto access = ownedHostAccess.emplace(address, end);
+        if (store) {
+            try {
+                ownedHostStores.emplace(address, end);
+            } catch (...) {
+                ownedHostAccess.erase(access);
+                throw;
+            }
+        }
         for (auto it = first; it != views.end() && it->first < end; ++it) {
             auto& view = it->second;
             if (store) ++view.hostWrites;
-            else ++view.hostImports;
-            const auto written = subpagesOf(it->first, address, end);
-            if (store) invalidate(it->first, view, written);
-            else if (view.resident) {
-                forgetClean(it->first, it->first + pageBytes);
-                markImported(it->first);
+            else {
+                ++view.hostImports;
+                if (view.resident) markImported(it->first);
             }
-            const auto opened = static_cast<std::uint8_t>((store || view.resident) ? view.armed & written : 0);
-            if (opened == 0) continue;
-            protectSubpages(it->first, opened, view.protection, "open shared memory to a host write", view.viewBytes);
-            view.armed &= static_cast<std::uint8_t>(~opened);
         }
         return true;
     }
@@ -441,6 +460,31 @@ public:
             if (store) invalidate(it->first, it->second, subpagesOf(it->first, address, end));
             else if (it->second.resident) forgetClean(it->first, it->first + pageBytes);
         }
+    }
+
+    bool HostStoresOverlap(std::uintptr_t address, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        if (ownedHostStores.empty() && waitingHostStores.empty()) return false;
+        return hostStoresOverlap(pointerImportSpans(address, address + bytes));
+    }
+
+    bool BeginPointerImport(std::uintptr_t address, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        const auto end = address + bytes;
+        auto spans = pointerImportSpans(address, end);
+        if (hostStoresOverlap(spans)) return false;
+        openPointerImports.push_back({GetCurrentThreadId(), address, end, std::move(spans)});
+        return true;
+    }
+
+    void EndPointerImport(std::uintptr_t address, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        const auto thread = GetCurrentThreadId();
+        const auto end = address + bytes;
+        const auto found = std::find_if(openPointerImports.rbegin(), openPointerImports.rend(), [&](const PointerImport& open) { return open.thread == thread && open.address == address && open.end == end; });
+        if (found == openPointerImports.rend()) return;
+        openPointerImports.erase(std::next(found).base());
+        pointerImportsDone.notify_all();
     }
 
     static std::vector<bool> TouchedPages(std::uintptr_t start, std::size_t pages, void* const* written, std::size_t count) {
@@ -675,12 +719,15 @@ public:
         if (reportEnd > reportStart) zero(context, reportStart, reportEnd);
     }
 
-    bool Collect(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear, Collection collection = Collection::All) {
+    bool Collect(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear, Collection collection = Collection::All, bool skipRefused = false) {
         std::lock_guard lock(mutex);
-        const auto capacity = *count;
-        if (!collect(address, bytes, pages, count, clear, collection)) return false;
-        addHostWrites(address, address + bytes, pages, count, capacity);
-        return true;
+        const auto end = address + bytes;
+        if (clear) disown(address, end);
+        const auto admission = admit(address, end, clear, collection, skipRefused);
+        if (!ownedHostStores.empty() && overlapsOwnedRange(ownedHostStores, address, end)) return collectBesideHostStores(address, end, pages, count, clear, collection, skipRefused, admission);
+        if (admission == Admission::Walk) return collect(address, end, pages, count, clear, collection, skipRefused);
+        *count = 0;
+        return admission == Admission::Empty;
     }
 
     std::uint64_t AliasSerial() const { return aliasSerial.load(std::memory_order_acquire); }
@@ -726,57 +773,86 @@ public:
         return true;
     }
 private:
-    void addHostWrites(std::uintptr_t address, std::uintptr_t end, void** pages, std::size_t* count, std::size_t capacity) const {
-        if (ownedHostStores.empty() || !overlapsOwnedRange(ownedHostStores, address, end)) return;
-        std::vector<std::uintptr_t> merged;
-        merged.reserve(*count);
-        for (std::size_t index = 0; index < *count; ++index) merged.push_back(reinterpret_cast<std::uintptr_t>(pages[index]));
-        const auto collected = merged.size();
-        for (const auto& [first, last] : ownedHostStores) {
-            const auto from = std::max(first, address) & ~std::uintptr_t{4095};
-            const auto to = std::min(last, end);
-            for (auto page = from; page < to; page += 4096) merged.push_back(std::max(page, address));
-        }
-        if (merged.size() == collected) return;
-        std::sort(merged.begin(), merged.end());
-        merged.erase(std::unique(merged.begin(), merged.end()), merged.end());
-        *count = std::min(merged.size(), capacity);
-        for (std::size_t index = 0; index < *count; ++index) pages[index] = reinterpret_cast<void*>(merged[index]);
-    }
+    enum class Admission { Refused, Empty, Walk };
 
-    bool collect(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear, Collection collection) {
+    bool collectBesideHostStores(std::uintptr_t address, std::uintptr_t end, void** pages, std::size_t* count, bool clear, Collection collection, bool skipRefused, Admission admission) {
         const auto capacity = *count;
         *count = 0;
-        const auto end = address + bytes;
-        if (clear) disown(address, end);
-        auto resIt = residentRuns.upper_bound(address);
-        if (resIt != residentRuns.begin() && std::prev(resIt)->second.end > address) --resIt;
-        if (collection == Collection::Fresh) {
-            const auto fresh = freshRanges.upper_bound(address);
-            if ((fresh == freshRanges.begin() || std::prev(fresh)->second <= address) && (fresh == freshRanges.end() || fresh->first >= end)) return true;
-            auto checkRun = resIt;
-            for (auto checkAt = address & ~(pageBytes - 1); checkAt < end;) {
-                while (checkRun != residentRuns.end() && checkRun->second.end <= checkAt) ++checkRun;
-                if (checkRun != residentRuns.end() && checkRun->first <= checkAt) {
-                    if (!watchResident) return false;
-                    checkAt = checkRun->second.end;
+        if (admission == Admission::Refused) return false;
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> spans;
+        for (const auto& [first, last] : ownedHostStores) {
+            const auto from = std::max(first, address) & ~std::uintptr_t{4095};
+            const auto stop = std::min(last, end);
+            if (from >= stop) continue;
+            const auto to = (stop + 4095) & ~std::uintptr_t{4095};
+            if (!spans.empty() && spans.back().second >= from) spans.back().second = std::max(spans.back().second, to);
+            else spans.emplace_back(from, to);
+        }
+        std::size_t delivered = 0;
+        std::size_t found = 0;
+        const auto walk = [&](std::uintptr_t from, std::uintptr_t to) {
+            found = 0;
+            if (admission != Admission::Walk || from >= to) return true;
+            found = capacity - delivered;
+            if (collect(from, to, pages + delivered, &found, clear, collection, skipRefused)) return true;
+            *count = delivered + found;
+            return false;
+        };
+        auto cursor = address;
+        for (const auto& [first, last] : spans) {
+            const auto from = std::max(first, cursor);
+            if (!walk(cursor, from)) return false;
+            delivered += found;
+            if (delivered == capacity) break;
+            const auto window = std::min(last, (from & ~std::uintptr_t{4095}) + (capacity - delivered) * 4096);
+            if (!walk(from, window)) return false;
+            for (auto page = from & ~std::uintptr_t{4095}; page < window; page += 4096) pages[delivered++] = reinterpret_cast<void*>(std::max(page, address));
+            cursor = window;
+            if (delivered == capacity) break;
+        }
+        if (delivered < capacity) {
+            if (!walk(cursor, end)) return false;
+            delivered += found;
+        }
+        *count = delivered;
+        return true;
+    }
+
+    Admission admit(std::uintptr_t address, std::uintptr_t end, bool clear, Collection collection, bool skipRefused) {
+        if (collection != Collection::Fresh) return clear && !skipRefused && !collectable(address, end) ? Admission::Refused : Admission::Walk;
+        const auto fresh = freshRanges.upper_bound(address);
+        if ((fresh == freshRanges.begin() || std::prev(fresh)->second <= address) && (fresh == freshRanges.end() || fresh->first >= end)) return Admission::Empty;
+        auto checkRun = residentRuns.upper_bound(address);
+        if (checkRun != residentRuns.begin() && std::prev(checkRun)->second.end > address) --checkRun;
+        for (auto checkAt = address & ~(pageBytes - 1); checkAt < end;) {
+            while (checkRun != residentRuns.end() && checkRun->second.end <= checkAt) ++checkRun;
+            if (checkRun != residentRuns.end() && checkRun->first <= checkAt) {
+                if (!watchResident) return Admission::Refused;
+                checkAt = checkRun->second.end;
+                continue;
+            }
+            const auto stopAt = checkRun == residentRuns.end() ? end : std::min(end, checkRun->first);
+            for (auto it = views.lower_bound(checkAt); it != views.end() && it->first < stopAt; ++it) {
+                if (it->second.resident) {
+                    if (!watchResident) return Admission::Refused;
                     continue;
                 }
-                const auto stopAt = checkRun == residentRuns.end() ? end : std::min(end, checkRun->first);
-                for (auto it = views.lower_bound(checkAt); it != views.end() && it->first < stopAt; ++it) {
-                    if (it->second.resident) {
-                        if (!watchResident) return false;
-                        continue;
-                    }
-                    if (it->second.page->comparedWhenShared) return false;
-                    if (it->second.protection != PAGE_NOACCESS) continue;
-                    for (auto at = std::max(address, it->first); at < std::min(end, it->first + pageBytes); at += 4096) {
-                        if ((it->second.collected & (1u << ((at - it->first) / 4096))) == 0) return false;
-                    }
+                if (it->second.page->comparedWhenShared) return Admission::Refused;
+                if (it->second.protection != PAGE_NOACCESS) continue;
+                for (auto at = std::max(address, it->first); at < std::min(end, it->first + pageBytes); at += 4096) {
+                    if ((it->second.collected & (1u << ((at - it->first) / 4096))) == 0) return Admission::Refused;
                 }
-                checkAt = stopAt;
             }
-        } else if (clear && !collectable(address, end)) return false;
+            checkAt = stopAt;
+        }
+        return Admission::Walk;
+    }
+
+    bool collect(std::uintptr_t address, std::uintptr_t end, void** pages, std::size_t* count, bool clear, Collection collection, bool skipRefused) {
+        const auto capacity = *count;
+        *count = 0;
+        auto resIt = residentRuns.upper_bound(address);
+        if (resIt != residentRuns.begin() && std::prev(resIt)->second.end > address) --resIt;
         bool viewsReady = false;
         Views::iterator position = views.end();
         std::uintptr_t cleanStart = 0;
@@ -801,7 +877,11 @@ private:
             while (resIt != residentRuns.end() && resIt->second.end <= cursor) ++resIt;
             if (resIt != residentRuns.end() && resIt->first <= cursor) {
                 flushClean();
-                if (!watchResident) return false;
+                if (!watchResident) {
+                    if (!skipRefused) return false;
+                    cursor = std::min(end, resIt->second.end);
+                    continue;
+                }
                 const auto available = capacity - *count;
                 if (available == 0) return true;
                 const auto stop = std::min({cleanLimit, resIt->second.end, (cursor & ~std::uintptr_t{4095}) + available * 4096});
@@ -833,7 +913,12 @@ private:
                         }
                     }
                 }
-                if (view.protection == PAGE_NOACCESS) {
+                if (skipRefused && view.page->comparedWhenShared) {
+                    flushClean();
+                    cursor = stop;
+                    continue;
+                }
+                if (view.protection == PAGE_NOACCESS && !skipRefused) {
                     flushClean();
                     return false;
                 }
@@ -908,7 +993,13 @@ private:
                     continue;
                 }
                 const auto allocationEnd = privateAllocationEnd(cursor);
-                if (allocationEnd == 0) return false;
+                if (allocationEnd == 0) {
+                    if (!skipRefused) return false;
+                    const auto nextView = views.lower_bound(cursor);
+                    const auto nextPrivate = privateAllocations.upper_bound(cursor);
+                    cursor = std::min({end, nextView == views.end() ? end : nextView->first, nextPrivate == privateAllocations.end() ? end : nextPrivate->first});
+                    continue;
+                }
                 if (capacity == *count) return true;
                 const auto stop = ownedPending.empty() ? std::min(end, allocationEnd) : std::min({end, allocationEnd, (cursor & ~std::uintptr_t{4095}) + (capacity - *count) * 4096});
                 const auto touched = (((stop + 4095) & ~static_cast<std::uintptr_t>(4095)) - (cursor & ~static_cast<std::uintptr_t>(4095))) / 4096;
@@ -921,7 +1012,11 @@ private:
                 const bool committed = !verifyDirect() || committedPrivate(cursor, stop);
                 if (collectOwnedWrites(clear ? WRITE_WATCH_FLAG_RESET : 0, reinterpret_cast<void*>(cursor), stop - cursor, pages + *count, &available, &granularity) != 0) {
                     const auto memory = query(cursor);
-                    if (memory.State != MEM_COMMIT || memory.Type != MEM_PRIVATE) return false;
+                    if (memory.State != MEM_COMMIT || memory.Type != MEM_PRIVATE) {
+                        if (!skipRefused) return false;
+                        cursor = std::min(stop, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
+                        continue;
+                    }
                     fail("collect private guest writes");
                 }
                 if (!committed) staleProof(cursor, stop);
@@ -951,19 +1046,106 @@ private:
             return pthread ? fallback.try_lock() : TryAcquireSRWLockExclusive(&native) != 0;
         }
         void unlock() {
+            if (replaced) {
+                replaced = false;
+                replacements.fetch_add(1, std::memory_order_release);
+            }
             if (pthread) fallback.unlock();
             else ReleaseSRWLockExclusive(&native);
         }
+        void Replace() noexcept { replaced = true; }
+        std::uint64_t Replacements() const noexcept { return replacements.load(std::memory_order_acquire); }
 
     private:
         SRWLOCK native = SRWLOCK_INIT;
         std::mutex fallback;
+        std::atomic<std::uint64_t> replacements{0};
+        bool replaced = false;
         bool pthread;
     };
 
     static bool ownedRange(std::uintptr_t address, std::size_t bytes, std::size_t count) {
         if (address == 0 || bytes == 0 || address >= (std::uintptr_t{1} << 47) || bytes > (std::uintptr_t{1} << 47) - address) return false;
         return count == ((address + bytes - 1) / ownedBlockBytes - address / ownedBlockBytes + 1);
+    }
+
+    struct WaitingHostStore {
+        DWORD thread;
+        std::uintptr_t address;
+        std::uintptr_t end;
+    };
+
+    struct PointerImport {
+        DWORD thread;
+        std::uintptr_t address;
+        std::uintptr_t end;
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> spans;
+    };
+
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> pointerImportSpans(std::uintptr_t address, std::uintptr_t end) const {
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> spans{{address, end}};
+        for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
+            if (it->second.resident || it->second.page == nullptr) continue;
+            const auto from = std::max(address, it->first) - it->first;
+            const auto to = std::min(end, it->first + pageBytes) - it->first;
+            for (const auto alias : it->second.page->aliases) {
+                if (alias == it->first) continue;
+                if (spans.size() > 1 && spans.back().second == alias + from) spans.back().second = alias + to;
+                else spans.emplace_back(alias + from, alias + to);
+            }
+        }
+        return spans;
+    }
+
+    bool hostStoresOverlap(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& spans) const {
+        return std::any_of(spans.begin(), spans.end(), [&](const auto& span) {
+            return overlapsOwnedRange(ownedHostStores, span.first, span.second) || std::any_of(waitingHostStores.begin(), waitingHostStores.end(), [&](const WaitingHostStore& waiting) { return waiting.address < span.second && span.first < waiting.end; });
+        });
+    }
+
+    bool waitsForPointerImport(std::uintptr_t address, std::uintptr_t end, DWORD thread) const {
+        const auto stored = pointerImportSpans(address, end);
+        return std::any_of(openPointerImports.begin(), openPointerImports.end(), [&](const PointerImport& open) {
+            return open.thread != thread && std::any_of(open.spans.begin(), open.spans.end(), [&](const auto& span) {
+                return std::any_of(stored.begin(), stored.end(), [&](const auto& store) { return span.first < store.second && store.first < span.second; });
+            });
+        });
+    }
+
+    class WaitingHostStoreEntry {
+    public:
+        WaitingHostStoreEntry(std::vector<WaitingHostStore>& waiting, WaitingHostStore store) : waiting(waiting), store(store) {
+            waiting.push_back(store);
+        }
+
+        ~WaitingHostStoreEntry() {
+            const auto found = std::find_if(waiting.begin(), waiting.end(), [&](const WaitingHostStore& entry) { return entry.thread == store.thread && entry.address == store.address && entry.end == store.end; });
+            if (found != waiting.end()) waiting.erase(found);
+        }
+
+        WaitingHostStoreEntry(const WaitingHostStoreEntry&) = delete;
+        WaitingHostStoreEntry& operator=(const WaitingHostStoreEntry&) = delete;
+
+    private:
+        std::vector<WaitingHostStore>& waiting;
+        WaitingHostStore store;
+    };
+
+    void waitForPointerImports(std::unique_lock<Lock>& lock, std::uintptr_t address, std::uintptr_t end) {
+        if (openPointerImports.empty()) return;
+        const auto thread = GetCurrentThreadId();
+        if (!waitsForPointerImport(address, end, thread)) return;
+        const WaitingHostStoreEntry entry(waitingHostStores, {thread, address, end});
+        const auto started = std::chrono::steady_clock::now();
+        auto report = started + std::chrono::seconds(2);
+        while (waitsForPointerImport(address, end, thread)) {
+            pointerImportsDone.wait_until(lock, report);
+            const auto now = std::chrono::steady_clock::now();
+            if (now < report) continue;
+            report = now + std::chrono::seconds(2);
+            const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(now - started).count();
+            std::fprintf(stderr, "[mappings] host write 0x%llx+0x%llx has waited %lld ms for a host-pointer import of the same pages\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(end - address), static_cast<long long>(waited));
+        }
     }
 
     static bool overlapsOwnedRange(const OwnedRanges& ranges, std::uintptr_t first, std::uintptr_t end) {
@@ -1551,6 +1733,7 @@ private:
     }
 
     void demote(std::uintptr_t address, bool alias = false) {
+        mutex.Replace();
         const auto run = std::prev(residentRuns.upper_bound(address));
         const auto start = run->first;
         const auto stop = run->second.end;
@@ -1741,7 +1924,8 @@ private:
         return static_cast<std::uint8_t>(((1u << (last + 1)) - 1) & ~((1u << first) - 1));
     }
 
-    static void protectSubpages(std::uintptr_t base, std::uint8_t mask, DWORD protection, const char* operation, std::size_t viewBytes = pageBytes) {
+    static void protectSubpages(std::uintptr_t base, std::uint8_t mask, DWORD protection, const char* operation,
+        std::size_t viewBytes = pageBytes, std::uint8_t* armed = nullptr) {
         for (std::size_t sub = 0; sub < subpages;) {
             if ((mask & (1u << sub)) == 0) {
                 ++sub;
@@ -1751,6 +1935,10 @@ private:
             while (stop < subpages && (mask & (1u << stop)) != 0 && stop * subpageBytes != viewBytes) ++stop;
             DWORD previous;
             if (!VirtualProtect(reinterpret_cast<void*>(base + sub * subpageBytes), (stop - sub) * subpageBytes, protection, &previous)) fail(operation);
+            if (armed != nullptr) {
+                const auto changed = static_cast<std::uint8_t>(((1u << stop) - 1) & ~((1u << sub) - 1));
+                *armed &= static_cast<std::uint8_t>(~changed);
+            }
             sub = stop;
         }
     }
@@ -1808,6 +1996,7 @@ private:
     }
 
     void reset(std::uintptr_t address, std::size_t bytes) {
+        mutex.Replace();
         disown(address, address + bytes);
         forgetOwnedPending(address, address + bytes);
         forgetZero(address, address + bytes);
@@ -1916,6 +2105,9 @@ private:
     OwnedRanges ownedPins;
     OwnedRanges ownedHostAccess;
     OwnedRanges ownedHostStores;
+    std::vector<PointerImport> openPointerImports;
+    std::vector<WaitingHostStore> waitingHostStores;
+    std::condition_variable_any pointerImportsDone;
     std::uint64_t nextOwned = 1;
     Ranges cleanRanges;
     Ranges collectableRanges;

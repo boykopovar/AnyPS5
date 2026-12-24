@@ -3,6 +3,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -10,6 +11,10 @@
 #include <string>
 
 namespace {
+
+constexpr std::int32_t BitStringType = 3;
+constexpr std::int64_t BitsLeftFlag = 0x08;
+constexpr std::int64_t BitsLeftMask = 0x07;
 
 void CopyGuestBytes(void* destination, const void* source, std::size_t length, const char* caller) {
     if (length == 0) return;
@@ -63,6 +68,19 @@ Asn1String* DuplicateString(const Asn1String* source) {
             free_nid_postfix(copy);
             throw;
         }
+    }
+    if (source->type == BitStringType) {
+        auto length = static_cast<std::size_t>(copy->length);
+        int unused = 0;
+        if (source->flags & BitsLeftFlag) {
+            if (length > 0) unused = static_cast<int>(source->flags & BitsLeftMask);
+        } else {
+            while (length > 0 && copy->data[length - 1] == 0) --length;
+            if (length > 0) unused = std::countr_zero(static_cast<unsigned>(copy->data[length - 1]));
+        }
+        copy->length = static_cast<std::int32_t>(length);
+        if (length > 0) copy->data[length - 1] &= static_cast<unsigned char>(0xff << unused);
+        copy->flags = BitsLeftFlag | unused;
     }
     return copy;
 }
@@ -271,6 +289,20 @@ LibreSslX509Name* DuplicateName(const LibreSslX509Name* source) {
             return nullptr;
         }
     }
+    if (copy->modified != 0) {
+        if (!copy->bytes) {
+            const Buffer empty{};
+            copy->bytes = DuplicateBuffer(&empty);
+            if (!copy->bytes) {
+                X509_NAME_free_nid_no_patch(copy);
+                return nullptr;
+            }
+        }
+        if (!LibreSsl3ReencodeX509Name_nid_no_patch(copy)) {
+            X509_NAME_free_nid_no_patch(copy);
+            return nullptr;
+        }
+    }
     return copy;
     } catch (...) {
         X509_NAME_free_nid_no_patch(copy);
@@ -278,6 +310,11 @@ LibreSslX509Name* DuplicateName(const LibreSslX509Name* source) {
     }
 }
 
+}
+
+LibreSslX509NameEntry* X509_NAME_ENTRY_dup_nid_no_patch(const LibreSslX509NameEntry* entry) {
+    if (!entry) return nullptr;
+    return DuplicateEntry(entry);
 }
 
 extern "C" {

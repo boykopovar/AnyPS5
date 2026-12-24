@@ -4,11 +4,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
+#include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -19,7 +21,18 @@ void Require(bool condition, std::source_location location = std::source_locatio
     std::abort();
 }
 
-constexpr std::size_t PageSize = 4096;
+std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
+
+const std::size_t PageSize = HostPageSize();
 
 void* AllocateWritableThenReadOnlyPages() {
 #ifdef _WIN32
@@ -83,16 +96,20 @@ int main() {
     auto* pages = static_cast<std::uint8_t*>(AllocateWritableThenReadOnlyPages());
     Require(pages != nullptr);
     std::memset(pages, 0xA5, PageSize);
-    std::uint8_t before[PageSize];
-    std::memcpy(before, pages, PageSize);
+    std::vector<std::uint8_t> before(PageSize);
+    std::memcpy(before.data(), pages, PageSize);
     Require(sceAppMessagingTryGetEventFlag(0xf, reinterpret_cast<std::uint64_t*>(pages + PageSize), 1) == static_cast<int>(0x80C50004));
     Require(sceAppMessagingTryGetEventFlag(0xf, reinterpret_cast<std::uint64_t*>(pages + PageSize - 4), 1) == static_cast<int>(0x80C50004));
     Require(sceAppMessagingTryReceiveMsg(reinterpret_cast<AppMessagingMessage*>(pages + PageSize)) == static_cast<int>(0x80C50004));
     Require(sceAppMessagingTryReceiveMsg(reinterpret_cast<AppMessagingMessage*>(pages + PageSize - 4)) == static_cast<int>(0x80C50004));
     Require(sceAppMessagingReceiveMsg(reinterpret_cast<AppMessagingMessage*>(pages + PageSize)) == static_cast<int>(0x80C50004));
-    Require(std::memcmp(before, pages, PageSize) == 0);
+    Require(std::memcmp(before.data(), pages, PageSize) == 0);
     Require(sceAppMessagingTryGetEventFlag(0xf, &flags, 0) == 0 && flags == 0x4);
     FreePages(pages);
+
+    Require(sceSystemServiceChangeMemoryClockToMultiMediaMode() == 0);
+    Require(sceSystemServiceChangeMemoryClockToMultiMediaMode() == 0);
+    Require(sceAppMessagingTryGetEventFlag(0xf, &flags, 0) == 0 && flags == 0x4);
 
     std::puts("libSceSystemService AppMessaging tests passed");
 }

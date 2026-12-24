@@ -118,13 +118,18 @@ struct Module {
             Require(input == (stage == Stage::TessellationEvaluation), "invalid tessellation level direction");
             return;
         }
-        if (stage == Stage::Geometry) {
+        if (stage == Stage::Geometry && value == spv::BuiltInClipDistance && input) {
+            const auto signature = Signature(type);
+            Require(signature.size() == 6 && signature.starts_with("f32[") && signature[4] >= '1' && signature[4] <= '8' && signature[5] == ']', "invalid geometry clip distance input");
+            return;
+        }
+        if (stage == Stage::Geometry && value != spv::BuiltInClipDistance) {
             Require(value == spv::BuiltInPosition && Signature(type) == "f32x4" && (input || !position), "unsupported geometry built-in");
             if (!input) position = true;
             return;
         }
         // One gl_ClipDistance array holds the guest clip distances and the recompiler's all-zero position distance.
-        if (!input && ((value == spv::BuiltInClipDistance && (vertex || stage == Stage::TessellationControl || stage == Stage::TessellationEvaluation || stage == Stage::Mesh)) || (value == spv::BuiltInCullDistance && (vertex || stage == Stage::TessellationEvaluation || stage == Stage::Mesh)))) {
+        if (!input && ((value == spv::BuiltInClipDistance && (vertex || stage == Stage::Geometry || stage == Stage::TessellationControl || stage == Stage::TessellationEvaluation || stage == Stage::Mesh)) || (value == spv::BuiltInCullDistance && (vertex || stage == Stage::TessellationEvaluation || stage == Stage::Mesh)))) {
             const auto signature = Signature(type);
             auto& count = value == spv::BuiltInClipDistance ? clipDistances : cullDistances;
             Require(count == 0 && signature.size() == 6 && signature.starts_with("f32[") && signature[4] >= '1' && signature[4] <= '8' && signature[5] == ']', "invalid or duplicate clip or cull distance output");
@@ -196,11 +201,11 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
     const auto model = mesh ? spv::ExecutionModelMeshEXT : control ? spv::ExecutionModelTessellationControl : evaluation ? spv::ExecutionModelTessellationEvaluation : geometry ? spv::ExecutionModelGeometry : vertex ? spv::ExecutionModelVertex : spv::ExecutionModelFragment;
     const std::span<const std::uint32_t> words = overrideWords.empty() ? shader.spirv.Words() : overrideWords;
 
-    Require(words.size() >= 5, "SPIR-V header is truncated: " + std::to_string(words.size()) + " words");
-    Require(words[0] == spv::MagicNumber, "invalid SPIR-V magic number: " + std::to_string(words[0]));
-    Require(words[1] >= 0x10000u && words[1] <= 0x10400u, "unsupported SPIR-V version: " + std::to_string(words[1]));
+    if (words.size() < 5) Require(false, "SPIR-V header is truncated: " + std::to_string(words.size()) + " words");
+    if (words[0] != spv::MagicNumber) Require(false, "invalid SPIR-V magic number: " + std::to_string(words[0]));
+    if (words[1] < 0x10000u || words[1] > 0x10400u) Require(false, "unsupported SPIR-V version: " + std::to_string(words[1]));
     Require(words[3] != 0, "invalid SPIR-V bound: 0");
-    Require(words[4] == 0, "unsupported SPIR-V schema: " + std::to_string(words[4]));
+    if (words[4] != 0) Require(false, "unsupported SPIR-V schema: " + std::to_string(words[4]));
 
     Module module;
     module.pointSizeOutput = (state.vertexPoints && stage == Stage::Vertex) || (mesh && state.stages.mesh.has_value() && state.stages.mesh->outputPrimitiveSize == 1u);
@@ -244,8 +249,8 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
                 }
                 const bool isSubgroupCapability = subgroupOperations != 0;
                 if (isSubgroupCapability) {
-                    Require((subgroup.supportedStages & VulkanStage(stage)) != 0, "subgroup capability " + std::to_string(instruction[1]) + " is unsupported for shader stage " + std::to_string(VulkanStage(stage)));
-                    Require((subgroup.supportedOperations & subgroupOperations) == subgroupOperations, "device lacks operations for subgroup capability " + std::to_string(instruction[1]));
+                    if ((subgroup.supportedStages & VulkanStage(stage)) == 0) Require(false, "subgroup capability " + std::to_string(instruction[1]) + " is unsupported for shader stage " + std::to_string(VulkanStage(stage)));
+                    if ((subgroup.supportedOperations & subgroupOperations) != subgroupOperations) Require(false, "device lacks operations for subgroup capability " + std::to_string(instruction[1]));
                 }
 
                 const bool isBaseCapability =
@@ -281,10 +286,12 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
                     fragment &&
                     capability == spv::CapabilityStencilExportEXT;
 
-                if ((vertex || control || evaluation || mesh) && (capability == spv::CapabilityClipDistance || capability == spv::CapabilityCullDistance)) {
-                    char word[16];
-                    std::snprintf(word, sizeof(word), "0x%08x", state.paClVsOutCntl);
-                    Require(capability == spv::CapabilityClipDistance ? shaderClipDistance : (vertex || evaluation || mesh) && shaderCullDistance, std::string("vertex clip or cull distance needs shaderClipDistance or shaderCullDistance, which the device lacks (PA_CL_VS_OUT_CNTL=") + word + ")");
+                if ((vertex || control || evaluation || geometry || mesh) && (capability == spv::CapabilityClipDistance || capability == spv::CapabilityCullDistance)) {
+                    if (!(capability == spv::CapabilityClipDistance ? shaderClipDistance : (vertex || evaluation || mesh) && shaderCullDistance)) {
+                        char word[16];
+                        std::snprintf(word, sizeof(word), "0x%08x", state.paClVsOutCntl);
+                        Require(false, std::string("vertex clip or cull distance needs shaderClipDistance or shaderCullDistance, which the device lacks (PA_CL_VS_OUT_CNTL=") + word + ")");
+                    }
                 }
 
                 // Enabled unconditionally or by the device setup in VulkanDevice.
@@ -295,7 +302,7 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
                     capability == spv::CapabilityImageQuery ||
                     (mesh && module.viewportOutput && capability == spv::CapabilityMultiViewport) ||
                     (shaderResourceMinLod && capability == spv::CapabilityMinLod) ||
-                    ((vertex || control || evaluation || mesh) && shaderClipDistance && capability == spv::CapabilityClipDistance) ||
+                    ((vertex || control || evaluation || geometry || mesh) && shaderClipDistance && capability == spv::CapabilityClipDistance) ||
                     (vertex && capability == spv::CapabilityDrawParameters) ||
                     (fragment && geometryShader && capability == spv::CapabilityGeometry) ||
                     (fragment && sampleRateShading && capability == spv::CapabilitySampleRateShading) ||
@@ -329,7 +336,7 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
                      capability == spv::CapabilityStorageImageArrayNonUniformIndexing)) ||
                     (runtimeDescriptorArray && capability == spv::CapabilityRuntimeDescriptorArray);
 
-                Require(
+                if (!(
                     isBaseCapability ||
                     isBarycentricCapability ||
                     isSubgroupCapability ||
@@ -343,9 +350,10 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
                     isDescriptorIndexingCapability ||
                     ((imageInt64Atomics || bufferInt64Atomics) && capability == spv::CapabilityInt64Atomics) ||
                     (imageInt64Atomics && capability == spv::CapabilityInt64ImageEXT) ||
-                    isLayerCapability,
-                    std::string("SPIR-V requires unsupported device capability ") +
+                    isLayerCapability)) {
+                    Require(false, std::string("SPIR-V requires unsupported device capability ") +
                         std::to_string(static_cast<std::uint32_t>(capability)));
+                }
 
                 break;
             }
@@ -393,9 +401,9 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
             case spv::OpMemoryModel: {
                 // Address-based shaders use PhysicalStorageBuffer64; everything else (including the
                 // generated rect-list stages) is Logical.
-                Require(count == 3, "invalid SPIR-V OpMemoryModel word count: " + std::to_string(count));
-                Require(instruction[1] == spv::AddressingModelPhysicalStorageBuffer64 || instruction[1] == spv::AddressingModelLogical, "unsupported SPIR-V addressing model: " + std::to_string(instruction[1]));
-                Require(instruction[2] == spv::MemoryModelGLSL450, "unsupported SPIR-V memory model: " + std::to_string(instruction[2]));
+                if (count != 3) Require(false, "invalid SPIR-V OpMemoryModel word count: " + std::to_string(count));
+                if (instruction[1] != spv::AddressingModelPhysicalStorageBuffer64 && instruction[1] != spv::AddressingModelLogical) Require(false, "unsupported SPIR-V addressing model: " + std::to_string(instruction[1]));
+                if (instruction[2] != spv::MemoryModelGLSL450) Require(false, "unsupported SPIR-V memory model: " + std::to_string(instruction[2]));
                 ++memoryModels;
                 break;
             }
@@ -718,10 +726,10 @@ std::set<std::uint32_t> ValidateShaders(std::span<const CompiledShader> shaders,
         const auto layout = ShaderRecompiler::LayoutBarycentricEmulation(last.fragmentParameters, last.barycentricEmulation, true);
         if (layout.positionsLocation != ShaderRecompiler::BarycentricEmulationLayout::NoLocation) {
             for (std::uint32_t corner = 0; corner < 3u; ++corner) primitiveLocations.push_back(layout.positionsLocation + corner);
-            for (const auto& [guest, relocated] : layout.perVertexLocations) {
-                static_cast<void>(guest);
-                for (std::uint32_t corner = 0; corner < 3u; ++corner) primitiveLocations.push_back(relocated + corner);
-            }
+        }
+        for (const auto& [guest, relocated] : layout.perVertexLocations) {
+            static_cast<void>(guest);
+            for (std::uint32_t corner = 0; corner < 3u; ++corner) primitiveLocations.push_back(relocated + corner);
         }
     }
     Module previous;
@@ -759,7 +767,8 @@ std::set<std::uint32_t> ValidateShaders(std::span<const CompiledShader> shaders,
         const auto color = std::find_if(state.colors.begin(), state.colors.end(), [&](const ColorTarget& target) { return target.exportIndex == location; });
         const bool uintExport = color != state.colors.end() && color->uintExport;
         const bool packed = color != state.colors.end() && color->packing != ShaderRecompiler::ColorExportPacking::None;
-        Require(color == state.colors.end() || signature == (uintExport || packed ? "vertex:u32x4" : "vertex:f32x4"), packed ? "fragment shader must export uint4 words to its packed color attachments" : uintExport ? "fragment shader must export uint4 colors to its unsigned integer attachments" : "fragment shader must export float4 colors to its attachments");
+        const bool sintPacked = color != state.colors.end() && color->packing == ShaderRecompiler::ColorExportPacking::Sint;
+        Require(color == state.colors.end() || signature == (sintPacked ? "vertex:i32x4" : uintExport || packed ? "vertex:u32x4" : "vertex:f32x4"), sintPacked ? "fragment shader must export int4 colors to its signed integer attachment" : packed ? "fragment shader must export uint4 words to its packed color attachments" : uintExport ? "fragment shader must export uint4 colors to its unsigned integer attachments" : "fragment shader must export float4 colors to its attachments");
         locations.insert(location);
     }
     Require((!state.dualSourceBlend && state.reversedBlend == 0) || previous.secondSource == "f32x4", "dual-source blending needs a float4 second color at location 0 index 1");

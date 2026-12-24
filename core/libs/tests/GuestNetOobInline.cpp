@@ -28,11 +28,12 @@ static int NativeAtMark(std::uintptr_t socket) {
 #ifdef _WIN32
     unsigned long mark = 0;
     Require(::ioctlsocket(static_cast<SOCKET>(socket), SIOCATMARK, &mark) == 0);
+    return mark == 0;
 #else
     int mark = 0;
     Require(::ioctl(static_cast<int>(socket), SIOCATMARK, &mark) == 0);
-#endif
     return mark != 0;
+#endif
 }
 
 static void RequireNativeMark(int descriptor, std::uintptr_t native, std::source_location location = std::source_location::current()) {
@@ -114,7 +115,7 @@ int main() {
             const int on = 1;
             Require(sceNetSetsockopt(socket, 0xffff, 0x100, &on, 3) == static_cast<int>(0x80410116u));
             Require(*sceNetErrnoLoc() == 22);
-            Require(sceNetSetsockopt(socket, 0xffff, 0x100, nullptr, 4) == static_cast<int>(0x80410116u));
+            Require(sceNetSetsockopt(socket, 0xffff, 0x100, nullptr, 4) == static_cast<int>(0x8041010eu));
         }
         CheckFlag(client, 0);
         std::array<std::uint8_t, 28> address{};
