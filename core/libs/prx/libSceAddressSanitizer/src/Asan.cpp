@@ -5,6 +5,7 @@
 #include "prx/libSceAddressSanitizer/src/Asan.hpp"
 #include "prx/libSceAddressSanitizer/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
@@ -614,10 +615,12 @@ void ReportGenericError(uptr pc, uptr bp, uptr sp, uptr address, bool isWrite, u
     report.Finish();
 }
 
+struct OverlapDescriptionStorage {};
+
 void ReportRangesOverlap(const char* function, uptr first, uptr firstLength, uptr second, uptr secondLength, uptr pc, uptr bp, uptr sp) {
     ScopedErrorReport report(false);
     const std::string bugType = std::string(function) + "-param-overlap";
-    static thread_local std::string description;
+    auto& description = HostThreadLocal<std::string, OverlapDescriptionStorage>();
     description = bugType;
     report.Record(CurrentError{true, false, pc, bp, sp, first, 0, 0, description.c_str()});
     report.Append(ReportLine(Format("ERROR: AddressSanitizer: %s: memory ranges [%s,%s) and [%s, %s) overlap\n", bugType.c_str(), Pointer(first).c_str(),
