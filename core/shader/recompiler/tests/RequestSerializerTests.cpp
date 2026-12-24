@@ -921,7 +921,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 71u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 71u, 72u, 73u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 83u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1396,7 +1396,7 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{70u, 3u}}) {
+    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{70u, 3u}, std::pair{75u, 3u}, std::pair{83u, 3u}}) {
         auto invalid = first;
         invalid[4] = version;
         invalid[ditherByte] = dither;
@@ -1440,6 +1440,41 @@ void VerifySplitState() {
     bytes.resize(bytes.size() - 21u - 4u * state.size());
     bytes[4] = 63u;
     Require(serializer.Deserialize(EncodeBase64(bytes)).request.context.splitState.empty());
+}
+
+void VerifyBindlessTargetFlags() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    for (const bool heap : {false, true}) {
+        for (const bool fragmentSubgroups : {false, true}) {
+            ShaderRecompiler::RecompileRequest request{};
+            request.shader.stage = ShaderRecompiler::ShaderStage::Fragment;
+            request.context.convertedSamples = true;
+            request.target.meshInlineFunctions = true;
+            request.target.bindlessImages = heap;
+            request.target.bindlessFragmentSubgroups = fragmentSubgroups;
+            request.graphics.emplace();
+            request.graphics->emulateBarycentrics = fragmentSubgroups;
+            const auto encoded = serializer.Serialize(request);
+            const auto bytes = DecodeBase64(encoded);
+            Require(bytes[4] == ((heap || !fragmentSubgroups) ? 74u : 68u));
+            const auto replay = serializer.Deserialize(encoded);
+            Require(replay.request.context.convertedSamples && replay.request.target.meshInlineFunctions);
+            Require(replay.request.target.bindlessImages == heap);
+            Require(replay.request.target.bindlessFragmentSubgroups == fragmentSubgroups);
+            Require(replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics == fragmentSubgroups);
+            Require(serializer.Serialize(replay.request) == encoded);
+        }
+    }
+    ShaderRecompiler::RecompileRequest mesh{};
+    mesh.shader.stage = ShaderRecompiler::ShaderStage::Mesh;
+    mesh.target.bindlessImages = true;
+    mesh.graphics.emplace();
+    mesh.graphics->mesh = ShaderRecompiler::MeshConfiguration{4u, 21u, 63u, 64u, 21u, 64u, 256u, 0u, 12u, 3u, 5u};
+    const auto encoded = serializer.Serialize(mesh);
+    Require(DecodeBase64(encoded)[4] == 74u);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(replay.request.target.bindlessImages && replay.request.graphics.has_value() && replay.request.graphics->mesh.has_value() && replay.request.graphics->mesh->verticesPerPrimitive == 5u);
+    Require(serializer.Serialize(replay.request) == encoded);
 }
 
 void VerifyGcnGuestShadersOption() {
@@ -1501,57 +1536,100 @@ void VerifySharedInt64AtomicsOption() {
     const ShaderRecompiler::RequestSerializer serializer;
     for (const bool emulated : {false, true}) {
         for (const int gcn : {-1, 0, 1}) {
-            ShaderRecompiler::RecompileRequest request{};
-            if (emulated) {
-                request.graphics.emplace();
-                request.graphics->emulateBarycentrics = true;
+            for (const auto [heap, fragmentSubgroups] : {std::pair{true, true}, std::pair{true, false}, std::pair{false, false}}) {
+                ShaderRecompiler::RecompileRequest request{};
+                if (emulated) {
+                    request.graphics.emplace();
+                    request.graphics->emulateBarycentrics = true;
+                }
+                if (gcn >= 0) request.gcnGuestShaders = gcn == 1;
+                request.target.bindlessImages = heap;
+                request.target.bindlessFragmentSubgroups = fragmentSubgroups;
+                const auto unsetEncoded = serializer.Serialize(request);
+                const auto unsetBytes = DecodeBase64(unsetEncoded);
+                Require(unsetBytes[4] != 70u);
+                const auto unsetReplay = serializer.Deserialize(unsetEncoded);
+                Require(!unsetReplay.request.target.sharedInt64Atomics);
+                Require(unsetReplay.request.gcnGuestShaders == request.gcnGuestShaders);
+                Require(unsetReplay.request.target.bindlessImages == heap && unsetReplay.request.target.bindlessFragmentSubgroups == fragmentSubgroups);
+                if (emulated) Require(unsetReplay.request.graphics.has_value() && unsetReplay.request.graphics->emulateBarycentrics);
+
+                request.target.sharedInt64Atomics = true;
+                const auto setEncoded = serializer.Serialize(request);
+                const auto setBytes = DecodeBase64(setEncoded);
+                Require(setBytes[4] == 70u);
+                const std::size_t flagIndex = setBytes.size() - 1u - (emulated ? 1u : 0u);
+                Require(setBytes[flagIndex] == 1u);
+                Require(setBytes[flagIndex - 1u] == (fragmentSubgroups ? 1u : 0u));
+                Require(setBytes[flagIndex - 2u] == (heap ? 1u : 0u));
+                Require(setBytes[flagIndex - 3u] == (gcn < 0 ? 0u : (gcn == 1 ? 2u : 1u)));
+                const auto setReplay = serializer.Deserialize(setEncoded);
+                Require(setReplay.request.target.sharedInt64Atomics);
+                Require(setReplay.request.gcnGuestShaders == request.gcnGuestShaders);
+                Require(setReplay.request.target.bindlessImages == heap && setReplay.request.target.bindlessFragmentSubgroups == fragmentSubgroups);
+                if (emulated) Require(setReplay.request.graphics.has_value() && setReplay.request.graphics->emulateBarycentrics);
+                Require(serializer.Serialize(setReplay.request) == setEncoded);
+
+                auto explicitFalse = setBytes;
+                explicitFalse[flagIndex] = 0u;
+                const auto explicitFalseReplay = serializer.Deserialize(EncodeBase64(explicitFalse));
+                Require(!explicitFalseReplay.request.target.sharedInt64Atomics);
+                Require(explicitFalseReplay.request.gcnGuestShaders == request.gcnGuestShaders);
+                if (emulated) Require(explicitFalseReplay.request.graphics.has_value() && explicitFalseReplay.request.graphics->emulateBarycentrics);
+
+                if (!emulated) {
+                    auto truncated = setBytes;
+                    truncated.pop_back();
+                    bool rejected = false;
+                    try {
+                        static_cast<void>(serializer.Deserialize(EncodeBase64(truncated)));
+                    } catch (const std::runtime_error& error) {
+                        rejected = std::string_view(error.what()) == "RequestSerializer: truncated data";
+                    }
+                    Require(rejected);
+                }
             }
-            if (gcn >= 0) request.gcnGuestShaders = gcn == 1;
-            const auto unsetEncoded = serializer.Serialize(request);
-            const auto unsetBytes = DecodeBase64(unsetEncoded);
-            Require(unsetBytes[4] == (gcn >= 0 ? 69u : 68u));
-            const auto unsetReplay = serializer.Deserialize(unsetEncoded);
-            Require(!unsetReplay.request.target.sharedInt64Atomics);
-            Require(unsetReplay.request.gcnGuestShaders == request.gcnGuestShaders);
-            if (emulated) Require(unsetReplay.request.graphics.has_value() && unsetReplay.request.graphics->emulateBarycentrics);
+        }
+    }
+}
 
-            request.target.sharedInt64Atomics = true;
-            const auto setEncoded = serializer.Serialize(request);
-            const auto setBytes = DecodeBase64(setEncoded);
-            Require(setBytes[4] == 70u);
-            const std::size_t flagIndex = setBytes.size() - 1u - (emulated ? 1u : 0u);
-            const std::size_t gcnIndex = flagIndex - 1u;
-            Require(setBytes[flagIndex] == 1u);
-            Require(setBytes[gcnIndex] == (gcn < 0 ? 0u : (gcn == 1 ? 2u : 1u)));
-            const auto setReplay = serializer.Deserialize(setEncoded);
-            Require(setReplay.request.target.sharedInt64Atomics);
-            Require(setReplay.request.gcnGuestShaders == request.gcnGuestShaders);
-            if (emulated) Require(setReplay.request.graphics.has_value() && setReplay.request.graphics->emulateBarycentrics);
-            Require(serializer.Serialize(setReplay.request) == setEncoded);
-
-            auto downgraded = setBytes;
-            downgraded.erase(downgraded.begin() + static_cast<std::ptrdiff_t>(flagIndex));
-            downgraded[4] = 69u;
-            const auto downgradedReplay = serializer.Deserialize(EncodeBase64(downgraded));
-            Require(!downgradedReplay.request.target.sharedInt64Atomics);
-            Require(downgradedReplay.request.gcnGuestShaders == request.gcnGuestShaders);
-            if (emulated) Require(downgradedReplay.request.graphics.has_value() && downgradedReplay.request.graphics->emulateBarycentrics);
-
-            auto explicitFalse = setBytes;
-            explicitFalse[flagIndex] = 0u;
-            const auto explicitFalseReplay = serializer.Deserialize(EncodeBase64(explicitFalse));
-            Require(!explicitFalseReplay.request.target.sharedInt64Atomics);
-            Require(explicitFalseReplay.request.gcnGuestShaders == request.gcnGuestShaders);
-            if (emulated) Require(explicitFalseReplay.request.graphics.has_value() && explicitFalseReplay.request.graphics->emulateBarycentrics);
-
-            if (!emulated) {
-                auto truncated = setBytes;
-                truncated.pop_back();
+void VerifyBindlessGcnGuestShaders() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    for (const auto [heap, fragmentSubgroups] : {std::pair{true, true}, std::pair{true, false}, std::pair{false, false}}) {
+        for (const bool barycentrics : {false, true}) {
+            ShaderRecompiler::RecompileRequest request{};
+            request.shader.stage = ShaderRecompiler::ShaderStage::Fragment;
+            request.target.splitWaveGroups = true;
+            request.target.bindlessImages = heap;
+            request.target.bindlessFragmentSubgroups = fragmentSubgroups;
+            request.graphics.emplace();
+            request.graphics->emulateBarycentrics = barycentrics;
+            const auto plain = DecodeBase64(serializer.Serialize(request));
+            Require(plain[4] == 74u);
+            for (const bool value : {false, true}) {
+                request.gcnGuestShaders = value;
+                const auto encoded = serializer.Serialize(request);
+                const auto bytes = DecodeBase64(encoded);
+                const auto option = bytes.size() - (barycentrics ? 4u : 3u);
+                Require(bytes[4] == 82u && bytes.size() == plain.size() + 1u && bytes[option] == (value ? 2u : 1u));
+                const auto replay = serializer.Deserialize(encoded);
+                Require(replay.request.gcnGuestShaders == value);
+                Require(replay.request.target.bindlessImages == heap && replay.request.target.bindlessFragmentSubgroups == fragmentSubgroups);
+                Require(replay.request.target.splitWaveGroups && replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics == barycentrics);
+                Require(serializer.Serialize(replay.request) == encoded);
+                auto old = bytes;
+                old.erase(old.begin() + static_cast<std::ptrdiff_t>(option));
+                old[4] = 74u;
+                Require(old == plain);
+                const auto withoutOption = serializer.Deserialize(EncodeBase64(old));
+                Require(!withoutOption.request.gcnGuestShaders.has_value() && withoutOption.request.target.bindlessImages == heap && withoutOption.request.target.bindlessFragmentSubgroups == fragmentSubgroups);
+                auto invalid = bytes;
+                invalid[option] = 3u;
                 bool rejected = false;
                 try {
-                    static_cast<void>(serializer.Deserialize(EncodeBase64(truncated)));
+                    static_cast<void>(serializer.Deserialize(EncodeBase64(invalid)));
                 } catch (const std::runtime_error& error) {
-                    rejected = std::string_view(error.what()) == "RequestSerializer: truncated data";
+                    rejected = std::string_view(error.what()) == "RequestSerializer: invalid gcnGuestShaders value";
                 }
                 Require(rejected);
             }
@@ -1560,6 +1638,8 @@ void VerifySharedInt64AtomicsOption() {
 }
 
 int main() {
+    VerifyBindlessGcnGuestShaders();
+    VerifyBindlessTargetFlags();
     VerifyGcnGuestShadersOption();
     VerifySplitState();
     VerifySampleContexts();
