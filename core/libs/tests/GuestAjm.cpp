@@ -1516,6 +1516,48 @@ void RunControl(std::uint32_t context, std::uint32_t instance, std::uint64_t fla
     Submit(context, info);
 }
 
+void TestMp3InitializeRestartsStream(std::uint32_t context) {
+    std::uint32_t instance = 0;
+    Require(sceAjmInstanceCreate(context, 0, 0, &instance) == 0);
+    std::vector<std::uint8_t> batch(4096);
+    const GaplessDecode gapless{2000, 100, 0};
+    AjmBatchInfo info{};
+    std::int32_t result[2] = {-1, -1};
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobSetGaplessDecode(&info, instance, &gapless, 1, result) == 0);
+    Submit(context, info);
+    Require(result[0] == 0);
+
+    const auto decodeStream = [&] {
+        std::vector<std::int16_t> pcm;
+        for (std::size_t offset = 0; offset < 2 * 96; offset += 96) {
+            std::vector<std::int16_t> frame(1152);
+            DecodeSideband decoded{};
+            RunDecode(context, instance, MP3_MONO + offset, 96, frame.data(), frame.size() * sizeof(frame[0]), decoded);
+            Require(decoded.result == 0 && decoded.inputConsumed == 96);
+            pcm.insert(pcm.end(), frame.begin(), frame.begin() + decoded.outputWritten / static_cast<std::int32_t>(sizeof(frame[0])));
+            Require(decoded.totalDecodedSamples == pcm.size());
+        }
+        return pcm;
+    };
+
+    const auto first = decodeStream();
+    Require(first.size() == 2000);
+
+    result[0] = -1;
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobInitialize(&info, instance, nullptr, 0, result) == 0);
+    Submit(context, info);
+    Require(result[0] == 0);
+    Require(decodeStream() == first);
+
+    result[0] = -1;
+    RunControl(context, instance, CONTROL_INITIALIZE, nullptr, 0, result);
+    Require(result[0] == 0);
+    Require(decodeStream() == first);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
+
 bool ControlThrows(std::uint32_t instance, std::uint64_t flags, const void* input, std::size_t inputSize, std::size_t outputSize) {
     std::vector<std::uint8_t> batch(4096);
     AjmBatchInfo info{};
@@ -2591,6 +2633,53 @@ void TestAt9GaplessSegments(std::uint32_t context) {
     Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 
+void TestAt9GaplessFitsTrimmedOutput(std::uint32_t context) {
+    constexpr std::uint64_t runMultipleFrames = 1ull << 12;
+    constexpr std::uint64_t sidebandStream = 1ull << 47;
+    constexpr std::int16_t untouched = -12345;
+    std::vector<std::uint8_t> stream(1024, 0);
+    std::memcpy(stream.data(), AT9_MONO_SILENT_SUPERFRAME, sizeof(AT9_MONO_SILENT_SUPERFRAME));
+    const auto start = [&](std::uint32_t total, std::uint16_t skip) {
+        std::uint32_t instance = 0;
+        Require(sceAjmInstanceCreate(context, 1, 0, &instance) == 0);
+        const At9Control control{{total, skip, 0}, {0xFE, 0x70, 0x1F, 0xF0}, 0};
+        std::int32_t result[2] = {-1, -1};
+        RunControl(context, instance, CONTROL_START, &control, sizeof(control), result);
+        Require(result[0] == 0);
+        return instance;
+    };
+    const auto run = [&](std::uint32_t instance, std::size_t offset, std::size_t capacity) {
+        std::vector<std::uint8_t> batch(4096);
+        std::vector<std::int16_t> pcm(capacity + 1, untouched);
+        At9Run decoded{{-1, -1, 0, 0, 0}, 0, 0};
+        AjmBatchInfo info{};
+        Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+        Require(sceAjmBatchJobRun(&info, instance, sidebandStream | runMultipleFrames, stream.data() + offset, stream.size() - offset, pcm.data(), capacity * sizeof(pcm[0]), &decoded, sizeof(decoded)) == 0);
+        Submit(context, info);
+        Require(pcm[capacity] == untouched);
+        return decoded;
+    };
+
+    std::uint32_t instance = start(300, 0);
+    const auto exact = run(instance, 0, 300);
+    if (exact.stream.outputWritten != 300 * 2) throw std::runtime_error("ATRAC9 gapless total of 300 samples wrote " + std::to_string(exact.stream.outputWritten) + " of 600 bytes, result " + std::to_string(exact.stream.result));
+    Require(exact.stream.result == 0x8 && exact.stream.inputConsumed == 1024 && exact.stream.totalDecodedSamples == 300 && exact.frames == 4);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+
+    instance = start(300, 0);
+    const auto shortOutput = run(instance, 0, 299);
+    Require(shortOutput.stream.result == 0x10 && shortOutput.stream.outputWritten == 256 * 2 && shortOutput.stream.totalDecodedSamples == 256 && shortOutput.frames == 1);
+    const auto rest = run(instance, static_cast<std::size_t>(shortOutput.stream.inputConsumed), 44);
+    Require(rest.stream.result == 0x8 && rest.stream.outputWritten == 44 * 2 && rest.stream.totalDecodedSamples == 300 && rest.frames == 3);
+    Require(shortOutput.stream.inputConsumed + rest.stream.inputConsumed == 1024);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+
+    constexpr std::uint16_t skip = 3 * 256 + 100;
+    instance = start(0, skip);
+    const auto skipped = run(instance, 0, 1024 - skip);
+    Require(skipped.stream.result == 0x18 && skipped.stream.inputConsumed == 1024 && skipped.stream.outputWritten == (1024 - skip) * 2 && skipped.stream.totalDecodedSamples == 1024 - skip && skipped.frames == 4);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
 void TestAt9GaplessResetRestartsTotal(std::uint32_t context) {
     constexpr std::uint64_t runMultipleFrames = 1ull << 12;
     std::vector<std::uint8_t> stream(1024, 0);
@@ -3910,6 +3999,7 @@ int main(int argc, char** argv) {
     TestMp3ChannelChangeAfterResamplerDrain(context);
     TestMp3PassthroughAfterChannelChange(context);
     TestGaplessDecode(context);
+    TestMp3InitializeRestartsStream(context);
     TestCodecInfo(context);
     TestGetInfo(context);
     TestGetStatistics(context);
@@ -3943,6 +4033,7 @@ int main(int argc, char** argv) {
     TestBuildersWithoutBuffers(context);
     TestResampleAt9(context);
     TestAt9GaplessSegments(context);
+    TestAt9GaplessFitsTrimmedOutput(context);
     TestAt9GaplessResetRestartsTotal(context);
     TestAt9RunDecodesWholeInput(context);
     TestStrError();

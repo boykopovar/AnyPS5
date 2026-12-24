@@ -17,6 +17,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "Recompiler.hpp"
+#include "HostImportWatch.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -1437,6 +1438,7 @@ int main(int argc, char** argv) {
                             if (!only.empty()) return VulkanTestSkipped;
                             continue;
                         }
+                        if (!only.empty() && !HostImportsKeepWriteWatch(context)) return VulkanTestSkipped;
                     }
                     entry.run(scene);
                     ran = true;

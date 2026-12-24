@@ -1380,6 +1380,103 @@ static void CheckUpdateStreamReadsAfterWrites(const std::string& base) {
     Require(std::remove(path.c_str()) == 0);
 }
 
+static void CheckWritesAfterFirstPushback(const std::string& base) {
+    const std::string path = base + ".pushback";
+    using Access = void (*)(FileStream*);
+    for (const Access write : {
+             +[](FileStream* stream) { Require(fwrite_nid_postfix("AB", 1, 2, stream) == 2, "fwrite after ungetc on a new stream"); },
+             +[](FileStream* stream) { Require(fputs_nid_postfix("AB", stream) >= 0, "fputs after ungetc on a new stream"); },
+             +[](FileStream* stream) { Require(fputc_nid_postfix('A', stream) == 'A' && fputc_nid_postfix('B', stream) == 'B', "fputc after ungetc on a new stream"); },
+             +[](FileStream* stream) { Require(putc_unlocked_nid_postfix('A', stream) == 'A' && putc_unlocked_nid_postfix('B', stream) == 'B', "putc_unlocked after ungetc on a new stream"); },
+             +[](FileStream* stream) { Require(fprintf_nid_postfix(stream, "%s", "AB") == 2, "fprintf after ungetc on a new stream"); },
+         }) {
+        for (const bool append : {false, true}) {
+            for (const bool readBack : {false, true}) {
+                for (const int buffering : {-1, 0, 2}) {
+                    auto* stream = fopen_nid_postfix(path.c_str(), "wb");
+                    Require(stream != nullptr && fputs_nid_postfix("0123456789", stream) >= 0 && fclose_nid_postfix(stream) == 0);
+                    std::array<char, 512> buffer{};
+                    stream = fopen_nid_postfix(path.c_str(), append ? "a+b" : "r+b");
+                    Require(stream != nullptr);
+                    if (buffering >= 0) Require(setvbuf_nid_postfix(stream, buffering == 0 ? buffer.data() : nullptr, buffering, buffering == 0 ? buffer.size() : 0) == 0, "setvbuf before ungetc on a new stream");
+                    Require(ungetc_nid_postfix('Z', stream) == 'Z', "ungetc before a write on a new stream");
+                    if (readBack) Require(fgetc_nid_postfix(stream) == 'Z', "fgetc of a byte pushed back on a new stream");
+                    write(stream);
+                    Require(fclose_nid_postfix(stream) == 0, "fclose after ungetc and a write on a new stream");
+                    std::array<char, 16> contents{};
+                    stream = fopen_nid_postfix(path.c_str(), "rb");
+                    Require(stream != nullptr);
+                    fread_nid_postfix(contents.data(), 1, contents.size() - 1, stream);
+                    Require(fclose_nid_postfix(stream) == 0);
+                    Require(std::strcmp(contents.data(), append ? "0123456789AB" : "AB23456789") == 0, "a write after ungetc on a new stream left other contents");
+                }
+            }
+        }
+    }
+    Require(std::remove(path.c_str()) == 0);
+}
+
+static void CheckBufferingChangesAfterPushback(const std::string& base) {
+    const std::string path = base + ".rebuffered";
+    using Access = void (*)(FileStream*);
+    const auto check = [&path](const char* expected, int mode, bool guestBuffer, Access before, Access after) {
+        auto* stream = fopen_nid_postfix(path.c_str(), "wb");
+        Require(stream != nullptr && fputs_nid_postfix("0123456789", stream) >= 0 && fclose_nid_postfix(stream) == 0);
+        std::array<char, 512> buffer{};
+        stream = fopen_nid_postfix(path.c_str(), "r+b");
+        Require(stream != nullptr);
+        before(stream);
+        Require(setvbuf_nid_postfix(stream, guestBuffer ? buffer.data() : nullptr, mode, mode == 2 ? 0 : buffer.size()) == 0, "setvbuf after ungetc");
+        after(stream);
+        Require(fclose_nid_postfix(stream) == 0, "fclose after ungetc and setvbuf");
+        std::array<char, 16> contents{};
+        stream = fopen_nid_postfix(path.c_str(), "rb");
+        Require(stream != nullptr);
+        fread_nid_postfix(contents.data(), 1, contents.size() - 1, stream);
+        Require(fclose_nid_postfix(stream) == 0);
+        Require(std::strcmp(contents.data(), expected) == 0, "ungetc and setvbuf left other contents");
+    };
+    const Access pushBack = [](FileStream* stream) { Require(ungetc_nid_postfix('Z', stream) == 'Z', "ungetc before setvbuf"); };
+    const Access readBack = [](FileStream* stream) { Require(ungetc_nid_postfix('Z', stream) == 'Z' && fgetc_nid_postfix(stream) == 'Z', "ungetc and fgetc before setvbuf"); };
+    const Access replace = [](FileStream* stream) { Require(fgetc_nid_postfix(stream) == '0' && ungetc_nid_postfix('Z', stream) == 'Z', "fgetc and ungetc before setvbuf"); };
+#ifdef __GLIBC__
+    const Access same = [](FileStream* stream) { Require(fgetc_nid_postfix(stream) == '0' && fgetc_nid_postfix(stream) == '1' && ungetc_nid_postfix('1', stream) == '1', "ungetc of the byte just read"); };
+    const Access sameAndOther = [](FileStream* stream) {
+        Require(fgetc_nid_postfix(stream) == '0' && fgetc_nid_postfix(stream) == '1', "fgetc before two pushbacks");
+        Require(ungetc_nid_postfix('1', stream) == '1' && ungetc_nid_postfix('Z', stream) == 'Z', "ungetc of the byte just read and another");
+    };
+    const Access next = [](FileStream* stream) { Require(ftell_nid_postfix(stream) == 2 && fgetc_nid_postfix(stream) == '2', "setvbuf kept a pushed-back byte that matched the file"); };
+#endif
+    const Access none = [](FileStream*) {};
+    const Access read = [](FileStream* stream) { Require(fgetc_nid_postfix(stream) == '0', "setvbuf kept a pushed-back byte"); };
+    const Access purge = [](FileStream* stream) { Require(fpurge_nid_postfix(stream) == 0 && fgetc_nid_postfix(stream) == '0', "fpurge restored a byte setvbuf discarded"); };
+    const Access write = [](FileStream* stream) { Require(fputs_nid_postfix("AB", stream) >= 0, "fputs after ungetc and setvbuf"); };
+    for (const int mode : {0, 1, 2}) {
+        for (const bool guestBuffer : {false, true}) {
+            for (const Access before : {pushBack, readBack}) {
+                check("0123456789", mode, guestBuffer, before, none);
+                check("0123456789", mode, guestBuffer, before, read);
+                check("0123456789", mode, guestBuffer, before, purge);
+                check("AB23456789", mode, guestBuffer, before, write);
+            }
+            check("0123456789", mode, guestBuffer, replace, none);
+#ifdef __GLIBC__
+            check("0123456789", mode, guestBuffer, same, next);
+            check("0123456789", mode, guestBuffer, sameAndOther, next);
+#endif
+        }
+    }
+    for (const int mode : {0, 1, 2}) {
+        auto* stream = fopen_nid_postfix(path.c_str(), "wb");
+        Require(stream != nullptr && fputs_nid_postfix("\xf0\x9f\x98\x80" "AB", stream) >= 0 && fclose_nid_postfix(stream) == 0);
+        stream = fopen_nid_postfix(path.c_str(), "rb");
+        Require(stream != nullptr && fgetwc_nid_postfix(stream) == 0xd83d && ungetwc_nid_postfix(u'x', stream) == u'x', "ungetwc between two surrogates");
+        Require(setvbuf_nid_postfix(stream, nullptr, mode, mode == 2 ? 0 : 512) == 0 && fgetwc_nid_postfix(stream) == 0xde00, "setvbuf lost the order of a surrogate pair");
+        Require(fclose_nid_postfix(stream) == 0);
+    }
+    Require(std::remove(path.c_str()) == 0);
+}
+
 static void CheckUnbufferedStreamReadsAfterWrites(const std::string& base) {
     const std::string path = base + ".unbuffered";
     using Access = void (*)(FileStream*);
@@ -1497,6 +1594,12 @@ static void CheckStreamWritesAfterReads(const std::string& base) {
             Require(setvbuf_nid_postfix(stream, nullptr, 2, 0) == 0 && fgetc_nid_postfix(stream) == '0', "fgetc on an unbuffered update stream");
             write(stream);
             Require(ferror_nid_postfix(stream) == 0, "Write after fgetc on an unbuffered update stream set the error indicator");
+        });
+        CheckWriteAfterRead(path, "r+b", appended, [write](FileStream* stream) {
+            std::array<char, 16> buffer{};
+            Require(fread_nid_postfix(buffer.data(), 1, buffer.size(), stream) == 10 && feof_nid_postfix(stream) != 0, "fread to the end of an update stream");
+            write(stream);
+            Require(feof_nid_postfix(stream) == 0 && ferror_nid_postfix(stream) == 0, "Write at the end of an update stream kept the end-of-file indicator");
         });
     }
     CheckWriteAfterRead(path, "r+b", "012XY56789", [](FileStream* stream) {
@@ -2854,6 +2957,8 @@ int main(int argc, char** argv) {
     CheckAliasSynchronizationSkipsLaterRegistrations();
     CheckUpdateStreamReadsAfterWrites(argv[1]);
     CheckUnbufferedStreamReadsAfterWrites(argv[1]);
+    CheckWritesAfterFirstPushback(argv[1]);
+    CheckBufferingChangesAfterPushback(argv[1]);
     CheckStreamWritesAfterReads(argv[1]);
     CheckWriteFlushErrno(argv[1]);
     Require(_Stdout_nid_postfix.GetHandle() == stdout);
