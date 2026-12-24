@@ -10281,7 +10281,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     // Written sub-ranges of buffers the GPU copied out of a host import go back into it by the GPU,
     // recorded here after the work: those regions then need no CPU write-back (HasCopiedWrites),
     // and the note and mark below cover them like direct writes.
-    if (inRun != nullptr && recorder.RunOpen() && guestMemory.HasGpuCopies()) {
+    if (inRun != nullptr && recorder.RunOpen() && guestMemory.HasGpuCopies() && !guestMemory.HasJoinedShadows()) {
         recorder.AfterRun([inRun](Recorder& after) { inRun->guestMemory.RecordCopyBacks(after); });
         guestMemory.MarkStagedWrites();
     } else {

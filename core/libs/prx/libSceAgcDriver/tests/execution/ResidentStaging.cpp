@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
+#include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -114,6 +115,7 @@ alignas(256) constexpr std::array<std::uint32_t, 7> StoreBothCode{0x34020082u, 0
 alignas(256) constexpr std::array<std::uint32_t, 9> AddressCopyCode{0x34020082u, 0xdc308000u, 0x02000001u, 0xbf8c3f70u, 0xe0701000u, 0x80010201u, 0xbf810000u, 0xbf810000u, 0xbf810000u};
 constexpr std::uint32_t Lanes = 64;
 constexpr std::uint32_t CopiedRow = 4;
+constexpr std::uint32_t ComputeQueue = 0x20;
 alignas(256) constexpr std::array<std::uint32_t, 9> FillCode{
     0xd7460004, 0x04010c08, 0x7e000204, 0x7e020205, 0x7e040206, 0x7e060207, 0xe01c2000, 0x80000004, 0xbf810000,
 };
@@ -502,6 +504,15 @@ struct Scene {
         const bool landed = Await([&] { return control.Word(LabelOffset) == LabelValue; });
         SettleRecorded();
         return landed ? std::string{} : "the label after the work never landed";
+    }
+    std::string WaitOnComputeQueue(std::vector<std::uint32_t>& commands) const {
+        control.Store(LabelOffset, Untouched);
+        AppendLabel(commands, control.Address() + LabelOffset);
+        Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+        if (sceAgcDriverSubmitAcb(ComputeQueue, &packet) != 0) return "the compute queue submission failed";
+        const bool landed = Await([&] { return control.Word(LabelOffset) == LabelValue; });
+        SettleRecorded();
+        return landed ? std::string{} : "the label after the compute work never landed";
     }
     void Release() const {
         for (const auto* target : {&targetA, &targetB}) AgcDriver::Graphics::StorageTexture::FlushPending(target->Address(), target->bytes, nullptr, "test release");
@@ -985,6 +996,32 @@ std::string DispatchesShareOneShadow(const Scene& scene) {
     return failure;
 }
 
+std::string DispatchStoresThroughLandedShadow(const Scene& scene) {
+    scene.Reset();
+    const Delta delta;
+    std::vector<std::uint32_t> first;
+    AppendLaneStore(first, StoreOneCode.data(), scene.fills.Address(), Lanes);
+    Submit(first);
+    scene.Settle(delta);
+    auto failure = LandAndRetire(scene, scene.fills.Address(), scene.fills.bytes, delta);
+    std::vector<std::uint32_t> second;
+    AppendLaneStore(second, StoreTwoCode.data(), scene.fills.Address(), Lanes / 2u);
+    failure = Join({failure, scene.WaitOnComputeQueue(second)});
+    const auto settled = delta.Now();
+    scene.Release();
+    std::size_t wrong = 0;
+    std::string firstWrong;
+    for (std::uint32_t lane = 0; lane < Lanes * 2u; ++lane) {
+        const auto expected = lane < Lanes / 2u ? lane + 2u : lane < Lanes ? lane + 1u : Untouched;
+        const auto word = scene.fills.Word(std::size_t{lane} * 4u);
+        if (word != expected && wrong++ == 0) firstWrong = " (word " + std::to_string(lane) + " holds " + Hex(word) + ", not " + Hex(expected) + ")";
+    }
+    const auto counts = delta.Now();
+    failure = Join({failure, wrong == 0 ? std::string{} : std::to_string(wrong) + " words lost the store of a dispatch that joined a copied-back shadow" + firstWrong, SwitchOffChecks(scene, counts), NothingLeftOwed()});
+    if (failure.empty() && scene.CountsChecked() && settled.joined < 1) failure = "the second dispatch did not join the copied-back shadow: " + Describe(settled);
+    return failure;
+}
+
 std::string NewBufferBesideOwedShadow(const Scene& scene) {
     scene.Reset();
     const Delta delta;
@@ -1455,6 +1492,7 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
         {"a buffer copy the CPU may make from a buffer a draw stored to", CpuCopyReadsOwedSource},
         {"a second staged buffer past the cap", EvictionCopiesBackFirst},
         {"two dispatches filling one staged buffer", DispatchesShareOneShadow},
+        {"a dispatch storing through a copied-back shadow", DispatchStoresThroughLandedShadow},
 #ifdef _WIN32
         {"a CPU access through a guest view mapped after a draw stored", LaterViewSeesOwedBytes},
         {"a CPU access through a second view while the copy-back is in flight", OtherViewWaitsForCopyBack},
