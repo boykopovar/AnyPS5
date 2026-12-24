@@ -655,6 +655,7 @@ target_link_libraries(libSceAgcDriver PRIVATE
         anyps5_thermal_reader
         jpeg_turbo
         libzstd_static
+        mbedcrypto
         ${CMAKE_DL_LIBS}
 )
 if(WIN32)
@@ -705,6 +706,20 @@ endforeach()
 
 set(agcSampleLodShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/SampleLod.comp)
 set(agcTestShaderGeneratedRoot ${CMAKE_CURRENT_BINARY_DIR}/generated-tests)
+set(agcBindlessLookupSource ${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/BindlessLookup.comp)
+set(agcBindlessLookupSpv ${agcTestShaderGeneratedRoot}/BindlessLookup.spv)
+set(agcBindlessLookupHeader ${agcTestShaderGeneratedRoot}/BindlessLookup_spv.h)
+add_custom_command(
+        OUTPUT "${agcBindlessLookupHeader}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${agcTestShaderGeneratedRoot}"
+        COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.2 -o "${agcBindlessLookupSpv}" "${agcBindlessLookupSource}"
+        COMMAND ${CMAKE_COMMAND} -DINPUT=${agcBindlessLookupSpv} -DOUTPUT=${agcBindlessLookupHeader}
+        -DSYMBOL=BINDLESS_LOOKUP_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
+        DEPENDS "${agcBindlessLookupSource}" "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake" glslang-standalone
+        VERBATIM
+)
+add_custom_target(agc_bindless_lookup_shader DEPENDS "${agcBindlessLookupHeader}")
+
 set(agcSampleLodShaderSpv ${agcTestShaderGeneratedRoot}/SampleLod.spv)
 set(agcSampleLodShaderHeader ${agcTestShaderGeneratedRoot}/SampleLod_spv.h)
 add_custom_command(
@@ -1129,6 +1144,7 @@ if(AGC_BUILD_VISUAL_TEST)
             libc
             libkernel
             jpeg_turbo
+            mbedcrypto
     )
     add_dependencies(agc_driver_visual_test agc_trace_revision)
 
@@ -1281,7 +1297,7 @@ target_include_directories(agc_pipeline_inputs_check PRIVATE
     $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
     ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
 )
-target_link_libraries(agc_pipeline_inputs_check PRIVATE libSceAgcDriver libc libzstd_static)
+target_link_libraries(agc_pipeline_inputs_check PRIVATE libSceAgcDriver libc libzstd_static mbedcrypto)
 set_target_properties(agc_pipeline_inputs_check PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_pipeline_inputs_check)
 if(MINGW)

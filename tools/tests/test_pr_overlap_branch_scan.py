@@ -88,7 +88,7 @@ class BranchScanFixture(RepositoryTestCase):
         cls.template_prs[0] = {"ref": branch, "author": None, "depends": set()}
 
 
-class BranchScanTests(BranchScanFixture):
+class BranchBatchFixture(BranchScanFixture):
     def batch(self, *names, extra=()):
         output = io.StringIO()
         prs = {n: dict(pr) for n, pr in self.prs.items() if n}
@@ -103,49 +103,8 @@ class BranchScanTests(BranchScanFixture):
         fetch.assert_called_once()
         return result, json.loads(output.getvalue())
 
-    def test_shared_probes_keep_fork_and_branch_identity(self):
-        head = self.prs[0]["ref"]
-        names = ["topic/+é", "second", self.prs[2]["sha"]]
-        for name in names[:2]:
-            run("branch", name, head)
-        self.prs[1].update(branch=names[0], head_repo="Mine/project")
-        self.prs[3].update(branch=names[0], head_repo="other/project")
-        self.prs[4].update(branch=names[1], head_repo="mine/project")
-        with patch.object(pr_overlap, "probe", wraps=pr_overlap.probe) as probe:
-            code, snapshot = self.batch(*names)
-        self.assertEqual(code, 0)
-        self.assertEqual(probe.call_count, 4)
-        results = snapshot["results"]
-        self.assertEqual([row["overlaps"] for row in results], [[3], [1, 3], []])
-        self.assertEqual([row["branch"] for row in results], names)
-        for name, row in zip(names, results):
-            self.assertEqual(row, self.batch(name, extra=["--no-cache"])[1]["results"][0])
 
-    def test_snapshot_changes_and_cache_recovery(self):
-        head = self.prs[0]["ref"]
-        first = self.batch(head)
-        path = Path(".git/pr_overlap-bases.json")
-        original = path.read_bytes()
-        with patch.object(pr_overlap, "merge_base", wraps=pr_overlap.merge_base) as merge_base:
-            self.assertEqual(first, self.batch(head))
-            merge_base.assert_not_called()
-        for broken in (original[:10], original.replace(b"unique-base", b"stale"), original.replace(b"files", b"wrong")):
-            path.write_bytes(broken)
-            self.assertEqual(first, self.batch(head))
-            self.assertEqual(json.loads(path.read_bytes()), json.loads(original))
-        path.unlink()
-        self.assertEqual(first, self.batch(head, extra=["--no-cache"]))
-        self.assertFalse(path.exists())
-        self.batch(head)
-        self.prs[1]["sha"] = self.prs[4]["sha"]
-        self.prs[5] = self.prs.pop(3)
-        self.prs[5].update(branch=head, head_repo="mine/project")
-        self.assertEqual(self.batch(head)[1]["results"][0]["status"], "clean")
-        self.prs[5]["head_repo"] = "other/project"
-        self.assertEqual(self.batch(head)[1]["results"][0]["overlaps"], [5])
-        run("update-ref", "refs/pr/base", self.prs[2]["sha"])
-        self.assertEqual(self.batch(head), self.batch(head, extra=["--no-cache"]))
-
+class BranchScanTests(BranchBatchFixture):
     def test_batch_fails_closed_for_shared_base_conflict(self):
         old = run("rev-parse", "refs/pr/base")
         base = commit_on_base(old, "upstream", {"a.txt": "upstream\n"})
@@ -157,24 +116,6 @@ class BranchScanTests(BranchScanFixture):
         self.assertEqual(conflict["status"], "unverified")
         self.assertEqual(conflict["unverified"], {"1": ["a.txt"]})
         self.assertEqual(conflict["overlaps"], [3])
-
-    def test_worktrees_share_only_immutable_bases(self):
-        head = self.prs[0]["ref"]
-        expected = self.batch(head)
-        root = Path.cwd()
-        linked = root.parent / "linked"
-        run("worktree", "add", "--quiet", "--detach", str(linked), head)
-        os.chdir(linked)
-        try:
-            with patch.object(pr_overlap, "merge_base", wraps=pr_overlap.merge_base) as merge_base:
-                self.assertEqual(self.batch(head), expected)
-                merge_base.assert_not_called()
-            with patch.dict(os.environ, {"GIT_REPLACE_REF_BASE": "refs/custom/"}), \
-                    patch.object(pr_overlap, "merge_base", wraps=pr_overlap.merge_base) as merge_base:
-                self.assertEqual(self.batch(head), expected)
-                self.assertEqual(merge_base.call_count, 4)
-        finally:
-            os.chdir(root)
 
     def test_fallback_rejects_moving_head_or_base(self):
         pr = {"_number": 7, "sha": "head"}
@@ -230,6 +171,71 @@ class BranchScanTests(BranchScanFixture):
         self.assertEqual(found[3]["exports"], {"shared"})
         self.assertIsNone(found[2])
         self.assertIsNone(found[4])
+
+
+class BranchProbeTests(BranchBatchFixture):
+    def test_shared_probes_keep_fork_and_branch_identity(self):
+        head = self.prs[0]["ref"]
+        names = ["topic/+é", "second", self.prs[2]["sha"]]
+        for name in names[:2]:
+            run("branch", name, head)
+        self.prs[1].update(branch=names[0], head_repo="Mine/project")
+        self.prs[3].update(branch=names[0], head_repo="other/project")
+        self.prs[4].update(branch=names[1], head_repo="mine/project")
+        with patch.object(pr_overlap, "probe", wraps=pr_overlap.probe) as probe:
+            code, snapshot = self.batch(*names)
+        self.assertEqual(code, 0)
+        self.assertEqual(probe.call_count, 4)
+        results = snapshot["results"]
+        self.assertEqual([row["overlaps"] for row in results], [[3], [1, 3], []])
+        self.assertEqual([row["branch"] for row in results], names)
+        for name, row in zip(names, results):
+            self.assertEqual(row, self.batch(name, extra=["--no-cache"])[1]["results"][0])
+
+    def test_worktrees_share_only_immutable_bases(self):
+        head = self.prs[0]["ref"]
+        expected = self.batch(head)
+        root = Path.cwd()
+        linked = root.parent / "linked"
+        run("worktree", "add", "--quiet", "--detach", str(linked), head)
+        os.chdir(linked)
+        try:
+            with patch.object(pr_overlap, "merge_base", wraps=pr_overlap.merge_base) as merge_base:
+                self.assertEqual(self.batch(head), expected)
+                merge_base.assert_not_called()
+            with patch.dict(os.environ, {"GIT_REPLACE_REF_BASE": "refs/custom/"}), \
+                    patch.object(pr_overlap, "merge_base", wraps=pr_overlap.merge_base) as merge_base:
+                self.assertEqual(self.batch(head), expected)
+                self.assertEqual(merge_base.call_count, 4)
+        finally:
+            os.chdir(root)
+
+
+class BranchCacheTests(BranchBatchFixture):
+    def test_snapshot_changes_and_cache_recovery(self):
+        head = self.prs[0]["ref"]
+        first = self.batch(head)
+        path = Path(".git/pr_overlap-bases.json")
+        original = path.read_bytes()
+        with patch.object(pr_overlap, "merge_base", wraps=pr_overlap.merge_base) as merge_base:
+            self.assertEqual(first, self.batch(head))
+            merge_base.assert_not_called()
+        for broken in (original[:10], original.replace(b"unique-base", b"stale"), original.replace(b"files", b"wrong")):
+            path.write_bytes(broken)
+            self.assertEqual(first, self.batch(head))
+            self.assertEqual(json.loads(path.read_bytes()), json.loads(original))
+        path.unlink()
+        self.assertEqual(first, self.batch(head, extra=["--no-cache"]))
+        self.assertFalse(path.exists())
+        self.batch(head)
+        self.prs[1]["sha"] = self.prs[4]["sha"]
+        self.prs[5] = self.prs.pop(3)
+        self.prs[5].update(branch=head, head_repo="mine/project")
+        self.assertEqual(self.batch(head)[1]["results"][0]["status"], "clean")
+        self.prs[5]["head_repo"] = "other/project"
+        self.assertEqual(self.batch(head)[1]["results"][0]["overlaps"], [5])
+        run("update-ref", "refs/pr/base", self.prs[2]["sha"])
+        self.assertEqual(self.batch(head), self.batch(head, extra=["--no-cache"]))
 
 
 class BranchSelectionTests(BranchScanFixture):

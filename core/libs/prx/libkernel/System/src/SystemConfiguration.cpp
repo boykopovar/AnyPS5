@@ -468,10 +468,8 @@ int APS5_VABI sysctl_nid_postfix(const int* name, std::uint32_t nameLength, void
             *__error_nid_postfix() = 1;
             return -1;
         }
-        const std::int64_t pages = sysconf_nid_postfix(121);
-        if (pages <= 0) return -1;
-        const std::uint64_t physmem = static_cast<std::uint64_t>(pages) * PS5_PAGE_SIZE;
-        return CopyOut(&physmem, sizeof(physmem), oldValue, oldLength);
+        *__error_nid_postfix() = 2;
+        return -1;
     }
     if (nameLength == 2 && name[0] == 2 && name[1] == 2) {
         if (newValue != nullptr) {

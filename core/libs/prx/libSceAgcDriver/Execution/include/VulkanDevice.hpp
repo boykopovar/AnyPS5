@@ -79,6 +79,7 @@ SpirvShape DescribeSpirvShape(std::span<const std::uint32_t> words);
 std::string ComputePipelineBuildDetails(std::uint64_t program, ComputeBuildOrigin origin, const SpirvShape& shape);
 
 struct ComputePrebuildOptions {
+    bool background = true;
     bool settleAhead = true;
 };
 

@@ -114,9 +114,30 @@ extern "C" void* APS5_VABI _ZNKSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9
     }
 
     checkOutputs();
-    std::memcpy(result, completed, sizeof(shortString));
-    if (advanceHighWater)
-        std::memcpy(highWater, &last, highWaterBytes);
+    const auto restore = [](void* destination, const void* source, std::size_t bytes) {
+        try {
+            return GuestCopyOut_nid_no_patch(destination, source, bytes);
+        } catch (...) {
+            return false;
+        }
+    };
+    ShortString previousResult{};
+    bool canRestoreResult = false;
+    try {
+        canRestoreResult = GuestCopyIn_nid_no_patch(&previousResult, result, sizeof(previousResult));
+    } catch (...) {
+    }
+    const char* const previousHighWater = stream.highWater;
+    if (advanceHighWater && !GuestCopyOut_nid_no_patch(highWater, &last, highWaterBytes)) {
+        static_cast<void>(restore(highWater, &previousHighWater, highWaterBytes));
+        throw std::invalid_argument("libc++ stringbuf: unwritable high water mark");
+    }
+    if (!GuestCopyOut_nid_no_patch(result, completed, sizeof(shortString))) {
+        const bool restored = canRestoreResult && restore(result, &previousResult, sizeof(previousResult));
+        if (!restored) data.release();
+        if (advanceHighWater) static_cast<void>(restore(highWater, &previousHighWater, highWaterBytes));
+        throw std::invalid_argument("libc++ stringbuf: unwritable string result");
+    }
     data.release();
     return result;
 }
