@@ -100,7 +100,7 @@
 
 namespace {
 
-using Jsc::WtfAbi::String;
+using Jsc::WtfAbi::StringHandle;
 using Jsc::WtfAbi::StringImpl;
 
 constexpr int InvalidPlatformFileHandle = -1;
@@ -156,9 +156,9 @@ std::string LenientUtf16ToUtf8(const std::vector<char16_t>& characters) {
     return output;
 }
 
-std::string StringUtf8(const String* string, int savedErrno) {
-    String value{};
-    Require(GuestPtr<String>(string).CopyIn(value), savedErrno, "WTF::FileSystemImpl::openTemporaryFile: unreadable prefix String");
+std::string StringUtf8(const StringHandle* string, int savedErrno) {
+    StringHandle value{};
+    Require(GuestPtr<StringHandle>(string).CopyIn(value), savedErrno, "WTF::FileSystemImpl::openTemporaryFile: unreadable prefix String");
     if (!value.impl) return {};
     StringImpl header{};
     Require(GuestBytes(value.impl).CopyIn(&header, CharactersOffset), savedErrno, "WTF::FileSystemImpl::openTemporaryFile: unreadable prefix StringImpl");
@@ -219,7 +219,7 @@ void Discard(StringImpl* path, int created, const char* name) {
 
 extern "C" {
 
-Jsc::WtfAbi::String* APS5_VABI _ZN3WTF14FileSystemImpl17openTemporaryFileERKNS_6StringERiS3_(Jsc::WtfAbi::String* result, const Jsc::WtfAbi::String* prefix, int* handle, const Jsc::WtfAbi::String*) {
+Jsc::WtfAbi::StringHandle* APS5_VABI _ZN3WTF14FileSystemImpl17openTemporaryFileERKNS_6StringERiS3_(Jsc::WtfAbi::StringHandle* result, const Jsc::WtfAbi::StringHandle* prefix, int* handle, const Jsc::WtfAbi::StringHandle*) {
     if (!result) throw std::invalid_argument("WTF::FileSystemImpl::openTemporaryFile: null return storage");
     if (!prefix) throw std::invalid_argument("WTF::FileSystemImpl::openTemporaryFile: null prefix reference");
     if (!handle) throw std::invalid_argument("WTF::FileSystemImpl::openTemporaryFile: null handle reference");
@@ -247,10 +247,10 @@ Jsc::WtfAbi::String* APS5_VABI _ZN3WTF14FileSystemImpl17openTemporaryFileERKNS_6
     }
     if (created < 0) created = InvalidPlatformFileHandle;
     const int resultErrno = errno;
-    const String string{path};
+    const StringHandle string{path};
     bool copied = false;
     try {
-        copied = GuestPtr<int>(handle).CopyOut(created) && GuestPtr<String>(result).CopyOut(string);
+        copied = GuestPtr<int>(handle).CopyOut(created) && GuestPtr<StringHandle>(result).CopyOut(string);
         if (!copied && created >= 0) GuestPtr<int>(handle).CopyOut(InvalidPlatformFileHandle);
     } catch (...) {
         Discard(path, created, buffer.data());

@@ -10,7 +10,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <source_location>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -229,6 +231,19 @@ void CheckBitStrings() {
 
     fixture.signature.length = -1;
     RequireThrows([&] { i2d_X509_nid_postfix(&fixture.certificate, nullptr); });
+
+    fixture.signature.data = nullptr;
+    const int lengths[] {std::numeric_limits<int>::max() - 12, std::numeric_limits<int>::max()};
+    for (const int length : lengths) {
+        fixture.signature.length = length;
+        bool overflowed = false;
+        try {
+            static_cast<void>(i2d_X509_nid_postfix(&fixture.certificate, nullptr));
+        } catch (const std::overflow_error&) {
+            overflowed = true;
+        }
+        Require(overflowed);
+    }
 }
 
 void CheckParameters() {

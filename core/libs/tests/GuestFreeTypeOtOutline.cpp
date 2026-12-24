@@ -1,17 +1,23 @@
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceFreeType/include/MemoryRecord.hpp"
 #include "prx/libSceFreeTypeOt/include/Outline.hpp"
+#include "tests/CommandLineArgument.hpp"
 
 #include <bit>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -92,10 +98,32 @@ bool Same(const GuestOutline& left, const GuestOutline& right) {
     return std::memcmp(&left, &right, sizeof(GuestOutline)) == 0;
 }
 
+using SetHostWriteHookFn = void (*)(void (*)(std::uintptr_t, std::size_t));
+SetHostWriteHookFn g_setHostWriteHook = nullptr;
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        g_setHostWriteHook(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        g_setHostWriteHook(nullptr);
+    }
+};
+
 void NullArguments(const Api& api) {
     Recorder recorder;
     Reset(recorder);
-    GuestOutline outline = Sentinel();
+    auto outlinePtr = std::make_unique<GuestOutline>(Sentinel());
+    auto& outline = *outlinePtr;
     Require(api.newOutline(nullptr, 1, 1, &outline) == 0x06 && Same(outline, Sentinel()), "a null memory is Invalid_Argument and leaves the outline");
     Require(api.newOutline(&recorder.memory, 1, 1, nullptr) == 0x06 && recorder.sizes.empty(), "a null outline is Invalid_Argument without allocating");
     Require(api.newOutline(&recorder.memory, 1, 1, reinterpret_cast<GuestOutline*>(0x10)) == 0x06 && recorder.sizes.empty(), "an unmapped outline is Invalid_Argument without allocating");
@@ -107,7 +135,8 @@ void NullArguments(const Api& api) {
 void Allocation(const Api& api) {
     Recorder recorder;
     Reset(recorder);
-    GuestOutline outline = Sentinel();
+    auto outlinePtr = std::make_unique<GuestOutline>(Sentinel());
+    auto& outline = *outlinePtr;
     Require(api.newOutline(&recorder.memory, 5, 2, &outline) == 0, "a small outline is allocated");
     Require(recorder.sizes == std::vector<std::int64_t>{80, 5, 4}, "points, tags and contours are allocated in that order at 16, 1 and 2 bytes per item");
     Require(outline.points == recorder.blocks[0] && outline.tags == recorder.blocks[1] && outline.contours == recorder.blocks[2], "the arrays are the allocated blocks");
@@ -137,7 +166,8 @@ void Allocation(const Api& api) {
 void Failures(const Api& api) {
     Recorder recorder;
     Reset(recorder);
-    GuestOutline outline = Sentinel();
+    auto outlinePtr = std::make_unique<GuestOutline>(Sentinel());
+    auto& outline = *outlinePtr;
     Require(api.newOutline(&recorder.memory, 3, -1, &outline) == 0x06, "a negative contour count is Invalid_Argument");
     Require(recorder.sizes == std::vector<std::int64_t>{48, 3} && recorder.freed == recorder.blocks && Empty(outline), "the points and tags already allocated are freed and the outline is cleared");
 
@@ -176,7 +206,8 @@ void Ownership(const Api& api) {
     GuestVector points[2]{};
     unsigned char tags[2]{};
     std::uint16_t contours[1]{};
-    GuestOutline outline{1, 2, points, tags, contours, 0x104};
+    auto outlinePtr = std::make_unique<GuestOutline>(GuestOutline{1, 2, points, tags, contours, 0x104});
+    auto& outline = *outlinePtr;
     Require(api.doneOutline(&recorder.memory, &outline) == 0 && recorder.freed.empty() && Empty(outline), "done of a borrowed outline frees nothing and clears it");
 
     void* ownedPoints = std::malloc(16);
@@ -189,11 +220,47 @@ void Ownership(const Api& api) {
 void HostMemory(const Api& api) {
     GuestMemoryRec* memory = api.newMemory();
     Require(memory && memory->user == nullptr && memory->alloc && memory->free && memory->realloc, "FT_New_Memory returns a record with null user data and the C allocator");
-    GuestOutline outline = Sentinel();
+    auto outlinePtr = std::make_unique<GuestOutline>(Sentinel());
+    auto& outline = *outlinePtr;
     Require(api.newOutline(memory, 3, 1, &outline) == 0 && outline.points && outline.tags && outline.contours, "an outline allocates through the FT_New_Memory record");
     Require(Zero(outline.points, 48) && Zero(outline.tags, 3) && Zero(outline.contours, 2), "the record's arrays are cleared");
     Require(api.doneOutline(memory, &outline) == 0 && Empty(outline), "the record frees the outline");
     api.doneMemory(memory);
+}
+
+void HostWriteGuard(const Api& api) {
+    Recorder recorder;
+    Reset(recorder);
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t page = info.dwPageSize;
+    auto* roOutline = static_cast<GuestOutline*>(VirtualAlloc(nullptr, page, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY));
+    Require(roOutline != nullptr, "read-only outline page allocates");
+#else
+    const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    auto* roOutline = static_cast<GuestOutline*>(mmap(nullptr, page, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(roOutline != MAP_FAILED, "read-only outline page maps");
+#endif
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roOutline);
+        g_expectedHostWriteSize = sizeof(GuestOutline);
+        g_expectedHostWriteHits = 0;
+        errno = 0x61;
+        Require(api.newOutline(&recorder.memory, 3, 1, roOutline) == 0x06 && recorder.sizes.empty(), "newOutline rejects read-only outline");
+        Require(g_expectedHostWriteHits == 1 && errno == 0x61, "newOutline probes HostWrite and preserves errno");
+
+        g_expectedHostWriteHits = 0;
+        errno = 0x62;
+        Require(api.doneOutline(&recorder.memory, roOutline) == 0x06 && recorder.freed.empty(), "doneOutline rejects read-only outline");
+        Require(g_expectedHostWriteHits == 1 && errno == 0x62, "doneOutline probes HostWrite and preserves errno");
+    }
+#ifdef _WIN32
+    Require(VirtualFree(roOutline, 0, MEM_RELEASE) != 0, "read-only outline page frees");
+#else
+    Require(munmap(roOutline, page) == 0, "read-only outline page unmaps");
+#endif
 }
 
 template <typename T>
@@ -207,11 +274,11 @@ void Resolve(T& target, void* module, const char* symbol) {
     Require(target != nullptr, "every entry resolves");
 }
 
-void* Open(const char* path) {
+void* Open(const std::filesystem::path& path) {
 #ifdef _WIN32
-    void* module = LoadLibraryW(std::filesystem::path(path).c_str());
+    void* module = LoadLibraryW(path.c_str());
 #else
-    void* module = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    void* module = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!module) std::fprintf(stderr, "%s\n", dlerror());
 #endif
     Require(module != nullptr, "the module loads");
@@ -224,17 +291,23 @@ int main(int count, char** arguments) {
     Require(count == 3, "usage: <libSceFreeTypeOt> raw|patched");
     const bool patched = std::strcmp(arguments[2], "patched") == 0;
     Require(patched || std::strcmp(arguments[2], "raw") == 0, "the mode is raw or patched");
-    void* ot = Open(arguments[1]);
+    void* ot = Open(ArgumentPath(arguments, 1));
     Api api{};
     Resolve(api.newOutline, ot, patched ? "NG7OgYsgcF8" : "FT_Outline_New_Internal_nid_postfix");
     Resolve(api.doneOutline, ot, patched ? "umIqupy8UU0" : "FT_Outline_Done_Internal_nid_postfix");
     Resolve(api.newMemory, ot, patched ? "tCMhTh7h8D4" : "FT_New_Memory_nid_postfix");
     Resolve(api.doneMemory, ot, patched ? "UTumVjeIQtg" : "FT_Done_Memory_nid_postfix");
+#ifdef _WIN32
+    g_setHostWriteHook = &GuestArena::GuestArenaSetHostWriteHook_nid_no_patch;
+#else
+    Resolve(g_setHostWriteHook, ot, "GuestArenaSetHostWriteHook_nid_no_patch");
+#endif
     NullArguments(api);
     Allocation(api);
     Failures(api);
     Ownership(api);
     HostMemory(api);
+    HostWriteGuard(api);
     std::puts("FreeType Ot outline: all checks passed");
     return 0;
 }

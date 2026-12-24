@@ -59,10 +59,10 @@ struct Opened {
     StringImpl* path;
 };
 
-Opened Open(const String& prefix) {
-    String result{reinterpret_cast<StringImpl*>(0x1)};
+Opened Open(const StringHandle& prefix) {
+    StringHandle result{reinterpret_cast<StringImpl*>(0x1)};
     int handle = 12345;
-    const String suffix{nullptr};
+    const StringHandle suffix{nullptr};
     Require(_ZN3WTF14FileSystemImpl17openTemporaryFileERKNS_6StringERiS3_(&result, &prefix, &handle, &suffix) == &result);
     return {handle, result.impl};
 }
@@ -103,11 +103,11 @@ std::string CheckAsciiPath(const Opened& opened, const std::string& directory, c
 void TestAsciiPrefix(const std::filesystem::path& root) {
     const char characters[] = "jsc";
     StringImpl impl{2, 3, characters, StringImplFlag8Bit};
-    const Opened first = Open(String{&impl});
+    const Opened first = Open(StringHandle{&impl});
     const std::string firstName = CheckAsciiPath(first, "/jsc-temporary", "jsc", root);
     const char payload[] = "temporary";
     Require(write_nid_postfix(first.handle, payload, sizeof(payload)) == static_cast<std::int64_t>(sizeof(payload)));
-    const Opened second = Open(String{&impl});
+    const Opened second = Open(StringHandle{&impl});
     const std::string secondName = CheckAsciiPath(second, "/jsc-temporary", "jsc", root);
     Require(firstName != secondName);
     Require(std::filesystem::file_size(root / firstName) == sizeof(payload));
@@ -116,11 +116,11 @@ void TestAsciiPrefix(const std::filesystem::path& root) {
 }
 
 void TestNullAndEmptyPrefix(const std::filesystem::path& root) {
-    const Opened nullPrefix = Open(String{nullptr});
+    const Opened nullPrefix = Open(StringHandle{nullptr});
     CheckAsciiPath(nullPrefix, "/jsc-temporary", "", root);
     CloseAndRelease(nullPrefix);
     StringImpl empty{2, 0, nullptr, StringImplFlag8Bit};
-    const Opened emptyPrefix = Open(String{&empty});
+    const Opened emptyPrefix = Open(StringHandle{&empty});
     CheckAsciiPath(emptyPrefix, "/jsc-temporary", "", root);
     CloseAndRelease(emptyPrefix);
 }
@@ -128,12 +128,12 @@ void TestNullAndEmptyPrefix(const std::filesystem::path& root) {
 void TestWidePrefix(const std::filesystem::path& root) {
     const char16_t characters[] = u"wide";
     StringImpl impl{2, 4, characters, 0};
-    const Opened opened = Open(String{&impl});
+    const Opened opened = Open(StringHandle{&impl});
     CheckAsciiPath(opened, "/jsc-temporary", "wide", root);
     CloseAndRelease(opened);
     const char embedded[] = {'a', '\0', 'b'};
     StringImpl truncated{2, 3, embedded, StringImplFlag8Bit};
-    const Opened cut = Open(String{&truncated});
+    const Opened cut = Open(StringHandle{&truncated});
     CheckAsciiPath(cut, "/jsc-temporary", "a", root);
     CloseAndRelease(cut);
 }
@@ -142,7 +142,7 @@ void TestWidePrefix(const std::filesystem::path& root) {
 void TestNonAsciiPrefix(const std::filesystem::path& root) {
     const unsigned char latin1[] = {0xe9};
     StringImpl latin1Impl{2, 1, latin1, StringImplFlag8Bit};
-    const Opened fromLatin1 = Open(String{&latin1Impl});
+    const Opened fromLatin1 = Open(StringHandle{&latin1Impl});
     Require(fromLatin1.handle >= 0);
     Require(fromLatin1.path != nullptr);
     const std::u16string latin1Path = Units16(fromLatin1.path);
@@ -153,7 +153,7 @@ void TestNonAsciiPrefix(const std::filesystem::path& root) {
 
     const char16_t middle[] = {static_cast<char16_t>(0xDC00), u'x'};
     StringImpl middleImpl{2, 2, middle, 0};
-    const Opened replaced = Open(String{&middleImpl});
+    const Opened replaced = Open(StringHandle{&middleImpl});
     Require(replaced.handle >= 0);
     Require(replaced.path != nullptr);
     Require(Units16(replaced.path).compare(0, 17, u"/jsc-temporary/\uFFFDx") == 0);
@@ -179,28 +179,28 @@ void TestFailures(const std::filesystem::path& root) {
     const std::size_t entries = EntryCount(root);
     const std::string longPrefix(1100, 'a');
     StringImpl longImpl{2, static_cast<unsigned>(longPrefix.size()), longPrefix.data(), StringImplFlag8Bit};
-    const Opened tooLong = Open(String{&longImpl});
+    const Opened tooLong = Open(StringHandle{&longImpl});
     Require(tooLong.handle == -1);
     Require(tooLong.path == nullptr);
 
     const std::string over(1024 - std::strlen("/jsc-temporary/") - TemplateLength, 'b');
     StringImpl overImpl{2, static_cast<unsigned>(over.size()), over.data(), StringImplFlag8Bit};
-    const Opened overflow = Open(String{&overImpl});
+    const Opened overflow = Open(StringHandle{&overImpl});
     Require(overflow.handle == -1);
     Require(overflow.path == nullptr);
 
     Require(setenv_nid_postfix("TMPDIR", "/jsc-temporary/absent", 1) == 0);
     const char characters[] = "jsc";
     StringImpl impl{2, 3, characters, StringImplFlag8Bit};
-    const Opened missing = Open(String{&impl});
+    const Opened missing = Open(StringHandle{&impl});
     Require(missing.handle == -1);
     Require(missing.path == nullptr);
     Require(setenv_nid_postfix("TMPDIR", "/jsc-temporary", 1) == 0);
     Require(EntryCount(root) == entries);
 
-    String result{};
+    StringHandle result{};
     int handle = 0;
-    const String prefix{&impl};
+    const StringHandle prefix{&impl};
     Require(Throws<std::invalid_argument>([&] { _ZN3WTF14FileSystemImpl17openTemporaryFileERKNS_6StringERiS3_(nullptr, &prefix, &handle, &prefix); }));
     Require(Throws<std::invalid_argument>([&] { _ZN3WTF14FileSystemImpl17openTemporaryFileERKNS_6StringERiS3_(&result, nullptr, &handle, &prefix); }));
     Require(Throws<std::invalid_argument>([&] { _ZN3WTF14FileSystemImpl17openTemporaryFileERKNS_6StringERiS3_(&result, &prefix, nullptr, &prefix); }));
@@ -211,8 +211,8 @@ void TestPathAllocationFailure(const std::filesystem::path& root) {
     const std::size_t entries = EntryCount(root);
     const char characters[] = "jsc";
     StringImpl impl{2, 3, characters, StringImplFlag8Bit};
-    const String prefix{&impl};
-    String result{};
+    const StringHandle prefix{&impl};
+    StringHandle result{};
     int handle = 12345;
     RegisterPersistenceAllocator_nid_no_patch(&failingAllocator);
     errno = 77;
@@ -241,7 +241,7 @@ int main() {
     Require(unsetenv_nid_postfix("TMPDIR") == 0);
     const char characters[] = "default";
     StringImpl impl{2, 7, characters, StringImplFlag8Bit};
-    const Opened fallback = Open(String{&impl});
+    const Opened fallback = Open(StringHandle{&impl});
     CheckAsciiPath(fallback, "/tmp", "default", defaultRoot);
     CloseAndRelease(fallback);
 
@@ -256,8 +256,8 @@ int main() {
     TestPathAllocationFailure(root);
 
     RegisterPersistenceAllocator_nid_no_patch(nullptr);
-    const String prefix{&impl};
-    String result{};
+    const StringHandle prefix{&impl};
+    StringHandle result{};
     int handle = 0;
     Require(Throws<std::runtime_error>([&] { _ZN3WTF14FileSystemImpl17openTemporaryFileERKNS_6StringERiS3_(&result, &prefix, &handle, &prefix); }));
     Require(liveAllocations.empty());

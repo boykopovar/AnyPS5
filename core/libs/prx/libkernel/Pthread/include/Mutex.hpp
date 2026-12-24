@@ -2,24 +2,28 @@
 #define CORE_LIBS_PRX_LIBKERNEL_PTHREAD_MUTEX_HPP
 
 #include "SceTypes.hpp"
+#include <cstdint>
 #include <mutex>
 
 class MutexOperations {
 public:
     static int Timedlock(PthreadMutex* mutex, const KernelTimespec* abstime);
+    static int LockUntil(PthreadMutex* mutex, std::uint64_t deadlineNanos);
     static bool IsOwned(const PthreadMutex* mutex);
     static int LoadAttribute(const PthreadMutexattr* attr, PthreadMutexattr& handle);
     static bool SpinAcquire(PthreadMutex mutex, std::timed_mutex& native);
     static bool SpinAcquire(PthreadMutex mutex, std::recursive_timed_mutex& native);
+    static bool ProbeSlot(const PthreadMutex* mutex, PthreadMutex* value = nullptr);
+    static int Unlock(PthreadMutex* mutex);
 
     template<typename TTry, typename TPause, typename TYield>
     static bool SpinAcquire(int spins, int yields, TTry tryAcquire, TPause pause, TYield yield) {
         if (tryAcquire())
             return true;
         for (int spin = 0; spin < spins; ++spin) {
+            pause();
             if (tryAcquire())
                 return true;
-            pause();
         }
         for (int round = 0; round < yields; ++round) {
             yield();

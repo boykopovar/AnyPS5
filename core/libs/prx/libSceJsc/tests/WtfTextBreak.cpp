@@ -13,7 +13,7 @@
 #include <vector>
 
 using GuestText = Jsc::WtfAbi::UText;
-using Jsc::WtfAbi::UTextFuncs;
+using GuestTextFuncs = Jsc::WtfAbi::UTextFuncs;
 using Jsc::WtfAbi::UTextWithBuffer;
 
 namespace {
@@ -125,7 +125,7 @@ void TestOpenWithInlineBuffer() {
     Check(text->chunkNativeStart == 0 && text->chunkNativeLimit == 0 && text->chunkLength == 0 && text->nativeIndexingLimit == 0, __LINE__);
     for (const char16_t unit : storage.buffer) Check(unit == 0, __LINE__);
 
-    const UTextFuncs* functions = text->pFuncs;
+    const GuestTextFuncs* functions = text->pFuncs;
     Check(functions->tableSize == 112 && functions->replace == nullptr && functions->copy == nullptr, __LINE__);
     Check(functions->spare1 == nullptr && functions->spare2 == nullptr && functions->spare3 == nullptr, __LINE__);
     Check(functions->nativeLength(text) == length, __LINE__);
@@ -280,8 +280,8 @@ void TestHeapStorage() {
 
 void TestReopenAndErrors() {
     const std::string string = "abc";
-    UTextFuncs foreign{};
-    foreign.tableSize = sizeof(UTextFuncs);
+    GuestTextFuncs foreign{};
+    foreign.tableSize = sizeof(GuestTextFuncs);
     foreign.close = ForeignClose;
     UTextWithBuffer storage{};
     PrepareBuffer(storage);

@@ -13,7 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import rebase_verify
 
-REBASE_VERIFY_TEST_SHARDS = 3
+REBASE_VERIFY_TEST_SHARDS = 6
 
 
 def iter_test_cases(suite):
@@ -34,6 +34,19 @@ def rebase_verify_test_shard(shard, shard_count=REBASE_VERIFY_TEST_SHARDS):
         raise ValueError("shard index must be within the shard count")
     tests = discovered_test_cases()
     return unittest.TestSuite(test for index, test in enumerate(tests) if index % shard_count == shard)
+
+
+@contextlib.contextmanager
+def c_locale():
+    saved = os.environ.get("LC_ALL")
+    os.environ["LC_ALL"] = "C"
+    try:
+        yield
+    finally:
+        if saved is None:
+            os.environ.pop("LC_ALL", None)
+        else:
+            os.environ["LC_ALL"] = saved
 
 
 class TestShardTests(unittest.TestCase):
@@ -114,6 +127,13 @@ class RebaseVerifyTests(unittest.TestCase):
 
     def test_a_clean_rebase_keeps_every_line_author_and_commit(self):
         self.assertEqual(self.verify(), [])
+
+    def test_a_check_lists_the_files_of_each_range_once(self):
+        with patch.object(rebase_verify, "git", wraps=rebase_verify.git) as git:
+            self.assertEqual(self.verify(), [])
+        listed = [call.args[-3:-1] for call in git.call_args_list if call.args[1] == "diff" and "--raw" in call.args]
+        self.assertTrue(listed)
+        self.assertEqual(len(listed), len(set(listed)))
 
     def test_revision_range_like_filename_does_not_break_validation(self):
         (self.root / f"{self.base}..old").touch()
@@ -403,6 +423,14 @@ class RebaseVerifyTests(unittest.TestCase):
         self.git("commit", "-q", "--amend", "--no-edit", "--author=Someone Else <other@example.com>", "-a")
         self.assertIn("authors or subjects differ between the old and the new commits", self.verify())
 
+    def test_a_signature_the_log_shows_is_neither_a_commit_nor_an_author(self):
+        header, _, message = self.git("cat-file", "commit", "old", raw=True).partition(b"\n\n")
+        signature = b"gpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lH\n -----END SSH SIGNATURE-----\n"
+        signed = self.git("hash-object", "-t", "commit", "-w", "--stdin", input_bytes=header + b"\n" + signature + b"\n" + message)
+        self.git("update-ref", "refs/heads/old", signed)
+        self.git("config", "log.showSignature", "true")
+        self.assertEqual(rebase_verify.verify(self.root, "old", "new", "main")[1:], (2, 2, []))
+
     def test_a_dropped_commit_is_reported(self):
         self.git("reset", "-q", "--hard", "main")
         self.git("cherry-pick", f"{self.old}~2..{self.old}~1")
@@ -463,6 +491,29 @@ class RebaseVerifyTests(unittest.TestCase):
         self.assertTrue(any("a deleted line is missing" in problem and problem.endswith(": b") for problem in problems), problems)
         self.assertTrue(any("a line is deleted that the branch did not delete" in problem and problem.endswith(": c") for problem in problems), problems)
 
+    def duplicate_deletion_rebase(self, rebased_text):
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", "a\np\nb\nq\nc\np\nd\n")
+        self.git("commit", "-q", "-am", "chore(tools): duplicate line base")
+        self.git("checkout", "-q", "-B", "old", "HEAD")
+        self.write("f.txt", "a\nb\nq\nc\np\nd\n")
+        self.git("commit", "-q", "-am", "fix(tools): delete the first duplicate")
+        self.git("checkout", "-q", "main")
+        self.write("f.txt", "a\np\nb\nq\nc\nd\n")
+        self.git("commit", "-q", "-am", "docs(tools): delete the second duplicate upstream")
+        self.git("checkout", "-q", "-B", "new", "main")
+        self.write("f.txt", rebased_text)
+        self.git("commit", "-q", "--allow-empty", "-am", "fix(tools): delete the first duplicate")
+        return self.verify()
+
+    def test_a_deletion_of_a_duplicate_line_keeps_its_old_base_position(self):
+        self.assertEqual(self.duplicate_deletion_rebase("a\nb\nq\nc\nd\n"), [])
+
+    def test_dropping_the_deletion_of_a_duplicate_line_is_reported(self):
+        problems = self.duplicate_deletion_rebase("a\np\nb\nq\nc\nd\n")
+        self.assertTrue(any("a deleted line is missing" in problem and problem.endswith(": p") for problem in problems), problems)
+
     def test_a_merge_of_main_into_the_old_branch_is_not_a_commit_to_keep(self):
         self.git("checkout", "-q", "old")
         self.git("merge", "-q", "--no-ff", "--no-edit", "main")
@@ -475,6 +526,14 @@ class RebaseDiffTextTests(unittest.TestCase):
         diff = "diff --git a/f.cpp b/f.cpp\n--- a/f.cpp\n+++ b/f.cpp\n@@ -1 +1 @@\n" + sign + text + "\n"
         with patch.object(rebase_verify, "git", return_value=diff.encode("utf-8")):
             return rebase_verify.changed_lines(Path("."), "base", "head")
+
+    def test_unchanged_context_lines_advance_the_old_line_position(self):
+        from unittest.mock import patch
+        diff = ("diff --git a/f.cpp b/f.cpp\n--- a/f.cpp\n+++ b/f.cpp\n@@ -1,5 +1,5 @@\n"
+                " a\n-p\n b\n-q\n c\n")
+        with patch.object(rebase_verify, "git", return_value=diff.encode("utf-8")):
+            _, _, positions = rebase_verify.diff_lines(Path("."), "base", "head")
+        self.assertEqual(positions["f.cpp"], {"p": [2], "q": [4]})
 
     def test_unicode_separators_cannot_hide_changed_added_text(self):
         for separator in ("\u0085", "\u2028", "\u2029"):
@@ -519,6 +578,26 @@ class RebaseDiffTextTests(unittest.TestCase):
         self.assertEqual(spoofed["f.cpp"], {"tail": 1})
 
 
+class ExpectedDeletionsTests(unittest.TestCase):
+    def test_a_duplicate_line_is_credited_only_at_its_own_old_base_position(self):
+        deleted = {"f.txt": collections.Counter({"p": 1, "q": 1})}
+        positions = {"f.txt": {"p": [2], "q": [4]}}
+        upstream_deleted = {"f.txt": collections.Counter({"p": 1, "q": 1})}
+        upstream_positions = {"f.txt": {"p": [6], "q": [4]}}
+        expected = rebase_verify.expected_deletions(deleted, positions, {}, upstream_deleted, upstream_positions)
+        self.assertEqual(expected, {"f.txt": collections.Counter({"p": 1})})
+
+    def test_a_newline_only_upstream_change_does_not_credit_a_deletion(self):
+        marker = "\n" + rebase_verify.NO_NEWLINE
+        deleted = {"f.txt": collections.Counter({"tail": 1})}
+        positions = {"f.txt": {"tail": [3]}}
+        upstream_deleted = {"f.txt": collections.Counter({"tail": 1})}
+        upstream_positions = {"f.txt": {"tail": [3]}}
+        upstream_added = {"f.txt": collections.Counter({"tail" + marker: 1})}
+        expected = rebase_verify.expected_deletions(deleted, positions, upstream_added, upstream_deleted, upstream_positions)
+        self.assertEqual(expected, {"f.txt": collections.Counter({"tail": 1})})
+
+
 class CountHelperTests(unittest.TestCase):
     def test_people_keeps_unicode_line_separators_inside_each_commit(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -533,7 +612,35 @@ class CountHelperTests(unittest.TestCase):
     def test_default_onto_returns_an_explicit_name_without_asking_git(self):
         self.assertEqual(rebase_verify.default_onto(Path("."), "origin/main"), "origin/main")
 
-    def test_commits_and_people_count_the_commits_between_two_refs(self):
+    def test_default_onto_prefers_branches_over_tags_of_the_same_name(self):
+        for tag, branch in (("refs/tags/main", "refs/heads/main"), ("refs/tags/origin/main", "refs/remotes/origin/main")):
+            with self.subTest(branch=branch), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                run_git(root, "init", "-q", "-b", "work")
+                run_git(root, "commit", "-q", "--allow-empty", "-m", "stale")
+                stale = run_git(root, "rev-parse", "HEAD")
+                run_git(root, "commit", "-q", "--allow-empty", "-m", "current")
+                current = run_git(root, "rev-parse", "HEAD")
+                run_git(root, "update-ref", tag, stale)
+                run_git(root, "update-ref", branch, current)
+                self.assertEqual(run_git(root, "rev-parse", rebase_verify.default_onto(root)), current)
+
+    def test_default_onto_reports_a_fatal_git_error_instead_of_a_missing_branch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".git").write_text("invalid gitdir\n", encoding="utf-8")
+            with c_locale(), self.assertRaisesRegex(ValueError, "Git could not resolve the base branch:.*fatal:"):
+                rebase_verify.default_onto(root)
+
+    def test_default_onto_names_the_onto_option_when_no_base_branch_exists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run_git(root, "init", "-q", "-b", "work")
+            run_git(root, "commit", "-q", "--allow-empty", "-m", "base")
+            with self.assertRaisesRegex(ValueError, "no base branch found.*--onto"):
+                rebase_verify.default_onto(root)
+
+    def test_people_counts_the_commits_between_two_refs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             run_git(root, "init", "-q")
@@ -545,8 +652,9 @@ class CountHelperTests(unittest.TestCase):
                 run_git(root, "-c", f"user.name={name}", "-c", f"user.email={email}",
                         "commit", "-q", "--allow-empty", "-m", f"change by {name}")
             tip = run_git(root, "rev-parse", "HEAD").strip()
-            self.assertEqual(rebase_verify.commits(root, base, tip), 3)
-            self.assertEqual(rebase_verify.people(root, base, tip), collections.Counter({
+            people = rebase_verify.people(root, base, tip)
+            self.assertEqual(sum(people.values()), 3)
+            self.assertEqual(people, collections.Counter({
                 "Alice <alice@example.invalid>\x1fchange by Alice": 2,
                 "Bob <bob@example.invalid>\x1fchange by Bob": 1}))
 class ChangedModeTests(unittest.TestCase):
@@ -563,7 +671,7 @@ class ChangedModeTests(unittest.TestCase):
             base = self.commit(root, "base")
             run_git(root, "update-index", "--chmod=+x", "--", "f.txt")
             tip = self.commit(root, "make executable")
-            self.assertEqual(rebase_verify.changed_modes(root, base, tip), {b"f.txt": ("100644", "100755")})
+            self.assertEqual(rebase_verify.changed_modes(rebase_verify.changed_files(root, base, tip)), {b"f.txt": ("100644", "100755")})
 
     def test_changed_modes_is_empty_for_a_content_only_change(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -575,13 +683,14 @@ class ChangedModeTests(unittest.TestCase):
             (root / "f.txt").write_text("y\n", encoding="utf-8")
             run_git(root, "add", "f.txt")
             tip = self.commit(root, "edit")
-            self.assertEqual(rebase_verify.changed_modes(root, base, tip), {})
+            self.assertEqual(rebase_verify.changed_modes(rebase_verify.changed_files(root, base, tip)), {})
 
 
 class ModeDifferencesTests(unittest.TestCase):
     def differences(self, table):
-        with patch.object(rebase_verify, "changed_modes", side_effect=lambda root, base, ref: table.get((base, ref), {})):
-            return rebase_verify.mode_differences("root", table["old_base"], "old", table["new_base"], "new")
+        def files(base, ref):
+            return {path: rebase_verify.Change(*modes, b"", b"", False) for path, modes in table.get((base, ref), {}).items()}
+        return rebase_verify.mode_differences(files, table["old_base"], "old", table["new_base"], "new")
 
     def test_preserved_mode_changes_have_no_problems(self):
         change = {b"a": ("100644", "100755")}

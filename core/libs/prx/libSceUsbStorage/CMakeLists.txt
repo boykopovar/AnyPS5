@@ -26,4 +26,13 @@ if(BUILD_TESTING)
         set_tests_properties(guest_usb_storage PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceUsbStorage>")
     endif()
+    add_test_executable(guest_usb_storage_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestUsbStorageBounds.cpp)
+    target_include_directories(guest_usb_storage_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_usb_storage_bounds_tests PRIVATE libSceUsbStorage libc)
+    configure_windows_unwind(guest_usb_storage_bounds_tests)
+    add_test(NAME guest_usb_storage_bounds COMMAND guest_usb_storage_bounds_tests)
+    if(WIN32)
+        set_tests_properties(guest_usb_storage_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceUsbStorage>")
+    endif()
 endif()

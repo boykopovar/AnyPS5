@@ -6,6 +6,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -207,7 +209,7 @@ int Fail(int error) {
     return SceKernelError(error);
 }
 
-void ReadHostSensors(int celsius[3]) {
+void ReadHostSensorsNow(int celsius[3]) {
 #ifdef _WIN32
     celsius[2] = ReadStorageTemperature();
     ReadAcpiThermalZones(celsius);
@@ -216,6 +218,18 @@ void ReadHostSensors(int celsius[3]) {
 #else
     celsius[0] = celsius[1] = celsius[2] = -1;
 #endif
+}
+
+void ReadHostSensors(int celsius[3]) {
+    static std::mutex mutex;
+    static std::optional<std::chrono::steady_clock::time_point> readAt;
+    static int cached[3] = {-1, -1, -1};
+    const std::lock_guard lock(mutex);
+    if (!readAt || std::chrono::steady_clock::now() - *readAt >= std::chrono::seconds(1)) {
+        ReadHostSensorsNow(cached);
+        readAt = std::chrono::steady_clock::now();
+    }
+    std::copy(cached, cached + 3, celsius);
 }
 
 }
@@ -233,22 +247,22 @@ int APS5_VABI sceKernelGetCpuTemperature(int* outCelsius) {
 
 int APS5_VABI sceKernelGetSocSensorTemperature(int sensorId, int* outCelsius) {
     if (sensorId < 0 || sensorId > 64) return Fail(22);
-    if (outCelsius == nullptr) return Fail(14);
+    if (outCelsius == nullptr) GuestFault_nid_no_patch(__func__);
     if (sensorId == 64) {
         const int value = -49;
-        if (!GuestCopyOut_nid_no_patch(outCelsius, &value, sizeof(value))) return Fail(14);
+        if (!GuestCopyOut_nid_no_patch(outCelsius, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
         return 0;
     }
     int celsius[3];
     ReadHostSensors(celsius);
     const int host = sensorId >= 3 ? 0 : sensorId;
     if (celsius[host] < 0) return Fail(22);
-    if (!GuestCopyOut_nid_no_patch(outCelsius, &celsius[host], sizeof(int))) return Fail(14);
+    if (!GuestCopyOut_nid_no_patch(outCelsius, &celsius[host], sizeof(int))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceKernelGetSocPowerConsumption(void* consumption) {
-    if (consumption == nullptr) return SCE_KERNEL_ERROR_EFAULT;
+    if (consumption == nullptr) GuestFault_nid_no_patch(__func__);
     return SCE_KERNEL_ERROR_EINVAL;
 }
 
