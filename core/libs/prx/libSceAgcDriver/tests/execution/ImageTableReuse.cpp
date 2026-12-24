@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -88,9 +89,9 @@ std::uint64_t AddressOf(const void* data) {
     return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data));
 }
 
-std::array<std::uint32_t, 4> Image(const void* texels) {
+std::array<std::uint32_t, 4> Image(const void* texels, std::uint32_t height = Height) {
     const auto address = AddressOf(texels);
-    return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Float << 20u) | (((Width - 1u) & 3u) << 30u), ((Width - 1u) >> 2u) | ((Height - 1u) << 14u) | (1u << 31u), 0xfacu | (Type2D << 28u)};
+    return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Float << 20u) | (((Width - 1u) & 3u) << 30u), ((Width - 1u) >> 2u) | ((height - 1u) << 14u) | (1u << 31u), 0xfacu | (Type2D << 28u)};
 }
 
 std::array<std::uint32_t, 4> Buffer(const void* base, std::uint32_t bytes) {
@@ -121,13 +122,18 @@ public:
     }
 
     ~GuestBlock() {
-        GuestAllocations::Mutation().Remove(block);
+        if (registeredWithGuest) Detach();
 #ifdef _WIN32
-        GuestArena::GuestArenaReset_nid_postfix(block, size);
         GuestArena::GuestArenaRelease_nid_postfix(block, size);
 #else
         munmap(block, size);
-        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, size);
+#endif
+    }
+
+    void KeepUnavailable() {
+        Detach();
+#ifndef _WIN32
+        Require(mprotect(block, size, PROT_NONE) == 0, "image table reuse: cannot protect the discarded guest block");
 #endif
     }
 
@@ -135,7 +141,18 @@ public:
     float* Texels(std::uint32_t texture) const { return reinterpret_cast<float*>(block + TexturesOffset + static_cast<std::size_t>(texture) * TextureBytes); }
 
 private:
+    void Detach() {
+        GuestAllocations::Mutation().Remove(block);
+#ifdef _WIN32
+        GuestArena::GuestArenaReset_nid_postfix(block, size);
+#else
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, size);
+#endif
+        registeredWithGuest = false;
+    }
+
     std::uint8_t* block = nullptr;
+    bool registeredWithGuest = true;
     std::size_t size;
 };
 
@@ -760,6 +777,88 @@ bool RunRetiredDepthSurface(AgcDriver::VulkanDevice& device, const GuestBlock& b
     return true;
 }
 
+bool RunRetiringTableLookup(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    if (!AgcDriver::GuestMemory::WriteWatched() || AgcDriver::Graphics::HostImportCovers(device.graphicsContext(), AddressOf(block.Texels(0)), TextureBytes)) return false;
+    const auto result = CompileTable(device, block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(Dispatch(device, result, 5) == Row(block.Texels(5)), "image table reuse: the table before a mutation waited sampled the wrong texels");
+    GuestBlock other(UnimportableBytes);
+    auto before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, 7) == Row(block.Texels(7)), "image table reuse: the table used again before a mutation waited sampled the wrong texels");
+    Expect(before, 1, 0, "a table used again before a mutation waited");
+
+    bool retiring = false;
+    bool mutationFailed = false;
+    std::vector<std::uint32_t> sampled;
+    Step during{};
+    {
+        auto pin = GuestAllocations::GuestAllocationsPinReadable_nid_no_patch(AddressOf(other.Texels(0)), 4096);
+        Require(pin != nullptr, "image table reuse: cannot pin the range a mutation waits for");
+        std::thread mutation([&] {
+            try {
+                GuestAllocations::Mutation().RequireUnpinned(other.Texels(0), 4096);
+            } catch (...) {
+                mutationFailed = true;
+            }
+        });
+        std::exception_ptr failure;
+        try {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (!GuestAllocations::GuestAllocationsRetiring_nid_no_patch() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+            retiring = GuestAllocations::GuestAllocationsRetiring_nid_no_patch();
+            const auto start = AgcDriver::Graphics::ImageTableReuses();
+            if (retiring) sampled = Dispatch(device, result, 9);
+            during = Since(start);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        pin.reset();
+        mutation.join();
+        if (failure) std::rethrow_exception(failure);
+    }
+    Require(!mutationFailed, "image table reuse: the mutation waiting for a pinned range failed");
+    Require(retiring, "image table reuse: a mutation waiting for a pinned range did not mark it retiring");
+    Require(sampled == Row(block.Texels(9)), "image table reuse: a table looked up while a mutation waited sampled the wrong texels");
+    Require(during.reused == 0 && during.resolved == 1, "image table reuse: a lookup while a mutation waited: " + std::to_string(during.reused) + " reused and " + std::to_string(during.resolved) + " resolved tables, expected 0 and 1");
+    Require(!GuestAllocations::GuestAllocationsRetiring_nid_no_patch(), "image table reuse: a range stayed retiring after its mutation ended");
+
+    before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, 11) == Row(block.Texels(11)), "image table reuse: the table after the waiting mutation ended sampled the wrong texels");
+    Expect(before, 1, 0, "a table used after a disjoint waiting mutation ended");
+    return true;
+}
+
+bool RunRejectedVariant(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    if (!AgcDriver::GuestMemory::WriteWatched() || AgcDriver::Graphics::HostImportCovers(device.graphicsContext(), AddressOf(block.Texels(0)), TextureBytes)) return false;
+    constexpr std::uint32_t Representative = 40;
+    constexpr std::uint32_t Variant = 41;
+    GuestBlock written(UnimportableBytes);
+    const auto released = AddressOf(written.Texels(0));
+    Store(device, written, 0);
+    AgcDriver::Graphics::StorageTexture::FlushPending(released, TextureBytes, nullptr, "test");
+    device.WaitIdle();
+    written.KeepUnavailable();
+
+    static_cast<void>(CompileTable(device, block));
+    const auto full = Image(reinterpret_cast<const void*>(released));
+    const auto narrow = Image(reinterpret_cast<const void*>(released), Height / 2u);
+    std::copy(full.begin(), full.end(), block.Table() + Representative * (Stride / 4u) + 4u);
+    std::copy(narrow.begin(), narrow.end(), block.Table() + Variant * (Stride / 4u) + 4u);
+    const auto result = Compile(device, block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto start = AgcDriver::Graphics::ImageTableReuses();
+    for (std::uint64_t dispatch = 0; dispatch <= CpuWriteResolutions; ++dispatch) {
+        Require(Dispatch(device, result, 7) == Row(block.Texels(7)), "image table reuse: a table with a rejected variant sampled the wrong sibling");
+    }
+    Require(AgcDriver::Graphics::ImageTableReuses().variantRejected - start.variantRejected == CpuWriteResolutions + 1u, "image table reuse: the build did not reject the unavailable representative's variant");
+    const auto before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, 9) == Row(block.Texels(9)), "image table reuse: a remembered table with a rejected variant sampled the wrong sibling");
+    Expect(before, 1, 0, "a table with a variant whose representative is unavailable");
+    const auto after = AgcDriver::Graphics::ImageTableReuses();
+    Require(after.variantRejected - before.variantRejected == 1u && after.variantSubstituted == before.variantSubstituted, "image table reuse: the reuse did not reject the same variant as the build");
+    return true;
+}
+
 bool RunScopedTableDrops(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     if (!AgcDriver::GuestMemory::WriteWatched() || AgcDriver::Graphics::HostImportCovers(device.graphicsContext(), AddressOf(block.Texels(0)), TextureBytes)) return false;
     const auto result = CompileTable(device, block);
@@ -965,6 +1064,13 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block, const Gu
 int main(int argc, char** argv) {
     try {
         const std::string selected = argc > 1 ? argv[1] : "";
+        if (selected == "--rejected-variant") {
+            GuestBlock block(UnimportableBytes);
+            const auto device = OpenVulkanTestDevice();
+            if (!device || !RunRejectedVariant(*device, block)) return VulkanTestSkipped;
+            std::puts("image table reuse: the rejected variant test passed");
+            return 0;
+        }
         if (selected == "--large-table-budget") {
             const auto device = OpenVulkanTestDevice();
             if (!device || !RunLargeTableBudget(*device)) return VulkanTestSkipped;
@@ -976,6 +1082,13 @@ int main(int argc, char** argv) {
             const auto device = OpenVulkanTestDevice();
             if (!device || !RunSharedTable(*device, block)) return VulkanTestSkipped;
             std::puts("image table reuse: the shared table test passed");
+            return 0;
+        }
+        if (selected == "--retiring-table-lookup") {
+            GuestBlock block(UnimportableBytes);
+            const auto device = OpenVulkanTestDevice();
+            if (!device || !RunRetiringTableLookup(*device, block)) return VulkanTestSkipped;
+            std::puts("image table reuse: the retiring table lookup test passed");
             return 0;
         }
         if (selected == "--retaken-depth-surface" || selected == "--retaken-cleared-depth-surface" || selected == "--retaken-mirrored-depth-surface" || selected == "--retired-depth-surface") {

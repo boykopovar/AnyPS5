@@ -34,6 +34,37 @@ class Tests(unittest.TestCase):
         return subprocess.run([sys.executable, str(TOOLS / SCRIPT), *map(str, args)], capture_output=True,
                               encoding="utf-8", timeout=10, env={**os.environ, "PATH": "", "PYTHONIOENCODING": "ascii"})
 
+    def test_database_json_errors_name_the_file(self):
+        cases = (("malformed", "{not json", "Expecting property name"),
+                 ("duplicate", '[{"directory":"a","directory":"b","file":"a.c","command":"cc a.c"}]',
+                  "duplicate compilation database JSON key 'directory'"))
+        for label, content, message in cases:
+            with self.subTest(label=label):
+                path = self.root / f"{label}.json"
+                path.write_text(content, encoding="utf-8")
+                result = self.run_tool(path)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr)
+                self.assertIn(str(path), result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_non_utf8_inputs_name_the_file(self):
+        db = self.root / "compile_commands.json"
+        db.write_bytes(b"\xff\xfe")
+        result = self.run_tool(db)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(str(db), result.stderr)
+        self.assertIn("utf-8", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        db.write_text("[]", encoding="utf-8")
+        log = self.root / ".ninja_log"
+        log.write_bytes(b"\xff\xfe")
+        result = self.run_tool(db, "--ninja-log", log)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(str(log), result.stderr)
+        self.assertIn("utf-8", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_groups_raw_variants_without_commands_or_writes(self):
         path=self.root/"编译.json"
         items=[{"directory":"dir","file":"b.cpp","arguments":["missing-tool","-D名字=1","b.cpp"]},

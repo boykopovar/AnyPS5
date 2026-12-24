@@ -87,6 +87,7 @@ struct ColorTarget {
     bool uintExport = false;
     bool volume = false;
     std::uint32_t pipeBankXor = 0;
+    std::uint32_t gcnBaseSwizzle = 0;
     std::uint32_t samples = 1;
     std::uint32_t coverageSamples = 1;
     std::uint32_t dccControl = 0;
@@ -109,7 +110,7 @@ struct ColorTarget {
             surfaceExtent.height == other.surfaceExtent.height && mipCount == other.mipCount && mip == other.mip && mipTail == other.mipTail &&
             clearWords == other.clearWords && slot == other.slot && depth == other.depth && depthSlice == other.depthSlice &&
             arrayAddress == other.arrayAddress && arrayLastSlice == other.arrayLastSlice && arraySlice == other.arraySlice && layers == other.layers &&
-            exportIndex == other.exportIndex && uintExport == other.uintExport && volume == other.volume && pipeBankXor == other.pipeBankXor &&
+            exportIndex == other.exportIndex && uintExport == other.uintExport && volume == other.volume && pipeBankXor == other.pipeBankXor && gcnBaseSwizzle == other.gcnBaseSwizzle &&
             samples == other.samples && coverageSamples == other.coverageSamples && dccControl == other.dccControl &&
             fmaskAddress == other.fmaskAddress && fmaskPipeBankXor == other.fmaskPipeBankXor && gcnFmaskBytes == other.gcnFmaskBytes &&
             partialWriteMask == other.partialWriteMask && mergeBlend == other.mergeBlend && staged == other.staged && stagedMask == other.stagedMask && stagedFormat == other.stagedFormat;
@@ -134,6 +135,10 @@ struct DepthTarget {
     std::uint32_t pipeBankXor = 0;
     std::uint32_t firstSlice = 0;
     std::uint32_t lastSlice = 0;
+    std::uint32_t layers = 1;
+    std::uint32_t depthSlicePitch = 0;
+    std::uint32_t stencilSlicePitch = 0;
+    std::uint64_t htileSlicePitch = 0;
     bool iterate256 = false;
     bool htilePipeAligned = false;
     std::uint8_t gcnDepthTileIndex : 3 = 0;
@@ -154,7 +159,8 @@ struct DepthTarget {
             htileAddress == other.htileAddress && htileStencil == other.htileStencil && samples == other.samples && depthSwizzle == other.depthSwizzle &&
             pipeBankXor == other.pipeBankXor && firstSlice == other.firstSlice && lastSlice == other.lastSlice && iterate256 == other.iterate256 &&
             htilePipeAligned == other.htilePipeAligned && htileVrsEncoding == other.htileVrsEncoding && htileDepthOnly == other.htileDepthOnly &&
-            gcn == other.gcn && gcnSliceTiles == other.gcnSliceTiles && gcnDepthTileIndex == other.gcnDepthTileIndex && gcnStencilTileIndex == other.gcnStencilTileIndex && gcnDepthTileSplit == other.gcnDepthTileSplit && gcnStencilTileSplit == other.gcnStencilTileSplit && depthPartiallyResident == other.depthPartiallyResident && stencilPartiallyResident == other.stencilPartiallyResident;
+            gcn == other.gcn && gcnSliceTiles == other.gcnSliceTiles && gcnDepthTileIndex == other.gcnDepthTileIndex && gcnStencilTileIndex == other.gcnStencilTileIndex && gcnDepthTileSplit == other.gcnDepthTileSplit && gcnStencilTileSplit == other.gcnStencilTileSplit && depthPartiallyResident == other.depthPartiallyResident && stencilPartiallyResident == other.stencilPartiallyResident &&
+            layers == other.layers && depthSlicePitch == other.depthSlicePitch && stencilSlicePitch == other.stencilSlicePitch && htileSlicePitch == other.htileSlicePitch;
     }
 };
 

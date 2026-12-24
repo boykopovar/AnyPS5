@@ -443,6 +443,7 @@ CompiledVariant sampleVariant() {
     info.bindings.pushDataStartDword = 2;
     info.bindings.memoryOffsetDword = 1;
     info.bindings.memoryOffsetCount = 5;
+    info.bindings.sampledImageStateCount = 4;
     info.bindings.stencilReferenceDword = 23u;
     info.bindings.userDataRegisters = {4, 5, 9};
     info.bindings.descriptors = {{DescriptorBindingKind::Buffers, {0, 1}}, {DescriptorBindingKind::FlattenedSrt, {}}};
@@ -1066,6 +1067,7 @@ void verifyKeySensitivity() {
     changes("the check of spanned waves kept past an OpUnreachable", [](SampleRequest& sample) { sample.request.target.spannedUnreachableVerify = true; });
     changes("inlined span reads in two-lane modules", [](SampleRequest& sample) { sample.request.target.twoLaneSpanReadInline = true; });
     changes("unrolled address lookup exits", [](SampleRequest& sample) { sample.request.target.allowBdaLookupUnroll = true; });
+    changes("per-request GCN decoding enabled", [](SampleRequest& sample) { sample.request.gcnGuestShaders = true; });
     changes("the workgroup size limit", [](SampleRequest& sample) { sample.request.target.maxWorkgroupSize[2] = 128; });
     changes("the invocation limit", [](SampleRequest& sample) { sample.request.target.maxWorkgroupInvocations = 512; });
     changes("the shared memory limit", [](SampleRequest& sample) { sample.request.target.maxWorkgroupSharedMemoryBytes = 32768; });
@@ -1421,7 +1423,7 @@ int runSwitchedSpecialized(const std::string& name) {
 void verifySpecializedSwitch(const char* self) {
     ShaderDiskCache::StoreSpecialized(SwitchedSpecializedKey, SwitchedSpecializedWords);
     ShaderDiskCache::Flush();
-    for (const std::string name : {"APS5_NO_NAN_PAYLOAD_ELIMINATION", "APS5_RUNTIME_TYPED_BUFFER_FORMAT", "APS5_RUNTIME_FORMATTED_BUFFER_FORMAT"}) {
+    for (const std::string name : {"APS5_NO_NAN_PAYLOAD_ELIMINATION", "APS5_RUNTIME_TYPED_BUFFER_FORMAT", "APS5_RUNTIME_FORMATTED_BUFFER_FORMAT", "APS5_RUNTIME_WRITTEN_FORMATTED_BUFFER_FORMAT"}) {
         if (std::getenv(name.c_str()) != nullptr) continue;
         setEnvironment(name.c_str(), "1");
         const std::string command = "\"" + std::string(self) + "\" --specialized-switch " + name;
@@ -2100,7 +2102,7 @@ void verifySpecializationLiveness() {
     emit(spv::OpLabel, {11u});
     emit(spv::OpLoad, {3u, 12u, 8u});
     emit(spv::OpIMul, {3u, 13u, 12u, 7u});
-    emit(spv::OpIAdd, {3u, 14u, 13u, 7u});
+    emit(spv::OpIAdd, {3u, 14u, 13u, 12u});
     emit(spv::OpCopyObject, {3u, 15u, 12u});
     emit(spv::OpCopyObject, {3u, 16u, 15u});
     emit(spv::OpIAdd, {3u, 17u, 16u, 7u});
@@ -3361,6 +3363,65 @@ void verifyPlanAcrossProcesses(const std::filesystem::path& self) {
     run("--load-plan-switch");
 }
 
+void verifyCachedImageComponents(bool warm) {
+    constexpr std::array code{0x7e3c02ffu, 0x3fa00000u, 0x7e3e02ffu, 0x3f000000u, 0xf0800808u,
+                              0x00610a1eu, 0x34060082u, 0xe0701000u, 0x80000a03u, 0xbf810000u};
+    constexpr std::array caps{1u, 11u, 43u, 44u, 45u, 46u, 49u, 50u, 55u, 56u, 61u, 62u, 63u, 64u, 65u, 66u, 67u, 68u, 5302u, 5307u, 4448u, 5347u};
+    constexpr std::array<std::string_view, 3> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage", "SPV_EXT_descriptor_indexing"};
+    const SpirvTarget target{0x00402000u, 0x00010400u, 32u, 1u, caps, extensions, false, {1024, 1024, 64}, 1024, 65536};
+    const ShaderComputeStageInfo compute{{32u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+    for (const auto pushBytes : {128u, 0u}) {
+        std::shared_ptr<const SourceHandle> handle;
+        PipelineIdentity first;
+        std::vector<std::uint32_t> firstWords;
+        for (const auto selector : {7u, 1u, 0u, 4u, 1u, 7u}) {
+            const auto swizzle = 0x1acu | (selector << 9);
+            const std::array<std::uint32_t, 16> user{0x100000u, 0, 256, 0x31016facu, 0x2000u,
+                (56u << 20) | (3u << 30), 7u, 0x90000000u | swizzle, 0, 0, 0, 0, 0x92u};
+            RecompileRequest request{{ShaderStage::Compute, 0x8000u, code, 0, {}},
+                {32u, 0u, user, compute, std::nullopt, std::nullopt, {}}, target, {0, 0, 0, pushBytes}};
+            if (!handle) handle = PrepareShader(request);
+            const auto invocation = PreparedShaderInvocation::TryCreate(request, handle);
+            require(invocation.has_value(), "cached image request lost its prepared handle");
+            SrtRuntime runtime;
+            runtime.userData = user;
+            runtime.shaderBase = request.shader.codeAddress;
+            const auto result = invocation->Materialize(*invocation->Capture(runtime));
+            const auto module = result->spirv.Words();
+            if (firstWords.empty()) {
+                first = result->Identity();
+                firstWords.assign(module.begin(), module.end());
+                auto changed = *result;
+                constexpr std::size_t generatorWord = 2;
+                changed.spirv[generatorWord] ^= 1u;
+                require(changed.Identity() != first, "equal-sized distinct module contents shared an identity");
+                changed = *result;
+                changed.specialization.push_back({0xcafeu, 1u});
+                require(changed.Identity() != first, "retained specialization did not affect identity");
+            }
+            require(!first.Empty() && result->Identity() == first && std::ranges::equal(firstWords, module),
+                    "image selector changed module content or pipeline identity");
+            std::vector<std::uint32_t> words(result->pushConstants.size() / sizeof(std::uint32_t));
+            if (pushBytes) {
+                require(result->pushConstants.size() == words.size() * sizeof(std::uint32_t) && !words.empty(), "missing push data");
+                std::memcpy(words.data(), result->pushConstants.data(), result->pushConstants.size());
+            } else {
+                const auto data = std::ranges::find(result->bindings, DescriptorRole::ShaderData, &DescriptorBinding::role);
+                require(data != result->bindings.end() && words.empty(), "missing storage data");
+                words.assign(data->guestDescriptor.begin(), data->guestDescriptor.end());
+            }
+            const auto expected = swizzle | ((selector == 1 ? 192u : selector == 0 ? 64u : 0u) << 12);
+            require(result->shaderDataDwords == 18 && words.size() == 18 && words.at(17) == expected,
+                    "cached dispatch lost its image component word at dword 17");
+        }
+        std::cout << "pushBytes=" << pushBytes << " identity=" << first.low << "/" << first.high << '\n';
+    }
+    ShaderDiskCache::Flush();
+    const auto counts = ShaderDiskCache::Totals();
+    std::cout << "planHits=" << counts.planHits << " variantHits=" << counts.hits << " variantMisses=" << counts.misses << '\n';
+    if (warm) require(counts.planHits && counts.hits >= 2 && counts.misses == 0, "warm component test missed disk entries");
+}
+
 void verifyDefaultDirectory(const std::filesystem::path& self) {
     setEnvironment("ANYPS5_SHADER_CACHE_DIR", "");
     setEnvironment("ANYPS5_NO_SHADER_CACHE", "1");
@@ -3415,6 +3476,10 @@ int main(int argc, char** argv) {
             verifyPrebuiltPackOwnership(directory);
             verifyPrebuiltDynamicOffsets(directory);
             std::filesystem::remove_all(directory);
+            return 0;
+        }
+        if (argc == 2 && (std::string_view(argv[1]) == "--seed-image-components" || std::string_view(argv[1]) == "--load-image-components")) {
+            verifyCachedImageComponents(std::string_view(argv[1]) == "--load-image-components");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--resource-plan-codec") {
@@ -3479,6 +3544,8 @@ int main(int argc, char** argv) {
         verifyPersist();
         verifyReleaseMapped();
         verifyMappedBytes();
+        require(RunSelf(ArgumentPath(argv, 0), "--seed-image-components") == 0, "could not seed the image component cache");
+        require(RunSelf(ArgumentPath(argv, 0), "--load-image-components") == 0, "could not reuse the image component cache");
         verifyAcrossProcesses(ArgumentPath(argv, 0));
         verifyKeepSpecializedSwitchNeutral(ArgumentPath(argv, 0));
         verifyPrebuiltAcrossProcesses(ArgumentPath(argv, 0), directory);
@@ -3497,6 +3564,74 @@ int main(int argc, char** argv) {
         verifySharedPlanBudget();
         verifyQueuedPlanWrite();
         verifyPlanReport();
+        {
+            struct GcnRestore {
+                bool previous;
+                ~GcnRestore() { ShaderRecompiler::SetGcnGuestShaders(previous); }
+            } restore{ShaderRecompiler::GcnGuestShaders()};
+            ShaderRecompiler::SetGcnGuestShaders(false);
+            ComputeRequest gcn(false);
+            gcn.code = {0xc7400000u, 0xbf810000u};
+            gcn.request.shader.code = gcn.code;
+            gcn.request.shader.codeAddress = 0x51540u;
+            gcn.request.useCache = true;
+            gcn.request.gcnGuestShaders = true;
+            const auto plan = ShaderRecompiler::GetResourcePlan(gcn.request);
+            require(plan != nullptr, "per-request GCN GetResourcePlan returned null");
+            const auto source = ShaderRecompiler::ResolveSource(gcn.request);
+            require(source != nullptr, "per-request GCN ResolveSource returned null");
+            const auto recompiled = ShaderRecompiler::Recompile(gcn.request);
+            require(!recompiled.spirv.empty(), "per-request GCN Recompile returned empty SPIR-V");
+            require(!ShaderRecompiler::GcnGuestShaders(), "per-request GCN calls altered global GCN decoding mode");
+            ShaderRecompiler::ShaderPreparationContext preparation;
+            const auto firstFrontend = preparation.AcquireFrontend(gcn.request);
+            auto rdna = gcn;
+            rdna.request.gcnGuestShaders = false;
+            bool rdnaRejected = false;
+            try {
+                static_cast<void>(preparation.AcquireFrontend(rdna.request));
+            } catch (const std::exception&) {
+                rdnaRejected = true;
+            }
+            require(rdnaRejected, "AcquireFrontend reused a GCN frontend for an RDNA request with the same code");
+            auto sameEnd = ComputeRequest(false);
+            sameEnd.code = {0xbf810000u};
+            sameEnd.request.shader.code = sameEnd.code;
+            sameEnd.request.gcnGuestShaders = true;
+            const auto endGcn = preparation.AcquireFrontend(sameEnd.request);
+            sameEnd.request.gcnGuestShaders = false;
+            const auto endRdna = preparation.AcquireFrontend(sameEnd.request);
+            require(endGcn != endRdna, "AcquireFrontend reused a frontend across GCN modes");
+            ShaderRecompiler::SetGcnGuestShaders(true);
+            auto explicitRdna = ComputeRequest(false);
+            explicitRdna.code = {0xbf810000u};
+            explicitRdna.request.shader.code = explicitRdna.code;
+            explicitRdna.request.shader.codeAddress = 0x51544u;
+            explicitRdna.request.useCache = true;
+            explicitRdna.request.gcnGuestShaders = false;
+            const auto rdnaHandle = ShaderRecompiler::PrepareShader(explicitRdna.request);
+            const auto rdnaInvocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(explicitRdna.request, rdnaHandle);
+            require(rdnaInvocation.has_value(), "PreparedShaderInvocation rejected explicit RDNA handle");
+            ShaderRecompiler::RequestMemoryView emptyView({});
+            const auto runtime = emptyView.MakeRuntime(explicitRdna.request.context.userData, explicitRdna.request.shader.codeAddress);
+            const auto rdnaCapture = rdnaInvocation->Capture(runtime);
+            require(!rdnaInvocation->Materialize(*rdnaCapture)->spirv.empty(), "PreparedShaderInvocation::Materialize failed for explicit RDNA");
+            require(!ShaderRecompiler::MaterializeShader(explicitRdna.request, *rdnaCapture, *rdnaHandle)->spirv.empty(), "MaterializeShader failed for explicit RDNA");
+            static_cast<void>(ShaderRecompiler::RegistrationResult(explicitRdna.request, *rdnaHandle));
+            ShaderRecompiler::SetGcnGuestShaders(false);
+            auto unsetMode = ComputeRequest(false);
+            unsetMode.code = {0xbf810000u};
+            unsetMode.request.shader.code = unsetMode.code;
+            unsetMode.request.shader.codeAddress = 0x51548u;
+            unsetMode.request.useCache = true;
+            const auto unsetHandle = ShaderRecompiler::PrepareShader(unsetMode.request);
+            const auto unsetInvocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(unsetMode.request, unsetHandle);
+            require(unsetInvocation.has_value(), "PreparedShaderInvocation rejected unset-mode handle");
+            ShaderRecompiler::SetGcnGuestShaders(true);
+            const auto unsetCapture = unsetInvocation->Capture(runtime);
+            require(!unsetInvocation->Materialize(*unsetCapture)->spirv.empty(), "PreparedShaderInvocation failed after global GCN mode changed");
+            require(ShaderRecompiler::GcnGuestShaders(), "pinned PreparedShaderInvocation modified global GCN mode");
+        }
         ShaderRecompiler::ShaderDiskCache::Flush();
         removeCacheDirectory(directory);
         std::cout << "shader disk cache tests passed\n";
