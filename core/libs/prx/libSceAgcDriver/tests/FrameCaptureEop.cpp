@@ -269,6 +269,7 @@ void testClockHeldWhileStoring() {
     };
     for (std::size_t frame = 0; frame <= CapturedFrames; ++frame) submit(frame);
     AgcDriverWaitIdle_nid_postfix();
+    check(clock.back() > clock.front(), "the title's clock stood still for all " + std::to_string(clock.size()) + " frames, also between the stores");
     const FrameCaptureReader reader{directory};
     const std::string key = "\"guest_clock_us\":[";
     const auto begin = reader.Header().find(key);
