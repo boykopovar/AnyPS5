@@ -347,6 +347,7 @@ public:
     // overlapping in-flight batch's fence has signaled (its in-place GPU stores are final in host
     // memory; its completion stores are the caller's business, see VulkanDevice::CopyBuffer).
     bool PendingWriteSettled(std::uint64_t address, std::size_t bytes) const;
+    bool FinishedWriteOverlaps(std::uint64_t address, std::size_t bytes) const;
     std::uint64_t LastWriteNote(std::uint64_t address, std::size_t bytes) const;
     std::uint64_t WriteNoteCount() const { return writeNoteCount; }
     std::vector<std::uint64_t> StampedNotesSince(std::uint64_t note) const;

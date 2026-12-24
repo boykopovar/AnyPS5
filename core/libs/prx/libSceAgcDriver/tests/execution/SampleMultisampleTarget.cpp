@@ -1808,6 +1808,55 @@ int HtileHiZPatchAfterClear(AgcDriver::VulkanDevice& device) {
     const auto storedBetween = run(0u, true, true, true);
     std::printf("a write between the Hi-Z patch's inference over a pending fill of 0 and its dispatch: known=%d took=%d cleared=%d waited=%d first=0x%08x\n", storedBetween.known, storedBetween.took, storedBetween.cleared, storedBetween.waited, storedBetween.first);
     Require(storedBetween.known && !storedBetween.took && !storedBetween.cleared, "a depth bind took an HTILE Hi-Z after-state inferred over a pending fill although another write over the HTILE was recorded between the inference and the patch");
+    const auto finishedFill = [&] {
+        Block depth(BlockBytes);
+        Block htile(BlockBytes);
+        const Harness::Surface surface{depth.Address(), 0u, htile.Address(), false, VK_FORMAT_D32_SFLOAT};
+        Require(Harness::Draw(device, shaders, surface, {.depthWrite = true}) == Harness::Covered, "a new depth surface was not cleared to DB_DEPTH_CLEAR (1.0)");
+        Require(Harness::Draw(device, shaders, surface, {}) == 0u, "a draw at depth 0.5 passed LESS against the 0.5 written before it");
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Require(device.FillBuffer(htile.Address(), bytes, std::array<std::uint32_t, 4>{}), "the HTILE fill before the Hi-Z patch was not recorded on the GPU");
+            auto* recorder = Recorder::Active();
+            Require(recorder != nullptr, "the HTILE Hi-Z patch fixture has no active recorder");
+            recorder->Submit();
+        }
+        bool settled = false;
+        for (int attempt = 0; attempt < 10000 && !settled; ++attempt) {
+            {
+                std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                settled = Recorder::Active()->PendingWriteSettled(htile.Address(), bytes);
+            }
+            if (!settled) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Require(settled, "the HTILE fill's batch did not finish on the GPU within 10 s");
+        auto* htileWords = reinterpret_cast<std::uint32_t*>(htile.data);
+        for (std::uint32_t index = 0; index < bytes / 4u; ++index) htileWords[index] = CpuWord;
+        Outcome outcome;
+        std::optional<HtileMaskClear> after;
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Require(Recorder::Active()->PendingWriteOverlaps(htile.Address(), bytes), "the finished HTILE fill was reaped before the Hi-Z patch read it");
+            after = HtileHiZPatchAfter(context, HtileClearedHiZPatch{htile.Address(), bytes, 0u, false});
+        }
+        outcome.known = after.has_value();
+        DispatchHtileHiZWholeWord(device, htile.Address(), bytes / 16u, 0u);
+        if (after.has_value()) device.NoteHtileMask(*after);
+        const auto waits = Recorder::ThreadHookWaits();
+        const auto taken = HtileHiZPatchCounts().taken;
+        outcome.cleared = Harness::Draw(device, shaders, surface, {.depthWrite = true}) == Harness::Covered;
+        outcome.waited = Recorder::ThreadHookWaits() != waits;
+        outcome.took = HtileHiZPatchCounts().taken != taken;
+        device.WaitIdle();
+        outcome.first = htileWords[0];
+        ClearDepthSurfaces(context.device);
+        return outcome;
+    };
+    const auto beforeFinished = HtileHiZPatchCounts();
+    const auto storedAfterFill = finishedFill();
+    const auto finishedCounts = HtileHiZPatchCounts();
+    std::printf("the CPU stored expanded words after a fill of 0 finished on the GPU, before its batch was reaped and the Hi-Z patch was recorded: known=%d took=%d cleared=%d waited=%d first=0x%08x, patches refused over a finished write %llu\n", storedAfterFill.known, storedAfterFill.took, storedAfterFill.cleared, storedAfterFill.waited, storedAfterFill.first, static_cast<unsigned long long>(finishedCounts.finishedWrite - beforeFinished.finishedWrite));
+    Require(!storedAfterFill.known && !storedAfterFill.took && !storedAfterFill.cleared && storedAfterFill.first == CpuWord && finishedCounts.finishedWrite == beforeFinished.finishedWrite + 1u, "an HTILE Hi-Z patch inferred its before-state from a fill that had finished on the GPU, over words the CPU stored after it, or did not name that refusal");
     std::puts("a depth bind after an HTILE Hi-Z patch over a known pending fill or mask clear, or over current memory with no write pending, takes the patched words without a GPU wait, cleared or not; an unregistered after-state, one with no patch write after it, or one read before another write reads the HTILE back");
     return 0;
 }

@@ -4433,6 +4433,7 @@ struct HiZPatchCounters {
     std::atomic<std::uint64_t> fromCurrent{0};
     std::atomic<std::uint64_t> noPending{0};
     std::atomic<std::uint64_t> unknown{0};
+    std::atomic<std::uint64_t> finishedWrite{0};
     std::atomic<std::uint64_t> registered{0};
     std::atomic<std::uint64_t> taken{0};
     std::atomic<std::uint64_t> kept{0};
@@ -4473,7 +4474,7 @@ void reportHiZPatches() {
     auto last = counters.lastReport.load(std::memory_order_relaxed);
     if (nowMs - last < 10000 || !counters.lastReport.compare_exchange_strong(last, nowMs)) return;
     const auto count = [](const std::atomic<std::uint64_t>& value) { return static_cast<unsigned long long>(value.load(std::memory_order_relaxed)); };
-    AgcDriver::ProfilePrint_nid_no_patch("[htile] Hi-Z patches (cumulative): %llu matched (%llu whole-word, %llu keep-low-12), %llu skipped as no-ops over native depth; before-state known from a pending fill %llu, from a pending mask clear %llu, from current memory with no write pending %llu; unknown: %llu no pending write (memory guarded or unreadable), %llu other pending writes; %llu after-states registered on the patch's write, %llu depth binds took one instead of reading the HTILE (%llu of them found it not cleared); %llu patches left to the bind's read with APS5_NO_HTILE_HIZ_AFTER_STATE set\n", count(counters.matched), count(counters.wholeWord), count(counters.matched) - count(counters.wholeWord), count(counters.skipped), count(counters.fromFill), count(counters.fromMask), count(counters.fromCurrent), count(counters.noPending), count(counters.unknown), count(counters.registered), count(counters.taken), count(counters.kept), count(counters.switchedOff));
+    AgcDriver::ProfilePrint_nid_no_patch("[htile] Hi-Z patches (cumulative): %llu matched (%llu whole-word, %llu keep-low-12), %llu skipped as no-ops over native depth; before-state known from a pending fill %llu, from a pending mask clear %llu, from current memory with no write pending %llu; unknown: %llu no pending write (memory guarded or unreadable), %llu other pending writes, %llu over a write that had already finished on the GPU; %llu after-states registered on the patch's write, %llu depth binds took one instead of reading the HTILE (%llu of them found it not cleared); %llu patches left to the bind's read with APS5_NO_HTILE_HIZ_AFTER_STATE set\n", count(counters.matched), count(counters.wholeWord), count(counters.matched) - count(counters.wholeWord), count(counters.skipped), count(counters.fromFill), count(counters.fromMask), count(counters.fromCurrent), count(counters.noPending), count(counters.unknown), count(counters.finishedWrite), count(counters.registered), count(counters.taken), count(counters.kept), count(counters.switchedOff));
     std::string ranges;
     {
         std::lock_guard lock(counters.rangesMutex);
@@ -6377,6 +6378,8 @@ std::optional<HtileMaskClear> HtileHiZPatchAfter(const Context& context, const H
             after = htileHiZPatchOverCurrent(*recorder, patch, patched);
             if (after.has_value()) counters.fromCurrent.fetch_add(1u, std::memory_order_relaxed);
             else counters.noPending.fetch_add(1u, std::memory_order_relaxed);
+        } else if (recorder->FinishedWriteOverlaps(patch.address, patch.bytes)) {
+            counters.finishedWrite.fetch_add(1u, std::memory_order_relaxed);
         } else if (const auto landed = !overlapsDepthGuard(patch.address, patch.bytes) && GuestMemory::Accessible(reinterpret_cast<const void*>(patch.address), patch.bytes) ? htileAfterPendingFills(*recorder, patch.address, patch.bytes) : std::nullopt) {
             counters.fromFill.fetch_add(1u, std::memory_order_relaxed);
             after = HtileMaskClear{patch.address, patch.bytes, 0u, patched(*landed)};
@@ -6410,6 +6413,7 @@ HtileHiZPatchStatistics HtileHiZPatchCounts() {
     statistics.fromCurrent = counters.fromCurrent.load();
     statistics.noPending = counters.noPending.load();
     statistics.unknown = counters.unknown.load();
+    statistics.finishedWrite = counters.finishedWrite.load();
     statistics.registered = counters.registered.load();
     statistics.taken = counters.taken.load();
     statistics.kept = counters.kept.load();

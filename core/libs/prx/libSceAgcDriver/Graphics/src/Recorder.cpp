@@ -5067,6 +5067,15 @@ bool Recorder::PendingWriteSettled(std::uint64_t address, std::size_t bytes) con
     return true;
 }
 
+bool Recorder::FinishedWriteOverlaps(std::uint64_t address, std::size_t bytes) const {
+    if (bytes == 0) return false;
+    const auto end = address + bytes;
+    for (const auto& batch : inFlight) {
+        if (overlaps(*batch, address, end) && signaled(*batch)) return true;
+    }
+    return false;
+}
+
 std::vector<std::uint64_t> Recorder::StampedNotesSince(std::uint64_t note) const {
     std::vector<std::uint64_t> notes;
     const auto collect = [&](const Batch& batch) {

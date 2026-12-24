@@ -168,6 +168,7 @@ struct HtileHiZPatchStatistics {
     std::uint64_t fromCurrent = 0;
     std::uint64_t noPending = 0;
     std::uint64_t unknown = 0;
+    std::uint64_t finishedWrite = 0;
     std::uint64_t registered = 0;
     std::uint64_t taken = 0;
     std::uint64_t kept = 0;
