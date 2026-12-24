@@ -81,6 +81,11 @@ int main() {
     for (std::uint32_t i = 0; i < 0x4000; ++i) Require(static_cast<std::uint8_t*>(native->workspace)[i] == 0);
     Require(sceFontRendererSetOutlineBufferPolicy(renderer, 0, 0x8000, 0) == SCE_FONT_OK);
     Require(sceFontRendererGetOutlineBufferSize(renderer, &size) == SCE_FONT_OK && size == 0x8000);
+    for (const std::uint64_t policy : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{0x80000000ull}, std::uint64_t{0xffffffffffffffffull}}) {
+        Require(sceFontRendererSetOutlineBufferPolicy(renderer, policy, 0x8000, 0) == SCE_FONT_OK);
+        Require(sceFontRendererGetOutlineBufferSize(renderer, &size) == SCE_FONT_OK && size == 0x8000);
+    }
+    Require(sceFontRendererSetOutlineBufferPolicy(renderer, 0xffffffffffffffffull, 0x10000, 0x8000) == SCE_FONT_ERROR_INVALID_PARAMETER);
     Require(sceFontRendererSetOutlineBufferPolicy(renderer, 0, 0x10000, 0x8000) == SCE_FONT_ERROR_INVALID_PARAMETER);
     Require(sceFontRendererSetOutlineBufferPolicy(renderer, 0, 0x2000, 0x10000) == SCE_FONT_OK);
     Require(sceFontRendererGetOutlineBufferSize(renderer, &size) == SCE_FONT_OK && size == 0x8000);
@@ -113,6 +118,7 @@ int main() {
     Require(sceFontRendererGetOutlineBufferSize(nullptr, &size) == SCE_FONT_ERROR_INVALID_RENDERER);
     Require(sceFontRendererResetOutlineBuffer(nullptr) == SCE_FONT_ERROR_INVALID_RENDERER);
     Require(sceFontRendererSetOutlineBufferPolicy(nullptr, 0, 0, 0) == SCE_FONT_ERROR_INVALID_RENDERER);
+    Require(sceFontRendererSetOutlineBufferPolicy(nullptr, 1, 0x10000, 0x8000) == SCE_FONT_ERROR_INVALID_RENDERER);
     Font::RendererNative notARenderer{};
     Require(sceFontRendererGetOutlineBufferSize(static_cast<FontRenderer>(&notARenderer), &size) == SCE_FONT_ERROR_INVALID_RENDERER);
     Require(sceFontRendererResetOutlineBuffer(static_cast<FontRenderer>(&notARenderer)) == SCE_FONT_ERROR_INVALID_RENDERER);

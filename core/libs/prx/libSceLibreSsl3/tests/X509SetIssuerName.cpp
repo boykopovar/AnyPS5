@@ -185,6 +185,18 @@ void DuplicatesAndReplaces() {
     Require(allocations.empty());
 }
 
+void ModifiedSourceIsReencoded() {
+    TestName source("modified.example");
+    source.Get()->modified = 1;
+    auto* copy = X509_NAME_dup_nid_no_patch(source.Get());
+    Require(copy != nullptr);
+    Require(copy->modified == 0 && copy->bytes != nullptr && copy->entries != nullptr);
+    Require(Text(copy, 13) == "modified.example");
+    Require(source.Get()->modified == 1 && source.Get()->bytes == nullptr);
+    X509_NAME_free_nid_no_patch(copy);
+    Require(allocations.empty());
+}
+
 void DeepCopiesValuesAndObjects() {
     LibreSsl3CertificateInfo info{};
     LibreSsl3Certificate certificate{};
@@ -320,7 +332,7 @@ void PartialAllocationFailuresReachDynamicObjectFields() {
 }
 
 int main() {
-    std::array<void*, 7> heapApi{reinterpret_cast<void*>(Allocate_nid_no_patch),
+    std::array<void*, 10> heapApi{reinterpret_cast<void*>(Allocate_nid_no_patch),
         reinterpret_cast<void*>(Free_nid_no_patch), reinterpret_cast<void*>(Callocate_nid_no_patch),
         reinterpret_cast<void*>(Reallocate_nid_no_patch), reinterpret_cast<void*>(UnexpectedAlign_nid_no_patch),
         reinterpret_cast<void*>(UnexpectedRealign_nid_no_patch), reinterpret_cast<void*>(UnexpectedPosixAlign_nid_no_patch)};
@@ -328,6 +340,7 @@ int main() {
     RejectsBadInput();
     DuplicatesAndReplaces();
     DeepCopiesValuesAndObjects();
+    ModifiedSourceIsReencoded();
     AllocationFailuresKeepThePreviousName();
     PartialAllocationFailuresReachDynamicObjectFields();
     CopiesEmptyAndZeroLengthValues();

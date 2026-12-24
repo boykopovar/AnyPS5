@@ -37,6 +37,8 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_STAGE_POOL_REUSE",
     "APS5_INDEX_IN_PLACE_BEHIND_WRITER",
     "APS5_WIDE_LIBRARY_KEYS",
+    "APS5_NO_DISPATCH_RELOCATION",
+    "APS5_NO_MOVED_RECIPES",
     "APS5_NO_FINISHER_PREPARE",
     "APS5_NO_WIDE_TABLE_COPY_HLE",
     "APS5_NO_SAMPLED_LOOKUP_MEMO",
@@ -47,11 +49,14 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_PENDING_WRITE_BLOCKS",
     "APS5_VERIFY_PENDING_WRITE_BLOCKS",
     "APS5_NO_SNAPSHOT_DIGEST",
+    "APS5_NO_DIGEST_ALIAS_MEMO",
     "APS5_NO_RESIDENT_RANGES",
     "APS5_NO_HASHED_RECORD_INDICES",
     "APS5_WINDOW_SELECTS",
     "APS5_BINDLESS_KEEP_RECENT",
     "APS5_SPLIT_WAVE_GROUPS",
+    "APS5_NO_SHADOW_OVERLAY_CACHE",
+    "APS5_KEEP_INPUT_MIRRORS",
 };
 
 struct SwitchValues {
@@ -77,6 +82,8 @@ struct SwitchValues {
             std::getenv("APS5_NO_STAGE_POOL_REUSE") != nullptr,
             std::getenv("APS5_INDEX_IN_PLACE_BEHIND_WRITER") != nullptr,
             std::getenv("APS5_WIDE_LIBRARY_KEYS") != nullptr,
+            std::getenv("APS5_NO_DISPATCH_RELOCATION") != nullptr,
+            std::getenv("APS5_NO_MOVED_RECIPES") != nullptr,
             std::getenv("APS5_NO_FINISHER_PREPARE") != nullptr,
             std::getenv("APS5_NO_WIDE_TABLE_COPY_HLE") != nullptr,
             std::getenv("APS5_NO_SAMPLED_LOOKUP_MEMO") != nullptr,
@@ -87,11 +94,14 @@ struct SwitchValues {
             std::getenv("APS5_NO_PENDING_WRITE_BLOCKS") != nullptr,
             std::getenv("APS5_VERIFY_PENDING_WRITE_BLOCKS") != nullptr,
             std::getenv("APS5_NO_SNAPSHOT_DIGEST") != nullptr,
+            std::getenv("APS5_NO_DIGEST_ALIAS_MEMO") != nullptr,
             std::getenv("APS5_NO_RESIDENT_RANGES") != nullptr,
             std::getenv("APS5_NO_HASHED_RECORD_INDICES") != nullptr,
             std::getenv("APS5_WINDOW_SELECTS") != nullptr,
             std::getenv("APS5_BINDLESS_KEEP_RECENT") != nullptr,
             std::getenv("APS5_SPLIT_WAVE_GROUPS") != nullptr,
+            std::getenv("APS5_NO_SHADOW_OVERLAY_CACHE") != nullptr,
+            std::getenv("APS5_KEEP_INPUT_MIRRORS") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }

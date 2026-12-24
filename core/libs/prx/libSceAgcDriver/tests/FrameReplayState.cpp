@@ -15,6 +15,9 @@
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#ifdef __APPLE__
+#include <sys/mman.h>
+#endif
 #include "GuestMemoryLifetimeSupport.hpp"
 #include <iterator>
 #include <limits>
@@ -67,7 +70,7 @@ std::byte* allocate(std::size_t size, bool gpu = true) {
     auto* bytes = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(size, 65536));
     check(bytes != nullptr, "guest allocation failed");
     GuestArena::GuestArenaCommit_nid_postfix(bytes, size, 0x04, size);
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(bytes, size);
 #endif
     GuestAllocations::Mutation mutation;
@@ -111,7 +114,7 @@ void testMemoryOrder(const std::filesystem::path& directory) {
 }
 
 void testReusedMemory(const std::filesystem::path& directory) {
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
     constexpr std::size_t Size = 2 * FrameCaptureWriter::BlockBytes;
     auto* bytes = allocate(Size);
     auto* cpu = allocate(FrameCaptureWriter::BlockBytes, false);
@@ -136,7 +139,7 @@ void testReusedMemory(const std::filesystem::path& directory) {
 }
 
 void testSharedPage(const std::filesystem::path& directory) {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     constexpr std::size_t Page = 65536;
     auto* page = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(Page, Page));
     check(page != nullptr, "guest reservation failed");
@@ -249,6 +252,36 @@ void testPartialWalk(const std::filesystem::path& directory) {
     const auto next = reset();
     check(restored() && next.rewritten == 4096u, "the reset after one whose write walks failed partway did not rewrite exactly the page written since");
     check(reset().compared == 0, "the writes of a reset after a partial walk counted as writes of the next pass");
+}
+
+void testSinglePageCut(const std::filesystem::path& directory) {
+    constexpr std::size_t Block = 65536;
+    auto* const bytes = allocate(Block);
+    std::uintptr_t base = 0;
+    std::size_t arenaSize = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&base, &arenaSize);
+    FrameCaptureWriter writer(directory);
+    writer.WriteRange(address(bytes), Block, FrameRangeKind::Watched, ReadWrite, FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu);
+    writer.Finish("{\"arena_base\":" + std::to_string(base) + "}");
+    const FrameCaptureReader reader(directory);
+    const auto skipped = restoreMemory(reader);
+    check(skipped.bytes == 0, "the captured range was skipped");
+    static_cast<void>(watchBaseline(reader, skipped));
+    constexpr std::size_t Page = 4096;
+    const auto page = address(bytes) + 3 * Page;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> changed;
+    const auto baseline = AgcDriver::GuestMemory::ChangedSince(page, Page, 0, changed);
+    check(baseline != 0 && AgcDriver::GuestMemory::UnchangedSince(page, Page, baseline), "the page was not proven unchanged after its baseline walk");
+    bytes[3 * Page + 7] = ~bytes[3 * Page + 7];
+    AgcDriver::GuestMemory::SetChangedSinceWalkFailureForTest(true);
+    try {
+        AgcDriver::GuestMemory::ChangedSince(page, Page, baseline, changed);
+    } catch (...) {
+        AgcDriver::GuestMemory::SetChangedSinceWalkFailureForTest(false);
+        throw;
+    }
+    AgcDriver::GuestMemory::SetChangedSinceWalkFailureForTest(false);
+    check(!AgcDriver::GuestMemory::UnchangedSince(page, Page, baseline), "a write found by a single-page walk that failed was recorded with the generation of the baseline and lost");
 }
 
 void testLargeRange(const std::filesystem::path& directory) {
@@ -483,10 +516,36 @@ void testWatchedExisting(const std::filesystem::path& directory) {
 #endif
 }
 
+void testWatchedRestore(const std::filesystem::path& directory) {
+#if defined(__linux__) || defined(__APPLE__)
+    constexpr std::size_t Size = 65536;
+    auto* page = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(Size, Size));
+    check(page != nullptr, "guest reservation failed");
+    GuestArena::GuestArenaRelease_nid_postfix(page, Size);
+    std::uintptr_t base = 0;
+    std::size_t arenaSize = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&base, &arenaSize);
+    FrameCaptureWriter writer(directory);
+    writer.WriteRange(address(page), Size, FrameRangeKind::Watched, ReadWrite, FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu);
+    writer.Finish("{\"arena_base\":" + std::to_string(base) + "}");
+    const FrameCaptureReader reader(directory);
+    const auto skipped = restoreMemory(reader);
+    check(skipped.bytes == 0, "a watched range was skipped");
+    check(GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(address(page), Size), "the replay did not put a watched range under the write watch");
+#else
+    static_cast<void>(directory);
+#endif
+}
+
 void testHostNeighbors(const std::filesystem::path& directory) {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
-    void* mapped = mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#ifdef __APPLE__
+    void* const hint = reinterpret_cast<void*>(0x400000000000ull);
+#else
+    void* const hint = nullptr;
+#endif
+    void* mapped = mmap(hint, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     check(mapped != MAP_FAILED, "host allocation failed");
     auto* occupied = static_cast<std::byte*>(mapped);
     auto* available = occupied + page;
@@ -1837,7 +1896,7 @@ void testShaderCode(const std::filesystem::path& directory, bool host, std::stri
     auto* shader = reinterpret_cast<Shader*>(bytes);
     auto* code = bytes + (1u << 19) + 256;
     constexpr std::size_t CodeBytes = 3 * FrameCaptureWriter::BlockBytes;
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
     if (host) {
 #ifdef _WIN32
         auto* memory = static_cast<std::byte*>(VirtualAlloc(nullptr, CodeBytes + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -1877,7 +1936,7 @@ void testShaderCode(const std::filesystem::path& directory, bool host, std::stri
 #ifdef _WIN32
         DWORD previous = 0;
         check(VirtualProtect(hostMemory, CodeBytes + 4096, PAGE_READONLY, &previous) != 0, "cannot protect host shader pages");
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
         check(mprotect(hostMemory, CodeBytes + 4096, PROT_READ) == 0, "cannot protect host shader pages");
 #endif
     }
@@ -2232,6 +2291,7 @@ int main(int argc, char** argv) {
         else if (mode == "watched_existing") testWatchedExisting(directory);
         else if (mode == "sub_page_resets") testSubPageResets(directory);
         else if (mode == "partial_walk") testPartialWalk(directory);
+        else if (mode == "single_page_cut") testSinglePageCut(directory);
         else if (mode == "large_range") testLargeRange(directory);
         else if (mode == "flushed_owner") {
             if (!testFlushedOwner(directory)) return 77;
@@ -2240,6 +2300,7 @@ int main(int argc, char** argv) {
             if (!testUntouchedGpuOwner(directory)) return 77;
         }
         else if (mode == "host_neighbors") testHostNeighbors(directory);
+        else if (mode == "watched_restore") testWatchedRestore(directory);
         else if (mode == "mapper_host_range") testMapperHostRange(directory);
         else if (mode == "host_owner") testHostOwner(directory);
         else if (mode == "unsorted_host_ranges") testUnsortedHostRanges(directory);
