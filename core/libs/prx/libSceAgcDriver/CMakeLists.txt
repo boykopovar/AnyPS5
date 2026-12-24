@@ -653,6 +653,7 @@ target_link_libraries(libSceAgcDriver PRIVATE
         anyps5_thermal_reader
         jpeg_turbo
         libzstd_static
+        mbedcrypto
         ${CMAKE_DL_LIBS}
 )
 if(WIN32)
@@ -1127,6 +1128,7 @@ if(AGC_BUILD_VISUAL_TEST)
             libc
             libkernel
             jpeg_turbo
+            mbedcrypto
     )
     add_dependencies(agc_driver_visual_test agc_trace_revision)
 
