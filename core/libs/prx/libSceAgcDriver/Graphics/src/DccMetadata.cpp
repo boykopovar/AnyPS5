@@ -778,6 +778,21 @@ bool KeyFastPath() {
     return enabled;
 }
 
+namespace {
+
+using UntrackedKeyStamp = std::array<std::uint64_t, 5>;
+
+UntrackedKeyStamp untrackedKeyStamp(std::uint64_t address, std::size_t count) {
+    const auto epoch = GuestMemory::CollectEpoch();
+    if (epoch == 0) return {};
+    const auto hint = GuestMemory::UntrackedHint(address, count);
+    const auto* recorder = Recorder::Active();
+    const UntrackedKeyStamp stamp{hint != 0 ? 2u : 1u, hint != 0 ? hint : epoch, GuestMemory::NewestStamp(address, count), GuestMemory::ForgetStamp(address, count), recorder != nullptr ? recorder->NewestWriteNote(address, count) : 0};
+    return (GuestMemory::ForgetSerial() & 1u) == 0 ? stamp : UntrackedKeyStamp{};
+}
+
+}
+
 DccKeys ProvedClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes, DccKeyProof& proof) {
     if (resource.dccAddress == 0) return DccKeys::Uncompressed;
     auto& counters = Proofs();
@@ -798,9 +813,14 @@ DccKeys ProvedClearKeys(const GuestTextureResource& resource, std::uint64_t gues
         counters.proved.fetch_add(1, std::memory_order_relaxed);
         return proof.keys;
     }
+    const auto untracked = count != 0 && collected == 0 && GuestMemory::GpuMutex().HeldByThisThread() ? untrackedKeyStamp(resource.dccAddress, count) : UntrackedKeyStamp{};
+    if (untracked[0] != 0 && proof.untracked == untracked) {
+        counters.proved.fetch_add(1, std::memory_order_relaxed);
+        return proof.keys;
+    }
     bool memoized = false;
     const auto keys = textureClearKeys(resource, guestBytes, memoized, HtileSample::Unknown);
-    bool stable = collected != 0 && !memoized;
+    bool stable = (collected != 0 || untracked[0] != 0) && !memoized;
     if (stable) {
         // After the scan: a write noted since the collect is stamped above it anyway; one noted
         // before it may still land after the bytes were read.
@@ -813,7 +833,7 @@ DccKeys ProvedClearKeys(const GuestTextureResource& resource, std::uint64_t gues
             stable = !Recorder::SnapshotWriteOverlaps(resource.dccAddress, count);
         }
     }
-    proof = stable ? DccKeyProof{keys, collected} : memoized && collected != 0 ? PendingKeyProof(resource, guestBytes, keys) : DccKeyProof{};
+    proof = stable ? DccKeyProof{keys, collected, 0, 0, untracked} : memoized && collected != 0 ? PendingKeyProof(resource, guestBytes, keys) : DccKeyProof{};
     counters.scanned.fetch_add(1, std::memory_order_relaxed);
     if (!stable) counters.unstable.fetch_add(1, std::memory_order_relaxed);
     return keys;
@@ -857,16 +877,21 @@ DccKeys ProvedCurrentDccKeys(std::uint64_t metaAddress, std::uint64_t surfaceByt
         counters.rangeProved.fetch_add(1, std::memory_order_relaxed);
         return proof.keys;
     }
+    const auto untracked = collected == 0 ? untrackedKeyStamp(metaAddress, count) : UntrackedKeyStamp{};
+    if (untracked[0] != 0 && proof.address == metaAddress && proof.count == count && proof.untracked == untracked) {
+        counters.rangeProved.fetch_add(1, std::memory_order_relaxed);
+        return proof.keys;
+    }
     bool memoized = false;
     const auto keys = currentDccKeys(metaAddress, count, memoized);
-    bool stable = collected != 0 && !memoized;
+    bool stable = (collected != 0 || untracked[0] != 0) && !memoized;
     if (stable) {
         if (auto* recorder = Recorder::Active(); recorder != nullptr) {
             const auto info = recorder->DescribePendingWrite(metaAddress, count);
             stable = !info.has_value() || info->signaled;
         }
     }
-    proof = stable ? DccRangeProof{metaAddress, count, keys, collected} : DccRangeProof{};
+    proof = stable ? DccRangeProof{metaAddress, count, keys, collected, untracked} : DccRangeProof{};
     counters.rangeScanned.fetch_add(1, std::memory_order_relaxed);
     return keys;
 }

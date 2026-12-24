@@ -6,6 +6,7 @@
 #endif
 #include <vulkan/vulkan.h>
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -77,6 +78,7 @@ struct DccKeyProof {
     std::uint64_t generation = 0;
     std::uint64_t pendingNote = 0;
     std::uint64_t pendingRecorder = 0;
+    std::array<std::uint64_t, 5> untracked{};
 };
 // TextureClearKeys with the scan skipped while the key range is unchanged since `proof` was taken
 // (CollectWrites over the keys, then UnchangedSince its generation), so a surface's keys are scanned
@@ -114,6 +116,7 @@ struct DccRangeProof {
     std::uint64_t count = 0;
     DccKeys keys = DccKeys::Uncompressed;
     std::uint64_t generation = 0;
+    std::array<std::uint64_t, 5> untracked{};
 };
 DccKeys ProvedCurrentDccKeys(std::uint64_t metaAddress, std::uint64_t surfaceBytes, DccRangeProof& proof);
 // A surface's texels as a read sees them: the guest bytes, or the clear value of fast-cleared keys.
