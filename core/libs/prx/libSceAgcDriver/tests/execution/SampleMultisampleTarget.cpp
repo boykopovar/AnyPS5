@@ -1622,6 +1622,11 @@ void HtileHiZPatchWholeWord(AgcDriver::VulkanDevice& device) {
     halfMask.insert(halfMask.begin() + 27, 0x88050404u);
     Require(MatchHtileClearedHiZPatch(halfMask, userData, compute, wave32Packet, 0u).has_value(), "a wave32 kernel that keeps one word's changed lanes in the next register before comparing another word was not recognized as the HTILE Hi-Z patch");
     Require(!MatchHtileClearedHiZPatch(halfMask, userData, compute, packet, 0u), "a wave64 kernel that reads the high half of a compare mask as another word's changed lanes was recognized as the HTILE Hi-Z patch");
+    auto lowHalfOr = HtileHiZWholeWordCode;
+    lowHalfOr[32] = 0x88040406u;
+    lowHalfOr[33] = 0x88ea6a04u;
+    Require(MatchHtileClearedHiZPatch(lowHalfOr, userData, compute, wave32Packet, 0u).has_value(), "a wave32 kernel that joins two words' changed lanes with s_or_b32 was not recognized as the HTILE Hi-Z patch");
+    Require(!MatchHtileClearedHiZPatch(lowHalfOr, userData, compute, packet, 0u), "a wave64 kernel that joins two words' changed lanes with s_or_b32, which drops the high half of one mask, was recognized as the HTILE Hi-Z patch");
     std::puts("the whole-word HTILE Hi-Z patch kernel replaces cleared tiles only and is recognized by what it stores, not by its registers");
 }
 

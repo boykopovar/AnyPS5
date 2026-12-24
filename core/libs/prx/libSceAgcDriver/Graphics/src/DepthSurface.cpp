@@ -6254,7 +6254,7 @@ std::optional<bool> htileHiZPatchForm(std::span<const std::uint32_t> code, std::
             case Op::SOrB64: {
                 const auto a = read(instruction.source0);
                 const auto b = read(instruction.source1);
-                if (a.kind != HiZValue::Changed || b.kind != HiZValue::Changed || a.form != b.form) return std::nullopt;
+                if (a.kind != HiZValue::Changed || b.kind != HiZValue::Changed || a.form != b.form || (wave64 && instruction.op == Op::SOrB32)) return std::nullopt;
                 if (!write(instruction.destination, {HiZValue::Changed, a.value | b.value, a.form}, instruction.op == Op::SOrB64)) return std::nullopt;
                 break;
             }
