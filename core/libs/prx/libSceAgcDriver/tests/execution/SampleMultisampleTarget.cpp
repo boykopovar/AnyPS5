@@ -2527,6 +2527,7 @@ void BufferPublication(std::unique_ptr<AgcDriver::VulkanDevice>& device) {
     using namespace AgcDriver::Graphics;
     Block block(4u * BlockBytes);
     Block output(2u * 1024u * 1024u);
+    Block movedSource(4u * BlockBytes);
     struct ReleaseDevice {
         std::unique_ptr<AgcDriver::VulkanDevice>& value;
         ~ReleaseDevice() { value.reset(); }
@@ -2602,7 +2603,6 @@ void BufferPublication(std::unique_ptr<AgcDriver::VulkanDevice>& device) {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         MultisampleTargetView(context, unused);
     }
-    Block movedSource(4u * BlockBytes);
     const auto movedColor = DecodeTarget(movedSource);
     Draw(*device, TargetState(movedColor));
     NoteColorMetadataFill(movedSource.Address(), static_cast<std::size_t>(MultisampledColorBytes(movedColor)), FillOnes);
