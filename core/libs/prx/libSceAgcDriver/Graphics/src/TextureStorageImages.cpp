@@ -79,44 +79,37 @@ void StorageTexture::imageBarrier(VkCommandBuffer commands, VkPipelineStageFlags
     context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, source, destination, flags, memoryCount, memoryBarriers, bufferCount, bufferBarriers, static_cast<std::uint32_t>(extraMipImages.size() + 1u), barriers.data());
 }
 
-void StorageTexture::selectCopyRegions(VkImage target, std::span<const VkBufferImageCopy> regions, std::vector<VkBufferImageCopy>& selected) const {
-    selected.clear();
-    for (const auto& region : regions) {
-        const auto level = region.imageSubresource.mipLevel;
-        if (Image(level) != target) continue;
-        selected.push_back(region);
-        selected.back().imageSubresource.mipLevel = ImageMipLevel(level);
-    }
-}
-
-void StorageTexture::copyBufferToImage(VkCommandBuffer commands, VkBuffer source, VkImage destination, VkImageLayout layout, std::uint32_t count, const VkBufferImageCopy* regions) const {
-    Require(destination == image, "storage upload names another image");
+void StorageTexture::forEachCopyImage(std::span<const VkBufferImageCopy> regions, const auto& copy) const {
     if (extraMipImages.empty()) {
-        context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, source, destination, layout, count, regions);
+        copy(image, static_cast<std::uint32_t>(regions.size()), regions.data());
         return;
     }
     std::vector<VkBufferImageCopy> selected;
-    selected.reserve(count);
-    for (std::uint32_t physical = 0; physical <= extraMipImages.size(); ++physical) {
-        const auto handle = physical == 0u ? image : extraMipImages[physical - 1u]->image;
-        selectCopyRegions(handle, {regions, count}, selected);
-        if (!selected.empty()) context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, source, handle, layout, static_cast<std::uint32_t>(selected.size()), selected.data());
-    }
+    selected.reserve(regions.size());
+    const auto copySelected = [&](VkImage target) {
+        selected.clear();
+        for (const auto& region : regions) {
+            const auto level = region.imageSubresource.mipLevel;
+            if (Image(level) != target) continue;
+            selected.push_back(region);
+            selected.back().imageSubresource.mipLevel = ImageMipLevel(level);
+        }
+        if (!selected.empty()) copy(target, static_cast<std::uint32_t>(selected.size()), selected.data());
+    };
+    copySelected(image);
+    for (const auto& extra : extraMipImages) copySelected(extra->image);
 }
 
-void StorageTexture::copyImageToBuffer(VkCommandBuffer commands, VkImage source, VkImageLayout layout, VkBuffer destination, std::uint32_t count, const VkBufferImageCopy* regions) const {
-    Require(source == image, "storage readback names another image");
-    if (extraMipImages.empty()) {
-        context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, source, layout, destination, count, regions);
-        return;
-    }
-    std::vector<VkBufferImageCopy> selected;
-    selected.reserve(count);
-    for (std::uint32_t physical = 0; physical <= extraMipImages.size(); ++physical) {
-        const auto handle = physical == 0u ? image : extraMipImages[physical - 1u]->image;
-        selectCopyRegions(handle, {regions, count}, selected);
-        if (!selected.empty()) context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, handle, layout, destination, static_cast<std::uint32_t>(selected.size()), selected.data());
-    }
+void StorageTexture::copyBufferToImage(VkCommandBuffer commands, VkBuffer source, std::span<const VkBufferImageCopy> regions) const {
+    forEachCopyImage(regions, [&](VkImage target, std::uint32_t count, const VkBufferImageCopy* copies) {
+        context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, source, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, copies);
+    });
+}
+
+void StorageTexture::copyImageToBuffer(VkCommandBuffer commands, VkBuffer destination, std::span<const VkBufferImageCopy> regions) const {
+    forEachCopyImage(regions, [&](VkImage source, std::uint32_t count, const VkBufferImageCopy* copies) {
+        context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination, count, copies);
+    });
 }
 
 void StorageTexture::clearColorImage(VkCommandBuffer commands, VkImage destination, VkImageLayout layout, const VkClearColorValue* value, std::uint32_t count, const VkImageSubresourceRange* ranges) const {
