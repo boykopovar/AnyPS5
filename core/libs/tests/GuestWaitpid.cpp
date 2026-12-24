@@ -3,7 +3,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/System/include/ProcessWait.hpp"
 #include <cstdlib>
-#include <exception>
+#include <cstring>
 #include <initializer_list>
 #include <limits>
 #ifdef __linux__
@@ -42,15 +42,13 @@ int main() {
     kept = untouched;
     Require(waitpid_nid_postfix(child, &kept, 8 | 1) == child && kept == 0x700);
     GuestResourceUsage usage{};
-    bool refused = false;
-    try {
-        WaitProcess_nid_no_patch(child, &kept, 8, &usage);
-    } catch (const std::exception&) {
-        refused = true;
-    }
-    Require(refused);
     kept = untouched;
-    Require(waitpid_nid_postfix(child, &kept, 0) == child && kept == 0x700);
+    Require(WaitProcess_nid_no_patch(child, &kept, 8, &usage) == child && kept == 0x700);
+    Require(usage.ru_maxrss > 0);
+    GuestResourceUsage reaped{};
+    kept = untouched;
+    Require(WaitProcess_nid_no_patch(child, &kept, 0, &reaped) == child && kept == 0x700);
+    Require(std::memcmp(&usage, &reaped, sizeof(usage)) == 0);
     RequireFailure(child, 8, noChild);
     RequireFailure(std::numeric_limits<int>::min(), 8, noSuchProcess);
 #endif
