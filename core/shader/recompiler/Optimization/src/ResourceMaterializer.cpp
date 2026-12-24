@@ -376,9 +376,10 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
         const bool packedSixteen = format == IrBufferFormat::Format16UNorm || format == IrBufferFormat::Format16UInt || format == IrBufferFormat::Format16SInt || format == IrBufferFormat::Format8_8UNorm || format == IrBufferFormat::Format8_8UInt || format == IrBufferFormat::Format8_8SInt;
         const bool measured = base.packed ? packedEight || (base.byElements == 2u && packedSixteen)
                                           : base.byElements == 4u ? base.byComponents == 1u && eightBit : base.byElements == 2u && (base.byComponents == 1u ? eightBit || sixteenBit : base.byComponents == 2u && eightBitPair);
-        if (!measured || (storage && table) || ((!base.packed || storage) && descriptorImageSwizzle(descriptor) != ShaderImageIdentitySwizzle) || rawImageType(descriptor) != ImageType::Color2D) {
+        if (!measured || (storage && table) || (storage && descriptorImageSwizzle(descriptor) != ShaderImageIdentitySwizzle) || rawImageType(descriptor) != ImageType::Color2D) {
             return rejectImage(PoisonReason::InvalidFormat, base.packed ? "MIMG PCK2/PCK4 requires a 2D UNORM, UINT or SINT image whose elements fill one dword: R8, R16 or RG8 for PCK2, R8 for PCK4"
-                                                                     : "MIMG BY2/BY4 requires an identity-swizzled 2D image whose elements fill one dword: R8, R16 or RG8 for BY2, R8 for BY4");
+                                                                     : storage ? "MIMG BY2/BY4 stores require an identity-swizzled 2D image whose elements fill one dword: R8, R16 or RG8 for BY2, R8 for BY4"
+                                                                     : "MIMG BY2/BY4 loads require a 2D image whose elements fill one dword: R8, R16 or RG8 for BY2, R8 for BY4");
         }
         if (!base.packed) decoded.byTexelBytes = eightBit ? 1u : 2u;
     }
@@ -2843,7 +2844,7 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
                     }
                     element[1] = (element[1] & ~(0x1ffu << 20u)) | (static_cast<std::uint32_t>(viewFormat) << 20u);
                 }
-                if (mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits || image.packed) element[3] = (element[3] & ~0xfffu) | ShaderImageIdentitySwizzle;
+                if (mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits || image.packed || image.byElements != 0u) element[3] = (element[3] & ~0xfffu) | ShaderImageIdentitySwizzle;
                 const auto kind = DescriptorBindingForImage(mode);
                 const auto hash = hashWords(element, (static_cast<std::uint64_t>(image.atomic64) << 25u) ^ (static_cast<std::uint64_t>(image.atomic) << 24u) ^ (static_cast<std::uint64_t>(mode.dimension) << 16u) ^ (static_cast<std::uint64_t>(mode.depthCompare) << 8u) ^ static_cast<std::uint64_t>(kind));
                 auto index = elementIndex.Find(hash, [&](std::uint32_t known) {
@@ -3248,7 +3249,7 @@ BindlessInterfaceRegistry& bindlessInterfaces() {
 }
 
 bool ResourceMaterializer::BindlessCandidate(const ImageResource& image, IrShaderStage stage) {
-    if (stage == IrShaderStage::Unknown || stage == IrShaderStage::Fetch || stage == IrShaderStage::Mesh) return false;
+    if (stage == IrShaderStage::Unknown || stage == IrShaderStage::Fetch) return false;
     return image.table != NoTable && !image.nestedTable && !image.packed && image.byElements == 0u && image.resourceClass == ImageResourceClass::Sampled && image.tableOperation == TableOperation::Supported;
 }
 

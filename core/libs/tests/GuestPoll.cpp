@@ -12,6 +12,7 @@
 #endif
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
+#include "HighPriorityProcess.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
 #include <array>
@@ -994,6 +995,7 @@ static void PollsIgnoringEofByWhatIsQueued() {
 }
 
 int main() {
+    Require(RaiseProcessPriority());
     for (const int descriptor : {0, 1, 2}) StandardDescriptorFile(descriptor);
     PollsUrgentData();
     PollsAStreamWhosePeerClosed();

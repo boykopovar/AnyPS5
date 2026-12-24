@@ -395,6 +395,17 @@ void ByLoads(AgcDriver::VulkanDevice& device) {
                 if (artifact != 0u) Require(table.cacheHit && table.artifact == artifact, name + ": runtime format rebuilt BY shader");
                 artifact = table.artifact;
             }
+            for (const auto swizzle : {0xf2eu, 0x924u, 0x000u, 0x249u}) {
+                SetEntry(0u, Descriptor(0u, format, swizzle));
+                const auto name = "table BY/PCK opcode " + std::to_string(opcode) + " format " + std::to_string(format.id) + " swizzle " + std::to_string(swizzle);
+                const auto direct = Run(device, directCode, 0u);
+                CheckBy(direct, format, 0u, elements, dmask, mip, packed, name + " direct");
+                const auto table = Run(device, code->second, 0u);
+                Require(table.tables != 0u && table.log.find("image table:") == std::string::npos, name + ": valid entry rejected:\n" + table.log);
+                CheckBy(table, format, 0u, elements, dmask, mip, packed, name);
+                Require(table.words == direct.words, name + ": direct/table raw-bit mismatch");
+                Require(table.cacheHit && table.artifact == artifacts[dmask], name + ": T# swizzle rebuilt BY shader");
+            }
             Require(Texels == initial, "table BY/PCK load wrote texture storage");
         }
     }
@@ -738,7 +749,6 @@ void RejectedEntries(AgcDriver::VulkanDevice& device) {
         Rejection{2u, 1u, {5u, 1u, 1u}, 0xf2eu},
         Rejection{0x42u, 3u, {20u, 4u, 1u}, Identity},
         Rejection{0x43u, 15u, {11u, 2u, 1u}, Identity},
-        Rejection{0x42u, 3u, {5u, 1u, 1u}, 0xf2eu},
         Rejection{0x70u, 1u, {2u, 1u, 1u}, Identity},
         Rejection{0x70u, 1u, {13u, 2u, 1u}, Identity},
         Rejection{0x70u, 1u, {20u, 4u, 1u}, Identity},
