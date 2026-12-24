@@ -2242,6 +2242,8 @@ void planVertexInput(const Context& context, std::span<const CompiledShader> sha
     if (retained == nullptr) built = BuildVertexInputLayout(context, attributes);
 }
 
+constexpr std::uint64_t MaxZeroPaddedIndexBytes = 64ull << 20u;
+
 DrawPlan planDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, const DrawRecipe* recipe, DrawOutcome& outcome, DrawTimer& timer, const std::vector<std::uint32_t>* earlyKey = nullptr, ResourceCache::Key* scratchKey = nullptr, bool deferKey = false) {
     DrawPlan plan;
     plan.renderOverride = CurrentRenderOverride();
@@ -2270,7 +2272,8 @@ DrawPlan planDraw(const Context& context, const State& state, const Pm4::DrawPar
             return plan;
         }
     } else Require(!state.stages.tessellation && !state.quadList, "indirect draw on a non-vertex path must be resolved by the driver");
-    plan.indexBytes = static_cast<std::uint64_t>(draw.indexCount) * draw.indexSize;
+    Require(draw.indexCount <= draw.indexLimit || static_cast<std::uint64_t>(draw.indexCount) * draw.indexSize <= MaxZeroPaddedIndexBytes, "an indexed draw past MAX_SIZE needs more zero indices than the driver supports");
+    plan.indexBytes = static_cast<std::uint64_t>(draw.GuestIndexCount()) * draw.indexSize;
     const auto indexBytes = plan.indexBytes;
     APS5_LOG_OUT_DEBUG("Index buffer bytes=%llu", static_cast<unsigned long long>(indexBytes));
     Require(indexBytes <= std::numeric_limits<std::size_t>::max(), "index buffer size overflow");
@@ -2402,7 +2405,7 @@ std::uint64_t planNsSince(std::chrono::steady_clock::time_point start) {
 std::vector<std::uint32_t> drawContentKey(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders) {
     if (!EarlyDrawKeys() || shaders.empty() || std::any_of(shaders.begin(), shaders.end(), [](const CompiledShader& shader) { return shader.program == nullptr; })) return {};
     static const bool trimKey = std::getenv("APS5_NO_DRAW_KEY_TRIM") == nullptr;
-    const auto indexBytes = static_cast<std::uint64_t>(draw.indexCount) * draw.indexSize;
+    const auto indexBytes = static_cast<std::uint64_t>(draw.GuestIndexCount()) * draw.indexSize;
     return DrawResourceKey(context, shaders, state.color, static_cast<std::uint32_t>(state.colors.size()), draw.indexAddress, indexBytes, !trimKey);
 }
 
@@ -2471,7 +2474,7 @@ const std::vector<std::uint32_t>* PreparedDrawContentKeyForTest(const PreparedDr
 }
 
 std::vector<std::uint32_t> CommitterContentKeyForTest(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders) {
-    return committerContentKey(context, state, shaders, draw.indexAddress, static_cast<std::uint64_t>(draw.indexCount) * draw.indexSize);
+    return committerContentKey(context, state, shaders, draw.indexAddress, static_cast<std::uint64_t>(draw.GuestIndexCount()) * draw.indexSize);
 }
 
 PreparedDrawCounts TakePreparedDrawCounts() {
@@ -2660,6 +2663,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
             GuestMemory::FlushGpuWrites(draw.indexAddress, static_cast<std::size_t>(indexBytes));
             GuestMemory::CheckRange(reinterpret_cast<const void*>(draw.indexAddress), static_cast<std::size_t>(indexBytes), draw.indexSize);
             const auto readIndex = [&](std::uint32_t idx) -> std::uint32_t {
+                if (idx >= draw.indexLimit) return 0;
                 if (draw.indexSize == 2) {
                     std::uint16_t v = 0;
                     GuestMemory::Read(draw.indexAddress + static_cast<std::uint64_t>(idx) * 2u, std::as_writable_bytes(std::span(&v, 1)), 2);
@@ -2685,19 +2689,21 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         inputs.indexOffset = 0;
         inputs.expandedIndexCount = outputIndexCount;
         inputs.indices = std::move(indexCopy);
-    } else if (draw.indexed && state.primitiveRestart && !context.primitiveListRestart && !state.stages.mesh && (state.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST || state.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST || state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)) {
-        if (indexBytes == 0) {
+    } else if (const bool compacts = draw.indexed && state.primitiveRestart && !context.primitiveListRestart && !state.stages.mesh && (state.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST || state.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST || state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST); compacts || (draw.indexed && draw.indexCount > draw.indexLimit)) {
+        const auto drawnBytes = static_cast<std::size_t>(draw.indexCount) * draw.indexSize;
+        if (drawnBytes == 0) {
             inputs.nothing = true;
             return inputs;
         }
         GuestMemory::FlushGpuWrites(draw.indexAddress, static_cast<std::size_t>(indexBytes));
-        auto compacted = std::make_shared<Buffer>(context, static_cast<std::size_t>(indexBytes), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-        const auto bytes = compacted->Bytes().first(static_cast<std::size_t>(indexBytes));
-        GuestMemory::Read(draw.indexAddress, bytes, draw.indexSize);
-        const auto primitiveSize = state.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ? 1u : state.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ? 2u : 3u;
-        const auto count = draw.indirect ? draw.indexCount : CompactListRestart(bytes, draw.indexSize, primitiveSize);
+        auto compacted = std::make_shared<Buffer>(context, drawnBytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+        const auto bytes = compacted->Bytes().first(drawnBytes);
+        GuestMemory::Read(draw.indexAddress, bytes.first(static_cast<std::size_t>(indexBytes)), draw.indexSize);
+        std::ranges::fill(bytes.subspan(static_cast<std::size_t>(indexBytes)), std::byte{0});
+        const auto primitiveSize = !compacts ? 0u : state.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ? 1u : state.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ? 2u : 3u;
+        const auto count = draw.indirect || !compacts ? draw.indexCount : CompactListRestart(bytes, draw.indexSize, primitiveSize);
         const auto kept = bytes.first(static_cast<std::size_t>(count) * draw.indexSize);
-        const bool restartLeft = draw.indirect.has_value();
+        const bool restartLeft = draw.indirect.has_value() || (!compacts && state.primitiveRestart);
         auto bounds = DrawIndexRange(kept, draw.indexSize, restartLeft);
         constexpr std::uint32_t ZeroFetchSlack = 0x10000u;
         if (const auto zeroFrom = bounds && !shaders.front().program->vertexAttributes.empty() ? ZeroFetchVertex(shaders.front().program->vertexAttributes) : std::nullopt) {
