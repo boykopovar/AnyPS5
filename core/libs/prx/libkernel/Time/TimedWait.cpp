@@ -59,7 +59,7 @@ struct ThreadWaitState {
 };
 
 struct DeferredDrain {
-    void (*run)(void*);
+    bool (*run)(void*);
     void* argument;
 };
 
@@ -286,7 +286,7 @@ void SetDeliveryDrainPostHook(void (*hook)()) {
     DrainPostHook().store(hook, std::memory_order_release);
 }
 
-void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* targetFinished, void (*run)(void*), void* argument) {
+void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* targetFinished, bool (*run)(void*), void* argument) {
     if (const auto hook = DrainPostHook().load(std::memory_order_acquire)) hook();
     bool queued = false;
     {
@@ -299,7 +299,7 @@ void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* target
     if (!queued) run(argument);
 }
 
-void ReapDeliveryDrain() {
+bool ReapDeliveryDrain() {
     std::vector<DeferredDrain> deferred;
     {
         const std::lock_guard lock(drainBoxesLock);
@@ -309,7 +309,10 @@ void ReapDeliveryDrain() {
             drainBoxes.erase(box);
         }
     }
-    for (const auto& entry : deferred) entry.run(entry.argument);
+    bool delivered = false;
+    for (const auto& entry : deferred)
+        if (entry.run(entry.argument)) delivered = true;
+    return delivered;
 }
 
 std::size_t DeliveryDrainPending() {
