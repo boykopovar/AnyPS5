@@ -69,6 +69,7 @@ bool g_graph = false;
 bool g_maintenance8 = false;
 bool g_bindless = false;
 bool g_robust2 = false;
+bool g_wideBufferStores = false;
 bool g_waveLdsMemoryBarriers = false;
 bool g_deviceScopeLdsMemoryBarriers = false;
 bool g_ldsLockFences = false;
@@ -116,6 +117,7 @@ bool Replay(const std::filesystem::path& path) {
     if (g_maintenance8) request.request.target.nonConstantImageOffsets = true;
     if (g_bindless) request.request.target.bindlessImages = true;
     if (g_robust2) request.request.target.robustBufferAccess2 = true;
+    if (g_wideBufferStores) request.request.target.wideBufferStores = true;
     if (g_waveLdsMemoryBarriers) request.request.target.waveLdsMemoryBarriers = true;
     if (g_deviceScopeLdsMemoryBarriers) request.request.target.deviceScopeLdsMemoryBarriers = true;
     if (g_ldsLockFences) request.request.target.ldsLockFences = true;
@@ -309,7 +311,7 @@ int main(int argc, char** argv) {
         arguments.push_back(std::move(argument));
     }
     if (arguments.size() < 2) {
-        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--spanned-shuffle-memory] [--two-lane-span-read-inline] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare\n");
+        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wide-buffer-stores] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--spanned-shuffle-memory] [--two-lane-span-read-inline] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare\n");
         return 2;
     }
     int failures = 0;
@@ -340,6 +342,10 @@ int main(int argc, char** argv) {
         }
         if (arguments[i] == "--robust2") {
             g_robust2 = true;
+            continue;
+        }
+        if (arguments[i] == "--wide-buffer-stores") {
+            g_wideBufferStores = true;
             continue;
         }
         if (arguments[i] == "--wave-lds-memory-barriers") {

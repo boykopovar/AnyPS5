@@ -921,7 +921,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 71u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1396,7 +1396,7 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{70u, 3u}}) {
+    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{71u, 3u}}) {
         auto invalid = first;
         invalid[4] = version;
         invalid[ditherByte] = dither;
@@ -1497,7 +1497,34 @@ void VerifyGcnGuestShadersOption() {
     }
 }
 
+void VerifyWideBufferStores() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    for (const std::uint8_t gcn : {std::uint8_t{0}, std::uint8_t{1}, std::uint8_t{2}}) {
+        for (const bool barycentrics : {false, true}) {
+            ShaderRecompiler::RecompileRequest request{};
+            if (gcn != 0u) request.gcnGuestShaders = gcn == 2u;
+            if (barycentrics) request.graphics.emplace().emulateBarycentrics = true;
+            Require(DecodeBase64(serializer.Serialize(request))[4] == (gcn != 0u ? 69u : 68u));
+            request.target.wideBufferStores = true;
+            const auto encoded = serializer.Serialize(request);
+            auto bytes = DecodeBase64(encoded);
+            const auto flag = bytes.end() - (barycentrics ? 2 : 1);
+            Require(bytes[4] == 70u && *flag == 1u && *(flag - 1) == gcn);
+            const auto replay = serializer.Deserialize(encoded);
+            Require(replay.request.target.wideBufferStores && replay.request.gcnGuestShaders == request.gcnGuestShaders);
+            Require((replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics) == barycentrics);
+            Require(serializer.Serialize(replay.request) == encoded);
+            bytes.erase(flag);
+            bytes[4] = 69u;
+            const auto legacy = serializer.Deserialize(EncodeBase64(bytes));
+            Require(!legacy.request.target.wideBufferStores && legacy.request.gcnGuestShaders == request.gcnGuestShaders);
+            Require((legacy.request.graphics.has_value() && legacy.request.graphics->emulateBarycentrics) == barycentrics);
+        }
+    }
+}
+
 int main() {
+    VerifyWideBufferStores();
     VerifyGcnGuestShadersOption();
     VerifySplitState();
     VerifySampleContexts();
