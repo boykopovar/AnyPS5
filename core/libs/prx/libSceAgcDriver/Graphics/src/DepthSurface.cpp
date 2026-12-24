@@ -1680,6 +1680,11 @@ public:
         return target.stencilAddress != 0 && address < target.stencilAddress + stencilBytes() && target.stencilAddress < end;
     }
 
+    void AppendRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const {
+        ranges.emplace_back(target.address, target.address + depthBytes());
+        if (target.stencilAddress != 0) ranges.emplace_back(target.stencilAddress, target.stencilAddress + stencilBytes());
+    }
+
     bool PlaneCoveredBy(bool stencilPlane, std::span<const std::pair<std::uint64_t, std::uint64_t>> written, std::span<const WrittenStorageExtent> extents) const {
         const auto reaches = [&](std::uint64_t address, std::uint32_t bytesPerTexel) {
             const auto [blockWidth, blockHeight] = DepthBlockExtent(bytesPerTexel);
@@ -4020,11 +4025,13 @@ void releaseRetired(const Context& context) {
             ++it;
             continue;
         }
+        auto& groups = layeredDepths();
+        const auto holds = [&](const auto& group) { return std::ranges::find(group->slices, &surface) != group->slices.end(); };
+        if (recorder != nullptr) recorder->ReserveRetention(1 + static_cast<std::size_t>(std::ranges::count_if(groups, holds)));
         if (!surface.retired) retire(surface);
         std::erase(drawnDepths, &surface);
-        auto& groups = layeredDepths();
         for (auto group = groups.begin(); group != groups.end();) {
-            if (std::find((*group)->slices.begin(), (*group)->slices.end(), &surface) == (*group)->slices.end()) {
+            if (!holds(*group)) {
                 ++group;
                 continue;
             }
@@ -5492,7 +5499,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     std::lock_guard gpu(GuestMemory::GpuMutex());
     settlePendingHtileClear(context, target.address);
     std::unique_lock lock(surfacesMutex());
-    const bool cleared = takeClearedHtile(target);
+    const bool cleared = findClearedHtile(target) != clearedHtiles().end();
     endSurfacesUnderReusedHtile(context, target);
     auto* surface = drawnSurface(context, target);
     if (surface != nullptr && ((overwrittenStencil && surface->PublishedUnderStorage()) || surface->GuestReplacedSincePublication())) {
@@ -5562,6 +5569,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         }
         surface = surfaces().back().get();
     }
+    if (cleared) takeClearedHtile(target);
     bindSurface(context, surface, target, created, cleared, htileCleared, depthWritten, stencilTested, stencilWritten, std::span<DepthSurface* const>(&surface, 1));
     drawnDepths.assign(1, surface);
     return surface->view;
@@ -5743,12 +5751,25 @@ std::uint64_t KeepNewerDepthUnits(std::uint64_t address, std::size_t bytes, std:
     return generation;
 }
 
+namespace {
+
+bool holdsPendingResults(const DepthSurface& surface, std::uint64_t address, std::size_t bytes) {
+    const bool pending = surface.pendingClear != 0u || surface.AnyStale() || surface.stencilStale || surface.stencilFill.has_value() || surface.depthFill.has_value();
+    return surface.active->load(std::memory_order_acquire) && !surface.retired && pending && surface.Overlaps(address, bytes);
+}
+
+}
+
 bool DepthSurfacePendingResultsOverlap(std::uint64_t address, std::size_t bytes) {
     std::lock_guard lock(surfacesMutex());
-    return std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) {
-        const bool pending = surface->pendingClear != 0u || surface->AnyStale() || surface->stencilStale || surface->stencilFill.has_value() || surface->depthFill.has_value();
-        return surface->active->load(std::memory_order_acquire) && !surface->retired && pending && surface->Overlaps(address, bytes);
-    });
+    return std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) { return holdsPendingResults(*surface, address, bytes); });
+}
+
+void AppendDepthSurfacePendingResultRanges(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    std::lock_guard lock(surfacesMutex());
+    for (const auto& surface : surfaces()) {
+        if (holdsPendingResults(*surface, address, bytes)) surface->AppendRanges(ranges);
+    }
 }
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint64_t address, std::size_t bytes, DepthPlaneScope scope, PublishScope publish) {

@@ -95,9 +95,9 @@ void DeferredUntilTheQueueIsIdle() {
     context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(device, VK_NULL_HANDLE, nullptr);
     Expect(events.empty() && DeferredObjects(device) == 2, "a destroy or free was not deferred, or a null handle was queued");
     const auto start = std::chrono::steady_clock::now();
-    DestroyDeferredAtIdle(context, start);
+    Expect(DestroyDeferredAtIdle(context, start) == VK_SUCCESS, "a drain that waited for nothing did not report success");
     Expect(events.empty() && DeferredObjects(device) == 2, "deferred objects younger than the drain age were destroyed, or the queue was waited for");
-    DestroyDeferredAtIdle(context, start + std::chrono::seconds(1));
+    Expect(DestroyDeferredAtIdle(context, start + std::chrono::seconds(1)) == VK_SUCCESS, "a drain whose queue wait succeeded did not report it");
     const std::vector<std::string> drained{"idle 2304", "buffer 17 on 256", "memory 33 on 256"};
     Expect(events == drained && DeferredObjects(device) == 0, "old deferred objects were not destroyed after a queue wait, buffers before memory");
     events.clear();
@@ -204,7 +204,7 @@ void AccountingUntilFree() {
     }
     Expect(threw && DeferredObjects(device) == 2 && count() == 3, "a failed idle wait removed queued memory from the ledger");
     idleResult = VK_ERROR_DEVICE_LOST;
-    DestroyDeferredAtIdle(context, std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    Expect(DestroyDeferredAtIdle(context, std::chrono::steady_clock::now() + std::chrono::seconds(1)) == VK_ERROR_DEVICE_LOST, "a drain whose queue wait lost the device did not report the loss");
     Expect(DeferredObjects(device) == 0 && count() == 1 && MemoryAccounting::Read(device).allocations.front().memory == third, "draining deferred memory did not remove just the actual frees");
     idleResult = VK_SUCCESS;
     MemoryAccounting::Free(freeMemory, device, third);
