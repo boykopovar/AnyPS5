@@ -1020,10 +1020,10 @@ int main(int argc, char** argv) {
     }
     if (mode == "periodic-gate") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
-        Check(!PipelineCache::PeriodicSaveWarranted(0, 0, false) && !PipelineCache::PeriodicSaveWarranted(31 * mib, 0, false), "a periodic save was warranted below the growth threshold");
-        Check(PipelineCache::PeriodicSaveWarranted(32 * mib, 0, false) && PipelineCache::PeriodicSaveWarranted(40 * mib, 8 * mib, false), "a periodic save was not warranted at or above the growth threshold");
-        Check(!PipelineCache::PeriodicSaveWarranted(0, 40 * mib, false), "cache data that did not grow was treated as growth");
-        Check(PipelineCache::PeriodicSaveWarranted(3 * mib, 0, true) && PipelineCache::PeriodicSaveWarranted(0, 0, true), "a quiescent cache was not flushed once");
+        Check(!PipelineCacheTestAccess::PeriodicSaveWarranted(0, 0, false) && !PipelineCacheTestAccess::PeriodicSaveWarranted(31 * mib, 0, false), "a periodic save was warranted below the growth threshold");
+        Check(PipelineCacheTestAccess::PeriodicSaveWarranted(32 * mib, 0, false) && PipelineCacheTestAccess::PeriodicSaveWarranted(40 * mib, 8 * mib, false), "a periodic save was not warranted at or above the growth threshold");
+        Check(!PipelineCacheTestAccess::PeriodicSaveWarranted(0, 40 * mib, false), "cache data that did not grow was treated as growth");
+        Check(PipelineCacheTestAccess::PeriodicSaveWarranted(3 * mib, 0, true) && PipelineCacheTestAccess::PeriodicSaveWarranted(0, 0, true), "a quiescent cache was not flushed once");
         std::puts("periodic-gate: small growth defers the periodic save, growth at the threshold or a quiescent cache saves once");
         return 0;
     }
