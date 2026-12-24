@@ -225,6 +225,19 @@ test('controller axis remaps survive editing and exporting an imported INI', () 
     assert.deepEqual(parseIni(exported).axisRemaps, imported.axisRemaps);
 });
 
+test('slot remaps are canonicalized and duplicates are rejected within a scope', () => {
+    const source = 'SDLButton:a = Cross\nSDLButton:p1: A = Circle\nSDLAxis:p2:righty = -RightStickY\nSDLAxis:P4:righty = None\n';
+    const parsed = parseIni(source);
+    assert.deepEqual(parsed.errors, []);
+    assert.equal(serialize([], [], parsed.controllerRemaps, parsed.axisRemaps),
+        'SDLButton:a = Cross\nSDLButton:P1:a = Circle\nSDLAxis:P2:righty = -RightStickY\nSDLAxis:P4:righty = None\n');
+    const invalid = parseIni(source + 'SDLAxis:P2:RIGHTY = None\nSDLButton:P5:a = Cross\n');
+    assert.deepEqual(invalid.errors, [
+        {line: 5, message: 'SDLAxis:P2:righty is set more than once.'},
+        {line: 6, message: 'Controller slot must be P1, P2, P3 or P4.'}
+    ]);
+});
+
 test('unknown, malformed and duplicate controller axis remaps report their line', () => {
     const source = 'SDLAxis:leftx = LeftStickX\nSDLAxis:LeftX = None\nSDLAxis:a = LeftStickX\nSDLAxis:-lefty = LeftStickY\nSDLAxis:lefty = Cross\nSDLAxis:rightx = --RightStickX\nSDLAxis:lefttrigger = LeftStickX\nSDLAxis:righttrigger = -R2\n';
     const imported = parseIni(source);
