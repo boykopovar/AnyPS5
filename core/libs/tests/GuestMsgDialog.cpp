@@ -57,7 +57,7 @@ void Results() {
     Require(sceMsgDialogInitialize() == 0, "initialize");
     Require(sceMsgDialogGetResult(&result) == ErrNotFinished, "a result before any dialog");
     Require(sceMsgDialogGetResult(nullptr) == ErrArgNull, "a null result pointer");
-    UserMessage focusNo{MsgDialog::ButtonTypeYesNoFocusNo, 0, "Delete?"};
+    UserMessage focusNo{7, 0, "Delete?"};
     Param focusParam(MsgDialog::ModeUserMsg, &focusNo);
     Require(sceMsgDialogOpen(&focusParam) == 0, "open without a presenter");
     for (int read = 0; read < 3; ++read) Require(sceMsgDialogGetResult(&result) == ErrNotFinished, "a result of a running dialog");
@@ -82,6 +82,15 @@ void Results() {
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
     Require(sceMsgDialogGetStatus() == StatusFinished, "the second dialog did not finish");
     Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == 1, "the picked YES button was not returned");
+    for (const int buttonType : {7, 8}) {
+        UserMessage focusSecond{buttonType, 0, "Delete?"};
+        Param secondParam(MsgDialog::ModeUserMsg, &focusSecond);
+        Require(sceMsgDialogOpen(&secondParam) == 0 && Session() == ModalDialogState::Showing, "a dialog that focuses the second button was not shown");
+        ModalDialogView view;
+        Require(ModalDialogReadView_nid_postfix(view) && view.buttons.size() == 2 && !view.buttons[0].selected && view.buttons[1].selected, "the second button was not focused");
+        ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+        Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.button_id == 2, "confirming the focused second button did not return it");
+    }
     Require(sceMsgDialogOpen(&param) == 0 && Session() == ModalDialogState::Showing, "a third dialog was not shown");
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Next);
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);

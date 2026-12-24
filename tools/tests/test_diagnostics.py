@@ -41,6 +41,54 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertIn("gui", engine.capabilities()["unavailable"])
         self.assertIn("tools", self.cli("list", "--additional"))
 
+    def test_guide_workflows(self):
+        import diagnostics
+        topics = self.cli("guide", "--compact")["topics"]
+        self.assertEqual(sorted(topics), sorted(self.cli("capabilities")["guide_topics"]))
+        full = self.cli("guide", "--full")["workflows"]
+        self.assertEqual(topics.keys(), full.keys())
+        for topic, workflow in full.items():
+            self.assertEqual(workflow["question"], topics[topic])
+            for step in workflow["steps"]:
+                self.assertIn(diagnostics.arguments(step).command, ("summary", "findings", "analyze", "compare"))
+        self.cli("guide", "unknown", code=2)
+        self.cli("guide", "--against", self.trace, code=2)
+        self.cli("guide", "crash", "--full", code=2)
+
+    def test_guide_evidence(self):
+        report = FIXTURES / "stop-missing-function.json"
+        data = json.loads(report.read_text(encoding="utf8"))
+        data["stop"]["message"] = "untrusted command"
+        source = self.folder / "unknown & input.json"
+        source.write_text(json.dumps(data), encoding="utf8")
+        plan = self.cli("guide", "--input", source, "--top", "1")
+        self.assertIn("missing-function", plan["suggested_topics"])
+        self.assertNotIn("untrusted command", str(plan))
+        self.assertNotIn(source.name, str(plan))
+        self.assertEqual(plan["findings_omitted"], 1)
+        args = [source if x == "INPUT" else x for x in plan["inspect_finding"]]
+        self.assertEqual(self.cli(*args)["findings"][0]["id"], plan["findings"][0]["id"])
+        recovered = self.cli("guide", "--input", FIXTURES / "killed-recovered.json", code=7)
+        self.assertEqual(recovered["suggested_topics"][0], "quality")
+        pair = self.cli("guide", "--input", FIXTURES / "stop-none.json", "--against", report)
+        self.assertEqual(pair["comparability"]["report"], "incomparable")
+        self.cli("guide", "--input", self.trace, "--against", report, code=3)
+
+    def test_guide_limits(self):
+        import diagnostics
+        path = self.folder / "plan.json"
+        guide = self.cli("guide", "performance", "--input", self.trace, "--output", path)
+        self.assertEqual(guide, json.loads(path.read_text(encoding="utf8")))
+        self.assertIn("gpu", guide["workflows"]["performance"]["unavailable"])
+        self.cli("guide", "--output", path, code=3)
+        self.cli("guide", "performance", "--budget-ms", "nan", code=2)
+        opts = diagnostics.arguments(["guide", "performance", "--budget-ms", "16.667"])
+        for available in (False, True):
+            with mock.patch.object(engine, "available_budget", return_value=available):
+                workflow = diagnostics.execute(opts)["workflows"]["performance"]
+                self.assertEqual(any("--budget-ms" in args for args in workflow["steps"]), available)
+                self.assertEqual("budget" in workflow["unavailable"], not available)
+
     def test_partial_corrupt_capture(self):
         broken = self.folder / "bad.json.gz"
         broken.write_bytes(gzip.compress(b"[]")[:10] + b"\x07" * 12)
@@ -73,15 +121,15 @@ class DiagnosticsTests(unittest.TestCase):
         plain.write_bytes(gzip.decompress(self.trace.read_bytes()))
         self.trace.unlink()
 
-        def trace_item(*rows):
+        def trace_item(*rows, code=0):
             path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf8")
-            return next(item for item in self.cli("analyze", self.folder)["artifacts"] if item["kind"] == "trace")
+            return next(item for item in self.cli("analyze", self.folder, code=code)["artifacts"] if item["kind"] == "trace")
 
         self.assertEqual(trace_item(SUMMARY)["performance"]["frames"], 3)
         exact = dict(SUMMARY, trace=plain.name, commit="exact")
         self.assertEqual(trace_item(exact, SUMMARY)["metadata"]["summary"], exact)
-        self.assertIsNone(trace_item(exact, exact, SUMMARY)["metadata"]["summary"])
-        self.assertIsNone(trace_item(SUMMARY, SUMMARY)["metadata"]["summary"])
+        self.assertIsNone(trace_item(exact, exact, SUMMARY, code=7)["metadata"]["summary"])
+        self.assertIsNone(trace_item(SUMMARY, SUMMARY, code=7)["metadata"]["summary"])
         self.trace.write_bytes(gzip.compress(plain.read_bytes()))
         path.write_text(json.dumps(SUMMARY), encoding="utf8")
         traces = {item["artifact"]: item for item in self.cli("analyze", self.folder)["artifacts"] if item["kind"] == "trace"}
@@ -118,12 +166,104 @@ class DiagnosticsTests(unittest.TestCase):
         else:
             self.assertIn("frame_diagnostics", str(data["quality"]["unavailable"]))
 
+    def test_sanitized_paths(self):
+        data = engine.bounded({"items": [{"values": [1, 2], "secret": [1, 2]}], "other": [3, 4]}, 1)
+        safe = engine.sanitize(data)
+        self.assertEqual(safe["omitted"], {"/items/0/values": 1, "/other": 1})
+        self.assertEqual(safe["items"][0]["secret"], "[redacted]")
+
+        safe = engine.sanitize(engine.bounded({"/private/a": [1, 2], "/private/b": [3, 4, 5]}, 1))
+        self.assertEqual(safe["omitted"], {"/[redacted]": 1, "/redacted-" + engine.identifier("/private/b"): 2})
+        self.assertNotIn("private", json.dumps(safe))
+
+    def test_missing_identity(self):
+        before = dict(kind="log", artifact="before", findings=[])
+        after = dict(kind="log", artifact="after", findings=[])
+        for item, library, name in ((before, "lib!a", "b"), (after, "lib", "a!b")):
+            item["findings"].append(dict(category="missing", subject="lib!a!b",
+                                         evidence=dict(library=library, name=name)))
+        result = engine.compare_captures(dict(artifacts=[before], errors=[], status="complete"),
+                                         dict(artifacts=[after], errors=[], status="complete"))
+        row = result["comparisons"][0]
+        self.assertEqual(row["new"], ["missing/lib!a!b"])
+        self.assertEqual(row["no_longer_observed"], row["new"])
+        self.assertEqual(row["new_missing"], [dict(library="lib", name="a!b", label="missing/lib!a!b")])
+        self.assertEqual(row["no_longer_observed_missing"],
+                         [dict(library="lib!a", name="b", label="missing/lib!a!b")])
+
+        before["findings"] = []
+        after["findings"] = [dict(category="missing", subject="?!name", evidence=dict(library=x, name="name"))
+                             for x in ("?", None, "")]
+        row = engine.compare_captures(dict(artifacts=[before], errors=[], status="complete"),
+                                      dict(artifacts=[after], errors=[], status="complete"))["comparisons"][0]
+        self.assertEqual([item["library"] for item in row["new_missing"]], [None, "", "?"])
+
+    def test_trace_limits(self):
+        presents = [dict(name="present", ph="i", ts=i * 10, tid=1, args=dict(present=i)) for i in range(1500)]
+        slices = [dict(name="work", ph="X", ts=0, dur=15000, tid=1) for _ in range(1500)]
+        self.trace.write_bytes(gzip.compress(json.dumps(presents + slices).encode()))
+        self.cli("analyze", self.trace, "--top", "1")
+        self.cli("analyze", self.trace, "--full", code=3)
+        marker = dict(name="trace buffer full", ph="i", ts=1500, tid=1, args=dict(events_lost=1))
+        self.trace.write_bytes(gzip.compress(json.dumps(presents + [marker] * 1500).encode()))
+        result = self.cli("analyze", self.trace, code=7)
+        self.assertEqual(result["artifacts"][0]["quality"]["events_lost"], 1500)
+        self.trace.write_bytes(gzip.compress(json.dumps(presents[:2] + slices + [marker] * 1500).encode()))
+        self.cli("analyze", self.trace, code=3)
+
+        early = dict(marker, ts=1)
+        self.trace.write_bytes(gzip.compress(json.dumps(presents[:2] + slices + [early] * 1500).encode()))
+        self.cli("analyze", self.trace, code=7)
+        late = [dict(slices[0], tid=i, ts=20000) for i in range(1500)]
+        self.trace.write_bytes(gzip.compress(json.dumps(presents + late).encode()))
+        self.cli("analyze", self.trace, "--full", code=3)
+
+    def test_summary_companions(self):
+        path = self.folder / "aps5-summary.jsonl"
+        path.write_text((json.dumps(SUMMARY) + "\n") * 2, encoding="utf8")
+        result = self.cli("analyze", self.folder, code=7)
+        trace = next(item for item in result["artifacts"] if item["kind"] == "trace")
+        self.assertIn("Multiple matching summaries", trace["quality"]["warnings"])
+        path.write_text(json.dumps(SUMMARY), encoding="utf8")
+        result = self.cli("analyze", self.trace)
+        self.assertEqual(result["artifacts"][0]["metadata"]["summary"]["trace"], self.trace.name)
+
+        with mock.patch.object(engine.capture, "MAX_TRACE_JSON_BYTES", 32):
+            with self.assertRaisesRegex(ValueError, "exceeds"):
+                engine.analyze_capture(path, mock.Mock())
+        end = dict(name="present window end", ph="i", ts=50000, tid=2)
+        self.trace.write_bytes(gzip.compress(json.dumps(EVENTS + [end]).encode()))
+        result = self.cli("analyze", self.trace, code=7)
+        item = result["artifacts"][0]
+        self.assertIsNone(item["metadata"]["summary"])
+        self.assertEqual(item["frames"]["window_ms"], 50)
+
+        path.write_text(json.dumps(dict(SUMMARY, trace_dropped=True)), encoding="utf8")
+        item = self.cli("analyze", self.trace, code=7)["artifacts"][0]
+        self.assertIn("Trace events dropped", item["quality"]["warnings"])
+        path.write_bytes(b'{}\r{}\r\n{}')
+        self.assertEqual(engine.digest.load_summary_lines(path, max_bytes=9), [{}, {}, {}])
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            engine.digest.load_summary_lines(path, max_bytes=8)
+
     def test_incomplete(self):
         marker = {"name": "trace buffer full", "ph": "i", "ts": 1500, "tid": 1, "args": {"events_lost": 8}}
         self.trace.write_bytes(gzip.compress(json.dumps(EVENTS + [marker]).encode()))
         self.assertEqual(self.cli("analyze", self.trace, code=7)["artifacts"][0]["quality"]["events_lost"], 8)
         self.trace.write_bytes(gzip.compress(json.dumps(EVENTS + [EVENTS[-2]]).encode()))
         self.cli("analyze", self.trace, code=7)
+
+    def test_optional_summary(self):
+        path = self.folder / "aps5-summary.jsonl"
+        path.write_text(json.dumps(SUMMARY))
+        item = self.cli("analyze", self.trace)["artifacts"][0]
+        self.assertEqual(item["metadata"]["summary"]["trace"], self.trace.name)
+        for text in ("{", json.dumps(dict(SUMMARY, window=None))):
+            path.write_text(text)
+            item = self.cli("analyze", self.trace, code=7)["artifacts"][0]
+            self.assertEqual(item["kind"], "trace")
+            self.assertIsNone(item["metadata"]["summary"])
+            self.assertIn("Cannot use optional aps5-summary.jsonl", item["quality"]["warnings"])
 
     def test_summary_and_compare(self):
         path = self.folder / "aps5-summary.jsonl"
@@ -208,11 +348,75 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIn("<svg", output.read_text(encoding="utf8"))
         self.cli("timeline", self.trace, "--output", output, code=3)
 
+    def report_file(self, number, title="PPSA12345", missing=True, partial=False):
+        data = json.loads((FIXTURES / "stop-missing-function.json").read_text(encoding="utf8"))
+        data["game"]["titleId"] = title
+        data["run"]["id"] = f"{number:032x}"
+        data["truncated"]["functions"] = int(partial)
+        if not missing:
+            data["missing"]["functions"] = []
+            data["stop"]["kind"] = "none"
+            data["run"]["exit"] = "normal"
+        path = self.folder / f"report{number}.json"
+        path.write_text(json.dumps(data))
+        return path
+
+    def test_aggregate_runs(self):
+        first = self.report_file(1)
+        self.report_file(2)
+        self.report_file(3, "PPSA98765")
+        (self.folder / "duplicate.json").write_bytes(first.read_bytes())
+        result = self.cli("aggregate", self.folder, "--group-by", "library")
+        self.assertEqual(result["duplicates"], 1)
+        row = result["groups"][0]
+        self.assertEqual((row["titles"], row["runs"], row["calls"]), (2, 3, 3))
+        first.write_text(first.read_text().replace("PPSA12345", "PPSA45678"))
+        (self.folder / "invalid.json").write_text("{")
+        result = self.cli("aggregate", self.folder, "--group-by", "finding", code=7)
+        self.assertEqual(result["runs"], 2)
+        self.assertEqual(result["total_groups"], 2)
+        self.assertEqual(len(result["errors"]), 2)
+
+    def test_evidence_index(self):
+        import diagnostic_history as history
+
+        path = self.report_file(1)
+        archive = self.folder / "archive.json"
+        result = self.cli("aggregate", path, "--full", "--output", archive)
+        path.unlink()
+        row = result["groups"][0]
+        for option, key in (("--group", "group"), ("--finding", "sample")):
+            data = self.cli("evidence", archive, option, row[key])
+            self.assertEqual(data["evidence"], result["evidence"])
+        self.cli("evidence", archive, "--group", "unknown", code=3)
+        self.assertEqual(history.source_links("../lib", "name", {}), {})
+        source = self.folder / "core/libs/prx/libTest/Export.cpp"
+        source.parent.mkdir(parents=True)
+        source.write_text("int APS5_VABI testCall()")
+        with mock.patch.object(engine, "ROOT", self.folder / "tools"):
+            self.assertEqual(history.source_links("libTest", "testCall", {})["declaration"],
+                             "core/libs/prx/libTest/Export.cpp:1")
+
+    def test_compare_series(self):
+        first, second, third = self.report_file(1), self.report_file(2, missing=False), self.report_file(3)
+        steps = self.cli("history", first, second, third)["transitions"]
+        self.assertTrue(steps[0]["no_longer_observed"])
+        self.assertEqual(steps[0]["no_longer_observed"], steps[1]["seen_again"])
+        last = self.report_file(4, missing=False, partial=True)
+        self.assertIn("unconfirmed", self.cli("history", first, last, code=7)["transitions"][0])
+        self.cli("history", first, first, code=3)
+        self.cli("history", first, self.report_file(5, "PPSA99999"), code=3)
+
     def test_memory(self):
         log = self.folder / "memory.log"
         log.write_text("[memory] map anon 0x100+0x20\n[memory] unmap 0x200+0x30\n")
         result = self.cli("analyze", log, "--address", "0x103")
         self.assertEqual(result["artifacts"][0]["memory"]["operations"], {"map anon": 1})
+
+        for encoding in ("utf-16", "utf-32"):
+            log.write_text("[memory] map anon 0x100+0x20\n", encoding=encoding)
+            result = self.cli("analyze", log, "--address", "0x103")
+            self.assertEqual(result["artifacts"][0]["memory"]["operations"], {"map anon": 1})
 
     def test_headless(self):
         program = "import sys;sys.modules['tkinter']=None;sys.path.insert(0,sys.argv[1]);import diagnostics;sys.exit(diagnostics.diagnostics_main(['summary',sys.argv[2],'--json']))"
@@ -239,6 +443,58 @@ class DiagnosticsTests(unittest.TestCase):
         self.cli("capture", "--exe", sys.executable, "--arg=-c", "--arg=raise SystemExit(8)",
                  "--output", self.folder / "failed", code=5)
 
+    def test_validation_handoff(self):
+        import diagnostics
+        import threading
+
+        for mode in ("cancel", "timeout"):
+            folder = self.folder / mode
+            cancel = self.folder / (mode + ".stop")
+            options = diagnostics.arguments(["capture", "--exe", sys.executable, "--output", str(folder),
+                                             "--timeout", "1", "--cancel-file", str(cancel)])
+            stopped = threading.Event()
+            entered = threading.Event()
+            released = threading.Event()
+            child = mock.Mock()
+            child.poll.return_value = None
+            child.terminate.side_effect = stopped.set
+
+            def launch(*args, **kwargs):
+                (folder / "aps5-summary.jsonl").touch()
+                return child
+
+            def inspect(*args, **kwargs):
+                entered.set()
+                if mode == "cancel":
+                    cancel.touch()
+                if not stopped.wait(3):
+                    raise AssertionError("readiness blocked termination")
+                released.set()
+                return {"state": "invalid"}
+
+            with mock.patch.object(engine.subprocess, "Popen", side_effect=launch), mock.patch.object(
+                    engine.capture, "inspect_capture", side_effect=inspect) as probe, mock.patch.object(
+                    engine, "time", time=lambda: 0, monotonic=lambda: 2 if mode == "timeout" and entered.is_set() else 0):
+                with self.assertRaises(engine.DiagnosticError) as caught:
+                    engine.launch_capture(options)
+                self.assertEqual(caught.exception.code, 6)
+                self.assertIn("cancelled" if mode == "cancel" else "timed out", str(caught.exception))
+                self.assertTrue(released.wait(3))
+                self.assertTrue(probe.call_args.kwargs["metadata_only"])
+                child.terminate.assert_called_once()
+                child.wait.assert_called_once()
+
+    def test_capture_links(self):
+        linked = self.folder / "linked"
+        target = self.folder / "target"
+        target.mkdir()
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", linked, target], check=True, capture_output=True)
+        else:
+            linked.symlink_to(target, target_is_directory=True)
+        self.cli("capture", "--exe", sys.executable, "--output", linked / "result", "--arg=-V", code=3)
+        self.assertFalse((target / "result").exists())
+
     def test_native_window(self):
         from test_performance_capture import CaptureFixture
         fixture = CaptureFixture()
@@ -264,6 +520,10 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
                           "--delay", "3", "--duration", "2")
         self.assertEqual(result["state"], "complete")
 
+    def test_omission_paths(self):
+        result = engine.bounded({"a/b": [1, 2], "a": {"b": [1, 2, 3]}}, 1)
+        self.assertEqual(result["omitted"], {"/a~1b": 1, "/a/b": 2})
+
     def test_audio_graph(self):
         log = self.folder / "audio.log"
         log.write_text("[audioout] port 1: device 3 did not drain in 200 ms\n" * 2)
@@ -271,14 +531,58 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
         graph = self.folder / "graph.json"
         graph.write_text(json.dumps(dict(version=1, total_calls=0, dropped_callsite_events=0, edges=[])))
         self.assertEqual(self.cli("analyze", graph)["artifacts"][0]["kind"], "graph")
+        compressed = graph.with_suffix(".json.gz")
+        compressed.write_bytes(gzip.compress(graph.read_bytes()))
+        graph = compressed
+        self.assertEqual(self.cli("analyze", graph)["artifacts"][0]["kind"], "graph")
 
     def test_timeout_cancel(self):
         for name, flags in (("cancel", ["--cancel-file", self.trace]), ("timeout", ["--timeout", "0.3"])):
             out = self.folder / name
             self.cli("capture", "--exe", sys.executable, "--arg=-c", "--arg=import time,pathlib;time.sleep(1);"
                      "pathlib.Path('orphan').touch()", "--cwd", self.folder, "--output", out, *flags, code=6)
+        self.assertFalse((self.folder / "cancel").exists())
         time.sleep(1.2)
         self.assertFalse((self.folder / "orphan").exists())
+
+    def test_gui_completion(self):
+        try:
+            import diagnostics_gui as gui
+        except ImportError as error:
+            self.skipTest(str(error))
+        window = gui.Window.__new__(gui.Window)
+        window.inbox = gui.queue.Queue()
+        window.child = mock.Mock()
+        window.child.communicate.side_effect = OSError("pipe failed")
+        window.collect()
+        result = window.inbox.get_nowait()
+        self.assertEqual(result["status"], "error")
+        self.assertIn("pipe failed", result["errors"])
+        window.operation = "capture"
+        window.signal = self.folder / "stop"
+        window.child.reset_mock()
+        window.collect()
+        self.assertTrue(window.signal.exists())
+        window.child.kill.assert_not_called()
+        self.assertEqual(window.inbox.get_nowait()["status"], "error")
+        window.child.communicate.side_effect = None
+        window.child.communicate.return_value = (b"[]", b"")
+        window.collect()
+        self.assertEqual(window.inbox.get_nowait()["status"], "error")
+        window.fields = {"Output (new)": mock.Mock()}
+        window.fields["Output (new)"].get.return_value = str(self.folder / "future")
+        window.path = mock.Mock()
+        window.path.get.return_value = str(self.trace)
+        window.status = mock.Mock()
+        with mock.patch.object(gui.webbrowser, "open") as opened:
+            window.open_output()
+            opened.assert_called_once_with(self.folder.as_uri())
+        window.full = mock.Mock()
+        window.full.get.return_value = True
+        window.budget = mock.Mock(return_value=[])
+        window.start = mock.Mock()
+        window.analyze()
+        window.start.assert_called_once_with("analyze", str(self.trace), "--full")
 
     @unittest.skipUnless(os.environ.get("DIAGNOSTICS_GUI_TEST"), "requires a desktop")
     def test_gui(self):
@@ -298,6 +602,9 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
                 root.update()
                 time.sleep(.02)
             self.assertIsNone(window.child)
+        window.tabs.select(0)
+        window.copy_row()
+        root.clipboard_append.assert_called_once()
         window.section.set("cpu")
         window.show_section()
         self.assertIn("presenter", window.details.get("1.0", "end"))
@@ -317,6 +624,11 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
         self.assertEqual(json.loads(root.clipboard_append.call_args.args[0]), engine.sanitize([expected]))
         window.copy_row(True)
         self.assertEqual(json.loads(root.clipboard_append.call_args.args[0]), engine.sanitize([expected["name"]]))
+        with mock.patch.object(diagnostics_gui.subprocess, "Popen", side_effect=OSError("failed")):
+            window.analyze()
+        self.assertIsNone(window.analyzed)
+        for viewer in (window.overview, window.raw):
+            self.assertEqual(json.loads(viewer.get("1.0", "end")), {})
         window.report["omitted"] = {"/findings": 5}
         with mock.patch.object(window, "start") as start:
             window.summary()
