@@ -206,9 +206,29 @@ std::uint32_t NarrowWaveExchangeBytes(const RecompileRequest& request, const Sha
     const std::uint64_t threads = static_cast<std::uint64_t>(size[0]) * size[1] * size[2];
     return threads > subgroupSize && threads <= waveSize ? 64u * 4u : 0u;
 }
+std::uint32_t OrderedLdsScratchBytes(const RecompileRequest& request, const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives, bool hasOrderedExchange) {
+    if (!hasOrderedExchange || request.shader.stage != ShaderStage::Compute) return 0u;
+    const std::uint32_t waveSize = request.context.waveSize;
+    const std::uint32_t hostSubgroup = workgroup.hostSubgroupSize;
+    const std::uint32_t laneCount = waveSize == 64u && hostSubgroup == 32u ? 2u : 1u;
+    return OrderedLdsScratchDwords(workgroup, waveSize, hostSubgroup, laneCount, computeDerivatives, false, true, IrShaderStage::Compute) * 4u;
+}
 
 bool BindlessLowering(const RecompileRequest& request) {
-    return request.target.bindlessImages;
+    if (!request.target.bindlessImages) return false;
+    if (GcnGuestShaders()) {
+        static std::atomic_flag logged;
+        if (!logged.test_and_set(std::memory_order_relaxed)) std::fputs("ShaderRecompiler: bindless GCN sampling uses conventional image tables until heap keys preserve GCN descriptors\n", stderr);
+        return false;
+    }
+    if (request.shader.stage != ShaderStage::Fragment) return true;
+    const auto& capabilities = request.target.supportedCapabilities;
+    const auto supports = [&](std::uint32_t capability) { return std::ranges::find(capabilities, capability) != capabilities.end(); };
+    if (request.target.bindlessFragmentSubgroups && request.target.subgroupSize >= 4u &&
+        supports(spv::CapabilityGroupNonUniformQuad) && supports(spv::CapabilityGroupNonUniformBallot)) return true;
+    static std::atomic_flag logged;
+    if (!logged.test_and_set(std::memory_order_relaxed)) std::fputs("ShaderRecompiler: bindless fragment sampling falls back to conventional image tables without fragment quad operations\n", stderr);
+    return false;
 }
 
 bool HardwareFloat32Flush(const RecompileRequest& request) {
@@ -313,6 +333,9 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     const auto inputInfo = RequestInputInfo(request);
     const auto& decoded = frontend->decoded;
     const auto& cfg = frontend->cfg;
+    const bool hasOrderedExchange = stageKind == ShaderStageKind::Compute && std::any_of(decoded.instructions.begin(), decoded.instructions.end(), [](const RdnaInstruction& instruction) {
+        return instruction.op == RdnaOpcode::DsCondxchg32RtnB64;
+    });
 
     TranslateOptions translateOptions {};
     translateOptions.stage = stageKind;
@@ -325,7 +348,8 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     const auto sharedVectors = GuestSharedVectorRegisters(request.context);
     translateOptions.sharedVectorBase = sharedVectors.base;
     translateOptions.sharedVectorCount = sharedVectors.count;
-    translateOptions.sharedMemoryBytes = DeviceMemoryLdsBytes(request);
+    const auto orderedScratchBytes = inputInfo.compute == nullptr ? 0u : OrderedLdsScratchBytes(request, *inputInfo.compute, false, hasOrderedExchange);
+    translateOptions.sharedMemoryBytes = DeviceMemoryLdsBytes(request, orderedScratchBytes);
     const bool hostInterpolationFirst = stageKind == ShaderStageKind::Pixel && request.target.fragmentShaderBarycentricEnabled && request.target.hostInterpolationFirst;
     const bool emulatedBarycentrics = stageKind == ShaderStageKind::Pixel && request.graphics.has_value() && request.graphics->emulateBarycentrics;
     translateOptions.fragmentShaderBarycentricEnabled = emulatedBarycentrics || (request.target.fragmentShaderBarycentricEnabled && !hostInterpolationFirst);
@@ -439,7 +463,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
             computeDerivatives = computeDerivatives || value->Opcode() == IrOpcode::ImageQueryLod;
         }
     }
-    const auto exchangeBytes = inputInfo.compute == nullptr ? 0u : (liveReadFirstLane ? NarrowReadFirstLaneExchangeBytes(request, *inputInfo.compute, computeDerivatives) : 0u) + NarrowWaveExchangeBytes(request, *inputInfo.compute, computeDerivatives);
+    const auto exchangeBytes = inputInfo.compute == nullptr ? 0u : (liveReadFirstLane ? NarrowReadFirstLaneExchangeBytes(request, *inputInfo.compute, computeDerivatives) : 0u) + NarrowWaveExchangeBytes(request, *inputInfo.compute, computeDerivatives) + OrderedLdsScratchBytes(request, *inputInfo.compute, computeDerivatives, hasOrderedExchange);
     if (translateOptions.sharedMemoryBytes == 0u && exchangeBytes != 0u && DeviceMemoryLdsBytes(request, exchangeBytes) != 0u) {
         translateOptions.sharedMemoryBytes = DeviceMemoryLdsBytes(request, exchangeBytes);
         program = translator.Translate(decoded, cfg, translateOptions);
@@ -933,6 +957,21 @@ void prepareInterface(const RecompileRequest& request, IrProgram& program) {
     constexpr ResourceMaterializer resourceMaterializer;
     const bool nativeSampleOffsets = request.target.nonConstantImageOffsets && std::find(request.target.supportedCapabilities.begin(), request.target.supportedCapabilities.end(), spv::CapabilityImageGatherExtended) != request.target.supportedCapabilities.end();
     resourceMaterializer.ApplyStaticInterface(program, nativeSampleOffsets);
+    const auto& resources = program.Resources();
+    const auto dynamic = [&](std::uint32_t source) {
+        return source < resources.descriptorSources.size() && resources.descriptorSources[source].tableColumn &&
+            resources.descriptorSources[source].tableColumn->dynamic;
+    };
+    for (std::uint32_t image = 0; image < resources.info.images.size(); ++image) {
+        if (dynamic(resources.info.images[image].source) && !ResourceMaterializer::BindlessImage(resources.info, resources.stage, image)) {
+            throw std::runtime_error("ShaderRecompiler: a runtime image address has no supported bindless image mode");
+        }
+    }
+    for (const auto& pair : resources.info.sampledPairs) {
+        if (dynamic(resources.info.samplers.at(pair.sampler).source) && !ResourceMaterializer::BindlessImage(resources.info, resources.stage, pair.image)) {
+            throw std::runtime_error("ShaderRecompiler: a runtime sampler address has no supported bindless image mode");
+        }
+    }
 
     constexpr ConstantFolder constantFolder;
     if (request.shader.stage == ShaderStage::Vertex && constantFolder.FoldVertexLaneBounds(program, HostSubgroupSize(request), request.target.spirvVersion)) {
@@ -1035,6 +1074,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.spannedUnreachableStays = request.target.spannedUnreachableStays || request.target.spannedUnreachableVerify;
     targetOptions.spannedUnreachableVerify = request.target.spannedUnreachableVerify;
     targetOptions.bindlessImages = BindlessLowering(request);
+    targetOptions.bindlessFragmentSubgroups = request.target.bindlessFragmentSubgroups;
     targetOptions.twoLaneSpanReadInline = request.target.twoLaneSpanReadInline;
     targetOptions.allowBdaLookupUnroll = request.target.allowBdaLookupUnroll;
 
@@ -2470,7 +2510,7 @@ std::uint64_t resultBytes(const RecompileResult& result) {
     const auto bytes = [](const auto& values) { return vectorBytes(values); };
     auto total = static_cast<std::uint64_t>(sizeof(RecompileResult)) + bytes(result.vertexInputPatches) + bytes(result.runtimeImageResources) + bytes(result.vertexInputs) + bytes(result.parameterExports) + bytes(result.fragmentParameters) + bytes(result.stencilReferences) + bytes(result.shaderDataUserWords) + bytes(result.specialization) + bytes(result.bindings) + bytes(result.pushConstants) + bytes(result.vertexAttributes) + bytes(result.imageTablePoison) + bytes(result.imageTableRanges) + bytes(result.imageTableReadRanges) + bytes(result.imageTableRecords) + bytes(result.bindlessTables);
     for (const auto& ranges : result.imageTableReadRanges) total += bytes(ranges);
-    for (const auto& table : result.bindlessTables) total += bytes(table.uses);
+    for (const auto& table : result.bindlessTables) total += bytes(table.uses.Values());
     for (const auto& binding : result.bindings) total += descriptorBindingBytes(binding);
     return total;
 }
