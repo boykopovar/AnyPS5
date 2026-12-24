@@ -113,6 +113,11 @@ void RequireUnit(const float* plane, std::size_t unit, float depth, std::size_t 
     Require(held == count, what + ": unit " + std::to_string(unit) + " holds " + std::to_string(held) + " texels of " + std::to_string(depth) + " instead of " + std::to_string(count));
 }
 
+void ReadEveryPage(const void* memory, std::size_t bytes) {
+    for (std::size_t offset = 0; offset < bytes; offset += 4096u) static_cast<void>(static_cast<const volatile std::uint8_t*>(memory)[offset]);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+}
+
 DepthPlaneStoreStatistics Since(const DepthPlaneStoreStatistics& before) {
     const auto now = AgcDriver::Graphics::DepthPlaneStoreCounts();
     DepthPlaneStoreStatistics difference;
@@ -312,6 +317,63 @@ int main(int argc, char** argv) {
             for (const std::size_t unit : {0u, 1u, 3u, 5u}) RequireUnit(plane, unit, 0.5f, Texels(unit), "the retire of a plane the guest wrote into, an untouched unit");
             Require(std::memcmp(table, descriptor.data(), sizeof(descriptor)) == 0, "the retire of a depth surface overwrote CPU descriptors written after a memoized collect");
             std::puts("depth plane CPU descriptors after a memoized collect survive the retire");
+            return 0;
+        }
+
+        if (argc == 2 && std::string_view(argv[1]) == "--first-read-of-untouched-planes") {
+            constexpr std::size_t StencilBytes = 2u * Block;
+            auto* fresh = static_cast<std::byte*>(AllocateBlocks(PlaneBytes + StencilBytes, true));
+            auto* freshPlane = reinterpret_cast<float*>(fresh);
+            const auto* freshStencil = reinterpret_cast<const std::uint8_t*>(fresh + PlaneBytes);
+            const auto freshBase = reinterpret_cast<std::uintptr_t>(fresh);
+            if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(freshBase, PlaneBytes + StencilBytes)) return VulkanTestSkipped;
+#ifdef _WIN32
+            std::size_t untouched = 0;
+            GuestArena::GuestArenaKnownZero_nid_no_patch(freshBase, PlaneBytes + StencilBytes, [](void* context, std::uintptr_t begin, std::uintptr_t end) { *static_cast<std::size_t*>(context) += end - begin; }, &untouched);
+            Require(untouched == PlaneBytes + StencilBytes, "the fresh depth and stencil planes were touched before the draw");
+#endif
+            const Surface both{freshBase, freshBase + PlaneBytes, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, swizzle};
+            const VkStencilOpState replace{VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_COMPARE_OP_ALWAYS, 0xffu, 0xffu, 0x5au};
+            const DrawOptions writeBoth{.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .stencilTest = true, .stencil = replace};
+            const auto drawn = [&] { return static_cast<std::size_t>(std::count(freshStencil, freshStencil + StencilBytes, std::uint8_t{0x5a})); };
+            Require(draw(both, writeBoth) == PlaneTexels, "the draw over planes nothing had touched did not cover them");
+            ReadEveryPage(fresh, PlaneBytes + StencilBytes);
+            static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(freshBase, PlaneBytes + StencilBytes));
+            device->WaitIdle();
+            for (std::size_t unit = 0; unit < Units; ++unit) RequireUnit(freshPlane, unit, 0.5f, Texels(unit), "the first read of a drawn depth plane nothing had touched");
+            Require(drawn() == PlaneTexels, "the first read of a drawn stencil plane nothing had touched left " + std::to_string(drawn()) + " drawn texels");
+
+            Require(draw(both, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.25f, .maxDepth = 0.25f}) == PlaneTexels, "the second draw over the planes did not cover them");
+            FillUnit(freshPlane, 4, 0.0f);
+            static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(freshBase, PlaneBytes));
+            device->WaitIdle();
+            for (const std::size_t unit : {0u, 1u, 2u, 3u, 5u}) RequireUnit(freshPlane, unit, 0.25f, Texels(unit), "a guest store into unit 4 of a plane first touched by the driver, another unit");
+            RequireUnit(freshPlane, 4, 0.0f, UnitTexels, "a guest store of zeros into a plane first touched by the driver, the written unit");
+            std::puts("depth and stencil planes drawn over untouched memory survive their first read");
+            return 0;
+        }
+
+        if (argc == 2 && std::string_view(argv[1]) == "--first-read-of-untouched-cleared-depth") {
+            const auto htileBytes = static_cast<std::size_t>(AgcDriver::Graphics::HtileMetadataBytes(PlaneExtent));
+            auto* fresh = reinterpret_cast<float*>(AllocateBlocks(PlaneBytes, true));
+            const auto freshBase = reinterpret_cast<std::uintptr_t>(fresh);
+            const auto htileBase = reinterpret_cast<std::uintptr_t>(AllocateBlocks((htileBytes + Block - 1u) / Block * Block, true));
+            if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(freshBase, PlaneBytes)) return VulkanTestSkipped;
+#ifdef _WIN32
+            std::size_t untouched = 0;
+            GuestArena::GuestArenaKnownZero_nid_no_patch(freshBase, PlaneBytes, [](void* context, std::uintptr_t begin, std::uintptr_t end) { *static_cast<std::size_t*>(context) += end - begin; }, &untouched);
+            Require(untouched == PlaneBytes, "the fresh depth plane was touched before the draw");
+#endif
+            AgcDriver::Graphics::NoteDepthMetadataFill(htileBase, htileBytes, 0u);
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            Require(AgcDriver::GuestMemory::CollectWrites(freshBase, PlaneBytes) != 0, "the fresh depth plane was not collected before the draw");
+            const Surface cleared{freshBase, 0, htileBase, false, VK_FORMAT_D32_SFLOAT, 0, 0, swizzle};
+            Require(draw(cleared, {.depthWrite = true}) == PlaneTexels, "the draw at depth 0.5 did not pass LESS against the cleared depth over untouched memory");
+            ReadEveryPage(fresh, PlaneBytes);
+            static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(freshBase, PlaneBytes));
+            device->WaitIdle();
+            for (std::size_t unit = 0; unit < Units; ++unit) RequireUnit(fresh, unit, 0.5f, Texels(unit), "the first read of a cleared and drawn depth plane nothing had touched");
+            std::puts("a cleared depth plane drawn over untouched memory survives its first read");
             return 0;
         }
 
