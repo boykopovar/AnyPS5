@@ -402,6 +402,7 @@ struct SpirvTarget {
     bool ldsLockFences = false;
     bool deviceAtomicWorkgroupMemoryBarriers = false;
     bool fragmentBarycentricBuiltins = false;
+    bool barycentricBuiltinsReadFragCoord = false;
     bool meshWindowBuffer = false;
     bool hostInterpolationFirst = false;
     bool shaderImageMinLod = false;
@@ -414,6 +415,7 @@ struct SpirvTarget {
     bool spannedUnreachableStays = false;
     bool spannedUnreachableVerify = false;
     bool bindlessImages = false;
+    bool bindlessFragmentSubgroups = true;
     bool twoLaneSpanReadInline = false;
     bool runtimeBufferDescriptors = false;
     bool allowBdaLookupUnroll = false;

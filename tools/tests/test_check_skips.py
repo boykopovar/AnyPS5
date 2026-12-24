@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_skips
@@ -321,6 +322,22 @@ class CtestSkipPolicyTests(unittest.TestCase):
                     result = subprocess.run([sys.executable, "-I", str(TOOL), str(junit), "--job", job],
                                             capture_output=True, encoding="utf-8")
                     self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+
+    def test_library_oracle_without_its_measurements_is_expected_in_both_jobs(self):
+        offline = "skipped, the libc measurements are not cached and could not be downloaded: <urlopen error timed out>"
+        cases = (("library_oracle_libc", offline, 0), ("library_oracle", offline, 1), ("other", offline, 1),
+                 ("library_oracle_libc", "skipped, another reason", 1), ("library_oracle_libc", offline + "\nskipped, another reason", 1))
+        for job in ("linux", "windows"):
+            for name, reason, code in cases:
+                with self.subTest(job=job, name=name, reason=reason), tempfile.TemporaryDirectory() as directory:
+                    junit = Path(directory) / "ctest.xml"
+                    suite = ET.Element("testsuite")
+                    case = ET.SubElement(suite, "testcase", name=name, status="notrun")
+                    ET.SubElement(case, "skipped", message="SKIP_RETURN_CODE=77")
+                    ET.SubElement(case, "system-out").text = reason + "\n"
+                    ET.ElementTree(suite).write(junit)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(check_skips.main([str(junit), "--job", job]), code)
 
     def test_stated_reason_is_quoted_unchanged(self):
         reports = (
