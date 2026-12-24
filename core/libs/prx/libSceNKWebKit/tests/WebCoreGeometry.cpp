@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <malloc.h>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -723,6 +724,36 @@ static void TestColorOutOfLineOperationFaults() {
     Require(result.m_colorAndFlags == 0);
 }
 
+static std::size_t LiveHeapBytes() {
+#ifdef _WIN32
+    _HEAPINFO entry{};
+    std::size_t bytes = 0;
+    while (_heapwalk(&entry) == _HEAPOK) {
+        if (entry._useflag == _USEDENTRY) bytes += entry._size;
+    }
+    return bytes;
+#else
+    return mallinfo2().uordblks;
+#endif
+}
+
+static void TestColorOutOfLineWithAlphaUnwritableResult() {
+    auto* components = NewColorComponents(1, 0.25f);
+    const WebCore::Color color = RawColor(OutOfLineBits(components));
+    auto* readOnly = static_cast<WebCore::Color*>(MapReadOnlyPage());
+    const auto fails = [&] {
+        return FaultsAsNotImplemented([&] { return _ZNK7WebCore5Color14colorWithAlphaEf(readOnly, &color, 0.5f); }, "_ZNK7WebCore5Color14colorWithAlphaEf");
+    };
+    Require(fails());
+    constexpr std::size_t calls = 4096;
+    const std::size_t before = LiveHeapBytes();
+    for (std::size_t call = 0; call < calls; ++call) Require(fails());
+    Require(LiveHeapBytes() < before + calls * sizeof(GuestColorComponents) / 2);
+    Require(components->refCount == 1);
+    UnmapPage(readOnly);
+    _ZN3WTF8fastFreeEPv(components);
+}
+
 static void TestRoundedRect() {
     WebCore::LayoutRect lr{WebCore::LayoutPoint{0, 0}, WebCore::LayoutSize{6400, 6400}};
     WebCore::LayoutSize sz{640, 640};
@@ -1396,6 +1427,7 @@ int main() {
     TestColorOutOfLineOperations();
     TestColorOutOfLineWithAlpha();
     TestColorOutOfLineOperationFaults();
+    TestColorOutOfLineWithAlphaUnwritableResult();
     TestColorOutOfLineEndlessGamutMapping();
     TestLayoutRect();
     TestRoundedRect();

@@ -213,7 +213,13 @@ WebCore::Color* APS5_VABI _ZNK7WebCore5Color14colorWithAlphaEf(WebCore::Color* r
     WebCore::Color color{};
     if (!GuestCopyIn_nid_no_patch(&color, self, sizeof(color))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     if (WebCore::IsOutOfLine(color)) {
-        return WebCore::StoreColor(result, WebCore::OutOfLineWithAlpha(color, alpha, __func__), __func__);
+        const WebCore::Color value = WebCore::OutOfLineWithAlpha(color, alpha, __func__);
+        try {
+            return WebCore::StoreColor(result, value, __func__);
+        } catch (...) {
+            WebCore::Deref(value);
+            throw;
+        }
     }
     std::uint8_t a = static_cast<std::uint8_t>(std::clamp(static_cast<long>(std::lround(alpha * 255.0f)), 0l, 255l));
     std::uint64_t semanticFlag = color.m_colorAndFlags & (1ULL << WebCore::kFlagsShift);
