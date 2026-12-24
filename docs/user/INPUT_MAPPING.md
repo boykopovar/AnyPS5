@@ -50,7 +50,24 @@ SDLButton:b = Cross
 SDLButton:back = None
 ```
 
-Each SDL button can appear once per file. An omitted button keeps its default or its shared-file assignment. These overrides apply to all controller slots. SDL button names are case-insensitive and include `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` through `paddle4`, and `touchpad`, depending on the device. The destination accepts the same button names as `PAD:` chords or `None`. Mapping a button to `L2` or `R2` produces a full trigger press. Sticks and physical analog triggers keep their usual behavior. `PAD:` hotkeys follow the resulting PlayStation button assignments.
+Each SDL button can appear once per file. An omitted button keeps its default or its shared-file assignment. These overrides apply to all controller slots. SDL button names are case-insensitive and include `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` through `paddle4`, and `touchpad`, depending on the device. The destination accepts the same button names as `PAD:` chords or `None`. Mapping a button to `L2` or `R2` produces a full trigger press. `PAD:` hotkeys follow the resulting PlayStation button assignments.
+
+### Controller stick and trigger remapping
+
+Use `SDLAxis:axis = Destination` to assign an SDL controller axis. For example, this inverts the vertical axis of the right stick, then swaps L2 and R2.
+
+```ini
+SDLAxis:righty = -RightStickY
+SDLAxis:lefttrigger = R2
+SDLAxis:righttrigger = L2
+```
+
+| SDL axis | Destination |
+| --- | --- |
+| `leftx`, `lefty`, `rightx`, `righty` | `LeftStickX`, `LeftStickY`, `RightStickX`, `RightStickY`, or `None`. A leading `-` inverts the stick axis. |
+| `lefttrigger`, `righttrigger` | The same button names as `SDLButton:`, or `None`. `L2` and `R2` keep the analog value. Other buttons are pressed from half travel. |
+
+To swap the sticks, assign all four stick axes. When several SDL axes share a destination, the one with the largest deflection wins. `LeftStickDeadzone` and `RightStickDeadzone` apply to the resulting PlayStation sticks. Each SDL axis can appear once per file. An omitted axis keeps its default or its shared-file assignment. These overrides apply to all controller slots, and names are case-insensitive.
 
 ### Reloading the mapping
 
@@ -269,7 +286,7 @@ For an emulator action such as `ToggleFullscreen`, add a binding, choose `PAD` a
 
 On the Configuration page, enter the app's exact title ID to download a [per-app profile](#per-app-profiles), such as `anyps5-input.PPSA00001.ini`. Leave the field blank to download the shared `anyps5-input.ini`. Importing `anyps5-input.<TITLEID>.ini` fills the field from the filename. Importing `anyps5-input.ini` clears it.
 
-On the Configuration page, open **Controller buttons** to assign an SDL button to a PlayStation button. Choose `None` to disable it or **No override** to omit its `SDLButton:` line and keep the inherited mapping. These assignments apply to all connected controllers.
+On the Configuration page, open **Controller buttons** to assign an SDL button to a PlayStation button. Choose `None` to disable it or **No override** to omit its `SDLButton:` line and keep the inherited mapping. Open **Controller sticks and triggers** to do the same for `SDLAxis:` lines. These assignments apply to all connected controllers.
 
 Use Native settings to edit values such as `MouseSensitivity` or `ToggleActions`. Leave a setting blank to inherit its value. The configurator validates settings and controller assignments and includes them in the preview, clipboard and downloaded file. Invalid or duplicate entries are reported with their line number.
 

@@ -50,7 +50,24 @@ SDLButton:b = Cross
 SDLButton:back = None
 ```
 
-Her SDL düğmesi dosyada bir kez görünebilir. Atlanan bir düğme varsayılanını ya da paylaşılan dosyadaki atamasını korur. Bu geçersiz kılmalar tüm kumanda yuvalarına uygulanır. SDL düğme adlarında büyük/küçük harf önemsizdir ve aygıta bağlı olarak `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` ile `paddle4` arası ve `touchpad` adlarını içerir. Hedef, `PAD:` akorlarıyla aynı düğme adlarını ya da `None` kabul eder. Bir düğmeyi `L2` veya `R2`'ye eşlemek, tam bir tetik basışı üretir. Çubuklar ve fiziksel analog tetikler olağan davranışlarını korur. `PAD:` kısayolları, ortaya çıkan PlayStation düğme atamalarını izler.
+Her SDL düğmesi dosyada bir kez görünebilir. Atlanan bir düğme varsayılanını ya da paylaşılan dosyadaki atamasını korur. Bu geçersiz kılmalar tüm kumanda yuvalarına uygulanır. SDL düğme adlarında büyük/küçük harf önemsizdir ve aygıta bağlı olarak `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` ile `paddle4` arası ve `touchpad` adlarını içerir. Hedef, `PAD:` akorlarıyla aynı düğme adlarını ya da `None` kabul eder. Bir düğmeyi `L2` veya `R2`'ye eşlemek, tam bir tetik basışı üretir. `PAD:` kısayolları, ortaya çıkan PlayStation düğme atamalarını izler.
+
+### Kumanda çubuğu ve tetik yeniden eşleme
+
+Bir SDL kumanda eksenini atamak için `SDLAxis:axis = Destination` kullanın. Örneğin bu, sağ çubuğun dikey eksenini ters çevirir, ardından L2 ile R2'yi değiştirir.
+
+```ini
+SDLAxis:righty = -RightStickY
+SDLAxis:lefttrigger = R2
+SDLAxis:righttrigger = L2
+```
+
+| SDL ekseni | Hedef |
+| --- | --- |
+| `leftx`, `lefty`, `rightx`, `righty` | `LeftStickX`, `LeftStickY`, `RightStickX`, `RightStickY` ya da `None`. Baştaki `-` çubuk eksenini ters çevirir. |
+| `lefttrigger`, `righttrigger` | `SDLButton:` ile aynı düğme adları ya da `None`. `L2` ve `R2` analog değeri korur. Diğer düğmeler yarı yoldan itibaren basılır. |
+
+Çubukları değiştirmek için dört çubuk ekseninin tümünü atayın. Birden çok SDL ekseni aynı hedefi paylaşırsa sapması en büyük olan geçerli olur. `LeftStickDeadzone` ve `RightStickDeadzone`, ortaya çıkan PlayStation çubuklarına uygulanır. Her SDL ekseni dosyada bir kez görünebilir. Atlanan bir eksen varsayılanını ya da paylaşılan dosyadaki atamasını korur. Bu geçersiz kılmalar tüm kumanda yuvalarına uygulanır ve adlarda büyük/küçük harf önemsizdir.
 
 ### Eşlemeyi yeniden yükleme
 
@@ -269,7 +286,7 @@ Geçersiz bir satır, video çıkışı başladığında oyunu, dosyayı ve sat�
 
 Yapılandırma sayfasında, [oyun başına profili](#oyun-başına-profiller), örneğin `anyps5-input.PPSA00001.ini`, indirmek için oyunun tam kimliğini girin. Paylaşılan `anyps5-input.ini` dosyasını indirmek için alanı boş bırakın. `anyps5-input.<TITLEID>.ini` içe aktarıldığında alan dosya adından doldurulur. `anyps5-input.ini` içe aktarıldığında temizlenir.
 
-Yapılandırma sayfasındaki **Controller buttons** bölümünde bir SDL düğmesini PlayStation düğmesine atayın. Devre dışı bırakmak için `None`, `SDLButton:` satırını atlayıp devralınan eşlemeyi korumak için **No override** seçin. Atamalar tüm bağlı kumandalara uygulanır.
+Yapılandırma sayfasındaki **Controller buttons** bölümünde bir SDL düğmesini PlayStation düğmesine atayın. Devre dışı bırakmak için `None`, `SDLButton:` satırını atlayıp devralınan eşlemeyi korumak için **No override** seçin. `SDLAxis:` satırları için aynısını **Kontrolcü çubukları ve tetikleri** bölümünde yapın. Atamalar tüm bağlı kumandalara uygulanır.
 
 Native settings bölümünde `MouseSensitivity` ve `ToggleActions` gibi ayarları düzenleyin. Değeri devralmak için alanı boş bırakın. Yapılandırıcı ayarları ve düğme atamalarını doğrulayıp önizlemeye, panoya ve indirilen dosyaya ekler. Geçersiz veya yinelenen girdiler satır numarasıyla bildirilir.
 

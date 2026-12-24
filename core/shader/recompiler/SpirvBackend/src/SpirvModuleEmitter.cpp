@@ -213,7 +213,7 @@ std::uint32_t EmitBuiltinU32(SpirvEmitterState& state, StageInputKind kind, std:
     if (kind == StageInputKind::LayerExported) {
         return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::LayerExported, 0u);
     }
-    if ((state.laneCount == 2 || state.spannedWave) && (kind == StageInputKind::LocalInvocationId || kind == StageInputKind::GlobalInvocationId)) {
+    if ((state.laneCount == 2 || state.spannedWave || state.wholeWaveWorkgroup) && (kind == StageInputKind::LocalInvocationId || kind == StageInputKind::GlobalInvocationId)) {
         const auto* workgroup = ShaderWorkgroupInputFor(state);
         if (workgroup == nullptr) {
             throw std::runtime_error("workgroup input info is missing for a local/global invocation builtin");
@@ -2046,6 +2046,15 @@ void EmitProgram(SpirvEmitterState& state) {
         const auto label = state.module.AllocateId();
         state.labels.emplace(block, label);
     }
+    std::uint32_t orderedScratchDwords = 0u;
+    if (state.requirements.orderedLdsLanes && OrderedLdsLanesActive(state)) {
+        const auto* workgroup = ShaderWorkgroupInput(state);
+        if (workgroup == nullptr) FailEmit("ordered shared atomic needs a compute workgroup");
+        orderedScratchDwords = OrderedLdsScratchDwords(*workgroup, program.WaveSize(), state.hostSubgroupSize, state.laneCount, state.requirements.computeDerivatives, state.spannedWave, true, program.Resources().stage);
+        const auto array = state.module.Type(spv::OpTypeArray, TypeU32(state), ConstantU32(state, orderedScratchDwords));
+        state.condxchgScratchVariable = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassWorkgroup, array), spv::StorageClassWorkgroup);
+        state.module.AddName(state.condxchgScratchVariable, "condxchg_order");
+    }
     DefineGetBdaPointer(state);
     DefineBindlessFunctions(state);
     DefineDot2F32F16Function(state);
@@ -2128,6 +2137,35 @@ void EmitProgram(SpirvEmitterState& state) {
         if (lane.scratchU32Variable != 0u) {
             state.module.AddFunction(spv::OpVariable, TypePointer(state, spv::StorageClassFunction, TypeU32(state)), lane.scratchU32Variable, spv::StorageClassFunction);
         }
+    }
+    if (state.requirements.orderedLdsLanes && OrderedLdsLanesActive(state)) {
+        const auto firstInvocation = state.module.AllocateId();
+        state.module.AddFunction(spv::OpIEqual, TypeBool(state), firstInvocation, EmitLocalInvocationIndex(state), ConstantU32(state, 0u));
+        EmitIfCondition(state, firstInvocation, [&] {
+            const auto entry = state.currentLabel;
+            const auto header = state.module.AllocateId();
+            const auto body = state.module.AllocateId();
+            const auto cont = state.module.AllocateId();
+            const auto merge = state.module.AllocateId();
+            const auto index = state.module.AllocateId();
+            const auto next = state.module.AllocateId();
+            state.module.AddFunction(spv::OpBranch, header);
+            EmitLabel(state, header);
+            state.module.AddFunction(spv::OpPhi, TypeU32(state), index, ConstantU32(state, 0u), entry, next, cont);
+            const auto more = Binary(state, spv::OpULessThan, TypeBool(state), index, ConstantU32(state, orderedScratchDwords));
+            state.module.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlMaskNone);
+            state.module.AddFunction(spv::OpBranchConditional, more, body, merge);
+            EmitLabel(state, body);
+            const auto pointer = state.module.AllocateId();
+            state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, state.condxchgScratchVariable, index);
+            state.module.AddFunction(spv::OpStore, pointer, ConstantU32(state, 0u));
+            state.module.AddFunction(spv::OpBranch, cont);
+            EmitLabel(state, cont);
+            state.module.AddFunction(spv::OpIAdd, TypeU32(state), next, index, ConstantU32(state, 1u));
+            state.module.AddFunction(spv::OpBranch, header);
+            EmitLabel(state, merge);
+        });
+        state.module.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | LdsMemorySemantics(state)));
     }
     if (state.splitState) {
         const auto count = [&](std::uint32_t axis) { return LoadSplitStateWord(state, ConstantU32(state, SplitStateGroupCountDword + axis)); };
