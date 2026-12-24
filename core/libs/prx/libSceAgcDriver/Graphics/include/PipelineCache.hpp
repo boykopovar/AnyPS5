@@ -97,9 +97,8 @@ private:
     std::condition_variable wake;
     bool stopping = false;
     std::atomic<bool> skippedSave{false};
-    std::uint64_t growthCheckBytes = 0;
-    std::chrono::steady_clock::time_point growthChangeTime{};
-    bool growthQuiescent = false;
+    std::uint64_t sampledBytes = 0;
+    std::chrono::steady_clock::time_point sampledAt{};
     std::thread saver;
 };
 

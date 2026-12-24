@@ -506,7 +506,13 @@ void PipelineCache::save(bool final, bool waitForPipelines, bool periodic) try {
         }
         if (getData(context.device, cache, &liveBytes, nullptr) != VK_SUCCESS || liveBytes == 0) return;
     }
-    if (periodic && std::getenv("APS5_PIPELINE_CACHE_SAVE_INTERVAL_S") == nullptr && !PeriodicSaveWarranted(liveBytes, settledBytes, growthQuiescent)) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (liveBytes != sampledBytes) {
+        sampledBytes = liveBytes;
+        sampledAt = now;
+    }
+    const bool quiescent = std::chrono::duration_cast<std::chrono::seconds>(now - sampledAt).count() >= SaveDebounceSeconds;
+    if (periodic && std::getenv("APS5_PIPELINE_CACHE_SAVE_INTERVAL_S") == nullptr && !PeriodicSaveWarranted(liveBytes, settledBytes, quiescent)) return;
 
     auto lockPath = path;
     lockPath += ".lock";
@@ -770,11 +776,6 @@ void PipelineCache::run() {
 #endif
     std::unique_lock lock(mutex);
     const auto woken = [&] { return stopping || skippedSave.load(std::memory_order_acquire); };
-    const auto sizeQuery = [&] {
-        std::size_t size = 0;
-        if (context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData")(context.device, cache, &size, nullptr) != VK_SUCCESS) return std::uint64_t{0};
-        return static_cast<std::uint64_t>(size);
-    };
     for (;;) {
         const bool retry = skippedSave.load(std::memory_order_acquire);
         if (retry) {
@@ -787,13 +788,6 @@ void PipelineCache::run() {
             if (interrupted && !stopping) continue;
         }
         if (stopping) break;
-        const auto now = std::chrono::steady_clock::now();
-        const auto size = sizeQuery();
-        if (size != growthCheckBytes) {
-            growthCheckBytes = size;
-            growthChangeTime = now;
-        }
-        growthQuiescent = std::chrono::duration_cast<std::chrono::seconds>(now - growthChangeTime).count() >= SaveDebounceSeconds;
         lock.unlock();
         save(false, false, !retry);
         lock.lock();
