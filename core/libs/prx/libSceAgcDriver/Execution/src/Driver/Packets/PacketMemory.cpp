@@ -95,7 +95,7 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                 const auto kind = opcode == 0x49 ? LabelWriteKind::Completion : LabelWriteKind::Store;
                 reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label->address, bytes, stamp, submission.queue, true, kind) : 4;
                 if (reason == 1 || reason == 7) GuestMemory::Write(label->address, bytes, 4);
-                if (reason == 0 || reason == 1 || reason == 5 || reason == 7) {
+                if (reason == 0 || reason == 1 || reason == 5 || reason == 7 || reason == 8) {
                     noteLabelStore(label->address, bytes, stamp, submission.queue);
                     Graphics::Recorder::CloseLabelGroup(GuestMemory::TrackerGeneration());
                 }
@@ -106,7 +106,7 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                 if (localDevice != nullptr) Graphics::StorageTexture::StoreReadbackBeforeLabel("readback before interrupt");
                 ++noOpLabels;
             }
-            if (reason == 0 || reason == 5) {
+            if (reason == 0 || reason == 5 || reason == 8) {
                 const auto queueId = submission.queue;
                 const auto context = *interrupt;
                 interruptDeferred = localDevice->AfterRecordedWork([this, queueId, context] { deliverGuestEopInterrupt(queueId, context); }, submission.queue == 0);
@@ -156,7 +156,7 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                 const auto stamp = ++eventSerial;
                 const auto kind = opcode == 0x49 ? LabelWriteKind::Completion : LabelWriteKind::Store;
                 const auto reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label->address, bytes, stamp, submission.queue, true, kind) : 4;
-                wroteOnGpu = reason == 0 || reason == 5;
+                wroteOnGpu = reason == 0 || reason == 5 || reason == 8;
                 if (reason == 1 || reason == 7) {
 
                     GuestMemory::Write(label->address, bytes, 4);
@@ -210,8 +210,8 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                 recordDeferredLabels(localDevice.get(), submission.queue);
                 const auto stamp = ++eventSerial;
                 const auto reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(store->address, bytes, stamp, submission.queue) : 4;
-                if (reason == 0 || reason == 1 || reason == 5 || reason == 7) noteLabelStore(store->address, bytes, stamp, submission.queue, false);
-                if (reason == 0 || reason == 5) {
+                if (reason == 0 || reason == 1 || reason == 5 || reason == 7 || reason == 8) noteLabelStore(store->address, bytes, stamp, submission.queue, false);
+                if (reason == 0 || reason == 5 || reason == 8) {
                     if (reason == 0) ++storesOnGpu;
                     else ++storesBehindCompletions;
                     wroteOnGpu = true;
@@ -510,7 +510,7 @@ void Driver::commitStore(std::uint32_t queue, std::uint64_t address, std::span<c
         stamp = ++eventSerial;
         reason = localDevice->WriteLabelOnGpu(address, bytes, stamp, queue);
     }
-    if (reason == 0 || reason == 5 || reason == 6) {
+    if (reason == 0 || reason == 5 || reason == 6 || reason == 8) {
         noteLabelStore(address, bytes, stamp, queue, false);
         if (reason == 0) ++storesOnGpu;
         else ++storesBehindCompletions;
@@ -593,7 +593,7 @@ void Driver::commitLabel(std::uint32_t queue, std::uint32_t opcode, std::uint64_
         if (localDevice != nullptr && queue == 0 && Graphics::StorageTexture::StoreDrawnLinear("label") != 0) workOpen = true;
         const auto kind = opcode == 0x49 ? LabelWriteKind::Completion : LabelWriteKind::Store;
         reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(address, bytes, stamp, queue, true, kind) : 4;
-        if (reason != 0 && reason != 5 && reason != 6) {
+        if (reason != 0 && reason != 5 && reason != 6 && reason != 8) {
             if (reason != 1 && reason != 7 && localDevice != nullptr) localDevice->WaitIdle();
             GuestMemory::Write(address, bytes, 4);
             KernelWakeSleepers_nid_no_patch();
@@ -609,7 +609,7 @@ void Driver::commitLabel(std::uint32_t queue, std::uint32_t opcode, std::uint64_
         const auto context = *interrupt;
         bool deferred = false;
         if (bytes.empty() && localDevice != nullptr && queue == 0 && Graphics::StorageTexture::StoreDrawnLinear("interrupt") != 0) workOpen = true;
-        if (localDevice != nullptr && (reason == 0 || reason == 5 || reason == 6)) {
+        if (localDevice != nullptr && (reason == 0 || reason == 5 || reason == 6 || reason == 8)) {
             deferred = localDevice->AfterRecordedWork([this, queue, context] { deliverGuestEopInterrupt(queue, context); }, queue == 0);
             if (deferred && workOpen) localDevice->SubmitRecorded(queue == 0);
         }

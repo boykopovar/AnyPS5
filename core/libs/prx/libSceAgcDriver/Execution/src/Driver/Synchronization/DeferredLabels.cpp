@@ -151,7 +151,7 @@ void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue
         const int reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label.address, bytes, stamp, queue, first, kind) : 4;
         first = false;
         countLabelOutcome(reason);
-        if (reason != 0 && reason != 5) {
+        if (reason != 0 && reason != 5 && reason != 8) {
             if (reason != 1 && reason != 7 && localDevice != nullptr) localDevice->WaitIdle();
             GuestMemory::Write(label.address, bytes, 4);
             KernelWakeSleepers_nid_no_patch();

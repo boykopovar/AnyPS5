@@ -893,6 +893,7 @@ struct VulkanDevice::State {
     bool contextReady = false;
     std::unique_ptr<Graphics::TextureDetiler> detiler;
     std::unique_ptr<Graphics::Recorder> recorder;
+    bool hostLabels = false;
     // Device-local buffers of a repeated 16-byte fill pattern (FillBuffer), most recently used
     // last; each is filled once by a doubling chain in device memory.
     std::vector<std::pair<std::array<std::uint32_t, 4>, std::shared_ptr<Graphics::DeviceBuffer>>> patternBuffers;
@@ -3125,6 +3126,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         state->placeholderImages = std::make_unique<Graphics::PlaceholderImages>(graphicsContext());
     }
     state->recorder = std::make_unique<Graphics::Recorder>(graphicsContext(), state->timelineSemaphores);
+    state->hostLabels = state->driverId == VK_DRIVER_ID_MOLTENVK && state->recorder->HasTimeline() && std::getenv("APS5_MOLTENVK_GPU_LABELS") == nullptr;
     state->recorder->Activate();
     if (state->bindlessImages) {
         const auto context = graphicsContext();
@@ -3720,6 +3722,10 @@ bool VulkanDevice::StoresPendingOver(std::uint64_t address, std::size_t bytes) c
     return state->recorder && (state->recorder->PendingWriteOverlaps(address, bytes) || state->recorder->PendingLabelIn(address, bytes));
 }
 
+bool VulkanDevice::HostLabels() const {
+    return state->hostLabels;
+}
+
 bool VulkanDevice::CpuReadSettled(std::uint64_t address, std::size_t bytes) const {
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{address, address + bytes}}};
     if (Graphics::Recorder::SnapshotWriteOverlaps(address, bytes) || Graphics::StorageTexture::AnyPendingOverlaps(range) || Graphics::AnyShadowedOverlaps(range) || state->CopiedWriterOverlaps(address, bytes)) return false;
@@ -3846,6 +3852,10 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
     // and counted in PendingCompletionLabels). Debug aid: APS5_DRAIN_COMPLETION_LABELS=1 drains
     // (reason 2) instead and stores the label on the CPU.
     if (const int reason = behindCompletions()) return reason;
+    if (state->hostLabels && bytes.size() <= 8) {
+        recorder.HostLabel(address, bytes, stamp, queue);
+        return 8;
+    }
     // A larger store over a listed copied writer's range (as FillBuffer tests it) goes behind the
     // completions too, below; any other one stores on the GPU. Debug aid: APS5_LABEL_GATE_ALL=1
     // gates on any completion, as before (a completion label there registered its own completion,
