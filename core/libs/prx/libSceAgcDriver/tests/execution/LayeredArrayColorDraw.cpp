@@ -78,6 +78,7 @@ alignas(256) std::array<Vertex, 6 * Slices> Vertices{};
 
 constexpr std::size_t CmaskSliceBytes = AgcDriver::Graphics::CmaskLayout::Alignment;
 alignas(4096) std::array<std::uint8_t, Slices * CmaskSliceBytes> Cmask{};
+alignas(4096) std::array<std::uint8_t, SliceBytes> DccKeyStorage{};
 
 float LayerValue(std::uint32_t layer) {
     return 1.0f + static_cast<float>(layer) / 2.0f;
@@ -137,7 +138,7 @@ void BuildQuads(std::uint32_t layers) {
 }
 
 // A CB_COLOR_VIEW of slices first..first + layers - 1 of a surface whose last array slice is lastArray.
-AgcDriver::Graphics::ColorTarget DecodeColor(std::uint64_t address, std::uint32_t lastArray, std::uint32_t first, std::uint32_t layers, bool fastClear = false) {
+AgcDriver::Graphics::ColorTarget DecodeColor(std::uint64_t address, std::uint32_t lastArray, std::uint32_t first, std::uint32_t layers, bool fastClear = false, bool dcc = false) {
     AgcDriver::Registers cx;
     if (fastClear) {
         cx[0x31f] = static_cast<std::uint32_t>(AddressOf(Cmask.data()) >> 8u);
@@ -146,7 +147,12 @@ AgcDriver::Graphics::ColorTarget DecodeColor(std::uint64_t address, std::uint32_
     cx[0x318] = static_cast<std::uint32_t>(address >> 8u);
     cx[0x31b] = first | ((first + layers - 1u) << 13u);
     cx[0x31c] = Color32FloatInfo | (fastClear ? 0x2000u : 0u);
-    if (fastClear) cx[0x323] = std::bit_cast<std::uint32_t>(ClearValue);
+    if (fastClear || dcc) cx[0x323] = std::bit_cast<std::uint32_t>(ClearValue);
+    if (dcc) {
+        cx[0x31c] |= 0x10000000u;
+        cx[0x325] = static_cast<std::uint32_t>(AddressOf(DccKeyStorage.data()) >> 8u);
+        cx[0x3a8] = static_cast<std::uint32_t>(AddressOf(DccKeyStorage.data()) >> 40u);
+    }
     cx[0x31d] = 0;
     cx[0x3b0] = ((Side - 1u) << 14u) | (Side - 1u);
     cx[0x3b8] = (TiledAttrib3 & ~((0x1fu << 14u) | 0x1fffu)) | (TileR64KBX << 14u) | lastArray;
@@ -423,6 +429,62 @@ void RunDepthRetire(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::
     Require(!AgcDriver::Graphics::DepthSurfaceAt(plane), what + ": the depth surface under a later layer was not retired");
 }
 
+enum class DccPath { Draw, RepeatedDraw, Recipe, Eliminate };
+
+void RunDccClear(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint8_t* vertices, DccPath path, std::uint32_t first, std::uint32_t layers, const std::string& what) {
+    constexpr std::uint8_t Uncompressed = 0xff;
+    constexpr std::uint8_t RegisterClear = 0x20;
+    constexpr std::uint8_t ZeroClear = 0x00;
+    constexpr std::array<std::uint8_t, Slices> SliceKeys{RegisterClear, RegisterClear, Uncompressed, ZeroClear};
+    const auto surface = AddressOf(texels);
+    const auto keys = AddressOf(DccKeyStorage.data());
+    const auto color = DecodeColor(surface, Slices - 1u, first, layers, false, true);
+    const auto keyBytes = static_cast<std::size_t>(DecodeColor(surface, Slices - 1u, 1, 1, false, true).dccAddress - keys);
+    Require(keyBytes != 0 && keyBytes * Slices <= DccKeyStorage.size() && color.dccAddress == keys + first * keyBytes, what + ": the slices of the color view have no DCC keys of their own");
+    const auto storeKeys = [&] {
+        std::vector<std::byte> stored(DccKeyStorage.size(), std::byte{Uncompressed});
+        for (std::uint32_t slice = 0; slice < Slices; ++slice) std::fill_n(stored.begin() + static_cast<std::ptrdiff_t>(slice * keyBytes), keyBytes, std::byte{SliceKeys[slice]});
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::GuestMemory::Write(keys, stored);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    };
+    std::fill_n(reinterpret_cast<std::uint32_t*>(texels), SurfaceBytes / 4u, Kept);
+    AgcDriver::GuestMemory::CollectWrites(surface, SurfaceBytes);
+    storeKeys();
+    const auto prepared = Prepare(device, color, {{0, 0}, {Side / 2u, Side}}, vertices);
+    if (path == DccPath::Eliminate) {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        device.ColorMetadataPass({AgcDriver::Graphics::ColorMetadataPass::Mode::EliminateFastClear, {color}});
+    } else {
+        std::shared_ptr<const AgcDriver::DrawRecipe> recipe;
+        device.Draw(prepared->state, prepared->draw, prepared->Shaders(), {}, &recipe);
+        if (path != DccPath::Draw) {
+            device.WaitIdle();
+            storeKeys();
+        }
+        if (path == DccPath::RepeatedDraw) device.Draw(prepared->state, prepared->draw, prepared->Shaders());
+        if (path == DccPath::Recipe) {
+            Require(recipe != nullptr, what + ": the first draw built no recipe");
+            Require(device.DrawFromRecipe(prepared->state, prepared->draw, prepared->Shaders(), {}, recipe) == AgcDriver::RecipeOutcome::Recorded, what + ": the second draw was not recorded from the recipe");
+        }
+    }
+    device.WaitIdle();
+    AgcDriver::Graphics::StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "layered array DCC clear test");
+    device.WaitIdle();
+    for (std::uint32_t slice = 0; slice < Slices; ++slice) {
+        const bool bound = slice >= first && slice < first + layers;
+        const auto background = !bound || SliceKeys[slice] == Uncompressed ? Kept : SliceKeys[slice] == RegisterClear ? std::bit_cast<std::uint32_t>(ClearValue) : 0u;
+        const auto drawnWords = bound && path != DccPath::Eliminate ? SliceBytes / 8u : 0u;
+        const auto* words = reinterpret_cast<const std::uint32_t*>(texels + slice * SliceBytes);
+        const auto drawn = static_cast<std::size_t>(std::count(words, words + SliceBytes / 4u, std::bit_cast<std::uint32_t>(LayerValue(slice - first))));
+        const auto kept = static_cast<std::size_t>(std::count(words, words + SliceBytes / 4u, background));
+        Require((drawnWords == 0 || drawn == drawnWords) && kept == SliceBytes / 4u - drawnWords, what + ": slice " + std::to_string(slice) + " holds " + std::to_string(drawn) + " drawn and " + std::to_string(kept) + " background words, expected " + std::to_string(drawnWords) + " and " + std::to_string(SliceBytes / 4u - drawnWords));
+        const auto expected = bound ? Uncompressed : SliceKeys[slice];
+        const auto* stored = DccKeyStorage.data() + slice * keyBytes;
+        Require(std::all_of(stored, stored + SliceBytes / 256u, [&](std::uint8_t key) { return key == expected; }), what + ": the DCC keys of slice " + std::to_string(slice) + (bound ? " still hold a clear" : " were changed"));
+    }
+}
+
 std::vector<std::size_t> ChangedWords(const std::uint8_t* texels, std::uint32_t slice) {
     std::vector<std::size_t> changed;
     const auto* words = reinterpret_cast<const std::uint32_t*>(texels + slice * SliceBytes);
@@ -573,6 +635,19 @@ int main() {
         } catch (const std::exception& error) {
             failures += std::string(error.what()) + "\n";
         }
+        Require(failures.empty(), "\n" + failures);
+        GuestAllocations::Mutation().Add(DccKeyStorage.data(), DccKeyStorage.size(), true, true, true);
+        for (const auto& [path, name] : {std::pair{DccPath::Draw, "a draw"}, std::pair{DccPath::RepeatedDraw, "a repeated draw"}, std::pair{DccPath::Recipe, "a draw replayed from its recipe"}, std::pair{DccPath::Eliminate, "a fast-clear eliminate"}}) {
+            for (const auto& [first, layers] : std::array<std::array<std::uint32_t, 2>, 4>{{{0, 1}, {1, 1}, {3, 1}, {1, 3}}}) {
+                const auto what = std::string(name) + " of " + std::to_string(layers) + " slice(s) from " + std::to_string(first) + " of a DCC array";
+                try {
+                    RunDccClear(*device, array.Data(), vertices.Data(), path, first, layers, what);
+                } catch (const std::exception& error) {
+                    failures += what + ": " + error.what() + "\n";
+                }
+            }
+        }
+        GuestAllocations::Mutation().Remove(DccKeyStorage.data());
         Require(failures.empty(), "\n" + failures);
         std::size_t cases = 0;
         std::size_t differing = 0;
