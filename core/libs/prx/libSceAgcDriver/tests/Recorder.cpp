@@ -11,6 +11,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
@@ -17853,6 +17854,32 @@ void passCloseReasonTests(const Device& device) {
     recorder.EndPassSamples();
     recorder.Submit();
     recorder.Sync();
+    if (device.NullDescriptors()) {
+        auto bindlessContext = context;
+        bindlessContext.nullDescriptors = device.NullDescriptors();
+        auto& indexed = bindlessContext.descriptorIndexingLimits;
+        indexed.maxDescriptorSetUpdateAfterBindSamplers = indexed.maxPerStageDescriptorUpdateAfterBindSamplers = 1u << 20u;
+        indexed.maxDescriptorSetUpdateAfterBindSampledImages = indexed.maxPerStageDescriptorUpdateAfterBindSampledImages = 1u << 20u;
+        indexed.maxDescriptorSetUpdateAfterBindStorageImages = indexed.maxPerStageDescriptorUpdateAfterBindStorageImages = 1u << 20u;
+        indexed.maxPerStageUpdateAfterBindResources = ~0u;
+        indexed.maxUpdateAfterBindDescriptorsInAllPools = ~0u;
+        bindlessContext.limits.maxSamplerAllocationCount = 4000u;
+        const auto capacities = AgcDriver::Graphics::DescriptorHeap::DeviceCapacities(bindlessContext);
+        AgcDriver::Graphics::BindlessTable table(bindlessContext, AgcDriver::Graphics::DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), capacities.sampledImages, std::min(capacities.storageImages, 64u)});
+        Require(!cover.Draw(recorder), "a draw before the first bindless publication did not open a pass");
+        auto before = passCloses();
+        table.Publish(recorder);
+        expectClosedBy(before, PassBreak::Upload, "the first bindless publication");
+        Require(!cover.Draw(recorder), "a draw after the first bindless publication did not open a pass");
+        before = passCloses();
+        table.Publish(recorder);
+        Require(recorder.RenderPassOpen() && passCloses() == before, "a no-op bindless publication closed the open render pass");
+        recorder.Commands();
+        recorder.Submit();
+        recorder.Sync();
+    } else {
+        std::cout << "no-op bindless publication pass check skipped: the device has no nullDescriptor\n";
+    }
     PerformanceTrace::SetOverlayTotals(false);
 }
 
