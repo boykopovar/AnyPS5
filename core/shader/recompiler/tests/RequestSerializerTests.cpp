@@ -275,7 +275,8 @@ void VerifyTexelOffsetLimits() {
             Require(serializer.Serialize(replay.request) == encoded);
         }
     }
-    for (const auto& limits : {ShaderRecompiler::TexelOffsetLimits{7, -8, -8, 7}, ShaderRecompiler::TexelOffsetLimits{-8, 7, 7, -8}, ShaderRecompiler::TexelOffsetLimits{-8, 7, -8, 7, -1.0f}}) {
+    for (const auto& limits : {ShaderRecompiler::TexelOffsetLimits{7, -8, -8, 7}, ShaderRecompiler::TexelOffsetLimits{-8, 7, 7, -8}, ShaderRecompiler::TexelOffsetLimits{-8, 7, -8, 7, -1.0f},
+            ShaderRecompiler::TexelOffsetLimits{-33, 7, -8, 7}, ShaderRecompiler::TexelOffsetLimits{-8, 32, -8, 7}, ShaderRecompiler::TexelOffsetLimits{-8, 7, -33, 7}, ShaderRecompiler::TexelOffsetLimits{-8, 7, -8, 32}}) {
         ShaderRecompiler::RecompileRequest request{};
         request.target.texelOffsetLimits = limits;
         const auto encoded = serializer.Serialize(request);

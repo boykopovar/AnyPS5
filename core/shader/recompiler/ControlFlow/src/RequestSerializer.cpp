@@ -1126,7 +1126,8 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         auto& limits = result.request.target.texelOffsetLimits;
         for (auto* limit : {&limits.minSample, &limits.maxSample, &limits.minGather, &limits.maxGather}) *limit = static_cast<std::int32_t>(reader.ReadU32());
         limits.maxLodBias = std::bit_cast<float>(reader.ReadU32());
-        if (limits.minSample > limits.maxSample || limits.minGather > limits.maxGather || !(limits.maxLodBias >= 0.0f)) throw std::runtime_error("RequestSerializer: invalid texel offset limits");
+        const TexelOffsetLimits guest{};
+        if (limits.minSample < guest.minSample || limits.maxSample > guest.maxSample || limits.minGather < guest.minGather || limits.maxGather > guest.maxGather || limits.minSample > limits.maxSample || limits.minGather > limits.maxGather || !(limits.maxLodBias >= 0.0f)) throw std::runtime_error("RequestSerializer: invalid texel offset limits");
     }
     if (version >= 63u && reader.Remaining() != 0u) {
         if (!reader.ReadBool()) throw std::runtime_error("RequestSerializer: a written emulated barycentrics flag is clear");

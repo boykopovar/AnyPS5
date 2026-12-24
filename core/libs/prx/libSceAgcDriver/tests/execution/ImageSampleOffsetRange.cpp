@@ -266,7 +266,7 @@ void RunCompute(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTa
     }
 }
 
-void Draw(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::span<const std::uint32_t> pixelCode, float scale, std::uint32_t clamp, float samplerBias) {
+void Draw(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::span<const std::uint32_t> pixelCode, float scale, std::uint32_t clamp, float samplerBias, std::uint32_t maxLod) {
     Pixels.fill(std::byte{0xcd});
     std::vector<std::uint32_t> vertexUserData(4, 0u);
     const auto vertexBuffer = BufferDescriptor(Triangle.data(), 16u, static_cast<std::uint32_t>(Triangle.size()));
@@ -291,7 +291,7 @@ void Draw(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& 
     pixel.targetExportMapping.fill(0xe4u);
     std::vector<std::uint32_t> pixelUserData(24, 0u);
     const auto texture = TextureDescriptor();
-    const auto sampler = SamplerDescriptor(clamp, samplerBias);
+    const auto sampler = SamplerDescriptor(clamp, samplerBias, maxLod);
     std::copy(texture.begin(), texture.end(), pixelUserData.begin() + 4);
     std::copy(sampler.begin(), sampler.end(), pixelUserData.begin() + 12);
     pixelUserData[16] = std::bit_cast<std::uint32_t>(scale);
@@ -337,6 +337,7 @@ struct PixelCase {
     std::uint32_t level;
     float samplerBias = 0.0f;
     bool computed = false;
+    std::uint32_t maxLod = 0xfffu;
 };
 
 void RunCases(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::uint32_t clamp, const std::string& label, const std::vector<PixelCase>& cases);
@@ -356,6 +357,9 @@ void RunPixel(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarg
         {SampleBO, "image_sample_b_o", 1.0f / Size, 0.0f, 0u},
         {SampleBO, "image_sample_b_o", 2.0f / Size, 0.0f, 1u},
         {SampleBO, "image_sample_b_o bias 2 magnified", 0.125f / Size, 2.0f, 0u},
+        {SampleBO, "image_sample_b_o bias -2 minified", 8.0f / Size, -2.0f, 1u},
+        {SampleBO, "image_sample_b_o bias -2 minified max LOD 1", 8.0f / Size, -2.0f, 1u, 0.0f, false, 0x100u},
+        {SampleBO, "image_sample_b_o computed bias -2 minified max LOD 1", 8.0f / Size, -2.0f, 1u, 0.0f, true, 0x100u},
         {SampleO, "image_sample_o sampler bias 16", 1.0f / (32768.0f * Size), 0.0f, 1u, 16.0f},
         {SampleBO, "image_sample_b_o sampler bias 16", 1.0f / (32768.0f * Size), 0.0f, 1u, 16.0f},
         {SampleO, "image_sample_o computed", 1.0f / Size, 0.0f, 0u, 0.0f, true},
@@ -376,7 +380,7 @@ void RunCases(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarg
             alignas(256) std::array<std::uint32_t, 64> code{};
             Require(words.size() <= code.size(), "image sample offset range: the pixel program does not fit");
             std::copy(words.begin(), words.end(), code.begin());
-            Draw(device, target, std::span<const std::uint32_t>(code).first(words.size()), test.scale, clamp, test.samplerBias);
+            Draw(device, target, std::span<const std::uint32_t>(code).first(words.size()), test.scale, clamp, test.samplerBias, test.maxLod);
             const auto texels = test.scale * static_cast<float>(Size >> test.level);
             for (std::uint32_t pixel = 0; pixel < Width * Size; ++pixel) {
                 const auto x = pixel % Width;
