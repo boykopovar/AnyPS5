@@ -523,31 +523,6 @@ std::string BaseName(const Parts& parts) {
     return result + parts.encoding;
 }
 
-std::string CanonicalName(const Parts& source) {
-    Parts parts = source;
-    parts.encoding.clear();
-    std::string canonical = BaseName(parts);
-    const auto mapped = std::find_if(CanonicalIds.begin(), CanonicalIds.end(),
-                                     [&](const auto& entry) { return entry.first == canonical; });
-    if (mapped != CanonicalIds.end()) canonical = std::string(mapped->second);
-    if (!parts.keywords.empty()) {
-        std::vector<std::string> keywords;
-        std::size_t start = 0;
-        while (start < parts.keywords.size()) {
-            const auto end = parts.keywords.find(';', start);
-            const std::string item = parts.keywords.substr(
-                start, end == std::string::npos ? end : end - start);
-            if (!item.empty()) keywords.push_back(item);
-            if (end == std::string::npos) break;
-            start = end + 1;
-        }
-        std::sort(keywords.begin(), keywords.end());
-        for (const auto& keyword : keywords)
-            canonical += std::string(canonical.find('@') == std::string::npos ? "@" : ";") + keyword;
-    }
-    return canonical;
-}
-
 std::int32_t Write(std::string_view value, char* destination, std::int32_t capacity,
                    std::int32_t* status, bool fullOnly) {
     if (!status || *status > 0) return 0;
@@ -705,8 +680,48 @@ std::int32_t SortedKeywords(std::string_view text, std::string& output) {
 Parts DefaultParts(const std::string& id) {
     Parts parts = Parse(Icu::DefaultLocaleName());
     const Parts input = Parse(id.c_str());
-    if (!input.keywords.empty()) parts.keywords = input.keywords;
+    if (!input.keywords.empty()) {
+        parts.keywords = input.keywords;
+        parts.posixVariant = input.posixVariant;
+    }
     return parts;
+}
+
+std::string CanonicalName(Parts parts, std::int32_t& failure) {
+    failure = 0;
+    parts.encoding.clear();
+    std::string canonical = BaseName(parts);
+    if (parts.posixVariant) {
+        if (parts.fields < 2 || (parts.fields < 3 && !parts.script.empty()))
+            canonical.append(parts.fields < 2 ? static_cast<std::size_t>(2 - parts.fields) : 1, '_');
+        const std::string_view variant = std::string_view(parts.keywords).substr(0, parts.keywords.find_first_of(".@"));
+        if (!variant.empty() && !parts.variant.empty()) canonical += '_';
+        for (const char part : variant) canonical += part == '-' || part == ',' ? '_' : Upper(part);
+    }
+    const auto mapped = std::find_if(CanonicalIds.begin(), CanonicalIds.end(),
+                                     [&](const auto& entry) { return entry.first == canonical; });
+    if (mapped != CanonicalIds.end()) canonical = std::string(mapped->second);
+    const auto assignment = parts.keywords.find('=');
+    if (assignment != std::string::npos) {
+        if (parts.keywords.find(';') > assignment) {
+            canonical += '@';
+            std::string keywords;
+            failure = SortedKeywords(parts.keywords, keywords);
+            if (failure > 0) return canonical;
+            canonical += keywords;
+        }
+    }
+    return canonical;
+}
+
+std::int32_t Canonicalize(const Parts& parts, char* result, std::int32_t capacity, std::int32_t* status) {
+    std::int32_t failure = 0;
+    const std::string canonical = CanonicalName(parts, failure);
+    if (failure > 0) {
+        *status = failure;
+        return WriteUnterminated(canonical, result, capacity);
+    }
+    return Write(canonical, result, capacity, status, false);
 }
 
 }
@@ -718,13 +733,18 @@ const char* Icu::DefaultLocaleName() {
 std::string Icu::CanonicalLocaleName(const char* locale) {
     std::int32_t status = 0;
     const std::string id = FromLanguageTag(locale, &status);
-    return status > 0 ? id : CanonicalName(Parse(id.c_str()));
+    if (status > 0) return id;
+    std::string canonical = CanonicalName(Parse(id.c_str()), status);
+    return status > 0 ? id : canonical;
 }
 
 std::string Icu::ResolveDefaultLocaleId(const char* locale, std::int32_t* status) {
     const std::string id = FromLanguageTag(locale, status);
     if (*status > 0 || !Icu::DefaultLocaleId(id.c_str())) return id;
-    return CanonicalName(DefaultParts(id));
+    std::int32_t failure = 0;
+    std::string canonical = CanonicalName(DefaultParts(id), failure);
+    if (failure > 0) *status = failure;
+    return canonical;
 }
 
 extern "C" {
@@ -754,7 +774,9 @@ std::int32_t APS5_VABI uloc_getBaseName(const char* locale, char* result,
         Parts parts = Parse(Icu::DefaultLocaleName());
         const Parts input = Parse(id.c_str());
         if (!input.encoding.empty()) parts.encoding = input.encoding;
-        return Write(BaseName(parts), result, capacity, status, false);
+        std::string name = BaseName(parts);
+        if (input.posixVariant) name += "@" + input.keywords;
+        return Write(name, result, capacity, status, false);
     }
     const Parts parts = Parse(id.c_str());
     std::string name = BaseName(parts);
@@ -830,14 +852,15 @@ std::int32_t APS5_VABI uloc_canonicalize(const char* locale, char* result,
     if (!status || *status > 0) return 0;
     const std::string id = locale ? FromLanguageTag(locale, status) : std::string(Icu::DefaultLocaleName());
     if (*status > 0) return WriteUnconverted(id, result, capacity);
-    Parts parts = Icu::DefaultLocaleId(id.c_str()) ? DefaultParts(id) : Parse(id.c_str());
+    const Parts own = Parse(id.c_str());
+    Parts parts = Icu::DefaultLocaleId(id.c_str()) ? DefaultParts(id) : own;
     parts.encoding.clear();
     std::string canonical = BaseName(parts);
     if (parts.posixVariant) {
-        if (parts.fields < 2 || (parts.fields < 3 && !parts.script.empty()))
-            canonical.append(parts.fields < 2 ? static_cast<std::size_t>(2 - parts.fields) : 1, '_');
+        if (own.fields < 2 || (own.fields < 3 && !own.script.empty()))
+            canonical.append(own.fields < 2 ? static_cast<std::size_t>(2 - own.fields) : 1, '_');
         const std::string_view variant = std::string_view(parts.keywords).substr(0, parts.keywords.find_first_of(".@"));
-        if (!variant.empty() && !parts.variant.empty()) canonical += '_';
+        if (!variant.empty() && !own.variant.empty()) canonical += '_';
         for (const char part : variant) canonical += part == '-' || part == ',' ? '_' : Upper(part);
     }
     const auto mapped = std::find_if(CanonicalIds.begin(), CanonicalIds.end(),

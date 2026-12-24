@@ -323,11 +323,14 @@ int main() {
     const std::string defaultWithEncoding = defaultName + ".utf8";
     const std::string defaultWithKeyword = defaultName + "@currency=EUR";
     const std::string defaultWithKeywords = defaultName + "@collation=phonebook;currency=EUR";
+    const std::string defaultWithVariant = defaultName + "@foo";
+    const std::string defaultCanonicalVariant = defaultName + "__FOO";
     Check(uloc_getBaseName, false, {
         {"i-default_US", defaultName.c_str()},
         {"i-default-extra", "en"},
         {"i-default.utf8", defaultWithEncoding.c_str()},
         {"i-default@currency=EUR", defaultName.c_str()},
+        {"i-default@foo", defaultWithVariant.c_str()},
         {"i-default-extra@currency=EUR", defaultName.c_str()},
         {"i-default_US.utf8@currency=EUR", defaultWithEncoding.c_str()},
     });
@@ -336,6 +339,7 @@ int main() {
         {"i-default-extra", "en@x=i-default-extra"},
         {"i-default.utf8", defaultName.c_str()},
         {"i-default@currency=EUR", defaultWithKeyword.c_str()},
+        {"i-default@foo", defaultCanonicalVariant.c_str()},
         {"i-default-extra@currency=EUR", defaultWithKeyword.c_str()},
         {"i-default@currency=EUR;collation=phonebook", defaultWithKeywords.c_str()},
     });

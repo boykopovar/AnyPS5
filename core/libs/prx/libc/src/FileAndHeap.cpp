@@ -614,6 +614,15 @@ FileStream* APS5_VABI freopen_nid_postfix(const char* filename, const char* mode
         if (!filename) { errno = stream->IsOpen() ? 45 : 9; return nullptr; }
         const auto parsed = ParseFileMode(mode);
         if (!parsed) { errno = 22; return nullptr; }
+        std::string guestName;
+        if (const int error = CopyGuestPath_nid_no_patch(filename, guestName)) {
+            if (stream->IsHostStandard()) stream->Detach();
+            else if (stream->IsOpen()) static_cast<void>(stream->CloseNativeUnderGate_nid_no_patch());
+            RetireFileStream_nid_no_patch(stream);
+            errno = error;
+            return nullptr;
+        }
+        filename = guestName.c_str();
         if (IsRandomDevicePath(filename)) {
             if (parsed->writes) throw std::runtime_error(std::string(__func__) + ": writing to " + filename + " is not implemented");
             const auto reservation = ReserveFileStreamReopen_nid_no_patch(stream);
