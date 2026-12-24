@@ -1582,6 +1582,7 @@ void frameSegment(
                 }
                 if (const auto moved = registerMove(j, true); !count && moved && indices.contains(moved->first)) indices.insert(moved->second);
                 if (!table && wide && mod == 0 && (info.ModRmByte & 7) == 5 && legacyOneByte(code, insn, 0x8d) && regRegister(info) == *base) {
+                    if (targetInside(insn.Offset + insn.Length - 1, body[k].Offset + 1)) return std::nullopt;
                     std::int32_t displacement = 0;
                     std::memcpy(&displacement, code + info.ModRmOffset + 1, sizeof(displacement));
                     table = ph.MappedAddress + insn.Offset + insn.Length + static_cast<std::int64_t>(displacement);
@@ -1739,7 +1740,7 @@ void frameSegment(
                         cases.insert(static_cast<std::size_t>(target - static_cast<std::int64_t>(ph.MappedAddress)));
                         if (dispatched) referenced = true;
                     }
-                    if (entry > 0 && own != bounds.end()) owned.insert(std::get<1>(*own));
+                    if (own != bounds.end() && entry >= std::get<2>(*own)) owned.insert(std::get<1>(*own));
                     if (entry > 0 && own == bounds.end())
                         for (const auto k : open) {
                             if (k <= j || baseOf(k) != regRegister(info)) continue;
@@ -1755,7 +1756,8 @@ void frameSegment(
                 }
                 tables = !referenced || unbounded || !std::includes(owned.begin(), owned.end(), open.begin(), open.end());
             }
-            tables = tables || leaves;
+            const auto entered = foreignTargets.upper_bound(start);
+            tables = tables || leaves || (entered != foreignTargets.end() && *entered < fdeEnd);
             const auto store = [&](const std::size_t k) { return writesMemory(at(k), body[k]) && !memoryUse(at(k), body[k]).RspBased; };
             const auto lowered = [&](const std::size_t k) {
                 const auto& insn = body[k];
