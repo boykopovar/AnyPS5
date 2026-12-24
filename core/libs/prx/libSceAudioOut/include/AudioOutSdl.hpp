@@ -14,6 +14,8 @@ inline bool SdlAudioReportsNoOutputEndpoint(const char* driver, int outputDevice
 }
 
 inline std::string SdlDefaultOutputDeviceName() {
+    const char* driver = SDL_GetCurrentAudioDriver();
+    if (driver != nullptr && std::strcmp(driver, "pulseaudio") == 0) return {};
     char* name = nullptr;
     SDL_AudioSpec spec{};
     if (SDL_GetDefaultAudioInfo(&name, &spec, 0) != 0 || name == nullptr) return {};
