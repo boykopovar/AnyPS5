@@ -491,137 +491,6 @@ bool PerformanceTrace::SessionStarted() {
     return state.started;
 }
 
-void RecordPresent(Session& state, Clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device, std::uint64_t queueSerial);
-
-void RecordPresent(Session& state, Clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device, std::uint64_t queueSerial) {
-    const auto present = state.present++;
-    const auto edge = state.window ? state.window->Present(present, now - state.first) : TraceWindow::Edge::None;
-    if (state.interval) {
-        if (!state.intervalOpen) {
-            OpenInterval(now, present, AllocationTotals(), TransferredBytes());
-        } else {
-            state.intervalPresents.push_back(now);
-            if (state.interval->Due(now - state.first)) {
-                const auto transfers = TransferredBytes();
-                const auto allocations = FlushInterval(now, width, height, device, transfers);
-                OpenInterval(now, present, allocations, transfers);
-            }
-        }
-    }
-    if (edge == TraceWindow::Edge::Open) {
-        state.windowOpen = true;
-        state.windowBase = totalsOf(state.threads);
-        state.windowCpuBase = cpuOf(state.threadCpu);
-        state.windowProcessCpu = processCpu();
-        state.windowOwnedUnbound = OwnedDrawUnbound();
-        state.windowAllocations = AllocationTotals();
-        state.windowSubmitWaits = SubmitWaits();
-        state.windowTransfers = TransferredBytes();
-        state.firstPresent = present;
-        state.openSerial = Graphics::Recorder::Presents();
-        state.gpuBusyAtOpen = VulkanDevice::PresentCounts().gpuBusyMs;
-        TraceClockSample clock;
-        if (device != nullptr && device->CalibrateClock(clock.gpuNs, clock.cpu)) state.gpuClock = clock;
-        {
-            std::lock_guard gpu(gpuMutex);
-            gpuRanges.clear();
-            gpuLost = 0;
-            gpuCapacity = TraceThread::ParseCapacity(std::getenv("APS5_TRACE_EVENTS"));
-            gpuRanges.reserve(gpuCapacity);
-        }
-        state.presents.push_back(now);
-        state.presentMarks.push_back({queueSerial, Graphics::Recorder::PresentBatchMark().second});
-        presentCount.fetch_add(1, std::memory_order_relaxed);
-        buffering.store(true, std::memory_order_relaxed);
-        recording.store(true, std::memory_order_relaxed);
-        ProfilePrint_nid_no_patch("[trace] recording %s from present %llu%s\n", state.window->Describe().c_str(), static_cast<unsigned long long>(present), state.gpuClock ? "" : "; no GPU track: the device has no calibrated timestamps");
-        return;
-    }
-    if (!state.windowOpen) {
-        if (!state.interval) return;
-        presentCount.fetch_add(1, std::memory_order_relaxed);
-        recording.store(true, std::memory_order_relaxed);
-        return;
-    }
-    state.presents.push_back(now);
-    state.presentMarks.push_back({queueSerial, Graphics::Recorder::PresentBatchMark().second});
-    presentCount.fetch_add(1, std::memory_order_relaxed);
-    if (edge != TraceWindow::Edge::Close) return;
-    state.windowOpen = false;
-#ifdef _WIN32
-    const auto windowSubmitWaits = SubmitWaits();
-#endif
-    buffering.store(false, std::memory_order_relaxed);
-#ifdef _WIN32
-    const auto windowAllocations = AllocationTotals();
-    const auto windowTransfers = TransferredBytes();
-#endif
-    recording.store(state.interval.has_value(), std::memory_order_relaxed);
-
-    std::vector<TraceThread::Snapshot> snapshots;
-    std::size_t presenter = 0;
-    state.windowBase.resize(state.threads.size());
-    const auto cpu = cpuOf(state.threadCpu);
-    const auto processCpuNow = processCpu();
-    for (std::size_t index = 0; index < state.threads.size(); ++index) {
-        if (state.threads[index].get() == local) presenter = index;
-        snapshots.push_back(state.threads[index]->Collect());
-        snapshots.back().totals = TraceFormat::Since(snapshots.back().totals, state.windowBase[index]);
-        snapshots.back().cpu = threadCpuSince(state.threadCpu, cpu, state.windowCpuBase, index);
-    }
-    std::vector<TraceThread::Slice> gpuSlices;
-    TraceClockSample clock;
-    if (state.gpuClock && device != nullptr && device->CalibrateClock(clock.gpuNs, clock.cpu)) {
-        std::lock_guard gpu(gpuMutex);
-        gpuSlices = TraceFormat::GpuSlices(gpuRanges, *state.gpuClock, clock, state.presents.front());
-        snapshots.push_back({"gpu", gpuSlices, {}, gpuLost != 0, gpuLost});
-    }
-    const auto process = processId();
-    auto summary = identity(width, height, device);
-    summary.ownedDrawUnbound = OwnedDrawUnbound() - state.windowOwnedUnbound;
-#ifdef _WIN32
-    summary.allocations = AllocationsSince(windowAllocations, state.windowAllocations);
-    summary.submitWaits = SubmitWaitCountsSince(windowSubmitWaits, state.windowSubmitWaits);
-    summary.transferBytes = TransferBytesSince(windowTransfers, state.windowTransfers);
-#endif
-    summary.window = state.window->Describe();
-    summary.firstPresent = state.firstPresent;
-    summary.gpuBusyMs = VulkanDevice::PresentCounts().gpuBusyMs - state.gpuBusyAtOpen;
-    summary.processCpu = elapsedCpu(processCpuNow, state.windowProcessCpu);
-    summary.trace = "aps5-trace-" + summary.commit + "-" + std::to_string(process) + ".json.gz";
-    auto capture = std::make_shared<TraceCapture>();
-    capture->summary = std::move(summary);
-    capture->presents = state.presents;
-    capture->firstBatches.assign(state.presentMarks.size(), 0);
-    for (std::size_t index = 0; index < state.presentMarks.size(); ++index) {
-        const bool counted = state.presentMarks[index].first != 0 && (index == 0 ? state.presentMarks[index].first == state.openSerial : state.presentMarks[index].first == state.presentMarks[index - 1].first + 1);
-        if (counted) capture->firstBatches[index] = state.presentMarks[index].second;
-    }
-    capture->process = process;
-    capture->presenter = presenter;
-    for (auto& snapshot : snapshots) capture->Add(std::move(snapshot));
-    const auto name = capture->summary.trace;
-    auto& output = writer();
-    output = std::make_unique<ProfileOutput>([directory = traceDirectory(), name, capture = std::move(capture)](std::string_view) mutable {
-        auto closed = std::move(capture);
-        try {
-            const auto events = TraceFormat::Events(closed->process, closed->presents.front(), closed->threads, closed->presenter, closed->presents, closed->summary.firstPresent, closed->firstBatches);
-            const auto line = TraceFormat::Summary(closed->summary, closed->threads, closed->presents);
-            std::filesystem::create_directories(directory);
-            TraceFile::WriteGzip(directory / name, events);
-            TraceFile::AppendLine(directory / "aps5-summary.jsonl", line);
-            std::fprintf(stderr, "[trace] wrote %s and its line in aps5-summary.jsonl\n", name.c_str());
-            std::fflush(stderr);
-        } catch (const std::exception& error) {
-            std::fprintf(stderr, "[trace] writing %s failed: %s\n", name.c_str(), error.what());
-            std::fflush(stderr);
-            throw;
-        }
-    });
-    ProfilePrint_nid_no_patch("[trace] closed at present %llu, formatting %s off-thread\n", static_cast<unsigned long long>(present), name.c_str());
-    if (!output->Write(name)) throw std::runtime_error("trace output rejected the closed capture");
-}
-
 void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const VulkanDevice* device, std::uint64_t queueSerial) {
     const auto now = Clock::now();
     BindThread("presenter");
@@ -636,7 +505,132 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
     }
     if (traceFailed.load(std::memory_order_relaxed)) return;
     try {
-        RecordPresent(state, now, width, height, device, queueSerial);
+        const auto present = state.present++;
+        const auto edge = state.window ? state.window->Present(present, now - state.first) : TraceWindow::Edge::None;
+        if (state.interval) {
+            if (!state.intervalOpen) {
+                OpenInterval(now, present, AllocationTotals(), TransferredBytes());
+            } else {
+                state.intervalPresents.push_back(now);
+                if (state.interval->Due(now - state.first)) {
+                    const auto transfers = TransferredBytes();
+                    const auto allocations = FlushInterval(now, width, height, device, transfers);
+                    OpenInterval(now, present, allocations, transfers);
+                }
+            }
+        }
+        if (edge == TraceWindow::Edge::Open) {
+            state.windowOpen = true;
+            state.windowBase = totalsOf(state.threads);
+            state.windowCpuBase = cpuOf(state.threadCpu);
+            state.windowProcessCpu = processCpu();
+            state.windowOwnedUnbound = OwnedDrawUnbound();
+            state.windowAllocations = AllocationTotals();
+            state.windowSubmitWaits = SubmitWaits();
+            state.windowTransfers = TransferredBytes();
+            state.firstPresent = present;
+            state.openSerial = Graphics::Recorder::Presents();
+            state.gpuBusyAtOpen = VulkanDevice::PresentCounts().gpuBusyMs;
+            TraceClockSample clock;
+            if (device != nullptr && device->CalibrateClock(clock.gpuNs, clock.cpu)) state.gpuClock = clock;
+            {
+                std::lock_guard gpu(gpuMutex);
+                gpuRanges.clear();
+                gpuLost = 0;
+                gpuCapacity = TraceThread::ParseCapacity(std::getenv("APS5_TRACE_EVENTS"));
+                gpuRanges.reserve(gpuCapacity);
+            }
+            state.presents.push_back(now);
+            state.presentMarks.push_back({queueSerial, Graphics::Recorder::PresentBatchMark().second});
+            presentCount.fetch_add(1, std::memory_order_relaxed);
+            buffering.store(true, std::memory_order_relaxed);
+            recording.store(true, std::memory_order_relaxed);
+            ProfilePrint_nid_no_patch("[trace] recording %s from present %llu%s\n", state.window->Describe().c_str(), static_cast<unsigned long long>(present), state.gpuClock ? "" : "; no GPU track: the device has no calibrated timestamps");
+            return;
+        }
+        if (!state.windowOpen) {
+            if (!state.interval) return;
+            presentCount.fetch_add(1, std::memory_order_relaxed);
+            recording.store(true, std::memory_order_relaxed);
+            return;
+        }
+        state.presents.push_back(now);
+        state.presentMarks.push_back({queueSerial, Graphics::Recorder::PresentBatchMark().second});
+        presentCount.fetch_add(1, std::memory_order_relaxed);
+        if (edge != TraceWindow::Edge::Close) return;
+        state.windowOpen = false;
+    #ifdef _WIN32
+        const auto windowSubmitWaits = SubmitWaits();
+    #endif
+        buffering.store(false, std::memory_order_relaxed);
+    #ifdef _WIN32
+        const auto windowAllocations = AllocationTotals();
+        const auto windowTransfers = TransferredBytes();
+    #endif
+        recording.store(state.interval.has_value(), std::memory_order_relaxed);
+
+        std::vector<TraceThread::Snapshot> snapshots;
+        std::size_t presenter = 0;
+        state.windowBase.resize(state.threads.size());
+        const auto cpu = cpuOf(state.threadCpu);
+        const auto processCpuNow = processCpu();
+        for (std::size_t index = 0; index < state.threads.size(); ++index) {
+            if (state.threads[index].get() == local) presenter = index;
+            snapshots.push_back(state.threads[index]->Collect());
+            snapshots.back().totals = TraceFormat::Since(snapshots.back().totals, state.windowBase[index]);
+            snapshots.back().cpu = threadCpuSince(state.threadCpu, cpu, state.windowCpuBase, index);
+        }
+        std::vector<TraceThread::Slice> gpuSlices;
+        TraceClockSample clock;
+        if (state.gpuClock && device != nullptr && device->CalibrateClock(clock.gpuNs, clock.cpu)) {
+            std::lock_guard gpu(gpuMutex);
+            gpuSlices = TraceFormat::GpuSlices(gpuRanges, *state.gpuClock, clock, state.presents.front());
+            snapshots.push_back({"gpu", gpuSlices, {}, gpuLost != 0, gpuLost});
+        }
+        const auto process = processId();
+        auto summary = identity(width, height, device);
+        summary.ownedDrawUnbound = OwnedDrawUnbound() - state.windowOwnedUnbound;
+    #ifdef _WIN32
+        summary.allocations = AllocationsSince(windowAllocations, state.windowAllocations);
+        summary.submitWaits = SubmitWaitCountsSince(windowSubmitWaits, state.windowSubmitWaits);
+        summary.transferBytes = TransferBytesSince(windowTransfers, state.windowTransfers);
+    #endif
+        summary.window = state.window->Describe();
+        summary.firstPresent = state.firstPresent;
+        summary.gpuBusyMs = VulkanDevice::PresentCounts().gpuBusyMs - state.gpuBusyAtOpen;
+        summary.processCpu = elapsedCpu(processCpuNow, state.windowProcessCpu);
+        summary.trace = "aps5-trace-" + summary.commit + "-" + std::to_string(process) + ".json.gz";
+        auto capture = std::make_shared<TraceCapture>();
+        capture->summary = std::move(summary);
+        capture->presents = state.presents;
+        capture->firstBatches.assign(state.presentMarks.size(), 0);
+        for (std::size_t index = 0; index < state.presentMarks.size(); ++index) {
+            const bool counted = state.presentMarks[index].first != 0 && (index == 0 ? state.presentMarks[index].first == state.openSerial : state.presentMarks[index].first == state.presentMarks[index - 1].first + 1);
+            if (counted) capture->firstBatches[index] = state.presentMarks[index].second;
+        }
+        capture->process = process;
+        capture->presenter = presenter;
+        for (auto& snapshot : snapshots) capture->Add(std::move(snapshot));
+        const auto name = capture->summary.trace;
+        auto& output = writer();
+        output = std::make_unique<ProfileOutput>([directory = traceDirectory(), name, capture = std::move(capture)](std::string_view) mutable {
+            auto closed = std::move(capture);
+            try {
+                const auto events = TraceFormat::Events(closed->process, closed->presents.front(), closed->threads, closed->presenter, closed->presents, closed->summary.firstPresent, closed->firstBatches);
+                const auto line = TraceFormat::Summary(closed->summary, closed->threads, closed->presents);
+                std::filesystem::create_directories(directory);
+                TraceFile::WriteGzip(directory / name, events);
+                TraceFile::AppendLine(directory / "aps5-summary.jsonl", line);
+                std::fprintf(stderr, "[trace] wrote %s and its line in aps5-summary.jsonl\n", name.c_str());
+                std::fflush(stderr);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "[trace] writing %s failed: %s\n", name.c_str(), error.what());
+                std::fflush(stderr);
+                throw;
+            }
+        });
+        ProfilePrint_nid_no_patch("[trace] closed at present %llu, formatting %s off-thread\n", static_cast<unsigned long long>(present), name.c_str());
+        if (!output->Write(name)) throw std::runtime_error("trace output rejected the closed capture");
     } catch (const std::exception& error) {
         RetireTrace(error.what());
     } catch (...) {
