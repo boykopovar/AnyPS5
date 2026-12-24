@@ -8398,11 +8398,18 @@ void GuestBufferMemory::resolveOverlays() {
 
 void GuestBufferMemory::alignRegionsForAtomics() {
     if (std::none_of(regions.begin(), regions.end(), [](const Region& region) { return region.atomic; })) return;
+    const auto rangeLimit = context.limits.maxStorageBufferRange & ~std::uint64_t{DwordBytes - 1};
+    const auto fillsRangeLimit = [&](const Region& region) {
+        const auto bytes = region.end - region.begin;
+        return bytes <= rangeLimit && bytes + region.begin % WidestAtomicBytes > rangeLimit;
+    };
+    const bool anyFillsRangeLimit = std::any_of(regions.begin(), regions.end(), fillsRangeLimit);
     for (auto& region : regions) {
         const auto aligned = region.begin & ~std::uint64_t{WidestAtomicBytes - 1};
         if (!region.writable || aligned == region.begin) continue;
         const bool snapshotBelow = std::any_of(regions.begin(), regions.end(), [&](const Region& other) { return !other.writable && other.begin < region.begin && aligned < other.end; });
         if (snapshotBelow) continue;
+        if (anyFillsRangeLimit && std::any_of(regions.begin(), regions.end(), [&](const Region& other) { return other.begin < region.end && region.begin < other.end && fillsRangeLimit(other); })) continue;
         region.alignmentLead = static_cast<std::uint32_t>(region.begin - aligned);
         region.begin = aligned;
     }

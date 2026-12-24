@@ -6416,6 +6416,21 @@ void atomicBufferPhaseTests(const Context& context) {
         Require(adjustment == headroom, "a buffer with atomics whose size leaves " + std::to_string(headroom) + " bytes to the device's range limit is adjusted by " + std::to_string(adjustment) + " bytes");
         Require(view.range == ViewBytes + adjustment, "a buffer with atomics near the device's range limit is bound with " + std::to_string(view.range) + " bytes");
     }
+    for (const auto headroom : {std::uint32_t{0}, GuestBufferMemory::DwordBytes}) {
+        for (const bool secondView : {false, true}) {
+            auto qwordOffsets = context;
+            qwordOffsets.limits.minStorageBufferOffsetAlignment = QwordBytes;
+            qwordOffsets.limits.maxStorageBufferRange = ViewBytes + headroom;
+            GuestBufferMemory memory(qwordOffsets);
+            const auto base = address + GuestBufferMemory::DwordBytes;
+            memory.AddWritable(base, ViewBytes, true);
+            if (secondView) memory.AddWritable(base, QwordBytes);
+            memory.Upload(false);
+            std::uint32_t adjustment = 0;
+            const auto view = memory.Descriptor(base, ViewBytes, adjustment, QwordBytes);
+            Require(adjustment == headroom && view.range == ViewBytes + headroom, "a lone buffer with atomics whose size leaves " + std::to_string(headroom) + " bytes to the device's range limit is bound with " + std::to_string(view.range) + " bytes, " + std::to_string(adjustment) + " of them below its base");
+        }
+    }
     GuestBufferMemory memory(dwordOffsets);
     memory.AddSnapshot({address, std::as_bytes(std::span(guest)).first(GuestBufferMemory::DwordBytes)});
     memory.AddWritable(address + GuestBufferMemory::DwordBytes, ViewBytes, true);
