@@ -2494,6 +2494,17 @@ void ReversedComponentOrderTests() {
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "separate alpha blend");
         queue.context[0x1e0] = (1u << 30u) | 6u;
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "destination alpha");
+        const auto attrib = queue.context[0x31d];
+        queue.context[0x31d] = attrib | 0x20000u;
+        for (const auto factors : {8u, 9u, 1u | (8u << 8u)}) {
+            queue.context[0x1e0] = (1u << 30u) | factors;
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "forced destination alpha");
+        }
+        for (const auto control : {6u, (2u << 5u) | 8u}) {
+            queue.context[0x1e0] = (1u << 30u) | control;
+            Require(AgcDriver::Graphics::DecodeState(queue).blends[0].blendEnable, "a blend that does not read the forced destination alpha from the first channel of an 8_8 SWAP_ALT_REV target was rejected");
+        }
+        queue.context[0x31d] = attrib;
         queue.context[0x1e0] = 0x40010001u;
         Require(AgcDriver::Graphics::DecodeState(queue).blends[0].blendEnable, "one blend equation into an 8_8 SWAP_ALT_REV target was rejected");
         for (const auto swap : {2u, 3u}) {
