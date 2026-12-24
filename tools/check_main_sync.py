@@ -1,5 +1,8 @@
 import argparse
+import errno
+import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -166,6 +169,32 @@ def render(data):
     return "\n".join(out)
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -214,7 +243,7 @@ def main(argv=None):
         data = report(args.repo, base, args.head)
     except (RuntimeError, OSError) as error:
         parser.error(str(error))
-    print(json.dumps(data, ensure_ascii=True) if args.json else render(data))
+    write_stdout((json.dumps(data, ensure_ascii=True) if args.json else render(data)) + "\n")
     if data["conflicts"] or (args.strict and data["behind"]):
         return 1
     return 0
