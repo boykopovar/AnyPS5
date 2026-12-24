@@ -965,6 +965,10 @@ private:
         VkBuffer counted = VK_NULL_HANDLE;
     };
     static_assert(std::is_nothrow_move_constructible_v<SampleSegment> && std::is_nothrow_move_assignable_v<SampleSegment>);
+    struct Stranded {
+        std::vector<std::shared_ptr<void>> kept;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
+    };
     struct Batch {
         ~Batch() {
             while (parked != nullptr) {
@@ -1031,6 +1035,7 @@ private:
         VkCommandBuffer copyBackCommands = VK_NULL_HANDLE;
         std::uint64_t copyBackSignal = 0;
         std::uint64_t copyBackWait = 0;
+        std::list<Stranded> strandSlot;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> copyBackRanges;
         std::vector<const void*> copyBackSources;
         bool guestWork = false;
@@ -1430,8 +1435,7 @@ private:
     std::uint64_t passGeneration = 0;
     bool graphicsWritesPending = false;
     std::vector<std::shared_ptr<void>> holdKept;
-    std::vector<std::vector<std::shared_ptr<void>>> strandedKept;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> strandedWrites;
+    std::list<Stranded> stranded;
     void strand(Batch& batch);
     std::uint64_t holdKeptSerial = 0;
     std::deque<std::unique_ptr<Batch>> inFlight;
