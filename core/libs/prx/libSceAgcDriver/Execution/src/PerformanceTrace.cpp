@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/TraceFile.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/TraceRevision.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include <array>
@@ -37,14 +38,14 @@ std::vector<TraceGpuRange> PerformanceTrace::gpuRanges;
 std::size_t PerformanceTrace::gpuCapacity = TraceThread::DefaultCapacity;
 std::uint64_t PerformanceTrace::gpuLost = 0;
 
-void PerformanceTrace::GpuRange(const char* name, double beginNs, double endNs, std::uint64_t batch) {
+void PerformanceTrace::GpuRange(std::string_view name, double beginNs, double endNs, std::uint64_t batch) {
     if (!buffering.load(std::memory_order_relaxed)) return;
     std::lock_guard lock(gpuMutex);
     if (gpuRanges.size() >= gpuCapacity) {
         ++gpuLost;
         return;
     }
-    gpuRanges.push_back({name, beginNs, endNs, batch});
+    gpuRanges.push_back({std::string(name), beginNs, endNs, batch});
 }
 
 namespace {
@@ -144,6 +145,7 @@ struct Session {
     std::uint64_t windowOwnedUnbound = 0;
     Allocations windowAllocations{};
     SubmitWaitCounts windowSubmitWaits{};
+    TransferBytes windowTransfers{};
     std::optional<TraceInterval> interval;
     bool intervalOpen = false;
     std::uint64_t intervalFirstPresent = 0;
@@ -154,6 +156,7 @@ struct Session {
     std::uint64_t intervalOwnedUnbound = 0;
     Allocations intervalAllocations{};
     SubmitWaitCounts intervalSubmitWaits{};
+    TransferBytes intervalTransfers{};
     std::vector<Clock::time_point> intervalPresents;
     Clock::time_point first{};
     std::uint64_t present = 0;
@@ -161,6 +164,7 @@ struct Session {
     double gpuBusyAtOpen = 0;
     std::optional<TraceClockSample> gpuClock;
     std::vector<Clock::time_point> presents;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> presentMarks;
     bool bench = false;
     TraceBenchIntervals benchIntervals;
     std::uint64_t benchDropped = 0;
@@ -386,7 +390,7 @@ std::optional<std::vector<TraceThreadTotals>> PerformanceTrace::ThreadTotals() {
     return threads;
 }
 
-void PerformanceTrace::OpenInterval(Clock::time_point now, std::uint64_t present, const Allocations& allocations) {
+void PerformanceTrace::OpenInterval(Clock::time_point now, std::uint64_t present, const Allocations& allocations, const TransferBytes& transfers) {
     auto& state = session();
     state.interval->Restart(now - state.first);
     if (!state.intervalOpen) {
@@ -399,6 +403,7 @@ void PerformanceTrace::OpenInterval(Clock::time_point now, std::uint64_t present
     state.intervalGpuBusy = VulkanDevice::PresentCounts().gpuBusyMs;
     state.intervalOwnedUnbound = OwnedDrawUnbound();
     state.intervalAllocations = allocations;
+    state.intervalTransfers = transfers;
     state.intervalPresents.assign(1, now);
     if (summaryWriter()) return;
     summaryWriter() = std::make_unique<ProfileOutput>([directory = traceDirectory()](std::string_view text) {
@@ -414,7 +419,7 @@ void PerformanceTrace::OpenInterval(Clock::time_point now, std::uint64_t present
     ProfilePrint_nid_no_patch("[trace] summarizing %s from present %llu\n", state.interval->Describe().c_str(), static_cast<unsigned long long>(present));
 }
 
-Allocations PerformanceTrace::FlushInterval(Clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device) {
+Allocations PerformanceTrace::FlushInterval(Clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device, const TransferBytes& transfers) {
     auto& state = session();
     state.intervalBase.resize(state.threads.size());
     const auto cpu = cpuOf(state.threadCpu);
@@ -432,12 +437,11 @@ Allocations PerformanceTrace::FlushInterval(Clock::time_point now, std::uint32_t
     auto summary = identity(width, height, device);
     summary.ownedDrawUnbound = OwnedDrawUnbound() - state.intervalOwnedUnbound;
     const auto allocations = AllocationTotals();
-#ifdef _WIN32
-    summary.allocations = AllocationsSince(allocations, state.intervalAllocations);
-#endif
     const auto submitWaits = SubmitWaits();
 #ifdef _WIN32
+    summary.allocations = AllocationsSince(allocations, state.intervalAllocations);
     summary.submitWaits = SubmitWaitCountsSince(submitWaits, state.intervalSubmitWaits);
+    summary.transferBytes = TransferBytesSince(transfers, state.intervalTransfers);
 #endif
     state.intervalSubmitWaits = submitWaits;
     summary.window = state.interval->Describe();
@@ -484,12 +488,13 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
     const auto edge = state.window ? state.window->Present(present, now - state.first) : TraceWindow::Edge::None;
     if (state.interval) {
         if (!state.intervalOpen) {
-            OpenInterval(now, present, AllocationTotals());
+            OpenInterval(now, present, AllocationTotals(), TransferredBytes());
         } else {
             state.intervalPresents.push_back(now);
             if (state.interval->Due(now - state.first)) {
-                const auto allocations = FlushInterval(now, width, height, device);
-                OpenInterval(now, present, allocations);
+                const auto transfers = TransferredBytes();
+                const auto allocations = FlushInterval(now, width, height, device, transfers);
+                OpenInterval(now, present, allocations, transfers);
             }
         }
     }
@@ -501,6 +506,7 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
         state.windowOwnedUnbound = OwnedDrawUnbound();
         state.windowAllocations = AllocationTotals();
         state.windowSubmitWaits = SubmitWaits();
+        state.windowTransfers = TransferredBytes();
         state.firstPresent = present;
         state.gpuBusyAtOpen = VulkanDevice::PresentCounts().gpuBusyMs;
         TraceClockSample clock;
@@ -513,6 +519,7 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
             gpuRanges.reserve(gpuCapacity);
         }
         state.presents.push_back(now);
+        state.presentMarks.push_back(Graphics::Recorder::PresentBatchMark());
         presentCount.fetch_add(1, std::memory_order_relaxed);
         buffering.store(true, std::memory_order_relaxed);
         recording.store(true, std::memory_order_relaxed);
@@ -526,6 +533,7 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
         return;
     }
     state.presents.push_back(now);
+    state.presentMarks.push_back(Graphics::Recorder::PresentBatchMark());
     presentCount.fetch_add(1, std::memory_order_relaxed);
     if (edge != TraceWindow::Edge::Close) return;
     state.windowOpen = false;
@@ -535,6 +543,7 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
     buffering.store(false, std::memory_order_relaxed);
 #ifdef _WIN32
     const auto windowAllocations = AllocationTotals();
+    const auto windowTransfers = TransferredBytes();
 #endif
     recording.store(state.interval.has_value(), std::memory_order_relaxed);
 
@@ -562,6 +571,7 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
 #ifdef _WIN32
     summary.allocations = AllocationsSince(windowAllocations, state.windowAllocations);
     summary.submitWaits = SubmitWaitCountsSince(windowSubmitWaits, state.windowSubmitWaits);
+    summary.transferBytes = TransferBytesSince(windowTransfers, state.windowTransfers);
 #endif
     summary.window = state.window->Describe();
     summary.firstPresent = state.firstPresent;
@@ -571,6 +581,10 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
     auto capture = std::make_shared<TraceCapture>();
     capture->summary = std::move(summary);
     capture->presents = state.presents;
+    capture->firstBatches.assign(state.presentMarks.size(), 0);
+    for (std::size_t index = 0; index + 1 < state.presentMarks.size(); ++index) {
+        if (state.presentMarks[index + 1].first == state.presentMarks[index].first + 1) capture->firstBatches[index] = state.presentMarks[index + 1].second;
+    }
     capture->process = process;
     capture->presenter = presenter;
     for (auto& snapshot : snapshots) capture->Add(std::move(snapshot));
@@ -579,7 +593,7 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
     output = std::make_unique<ProfileOutput>([directory = traceDirectory(), name, capture = std::move(capture)](std::string_view) mutable {
         auto closed = std::move(capture);
         try {
-            const auto events = TraceFormat::Events(closed->process, closed->presents.front(), closed->threads, closed->presenter, closed->presents, closed->summary.firstPresent);
+            const auto events = TraceFormat::Events(closed->process, closed->presents.front(), closed->threads, closed->presenter, closed->presents, closed->summary.firstPresent, closed->firstBatches);
             const auto line = TraceFormat::Summary(closed->summary, closed->threads, closed->presents);
             std::filesystem::create_directories(directory);
             TraceFile::WriteGzip(directory / name, events);

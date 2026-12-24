@@ -82,6 +82,7 @@ namespace {
 
 constexpr const char* ReportName = "anyps5-report.json";
 constexpr const char* RecipeName = "anyps5-recipe.json";
+constexpr const char* PadInputName = "anyps5-pad.txt";
 
 const char* KindName(Kind kind) {
     switch (kind) {
@@ -456,6 +457,27 @@ std::vector<std::string> OsIdentityFromOsRelease(std::istream& stream) {
     return words;
 }
 
+namespace {
+
+std::optional<std::string> EnvironmentValue(const char* name) {
+#if defined(_WIN32)
+    const std::wstring wideName(name, name + std::strlen(name));
+    const wchar_t* value = _wgetenv(wideName.c_str());
+    if (value == nullptr) return std::nullopt;
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, value, -1, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 1) return std::string();
+    std::string utf8(static_cast<std::size_t>(bytes - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, value, -1, utf8.data(), bytes, nullptr, nullptr);
+    return utf8;
+#else
+    const char* value = std::getenv(name);
+    if (value == nullptr) return std::nullopt;
+    return std::string(value);
+#endif
+}
+
+}
+
 HostIdentifiers CurrentHostIdentifiers() {
     HostIdentifiers host;
     const auto add = [&](std::vector<std::string>& category, std::string value) {
@@ -464,10 +486,10 @@ HostIdentifiers CurrentHostIdentifiers() {
         category.push_back(std::move(value));
     };
     for (const char* name : {"USER", "USERNAME", "LOGNAME", "HOME", "USERPROFILE"}) {
-        if (const char* value = std::getenv(name); value != nullptr && *value != '\0') add(host.users, value);
+        if (auto value = EnvironmentValue(name)) add(host.users, std::move(*value));
     }
     for (const char* name : {"HOSTNAME", "COMPUTERNAME"}) {
-        if (const char* value = std::getenv(name); value != nullptr && *value != '\0') add(host.hosts, value);
+        if (auto value = EnvironmentValue(name)) add(host.hosts, std::move(*value));
     }
 #ifdef _WIN32
     wchar_t account[257] = {};
@@ -551,7 +573,8 @@ Toggle ResolveToggle(std::optional<std::string_view> flag, std::optional<std::st
         if (!value) return Choice::Default;
         if (*value == on) return Choice::On;
         if (*value == off) return Choice::Off;
-        toggle.warnings.push_back(std::string("ignoring the invalid ") + source + " value '" + std::string(*value) + "'");
+        toggle.warnings.push_back(std::string("ignoring the invalid ") + source + " value '" + std::string(*value) +
+                                  "' (expected " + std::string(on) + " or " + std::string(off) + ")");
         return Choice::Default;
     };
     Choice choice = parse(flag, "on", "off", "--aps5-report");
@@ -667,6 +690,37 @@ EnvironmentVariables ProcessEnvironment() {
     return RecipeEnvironment(all);
 }
 
+InputSetup InputSetupFrom(const std::function<std::optional<std::string>(const char*)>& variable) {
+    const auto set = [&](const char* name) {
+        const auto value = variable(name);
+        return value && !value->empty();
+    };
+    const auto leaf = [&](const char* name) -> std::optional<std::string> {
+        const auto value = variable(name);
+        if (!value) return std::nullopt;
+        const auto slash = value->find_last_of("/\\");
+        auto file = slash == std::string::npos ? *value : value->substr(slash + 1u);
+        if (file.empty()) return std::nullopt;
+        return file;
+    };
+    InputSetup input;
+    input.script = leaf("APS5_PAD_SCRIPT");
+    input.replay = leaf("APS5_PAD_REPLAY");
+    input.record = leaf("APS5_PAD_RECORD");
+    if (const auto loop = variable("APS5_PAD_SCRIPT_LOOP_MS"); input.script && loop) {
+        std::int64_t milliseconds = 0;
+        const auto [end, error] = std::from_chars(loop->data(), loop->data() + loop->size(), milliseconds);
+        if (error == std::errc{} && end == loop->data() + loop->size() && milliseconds > 0) input.scriptLoopMs = milliseconds;
+    }
+    input.live = set("APS5_PAD_INPUT_FILE") || set("APS5_PAD_SCRIPT_LIVE");
+    input.keyboardIgnored = variable("APS5_NO_PAD_INPUT").has_value();
+    return input;
+}
+
+InputSetup ProcessInputSetup() {
+    return InputSetupFrom(EnvironmentValue);
+}
+
 std::vector<std::string> ConfigFileNames(const EnvironmentVariables& environment) {
     std::vector<std::string> names;
     for (const auto& [name, value] : environment) {
@@ -704,7 +758,7 @@ fs::path ExecutableDirectory() {
 
 fs::path UserStateDirectory() {
 #if defined(_WIN32)
-    if (const char* base = std::getenv("LOCALAPPDATA"); base != nullptr && *base != '\0') return fs::path(base) / "AnyPS5";
+    if (const wchar_t* base = _wgetenv(L"LOCALAPPDATA"); base != nullptr && *base != L'\0') return fs::path(base) / "AnyPS5";
 #elif defined(__APPLE__)
     if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') return fs::path(home) / "Library" / "Application Support" / "AnyPS5";
 #else
@@ -868,6 +922,7 @@ void NormalizeObservations(Observations& o, const HostIdentifiers& host) {
         o.framesPresented = 0;
         o.averageFps = o.fpsWindowSeconds = std::nullopt;
         o.frameMs.reset();
+        o.longestFrameMs.reset();
     }
     if (o.frameMs) {
         const auto valid = [](double value) { return value >= 0.0 && value <= 1.0e9; };
@@ -881,6 +936,7 @@ void NormalizeObservations(Observations& o, const HostIdentifiers& host) {
     if (o.averageFps && !(*o.averageFps >= 0.0 && *o.averageFps <= 1.0e6)) o.averageFps.reset();
     if (o.fpsWindowSeconds && !(*o.fpsWindowSeconds >= 0.001 && *o.fpsWindowSeconds <= 1.0e9)) o.fpsWindowSeconds.reset();
     if (o.framesPresented <= 1 || !o.fpsWindowSeconds) o.averageFps.reset(), o.fpsWindowSeconds.reset();
+    if (o.longestFrameMs && (o.framesPresented <= 1 || !(*o.longestFrameMs >= 0.0 && *o.longestFrameMs <= 1.0e9))) o.longestFrameMs.reset();
     if (o.framesPresented < 0) o.framesPresented = 0;
     for (auto* seconds : {&o.loaded, &o.started, &o.firstDraw, &o.firstPresent}) {
         if (*seconds && !(**seconds >= 0.0 && **seconds <= 1.0e9)) seconds->reset();
@@ -948,6 +1004,7 @@ std::string RenderReport(const Report& report) {
     } else {
         json.Null("frameMs");
     }
+    if (o.longestFrameMs) json.Number("longestFrameMs", *o.longestFrameMs); else json.Null("longestFrameMs");
     json.Bool("recovered", report.recovered);
     json.Bool("incomplete", report.incomplete);
     json.EndObject();
@@ -1061,6 +1118,17 @@ std::string SerializeRecipe(const Recipe& recipe, const HostIdentifiers& host) {
     json.BeginArray("configFiles");
     for (const auto& name : recipe.configFiles) json.String(nullptr, std::string_view(RedactedValue(name, host)));
     json.EndArray();
+    const auto file = [&](const std::optional<std::string>& name) { return name ? std::optional<std::string>(RedactedValue(*name, host)) : std::nullopt; };
+    json.BeginObject("input");
+    json.String("recording", recipe.recording);
+    json.Bool("recordingTruncated", recipe.recording && recipe.recordingTruncated);
+    json.String("script", file(recipe.input.script));
+    json.Int("scriptLoopMs", recipe.input.scriptLoopMs);
+    json.String("replay", file(recipe.input.replay));
+    json.String("record", file(recipe.input.record));
+    json.Bool("live", recipe.input.live);
+    json.Bool("keyboardIgnored", recipe.input.keyboardIgnored);
+    json.EndObject();
     json.EndObject();
     return json.Take();
 }
@@ -1404,6 +1472,7 @@ struct Collector::GameState {
     bool known = false;
     int attempts = 0;
     int pending = 0;
+    bool again = false;
 };
 
 constexpr std::size_t TrackedEntries = 512;
@@ -1452,35 +1521,42 @@ bool Collector::Start() {
 
 void Collector::NoteGame() {
     try {
-        RefreshGame();
+        RefreshGame(false, false);
     } catch (...) {
     }
 }
 
-void Collector::RefreshGame(bool force) {
+void Collector::RefreshGame(bool force, bool wait) {
     const auto current = game;
     std::unique_lock guard(current->mutex);
     if (current->known || !settings.game) return;
     if (current->pending == 0) {
         if (!force && current->attempts >= 5) return;
+        std::thread([provider = settings.game, current] {
+            for (;;) {
+                GameInfo fields;
+                try {
+                    fields = provider();
+                } catch (...) {
+                }
+                std::lock_guard guard(current->mutex);
+                if (fields.titleId) {
+                    current->cache = std::move(fields);
+                    current->known = true;
+                }
+                if (!current->known && std::exchange(current->again, false)) continue;
+                --current->pending;
+                current->done.notify_all();
+                return;
+            }
+        }).detach();
         ++current->attempts;
         ++current->pending;
-        std::thread([provider = settings.game, current] {
-            GameInfo fields;
-            try {
-                fields = provider();
-            } catch (...) {
-            }
-            std::lock_guard guard(current->mutex);
-            if (fields.titleId) {
-                current->cache = std::move(fields);
-                current->known = true;
-            }
-            --current->pending;
-            current->done.notify_all();
-        }).detach();
+        current->again = false;
+    } else {
+        current->again = true;
     }
-    current->done.wait_for(guard, std::chrono::seconds(1), [&current] { return current->pending == 0; });
+    if (wait) current->done.wait_for(guard, std::chrono::seconds(1), [&current] { return current->pending == 0; });
 }
 
 Report Collector::Snapshot(Exit exit, Stop stop, std::optional<std::int64_t> exitCode) const {
@@ -1567,13 +1643,34 @@ void Collector::NoteFramePresented() {
         NoteMilestone(3);
     }
     std::lock_guard guard(frameMutex);
-    if (lastFrameNanos >= 0) frameTimes.Push(static_cast<double>(now - lastFrameNanos) / 1.0e6);
+    if (lastFrameNanos >= 0) {
+        const std::int64_t gap = now - lastFrameNanos;
+        frameTimes.Push(static_cast<double>(gap) / 1.0e6);
+        longestFrameNanos = std::max(longestFrameNanos, gap);
+    }
     lastFrameNanos = now;
 }
 
 std::vector<double> Collector::FrameTimesMilliseconds() const {
     std::lock_guard guard(frameMutex);
     return frameTimes.Values();
+}
+
+void Collector::NotePadInput(std::string_view text) {
+    if (!started_ || text.empty()) return;
+    std::lock_guard guard(padMutex);
+    if (padInputTruncated) return;
+    if (padInput.size() + text.size() > PadInputLimit) {
+        padInputTruncated = true;
+        return;
+    }
+    padInput.append(text);
+}
+
+std::string Collector::PadInput(bool* truncated) const {
+    std::lock_guard guard(padMutex);
+    if (truncated != nullptr) *truncated = padInputTruncated;
+    return padInput;
 }
 
 void Collector::NoteShader(int what) {
@@ -1709,6 +1806,10 @@ Observations Collector::Observe() const {
         o.fpsWindowSeconds = window;
         o.averageFps = static_cast<double>(o.framesPresented - 1) / window;
     }
+    {
+        std::lock_guard guard(frameMutex);
+        if (longestFrameNanos >= 0) o.longestFrameMs = static_cast<double>(longestFrameNanos) / 1.0e6;
+    }
     auto intervals = FrameTimesMilliseconds();
     if (!intervals.empty()) {
         std::sort(intervals.begin(), intervals.end());
@@ -1773,7 +1874,12 @@ void Collector::Finish(Exit exit, Stop stop, std::optional<std::int64_t> exitCod
                 if (quitWithoutWindowClose && !stop.message) stop.message = "The run was asked to quit without its window being closed, for example by SIGTERM from a time cap, Ctrl+C or a Quit command.";
             }
         }
-        if (exit == Exit::Clean) RefreshGame(true);
+        if (exit == Exit::Clean) {
+            RefreshGame(true);
+        } else {
+            std::unique_lock guard(game->mutex);
+            game->done.wait_for(guard, std::chrono::seconds(1), [this] { return game->pending == 0; });
+        }
         try {
             const auto text = Serialize(Snapshot(exit, std::move(stop), exitCode), host);
             Recipe recipe;
@@ -1783,7 +1889,9 @@ void Collector::Finish(Exit exit, Stop stop, std::optional<std::int64_t> exitCod
             recipe.arguments = settings.arguments;
             recipe.environment = settings.environment;
             recipe.configFiles = settings.configFiles;
-            const auto recipeText = SerializeRecipe(recipe, host);
+            recipe.input = settings.input;
+            bool padTruncated = false;
+            const auto padText = PadInput(&padTruncated);
             std::string error;
             bool written = false;
             for (const auto& directory : candidates) {
@@ -1799,6 +1907,18 @@ void Collector::Finish(Exit exit, Stop stop, std::optional<std::int64_t> exitCod
                 if (WriteAtomically(target, text, settings.runId.substr(0, 8), error)) {
                     reportPath = target;
                     written = true;
+                    std::error_code stale;
+                    std::string padError;
+                    if (padText.empty()) {
+                        fs::remove(directory / PadInputName, stale);
+                    } else if (WriteAtomically(directory / PadInputName, padText, settings.runId.substr(0, 8), padError)) {
+                        recipe.recording = PadInputName;
+                        recipe.recordingTruncated = padTruncated;
+                    } else {
+                        fs::remove(directory / PadInputName, stale);
+                        std::fprintf(stderr, "[run-report] could not write %s: %s\n", PadInputName, padError.c_str());
+                    }
+                    const auto recipeText = SerializeRecipe(recipe, host);
                     std::string recipeError;
                     if (!WriteAtomically(directory / RecipeName, recipeText, settings.runId.substr(0, 8), recipeError)) {
                         std::fprintf(stderr, "[run-report] could not write %s: %s\n", RecipeName, recipeError.c_str());
@@ -1902,6 +2022,7 @@ bool StartRunReport() noexcept {
         settings.arguments = arguments;
         settings.environment = RunReport::ProcessEnvironment();
         settings.configFiles = RunReport::ConfigFileNames(settings.environment);
+        settings.input = RunReport::ProcessInputSetup();
         auto* created = new RunReport::Collector(std::move(settings));
         if (!created->Start()) {
             delete created;
@@ -1995,6 +2116,14 @@ extern "C" void LibcRunReportMilestone_nid_no_patch(int milestone) noexcept {
 
 extern "C" void LibcRunReportFramePresented_nid_no_patch() noexcept {
     if (collector != nullptr) collector->NoteFramePresented();
+}
+
+extern "C" void LibcRunReportPadInput_nid_no_patch(const char* text, unsigned long long size) noexcept {
+    if (collector == nullptr || text == nullptr) return;
+    try {
+        collector->NotePadInput(std::string_view(text, static_cast<std::size_t>(size)));
+    } catch (...) {
+    }
 }
 
 extern "C" void LibcRunReportShader_nid_no_patch(int what) noexcept {

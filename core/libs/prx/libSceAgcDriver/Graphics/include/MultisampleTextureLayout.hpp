@@ -27,10 +27,12 @@ public:
     void Detile(std::span<const std::byte> source, std::span<std::byte> destination) const;
     void Tile(std::span<const std::byte> source, std::span<std::byte> destination) const;
     void TileHoisted(std::span<const std::byte> source, std::span<std::byte> destination) const;
+    void DetileHoisted(std::span<const std::byte> source, std::span<std::byte> destination) const;
 
 private:
     std::uint64_t offset(std::uint32_t x, std::uint32_t y, std::uint32_t layer, std::uint32_t fragment) const;
     void transfer(std::span<const std::byte> source, std::span<std::byte> destination, bool retile) const;
+    void transferHoisted(std::span<const std::byte> source, std::span<std::byte> destination, bool retile) const;
 
     std::uint32_t elementBytes;
     std::uint32_t fragments;

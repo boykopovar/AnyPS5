@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 import argparse
 import bisect
+import errno
 import functools
+import io
+import itertools
 import os
 import re
 import shutil
@@ -279,6 +282,11 @@ class Module:
             (thread_local if kind == STT_TLS else found).setdefault(value, []).append(name)
         return found, thread_local
 
+    def dynamic_entries(self):
+        for tag, name in ((12, "elf_init"), (13, "elf_fini"), (DT_TLSDESC_PLT, "elf_tlsdesc_plt")):
+            if tag in self.tags:
+                yield self.tags[tag], name
+
     def lifecycle_array_functions(self):
         arrays = ((25, 27, "init"), (26, 28, "fini"), (32, 33, "preinit"))
         if not any(tag in self.tags or size_tag in self.tags for tag, size_tag, _ in arrays):
@@ -378,17 +386,10 @@ def ghidra_symbols(module, namer):
     rows = {(address, False, "imp_" + namer.resolve(symbol), symbol) for address, symbol in module.imports().items()}
     image_exports = list(module.image_exports())
     exported_functions = {address for _, _, address, kind in image_exports if kind in (STT_FUNC, STT_GNU_IFUNC)}
-    for address, name in module.lifecycle_array_functions():
+    for address, name in itertools.chain(module.dynamic_entries(), module.lifecycle_array_functions()):
         if address not in exported_functions and any(flags & PF_X and start <= address < start + size and
                                                      offset + address - start < len(module.data)
                                                      for start, offset, size, flags in module.loads):
-            rows.add((address, True, name, name))
-    for tag, name in ((12, "elf_init"), (13, "elf_fini"), (DT_TLSDESC_PLT, "elf_tlsdesc_plt")):
-        address = module.tags.get(tag)
-        if address is None or address in exported_functions:
-            continue
-        if any(flags & PF_X and start <= address < start + size and offset + address - start < len(module.data)
-               for start, offset, size, flags in module.loads):
             rows.add((address, True, name, name))
     entry = module.entry_point()
     if entry is not None and entry not in exported_functions and not any(address == entry and function for address, function, _, _ in rows):
@@ -518,7 +519,7 @@ def line_note(line, slots, branch_targets, namer, address_exports=None):
     return note
 
 
-def annotate_listing(listing, slots, exports, branch_targets, namer, entry=None, unwind_labels=None, address_exports=None):
+def annotate_listing(listing, slots, exports, branch_targets, namer, entry=None, code_labels=None, address_exports=None):
     out = []
     for line in listing:
         head = LINE_ADDRESS.match(line)
@@ -529,8 +530,8 @@ def annotate_listing(listing, slots, exports, branch_targets, namer, entry=None,
             if address in exports:
                 out.append("")
                 out.extend("; ===== export " + namer.resolve(name) for name in exports[address])
-            if unwind_labels and address in unwind_labels:
-                out.append("; ===== unwind range " + unwind_labels[address])
+            if code_labels and address in code_labels:
+                out.append("; ===== " + code_labels[address])
         out.append(line + line_note(line, slots, branch_targets, namer, address_exports))
     return out
 
@@ -591,15 +592,18 @@ def annotate(module_path, prefix, namer):
     exports, thread_local = module.exports()
     listing = []
     entry = module.entry_point()
+    entries = list(module.dynamic_entries())
+    starts = {address for address, _ in entries}
+    if entry is not None:
+        starts.add(entry)
     segments = module.code_segments()
     for vaddr, code in segments:
         listing.append("; ===== segment %#x" % vaddr)
-        if entry is not None and vaddr < entry < vaddr + len(code):
-            split = entry - vaddr
-            listing.extend(disassemble(code[:split], vaddr))
-            code = code[split:]
-            vaddr = entry
-        listing.extend(disassemble(code, vaddr))
+        boundaries = sorted(address - vaddr for address in starts if vaddr < address < vaddr + len(code))
+        begin = 0
+        for end in [*boundaries, len(code)]:
+            listing.extend(disassemble(code[begin:end], vaddr + begin))
+            begin = end
     stubs = find_stubs(listing, slots, namer)
     functions = {}
     address_exports = {}
@@ -617,18 +621,33 @@ def annotate(module_path, prefix, namer):
             address_exports.setdefault(address, set()).add(name)
     branch_targets = {address: ", ".join(sorted(names)) for address, names in functions.items()}
     branch_targets.update(stubs)
+    named = export_labels.keys() | stubs.keys() | slots.keys()
+    dynamic = {}
     try:
-        unwind_labels = module.unwind_labels(export_labels.keys() | stubs.keys() | slots.keys() | {entry})
+        arrays = list(module.lifecycle_array_functions())
+    except ModuleError as error:
+        print(f"{source}: skipping lifecycle array labels: {error}", file=sys.stderr)
+        arrays = []
+    for address, name in itertools.chain(entries, arrays):
+        if address not in named:
+            dynamic.setdefault(address, []).append(name)
+    try:
+        unwind_labels = module.unwind_labels(named | dynamic.keys() | {entry})
     except ModuleError as error:
         print(f"{source}: skipping unwind labels: {error}", file=sys.stderr)
         unwind_labels = {}
-    if unwind_labels:
+    code_labels = {}
+    if dynamic or unwind_labels:
         decoded = (int(head.group(1), 16) for line in listing if (head := LINE_ADDRESS.match(line)))
-        unwind_labels = {address: unwind_labels[address] for address in decoded if address in unwind_labels}
-        branch_targets.update(unwind_labels)
+        for address in decoded:
+            if address in dynamic:
+                code_labels[address] = branch_targets[address] = ", ".join(sorted(dynamic[address]))
+            elif address in unwind_labels:
+                branch_targets[address] = unwind_labels[address]
+                code_labels[address] = "unwind range " + unwind_labels[address]
     write_lines(prefix + ".imports.txt", ["%#x %s %s" % (slot, slots[slot], namer.resolve(slots[slot])) for slot in sorted(slots)])
     write_lines(prefix + ".exports.txt", export_lines(exports, thread_local, namer))
-    write_lines(prefix + ".asm", annotate_listing(listing, slots, export_labels, branch_targets, namer, entry, unwind_labels, address_exports))
+    write_lines(prefix + ".asm", annotate_listing(listing, slots, export_labels, branch_targets, namer, entry, code_labels, address_exports))
     export_count = sum(len(names) for names in exports.values())
     tls_count = sum(len(names) for names in thread_local.values())
     return "%s: %d imports, %d exports, %d tls, %d stubs, %d lines" % (prefix, len(slots), export_count, tls_count, len(stubs), len(listing))
@@ -654,6 +673,32 @@ def parse_arguments(argv):
     return args
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -676,17 +721,17 @@ def main(argv=None):
         namer = Namer(db)
         if args.symbols_ghidra:
             for line in ghidra_symbols(Module(Path(args.module).read_bytes()), namer):
-                print(line)
+                write_stdout(line + "\n")
         elif args.symbols_json:
             module = Module(Path(args.module).read_bytes())
             exports, thread_local = module.exports()
             def entries(values):
                 return [{"address": address, "symbol": symbol, "name": namer.resolve(symbol)}
                         for address in sorted(values) for symbol in values[address]]
-            print(json.dumps({"imports": entries({address: [symbol] for address, symbol in module.imports().items()}), "exports": entries(exports),
-                              "tls_exports": entries(thread_local)}, ensure_ascii=False, indent=2))
+            write_stdout(json.dumps({"imports": entries({address: [symbol] for address, symbol in module.imports().items()}), "exports": entries(exports),
+                              "tls_exports": entries(thread_local)}, ensure_ascii=False, indent=2) + "\n")
         else:
-            print(annotate(args.module, args.out or args.module, namer))
+            write_stdout(annotate(args.module, args.out or args.module, namer) + "\n")
     except (ModuleError, OSError, UnicodeError) as error:
         sys.exit("%s: %s" % (args.module, error))
     return 0

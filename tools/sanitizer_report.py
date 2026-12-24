@@ -1,6 +1,8 @@
 import argparse
+import errno
 import html
 import json
+import os
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -63,7 +65,7 @@ def results(path, *, root=None):
 
 
 def case_output(case):
-    return "\n".join(case.findtext(channel) or "" for channel in ("system-out", "system-err"))
+    return (case.findtext("system-out") or "") + "\n" + (case.findtext("system-err") or "")
 
 
 def report_excerpt(text):
@@ -72,6 +74,9 @@ def report_excerpt(text):
 
 
 def first_report(output, patterns=REPORT_LINES):
+    if ((patterns is REPORT_LINES or patterns is FAILURE_LINES) and
+            "Sanitizer:" not in output and "runtime error: " not in output):
+        return ""
     for pattern in patterns:
         if match := pattern.search(output):
             return report_excerpt(match.group(0))
@@ -104,7 +109,11 @@ def reports(path, *, root=None):
 
 def load_known(path, sanitizers):
     known, seen = {}, set()
-    for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path}: {error}") from error
+    for number, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
         location = f"{path}:{number}"
@@ -215,7 +224,19 @@ def main(argv=None):
     except (OSError, ValueError, RuntimeError) as error:
         print(f"sanitizer_report: {error}", file=sys.stderr)
         return 2
-    sys.stdout.write(output)
+    try:
+        sys.stdout.write(output)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
     return 1 if failing else 0
 
 

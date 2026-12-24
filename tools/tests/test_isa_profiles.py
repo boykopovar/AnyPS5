@@ -270,6 +270,15 @@ class LoadGfx1013FormsTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f"invalid ISA form at {re.escape(str(path))}:1"):
                     isa_profiles.load_gfx1013_forms(path)
 
+    def test_undecodable_forms_file_names_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "forms.txt"
+            path.write_bytes(b"\xff\xfeS_A SOP1 base 3\n")
+            with self.assertRaises(ValueError) as raised:
+                isa_profiles.load_gfx1013_forms(path)
+            self.assertIn(str(path), str(raised.exception))
+            self.assertIn("can't decode", str(raised.exception))
+
     def test_file_without_forms_is_an_error(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "forms.txt"

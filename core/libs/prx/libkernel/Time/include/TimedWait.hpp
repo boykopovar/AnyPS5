@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
@@ -41,9 +42,35 @@ public:
 
 void DeliverDeferred();
 
+struct ThreadExitCleanupNode {
+    ThreadExitCleanupNode* next = nullptr;
+    void (*run)(void*) = nullptr;
+    void* argument = nullptr;
+};
+
+void RegisterThreadExitCleanup(ThreadExitCleanupNode* node, void (*run)(void*), void* argument);
+void UnregisterThreadExitCleanup(ThreadExitCleanupNode* node);
+void RunThreadExitCleanup();
+
+class ThreadExitCleanup {
+public:
+    ThreadExitCleanup() = default;
+    ~ThreadExitCleanup() { UnregisterThreadExitCleanup(&node); }
+    ThreadExitCleanup(const ThreadExitCleanup&) = delete;
+    ThreadExitCleanup& operator=(const ThreadExitCleanup&) = delete;
+
+    void Register(void (*run)(void*), void* argument) {
+        RegisterThreadExitCleanup(&node, run, argument);
+    }
+    void Unregister() { UnregisterThreadExitCleanup(&node); }
+
+private:
+    ThreadExitCleanupNode node{};
+};
+
 #ifdef _WIN32
-void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* targetFinished, void (*run)(void*), void* argument);
-void ReapDeliveryDrain();
+void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* targetFinished, bool (*run)(void*), void* argument);
+bool ReapDeliveryDrain();
 std::size_t DeliveryDrainPending();
 void SetDeliveryDrainPostHook(void (*hook)());
 
@@ -54,6 +81,7 @@ Waiter* BeginPark(const void* key);
 bool FinishPark(const void* key, Waiter* waiter, const std::uint64_t* deadlineNanos);
 void CancelPark(const void* key, Waiter* waiter);
 void Unpark(const void* key);
+void ReleaseAbandonedWaits();
 
 template <class TTryLock>
 bool ParkAcquire(const void* key, TTryLock tryLock, const std::uint64_t* deadlineNanos) {
@@ -83,9 +111,22 @@ bool AcquireUntil(const void* key, std::uint64_t deadlineNanos, TTryLock tryLock
     return tryLockFor(WaitMicros(deadlineNanos));
 }
 
+#ifdef _WIN32
+class QueueLock {
+public:
+    void lock() noexcept;
+    void unlock() noexcept;
+
+private:
+    void* state = nullptr;
+};
+#endif
+
 class Condition {
 public:
-    Condition() = default;
+    Condition() {
+        if (Coarse()) coarse.emplace();
+    }
     ~Condition() = default;
     Condition(const Condition&) = delete;
     Condition& operator=(const Condition&) = delete;
@@ -106,7 +147,7 @@ public:
 #endif
         CoarseWaiter registered{coarseWaiters};
         const int savedErrno = errno;
-        coarse.wait(lock);
+        coarse->wait(lock);
         errno = savedErrno;
     }
 
@@ -123,7 +164,7 @@ public:
 #endif
         CoarseWaiter registered{coarseWaiters};
         const int savedErrno = errno;
-        const bool signaled = coarse.wait_for(lock, std::chrono::microseconds(WaitMicros(deadlineNanos))) == std::cv_status::no_timeout;
+        const bool signaled = coarse->wait_for(lock, std::chrono::microseconds(WaitMicros(deadlineNanos))) == std::cv_status::no_timeout;
         errno = savedErrno;
         return signaled;
     }
@@ -149,23 +190,50 @@ private:
     };
 
 #ifdef _WIN32
+    friend void ReleaseAbandonedWaits();
+
     Waiter* enqueue();
     void unlink(Waiter* waiter);
+    void abandon(Waiter* waiter);
     void waitSignal(Waiter* waiter);
     bool waitSignalUntil(Waiter* waiter, std::uint64_t deadlineNanos);
 
-    std::mutex queueLock;
+    QueueLock queueLock;
     Waiter* head = nullptr;
     Waiter* tail = nullptr;
 #endif
     std::atomic<std::uint32_t> coarseWaiters{0};
-    std::condition_variable_any coarse;
+    std::optional<std::condition_variable_any> coarse;
 };
 
 #ifdef _WIN32
 using SingleWaiterCondition = Condition;
 #else
 bool DeferDelivery(int signum);
+bool InSuspendSafeWait();
+
+class SuspendSafeWait {
+public:
+    SuspendSafeWait();
+    ~SuspendSafeWait();
+    SuspendSafeWait(const SuspendSafeWait&) = delete;
+    SuspendSafeWait& operator=(const SuspendSafeWait&) = delete;
+
+private:
+    int depth;
+};
+
+class SuspendSafeWaitHidden {
+public:
+    SuspendSafeWaitHidden();
+    ~SuspendSafeWaitHidden();
+    SuspendSafeWaitHidden(const SuspendSafeWaitHidden&) = delete;
+    SuspendSafeWaitHidden& operator=(const SuspendSafeWaitHidden&) = delete;
+    void ResumeAt(std::uint64_t interruptedRip, std::uint64_t interruptedRsp, std::uint64_t rip, std::uint64_t rsp);
+
+private:
+    int depth;
+};
 
 class SingleWaiterCondition {
 public:

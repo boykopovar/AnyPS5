@@ -1,0 +1,5 @@
+# shader
+
+## change [Explicit-LOD gathers]
+
+- [Explicit-LOD gathers](../../../core/shader/recompiler/SpirvBackend/src/SpirvImageEmitter.cpp) (`image_gather4_l`, `_l_o`; 2D and, without offsets, 2D arrays) are emulated: no SPIR-V gather takes an LOD without `SPV_AMD_texture_gather_bias_lod`. Unmeasured: offsets, the border above the base level, `LOD_BIAS_SEC` (ignored), the +-2^24 clamp; the 1/256 rounding only on 3D. Measured on gfx1036 ([hardware oracle](../HW_ORACLE.md)): the LOD plus `LOD_BIAS`, raised to the S# `MIN_LOD`, lowered to its `MAX_LOD`, raised to the T# `MIN_LOD`, picks level floor(lod + 0.5 + 1/512) above `BASE_LEVEL`; `MIP_FILTER` none reads the T# `MIN_LOD` rounded down; an array's layer is the nearest-even one. The footprint rounds half up to 1/256 texel, offsets apply at that level and mode 6 border clamp reads the S# border color through the T# `DST_SEL`. Tables, mode 4, border color tables, colored borders on converted formats, depth compares, 3D, cube and `image_gather4_b` gather the base level; 1D throws.

@@ -21,7 +21,9 @@
 namespace {
 
 constexpr std::uint32_t PoolDwords = 514u;
+constexpr std::uint32_t SplitLoadDwords = 2048u;
 constexpr std::uint32_t PoolHeader = 2u;
+constexpr std::uint32_t BufferDwords = 16u;
 
 using namespace ShaderRecompiler;
 
@@ -38,13 +40,28 @@ struct LoadCase {
     IrShaderStage stage = IrShaderStage::Compute;
     bool coherent = true;
     bool written = false;
+    bool store = false;
+    bool atomic = false;
 };
 
 constexpr std::uint32_t FixtureBufferWord3 = 0x30001000u;
 
-std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint32_t offset, std::uint32_t records, bool robust, bool exact = false, bool valid = true, std::uint32_t misalignment = 0) {
+using Coordinates = std::array<std::uint32_t, 3>;
+
+struct SplitWaveLoad {
+    Coordinates threads;
+    std::uint32_t axis;
+};
+
+struct Invocation {
+    Coordinates chunkBase;
+    Coordinates hostGroup;
+    std::uint32_t lane;
+};
+
+std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint32_t offset, std::uint32_t records, bool robust, bool exact = false, bool valid = true, std::uint32_t misalignment = 0, const SplitWaveLoad* split = nullptr) {
     IrProgram program;
-    program.SetWaveSize(32);
+    program.SetWaveSize(split ? 64u : 32u);
     program.Resources().stage = test.stage;
     program.Resources().srtPlanComplete = true;
     program.Resources().resourceTrackingComplete = true;
@@ -83,6 +100,7 @@ std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint
         program.Resources().memoryInfo.front().coherent = test.coherent;
         program.Info().buffers.emplace_back().read = true;
         program.Info().buffers.front().written = test.written;
+        program.Info().buffers.front().atomic = test.atomic;
         program.Metadata().bindings.descriptors.push_back({DescriptorBindingKind::Buffers, {0}});
         program.Metadata().bindings.pushDataStartDword = 0;
         program.Metadata().bindings.memoryOffsetCount = 1;
@@ -90,19 +108,23 @@ std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint
         auto& base = constant(valid ? 0x100u + misalignment : 0u);
         auto& format = constant(FixtureBufferWord3);
         auto& handle = emit(IrOpcode::GetBufferResource, IrType::BufferResource, {&base, &zero, &size, &format});
-        emit(test.opcode, test.type, {&handle, &zero, &address, &zero, &enabled});
+        auto* byteOffset = &address;
+        if (split) {
+            auto& global = emit(IrOpcode::GetBuiltin, IrType::U32, {&constant(static_cast<std::uint32_t>(StageInputKind::GlobalInvocationId)), &constant(split->axis)});
+            byteOffset = &emit(IrOpcode::IMul32, IrType::U32, {&global, &constant(4u)});
+        }
+        if (test.store || test.atomic) emit(test.opcode, test.type, {&handle, &zero, byteOffset, &zero, &constant(0x12345678u), &enabled});
+        else emit(test.opcode, test.type, {&handle, &zero, byteOffset, &zero, &enabled});
     } else {
         if (test.kind == ResourceKind::Gds) program.Metadata().bindings.descriptors.push_back({DescriptorBindingKind::Gds, {0}});
         emit(test.opcode, test.type, {&address, &enabled});
     }
     ShaderComputeInputInfo compute;
-    compute.threadsNum[0] = 32;
-    compute.threadsNum[1] = 1;
-    compute.threadsNum[2] = 1;
-    compute.ldsSizeDwords = 16;
-    compute.scratchSizeDwords = 16;
+    std::ranges::copy(split ? split->threads : Coordinates{32, 1, 1}, compute.threadsNum);
+    compute.ldsSizeDwords = split ? 0u : 16u;
+    compute.scratchSizeDwords = split ? 0u : 16u;
     compute.hostSubgroupSize = 32;
-    compute.waveSize = 32;
+    compute.waveSize = program.WaveSize();
     ShaderStageInputInfo inputs;
     ShaderPixelInputInfo pixel;
     if (test.stage == IrShaderStage::Pixel) inputs.pixel = &pixel;
@@ -115,13 +137,20 @@ std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint
     target.subgroupSize = 32;
     target.robustBufferAccess2 = robust;
     target.exactRobustLoads = exact;
-    return SpirvEmitter().Emit(program, inputs, bindings, target);
+    constexpr std::array<std::uint32_t, 1> atomicCapabilities{spv::CapabilityInt64};
+    if (test.atomic) target.supportedCapabilities = atomicCapabilities;
+    target.spannedWaves = split != nullptr;
+    target.splitWaveGroups = split != nullptr;
+    SpirvEmitInfo info;
+    auto module = SpirvEmitter().Emit(program, inputs, bindings, target, &info);
+    if (split) require(info.groupMultiplier == split->threads[0] * split->threads[1] * split->threads[2] / 64u, "expected a split-wave load");
+    return module;
 }
 
 class AccessTrace {
 public:
-    AccessTrace(const std::vector<std::uint32_t>& module, std::uint32_t misalignment = 0)
-        : words(module), misalignment(misalignment) {
+    AccessTrace(const std::vector<std::uint32_t>& module, std::uint32_t misalignment = 0, const Invocation* invocation = nullptr, std::uint32_t bufferLength = BufferDwords, std::uint32_t descriptorOffset = 0)
+        : words(module), misalignment(misalignment), invocation(invocation), bufferLength(bufferLength), descriptorOffset(descriptorOffset) {
         require(words.size() >= 5, "SPIR-V module header is missing");
         for (std::size_t offset = 5; offset < words.size();) {
             const auto count = words[offset] >> 16;
@@ -134,6 +163,8 @@ public:
             if (result) definitions.emplace(instruction[type ? 2 : 1], instruction);
             if (opcode == spv::OpName) names.emplace(instruction[1], std::string(reinterpret_cast<const char*>(instruction.data() + 2)));
             if (opcode == spv::OpDecorate && instruction[2] == spv::DecorationSpecId) specializations.emplace(instruction[1], instruction[3]);
+            if (invocation && opcode == spv::OpDecorate && instruction[2] == spv::DecorationBuiltIn)
+                require(instruction[3] != spv::BuiltInGlobalInvocationId, "split-wave load declared the host global invocation ID");
             if (opcode == spv::OpLabel) labels.emplace(instruction[1], offset);
             if (opcode == spv::OpEntryPoint) entryFunction = instruction[2];
             offset += count;
@@ -180,6 +211,8 @@ public:
                 if (rootName(instruction[3]) == "scratch_pool") require(pointerStorage(instruction[3]) == spv::StorageClassStorageBuffer, "scratch pool accessed outside a storage buffer");
                 if (rootName(instruction[3]).starts_with("buffers")) require(opcode == spv::OpAtomicLoad ? instruction.size() == 6 : instruction.size() == 5 && (instruction[4] & spv::MemoryAccessVolatileMask), "coherent buffer read lost its volatile access");
             }
+            if (opcode == spv::OpAtomicIAdd && isGuestPointer(instruction[3])) reads.push_back(value(definition(instruction[3]).back()));
+            if (opcode == spv::OpStore && isGuestPointer(instruction[1])) reads.push_back(value(definition(instruction[1]).back()));
             if (opcode == spv::OpBranch || opcode == spv::OpBranchConditional) {
                 const auto destination = opcode == spv::OpBranch ? instruction[1] : instruction[value(instruction[1]) ? 2 : 3];
                 previous = current;
@@ -230,6 +263,8 @@ private:
         case spv::OpConstant: return instruction[3];
         case spv::OpSpecConstant: {
             const auto spec = specializations.at(id);
+            if (invocation && PipelineSpecialization::IsWorkgroupOffset(spec))
+                return invocation->chunkBase.at(spec - PipelineSpecialization::WorkgroupOffsetBase);
             if (spec == PipelineSpecialization::BufferBase) return 0;
             if (spec == PipelineSpecialization::BufferBase + 1) return FixtureBufferWord3;
             if (spec == PipelineSpecialization::BufferBase + 2) return 0;
@@ -265,12 +300,22 @@ private:
         case spv::OpLogicalNot: return !argument(3);
         case spv::OpArrayLength:
             require(isGuestPointer(instruction[3]), "unknown array length in access fixture");
+            if (invocation && rootName(instruction[3]).starts_with("buffers")) return SplitLoadDwords;
+            if (rootName(instruction[3]).starts_with("buffers")) return bufferLength;
             return rootName(instruction[3]) == "scratch_pool" ? PoolDwords : 16;
+        case spv::OpUMod: return argument(3) % argument(4);
         case spv::OpUDiv: return argument(3) / argument(4);
         case spv::OpAtomicIDecrement: return 0;
         case spv::OpLoad:
+            if (invocation) {
+                const auto name = rootName(instruction[3]);
+                if (name == "gl_WorkGroupID") return invocation->hostGroup.at(value(definition(instruction[3]).back()));
+                if (name == "gl_SubgroupID") return invocation->lane / 32u;
+                if (name == "gl_SubgroupInvocationID") return invocation->lane % 32u;
+            }
             require(!isGuestPointer(instruction[3]), "guest data unexpectedly controls a fixture access");
             require(rootName(instruction[3]) == "vsharp" || rootName(instruction[3]) == "scratch_pool_slot" || rootName(instruction[3]) == "gl_LocalInvocationIndex" || rootName(instruction[3]).find("subgroup") != std::string::npos, "unknown input to access condition");
+            if (rootName(instruction[3]) == "vsharp") return descriptorOffset;
             return 0;
         default: throw std::runtime_error("unsupported opcode in access condition: " + std::to_string(opcode));
         }
@@ -278,6 +323,9 @@ private:
 
     const std::vector<std::uint32_t>& words;
     std::uint32_t misalignment;
+    const Invocation* invocation;
+    std::uint32_t bufferLength;
+    std::uint32_t descriptorOffset;
     std::uint32_t entryFunction = 0;
     std::map<std::uint32_t, std::span<const std::uint32_t>> definitions;
     std::map<std::uint32_t, std::string> names;
@@ -286,7 +334,7 @@ private:
     std::map<std::uint32_t, std::uint32_t> phiValues;
 };
 
-constexpr std::uint32_t Unreachable = 0xfffffffeu;
+constexpr std::uint32_t Unreachable = 0xffffffffu;
 
 std::uint32_t ldsLength(const std::vector<std::uint32_t>& words) {
     std::map<std::uint32_t, std::span<const std::uint32_t>> definitions;
@@ -319,6 +367,26 @@ void expectReads(const LoadCase& test, bool robust, bool active, std::uint32_t o
     }
 }
 
+void splitWaveGlobalIds() {
+    const LoadCase test{ResourceKind::Buffer, IrOpcode::LoadBufferU32, IrType::U32};
+    for (const Coordinates threads : {Coordinates{256, 1, 1}, Coordinates{16, 16, 1}, Coordinates{8, 8, 4}}) {
+        const auto waves = threads[0] * threads[1] * threads[2] / 64u;
+        for (std::uint32_t axis = 0; axis < 3u; ++axis) {
+            const SplitWaveLoad split{threads, axis};
+            const auto module = emitLoad(test, true, 0, SplitLoadDwords * 4u, false, false, true, 0, &split);
+            for (const Coordinates base : {Coordinates{}, Coordinates{3, 5, 7}}) {
+                for (std::uint32_t linear : {0u, 63u, 64u, 127u, 149u, 192u, 255u}) {
+                    const Invocation invocation{base, {waves + linear / 64u, 2u, 3u}, linear % 64u};
+                    const Coordinates local{linear % threads[0], linear / threads[0] % threads[1], linear / (threads[0] * threads[1])};
+                    const Coordinates group{base[0] + 1u, base[1] + 2u, base[2] + 3u};
+                    const auto expected = group[axis] * threads[axis] + local[axis];
+                    require(AccessTrace(module, 0, &invocation).Run() == std::vector<std::uint32_t>{expected}, "split-wave global invocation ID addressed the wrong buffer word on axis " + std::to_string(axis));
+                }
+            }
+        }
+    }
+}
+
 void ldsLoads(IrOpcode opcode, IrType type, std::uint32_t bits, std::uint32_t components) {
     const LoadCase test{ResourceKind::Lds, opcode, type, bits, components};
     require(ldsLength(emitLoad(test, true, 8, 64, false)) == 16u, "LDS array declares more than the program's dwords");
@@ -345,6 +413,7 @@ int main() {
             std::cout << "guarded memory loads: " << name << ": " << error.what() << '\n';
         }
     };
+    run("split-wave global invocation ID", splitWaveGlobalIds);
     run("LDS word keeps its branch", [] { ldsLoads(IrOpcode::LoadSharedU32, IrType::U32, 32, 1); });
     run("LDS subword keeps its branch", [] {
         ldsLoads(IrOpcode::LoadSharedU8, IrType::U8, 8, 1);
@@ -367,18 +436,18 @@ int main() {
         expectReads(test, false, true, 64, {}, 128);
         expectReads(test, false, true, 60, {}, 32);
         expectReads(test, false, true, 8, {}, 64, 0, false);
-        expectReads(test, true, true, 64, {Unreachable, Unreachable}, 128);
-        expectReads(test, true, true, 60, {Unreachable, Unreachable}, 32);
-        expectReads(test, true, true, 8, {Unreachable, Unreachable}, 64, 0, false);
+        expectReads(test, true, true, 64, {Unreachable}, 128);
+        expectReads(test, true, true, 60, {Unreachable}, 32);
+        expectReads(test, true, true, 8, {Unreachable}, 64, 0, false);
     });
     run("coherent buffer high word", [] {
         const LoadCase test{ResourceKind::Buffer, IrOpcode::LoadBufferU32, IrType::U32};
         expectReads(test, false, true, 8, {2});
         expectReads(test, false, true, 8, {2}, 64, 1);
         expectReads(test, false, true, 60, {15}, 64, 1);
-        expectReads(test, true, true, 8, {2, 2});
-        expectReads(test, true, true, 8, {2, 2}, 64, 1);
-        expectReads(test, true, true, 60, {15, 15}, 64, 1);
+        expectReads(test, true, true, 8, {2});
+        expectReads(test, true, true, 8, {2}, 64, 1);
+        expectReads(test, true, true, 60, {15}, 64, 1);
     });
     run("exact robust loads read what the checked variant reads", [] {
         const LoadCase test{ResourceKind::Buffer, IrOpcode::LoadBufferU32, IrType::U32};
@@ -413,6 +482,40 @@ int main() {
         const auto plain = emitLoad(test, true, 8, 64, false, true);
         require(AccessTrace(plain, 0).Run() == std::vector<std::uint32_t>({2}), "exact request without robustBufferAccess2 changed the plain variant");
     });
+    run("buffer stores where the device reports no length", [] {
+        const LoadCase test{ResourceKind::Buffer, IrOpcode::StoreBufferU32, IrType::Void, 32, 1, IrShaderStage::Compute, false, true, true};
+        const auto expectStore = [&](bool exact, std::uint32_t length, bool active, std::uint32_t offset, std::uint32_t records, std::uint32_t expected) {
+            const auto module = emitLoad(test, active, offset, records, true, exact);
+            const auto actual = AccessTrace(module, 0, nullptr, length).Run();
+            require(actual == std::vector<std::uint32_t>{expected}, "store at offset " + std::to_string(offset) + " of " + std::to_string(records) + " bytes, length " + std::to_string(length) + ", exact " + std::to_string(exact) + ", active " + std::to_string(active) + " reached " + (actual.empty() ? std::string("nothing") : std::to_string(actual.front())) + ", expected " + std::to_string(expected));
+        };
+        for (const bool exact : {false, true}) {
+            expectStore(exact, BufferDwords, true, 8, 64, 2);
+            expectStore(exact, BufferDwords, true, 64, 128, Unreachable);
+            expectStore(exact, BufferDwords, false, 8, 64, Unreachable);
+        }
+        expectStore(false, 0, true, 8, 0xffffffffu, Unreachable);
+        expectStore(true, 0, true, 8, 0xffffffffu, 2);
+        expectStore(true, 0, true, 0x80000000u, 0xffffffffu, 0x20000000u);
+        expectStore(true, 0, true, 0xfffffff8u, 0xffffffffu, 0x3ffffffeu);
+        expectStore(true, 0, true, 64, 64, Unreachable);
+        expectStore(true, 0, false, 8, 0xffffffffu, Unreachable);
+    });
+    run("a descriptor offset does not wrap an access to the start of its view", [] {
+        const LoadCase store{ResourceKind::Buffer, IrOpcode::StoreBufferU32, IrType::Void, 32, 1, IrShaderStage::Compute, false, true, true};
+        const LoadCase atomic{ResourceKind::Buffer, IrOpcode::BufferAtomicIAdd32, IrType::U32, 32, 1, IrShaderStage::Compute, false, true, false, true};
+        const auto trace = [](const LoadCase& test, std::uint32_t offset) { return AccessTrace(emitLoad(test, true, offset, 0xffffffffu, true, true), 0, nullptr, 0, 16).Run(); };
+        require(trace(store, 8) == std::vector<std::uint32_t>{6}, "a store lost its descriptor offset");
+        require(trace(atomic, 8) == std::vector<std::uint32_t>{6}, "an atomic lost its descriptor offset");
+        require(trace(store, 0xfffffff8u) == std::vector<std::uint32_t>{Unreachable}, "a store past the largest view reached it");
+        require(trace(atomic, 0xfffffff8u).empty(), "an atomic past the largest view reached it");
+    });
+    run("a masked access stays out of the largest view", [] {
+        constexpr std::uint32_t largestRange = 0xffffffffu & ~3u;
+        const LoadCase test{ResourceKind::Buffer, IrOpcode::StoreBufferU32, IrType::Void, 32, 1, IrShaderStage::Compute, false, true, true};
+        const auto indices = AccessTrace(emitLoad(test, false, 8, 0xffffffffu, true, true), 0, nullptr, largestRange / 4u).Run();
+        require(indices.size() == 1u && indices.front() * 4u >= largestRange, "a masked store wraps to a byte offset inside a 4 GiB view");
+    });
     run("read-only pixel robust buffer result", [] {
         const auto selections = [](const std::vector<std::uint32_t>& module) {
             unsigned count = 0;
@@ -443,7 +546,9 @@ int main() {
         program.Info().usesFaultBuffer = true;
         require(!AnalyzeProgramRequirements(program).readOnlyStorage, "fault-buffer writes must keep result guards");
         program.Info().usesFaultBuffer = false;
-        program.Info().runtimeImageModes.emplace_back().emplace_back().targetMerge = true;
+        ImageResource merge;
+        merge.targetMerge = true;
+        program.Info().runtimeImageModes.push_back(std::vector<ImageResource>{merge});
         require(!AnalyzeProgramRequirements(program).readOnlyStorage, "runtime target merge writes must keep result guards");
         program.Info().runtimeImageModes.clear();
         auto& block = program.CreateBlock();

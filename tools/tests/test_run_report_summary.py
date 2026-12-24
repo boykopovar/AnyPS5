@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import run_report_summary
@@ -176,6 +177,23 @@ class RunReportSummaryTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f"run\\.{flag}"):
                     render(report)
 
+    def test_rejects_another_report_format_or_version(self):
+        for change in ({"format": "other"}, {"version": 2}, {"version": True}):
+            with self.subTest(change=change):
+                report = self.report("stop-none.json")
+                report.update(change)
+                with self.assertRaisesRegex(ValueError, "expected an AnyPS5 run report, version 1"):
+                    render(report)
+
+    def test_rejects_a_diagnostic_list_holding_a_non_object(self):
+        for section, key in (("missing", "functions"), ("shaders", "unsupported")):
+            for value in ("text", [1], {"function": 1}):
+                with self.subTest(section=section, key=key, value=value):
+                    report = self.report("stop-none.json")
+                    report[section][key] = value
+                    with self.assertRaisesRegex(ValueError, f"report field '{section}\\.{key}' must be an array of objects"):
+                        render(report)
+
     def test_cli_rejects_non_boolean_run_lifecycle_flags(self):
         with tempfile.TemporaryDirectory() as directory:
             for flag in ("recovered", "incomplete"):
@@ -248,6 +266,81 @@ class RunReportSummaryTests(unittest.TestCase):
             )
         self.assertEqual(result.returncode, 0, result.stderr.decode("ascii", errors="backslashreplace"))
         self.assertIn(f"Game: {title} (PPSA12345)", result.stdout.decode("utf-8").splitlines())
+
+    def test_summary_includes_build_stop_source_and_frame_times(self):
+        report = self.report("stop-missing-function.json")
+        report["anyps5"] = {"release": "v0.2.0", "commit": "0123456789abcdef0123456789abcdef01234567", "modified": False}
+        report["stop"]["source"] = "core/libs/prx/libSceNpTrophy/Export.cpp:42"
+        report["run"]["frameMs"] = {"p50": 16.5, "p90": 18.25, "p99": 24}
+        report["run"]["longestFrameMs"] = 41.2
+        summary = render(report)
+        self.assertIn("Build: v0.2.0, commit 0123456789ab, clean", summary)
+        self.assertIn("Frame times: p50 16.50 ms, p90 18.25 ms, p99 24.00 ms; longest 41.20 ms", summary)
+        self.assertIn("Stop: missing-function (runtime-stop) at core/libs/prx/libSceNpTrophy/Export.cpp:42:", summary)
+
+    def test_summary_handles_older_report_without_optional_fields(self):
+        report = self.report("stop-none.json")
+        report.pop("anyps5", None)
+        report["run"].pop("frameMs", None)
+        report["run"].pop("longestFrameMs", None)
+        report["stop"].pop("source", None)
+        summary = render(report)
+        self.assertNotIn("Build:", summary)
+        self.assertNotIn("Frame times:", summary)
+        self.assertIn("Stop: none (guest-exit):", summary)
+
+    def test_cli_recipe_displays_sorted_settings_and_checks_run_id(self):
+        report = self.report("stop-missing-function.json")
+        matching_recipe = {
+            "format": "anyps5-recipe",
+            "version": 1,
+            "run": {"id": report["run"]["id"]},
+            "environment": {"ANYPS5_PRESENT_MODE": "immediate", "ANYPS5_GPU": "Radeon"},
+            "configFiles": ["anyps5-input.ini"],
+            "input": {"replay": "anyps5-pad.txt", "keyboardIgnored": True},
+        }
+        mismatched_recipe = dict(matching_recipe, run={"id": "ffffffffffffffffffffffffffffffff"})
+        with tempfile.TemporaryDirectory() as directory:
+            report_path = Path(directory) / "anyps5-report.json"
+            recipe_path = Path(directory) / "anyps5-recipe.json"
+            mismatch_path = Path(directory) / "mismatch-recipe.json"
+            bad_path = Path(directory) / "bad-recipe.json"
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            recipe_path.write_text(json.dumps(matching_recipe), encoding="utf-8")
+            mismatch_path.write_text(json.dumps(mismatched_recipe), encoding="utf-8")
+            bad_path.write_text('{"format":"anyps5-recipe","version":1,"version":1}', encoding="utf-8")
+
+            matched = subprocess.run(
+                [sys.executable, str(ROOT / "tools/run_report_summary.py"), "--recipe", str(recipe_path), str(report_path)],
+                capture_output=True, text=True, encoding="utf-8", timeout=15,
+            )
+            self.assertEqual(matched.returncode, 0, matched.stderr)
+            self.assertIn("Recipe settings:\n  - ANYPS5_GPU=Radeon\n  - ANYPS5_PRESENT_MODE=immediate", matched.stdout)
+            self.assertIn("  - config files: anyps5-input.ini", matched.stdout)
+            self.assertIn("  - input: replay=anyps5-pad.txt, keyboardIgnored=true", matched.stdout)
+            self.assertNotIn("recipe run ID does not match", matched.stdout)
+
+            mismatched = subprocess.run(
+                [sys.executable, str(ROOT / "tools/run_report_summary.py"), "--recipe", str(mismatch_path), str(report_path)],
+                capture_output=True, text=True, encoding="utf-8", timeout=15,
+            )
+            self.assertEqual(mismatched.returncode, 0, mismatched.stderr)
+            self.assertIn("Warning: recipe run ID does not match report run ID", mismatched.stdout)
+            self.assertIn("Stop: missing-function", mismatched.stdout)
+
+            invalid = subprocess.run(
+                [sys.executable, str(ROOT / "tools/run_report_summary.py"), "--recipe", str(bad_path), str(report_path)],
+                capture_output=True, text=True, encoding="utf-8", timeout=15,
+            )
+            self.assertEqual(invalid.returncode, 2)
+            self.assertEqual(invalid.stdout, "")
+
+            conflict = subprocess.run(
+                [sys.executable, str(ROOT / "tools/run_report_summary.py"), "--triage", "--recipe", str(recipe_path), str(report_path)],
+                capture_output=True, text=True, encoding="utf-8", timeout=15,
+            )
+            self.assertEqual(conflict.returncode, 2)
+            self.assertIn("--recipe cannot be combined with --triage", conflict.stderr)
 
     def test_unnamed_instruction_with_opcode_zero_shows_its_number(self):
         report = self.report("stop-none.json")
@@ -583,6 +676,104 @@ class RunReportTriageTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 2)
                     self.assertEqual(result.stdout, "")
                     self.assertIn(diagnostic, result.stderr)
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        report = ROOT / "docs/run-report-fixtures" / "stop-none.json"
+        for options in ([], ["--triage"]):
+            with self.subTest(options=options):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run([sys.executable, str(ROOT / "tools/run_report_summary.py"), *options, str(report)],
+                                            stdout=write_fd, stderr=subprocess.PIPE)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = run_report_summary.sys.stdout
+        try:
+            run_report_summary.sys.stdout = None
+            run_report_summary.write_stdout("output")
+        finally:
+            run_report_summary.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = run_report_summary.sys.stdout
+        try:
+            broken = BrokenPipe()
+            run_report_summary.sys.stdout = broken
+            with patch.object(run_report_summary.os, "open", side_effect=OSError(24, "too many open files")):
+                run_report_summary.write_stdout("output")
+            self.assertIsNot(run_report_summary.sys.stdout, broken)
+            run_report_summary.sys.stdout.flush()
+        finally:
+            run_report_summary.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = run_report_summary.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            run_report_summary.sys.stdout = broken
+            with patch.object(run_report_summary.os, "open", return_value=devnull), \
+                    patch.object(run_report_summary.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                run_report_summary.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(run_report_summary.sys.stdout, broken)
+            run_report_summary.sys.stdout.flush()
+        finally:
+            run_report_summary.sys.stdout = original
+
+
+class InputErrorPathTests(unittest.TestCase):
+    def test_report_read_errors_name_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bad_json = root / "bad-report.json"
+            bad_json.write_bytes(b"{not json")
+            bad_utf8 = root / "utf16-report.json"
+            bad_utf8.write_bytes(b"\xff\xfe not utf8")
+            for path, expected in ((bad_json, "Expecting property name"), (bad_utf8, "utf-8")):
+                with self.subTest(path=path.name):
+                    result = subprocess.run([sys.executable, str(ROOT / "tools/run_report_summary.py"), str(path)],
+                                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(str(path), result.stderr)
+                    self.assertIn(expected, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+
+    def test_recipe_read_errors_name_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = root / "report.json"
+            report.write_bytes(b"{not json")
+            bad_json = root / "bad-recipe.json"
+            bad_json.write_bytes(b"{not json")
+            bad_utf8 = root / "utf16-recipe.json"
+            bad_utf8.write_bytes(b"\xff\xfe not utf8")
+            for path, expected in ((bad_json, "Expecting property name"), (bad_utf8, "utf-8")):
+                with self.subTest(path=path.name):
+                    result = subprocess.run([sys.executable, str(ROOT / "tools/run_report_summary.py"), "--recipe", str(path), str(report)],
+                                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(str(path), result.stderr)
+                    self.assertIn(expected, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":

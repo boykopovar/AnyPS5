@@ -67,6 +67,7 @@ struct ColorTarget {
     std::uint32_t cmaskSlice = 0;
     std::size_t cmaskSliceBytes = 0;
     bool cmaskFastClear = false;
+    bool cmaskLinear = false;
     bool fmaskCompression = false;
     std::uint32_t eqaaFragments = 0;
     std::uint64_t surfaceAddress = 0;
@@ -103,7 +104,7 @@ struct ColorTarget {
             bytes == other.bytes && componentMapping == other.componentMapping && tileMode == other.tileMode && elementBytes == other.elementBytes &&
             packing == other.packing && dccAddress == other.dccAddress && chainDccAddress == other.chainDccAddress &&
             dccAlphaOnMsb == other.dccAlphaOnMsb && dccPipeAligned == other.dccPipeAligned && cmaskAddress == other.cmaskAddress &&
-            cmaskBytes == other.cmaskBytes && cmaskFastClear == other.cmaskFastClear && fmaskCompression == other.fmaskCompression && eqaaFragments == other.eqaaFragments &&
+            cmaskBytes == other.cmaskBytes && cmaskFastClear == other.cmaskFastClear && cmaskLinear == other.cmaskLinear && fmaskCompression == other.fmaskCompression && eqaaFragments == other.eqaaFragments &&
             surfaceAddress == other.surfaceAddress && surfaceExtent.width == other.surfaceExtent.width &&
             surfaceExtent.height == other.surfaceExtent.height && mipCount == other.mipCount && mip == other.mip && mipTail == other.mipTail &&
             clearWords == other.clearWords && slot == other.slot && depth == other.depth && depthSlice == other.depthSlice &&
@@ -133,6 +134,10 @@ struct DepthTarget {
     std::uint32_t pipeBankXor = 0;
     std::uint32_t firstSlice = 0;
     std::uint32_t lastSlice = 0;
+    std::uint32_t layers = 1;
+    std::uint32_t depthSlicePitch = 0;
+    std::uint32_t stencilSlicePitch = 0;
+    std::uint64_t htileSlicePitch = 0;
     bool iterate256 = false;
     bool htilePipeAligned = false;
     std::uint8_t gcnDepthTileIndex : 3 = 0;
@@ -153,9 +158,12 @@ struct DepthTarget {
             htileAddress == other.htileAddress && htileStencil == other.htileStencil && samples == other.samples && depthSwizzle == other.depthSwizzle &&
             pipeBankXor == other.pipeBankXor && firstSlice == other.firstSlice && lastSlice == other.lastSlice && iterate256 == other.iterate256 &&
             htilePipeAligned == other.htilePipeAligned && htileVrsEncoding == other.htileVrsEncoding && htileDepthOnly == other.htileDepthOnly &&
-            gcn == other.gcn && gcnSliceTiles == other.gcnSliceTiles && gcnDepthTileIndex == other.gcnDepthTileIndex && gcnStencilTileIndex == other.gcnStencilTileIndex && gcnDepthTileSplit == other.gcnDepthTileSplit && gcnStencilTileSplit == other.gcnStencilTileSplit && depthPartiallyResident == other.depthPartiallyResident && stencilPartiallyResident == other.stencilPartiallyResident;
+            gcn == other.gcn && gcnSliceTiles == other.gcnSliceTiles && gcnDepthTileIndex == other.gcnDepthTileIndex && gcnStencilTileIndex == other.gcnStencilTileIndex && gcnDepthTileSplit == other.gcnDepthTileSplit && gcnStencilTileSplit == other.gcnStencilTileSplit && depthPartiallyResident == other.depthPartiallyResident && stencilPartiallyResident == other.stencilPartiallyResident &&
+            layers == other.layers && depthSlicePitch == other.depthSlicePitch && stencilSlicePitch == other.stencilSlicePitch && htileSlicePitch == other.htileSlicePitch;
     }
 };
+
+enum class RasterDepthClamp : std::uint8_t { Disabled = 0, WithoutClip = 1, WithClip = 2 };
 
 struct State {
     ShaderStages stages;
@@ -200,7 +208,7 @@ struct State {
     std::vector<VkViewport> extraViewports;
     std::vector<VkRect2D> viewportScissors;
     bool negativeOneToOne;
-    bool depthClamp = false;
+    RasterDepthClamp depthClamp = RasterDepthClamp::Disabled;
     float depthScale = 1;
     float depthOffset = 0;
     float depthClampMin = 0;
@@ -219,6 +227,8 @@ struct State {
     bool mergedCoverage = false;
     bool truncatedCoverage = false;
     bool leadingSamples = false;
+    std::uint32_t depthAnchorSamples = 0;
+    std::array<std::uint32_t, 4> depthAnchorMap{};
     VkConservativeRasterizationModeEXT conservativeRasterization = VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
     VkRect2D scissor;
     VkCullModeFlags cullMode;
@@ -255,6 +265,7 @@ VkLogicOp LogicOpFromRop(std::uint8_t rop);
 ShaderStages DecodeShaderStages(const QueueState& queue, bool vertexWorkgroup = false);
 void ApplyPointSize(const State& state, ShaderRecompiler::ShaderVertexStageInfo& vertex);
 State DecodeState(const QueueState& queue, bool vertexWorkgroup = false);
+void ApplyNativeRasterDepthClamp(const Context& context, const Registers& registers, State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel);
 void ApplyDepthRemap(const Context& context, State& state);
 void ApplyViewportIndex(const Context& context, State& state);
 inline std::uint32_t ViewportCount(const State& state) { return 1u + static_cast<std::uint32_t>(state.extraViewports.size()); }
@@ -398,7 +409,7 @@ struct DrawKeyRange {
 };
 inline constexpr std::array<DrawKeyRange, 53> DrawKeyRegisters{{
     {RegisterBank::Context, 0x000, 1}, {RegisterBank::Context, 0x002, 2}, {RegisterBank::Context, 0x005, 1}, {RegisterBank::Context, 0x007, 7}, {RegisterBank::Context, 0x010, 8}, {RegisterBank::Context, 0x01a, 5},
-    {RegisterBank::Context, 0x080, 4}, {RegisterBank::Context, 0x08c, 4}, {RegisterBank::Context, 0x090, 2}, {RegisterBank::Context, 0x094, 0x20}, {RegisterBank::Context, 0x0b4, 2}, {RegisterBank::Context, 0x105, 4}, {RegisterBank::Context, 0x10b, 3}, {RegisterBank::Context, 0x10f, 0x60},
+    {RegisterBank::Context, 0x080, 4}, {RegisterBank::Context, 0x08c, 4}, {RegisterBank::Context, 0x090, 2}, {RegisterBank::Context, 0x094, 0x20}, {RegisterBank::Context, 0x0b4, 0x20}, {RegisterBank::Context, 0x105, 4}, {RegisterBank::Context, 0x10b, 3}, {RegisterBank::Context, 0x10f, 0x60},
     // SPI_PS_INPUT_CNTL_0..31, SPI_PS_INPUT_ENA/ADDR, SPI_PS_IN_CONTROL .. SPI_BARYC_CNTL, SPI_SHADER_POS/Z/COL_FORMAT,
     // CB_BLEND0..7_CONTROL, GE_MAX_OUTPUT_PER_SUBGROUP.
     {RegisterBank::Context, 0x191, 32}, {RegisterBank::Context, 0x1b3, 2}, {RegisterBank::Context, 0x1b6, 3}, {RegisterBank::Context, 0x1c3, 3}, {RegisterBank::Context, 0x1e0, 8}, {RegisterBank::Context, 0x1ff, 1},

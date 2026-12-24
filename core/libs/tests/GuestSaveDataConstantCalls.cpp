@@ -11,6 +11,16 @@
 #include <string>
 #include <system_error>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace {
 
 void Require(bool value) { if (!value) std::abort(); }
@@ -105,6 +115,60 @@ void TestSaveDataFile() {
     Require(!savedata::move_replacing(target_file, std::filesystem::path()));
     Require(std::filesystem::is_regular_file(target_file));
     Require(ReadFileText(target_file) == updated_bytes);
+
+    std::filesystem::permissions(target_file, std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::remove);
+    const std::string readonly_updated_bytes = "updated-readonly-save-payload-v3";
+    Require(savedata::replace_file(target_file, readonly_updated_bytes.data(), readonly_updated_bytes.size()));
+    Require(ReadFileText(target_file) == readonly_updated_bytes);
+    Require(CountDirectoryEntries(nested_dir) == 1);
+
+    std::filesystem::permissions(target_file, std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::remove);
+    const auto staged_source = nested_dir / "staged_source.bin";
+    const std::string moved_bytes = "moved-onto-readonly-target-v4";
+    {
+        std::ofstream staged_output(staged_source, std::ios::binary);
+        Require(staged_output.is_open());
+        staged_output.write(moved_bytes.data(), static_cast<std::streamsize>(moved_bytes.size()));
+        staged_output.close();
+        Require(staged_output.good());
+    }
+    Require(savedata::move_replacing(staged_source, target_file));
+    Require(!std::filesystem::exists(staged_source));
+    Require(ReadFileText(target_file) == moved_bytes);
+    Require(CountDirectoryEntries(nested_dir) == 1);
+
+#ifdef _WIN32
+    const auto locked_target = sandbox / "locked_readonly.bin";
+    const std::string locked_bytes = "locked-readonly-save-data";
+    Require(savedata::replace_file(locked_target, locked_bytes.data(), locked_bytes.size()));
+    std::filesystem::permissions(locked_target, std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::remove);
+    const DWORD initial_locked_attributes = ::GetFileAttributesW(locked_target.c_str());
+    Require(initial_locked_attributes != INVALID_FILE_ATTRIBUTES);
+    Require((initial_locked_attributes & FILE_ATTRIBUTE_READONLY) != 0);
+
+    const auto locked_source = sandbox / "locked_source.bin";
+    const std::string locked_source_bytes = "should-not-replace-locked-file";
+    Require(savedata::replace_file(locked_source, locked_source_bytes.data(), locked_source_bytes.size()));
+
+    const HANDLE lock_handle = ::CreateFileW(locked_target.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Require(lock_handle != INVALID_HANDLE_VALUE);
+    const bool moved_locked = savedata::move_replacing(locked_source, locked_target);
+    Require(::CloseHandle(lock_handle) != 0);
+    Require(!moved_locked);
+
+    const DWORD remaining_attributes = ::GetFileAttributesW(locked_target.c_str());
+    Require(remaining_attributes != INVALID_FILE_ATTRIBUTES);
+    Require((remaining_attributes & FILE_ATTRIBUTE_READONLY) != 0);
+    Require(ReadFileText(locked_target) == locked_bytes);
+    Require(std::filesystem::exists(locked_source));
+    Require(ReadFileText(locked_source) == locked_source_bytes);
+    std::filesystem::permissions(locked_target, std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::add);
+#endif
 }
 
 }

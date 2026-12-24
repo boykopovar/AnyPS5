@@ -56,6 +56,7 @@ FrameTiming* Driver::includeTimingSubmission(const Submission& submission, bool 
 void Driver::markCompleted(std::uint64_t serial) {
     static const bool traceGpu = std::getenv("APS5_TRACE_GPU") != nullptr;
     if (traceGpu) std::fprintf(stderr, "[gpu] %.1f completed serial=%llu (in order up to %llu)\n", TraceMs(), static_cast<unsigned long long>(serial), static_cast<unsigned long long>(completed));
+    reopenExemptions.erase(serial);
     completedOutOfOrder.insert(serial);
     while (!completedOutOfOrder.empty() && *completedOutOfOrder.begin() == completed + 1) {
         completed = *completedOutOfOrder.begin();
@@ -74,6 +75,7 @@ void Driver::deferCompletion(const Submission& submission) {
         std::lock_guard lock(mutex);
         if (queue0Executing != 0) received = std::min(received, queue0Executing);
         queue0Uncommitted.push_back(received);
+        queue0Deferred.insert(submission.serial);
     }
     completionDeferred() = true;
     static const bool traceGpu = std::getenv("APS5_TRACE_GPU") != nullptr;
@@ -129,6 +131,7 @@ void Driver::completeSubmission(std::uint64_t serial, std::uint64_t received, st
             bool notify = true;
             {
                 std::lock_guard lock(driver.mutex);
+                driver.queue0Deferred.erase(serial);
                 driver.markCompleted(serial);
                 driver.forgetUnfinishedWrites(driver.workers.at(0), labelWrites);
                 const auto found = std::find(driver.queue0Uncommitted.begin(), driver.queue0Uncommitted.end(), received);
@@ -361,9 +364,11 @@ void Driver::run(std::uint32_t id) noexcept {
                 submission = std::move(pending.front());
                 pending.pop_front();
                 worker.executingPacket.store(0, std::memory_order_relaxed);
+                worker.executing = true;
                 if (QueueCensusEnabled()) worker.census = censusSegment(submission);
                 if (APS5_ENABLE_TIMING_LOG) submission.dequeuedAt = std::chrono::steady_clock::now();
                 if (id == 0) queue0Executing = submission.suspend ? 0 : submission.received;
+                if (id == 0) queue0ExecutingSerial = submission.serial;
                 struct OrderHold {
                     std::atomic<std::uint32_t>& holders;
                     explicit OrderHold(std::atomic<std::uint32_t>& holders) : holders(holders) { holders.fetch_add(1, std::memory_order_acq_rel); }
@@ -409,14 +414,24 @@ void Driver::run(std::uint32_t id) noexcept {
             PerformanceTimer completionTiming("Driver.Completion");
             bool notify = true;
             {
-                std::lock_guard lock(mutex);
+                std::unique_lock lock(mutex);
                 rethrowFailure();
                 if (!std::exchange(completionDeferred(), false)) {
+                    auto& worker = workers.at(id);
+                    if (id == 0 && !deferredLabels().labels.empty() &&
+                        (idleWaiters != 0 || worker.pending.empty() || reopenExemptions.contains(worker.pending.front().serial))) {
+                        lock.unlock();
+                        submitOpenWork(nullptr, SubmitCause::EndOfSubmission);
+                        lock.lock();
+                        rethrowFailure();
+                    }
                     markCompleted(submission.serial);
-                    forgetUnfinishedWrites(workers.at(id), submission);
+                    forgetUnfinishedWrites(worker, submission);
                 }
+                workers.at(id).executing = false;
                 if (id == 0) queue0Executing = 0;
                 if (QueueCensusEnabled()) workers.at(id).census = {};
+                if (id == 0) queue0ExecutingSerial = 0;
                 if (id != 0) {
                     workers.at(id).executingWaitFree = 0;
                     workers.at(id).executingWaits = false;

@@ -14,6 +14,10 @@ constexpr int Stream = 1;
 
 constexpr int ErrorBadDescriptor = 9;
 constexpr int ErrorInvalid = 22;
+constexpr int ErrorConnectionRefused = 61;
+constexpr int SocketLevel = 0xffff;
+constexpr int NonBlocking = 0x1200;
+constexpr int PendingError = 0x1007;
 
 struct GuestTimeval {
     std::int64_t seconds;
@@ -158,10 +162,96 @@ void TestSelectTcpReadiness() {
     Require(*__error_nid_postfix() == ErrorBadDescriptor);
 }
 
+int SelectBoth(int descriptor, bool read, bool write, bool& readable, bool& writable) {
+    GuestFdSet readSet{};
+    GuestFdSet writeSet{};
+    if (read) readSet.Set(descriptor);
+    if (write) writeSet.Set(descriptor);
+    GuestTimeval timeout{5, 0};
+    const int ready = select_nid_postfix(descriptor + 1, read ? &readSet : nullptr, write ? &writeSet : nullptr, nullptr, &timeout);
+    readable = readSet.IsSet(descriptor);
+    writable = writeSet.IsSet(descriptor);
+    return ready;
+}
+
+void TestSelectAbandonedPipeWriter() {
+    int ends[2];
+    Require(pipe_nid_postfix(ends) == 0);
+    bool readable = false;
+    bool writable = false;
+    Require(SelectBoth(ends[1], false, true, readable, writable) == 1 && writable);
+    Require(close_nid_postfix(ends[0]) == 0);
+    Require(SelectBoth(ends[1], false, true, readable, writable) == 1 && writable);
+    Require(close_nid_postfix(ends[1]) == 0);
+}
+
+int BindLoopback(std::array<std::uint8_t, 16>& address) {
+    address = {16, Inet, 0, 0, 127, 0, 0, 1};
+    const int descriptor = socket_nid_postfix(Inet, Stream, 0);
+    Require(descriptor >= 0);
+    Require(bind_nid_postfix(descriptor, address.data(), address.size()) == 0);
+    std::uint32_t size = address.size();
+    Require(getsockname_nid_postfix(descriptor, address.data(), &size) == 0);
+    return descriptor;
+}
+
+void TestSelectRefusedConnect() {
+    std::array<std::uint8_t, 16> listenerAddress{};
+    std::array<std::uint8_t, 16> address{};
+    const int listener = BindLoopback(listenerAddress);
+    Require(listen_nid_postfix(listener, 1) == 0);
+    const int reserved = BindLoopback(address);
+    Require(connect_nid_postfix(reserved, listenerAddress.data(), listenerAddress.size()) == 0);
+    const int client = socket_nid_postfix(Inet, Stream, 0);
+    Require(client >= 0);
+    const int enabled = 1;
+    Require(setsockopt_nid_postfix(client, SocketLevel, NonBlocking, &enabled, sizeof(enabled)) == 0);
+    Require(connect_nid_postfix(client, address.data(), address.size()) == -1);
+    if (*__error_nid_postfix() != ErrorConnectionRefused) {
+        bool readable = false;
+        bool writable = false;
+        Require(SelectBoth(client, false, true, readable, writable) == 1 && writable);
+        int error = 0;
+        std::uint32_t errorSize = sizeof(error);
+        Require(getsockopt_nid_postfix(client, SocketLevel, PendingError, &error, &errorSize) == 0 && error == ErrorConnectionRefused);
+    }
+    Require(close_nid_postfix(client) == 0);
+    Require(close_nid_postfix(reserved) == 0);
+    Require(close_nid_postfix(listener) == 0);
+}
+
+void TestSelectHalfClosedStream() {
+    std::array<std::uint8_t, 16> address{};
+    const int listener = BindLoopback(address);
+    Require(listen_nid_postfix(listener, 5) == 0);
+    const int client = socket_nid_postfix(Inet, Stream, 0);
+    Require(client >= 0);
+    Require(connect_nid_postfix(client, address.data(), address.size()) == 0);
+    const int server = accept_nid_postfix(listener, nullptr, nullptr);
+    Require(server >= 0);
+
+    bool readable = false;
+    bool writable = false;
+    Require(shutdown_nid_postfix(client, 1) == 0);
+    Require(SelectBoth(server, true, false, readable, writable) == 1 && readable);
+    Require(SelectBoth(server, true, true, readable, writable) == 2 && readable && writable);
+    Require(SelectBoth(client, true, true, readable, writable) == 1 && !readable && writable);
+
+    Require(shutdown_nid_postfix(server, 1) == 0);
+    Require(SelectBoth(client, true, false, readable, writable) == 1 && readable);
+    Require(SelectBoth(client, false, true, readable, writable) == 1 && writable);
+    Require(close_nid_postfix(server) == 0);
+    Require(close_nid_postfix(client) == 0);
+    Require(close_nid_postfix(listener) == 0);
+}
+
 } // namespace
 
 int main() {
     TestPrecedence();
     TestSelectTcpReadiness();
+    TestSelectAbandonedPipeWriter();
+    TestSelectRefusedConnect();
+    TestSelectHalfClosedStream();
     return 0;
 }

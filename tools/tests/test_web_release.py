@@ -482,6 +482,21 @@ class WebPackageTests(unittest.TestCase):
                     package_release.package_web(self.build, self.output, "v1", REVISION)
                 self.assertEqual(self.asset.read_bytes(), b"previous asset")
 
+    def test_missing_or_empty_project_license_preserves_previous_archive(self):
+        project = self.root / "source"
+        project.mkdir()
+        license_file = project / "LICENSE"
+        (self.build / "web/LICENSE").write_bytes(b"stale staged license")
+        with patch.object(package_release, "ROOT", project):
+            for empty in (False, True):
+                with self.subTest(empty=empty):
+                    if empty:
+                        license_file.touch()
+                    with self.assertRaises(RuntimeError) as error:
+                        package_release.package_web(self.build, self.output, "v1", REVISION)
+                    self.assertEqual(str(error.exception), f"Missing or empty web release file: {license_file}")
+                    self.assertEqual(self.asset.read_bytes(), b"previous asset")
+
     def test_package_includes_every_frontend_source(self):
         frontend = {file.name: file.read_bytes() for file in (package_release.ROOT / "demo/web").iterdir() if file.is_file()}
         for name, content in frontend.items():

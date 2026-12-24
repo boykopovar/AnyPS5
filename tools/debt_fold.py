@@ -248,6 +248,17 @@ def apply(text, operation):
     return "\n".join(lines)
 
 
+def read_debt(path, name):
+    raw = path.read_bytes()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        prefix = raw[:error.start].replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        line = prefix.count(b"\n") + 1
+        raise FoldError(f"{name}:{line}: {error}") from error
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def fold(root, write):
     changes_dir = root / DEBT_CHANGES
     fragments = sorted(changes_dir.glob("*.md"))
@@ -256,9 +267,16 @@ def fold(root, write):
     states, claimed, problems = {}, {}, []
     for operation in operations:
         if operation.library not in states:
-            text = (root / debt_file(operation.library)).read_text(encoding="utf-8")
+            try:
+                text = read_debt(root / debt_file(operation.library), debt_file(operation.library))
+            except FoldError as error:
+                problems.append(str(error))
+                states[operation.library] = None
+                continue
             found, lines = spans(text)
             states[operation.library] = [lines, found]
+        if states[operation.library] is None:
+            continue
         if operation.kind != "add":
             try:
                 key = (operation.library, find(states[operation.library][1], operation))
@@ -296,6 +314,12 @@ def main(argv=None):
     parser.add_argument("--root", type=Path, default=ROOT)
     args = parser.parse_args(argv)
     try:
+        root_is_directory = args.root.is_dir()
+    except OSError as error:
+        parser.error(f"{args.root}: {error.strerror or error}")
+    if not root_is_directory:
+        parser.error(f"{args.root}: root must be an existing directory")
+    try:
         target = debt_file(args.show) if args.show is not None else None
         texts, fragments = fold(args.root, write=not (args.check or args.show is not None))
     except FoldError as error:
@@ -306,7 +330,13 @@ def main(argv=None):
         if not path.is_file():
             print(f"no debt file for {args.show}", file=sys.stderr)
             return 1
-        text = texts.get(args.show, path.read_text(encoding="utf-8"))
+        text = texts.get(args.show)
+        if text is None:
+            try:
+                text = read_debt(path, target)
+            except FoldError as error:
+                print(error, file=sys.stderr)
+                return 1
         try:
             sys.stdout.write(text)
             sys.stdout.flush()

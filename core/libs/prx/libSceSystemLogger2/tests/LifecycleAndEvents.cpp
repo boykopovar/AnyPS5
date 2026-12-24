@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
+#include <stdexcept>
+#include <string_view>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -36,6 +38,16 @@ void Require(bool value, std::source_location location = std::source_location::c
     if (value) return;
     std::fprintf(stderr, "libSceSystemLogger2 check failed at line %u\n", location.line());
     std::abort();
+}
+
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
 }
 
 unsigned char* MapGuardedPage(std::size_t& pageSize) {
@@ -74,9 +86,7 @@ void CheckTimestampAcrossGuardPage() {
     auto* const boundary = MapGuardedPage(pageSize);
     auto* const output = boundary - 40;
     std::fill(output, boundary, 0xa5);
-    errno = EDOM;
-    Require(sceSystemLogger2GetTimestamp(reinterpret_cast<SceSystemLogger2Timestamp*>(output)) == kInvalidArgument);
-    Require(errno == EDOM);
+    Require(Faults([&] { sceSystemLogger2GetTimestamp(reinterpret_cast<SceSystemLogger2Timestamp*>(output)); }));
     Require(std::all_of(output, boundary, [](unsigned char byte) { return byte == 0xa5; }));
     UnmapGuardedPage(boundary, pageSize);
 }
@@ -148,9 +158,8 @@ int main() {
         Require(timestamp.clockSource[index] == 0);
     }
 
-    errno = 71;
-    Require(sceSystemLogger2GetTimestamp(reinterpret_cast<SceSystemLogger2Timestamp*>(0x10)) == kInvalidArgument);
-    Require(errno == 71);
+    Require(Faults([] { sceSystemLogger2GetTimestamp(reinterpret_cast<SceSystemLogger2Timestamp*>(0x10)); }));
+    Require(sceSystemLogger2GetTimestamp(&timestamp) == 0);
 
     CheckTimestampAcrossGuardPage();
     CheckEventAcrossGuardPage();

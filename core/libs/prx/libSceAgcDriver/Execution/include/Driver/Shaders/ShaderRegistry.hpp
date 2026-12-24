@@ -191,6 +191,7 @@ struct PreparedShaders : PreparedShaderState {
     std::condition_variable settled;
     std::exception_ptr failure;
     std::atomic<bool> demanded{false};
+    std::atomic<bool> dispatched{false};
     bool pending = false;
     bool pendingWaited = false;
     std::vector<std::size_t> convertedSamples;
@@ -346,6 +347,7 @@ void PrioritizeRegistrationPreparation(PreparedShaders& prepared);
 void AwaitRegistrationPreparation();
 void AwaitReferencedPreparations(const ShaderRegistry& registry, std::span<const std::uint64_t> addresses);
 void SubmitLibraryPrebuild(std::function<void()> task, std::uint64_t program = 0);
+void SubmitUrgentLibraryPrebuild(std::function<void()> task);
 bool LibraryPrebuildsWaiting();
 void PrioritizeLibraryPrebuilds(std::span<const std::uint64_t> programs);
 void SubmitComputePrebuild(std::function<void()> task);
@@ -354,7 +356,7 @@ void CloseRegistrationPreparation();
 unsigned RegistrationPreparationThreads();
 std::optional<std::size_t> RegistrationPreparationsPending();
 
-void ResolvePreparedGraphics(const ShaderSnapshot& front, const std::shared_ptr<const ShaderSnapshot>& fragment, std::uint32_t primitiveType, const ShaderRecompiler::SpirvTarget& target, bool deferUnprepared = false);
+void ResolvePreparedGraphics(const ShaderSnapshot& front, const std::shared_ptr<const ShaderSnapshot>& fragment, std::uint32_t primitiveType, const ShaderRecompiler::SpirvTarget& target, bool deferUnprepared = false, std::optional<bool> allowRectangle = std::nullopt);
 
 ShaderRecompiler::RectListShaders PreparedRectangle(const ShaderSnapshot& snapshot, std::uint64_t vertexId, std::uint64_t fragmentId);
 ShaderRecompiler::RectListShaders DrawRectangle(const ShaderSnapshot& front, const std::shared_ptr<const ShaderSnapshot>& fragment, std::uint64_t vertexId, std::uint64_t fragmentId, const ShaderRecompiler::SpirvTarget& target);
@@ -367,7 +369,7 @@ struct SplitTableCallPart {
 };
 constexpr std::uint64_t SplitTableCallMaxCalleeBytes = 64u << 20u;
 constexpr std::size_t SplitTableCallMaxTargets = 2048u;
-std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompiler::RecompileRequest& request, std::uint32_t vectorCount);
+std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompiler::RecompileRequest& request, std::uint32_t vectorCount, const std::function<void()>& beforeRead);
 std::size_t SplitTableCallPartCount(const SplitTableCallParts& parts);
 std::uint32_t SplitTableCallStateSlots(const SplitTableCallParts& parts);
 bool SplitTableCallContinues(const SplitTableCallParts& parts);
@@ -375,7 +377,6 @@ std::optional<std::size_t> SplitTableCallPartOf(const SplitTableCallParts& parts
 std::uint32_t SplitTableCallTargetSlot(const SplitTableCallParts& parts);
 SplitTableCallPart CompileSplitTableCallPart(ShaderMemory& memory, SplitTableCallParts& parts, std::size_t part, const ShaderRecompiler::RecompileRequest& request);
 std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemory* const> memories, SplitTableCallParts& parts, std::span<const std::size_t> which, const ShaderRecompiler::RecompileRequest& request);
-void ForEachSplitTableCallPart(std::size_t count, const std::function<void(std::size_t)>& work);
 struct OwnedRecompileRequest {
     ShaderRecompiler::RecompileRequest request;
     std::vector<std::uint32_t> code;

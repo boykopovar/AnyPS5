@@ -94,6 +94,8 @@ void settingsReject() {
     require(rejects("MouseSensitivity = 0\n"), "a zero mouse sensitivity is rejected");
     require(rejects("MouseSensitivity = 10.5\n"), "a mouse sensitivity above 10 is rejected");
     require(rejects("MouseSensitivity = fast\n"), "a non-numeric mouse sensitivity is rejected");
+    const std::string embeddedNull{"MouseSensitivity = 1\0\n", sizeof("MouseSensitivity = 1\0\n") - 1};
+    require(rejects(embeddedNull), "an embedded NUL in a mouse sensitivity is rejected");
     require(rejects("MouseSensitivity = 1\nMouseSensitivity = 2\n"), "a setting given twice is rejected");
 }
 
@@ -650,7 +652,7 @@ bool sameBinding(const Pad::InputBinding& left, const Pad::InputBinding& right) 
 }
 
 bool sameConfiguration(const Pad::InputConfiguration& left, const Pad::InputConfiguration& right) {
-    if (left.controllerButtons != right.controllerButtons) return false;
+    if (left.controllerButtons != right.controllerButtons || left.controllerAxes != right.controllerAxes) return false;
     if (left.bindings.size() != right.bindings.size()) return false;
     for (std::size_t index = 0; index < left.bindings.size(); ++index) {
         if (!sameBinding(left.bindings[index], right.bindings[index])) return false;
@@ -760,6 +762,35 @@ void controllerButtonOverrides() {
     require(rejects("SDLButton:a = Cross+Circle\n"), "an SDL button remaps to one destination");
 }
 
+void controllerAxisOverrides() {
+    auto configuration = defaultConfiguration();
+    const auto originalBindings = configuration.bindings.size();
+    const auto& axes = configuration.controllerAxes;
+    std::string message;
+    require(!axes[SDL_CONTROLLER_AXIS_LEFTX], "a missing override keeps the axis default");
+    require(applyText(configuration, "sdlaxis: LeftX = rightstickx\nSDLAxis:righty = -RightStickY\nSDLAxis:rightx = None\nSDLAxis:lefttrigger = R2\nSDLAxis:righttrigger = Cross\n", message), "SDL axes accept stick axes, buttons for triggers, or None");
+    require(axes[SDL_CONTROLLER_AXIS_LEFTX] == Pad::ControllerAxisTarget{.stick = Pad::StickAxis::RightX}, "the SDL axis name and destination are case-insensitive");
+    require(axes[SDL_CONTROLLER_AXIS_RIGHTY] == Pad::ControllerAxisTarget{.stick = Pad::StickAxis::RightY, .inverted = true}, "a leading minus inverts a stick axis");
+    require(axes[SDL_CONTROLLER_AXIS_RIGHTX] == Pad::ControllerAxisTarget{}, "None disables an axis");
+    require(axes[SDL_CONTROLLER_AXIS_TRIGGERLEFT] == Pad::ControllerAxisTarget{.button = Pad::PadButton::R2}, "a trigger can drive the other trigger");
+    require(axes[SDL_CONTROLLER_AXIS_TRIGGERRIGHT] == Pad::ControllerAxisTarget{.button = Pad::PadButton::Cross}, "a trigger can press a button");
+    require(!axes[SDL_CONTROLLER_AXIS_LEFTY], "an omitted axis is left alone");
+    require(configuration.bindings.size() == originalBindings, "axis overrides keep keyboard and mouse bindings");
+    require(applyText(configuration, "SDLAxis:leftx = LeftStickX\n", message), "a title profile can replace an axis override");
+    require(axes[SDL_CONTROLLER_AXIS_LEFTX] == Pad::ControllerAxisTarget{.stick = Pad::StickAxis::LeftX} && axes[SDL_CONTROLLER_AXIS_RIGHTX] == Pad::ControllerAxisTarget{}, "a profile keeps other axis overrides");
+    require(rejects("SDLAxis:leftx = LeftStickX\nSDLAxis:LEFTX = None\n"), "duplicate SDL axes in one file are rejected");
+    require(rejects("SDLAxis:a = LeftStickX\n"), "controller buttons are not SDL axes");
+    require(rejects("SDLAxis:-leftx = LeftStickX\n"), "an SDL axis name takes no minus");
+    require(rejects("SDLAxis:+leftx = LeftStickX\n"), "an SDL axis name takes no plus");
+    require(rejects("SDLAxis: = None\n"), "an empty SDL axis name is rejected");
+    require(rejects("SDLAxis:leftx =\n"), "an empty axis destination is rejected");
+    require(rejects("SDLAxis:leftx = --LeftStickX\n"), "a stick axis is inverted once");
+    require(rejects("SDLAxis:leftx = -None\n"), "None cannot be inverted");
+    require(rejects("SDLAxis:leftx = Cross\n"), "a stick axis cannot press a button");
+    require(rejects("SDLAxis:lefttrigger = LeftStickX\n"), "a trigger cannot drive a stick axis");
+    require(rejects("SDLAxis:lefttrigger = -L2\n"), "a trigger cannot be inverted");
+}
+
 void watchStampsAndDebounce() {
     useConfig("Cross = KEY:F\n");
     const auto first = Pad::InputMappingFileStamp("");
@@ -831,6 +862,7 @@ int main() try {
     reloadErrorNamesLine();
     padChordParse();
     controllerButtonOverrides();
+    controllerAxisOverrides();
     watchStampsAndDebounce();
     std::filesystem::remove_all(root);
     std::cout << "input mapping tests passed\n";

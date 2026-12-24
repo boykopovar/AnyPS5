@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -469,6 +470,50 @@ class RunnerTests(ReplayFixture):
         self.assertTrue(any("counts differ" in issue for issue in report["issues"]))
         self.assertEqual(runner._offline_report(self.root / "workloads")["issues"], report["issues"])
 
+    def test_memory_drift_between_trial_pairs_suppresses_paired_changes(self):
+        self.assert_trial_drift_suppresses_paired_changes("system", "memory_mib", "8192", "16384")
+
+    def test_raw_driver_version_drift_suppresses_paired_changes(self):
+        self.assert_trial_drift_suppresses_paired_changes("gpu", "driver_version_raw", "1", "2")
+
+    def assert_trial_drift_suppresses_paired_changes(self, section, field, original, changed):
+        self.recipe["warmups"] = 0
+        original_host_report = host_report
+
+        def drifting_host_report(commit):
+            text = original_host_report(commit)
+            if self.calls[-1]["path"].name.startswith("trial-02-"):
+                return text.replace(f"{field}: {original}", f"{field}: {changed}")
+            return text
+
+        bundle = self.root / "evidence"
+        with mock.patch.object(sys.modules[__name__], "host_report", side_effect=drifting_host_report):
+            live = self.run_comparison(bundle)
+        comparison_path = bundle / "comparison.json"
+        report_path = bundle / "report.json"
+        comparison = json.loads(comparison_path.read_text(encoding="utf-8"))
+        saved = json.loads(report_path.read_text(encoding="utf-8"))
+        runner._write_json(comparison_path, {**comparison, "issues": []})
+        artifacts = runner.evidence.replay_tree_manifest(bundle, exclude=("report.json", "report.md"))
+        runner._write_json(report_path, {**saved, "artifacts": artifacts, "issues": []})
+        with mock.patch.object(runner, "execute_replay_trial", side_effect=AssertionError("offline launched a process")):
+            offline = runner._offline_report(bundle)
+        for result in (live, saved, offline):
+            self.assertTrue(result["complete"])
+            self.assertEqual(result["issues"], ["observed host/GPU/driver context differs between trials"])
+            self.assertEqual([run["assessment"]["issues"] for run in result["runs"]], [[]] * 4)
+            self.assertEqual([run["assessment"]["host"][section][field] for run in result["runs"]],
+                             [original, original, changed, changed])
+            for arm in runner.ARMS:
+                self.assertEqual(result["observations"][arm]["healthy_trials"], 2)
+                self.assertEqual(result["observations"][arm]["metrics"]["fps"],
+                                 {"n": 2, "median": 100.0, "min": 100.0, "max": 100.0})
+            self.assertEqual(len(result["pairs"]), 2)
+            for pair in result["pairs"]:
+                self.assertIn("comparison is incomplete or has global evidence issues", pair["issues"])
+                self.assertIsNone(pair["metrics"]["fps"]["change_pct"])
+            self.assertEqual(result["paired_observations"]["fps"]["n"], 0)
+
     def test_incomplete_capture_metadata_and_low_disk_stop_before_native_launch(self):
         path = self.root / "capture" / "capture.json"
         original = json.loads(path.read_text(encoding="utf-8"))
@@ -731,6 +776,98 @@ class ProcessTests(unittest.TestCase):
         self.assertFalse(result["cleanup_failed"])
         self.assertTrue((self.root / "interrupt" / "process.json").is_file())
 
+    @contextlib.contextmanager
+    def denied_group_kill(self, platform, remains):
+        real_killpg = os.killpg
+        signals = []
+
+        def killpg(group, number):
+            signals.append(number)
+            if number == signal.SIGKILL or remains:
+                raise PermissionError("not allowed")
+            real_killpg(group, number)
+
+        with mock.patch.object(runner.processes.sys, "platform", platform), \
+                mock.patch.object(runner.processes.os, "killpg", killpg), \
+                mock.patch.object(runner.processes, "DRAIN_SECONDS", 0.2):
+            yield signals
+
+    def finished_trial(self, name):
+        return runner.execute_replay_trial([sys.executable, "-c", "pass"], self.root / name, dict(os.environ), 5, 1024)
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_darwin_denied_group_kill_is_clean_once_the_group_is_gone(self):
+        with self.denied_group_kill("darwin", remains=False) as signals:
+            result = self.finished_trial("gone")
+        self.assertEqual(result["returncode"], 0)
+        self.assertEqual(result["io_errors"], [])
+        self.assertFalse(result["cleanup_failed"])
+        self.assertEqual(signals, [signal.SIGKILL, 0])
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_darwin_denied_group_kill_fails_cleanup_while_the_group_remains(self):
+        with self.denied_group_kill("darwin", remains=True) as signals:
+            result = self.finished_trial("remains")
+        self.assertTrue(result["cleanup_failed"])
+        self.assertIn("process cleanup failed: command process group remains after termination", result["io_errors"])
+        self.assertEqual(signals[0], signal.SIGKILL)
+        self.assertTrue(signals[1:])
+        self.assertEqual(set(signals[1:]), {0})
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_denied_group_kill_outside_darwin_fails_cleanup(self):
+        with self.denied_group_kill("linux", remains=False) as signals:
+            result = self.finished_trial("linux")
+        self.assertTrue(result["cleanup_failed"])
+        self.assertIn("process cleanup failed: not allowed", result["io_errors"])
+        self.assertEqual(signals, [signal.SIGKILL])
+
+
+FRAME_REPLAY_COMPARE_TEST_SHARDS = 3
+
+
+def iter_test_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_test_cases(test)
+        else:
+            yield test
+
+
+def discovered_test_cases():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    return sorted(iter_test_cases(suite), key=lambda test: test.id())
+
+
+def frame_replay_compare_test_shard(shard, shard_count=FRAME_REPLAY_COMPARE_TEST_SHARDS):
+    if shard_count <= 0 or shard < 0 or shard >= shard_count:
+        raise ValueError("shard index must be within the shard count")
+    tests = discovered_test_cases()
+    return unittest.TestSuite(test for index, test in enumerate(tests) if index % shard_count == shard)
+
+
+class TestShardTests(unittest.TestCase):
+    def test_shards_discover_each_case_once(self):
+        discovered = [test.id() for test in discovered_test_cases()]
+        sharded = [test.id() for shard in range(FRAME_REPLAY_COMPARE_TEST_SHARDS)
+                   for test in iter_test_cases(frame_replay_compare_test_shard(shard))]
+        self.assertEqual(sorted(sharded), sorted(discovered))
+        self.assertEqual(len(sharded), len(set(sharded)))
+        self.assertTrue(all(len(list(iter_test_cases(frame_replay_compare_test_shard(shard)))) > 0
+                            for shard in range(FRAME_REPLAY_COMPARE_TEST_SHARDS)))
+
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--shard":
+        if len(sys.argv) != 3 or "/" not in sys.argv[2]:
+            print("usage: test_frame_replay_compare.py --shard INDEX/COUNT", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            shard_index, shard_count = (int(part) for part in sys.argv[2].split("/", 1))
+            suite = frame_replay_compare_test_shard(shard_index, shard_count)
+        except ValueError as error:
+            print(f"invalid shard: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        result = unittest.TextTestRunner().run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main()
