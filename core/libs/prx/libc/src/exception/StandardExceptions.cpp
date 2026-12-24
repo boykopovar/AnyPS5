@@ -714,8 +714,14 @@ static const LibcException::TypeRecord BadAnyCastType {LibcException::SingleType
 static const LibcException::ExceptionVtable BadAnyCastTable {0, &BadAnyCastType, LibcException::GuestDestroyMessage_nid_no_patch, LibcException::GuestDeleteMessage_nid_no_patch, LibcException::GuestMessageWhat_nid_no_patch};
 static const LibcException::TypeRecord BadNodeAccessType {LibcException::SingleTypeVtable + 2, "St16_Bad_node_access", &_ZTISt11logic_error_nid_postfix};
 static const LibcException::ExceptionVtable BadNodeAccessTable {0, &BadNodeAccessType, LibcException::GuestDestroyMessage_nid_no_patch, LibcException::GuestDeleteMessage_nid_no_patch, LibcException::GuestMessageWhat_nid_no_patch};
-[[noreturn]] void APS5_VABI _ZSt19_Throw_bad_any_castPKc_nid_postfix(const char* message) { LibcException::ThrowMessage(BadAnyCastTable, message); }
-[[noreturn]] void APS5_VABI _ZSt22_Throw_bad_node_accessPKc_nid_postfix(const char* message) { LibcException::ThrowMessage(BadNodeAccessTable, message); }
+[[noreturn]] void APS5_VABI _ZSt19_Throw_bad_any_castPKc_nid_postfix(const char* message) {
+    if (message == nullptr) GuestFault_nid_no_patch(__func__);
+    LibcException::ThrowMessage(BadAnyCastTable, message);
+}
+[[noreturn]] void APS5_VABI _ZSt22_Throw_bad_node_accessPKc_nid_postfix(const char* message) {
+    if (message == nullptr) GuestFault_nid_no_patch(__func__);
+    LibcException::ThrowMessage(BadNodeAccessTable, message);
+}
 [[noreturn]] void APS5_VABI _ZSt13_Xregex_errorNSt15regex_constants10error_typeE_nid_postfix(std::regex_constants::error_type code) {
     struct RegexObject { LibcException::ExceptionObject base; std::regex_constants::error_type code; };
     auto* object = static_cast<RegexObject*>(__cxa_allocate_exception_nid_postfix(sizeof(RegexObject)));
