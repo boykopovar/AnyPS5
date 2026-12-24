@@ -27,6 +27,7 @@ public:
     static constexpr std::uint64_t PutOffsBeforeForcedSave = 6;
     static constexpr std::uint64_t MinimumPeriodicSaveGrowthBytes = std::uint64_t{32} << 20u;
     static constexpr int SaveDebounceSeconds = 30;
+    static constexpr int PeriodicSaveCapSeconds = 300;
     static constexpr int SkippedSaveBackoffMilliseconds = 15000;
 
     PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile = true, bool readOnly = false);
@@ -75,7 +76,7 @@ private:
     void load(std::vector<std::byte>& initialData);
     void save(bool final, bool waitForPipelines, bool periodic);
     static std::chrono::seconds SaveInterval(std::uint64_t lastSaveBytes);
-    static bool PeriodicSaveWarranted(std::uint64_t liveBytes, std::uint64_t settledBytes, bool quiescent);
+    static bool PeriodicSaveWarranted(std::uint64_t liveBytes, std::uint64_t settledBytes, bool quiescent, bool capped);
     static std::chrono::milliseconds SkippedSaveBackoff();
     void run();
 
@@ -99,6 +100,8 @@ private:
     std::atomic<bool> skippedSave{false};
     std::uint64_t sampledBytes = 0;
     std::chrono::steady_clock::time_point sampledAt{};
+    std::optional<std::chrono::steady_clock::time_point> unsavedSince{};
+    bool skippedExplicitSave = false;
     std::thread saver;
 };
 
@@ -106,8 +109,8 @@ struct PipelineCacheTestAccess {
     static std::chrono::seconds SaveInterval(std::uint64_t lastSaveBytes) {
         return PipelineCache::SaveInterval(lastSaveBytes);
     }
-    static bool PeriodicSaveWarranted(std::uint64_t liveBytes, std::uint64_t settledBytes, bool quiescent) {
-        return PipelineCache::PeriodicSaveWarranted(liveBytes, settledBytes, quiescent);
+    static bool PeriodicSaveWarranted(std::uint64_t liveBytes, std::uint64_t settledBytes, bool quiescent, bool capped) {
+        return PipelineCache::PeriodicSaveWarranted(liveBytes, settledBytes, quiescent, capped);
     }
     static std::uint64_t LastSaveBytes(const PipelineCache& cache) {
         return cache.copiedBytes.load(std::memory_order_relaxed);

@@ -1020,11 +1020,12 @@ int main(int argc, char** argv) {
     }
     if (mode == "periodic-gate") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
-        Check(!PipelineCacheTestAccess::PeriodicSaveWarranted(0, 0, false) && !PipelineCacheTestAccess::PeriodicSaveWarranted(31 * mib, 0, false), "a periodic save was warranted below the growth threshold");
-        Check(PipelineCacheTestAccess::PeriodicSaveWarranted(32 * mib, 0, false) && PipelineCacheTestAccess::PeriodicSaveWarranted(40 * mib, 8 * mib, false), "a periodic save was not warranted at or above the growth threshold");
-        Check(!PipelineCacheTestAccess::PeriodicSaveWarranted(0, 40 * mib, false), "cache data that did not grow was treated as growth");
-        Check(PipelineCacheTestAccess::PeriodicSaveWarranted(3 * mib, 0, true) && PipelineCacheTestAccess::PeriodicSaveWarranted(0, 0, true), "a quiescent cache was not flushed once");
-        std::puts("periodic-gate: small growth defers the periodic save, growth at the threshold or a quiescent cache saves once");
+        Check(!PipelineCacheTestAccess::PeriodicSaveWarranted(0, 0, false, false) && !PipelineCacheTestAccess::PeriodicSaveWarranted(31 * mib, 0, false, false), "a periodic save was warranted below the growth threshold");
+        Check(PipelineCacheTestAccess::PeriodicSaveWarranted(32 * mib, 0, false, false) && PipelineCacheTestAccess::PeriodicSaveWarranted(40 * mib, 8 * mib, false, false), "a periodic save was not warranted at or above the growth threshold");
+        Check(!PipelineCacheTestAccess::PeriodicSaveWarranted(0, 40 * mib, false, false), "cache data that did not grow was treated as growth");
+        Check(PipelineCacheTestAccess::PeriodicSaveWarranted(3 * mib, 0, true, false) && PipelineCacheTestAccess::PeriodicSaveWarranted(0, 0, true, false), "a quiescent cache was not flushed once");
+        Check(PipelineCacheTestAccess::PeriodicSaveWarranted(0, 0, false, true), "steady growth under the threshold was never saved once the cap since the first unsaved growth ran out");
+        std::puts("periodic-gate: small growth defers the periodic save, growth at the threshold, a quiescent cache or the cap saves once");
         return 0;
     }
     if (mode == "setting") {
@@ -1376,7 +1377,7 @@ int main(int argc, char** argv) {
     armed = true;
     if (mode == "destructor") cache.reset();
     else if (mode == "worker") {
-        setenv("APS5_PIPELINE_CACHE_SAVE_RETRY_MS", "50", 1);
+        SetEnvironment("APS5_PIPELINE_CACHE_SAVE_RETRY_MS", "50");
         {
             auto use = cache->Synchronization().LockForPipelineUse();
             std::thread busy([&] { cache->SaveUnlessBusy(); });

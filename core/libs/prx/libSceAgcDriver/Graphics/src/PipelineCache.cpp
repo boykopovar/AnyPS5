@@ -34,6 +34,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+#ifdef __APPLE__
+#include <pthread.h>
+#include <sys/qos.h>
+#endif
 
 namespace AgcDriver::Graphics {
 
@@ -487,6 +491,7 @@ void PipelineCache::save(bool final, bool waitForPipelines, bool periodic) try {
     copiedBytes.store(0, std::memory_order_relaxed);
     const bool retried = skippedSave.exchange(false, std::memory_order_acq_rel);
     const auto skipped = [&] {
+        skippedExplicitSave = final || waitForPipelines || !periodic;
         if (waitForPipelines) return;
         {
             std::lock_guard guard(mutex);
@@ -512,7 +517,13 @@ void PipelineCache::save(bool final, bool waitForPipelines, bool periodic) try {
         sampledAt = now;
     }
     const bool quiescent = std::chrono::duration_cast<std::chrono::seconds>(now - sampledAt).count() >= SaveDebounceSeconds;
-    if (periodic && std::getenv("APS5_PIPELINE_CACHE_SAVE_INTERVAL_S") == nullptr && !PeriodicSaveWarranted(liveBytes, settledBytes, quiescent)) return;
+    constexpr auto intervalName = "APS5_PIPELINE_CACHE_SAVE_INTERVAL_S";
+    const bool explicitInterval = setting(intervalName, std::getenv(intervalName), 0u, 4u).has_value();
+    const bool capped = unsavedSince.has_value() && std::chrono::duration_cast<std::chrono::seconds>(now - *unsavedSince).count() >= PeriodicSaveCapSeconds;
+    if (periodic && !explicitInterval && !PeriodicSaveWarranted(liveBytes, settledBytes, quiescent, capped)) {
+        if (!unsavedSince) unsavedSince = now;
+        return;
+    }
 
     auto lockPath = path;
     lockPath += ".lock";
@@ -542,13 +553,18 @@ void PipelineCache::save(bool final, bool waitForPipelines, bool periodic) try {
         return;
     }
     const auto onDisk = readHeader();
-    if (pendingSeed.empty() && liveBytes == settledBytes && onDisk == settledFile) return;
+    if (pendingSeed.empty() && liveBytes == settledBytes && onDisk == settledFile) {
+        unsavedSince.reset();
+        return;
+    }
     const bool fileUnchanged = holdsFile && settledFile.has_value() && onDisk == settledFile;
     if (!fileUnchanged) holdsFile = false;
     const auto started = std::chrono::steady_clock::now();
     const auto settle = [&](const std::optional<FileHeader>& file) {
         settledBytes = liveBytes;
         settledFile = file;
+        unsavedSince.reset();
+        skippedExplicitSave = false;
     };
     const auto markPersistedSeed = [&] {
         if (!pendingSeed.empty() && markSeeded(pendingSeed)) pendingSeed.clear();
@@ -757,20 +773,22 @@ std::chrono::seconds PipelineCache::SaveInterval(std::uint64_t lastSaveBytes) {
     return std::chrono::seconds(std::clamp<std::uint64_t>(lastSaveBytes / PeriodicSaveBytesPerSecond, SaveIntervalSeconds, LongestSaveIntervalSeconds));
 }
 
-bool PipelineCache::PeriodicSaveWarranted(std::uint64_t liveBytes, std::uint64_t settledBytes, bool quiescent) {
+bool PipelineCache::PeriodicSaveWarranted(std::uint64_t liveBytes, std::uint64_t settledBytes, bool quiescent, bool capped) {
     const std::uint64_t growth = liveBytes > settledBytes ? liveBytes - settledBytes : 0;
-    return quiescent || growth >= MinimumPeriodicSaveGrowthBytes;
+    return quiescent || growth >= MinimumPeriodicSaveGrowthBytes || capped;
 }
 
 std::chrono::milliseconds PipelineCache::SkippedSaveBackoff() {
     constexpr auto name = "APS5_PIPELINE_CACHE_SAVE_RETRY_MS";
-    if (const auto value = setting(name, std::getenv(name), 0u, 5u); value.has_value()) return std::chrono::milliseconds(std::min<std::uint64_t>(*value, 600000));
+    if (const auto value = setting(name, std::getenv(name), 0u, 5u); value.has_value() && *value != 0) return std::chrono::milliseconds(std::min<std::uint64_t>(*value, 600000));
     return std::chrono::milliseconds(SkippedSaveBackoffMilliseconds);
 }
 
 void PipelineCache::run() {
 #ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__APPLE__)
+    if (const int error = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0); error != 0) std::fprintf(stderr, "[pipeline-cache] saver thread priority not lowered (error %d)\n", error);
 #else
     setpriority(PRIO_PROCESS, 0, 10);
 #endif
@@ -778,6 +796,7 @@ void PipelineCache::run() {
     const auto woken = [&] { return stopping || skippedSave.load(std::memory_order_acquire); };
     for (;;) {
         const bool retry = skippedSave.load(std::memory_order_acquire);
+        const bool retryExplicit = skippedExplicitSave;
         if (retry) {
             static_cast<void>(wake.wait_for(lock, SkippedSaveBackoff(), [&] { return stopping; }));
         } else {
@@ -789,7 +808,7 @@ void PipelineCache::run() {
         }
         if (stopping) break;
         lock.unlock();
-        save(false, false, !retry);
+        save(false, false, !retryExplicit);
         lock.lock();
     }
 }
