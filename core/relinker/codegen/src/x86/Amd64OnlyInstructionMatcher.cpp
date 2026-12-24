@@ -17,6 +17,7 @@
 #include <codegen/x86/WideStoreOperands.hpp>
 #include <codegen/x86/MaskedStoreLowering.hpp>
 #include <codegen/x86/AndnLowering.hpp>
+#include <codegen/x86/AdxLowering.hpp>
 #include <codegen/x86/BlsLowering.hpp>
 #include <codegen/x86/ShiftLowering.hpp>
 #include <codegen/x86/BitfieldLowering.hpp>
@@ -473,6 +474,10 @@ const char* Amd64OnlyInstructionMatcher::_emitOutOfLine(StubBodyBuilder& body, c
         body.Raw(_rdpidReplacement(instr));
         return kRdpid.Name;
     }
+    if (const auto adx = _target == Amd64OnlyTarget::Rosetta ? DecodeAdx(instr.Data, instr.Length) : std::nullopt) {
+        EmitAdx(body, *adx);
+        return adx->Overflow ? "ADOX" : "ADCX";
+    }
     if (const auto andn = _lowersBmi() ? DecodeAndn(instr.Data, instr.Length) : std::nullopt) {
         EmitAndn(body, *andn);
         return "ANDN";
@@ -641,6 +646,10 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::Match(
                 return _matchSha256(instr, trailing);
             if (instr.IsSha1())
                 return _matchSha1(instr, trailing);
+            if (_target == Amd64OnlyTarget::Rosetta) {
+                if (const auto adx = DecodeAdx(data, length))
+                    return _trampoline(adx->Overflow ? "ADOX" : "ADCX", length, _outOfLine(length, trailing, [&](StubBodyBuilder& body) { EmitAdx(body, *adx); }));
+            }
             if (_target == Amd64OnlyTarget::Avx) {
                 if (const auto movbe = DecodeMovbe(data, length))
                     return _trampoline("MOVBE", length, _outOfLine(length, trailing, [&](StubBodyBuilder& body) { EmitMovbe(body, *movbe); }), false, true);
