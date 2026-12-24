@@ -696,19 +696,26 @@ void SplitPhysicalSpan(std::uint64_t at) {
     span->second.end = at;
 }
 
+std::map<std::uintptr_t, DirectMapping>::iterator RemoveMapping(std::map<std::uintptr_t, DirectMapping>::iterator mapping);
+
 std::map<std::uintptr_t, DirectMapping>::iterator InsertMapping(std::uintptr_t base, DirectMapping mapping) {
     const auto [inserted, added] = g_directMappings.emplace(base, std::move(mapping));
     if (!added) throw std::runtime_error("direct mapping inserted over a live one");
     const auto first = inserted->second.phys;
     const auto last = first + (inserted->second.end - base);
-    SplitPhysicalSpan(first);
-    SplitPhysicalSpan(last);
-    auto span = g_physicalSpans.lower_bound(first);
-    for (auto cursor = first; cursor < last; ++span) {
-        if (span == g_physicalSpans.end() || span->first > cursor) span = g_physicalSpans.emplace_hint(span, cursor, PhysicalSpan{span == g_physicalSpans.end() ? last : std::min(last, span->first), {}});
-        auto& bases = span->second.bases;
-        bases.insert(std::upper_bound(bases.begin(), bases.end(), base), base);
-        cursor = span->second.end;
+    try {
+        SplitPhysicalSpan(first);
+        SplitPhysicalSpan(last);
+        auto span = g_physicalSpans.lower_bound(first);
+        for (auto cursor = first; cursor < last; ++span) {
+            if (span == g_physicalSpans.end() || span->first > cursor) span = g_physicalSpans.emplace_hint(span, cursor, PhysicalSpan{span == g_physicalSpans.end() ? last : std::min(last, span->first), {}});
+            auto& bases = span->second.bases;
+            bases.insert(std::upper_bound(bases.begin(), bases.end(), base), base);
+            cursor = span->second.end;
+        }
+    } catch (...) {
+        RemoveMapping(inserted);
+        throw;
     }
     return inserted;
 }
@@ -719,7 +726,7 @@ std::map<std::uintptr_t, DirectMapping>::iterator RemoveMapping(std::map<std::ui
     const auto last = first + (mapping->second.end - base);
     for (auto span = g_physicalSpans.lower_bound(first); span != g_physicalSpans.end() && span->first < last;) {
         auto& bases = span->second.bases;
-        bases.erase(std::lower_bound(bases.begin(), bases.end(), base));
+        std::erase(bases, base);
         span = bases.empty() ? g_physicalSpans.erase(span) : std::next(span);
     }
     for (auto span = g_physicalSpans.lower_bound(first); span != g_physicalSpans.end() && span->first <= last;) {
