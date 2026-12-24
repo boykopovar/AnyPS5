@@ -112,8 +112,9 @@ static int deleteVideoOutEvent(int handle, KernelEqueue eq, int16_t eventKind, b
         if (firmwareCodes) return VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE;
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE");
     }
+    std::unique_lock<std::mutex> lock;
     if (cfg != nullptr) {
-        std::unique_lock lock(cfg->mutex);
+        lock = std::unique_lock(cfg->mutex);
         cfg->Check();
         auto* events = getEventList(*cfg, eventKind);
         events->erase(std::remove_if(events->begin(), events->end(), [eq](const EventRegistration& r) { return r.eq == eq; }), events->end());

@@ -655,7 +655,7 @@ if(BUILD_TESTING)
     endif()
 
     add_test_executable(guest_video_out_port_events_tests ${LIBS_INCLUDE_DIR}/tests/GuestVideoOutPortEvents.cpp)
-    target_include_directories(guest_video_out_port_events_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_include_directories(guest_video_out_port_events_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
     target_link_libraries(guest_video_out_port_events_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc)
     configure_windows_unwind(guest_video_out_port_events_tests)
     add_test(NAME guest_video_out_port_events COMMAND guest_video_out_port_events_tests)

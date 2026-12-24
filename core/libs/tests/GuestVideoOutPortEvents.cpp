@@ -2,12 +2,18 @@
 #include "prx/libSceVideoOut/include/Buffer.hpp"
 #include "prx/libSceVideoOut/include/Event.hpp"
 #include "prx/libSceVideoOut/include/Output.hpp"
+#include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "tests/VideoOutTestEnvironment.hpp"
+#include <barrier>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
+
+#undef main
 
 namespace {
 
@@ -55,6 +61,35 @@ void TestTwoPorts(KernelEqueue queue, int handle) {
     Require(sceVideoOutDeleteFlipEvent(queue, handle) == 0, "the flip event of the main port was removed with the overlay port");
 }
 
+void TestAddDuringDelete(KernelEqueue queue, int handle) {
+    constexpr int Rounds = 20000;
+    const auto cfg = VideoOutDriver::Get().GetConfig(handle);
+    std::barrier step(2);
+    int added = 0;
+    std::jthread adder([&] {
+        for (int round = 0; round < Rounds; ++round) {
+            step.arrive_and_wait();
+            added = sceVideoOutAddFlipEvent(queue, handle, nullptr);
+            step.arrive_and_wait();
+        }
+    });
+    int split = 0;
+    for (int round = 0; round < Rounds; ++round) {
+        Require(sceVideoOutAddFlipEvent(queue, handle, nullptr) == 0, "a flip event was not added");
+        step.arrive_and_wait();
+        const int deleted = sceVideoOutDeleteFlipEvent(queue, handle);
+        step.arrive_and_wait();
+        Require(added == 0 && deleted == 0, "adding or deleting a flip event failed beside the other");
+        const bool listed = [&] {
+            std::lock_guard lock(cfg->mutex);
+            return !cfg->flipEvents.empty();
+        }();
+        const bool queued = sceVideoOutDeleteFlipEvent(queue, handle) == 0;
+        if (listed != queued) ++split;
+    }
+    Require(split == 0, "a flip event added during a delete is registered on the port but not in the queue");
+}
+
 }
 
 int main() {
@@ -71,6 +106,7 @@ int main() {
     KernelEqueue queue = 0;
     Require(sceKernelCreateEqueue(&queue, "port events") == 0, "event queue creation failed");
     TestTwoPorts(queue, handle);
+    TestAddDuringDelete(queue, handle);
     Require(sceVideoOutClose(handle) == 0, "sceVideoOutClose failed");
     Require(sceKernelDeleteEqueue(queue) == 0, "event queue deletion failed");
     std::printf("guest VideoOut port event tests passed\n");
