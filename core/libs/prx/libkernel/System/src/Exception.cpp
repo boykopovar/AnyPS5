@@ -30,6 +30,7 @@
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include <string_view>
 #include <windows.h>
+#include <psapi.h>
 #else
 #include <cerrno>
 #include <csignal>
@@ -278,9 +279,10 @@ void Deliver(GuestExceptionHandler handler, int signum, CONTEXT& context, const 
     context.MxCsr = context.FltSave.MxCsr;
 }
 
-void DeliverRaise(GuestExceptionHandler handler, int signum, CONTEXT& context) {
-    if (HoldBlockedDelivery(signum)) return;
+bool DeliverRaise(GuestExceptionHandler handler, int signum, CONTEXT& context) {
+    if (HoldBlockedDelivery(signum)) return false;
     Deliver(handler, signum, context);
+    return true;
 }
 
 [[noreturn]] void RedirectedEntry(Delivery* delivery) {
@@ -330,16 +332,16 @@ void SettleQueued(QueuedDelivery* queued) {
     if (queued != nullptr) queued->closed.store(true, std::memory_order_release);
 }
 
-void DeferredWaitingEntry(void* parameter) {
+bool DeferredWaitingEntry(void* parameter) {
     auto* queued = static_cast<QueuedDelivery*>(parameter);
     const auto handler = queued->handler;
     const int signum = queued->signum;
     const bool claimed = !queued->closed.load(std::memory_order_acquire) && !queued->thread->_finished.load(std::memory_order_acquire) && !queued->taken.exchange(true, std::memory_order_acq_rel);
     ReleaseQueued(queued);
-    if (!claimed) return;
+    if (!claimed) return false;
     CONTEXT context{};
     RtlCaptureContext(&context);
-    DeliverRaise(handler, signum, context);
+    return DeliverRaise(handler, signum, context);
 }
 
 void CALLBACK WaitingEntry(ULONG_PTR parameter) {
@@ -400,6 +402,7 @@ enum class CodeKind : std::uint8_t { Unknown, Guest, Host };
 struct ImageKinds {
     static constexpr std::size_t Capacity = 256;
     std::array<std::atomic<DWORD64>, Capacity> bases{};
+    std::array<std::atomic<DWORD64>, Capacity> sizes{};
     std::array<std::atomic<std::uint8_t>, Capacity> kinds{};
     std::atomic<std::size_t> count{0};
 };
@@ -447,9 +450,12 @@ CodeKind ClassifyImage(DWORD64 base) {
         constexpr std::wstring_view guestSuffix = L".guest.prx";
         if (name.size() >= guestSuffix.size() && name.substr(name.size() - guestSuffix.size()) == guestSuffix) kind = CodeKind::Guest;
     }
+    MODULEINFO module{};
+    if (!K32GetModuleInformation(GetCurrentProcess(), reinterpret_cast<HMODULE>(base), &module, sizeof(module))) module.SizeOfImage = 0;
     auto& images = Images();
     if (const auto slot = images.count.fetch_add(1, std::memory_order_acq_rel); slot < ImageKinds::Capacity) {
         images.kinds[slot].store(static_cast<std::uint8_t>(kind), std::memory_order_release);
+        images.sizes[slot].store(module.SizeOfImage, std::memory_order_release);
         images.bases[slot].store(base, std::memory_order_release);
     }
     return kind;
@@ -546,6 +552,31 @@ void*** UnwindGuard() {
     __builtin_longjmp(*UnwindGuard(), 1);
 }
 
+bool InGuestImage(DWORD64 address) {
+    const auto& images = Images();
+    const auto count = std::min(images.count.load(std::memory_order_acquire), ImageKinds::Capacity);
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto base = images.bases[index].load(std::memory_order_acquire);
+        if (base == 0 || address < base || static_cast<CodeKind>(images.kinds[index].load(std::memory_order_acquire)) != CodeKind::Guest) continue;
+        if (address - base < images.sizes[index].load(std::memory_order_acquire)) return true;
+    }
+    return false;
+}
+
+bool ScanForGuestReturn(DWORD64 stack, DWORD64& at) {
+    constexpr DWORD64 ScanBytes = 4096;
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(reinterpret_cast<const void*>(stack), &info, sizeof(info)) != sizeof(info)) return false;
+    const auto end = std::min(stack + ScanBytes, reinterpret_cast<DWORD64>(info.BaseAddress) + info.RegionSize);
+    for (; stack + sizeof(DWORD64) <= end; stack += sizeof(DWORD64)) {
+        const auto value = *reinterpret_cast<const DWORD64*>(stack);
+        if (!InGuestImage(value) || !ReturnSite(value)) continue;
+        at = value;
+        return true;
+    }
+    return false;
+}
+
 bool UnwindToGuest(CONTEXT& context, DWORD64& at, DWORD64& unknown) {
     for (int depth = 0; depth < 64; ++depth) {
         const auto image = ImageBase(context.Rip);
@@ -565,8 +596,9 @@ bool UnwindToGuest(CONTEXT& context, DWORD64& at, DWORD64& unknown) {
             RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, context.Rip, const_cast<RUNTIME_FUNCTION*>(function), &context, &handlerData, &establisher, nullptr);
             if (context.Rsp <= rsp) return false;
         } else {
-            if (!StackWritable(context.Rsp, context.Rsp + sizeof(DWORD64))) return false;
-            context.Rip = *reinterpret_cast<const DWORD64*>(context.Rsp);
+            const auto caller = *reinterpret_cast<const DWORD64*>(rsp);
+            if (!ReturnSite(caller)) return ScanForGuestReturn(rsp, at);
+            context.Rip = caller;
             context.Rsp += sizeof(DWORD64);
         }
     }
@@ -672,6 +704,13 @@ QueuedDelivery* ClaimOwnReturn(ReturnBreak& entry, DWORD self) {
     Aps5RedirectedExit(&context, nullptr, RtlRestoreContext);
 }
 
+void ClearReturnBreak(CONTEXT& context) {
+    context.Dr0 = 0;
+    context.Dr6 = 0;
+    context.Dr7 &= ~ReturnBreakBits;
+    context.ContextFlags |= CONTEXT_DEBUG_REGISTERS;
+}
+
 LONG CALLBACK ReturnBreakHandler(EXCEPTION_POINTERS* info) {
     if (GuestArena::GuestArenaRecoverRead_nid_no_patch(info)) return EXCEPTION_CONTINUE_EXECUTION;
     auto* context = info->ContextRecord;
@@ -691,10 +730,7 @@ LONG CALLBACK ReturnBreakHandler(EXCEPTION_POINTERS* info) {
         if (queued != nullptr) break;
     }
     if (queued == nullptr && !ArmedOnThread(self, at)) return EXCEPTION_CONTINUE_SEARCH;
-    context->Dr0 = 0;
-    context->Dr6 = 0;
-    context->Dr7 &= ~ReturnBreakBits;
-    context->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
+    ClearReturnBreak(*context);
     if (queued == nullptr) return EXCEPTION_CONTINUE_EXECUTION;
     if (context->Rip == at && !queued->taken.exchange(true, std::memory_order_acq_rel)) {
         auto* stored = new Delivery{queued->handler, queued->signum, *context, {}, 0};
@@ -1146,7 +1182,7 @@ LONG CALLBACK FaultReturnHandler(EXCEPTION_POINTERS* info) {
     auto& context = *info->ContextRecord;
     const DWORD self = GetCurrentThreadId();
     for (auto& entry : ReturnBreaks()) {
-        if (entry.thread.load(std::memory_order_acquire) != self || entry.at.load(std::memory_order_acquire) != FaultReturn) continue;
+        if (entry.thread.load(std::memory_order_acquire) != self) continue;
         if ((context.EFlags & TrapFlag) != 0) break;
         const DWORD64 image = ImageBase(context.Rip);
         const auto kind = CachedKind(image);
@@ -1156,6 +1192,7 @@ LONG CALLBACK FaultReturnHandler(EXCEPTION_POINTERS* info) {
         if (pending.handler != nullptr || pending.siginfo) break;
         auto* queued = ClaimOwnReturn(entry, self);
         if (queued == nullptr) continue;
+        if (entry.at.load(std::memory_order_acquire) != FaultReturn) ClearReturnBreak(context);
         const bool claimed = !queued->taken.exchange(true, std::memory_order_acq_rel);
         if (claimed) {
             pending.handler = queued->handler;
@@ -1338,6 +1375,8 @@ void Deliver(int signum, siginfo_t*, void* context) {
 
 #ifdef __linux__
 constexpr std::array<int, 4> FaultSignals{SIGSEGV, SIGBUS, SIGILL, SIGFPE};
+constexpr std::size_t BusFaultIndex = 1;
+static_assert(FaultSignals[BusFaultIndex] == SIGBUS);
 constexpr greg_t VectorDivide = 0;
 constexpr greg_t VectorInvalidOpcode = 6;
 constexpr greg_t VectorSegmentNotPresent = 11;
@@ -1421,6 +1460,17 @@ void ChainFault(int hostSignal, siginfo_t* info, void* context) {
     if (info->si_code <= 0) ::raise(hostSignal);
 }
 
+bool RunSegmentationAction(const siginfo_t& busFault, void* context) {
+    struct sigaction action{};
+    if (sigaction(SIGSEGV, nullptr, &action) != 0 || action.sa_handler == SIG_DFL || action.sa_handler == SIG_IGN) return false;
+    siginfo_t info = busFault;
+    info.si_signo = SIGSEGV;
+    info.si_code = SEGV_ACCERR;
+    if ((action.sa_flags & SA_SIGINFO) != 0) action.sa_sigaction(SIGSEGV, &info, context);
+    else action.sa_handler(SIGSEGV);
+    return true;
+}
+
 void DeliverFault(int hostSignal, siginfo_t* info, void* context) {
     const PreservedErrno preserved;
     if (hostSignal == SIGILL && LibcTryEmulateMonitorx_nid_no_patch(info, context)) return;
@@ -1428,16 +1478,19 @@ void DeliverFault(int hostSignal, siginfo_t* info, void* context) {
     Fault fault{};
     const bool deliverable = info->si_code > 0 && Classify(hostSignal, host, fault);
     if (deliverable && fault.trap.number == TrapPage && GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(fault.trap.address)) return;
+    const bool pastObject = deliverable && hostSignal == SIGBUS && info->si_code == BUS_ADRERR && fault.trap.number == TrapPage;
+    if (pastObject) fault.signum = SignalSegmentation;
     const auto handler = deliverable ? Handler(fault.signum) : nullptr;
     const bool siginfo = deliverable && handler == nullptr && SiginfoFault(fault);
     if ((handler == nullptr && !siginfo) || !GuestCode(static_cast<std::uintptr_t>(host.gregs[REG_RIP]))) {
+        if (pastObject && PlainFaultHandlerInstalled(SignalSegmentation) && RunSegmentationAction(*info, context)) return;
         ChainFault(hostSignal, info, context);
         return;
     }
     GuestUcontext ucontext{};
     FromHost(host, ucontext.mcontext);
     const bool hostClassified = hostSignal == SIGSEGV && fault.signum == SignalSegmentation && (info->si_code == SEGV_MAPERR || info->si_code == SEGV_ACCERR);
-    CallHandler(handler, fault.signum, ucontext, fault.trap, siginfo, hostClassified ? info->si_code : 0);
+    CallHandler(handler, fault.signum, ucontext, fault.trap, siginfo, pastObject ? SEGV_ACCERR : hostClassified ? info->si_code : 0);
     ToHost(ucontext.mcontext, host);
 }
 
@@ -1449,15 +1502,21 @@ struct sigaction FaultAction() {
     return action;
 }
 
-void InstallFaultDelivery() {
+template <std::size_t Index>
+void InstallFaultAction() {
     static const bool installed = [] {
         const auto action = FaultAction();
-        for (std::size_t i = 0; i < FaultSignals.size(); ++i)
-            if (sigaction(FaultSignals[i], &action, &previousFaultActions[i]) != 0)
-                throw std::system_error(errno, std::generic_category(), "sceKernelInstallExceptionHandler: cannot install the host fault handler");
+        if (sigaction(FaultSignals[Index], &action, &previousFaultActions[Index]) != 0)
+            throw std::system_error(errno, std::generic_category(), "sceKernelInstallExceptionHandler: cannot install the host fault handler");
         return true;
     }();
     (void)installed;
+}
+
+void InstallFaultDelivery() {
+    [&]<std::size_t... Index>(std::index_sequence<Index...>) {
+        (InstallFaultAction<Index>(), ...);
+    }(std::make_index_sequence<FaultSignals.size()>{});
 }
 
 void RebindFaultDelivery(int hostSignal, void (*superseded)(int)) {
@@ -1830,6 +1889,12 @@ void InstallSiginfoFaultDelivery(int guest, void (*dispatcher)(int)) {
     static_cast<void>(dispatcher);
 #endif
 }
+
+#ifdef __linux__
+void InstallPastObjectDelivery() {
+    InstallFaultAction<BusFaultIndex>();
+}
+#endif
 
 void DeliverHeldException(int signum) {
  const auto handler = Handler(signum);
