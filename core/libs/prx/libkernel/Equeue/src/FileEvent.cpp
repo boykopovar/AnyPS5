@@ -804,7 +804,7 @@ auto PrepareHostWatch(std::shared_ptr<VnodeWatch> watch, HostWatch host) {
 }
 
 template <typename Target>
-int ChangeAttributes(const Target&, std::optional<std::int64_t>, const std::function<int()>& change) {
+int ChangeAttributes(const Target&, std::optional<std::int64_t>, const std::function<int()>& change, bool) {
     return change();
 }
 
@@ -849,13 +849,13 @@ std::vector<std::shared_ptr<LiveWatch>> WatchesOf(const Target& target) {
     return watches;
 }
 
-void DeliverSetattr(LiveWatch& live, std::optional<std::int64_t> length) {
+void DeliverSetattr(LiveWatch& live, std::optional<std::int64_t> length, [[maybe_unused]] bool keepsWriteTime) {
     if (length) {
         ExpectLength(live.host, *length);
     }
     auto hints = CollectHints(live.host);
 #ifdef _WIN32
-    const bool ownWrites = !live.host.directory;
+    const bool ownWrites = !live.host.directory && !keepsWriteTime;
 #else
     const bool ownWrites = !live.host.directory && length.has_value();
 #endif
@@ -868,7 +868,7 @@ void DeliverSetattr(LiveWatch& live, std::optional<std::int64_t> length) {
 }
 
 template <typename Target>
-int ChangeAttributes(const Target& target, std::optional<std::int64_t> length, const std::function<int()>& change) {
+int ChangeAttributes(const Target& target, std::optional<std::int64_t> length, const std::function<int()>& change, bool keepsWriteTime) {
     const auto watches = WatchesOf(target);
     std::vector<std::unique_lock<std::mutex>> locks;
     for (const auto& live : watches) {
@@ -878,7 +878,7 @@ int ChangeAttributes(const Target& target, std::optional<std::int64_t> length, c
     const int result = change();
     if (result == 0) {
         for (const auto& live : watches) {
-            DeliverSetattr(*live, length);
+            DeliverSetattr(*live, length, keepsWriteTime);
         }
     }
     return result;
@@ -919,15 +919,15 @@ int VnodeDescriptorError(int descriptor) {
 
 }
 
-int ChangeWatchedAttributes(int descriptor, std::optional<std::int64_t> length, const std::function<int()>& change) {
+int ChangeWatchedAttributes(int descriptor, std::optional<std::int64_t> length, const std::function<int()>& change, bool keepsWriteTime) {
     if (!DescriptorIsOpen_nid_no_patch(descriptor) || File::IsSharedMemoryDescriptor_nid_no_patch(descriptor)) {
         return change();
     }
-    return ChangeAttributes(descriptor, length, change);
+    return ChangeAttributes(descriptor, length, change, keepsWriteTime);
 }
 
-int ChangeWatchedAttributes(const std::filesystem::path& path, std::optional<std::int64_t> length, const std::function<int()>& change) {
-    return ChangeAttributes(path, length, change);
+int ChangeWatchedAttributes(const std::filesystem::path& path, std::optional<std::int64_t> length, const std::function<int()>& change, bool keepsWriteTime) {
+    return ChangeAttributes(path, length, change, keepsWriteTime);
 }
 
 void RequireVnodeNotes(std::uint32_t fflags) {

@@ -1,5 +1,6 @@
 #include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -7,6 +8,7 @@
 #include <filesystem>
 #include <source_location>
 #include <string>
+#include <thread>
 
 static constexpr std::int16_t EvfiltVnode = -4;
 static constexpr std::uint16_t EvAdd = 0x0001;
@@ -262,6 +264,31 @@ static void WritesAroundSetattrKeepTheirNotes() {
     Require(std::filesystem::remove(path));
 }
 
+static void WritesDuringPermissionChangesKeepTheirNote() {
+    const auto path = TemporaryName("chmod-race");
+    const int file = OpenFile(path);
+    const int writer = OpenFile(path);
+    Require(sceKernelPwrite(writer, "abcd", 4, 0) == 4);
+    const int kq = Watch(file, NoteWrite);
+    for (int round = 0; round < 200; ++round) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::atomic<bool> go{false};
+        std::thread other([&] {
+            while (!go) {}
+            const auto start = std::chrono::steady_clock::now() + std::chrono::microseconds(round % 50 * 4);
+            while (std::chrono::steady_clock::now() < start) {}
+            Require(sceKernelPwrite(writer, "abcd", 4, 0) == 4);
+        });
+        go = true;
+        Require(fchmod_nid_postfix(file, 0644) == 0);
+        other.join();
+        RequireNotes(kq, file, NoteWrite);
+    }
+    Require(close_nid_postfix(writer) == 0);
+    CloseWatch(kq, file);
+    Require(std::filesystem::remove(path));
+}
+
 static void SetattrWithoutAttribInterestIsSilent() {
     const auto path = TemporaryName("setattr-quiet");
     const int file = OpenFile(path);
@@ -292,6 +319,7 @@ int main() {
     LockedTruncatingOpenIsToldFromHost();
     SetattrCallsReportAttribAlone();
     WritesAroundSetattrKeepTheirNotes();
+    WritesDuringPermissionChangesKeepTheirNote();
     SetattrWithoutAttribInterestIsSilent();
     return 0;
 }
