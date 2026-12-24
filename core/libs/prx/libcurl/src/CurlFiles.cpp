@@ -125,6 +125,8 @@ char* CurlHostEnvironment_nid_no_patch(const char* name) {
         return Curl_cstrdup(reinterpret_cast<const char*>(text.c_str()));
     } catch (const std::bad_alloc&) {
         return nullptr;
+    } catch (const std::filesystem::filesystem_error&) {
+        return nullptr;
     }
 }
 
