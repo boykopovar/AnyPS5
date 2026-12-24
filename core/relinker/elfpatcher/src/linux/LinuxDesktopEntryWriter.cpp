@@ -109,10 +109,12 @@ std::optional<LinuxDesktopEntry> LinuxDesktopEntryWriter::Prepare(const std::fil
     entry.IconPath += ".png";
     entry.EntryPath = executablePath;
     entry.EntryPath += ".desktop";
+    const auto executable = Io::Utf8Path(executablePath);
+    const auto command = (executable.find_first_of("%=") == std::string::npos ? "" : "sh -c " + quoteExec("exec \"$1\"") + " sh ") + quoteExec(executable);
     entry.Text = "[Desktop Entry]\n"
                  "Type=Application\n"
                  "Name=" + escapeValue(name) + "\n"
-                 "Exec=" + quoteExec(Io::Utf8Path(executablePath)) + "\n"
+                 "Exec=" + command + "\n"
                  "Path=" + escapeValue(Io::Utf8Path(executablePath.parent_path())) + "\n"
                  "Icon=" + escapeValue(Io::Utf8Path(entry.IconPath)) + "\n"
                  "Terminal=false\n"
