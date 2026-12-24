@@ -99,6 +99,7 @@ public:
         std::uint64_t KeepTitleWords(std::uint64_t address, std::span<const std::byte> bytes, std::vector<std::pair<std::size_t, std::size_t>>& runs, bool zero);
     };
     static void SetStartIdleWaitForTest(std::function<bool()> wait);
+    static bool NotingGpuStoresForTest();
     static bool WaitWhileProgressing(const std::function<bool(std::chrono::milliseconds)>& wait, const std::function<std::pair<std::uint64_t, std::uint64_t>()>& progress, std::chrono::milliseconds stall);
     std::chrono::milliseconds Stall() const { return stall; }
 

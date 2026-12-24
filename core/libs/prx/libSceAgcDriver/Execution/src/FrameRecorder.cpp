@@ -478,6 +478,7 @@ void FrameRecorder::stopAfterFailure(std::exception_ptr error) noexcept {
         if (state == State::Waiting) {
             GuestMemory::SetOwnStoreCompare(false);
             GuestMemory::SetLeftWatchCompare(false);
+            endGpuStores();
             if (writer == nullptr) return;
             writer.reset();
             state = State::Done;
@@ -1173,6 +1174,10 @@ void FrameRecorder::SetSettlementWaitObserverForTest(std::function<void()> obser
 
 void FrameRecorder::SetStartIdleWaitForTest(std::function<bool()> wait) {
     startIdleWaitForTest = std::move(wait);
+}
+
+bool FrameRecorder::NotingGpuStoresForTest() {
+    return notingGpuStores.load(std::memory_order_relaxed);
 }
 
 void FrameRecorder::start() {
