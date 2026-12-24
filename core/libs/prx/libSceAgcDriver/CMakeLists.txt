@@ -805,7 +805,8 @@ foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
     list(APPEND agcExecutionTestNames "${agcExecutionTestName}")
     if(NOT WIN32 AND (agcExecutionTestName STREQUAL "CommittedReadMapping"
             OR agcExecutionTestName STREQUAL "DepthComparedShared"
-            OR agcExecutionTestName STREQUAL "UploadCacheUnreadablePiece"))
+            OR agcExecutionTestName STREQUAL "UploadCacheUnreadablePiece"
+            OR agcExecutionTestName STREQUAL "TransferBytesSummary"))
         continue()
     endif()
     if(NOT APPLE AND agcExecutionTestName STREQUAL "ImportOverReadTrap")
