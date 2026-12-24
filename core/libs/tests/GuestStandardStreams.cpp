@@ -626,6 +626,21 @@ static void CheckSeekDropsPushback() {
     std::filesystem::remove(filename);
 }
 
+static void CheckReopenForgetsPushback() {
+#ifdef _WIN32
+    const auto filename = "anyps5-reopen-pushback-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    { std::ofstream seed(filename, std::ios::binary); seed << "0123456789"; Require(seed.good()); }
+    FileStream* stream = fopen_nid_postfix(filename.c_str(), "rb");
+    Require(stream != nullptr && fgetc_nid_postfix(stream) == '0' && ungetc_nid_postfix('Z', stream) == 'Z');
+    Require(freopen_nid_postfix(filename.c_str(), "rb", stream) == stream && fgetc_nid_postfix(stream) == '0');
+    { std::fstream rewrite(filename, std::ios::binary | std::ios::in | std::ios::out); rewrite << "abcdefghij"; Require(rewrite.good()); }
+    Require(fseek_nid_postfix(stream, 0, SEEK_CUR) == 0);
+    ExpectNext(stream, "1234", "fseek(0, SEEK_CUR) after freopen", "rb");
+    Require(fclose_nid_postfix(stream) == 0);
+    std::filesystem::remove(filename);
+#endif
+}
+
 static bool CheckBinaryModes() {
     const auto directory = "anyps5-byte-stream-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     Require(std::filesystem::create_directory(directory));
@@ -1123,6 +1138,7 @@ int main(int argc, char** argv) {
     Require(_Getmbcurmax_nid_postfix() == 3 && ___mb_cur_max_nid_postfix() == 1);
     CheckFlushWhileReading();
     CheckSeekDropsPushback();
+    CheckReopenForgetsPushback();
     for (const int negative : {-1, -2, INT_MIN}) {
         *__error_nid_postfix() = 1234;
         Require(fdopen_nid_postfix(negative, "rb") == nullptr && *__error_nid_postfix() == 1234);

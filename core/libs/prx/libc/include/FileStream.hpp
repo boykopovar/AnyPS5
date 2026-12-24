@@ -218,6 +218,7 @@ class FileStream {
     bool bufferHoldsPushback = false;
 
     void ReleasePushbackBuffer(std::FILE* native) {
+        bufferHoldsPushback = false;
         if (!pushbackBuffer) return;
         if (native) {
             auto* state = reinterpret_cast<UcrtStreamState*>(native);
@@ -828,7 +829,8 @@ public:
 
 #ifdef _WIN32
     void DropPushbackBuffer() {
-        if (!std::exchange(bufferHoldsPushback, false)) return;
+        if (!bufferHoldsPushback || !IsRegularFile()) return;
+        bufferHoldsPushback = false;
         auto* state = reinterpret_cast<UcrtStreamState*>(GetHandle());
         state->pointer = state->base;
         state->count = 0;
