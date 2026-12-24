@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
@@ -33,14 +34,18 @@ constexpr std::uint32_t Format8UNorm = 1;
 constexpr std::uint32_t Format8_8UNorm = 14;
 constexpr std::uint32_t Format16UNorm = 7;
 constexpr std::uint32_t Format1616UNorm = 23;
-constexpr std::uint32_t Format9995Float = 132;
 constexpr std::uint32_t Format8Srgb = 128;
 constexpr std::uint32_t Format8_8Srgb = 129;
 constexpr std::uint32_t Format8888Srgb = 130;
-constexpr std::uint32_t Format8888UInt = 60;
 constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t Format16161616Float = 71;
 constexpr std::uint32_t Format111110UNorm = 30;
+constexpr std::uint32_t LastBufferFormat = 77;
+constexpr std::uint32_t Format44UNorm = 137;
+constexpr std::uint32_t Format824UInt = 142;
+constexpr std::uint32_t FirstBlockFormat = 169;
+constexpr std::array<std::uint32_t, 12> FormatsWithoutHostImage{31, 32, 33, 35, 38, 39, 40, 42, 45, 46, 47, 49};
+constexpr std::uint32_t LastBlockFormat = 182;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type2DArray = 13;
 constexpr std::uint32_t TypeCube = 11;
@@ -316,9 +321,9 @@ bool BindsDepthCompare(const ShaderRecompiler::RecompileResult& result) {
     });
 }
 
-void RunQuad(AgcDriver::VulkanDevice& device, const Sampler& sampler, std::span<const std::uint32_t> code, std::array<std::uint32_t, 4> expected, const std::string& name) {
+void RunQuad(AgcDriver::VulkanDevice& device, const Sampler& sampler, std::span<const std::uint32_t> code, std::array<std::uint32_t, 4> expected, const std::string& name, std::uint32_t format = Format1616UNorm) {
     Output.fill(-2.0f);
-    const auto result = Compile(device, Format1616UNorm, sampler, code);
+    const auto result = Compile(device, format, sampler, code);
     Require(!BindsDepthCompare(result), name + " kept a depth-compare binding");
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
@@ -336,6 +341,29 @@ void RunChannels(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t>
     Swizzle = Select(channels[0], channels[1], channels[2], channels[3]);
     RunQuad(device, {ClampEdge, FilterBilinear}, code, expected, name);
     Swizzle = 0xfacu;
+}
+
+void RunFormats(AgcDriver::VulkanDevice& device) {
+    Swizzle = Select(4, 1, 0, 7);
+    std::uint32_t tested = 0;
+    std::uint32_t skipped = 0;
+    for (std::uint32_t format = 1u; format <= LastBlockFormat; ++format) {
+        const bool measured = format <= LastBufferFormat || (format >= Format8Srgb && format <= Format44UNorm) || format >= FirstBlockFormat;
+        if (!measured || format == Format16UNorm || format == Format32Float) continue;
+        if (std::ranges::find(FormatsWithoutHostImage, format) != FormatsWithoutHostImage.end()) continue;
+        const auto hostFormat = AgcDriver::Graphics::ResolveTextureFormat(format);
+        if (!device.SupportsImageFormat(hostFormat, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+            std::printf("comparison of format %u skipped: the Vulkan device does not support the image format\n", format);
+            ++skipped;
+            continue;
+        }
+        const auto name = " of format " + std::to_string(format);
+        RunQuad(device, {ClampEdge, FilterPoint}, QuadCode, {0u, 1u, 0u, 0u}, "point comparison" + name, format);
+        RunQuad(device, {ClampBorder, FilterBilinear, BorderWhite}, SecondChannelGatherCode, {1u, 1u, 1u, 1u}, "comparison gather" + name, format);
+        ++tested;
+    }
+    Swizzle = 0xfacu;
+    std::printf("color comparison formats: %u tested, %u skipped\n", tested, skipped);
 }
 
 void RunSamplerStates(AgcDriver::VulkanDevice& device) {
@@ -472,7 +500,6 @@ int main() {
         RunZeroCube(*device, Format8Srgb, {ClampEdge, FilterBilinear}, "bilinear 8 srgb cube without DISABLE_CUBE_WRAP");
         RunZeroCube(*device, Format8_8Srgb, {ClampEdge, FilterBilinear}, "bilinear 8_8 srgb cube without DISABLE_CUBE_WRAP");
         RunCube(*device, {ClampEdge, FilterBilinear, BorderBlack, 0u, 0u, true}, "bilinear cube with DISABLE_CUBE_WRAP");
-        Reject(*device, Format9995Float, {ClampEdge, FilterPoint}, "implemented only for floating-point, UNORM and SNORM formats");
         for (std::uint32_t function = 0; function < 8u; ++function) {
             const auto name = "bilinear 8_8_8_8 unorm cube function " + std::to_string(function);
             RunZeroCube(*device, Format8888UNorm, {ClampEdge, FilterBilinear, BorderBlack, 0u, 0u, false, function}, name.c_str());
@@ -563,7 +590,8 @@ int main() {
         RunChannels(*device, QuadCode, {5, 5, 5, 1}, 4, 0, "view G,G,G,1");
         RunSamplerStates(*device);
         RunForms(*device);
-        Reject(*device, Format8888UInt, {ClampEdge, FilterPoint}, "unsupported format");
+        RunFormats(*device);
+        Reject(*device, Format824UInt, {ClampEdge, FilterPoint}, "unsupported format");
         Reject(*device, Format8888UNorm, {ClampBorder, FilterPoint, BorderTable}, "border color table");
         const auto half = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(Format16161616Float)));
         Require(half.guestBytes <= Texels.size(), "half-float descriptor exceeds texture storage");
