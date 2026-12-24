@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <limits>
 #include <list>
 #include <map>
@@ -170,7 +171,7 @@ public:
     void Free(const SetAllocation& allocation, std::shared_ptr<const TableDescriptors> table = {}) noexcept;
     SetAllocation AllocateRewritten(VkDescriptorSetLayout layout, std::span<const VkDescriptorPoolSize> sizes, bool updateAfterBind = false, std::optional<std::uint32_t> variableCount = std::nullopt);
     bool TakeRewritten(VkDescriptorSetLayout layout, std::optional<std::uint32_t> variableCount, SetAllocation& taken);
-    void Recycle(VkDescriptorSetLayout layout, const SetAllocation& allocation) noexcept;
+    void Recycle(VkDescriptorSetLayout layout, SetAllocation&& allocation) noexcept;
     // APS5_PROFILE_DRAW counters: layouts served from the map / created, sets allocated, pools opened.
     struct Stats {
         std::uint64_t layoutHits = 0;
@@ -180,6 +181,11 @@ public:
         std::uint64_t dedicatedPools = 0;
         std::uint64_t keptSets = 0;
         std::uint64_t reusedSets = 0;
+        std::size_t liveDedicatedPools = 0;
+        std::size_t liveKept = 0;
+        std::size_t recycledSets = 0;
+        std::size_t recycledKeys = 0;
+        std::size_t recycledDedicatedSets = 0;
     };
     Stats Counters() const;
 
@@ -199,10 +205,20 @@ private:
     };
     std::vector<Pool> pools;
     std::vector<Pool> updateAfterBindPools;
-    std::vector<VkDescriptorPool> dedicated;
-    std::map<std::pair<VkDescriptorSetLayout, std::uint32_t>, std::vector<SetAllocation>> recycled;
+    std::unordered_set<VkDescriptorPool> dedicated;
+    using RecycleKey = std::pair<VkDescriptorSetLayout, std::uint32_t>;
+    struct Recycled {
+        RecycleKey key;
+        SetAllocation allocation;
+    };
+    std::list<Recycled> recycleOrder;
+    std::list<Recycled> spareRecycleEntries;
+    std::map<RecycleKey, std::deque<std::list<Recycled>::iterator>> recycled;
+    decltype(recycled)::node_type spareRecycleBucket;
+    std::list<Recycled> recycledDedicated;
     std::vector<SetAllocation> kept;
     Stats stats;
+    void release(const SetAllocation& allocation, std::shared_ptr<const TableDescriptors> table) noexcept;
 };
 
 enum class ContentKeyComponent : std::size_t { Layout, BufferWord0, BufferWord1, BufferWord2, BufferWord3, Image, Sampler, ShaderData, Other, DrawTarget, Count };
@@ -815,6 +831,7 @@ private:
     Context context;
     std::vector<std::uint32_t> layoutKey;
     GuestBufferMemory guestMemory;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> bindlessReads;
     std::shared_ptr<ShaderResources> afterRunSelf;
     std::size_t maxDrawSnapshotBytes = MaxDrawSnapshotBytes();
     std::unique_ptr<BdaResources> bda;
