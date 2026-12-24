@@ -2408,16 +2408,20 @@ static void publishColorOwners(const std::vector<std::shared_ptr<std::atomic<boo
     }
 }
 
-thread_local std::vector<const std::atomic<bool>*> drawAttachments;
+static std::vector<const std::atomic<bool>*>& drawAttachments() {
+    struct DrawAttachmentsStorage {};
+    return HostThreadLocal<std::vector<const std::atomic<bool>*>, DrawAttachmentsStorage>();
+}
 
-DrawMultisampleAttachments::DrawMultisampleAttachments(std::span<const std::shared_ptr<void>> owners) : restore(drawAttachments.size()) {
+DrawMultisampleAttachments::DrawMultisampleAttachments(std::span<const std::shared_ptr<void>> owners) : restore(drawAttachments().size()) {
+    auto& attachments = drawAttachments();
     for (const auto& owner : owners) {
-        if (owner != nullptr) drawAttachments.push_back(static_cast<const MultisampleTarget*>(owner.get())->active.get());
+        if (owner != nullptr) attachments.push_back(static_cast<const MultisampleTarget*>(owner.get())->active.get());
     }
 }
 
 DrawMultisampleAttachments::~DrawMultisampleAttachments() {
-    drawAttachments.resize(restore);
+    drawAttachments().resize(restore);
 }
 
 void PublishMultisampleColorUnderGpuRead_nid_no_patch(std::uint64_t address, std::size_t bytes) {
@@ -2425,11 +2429,12 @@ void PublishMultisampleColorUnderGpuRead_nid_no_patch(std::uint64_t address, std
     if (targetsMutexHeld || Recorder::InCompletion()) return;
     std::vector<std::shared_ptr<std::atomic<bool>>> overlapping;
     {
+        const auto& attachments = drawAttachments();
         std::shared_lock lock(guardedMutex());
         for (const auto& range : guarded()) {
             if (range.fmask || !range.active->load(std::memory_order_acquire) || address >= range.address + range.bytes || range.address >= address + bytes) continue;
             if (!range.use->hostOnly.load(std::memory_order_acquire) || range.use->claimed.load(std::memory_order_acquire)) continue;
-            if (std::find(drawAttachments.begin(), drawAttachments.end(), range.active.get()) != drawAttachments.end()) continue;
+            if (std::find(attachments.begin(), attachments.end(), range.active.get()) != attachments.end()) continue;
             overlapping.push_back(range.active);
         }
     }
