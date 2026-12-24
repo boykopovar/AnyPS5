@@ -124,13 +124,15 @@ void ReadImage(const std::uint32_t* texels, std::uint32_t* output) {
 
 class Surface {
 public:
-    Surface() {
+    explicit Surface([[maybe_unused]] bool direct = false) {
 #ifdef _WIN32
         texels = static_cast<std::uint32_t*>(GuestArena::GuestArenaAllocate_nid_postfix(SurfaceBytes, Block));
         Require(texels != nullptr, "pending untracked layer: cannot reserve the guest surface");
         section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, SurfaceBytes, nullptr);
         Require(section != nullptr, "pending untracked layer: cannot create the guest surface's section");
-        GuestArena::GuestArenaMap_nid_postfix(texels, SurfaceBytes, section, 0, PAGE_READWRITE);
+        const auto directBytes = direct ? 3 * Block : 0;
+        if (directBytes != 0) GuestArena::GuestArenaMapDirect_nid_postfix(texels, directBytes, section, 0, PAGE_READWRITE);
+        GuestArena::GuestArenaMap_nid_postfix(reinterpret_cast<std::uint8_t*>(texels) + directBytes, SurfaceBytes - directBytes, section, directBytes, PAGE_READWRITE);
 #else
         void* mapped = mmap(nullptr, SurfaceBytes + Block, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         Require(mapped != MAP_FAILED, "pending untracked layer: cannot map the guest surface");
@@ -154,6 +156,7 @@ public:
         }
         GuestArena::GuestArenaReset_nid_postfix(texels, SurfaceBytes);
         GuestArena::GuestArenaRelease_nid_postfix(texels, SurfaceBytes);
+        GuestArena::GuestArenaForgetSection_nid_postfix(section);
         CloseHandle(section);
 #else
         munmap(texels, SurfaceBytes);
@@ -269,7 +272,7 @@ struct Case {
 };
 
 Outcome Run(const Case& test) {
-    Surface surface;
+    Surface surface(test.kind == Kind::RewatchedRefresh || test.kind == Kind::RewatchedWriteBack);
     struct WaitForWork {
         ~WaitForWork() { AgcDriverWaitIdle_nid_postfix(); }
     } waitForWork;
