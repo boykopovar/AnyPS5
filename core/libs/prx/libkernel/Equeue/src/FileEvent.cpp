@@ -592,6 +592,9 @@ std::uint32_t AttributeHint(HostWatch& host) {
     } else if (current.st_nlink < host.last.st_nlink) {
         hint = host.directory && current.st_nlink != 0 ? NOTE_LINK : NOTE_DELETE;
     }
+    if (!host.directory) {
+        current.st_size = host.last.st_size;
+    }
     host.last = current;
     return hint;
 }
@@ -606,6 +609,9 @@ std::uint32_t ModifyHint(HostWatch& host) {
         hint = NOTE_WRITE | NOTE_EXTEND;
     } else if (current.st_size < host.last.st_size) {
         hint = NOTE_ATTRIB;
+    }
+    if (!host.directory) {
+        current.st_nlink = host.last.st_nlink;
     }
     host.last = current;
     return hint;
