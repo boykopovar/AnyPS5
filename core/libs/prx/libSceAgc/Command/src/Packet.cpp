@@ -164,7 +164,7 @@ private:
 };
 
 const char* reserveWords(CommandBuffer* buffer, std::uint32_t count, const char* function,
-                         AllocationStripe& stripe, std::unique_lock<std::mutex>& lock) {
+                         AllocationStripe& stripe, std::unique_lock<std::mutex>& lock, bool checkCallback) {
     if (AvailableWords(*buffer, function) >= count) return nullptr;
     if (buffer->callback == nullptr) return "command buffer exhausted";
     if (count > std::numeric_limits<std::uint32_t>::max() - buffer->reserved_dw) return "command buffer allocation overflow";
@@ -173,7 +173,7 @@ const char* reserveWords(CommandBuffer* buffer, std::uint32_t count, const char*
         const GrowScope growing(stripe, lock, buffer);
         grew = buffer->callback(buffer, count + buffer->reserved_dw, buffer->user_data);
     }
-    if (!grew) return "command buffer allocation callback failed";
+    if (checkCallback && !grew) return "command buffer allocation callback failed";
     if (AvailableWords(*buffer, function) < count) return "command buffer allocation callback returned insufficient space";
     return nullptr;
 }
@@ -185,12 +185,12 @@ std::uint32_t* advanceCommandCursor(CommandBuffer* buffer, std::uint32_t count) 
     return result;
 }
 
-std::uint32_t* allocatePacket(CommandBuffer* buffer, std::uint32_t count, const char* function, bool allowFailure) {
+std::uint32_t* allocatePacket(CommandBuffer* buffer, std::uint32_t count, const char* function, bool allowFailure, bool checkCallback) {
     Require(buffer != nullptr && count != 0, function, "null command buffer or empty allocation");
     auto& stripe = allocationStripe(buffer);
     std::unique_lock serialized(stripe.mutex);
     stripe.wait(serialized, buffer);
-    if (const auto* failure = reserveWords(buffer, count, function, stripe, serialized)) {
+    if (const auto* failure = reserveWords(buffer, count, function, stripe, serialized, checkCallback)) {
         Require(allowFailure, function, failure);
         return nullptr;
     }
@@ -234,16 +234,16 @@ void Reserve(CommandBuffer* buffer, std::uint32_t count, const char* function) {
     auto& stripe = allocationStripe(buffer);
     std::unique_lock serialized(stripe.mutex);
     stripe.wait(serialized, buffer);
-    const auto* failure = reserveWords(buffer, count, function, stripe, serialized);
+    const auto* failure = reserveWords(buffer, count, function, stripe, serialized, true);
     Require(failure == nullptr, function, failure);
 }
 
 std::uint32_t* Allocate(CommandBuffer* buffer, std::uint32_t count, const char* function) {
-    return allocatePacket(buffer, count, function, false);
+    return allocatePacket(buffer, count, function, false, true);
 }
 
-std::uint32_t* TryAllocate(CommandBuffer* buffer, std::uint32_t count, const char* function) {
-    return allocatePacket(buffer, count, function, true);
+std::uint32_t* TryAllocate(CommandBuffer* buffer, std::uint32_t count, const char* function, bool checkCallback) {
+    return allocatePacket(buffer, count, function, true, checkCallback);
 }
 
 std::uint32_t* TryAllocateQueuePacket(CommandBuffer* buffer, std::uint32_t required, std::uint32_t count, const char* function) {

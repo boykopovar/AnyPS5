@@ -35,7 +35,7 @@ agcbuild_DcbDmaData_c	diff	the recording passes six of the export's twelve argum
 agcbuild_DcbGetLodStats_a	diff	more than six arguments; the console's stack arguments are not known
 agcbuild_DcbGetLodStats_b	diff	more than six arguments; the console's stack arguments are not known
 agcbuild_DcbGetLodStats_c	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_DcbResetQueue_b	diff	the packet differs from the console's; not yet analysed
+agcbuild_DcbResetQueue_b	throw	the console accepts instance 2; only two bundled compatibility-module descriptors are modelled, and retail instance bounds and state are unknown
 agcbuild_DcbWaitRegMem_b	skip	the ninth argument, pollCycles, comes from the caller's stack, which neither the replay nor the measurement sets
 kx_attr_getstack_default	diff	a 1 MiB default stack on purpose, see docs/dev/debt/libkernel.md
 nh_ntop_v6	diff	the console leaves stale bytes after the string, which are not modelled
