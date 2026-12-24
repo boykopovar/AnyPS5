@@ -3,6 +3,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel_web/include/Api.hpp"
+#include "prx/libkernel/include/LibKernelSysProviders.hpp"
 #include "prx/libkernel_sys/include/AdditionalExports.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -17,7 +18,7 @@ int APS5_VABI __freeze_nid_disambig1_nid_postfix() {
 }
 
 std::uint64_t APS5_VABI __sceKernelGetGPI_nid_disambig1_nid_postfix() {
-    return sceKernelGetGPI();
+    return sceKernelGetGPI_nid_no_patch();
 }
 
 int APS5_VABI __sys_debug_init_nid_disambig1_nid_postfix() {
@@ -204,6 +205,12 @@ int APS5_VABI _execvpe_nid_disambig1_nid_postfix(const char* name, char* const* 
 int APS5_VABI _wait4_nid_disambig1_nid_postfix(int pid, int* status, int options, void* usage) {
     return wait4_nid_postfix(pid, status, options, usage);
 }
+
+extern GuestSignalSet _sigintr_nid_postfix;
+
+GuestSignalSet _sigintr_nid_disambig1_nid_postfix{};
+
+std::uintptr_t __stack_chk_guard_nid_disambig1_nid_postfix = 0xDEADBEEFCAFEBABEull;
 
 int APS5_VABI sceKernelGetPrefixVersion() {
     NotImplemented_nid_no_patch(__func__);

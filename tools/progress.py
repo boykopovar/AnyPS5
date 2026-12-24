@@ -1774,7 +1774,10 @@ def validate_snapshot(snapshot):
 
 def regenerate_isa_forms(xml):
     raw = xml.read_bytes()
-    text = raw.decode("utf-8")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{xml}: {error}") from error
     try:
         metadata = ET.fromstring(text)
     except ET.ParseError as error:
@@ -1871,7 +1874,13 @@ def main(argv=None):
             try:
                 if args.regenerate_isa_forms:
                     return regenerate_isa_forms(args.regenerate_isa_forms)
-                isa_profiles.write_gfx1013_forms(ISA_GFX1013, *(path.read_text(encoding="utf-8") for path in args.regenerate_gfx1013_forms))
+                texts = []
+                for path in args.regenerate_gfx1013_forms:
+                    try:
+                        texts.append(path.read_text(encoding="utf-8"))
+                    except UnicodeDecodeError as error:
+                        raise ValueError(f"{path}: {error}") from error
+                isa_profiles.write_gfx1013_forms(ISA_GFX1013, *texts)
                 return 0
             except (OSError, ValueError) as error:
                 parser.error(str(error))
