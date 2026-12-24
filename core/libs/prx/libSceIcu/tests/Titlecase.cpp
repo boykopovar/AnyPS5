@@ -85,6 +85,23 @@ void TestIterator() {
     ubrk_close(sentences);
 }
 
+void SetDefault(const char* locale) {
+    std::int32_t error = Success;
+    uloc_setDefault_nid_postfix(locale, &error);
+    Expect(error <= Success, "uloc_setDefault");
+}
+
+void TestDefaultLocale() {
+    SetDefault("tr");
+    ExpectTitle(u"istanbul izmir", nullptr, nullptr, u"İstanbul İzmir", "u_strToTitle(default tr)");
+    ExpectTitle(u"istanbul", nullptr, "", u"Istanbul", "u_strToTitle(root, default tr)");
+    auto* characters = Open(CharacterBreaks);
+    ExpectTitle(u"ii", characters, nullptr, u"İİ", "u_strToTitle(character breaks, default tr)");
+    ubrk_close(characters);
+    SetDefault("en_US");
+    ExpectTitle(u"istanbul", nullptr, nullptr, u"Istanbul", "u_strToTitle(default en_US)");
+}
+
 void TestBuffers() {
     char16_t buffer[8];
     std::int32_t error = Success;
@@ -114,8 +131,6 @@ void TestBuffers() {
     error = Success;
     ExpectInt(u_strToTitle_nid_postfix(buffer, 8, nullptr, -1, nullptr, nullptr, &error), 0, "u_strToTitle default locale, null source");
     ExpectInt(error, IllegalArgument, "u_strToTitle default locale, null source status");
-    error = Success;
-    ExpectThrow<std::runtime_error>([&] { u_strToTitle_nid_postfix(buffer, 8, u"a", -1, nullptr, nullptr, &error); }, "u_strToTitle default locale");
     ExpectThrow<std::invalid_argument>([&] { u_strToTitle_nid_postfix(buffer, 8, u"a", -1, nullptr, "", nullptr); }, "u_strToTitle null error");
 }
 
@@ -124,6 +139,7 @@ void TestBuffers() {
 int main() {
     TestWords();
     TestIterator();
+    TestDefaultLocale();
     TestBuffers();
     std::puts("ICU titlecase tests passed");
 }
