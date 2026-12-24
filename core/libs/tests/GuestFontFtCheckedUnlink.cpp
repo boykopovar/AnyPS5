@@ -140,6 +140,7 @@ static void CheckCloseUnlink() {
     Require(SetWritable(older, true));
     Require(sceFontCloseFont(second) == SCE_FONT_OK);
     Require(FontHead(first) == older && older->prev == nullptr);
+    second = nullptr;
     Require(sceFontOpenFontMemory(library, collection.data(), static_cast<std::uint32_t>(collection.size()), &detail, &second) == SCE_FONT_OK);
     newer = FontHead(second);
     Require(newer->next == older && older->prev == newer && closePages.count(newer) == 1);
