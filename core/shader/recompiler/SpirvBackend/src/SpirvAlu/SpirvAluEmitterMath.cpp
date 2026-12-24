@@ -429,7 +429,32 @@ private:
             }
             return ZeroBitOnEdge(value->Argument(1), junction, edge) && ZeroBitOnEdge(value->Argument(2), junction, edge);
         }
+        if (const auto words = LaneBitWords(value)) return WordOnEdge((*words)[0], 0u, junction, edge) && WordOnEdge((*words)[1], 1u, junction, edge);
         return ZeroBit(value);
+    }
+
+    bool WordOnEdge(const IrValue* word, std::uint32_t half, const IrBlock* junction, const IrBlock* edge) {
+        word = Resolved(word);
+        if (word == nullptr || !Spend()) return false;
+        if (Is(word, IrOpcode::Phi) && word->Parent() == junction) {
+            const auto* arm = ArmFrom(word, edge);
+            return arm != nullptr && Word(arm, half);
+        }
+        if (Is(word, IrOpcode::BitwiseAnd32)) return WordOnEdge(word->Argument(0), half, junction, edge) || WordOnEdge(word->Argument(1), half, junction, edge);
+        if (Is(word, IrOpcode::BitwiseOr32)) return WordOnEdge(word->Argument(0), half, junction, edge) && WordOnEdge(word->Argument(1), half, junction, edge);
+        if (Is(word, IrOpcode::CompositeExtractU64)) return IsU32(word->Argument(1), half) && Word64OnEdge(word->Argument(0), half, junction, edge);
+        return Word(word, half);
+    }
+
+    bool Word64OnEdge(const IrValue* mask, std::uint32_t half, const IrBlock* junction, const IrBlock* edge) {
+        mask = Resolved(mask);
+        if (mask == nullptr || !Spend()) return false;
+        if (Is(mask, IrOpcode::Phi) && mask->Parent() == junction) {
+            const auto* arm = ArmFrom(mask, edge);
+            return arm != nullptr && Word64(arm, half);
+        }
+        if (Is(mask, IrOpcode::CompositeConstructU64)) return WordOnEdge(mask->Argument(half), half, junction, edge);
+        return Word64(mask, half);
     }
 
     template<typename TCheck>
