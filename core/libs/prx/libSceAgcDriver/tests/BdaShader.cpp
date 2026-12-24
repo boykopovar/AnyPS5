@@ -244,3 +244,116 @@ std::vector<std::uint32_t> MakeBdaAnchoredReadTestShader(const BdaAnchoredReadPr
     state.module.EmitEntryPoint(spv::ExecutionModelGLCompute, main, "main", interfaceVariables);
     return state.module.Finalize();
 }
+
+std::vector<std::uint32_t> MakeBdaAnchoredWriteTestShader(std::uint32_t lanes, bool elect) {
+    using namespace ShaderRecompiler;
+    IrProgram program;
+    program.Resources().stage = IrShaderStage::Compute;
+    program.Info().usesDma = true;
+    program.Info().bdaWrites = true;
+    SpirvEmitterState state(program, {});
+    const std::array<std::uint32_t, 5> capabilities{
+        spv::CapabilityInt64,
+        spv::CapabilityPhysicalStorageBufferAddresses,
+        spv::CapabilityStorageBuffer8BitAccess,
+        spv::CapabilityGroupNonUniform,
+        spv::CapabilityGroupNonUniformBallot,
+    };
+    state.supportedCapabilities = capabilities;
+    EmitBaseHeader(state.module, program);
+    if (elect) {
+        state.module.EmitCapability(spv::CapabilityGroupNonUniform);
+        state.module.EmitCapability(spv::CapabilityGroupNonUniformBallot);
+        state.requirements.subgroupBallot = true;
+        state.bdaSubgroupCoalesce = true;
+    }
+    const auto define = [&](std::uint32_t binding) {
+        const auto variable = state.module.DefineGlobalVariable(TypeStorageBufferPointer(state), spv::StorageClassStorageBuffer);
+        state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationDescriptorSet, 0u);
+        state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationBinding, binding);
+        return variable;
+    };
+    state.bdaPagetableVariable = define(0);
+    state.faultBufferVariable = define(1);
+    const auto control = define(2);
+    std::vector<std::uint32_t> interfaceVariables{state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassInput, TypeU32(state)), spv::StorageClassInput)};
+    state.module.AddAnnotation(spv::OpDecorate, interfaceVariables[0], spv::DecorationBuiltIn, spv::BuiltInLocalInvocationIndex);
+    state.bdaStopsInvocations = false;
+    DefineGetBdaPointer(state);
+    DefineBdaAnchorFunction(state);
+    const auto main = state.module.AllocateId();
+    state.module.AddFunction(spv::OpFunction, TypeVoid(state), main, spv::FunctionControlMaskNone, TypeFunction(state));
+    EmitLabel(state, state.module.AllocateId());
+    SpirvValueEmitContext ctx(state);
+    const auto u32 = TypeU32(state);
+    const auto u64 = TypeScalarU64(state);
+    const auto boolean = TypeBool(state);
+    const auto loadWord = [&](std::uint32_t word) {
+        const auto value = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, u32, value, BdaWord(state, control, word));
+        return value;
+    };
+    const auto base = Binary(state, spv::OpBitwiseOr, u64, Unary(state, spv::OpUConvert, u64, loadWord(ConstantU32(state, 0u))), Binary(state, spv::OpShiftLeftLogical, u64, Unary(state, spv::OpUConvert, u64, loadWord(ConstantU32(state, 1u))), BdaConstant(state, 32u)));
+    const auto mode = loadWord(ConstantU32(state, 2u));
+    const auto value = loadWord(ConstantU32(state, 3u));
+    const auto stride = loadWord(ConstantU32(state, 4u));
+    const auto secondBase = loadWord(ConstantU32(state, 5u));
+    const auto lane = state.module.AllocateId();
+    state.module.AddFunction(spv::OpLoad, u32, lane, interfaceVariables[0]);
+    const auto low = Binary(state, spv::OpIMul, u32, lane, stride);
+    SpirvEmitterState::BdaAnchor anchor{};
+    EmitBdaAnchorRange(state, anchor, base);
+    auto& instruction = program.CreateValue(IrOpcode::StoreAddressU32, IrType::Void);
+    MemoryFlags flags{};
+    flags.pc = 0x2468;
+    instruction.SetFlags(flags);
+    const auto runMode = [&](std::uint32_t id, const auto& body) {
+        EmitIfCondition(state, Binary(state, spv::OpIEqual, boolean, mode, ConstantU32(state, id)), body);
+    };
+    const auto doStore = [&](std::uint32_t bits) {
+        const auto lookup = [&] { EmitBdaStore(ctx, instruction, AddBdaAddress(ctx, instruction, base, Unary(state, spv::OpUConvert, u64, low), false), value, bits); };
+        EmitAnchoredBdaStore(state, instruction, anchor, low, 0, bits, value, lookup);
+    };
+    const auto doWide = [&](std::uint32_t dwords) {
+        const auto vectorType = TypeU32Vector(state, dwords);
+        const auto vec = state.module.AllocateId();
+        const auto v1 = Binary(state, spv::OpIAdd, u32, value, ConstantU32(state, 1u));
+        const auto v2 = Binary(state, spv::OpIAdd, u32, value, ConstantU32(state, 2u));
+        const auto v3 = Binary(state, spv::OpIAdd, u32, value, ConstantU32(state, 3u));
+        if (dwords == 2u) state.module.AddFunction(spv::OpCompositeConstruct, vectorType, vec, value, v1);
+        else if (dwords == 3u) state.module.AddFunction(spv::OpCompositeConstruct, vectorType, vec, value, v1, v2);
+        else state.module.AddFunction(spv::OpCompositeConstruct, vectorType, vec, value, v1, v2, v3);
+        const auto lookup = [&] { EmitBdaDwordWrites(ctx, instruction, AddBdaAddress(ctx, instruction, base, Unary(state, spv::OpUConvert, u64, low), false), 0u, dwords, vec); };
+        EmitAnchoredBdaDwordWrites(state, instruction, anchor, low, 0, dwords, vec, lookup);
+    };
+    runMode(0u, [&] { doStore(8u); });
+    runMode(1u, [&] { doStore(16u); });
+    runMode(2u, [&] { doStore(32u); });
+    runMode(3u, [&] { doWide(2u); });
+    runMode(4u, [&] { doWide(3u); });
+    runMode(5u, [&] { doWide(4u); });
+    runMode(6u, [&] {
+        const auto scope = ConstantU32(state, spv::ScopeDevice);
+        const auto relaxed = ConstantU32(state, spv::MemorySemanticsMaskNone);
+        const auto op = [&](std::uint32_t pointer, std::uint32_t) {
+            const auto old = state.module.AllocateId();
+            state.module.AddFunction(spv::OpAtomicIAdd, u32, old, pointer, scope, relaxed, value);
+            return old;
+        };
+        const auto lookup = [&] {
+            return EmitBdaAtomic(ctx, instruction, AddBdaAddress(ctx, instruction, base, Unary(state, spv::OpUConvert, u64, low), false), 4u, [&](std::uint32_t pointer) { return op(pointer, 0u); });
+        };
+        const auto old = EmitAnchoredBdaAtomic(state, instruction, anchor, low, 0, 4u, op, lookup);
+        state.module.AddFunction(spv::OpStore, BdaWord(state, control, Binary(state, spv::OpIAdd, u32, ConstantU32(state, 16u), lane)), old);
+    });
+    runMode(7u, [&] {
+        const auto firstLookup = [&] { EmitBdaStore(ctx, instruction, AddBdaAddress(ctx, instruction, base, Unary(state, spv::OpUConvert, u64, low), false), value, 32u); };
+        EmitAnchoredBdaStore(state, instruction, anchor, low, 0, 32u, value, firstLookup);
+        EmitBdaStore(ctx, instruction, AddBdaAddress(ctx, instruction, base, Unary(state, spv::OpUConvert, u64, Binary(state, spv::OpIAdd, u32, low, secondBase)), false), Binary(state, spv::OpIAdd, u32, value, ConstantU32(state, 0x1111u)), 32u);
+    });
+    state.module.AddFunction(spv::OpReturn);
+    state.module.AddFunction(spv::OpFunctionEnd);
+    state.module.AddExecutionMode(main, spv::ExecutionModeLocalSize, lanes, 1u, 1u);
+    state.module.EmitEntryPoint(spv::ExecutionModelGLCompute, main, "main", interfaceVariables);
+    return state.module.Finalize();
+}
