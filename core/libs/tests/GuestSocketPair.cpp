@@ -507,7 +507,7 @@ static void CheckHeldSequencedEndClose(bool replace) {
     Require(false);
 }
 
-static void CheckEndAfterBlockedSend() {
+static bool TryEndAfterBlockedSend() {
     constexpr std::uint32_t RecordSize = 1000;
     constexpr int Again = 35;
     constexpr int BadDescriptor = 9;
@@ -547,12 +547,14 @@ static void CheckEndAfterBlockedSend() {
     Require(!done);
     Require(close_nid_postfix(pair[0]) == 0);
     GuestPollDescriptor waited{pair[1], In, 0};
-    Require(poll_nid_postfix(&waited, 1, 0) == 1 && (waited.revents & In) != 0 && (waited.revents & Hup) == 0);
+    Require(poll_nid_postfix(&waited, 1, 0) == 1 && (waited.revents & In) != 0);
+    const bool hungUp = (waited.revents & Hup) != 0;
     for (std::uint32_t index = 0; index < filled; ++index) Require(recv_nid_postfix(pair[1], received, sizeof(received), 0) == RecordSize && received[0] == 'f');
     const auto last = recv_nid_postfix(pair[1], received, sizeof(received), 0);
     sender.join();
-    if (blockedResult == RecordSize) {
-        Require(last == RecordSize && received[0] == 'z' && received[RecordSize - 1] == 'z');
+    const bool held = blockedResult == RecordSize;
+    if (held) {
+        Require(!hungUp && last == RecordSize && received[0] == 'z' && received[RecordSize - 1] == 'z');
         Require(recv_nid_postfix(pair[1], received, sizeof(received), 0) == 0);
     } else {
         Require(blockedResult == -1 && blockedError == BadDescriptor && last == 0);
@@ -560,6 +562,13 @@ static void CheckEndAfterBlockedSend() {
     waited.revents = 0;
     Require(poll_nid_postfix(&waited, 1, 0) == 1 && (waited.revents & Hup) != 0);
     Require(close_nid_postfix(pair[1]) == 0);
+    return held;
+}
+
+static void CheckEndAfterBlockedSend() {
+    for (int attempt = 0; attempt < 20; ++attempt)
+        if (TryEndAfterBlockedSend()) return;
+    Require(false);
 }
 #endif
 
