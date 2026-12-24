@@ -1531,13 +1531,18 @@ void RecordProtection(const void* addr, size_t len, int prot) {
     const auto start = reinterpret_cast<std::uintptr_t>(addr);
     const auto end = start + len;
     std::lock_guard lock(g_protectionLock);
-    SplitProtection(g_protections, start);
-    SplitProtection(g_protections, end);
-    auto range = g_protections.lower_bound(start);
-    for (auto cursor = start; cursor < end; ++range) {
-        if (range == g_protections.end() || range->first > cursor) range = g_protections.emplace_hint(range, cursor, ProtectedRange{range == g_protections.end() ? end : std::min(end, range->first), 0});
-        range->second.prot = ReportedProtection(prot);
-        cursor = range->second.end;
+    try {
+        SplitProtection(g_protections, start);
+        SplitProtection(g_protections, end);
+        auto range = g_protections.lower_bound(start);
+        for (auto cursor = start; cursor < end; ++range) {
+            if (range == g_protections.end() || range->first > cursor) range = g_protections.emplace_hint(range, cursor, ProtectedRange{range == g_protections.end() ? end : std::min(end, range->first), 0});
+            range->second.prot = ReportedProtection(prot);
+            cursor = range->second.end;
+        }
+    } catch (...) {
+        EraseProtections(start, end);
+        throw;
     }
     JoinProtections(start, end);
 }
@@ -1621,6 +1626,7 @@ void UnmapRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t le
         else if (last) munmap_release(const_cast<void*>(allocation));
         else munmap(pieceAddress, pieceBytes);
 #endif
+        ForgetMap(piece, pieceBytes);
     });
     EraseReservations(addr, len);
     ForgetMap(addr, len);

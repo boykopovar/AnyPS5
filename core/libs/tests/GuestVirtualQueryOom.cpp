@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <new>
 #include <source_location>
+#include <unistd.h>
 
 static std::atomic<long> failAt{0};
 
@@ -37,10 +38,18 @@ static bool Query(const unsigned char* address, VirtualQueryInfo& info) {
     return sceKernelVirtualQuery(address, 0, &info, sizeof(info)) == 0;
 }
 
-static void RequireRangesHoldWhatTheySay(const unsigned char* base, std::source_location location = std::source_location::current()) {
+static void RequireProtectionOfTheHost(unsigned char* address, int protection, std::source_location location) {
+    int ends[2];
+    Require(pipe(ends) == 0);
+    if (write(ends[1], address, 1) == 1) Require((read(ends[0], address, 1) == 1) == ((protection & 2) != 0), location);
+    Require(close(ends[0]) == 0 && close(ends[1]) == 0);
+}
+
+static void RequireRangesHoldWhatTheySay(unsigned char* base, std::source_location location = std::source_location::current()) {
     for (std::size_t index = 0; index < pages; ++index) {
         VirtualQueryInfo info{};
         if (!Query(base + index * page, info)) continue;
+        RequireProtectionOfTheHost(base + index * page, info.protection, location);
         for (std::size_t other = 0; other < pages; ++other) {
             const auto address = reinterpret_cast<std::uintptr_t>(base) + other * page;
             if (address < info.start || address >= info.end) continue;
@@ -82,6 +91,15 @@ int main() {
     };
     FailEveryAllocation(mapFlexible, [](unsigned char* base) { sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page); });
     FailEveryAllocation(mapFlexible, [](unsigned char* base) { sceKernelMunmap(reinterpret_cast<std::uint64_t>(base + page), page); });
+
+    Require(sceKernelMprotect(mapFlexible(), page, 1) == 0);
+    FailEveryAllocation(mapFlexible, [](unsigned char* base) { sceKernelMprotect(base, page, 1); });
+    FailEveryAllocation([&] {
+        auto* const base = mapFlexible();
+        Require(sceKernelMprotect(base + page, page, 1) == 0);
+        Require(sceKernelMprotect(base + page, page, readWrite) == 0);
+        return base;
+    }, [](unsigned char* base) { sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * 3); });
 
     std::int64_t replacement = 0;
     const auto mapDirect = [&] {
