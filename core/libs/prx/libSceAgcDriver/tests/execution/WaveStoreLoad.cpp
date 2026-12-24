@@ -8,6 +8,7 @@
 #include <span>
 #include <spirv/unified1/spirv.hpp>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -27,12 +28,12 @@ alignas(256) constexpr std::array<std::uint32_t, 20> Code{
     0xbf0aff04, 0x00000200, 0xbf85fff3, 0xbf810000,
 };
 
-ShaderRecompiler::RecompileResult Compile(const AgcDriver::VulkanDevice& device, bool spanned, std::uint32_t threads, std::array<std::uint32_t, 3> partialThreads) {
+ShaderRecompiler::RecompileResult Compile(const AgcDriver::VulkanDevice& device, bool spanned, std::uint32_t threads, bool split) {
     const auto buffer = reinterpret_cast<std::uintptr_t>(Slots.data());
     const std::vector<std::uint32_t> userData{static_cast<std::uint32_t>(buffer), static_cast<std::uint32_t>((buffer >> 32u) & 0xffffu), static_cast<std::uint32_t>(sizeof(Slots)), 0x31016facu};
     const auto address = reinterpret_cast<std::uintptr_t>(Code.data());
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{address, std::as_bytes(std::span(Code))}}};
-    const ShaderRecompiler::ShaderComputeStageInfo compute{{threads, 1, 1}, 0, {false, false, false}, false, 1, partialThreads};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{threads, 1, 1}, 0, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, address, Code, 0, {}},
         {Lanes, 0, userData, compute, std::nullopt, std::nullopt, memory},
@@ -41,30 +42,40 @@ ShaderRecompiler::RecompileResult Compile(const AgcDriver::VulkanDevice& device,
     };
     if (device.ComputeFullSubgroups()) request.target.subgroupSize = HostLanes;
     request.target.spannedWaves = spanned;
+    request.target.splitWaveGroups = split;
     request.useCache = false;
     return ShaderRecompiler::Recompile(request);
 }
 
-std::uint32_t ControlBarriers(std::span<const std::uint32_t> words) {
-    std::uint32_t barriers = 0;
+struct BarrierCount {
+    std::uint32_t all = 0;
+    std::uint32_t buffers = 0;
+};
+
+BarrierCount ControlBarriers(std::span<const std::uint32_t> words) {
+    BarrierCount count;
+    std::unordered_map<std::uint32_t, std::uint32_t> constants;
     for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
-        if ((words[at] & 0xffffu) == spv::OpControlBarrier) ++barriers;
+        const auto op = words[at] & 0xffffu;
+        if (op == spv::OpConstant) constants[words[at + 2]] = words[at + 3];
+        if (op != spv::OpControlBarrier) continue;
+        ++count.all;
+        if ((constants.at(words[at + 3]) & spv::MemorySemanticsUniformMemoryMask) != 0) ++count.buffers;
     }
-    return barriers;
+    return count;
 }
 
-void CheckBarriers(const AgcDriver::VulkanDevice& device) {
-    const auto single = Compile(device, true, Lanes, {});
-    Require(single.fullSubgroups && ControlBarriers(single.spirv.Words()) == 1u, "a workgroup of one wave did not get one barrier for its s_waitcnt_vscnt");
-    const auto split = Compile(device, true, Lanes * 2u, {});
-    Require(split.fullSubgroups && ControlBarriers(split.spirv.Words()) == 1u, "a workgroup split into its waves did not get one barrier for its s_waitcnt_vscnt");
-    const auto several = Compile(device, true, Lanes * 2u, {Lanes * 3u, 1, 1});
-    Require(several.fullSubgroups && ControlBarriers(several.spirv.Words()) == 0u, "a workgroup that keeps two waves got a barrier for the s_waitcnt_vscnt of one");
+void CheckBarriers(const AgcDriver::VulkanDevice& device, const char* name, std::uint32_t threads, bool split, std::uint32_t expected) {
+    const auto result = Compile(device, true, threads, split);
+    const auto count = ControlBarriers(result.spirv.Words());
+    const auto found = std::string(name) + ": spanned " + std::to_string(result.fullSubgroups) + ", " + std::to_string(count.buffers) + " of " + std::to_string(count.all) + " control barriers cover buffer memory, expected " + std::to_string(expected);
+    std::puts(found.c_str());
+    Require(result.fullSubgroups && count.buffers == expected, found);
 }
 
 void Run(AgcDriver::VulkanDevice& device, bool spanned) {
     Slots.fill(0xdeadbeefu);
-    const auto result = Compile(device, spanned, Lanes, {});
+    const auto result = Compile(device, spanned, Lanes, false);
     Require(result.fullSubgroups == spanned, spanned ? "the program did not span two host subgroups" : "the program spans two host subgroups without being asked to");
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(Code.data()));
     device.WaitIdle();
@@ -106,7 +117,9 @@ int main() {
             std::puts("skipped, spanned mode did not run: the device has no full 32-lane compute subgroups");
             return VulkanTestSkipped;
         }
-        CheckBarriers(*device);
+        CheckBarriers(*device, "one wave", Lanes, false, 1);
+        CheckBarriers(*device, "two waves split into two groups", Lanes * 2u, true, 1);
+        CheckBarriers(*device, "two waves kept in one group", Lanes * 2u, false, 0);
         std::puts("wave store and load tests passed (two-lane and spanned)");
         return 0;
     } catch (const std::exception& error) {
