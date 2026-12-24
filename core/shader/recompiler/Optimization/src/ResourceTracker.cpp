@@ -3151,6 +3151,7 @@ private:
         ImageResource image = key;
         image.singleMipPlaneBiasCompatible = m_program.Resources().stage == IrShaderStage::Pixel;
         image.volumeArraySampleCompatible = true;
+        image.dimensionQueryOnly = true;
         image.firstUsePc = pc;
         image.optionalDescriptor = memory.descriptorWebArm;
         bool pairedStoresOnly = false;

@@ -585,55 +585,89 @@ std::uint32_t DecodeSrgbTexel(SpirvEmitterState& state, std::uint32_t color) {
     return result;
 }
 
+bool ReportsLayers(RdnaImageDimension requested) {
+    return requested != RdnaImageDimension::Dim1D && requested != RdnaImageDimension::Dim2D && requested != RdnaImageDimension::Dim2DMsaa;
+}
+
+std::uint32_t DescriptorDimensions(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
+    auto& state = ctx.state;
+    const auto resource = access.mem.resource;
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto zero = ConstantU32(state, 0u);
+    const auto one = ConstantU32(state, 1u);
+    const auto id = PipelineSpecialization::DescriptorQueryBase + 4u * resource;
+    const auto word = [&](std::uint32_t index, std::uint32_t slot) {
+        if (state.registrationModules) return RuntimeImageDword(state, resource, offsetof(RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t) + index);
+        return state.module.SpecializationConstant(u32, id + slot, 0u);
+    };
+    const auto extract = [&](std::uint32_t value, std::uint32_t offset, std::uint32_t bits) {
+        return EmitBitFieldUExtract(state, value, ConstantU32(state, offset), ConstantU32(state, bits));
+    };
+    const auto add = [&](std::uint32_t left, std::uint32_t right) { return Binary(state, spv::OpIAdd, u32, left, right); };
+    const auto either = [&](std::uint32_t left, std::uint32_t right) { return Binary(state, spv::OpLogicalOr, boolean, left, right); };
+    const auto address = word(1u, 0u);
+    const auto extent = word(2u, 1u);
+    const auto view = word(3u, 3u);
+    const auto slices = word(4u, 2u);
+    const auto present = state.registrationModules
+        ? Binary(state, spv::OpIEqual, boolean, EmitAndConstant(state, RuntimeImageDword(state, resource, offsetof(RuntimeAbi::ResourceMetadata, flags) / sizeof(std::uint32_t)), 1u), zero)
+        : Binary(state, spv::OpINotEqual, boolean, view, zero);
+    const auto type = extract(view, 28u, 4u);
+    const auto is = [&](enum ShaderRecompiler::ImageType expected) { return Binary(state, spv::OpIEqual, boolean, type, ConstantU32(state, static_cast<std::uint32_t>(expected))); };
+    const auto volume = is(ShaderRecompiler::ImageType::Color3D);
+    const auto cube = is(ShaderRecompiler::ImageType::Cube);
+    const auto multisampled = either(is(ShaderRecompiler::ImageType::Color2DMsaa), is(ShaderRecompiler::ImageType::Color2DMsaaArray));
+    const auto line = either(is(ShaderRecompiler::ImageType::Color1D), is(ShaderRecompiler::ImageType::Color1DArray));
+    const auto single = either(is(ShaderRecompiler::ImageType::Color1D), either(is(ShaderRecompiler::ImageType::Color2D), is(ShaderRecompiler::ImageType::Color2DMsaa)));
+    const auto firstLevel = Select(state, u32, multisampled, zero, extract(view, 12u, 4u));
+    const auto lastLevel = Select(state, u32, multisampled, zero, extract(view, 16u, 4u));
+    const auto levels = Select(state, u32, present, add(Binary(state, spv::OpISub, u32, lastLevel, firstLevel), one), zero);
+    const auto lod = AddressU32(ctx, access, 0);
+    const auto exists = Binary(state, spv::OpULessThan, boolean, lod, levels);
+    const auto level = add(firstLevel, Select(state, u32, exists, lod, zero));
+    const auto inRange = Binary(state, spv::OpLogicalAnd, boolean, exists, Binary(state, spv::OpUGreaterThanEqual, boolean, level, extract(address, 16u, 4u)));
+    const auto atLevel = [&](std::uint32_t lastTexel) {
+        const auto size = Binary(state, spv::OpShiftRightLogical, u32, add(lastTexel, one), level);
+        return Select(state, u32, Binary(state, spv::OpIEqual, boolean, size, zero), one, size);
+    };
+    const auto width = atLevel(Binary(state, spv::OpBitwiseOr, u32, Binary(state, spv::OpShiftLeftLogical, u32, extract(extent, 0u, 12u), ConstantU32(state, 2u)), extract(address, 30u, 2u)));
+    const auto height = atLevel(extract(extent, 14u, 14u));
+    const auto lastSlice = extract(slices, 0u, 13u);
+    auto layers = zero;
+    if (ReportsLayers(access.mem.imageDimension)) {
+        const auto count = add(Binary(state, spv::OpISub, u32, lastSlice, extract(slices, 16u, 13u)), one);
+        const auto faces = Select(state, u32, Binary(state, spv::OpIEqual, boolean, count, one), ConstantU32(state, 6u), count);
+        layers = Select(state, u32, single, one, Select(state, u32, cube, faces, count));
+    }
+    layers = Select(state, u32, volume, atLevel(lastSlice), layers);
+    const auto component = [&](std::uint32_t value) { return Select(state, u32, inRange, value, zero); };
+    const auto size = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), size, component(width), component(Select(state, u32, line, layers, height)), component(Select(state, u32, line, zero, layers)), levels);
+    return size;
+}
+
 std::uint32_t QueryDimensions(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     auto& state = ctx.state;
-    if (ResourceMaterializer::DescriptorOnlyMsaaArray(access.image)) {
-        const auto resource = access.mem.resource;
-        const auto u32 = TypeU32(state);
-        const auto id = PipelineSpecialization::MsaaArrayQueryBase + 4u * resource;
-        const auto nullFlag = state.registrationModules
-            ? EmitAndConstant(state, RuntimeImageDword(state, resource, offsetof(RuntimeAbi::ResourceMetadata, flags) / sizeof(std::uint32_t)), 1u)
-            : state.module.SpecializationConstant(u32, id + 3u, 0u);
-        const auto zero = ConstantU32(state, 0u);
-        const auto present = Binary(state, spv::OpIEqual, TypeBool(state), nullFlag, zero);
-        const auto word = [&](std::uint32_t index, std::uint32_t slot) {
-            if (state.registrationModules) return RuntimeImageDword(state, resource, offsetof(RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t) + index);
-            return state.module.SpecializationConstant(u32, id + slot, 0u);
-        };
-        const auto extract = [&](std::uint32_t value, std::uint32_t offset, std::uint32_t bits) {
-            return EmitBitFieldUExtract(state, value, ConstantU32(state, offset), ConstantU32(state, bits));
-        };
-        const auto one = ConstantU32(state, 1u);
-        const auto extent = word(2u, 1u);
-        const auto slices = word(4u, 2u);
-        const auto high = Binary(state, spv::OpShiftLeftLogical, u32, extract(extent, 0u, 12u), ConstantU32(state, 2u));
-        const auto width = Binary(state, spv::OpBitwiseOr, u32, high, extract(word(1u, 0u), 30u, 2u));
-        const auto height = extract(extent, 14u, 14u);
-        const auto layers = Binary(state, spv::OpISub, u32, extract(slices, 0u, 13u), extract(slices, 16u, 13u));
-        const auto size = state.module.AllocateId();
-        const auto component = [&](std::uint32_t value) {
-            return Select(state, u32, present, Binary(state, spv::OpIAdd, u32, value, one), zero);
-        };
-        state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), size, component(width), component(height), component(layers), Select(state, u32, present, one, zero));
-        return size;
-    }
+    if (ResourceMaterializer::DescriptorOnlyQuery(access.image)) return DescriptorDimensions(ctx, access);
     const auto dimension = access.image.dimension;
     const auto& info = RdnaImageDimensionInfoFor(dimension);
     const auto image = LoadSampledImageDescriptor(state, access.mem.resource);
     const auto size = state.module.AllocateId();
-    std::uint32_t levels = 0u;
-    std::uint32_t inRange = 0u;
+    const auto lod = AddressU32(ctx, access, 0);
+    std::uint32_t levels = ConstantU32(state, 1u);
+    if (info.multisampled == 0u) {
+        levels = state.module.AllocateId();
+        state.module.AddFunction(spv::OpImageQueryLevels, TypeU32(state), levels, image);
+    }
+    const auto inRange = Binary(state, spv::OpULessThan, TypeBool(state), lod, levels);
     if (info.multisampled != 0u) {
         state.module.AddFunction(spv::OpImageQuerySize, ImageViewSizeType(state, dimension), size, image);
     } else {
-        levels = state.module.AllocateId();
-        state.module.AddFunction(spv::OpImageQueryLevels, TypeU32(state), levels, image);
-        const auto lod = AddressU32(ctx, access, 0);
-        inRange = Binary(state, spv::OpULessThan, TypeBool(state), lod, levels);
         state.module.AddFunction(spv::OpImageQuerySizeLod, ImageViewSizeType(state, dimension), size, image, Select(state, TypeU32(state), inRange, lod, ConstantU32(state, 0)));
     }
     const auto components = info.coordinateComponents;
-    std::uint32_t result[4] = {ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, info.multisampled != 0u ? 1u : 0u)};
+    std::uint32_t result[4] = {ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0), levels};
     if (components == 1u) {
         result[0] = size;
     } else {
@@ -642,21 +676,21 @@ std::uint32_t QueryDimensions(SpirvValueEmitContext& ctx, const ImageEmitAccess&
             state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), result[index], size, index);
         }
     }
-    if (access.mem.imageDimension == RdnaImageDimension::Dim3D && dimension == RdnaImageDimension::Dim2D) {
+    const auto requested = access.mem.imageDimension;
+    if ((dimension == RdnaImageDimension::Dim2D || dimension == RdnaImageDimension::Dim2DMsaa) && (requested == RdnaImageDimension::Dim3D || (ReportsLayers(requested) && !GcnGuestShaders()))) {
         result[2] = ConstantU32(state, 1);
     }
-    const auto requested = access.mem.imageDimension;
-    if ((requested == RdnaImageDimension::Dim1D || requested == RdnaImageDimension::Dim2D || requested == RdnaImageDimension::Dim2DMsaa) && dimension != RdnaImageDimension::Dim3D && !(GcnGuestShaders() && access.image.cube)) {
-        result[2] = ConstantU32(state, 0);
+    if (dimension == RdnaImageDimension::Dim1D && ReportsLayers(requested) && !GcnGuestShaders()) {
+        result[1] = ConstantU32(state, 1);
     }
-    if (info.multisampled == 0u) {
-        for (std::uint32_t index = 0; index < 3u; index++) result[index] = Select(state, TypeU32(state), inRange, result[index], ConstantU32(state, 0));
-        result[3] = levels;
+    if (!ReportsLayers(requested) && dimension != RdnaImageDimension::Dim3D && !(GcnGuestShaders() && access.image.cube)) {
+        result[2] = ConstantU32(state, 0);
     }
     if (access.image.dimension == RdnaImageDimension::Dim2DArray && access.mem.imageDimension == RdnaImageDimension::Dim2DArray) {
         const auto limit = CubeFaceLimit(state, access.mem.resource);
         result[2] = Select(state, TypeU32(state), Binary(state, spv::OpINotEqual, TypeBool(state), limit, ConstantU32(state, 0u)), limit, result[2]);
     }
+    for (std::uint32_t index = 0; index < 3u; index++) result[index] = Select(state, TypeU32(state), inRange, result[index], ConstantU32(state, 0));
     const auto vector = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), vector, result[0], result[1], result[2], result[3]);
     return vector;
