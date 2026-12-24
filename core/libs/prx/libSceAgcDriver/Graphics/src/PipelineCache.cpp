@@ -505,6 +505,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         }
         if (getData(context.device, cache, &liveBytes, nullptr) != VK_SUCCESS || liveBytes == 0) return;
     }
+    if (!final && !waitForPipelines && std::getenv("APS5_PIPELINE_CACHE_SAVE_INTERVAL_S") == nullptr && !PeriodicSaveWarranted(liveBytes, settledBytes, growthQuiescent)) return;
 
     auto lockPath = path;
     lockPath += ".lock";
@@ -749,12 +750,27 @@ std::chrono::seconds PipelineCache::SaveInterval(std::uint64_t lastSaveBytes) {
     return std::chrono::seconds(std::clamp<std::uint64_t>(lastSaveBytes / PeriodicSaveBytesPerSecond, SaveIntervalSeconds, LongestSaveIntervalSeconds));
 }
 
+bool PipelineCache::PeriodicSaveWarranted(std::uint64_t liveBytes, std::uint64_t settledBytes, bool quiescent) {
+    const std::uint64_t growth = liveBytes > settledBytes ? liveBytes - settledBytes : 0;
+    return quiescent || growth >= MinimumPeriodicSaveGrowthBytes;
+}
+
 void PipelineCache::run() {
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#else
+    setpriority(PRIO_PROCESS, 0, 10);
+#endif
     std::unique_lock lock(mutex);
     const auto woken = [&] { return stopping || skippedSave.load(std::memory_order_acquire); };
+    const auto sizeQuery = [&] {
+        std::size_t size = 0;
+        if (context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData")(context.device, cache, &size, nullptr) != VK_SUCCESS) return std::uint64_t{0};
+        return static_cast<std::uint64_t>(size);
+    };
     for (;;) {
         if (skippedSave.load(std::memory_order_acquire)) {
-            static_cast<void>(wake.wait_for(lock, std::chrono::milliseconds(SkippedSaveRetryMilliseconds), [&] { return stopping; }));
+            static_cast<void>(wake.wait_for(lock, std::chrono::milliseconds(SkippedSaveBackoffMilliseconds), [&] { return stopping; }));
         } else {
             const auto interval = SaveInterval(copiedBytes.load(std::memory_order_relaxed));
             bool interrupted = true;
@@ -763,6 +779,13 @@ void PipelineCache::run() {
             if (interrupted && !stopping) continue;
         }
         if (stopping) break;
+        const auto now = std::chrono::steady_clock::now();
+        const auto size = sizeQuery();
+        if (size != growthCheckBytes) {
+            growthCheckBytes = size;
+            growthChangeTime = now;
+        }
+        growthQuiescent = std::chrono::duration_cast<std::chrono::seconds>(now - growthChangeTime).count() >= SaveDebounceSeconds;
         lock.unlock();
         save(false, false);
         lock.lock();

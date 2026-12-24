@@ -1006,7 +1006,7 @@ int main(int argc, char** argv) {
     if (concurrentSave) Check(writer == "first" || writer == "second", "expected first or second cache writer");
     const std::string_view mode(argv[1]);
     const bool seedingMode = std::find(SeedingModes.begin(), SeedingModes.end(), mode) != SeedingModes.end();
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "stale-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting" || seedingMode, "unknown mode");
+    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "stale-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "periodic-gate" || mode == "setting" || seedingMode, "unknown mode");
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
@@ -1016,6 +1016,15 @@ int main(int argc, char** argv) {
         Check(PipelineCache::AffordsSave(1500 * mib, 256 * mib, 2048 * mib, limit) && PipelineCache::AffordsSave(256 * mib, 256 * mib, 2048 * mib, limit + 3), "a save the free memory covers was still put off after enough saves in a row were");
         Check(!PipelineCache::AffordsSave(255 * mib, 256 * mib, 2048 * mib, limit) && !PipelineCache::AffordsSave(100 * mib, 256 * mib, 2048 * mib, 1000), "a save the free memory does not cover was written");
         std::puts("put-off: a save under the reserve is written after enough saves in a row were put off, and only when the free memory covers it");
+        return 0;
+    }
+    if (mode == "periodic-gate") {
+        const std::uint64_t mib = std::uint64_t{1} << 20u;
+        Check(!PipelineCache::PeriodicSaveWarranted(0, 0, false) && !PipelineCache::PeriodicSaveWarranted(31 * mib, 0, false), "a periodic save was warranted below the growth threshold");
+        Check(PipelineCache::PeriodicSaveWarranted(32 * mib, 0, false) && PipelineCache::PeriodicSaveWarranted(40 * mib, 8 * mib, false), "a periodic save was not warranted at or above the growth threshold");
+        Check(!PipelineCache::PeriodicSaveWarranted(0, 40 * mib, false), "cache data that did not grow was treated as growth");
+        Check(PipelineCache::PeriodicSaveWarranted(3 * mib, 0, true) && PipelineCache::PeriodicSaveWarranted(0, 0, true), "a quiescent cache was not flushed once");
+        std::puts("periodic-gate: small growth defers the periodic save, growth at the threshold or a quiescent cache saves once");
         return 0;
     }
     if (mode == "setting") {
