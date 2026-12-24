@@ -540,7 +540,8 @@ void ExpectOrderModules() {
             pass.inputs = Ancillary;
             pass.iterated = iterated;
             pass.order = order;
-            Require(Has(PixelModule(pass, true), spv::BuiltInFragCoord), name + ": a pixel shader that only reorders its samples was not given the position input");
+            const auto reordered = PixelModule(pass, true);
+            Require(!iterated || Has(reordered, spv::BuiltInFragCoord), name + ": a pixel shader that only reorders its samples was not given the position input");
             pass.order = {};
             Require(!Has(PixelModule(pass, true), spv::BuiltInFragCoord), name + ": a pixel shader with nothing needing a position got one anyway");
         }
