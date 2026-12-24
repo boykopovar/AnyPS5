@@ -854,7 +854,12 @@ void DeliverSetattr(LiveWatch& live, std::optional<std::int64_t> length) {
         ExpectLength(live.host, *length);
     }
     auto hints = CollectHints(live.host);
-    if (!live.host.directory) {
+#ifdef _WIN32
+    const bool ownWrites = !live.host.directory;
+#else
+    const bool ownWrites = !live.host.directory && length.has_value();
+#endif
+    if (ownWrites) {
         std::erase(hints, NOTE_WRITE);
     }
     std::erase(hints, NOTE_ATTRIB);

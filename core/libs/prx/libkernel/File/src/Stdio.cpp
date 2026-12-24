@@ -1572,24 +1572,29 @@ int64_t APS5_VABI _fstat_nid_postfix(int d, FileStat* sb) {
     return fstat_nid_disambig1_nid_postfix(d, sb);
 }
 
-int APS5_VABI ftruncate_nid_postfix(int d, int64_t length) {
+static int GuestFtruncate(int d, int64_t length, bool watched) {
     if (File::IsDirectoryDescriptor(d)) return PosixFailure(GUEST_EINVAL);
     if (length < 0 || GuestSockets::IsOpen(d)) {
         return PosixFailure(GUEST_EINVAL);
     }
     if (File::IsArchivedFile(d)) return PosixFailure(GUEST_EINVAL);
+    const auto change = [&] { return NativeFtruncate(d, length); };
 #ifdef _WIN32
-    int error = ChangeWatchedAttributes(d, length, [&] { return NativeFtruncate(d, length); });
+    int error = watched ? ChangeWatchedAttributes(d, length, change) : change();
     if (error != 0) {
         if (error == EACCES) error = GUEST_EINVAL;
         return PosixFailure(SceErrorFromErrno(error) & 0xffff);
     }
 #else
-    if (ChangeWatchedAttributes(d, length, [&] { return NativeFtruncate(d, length); }) != 0) {
+    if ((watched ? ChangeWatchedAttributes(d, length, change) : change()) != 0) {
         return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
     }
 #endif
     return 0;
+}
+
+int APS5_VABI ftruncate_nid_postfix(int d, int64_t length) {
+    return GuestFtruncate(d, length, true);
 }
 
 int APS5_VABI sceKernelFtruncate(int d, int64_t length) {
@@ -2696,4 +2701,8 @@ int64_t APS5_VABI _writev_nid_postfix(int d, const KernelIovec* iov, int iovcnt)
     return writev_nid_postfix(d, iov, iovcnt);
 }
 
+}
+
+int File::TruncateLockedOpen(int descriptor) {
+    return GuestFtruncate(descriptor, 0, false);
 }

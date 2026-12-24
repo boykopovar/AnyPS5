@@ -1,3 +1,4 @@
+#include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include <chrono>
 #include <cstdint>
@@ -207,8 +208,6 @@ static void RequireOnly(int kq, int descriptor, std::uint32_t expected, std::sou
 
 static constexpr int GuestEinval = 22;
 
-extern "C" int* APS5_VABI __error_nid_postfix();
-
 static void SetattrCallsReportAttribAlone() {
     const auto path = TemporaryName("setattr");
     const int file = OpenFile(path);
@@ -274,7 +273,23 @@ static void SetattrWithoutAttribInterestIsSilent() {
     Require(std::filesystem::remove(path));
 }
 
+static void LockedTruncatingOpenIsToldFromHost() {
+    constexpr int WriteOnly = 0x0001;
+    constexpr int Exclusive = 0x0020;
+    constexpr int Truncate = 0x0400;
+    const auto path = TemporaryName("locked-truncate");
+    const int file = OpenFile(path);
+    const int kq = Watch(file, NoteAttrib);
+    const int locked = open_nid_postfix(path.c_str(), WriteOnly | Truncate | Exclusive, 0);
+    Require(locked >= 0);
+    RequireQuiet(kq);
+    Require(close_nid_postfix(locked) == 0);
+    CloseWatch(kq, file);
+    Require(std::filesystem::remove(path));
+}
+
 int main() {
+    LockedTruncatingOpenIsToldFromHost();
     SetattrCallsReportAttribAlone();
     WritesAroundSetattrKeepTheirNotes();
     SetattrWithoutAttribInterestIsSilent();
