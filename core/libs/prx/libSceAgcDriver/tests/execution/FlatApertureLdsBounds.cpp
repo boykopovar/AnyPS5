@@ -66,6 +66,23 @@ alignas(256) constexpr std::array<std::uint32_t, 35> AtomicCode{
     0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 55> WideWrapCode{
+    0x34040086u, 0x7e3c0280u,
+    0x7e0c02ffu, 0x11111111u, 0x7e0e02ffu, 0x22222222u, 0x7e1002ffu, 0x33333333u, 0x7e1202ffu, 0x44444444u,
+    0xd8340000u, 0x0000061eu, 0xd8340004u, 0x0000071eu, 0xd8340008u, 0x0000081eu, 0xd834000cu, 0x0000091eu,
+    0xbf8c0070u, 0xbf8a0000u,
+    0x7e0c02ffu, 0xaaaaaaa1u, 0x7e0e02ffu, 0xaaaaaaa2u, 0x7e1002ffu, 0xaaaaaaa3u, 0x7e1202ffu, 0xaaaaaaa4u,
+    0xbe9604ebu, 0x7e5c02ffu, 0xfffffff8u, 0x7e5e0217u,
+    0xdc780000u, 0x007d062eu,
+    0xbf8c0070u, 0xbf8a0000u,
+    0xdc380000u, 0x147d002eu,
+    0xd8d80000u, 0x0a00001eu, 0xd8d80004u, 0x0b00001eu, 0xd8d80008u, 0x0c00001eu, 0xd8d8000cu, 0x0d00001eu,
+    0xbf8c0070u,
+    0xe0781000u, 0x80010a02u,
+    0xe0781010u, 0x80011402u,
+    0xbf810000u,
+};
+
 constexpr std::array<std::uint32_t, 32> Loads{
     0u, 4u, 1u, 2u, 3u, 4092u, 4093u, 4094u, 4095u, 4096u, 4097u, 4100u, 8188u, 8192u, 65532u, 65536u,
     0x10004u, 0xfffffffcu, 0x80000000u, 4090u, 4088u, 6u, 5u, 7u, 0x1000u, 0x3ffcu, 0xfffcu, 0x7ffffffcu, 0x100000u, 12u, 16u, 20u,
@@ -158,7 +175,6 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const ShaderRe
     for (std::uint32_t lane = 0; lane < waveSize; ++lane) {
         const auto row = Row(lane);
         for (std::uint32_t index = 0; index < 10u; ++index) {
-            if (index == 4u && row[0] > 0xffffffffu - 4u) continue;
             const auto actual = Output[lane * Results + index];
             if (actual != expected[lane][index]) {
                 Mismatches.push_back(run + " lane " + std::to_string(lane) + " load at " + Hex(row[0]) + ", store at " + Hex(row[1]) + ": " + names[index] + " is " + Hex(actual) + ", expected " + Hex(expected[lane][index]));
@@ -196,6 +212,32 @@ void RunAtomic(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const Sh
     }
 }
 
+void RunWideWrap(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const ShaderRecompiler::SpirvTarget& target, const std::string& run) {
+    Output.fill(0xdeadbeefu);
+    std::vector<std::uint32_t> userData(8, 0u);
+    const auto output = BufferDescriptor(Output.data(), waveSize * Results * 4u);
+    std::copy(output.begin(), output.end(), userData.begin() + 4);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(WideWrapCode.data()), std::as_bytes(std::span{WideWrapCode})}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{waveSize, 1, 1}, LdsBytes / 4u, {false, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(WideWrapCode.data()), WideWrapCode, 0, {}},
+        {waveSize, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        target,
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    const auto result = ShaderRecompiler::Recompile(request);
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(WideWrapCode.data()));
+    device.WaitIdle();
+    constexpr std::array<std::uint32_t, 8> expected{0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u, 0u, 0u, 0u, 0u};
+    for (std::uint32_t lane = 0; lane < waveSize; ++lane) {
+        for (std::uint32_t index = 0; index < 8u; ++index) {
+            const auto actual = Output[lane * Results + index];
+            if (actual != expected[index]) Mismatches.push_back(run + " wide wrap lane " + std::to_string(lane) + " dword " + std::to_string(index) + " is " + Hex(actual) + ", expected " + Hex(expected[index]));
+        }
+    }
+}
+
 }
 
 int main() {
@@ -212,6 +254,9 @@ int main() {
         RunAtomic(*device, 32, device->Target(), "wave32");
         RunAtomic(*device, 64, device->Target(), "wave64");
         RunAtomic(*device, 64, device->ComputeTarget(32), "wave64 split");
+        RunWideWrap(*device, 32, device->Target(), "wave32");
+        RunWideWrap(*device, 64, device->Target(), "wave64");
+        RunWideWrap(*device, 64, device->ComputeTarget(32), "wave64 split");
         for (const auto& mismatch : Mismatches) std::cerr << mismatch << '\n';
         Require(Mismatches.empty(), std::to_string(Mismatches.size()) + " flat LDS aperture bound mismatches");
         std::puts("flat aperture LDS bound tests passed");
