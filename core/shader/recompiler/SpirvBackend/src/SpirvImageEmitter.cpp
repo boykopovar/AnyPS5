@@ -820,8 +820,8 @@ std::uint32_t QueriedLod(SpirvValueEmitContext& ctx, const ImageEmitAccess& acce
     const auto sampled = MakeSampledImage(state, access.mem.resource, access.mem.sampler);
     const auto lods = state.module.AllocateId();
     state.module.AddFunction(spv::OpImageQueryLod, TypeF32Vector(state, 2), lods, sampled, setup.coord);
-    const auto lod = ComponentOf(state, f32, lods, 2u, 0u);
-    return bias == 0u ? lod : Binary(state, spv::OpFAdd, f32, lod, bias);
+    if (bias == 0u) return ComponentOf(state, f32, lods, 2u, 0u);
+    return Binary(state, spv::OpFAdd, f32, ComponentOf(state, f32, lods, 2u, 1u), bias);
 }
 
 std::uint32_t FoldedOffsetCoord(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const SampleSetup& setup) {
@@ -3151,9 +3151,9 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
     if (excess != 0u) {
         std::uint32_t lod = lodOperand;
         if ((foldedMask & spv::ImageOperandsGradMask) != 0u) {
-            lod = GradientLod(ctx, access, setup, foldedOperands.at(0), foldedOperands.at(1));
+            lod = clampLod(GradientLod(ctx, access, setup, foldedOperands.at(0), foldedOperands.at(1)));
         } else if (!explicitLod) {
-            lod = QueriedLod(ctx, access, setup, (foldedMask & spv::ImageOperandsBiasMask) != 0u ? foldedOperands.at(0) : 0u);
+            lod = clampLod(QueriedLod(ctx, access, setup, (foldedMask & spv::ImageOperandsBiasMask) != 0u ? foldedOperands.at(0) : 0u));
         }
         operandCoord = ShiftedCoord(ctx, access, setup, excess, lod);
     }

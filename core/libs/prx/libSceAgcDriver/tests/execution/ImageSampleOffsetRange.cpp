@@ -52,7 +52,7 @@ alignas(256) constexpr std::array<std::uint32_t, 6> VertexCode{
 
 constexpr std::array<std::array<float, 4>, 3> Triangle{{{-1.0f, -1.0f, 0.5f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f}}};
 
-enum Opcode : std::uint32_t { SampleDO = 0x32, SampleO = 0x30, SampleBO = 0x35, SampleLO = 0x34, SampleLzO = 0x37, Gather4LzO = 0x57 };
+enum Opcode : std::uint32_t { SampleDO = 0x32, SampleDClO = 0x33, SampleO = 0x30, SampleClO = 0x31, SampleBO = 0x35, SampleLO = 0x34, SampleLzO = 0x37, Gather4LzO = 0x57 };
 
 struct Assembler {
     std::vector<std::uint32_t> words;
@@ -99,13 +99,19 @@ std::vector<std::uint32_t> ComputeCode() {
     return code.words;
 }
 
-std::vector<std::uint32_t> PixelCode(Opcode opcode, const Offset& offset) {
+std::vector<std::uint32_t> PixelCode(Opcode opcode, const Offset& offset, float bias = 0.0f) {
     Assembler code;
     code.words.insert(code.words.end(), {0x100a0010u, 0x100c0210u});
     code.Move(4u, Packed(offset));
     if (opcode == SampleBO) {
         code.words.insert(code.words.end(), {0x7e0e0306u, 0x7e0c0305u});
-        code.Move(5u, 0u);
+        code.Move(5u, std::bit_cast<std::uint32_t>(bias));
+    }
+    if (opcode == SampleClO) code.Move(7u, std::bit_cast<std::uint32_t>(1.0f));
+    if (opcode == SampleDClO) {
+        code.words.insert(code.words.end(), {0x7e120305u, 0x7e140306u});
+        const auto step = std::bit_cast<std::uint32_t>(1.0f / Size);
+        for (const auto& [vgpr, value] : std::initializer_list<std::pair<std::uint32_t, std::uint32_t>>{{5u, step}, {6u, 0u}, {7u, 0u}, {8u, step}, {11u, std::bit_cast<std::uint32_t>(1.0f)}}) code.Move(vgpr, value);
     }
     code.Image(opcode, 4u, 9u);
     code.words.insert(code.words.end(), {0xbf8c3f70u, 0xf800180fu, 0x0c0b0a09u, 0xbf810000u});
@@ -321,21 +327,42 @@ void Draw(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& 
     device.WaitIdle();
 }
 
+struct PixelCase {
+    Opcode opcode;
+    const char* name;
+    float scale;
+    float bias;
+    std::uint32_t level;
+};
+
 void RunPixel(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::uint32_t clamp, const std::string& label) {
-    for (const auto opcode : {SampleO, SampleBO}) {
+    std::vector<PixelCase> cases{
+        {SampleO, "image_sample_o", 1.0f / Size, 0.0f, 0u},
+        {SampleO, "image_sample_o", 2.0f / Size, 0.0f, 1u},
+        {SampleBO, "image_sample_b_o", 1.0f / Size, 0.0f, 0u},
+        {SampleBO, "image_sample_b_o", 2.0f / Size, 0.0f, 1u},
+        {SampleBO, "image_sample_b_o bias 2 magnified", 0.125f / Size, 2.0f, 0u},
+    };
+    if (TargetHasCapability(target, spv::CapabilityMinLod)) {
+        cases.push_back({SampleClO, "image_sample_cl_o clamp 1", 1.0f / Size, 0.0f, 1u});
+        cases.push_back({SampleDClO, "image_sample_d_cl_o clamp 1", 1.0f / Size, 0.0f, 1u});
+    }
+    for (const auto& test : cases) {
         for (const auto& offset : {Offsets[0], Offsets[3], Offsets[6]}) {
-            for (std::uint32_t level = 0; level < 2u; ++level) {
-                const auto words = PixelCode(opcode, offset);
-                alignas(256) std::array<std::uint32_t, 64> code{};
-                std::copy(words.begin(), words.end(), code.begin());
-                Draw(device, target, std::span<const std::uint32_t>(code).first(words.size()), static_cast<float>(1u << level) / Size, clamp);
-                for (std::uint32_t pixel = 0; pixel < Width * Size; ++pixel) {
-                    const auto x = pixel % Width;
-                    const auto y = pixel / Width;
-                    std::array<std::uint32_t, 4> read{};
-                    for (std::uint32_t component = 0; component < 4u; ++component) read[component] = std::to_integer<std::uint32_t>(Pixels[pixel * 4u + component]);
-                    RequireTexel(label + (opcode == SampleO ? " image_sample_o" : " image_sample_b_o") + " (" + std::to_string(offset[0]) + ", " + std::to_string(offset[1]) + ") level " + std::to_string(level) + " pixel " + std::to_string(x) + "," + std::to_string(y), read, Texel(level, static_cast<std::int32_t>(x), static_cast<std::int32_t>(y), offset, clamp));
-                }
+            const auto words = PixelCode(test.opcode, offset, test.bias);
+            alignas(256) std::array<std::uint32_t, 64> code{};
+            Require(words.size() <= code.size(), "image sample offset range: the pixel program does not fit");
+            std::copy(words.begin(), words.end(), code.begin());
+            Draw(device, target, std::span<const std::uint32_t>(code).first(words.size()), test.scale, clamp);
+            const auto texels = test.scale * static_cast<float>(Size >> test.level);
+            for (std::uint32_t pixel = 0; pixel < Width * Size; ++pixel) {
+                const auto x = pixel % Width;
+                const auto y = pixel / Width;
+                std::array<std::uint32_t, 4> read{};
+                for (std::uint32_t component = 0; component < 4u; ++component) read[component] = std::to_integer<std::uint32_t>(Pixels[pixel * 4u + component]);
+                const auto texelX = static_cast<std::int32_t>((static_cast<float>(x) + 0.5f) * texels);
+                const auto texelY = static_cast<std::int32_t>((static_cast<float>(y) + 0.5f) * texels);
+                RequireTexel(label + " " + test.name + " (" + std::to_string(offset[0]) + ", " + std::to_string(offset[1]) + ") level " + std::to_string(test.level) + " pixel " + std::to_string(x) + "," + std::to_string(y), read, Texel(test.level, texelX, texelY, offset, clamp));
             }
         }
     }

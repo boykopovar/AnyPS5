@@ -267,7 +267,7 @@ void VerifyTexelOffsetLimits() {
             request.target.bindlessFragmentSubgroups = !heap;
             request.target.texelOffsetLimits = {-8, 7, -16, 15};
             const auto encoded = serializer.Serialize(request);
-            Require(DecodeBase64(encoded)[4] == 83u);
+            Require(DecodeBase64(encoded)[4] == 92u);
             const auto replay = serializer.Deserialize(encoded);
             Require(replay.request.target.texelOffsetLimits == request.target.texelOffsetLimits);
             Require(replay.request.gcnGuestShaders == gcn);
@@ -942,7 +942,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u, 71u, 72u, 73u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 84u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u, 71u, 72u, 73u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 83u, 84u, 85u, 86u, 87u, 88u, 89u, 90u, 91u, 93u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
