@@ -312,6 +312,40 @@ void Run(const std::string& mode, std::string_view watch) {
         check();
         return;
     }
+    if (mode == "split-call-refusal") {
+        const std::vector<std::uint32_t> loop{0xbeaa047eu, 0x7e600281u, 0x7e280500u, 0xbea8047eu, 0x7da40014u, 0x7e600280u, 0x8f148414u, 0xf4080406u, 0xfa000270u, 0xbf8cc07fu, 0xf4280208u, 0x28000000u, 0xbf8cc07fu, 0xbe8e0308u, 0xbe8f0309u, 0xbe8e210eu, 0xbefe0428u, 0x7daa6080u, 0xbf89ffefu, 0xbefe042au};
+        const std::array<std::uint32_t, 16> splitUsers{};
+        request.context.userData = splitUsers;
+        for (const std::size_t sites : {std::size_t{1}, std::size_t{2}}) {
+            std::vector<std::uint32_t> caller;
+            for (std::size_t site = 0; site < sites; ++site) caller.insert(caller.end(), loop.begin(), loop.end());
+            caller.push_back(0xbf810000u);
+            request.shader.code = caller;
+            struct TableRead {};
+            const auto readsTable = [&] {
+                try {
+                    static_cast<void>(SplitTableCallPartsFor(request, 32u, [] { throw TableRead{}; }));
+                } catch (const TableRead&) {
+                    return true;
+                }
+                return false;
+            };
+            const auto refused = [&] {
+                using namespace AgcDriver::GuestMemory;
+                const RefuseWaits refusal;
+                try {
+                    static_cast<void>(readsTable());
+                } catch (const WouldWait& error) {
+                    return error.Reason() == WaitRefusal::Callees;
+                }
+                return false;
+            };
+            const auto what = std::to_string(sites) + " table call sites";
+            Require(refused(), ("a speculative split of " + what + " was not refused before its table is read").c_str());
+            Require(readsTable(), ("an ordinary split of " + what + " did not reach its table read").c_str());
+        }
+        return;
+    }
     if (mode == "speculative-once") {
         std::ranges::fill(shader->code.Mutable(), 0xbf810000u);
         request.shader.code = shader->code;
