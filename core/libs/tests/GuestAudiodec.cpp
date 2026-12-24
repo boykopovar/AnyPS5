@@ -513,8 +513,7 @@ struct BitWriter {
     }
 };
 
-std::vector<std::uint8_t> ProgramConfigElement(const ProgramElements& elements, std::uint32_t samplingIndex, bool withOptionalFields = false) {
-    BitWriter writer;
+std::vector<std::uint8_t> ProgramConfigElement(const ProgramElements& elements, std::uint32_t samplingIndex, bool withOptionalFields = false, BitWriter writer = {}) {
     writer.Put(5, 3);
     writer.Put(withOptionalFields ? 3 : 0, 4);
     writer.Put(1, 2);
@@ -726,6 +725,57 @@ void TestLayoutChangeInsideFrame(bool monoFirst, bool highEfficiency) {
         Require(decoder.Pcm(AdtsFrame(HEAAC_STEREO, 0, firstProgram, first)).size() == samples * firstChannels);
         Require(decoder.info.ui_number_of_channels == firstChannels);
     }
+    decoder.Pcm(twoBlocks);
+    Require(sceAudiodecClearContext(decoder.handle) == 0);
+    AacDecoder expected(6, 2, highEfficiency);
+    const std::vector<std::int16_t> cleared = decoder.Pcm(AdtsFrame(HEAAC_STEREO, 0, {}, second));
+    const std::vector<std::int16_t> wanted = expected.Pcm(AdtsFrame(HEAAC_STEREO, monoFirst ? 2 : 1, {}, second));
+    Require(decoder.info.ui_number_of_channels == expected.info.ui_number_of_channels && decoder.info.ui_sampling_freq == expected.info.ui_sampling_freq);
+    Require(decoder.info.ui_heaac == expected.info.ui_heaac && cleared.size() == wanted.size() && (highEfficiency || cleared == wanted));
+    Require(decoder.Pcm(AdtsFrame(HEAAC_STEREO, 0, firstProgram, first)).size() == samples * firstChannels);
+}
+
+void TestProgramConfigAfterDataElements() {
+    const auto mono = AdtsBlocks(HEAAC_V2_MONO, sizeof(HEAAC_V2_MONO));
+    std::vector<std::uint8_t> second = mono[1];
+    second[0] |= 1 << 1;
+    const std::vector<std::uint8_t> block = JoinedBlocks(mono[0], second);
+    const ProgramElements ordered{{0, 1}, {}, {}, {}};
+    const ProgramElements swapped{{1, 0}, {}, {}, {}};
+    for (const bool withStream : {false, true}) {
+        BitWriter prefix;
+        if (withStream) {
+            prefix.Put(4, 3);
+            prefix.Put(0, 4);
+            prefix.Put(1, 1);
+            prefix.Put(3, 8);
+            prefix.bits = prefix.bytes.size() * 8;
+            prefix.Put(0xA1B2C3, 24);
+        }
+        prefix.Put(6, 3);
+        prefix.Put(15, 4);
+        prefix.Put(1, 8);
+        for (int byte = 0; byte < 15; ++byte) prefix.Put(0, 8);
+        AacDecoder actual(6, 2, true);
+        AacDecoder expected(6, 2, true);
+        const auto same = [&](const std::vector<std::uint8_t>& program, const std::vector<std::uint8_t>& reference) {
+            RequireSameOutput(actual, AdtsFrame(HEAAC_STEREO, 0, program, block), expected, AdtsFrame(HEAAC_STEREO, 0, reference, block));
+        };
+        const std::vector<std::uint8_t> orderedProgram = ProgramConfigElement(ordered, 6);
+        const std::vector<std::uint8_t> swappedProgram = ProgramConfigElement(swapped, 6);
+        same(orderedProgram, orderedProgram);
+        same(ProgramConfigElement(swapped, 6, true, prefix), swappedProgram);
+        same(orderedProgram, orderedProgram);
+        same(ProgramConfigElement(ordered, 6, false, prefix), {});
+        AacDecoder first(6, 2, true);
+        first.Pcm(AdtsFrame(HEAAC_STEREO, 0, orderedProgram, block));
+        const std::vector<std::int16_t> left = first.Pcm(AdtsFrame(HEAAC_STEREO, 0, ProgramConfigElement(ordered, 6, false, prefix), block));
+        AacDecoder other(6, 2, true);
+        other.Pcm(AdtsFrame(HEAAC_STEREO, 0, swappedProgram, block));
+        const std::vector<std::int16_t> right = other.Pcm(AdtsFrame(HEAAC_STEREO, 0, ProgramConfigElement(swapped, 6, false, prefix), block));
+        Require(left != right && left.size() == right.size());
+        for (std::size_t sample = 0; sample < left.size(); sample += 2) Require(left[sample] == right[sample + 1] && left[sample + 1] == right[sample]);
+    }
 }
 
 void TestProgramConfigElementTag() {
@@ -768,6 +818,7 @@ void TestProgramConfig() {
     TestProgramConfigChanges();
     TestSeveralProgramConfigs();
     TestProgramConfigElementTag();
+    TestProgramConfigAfterDataElements();
     for (const bool monoFirst : {false, true}) {
         for (const bool highEfficiency : {false, true}) TestLayoutChangeInsideFrame(monoFirst, highEfficiency);
     }

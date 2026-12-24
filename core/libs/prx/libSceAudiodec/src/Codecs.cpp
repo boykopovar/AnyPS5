@@ -296,22 +296,45 @@ private:
     std::size_t bits = 0;
 };
 
+constexpr std::uint32_t AAC_DATA_STREAM_ELEMENT = 4;
 constexpr std::uint32_t AAC_PROGRAM_CONFIG_ELEMENT = 5;
+constexpr std::uint32_t AAC_FILL_ELEMENT = 6;
 
 struct AacProgramConfig {
     std::uint32_t channels = 0;
     std::vector<std::uint8_t> element;
 };
 
-std::size_t parseProgramConfigElement(const std::uint8_t* data, std::size_t size, AacProgramConfig& program) {
-    BitReader reader(data, size);
+bool seekProgramConfigElement(BitReader& reader) {
+    while (!reader.Exhausted()) {
+        const std::uint32_t type = reader.Get(3);
+        if (type == AAC_PROGRAM_CONFIG_ELEMENT) return true;
+        if (type == AAC_DATA_STREAM_ELEMENT) {
+            reader.Get(4);
+            const bool aligned = reader.Get(1) != 0;
+            std::uint32_t count = reader.Get(8);
+            if (count == 255) count += reader.Get(8);
+            if (aligned) reader.Align();
+            reader.Get(std::size_t{count} * 8);
+        } else if (type == AAC_FILL_ELEMENT) {
+            std::uint32_t count = reader.Get(4);
+            if (count == 15) count += reader.Get(8) - 1;
+            reader.Get(std::size_t{count} * 8);
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool parseProgramConfigElement(BitReader& reader, AacProgramConfig& program) {
     BitWriter writer;
     const auto copy = [&](int width) {
         const std::uint32_t value = reader.Get(static_cast<std::size_t>(width));
         writer.Put(value, width);
         return value;
     };
-    if (copy(3) != AAC_PROGRAM_CONFIG_ELEMENT) return 0;
+    writer.Put(AAC_PROGRAM_CONFIG_ELEMENT, 3);
     copy(4 + 2 + 4);
     const std::uint32_t front = copy(4);
     const std::uint32_t side = copy(4);
@@ -334,9 +357,9 @@ std::size_t parseProgramConfigElement(const std::uint8_t* data, std::size_t size
     const std::uint32_t commentBytes = reader.Get(8);
     writer.Put(0, 8);
     for (std::uint32_t index = 0; index < commentBytes; ++index) reader.Get(8);
-    if (reader.Exhausted() || program.channels == 0) return 0;
+    if (reader.Exhausted() || program.channels == 0) return false;
     program.element = writer.Take();
-    return reader.Bytes();
+    return true;
 }
 
 struct AacLayout {
@@ -385,6 +408,7 @@ public:
           adts(adts), highEfficiency(highEfficiency), sbr(highEfficiency ? Sbr::Implicit : Sbr::Absent), createdLayouts(layouts), layouts(std::move(layouts)) {}
 
     void Reset() override {
+        if (layoutUncertain && hasOpenContext()) return FfmpegDecoder::Reset();
         const Sbr createdSbr = highEfficiency ? Sbr::Implicit : Sbr::Absent;
         if (layouts == createdLayouts && sbr == createdSbr && hasOpenContext()) return FfmpegDecoder::Reset();
         layouts = createdLayouts;
@@ -433,7 +457,7 @@ public:
             blockBytes = configured.size();
         }
         DecodeResult result = decodeAccessUnit(block, blockBytes, pcm, pcmSize);
-        if (result.channels != 0) {
+        if (result.channels != 0 && !layout.programConfigElement.empty()) {
             const bool severalBlocks = (data[6] & 3) != 0;
             const bool layoutChanged = severalBlocks || result.channels != programConfig.channels;
             layoutUncertain = layoutChanged || (layoutUncertain && !sendProgramConfig);
@@ -455,13 +479,12 @@ private:
 
     bool takeProgramConfig(const std::uint8_t*& block, std::size_t& blockBytes) {
         AacProgramConfig first;
-        while (blockBytes != 0 && block[0] >> 5 == AAC_PROGRAM_CONFIG_ELEMENT) {
+        for (BitReader reader(block, blockBytes); seekProgramConfigElement(reader); reader = BitReader(block, blockBytes)) {
             AacProgramConfig next;
-            const std::size_t elementBytes = parseProgramConfigElement(block, blockBytes, next);
-            if (elementBytes == 0) return false;
+            if (!parseProgramConfigElement(reader, next)) return false;
             if (first.channels == 0) first = std::move(next);
-            block += elementBytes;
-            blockBytes -= elementBytes;
+            block += reader.Bytes();
+            blockBytes -= reader.Bytes();
         }
         if (blockBytes == 0) return false;
         if (first.channels != 0) programConfig = std::move(first);
