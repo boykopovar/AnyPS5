@@ -506,10 +506,19 @@ int APS5_VABI setvbuf_nid_postfix(FileStream* stream, char* buffer, int mode, st
     const int result = std::setvbuf(handle, buffer, native, size);
     if (result == 0 && native == _IONBF) reinterpret_cast<UcrtStreamState*>(handle)->bufferSize = 1;
     ::_unlock_file(handle);
-    return result;
 #else
-    return std::setvbuf(handle, buffer, native, size);
+    ::flockfile(handle);
+#ifdef __GLIBC__
+    if (!::__fwriting(handle)) {
+        for (auto pending = stream->PushedBackBytes().size(); pending != 0; --pending) ::getc_unlocked(handle);
+    }
+    ::_IO_free_backup_area(handle);
 #endif
+    const int result = std::setvbuf(handle, buffer, native, size);
+    ::funlockfile(handle);
+#endif
+    stream->DiscardPushback();
+    return result;
 }
 void APS5_VABI setbuf_nid_postfix(FileStream* stream, char* buffer) {
     setvbuf_nid_postfix(stream, buffer, buffer ? 0 : 2, buffer ? 1024 : 0);
