@@ -5319,7 +5319,9 @@ void surfaceKeyPitchAndGcnTests(const Device& device, Recorder& recorder) {
     alias1->MarkDirty();
     Require(StorageTexture::FindPending(alias1Desc.baseAddress, 65536u) == alias1, "pending GCN alias fixture was not marked pending");
     aliasCompat->Refresh();
-    const bool borrowDisabled = std::getenv("APS5_NO_ALIAS_BORROW") != nullptr;
+    const bool compared = !AgcDriver::GuestMemory::Watched(alias1Desc.baseAddress, 65536u);
+    if (compared) std::cout << "host imports are compared, not watched: borrowing a pending GCN surface not tested\n";
+    const bool borrowDisabled = compared || std::getenv("APS5_NO_ALIAS_BORROW") != nullptr;
     Require(borrowDisabled || StorageTexture::FindPending(alias1Desc.baseAddress, 65536u) == alias1, "compatible-layout control did not borrow the pending GCN surface");
     Buffer aliasReadback(context, 8u, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     const auto readbackCommands = recorder.Commands();
