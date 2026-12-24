@@ -31,7 +31,7 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_driver_bda_store_heap_mirror_pipeline_clock COMMAND agc_driver_bda_store_heap_mirror_tests --pipeline-clock)
-    set_tests_properties(agc_driver_bda_store_heap_mirror_pipeline_clock PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_PAUSE_CLOCK_FOR_PIPELINES=1" SKIP_RETURN_CODE 77 TIMEOUT 60)
+    set_tests_properties(agc_driver_bda_store_heap_mirror_pipeline_clock PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_PAUSE_CLOCK_FOR_PIPELINES=1;APS5_COMPILE_RESERVE_MB=0" SKIP_RETURN_CODE 77 TIMEOUT 60)
     if(WIN32)
         set_tests_properties(agc_driver_bda_store_heap_mirror_pipeline_clock PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
