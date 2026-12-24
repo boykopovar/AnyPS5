@@ -1,15 +1,24 @@
 #include "prx/libSceNKWebKitRequirements/include/Sqlite.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#include <sys/mman.h>
+#include <unistd.h>
+#else
+#include <windows.h>
+#endif
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <exception>
 #include <filesystem>
 #include <random>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -18,6 +27,7 @@ constexpr int SQLITE_ERROR = 1;
 constexpr int SQLITE_BUSY = 5;
 constexpr int SQLITE_READONLY = 8;
 constexpr int SQLITE_CANTOPEN = 14;
+constexpr int SQLITE_PERM = 3;
 constexpr int SQLITE_INTERRUPT = 9;
 constexpr int SQLITE_MISUSE = 21;
 constexpr int SQLITE_AUTH = 23;
@@ -507,6 +517,37 @@ void CheckGuestPaths(const std::filesystem::path& directory) {
     Execute(uri, "CREATE TABLE memoryvfs.t(v)");
     Require(!std::filesystem::exists(directory / "memdb-only.db"), "memdb remains memory-only");
     Require(sqlite3_close_nid_postfix(uri) == SQLITE_OK, "close URI connection");
+
+    constexpr int uriFlags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI;
+    for (const auto& [name, file] : {std::pair{"file:/sqlite-store/opened%20uri.db?mode=rwc", "opened uri.db"},
+             std::pair{"file:///SQLITE-STORE/empty-authority.db", "empty-authority.db"},
+             std::pair{"file://localhost/sqlite-store/localhost.db", "localhost.db"},
+             std::pair{"file:sqlite-store/relative-uri.db", "relative-uri.db"}}) {
+        sqlite3* opened = nullptr;
+        Require(sqlite3_open_v2_nid_postfix(name, &opened, uriFlags, nullptr) == SQLITE_OK, "open mapped file URI");
+        Execute(opened, "CREATE TABLE t(v)");
+        Require(sqlite3_close_nid_postfix(opened) == SQLITE_OK, "close mapped file URI");
+        Require(std::filesystem::is_regular_file(storage / file), "an opened file URI uses the guest mount");
+        CheckWrittenDatabase(storage, file);
+    }
+    sqlite3* readonly = nullptr;
+    Require(sqlite3_open_v2_nid_postfix("file:/sqlite-exports/copy's%20file.db?mode=ro", &readonly, uriFlags, nullptr) ==
+        SQLITE_OK, "open read-only file URI");
+    CheckValue(readonly, "SELECT v FROM t", 42);
+    Require(SqlResult(readonly, "INSERT INTO t VALUES(99)") == SQLITE_READONLY, "opened URI read-only mode is preserved");
+    Require(sqlite3_close_nid_postfix(readonly) == SQLITE_OK, "close read-only file URI");
+    const auto refuse = [&](const char* name, int expected) {
+        sqlite3* refused = nullptr;
+        Require(sqlite3_open_v2_nid_postfix(name, &refused, uriFlags, nullptr) == expected, name);
+        Require(sqlite3_close_nid_postfix(refused) == SQLITE_OK, "close refused file URI");
+    };
+    refuse("file://elsewhere/sqlite-store/remote.db", SQLITE_ERROR);
+    Require(!std::filesystem::exists(storage / "remote.db"), "a URI authority other than localhost opens nothing");
+    refuse("file:/sqlite-blocked/blocked.db?mode=rwc", SQLITE_CANTOPEN);
+    Require(std::filesystem::is_empty(directory / "sqlite-blocked"), "an opened URI cannot use a blocked guest mount");
+    refuse("file:unmapped.db?vfs=unix-dotfile", SQLITE_ERROR);
+    refuse("file:unmapped.db?vfs=win32-longpath", SQLITE_ERROR);
+    Require(!std::filesystem::exists(directory / "unmapped.db"), "an opened URI cannot select an unwrapped disk VFS");
     RemovePathAlias_nid_no_patch("/sqlite-store");
     RemovePathAlias_nid_no_patch("/sqlite-exports");
 }
@@ -545,9 +586,84 @@ void CheckFileDatabase(const std::filesystem::path& directory) {
     Require(sqlite3_close_nid_postfix(writer) == SQLITE_OK, "close writer");
 }
 
+std::uintptr_t g_openHostWriteAddr = 0;
+std::size_t g_openHostWriteHits = 0;
+
+void OpenHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_openHostWriteAddr && bytes == sizeof(sqlite3*)) ++g_openHostWriteHits;
+    errno = EIO;
+}
+
+void CheckOpenHostWrite() {
+#ifdef _WIN32
+    SYSTEM_INFO info {};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+    void* rwPage = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    void* roPage = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(rwPage != nullptr && roPage != nullptr, "allocate sqlite host-write test pages");
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(roPage, pageSize, PAGE_READONLY, &oldProtect) != 0, "protect readonly sqlite page");
+#else
+    const long configuredPageSize = sysconf(_SC_PAGESIZE);
+    const std::size_t pageSize = static_cast<std::size_t>(configuredPageSize > 0 ? configuredPageSize : 4096);
+    void* rwPage = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* roPage = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(rwPage != MAP_FAILED && roPage != MAP_FAILED, "allocate sqlite host-write test pages");
+    Require(mprotect(roPage, pageSize, PROT_READ) == 0, "protect readonly sqlite page");
+#endif
+    auto* rwDb = static_cast<sqlite3**>(rwPage);
+    auto* roDb = static_cast<sqlite3**>(roPage);
+    *rwDb = nullptr;
+
+    g_openHostWriteAddr = reinterpret_cast<std::uintptr_t>(roDb);
+    g_openHostWriteHits = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&OpenHostWriteHook);
+    errno = 71;
+    Require(sqlite3_open_v2_nid_postfix(":memory:", roDb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_MISUSE,
+        "readonly db output is rejected");
+    Require(errno == 71, "errno preserved on rejected sqlite3_open_v2");
+    Require(g_openHostWriteHits == 1, "host-write guard runs before writable check");
+
+    g_openHostWriteAddr = reinterpret_cast<std::uintptr_t>(rwDb);
+    g_openHostWriteHits = 0;
+    errno = 71;
+    Require(sqlite3_open_v2_nid_postfix(":memory:", rwDb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK,
+        "writable db output succeeds");
+    Require(errno == 71, "errno preserved on successful sqlite3_open_v2");
+    Require(g_openHostWriteHits == 2, "host-write guard runs for writable check and copy-out");
+    Require(*rwDb != nullptr, "db handle written");
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(sqlite3_close_nid_postfix(*rwDb) == SQLITE_OK, "close host-write db");
+    *rwDb = nullptr;
+
+#ifndef _WIN32
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(rwPage, pageSize);
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize)) {
+            const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize, ignore, nullptr);
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize, ignore, nullptr);
+            Require(sqlite3_open_v2_nid_postfix(":memory:", rwDb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK,
+                "tracked page db output succeeds");
+            Require(*rwDb != nullptr, "tracked page db handle written");
+            Require(sqlite3_close_nid_postfix(*rwDb) == SQLITE_OK, "close tracked page db");
+            *rwDb = nullptr;
+        }
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(rwPage, pageSize);
+    }
+    munmap(rwPage, pageSize);
+    munmap(roPage, pageSize);
+#else
+    VirtualFree(rwPage, 0, MEM_RELEASE);
+    VirtualFree(roPage, 0, MEM_RELEASE);
+#endif
+}
+
 }
 
 int main() {
+    CheckOpenHostWrite();
     Require(sqlite3_initialize_nid_postfix() == SQLITE_OK, "initialize");
     sqlite3* db = Open(":memory:");
     CheckStatements(db);
@@ -569,23 +685,37 @@ int main() {
     std::filesystem::create_directories(directory);
     std::filesystem::current_path(directory);
     constexpr int uriFlags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI;
-    for (const char* name : {"file:mode=memory.db?mode=rwc", "file:mode=memory.db", "file::memory:x", "file:later.db?mode=memory&mode=rwc", "file:encoded.db?mode=memory&mod%65=rwc", "file:m1.db?mode=rwc", "file:plain.db"}) {
-        for (const int flags : {uriFlags, uriFlags | SQLITE_OPEN_MEMORY}) {
-            sqlite3* host = nullptr;
-            try {
-                sqlite3_open_v2_nid_postfix(name, &host, flags, nullptr);
-            } catch (const std::exception&) {
-            }
-            if (host != nullptr) sqlite3_close_nid_postfix(host);
-            Require(std::filesystem::is_empty(directory), "a URI that only mentions mode=memory in its path creates no host file");
-        }
-    }
     for (const char* name : {"file:one?mode=memory", "file:two?cache=shared&mode=memory", "file::memory:?cache=private", "file:three?mode=rwc&mode=memory"}) {
         sqlite3* inMemory = nullptr;
         Require(sqlite3_open_v2_nid_postfix(name, &inMemory, uriFlags, nullptr) == SQLITE_OK, "memory URI parameter");
         Execute(inMemory, "CREATE TABLE t(v)");
         Require(sqlite3_close_nid_postfix(inMemory) == SQLITE_OK, "close memory URI parameter");
         Require(std::filesystem::is_empty(directory), "a memory URI creates no host file");
+    }
+    sqlite3* flagged = nullptr;
+    Require(sqlite3_open_v2_nid_postfix("file:flagged.db", &flagged, uriFlags | SQLITE_OPEN_MEMORY, nullptr) == SQLITE_OK,
+        "file URI with the memory flag");
+    Execute(flagged, "CREATE TABLE t(v)");
+    Require(sqlite3_close_nid_postfix(flagged) == SQLITE_OK, "close file URI with the memory flag");
+    Require(std::filesystem::is_empty(directory), "the memory flag keeps a file URI in memory");
+    for (const auto& [name, file] : {std::pair{"file:mode=memory.db?mode=rwc", "mode=memory.db"},
+             std::pair{"file:mode=memory.db", "mode=memory.db"}, std::pair{"file:m1.db?mode=rwc", "m1.db"},
+             std::pair{"file:later.db?mode=memory&mode=rwc", "later.db"}, std::pair{"file:plain.db", "plain.db"},
+             std::pair{"file:/encoded%20name.db?mod%65=rwc", "encoded name.db"}}) {
+        sqlite3* disk = nullptr;
+        Require(sqlite3_open_v2_nid_postfix(name, &disk, uriFlags, nullptr) == SQLITE_OK, "file URI");
+        Execute(disk, "CREATE TABLE IF NOT EXISTS t(v)");
+        Require(sqlite3_close_nid_postfix(disk) == SQLITE_OK, "close file URI");
+        Require(std::filesystem::is_regular_file(directory / file), "a file URI opens its decoded path in the guest root");
+        CheckWrittenDatabase(directory, file);
+    }
+    sqlite3* denied = nullptr;
+    Require(sqlite3_open_v2_nid_postfix("file:denied.db?mode=rwc", &denied, SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI,
+        nullptr) == SQLITE_PERM, "a URI mode may not add access the flags do not grant");
+    Require(sqlite3_close_nid_postfix(denied) == SQLITE_OK, "close refused URI");
+    Require(!std::filesystem::exists(directory / "denied.db"), "a refused URI creates no file");
+    for (const char* file : {"mode=memory.db", "m1.db", "later.db", "plain.db", "encoded name.db"}) {
+        std::filesystem::remove(directory / file);
     }
     CheckGuestPaths(directory);
     CheckFileDatabase(directory);

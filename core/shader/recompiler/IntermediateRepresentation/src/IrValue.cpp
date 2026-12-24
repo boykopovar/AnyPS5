@@ -97,9 +97,8 @@ const IrUseList& IrValue::OperandUses() const {
     return operandUses;
 }
 
-void IrValue::MoveUsesToHeap() {
-    if (operandUses.get_allocator().Arena() == nullptr) return;
-    operandUses = IrUseList(operandUses.begin(), operandUses.end(), IrUseAllocator<IrUse>{});
+void IrValue::MoveUses(IrUseArena& arena) {
+    operandUses = IrUseList(operandUses.begin(), operandUses.end(), IrUseAllocator<IrUse>(arena.Resource()));
 }
 
 std::uint64_t IrValue::ImmediateU64() const {
@@ -197,6 +196,7 @@ void IrValue::Invalidate() {
     for (std::size_t index = 0; index < arguments.size(); index++) {
         ReplaceArgument(index, nullptr);
     }
+    phiBlocks.clear();
     opcode = IrOpcode::Unreachable;
 }
 
@@ -209,6 +209,7 @@ void IrValue::ReplaceUsesWith(IrValue* replacement, bool preserve) {
             ReplaceArgument(index, nullptr);
         }
         arguments.clear();
+        phiBlocks.clear();
         opcode = IrOpcode::Identity;
         AddArgument(replacement);
         return;

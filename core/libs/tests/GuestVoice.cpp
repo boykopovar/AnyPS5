@@ -1,6 +1,7 @@
 #include "prx/libSceVoice/include/Api.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -9,6 +10,12 @@
 #include <limits>
 #include <stdexcept>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -79,10 +86,18 @@ int main() {
     constexpr auto portNotFound = static_cast<std::int32_t>(0x804e0807u);
     Require(sceVoiceGetVolume(128, nullptr) == notInitialized);
     Require(sceVoiceGetBitRate(128, nullptr) == notInitialized);
+    Require(sceVoiceGetMemorySize(0, 0, 0, 0, 0, 0, 0, 0, 0, nullptr) == notInitialized);
     Require(sceVoiceGetMuteFlag(128, nullptr) == notInitialized);
     Require(sceVoiceSetVolume(128, 1.0f) == notInitialized);
     Require(sceVoiceSetMuteFlag(128, 1) == notInitialized);
     Require(sceVoiceDeletePort(128) == notInitialized);
+    Require(sceVoiceDeletePort(0) == notInitialized);
+    Require(sceVoiceConnectIPortToOPort(0, 1) == notInitialized);
+    Require(sceVoiceDisconnectIPortFromOPort(0, 0) == notInitialized);
+    Require(sceVoiceDisconnectIPortFromOPort(1, 2) == notInitialized);
+    Require(sceVoiceDisconnectIPortFromOPort(127, 127) == notInitialized);
+    Require(sceVoiceDisconnectIPortFromOPort(128, 0) == notInitialized);
+    Require(sceVoiceDisconnectIPortFromOPort(0xFFFFFFFFu, 0xFFFFFFFFu) == notInitialized);
     Require(sceVoiceResetPort(0) == notInitialized);
     Require(sceVoicePausePort(0) == notInitialized);
     Require(sceVoiceResumePort(0) == notInitialized);
@@ -94,6 +109,43 @@ int main() {
     Require(sceVoiceSetThreadsParams(&threads) == notInitialized);
     VoiceInitParam init{};
     Require(sceVoiceInit(nullptr, 100) == invalidArgument);
+    errno = 71;
+    Require(sceVoiceInit(reinterpret_cast<const VoiceInitParam*>(0x10), 100) == invalidArgument);
+    Require(errno == 71);
+#ifdef _WIN32
+    SYSTEM_INFO pageInfo{};
+    GetSystemInfo(&pageInfo);
+    const std::size_t pageBytes = pageInfo.dwPageSize;
+    auto* const pages = static_cast<char*>(VirtualAlloc(nullptr, 2 * pageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(pages + pageBytes, pageBytes, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    Require(pageSize > 0);
+    const auto pageBytes = static_cast<std::size_t>(pageSize);
+    auto* const pages = static_cast<char*>(mmap(nullptr, 2 * pageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(pages != MAP_FAILED);
+    Require(mprotect(pages + pageBytes, pageBytes, PROT_NONE) == 0);
+#endif
+    char* const tail = pages + pageBytes - sizeof(std::int32_t);
+    const auto* const tailParam = reinterpret_cast<const VoiceInitParam*>(tail);
+    const std::int32_t invalidType = 1;
+    std::memcpy(tail, &invalidType, sizeof(invalidType));
+    errno = 71;
+    Require(sceVoiceInit(tailParam, 100) == invalidArgument);
+    Require(errno == 71);
+    const std::int32_t validType = 0x10000000;
+    std::memcpy(tail, &validType, sizeof(validType));
+    errno = 71;
+    Require(sceVoiceInit(tailParam, 100) == 0);
+    Require(errno == 71);
+    Require(sceVoiceEnd_nid_postfix() == 0);
+#ifdef _WIN32
+    Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(pages, 2 * pageBytes) == 0);
+#endif
     for (const auto mode : {-1, 0, 1, 3, 5, 0x07ffffff, 0x08000001, 0x10000001, 0x20000001, INT32_MAX}) {
         init.app_type = mode;
         Require(sceVoiceInit(&init, 100) == invalidArgument);
@@ -158,11 +210,20 @@ int main() {
     scheduled = {1, 700, 0x7f, 700, 0, 0x7f, 700, 0, 0x7f};
     Require(sceVoiceSetThreadsParams(&scheduled) == static_cast<std::int32_t>(0x804e080bu));
     Require(sceVoiceGetResourceInfo(nullptr) == invalidArgument);
+    Require(sceVoiceGetMemorySize(0, 0, 0, 0, 0, 0, 0, 0, 0, nullptr) == invalidArgument);
+    errno = 71;
+    Require(sceVoiceGetMemorySize(0, 0, 0, 0, 0, 0, 0, 0, 0, reinterpret_cast<std::uint32_t*>(0x10)) == invalidArgument);
+    Require(errno == 71);
+    std::uint32_t memSize = 0x5a5a5a5au;
+    Require(sceVoiceGetMemorySize(0, 0, 0, 0, 0, 0, 0, 0, 0, &memSize) == static_cast<std::int32_t>(0x804e080fu) && memSize == 0);
     struct ResourceOutput {
         VoiceResourceInfo info;
         std::uint32_t guard;
     } resourceOutput{{}, 0xa5a5a5a5u};
     Require(sceVoiceGetResourceInfo(&resourceOutput.info) == 0);
+    errno = 71;
+    Require(sceVoiceGetResourceInfo(reinterpret_cast<VoiceResourceInfo*>(0x10)) == invalidArgument);
+    Require(errno == 71);
     Require(resourceOutput.info.maxVoiceInputPorts == 15);
     Require(resourceOutput.info.maxVoiceOutputPorts == 4);
     Require(resourceOutput.info.maxDeviceInputPorts == 4);
@@ -237,6 +298,9 @@ int main() {
     Require(sceVoiceGetMuteFlag(input, &muted) == 0 && !muted);
     Require(sceVoiceSetMuteFlagAll(true) == 0);
     Require(sceVoiceGetMuteFlag(input, &muted) == 0 && muted);
+    errno = 71;
+    Require(sceVoiceGetMuteFlag(input, reinterpret_cast<bool*>(0x10)) == invalidArgument);
+    Require(errno == 71);
     Require(sceVoiceSetMuteFlagAll(false) == 0);
     Require(sceVoiceGetMuteFlag(input, &muted) == 0 && !muted);
     Require(sceVoiceGetMuteFlag(output, &muted) == 0 && muted);
@@ -244,6 +308,9 @@ int main() {
     std::uint32_t portBitrate = 0;
     Require(sceVoiceSetBitRate(input, 7300) == 0);
     Require(sceVoiceGetBitRate(input, &portBitrate) == 0 && portBitrate == 7300);
+    errno = 71;
+    Require(sceVoiceGetBitRate(input, reinterpret_cast<std::uint32_t*>(0x10)) == invalidArgument);
+    Require(errno == 71);
     VoicePortInfo rateInfo{};
     Require(sceVoiceGetPortInfo(input, &rateInfo) == 0 && rateInfo.frame_size == 19);
     Require(sceVoiceSetBitRate(output + 1, 7300) == portNotFound);
@@ -261,8 +328,18 @@ int main() {
     Require(sceVoiceUpdatePort(input, &update) == 0);
     Require(sceVoiceGetMuteFlag(input, &muted) == 0 && muted);
     Require(sceVoiceGetVolume(input, &volume) == 0 && volume == 0.75f);
+    errno = 71;
+    Require(sceVoiceGetVolume(input, reinterpret_cast<float*>(0x10)) == invalidArgument);
+    Require(errno == 71);
     Require(sceVoiceGetBitRate(input, &portBitrate) == 0 && portBitrate == 14400);
+    rateInfo.edge = reinterpret_cast<std::uint32_t*>(0x1234);
+    rateInfo.edge_count = 0x5a;
+    rateInfo.reserved = 0x7b;
     Require(sceVoiceGetPortInfo(input, &rateInfo) == 0 && rateInfo.frame_size == 27);
+    Require(rateInfo.edge == reinterpret_cast<std::uint32_t*>(0x1234) && rateInfo.edge_count == 0x5a && rateInfo.reserved == 0x7b);
+    errno = 71;
+    Require(sceVoiceGetPortInfo(input, reinterpret_cast<VoicePortInfo*>(0x10)) == invalidArgument);
+    Require(errno == 71);
     update.voice.bitrate = 1;
     RequireThrows([&] { sceVoiceUpdatePort(input, &update); });
     Require(sceVoiceGetBitRate(input, &portBitrate) == 0 && portBitrate == 14400);
@@ -500,5 +577,57 @@ int main() {
     Require(sceVoiceEnd_nid_postfix() == 0);
     Require(sceVoiceInit(&init, 100) == 0);
     Require(sceVoiceInitHQ(&init, 100) == AlreadyInitialized);
+
+    auto* const unreadableThreads = reinterpret_cast<const VoiceThreadsParams*>(std::uintptr_t{0x10});
+    errno = 71;
+    Require(sceVoiceSetThreadsParams(unreadableThreads) == invalidArgument);
+    Require(errno == 71);
+
+    auto* const unreadableStart = reinterpret_cast<const VoiceStartParam*>(std::uintptr_t{0x10});
+    errno = 71;
+    Require(sceVoiceStart(unreadableStart) == invalidArgument);
+    Require(errno == 71);
+
+    VoicePortParam validPortParam{};
+    validPortParam.port_type = 2;
+    validPortParam.voice.bitrate = 16000;
+    auto* const unwritablePortId = reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10});
+    errno = 71;
+    Require(sceVoiceCreatePort(unwritablePortId, &validPortParam) == invalidArgument);
+    Require(errno == 71);
+
+    auto* const unreadablePortParam = reinterpret_cast<const VoicePortParam*>(std::uintptr_t{0x10});
+    std::uint32_t createdPortId = 123;
+    errno = 71;
+    Require(sceVoiceCreatePort(&createdPortId, unreadablePortParam) == invalidArgument);
+    Require(createdPortId == 255);
+    Require(errno == 71);
+
+    const auto guestInput = CreatePort(2, 0.5f);
+    const auto guestOutput = CreatePort(3, 0.5f);
+
+    errno = 71;
+    Require(sceVoiceUpdatePort(guestInput, unreadablePortParam) == invalidArgument);
+    Require(errno == 71);
+
+    errno = 71;
+    Require(sceVoiceUpdatePort(99, unreadablePortParam) == portNotFound);
+    Require(errno == 71);
+
+    std::uint8_t guestData[16]{};
+    auto* const unwritableSize = reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10});
+    errno = 71;
+    Require(sceVoiceReadFromOPort(guestOutput, guestData, unwritableSize) == invalidArgument);
+    Require(errno == 71);
+
+    errno = 71;
+    Require(sceVoiceWriteToIPort(guestInput, guestData, unwritableSize, 0) == invalidArgument);
+    Require(errno == 71);
+
+    auto* const unreadableGain = reinterpret_cast<float*>(std::uintptr_t{0x10});
+    errno = 71;
+    Require(sceVoiceDeviceInCustomerData(guestInput, guestData, 0, unreadableGain) == invalidArgument);
+    Require(errno == 71);
+
     Require(sceVoiceEnd_nid_postfix() == 0);
 }

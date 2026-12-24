@@ -3,6 +3,7 @@
 #include "prx/libSceSystemService/libSceSystemService.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libSceUserService/UserService.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -38,6 +39,16 @@ void TestSuspend() {
         return sceLncUtilUnblockAppSuspend("saving") == SCE_KERNEL_ERROR_EBUSY && sceLncUtilUnblockAppSuspend(nullptr) == SCE_KERNEL_ERROR_EBUSY &&
             sceLncUtilBlockAppSuspend("saving") == SYSTEM_SERVICE_OK && sceLncUtilUnblockAppSuspend("saving") == SYSTEM_SERVICE_OK &&
             sceLncUtilUnblockAppSuspend("saving") == SCE_KERNEL_ERROR_EBUSY;
+    });
+    Case("sceLncUtilUnblockAppSuspend null reason while a block is held", [] {
+        if (sceLncUtilBlockAppSuspend("saving") != SYSTEM_SERVICE_OK) return false;
+        bool faulted = false;
+        try {
+            sceLncUtilUnblockAppSuspend(nullptr);
+        } catch (const std::runtime_error& error) {
+            faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+        }
+        return faulted && sceLncUtilUnblockAppSuspend("saving") == SCE_KERNEL_ERROR_EBUSY;
     });
     Case("sceLncUtilEnableSuspendNotification", [] {
         return sceLncUtilEnableSuspendNotification() == SYSTEM_SERVICE_OK && sceLncUtilEnableSuspendNotification() == SYSTEM_SERVICE_OK;
@@ -111,6 +122,17 @@ bool ReportsNotAdjusted(TCall call) {
     return call(user, &adjusted) == SYSTEM_SERVICE_OK && adjusted == 0;
 }
 
+template<typename TCall>
+bool FaultsOnOutput(TCall call, bool* output) {
+    errno = 73;
+    try {
+        call(output);
+    } catch (const std::runtime_error& error) {
+        return errno == 73 && std::string_view(error.what()).find("called with an input the console module faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
 void TestShell() {
     Case("sceLncUtilIsShellUiFgAndGameBgCpuMode", [] { return !sceLncUtilIsShellUiFgAndGameBgCpuMode(); });
     Case("sceSystemServiceIsShellUiFgAndGameBgCpuMode", [] {
@@ -123,10 +145,28 @@ void TestShell() {
     });
     Case("sceSystemStateMgrIsShellUIShutdownInProgress", [] { return !sceSystemStateMgrIsShellUIShutdownInProgress(); });
     Case("sceShellCoreUtilGetSocialScreenStatus", [] { return ReportsInactive(sceShellCoreUtilGetSocialScreenStatus); });
+    Case("sceShellCoreUtilGetSocialScreenStatus null output", [] { return FaultsOnOutput(sceShellCoreUtilGetSocialScreenStatus, nullptr); });
+    Case("sceShellCoreUtilGetSocialScreenStatus unwritable output", [] {
+        return FaultsOnOutput(sceShellCoreUtilGetSocialScreenStatus, reinterpret_cast<bool*>(std::uintptr_t{0x10}));
+    });
     Case("sceShellCoreUtilIsEyeToEyeDistanceAdjusted", [] { return ReportsNotAdjusted(sceShellCoreUtilIsEyeToEyeDistanceAdjusted); });
     Case("sceSystemServiceIsEyeToEyeDistanceAdjusted", [] {
         return ReportsNotAdjusted(sceSystemServiceIsEyeToEyeDistanceAdjusted) &&
             sceSystemServiceIsEyeToEyeDistanceAdjusted(LOGGED_IN_USER, nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER;
+    });
+    Case("sceShellCoreUtilIsEyeToEyeDistanceAdjusted unwritable output", [] {
+        errno = 73;
+        try {
+            sceShellCoreUtilIsEyeToEyeDistanceAdjusted(LOGGED_IN_USER, reinterpret_cast<std::uint8_t*>(0x10));
+        } catch (const std::runtime_error&) {
+            return errno == 73;
+        }
+        return false;
+    });
+    Case("sceSystemServiceIsEyeToEyeDistanceAdjusted unwritable output", [] {
+        errno = 73;
+        return sceSystemServiceIsEyeToEyeDistanceAdjusted(LOGGED_IN_USER, reinterpret_cast<std::uint8_t*>(0x10)) ==
+            SYSTEM_SERVICE_ERROR_PARAMETER && errno == 73;
     });
 }
 

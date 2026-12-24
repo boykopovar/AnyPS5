@@ -4,18 +4,49 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
-#include <fstream>
+#include <cstdio>
+#include <filesystem>
 #include <iterator>
 #include <limits>
-#include <sstream>
-#include <filesystem>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace Pad {
+namespace Detail {
+
+inline std::FILE* OpenInputCommandFile(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const auto handle = ::CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return nullptr;
+    const int descriptor = ::_open_osfhandle(reinterpret_cast<std::intptr_t>(handle), _O_RDONLY | _O_BINARY);
+    if (descriptor == -1) {
+        ::CloseHandle(handle);
+        return nullptr;
+    }
+    std::FILE* file = ::_fdopen(descriptor, "rb");
+    if (file == nullptr) ::_close(descriptor);
+    return file;
+#else
+    return std::fopen(path.c_str(), "rb");
+#endif
+}
+
+}
+
 class InputCommandFile {
 public:
     struct Input {
@@ -29,6 +60,7 @@ public:
         std::uint16_t touchY = 0;
         std::uint8_t touchId = 0;
         bool touchActive = false;
+        std::uint8_t stickMask = 3;
 
         bool operator==(const Input&) const = default;
     };
@@ -45,20 +77,45 @@ public:
             auto command = read();
             if (command.sequence > lastSequence) {
                 lastSequence = command.sequence;
+                const Input replaced = events.empty() || now < started ? Input{} : now == started ? inherited : InputAt(now - started - 1);
+                appendTransitions(history, reportedAt, now);
+                if (history.size() > HistoryLimit) history.erase(history.begin(), history.end() - HistoryLimit);
                 events = std::move(command.events);
                 started = now;
+                inherited = replaced;
             }
         }
         if (events.empty() || now < started) return {};
-        const auto elapsed = now - started;
-        const auto next = std::upper_bound(events.begin(), events.end(), elapsed,
-            [](std::uint64_t time, const Event& event) { return time < event.start; });
-        if (next == events.begin()) return {};
-        const auto& event = *std::prev(next);
-        return elapsed < event.end ? event.input : Input{};
+        return InputAt(now - started);
     }
 
+    std::vector<std::pair<std::uint64_t, Input>> PendingTransitions(std::uint64_t now) const {
+        auto changes = history;
+        appendTransitions(changes, reportedAt, now);
+        return changes;
+    }
+
+    std::vector<std::pair<std::uint64_t, Input>> TakeTransitions(std::uint64_t now) {
+        auto changes = PendingTransitions(now);
+        history.clear();
+        reportedAt = std::max(reportedAt, now);
+        reported = events.empty() || now < started ? Input{} : InputAt(now - started);
+        return changes;
+    }
+
+    void TakeTransitions(std::uint64_t now, std::size_t count) {
+        auto changes = PendingTransitions(now == std::numeric_limits<std::uint64_t>::max() ? now : now + 1);
+        count = std::min(count, changes.size());
+        if (count > 0) reported = changes[count - 1].second;
+        history.assign(changes.begin() + static_cast<std::ptrdiff_t>(count), changes.end());
+        if (history.size() > HistoryLimit) history.erase(history.begin(), history.end() - HistoryLimit);
+        reportedAt = std::max(reportedAt, now);
+    }
+
+    const Input& Reported() const { return reported; }
+
     std::uint32_t Buttons(std::uint64_t now) { return Poll(now).buttons; }
+    bool Empty() const { return path.empty(); }
 
     std::uint32_t HeldThrough(std::uint64_t since, std::uint64_t now) const {
         if (events.empty() || since < started || now < since) return 0;
@@ -90,30 +147,101 @@ private:
         std::vector<Event> events;
     };
 
+    void appendTransitions(std::vector<std::pair<std::uint64_t, Input>>& changes, std::uint64_t since, std::uint64_t now) const {
+        if (events.empty() || now <= since) return;
+        const std::size_t first = changes.size();
+        const auto add = [&](std::uint64_t edge) {
+            const std::uint64_t at = started + edge;
+            if (at <= since || at >= now) return;
+            const Input input = InputAt(edge);
+            if (changes.size() > first && changes.back().first == at) changes.back().second = input;
+            else changes.emplace_back(at, input);
+        };
+        add(0);
+        for (const auto& event : events) {
+            add(event.start);
+            add(event.end);
+        }
+        std::size_t kept = first;
+        for (std::size_t index = first; index < changes.size(); ++index) {
+            const auto& [at, input] = changes[index];
+            const Input before = kept > first ? changes[kept - 1].second : at == started ? inherited : InputAt(at - started - 1);
+            if (input != before) changes[kept++] = changes[index];
+        }
+        changes.resize(kept);
+    }
+
+    Input InputAt(std::uint64_t elapsed) const {
+        const auto next = std::upper_bound(events.begin(), events.end(), elapsed,
+            [](std::uint64_t time, const Event& event) { return time < event.start; });
+        if (next == events.begin()) return {};
+        const auto& event = *std::prev(next);
+        return elapsed < event.end ? event.input : Input{};
+    }
+
     Command read() const {
-        std::ifstream file(path);
-        char line[128]{};
-        if (!file.getline(line, sizeof(line))) return {};
-        const std::string text(line);
-        if (text.find('-') != std::string::npos) return {};
-        std::istringstream fields(text);
-        std::string first;
-        if (!(fields >> first)) return {};
-        if (first == "APS5_PAD_TIMELINE") {
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> file(Detail::OpenInputCommandFile(path), std::fclose);
+        if (!file) return {};
+        std::string contents;
+        char chunk[2048];
+        std::size_t got = 0;
+        while ((got = std::fread(chunk, 1, sizeof(chunk), file.get())) != 0) {
+            if (contents.size() + got > 64 * 1024) return {};
+            contents.append(chunk, got);
+        }
+        const bool failed = std::ferror(file.get()) != 0;
+        file.reset();
+#ifdef _WIN32
+        const auto endOfText = contents.find('\x1a');
+        if (endOfText != std::string::npos) contents.resize(endOfText);
+#endif
+        if (failed || contents.empty()) return {};
+        std::size_t position = 0;
+        bool overlong = false;
+        const auto nextLine = [&]() {
+            const std::size_t begin = position;
+            while (position < contents.size() && contents[position] != '\n') ++position;
+            std::size_t end = position;
+            if (end > begin && contents[end - 1] == '\r') --end;
+            if (end - begin >= 127) overlong = true;
+            if (position < contents.size()) ++position;
+            const std::string_view line(contents.data() + begin, end - begin);
+            return line.substr(0, line.find('\0'));
+        };
+        const auto space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'; };
+        const std::string_view text = nextLine();
+        if (overlong) return {};
+        if (text.find('-') != std::string_view::npos) return {};
+        std::string_view tokens[9];
+        int count = 0;
+        for (std::size_t at = 0; at < text.size();) {
+            while (at < text.size() && space(text[at])) ++at;
+            if (at == text.size()) break;
+            std::size_t end = at;
+            while (end < text.size() && !space(text[end])) ++end;
+            if (count < 9) tokens[count] = text.substr(at, end - at);
+            ++count;
+            at = end;
+        }
+        if (count == 0 || count > 9) return {};
+        if (tokens[0] == "APS5_PAD_TIMELINE") {
             Command command;
-            std::string extra;
-            std::uint64_t version = 0, count = 0;
-            if (!(fields >> version >> command.sequence >> count) || fields >> extra) return {};
-            if (version != 1 || command.sequence == 0 || count == 0 || count > 4096) return {};
+            if (count != 4) return {};
+            std::uint64_t header[3]{};
+            for (int i = 0; i < 3; ++i)
+                if (!parseUnsigned(tokens[1 + i], header[i])) return {};
+            const std::uint64_t version = header[0];
+            command.sequence = header[1];
+            const std::uint64_t eventCount = header[2];
+            if (version != 1 || command.sequence == 0 || eventCount == 0 || eventCount > 4096) return {};
             if (command.sequence <= lastSequence) return command;
-            command.events.reserve(static_cast<std::size_t>(count));
+            command.events.reserve(static_cast<std::size_t>(eventCount));
             std::uint64_t previousEnd = 0;
-            for (std::uint64_t index = 0; index < count; ++index) {
-                if (!file.getline(line, sizeof(line))) return {};
-                const std::string eventText(line);
-                if (eventText.find('-') != std::string::npos) return {};
-                fields.clear();
-                fields.str(eventText);
+            for (std::uint64_t index = 0; index < eventCount; ++index) {
+                if (position >= contents.size()) return {};
+                const std::string_view eventText = nextLine();
+                if (overlong) return {};
+                if (eventText.find('-') != std::string_view::npos) return {};
                 std::uint64_t row[7]{};
                 const int columns = parseRow(eventText, row);
                 if (columns != 3 && columns != 7) return {};
@@ -132,15 +260,12 @@ private:
                 input.hasSticks = columns == 7;
                 command.events.push_back({start * 1000, previousEnd * 1000, input});
             }
-            file >> std::ws;
-            if (file.peek() != std::char_traits<char>::eof()) return {};
+            while (position < contents.size()) {
+                if (!space(contents[position])) return {};
+                ++position;
+            }
             return command;
         }
-        fields.clear();
-        fields.str(text);
-        std::string tokens[9];
-        int count = 0;
-        while (count < 9 && fields >> tokens[count]) ++count;
         Input input;
         if (count == 4 || count == 8) {
             std::string_view touch(tokens[--count]);
@@ -154,7 +279,7 @@ private:
                 if (!parseUnsigned(touch.substr(0, comma), coordinates[i])) return {};
                 if (i < 3) touch.remove_prefix(comma + 1);
             }
-            if (coordinates[0] >= 1920 || coordinates[1] >= 943 || coordinates[2] > 127 || coordinates[3] > 1) return {};
+            if (coordinates[0] >= 1920 || coordinates[1] >= 1080 || coordinates[2] > 127 || coordinates[3] > 1) return {};
             input.hasTouch = true;
             input.touchX = static_cast<std::uint16_t>(coordinates[0]);
             input.touchY = static_cast<std::uint16_t>(coordinates[1]);
@@ -216,6 +341,11 @@ private:
     std::uint64_t nextPoll = 0;
     std::uint64_t started = 0;
     std::vector<Event> events;
+    Input inherited;
+    std::vector<std::pair<std::uint64_t, Input>> history;
+    std::uint64_t reportedAt = 0;
+    Input reported;
+    static constexpr std::size_t HistoryLimit = 64;
 };
 }
 

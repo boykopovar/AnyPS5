@@ -1,13 +1,21 @@
 #include "prx/libSceAudioSystem/libSceAudioSystem.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <stdexcept>
 
 namespace {
+
+void ClobberErrno(std::uintptr_t, std::size_t) {
+    errno = 99;
+}
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -39,9 +47,21 @@ void Store(std::int32_t value) {
     Require(libSceAudioSystemUnknown_uoPBJTVWhrg_nid_no_patch(value) == 0, "uoPBJTVWhrg result");
 }
 
+template <typename TFunction>
+void RequireGuestFault(TFunction function, const char* message) {
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        if (std::strstr(error.what(), "called with an input the console module faults on") != nullptr) return;
+    }
+    Require(false, message);
+}
+
 }
 
 int main() {
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
     auto* out = static_cast<std::int32_t*>(GuestHeap::GuestHeapAllocate_nid_postfix(sizeof(std::int32_t)));
     Require(out != nullptr, "guest allocation failed");
 
@@ -64,6 +84,30 @@ int main() {
     Require(Taken(out) == 11, "a zero value blocked the next one");
     Require(Stored(out) == static_cast<std::int32_t>(0x80000000), "the pending value changed the stored one");
 
+    Store(100);
+    Require(Stored(out) == 100, "second stored value was not returned");
+    Give(200);
+    Require(Taken(out) == 200, "second pending value was not taken");
+    Require(Taken(out) == 0, "second take did not clear pending value");
+    errno = 71;
+    Require(Stored(out) == 100, "second take altered stored value");
+    Require(errno == 71, "mS9gpe47Eio preserved errno on success");
+    errno = 71;
+    Require(Taken(out) == 0, "pending read after clear with errno");
+    Require(errno == 71, "FkFcs7NTFDo preserved errno on success");
+    errno = 71;
+    RequireGuestFault([&] { libSceAudioSystemUnknown_mS9gpe47Eio_nid_no_patch(reinterpret_cast<std::int32_t*>(0x10)); }, "mS9gpe47Eio did not report an unmapped output as a guest fault");
+    Require(errno == 71, "mS9gpe47Eio preserved errno on unmapped output");
+    errno = 71;
+    RequireGuestFault([&] { libSceAudioSystemUnknown_FkFcs7NTFDo_nid_no_patch(reinterpret_cast<std::int32_t*>(0x10)); }, "FkFcs7NTFDo did not report an unmapped output as a guest fault");
+    Require(errno == 71, "FkFcs7NTFDo preserved errno on unmapped output");
+    const std::uint64_t reportedBefore = NotImplementedCalls_nid_no_patch();
+    RequireGuestFault([&] { libSceAudioSystemUnknown_mS9gpe47Eio_nid_no_patch(reinterpret_cast<std::int32_t*>(0x10)); }, "mS9gpe47Eio did not report a second unmapped output as a guest fault");
+    RequireGuestFault([&] { libSceAudioSystemUnknown_FkFcs7NTFDo_nid_no_patch(reinterpret_cast<std::int32_t*>(0x10)); }, "FkFcs7NTFDo did not report a second unmapped output as a guest fault");
+    Require(NotImplementedCalls_nid_no_patch() == reportedBefore, "an unmapped output slot was reported as an unimplemented export");
+
     std::puts("AudioSystem value slot tests passed");
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     return 0;
 }

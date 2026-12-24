@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/DisplayBuffer.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GpuIndex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Presentation.hpp"
@@ -7,8 +8,13 @@
 #include "VulkanTestDevice.hpp"
 #include <SDL_loadso.h>
 #ifdef _WIN32
+#define SDL_MAIN_HANDLED
+#include <SDL.h>
+#include <SDL_vulkan.h>
 #include <windows.h>
 #endif
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +22,7 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -82,6 +89,45 @@ void drawableSize(void* context, std::uint32_t* width, std::uint32_t* height) {
     *height = headless->height;
 }
 
+#ifdef _WIN32
+struct HiddenWindow {
+    SDL_Window* window = nullptr;
+    std::vector<const char*> extensions;
+
+    HiddenWindow(std::uint32_t width, std::uint32_t height) {
+        SDL_SetMainReady();
+        if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) return;
+        window = SDL_CreateWindow("present upscale", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, static_cast<int>(width), static_cast<int>(height), SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN);
+        unsigned count = 0;
+        if (window == nullptr || !SDL_Vulkan_GetInstanceExtensions(window, &count, nullptr)) return;
+        extensions.resize(count);
+        if (!SDL_Vulkan_GetInstanceExtensions(window, &count, extensions.data())) extensions.clear();
+    }
+
+    ~HiddenWindow() {
+        if (window != nullptr) SDL_DestroyWindow(window);
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    }
+
+    HiddenWindow(const HiddenWindow&) = delete;
+    HiddenWindow& operator=(const HiddenWindow&) = delete;
+};
+
+VkSurfaceKHR createWindowSurface(void* context, VkInstance instance) {
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    Require(SDL_Vulkan_CreateSurface(static_cast<HiddenWindow*>(context)->window, instance, &surface) == SDL_TRUE, "SDL_Vulkan_CreateSurface failed");
+    return surface;
+}
+
+void windowDrawableSize(void* context, std::uint32_t* width, std::uint32_t* height) {
+    int w = 0;
+    int h = 0;
+    SDL_Vulkan_GetDrawableSize(static_cast<HiddenWindow*>(context)->window, &w, &h);
+    *width = static_cast<std::uint32_t>(w);
+    *height = static_cast<std::uint32_t>(h);
+}
+#endif
+
 bool headlessSurfaces(PFN_vkGetInstanceProcAddr resolve) {
     const auto enumerate = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(resolve(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
     if (enumerate == nullptr) return false;
@@ -93,6 +139,111 @@ bool headlessSurfaces(PFN_vkGetInstanceProcAddr resolve) {
         if (std::strcmp(extension.extensionName, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME) == 0) return true;
     }
     return false;
+}
+
+bool headlessDriver(VkDriverId driver) {
+    switch (driver) {
+        case VK_DRIVER_ID_MESA_RADV:
+        case VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA:
+        case VK_DRIVER_ID_MESA_LLVMPIPE:
+        case VK_DRIVER_ID_MOLTENVK:
+        case VK_DRIVER_ID_MESA_VENUS:
+        case VK_DRIVER_ID_MESA_NVK:
+        case VK_DRIVER_ID_MESA_HONEYKRISP:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool namesDevice(std::string_view name, std::string_view request) {
+    return std::search(name.begin(), name.end(), request.begin(), request.end(), [](char left, char right) {
+        return std::tolower(static_cast<unsigned char>(left)) == std::tolower(static_cast<unsigned char>(right));
+    }) != name.end();
+}
+
+struct Candidate {
+    std::string name;
+    VkPhysicalDeviceType type;
+    bool headless;
+    std::size_t index;
+};
+
+std::vector<Candidate> candidates(PFN_vkGetInstanceProcAddr resolve) {
+    const auto create = reinterpret_cast<PFN_vkCreateInstance>(resolve(VK_NULL_HANDLE, "vkCreateInstance"));
+    Require(create != nullptr, "vkCreateInstance is unavailable");
+    VkApplicationInfo application{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    application.apiVersion = VK_API_VERSION_1_2;
+    VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    info.pApplicationInfo = &application;
+#ifdef __APPLE__
+    const char* portability = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+    info.flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    info.enabledExtensionCount = 1;
+    info.ppEnabledExtensionNames = &portability;
+#endif
+    VkInstance instance = VK_NULL_HANDLE;
+    Require(create(&info, nullptr, &instance) == VK_SUCCESS, "vkCreateInstance failed");
+    const auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(resolve(instance, "vkDestroyInstance"));
+    struct Destroy { VkInstance instance; PFN_vkDestroyInstance destroy; ~Destroy() { destroy(instance, nullptr); } } release{instance, destroy};
+    const auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(resolve(instance, "vkEnumeratePhysicalDevices"));
+    const auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(resolve(instance, "vkGetPhysicalDeviceProperties"));
+    const auto properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(resolve(instance, "vkGetPhysicalDeviceProperties2"));
+    Require(enumerate != nullptr && properties != nullptr && properties2 != nullptr, "the Vulkan device queries are unavailable");
+    std::uint32_t count = 0;
+    Require(enumerate(instance, &count, nullptr) == VK_SUCCESS, "vkEnumeratePhysicalDevices failed");
+    std::vector<VkPhysicalDevice> devices(count);
+    Require(enumerate(instance, &count, devices.data()) == VK_SUCCESS, "vkEnumeratePhysicalDevices failed");
+    devices.resize(count);
+    std::vector<Candidate> found;
+    for (std::size_t index = 0; index < devices.size(); ++index) {
+        const auto physical = devices[index];
+        VkPhysicalDeviceProperties device{};
+        properties(physical, &device);
+        if (device.apiVersion < VK_API_VERSION_1_1) continue;
+        bool headless = false;
+        if (device.apiVersion >= VK_API_VERSION_1_2) {
+            VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+            VkPhysicalDeviceProperties2 queried{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            queried.pNext = &driver;
+            properties2(physical, &queried);
+            headless = headlessDriver(driver.driverID);
+        }
+        found.push_back({device.deviceName, device.deviceType, headless, index});
+    }
+    return found;
+}
+
+int rank(VkPhysicalDeviceType type) {
+    switch (type) {
+        case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return 3;
+        case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return 2;
+        case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return 1;
+        default: return 0;
+    }
+}
+
+std::string headlessDevice(PFN_vkGetInstanceProcAddr resolve) {
+    const auto found = candidates(resolve);
+    const char* requested = std::getenv("ANYPS5_GPU");
+    std::string name = requested != nullptr ? requested : "";
+    if (const auto requestedIndex = AgcDriver::RequestedGpuIndex()) {
+        const auto indexed = std::find_if(found.begin(), found.end(), [&](const Candidate& candidate) { return candidate.index == *requestedIndex; });
+        if (indexed == found.end() || !indexed->headless || (!name.empty() && !namesDevice(indexed->name, name))) return std::string();
+        return indexed->name;
+    }
+    if (name.empty()) {
+        int best = -1;
+        for (const auto& candidate : found) {
+            if (candidate.headless && rank(candidate.type) > best) {
+                best = rank(candidate.type);
+                name = candidate.name;
+            }
+        }
+        if (name.empty()) return name;
+    }
+    const bool unlisted = std::any_of(found.begin(), found.end(), [&](const Candidate& candidate) { return !candidate.headless && namesDevice(candidate.name, name); });
+    return unlisted ? std::string() : name;
 }
 
 void setEnvironment(const char* name, const char* value) {
@@ -150,12 +301,36 @@ void presentWithPlane(const AgcDriver::PresentationWindow& window) {
     Require(VulkanDevice::PresentCounts().planes - planes == 1u, "FSR with an overlay plane: the plane was not composited over the upscaled output");
 }
 
+void runChecks(const AgcDriver::PresentationWindow& window) {
+    setEnvironment("ANYPS5_OVERLAY", "");
+    setEnvironment("ANYPS5_OVERLAY_POS", "");
+    for (const bool fsr : {false, true}) {
+        for (const bool overlay : {false, true}) presentWithOverlay(window, fsr, overlay);
+    }
+    setUpscale("fsr");
+    {
+        VulkanDevice device(&window);
+        expectUpscaled(device, 3840, 2160, false, "FSR ran on a 3840x2160 display buffer in a 1084x610 window, where it cannot upscale");
+        expectUpscaled(device, 1084, 610, false, "FSR ran on a display buffer the size of its window");
+        expectUpscaled(device, 960, 540, true, "FSR did not upscale a 960x540 display buffer into a 1084x610 window");
+        expectUpscaled(device, 1920, 1080, false, "FSR ran again once the display buffer was larger than the window");
+    }
+    presentWithPlane(window);
+    setUpscale("");
+    {
+        VulkanDevice device(&window);
+        expectUpscaled(device, 960, 540, false, "FSR ran with ANYPS5_UPSCALE empty");
+    }
+}
+
 }
 
 int main() {
     try {
 #ifdef _WIN32
         void* library = SDL_LoadObject("vulkan-1.dll");
+#elif defined(__APPLE__)
+        void* library = SDL_LoadObject("libvulkan.1.dylib");
 #else
         void* library = SDL_LoadObject("libvulkan.so.1");
 #endif
@@ -164,31 +339,28 @@ int main() {
             std::printf("skipped, no usable Vulkan device\n");
             return VulkanTestSkipped;
         }
-        if (!headlessSurfaces(resolve)) {
+        const auto device = headlessSurfaces(resolve) ? headlessDevice(resolve) : std::string();
+        if (!device.empty()) {
+            setEnvironment("ANYPS5_GPU", device.c_str());
+            Headless headless{1084, 610, resolve};
+            const char* extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME};
+            runChecks(AgcDriver::PresentationWindow{&headless, extensions, createSurface, drawableSize, 3840, 2160, nullptr});
+        } else {
+#ifdef _WIN32
+            if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+            HiddenWindow hidden(1084, 610);
+            std::uint32_t width = 0;
+            std::uint32_t height = 0;
+            if (hidden.window != nullptr) windowDrawableSize(&hidden, &width, &height);
+            if (hidden.extensions.empty() || width != 1084 || height != 610) {
+                std::printf("skipped, the device lacks %s and no hidden 1084x610 window surface is available (drawable %ux%u)\n", VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME, width, height);
+                return VulkanTestSkipped;
+            }
+            runChecks(AgcDriver::PresentationWindow{&hidden, hidden.extensions, createWindowSurface, windowDrawableSize, 3840, 2160, nullptr});
+#else
             std::printf("skipped, the device lacks %s\n", VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME);
             return VulkanTestSkipped;
-        }
-        Headless headless{1084, 610, resolve};
-        const char* extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME};
-        const AgcDriver::PresentationWindow window{&headless, extensions, createSurface, drawableSize, 3840, 2160, nullptr};
-        setEnvironment("ANYPS5_OVERLAY", "");
-        setEnvironment("ANYPS5_OVERLAY_POS", "");
-        for (const bool fsr : {false, true}) {
-            for (const bool overlay : {false, true}) presentWithOverlay(window, fsr, overlay);
-        }
-        setUpscale("fsr");
-        {
-            VulkanDevice device(&window);
-            expectUpscaled(device, 3840, 2160, false, "FSR ran on a 3840x2160 display buffer in a 1084x610 window, where it cannot upscale");
-            expectUpscaled(device, 1084, 610, false, "FSR ran on a display buffer the size of its window");
-            expectUpscaled(device, 960, 540, true, "FSR did not upscale a 960x540 display buffer into a 1084x610 window");
-            expectUpscaled(device, 1920, 1080, false, "FSR ran again once the display buffer was larger than the window");
-        }
-        presentWithPlane(window);
-        setUpscale("");
-        {
-            VulkanDevice device(&window);
-            expectUpscaled(device, 960, 540, false, "FSR ran with ANYPS5_UPSCALE empty");
+#endif
         }
         std::cout << "FSR presents only where it upscales, with and without the performance overlay, and an overlay plane is composited over its output\n";
         return 0;
