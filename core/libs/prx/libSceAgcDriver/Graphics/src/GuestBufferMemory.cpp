@@ -222,6 +222,15 @@ void SetHeapMirrorBudget(std::uint64_t bytes) {
     testHeapMirrorBudget.store(bytes, std::memory_order_release);
 }
 
+std::uint64_t HeapMirrorSlabBudget() {
+    static const std::uint64_t bytes = [] {
+        const char* value = std::getenv("APS5_HEAP_MIRROR_MIB");
+        return (value ? std::strtoull(value, nullptr, 10) : 24576ull) << 20u;
+    }();
+    const auto test = testHeapMirrorBudget.load(std::memory_order_acquire);
+    return test != 0 ? test : bytes;
+}
+
 bool unlessZero(const char* text) {
     return text == nullptr || *text != '0';
 }
@@ -1552,9 +1561,14 @@ const char* prepareSettleBatch(const Context& context, ImportSettle& settle, Set
     return nullptr;
 }
 
+void forgetFailedSettle(HostImports& state, std::uint64_t base) {
+    state.pendingSettles.erase(base);
+    if (const auto import = state.imports.find(base); import != state.imports.end() && import->second.unwatched) import->second.settleOnDemand = true;
+}
+
 void dropWantedSettles(HostImports& state) {
     for (const auto base : state.settleWanted) {
-        if (const auto settle = state.pendingSettles.find(base); settle != state.pendingSettles.end() && settle->second.phase == SettlePhase::Wanted) state.pendingSettles.erase(settle);
+        if (const auto settle = state.pendingSettles.find(base); settle != state.pendingSettles.end() && settle->second.phase == SettlePhase::Wanted) forgetFailedSettle(state, base);
     }
     state.settleWanted.clear();
 }
@@ -1572,7 +1586,7 @@ void submitSettleBatch(const Context& context, HostImports& state) {
     const auto fail = [&](const char* step) {
         for (const auto alias : batch.aliases) destroyBuffer(context.device, alias, nullptr);
         batch.aliases.clear();
-        for (const auto base : batch.bases) state.pendingSettles.erase(base);
+        for (const auto base : batch.bases) forgetFailedSettle(state, base);
         batch.bases.clear();
         dropWantedSettles(state);
         std::fprintf(stderr, "[gpu] settling host imports under %llu KiB without waiting failed at %s (%d); they stay compared\n", static_cast<unsigned long long>(PrivateSettleFloorBytes() >> 10u), step, static_cast<int>(result));
@@ -1626,7 +1640,7 @@ void reapSettleBatches(const Context& context, HostImports& state) {
             const auto settle = state.pendingSettles.find(base);
             if (settle == state.pendingSettles.end() || settle->second.phase != SettlePhase::Submitted || settle->second.batch != index || settle->second.device != context.device) continue;
             if (result != VK_SUCCESS) {
-                state.pendingSettles.erase(settle);
+                forgetFailedSettle(state, base);
                 continue;
             }
             settle->second.phase = SettlePhase::Settled;
@@ -1700,8 +1714,8 @@ void settleUnwatchedImports(const Context& context, HostImports& state) {
     submitSettleBatch(context, state);
 }
 
-void settleImportsNow(const Context& context, HostImports& state, std::uint64_t begin, std::uint64_t end) {
-    if (context.settleQueue == VK_NULL_HANDLE || context.settleQueueMutex == nullptr || !GuestMemory::GpuMutex().HeldByThisThread()) return;
+bool settleImportsNow(const Context& context, HostImports& state, std::uint64_t begin, std::uint64_t end) {
+    if (context.settleQueue == VK_NULL_HANDLE || context.settleQueueMutex == nullptr || !GuestMemory::GpuMutex().HeldByThisThread()) return true;
     std::vector<std::uint64_t> needed;
     auto it = state.imports.lower_bound(begin);
     if (it != state.imports.begin()) --it;
@@ -1720,7 +1734,7 @@ void settleImportsNow(const Context& context, HostImports& state, std::uint64_t 
         }
         needed.push_back(it->first);
     }
-    if (needed.empty()) return;
+    if (needed.empty()) return true;
     auto& deviceSettle = settleFor(context, state);
     const auto wanted = [&] {
         return std::any_of(needed.begin(), needed.end(), [&](std::uint64_t base) {
@@ -1741,6 +1755,10 @@ void settleImportsNow(const Context& context, HostImports& state, std::uint64_t 
     }
     reapSettleBatches(context, state);
     rewatchSettledImports(state);
+    return std::none_of(needed.begin(), needed.end(), [&](std::uint64_t base) {
+        const auto import = state.imports.find(base);
+        return import != state.imports.end() && import->second.settleOnDemand;
+    });
 }
 #endif
 
@@ -2869,6 +2887,9 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     }
     if (alignment == 0 || base % alignment != 0 || bytes % alignment != 0) return nullptr;
     if (const auto limit = importMaxBytes.load(std::memory_order_relaxed); limit != 0 && bytes > limit) return nullptr;
+#ifdef __APPLE__
+    if (GuestWriteWatch::GuestWriteWatchResolveReadTrapsLater_nid_postfix(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(bytes))) return nullptr;
+#endif
 #ifdef _WIN32
     if (aliasOverlapsDirectImport(state, base, bytes)) {
         const auto pages = importPages(base, bytes);
@@ -3637,7 +3658,8 @@ SnapshotCopies& SnapshotCopyCache() {
     return copies;
 }
 
-std::shared_ptr<Buffer> snapshotCopy(const Context& context, std::uint64_t address, std::span<const std::byte> bytes, VkBufferUsageFlags usage) {
+std::shared_ptr<Buffer> snapshotCopy(const Context& context, std::uint64_t address, std::span<const std::byte> bytes, VkBufferUsageFlags usage, bool& copied) {
+    copied = false;
     auto& copies = SnapshotCopyCache();
     std::lock_guard lock(copies.mutex);
     if (copies.device != context.device) {
@@ -3656,6 +3678,7 @@ std::shared_ptr<Buffer> snapshotCopy(const Context& context, std::uint64_t addre
     }
     auto buffer = std::make_shared<Buffer>(context, bytes.size(), usage);
     std::memcpy(buffer->Bytes().data(), bytes.data(), bytes.size());
+    copied = true;
     if (bytes.size() > SnapshotCopies::Budget) return buffer;
     while (!copies.recency.empty() && (copies.bytes + bytes.size() > SnapshotCopies::Budget || copies.entries.size() >= SnapshotCopies::MaxEntries)) {
         const auto oldest = copies.entries.find(copies.recency.front());
@@ -3838,6 +3861,7 @@ std::shared_ptr<Buffer> refreshSparseUpload(const Context& context, const Upload
     }
     static const bool trace = std::getenv("APS5_TRACE_BIGBUF") != nullptr;
     if (trace) std::fprintf(stderr, "[sparse-refresh] begin=%llx bytes=%zu exclusive=%d tracked=%zu compared=%zu copied=%zu\n", static_cast<unsigned long long>(std::get<0>(key)), std::get<1>(key), exclusive, tracked, compared, copied);
+    AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::BufferUpload, copied);
     return buffer;
 }
 
@@ -3881,13 +3905,22 @@ bool mirrorsEnabled() {
     return !disabled;
 }
 
+std::atomic<std::uint64_t> heapMirrorMemoryLimit{std::numeric_limits<std::uint64_t>::max()};
+
+std::atomic<std::int64_t> heapMirrorLimitLoweredMs{0};
+
 std::uint64_t heapMirrorBudget() {
-    if (const auto test = testHeapMirrorBudget.load(std::memory_order_acquire); test != 0) return test;
+    auto limit = heapMirrorMemoryLimit.load(std::memory_order_acquire);
+    if (limit != std::numeric_limits<std::uint64_t>::max()) {
+        const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (nowMs - heapMirrorLimitLoweredMs.load(std::memory_order_acquire) >= 30000 && heapMirrorMemoryLimit.compare_exchange_strong(limit, std::numeric_limits<std::uint64_t>::max(), std::memory_order_acq_rel)) limit = std::numeric_limits<std::uint64_t>::max();
+    }
+    if (const auto test = testHeapMirrorBudget.load(std::memory_order_acquire); test != 0) return std::min(test, limit);
     static const std::uint64_t bytes = [] {
         const char* value = std::getenv("APS5_HEAP_MIRROR_MIB");
         return (value ? std::strtoull(value, nullptr, 10) : 24576ull) << 20u;
     }();
-    return bytes;
+    return std::min(bytes, limit);
 }
 
 std::string heapMirrorError(std::uint64_t address, std::uint64_t bytes, std::uint64_t held, std::string_view reason) {
@@ -3968,10 +4001,30 @@ void reserveHeapBytes(std::uint64_t address, std::uint64_t bytes, std::uint64_t 
                 state.heapBytes += need;
                 return;
             }
+            if (attempt != 0 && (held == 0 || heapMirrorBudget() < HeapMirrorSlabBudget()) && held + need <= HeapMirrorSlabBudget()) {
+                state.heapBytes += need;
+                return;
+            }
             if (attempt != 0) throw std::runtime_error(heapMirrorError(address, bytes, held, "past the budget"));
         }
         sweepMirrors(need, address);
     }
+}
+
+bool shrinkHeapMirrorBudget(const std::runtime_error& error) {
+    constexpr std::uint64_t step = std::uint64_t{256} << 20u;
+    if (dynamic_cast<const HeapMirrorSlabRefused*>(&error) == nullptr) return false;
+    auto& state = Mirrors();
+    std::uint64_t held = 0;
+    {
+        std::lock_guard lock(state.mutex);
+        held = state.heapBytes;
+    }
+    if (held <= step) return false;
+    heapMirrorLimitLoweredMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_release);
+    heapMirrorMemoryLimit.store(held - step, std::memory_order_release);
+    std::fprintf(stderr, "[gpu] device memory refused a heap mirror slab; heap mirror budget lowered to %llu MiB\n", static_cast<unsigned long long>((held - step) >> 20u));
+    return true;
 }
 
 void growResident(ImageMirror& mirror, const GuestRuns& runs) {
@@ -3984,7 +4037,7 @@ void growResident(ImageMirror& mirror, const GuestRuns& runs) {
         {
             std::lock_guard lock(state.mutex);
             if (!mirror.listed) break;
-            if (state.heapBytes + need <= heapMirrorBudget()) {
+            if (state.heapBytes + need <= heapMirrorBudget() || (attempt != 0 && (state.heapBytes <= mirror.accounted || heapMirrorBudget() < HeapMirrorSlabBudget()) && state.heapBytes + need <= HeapMirrorSlabBudget())) {
                 state.heapBytes += need;
                 mirror.accounted += need;
                 counted = true;
@@ -3994,9 +4047,20 @@ void growResident(ImageMirror& mirror, const GuestRuns& runs) {
         }
         sweepMirrors(need, mirror.base);
     }
-    try {
+    bool waive = false;
+    for (int attempt = 0;; ++attempt) try {
+        const WaiveHeapMirrorSlabRefusal waived(waive);
         mirror.resident->Bind(runs);
+        break;
     } catch (const std::runtime_error& error) {
+        if (attempt < 8 && shrinkHeapMirrorBudget(error)) {
+            sweepMirrors(need, mirror.base);
+            continue;
+        }
+        if (!waive && dynamic_cast<const HeapMirrorSlabRefused*>(&error) != nullptr) {
+            waive = true;
+            continue;
+        }
         std::uint64_t held = 0;
         {
             std::lock_guard lock(state.mutex);
@@ -4063,19 +4127,24 @@ bool compareBlock(const RefreshBlock& block) {
         auto* target = block.mirror->buffer->Bytes().data() + offset;
         if (block.fill == SparseZero) std::memset(target, 0, block.length);
         else std::memcpy(target, guest, block.length);
+        AgcDriver::PerformanceTrace::Transferred(block.mirror->heap ? AgcDriver::TransferReason::ResidentMirror : AgcDriver::TransferReason::InputMirror, block.length);
         return true;
     }
     if (block.mirror->heap) {
         const auto index = static_cast<std::size_t>(block.address / 65536 - block.mirror->base / 65536);
         auto* target = block.mirror->buffer->Bytes().data() + offset;
         const bool same = block.generation != 0 && std::memcmp(target, guest, block.length) == 0;
-        if (!same) std::memcpy(target, guest, block.length);
+        if (!same) {
+            std::memcpy(target, guest, block.length);
+            AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::ResidentMirror, block.length);
+        }
         block.mirror->generations[index] = block.generation;
         return !same;
     }
     if (std::memcmp(block.mirror->shadow.data() + offset, guest, block.length) == 0) return false;
     std::memcpy(block.mirror->buffer->Bytes().data() + offset, guest, block.length);
     std::memcpy(block.mirror->shadow.data() + offset, guest, block.length);
+    AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::InputMirror, block.length);
     return true;
 }
 
@@ -4623,9 +4692,20 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
         if (context.sparseBinding && context.sparseResidencyBuffer && context.sparseResidencyAliased) backed = GuestNonzeroBlocks(sparse ? clipPieces(pieces, mirror->base, mirror->base + mirror->bytes) : GuestRuns{{mirror->base, mirror->base + mirror->bytes}});
         auto need = blockBytes(backed);
         reserveHeapBytes(selected.address, selected.bytes, need);
-        try {
+        bool waive = false;
+        for (int attempt = 0;; ++attempt) try {
+            const WaiveHeapMirrorSlabRefusal waived(waive);
             mirror->resident = ResidentBuffer::Create(context, mirror->base, mirror->bytes, backed);
+            break;
         } catch (const std::runtime_error& error) {
+            if (attempt < 8 && shrinkHeapMirrorBudget(error)) {
+                sweepMirrors(need, selected.address);
+                continue;
+            }
+            if (!waive && dynamic_cast<const HeapMirrorSlabRefused*>(&error) != nullptr) {
+                waive = true;
+                continue;
+            }
             std::uint64_t held = 0;
             {
                 std::lock_guard lock(state.mutex);
@@ -4697,6 +4777,7 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
             cursor = static_cast<std::size_t>(last - mirror->base);
         }
         if (sparse) std::memset(target.data() + cursor, 0, target.size() - cursor);
+        AgcDriver::PerformanceTrace::Transferred(heap ? AgcDriver::TransferReason::ResidentMirror : AgcDriver::TransferReason::InputMirror, target.size());
         mirror->committed = std::move(pieces);
     }
     if (range->HostWritable() && !heap) mirror->shadow.assign(mirror->buffer->Bytes().begin(), mirror->buffer->Bytes().end());
@@ -6009,22 +6090,23 @@ bool WatchedAfterSettle(const Context& context, std::uint64_t address, std::size
     return GuestMemory::Watched(address, bytes);
 }
 
-void SettleOwnImports(const Context& context, std::uint64_t address, std::size_t bytes) {
+bool SettleOwnImports(const Context& context, std::uint64_t address, std::size_t bytes) {
 #ifdef _WIN32
-    if (context.hostImportAlignment == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address || !GuestMemory::GpuMutex().HeldByThisThread()) return;
+    if (context.hostImportAlignment == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address || !GuestMemory::GpuMutex().HeldByThisThread()) return true;
     ensurePinWaiter();
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
-    if (state.device != context.device) return;
+    if (state.device != context.device) return true;
     if (importsStale(context, state)) {
         const auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
         refreshImports(context, state, lease);
     }
-    settleImportsNow(context, state, address, address + bytes);
+    return settleImportsNow(context, state, address, address + bytes);
 #else
     static_cast<void>(context);
     static_cast<void>(address);
     static_cast<void>(bytes);
+    return true;
 #endif
 }
 
@@ -6182,6 +6264,10 @@ bool RegisteredReadableCovers(std::uint64_t address, std::size_t bytes, std::vec
 
 std::uint64_t RegisteredReadableEnd(std::uint64_t address) {
     return GuestAllocations::GuestAllocationsRegisteredReadableEnd_nid_postfix(address, 1, nullptr);
+}
+
+std::uint64_t RegisteredReadableRunEnd(std::uint64_t address, std::uint64_t bytes) {
+    return GuestAllocations::GuestAllocationsRegisteredReadableRunEnd_nid_postfix(address, bytes);
 }
 
 std::uint64_t HostImportSetGeneration() {
@@ -8671,6 +8757,11 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
         copyRegion(region, addressable);
         if (profile) copyUs += microsecondsSince(copyStart);
     }
+    if (AgcDriver::PerformanceTrace::Recording()) {
+        for (const auto& region : regions) {
+            if (region.direct != nullptr) AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::HostImportBound, inPlaceEnd(region) - region.begin);
+        }
+    }
     if (addressable) StoreDepthExpandWrites(context);
     if (heapsEnd > heapsBegin) {
         const auto queried = static_cast<std::size_t>(heapsEnd - heapsBegin);
@@ -8855,7 +8946,8 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
     }
     // A buffer made by UploadPrepare for a GPU copy that fell back here (its import went) is kept.
     const bool shared = region.buffer == nullptr && !region.hostBacked && !region.writable && !region.sparse && region.bufferEnd == 0 && region.snapshot.size() == bytes;
-    if (shared) region.buffer = snapshotCopy(context, region.begin, region.snapshot, usage);
+    bool snapshotCopied = false;
+    if (shared) region.buffer = snapshotCopy(context, region.begin, region.snapshot, usage, snapshotCopied);
     else if (region.buffer == nullptr) region.buffer = std::make_shared<Buffer>(context, static_cast<std::size_t>(allocated), usage);
     const auto readStart = std::chrono::steady_clock::now();
     if (profile) allocateUs.fetch_add(microsecondsSince(allocateStart), std::memory_order_relaxed);
@@ -8902,9 +8994,10 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
     }
     else {
         if (!shared) std::memcpy(region.buffer->Bytes().data(), region.snapshot.data(), region.snapshot.size());
-        readBytes += region.snapshot.size();
+        if (!shared || snapshotCopied) readBytes += region.snapshot.size();
     }
     if (sparseSpans) insertUploaded(context, region.begin, region.backed, allocated, usage, region.buffer, 0, std::move(sparseSpans));
+    AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::BufferUpload, readBytes);
     region.snapshot.clear();
     if (uploadGeneration != 0 && uploadUnchanged(region.begin, region.sparse, region.backed, static_cast<std::size_t>(allocated), uploadGeneration)) insertUploaded(context, region.begin, region.backed, static_cast<std::size_t>(allocated), usage, region.buffer, uploadGeneration);
     if (profile) readUs.fetch_add(microsecondsSince(readStart), std::memory_order_relaxed);
@@ -9348,6 +9441,7 @@ void recordPassShadowCopyBack(const Context& context, PassShadow& shadow, Record
     for (const auto& [from, to] : owed) {
         recordStagedCopyBack(context, recorder, commands, StagedCopyBack{shadow.buffer, shadow.snapshot, shadow.copySource, shadow.copySourceBase, shadow.copySourceAddress, shadow.begin, shadow.end}, from, to);
         copiedBytes += to - from;
+        AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::StagingCopyBack, to - from);
         if (profile) {
             Copies().gpuCopyBacks.fetch_add(1, std::memory_order_relaxed);
             Copies().gpuCopyBackBytes.fetch_add(to - from, std::memory_order_relaxed);
@@ -9672,6 +9766,7 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
             }
         } else {
             CopyBuffer(context, commands, copySource, copyOffset, region->buffer->Handle(), 0, bytes);
+            AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::StagingCopyIn, bytes);
         }
         if (region->resident) {
             residentCopied(region->begin, region->end, region->buffer);
@@ -9826,6 +9921,7 @@ void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
             // would have stored there itself had the range been bindable.
             recordStagedCopyBack(context, recorder, commands, StagedCopyBack{region.buffer, region.shadowCopy, region.copySource, region.copySourceBase, region.copySourceAddress, region.begin, region.end}, from, to);
             copiedBytes += to - from;
+            AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::StagingCopyBack, to - from);
             if (region.resident && residentShadowed(region.begin, region.end, region.buffer)) {
                 auto readback = std::make_shared<Buffer>(context, to - from, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
                 RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
@@ -10312,9 +10408,8 @@ void GuestBufferMemory::FilterShadowOverlayWrites(std::span<const std::pair<std:
     ::AgcDriver::Graphics::FilterShadowOverlayWrites(context.device, shadowOverlays, pages);
 }
 
-void GuestBufferMemory::NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages, std::vector<std::pair<std::uint64_t, std::uint64_t>> coarse, std::uint64_t generation, bool complete) {
+void GuestBufferMemory::NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages, std::uint64_t generation, bool complete) {
     storedPages = mergeWrites(std::move(pages));
-    coarseStoredPages = mergeWrites(std::move(coarse));
     if (!complete && addressStores) {
         for (const auto& ov : shadowOverlays) StorageTexture::PublishShadowsOnly(ov.begin, static_cast<std::size_t>(ov.end - ov.begin), PublishScope::Whole, "address-based heaps");
     } else if (!shadowOverlays.empty() && !storedPages->empty() && generation != 0) {
@@ -10524,10 +10619,6 @@ std::span<const std::byte> GuestBufferMemory::heapReference(std::uint64_t begin)
 }
 
 void GuestBufferMemory::WriteBack() {
-    const auto coarselyMarked = [this](std::uint64_t address) {
-        const auto run = std::upper_bound(coarseStoredPages.begin(), coarseStoredPages.end(), address, [](std::uint64_t at, const std::pair<std::uint64_t, std::uint64_t>& candidate) { return at < candidate.second; });
-        return run != coarseStoredPages.end() && run->first < address + ShaderRecompiler::BdaAbi::StorePageBytes;
-    };
     Require(uploaded && !committed, "guest memory cannot be committed twice or before upload");
     const auto merged = mergeWrites(writes);
     const auto declared = addressStores ? mergeWrites(Pieces(writes.begin(), writes.begin() + static_cast<std::ptrdiff_t>(declaredWrites))) : Pieces{};
@@ -10604,10 +10695,7 @@ void GuestBufferMemory::WriteBack() {
                             std::vector<std::byte> current(static_cast<std::size_t>(last - first));
                             if (found) std::memcpy(current.data(), entry->data.data() + (first - at), current.size());
                             if (resident.Block(first) == nullptr) {
-                                if (!found) {
-                                    Require(coarselyMarked(at), "a page stored through an address into an unbound heap mirror block has no store page");
-                                    continue;
-                                }
+                                Require(found, "a page stored through an address into an unbound heap mirror block has no store page");
                                 store(first, current, maskedOriginal(*entry, at, first, current));
                                 tally.spilledBytes.fetch_add(current.size(), std::memory_order_relaxed);
                                 tally.comparedBytes.fetch_add(current.size(), std::memory_order_relaxed);
@@ -10630,6 +10718,7 @@ void GuestBufferMemory::WriteBack() {
                         Require(reference.size() == last - first, "heap mirror write-back has no reference");
                         if (storeRuns) tally.comparedBytes.fetch_add(last - first, std::memory_order_relaxed);
                         store(first, mapped(first, last), reference);
+                        AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::BufferWriteBack, last - first);
                     }
                     const auto pages = storeRuns && storedPages.has_value() ? clipPieces(*storedPages, begin, served) : Pieces{};
                     constexpr std::uint64_t page = ShaderRecompiler::BdaAbi::StorePageBytes;
@@ -10638,13 +10727,11 @@ void GuestBufferMemory::WriteBack() {
                             const auto first = std::max(at, from);
                             const auto last = std::min(at + page, to);
                             const auto entry = std::lower_bound(storePageEntries.begin(), storePageEntries.end(), at, [](const StorePage& candidate, std::uint64_t address) { return candidate.address < address; });
-                            if (entry == storePageEntries.end() || entry->address != at) {
-                                Require(coarselyMarked(at), "a page stored through an address into a copy-backed heap mirror has no store mask");
-                                continue;
-                            }
+                            Require(entry != storePageEntries.end() && entry->address == at, "a page stored through an address into a copy-backed heap mirror has no store mask");
                             const auto current = mapped(first, last);
                             store(first, current, maskedOriginal(*entry, at, first, current));
                             tally.maskedBytes.fetch_add(current.size(), std::memory_order_relaxed);
+                            AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::BufferWriteBack, current.size());
                             tally.comparedBytes.fetch_add(current.size(), std::memory_order_relaxed);
                         }
                     }
@@ -10655,6 +10742,7 @@ void GuestBufferMemory::WriteBack() {
             const auto current = mirror.buffer->Bytes().subspan(offset, length);
             GuestMemory::WriteChanged(begin, current, std::span<const std::byte>(mirror.shadow).subspan(offset, length));
             std::memcpy(mirror.shadow.data() + offset, current.data(), length);
+            AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::BufferWriteBack, length);
             continue;
         }
         if (region.gpuCopy) {
@@ -10676,6 +10764,7 @@ void GuestBufferMemory::WriteBack() {
             // sub-range are stored whole, which is what the copy-back would have done. There is no
             // reference copy to diff against (the copy in never passed through the CPU).
             GuestMemory::Write(begin, region.buffer->Bytes().subspan(static_cast<std::size_t>(begin - region.begin), static_cast<std::size_t>(end - begin)));
+            AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::BufferWriteBack, end - begin);
             if (profile) Copies().stagingStores.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
@@ -10686,6 +10775,7 @@ void GuestBufferMemory::WriteBack() {
             const auto first = static_cast<std::size_t>(begin - region.begin);
             const auto length = static_cast<std::size_t>(end - begin);
             storeChanged(begin, region.buffer->Bytes().subspan(first, length), std::span<const std::byte>(region.uploaded).subspan(static_cast<std::size_t>(begin - region.uploadedBegin), length), GuestMemory::WriteChangedKeepingGuest);
+            AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::BufferWriteBack, length);
             continue;
         }
         std::size_t packed = 0;
@@ -10695,6 +10785,7 @@ void GuestBufferMemory::WriteBack() {
             if (from < to) {
                 const auto length = static_cast<std::size_t>(to - from);
                 storeChanged(from, region.buffer->Bytes().subspan(static_cast<std::size_t>(from - region.begin), length), std::span<const std::byte>(region.uploaded).subspan(packed + static_cast<std::size_t>(from - first), length), GuestMemory::WriteChangedKeepingGuest);
+                AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::BufferWriteBack, length);
             }
             packed += static_cast<std::size_t>(last - first);
         }
@@ -10705,7 +10796,6 @@ void GuestBufferMemory::WriteBack() {
     releaseHeapReferences();
     heapReferenceCopies.clear();
     storedPages.reset();
-    coarseStoredPages.clear();
     storePageEntries.clear();
     for (auto& ov : shadowOverlays) ov.pin.reset();
     shadowOverlays.clear();
