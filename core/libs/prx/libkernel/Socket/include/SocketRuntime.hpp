@@ -35,6 +35,12 @@ bool Ready(int descriptor, bool write, std::int64_t* data, bool* eof);
 int Poll(KernelSocketPoll::Entry* entries, int count, int timeoutMilliseconds);
 #ifdef _WIN32
 bool PipeReady(int descriptor, short events, short& revents);
+struct Traffic {
+    std::uint64_t arrived = 0;
+    std::uint64_t unsizedReceives = 0;
+    std::uint64_t refusedSends = 0;
+};
+bool MeasureTraffic(int descriptor, bool write, Traffic& traffic);
 #endif
 struct Interest {
     int descriptor;

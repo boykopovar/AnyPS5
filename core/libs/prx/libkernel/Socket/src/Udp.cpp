@@ -169,6 +169,9 @@ struct Socket : KernelSocketPoll::NativeOwner {
     std::deque<Passage> passages;
     std::uint64_t sentUnits = 0;
     std::uint64_t receivedUnits = 0;
+    mutable std::atomic<std::uint64_t> received{0};
+    mutable std::atomic<std::uint64_t> unsizedReceives{0};
+    mutable std::atomic<std::uint64_t> refusedSends{0};
 #endif
 #ifdef __linux__
     bool connectPending = false;
@@ -191,6 +194,21 @@ struct Socket : KernelSocketPoll::NativeOwner {
 #endif
     }
 };
+#ifdef _WIN32
+void NoteReceive(const Socket& socket, std::int64_t result, int flags) {
+    if ((flags & GuestPeek) != 0) return;
+    if (result > 0) socket.received.fetch_add(static_cast<std::uint64_t>(result));
+    else if (socket.type != 1 && (result == 0 || WSAGetLastError() == WSAEMSGSIZE)) socket.unsizedReceives.fetch_add(1);
+}
+#endif
+int RefuseSend(const Socket& socket) {
+#ifdef _WIN32
+    socket.refusedSends.fetch_add(1);
+#else
+    static_cast<void>(socket);
+#endif
+    return 35;
+}
 int ReceiveError(const Socket& socket) {
 #ifdef _WIN32
     if (socket.type == 2 && (socket.family == 2 || socket.family == 28) && WSAGetLastError() == WSAECONNRESET) return 61;
@@ -645,7 +663,8 @@ void DropDatagram(const Socket& socket, int flags) {
     char probe[1];
     sockaddr_storage ignored{};
     socklen_t ignoredSize = sizeof(ignored);
-    ::recvfrom(socket.value, probe, sizeof(probe), NativeReceiveFlags(flags, socket.type), reinterpret_cast<sockaddr*>(&ignored), &ignoredSize);
+    const auto result = ::recvfrom(socket.value, probe, sizeof(probe), NativeReceiveFlags(flags, socket.type), reinterpret_cast<sockaddr*>(&ignored), &ignoredSize);
+    NoteReceive(socket, result, flags);
 }
 #else
 bool SourceFaults(const void* pointer, std::uint64_t length) {
@@ -1247,7 +1266,7 @@ int SequencedRoom(Socket& socket, std::uint64_t length, int flags) {
         unsigned long queued = 0;
         if (ioctlsocket(peer->value, FIONREAD, &queued)) return NativeError();
         if (queued < capacity) return 0;
-        if (nonblocking || (timeout != 0 && std::chrono::steady_clock::now() >= deadline)) return 35;
+        if (nonblocking || (timeout != 0 && std::chrono::steady_clock::now() >= deadline)) return RefuseSend(socket);
         Sleep(1);
     }
 }
@@ -1325,7 +1344,9 @@ bool LocalDatagram(const Socket& socket) {
 }
 int SendError(const Socket& socket) {
     const int error = SendError(socket.type);
-    return LocalDatagram(socket) && error == 35 ? 55 : error;
+    if (error != 35) return error;
+    RefuseSend(socket);
+    return LocalDatagram(socket) ? 55 : error;
 }
 int SocketSendFlags(Socket& socket, int flags) {
     std::lock_guard lock(socket.modeMutex);
@@ -1351,7 +1372,8 @@ int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1) {
         NativePollDescriptor entry{};
         entry.fd = socket.value;
         entry.events = static_cast<short>(send ? POLLWRNORM : POLLRDNORM);
-        return WSAPoll(&entry, 1, 0) == 0 ? 35 : 0;
+        if (WSAPoll(&entry, 1, 0) != 0) return 0;
+        return send ? RefuseSend(socket) : 35;
 #else
         return 0;
 #endif
@@ -1377,7 +1399,7 @@ int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1) {
         int milliseconds = -1;
         if (timeout != 0) {
             const auto left = deadline - std::chrono::steady_clock::now();
-            if (left <= std::chrono::steady_clock::duration::zero()) return 35;
+            if (left <= std::chrono::steady_clock::duration::zero()) return send ? RefuseSend(socket) : 35;
             milliseconds = static_cast<int>(std::min<std::int64_t>(std::chrono::ceil<std::chrono::milliseconds>(left).count(), INT_MAX));
         }
         NativePollDescriptor entries[2]{};
@@ -1568,7 +1590,7 @@ std::int64_t LedgerReceive(Socket& socket, char* buffer, std::uint64_t limit, in
                 queue.pop_front();
                 if (!stream) {
                     char probe = 0;
-                    ::recv(socket.value, &probe, 1, 0);
+                    NoteReceive(socket, ::recv(socket.value, &probe, 1, 0), 0);
                     ++socket.receivedUnits;
                 }
                 lock.unlock();
@@ -1582,6 +1604,7 @@ std::int64_t LedgerReceive(Socket& socket, char* buffer, std::uint64_t limit, in
                 queue.pop_front();
             } else {
                 const auto received = ::recv(socket.value, buffer + done, static_cast<int>(room), hostFlags);
+                NoteReceive(socket, received, flags);
                 const bool truncated = received < 0 && !stream && WSAGetLastError() == WSAEMSGSIZE;
                 if (received < 0 && !truncated) {
                     error = NativeError();
@@ -1911,6 +1934,27 @@ bool GuestSockets::Ready(int descriptor, bool write, std::int64_t* data, bool* e
     }
     return true;
 }
+
+#ifdef _WIN32
+bool GuestSockets::MeasureTraffic(int descriptor, bool write, Traffic& traffic) {
+    std::shared_ptr<Socket> socket;
+    {
+        std::lock_guard lock(socketsMutex);
+        const auto found = sockets.find(descriptor);
+        if (found == sockets.end()) return false;
+        socket = found->second;
+    }
+    traffic = Traffic{socket->received.load(), socket->unsizedReceives.load(), socket->refusedSends.load()};
+    if (write) return true;
+    if (Listening(*socket)) {
+        traffic.arrived += static_cast<std::uint64_t>(ListenQueueLength(socket->value));
+        return true;
+    }
+    unsigned long queued = 0;
+    if (ioctlsocket(socket->value, FIONREAD, &queued) == 0) traffic.arrived += queued;
+    return true;
+}
+#endif
 
 bool GuestSockets::PipeReadState(int descriptor, std::int64_t* data, bool* eof) {
 #ifdef _WIN32
@@ -2625,6 +2669,9 @@ int APS5_VABI accept_nid_postfix(int descriptor, void* address, std::uint32_t* l
     const auto native = ::accept(listener->value, address ? reinterpret_cast<sockaddr*>(&peer) : nullptr,
         address ? &size : nullptr);
     if (native == Invalid) return Fail(NativeError());
+#ifdef _WIN32
+    listener->received.fetch_add(1);
+#endif
     Socket guard(native, listener->family, listener->type);
     try {
         auto accepted = std::make_shared<Socket>(native, listener->family, listener->type);
@@ -2737,6 +2784,7 @@ std::int64_t APS5_VABI recv_nid_postfix(int descriptor, void* buffer, std::uint6
     const auto result = ::recv(socket->value, static_cast<char*>(buffer), static_cast<int>(limit),
         NativeReceiveFlags(flags, socket->type));
 #ifdef _WIN32
+    NoteReceive(*socket, result, flags);
     if (result < 0 && (socket->type == 2 || socket->type == 5) && WSAGetLastError() == WSAEMSGSIZE) return static_cast<std::int64_t>(limit);
     if (result < 0) return Fail(ReceiveError(*socket));
 #endif
@@ -3072,6 +3120,7 @@ std::int64_t APS5_VABI recvfrom_nid_postfix(int descriptor, void* buffer, std::u
     } else {
         result = ::recvfrom(socket->value, static_cast<char*>(buffer), static_cast<int>(limit),
             NativeReceiveFlags(flags, socket->type), reinterpret_cast<sockaddr*>(&native), &size);
+        NoteReceive(*socket, result, flags);
     }
 #else
     std::int64_t result = ::recvfrom(socket->value, static_cast<char*>(buffer), static_cast<int>(limit),
@@ -3570,8 +3619,13 @@ std::int64_t APS5_VABI recvmsg_nid_postfix(int descriptor, GuestMsghdr* message,
             if (received < 0) return Fail(error);
         } else
 #endif
-        if (!shut) received = ::recvfrom(socket->value, buffer.data(), static_cast<int>(buffer.size()),
-            NativeReceiveFlags(flags, socket->type), reinterpret_cast<sockaddr*>(&native), &size);
+        if (!shut) {
+            received = ::recvfrom(socket->value, buffer.data(), static_cast<int>(buffer.size()),
+                NativeReceiveFlags(flags, socket->type), reinterpret_cast<sockaddr*>(&native), &size);
+#ifdef _WIN32
+            NoteReceive(*socket, received, flags);
+#endif
+        }
         if (received < 0) {
 #ifdef _WIN32
             if (!records || WSAGetLastError() != WSAEMSGSIZE) return Fail(ReceiveError(*socket));
@@ -3677,7 +3731,10 @@ static int SendAll(Socket& socket, const void* data, std::uint64_t length, std::
 #else
         const auto result = ::send(socket.value, bytes, static_cast<int>(std::min<std::uint64_t>(length, INT_MAX)), NativeSendFlags(GuestNoSignal));
 #endif
-        if (result < 0) return NativeError();
+        if (result < 0) {
+            const int error = NativeError();
+            return error == 35 ? RefuseSend(socket) : error;
+        }
         bytes += result;
         length -= static_cast<std::uint64_t>(result);
         sent += result;

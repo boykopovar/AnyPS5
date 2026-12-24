@@ -2,6 +2,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <climits>
 #include <chrono>
@@ -47,6 +48,8 @@ static constexpr int FillPauseMilliseconds = 60;
 static constexpr int Unix = 1;
 static constexpr int Inet = 2;
 static constexpr int Stream = 1;
+static constexpr int Datagram = 2;
+static constexpr int GuestPeek = 0x2;
 static constexpr int FirstSocket = 0x10000000;
 static constexpr std::int16_t EvfiltRead = -1;
 static constexpr std::int16_t EvfiltWrite = -2;
@@ -2359,7 +2362,167 @@ static void KqueueDescriptorOperations() {
     Require(close_nid_postfix(kq) == 0);
 }
 
+static int missedEdges = 0;
+
+static void ExpectEvents(int kq, int expected, const char* step) {
+    KernelEvent events[4]{};
+    const int count = expected == 0 ? Poll(kq, events, 4) : Wait(kq, events, 4);
+    if (count == expected) return;
+    ++missedEdges;
+    std::fprintf(stderr, "kqueue edges: %d events instead of %d after %s\n", count, expected, step);
+}
+
+static void StreamEdges() {
+    const int kq = kqueue_nid_postfix();
+    int pair[2];
+    char buffer[16]{};
+    Require(socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
+    Require(Apply(kq, Change(static_cast<std::uintptr_t>(pair[0]), EvfiltRead, EvAdd | EvClear)) == 0);
+    Require(send_nid_postfix(pair[1], "abcde", 5, 0) == 5);
+    ExpectEvents(kq, 1, "the first stream message");
+    Require(recv_nid_postfix(pair[0], buffer, sizeof(buffer), 0) == 5);
+    Require(send_nid_postfix(pair[1], "fghij", 5, 0) == 5);
+    ExpectEvents(kq, 1, "a stream message as long as the one just read");
+    ExpectEvents(kq, 0, "no further stream message");
+    Require(recv_nid_postfix(pair[0], buffer, 4, 0) == 4);
+    ExpectEvents(kq, 0, "reading a part of the stream message");
+    Require(send_nid_postfix(pair[1], "kl", 2, 0) == 2);
+    ExpectEvents(kq, 1, "a shorter stream message than the part just read");
+    Require(recv_nid_postfix(pair[0], buffer, sizeof(buffer), GuestPeek) == 3);
+    ExpectEvents(kq, 0, "peeking at the stream");
+    Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0 && close_nid_postfix(kq) == 0);
+}
+
+static std::array<unsigned char, 16> LoopbackName(int socket) {
+    std::array<unsigned char, 16> name{16, Inet, 0, 0, 127, 0, 0, 1};
+    std::uint32_t length = static_cast<std::uint32_t>(name.size());
+    Require(bind_nid_postfix(socket, name.data(), length) == 0);
+    Require(getsockname_nid_postfix(socket, name.data(), &length) == 0);
+    return name;
+}
+
+static void DatagramEdges() {
+    const int kq = kqueue_nid_postfix();
+    const int receiver = socket_nid_postfix(Inet, Datagram, 0);
+    const int sender = socket_nid_postfix(Inet, Datagram, 0);
+    Require(receiver >= 0 && sender >= 0);
+    const auto name = LoopbackName(receiver);
+    Require(connect_nid_postfix(sender, name.data(), static_cast<std::uint32_t>(name.size())) == 0);
+    char buffer[16]{};
+    Require(Apply(kq, Change(static_cast<std::uintptr_t>(receiver), EvfiltRead, EvAdd | EvClear)) == 0);
+    Require(send_nid_postfix(sender, "abcde", 5, 0) == 5);
+    ExpectEvents(kq, 1, "the first datagram");
+    Require(send_nid_postfix(sender, "fghij", 5, 0) == 5);
+    ExpectEvents(kq, 1, "a second datagram behind an unread one");
+    Require(recv_nid_postfix(receiver, buffer, sizeof(buffer), 0) == 5);
+    ExpectEvents(kq, 0, "reading one of two datagrams");
+    Require(send_nid_postfix(sender, "klmno", 5, 0) == 5);
+    ExpectEvents(kq, 1, "a datagram as long as the one just read");
+    Require(recv_nid_postfix(receiver, buffer, 2, 0) == 2);
+    Require(send_nid_postfix(sender, "p", 1, 0) == 1);
+    ExpectEvents(kq, 1, "a datagram shorter than the one just cut off");
+    Require(recv_nid_postfix(receiver, buffer, sizeof(buffer), 0) == 5);
+    Require(recv_nid_postfix(receiver, buffer, sizeof(buffer), 0) == 1);
+    Require(send_nid_postfix(sender, "", 0, 0) == 0);
+    ExpectEvents(kq, 1, "an empty datagram");
+    Require(recv_nid_postfix(receiver, buffer, sizeof(buffer), 0) == 0);
+    Require(send_nid_postfix(sender, "", 0, 0) == 0);
+    ExpectEvents(kq, 1, "an empty datagram after another");
+    Require(close_nid_postfix(receiver) == 0 && close_nid_postfix(sender) == 0 && close_nid_postfix(kq) == 0);
+}
+
+static void ConnectionEdges() {
+    const int kq = kqueue_nid_postfix();
+    const int listener = socket_nid_postfix(Inet, Stream, 0);
+    Require(listener >= 0);
+    const auto name = LoopbackName(listener);
+    Require(listen_nid_postfix(listener, 4) == 0);
+    Require(Apply(kq, Change(static_cast<std::uintptr_t>(listener), EvfiltRead, EvAdd | EvClear)) == 0);
+    for (const char* step : {"the first connection", "a connection after accepting the first"}) {
+        const int client = socket_nid_postfix(Inet, Stream, 0);
+        Require(client >= 0 && connect_nid_postfix(client, name.data(), static_cast<std::uint32_t>(name.size())) == 0);
+        ExpectEvents(kq, 1, step);
+        const int accepted = accept_nid_postfix(listener, nullptr, nullptr);
+        Require(accepted >= 0 && close_nid_postfix(accepted) == 0 && close_nid_postfix(client) == 0);
+    }
+    const int first = socket_nid_postfix(Inet, Stream, 0);
+    Require(first >= 0 && connect_nid_postfix(first, name.data(), static_cast<std::uint32_t>(name.size())) == 0);
+    ExpectEvents(kq, 1, "a connection left waiting");
+    const int accepted = accept_nid_postfix(listener, nullptr, nullptr);
+    const int second = socket_nid_postfix(Inet, Stream, 0);
+    Require(accepted >= 0 && second >= 0 && connect_nid_postfix(second, name.data(), static_cast<std::uint32_t>(name.size())) == 0);
+    ExpectEvents(kq, 1, "a connection made before the listener was seen empty");
+    Require(close_nid_postfix(first) == 0 && close_nid_postfix(second) == 0 && close_nid_postfix(accepted) == 0);
+    Require(close_nid_postfix(listener) == 0 && close_nid_postfix(kq) == 0);
+}
+
+static void PipeEdges() {
+    const int kq = kqueue_nid_postfix();
+    int pipe[2];
+    int other[2];
+    char buffer[8]{};
+    Require(pipe_nid_postfix(pipe) == 0 && pipe_nid_postfix(other) == 0);
+    const int copy = dup_nid_postfix(pipe[0]);
+    Require(copy >= 0);
+    Require(Apply(kq, Change(static_cast<std::uintptr_t>(pipe[0]), EvfiltRead, EvAdd | EvClear)) == 0);
+    Require(write_nid_postfix(pipe[1], "a", 1) == 1);
+    ExpectEvents(kq, 1, "the first pipe byte");
+    Require(read_nid_postfix(pipe[0], buffer, 1) == 1 && write_nid_postfix(pipe[1], "b", 1) == 1);
+    ExpectEvents(kq, 1, "a pipe byte after the one just read");
+    Require(read_nid_postfix(copy, buffer, 1) == 1 && write_nid_postfix(pipe[1], "c", 1) == 1);
+    ExpectEvents(kq, 1, "a pipe byte after one read through a copy of the descriptor");
+    Require(write_nid_postfix(other[1], "d", 1) == 1 && read_nid_postfix(other[0], buffer, 1) == 1);
+    ExpectEvents(kq, 0, "traffic on another pipe");
+    Require(close_nid_postfix(pipe[0]) == 0 && close_nid_postfix(copy) == 0 && close_nid_postfix(pipe[1]) == 0);
+    Require(close_nid_postfix(other[0]) == 0 && close_nid_postfix(other[1]) == 0 && close_nid_postfix(kq) == 0);
+}
+
+#ifndef __APPLE__
+template <typename TWrite, typename TRead>
+static void RefilledWriterEdge(int writer, TWrite write, TRead read, const char* step) {
+    const int kq = kqueue_nid_postfix();
+    Require(fcntl_nid_postfix(writer, SetStatusFlags, NonBlocking) == 0);
+    Require(Apply(kq, Change(static_cast<std::uintptr_t>(writer), EvfiltWrite, EvAdd | EvClear)) == 0);
+    ExpectEvents(kq, 1, "registering a writer");
+    std::string chunk(4096, 'x');
+    std::int64_t queued = 0;
+    for (std::int64_t written = 0; (written = write(chunk.data(), chunk.size())) > 0;) queued += written;
+    Require(*__error_nid_postfix() == GuestEagain && queued > 0);
+    while (queued > 0) {
+        const auto got = read(chunk.data(), std::min<std::size_t>(chunk.size(), static_cast<std::size_t>(queued)));
+        Require(got > 0);
+        queued -= got;
+    }
+    ExpectEvents(kq, 1, step);
+    ExpectEvents(kq, 0, "no further change of the writer");
+    Require(close_nid_postfix(kq) == 0);
+}
+
+static void WriterEdges() {
+    int pair[2];
+    Require(socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
+    RefilledWriterEdge(pair[1], [&](const char* data, std::size_t size) { return send_nid_postfix(pair[1], data, size, 0); },
+        [&](char* data, std::size_t size) { return recv_nid_postfix(pair[0], data, size, 0); }, "a full socket was emptied");
+    Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0);
+    int pipe[2];
+    Require(pipe_nid_postfix(pipe) == 0);
+    RefilledWriterEdge(pipe[1], [&](const char* data, std::size_t size) { return write_nid_postfix(pipe[1], data, static_cast<std::int64_t>(size)); },
+        [&](char* data, std::size_t size) { return read_nid_postfix(pipe[0], data, size); }, "a full pipe was emptied");
+    Require(close_nid_postfix(pipe[0]) == 0 && close_nid_postfix(pipe[1]) == 0);
+}
+#endif
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "edges") {
+        StreamEdges();
+        DatagramEdges();
+        ConnectionEdges();
+        PipeEdges();
+#ifndef __APPLE__
+        WriterEdges();
+#endif
+        return missedEdges == 0 ? 0 : 1;
+    }
     if (argc == 2 && std::string(argv[1]) == "cleared-race") {
         ClearedKqueueKeepsConcurrentActivations();
         return 0;
