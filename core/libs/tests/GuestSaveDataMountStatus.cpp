@@ -610,8 +610,12 @@ struct FailedStep {
 };
 
 bool LeavesCopies(const std::string& name) {
-    for (const char* root : {"_sd_backup_tmp", "_sd_backup_old", "_sd_restore_tmp", "_sd_restore_old"}) {
+    for (const char* root : {"_sd_backup_tmp", "_sd_backup_old"}) {
         if (std::filesystem::exists(std::filesystem::path(root) / name)) return true;
+    }
+    if (!std::filesystem::exists("_sd_transaction")) return false;
+    for (const auto& entry : std::filesystem::directory_iterator("_sd_transaction")) {
+        if (entry.is_directory()) return true;
     }
     return false;
 }
@@ -668,7 +672,7 @@ void CheckStagedRestore() {
     const auto before = Snapshot(live);
     SaveDataRestoreBackupData restore{};
     restore.dir_name = &name;
-    const FailedStep failures[] = {{"restore.copy", 1}, {"restore.copy", 3}, {"restore.copy", 6}, {"restore.aside", 1}, {"restore.aside", 2}, {"restore.place", 1}, {"restore.place", 3}};
+    const FailedStep failures[] = {{"transaction.copy", 1}, {"transaction.copy", 3}, {"transaction.copy", 6}, {"transaction.aside", 1}, {"transaction.aside", 2}, {"transaction.place", 1}, {"transaction.place", 3}};
     for (const FailedStep& failure : failures) {
         const std::string what = std::string("a restore whose ") + failure.step + " step " + std::to_string(failure.call) + " fails";
         FailStep(failure.step, failure.call);
@@ -839,7 +843,7 @@ void CheckLinkedPaths() {
     }
     const auto inside = Snapshot(live);
 
-    for (const char* root : {"_sd_backup_old", "_sd_restore_old"}) {
+    for (const char* root : {"_sd_backup_old", "_sd_transaction"}) {
         std::error_code error;
         std::filesystem::remove_all(root, error);
         const std::string what = std::string("a ") + root + " root that links outside";

@@ -522,9 +522,15 @@ void TestAdoptedNumberFormat() {
                 status == IllegalArgument,
             "a width out of range fails before ICU adopts the format");
     status = 0;
-    Require(ureldatefmt_open_nid_postfix("en", number, 0, CapitalizationBeginningOfSentence, &status) == nullptr &&
-                status == MissingResource,
-            "a sentence break iterator without data fails before ICU adopts the format");
+    auto* sentenceNumber = unum_open_nid_postfix(PatternDecimalStyle, u"0.00", -1, "en", nullptr, &status);
+    Require(sentenceNumber != nullptr && status <= 0, "unum_open builds a format for sentence capitalization");
+    auto* sentence = ureldatefmt_open_nid_postfix("en", sentenceNumber, 0, CapitalizationBeginningOfSentence, &status);
+    Require(sentence != nullptr && status <= 0,
+            "the bundled sentence break data lets a sentence-capitalizing formatter adopt its format");
+    status = 0;
+    Require(unum_clone_nid_postfix(sentenceNumber, &status) == nullptr && status == IllegalArgument,
+            "the sentence-capitalizing formatter adopted its format");
+    ureldatefmt_close_nid_postfix(sentence);
 
     char16_t buf[64]{};
     status = 0;

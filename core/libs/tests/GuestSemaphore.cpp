@@ -227,8 +227,7 @@ static void RequireInvalidWaitPointers() {
     KernelSema sem = nullptr;
     Require(sceKernelCreateSema(&sem, "wait_pointers", 0, 1, 2, nullptr) == SCE_OK);
     auto* bad = reinterpret_cast<KernelUseconds*>(0x10);
-    Require(sceKernelWaitSema(sem, 3, bad) == SCE_KERNEL_ERROR_EINVAL);
-    Require(sceKernelWaitSema(sem, 1, bad) == SCE_OK);
+    Require(sceKernelWaitSema(sem, 3, bad) == SCE_KERNEL_ERROR_EFAULT);
     errno = 12345;
     Require(sceKernelWaitSema(sem, 1, bad) == SCE_KERNEL_ERROR_EFAULT);
     Require(errno == 12345);
@@ -240,8 +239,9 @@ static void RequireInvalidWaitPointers() {
     Require(sceKernelWaitSema(sem, 1, readOnly) == SCE_KERNEL_ERROR_EFAULT);
     Require(errno == 12345);
     Require(WaiterCount(sem) == 0);
-    Require(sceKernelSignalSema(sem, 1) == SCE_OK);
-    Require(sceKernelWaitSema(sem, 1, readOnly) == SCE_OK);
+    Require(sceKernelWaitSema(sem, 3, readOnly) == SCE_KERNEL_ERROR_EFAULT);
+    Require(*readOnly == 1000);
+    Require(sceKernelPollSema(sem, 1) == SCE_OK);
     Require(sceKernelPollSema(sem, 1) == SCE_KERNEL_ERROR_EBUSY);
     UnmapTimeout(readOnly);
 

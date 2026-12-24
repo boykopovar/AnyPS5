@@ -1,4 +1,5 @@
 #include "prx/libSceVideoOut/include/MouseInput.hpp"
+#include "prx/libSceVideoOut/include/HostInputIgnored.hpp"
 #include "prx/libSceMouse/include/MouseState.hpp"
 #include "prx/libSceIme/include/ModalDialog.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
@@ -17,6 +18,7 @@ bool DialogCapturesInput() {
 }
 
 void MouseInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
+    if (event.type != SDL_WINDOWEVENT && HostInputIgnored()) return;
     MouseInputEvent input{};
     switch (event.type) {
         case SDL_MOUSEMOTION:
@@ -107,7 +109,7 @@ void MouseInput::SetPadOwnsMouse(bool owns) {
 }
 
 bool MouseInput::CaptureWanted(bool allowed, bool windowFocused) const {
-    return allowed && windowFocused && focused && MouseIsOpen_nid_no_patch();
+    return allowed && windowFocused && focused && !HostInputIgnored() && MouseIsOpen_nid_no_patch();
 }
 
 void MouseInput::UpdateCapture(bool allowed, bool windowFocused) {

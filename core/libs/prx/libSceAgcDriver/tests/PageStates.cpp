@@ -395,12 +395,119 @@ int CheckHostRegion() {
 }
 }
 
+void CheckForgetStamps() {
+    constexpr std::size_t bytes = 4 * Unit;
+    auto* block = static_cast<std::byte*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(block != nullptr, "cannot allocate forget-stamp fixture");
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    const auto first = ForgetSerial();
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, Unit, true, true, false);
+    }
+    Require(ForgetStamp(address, Unit) > first, "a registry change after the first forget serial was read did not stamp its range");
+    Require(ForgetStamp(address + 2 * Unit, Unit) <= first, "a registry change stamped a range it did not touch");
+    const auto renewed = ForgetSerial();
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.RequireUnpinned(block, Unit);
+    }
+    Require(ForgetStamp(address, Unit) > renewed, "a mutation that renewed the backing of a range did not stamp it");
+    Require(ForgetStamp(address + 2 * Unit, Unit) <= renewed, "renewing the backing of a range stamped another");
+    const auto image = reinterpret_cast<std::uint64_t>(GetModuleHandleW(nullptr));
+    const auto registered = ForgetSerial();
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.RegisterMainImage();
+    }
+    Require(ForgetStamp(image, Unit) > registered, "registering the main image did not stamp it");
+    const auto again = ForgetSerial();
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.RegisterMainImage();
+    }
+    Require(ForgetStamp(image, Unit) <= again, "registering an image that was already registered stamped it again");
+    HMODULE other = nullptr;
+    Require(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&GetTickCount), &other) != 0 && other != nullptr, "cannot locate a second image");
+    const auto otherImage = reinterpret_cast<std::uint64_t>(other);
+    const auto loaded = ForgetSerial();
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.RegisterImage(other);
+    }
+    Require(ForgetStamp(otherImage, Unit) > loaded, "registering an image did not stamp it");
+    const auto loadedAgain = ForgetSerial();
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.RegisterImage(other);
+    }
+    Require(ForgetStamp(otherImage, Unit) <= loadedAgain, "registering an image that was already registered stamped it again");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.UnregisterImage(other);
+    }
+    {
+        constexpr std::size_t Writers = 4u;
+        constexpr std::size_t Iterations = 4000u;
+        constexpr std::uint64_t Total = Writers * Iterations;
+        const auto baseline = ForgetSerial();
+        Require((baseline & 1u) == 0, "forget serial was odd before concurrent invalidations");
+        std::atomic<std::uint64_t> completed{0};
+        std::atomic<bool> failed{false};
+        {
+            std::vector<std::jthread> writers;
+            writers.reserve(Writers);
+            for (std::size_t worker = 0; worker < Writers; ++worker) {
+                writers.emplace_back([&] {
+                    for (std::size_t i = 0; i < Iterations; ++i) {
+                        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(address, Unit);
+                        completed.fetch_add(1, std::memory_order_release);
+                    }
+                });
+            }
+            auto prevEven = baseline;
+            for (;;) {
+                const auto s1 = ForgetSerial();
+                const auto doneBefore = completed.load(std::memory_order_acquire);
+                if (doneBefore + Writers + 1u > Total) break;
+                if ((s1 & 1u) != 0) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                if (s1 < prevEven) {
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                prevEven = s1;
+                const auto target = doneBefore + Writers + 1u;
+                while (completed.load(std::memory_order_acquire) < target) std::this_thread::yield();
+                if (ForgetStamp(address, Unit) <= s1) {
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        }
+        Require(!failed.load(std::memory_order_relaxed), "concurrent ForgetPages produced a backwards even serial or failed to advance ForgetStamp");
+        const auto afterConcurrent = ForgetSerial();
+        Require((afterConcurrent & 1u) == 0, "forget serial stayed odd after concurrent invalidations finished");
+        Require(afterConcurrent >= baseline + 2u * Total, "concurrent ForgetPages lost a serial advance");
+        Require(ForgetStamp(address, Unit) > baseline && ForgetStamp(address, Unit) <= afterConcurrent, "concurrent ForgetPages left ForgetStamp out of bounds");
+        Require(ForgetStamp(address + 2 * Unit, Unit) <= baseline, "concurrent ForgetPages stamped an unrelated range");
+    }
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(block);
+    }
+    Require(VirtualFree(block, 0, MEM_RELEASE) != 0, "cannot release forget-stamp fixture");
+}
+
 int main(int argc, char** argv) {
     try {
         Require(GuestArena::GuestArenaAvailable_nid_postfix(), "page-state fixture needs the guest arena");
         if (argc == 2 && std::string_view(argv[1]) == "--host-region") return CheckHostRegion();
         if (argc == 2 && std::string_view(argv[1]) == "--metadata") CheckMetadata();
         else if (argc == 2 && std::string_view(argv[1]) == "--runs") CheckRuns();
+        else if (argc == 2 && std::string_view(argv[1]) == "--forget-stamps") CheckForgetStamps();
         else if (argc == 2 && std::string_view(argv[1]) == "--mapper-window") return CheckMapperWindow() ? 0 : 77;
         else CheckBoundaries();
         return 0;

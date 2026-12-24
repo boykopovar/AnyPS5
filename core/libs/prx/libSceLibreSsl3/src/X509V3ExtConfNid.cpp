@@ -1005,6 +1005,23 @@ LibreSsl3X509Extension* PlainExtension(void* conf, int nid, bool critical, std::
     case 71:
         if (!EncodeBitNames(conf, text, NsCertTypeNames, std::size(NsCertTypeNames), der)) return nullptr;
         break;
+    case 72:
+    case 73:
+    case 74:
+    case 75:
+    case 76:
+    case 77:
+    case 78:
+        AppendTlv(der, Ia5StringTag,
+            std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(text.data()), text.size()));
+        break;
+    case 82: {
+        if (text == "hash") NotImplemented_nid_no_patch(__func__);
+        std::vector<unsigned char> bytes;
+        if (!ParseHex(text, bytes)) return nullptr;
+        AppendTlv(der, OctetStringTag, bytes);
+        break;
+    }
     case 83:
         if (!EncodeBitNames(conf, text, KeyUsageNames, std::size(KeyUsageNames), der)) return nullptr;
         break;
@@ -1018,6 +1035,16 @@ LibreSsl3X509Extension* PlainExtension(void* conf, int nid, bool critical, std::
     case 1019:
         der = {NullTag, 0x00};
         break;
+    case 748: {
+        bool negative = false;
+        std::vector<unsigned char> magnitude;
+        if (!ParseIntegerLiteral(text, negative, magnitude)) {
+            PutError(BnDec2BnError);
+            return nullptr;
+        }
+        AppendTlv(der, IntegerTag, IntegerContent(negative, magnitude));
+        break;
+    }
     default:
         NotImplemented_nid_no_patch(__func__);
     }

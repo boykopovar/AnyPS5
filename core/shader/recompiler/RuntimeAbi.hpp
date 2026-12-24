@@ -53,6 +53,8 @@ inline constexpr std::uint32_t ImageModeMask = 0xffu;
 inline constexpr std::uint32_t CompareStateShift = 9u;
 inline constexpr std::uint32_t CompareStateMask = 0x1fffu;
 
+inline constexpr std::uint32_t SampledImageComponentShift = 12u;
+
 struct ResourceMetadata {
     std::uint32_t binding;
     std::uint32_t firstElement;

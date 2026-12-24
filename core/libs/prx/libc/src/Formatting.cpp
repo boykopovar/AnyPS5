@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <algorithm>
+#include <array>
 #include <cstdarg>
 #include <cctype>
 #include <initializer_list>
@@ -103,6 +104,32 @@ int FormatBounded(char* buffer, std::size_t size, const char* format, std::va_li
     }
 }
 #endif
+
+int FormatPlain(char* buffer, std::size_t size, const char* format, const void* arguments) {
+#ifdef _WIN32
+    return LibcDetail::FormatWindows(buffer, size, format, arguments);
+#else
+    return FormatBounded(buffer, size, format, *reinterpret_cast<std::va_list*>(const_cast<void*>(arguments)));
+#endif
+}
+
+int FormatIntoGuest(char* buffer, std::size_t size, const char* format, const void* arguments) {
+    if (buffer == nullptr || size == 0) return FormatPlain(buffer, size, format, arguments);
+    std::array<char, 512> local;
+    local[0] = 0;
+    const int result = FormatPlain(local.data(), local.size(), format, arguments);
+    const std::size_t length = result < 0 ? std::strlen(local.data()) : static_cast<std::size_t>(result);
+    const std::size_t stored = std::min(length, size - 1);
+    if (stored < local.size()) {
+        std::memcpy(buffer, local.data(), stored);
+    } else {
+        const auto text = std::make_unique_for_overwrite<char[]>(stored + 1);
+        FormatPlain(text.get(), stored + 1, format, arguments);
+        std::memcpy(buffer, text.get(), stored);
+    }
+    buffer[stored] = 0;
+    return result;
+}
 
 bool IsWideScan(const std::string& length, char conversion) {
     return conversion == 'S' || conversion == 'C' || (length == "l" && (conversion == 's' || conversion == 'c' || conversion == '['));
@@ -958,7 +985,7 @@ int APS5_VABI libc_printf_nid_postfix(const char* format, ...) {
 int APS5_VABI snprintf_nid_postfix(char* buffer, size_t size, const char* format, ...) {
     __builtin_sysv_va_list args;
     __builtin_sysv_va_start(args, format);
-    const int result = LibcDetail::FormatWindows(buffer, size, format, args);
+    const int result = FormatIntoGuest(buffer, size, format, args);
     __builtin_sysv_va_end(args);
     return result;
 }
@@ -966,7 +993,7 @@ int APS5_VABI snprintf_nid_postfix(char* buffer, size_t size, const char* format
 int APS5_VABI sprintf_nid_postfix(char* buffer, const char* format, ...) {
     __builtin_sysv_va_list args;
     __builtin_sysv_va_start(args, format);
-    const int result = LibcDetail::FormatWindows(buffer, SIZE_MAX, format, args);
+    const int result = FormatIntoGuest(buffer, SIZE_MAX, format, args);
     __builtin_sysv_va_end(args);
     return result;
 }
@@ -1003,7 +1030,7 @@ int APS5_VABI libc_printf_nid_postfix(const char* format, ...) {
 int APS5_VABI snprintf_nid_postfix(char* buffer, size_t size, const char* format, ...) {
     std::va_list args;
     va_start(args, format);
-    const int result = FormatBounded(buffer, size, format, args);
+    const int result = FormatIntoGuest(buffer, size, format, args);
     va_end(args);
     return result;
 }
@@ -1011,7 +1038,7 @@ int APS5_VABI snprintf_nid_postfix(char* buffer, size_t size, const char* format
 int APS5_VABI sprintf_nid_postfix(char* buffer, const char* format, ...) {
     std::va_list args;
     va_start(args, format);
-    const int result = RequiresGuestFormatting(format) ? LibcDetail::FormatWindows(buffer, SIZE_MAX, format, args) : std::vsprintf(buffer, format, args);
+    const int result = FormatIntoGuest(buffer, SIZE_MAX, format, args);
     va_end(args);
     return result;
 }
@@ -1091,24 +1118,11 @@ int GuestStandardOutputPrint_nid_no_patch(const char* format, const void* args) 
 }
 
 int APS5_VABI vsprintf_nid_postfix(char* str, const char* format, VaList* args) {
-#ifdef _WIN32
-    return LibcDetail::FormatWindows(str, SIZE_MAX, format, args);
-#else
-    if (RequiresGuestFormatting(format)) return LibcDetail::FormatWindows(str, SIZE_MAX, format, args);
-    std::va_list copy;
-    va_copy(copy, *reinterpret_cast<std::va_list*>(args));
-    const int result = std::vsprintf(str, format, copy);
-    va_end(copy);
-    return result;
-#endif
+    return FormatIntoGuest(str, SIZE_MAX, format, args);
 }
 
 int APS5_VABI vsnprintf_nid_postfix(char* str, size_t size, const char* format, VaList* c) {
-#ifdef _WIN32
-    return LibcDetail::FormatWindows(str, size, format, c);
-#else
-    return FormatBounded(str, size, format, *reinterpret_cast<std::va_list*>(c));
-#endif
+    return FormatIntoGuest(str, size, format, c);
 }
 
 static int FormatTerminated(const char* badArgument, const char* badFormat, const char* overflow, char* buffer, size_t size, const char* format, const void* args) {

@@ -674,9 +674,7 @@ int APS5_VABI sceUserServiceGetUserColor(int user_id, int* color) {
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(color, &userColor, sizeof(userColor));
  errno = savedErrno;
- if (!copied) {
-  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
- }
+ if (!copied) GuestFault_nid_no_patch(__func__);
  return USER_SERVICE_OK;
 }
 

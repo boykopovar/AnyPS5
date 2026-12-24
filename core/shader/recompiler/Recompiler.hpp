@@ -145,7 +145,8 @@ enum class ColorExportPacking : std::uint8_t {
     UintMask16,
     UintClamp10_10_10_2,
     UintMask10_10_10_2,
-    Sint
+    Sint,
+    Unorm4_4_4_4Truncated
 };
 
 enum class RasterPrimitive : std::uint8_t {

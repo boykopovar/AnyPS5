@@ -1,4 +1,5 @@
 #include "prx/libSceVideoOut/include/DisplayWindow.hpp"
+#include "prx/libSceVideoOut/include/HostInputIgnored.hpp"
 #include "prx/libSceVideoOut/include/Telemetry.hpp"
 #include "prx/libSceVideoOut/include/WindowTitleUpdate.hpp"
 #include "prx/libSceAgcDriver/Execution/include/AspectFit.hpp"
@@ -30,6 +31,10 @@ namespace {
 
 void require(bool condition, const char* reason) {
     if (!condition) throw std::runtime_error(std::string("DisplayWindow: ") + reason);
+}
+
+bool titleReadsHostMouse() {
+    return !HostInputIgnored() && MouseIsOpen_nid_no_patch();
 }
 
 int initialDisplayIndex() {
@@ -170,7 +175,7 @@ void DisplayWindow::ToggleFullscreen() {
     require(window != nullptr && fullscreen != nullptr, "window must exist before toggling fullscreen");
     if (borderless) leaveBorderless();
     fullscreen->Toggle();
-    fullscreen->Refresh(MouseIsOpen_nid_no_patch());
+    fullscreen->Refresh(titleReadsHostMouse());
 }
 
 void DisplayWindow::ToggleBorderless() {
@@ -181,7 +186,7 @@ void DisplayWindow::ToggleBorderless() {
         if (hostWindow->IsFullscreen()) fullscreen->Toggle();
         enterBorderless();
     }
-    fullscreen->Refresh(MouseIsOpen_nid_no_patch());
+    fullscreen->Refresh(titleReadsHostMouse());
 }
 
 void DisplayWindow::enterBorderless() {
@@ -333,7 +338,7 @@ void DisplayWindow::UpdateTitle() {
     frame_watchdog::Beat();
     frameNum++;
     if (titleUpdate.Flip(frameNum, WindowTitleUpdate::Clock::now())) pushTitle();
-    if (fullscreen) fullscreen->Refresh(MouseIsOpen_nid_no_patch());
+    if (fullscreen) fullscreen->Refresh(titleReadsHostMouse());
     if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr && VideoOutTelemetry::SamplePresent(frameNum)) telemetry->EmitPresent(frameNum, titleUpdate.Fps());
 }
 

@@ -754,7 +754,7 @@ OpFunctionEnd
         check(opcodeCount(specialized, spv::OpIEqual) + opcodeCount(specialized, spv::OpINotEqual) == 0u, "specialization kept a constant predicate");
         check(opcodeCount(specialized, spv::OpGroupNonUniformBallot) == 4u, "specialization dropped a live ballot");
         check(specialized.size() < words.size(), "specialization made a module with constant predicates larger");
-        check(opcodeCount(specialized, spv::OpConstantTrue) + opcodeCount(specialized, spv::OpConstantFalse) == 4u, "specialization emitted a different number of predicate constants than one per live predicate");
+        check(opcodeCount(specialized, spv::OpConstantTrue) + opcodeCount(specialized, spv::OpConstantFalse) == 1u, "specialization did not share one constant between equal live predicates");
         const auto constants = booleanConstants(specialized);
         const auto predicates = ballotPredicates(specialized);
         check(predicates.size() == 4u, "specialization changed the number of ballot predicates");

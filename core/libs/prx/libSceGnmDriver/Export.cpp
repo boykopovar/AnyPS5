@@ -40,6 +40,8 @@ namespace {
 
 constexpr std::uint32_t OpNop = 0x10;
 constexpr std::uint32_t OpClearState = 0x12;
+constexpr std::uint32_t OpCondExec = 0x22;
+constexpr std::uint32_t ConditionalRangeWords = 0x3fffu;
 constexpr std::uint32_t OpContextControl = 0x28;
 constexpr std::uint32_t OpNumInstances = 0x2f;
 constexpr std::uint32_t OpWriteData = 0x37;
@@ -331,16 +333,40 @@ std::vector<std::uint32_t> MergeEngines(std::span<const std::uint32_t> dcb, std:
             }
         }
     };
+    struct ConditionalRange {
+        std::size_t start;
+        std::size_t sourceEnd;
+    };
+    std::vector<ConditionalRange> ranges;
+    const auto closeRanges = [&](std::size_t draw) {
+        std::erase_if(ranges, [&](const ConditionalRange& range) {
+            if (range.sourceEnd > draw) return false;
+            const auto words = out.size() - range.start;
+            if (range.sourceEnd != draw) throw std::runtime_error("GnmDriver: a conditional execution range ends inside a packet");
+            if (words > ConditionalRangeWords) throw std::runtime_error("GnmDriver: a conditional execution range is too long for the packets AGC runs");
+            out[range.start - 1] = (out[range.start - 1] & ~ConditionalRangeWords) | static_cast<std::uint32_t>(words);
+            return true;
+        });
+    };
     for (std::size_t draw = 0; draw < dcb.size();) {
         const auto packet = PacketAt(dcb, draw, "draw command buffer");
         draw += packet.size();
-        if (IsFiller(packet[0])) continue;
+        if (IsFiller(packet[0])) {
+            closeRanges(draw);
+            continue;
+        }
         switch (Opcode(packet[0])) {
+            case OpCondExec:
+                Lower(out, packet);
+                if (packet.size() == 5) ranges.push_back({out.size(), draw + (packet[4] & ConditionalRangeWords)});
+                break;
             case OpWaitOnCeCounter:
+                if (!ranges.empty()) NotImplemented_nid_no_patch("a constant engine counter inside a conditional execution range");
                 runConstant(true);
                 if (g_constantCounter <= g_drawCounter) throw std::runtime_error("GnmDriver: the draw engine waits on a constant engine counter that is never incremented");
                 break;
             case OpIncrementDeCounter:
+                if (!ranges.empty()) NotImplemented_nid_no_patch("a constant engine counter inside a conditional execution range");
                 ++g_drawCounter;
                 break;
             case OpRewind:
@@ -348,7 +374,9 @@ std::vector<std::uint32_t> MergeEngines(std::span<const std::uint32_t> dcb, std:
             default:
                 Lower(out, packet);
         }
+        closeRanges(draw);
     }
+    if (!ranges.empty()) throw std::runtime_error("GnmDriver: a conditional execution range exceeds its draw command buffer");
     runConstant(false);
     return out;
 }

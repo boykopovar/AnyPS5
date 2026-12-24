@@ -115,6 +115,13 @@ if(BUILD_TESTING)
         set_property(TEST guest_system_service APPEND PROPERTY ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME guest_system_service_abnormal_termination_without_info COMMAND ${CMAKE_COMMAND}
+        -DEXECUTABLE=$<TARGET_FILE:guest_system_service_tests> -P ${LIBS_INCLUDE_DIR}/tests/SystemServiceAbnormalTermination.cmake)
+    set_tests_properties(guest_system_service_abnormal_termination_without_info PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_property(TEST guest_system_service_abnormal_termination_without_info APPEND PROPERTY ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test_executable(guest_system_service_ps4_enter_button_tests ${LIBS_INCLUDE_DIR}/tests/GuestSystemServicePs4EnterButton.cpp)
     target_include_directories(guest_system_service_ps4_enter_button_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_system_service_ps4_enter_button_tests PRIVATE libSceSystemService libkernel_sys libkernel libc)

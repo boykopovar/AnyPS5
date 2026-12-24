@@ -89,6 +89,28 @@ class DiagnosticsTests(unittest.TestCase):
                 self.assertEqual(any("--budget-ms" in args for args in workflow["steps"]), available)
                 self.assertEqual("budget" in workflow["unavailable"], not available)
 
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        broken = self.folder / "bad.json.gz"
+        broken.write_bytes(gzip.compress(b"[]")[:10] + b"\x07" * 12)
+        with tempfile.TemporaryDirectory() as directory:
+            existing = Path(directory) / "existing.txt"
+            existing.write_text("", encoding="utf-8")
+            cases = [(name, [sys.executable, str(CLI), name], 0) for name in ("list", "capabilities", "discover", "doctor")]
+            cases.append(("list --output existing", [sys.executable, str(CLI), "list", "--output", str(existing)], 3))
+            cases.append(("analyze partial capture", [sys.executable, str(CLI), "analyze", str(self.folder)], 7))
+            for name, command, status in cases:
+                with self.subTest(command=name):
+                    plain = subprocess.run(command, capture_output=True, timeout=60)
+                    self.assertEqual(plain.returncode, status, plain.stderr)
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        result = subprocess.run(command, stdout=write_fd, stderr=subprocess.PIPE, timeout=60)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(result.returncode, plain.returncode, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+                    self.assertNotIn(b"Traceback", result.stderr)
     def test_partial_corrupt_capture(self):
         broken = self.folder / "bad.json.gz"
         broken.write_bytes(gzip.compress(b"[]")[:10] + b"\x07" * 12)

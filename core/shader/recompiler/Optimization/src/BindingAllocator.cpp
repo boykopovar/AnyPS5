@@ -102,6 +102,10 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
     next.dispatchThreadLimit = info.dispatchThreadLimit;
     if (info.buffers.size() > RuntimeAbi::BufferCapacity || info.images.size() > RuntimeAbi::ImageCapacity || info.samplers.size() > RuntimeAbi::SamplerHeapCapacity) fail("shader binding layout exceeds runtime metadata capacity");
     if (std::ranges::any_of(next.userDataRegisters, [](auto reg) { return reg >= RuntimeAbi::UserDataCapacity; })) fail("shader user data exceeds runtime ABI capacity");
+    if (program.Resources().stage == IrShaderStage::Compute &&
+        std::ranges::any_of(info.sampledPairs, [&](const auto& pair) { return info.images.at(pair.image).table == NoTable; })) {
+        next.sampledImageStateCount = static_cast<std::uint32_t>(info.images.size());
+    }
     if (registrationModules) next.runtimeImageCount = static_cast<std::uint32_t>(info.images.size());
     if (registrationModules && program.Resources().stage == IrShaderStage::Pixel) next.runtimeStateDwords = RuntimeAbi::StateDwords;
     if (registrationModules && program.Resources().stage != IrShaderStage::Pixel) {

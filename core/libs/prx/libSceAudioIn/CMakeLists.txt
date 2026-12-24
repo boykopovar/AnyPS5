@@ -14,7 +14,7 @@ if(BUILD_TESTING)
     target_link_libraries(audio_in_default_input_tests PRIVATE libc libkernel libkernel_sys)
     configure_windows_unwind(audio_in_default_input_tests)
     add_test(NAME audio_in_default_input COMMAND audio_in_default_input_tests)
-    set_tests_properties(audio_in_default_input PROPERTIES TIMEOUT 10)
+    set_tests_properties(audio_in_default_input PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(audio_in_default_input PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")

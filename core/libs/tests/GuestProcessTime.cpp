@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include "prx/libkernel/Time/include/TimeScaleConfig.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <chrono>
 #include <cstdint>
@@ -49,7 +50,7 @@ int main(int argc, char** argv) {
     constexpr std::uint64_t minuteMicros = 60ULL * 1000 * 1000;
     constexpr std::uint64_t sleptMicros = 50ULL * 1000;
     const char* scaleText = std::getenv("APS5_TIME_SCALE");
-    const double scale = scaleText ? std::strtod(scaleText, nullptr) : 1.0;
+    const double scale = KernelTime::ParseTimeScale(scaleText).scale;
     const auto elapsedMicros = static_cast<std::uint64_t>(static_cast<double>(sleptMicros) * (scale > 0.0 ? scale : 1.0));
     const auto minimumElapsedMicros = elapsedMicros * 19 / 20;
     if (argc > 1 && std::strcmp(argv[1], "rdtsc") == 0) {
