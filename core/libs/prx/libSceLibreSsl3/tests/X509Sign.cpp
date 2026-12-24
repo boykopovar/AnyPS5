@@ -2023,7 +2023,7 @@ void CheckUnsupportedKeys() {
     Fixture unfilled;
     const auto* sha3 = static_cast<const EvpMd*>(EVP_get_digestbyname_nid_postfix("SHA3-224"));
     Require(sha3 != nullptr);
-    Require(X509_sign_nid_postfix(&unfilled.certificate, ec, sha3) == 0);
+    RequireThrows([&] { X509_sign_nid_postfix(&unfilled.certificate, ec, sha3); });
     Require(unfilled.signature.length == 0);
     EVP_PKEY_free_nid_disambig1_nid_postfix(ec);
 
