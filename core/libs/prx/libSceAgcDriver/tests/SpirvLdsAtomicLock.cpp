@@ -312,8 +312,9 @@ void VerifyExplicitLayout(std::span<const std::uint32_t> words, const std::strin
     }
 }
 
-std::size_t CountNamedVariableAtomics(std::span<const std::uint32_t> words, std::string_view variableName, spv::Op requiredOp = spv::OpNop, bool includePlainLoadStore = false) {
+std::size_t CountNamedVariableAtomics(std::span<const std::uint32_t> words, std::string_view variableName, spv::Op requiredOp = spv::OpNop, bool includePlainLoadStore = false, std::uint32_t loadSemantics = 0u) {
     std::uint32_t targetVar = 0u;
+    std::map<std::uint32_t, std::uint32_t> constants;
     std::set<std::uint32_t> targetPointers;
     std::uint32_t faultFunction = 0u;
     bool inFaultFunction = false;
@@ -329,6 +330,7 @@ std::size_t CountNamedVariableAtomics(std::span<const std::uint32_t> words, std:
         if (op == spv::OpVariable && count >= 4u && words[cursor + 2u] == targetVar && words[cursor + 3u] == spv::StorageClassWorkgroup) {
             targetPointers.insert(targetVar);
         }
+        if (op == spv::OpConstant && count == 4u) constants[words[cursor + 2u]] = words[cursor + 3u];
         cursor += count;
     }
     if (targetPointers.empty()) return 0u;
@@ -365,6 +367,11 @@ std::size_t CountNamedVariableAtomics(std::span<const std::uint32_t> words, std:
             } else {
                 switch (op) {
                 case spv::OpAtomicLoad:
+                    if (count >= 6u && targetPointers.contains(words[cursor + 3u])) {
+                        const auto semantics = constants.find(words[cursor + 5u]);
+                        if (loadSemantics == 0u || (semantics != constants.end() && (semantics->second & loadSemantics) == loadSemantics)) ++atomics;
+                    }
+                    break;
                 case spv::OpAtomicExchange:
                 case spv::OpAtomicCompareExchange:
                 case spv::OpAtomicCompareExchangeWeak:
@@ -438,6 +445,13 @@ void CheckNativeSharedInt64() {
     VerifyExplicitLayout(oddRuntimeWords, "native odd-sized LDS run-time address");
     const auto oddRuntime = Scan(oddRuntimeWords);
     Require(oddRuntime.elects == 0 && oddRuntime.releases == 0 && oddRuntime.storeReleases == 0 && oddRuntime.exchanges >= 2 && oddRuntime.adds == 1, "native odd-sized LDS with a run-time address did not keep both the paired CAS and the trailing 32-bit atomic fallback");
+
+    constexpr std::uint32_t DsCondxchg32RtnB64 = 0xd9f80010u;
+    constexpr std::uint32_t DsCondxchgOperands = 0x0c000b07u;
+    const auto orderedWords = RecompileProgram(makeCode({DsAddU64, DsOperands, DsCondxchg32RtnB64, DsCondxchgOperands}), false, true, 32u, 32u, false, 0x00010600u, 8u);
+    VerifyExplicitLayout(orderedWords, "native ordered LDS exchange");
+    Require(CountNamedVariableAtomics(orderedWords, "lds_u64", spv::OpAtomicCompareExchange) >= 2u, "native ordered LDS exchange did not serialize the paired 32-bit update through lds_u64");
+    Require(CountNamedVariableAtomics(orderedWords, "lds_u64", spv::OpAtomicLoad, false, spv::MemorySemanticsAcquireMask) >= 1u, "native ordered LDS exchange did not load the old value from lds_u64 with acquire semantics");
 
     const auto plainMixedWords = RecompileProgram(makeCode({DsAddU64, DsOperands, 0xd8340000u, 0x00000100u, 0xd8d80000u, 0x0a000001u, 0xd8000004u, 0x00000a01u}), false, true);
     VerifyExplicitLayout(plainMixedWords, "native 64-bit + plain LDS load/store + 32-bit atomic");

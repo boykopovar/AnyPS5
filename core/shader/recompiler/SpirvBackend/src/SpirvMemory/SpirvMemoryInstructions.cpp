@@ -79,24 +79,24 @@ std::uint32_t ActiveArgument(SpirvValueEmitContext& ctx, const IrValue& inst) {
     return ctx.Arg(inst, inst.ArgumentCount() - 1u);
 }
 
-std::uint32_t LdsSharedLoad32(SpirvEmitterState& state, std::uint32_t index) {
+std::uint32_t LdsSharedLoad32(SpirvEmitterState& state, std::uint32_t index, std::uint32_t semantics = spv::MemorySemanticsMaskNone) {
     const auto u32 = TypeU32(state);
     const auto u64 = TypeScalarU64(state);
     const auto highHalf = Binary(state, spv::OpINotEqual, TypeBool(state), Binary(state, spv::OpBitwiseAnd, u32, index, ConstantU32(state, 1u)), ConstantU32(state, 0u));
     const auto shift = state.module.Constant(spv::OpConstant, u64, 32u, 0u);
     const auto word64 = state.module.AllocateId();
-    state.module.AddFunction(spv::OpAtomicLoad, u64, word64, EmitLdsSharedU64Pointer(state, index), ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, spv::MemorySemanticsMaskNone));
+    state.module.AddFunction(spv::OpAtomicLoad, u64, word64, EmitLdsSharedU64Pointer(state, index), ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, semantics));
     const auto low = Unary(state, spv::OpUConvert, u32, word64);
     const auto high = Unary(state, spv::OpUConvert, u32, Binary(state, spv::OpShiftRightLogical, u64, word64, shift));
     return Select(state, u32, highHalf, high, low);
 }
 
 template<typename TFallback>
-std::uint32_t LdsSharedLoad32OrFallback(SpirvEmitterState& state, std::uint32_t index, TFallback&& fallback) {
+std::uint32_t LdsSharedLoad32OrFallback(SpirvEmitterState& state, std::uint32_t index, TFallback&& fallback, std::uint32_t semantics = spv::MemorySemanticsMaskNone) {
     const auto dwords = LdsDwordCount(state);
-    if ((dwords & 1u) == 0u) return LdsSharedLoad32(state, index);
+    if ((dwords & 1u) == 0u) return LdsSharedLoad32(state, index, semantics);
     const auto inPaired = Binary(state, spv::OpULessThan, TypeBool(state), index, ConstantU32(state, dwords & ~1u));
-    return EmitValueIfElse(state, inPaired, TypeU32(state), [&] { return LdsSharedLoad32(state, index); }, std::forward<TFallback>(fallback));
+    return EmitValueIfElse(state, inPaired, TypeU32(state), [&] { return LdsSharedLoad32(state, index, semantics); }, std::forward<TFallback>(fallback));
 }
 
 template<typename TNext>
@@ -2467,7 +2467,7 @@ std::uint32_t OrderedSharedAtomicMskor32(SpirvValueEmitContext& ctx, const IrVal
                     const auto old = state.module.AllocateId();
                     state.module.AddFunction(spv::OpAtomicLoad, u32, old, EmitMemoryElementPointer(state, access.resource, access.index), ConstantU32(state, LdsMemoryBarrierScope(state)), ConstantU32(state, spv::MemorySemanticsAcquireMask | LdsMemorySemantics(state)));
                     return old;
-                });
+                }, spv::MemorySemanticsAcquireMask | LdsMemorySemantics(state));
             });
         }
         return EmitAtomicAccess(ctx, inst, mem, [&](std::uint32_t pointer) {

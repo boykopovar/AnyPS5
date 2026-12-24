@@ -10,6 +10,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -25,6 +26,17 @@ constexpr std::uint32_t Sentinel = 0xdeadbeefu;
 enum class Pattern { Mixed, LowHalf, HighHalf, OddEnabled, ThreeEnabled };
 alignas(256) std::array<std::uint32_t, MaxThreads * Words> Input{};
 alignas(256) std::array<std::uint32_t, MaxThreads * Words> Output{};
+bool NativeAdd64 = false;
+
+bool HasName(std::span<const std::uint32_t> words, std::string_view name) {
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        if (count == 0u || cursor + count > words.size()) return false;
+        if ((words[cursor] & 0xffffu) == 5u && count >= 3u && std::string_view(reinterpret_cast<const char*>(words.data() + cursor + 2u)) == name) return true;
+        cursor += count;
+    }
+    return false;
+}
 
 auto Code(std::uint32_t waveSize, std::uint32_t offset, std::uint32_t destination, bool inactive, bool contended, bool allLanesInit = false) {
     const std::uint32_t saveExec = waveSize == 32u ? 0xbe943c6au : 0xbe94246au;
@@ -35,6 +47,7 @@ auto Code(std::uint32_t waveSize, std::uint32_t offset, std::uint32_t destinatio
         contended && !allLanesInit ? 0x7d840080u : 0x7d841480u, saveExec,
         0xd9340000u, 0x00000206u, 0xd9340008u, 0x00000806u, 0xd9340010u, 0x00000806u,
         0xbf8cc07fu, restoreExec, 0xbf8a0000u,
+        NativeAdd64 ? 0xd9000000u | 0x2400u : 0xbf800000u, NativeAdd64 ? 0x00000a0au : 0xbf800000u,
         inactive ? 0x36140081u : 0x36140080u, 0x7d841480u, saveExec,
         0xd9f80000u | offset, (destination << 24u) | 0x00000b07u,
         0xbf8cc07fu, restoreExec, 0xbf8a0000u,
@@ -315,6 +328,7 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const ShaderRe
     Output.fill(Sentinel);
     alignas(256) const auto code = Code(waveSize, offset, destination, inactive, contended);
     Translate(code, waveSize, target, [&](const auto& result) {
+        if (NativeAdd64 && target.sharedInt64Atomics) Require(HasName(result.spirv.Words(), "lds_u64"), "the ordered exchange next to a 64-bit LDS atomic did not use the native 64-bit LDS variable");
         device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
         device.WaitIdle();
     });
@@ -585,6 +599,12 @@ int main() {
         CheckExecution(*device, 32u, device->Target());
         CheckExecution(*device, 64u, device->Target());
         CheckExecution(*device, 64u, device->ComputeTarget(32u));
+        if (device->Target().sharedInt64Atomics) {
+            NativeAdd64 = true;
+            CheckExecution(*device, 32u, device->Target());
+            CheckExecution(*device, 64u, device->Target());
+            NativeAdd64 = false;
+        }
         std::puts("lds condxchg tests passed");
         return 0;
     } catch (const std::exception& error) {
