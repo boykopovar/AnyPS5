@@ -2187,6 +2187,7 @@ std::unique_ptr<RegisteredPreparation> PlanRegistered(const ShaderSnapshot& snap
         if (registration && count != 0) return nullptr;
         pixel = Graphics::DecodePixelStageInfo(state.context, {});
         Graphics::DecodePixelScratch(*pixel, state.shader, state.context);
+        if (registration && pixel->scratchOffsetSgpr != 0u) return nullptr;
         const auto& capabilities = device.Target().supportedCapabilities;
         if (pixel->stencilRefExportEnable && std::ranges::find(capabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) == capabilities.end()) return nullptr;
         wave = pixel->wave32 ? 32u : 64u;

@@ -29,7 +29,7 @@ alignas(256) constexpr std::array<std::uint32_t, 6> VertexCode{
     0xe0382000, 0x80000005, 0xbf8c3f70, 0xf80008cf, 0x03020100, 0xbf810000,
 };
 
-enum class ScratchForm { Supported, NarrowStride, ComputedOffset, Atomic };
+enum class ScratchForm { Supported, NarrowStride, ComputedOffset, Atomic, Unswizzled };
 
 std::vector<std::uint32_t> PixelCode(std::uint32_t waveSize, ScratchForm form) {
     std::vector<std::uint32_t> code{0x7e040f00, 0x7e060f01, 0xd5430006, 0x0409ff03, Width};
@@ -42,11 +42,13 @@ std::vector<std::uint32_t> PixelCode(std::uint32_t waveSize, ScratchForm form) {
     };
     const bool wideStride = waveSize == 64u && form != ScratchForm::NarrowStride;
     code.insert(code.end(), {0xbe8c0300, 0xbe8d0301, 0xbe8e03c1, 0xbe8f03ff, wideStride ? 0x31e16000u : 0x31c16000u});
+    if (form == ScratchForm::Unswizzled) code.push_back(0xbe8d0380);
     if (form == ScratchForm::ComputedOffset) code.insert(code.end(), {0x80000000u | (WaveOffsetSgpr << 16u) | (0x90u << 8u) | WaveOffsetSgpr});
     vop2(0x34000000, 8, 0x82, 6);
     for (std::uint32_t word = 0; word < 4; ++word) vop2(0x4a000000, 10 + word, 0x80 + word, 8);
     vop2(0x36000000, 5, 0x87, 6);
     vop2(0x34000000, 5, 0x82, 5);
+    vop2(0x4a000000, 5, 0xd0, 5);
     constexpr std::uint32_t offen = 0x1000;
     if (form == ScratchForm::Atomic) scratch(0x32, 16, 10);
     scratch(0x1e, 16, 10);
@@ -188,7 +190,8 @@ int main() {
         CheckRejected(*device, ScratchForm::NarrowStride, "index stride 32 is below the wave size");
         CheckRejected(*device, ScratchForm::ComputedOffset, "SOFFSET is computed from the wave offset");
         CheckRejected(*device, ScratchForm::Atomic, "is not a raw load or store");
-        std::puts("pixel scratch tests passed: 6 draws, 12288 pixels, 73728 scratch results, 3 rejections");
+        CheckRejected(*device, ScratchForm::Unswizzled, "the V# is not swizzled");
+        std::puts("pixel scratch tests passed: 6 draws, 12288 pixels, 73728 scratch results, 4 rejections");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -14,6 +14,7 @@ namespace {
 constexpr std::size_t OffsetArgument = 2;
 constexpr std::size_t ScalarOffsetArgument = 3;
 constexpr std::uint32_t AddThreadId = 1u << 23u;
+constexpr std::uint32_t SwizzleEnable = 1u << 31u;
 
 struct ScratchAccess {
     bool store;
@@ -104,6 +105,7 @@ PixelScratchLoweringStats PixelScratchLowerer::Lower(IrProgram& program, const P
             if (memory.idxen) fail("the V# is indexed");
             const std::uint32_t indexStride = 8u << ((*word3 >> 21u) & 3u);
             if (indexStride < layout.waveSize) fail("index stride " + std::to_string(indexStride) + " is below the wave size");
+            if (const auto word1 = immediateWord(*resource, 1); word1 && (*word1 & SwizzleEnable) == 0u) fail("the V# is not swizzled");
             if (immediateWord(*resource, 2) != 0xffffffffu) fail("the V# has a record limit");
 
             IrValue* offset = inst->Argument(OffsetArgument)->Resolve();
@@ -115,6 +117,16 @@ PixelScratchLoweringStats PixelScratchLowerer::Lower(IrProgram& program, const P
                 extentBytes = std::max(extentBytes, std::uint64_t{layout.laneDwords} * 4u);
             }
 
+            std::uint32_t immediateOffset = memory.offset;
+            if (!offset->HasImmediate() && immediateOffset != 0u) {
+                IrValue& sum = program.CreateValue(IrOpcode::IAdd32, IrType::U32);
+                sum.AddArgument(offset);
+                sum.AddArgument(&constant(program, immediateOffset));
+                block->InsertInstructionBefore(inst, &sum);
+                offset = &sum;
+                immediateOffset = 0u;
+            }
+
             IrValue& scratch = program.CreateValue(IrOpcode::GetScratchResource, IrOpcodeType(IrOpcode::GetScratchResource));
             block->InsertInstructionBefore(inst, &scratch);
             IrValue* exec = inst->Argument(access->store ? 5u : 4u);
@@ -122,7 +134,7 @@ PixelScratchLoweringStats PixelScratchLowerer::Lower(IrProgram& program, const P
             for (std::uint32_t component = 0; component < access->components; ++component) {
                 MemoryInfo element;
                 element.kind = ResourceKind::Scratch;
-                element.offset = memory.offset + component * 4u;
+                element.offset = immediateOffset + component * 4u;
                 element.dataBits = memory.dataBits;
                 element.dataSigned = memory.dataSigned;
                 IrValue* data = access->store ? inst->Argument(4) : nullptr;
