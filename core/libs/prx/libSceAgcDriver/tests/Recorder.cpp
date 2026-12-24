@@ -9730,9 +9730,9 @@ bool drawInputMirrorTests(const Device& device) {
     std::memset(reinterpret_cast<void*>(first), 0x5a, 16);
     CollectWrites(first, 16);
     Require(reuse(first) == nullptr && use(0, 0), "a mirrored snapshot outlived a CPU store or kept its mirror's bytes");
-    const auto current = CollectWrites(first, held);
+    const auto restored = CollectWrites(first, held);
     const auto currentHost = snapshot(first);
-    cache.KeepDrawSnapshot(first, held, current, registry, currentHost, Use::Vertex);
+    cache.KeepDrawSnapshot(first, held, restored, forgetSerial, currentHost, Use::Vertex);
     Recorder::FailNextSubmitsForTest(1);
     const auto lostMirror = reuse(first);
     Require(lostMirror != nullptr && lostMirror != currentHost && use(2 * held, held), "a mirror was not made for the batch that will be discarded");
@@ -9756,7 +9756,7 @@ bool drawInputMirrorTests(const Device& device) {
         const auto reusing = [&] { return batch.ReusableDrawSnapshot(first, held, Use::Vertex, nullptr, 0, nullptr, 0, nullptr, true); };
         const auto counted = [&](std::size_t kept, std::size_t mirrored) { return batch.DrawInputBytes() == std::pair<std::size_t, std::size_t>{kept, mirrored}; };
         auto host = snapshot(first);
-        batch.KeepDrawSnapshot(first, held, CollectWrites(first, held), registry, host, Use::Vertex);
+        batch.KeepDrawSnapshot(first, held, CollectWrites(first, held), forgetSerial, host, Use::Vertex);
         const std::weak_ptr<Buffer> hostWatch = host;
         host.reset();
         const auto keptBefore = batch.OpenKeptCount();
@@ -9778,7 +9778,7 @@ bool drawInputMirrorTests(const Device& device) {
         batch.Submit();
         batch.Sync();
         const auto next = snapshot(first);
-        batch.KeepDrawSnapshot(first, held, CollectWrites(first, held), registry, next, Use::Vertex);
+        batch.KeepDrawSnapshot(first, held, CollectWrites(first, held), forgetSerial, next, Use::Vertex);
         const auto retried = reusing();
         Require(retried != nullptr && retried != next && !retried->Mapped() && counted(2 * held, held), std::string("a mirror was not made again after its discard registration failed in a ") + mode + " batch");
         Require(drawInputHolds(through, batch, retried, first, held), std::string("the mirror made after a failed discard registration does not hold the bytes of its snapshot in a ") + mode + " batch");
