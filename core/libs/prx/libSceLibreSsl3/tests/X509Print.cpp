@@ -427,8 +427,45 @@ void CheckVersionZeroAndNegativeSerial() {
     printed.clear();
     Require(X509_print_nid_postfix(&output.bio, &fixture.certificate) == 1, "a missing version prints");
     const std::string expected = std::string(Header) + "        Version: 1 (0x0)\n" +
-        "        Serial Number: -1 (-0x1)\n" + Body + KeyBlock + DumpBlock;
+        "        Serial Number:\n             (Negative)01\n" + Body + KeyBlock + DumpBlock;
     Require(printed == expected, "a missing version and a negative serial match the literal");
+}
+
+void CheckVersionAndSerialForms() {
+    struct Case {
+        int type;
+        int length;
+        unsigned char first;
+        const char* line;
+    };
+    const Case cases[] = {
+        {2, 1, 3, "        Version: unknown (3)\n"},
+        {2, 1, 127, "        Version: unknown (127)\n"},
+        {0x102, 1, 1, "        Version: unknown (-1)\n"},
+        {2, 9, 1, "        Version: unknown (-1)\n"},
+        {4, 1, 2, "        Version: unknown (-1)\n"},
+    };
+    for (const Case& entry : cases) {
+        Certificate fixture = MakeCertificate();
+        fixture.version.type = entry.type;
+        fixture.version.length = entry.length;
+        fixture.versionBytes[0] = entry.first;
+        fixture.serial.type = 0x102;
+        fixture.serial.length = 1;
+        fixture.serialBytes[0] = 0x05;
+        fixture.Wire();
+        Output output;
+        printed.clear();
+        constexpr std::uint64_t HeaderVersionSerialOnly = 0x7f8;
+        Require(X509_print_ex_nid_disambig1_nid_postfix(&output.bio, &fixture.certificate, 0, HeaderVersionSerialOnly) == 1,
+            "print_ex prints the version and the serial");
+        const std::string start = "Certificate:\n    Data:\n" + std::string(entry.line) +
+            "        Serial Number:\n             (Negative)05\n";
+        Require(printed == start, "X509_print_ex prints the 4.0.0 version and serial forms");
+        printed.clear();
+        Require(X509_print_nid_postfix(&output.bio, &fixture.certificate) == 1, "print prints the same forms");
+        Require(printed.compare(0, start.size(), start) == 0, "X509_print prints the 4.0.0 version and serial forms");
+    }
 }
 
 void CheckLongSerial() {
@@ -724,6 +761,7 @@ int main() {
     CheckModuleNameAttribute();
     CheckNegativeControl();
     CheckVersionZeroAndNegativeSerial();
+    CheckVersionAndSerialForms();
     CheckLongSerial();
     CheckEmptySignature();
     CheckNullArguments();

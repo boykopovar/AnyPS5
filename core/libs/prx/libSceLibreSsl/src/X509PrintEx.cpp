@@ -409,8 +409,25 @@ std::string ByteHexLower(unsigned char value) {
     return text;
 }
 
-bool PrintVersion(LibreSsl::Bio* bio, const Asn1String* guestVersion) {
-    const std::int64_t version = ASN1_INTEGER_get_nid_postfix(guestVersion);
+std::int64_t LibreSsl4Version(const Asn1String* guestVersion) {
+    if (!guestVersion) return 0;
+    const Asn1String version = CopyIn(guestVersion, "X509_print_ex");
+    if (version.type != Asn1TagInteger && version.type != Asn1TagNegativeInteger) return -1;
+    if (version.length <= 0 || !version.data) return 0;
+    std::uint64_t magnitude = 0;
+    for (const unsigned char byte : CopyBytes(version.data, static_cast<std::size_t>(version.length), "X509_print_ex")) {
+        if (magnitude > (std::numeric_limits<std::uint64_t>::max() >> 8)) return -1;
+        magnitude = (magnitude << 8) | byte;
+    }
+    const bool negative = version.type == Asn1TagNegativeInteger;
+    if (magnitude > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + negative) return -1;
+    return static_cast<std::int64_t>(negative ? 0 - magnitude : magnitude);
+}
+
+bool PrintVersion(LibreSsl::Bio* bio, const Asn1String* guestVersion, bool libressl4) {
+    const std::int64_t version = libressl4 ? LibreSsl4Version(guestVersion) : ASN1_INTEGER_get_nid_postfix(guestVersion);
+    if (libressl4 && (version < 0 || version > 2))
+        return WriteBytes(bio, "        Version: unknown (" + std::to_string(version) + ")\n");
     std::string line("        Version: ");
     line += Decimal(static_cast<std::uint64_t>(version) + 1);
     line += " (0x";
@@ -419,7 +436,7 @@ bool PrintVersion(LibreSsl::Bio* bio, const Asn1String* guestVersion) {
     return WriteBytes(bio, line);
 }
 
-bool PrintSerial(LibreSsl::Bio* bio, const void* guestSerial) {
+bool PrintSerial(LibreSsl::Bio* bio, const void* guestSerial, bool libressl4) {
     if (!WriteBytes(bio, "        Serial Number:")) return false;
     if (!guestSerial) throw std::invalid_argument("X509_print_ex: null serial number");
     const Asn1String serial = CopyIn(static_cast<const Asn1String*>(guestSerial), __func__);
@@ -435,7 +452,8 @@ bool PrintSerial(LibreSsl::Bio* bio, const void* guestSerial) {
         const std::uint64_t limit = negative
             ? (std::uint64_t{1} << 63)
             : static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
-        if (magnitude <= limit && !(negative && magnitude == 1)) printScalar = true;
+        const bool hexOnly = negative && (libressl4 || magnitude == 1);
+        if (magnitude <= limit && !hexOnly) printScalar = true;
     }
     if (printScalar) {
         std::string text(" ");
@@ -843,10 +861,10 @@ int APS5_VABI LibreSslX509PrintEx_nid_no_patch(LibreSsl::Bio* bio, const LibreSs
         if (!WriteBytes(bio, "    Data:\n")) return 0;
     }
     if (!(certFlags & X509FlagNoVersion)) {
-        if (!PrintVersion(bio, static_cast<const Asn1String*>(info.version))) return 0;
+        if (!PrintVersion(bio, static_cast<const Asn1String*>(info.version), libressl4)) return 0;
     }
     if (!(certFlags & X509FlagNoSerial)) {
-        if (!PrintSerial(bio, info.serialNumber)) return 0;
+        if (!PrintSerial(bio, info.serialNumber, libressl4)) return 0;
     }
     if (!(certFlags & X509FlagNoSigName)) {
         if (!PrintSignature(bio, cert.signatureAlgorithm, nullptr)) return 0;
