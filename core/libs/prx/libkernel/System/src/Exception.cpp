@@ -279,9 +279,10 @@ void Deliver(GuestExceptionHandler handler, int signum, CONTEXT& context, const 
     context.MxCsr = context.FltSave.MxCsr;
 }
 
-void DeliverRaise(GuestExceptionHandler handler, int signum, CONTEXT& context) {
-    if (HoldBlockedDelivery(signum)) return;
+bool DeliverRaise(GuestExceptionHandler handler, int signum, CONTEXT& context) {
+    if (HoldBlockedDelivery(signum)) return false;
     Deliver(handler, signum, context);
+    return true;
 }
 
 [[noreturn]] void RedirectedEntry(Delivery* delivery) {
@@ -331,16 +332,16 @@ void SettleQueued(QueuedDelivery* queued) {
     if (queued != nullptr) queued->closed.store(true, std::memory_order_release);
 }
 
-void DeferredWaitingEntry(void* parameter) {
+bool DeferredWaitingEntry(void* parameter) {
     auto* queued = static_cast<QueuedDelivery*>(parameter);
     const auto handler = queued->handler;
     const int signum = queued->signum;
     const bool claimed = !queued->closed.load(std::memory_order_acquire) && !queued->thread->_finished.load(std::memory_order_acquire) && !queued->taken.exchange(true, std::memory_order_acq_rel);
     ReleaseQueued(queued);
-    if (!claimed) return;
+    if (!claimed) return false;
     CONTEXT context{};
     RtlCaptureContext(&context);
-    DeliverRaise(handler, signum, context);
+    return DeliverRaise(handler, signum, context);
 }
 
 void CALLBACK WaitingEntry(ULONG_PTR parameter) {
