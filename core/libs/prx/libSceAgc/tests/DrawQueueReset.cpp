@@ -1,14 +1,18 @@
+#include "prx/libSceAgc/Acb/include/Control.hpp"
 #include "prx/libSceAgc/DcbFlow/include/Control.hpp"
 #include "prx/libSceAgc/DcbState/include/Init.hpp"
+#include "prx/libSceAgc/Patch/include/Nop.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <span>
+#include <thread>
 #include <utility>
 #include <vector>
 #include "DrawQueueResetOracle.hpp"
@@ -146,6 +150,57 @@ void Capacity() {
     }
 }
 
+void Concurrent() {
+    constexpr std::size_t Resets = 4000;
+    constexpr std::size_t OtherPackets = 200000;
+    std::vector<std::uint32_t> words(Resets * EmptyReset.size() + OtherPackets * 2);
+    CommandBuffer buffer{words.data(), words.data() + words.size(), words.data(), words.data() + words.size(), nullptr, nullptr, 0};
+    std::atomic<bool> started = false;
+    std::atomic<bool> finished = false;
+    std::thread other([&] {
+        for (std::size_t count = 0; count < OtherPackets && !finished; ++count) {
+            sceAgcSetNop(&buffer, 2);
+            started = true;
+        }
+    });
+    while (!started) std::this_thread::yield();
+    std::vector<const std::uint32_t*> resets;
+    for (std::size_t count = 0; count < Resets; ++count) resets.push_back(sceAgcDcbResetQueue(&buffer, 0x3ff, 0));
+    finished = true;
+    other.join();
+    for (const auto* reset : resets) {
+        Check(reset != nullptr && std::equal(EmptyReset.begin(), EmptyReset.end(), reset), "another thread wrote a packet inside a draw reset sequence");
+    }
+}
+
+bool APS5_VABI AllocateDuringGrowth(CommandBuffer* buffer, std::uint32_t, void* data) {
+    ++*static_cast<std::uint32_t*>(data);
+    buffer->cursor_down = buffer->top;
+    sceAgcSetNop(buffer, 2);
+    return true;
+}
+
+template <typename Reset>
+void AllocateInsideReset(Reset reset, std::size_t split) {
+    Storage expected;
+    Check(reset(&expected.buffer) == expected.words.data(), "reference reset failed");
+    Storage actual;
+    std::uint32_t calls = 0;
+    actual.buffer.cursor_down = actual.words.data() + split;
+    actual.buffer.callback = AllocateDuringGrowth;
+    actual.buffer.user_data = &calls;
+    Check(reset(&actual.buffer) == actual.words.data() && calls == 1, "reset did not grow once");
+    Check(actual.Count() == expected.Count() + 2 && std::equal(expected.words.begin(), expected.words.begin() + split, actual.words.begin()), "packets before the growth changed");
+    Check(actual.words[split] == 0xc0001000u && actual.words[split + 1] == 0, "the packet allocated by the growth callback is missing");
+    Check(std::equal(expected.words.begin() + split, expected.words.begin() + expected.Count(), actual.words.begin() + split + 2), "packets after the growth changed");
+    Check(actual.words[actual.Count()] == 0xa5a5a5a5u, "reset with a nested allocation changed its tail guard");
+}
+
+void NestedAllocation() {
+    AllocateInsideReset([](CommandBuffer* buffer) { return sceAgcDcbResetQueue(buffer, 0x3ff, 0); }, 5);
+    AllocateInsideReset([](CommandBuffer* buffer) { return sceAgcAcbResetQueue(buffer, 0x40, 0); }, 4);
+}
+
 struct SnapshotGrowth {
     std::uint32_t version;
     std::uint32_t calls = 0;
@@ -191,6 +246,8 @@ int main(int argc, char** argv) {
         else if (mode == "empty") Empty();
         else if (mode == "preserved") Preserved();
         else if (mode == "capacity") Capacity();
+        else if (mode == "concurrent") Concurrent();
+        else if (mode == "nested-allocation") NestedAllocation();
         else if (mode == "snapshot-initialized") Snapshot(true, 1);
         else if (mode.starts_with("snapshot-empty-")) Snapshot(false, static_cast<std::size_t>(std::stoul(mode.substr(15))));
         else if (mode.starts_with("initialized-")) Initialized(static_cast<std::uint32_t>(std::stoul(mode.substr(12))));

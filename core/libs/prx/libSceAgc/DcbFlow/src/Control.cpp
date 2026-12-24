@@ -63,6 +63,7 @@ std::uint32_t* APS5_VABI sceAgcDcbResetQueue(CommandBuffer* buf, std::uint32_t f
     flags &= 0xffffu;
     if ((flags & 0x400u) != 0 || ((flags & 0x8000u) == 0 && instance >= 2)) NotImplemented_nid_no_patch(__func__);
     const auto state = Agc::Command::GetQueueResetState(instance, (flags & 0x8000u) != 0);
+    const Agc::Command::CommandBufferAllocationScope allocation(buf);
     const auto marker = 0xce000000u | (!state.external ? 0x200000u : 0u) | flags;
     auto* result = Agc::Command::TryAllocate(buf, 1, __func__);
     if (result == nullptr) return nullptr;
