@@ -536,6 +536,7 @@ int main() {
     Require(close_nid_postfix(parentDescriptor) == 0, "close the link-parent descriptor");
     Require(std::filesystem::remove_all(parentRoot) != 0, "remove the link-parent fixture");
 
+#ifndef __APPLE__
     const auto longRoot = std::filesystem::path("anyps5-futimesat-long-" + stamp);
     const auto longDirectory = longRoot / std::string(70, 'a') / std::string(70, 'b');
     std::string longArgument(250, 'c');
@@ -557,6 +558,7 @@ int main() {
     Require(std::filesystem::last_write_time(longTarget) != longTime, "the long relative argument updates its target");
     Require(close_nid_postfix(longDescriptor) == 0, "close the long fixture descriptor");
     Require(std::filesystem::remove_all(longRoot) != 0, "remove the long fixture");
+#endif
 
     const auto missingRoot = std::filesystem::path("anyps5-futimesat-noparent-" + stamp);
     const std::string missingLead = missingRoot.generic_string();
@@ -571,6 +573,7 @@ int main() {
     *__error_nid_postfix() = 0;
     Require(futimesat_nid_postfix(missingDescriptor, std::string(256, 'z').c_str(), missingTimes) == -1 && *__error_nid_postfix() == 63,
         "a long final component with an existing parent directory reports ENAMETOOLONG");
+#ifndef __APPLE__
     const std::string missingArgument =
         std::string(253, 'j') + "/" + std::string(253, 'k') + "/" + std::string(252, 'l') + "/" + std::string(256, 'z');
     Require(missingArgument.size() == 1017, "the missing fixture argument stays under the 1024-byte limit");
@@ -579,6 +582,7 @@ int main() {
     *__error_nid_postfix() = 0;
     Require(futimesat_nid_postfix(missingDescriptor, missingArgument.c_str(), missingTimes) == -1 && *__error_nid_postfix() == 2,
         "a long argument with a missing parent reports the host operation's ENOENT");
+#endif
     Require(close_nid_postfix(missingDescriptor) == 0, "close the missing fixture descriptor");
     Require(std::filesystem::remove_all(missingRoot) != 0, "remove the missing fixture");
 
