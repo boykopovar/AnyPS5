@@ -1192,6 +1192,52 @@ static std::condition_variable_any g_libContextDestroyed;
 static std::vector<LibContextState*> g_libContextStates;
 static std::vector<std::unique_ptr<LibContextState>> g_libContextOwned;
 
+struct ReleasedArenaRange {
+    std::uintptr_t base;
+    std::size_t size;
+};
+
+static std::vector<ReleasedArenaRange> g_releasedArenaRanges;
+
+static bool ArenaRangeOverlaps(const ReleasedArenaRange& range, const void* mapping, const std::size_t size) {
+    if (mapping == nullptr || size == 0) return false;
+    const std::uintptr_t start = reinterpret_cast<std::uintptr_t>(mapping);
+    if (start > std::numeric_limits<std::uintptr_t>::max() - size) return false;
+    const std::uintptr_t end = start + size;
+    return start < range.base + range.size && range.base < end;
+}
+
+static void ForgetReleasedArenaRangesLocked(const void* mapping, const std::size_t size) {
+    for (auto it = g_releasedArenaRanges.begin(); it != g_releasedArenaRanges.end();) {
+        if (ArenaRangeOverlaps(*it, mapping, size)) it = g_releasedArenaRanges.erase(it);
+        else ++it;
+    }
+}
+
+static void RecordReleasedArenaLocked(void* mapping, const std::uint64_t size) {
+    if (mapping == nullptr || size == 0) return;
+    ForgetReleasedArenaRangesLocked(mapping, static_cast<std::size_t>(size));
+    try {
+        g_releasedArenaRanges.push_back(ReleasedArenaRange{
+            reinterpret_cast<std::uintptr_t>(mapping), static_cast<std::size_t>(size)});
+    } catch (...) {
+    }
+}
+
+static void ReviveArenaLocked(void* mapping, const std::uint64_t size) {
+    ForgetReleasedArenaRangesLocked(mapping, static_cast<std::size_t>(size));
+}
+
+static bool ReleasedArenaObject(const void* object) {
+    if (object == nullptr) return false;
+    const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(object);
+    std::lock_guard<std::mutex> lock(g_libContextGuard);
+    for (const ReleasedArenaRange& range : g_releasedArenaRanges) {
+        if (address >= range.base && address - range.base < range.size) return true;
+    }
+    return false;
+}
+
 static void ReleaseLibContextArena(LibContextState* state) {
     if (state == nullptr) return;
     if (state->mspace != nullptr) {
@@ -1200,11 +1246,14 @@ static void ReleaseLibContextArena(LibContextState* state) {
         sceLibcMspaceDestroy_nid_postfix(mspace);
     }
     if (state->mapping != nullptr && state->mappingSize != 0) {
-        const int result = sceKernelMunmap(reinterpret_cast<std::uint64_t>(state->mapping),
-                                           static_cast<std::size_t>(state->mappingSize));
+        void* const mapping = state->mapping;
+        const std::uint64_t mappingSize = state->mappingSize;
+        const int result = sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping),
+                                           static_cast<std::size_t>(mappingSize));
         if (result == 0) {
             state->mapping = nullptr;
             state->mappingSize = 0;
+            RecordReleasedArenaLocked(mapping, mappingSize);
         }
     }
 }
@@ -1302,6 +1351,67 @@ struct LibContextOperation {
     }
 };
 
+struct LibContextArenaReferences {
+    std::vector<LibContextState*> states;
+
+    LibContextArenaReferences() = default;
+    LibContextArenaReferences(const LibContextArenaReferences&) = delete;
+    LibContextArenaReferences& operator=(const LibContextArenaReferences&) = delete;
+    ~LibContextArenaReferences() { Reset(); }
+
+    void Reset() {
+        std::vector<LibContextState*> held = std::move(states);
+        states.clear();
+        for (LibContextState* state : held) ReleaseLibContext(state);
+    }
+
+    bool Contains(const LibContextState* state) const {
+        for (const LibContextState* held : states) {
+            if (held == state) return true;
+        }
+        return false;
+    }
+
+    void AddAcquired(LibContextState* state) {
+        if (state == nullptr) return;
+        if (Contains(state)) {
+            ReleaseLibContext(state);
+            return;
+        }
+        try {
+            states.push_back(state);
+        } catch (...) {
+            ReleaseLibContext(state);
+            throw;
+        }
+    }
+
+    void TryHold(void* libContext) { TryHoldDistinct(nullptr, libContext); }
+
+    void TryHoldDistinct(const LibContextOperation* primary, void* libContext) {
+        if (libContext == nullptr) return;
+        LibContextState* state = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_libContextGuard);
+            state = FindLiveLibContextLocked(libContext);
+            if (state == nullptr) return;
+            if ((primary != nullptr && primary->state == state) || Contains(state)) return;
+            ++state->operations;
+        }
+        AddAcquired(state);
+    }
+
+    void DropDuplicate(const LibContextState* state) {
+        if (state == nullptr) return;
+        for (auto it = states.begin(); it != states.end(); ++it) {
+            if (*it != state) continue;
+            states.erase(it);
+            ReleaseLibContext(const_cast<LibContextState*>(state));
+            return;
+        }
+    }
+};
+
 static void* LibContextAllocate(void* libContext, const std::size_t size) {
     if (libContext == nullptr) return std::malloc(size);
     LibContextOperation operation;
@@ -1343,12 +1453,6 @@ static void* ReallocateContextOrHost(void* libContext, void* object, const std::
 
 static void DeallocateContextOrHost(void* libContext, void* object) {
     LibContextDeallocate(libContext, object);
-}
-
-static bool LibContextLive(void* libContext) {
-    std::lock_guard<std::mutex> lock(g_libContextGuard);
-    LibContextState* state = FindLibContextLocked(libContext);
-    return state != nullptr && !state->terminated;
 }
 
 static bool LibContextMspace(void* libContext, void** mspace) {
@@ -1615,6 +1719,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10
         sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), static_cast<std::size_t>(arenaSize));
         return LibContextOutOfMemory;
     }
+    ReviveArenaLocked(mapping, static_cast<std::uint64_t>(arenaSize));
 
     LibContextState* state = owned.get();
     state->magic = LibContextMagic;
@@ -1760,6 +1865,11 @@ static void ReleaseIntrusivePtr(IntrusivePtr* self, const std::size_t referenceC
     (void)function;
     if (VectorReferenceOffset(referenceCountOffset)) ForgetVectorHandle(self);
     if (!self->object) return;
+    if (ReleasedArenaObject(self->object)) {
+        self->object = nullptr;
+        self->deleter = nullptr;
+        return;
+    }
     if (ReferenceCount(self->object, IntrusiveReferenceOffset(self, referenceCountOffset)).fetch_sub(1) != 1) return;
     if (self->deleter != nullptr) {
         self->deleter(self->object);
@@ -2003,7 +2113,10 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String8copyFromEPKc(CommonString* self
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String8copyFromERKS3_(CommonString* self, const CommonString* source) {
     void* const previousContext = self->libContext;
-    void* const allocationContext = previousContext != nullptr ? previousContext : source->libContext;
+    void* const sourceContext = source->libContext;
+    LibContextArenaReferences references;
+    references.TryHold(sourceContext);
+    void* const allocationContext = previousContext != nullptr ? previousContext : sourceContext;
     if (source->bufferSize == 0) {
         ResetString(self);
         self->libContext = allocationContext;
@@ -2012,7 +2125,9 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String8copyFromERKS3_(CommonString* se
     if (source->buffer == nullptr) return StringInvalidArgument;
     LibContextOperation operation;
     char* buffer = static_cast<char*>(LibContextAllocatePinned(allocationContext, source->bufferSize, operation));
+    references.DropDuplicate(operation.state);
     if (buffer == nullptr) return StringOutOfMemory;
+    if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
     std::memcpy(buffer, source->buffer, source->bufferSize);
     LibContextDeallocate(previousContext, self->buffer);
     self->buffer = buffer;
@@ -2044,6 +2159,9 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common6String10setContextEPNS2_10LibContextE
         self->libContext = libContext;
         return;
     }
+    void* const sourceContext = self->libContext;
+    LibContextArenaReferences references;
+    references.TryHold(sourceContext);
     if (self->bufferSize == 0) {
         LibContextDeallocate(self->libContext, self->buffer);
         self->buffer = nullptr;
@@ -2052,7 +2170,9 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common6String10setContextEPNS2_10LibContextE
     }
     LibContextOperation operation;
     char* migrated = static_cast<char*>(LibContextAllocatePinned(libContext, self->bufferSize, operation));
+    references.DropDuplicate(operation.state);
     if (migrated == nullptr) throw std::bad_alloc();
+    if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
     std::memcpy(migrated, self->buffer, self->bufferSize);
     LibContextDeallocate(self->libContext, self->buffer);
     self->buffer = migrated;
@@ -2419,20 +2539,22 @@ static void APS5_VABI DestroyVectorBody(void* object) {
     LibContextDeallocate(body->libContext, body);
 }
 
-static VectorBody* VectorBodyFor(IntrusivePtr* self, const std::int32_t elementKind, const char* function) {
+static VectorBody* VectorBodyFor(IntrusivePtr* self, const std::int32_t elementKind, const char* function,
+                                 LibContextOperation& operation) {
     auto* direct = static_cast<VectorBody*>(static_cast<void*>(self));
     if (direct != nullptr && direct->magic == VectorBodyMagic) {
         if (direct->elementKind != elementKind) {
             NotImplemented_nid_no_patch(function);
             return nullptr;
         }
+        operation.Hold(direct->libContext,
+                       "libSceNpCppWebApi accesses a vector body through an uninitialized or terminated LibContext");
         return direct;
     }
+    operation.Hold(self->libContext, "libSceNpCppWebApi allocates through an uninitialized or terminated LibContext");
     auto* body = static_cast<VectorBody*>(self->object);
     if (body == nullptr) {
-        const bool live = LibContextLive(self->libContext);
-        if (self->libContext != nullptr && !live) throw std::runtime_error("libSceNpCppWebApi allocates through an uninitialized or terminated LibContext");
-        LibContextOperation operation;
+        const bool live = self->libContext != nullptr;
         body = live
             ? static_cast<VectorBody*>(LibContextAllocatePinned(self->libContext, sizeof(VectorBody), operation))
             : static_cast<VectorBody*>(std::calloc(1, sizeof(VectorBody)));
@@ -2506,12 +2628,15 @@ static IntrusivePtr* HostVectorElement(void* self, const std::uint64_t index, co
 }
 
 static int VectorPushBackIntrusivePtr(IntrusivePtr* self, const IntrusivePtr* element) {
-    VectorBody* body = VectorBodyFor(self, 1, __func__);
-    if (body == nullptr) return StringOutOfMemory;
-    const IntrusivePtr copy = *element;
     LibContextOperation operation;
+    VectorBody* body = VectorBodyFor(self, 1, __func__, operation);
+    if (body == nullptr) return StringOutOfMemory;
+    LibContextArenaReferences references;
+    references.TryHoldDistinct(&operation, element->libContext);
+    const IntrusivePtr copy = *element;
     if (!VectorGrow(body, sizeof(IntrusivePtr), operation)) return StringOutOfMemory;
     auto* elements = static_cast<IntrusivePtr*>(body->elements);
+    if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
     elements[body->size] = copy;
     if (copy.object != nullptr) ReferenceCount(copy.object, ReferenceCountOffset).fetch_add(1);
     body->size += 1;
@@ -2519,18 +2644,21 @@ static int VectorPushBackIntrusivePtr(IntrusivePtr* self, const IntrusivePtr* el
 }
 
 static int VectorPushBackString(IntrusivePtr* self, const CommonString* element) {
-    VectorBody* body = VectorBodyFor(self, 2, __func__);
+    LibContextOperation operation;
+    VectorBody* body = VectorBodyFor(self, 2, __func__, operation);
     if (body == nullptr) return StringOutOfMemory;
+    LibContextArenaReferences references;
+    references.TryHoldDistinct(&operation, element->libContext);
     CommonString copy = *element;
     copy.referenceCount = 0;
     copy.buffer = nullptr;
     copy.bufferSize = 0;
     copy.libContext = body->libContext;
-    LibContextOperation operation;
     if (element->buffer != nullptr) {
         const std::size_t length = std::strlen(element->buffer) + 1;
         copy.buffer = static_cast<char*>(AllocateContextOrHost(body->libContext, length, operation));
         if (copy.buffer == nullptr) return StringOutOfMemory;
+        if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
         std::memcpy(copy.buffer, element->buffer, length);
         copy.bufferSize = length;
     }
@@ -2538,6 +2666,7 @@ static int VectorPushBackString(IntrusivePtr* self, const CommonString* element)
         DeallocateContextOrHost(body->libContext, copy.buffer);
         return StringOutOfMemory;
     }
+    if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
     static_cast<CommonString*>(body->elements)[body->size] = copy;
     body->size += 1;
     return 0;
@@ -2636,13 +2765,17 @@ static bool VectorReserve(VectorBody* body, const std::size_t elementSize, const
 }
 
 static int HostVectorCopyFrom(IntrusivePtr* self, const IntrusivePtr* source, const char* function) {
-    VectorBody* body = VectorBodyFor(self, 1, function);
+    LibContextOperation operation;
+    VectorBody* body = VectorBodyFor(self, 1, function, operation);
     if (body == nullptr) return ParameterOutOfMemory;
+    LibContextArenaReferences references;
     const auto* sourceDirect = static_cast<const VectorBody*>(static_cast<const void*>(source));
     const bool sourceIsBody = sourceDirect != nullptr && sourceDirect->magic == VectorBodyMagic;
     const auto* sourceBody = sourceIsBody ? sourceDirect : static_cast<const VectorBody*>(source->object);
+    void* const sourceContext = sourceIsBody ? sourceDirect->libContext : source->libContext;
+    if (sourceBody != nullptr) references.TryHoldDistinct(&operation, sourceContext);
     if (body != static_cast<VectorBody*>(static_cast<void*>(self)) && self->libContext == nullptr) {
-        self->libContext = sourceIsBody ? sourceDirect->libContext : source->libContext;
+        self->libContext = sourceContext;
         try {
             RememberVectorHandle(self);
         } catch (const std::bad_alloc&) {
@@ -2656,17 +2789,19 @@ static int HostVectorCopyFrom(IntrusivePtr* self, const IntrusivePtr* source, co
     if (sourceBody != nullptr && body == sourceBody) return 0;
     auto* elements = static_cast<IntrusivePtr*>(body->elements);
     for (std::uint64_t index = 0; index < body->size; ++index) {
+        references.TryHoldDistinct(&operation, elements[index].libContext);
         ReleaseIntrusivePtr(&elements[index], ReferenceCountOffset, function);
     }
     body->size = 0;
     const std::uint64_t count = sourceBody != nullptr ? sourceBody->size : 0;
     if (count == 0) return 0;
-    LibContextOperation operation;
     if (!VectorReserve(body, sizeof(IntrusivePtr), count, operation)) return ParameterOutOfMemory;
     elements = static_cast<IntrusivePtr*>(body->elements);
     const auto* sourceElements = static_cast<const IntrusivePtr*>(sourceBody->elements);
+    if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
     for (std::uint64_t index = 0; index < count; ++index) {
         elements[index] = {};
+        references.TryHoldDistinct(&operation, sourceElements[index].libContext);
         CopyIntrusivePtr(&elements[index], &sourceElements[index], ReferenceCountOffset);
     }
     body->size = count;
@@ -2700,13 +2835,17 @@ static void DestroyHostString(void* field) {
 }
 
 static int HostVectorCopyFromStrings(IntrusivePtr* self, const IntrusivePtr* source, const char* function) {
-    VectorBody* body = VectorBodyFor(self, 2, function);
+    LibContextOperation operation;
+    VectorBody* body = VectorBodyFor(self, 2, function, operation);
     if (body == nullptr) return ParameterOutOfMemory;
+    LibContextArenaReferences references;
     const auto* sourceDirect = static_cast<const VectorBody*>(static_cast<const void*>(source));
     const bool sourceIsBody = sourceDirect != nullptr && sourceDirect->magic == VectorBodyMagic;
     const auto* sourceBody = sourceIsBody ? sourceDirect : static_cast<const VectorBody*>(source->object);
+    void* const sourceContext = sourceIsBody ? sourceDirect->libContext : source->libContext;
+    if (sourceBody != nullptr) references.TryHoldDistinct(&operation, sourceContext);
     if (body != static_cast<VectorBody*>(static_cast<void*>(self)) && self->libContext == nullptr) {
-        self->libContext = sourceIsBody ? sourceDirect->libContext : source->libContext;
+        self->libContext = sourceContext;
         try {
             RememberVectorHandle(self);
         } catch (const std::bad_alloc&) {
@@ -2723,11 +2862,12 @@ static int HostVectorCopyFromStrings(IntrusivePtr* self, const IntrusivePtr* sou
     body->size = 0;
     const std::uint64_t count = sourceBody != nullptr ? sourceBody->size : 0;
     if (count == 0) return 0;
-    LibContextOperation operation;
     if (!VectorReserve(body, sizeof(CommonString), count, operation)) return ParameterOutOfMemory;
     elements = static_cast<CommonString*>(body->elements);
     const auto* sourceElements = static_cast<const CommonString*>(sourceBody->elements);
+    if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
     for (std::uint64_t index = 0; index < count; ++index) {
+        references.TryHoldDistinct(&operation, sourceElements[index].libContext);
         CommonString copy = sourceElements[index];
         copy.referenceCount = 0;
         copy.buffer = nullptr;
@@ -2903,16 +3043,16 @@ int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V117PlayerSessionsApi25joinPl
     return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String6appendEPKc(CommonString* self, const char* text) {
-    if (text == nullptr) return StringInvalidArgument;
-    if (*text == '\0') return 0;
+static int AppendString(CommonString* self, const char* text, const std::size_t textLength,
+                        LibContextArenaReferences& references) {
     const std::size_t oldLength = self->buffer != nullptr && self->bufferSize != 0
         ? static_cast<std::size_t>(self->bufferSize - 1) : 0;
-    const std::size_t textLength = std::strlen(text);
     const std::size_t newSize = oldLength + textLength + 1;
     LibContextOperation operation;
     char* buffer = static_cast<char*>(LibContextAllocatePinned(self->libContext, newSize, operation));
+    references.DropDuplicate(operation.state);
     if (buffer == nullptr) return StringOutOfMemory;
+    if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
     if (oldLength != 0) std::memcpy(buffer, self->buffer, oldLength);
     std::memcpy(buffer + oldLength, text, textLength + 1);
     LibContextDeallocate(self->libContext, self->buffer);
@@ -2921,8 +3061,19 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String6appendEPKc(CommonString* self, 
     return 0;
 }
 
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String6appendEPKc(CommonString* self, const char* text) {
+    if (text == nullptr) return StringInvalidArgument;
+    if (*text == '\0') return 0;
+    LibContextArenaReferences references;
+    return AppendString(self, text, std::strlen(text), references);
+}
+
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String6appendERKS3_(CommonString* self, const CommonString* source) {
-    return _ZN3sce2Np9CppWebApi6Common6String6appendEPKc(self, source->buffer != nullptr ? source->buffer : "");
+    LibContextArenaReferences references;
+    references.TryHold(source->libContext);
+    const char* text = source->buffer != nullptr ? source->buffer : "";
+    if (*text == '\0') return 0;
+    return AppendString(self, text, std::strlen(text), references);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V132RequestCreatePlayerSessionPlayerEEEE8pushBackERKS8_(IntrusivePtr* self, const void* element) {
@@ -7542,10 +7693,10 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matche
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE7reserveEi(IntrusivePtr* self, const std::int32_t count) {
     if (count < 0) return 0;
-    auto* body = VectorBodyFor(self, 2, __func__);
+    LibContextOperation operation;
+    auto* body = VectorBodyFor(self, 2, __func__, operation);
     if (body == nullptr) return VectorOutOfMemory;
     if (body->size > static_cast<std::uint64_t>(count)) return 0;
-    LibContextOperation operation;
     if (!VectorReserve(body, sizeof(CommonString), static_cast<std::uint64_t>(count), operation)) return VectorOutOfMemory;
     return 0;
 }
