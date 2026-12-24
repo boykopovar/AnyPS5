@@ -935,6 +935,33 @@ void GcnDepthTileModeTests() {
     stencilQueue.context[0x10c] = 0x01ffff00;
     stencilQueue.context[0x10d] = 0x01ffff00;
     const auto stencilOnly = AgcDriver::Graphics::DecodeState(stencilQueue);
+    {
+        auto sliced = stencilQueue;
+        const auto decodeSlice = [&](std::uint32_t tileIndex, VkExtent2D extent, std::uint32_t slice, std::optional<std::uint32_t> sliceTiles) {
+            sliced.context[0x010] = 0xa0000003u | (tileIndex << 20u);
+            sliced.context[0x016] = (extent.width / 8u - 1u) | ((extent.height / 8u - 1u) << 11u);
+            sliced.context[0x002] = slice | (slice << 13u);
+            if (sliceTiles) sliced.context[0x017] = *sliceTiles - 1u;
+            else sliced.context.erase(0x017);
+            const auto state = AgcDriver::Graphics::DecodeState(sliced);
+            Require(state.depth.has_value(), "a PS4 depth array slice did not decode");
+            return *state.depth;
+        };
+        const auto check = [&](std::uint32_t tileIndex, VkExtent2D extent, std::uint32_t slice, std::optional<std::uint32_t> sliceTiles, std::uint64_t slicePixels) {
+            const auto depth = decodeSlice(tileIndex, extent, slice, sliceTiles);
+            const auto what = "PS4 depth slice " + std::to_string(slice) + " of " + std::to_string(extent.width) + "x" + std::to_string(extent.height) + " in tile mode index " + std::to_string(tileIndex);
+            Require(depth.address == 0x10000u + slice * slicePixels * 4u, what + " starts at " + std::to_string(depth.address) + " instead of a multiple of DB_DEPTH_SLICE");
+            Require(depth.stencilAddress == 0x200000u + slice * slicePixels, what + ": the stencil starts at " + std::to_string(depth.stencilAddress) + " instead of a multiple of DB_DEPTH_SLICE");
+            Require(depth.depthSlicePitch == slicePixels * 4u && depth.stencilSlicePitch == slicePixels, what + ": the pitch of a layered draw is not DB_DEPTH_SLICE");
+            Require(AgcDriver::Graphics::DepthPlaneBytes(depth, 4u) == slicePixels * 4u && AgcDriver::Graphics::DepthPlaneBytes(depth, 1u) == slicePixels, what + ": the plane reaches into the next slice");
+        };
+        for (const std::uint32_t slice : {0u, 1u, 3u}) {
+            check(2u, {1920u, 1088u}, slice, std::nullopt, 1920ull * 1088u);
+            check(2u, {1920u, 1088u}, slice, 1920u * 1152u / 64u, 1920ull * 1152u);
+            check(5u, {1920u, 1080u}, slice, std::nullopt, 1920ull * 1080u);
+            check(0u, {2048u, 1152u}, slice, 2048u * 1152u / 64u, 2048ull * 1152u);
+        }
+    }
     ShaderRecompiler::SetGcnGuestShaders(false);
     const auto ps5 = decode(0xa0000003u | (2u << 20u));
     Require(scene.gcnTileMode == TextureTileMode::kGcnDepth2D64, "PS4 DB_Z_INFO 0xa0000003 did not decode as Depth2D64");

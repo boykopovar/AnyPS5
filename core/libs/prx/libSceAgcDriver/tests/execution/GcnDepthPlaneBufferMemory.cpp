@@ -50,8 +50,9 @@ constexpr std::array<TextureTileMode, 2> Modes{TextureTileMode::kGcnDepth2D64, T
 
 alignas(256) std::array<std::byte, 512u * 512u * 4u> Pixels{};
 
-void* AllocateWatched(std::size_t bytes) {
+void* AllocateWatched(std::size_t bytes, bool watched = true) {
 #ifdef _WIN32
+    static_cast<void>(watched);
     void* block = GuestArena::GuestArenaAllocate_nid_postfix(bytes, 65536);
     GuestArena::GuestArenaCommit_nid_postfix(block, bytes, PAGE_READWRITE, bytes);
 #else
@@ -63,7 +64,7 @@ void* AllocateWatched(std::size_t bytes) {
     if (aligned != begin) munmap(raw, aligned - begin);
     if (aligned + bytes != begin + bytes + alignment) munmap(reinterpret_cast<void*>(aligned + bytes), begin + alignment - aligned);
     void* block = reinterpret_cast<void*>(aligned);
-    GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, bytes);
+    if (watched) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, bytes);
 #endif
     GuestAllocations::Mutation().Add(block, bytes, true, true, true);
     return block;
@@ -73,6 +74,7 @@ struct Layout {
     VkExtent2D extent;
     AgcDriver::Graphics::GcnTileGeometry geometry;
     AgcDriver::Graphics::TileMipLayout mip;
+    std::uint32_t bankXor = 0;
 };
 
 Layout Describe(TextureTileMode mode, std::optional<VkExtent2D> size = std::nullopt) {
@@ -91,7 +93,7 @@ std::uint64_t TexelOffset(const Layout& layout, std::uint32_t x, std::uint32_t y
     for (std::uint32_t bit = 0; bit < 16u; ++bit) inBlock |= Parity(layout.geometry.equation[bit], x, y) << bit;
     for (std::uint32_t bit = 0; bit < 4u; ++bit) split |= Parity(layout.geometry.splitMasks[bit], x, y) << bit;
     const auto block = static_cast<std::uint64_t>(y / layout.geometry.blockHeight) * layout.mip.blocksPerRow + x / layout.geometry.blockWidth;
-    return block * layout.geometry.blockBytes + inBlock + static_cast<std::uint64_t>(split) * layout.mip.gcnSplitStride;
+    return block * layout.geometry.blockBytes + (inBlock ^ layout.bankXor) + static_cast<std::uint64_t>(split) * layout.mip.gcnSplitStride;
 }
 
 VkRect2D Inner(VkExtent2D extent) {
@@ -110,10 +112,12 @@ float TexelAt(const std::byte* plane, const Layout& layout, std::uint32_t x, std
     return value;
 }
 
-void Case(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, TextureTileMode mode) {
-    const auto layout = Describe(mode);
+void Case(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, TextureTileMode mode, std::uint32_t slice) {
+    auto layout = Describe(mode);
+    layout.bankXor = AgcDriver::Graphics::GcnLayerBankXor(layout.geometry, slice);
+    Require((layout.bankXor != 0u) == (slice != 0u), "the slice does not rotate the banks, so the case cannot show it");
     const auto extent = layout.extent;
-    const std::string what = "PS4 depth tile mode " + std::to_string(static_cast<int>(mode)) + " (" + std::to_string(extent.width) + "x" + std::to_string(extent.height) + ")";
+    const std::string what = "PS4 depth tile mode " + std::to_string(static_cast<int>(mode)) + " (" + std::to_string(extent.width) + "x" + std::to_string(extent.height) + ", slice " + std::to_string(slice) + ")";
     Require(layout.mip.tiledSize <= Block && static_cast<std::size_t>(extent.width) * extent.height * 4u <= Pixels.size(), what + ": the surface does not fit the test buffers");
     auto* plane = static_cast<std::byte*>(AllocateWatched(Block));
     const auto address = reinterpret_cast<std::uintptr_t>(plane);
@@ -122,6 +126,7 @@ void Case(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders&
     const auto covered = static_cast<std::uint32_t>(extent.width * extent.height);
     Surface depth{address, 0, 0, false, VK_FORMAT_D32_SFLOAT};
     depth.gcnTileMode = mode;
+    depth.slice = slice;
 
     Require(Draw(device, shaders, depth, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.75f, .maxDepth = 0.75f}, extent, pixels) == covered, what + ": the draw writing depth 0.75 did not cover the target");
     Draw(device, shaders, depth, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.25f, .maxDepth = 0.25f, .scissor = VkRect2D{{0, 0}, {extent.width / 2u, extent.height}}}, extent, pixels);
@@ -243,6 +248,28 @@ void TileModeSwitch(AgcDriver::VulkanDevice& device, const DepthFastClearHarness
     Require(AgcDriver::Graphics::DepthSurfaceTexture(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), words, AgcDriver::Graphics::DecodeTextureResource(words), VkComponentMapping{}) == sampled, what + ": the sampled surface of the first tiling was not reused");
 }
 
+void UnwatchedTileModeSwitch(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, TextureTileMode first, TextureTileMode second) {
+    constexpr VkExtent2D extent{512, 256};
+    const auto firstLayout = Describe(first, extent);
+    const auto secondLayout = Describe(second, extent);
+    const std::string what = "PS4 depth tile mode switch over memory outside the write watch";
+    auto* plane = static_cast<std::byte*>(AllocateWatched(Block, false));
+    const auto address = reinterpret_cast<std::uintptr_t>(plane);
+    if (AgcDriver::GuestMemory::Watched(address, Block)) {
+        std::puts("all guest memory is write-watched here: a tile mode switch outside the watch is not exercised");
+        return;
+    }
+    const std::span<std::byte> pixels(Pixels.data(), static_cast<std::size_t>(extent.width) * extent.height * 4u);
+    Surface firstDepth{address, 0, 0, false, VK_FORMAT_D32_SFLOAT};
+    firstDepth.gcnTileMode = first;
+    Surface secondDepth = firstDepth;
+    secondDepth.gcnTileMode = second;
+    DrawPattern(device, shaders, firstDepth, extent, pixels);
+    Draw(device, shaders, secondDepth, {}, extent, pixels);
+    RequirePattern(plane, firstLayout, what + ": the plane drawn in the first tiling, after the second was bound");
+    RequireDrawAgainstPlane(pixels, plane, secondLayout, what + ": in the second tiling");
+}
+
 }
 
 int main() {
@@ -250,9 +277,12 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         const auto shaders = Compile(*device);
-        for (const auto mode : Modes) Case(*device, shaders, mode);
+        for (const auto mode : Modes) {
+            for (const std::uint32_t slice : {0u, 1u}) Case(*device, shaders, mode, slice);
+        }
         TileModeSwitch(*device, shaders, Modes[0], Modes[1]);
         TileModeSwitch(*device, shaders, Modes[1], Modes[0]);
+        UnwatchedTileModeSwitch(*device, shaders, Modes[0], Modes[1]);
         if (!AgcDriver::GuestMemory::WriteWatched()) std::puts("guest memory is not write-watched here: a guest write into a PS4 depth plane is not exercised");
         std::puts("GCN depth plane buffer memory tests passed");
         return 0;
