@@ -3550,16 +3550,13 @@ VkDeviceSize depthPlaneCopyBudget(const Context& context, std::uint64_t present)
         return static_cast<VkDeviceSize>(std::strtoull(text, nullptr, 10)) << 20u;
     }();
     if (configured.has_value()) return *configured;
-    if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return DepthPlaneCopyBudget(context.memory, nullptr, context.memoryPolicy.stagingPoolInSystemMemory);
+    if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return DepthPlaneCopyBudget(context.BudgetMemory(), nullptr, context.memoryPolicy.stagingPoolInSystemMemory);
     auto& budgets = planeCopyBudgets();
     if (context.device != VK_NULL_HANDLE) {
         if (const auto it = budgets.find(context.device); it != budgets.end() && it->second.physical == context.physical && it->second.present == present) return it->second.budget;
     }
-    VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-    VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
-    properties.pNext = &reported;
-    context.memoryProperties2(context.physical, &properties);
-    const auto budget = DepthPlaneCopyBudget(context.memory, &reported, context.memoryPolicy.stagingPoolInSystemMemory);
+    const auto reported = context.ReportedBudget();
+    const auto budget = DepthPlaneCopyBudget(context.BudgetMemory(), &reported, context.memoryPolicy.stagingPoolInSystemMemory);
     if (context.device != VK_NULL_HANDLE) budgets[context.device] = {context.physical, present, budget};
     return budget;
 }
