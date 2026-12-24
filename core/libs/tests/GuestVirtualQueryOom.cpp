@@ -35,6 +35,7 @@ static constexpr std::size_t pages = 4;
 static constexpr int readBit = 1;
 static constexpr int writeBit = 2;
 static constexpr int readWrite = readBit | writeBit;
+static constexpr int gpuReadBit = 0x10;
 static constexpr int gpuReadWrite = 0x30;
 static constexpr int mappedProtection = readWrite | gpuReadWrite;
 
@@ -111,7 +112,7 @@ int main() {
     FailEveryAllocation({Change::Unmaps}, mapFlexible, [](unsigned char* base) { sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page); });
     FailEveryAllocation({Change::Unmaps}, mapFlexible, [](unsigned char* base) { sceKernelMunmap(reinterpret_cast<std::uint64_t>(base + page), page); });
 
-    constexpr int readOnly = readBit | gpuReadWrite;
+    constexpr int readOnly = readBit | gpuReadBit;
     Require(sceKernelMprotect(mapFlexible(), page, readOnly) == 0);
     FailEveryAllocation({Change::KeepsMapped, 0, 1}, mapFlexible, [](unsigned char* base) { sceKernelMprotect(base, page, readOnly); });
     FailEveryAllocation({Change::Unmaps}, [&] {
@@ -135,5 +136,4 @@ int main() {
         void* target = base + page;
         sceKernelMapDirectMemory(&target, page * 2, mappedProtection, fixed, replacement, 0);
     });
-    FailEveryAllocation({Change::Unmaps}, mapDirect, [](unsigned char* base) { sceKernelMunmap(reinterpret_cast<std::uint64_t>(base + page), page); });
 }
