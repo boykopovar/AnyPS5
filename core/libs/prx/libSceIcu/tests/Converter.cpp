@@ -128,10 +128,19 @@ void TestUnsupported() {
     error = Success;
     ExpectThrow<std::runtime_error>([&] { ucnv_openU_nid_postfix(u"UTF-\u00e9", &error); }, "ucnv_openU(non-ASCII)");
     error = Success;
-    ExpectThrow<std::runtime_error>([&] { ucnv_open_nid_postfix("latin1", &error); }, "ucnv_open(alias)");
+    ExpectThrow<std::runtime_error>([&] { ucnv_open_nid_postfix("cp1252", &error); }, "ucnv_open(alias of a converter without data)");
+    error = Success;
+    {
+        auto* latin1Alias = ucnv_open_nid_postfix("latin1", &error);
+        ExpectInt(error, Success, "ucnv_open(latin1 alias) status");
+        Expect(latin1Alias != nullptr, "ucnv_open(latin1 alias)");
+        Expect(std::strcmp(ucnv_getName_nid_postfix(latin1Alias, &error), "ISO-8859-1") == 0, "ucnv_open(latin1 alias) name");
+        ucnv_close_nid_postfix(latin1Alias);
+    }
     auto* utf7 = Open("UTF-7");
     error = Success;
-    ExpectThrow<std::runtime_error>([&] { ucnv_getCCSID_nid_postfix(utf7, &error); }, "ucnv_getCCSID(UTF-7)");
+    ExpectInt(ucnv_getCCSID_nid_postfix(utf7, &error), 0, "ucnv_getCCSID(UTF-7)");
+    ExpectInt(error, Success, "ucnv_getCCSID(UTF-7) status");
     ucnv_close_nid_postfix(utf7);
     char target[8] = {};
     error = Success;
