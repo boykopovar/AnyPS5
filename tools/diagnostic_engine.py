@@ -26,6 +26,7 @@ EXTENSIONS = ("hitch_runs", "exclusive_segments", "phase_deltas", "wait_context"
               "batch_delays", "overlap_times")
 TOOLS = "trace_digest trace_timeline performance_capture performance_compare run_report_summary memory_trace_address runtime_call_graph".split()
 COMMANDS = "guide capabilities discover list doctor analyze summary findings compare capture timeline gui".split()
+COMMANDS.extend(("aggregate", "evidence", "history"))
 SECTIONS = "cpu gpu waits frames performance memory libraries audio metadata quality findings additional".split()
 COMMANDS.append("readiness")
 
@@ -603,7 +604,10 @@ def comparison_context(item):
     if item["kind"] == "summary":
         if len(meta) != 1:
             raise ValueError("select a single summary row for comparison")
-        return meta[0]
+        row = meta[0]
+        if "interval_start_s" in row and isinstance(row.get("env"), dict):
+            return {**row, "env": {k: v for k, v in row["env"].items() if k != "APS5_TRACE_DIR"}}
+        return row
     return meta.get("summary") or {}
 
 
