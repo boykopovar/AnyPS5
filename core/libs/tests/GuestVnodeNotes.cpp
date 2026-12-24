@@ -205,6 +205,10 @@ static void RequireOnly(int kq, int descriptor, std::uint32_t expected, std::sou
     RequireQuiet(kq);
 }
 
+static constexpr int GuestEinval = 22;
+
+extern "C" int* APS5_VABI __error_nid_postfix();
+
 static void SetattrCallsReportAttribAlone() {
     const auto path = TemporaryName("setattr");
     const int file = OpenFile(path);
@@ -220,6 +224,22 @@ static void SetattrCallsReportAttribAlone() {
     const KernelTimeval times[2]{{1000000000, 0}, {1000000000, 0}};
     Require(futimes_nid_postfix(file, times) == 0);
     RequireOnly(kq, file, NoteAttrib);
+    for (const int mode : {0644, 0644, 0444, 0644}) {
+        Require(fchmod_nid_postfix(file, mode) == 0);
+        RequireOnly(kq, file, NoteAttrib);
+    }
+    Require(chmod_nid_postfix(path.c_str(), 0644) == 0);
+    RequireOnly(kq, file, NoteAttrib);
+    Require(sceKernelChmod_nid_postfix(path.c_str(), 0644) == 0);
+    RequireOnly(kq, file, NoteAttrib);
+    const int writer = OpenFile(path);
+    Require(ftruncate_nid_postfix(writer, 4096) == 0);
+    RequireOnly(kq, file, NoteAttrib);
+    const int reader = open_nid_postfix(path.c_str(), 0, 0);
+    Require(reader >= 0);
+    Require(ftruncate_nid_postfix(reader, 0) == -1 && *__error_nid_postfix() == GuestEinval);
+    RequireQuiet(kq);
+    Require(close_nid_postfix(reader) == 0 && close_nid_postfix(writer) == 0);
     CloseWatch(kq, file);
     Require(std::filesystem::remove(path));
 }
