@@ -23,7 +23,11 @@ using Assign = void (APS5_VABI*)(IntrusivePtr*, const IntrusivePtr*);
 using Destroy = void (APS5_VABI*)(IntrusivePtr*);
 using Access = void* (APS5_VABI*)(const IntrusivePtr*);
 
-static void Require(bool value) { if (!value) std::abort(); }
+static void Require(const bool value, const std::source_location location = std::source_location::current()) {
+    if (value) return;
+    std::fprintf(stderr, "%s:%u: requirement failed\n", location.file_name(), static_cast<unsigned>(location.line()));
+    std::abort();
+}
 
 static constexpr std::size_t ObjectSize = 0x40;
 static constexpr int ExpectedAlreadyInitialized = static_cast<int>(0x80553511);
@@ -890,31 +894,37 @@ static void TestReinitializationDrainKeepsLiveState() {
     Require(reference != nullptr);
     Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0);
 
-    std::atomic<bool> finished {false};
-    int drainedResult = -1;
-    std::thread draining([&] {
-        drainedResult = _ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &context);
-        finished.store(true, std::memory_order_release);
-    });
-    while (NpCppWebApiContextMspace(&context) != nullptr) std::this_thread::yield();
-    const int freshResult = _ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &context);
-    Require(freshResult == 0);
-    const std::uint64_t liveContext = context;
-    Require(liveContext != 0);
-    Require(!finished.load(std::memory_order_acquire));
+    std::atomic<int> entered {0};
+    std::atomic<int> finished {0};
+    std::atomic<int> successes {0};
+    std::atomic<int> already {0};
+    const auto initializer = [&] {
+        entered.fetch_add(1, std::memory_order_acq_rel);
+        const int result = _ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &context);
+        if (result == 0) successes.fetch_add(1, std::memory_order_acq_rel);
+        else if (result == ExpectedAlreadyInitialized) already.fetch_add(1, std::memory_order_acq_rel);
+        finished.fetch_add(1, std::memory_order_acq_rel);
+    };
+    std::thread first(initializer);
+    std::thread second(initializer);
+    while (entered.load(std::memory_order_acquire) != 2) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Require(finished.load(std::memory_order_acquire) == 0);
     std::size_t mapped = 0;
     Require(sceKernelAvailableFlexibleMemorySize(&mapped) == 0);
-    Require(mapped == baseline - 2 * 0x80000);
+    Require(mapped == baseline - 0x80000);
 
     NpCppWebApiContextDereference(reference);
-    draining.join();
-    Require(finished.load(std::memory_order_acquire));
-    Require(drainedResult == ExpectedAlreadyInitialized);
-    Require(context == liveContext);
-    std::size_t available = 0;
-    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0);
-    Require(available == baseline - 0x80000);
+    first.join();
+    second.join();
+    Require(finished.load(std::memory_order_acquire) == 2);
+    Require(successes.load(std::memory_order_acquire) == 1);
+    Require(already.load(std::memory_order_acquire) == 1);
+    Require(context != 0);
+    Require(sceKernelAvailableFlexibleMemorySize(&mapped) == 0);
+    Require(mapped == baseline - 0x80000);
     Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0);
+    std::size_t available = 0;
     Require(sceKernelAvailableFlexibleMemorySize(&available) == 0);
     Require(available == baseline);
 }
@@ -1722,6 +1732,375 @@ static void TestEntryGetOnlineIdCopiesAllBytes() {
     Require(out[0x14] == 0xa5);
 }
 
+static std::atomic<int> g_intrusiveReleasePhase {0};
+static std::atomic<bool> g_intrusiveReleaseFired {false};
+
+static void PauseIntrusivePtrReleaseOnce() {
+    if (g_intrusiveReleaseFired.exchange(true, std::memory_order_acq_rel)) return;
+    g_intrusiveReleasePhase.store(1, std::memory_order_release);
+    while (g_intrusiveReleasePhase.load(std::memory_order_acquire) != 2) std::this_thread::yield();
+}
+
+static void TestReleaseHoldsArenaAcrossTerminate() {
+    alignas(8) unsigned char params[0x28];
+    std::memset(params, 0, sizeof(params));
+    _ZN3sce2Np9CppWebApi6Common10InitParamsC1Ev(params);
+    std::size_t baseline = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&baseline) == 0);
+    std::uint64_t context = 0;
+    _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(&context);
+    Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &context) == 0);
+
+    auto* object = static_cast<unsigned char*>(NpCppWebApiContextAllocate(&context, ObjectSize));
+    Require(object != nullptr);
+    std::memset(object, 0x5a, ObjectSize);
+    WriteCount(object, 0, 2);
+    deleterCalls = 0;
+    deletedObject = nullptr;
+    IntrusivePtr first{object, RecordDelete, &context};
+    IntrusivePtr second{object, RecordDelete, &context};
+
+    g_intrusiveReleasePhase.store(0, std::memory_order_release);
+    g_intrusiveReleaseFired.store(false, std::memory_order_release);
+    NpCppWebApiSetIntrusivePtrReleasePauseForTests_nid_no_patch(&PauseIntrusivePtrReleaseOnce);
+    std::atomic<bool> paused {false};
+    std::atomic<bool> terminated {false};
+    std::thread terminator([&] {
+        while (g_intrusiveReleasePhase.load(std::memory_order_acquire) == 0) std::this_thread::yield();
+        if (g_intrusiveReleasePhase.load(std::memory_order_acquire) != 1) return;
+        paused.store(true, std::memory_order_release);
+        terminated.store(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0,
+                         std::memory_order_release);
+        g_intrusiveReleasePhase.store(2, std::memory_order_release);
+    });
+    _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6StringEED1Ev(&first);
+    if (g_intrusiveReleasePhase.load(std::memory_order_acquire) == 0) {
+        g_intrusiveReleasePhase.store(3, std::memory_order_release);
+    }
+    terminator.join();
+    NpCppWebApiSetIntrusivePtrReleasePauseForTests_nid_no_patch(nullptr);
+    Require(paused.load(std::memory_order_acquire) && terminated.load(std::memory_order_acquire));
+    Require(first.object == object && first.deleter == RecordDelete);
+    Require(deleterCalls == 0);
+    std::size_t available = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == baseline);
+    _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6StringEED1Ev(&second);
+    Require(second.object == nullptr && second.deleter == nullptr);
+    Require(deleterCalls == 0);
+}
+
+static void TestTerminateReleasesExternalVectorElements() {
+    alignas(8) unsigned char params[0x28];
+    std::memset(params, 0, sizeof(params));
+    _ZN3sce2Np9CppWebApi6Common10InitParamsC1Ev(params);
+    std::size_t baseline = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&baseline) == 0);
+    std::uint64_t context = 0;
+    _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(&context);
+    Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &context) == 0);
+
+    VectorHandleStorage storage;
+    IntrusivePtr& vector = *reinterpret_cast<IntrusivePtr*>(storage.bytes);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEEEC1EPNS2_10LibContextE(
+        &vector, &context);
+    alignas(8) unsigned char object[ObjectSize];
+    std::memset(object, 0x5a, sizeof(object));
+    WriteCount(object, 0, 1);
+    deleterCalls = 0;
+    deletedObject = nullptr;
+    IntrusivePtr element{object, RecordDelete, &context};
+    Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEEE8pushBackERKS8_(
+                &vector, &element) == 0);
+    Require(ReadCount(object, 0) == 2);
+
+    Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0);
+    std::size_t available = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == baseline);
+    Require(ReadCount(object, 0) == 1);
+    Require(deleterCalls == 0);
+    _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEED1Ev(&element);
+    Require(ReadCount(object, 0) == 0);
+    Require(deleterCalls == 1 && deletedObject == object);
+    Require(element.object == nullptr && element.deleter == nullptr);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEEED1Ev(&vector);
+    Require(vector.object == nullptr && vector.deleter == nullptr);
+}
+
+static void TestReusedGuestMappingReleasesAdoptedObject() {
+    alignas(8) unsigned char params[0x28];
+    std::memset(params, 0, sizeof(params));
+    _ZN3sce2Np9CppWebApi6Common10InitParamsC1Ev(params);
+    std::size_t baseline = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&baseline) == 0);
+    std::uint64_t context = 0;
+    _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(&context);
+    Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &context) == 0);
+    auto* allocation = static_cast<unsigned char*>(NpCppWebApiContextAllocate(&context, ObjectSize));
+    Require(allocation != nullptr);
+    NpCppWebApiContextDeallocate(&context, allocation);
+    Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0);
+    std::size_t available = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == baseline);
+
+    void* mapping = nullptr;
+    Require(sceKernelMapNamedFlexibleMemory(&mapping, 0x80000, 2, 0, "AdoptedMapping") == 0);
+    Require(mapping != nullptr);
+    const auto inside = [&] {
+        const auto address = reinterpret_cast<std::uintptr_t>(allocation);
+        const auto base = reinterpret_cast<std::uintptr_t>(mapping);
+        return address >= base && address - base < 0x80000;
+    };
+    Require(inside());
+
+    auto* object = static_cast<unsigned char*>(mapping) + (reinterpret_cast<std::uintptr_t>(allocation) -
+                                                          reinterpret_cast<std::uintptr_t>(mapping));
+    std::memset(object, 0x5a, ObjectSize);
+    WriteCount(object, StringVectorReferenceCountOffset, 0);
+    deleterCalls = 0;
+    deletedObject = nullptr;
+    VectorHandleStorage storage;
+    IntrusivePtr& handle = *reinterpret_cast<IntrusivePtr*>(storage.bytes);
+    _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS2_6StringEEEEC1EPS6_PFvS8_EPNS2_10LibContextE(
+        &handle, object, RecordDelete, &context);
+    Require(handle.object == object && handle.deleter == RecordDelete && handle.libContext == &context);
+    Require(ReadCount(object, StringVectorReferenceCountOffset) == 1);
+
+    _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS2_6StringEEEED1Ev(&handle);
+    Require(handle.object == nullptr && handle.deleter == nullptr);
+    Require(ReadCount(object, StringVectorReferenceCountOffset) == 0);
+    Require(deleterCalls == 1 && deletedObject == object);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), 0x80000) == 0);
+}
+
+static void TestHostBackedBodySurvivesSourceTerminate() {
+    alignas(8) unsigned char params[0x28];
+    std::memset(params, 0, sizeof(params));
+    _ZN3sce2Np9CppWebApi6Common10InitParamsC1Ev(params);
+    std::size_t baseline = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&baseline) == 0);
+    std::uint64_t source = 0;
+    _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(&source);
+    Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &source) == 0);
+
+    VectorHandleStorage targetStorage;
+    IntrusivePtr& target = *reinterpret_cast<IntrusivePtr*>(targetStorage.bytes);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(&target, nullptr);
+    CommonString host {};
+    _ZN3sce2Np9CppWebApi6Common6StringC1Ev(&host);
+    Require(_ZN3sce2Np9CppWebApi6Common6String6appendEPKc(&host, "host") == 0);
+    Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE8pushBackERKS4_(&target, &host) == 0);
+
+    VectorHandleStorage fromStorage;
+    IntrusivePtr& from = *reinterpret_cast<IntrusivePtr*>(fromStorage.bytes);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(&from, &source);
+    CommonString remote {};
+    _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(&remote, &source);
+    Require(_ZN3sce2Np9CppWebApi6Common6String6appendEPKc(&remote, "remote") == 0);
+    Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE8pushBackERKS4_(&from, &remote) == 0);
+    Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE8copyFromERKS5_(&target, &from) == 0);
+    void* bodyContext = nullptr;
+    std::memcpy(&bodyContext, static_cast<const unsigned char*>(target.object) + 0x08, sizeof(bodyContext));
+    Require(bodyContext == nullptr);
+
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEED1Ev(&from);
+    _ZN3sce2Np9CppWebApi6Common6StringD1Ev(&remote);
+    Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&source) == 0);
+
+    CommonString empty {};
+    _ZN3sce2Np9CppWebApi6Common6StringC1Ev(&empty);
+    Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE8pushBackERKS4_(&target, &empty) == 0);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEED1Ev(&target);
+    _ZN3sce2Np9CppWebApi6Common6StringD1Ev(&host);
+    _ZN3sce2Np9CppWebApi6Common6StringD1Ev(&empty);
+    std::size_t available = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == baseline);
+}
+
+static void TestArenaReuseKeepsOldVectorInvalid() {
+    alignas(8) unsigned char params[0x28];
+    std::memset(params, 0, sizeof(params));
+    _ZN3sce2Np9CppWebApi6Common10InitParamsC1Ev(params);
+    std::size_t baseline = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&baseline) == 0);
+
+    VectorHandleStorage storageA;
+    IntrusivePtr& handleA = *reinterpret_cast<IntrusivePtr*>(storageA.bytes);
+    void* bodyA = nullptr;
+    {
+        std::uint64_t contextA = 0;
+        _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(&contextA);
+        Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &contextA) == 0);
+        _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(&handleA, &contextA);
+        Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE7reserveEi(&handleA, 4) == 0);
+        bodyA = handleA.object;
+        Require(bodyA != nullptr);
+        Require(ReadCount(static_cast<unsigned char*>(bodyA), VectorReferenceCountOffset) == 1);
+        Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&contextA) == 0);
+        std::size_t available = 0;
+        Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == baseline);
+    }
+
+    NpCppWebApiTest::LibContext contextB;
+    VectorHandleStorage storageB;
+    IntrusivePtr& handleB = *reinterpret_cast<IntrusivePtr*>(storageB.bytes);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(&handleB, contextB.value());
+    Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE7reserveEi(&handleB, 4) == 0);
+    Require(handleB.object != nullptr);
+    Require(handleB.object == bodyA);
+    const auto populated = MspaceStats(contextB);
+
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEED1Ev(&handleA);
+    Require(handleA.object == nullptr && handleA.deleter == nullptr);
+    Require(MspaceStats(contextB).currentInuseSize == populated.currentInuseSize);
+    Require(handleB.object != nullptr);
+
+    CommonString element {};
+    _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(&element, contextB.value());
+    Require(_ZN3sce2Np9CppWebApi6Common6String6appendEPKc(&element, "reused") == 0);
+    Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE8pushBackERKS4_(&handleB, &element) == 0);
+    _ZN3sce2Np9CppWebApi6Common6StringD1Ev(&element);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEED1Ev(&handleB);
+    Require(handleB.object == nullptr && handleB.deleter == nullptr);
+}
+
+static void TestFailedSourceHoldStopsCopy() {
+    alignas(8) unsigned char params[0x28];
+    std::memset(params, 0, sizeof(params));
+    _ZN3sce2Np9CppWebApi6Common10InitParamsC1Ev(params);
+    std::size_t baseline = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&baseline) == 0);
+    std::uint64_t sourceContext = 0;
+    std::uint64_t destinationContext = 0;
+    _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(&sourceContext);
+    _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(&destinationContext);
+    Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &sourceContext) == 0);
+    Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &destinationContext) == 0);
+
+    CommonString source {};
+    _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(&source, &sourceContext);
+    Require(_ZN3sce2Np9CppWebApi6Common6String6appendEPKc(&source, "source-value") == 0);
+    Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&sourceContext) == 0);
+    std::size_t available = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == baseline - 0x80000);
+
+    CommonString destination {};
+    _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(&destination, &destinationContext);
+    bool copyThrew = false;
+    try {
+        _ZN3sce2Np9CppWebApi6Common6String8copyFromERKS3_(&destination, &source);
+    } catch (...) {
+        copyThrew = true;
+    }
+    Require(copyThrew);
+    Require(destination.buffer == nullptr && destination.bufferSize == 0 &&
+            destination.libContext == &destinationContext);
+
+    Require(_ZN3sce2Np9CppWebApi6Common6String6appendEPKc(&destination, "prefix") == 0);
+    bool appendThrew = false;
+    try {
+        _ZN3sce2Np9CppWebApi6Common6String6appendERKS3_(&destination, &source);
+    } catch (...) {
+        appendThrew = true;
+    }
+    Require(appendThrew);
+    Require(destination.buffer != nullptr && std::strcmp(destination.buffer, "prefix") == 0);
+    _ZN3sce2Np9CppWebApi6Common6StringD1Ev(&destination);
+    _ZN3sce2Np9CppWebApi6Common6StringD1Ev(&source);
+    Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&destinationContext) == 0);
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == baseline);
+}
+
+static void TestDirectBodyTerminatedRejectsAccess() {
+    alignas(8) unsigned char params[0x28];
+    std::memset(params, 0, sizeof(params));
+    _ZN3sce2Np9CppWebApi6Common10InitParamsC1Ev(params);
+    std::size_t baseline = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&baseline) == 0);
+    std::uint64_t context = 0;
+    std::uint64_t other = 0;
+    _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(&context);
+    _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(&other);
+    Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &context) == 0);
+    Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &other) == 0);
+
+    VectorHandleStorage storage;
+    IntrusivePtr& vector = *reinterpret_cast<IntrusivePtr*>(storage.bytes);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(&vector, &context);
+    Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE7reserveEi(&vector, 4) == 0);
+    auto* body = static_cast<IntrusivePtr*>(vector.object);
+    Require(body != nullptr);
+
+    CommonString element {};
+    _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(&element, &context);
+    Require(_ZN3sce2Np9CppWebApi6Common6String6appendEPKc(&element, "value") == 0);
+    VectorHandleStorage targetStorage;
+    IntrusivePtr& target = *reinterpret_cast<IntrusivePtr*>(targetStorage.bytes);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(&target, &other);
+
+    Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0);
+    std::size_t available = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == baseline - 0x80000);
+
+    bool pushThrew = false;
+    try {
+        _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE8pushBackERKS4_(body, &element);
+    } catch (...) {
+        pushThrew = true;
+    }
+    Require(pushThrew);
+
+    bool copyThrew = false;
+    try {
+        _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE8copyFromERKS5_(&target,
+                                                                       static_cast<const IntrusivePtr*>(body));
+    } catch (...) {
+        copyThrew = true;
+    }
+    Require(copyThrew);
+
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEED1Ev(&target);
+    Require(target.object == nullptr && target.deleter == nullptr);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEED1Ev(&vector);
+    Require(vector.object == nullptr && vector.deleter == nullptr);
+    _ZN3sce2Np9CppWebApi6Common6StringD1Ev(&element);
+    Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&other) == 0);
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == baseline);
+}
+
+static void TestDirectBodyHoldsArenaAcrossTerminate() {
+    alignas(8) unsigned char params[0x28];
+    std::memset(params, 0, sizeof(params));
+    _ZN3sce2Np9CppWebApi6Common10InitParamsC1Ev(params);
+    std::size_t baseline = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&baseline) == 0);
+    std::uint64_t context = 0;
+    _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(&context);
+    Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &context) == 0);
+
+    VectorHandleStorage storage;
+    IntrusivePtr& vector = *reinterpret_cast<IntrusivePtr*>(storage.bytes);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(&vector, &context);
+    Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE7reserveEi(&vector, 4) == 0);
+    auto* body = static_cast<IntrusivePtr*>(vector.object);
+    Require(body != nullptr);
+    CommonString element {};
+    _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(&element, &context);
+    Require(_ZN3sce2Np9CppWebApi6Common6String6appendEPKc(&element, "value") == 0);
+
+    int pushResult = -1;
+    const bool paused = TerminateOnPausedCopy(&context, [&] {
+        pushResult = _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE8pushBackERKS4_(body, &element);
+    });
+    Require(paused);
+    Require(pushResult == 0);
+    std::size_t available = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == baseline);
+
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEED1Ev(&vector);
+    Require(vector.object == nullptr && vector.deleter == nullptr);
+    _ZN3sce2Np9CppWebApi6Common6StringD1Ev(&element);
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "alias-vector") == 0) { TestVectorAliasedGrowth(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "outliving") == 0) { TestObjectsOutlivingContext(); return 0; }
@@ -1732,6 +2111,15 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "source-pushback") == 0) { TestVectorPushBackStringKeepsSourceArena(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "source-vectorcopy") == 0) { TestVectorCopyFromKeepsSourceArena(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "non-growing") == 0) { TestNonGrowingVectorPushBackHoldsArena(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "release-hold") == 0) { TestReleaseHoldsArenaAcrossTerminate(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "external-elements") == 0) { TestTerminateReleasesExternalVectorElements(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "reused-mapping") == 0) { TestReusedGuestMappingReleasesAdoptedObject(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "host-body") == 0) { TestHostBackedBodySurvivesSourceTerminate(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "arena-reuse") == 0) { TestArenaReuseKeepsOldVectorInvalid(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "failed-source") == 0) { TestFailedSourceHoldStopsCopy(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "reinit-drain") == 0) { TestReinitializationDrainKeepsLiveState(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "direct-terminated") == 0) { TestDirectBodyTerminatedRejectsAccess(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "direct-hold") == 0) { TestDirectBodyHoldsArenaAcrossTerminate(); return 0; }
     Require(sizeof(IntrusivePtr) == 0x18);
 
     const Construct constructors[] = {
@@ -1887,6 +2275,14 @@ int main(int argc, char** argv) {
     TestVectorPushBackStringKeepsSourceArena();
     TestVectorCopyFromKeepsSourceArena();
     TestNonGrowingVectorPushBackHoldsArena();
+    TestReleaseHoldsArenaAcrossTerminate();
+    TestTerminateReleasesExternalVectorElements();
+    TestReusedGuestMappingReleasesAdoptedObject();
+    TestHostBackedBodySurvivesSourceTerminate();
+    TestArenaReuseKeepsOldVectorInvalid();
+    TestFailedSourceHoldStopsCopy();
+    TestDirectBodyTerminatedRejectsAccess();
+    TestDirectBodyHoldsArenaAcrossTerminate();
     TestUserProfilePublicProfileRequest();
     TestUserProfileBoolAndSize();
     TestResidualAccessors();

@@ -2,7 +2,7 @@
 
 ## add Functional
 
-- [Common::LibContext arena lifetime](../../../core/libs/prx/libSceNpCppWebApi/Export.cpp) (libSceNpCppWebApi) - Console behavior for an object used after `terminate` is unverified: the module bundled with PPSA21564/PPSA23732 releases the context arena on terminate, so a `String`, `Vector` body or title-provided object that outlives it finds no context record when released and touching the released arena memory faults on the host; what the console does with such an object is unmeasured. On the host, a handle whose object lived in a released arena is cleared on release without reading that arena, and copy operations hold a reference to every distinct source arena they read.
+- [Common::LibContext arena lifetime](../../../core/libs/prx/libSceNpCppWebApi/Export.cpp) (libSceNpCppWebApi) - Console behavior for an object used after `terminate` is unverified: the module bundled with PPSA21564/PPSA23732 releases the context arena on terminate, so a `String`, `Vector` body or title-provided object that outlives it finds no context record when released and touching the released arena memory faults on the host; what the console does with such an object is unmeasured. On the host, each arena carries a generation recorded with its handles and released ranges: a handle whose generation is gone is cleared without reading that arena, an object not allocated in an arena (even at a reused address) releases normally, same-context initializers wait for a draining arena, the last operation releases host objects in arena-backed vectors, direct-body accesses read host metadata first, and copy sources are held or rejected before reading.
 
 ## change [sce::Np::CppWebApi::Common::String]
 
