@@ -306,8 +306,8 @@ int APS5_VABI sceSrcUtilityGetAjmContext(const void* handle, std::uint32_t* cont
     if (handle == nullptr) return SRC_UTILITY_ERROR_INVALID_HANDLE;
     if (context == nullptr) return 0;
     std::uint32_t value = 0;
-    if (!ReadHandleWord(handle, SRC_UTILITY_AJM_CONTEXT_OFFSET, value)) return SRC_UTILITY_ERROR_INVALID_HANDLE;
-    if (!CopyOutPreserveErrno(context, &value, sizeof(value))) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    if (!ReadHandleWord(handle, SRC_UTILITY_AJM_CONTEXT_OFFSET, value)) GuestFault_nid_no_patch(__func__);
+    if (!CopyOutPreserveErrno(context, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

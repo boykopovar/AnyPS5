@@ -653,6 +653,7 @@ target_link_libraries(libSceAgcDriver PRIVATE
         anyps5_thermal_reader
         jpeg_turbo
         libzstd_static
+        mbedcrypto
         ${CMAKE_DL_LIBS}
 )
 if(WIN32)
@@ -927,7 +928,7 @@ endfunction()
 
 if(BUILD_TESTING)
     foreach(agcTest IN LISTS agcExecutionTests)
-        if(agcTest STREQUAL "agc_driver_constant_store_tests" OR agcTest STREQUAL "agc_driver_flat_apertures_tests" OR agcTest STREQUAL "agc_driver_pipeline_optimized_readback_tests" OR agcTest STREQUAL "agc_driver_rcp_hardware_tests" OR agcTest STREQUAL "agc_driver_root_hardware_tests" OR agcTest STREQUAL "agc_driver_transcendental_hardware_tests" OR (NOT WIN32 AND agcTest STREQUAL "agc_driver_submit_cause_summary_tests"))
+        if(agcTest STREQUAL "agc_driver_constant_store_tests" OR agcTest STREQUAL "agc_driver_flat_apertures_tests" OR agcTest STREQUAL "agc_driver_image_packed_signed_tests" OR agcTest STREQUAL "agc_driver_pipeline_optimized_readback_tests" OR agcTest STREQUAL "agc_driver_rcp_hardware_tests" OR agcTest STREQUAL "agc_driver_root_hardware_tests" OR agcTest STREQUAL "agc_driver_transcendental_hardware_tests" OR (NOT WIN32 AND agcTest STREQUAL "agc_driver_submit_cause_summary_tests"))
             continue()
         endif()
         agc_add_default_test(${agcTest})
@@ -1127,6 +1128,7 @@ if(AGC_BUILD_VISUAL_TEST)
             libc
             libkernel
             jpeg_turbo
+            mbedcrypto
     )
     add_dependencies(agc_driver_visual_test agc_trace_revision)
 
@@ -1279,7 +1281,7 @@ target_include_directories(agc_pipeline_inputs_check PRIVATE
     $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
     ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
 )
-target_link_libraries(agc_pipeline_inputs_check PRIVATE libSceAgcDriver libc libzstd_static)
+target_link_libraries(agc_pipeline_inputs_check PRIVATE libSceAgcDriver libc libzstd_static mbedcrypto)
 set_target_properties(agc_pipeline_inputs_check PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_pipeline_inputs_check)
 if(MINGW)
