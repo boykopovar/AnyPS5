@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <limits>
 #include <list>
 #include <map>
@@ -170,7 +171,7 @@ public:
     void Free(const SetAllocation& allocation, std::shared_ptr<const TableDescriptors> table = {}) noexcept;
     SetAllocation AllocateRewritten(VkDescriptorSetLayout layout, std::span<const VkDescriptorPoolSize> sizes, bool updateAfterBind = false, std::optional<std::uint32_t> variableCount = std::nullopt);
     bool TakeRewritten(VkDescriptorSetLayout layout, std::optional<std::uint32_t> variableCount, SetAllocation& taken);
-    void Recycle(VkDescriptorSetLayout layout, const SetAllocation& allocation) noexcept;
+    void Recycle(VkDescriptorSetLayout layout, SetAllocation&& allocation) noexcept;
     // APS5_PROFILE_DRAW counters: layouts served from the map / created, sets allocated, pools opened.
     struct Stats {
         std::uint64_t layoutHits = 0;
@@ -180,6 +181,11 @@ public:
         std::uint64_t dedicatedPools = 0;
         std::uint64_t keptSets = 0;
         std::uint64_t reusedSets = 0;
+        std::size_t liveDedicatedPools = 0;
+        std::size_t liveKept = 0;
+        std::size_t recycledSets = 0;
+        std::size_t recycledKeys = 0;
+        std::size_t recycledDedicatedSets = 0;
     };
     Stats Counters() const;
 
@@ -199,10 +205,20 @@ private:
     };
     std::vector<Pool> pools;
     std::vector<Pool> updateAfterBindPools;
-    std::vector<VkDescriptorPool> dedicated;
-    std::map<std::pair<VkDescriptorSetLayout, std::uint32_t>, std::vector<SetAllocation>> recycled;
+    std::unordered_set<VkDescriptorPool> dedicated;
+    using RecycleKey = std::pair<VkDescriptorSetLayout, std::uint32_t>;
+    struct Recycled {
+        RecycleKey key;
+        SetAllocation allocation;
+    };
+    std::list<Recycled> recycleOrder;
+    std::list<Recycled> spareRecycleEntries;
+    std::map<RecycleKey, std::deque<std::list<Recycled>::iterator>> recycled;
+    decltype(recycled)::node_type spareRecycleBucket;
+    std::list<Recycled> recycledDedicated;
     std::vector<SetAllocation> kept;
     Stats stats;
+    void release(const SetAllocation& allocation, std::shared_ptr<const TableDescriptors> table) noexcept;
 };
 
 enum class ContentKeyComponent : std::size_t { Layout, BufferWord0, BufferWord1, BufferWord2, BufferWord3, Image, Sampler, ShaderData, Other, DrawTarget, Count };
@@ -220,6 +236,8 @@ struct ImageTableReuseCounts {
     std::uint64_t variantRejected = 0;
     std::uint64_t arrayViewsShared = 0;
     std::uint64_t entryMemoHits = 0;
+    std::uint64_t precompared = 0;
+    std::uint64_t precompareUsed = 0;
 };
 ImageTableReuseCounts ImageTableReuses();
 enum class TableVramClass : std::uint8_t { CompressedKept, Decompressed, Uncompressed, Widened, StorageView, Other, Count };
@@ -354,6 +372,7 @@ public:
     std::shared_ptr<DrawBindings> PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved = {}, bool movedOnly = false, const BdaResources* faultRecord = nullptr) const;
     std::optional<std::vector<MovedBuffer>> MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target) const;
     static std::uint64_t GuestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element);
+    std::uint64_t guestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) const;
     static std::uint64_t BytesUpToTarget(std::uint64_t address, std::uint64_t bytes, std::uint64_t stride, const ColorTarget* target);
     enum class MoveRefusal : std::size_t { None, Shape, NotGuest, Written, Limit, Inaccessible, Overlap, Bindings, OldInputPending, Count };
     struct MoveProof {
@@ -419,6 +438,11 @@ public:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> DeviceReads() const { return guestMemory.DeviceReads(); }
     void DeviceReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const { guestMemory.DeviceReads(out); }
     bool ReadsImage(const StorageTexture* image) const;
+    struct ImageReaders {
+        bool used = false;
+        bool unused = false;
+    };
+    void NoteReadImages(std::unordered_map<const StorageTexture*, ImageReaders>& images, bool unused) const;
     bool ReadsImageRange(std::uint64_t address, std::size_t bytes) const;
     bool HasCachedStorageImages() const;
     bool HoldsReleasedTexture() const;
@@ -657,7 +681,6 @@ private:
     // same way but is left out of the write set (no write-back, no pending-write note). `atomic`
     // is its bufferAtomic (see GuestBufferMemory::AddWritable).
     std::size_t addGuestBuffer(const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t element, const ColorTarget* target, std::uint64_t indexAddress, std::size_t indexBytes, bool written, bool atomic, bool read, std::uint32_t extent);
-    std::uint64_t guestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) const;
     std::size_t addDataBuffer(std::span<const std::uint32_t> words);
     void requireGuestBuffers(std::span<const MovedBuffer> moved = {}) const;
     bool movedInPlace(Recorder& recorder, const Allocation& item, std::uint64_t address, std::uint64_t size, MovedBuffer& entry, bool counted = true) const;
@@ -808,6 +831,7 @@ private:
     Context context;
     std::vector<std::uint32_t> layoutKey;
     GuestBufferMemory guestMemory;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> bindlessReads;
     std::shared_ptr<ShaderResources> afterRunSelf;
     std::size_t maxDrawSnapshotBytes = MaxDrawSnapshotBytes();
     std::unique_ptr<BdaResources> bda;
@@ -897,6 +921,7 @@ private:
         bool compareEnable = false;
         bool unnormalized = false;
         bool integerBorder = false;
+        bool scaled = false;
         bool singleLevelImage = false;
         bool mipmappedImage = false;
         std::optional<std::uint32_t> pinnedLod;
@@ -995,6 +1020,7 @@ public:
     bool TryDropReleasedTextures(std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
     void RemoveImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
     bool TryRemoveImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
+    bool TryNoteReaders(std::unordered_map<const StorageTexture*, ShaderResources::ImageReaders>& images) const;
     bool TryRemoveUnusedImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>& evicted);
     bool TryDropSampled(std::size_t maxEntries, std::vector<std::shared_ptr<ShaderResources>>& evicted);
     // Moves the entry to the front of the LRU (a recipe hit uses its template without Find, and a

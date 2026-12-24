@@ -37,8 +37,6 @@ public:
     std::uint32_t Entries() const { return entries; }
     std::span<const std::uint32_t> Words() const { return words; }
     bool Rebuilt() const { return rebuilt; }
-    std::vector<std::uint32_t> Changed() const;
-    void ClearChanged();
     std::vector<std::uint32_t> TakeChanged();
 
     template <typename TVisit>
@@ -54,7 +52,8 @@ public:
     }
 
 private:
-    std::optional<std::uint32_t> place(std::vector<std::uint32_t>& target, const Key& key, bool& found) const;
+    std::optional<std::uint32_t> locate(const Key& key) const;
+    std::optional<std::uint32_t> place(std::vector<std::uint32_t>& target, const Key& key, std::vector<std::uint32_t>* moved = nullptr) const;
     bool grow();
 
     std::vector<std::uint32_t> words;
