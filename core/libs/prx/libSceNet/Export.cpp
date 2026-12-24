@@ -623,6 +623,7 @@ FlatSortedSet<int> g_epolls;
 FlatSortedMap<int, std::string> g_epoll_names;
 using EpollRegistrations = FlatSortedMap<int, std::shared_ptr<const NetEpollEvent>>;
 FlatSortedMap<int, EpollRegistrations> g_epoll_socks;
+FlatSortedMap<int, int> g_epoll_last_reported;
 FlatSortedSet<int> g_epoll_aborted;
 FlatSortedMap<int, std::size_t> g_pools;
 
@@ -3629,6 +3630,7 @@ int APS5_VABI sceNetEpollDestroy(int eid) {
     }
     g_epoll_names.erase(eid);
     g_epoll_socks.erase(eid);
+    g_epoll_last_reported.erase(eid);
     g_epoll_resolvers_reported.erase(eid);
     g_epoll_aborted.erase(eid);
     g_cv.NotifyAll();
@@ -3809,11 +3811,20 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
             if (ready_count > 0) {
                 int count = 0;
                 const auto& registrations = g_epoll_socks.at(eid);
-                for (std::size_t index = 0; index < descriptors.size() && count < maxevents; ++index) {
+                auto& lastReported = g_epoll_last_reported[eid];
+                std::vector<std::size_t> order;
+                for (std::size_t index = 0; index < descriptors.size(); ++index)
+                    if (descriptors[index].revents) order.push_back(index);
+                std::sort(order.begin(), order.end(), [&, last = lastReported](std::size_t left, std::size_t right) {
+                    const int first = watches[left].descriptor;
+                    const int second = watches[right].descriptor;
+                    return std::pair(first <= last, first) < std::pair(second <= last, second);
+                });
+                for (const std::size_t index : order) {
+                    if (count >= maxevents) break;
                     const auto registration = registrations.find(watches[index].descriptor);
                     if (registration == registrations.end() || registration->second != watches[index].registration) continue;
                     const auto native_events = descriptors[index].revents;
-                    if (!native_events) continue;
                     std::uint32_t guest_events = 0;
 #ifdef _WIN32
                     if (native_events & (POLLRDNORM | POLLPRI)) guest_events |= 1;
@@ -3826,6 +3837,7 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
                     if (native_events & POLLHUP) guest_events |= 16;
                     if (!copyReady(count, *watches[index].registration, watches[index].descriptor, guest_events))
                         return count != 0 ? count : fail(NET_EFAULT);
+                    lastReported = watches[index].descriptor;
                     ++count;
                 }
                 if (count > 0) return count;
@@ -4417,7 +4429,7 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = (sockType == NET_SOCK_DGRAM || sockType == NET_SOCK_DGRAM_P2P) ? SOCK_DGRAM : SOCK_STREAM;
         struct addrinfo* list = nullptr;
-        int rc = getaddrinfo(hostStr.c_str(), portStr.c_str(), &hints, &list);
+        int rc = getaddrinfo(DnsOverride::LookupNode(hostStr).c_str(), portStr.c_str(), &hints, &list);
         bool freeNow = false;
         {
             std::lock_guard stateLk(state->mutex);
