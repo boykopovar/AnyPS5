@@ -921,7 +921,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 71u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u, 71u, 72u, 73u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 84u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1396,7 +1396,7 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{71u, 3u}}) {
+    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{70u, 3u}, std::pair{75u, 3u}, std::pair{84u, 3u}}) {
         auto invalid = first;
         invalid[4] = version;
         invalid[ditherByte] = dither;
@@ -1440,6 +1440,41 @@ void VerifySplitState() {
     bytes.resize(bytes.size() - 21u - 4u * state.size());
     bytes[4] = 63u;
     Require(serializer.Deserialize(EncodeBase64(bytes)).request.context.splitState.empty());
+}
+
+void VerifyBindlessTargetFlags() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    for (const bool heap : {false, true}) {
+        for (const bool fragmentSubgroups : {false, true}) {
+            ShaderRecompiler::RecompileRequest request{};
+            request.shader.stage = ShaderRecompiler::ShaderStage::Fragment;
+            request.context.convertedSamples = true;
+            request.target.meshInlineFunctions = true;
+            request.target.bindlessImages = heap;
+            request.target.bindlessFragmentSubgroups = fragmentSubgroups;
+            request.graphics.emplace();
+            request.graphics->emulateBarycentrics = fragmentSubgroups;
+            const auto encoded = serializer.Serialize(request);
+            const auto bytes = DecodeBase64(encoded);
+            Require(bytes[4] == ((heap || !fragmentSubgroups) ? 74u : 68u));
+            const auto replay = serializer.Deserialize(encoded);
+            Require(replay.request.context.convertedSamples && replay.request.target.meshInlineFunctions);
+            Require(replay.request.target.bindlessImages == heap);
+            Require(replay.request.target.bindlessFragmentSubgroups == fragmentSubgroups);
+            Require(replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics == fragmentSubgroups);
+            Require(serializer.Serialize(replay.request) == encoded);
+        }
+    }
+    ShaderRecompiler::RecompileRequest mesh{};
+    mesh.shader.stage = ShaderRecompiler::ShaderStage::Mesh;
+    mesh.target.bindlessImages = true;
+    mesh.graphics.emplace();
+    mesh.graphics->mesh = ShaderRecompiler::MeshConfiguration{4u, 21u, 63u, 64u, 21u, 64u, 256u, 0u, 12u, 3u, 5u};
+    const auto encoded = serializer.Serialize(mesh);
+    Require(DecodeBase64(encoded)[4] == 74u);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(replay.request.target.bindlessImages && replay.request.graphics.has_value() && replay.request.graphics->mesh.has_value() && replay.request.graphics->mesh->verticesPerPrimitive == 5u);
+    Require(serializer.Serialize(replay.request) == encoded);
 }
 
 void VerifyGcnGuestShadersOption() {
@@ -1507,15 +1542,15 @@ void VerifyVersion69GcnFixture() {
     Require(serializer.Serialize(replay.request) == encoded);
 }
 
-void VerifyVersion70PixelOrderFixture() {
-    // Frozen version 70 replays: a format change that breaks them must bump the version.
+void VerifyVersion83PixelOrderFixture() {
+    // Frozen version 83 replays: a format change that breaks them must bump the version.
     const ShaderRecompiler::RequestSerializer serializer;
     const struct {
         const char* encoded;
         bool single;
     } fixtures[]{
-        {"NVNQQUYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIAgY0AD///AAD//wAA//8AAP//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAABADQMAAQAAAAAAAAAAAAAAAAAAAAAQAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", false},
-        {"NVNQQUYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIAhI0AD///AAD//wAA//8AAP//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAABADQMAAQAAAAAAAAAAAAAAAAAAAAAQAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", true},
+        {"NVNQQVMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIAgY0AD///AAD//wAA//8AAP//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAABADQMAAQAAAAAAAAAAAAAAAAAAAAAQAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=", false},
+        {"NVNQQVMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIAhI0AD///AAD//wAA//8AAP//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAABADQMAAQAAAAAAAAAAAAAAAAAAAAAQAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=", true},
     };
     for (const auto& fixture : fixtures) {
         const auto replay = serializer.Deserialize(fixture.encoded);
@@ -1543,7 +1578,7 @@ void VerifyDitheredAlphaPixelOrder() {
         Require(replay.request.context.pixel->ditheredAlphaPixelOrder == 0x8du && replay.request.context.pixel->singleSampleDither == request.context.pixel->singleSampleDither);
         Require(serializer.Serialize(replay.request) == encoded);
         auto bytes = DecodeBase64(encoded);
-        Require(identity[4] == 68u && bytes[4] == 70u && bytes.size() == identity.size() + 2u && bytes.back() == 0u);
+        Require(identity[4] == 68u && bytes[4] == 83u && bytes.size() == identity.size() + 4u && bytes[bytes.size() - 3u] == 0u);
         for (const std::uint8_t older : {68u, 69u}) {
             bytes[4] = older;
             bool rejected = false;
@@ -1556,9 +1591,11 @@ void VerifyDitheredAlphaPixelOrder() {
         }
     }
     request.gcnGuestShaders = true;
+    request.target.bindlessImages = true;
     const auto both = serializer.Serialize(request);
     const auto bothReplay = serializer.Deserialize(both);
-    Require(DecodeBase64(both).back() == 2u && bothReplay.request.gcnGuestShaders == true && bothReplay.request.context.pixel->ditheredAlphaPixelOrder == 0x8du);
+    const auto bothBytes = DecodeBase64(both);
+    Require(bothBytes[bothBytes.size() - 3u] == 2u && bothReplay.request.target.bindlessImages && bothReplay.request.gcnGuestShaders == true && bothReplay.request.context.pixel->ditheredAlphaPixelOrder == 0x8du);
     request.context.pixel->ditheredAlphaSamples = 2u;
     request.context.pixel->singleSampleDither = ShaderRecompiler::SingleSampleDither::None;
     bool rejected = false;
@@ -1570,10 +1607,56 @@ void VerifyDitheredAlphaPixelOrder() {
     Require(rejected);
 }
 
+void VerifyBindlessGcnGuestShaders() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    for (const auto [heap, fragmentSubgroups] : {std::pair{true, true}, std::pair{true, false}, std::pair{false, false}}) {
+        for (const bool barycentrics : {false, true}) {
+            ShaderRecompiler::RecompileRequest request{};
+            request.shader.stage = ShaderRecompiler::ShaderStage::Fragment;
+            request.target.splitWaveGroups = true;
+            request.target.bindlessImages = heap;
+            request.target.bindlessFragmentSubgroups = fragmentSubgroups;
+            request.graphics.emplace();
+            request.graphics->emulateBarycentrics = barycentrics;
+            const auto plain = DecodeBase64(serializer.Serialize(request));
+            Require(plain[4] == 74u);
+            for (const bool value : {false, true}) {
+                request.gcnGuestShaders = value;
+                const auto encoded = serializer.Serialize(request);
+                const auto bytes = DecodeBase64(encoded);
+                const auto option = bytes.size() - (barycentrics ? 4u : 3u);
+                Require(bytes[4] == 82u && bytes.size() == plain.size() + 1u && bytes[option] == (value ? 2u : 1u));
+                const auto replay = serializer.Deserialize(encoded);
+                Require(replay.request.gcnGuestShaders == value);
+                Require(replay.request.target.bindlessImages == heap && replay.request.target.bindlessFragmentSubgroups == fragmentSubgroups);
+                Require(replay.request.target.splitWaveGroups && replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics == barycentrics);
+                Require(serializer.Serialize(replay.request) == encoded);
+                auto old = bytes;
+                old.erase(old.begin() + static_cast<std::ptrdiff_t>(option));
+                old[4] = 74u;
+                Require(old == plain);
+                const auto withoutOption = serializer.Deserialize(EncodeBase64(old));
+                Require(!withoutOption.request.gcnGuestShaders.has_value() && withoutOption.request.target.bindlessImages == heap && withoutOption.request.target.bindlessFragmentSubgroups == fragmentSubgroups);
+                auto invalid = bytes;
+                invalid[option] = 3u;
+                bool rejected = false;
+                try {
+                    static_cast<void>(serializer.Deserialize(EncodeBase64(invalid)));
+                } catch (const std::runtime_error& error) {
+                    rejected = std::string_view(error.what()) == "RequestSerializer: invalid gcnGuestShaders value";
+                }
+                Require(rejected);
+            }
+        }
+    }
+}
+
 int main() {
     VerifyDitheredAlphaPixelOrder();
     VerifyVersion69GcnFixture();
-    VerifyVersion70PixelOrderFixture();
+    VerifyVersion83PixelOrderFixture();
+    VerifyBindlessGcnGuestShaders();
+    VerifyBindlessTargetFlags();
     VerifyGcnGuestShadersOption();
     VerifySplitState();
     VerifySampleContexts();

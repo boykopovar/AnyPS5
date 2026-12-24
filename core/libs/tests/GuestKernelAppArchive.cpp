@@ -40,7 +40,10 @@
 #include <vector>
 
 #ifdef _WIN32
+#include "prx/libc/include/WindowsDescriptor.hpp"
+#include <fcntl.h>
 #include <io.h>
+#include <sddl.h>
 #include <windows.h>
 #elif defined(__linux__)
 #include <csignal>
@@ -406,6 +409,13 @@ void Reads() {
     Check(sceKernelRead(fd, buffer.data(), 100) == 0);
     Check(sceKernelLseek(fd, -1, 0) == SCE_KERNEL_ERROR_EINVAL);
     Check(sceKernelLseek(fd, 0, 1) == static_cast<std::int64_t>(BigSize));
+    Check(sceKernelLseek(fd, 100, 3) == 100 && sceKernelLseek(fd, 0, 1) == 100);
+    Check(lseek_nid_postfix(fd, BigSize - 1, 3) == static_cast<std::int64_t>(BigSize - 1));
+    for (const int whence : {3, 4}) {
+        for (const std::int64_t offset : {static_cast<std::int64_t>(BigSize), std::int64_t{-1}}) Check(sceKernelLseek(fd, offset, whence) == SCE_KERNEL_ERROR_ENXIO);
+    }
+    Check(sceKernelLseek(fd, 0, 1) == static_cast<std::int64_t>(BigSize - 1));
+    Check(sceKernelLseek(fd, 100, 4) == static_cast<std::int64_t>(BigSize) && sceKernelLseek(fd, 0, 1) == static_cast<std::int64_t>(BigSize));
     Check(sceKernelWrite(fd, "x", 1) == SCE_KERNEL_ERROR_EBADF);
 
     FileStat status{};
@@ -742,7 +752,34 @@ MappingResult TryMapping(int fd, std::size_t length, int protection, int flags, 
     return {address, address == MapFailed ? *__error_nid_postfix() : 0};
 }
 
-void MappingBackingWindows() {
+#ifdef _WIN32
+void SetDacl(const std::filesystem::path& path, const wchar_t* dacl) {
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    Check(ConvertStringSecurityDescriptorToSecurityDescriptorW(dacl, SDDL_REVISION_1, &descriptor, nullptr) != 0);
+    Check(SetFileSecurityW(path.c_str(), DACL_SECURITY_INFORMATION, descriptor) != 0);
+    LocalFree(descriptor);
+}
+
+std::optional<std::wstring> UseTemporaryDirectory(const std::filesystem::path& directory, const wchar_t* dacl) {
+    std::filesystem::create_directories(directory);
+    SetDacl(directory, dacl);
+    std::vector<wchar_t> previous(32768);
+    const DWORD length = GetEnvironmentVariableW(L"TMP", previous.data(), static_cast<DWORD>(previous.size()));
+    Check(length < previous.size());
+    Check(SetEnvironmentVariableW(L"TMP", (directory.wstring() + L"\\").c_str()) != 0);
+    return length == 0 ? std::nullopt : std::optional<std::wstring>(previous.data());
+}
+
+void RestoreTemporaryDirectory(const std::optional<std::wstring>& previous) {
+    Check(SetEnvironmentVariableW(L"TMP", previous ? previous->c_str() : nullptr) != 0);
+}
+#endif
+
+void MappingBackingWindows([[maybe_unused]] const std::filesystem::path& root) {
+#ifdef _WIN32
+    const auto directory = root / "execute-temp";
+    const auto previous = UseTemporaryDirectory(directory, L"D:P(A;OICI;FRFWFXSD;;;WD)");
+#endif
     const auto path = "/app0/Mapped/" + std::to_string(BigSize) + ".bin";
     const auto expected = AppArchiveFixture::Pattern(BigSize);
     const int fd = sceKernelOpen(path.c_str(), SCE_KERNEL_O_RDONLY, 0);
@@ -754,7 +791,10 @@ void MappingBackingWindows() {
             const auto available = offset < BigSize ? std::min(length, BigSize - offset) : 0;
 #ifdef _WIN32
             LARGE_INTEGER size{};
-            Check(GetFileSizeEx(reinterpret_cast<HANDLE>(_get_osfhandle(backing)), &size) && size.QuadPart == static_cast<std::int64_t>(available));
+            const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(backing));
+            Check(GetFileSizeEx(handle, &size) && size.QuadPart == static_cast<std::int64_t>(available));
+            const ACCESS_MASK access = WindowsHandleAccess_nid_no_patch(handle, backing, "MappingBackingWindows");
+            Check((access & (FILE_READ_DATA | FILE_EXECUTE)) == (FILE_READ_DATA | FILE_EXECUTE) && (access & (FILE_WRITE_DATA | FILE_APPEND_DATA)) == 0);
 #else
             struct stat size{};
             Check(fstat(backing, &size) == 0 && size.st_size == static_cast<std::int64_t>(available));
@@ -770,6 +810,10 @@ void MappingBackingWindows() {
         }
     }
     Check(sceKernelLseek(fd, 0, 1) == 31 && sceKernelClose(fd) == 0);
+#ifdef _WIN32
+    RestoreTemporaryDirectory(previous);
+    std::filesystem::remove_all(directory);
+#endif
 }
 
 void MappingRanges() {
@@ -1297,6 +1341,79 @@ void MappingEndOfFile(const char* directory) {
     Check(sceKernelClose(fd) == 0);
 }
 
+#ifdef _WIN32
+void MappingBackingWithoutExecuteWindows(const std::filesystem::path& root) {
+    const auto directory = root / "no-execute-temp";
+    const auto previous = UseTemporaryDirectory(directory, L"D:P(A;OICI;FRFWSD;;;WD)");
+    const auto path = "/app0/Mapped/" + std::to_string(BigSize) + ".bin";
+    const auto expected = AppArchiveFixture::Pattern(BigSize);
+    const int fd = sceKernelOpen(path.c_str(), SCE_KERNEL_O_RDONLY, 0);
+    int backing = -1;
+    const bool mapped = fd >= 0 && AppArchiveMappingDescriptor_nid_no_patch(fd, 0, MapPage, &backing) && backing >= 0;
+    RestoreTemporaryDirectory(previous);
+    Check(mapped);
+    const ACCESS_MASK access = WindowsHandleAccess_nid_no_patch(reinterpret_cast<HANDLE>(_get_osfhandle(backing)), backing, "MappingBackingWithoutExecuteWindows");
+    Check((access & FILE_READ_DATA) != 0 && (access & (FILE_EXECUTE | FILE_WRITE_DATA | FILE_APPEND_DATA)) == 0);
+    std::vector<char> bytes(MapPage);
+    Check(sceKernelPread(backing, bytes.data(), bytes.size(), 0) == static_cast<std::int64_t>(MapPage));
+    Check(std::memcmp(bytes.data(), expected.data(), MapPage) == 0);
+    Check(_close(backing) == 0 && sceKernelClose(fd) == 0);
+    std::filesystem::remove_all(directory);
+}
+
+void MappingExecutableHandleWindows(const std::filesystem::path& root) {
+    const auto path = root / "executable-handle.bin";
+    const auto expected = AppArchiveFixture::Pattern(MapPage);
+    {
+        std::ofstream file(path, std::ios::binary);
+        file.write(expected.data(), static_cast<std::streamsize>(expected.size()));
+        Check(static_cast<bool>(file));
+    }
+    SetDacl(path, L"D:P(A;;FRFXSD;;;WD)");
+    constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    const HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_EXECUTE, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Check(handle != INVALID_HANDLE_VALUE);
+    SetDacl(path, L"D:P(A;;FRSD;;;WD)");
+    const HANDLE reopened = ReOpenFile(handle, GENERIC_READ | GENERIC_EXECUTE, share, 0);
+    Check(reopened == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_RDONLY | _O_BINARY);
+    Check(fd >= 0);
+    for (const int protection : {4, 5}) {
+        const auto mapping = TryMapping(fd, MapPage, protection, 1, 0);
+        Check(mapping.address != MapFailed && mapping.error == 0);
+        Check(mprotect_nid_postfix(mapping.address, MapPage, 1) == 0);
+        Check(std::memcmp(mapping.address, expected.data(), MapPage) == 0);
+        Check(munmap_nid_postfix(mapping.address, MapPage) == 0);
+    }
+    Check(TryMapping(fd, MapPage, 3, 1, 0).error == 13);
+    Check(_close(fd) == 0);
+    Check(DeleteFileW(path.c_str()) != 0);
+}
+
+void MappingAppendHandleWindows(const std::filesystem::path& root) {
+    const auto path = root / "append-handle.bin";
+    const auto expected = AppArchiveFixture::Pattern(MapPage);
+    {
+        std::ofstream file(path, std::ios::binary);
+        file.write(expected.data(), static_cast<std::streamsize>(expected.size()));
+        Check(static_cast<bool>(file));
+    }
+    SetDacl(path, L"D:P(A;;FA;;;WD)");
+    constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    const HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_EXECUTE | FILE_APPEND_DATA, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Check(handle != INVALID_HANDLE_VALUE);
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_RDWR | _O_APPEND | _O_BINARY);
+    Check(fd >= 0);
+    Check((WindowsHandleAccess_nid_no_patch(handle, fd, "MappingAppendHandleWindows") & (FILE_EXECUTE | FILE_WRITE_DATA | FILE_APPEND_DATA)) == (FILE_EXECUTE | FILE_APPEND_DATA));
+    const auto mapping = TryMapping(fd, MapPage, 5, 1, 0);
+    Check(mapping.address != MapFailed && mapping.error == 0);
+    Check(std::memcmp(mapping.address, expected.data(), MapPage) == 0);
+    Check(munmap_nid_postfix(mapping.address, MapPage) == 0);
+    Check(_close(fd) == 0);
+    Check(DeleteFileW(path.c_str()) != 0);
+}
+#endif
+
 void MappingConcurrent() {
     const int fd = sceKernelOpen(("/app0/Mapped/" + std::to_string(BigSize) + ".bin").c_str(), SCE_KERNEL_O_RDONLY, 0);
     Check(fd >= 0);
@@ -1319,7 +1436,7 @@ void MappingConcurrent() {
 
 void Mappings(const std::filesystem::path& root) {
     MappingFixture(root);
-    MappingBackingWindows();
+    MappingBackingWindows(root);
     MappingReadDestinations();
 #if defined(__linux__)
     MappingStorageLimit();
@@ -1329,6 +1446,11 @@ void Mappings(const std::filesystem::path& root) {
     MappingConcurrent();
     MappingRanges();
     MappingProtections();
+#ifdef _WIN32
+    MappingExecutableHandleWindows(root);
+    MappingAppendHandleWindows(root);
+    MappingBackingWithoutExecuteWindows(root);
+#endif
 #if defined(__linux__) || defined(_WIN32)
     const auto archivePartial = MappingPartialRead(("/app0/Mapped/" + std::to_string(BigSize) + ".bin").c_str());
     const auto plainPartial = MappingPartialRead(("/app0/Reference/" + std::to_string(BigSize) + ".bin").c_str());

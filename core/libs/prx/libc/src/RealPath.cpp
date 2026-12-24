@@ -1,4 +1,5 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
@@ -169,7 +170,14 @@ bool ResolveGuest(const char* path, std::string& result, int& error) {
             error = NameTooLong;
             return false;
         }
-        const auto host = ResolvePath_nid_no_patch(candidate.c_str());
+        const auto host = ResolveArchivedPath_nid_no_patch(candidate.c_str());
+        if (AppArchiveOnly_nid_no_patch(host)) {
+            if (moreFollows && !AppArchiveHasDirectory_nid_no_patch(host)) {
+                error = NotDirectory;
+                return false;
+            }
+            continue;
+        }
         std::string target;
         bool isLink = false;
         bool absolute = false;
