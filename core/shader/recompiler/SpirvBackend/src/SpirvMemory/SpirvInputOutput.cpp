@@ -203,6 +203,9 @@ namespace ShaderRecompiler
 
     static std::uint32_t EmitHostLocalInvocationIndex(SpirvEmitterState& state) {
         if (state.spannedWave && !state.spannedAnySubgroup) {
+            if (!state.module.InHelperFunction() && state.cachedLocalInvocationIndex != 0u) {
+                return state.cachedLocalInvocationIndex;
+            }
             const auto subgroup = state.module.AllocateId();
             const auto invocation = state.module.AllocateId();
             state.module.AddFunction(spv::OpLoad, TypeU32(state), subgroup, state.subgroupIdVariable);
