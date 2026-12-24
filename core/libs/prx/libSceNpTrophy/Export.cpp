@@ -183,8 +183,9 @@ void LoadState(Context& context) {
 }
 
 void SaveState(const Context& context, const TrophyFlagArray& flags) {
-    std::filesystem::create_directories(context.state.parent_path());
-    const auto temporary = context.state.string() + ".tmp";
+    const auto directory = context.state.parent_path();
+    if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
+    const auto temporary = ResolvePath_nid_no_patch(("/_trophy/" + context.state.filename().string() + ".tmp").c_str());
     {
         std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
         for (std::size_t word = 0; word < 4; ++word) {
@@ -198,10 +199,11 @@ void SaveState(const Context& context, const TrophyFlagArray& flags) {
             file.close();
             std::error_code removeError;
             std::filesystem::remove(temporary, removeError);
-            throw std::runtime_error("sceNpTrophy: cannot write the unlock state " + temporary);
+            throw std::runtime_error("sceNpTrophy: cannot write the unlock state " + temporary.string());
         }
     }
     std::filesystem::rename(temporary, context.state);
+    RecordWrittenPath_nid_no_patch(context.state);
 }
 
 int Lookup(int contextId, int handle, Context*& context) {
@@ -317,7 +319,7 @@ int APS5_VABI sceNpTrophyRegisterContext(int contextId, int handle, std::uint64_
     context->trophies = entries->trophies;
     context->groups = entries->groups;
     std::snprintf(name, sizeof(name), "trophy%02u.%d", context->serviceLabel, context->userId);
-    context->state = std::filesystem::path("_trophy") / name;
+    context->state = ResolvePath_nid_no_patch((std::string("/_trophy/") + name).c_str());
     LoadState(*context);
     context->registered = true;
     return 0;

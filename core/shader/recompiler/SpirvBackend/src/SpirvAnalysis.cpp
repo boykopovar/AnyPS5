@@ -502,7 +502,11 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
                 if (index >= program.Resources().memoryInfo.size()) {
                     throw std::runtime_error("shared operation has invalid memory metadata");
                 }
-                const auto kind = program.Resources().memoryInfo.at(index).kind;
+                const auto& memory = program.Resources().memoryInfo.at(index);
+                const auto kind = memory.kind;
+                if (program.Resources().stage == IrShaderStage::Compute && inst->Opcode() == IrOpcode::SharedAtomicMskor32 && memory.orderedConditionalExchange) {
+                    requirements.orderedLdsLanes = true;
+                }
                 if (kind != ResourceKind::Lds && kind != ResourceKind::Gds) {
                     throw std::runtime_error("shared operation has invalid resource kind");
                 }

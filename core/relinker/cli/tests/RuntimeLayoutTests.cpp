@@ -90,6 +90,13 @@ void controlCharacters() {
         "layout filenames exposed terminal controls");
 }
 
+void bundledLibraryPaths() {
+    for (const auto* path : {"$ORIGIN/libs", "$ORIGIN/./libs", "$ORIGIN//libs/", "/other:$ORIGIN/./libs/.:/third"})
+        if (!Cli::RuntimeLayout::IncludesBundledLibraries(path, false)) throw std::runtime_error(std::string("Missing bundled libraries for ") + path);
+    for (const auto* path : {"$ORIGIN", "$ORIGIN/libstuff", "$ORIGIN/other/../libs", "$ORIGIN/./libs/other", "$ORIGIN/\\libs"})
+        if (Cli::RuntimeLayout::IncludesBundledLibraries(path, false)) throw std::runtime_error(std::string("Unexpected bundled libraries for ") + path);
+}
+
 }
 
 int main() {
@@ -100,6 +107,7 @@ int main() {
         topLevelModule();
         emptyPathComponents();
         controlCharacters();
+        bundledLibraryPaths();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

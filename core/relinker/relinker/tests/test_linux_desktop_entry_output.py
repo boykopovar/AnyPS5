@@ -6,6 +6,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 
 from test_guest_intel_trampolines import main_fixture as fixture
@@ -120,6 +121,37 @@ def main():
         fields = entry(desktop)
         assert unescape(fields["Name"]) == output.stem, fields
         assert unquote(unescape(fields["Exec"])) == str(output), fields
+
+        if sys.platform.startswith("linux"):
+            result, output, desktop, icon = relink('special % =$HOME "quote" `tick` \\slash')
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            fields = entry(desktop)
+            prefix = 'sh -c "exec \\\\"\\\\$1\\\\\"" sh '
+            assert fields["Exec"].startswith(prefix), fields
+            assert unquote(unescape(fields["Exec"][len(prefix):])) == str(output), fields
+            if validator:
+                checked = subprocess.run([validator, str(desktop)], capture_output=True, text=True)
+                assert checked.returncode == 0, (checked.stdout, checked.stderr)
+            gio, shell = shutil.which("gio"), shutil.which("sh")
+            if gio and shell:
+                bin_dir = work / "bin"
+                bin_dir.mkdir()
+                (bin_dir / "sh").symlink_to(shell)
+                marker = work / "launched"
+                output.write_text('#!/bin/sh\nprintf "%s\\n%s\\n%s\\n" "$0" "$#" "$PWD" > "$LAUNCH_TEST_OUTPUT"\n')
+                output.chmod(0o755)
+                environment = dict(os.environ, PATH=str(bin_dir), LAUNCH_TEST_OUTPUT=str(marker))
+                launched = subprocess.run([gio, "launch", str(desktop)], env=environment,
+                                          capture_output=True, text=True, timeout=10)
+                assert launched.returncode == 0, (launched.stdout, launched.stderr)
+                deadline = time.monotonic() + 5
+                expected = [str(output), "0", str(work)]
+                while time.monotonic() < deadline:
+                    if marker.exists() and marker.read_text().splitlines() == expected:
+                        break
+                    time.sleep(0.01)
+                assert marker.exists(), "desktop entry did not launch the output"
+                assert marker.read_text().splitlines() == expected
 
         for name, option in (("macos", "--macos"), ("windows.exe", "--windows")):
             result, output, desktop, icon = relink(name, option)

@@ -90,6 +90,11 @@ public:
     using Clock = std::chrono::steady_clock;
 
     static constexpr std::size_t Capacity = 16u * 1024u * 1024u;
+    static constexpr std::size_t CoalesceKeys = 128;
+    static constexpr std::size_t CoalesceMaxKeyBytes = 4096;
+    static constexpr std::size_t CoalesceMaxBytes = 64u * 1024u;
+    static constexpr std::uint64_t PrintedRepeats = 3;
+    static constexpr std::chrono::seconds CoalesceWindow{10};
 
     static AsyncLog& Get() {
         static AsyncLog* const instance = new AsyncLog();
@@ -131,13 +136,20 @@ public:
     }
 
     bool Admit(const std::string& line) {
-        const auto now = Clock::now();
+        return AdmitAt(line, Clock::now(), stderr);
+    }
+
+    bool AdmitAt(const std::string& line, Clock::time_point now, std::FILE* summaryStream = stderr) {
         std::string summary;
         {
             std::lock_guard lock(coalesceMutex);
             auto found = windows.find(line);
             if (found == windows.end()) {
-                if (windows.size() >= CoalesceKeys) return true;
+                if (line.size() > CoalesceMaxKeyBytes || windows.size() >= CoalesceKeys || coalesceBytes + line.size() > CoalesceMaxBytes) {
+                    coalesceOverflowTotal.fetch_add(1, std::memory_order_relaxed);
+                    return true;
+                }
+                coalesceBytes += line.size();
                 windows.emplace(line, Window{now, 1, 0});
                 return true;
             }
@@ -151,8 +163,31 @@ public:
             summary = Summary(found->first, window.suppressed);
             window = Window{now, 1, 0};
         }
-        if (!summary.empty()) WriteNow(stderr, summary.data(), summary.size());
+        if (!summary.empty() && summaryStream != nullptr) WriteNow(summaryStream, summary.data(), summary.size());
         return true;
+    }
+
+    std::uint64_t FlushCoalesced(std::FILE* summaryStream = stderr) {
+        std::vector<std::string> summaries;
+        std::uint64_t flushed = 0;
+        {
+            std::lock_guard lock(coalesceMutex);
+            for (const auto& [line, window] : windows) {
+                if (window.suppressed == 0) continue;
+                flushed += window.suppressed;
+                summaries.push_back(Summary(line, window.suppressed));
+            }
+            windows.clear();
+            coalesceBytes = 0;
+        }
+        if (summaryStream != nullptr) {
+            for (const auto& summary : summaries) WriteNow(summaryStream, summary.data(), summary.size());
+        }
+        return flushed;
+    }
+
+    std::uint64_t CoalesceOverflowCount() const noexcept {
+        return coalesceOverflowTotal.load(std::memory_order_relaxed);
     }
 
     void Flush() {
@@ -176,7 +211,11 @@ public:
     static void FlushAtEnd() {
         auto& log = Get();
         if (log.abandoned.load(std::memory_order_acquire)) return;
-        if (!log.FlushFor(EndFlushLimit)) log.abandoned.store(true, std::memory_order_release);
+        log.TryEnqueueCoalesced(stderr);
+        if (!log.FlushFor(EndFlushLimit)) {
+            log.abandoned.store(true, std::memory_order_release);
+            return;
+        }
     }
 
     std::unique_lock<std::mutex> Hold() {
@@ -190,9 +229,6 @@ private:
         std::uint64_t suppressed;
     };
 
-    static constexpr std::size_t CoalesceKeys = 128;
-    static constexpr std::uint64_t PrintedRepeats = 3;
-    static constexpr std::chrono::seconds CoalesceWindow{10};
     static constexpr std::chrono::seconds StatsWindow{10};
     static constexpr std::chrono::milliseconds Tick{500};
     static constexpr std::chrono::milliseconds EndFlushLimit{2000};
@@ -240,6 +276,39 @@ private:
     static int WriteNow(std::FILE* stream, const char* text, std::size_t length) {
         std::fwrite(text, 1, length, stream);
         return std::fflush(stream);
+    }
+
+    void TryEnqueueCoalesced(std::FILE* summaryStream) noexcept {
+        if (!asynchronous || summaryStream == nullptr) return;
+        bool notify = false;
+        try {
+            std::unique_lock coalesceLock(coalesceMutex, std::try_to_lock);
+            if (!coalesceLock.owns_lock() || windows.empty()) return;
+            std::unique_lock queueLock(mutex, std::try_to_lock);
+            if (!queueLock.owns_lock()) return;
+            std::uint64_t added = 0;
+            for (const auto& [line, window] : windows) {
+                if (window.suppressed == 0) continue;
+                AsyncLogDetail::Entry entry;
+                entry.stream = summaryStream;
+                entry.text = Summary(line, window.suppressed);
+                entry.cost = sizeof(entry) + entry.text.size();
+                bytes += entry.cost;
+                peak = std::max(peak, bytes);
+                pending.push_back(std::move(entry));
+                ++added;
+            }
+            windows.clear();
+            coalesceBytes = 0;
+            if (added > 0) {
+                queued.fetch_add(added, std::memory_order_release);
+                notify = sleeping;
+                sleeping = false;
+            }
+        } catch (...) {
+            return;
+        }
+        if (notify) wake.notify_one();
     }
 
     void Enqueue(AsyncLogDetail::Entry&& entry) {
@@ -335,6 +404,7 @@ private:
                 if (now - it->second.first >= CoalesceWindow) {
                     const auto summary = Summary(it->first, it->second.suppressed);
                     if (!summary.empty()) summaries.push_back(summary);
+                    coalesceBytes -= it->first.size();
                     it = windows.erase(it);
                 } else {
                     ++it;
@@ -378,6 +448,7 @@ private:
     std::atomic<bool> abandoned{false};
     std::mutex coalesceMutex;
     std::map<std::string, Window> windows;
+    std::size_t coalesceBytes = 0;
     Clock::time_point lastStats;
     std::atomic<std::uint64_t> stdoutLines{0};
     std::atomic<std::uint64_t> stderrLines{0};
@@ -385,6 +456,7 @@ private:
     std::atomic<std::uint64_t> callerNanoseconds{0};
     std::atomic<std::uint64_t> loggerNanoseconds{0};
     std::atomic<std::uint64_t> coalescedTotal{0};
+    std::atomic<std::uint64_t> coalesceOverflowTotal{0};
 };
 
 inline void InstallAsyncLog_nid_no_patch() {

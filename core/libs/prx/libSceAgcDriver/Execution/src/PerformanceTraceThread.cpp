@@ -58,6 +58,18 @@ SubmitWaitCounts PerformanceTrace::SubmitWaits() {
     counts.gpuWriteWaitNs = gpuWriteWaitNs.load(std::memory_order_relaxed);
     return counts;
 }
+
+std::array<std::atomic<std::uint64_t>, TransferReasonNames.size()> PerformanceTrace::transferred{};
+
+void PerformanceTrace::AddTransferred(TransferReason reason, std::uint64_t bytes) {
+    transferred[static_cast<std::size_t>(reason)].fetch_add(bytes, std::memory_order_relaxed);
+}
+
+TransferBytes PerformanceTrace::TransferredBytes() {
+    TransferBytes bytes{};
+    for (std::size_t index = 0; index < bytes.size(); ++index) bytes[index] = transferred[index].load(std::memory_order_relaxed);
+    return bytes;
+}
 thread_local TraceThread* PerformanceTrace::local = nullptr;
 thread_local const char* PerformanceTrace::localName = nullptr;
 std::atomic<TraceThread* (*)()> PerformanceTrace::binder{nullptr};

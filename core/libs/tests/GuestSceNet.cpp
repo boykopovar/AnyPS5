@@ -2926,6 +2926,50 @@ static void CheckEpollClosedStream() {
     Require(sceNetSocketClose(accepted) == 0 && sceNetSocketClose(listener) == 0);
 }
 
+static void CheckEpollUnconnectedStream(int family, bool kernel) {
+    const int stream = kernel ? socket_nid_postfix(family, 1, 0) : sceNetSocket("unconnected-stream", family, 1, 6);
+    const int epoll = sceNetEpollCreate("epoll-unconnected-stream", 0);
+    Require(stream >= 0 && epoll >= 0);
+    NetEpollEvent registration{};
+    registration.ident = static_cast<std::uint64_t>(stream);
+    int operation = 1;
+    NetEpollEvent ready{};
+    for (const std::uint32_t events : {1u, 2u, 3u}) {
+        registration.events = events;
+        Require(sceNetEpollControl(epoll, operation, stream, &registration) == 0);
+        operation = 2;
+        Require(sceNetEpollWait(epoll, &ready, 1, 0) == 0);
+        const auto start = std::chrono::steady_clock::now();
+        Require(sceNetEpollWait(epoll, &ready, 1, 20000) == 0);
+        Require(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(20));
+    }
+    if (family == 2) {
+        const int listener = sceNetSocket("unconnected-stream-listener", 2, 1, 6);
+        std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+        std::uint32_t size = address.size();
+        Require(listener >= 0 && sceNetBind_nid_postfix(listener, address.data(), size) == 0 && sceNetListen(listener, 1) == 0);
+        Require(sceNetGetsockname(listener, address.data(), &size) == 0);
+        Require((kernel ? connect_nid_postfix(stream, address.data(), size) : sceNetConnect(stream, address.data(), size)) == 0);
+        Require(sceNetEpollWait(epoll, &ready, 1, 1000000) == 1 && ready.events == 2);
+        Require(sceNetSocketClose(listener) == 0);
+    }
+#ifdef __linux__
+    if (kernel) {
+        const int listener = socket_nid_postfix(family, 1, 0);
+        Require(listener >= 0 && listen_nid_postfix(listener, 1) == 0);
+        Require(sceNetEpollControl(epoll, 3, stream, nullptr) == 0);
+        registration.events = 1;
+        registration.ident = static_cast<std::uint64_t>(listener);
+        Require(sceNetEpollControl(epoll, 1, listener, &registration) == 0);
+        Require(sceNetEpollWait(epoll, &ready, 1, 0) == 0);
+        Require(shutdown_nid_postfix(listener, 2) == 0);
+        Require(sceNetEpollWait(epoll, &ready, 1, 1000000) == 1 && ready.ident == static_cast<std::uint64_t>(listener));
+        Require(close_nid_postfix(listener) == 0);
+    }
+#endif
+    Require(sceNetEpollDestroy(epoll) == 0 && (kernel ? close_nid_postfix(stream) : sceNetSocketClose(stream)) == 0);
+}
+
 #ifdef __linux__
 static std::atomic<std::int64_t> sendWhileConnectStarts{0};
 static std::atomic<int> connectWhileConnectStarts{0};
@@ -4668,6 +4712,10 @@ int main(int argc, char** argv) {
     CheckUnboundDatagramTimeoutAfterAddress();
     CheckUnspecifiedIpv6();
     if (!ipv6Unavailable) CheckIpv6SocketsAreIpv6Only();
+    for (const bool kernel : {false, true}) {
+        CheckEpollUnconnectedStream(2, kernel);
+        if (!ipv6Unavailable) CheckEpollUnconnectedStream(28, kernel);
+    }
     for (const int family : {2, 28}) {
         if (family == 28 && ipv6Unavailable) continue;
         CheckAcceptedNonblocking(family, false);

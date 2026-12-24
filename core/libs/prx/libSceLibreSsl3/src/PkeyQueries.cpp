@@ -1,10 +1,35 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <cerrno>
 #include <stdexcept>
+#include <vector>
 
 namespace {
+
+int EcPkeyCompare_nid_no_patch(const LibreSsl3EvpPkey* first, const LibreSsl3EvpPkey* second) {
+    if (!first || !second || !first->key || !second->key) return -2;
+    const auto* left = static_cast<const EcKey*>(first->key);
+    const auto* right = static_cast<const EcKey*>(second->key);
+    const EcGroup* leftGroup = EC_KEY_get0_group_nid_postfix(left);
+    const EcGroup* rightGroup = EC_KEY_get0_group_nid_postfix(right);
+    if (!leftGroup || !rightGroup) return -2;
+    const EcPoint* leftPoint = EC_KEY_get0_public_key_nid_postfix(left);
+    const EcPoint* rightPoint = EC_KEY_get0_public_key_nid_postfix(right);
+    if (!leftPoint || !rightPoint) return -2;
+    const int groupResult = EC_GROUP_cmp_nid_postfix(leftGroup, rightGroup, nullptr);
+    if (groupResult < 0) return -2;
+    if (groupResult > 0) return 0;
+    const std::size_t leftLength = EC_POINT_point2oct_nid_postfix(leftGroup, leftPoint, 4, nullptr, 0, nullptr);
+    const std::size_t rightLength = EC_POINT_point2oct_nid_postfix(rightGroup, rightPoint, 4, nullptr, 0, nullptr);
+    if (leftLength == 0 || rightLength == 0) return -2;
+    std::vector<unsigned char> leftBytes(leftLength);
+    std::vector<unsigned char> rightBytes(rightLength);
+    if (EC_POINT_point2oct_nid_postfix(leftGroup, leftPoint, 4, leftBytes.data(), leftBytes.size(), nullptr) != leftLength) return -2;
+    if (EC_POINT_point2oct_nid_postfix(rightGroup, rightPoint, 4, rightBytes.data(), rightBytes.size(), nullptr) != rightLength) return -2;
+    return leftBytes == rightBytes ? 1 : 0;
+}
 
 using PkeyQuery = int (APS5_VABI *)(const LibreSsl3EvpPkey*);
 using PkeyCompare = int (APS5_VABI *)(const LibreSsl3EvpPkey*, const LibreSsl3EvpPkey*);
@@ -68,7 +93,7 @@ int APS5_VABI EVP_PKEY_cmp_nid_postfix(const LibreSsl3EvpPkey* first, const Libr
     if (guestFirst.type != guestSecond.type)
         return -1;
     if (!guestFirst.method)
-        return -2;
+        return guestFirst.type == 408 ? EcPkeyCompare_nid_no_patch(first, second) : -2;
     const auto compareParameters = ReadCallback_nid_no_patch<PkeyCompare>(guestFirst.method, 160, __func__);
     if (compareParameters) {
         const int result = compareParameters(first, second);

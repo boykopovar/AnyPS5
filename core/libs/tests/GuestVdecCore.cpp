@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -447,6 +448,147 @@ void CheckInvalidPts() {
     Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the invalid pts decoder");
 }
 
+void CheckAspectRatioAndFullRange() {
+    constexpr std::ptrdiff_t spsOffset = 10;
+    constexpr std::ptrdiff_t spsSize = 25;
+    constexpr std::array<std::uint8_t, 28> sarFourToThreeFullRangeSps{
+        0x67, 0x64, 0x00, 0x0a, 0xac, 0xd9, 0x44, 0x7f, 0x97, 0xff, 0x00, 0x04, 0x00, 0x03,
+        0x6c, 0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x1e, 0x07, 0x89, 0x12, 0xcb,
+    };
+    std::vector<std::uint8_t> first = Units()[0];
+    Require(first[spsOffset] == 0x67 && first[spsOffset + spsSize] == 0 && first[spsOffset + spsSize + 1] == 0, "the fixture's SPS position");
+    first.erase(first.begin() + spsOffset, first.begin() + spsOffset + spsSize);
+    first.insert(first.begin() + spsOffset, sarFourToThreeFullRangeSps.begin(), sarFourToThreeFullRangeSps.end());
+
+    void* decoder = CreateAvc(static_cast<std::int32_t>(H264Fixture::Width));
+    const VdecCoreInputData input{first.data(), first.size(), 0, 0, 0, 0, 0};
+    Require(sceVdecCoreSetDecodeInput(decoder, &input, nullptr, nullptr) == 0, "set the access unit with the rewritten SPS");
+    for (std::size_t unit = 1; unit < Units().size(); ++unit) Feed(decoder, unit, static_cast<std::int64_t>(unit), static_cast<std::int64_t>(unit), unit);
+    Require(Flush(decoder) == H264Fixture::PictureHashes.size(), "a flush holds every full range picture");
+    bool matches = true;
+    for (std::size_t picture = 0; picture < H264Fixture::PictureHashes.size(); ++picture) {
+        const VdecCoreOutputInfo output = Output(decoder, nullptr);
+        const VdecCoreHwPictureInfo& info = HwInfo(output, SlotSize);
+        const bool sameSamples = VisibleHash(static_cast<const std::uint8_t*>(output.frameBuffer), output.framePitch, output.frameHeight) == VisiblePictureHashes[picture];
+        if (output.sarWidth == 4 && info.sarWidth == 4 && info.sarHeight == 3 && output.videoFullRangeFlag == 1 && sameSamples) continue;
+        std::fprintf(stderr, "VdecCore: picture %zu: output SAR width %u, picture info SAR %u:%u, full range %u, samples %s\n", picture,
+                     static_cast<unsigned>(output.sarWidth), static_cast<unsigned>(info.sarWidth), static_cast<unsigned>(info.sarHeight),
+                     static_cast<unsigned>(output.videoFullRangeFlag), sameSamples ? "unchanged" : "changed");
+        matches = false;
+    }
+    Require(matches, "a 4:3 full range stream keeps its aspect ratio, range flag and samples");
+    Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the full range decoder");
+}
+
+struct BitWriter {
+    std::vector<std::uint8_t> bytes;
+    std::uint32_t used = 0;
+
+    void Bits(std::uint32_t value, std::uint32_t count) {
+        while (count-- != 0) {
+            if (used == 0) bytes.push_back(0);
+            bytes.back() |= static_cast<std::uint8_t>(((value >> count) & 1u) << (7u - used));
+            used = (used + 1) % 8;
+        }
+    }
+
+    void Golomb(std::uint32_t value) {
+        const auto width = static_cast<std::uint32_t>(std::bit_width(value + 1));
+        Bits(0, width - 1);
+        Bits(value + 1, width);
+    }
+
+    void AppendNal(std::vector<std::uint8_t>& stream, std::uint8_t header) {
+        Bits(1, 1);
+        stream.insert(stream.end(), {0, 0, 0, 1, header});
+        std::uint32_t zeros = 0;
+        for (const std::uint8_t byte : bytes) {
+            if (zeros == 2 && byte <= 3) {
+                stream.push_back(3);
+                zeros = 0;
+            }
+            stream.push_back(byte);
+            zeros = byte == 0 ? zeros + 1 : 0;
+        }
+    }
+};
+
+std::vector<std::uint8_t> FullRangePcmPicture(std::uint32_t chromaFormat, std::uint32_t macroblocks, std::uint8_t luma) {
+    std::vector<std::uint8_t> stream;
+    BitWriter sps;
+    sps.Bits(chromaFormat == 2 ? 122 : 244, 8);
+    sps.Bits(0, 8);
+    sps.Bits(10, 8);
+    sps.Golomb(0);
+    sps.Golomb(chromaFormat);
+    if (chromaFormat == 3) sps.Bits(0, 1);
+    sps.Golomb(0);
+    sps.Golomb(0);
+    sps.Bits(0, 2);
+    sps.Golomb(0);
+    sps.Golomb(2);
+    sps.Golomb(0);
+    sps.Bits(0, 1);
+    sps.Golomb(macroblocks - 1);
+    sps.Golomb(macroblocks - 1);
+    sps.Bits(0b1101, 4);
+    sps.Bits(0b001, 3);
+    sps.Bits(5, 3);
+    sps.Bits(0b10, 2);
+    sps.Bits(0, 6);
+    sps.AppendNal(stream, 0x67);
+
+    BitWriter pps;
+    pps.Golomb(0);
+    pps.Golomb(0);
+    pps.Bits(0, 2);
+    for (int field = 0; field < 3; ++field) pps.Golomb(0);
+    pps.Bits(0, 3);
+    for (int field = 0; field < 3; ++field) pps.Golomb(0);
+    pps.Bits(0, 3);
+    pps.AppendNal(stream, 0x68);
+
+    BitWriter slice;
+    slice.Golomb(0);
+    slice.Golomb(7);
+    slice.Golomb(0);
+    slice.Bits(0, 4);
+    slice.Golomb(0);
+    slice.Bits(0, 2);
+    slice.Golomb(0);
+    for (std::uint32_t block = 0; block < macroblocks * macroblocks; ++block) {
+        slice.Golomb(25);
+        slice.used = 0;
+        slice.bytes.insert(slice.bytes.end(), 256, luma);
+        slice.bytes.insert(slice.bytes.end(), chromaFormat == 2 ? 256 : 512, 128);
+    }
+    slice.AppendNal(stream, 0x65);
+    return stream;
+}
+
+void CheckFullRangeChromaFormats() {
+    constexpr std::uint32_t macroblocks = 4;
+    constexpr std::uint8_t luma = 16;
+    bool matches = true;
+    for (const std::uint32_t chromaFormat : {2u, 3u}) {
+        const auto stream = FullRangePcmPicture(chromaFormat, macroblocks, luma);
+        void* decoder = CreateAvc(macroblocks * 16);
+        const VdecCoreInputData input{stream.data(), stream.size(), 0, 0, 0, 0, 0};
+        Require(sceVdecCoreSetDecodeInput(decoder, &input, nullptr, nullptr) == 0, "set a full range PCM picture");
+        Require(Flush(decoder) == 1, "a flush holds the full range PCM picture");
+        const VdecCoreOutputInfo output = Output(decoder, nullptr);
+        const auto* samples = static_cast<const std::uint8_t*>(output.frameBuffer);
+        const bool sameSamples = std::all_of(samples, samples + macroblocks * 16, [](std::uint8_t sample) { return sample == luma; });
+        if (output.videoFullRangeFlag != 1 || !sameSamples) {
+            std::fprintf(stderr, "VdecCore: chroma format %u: full range %u, luma %u\n", chromaFormat,
+                         static_cast<unsigned>(output.videoFullRangeFlag), static_cast<unsigned>(samples[0]));
+            matches = false;
+        }
+        Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the full range PCM decoder");
+    }
+    Require(matches, "full range 4:2:2 and 4:4:4 pictures keep their samples");
+}
+
 void CheckDestinations() {
     void* decoder = CreateAvc(static_cast<std::int32_t>(H264Fixture::Width));
     FeedAll(decoder, 1000, 2000, 3000);
@@ -655,6 +797,8 @@ int main() {
     CheckEmptyQueue();
     CheckDecodeIntoSlots();
     CheckInvalidPts();
+    CheckAspectRatioAndFullRange();
+    CheckFullRangeChromaFormats();
     CheckDestinations();
     CheckOutputStaysInItsDestination();
     CheckFlushResetAndSync();

@@ -3778,6 +3778,13 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
         std::vector<pollfd> descriptors(watches.size());
         for (std::size_t index = 0; index < descriptors.size(); ++index) {
             descriptors[index].fd = watches[index].native;
+#ifdef __linux__
+            const auto& socket = watches[index].socket;
+            const bool neverConnected = watches[index].kernelOwner
+                ? KernelSocketNeverConnected_nid_no_patch(watches[index].descriptor)
+                : socket.type == NET_SOCK_STREAM && !socket.connectAttempted && !socket.listening;
+            if (neverConnected) descriptors[index].fd = -1;
+#endif
             if (watches[index].registration->events & 1) descriptors[index].events |= POLLIN;
             if (watches[index].registration->events & 2) descriptors[index].events |= POLLOUT;
         }

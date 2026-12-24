@@ -155,7 +155,7 @@ int main() {
 #if ANYPS5_ENABLE_SPIRV_TOOLS
         Check(atomicThenLoad.words > 5u, "a 64-bit buffer atomic followed by a buffer read did not produce a SPIR-V module");
 #else
-        Check(scalarOne.arrayLengths == 1u && scalarThree.arrayLengths == 3u, "scalar buffer reads across generated labels emitted " + std::to_string(scalarThree.arrayLengths) + " OpArrayLength instructions for 3 reads (expected one per label)");
+        Check(scalarOne.arrayLengths == 1u && scalarThree.arrayLengths == 1u, "scalar buffer reads across generated labels emitted " + std::to_string(scalarThree.arrayLengths) + " OpArrayLength instructions for 3 reads (expected the first one to be reused)");
         Check(atomicThenLoad.arrayLengths > 1u, "a buffer query inside the 64-bit atomic path was reused after its merge (expected at least 2 OpArrayLength instructions, got " + std::to_string(atomicThenLoad.arrayLengths) + ")");
         const auto compileStores = [](std::span<const std::uint32_t> code) {
             const std::array<std::uint32_t, 8> userData{0x10000000u, 0u, 4096u, 0x31016facu, 0x20000000u, 0u, 4096u, 0x31016facu};
