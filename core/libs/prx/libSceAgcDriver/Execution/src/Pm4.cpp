@@ -90,6 +90,9 @@ void require(bool condition, const char* reason) {
     if (!condition) throw std::runtime_error(reason);
 }
 
+constexpr std::uint32_t GeIndxOffset = 0x24a;
+constexpr std::uint32_t VgtIndxOffset = 0x102;
+constexpr std::uint32_t GcnConfigContextOffset = 0x8000;
 constexpr std::uint32_t GcnPrepareFlipMarker = 0x68750777u;
 constexpr std::uint32_t GcnPrepareFlipLabelMarker = 0x68750778u;
 constexpr std::size_t GcnFlipReservationWords = 64;
@@ -288,7 +291,7 @@ std::string_view UnsupportedReason(std::uint32_t header) {
     switch (opcode) {
         case 0x11: case 0x12: case 0x13: case 0x15: case 0x16: case 0x20: case 0x22: case 0x26: case 0x27:
         case 0x2a: case 0x2d: case 0x2f: case 0x35: case 0x37: case 0x40: case 0x42: case 0x45: case 0x46: case 0x50:
-        case 0x58: case 0x5d: case 0x63: case 0x64: case 0x69: case 0x76: case 0x79: case 0x7a:
+        case 0x58: case 0x5d: case 0x63: case 0x64: case 0x68: case 0x69: case 0x76: case 0x79: case 0x7a:
         case 0x51: case 0x81: case 0x83: case 0x91: case 0x9f: case 0x28: case 0x8e: return {};
         case 0x24: case 0x25: case 0x2c: case 0x38:
             if (IndirectDrawsDisabled()) return "graphics draw, shader stages and guest render-target materialization are not implemented";
@@ -306,7 +309,7 @@ std::string_view UnsupportedReason(std::uint32_t header) {
         case 0x49: return {};
         case 0x43: case 0x47: case 0x48:
             return "guest cache actions, GPU events and interrupt delivery are not implemented";
-        case 0x41: case 0x68: case 0x78:
+        case 0x41: case 0x78:
             return "opcode is named but has no handler in the reference dispatch table";
         default: return "opcode is not known in the reference";
     }
@@ -409,7 +412,7 @@ void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue,
     // Header bit 1 selects the compute shader type and bit 2 (register writes) resets the filter CAM;
     // neither changes what the packet writes.
     const auto flags = header & 0xffu;
-    const bool registerWrite = opcode == 0x69 || opcode == 0x76 || opcode == 0x79 || opcode == 0x7a || (opcode == 0x37 && ((packet[1] >> 8u) & 0xfu) == 0);
+    const bool registerWrite = opcode == 0x68 || opcode == 0x69 || opcode == 0x76 || opcode == 0x79 || opcode == 0x7a || (opcode == 0x37 && ((packet[1] >> 8u) & 0xfu) == 0);
     auto allowedFlags = opcode == 0x11 || opcode == 0x15 || opcode == 0x16 ? 2u : registerWrite ? RegisterWriteHeaderFlags : opcode == 0x3c || opcode == 0x93 ? 2u : 0u;
     if (opcode != 0x20 && opcode != 0x22) allowedFlags |= PredicatedHeaderFlag;
     if (queue != 0 && ShaderRecompiler::GcnGuestShaders()) allowedFlags |= 2u;
@@ -525,19 +528,19 @@ void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue,
                     require(eventIndex == 4, "invalid partial-flush event index");
                     if (eventType != 0x07) graphics();
                     break;
-                case 0x16: case 0x31: case 0x2a: case 0x2c: case 0x2e:
+                case 0x06: case 0x16: case 0x31: case 0x2a: case 0x2c: case 0x2e:
                     graphics();
                     size(2);
                     require(eventIndex == 0 || eventIndex == 7, "invalid cache-flush event index");
                     break;
-                case 0x19: case 0x1a: case 0x26:
+                case 0x19: case 0x1a: case 0x26: case 0x35:
                     size(2);
-                    require(eventIndex == 0, "invalid pipeline statistics or SQ event index");
+                    require(eventIndex == 0, "invalid pipeline statistics, SQ or thread trace marker event index");
                     break;
-                case 0x24:
+                case 0x0e: case 0x24:
                     graphics();
                     size(2);
-                    require(eventIndex == 0, "invalid VGT_FLUSH event index");
+                    require(eventIndex == 0, "invalid BREAK_BATCH or VGT_FLUSH event index");
                     break;
                 case 0x01: case 0x02: case 0x03: case 0x20:
                     graphics();
@@ -590,6 +593,10 @@ void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue,
             if (opcode != 0x63) graphics();
             size(5);
             require((packet[1] & 3u) == 0 && packet[4] <= 0x3fffu && (packet[3] == 0x80000000u || ((packet[3] & ~0xffffu) == 0 && packet[4] <= 0x10000u - packet[3])), "unsupported indirect-register address or control fields");
+            break;
+        case 0x68:
+            ValidateRegisterWrite(packet, opcode, queue);
+            require(ShaderRecompiler::GcnGuestShaders() && packet[1] - GcnConfigContextOffset < 0x400u && packet.size() - 2 <= GcnConfigContextOffset + 0x400u - packet[1], "SET_CONFIG_REG outside the PS4 context registers is not implemented");
             break;
         case 0x69: case 0x76: case 0x79: case 0x7a:
             ValidateRegisterWrite(packet, opcode, queue);
@@ -1033,6 +1040,16 @@ std::uint32_t indexSizeOf(const QueueState& queue) {
     return indexSize;
 }
 
+std::uint32_t vertexIndexOffset(const QueueState& queue) {
+    if (ShaderRecompiler::GcnGuestShaders()) {
+        const auto offset = queue.context.find(VgtIndxOffset);
+        return offset == queue.context.end() ? 0u : offset->second;
+    }
+    const auto offset = queue.userConfig.find(GeIndxOffset);
+    require(offset != queue.userConfig.end(), "missing GE_INDX_OFFSET register");
+    return offset->second;
+}
+
 DrawParameters resolveIndirectDraw(std::span<const std::uint32_t> packet, const QueueState& queue) {
     const auto opcode = (packet[0] >> 8u) & 0xffu;
     const bool indexed = opcode == 0x25 || opcode == 0x38;
@@ -1059,10 +1076,9 @@ DrawParameters resolveIndirectDraw(std::span<const std::uint32_t> packet, const 
     // The counts are unknown here (the CP takes them from the record; NUM_INSTANCES is ignored).
     DrawParameters draw{0, 0, 0, 0, packet.back() & 0x20u, indexed, 0, 0};
     if (!indexed) {
-        const auto offset = queue.userConfig.find(0x24a);
-        require(offset != queue.userConfig.end(), "missing GE_INDX_OFFSET register");
-        draw.firstVertex = offset->second;
-        indirect.indxOffset = offset->second;
+        const auto offset = vertexIndexOffset(queue);
+        draw.firstVertex = offset;
+        indirect.indxOffset = offset;
     } else {
         const auto indexSize = indexSizeOf(queue);
         draw.indexAddress = queue.indexBase;
@@ -1122,9 +1138,7 @@ DrawParameters ResolveDraw(std::span<const std::uint32_t> packet, const QueueSta
     Validate(packet, 0);
     if (IndirectDrawOpcode((packet[0] >> 8u) & 0xffu)) return resolveIndirectDraw(packet, queue);
     if (((packet[0] >> 8u) & 0xffu) == 0x2d) {
-        const auto offset = queue.userConfig.find(0x24a);
-        require(offset != queue.userConfig.end(), "missing GE_INDX_OFFSET register");
-        const auto firstVertex = offset->second;
+        const auto firstVertex = vertexIndexOffset(queue);
         require(packet[1] == 0 || firstVertex <= std::numeric_limits<std::uint32_t>::max() - (packet[1] - 1u), "auto draw vertex range overflow");
         return {0, packet[1], 0, queue.instanceCount, packet[2] & 0x20u, false, firstVertex, 0};
     }
@@ -1142,9 +1156,7 @@ DrawParameters ResolveDraw(std::span<const std::uint32_t> packet, const QueueSta
     require(bytes <= std::numeric_limits<std::size_t>::max(), "index range size overflow");
     GuestMemory::CheckRange(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes), indexSize);
     APS5_LOG_OUT_DEBUG("ResolveDraw context targetMask=0x%x shaderMask=0x%x indexCount=%u indexType=%u instances=%u", queue.context.contains(0x8e) ? queue.context.at(0x8e) : 0u, queue.context.contains(0x8f) ? queue.context.at(0x8f) : 0u, count, queue.indexType, queue.instanceCount);
-    const auto indexOffset = queue.userConfig.find(0x24a);
-    require(indexOffset != queue.userConfig.end(), "missing GE_INDX_OFFSET register");
-    return {address, count, indexSize, queue.instanceCount, packet.back(), true, indexOffset->second, 0};
+    return {address, count, indexSize, queue.instanceCount, packet.back(), true, vertexIndexOffset(queue), 0};
 }
 
 std::vector<std::uint32_t> ReadIndirectRegisters(std::span<const std::uint32_t> packet) {
@@ -1291,7 +1303,7 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
         case 0x26: queue.indexBase = address(packet[1], packet[2]); return;
         case 0x2a: queue.indexType = packet[1]; return;
         case 0x91: executeIndexAttributes(readIndexAttributes(packet), queue); return;
-        case 0x2f: queue.instanceCount = packet[1]; return;
+        case 0x2f: queue.instanceCount = packet[1] == 0 && ShaderRecompiler::GcnGuestShaders() ? 1u : packet[1]; return;
         case 0x46:
             if (!SampleControl(packet)) throw std::runtime_error("packet requires driver execution");
             queue.sampleDumpBlocks = SampleControlBlocks(packet);
@@ -1368,6 +1380,9 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             writeRegister(queue, 0x69, offset, value);
             return;
         }
+        case 0x68:
+            for (std::size_t i = 2; i < packet.size(); ++i) writeRegister(queue, 0x69, packet[1] - GcnConfigContextOffset + static_cast<std::uint32_t>(i - 2), packet[i]);
+            return;
         case 0x69: case 0x76: case 0x79: case 0x7a: {
             if (IsTagMarker(packet)) return;
             const auto offset = registerOffset(packet[1]);
