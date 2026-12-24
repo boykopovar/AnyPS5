@@ -78,6 +78,7 @@ std::vector<int> CipherSuites(const char* rules) {
     std::vector<int> suites{0x1302, 0x1303, 0x1301};
     LibreSslStack* list = nullptr;
     LibreSslStack* byId = nullptr;
+    suites.reserve(suites.size() + LibreSslCipherCount_nid_no_patch() + 1);
     if (!LibreSslCreateCipherList_nid_no_patch(&list, &byId, rules, RemovedSuites.data(), RemovedSuites.size()))
         return {};
     for (int index = 0; index < list->num; ++index) {

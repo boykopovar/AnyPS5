@@ -1237,7 +1237,11 @@ LibreSslStack* LibreSslCreateCipherList_nid_no_patch(LibreSslStack** cipherList,
     if ((cipherStack = StackNewNull()) == nullptr) return nullptr;
 
     for (current = head; current != nullptr; current = current->next) {
-        if (current->active) StackPush(cipherStack, const_cast<Cipher*>(current->cipher));
+        if (current->active && !StackPush(cipherStack, const_cast<Cipher*>(current->cipher)) && removedCount != 0) {
+            StackFree(cipherStack);
+            LibreSslPutError_nid_no_patch(ErrLibSsl, ErrFunctionNone, MallocFailure, __FILE__, __LINE__);
+            return nullptr;
+        }
     }
 
     tmpCipherList = StackDup(cipherStack);
