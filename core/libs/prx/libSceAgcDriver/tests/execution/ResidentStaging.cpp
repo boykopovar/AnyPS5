@@ -1329,6 +1329,73 @@ std::string ShutdownPublishesAfterFailedCopyBack(const Scene& scene) {
 }
 #endif
 
+std::string FlushLeavesCopyBackToItsReader(const Scene& scene) {
+    scene.Reset();
+    const Delta delta;
+    std::vector<std::uint32_t> draw;
+    AppendDraw(draw, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
+    Submit(draw);
+    scene.Settle(delta);
+    const auto idle = delta.Now();
+    bool outstanding = false;
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::Graphics::StorageTexture::FlushPending(scene.nodes.Address(), scene.nodes.bytes, nullptr, "test release");
+        const auto* recorder = AgcDriver::Graphics::Recorder::Active();
+        outstanding = recorder != nullptr && recorder->PendingWriteOverlaps(scene.nodes.Address(), scene.nodes.bytes);
+    }
+    AgcDriver::GuestMemory::FlushGpuWrites(scene.nodes.Address(), scene.nodes.bytes);
+    std::string failure = NodeMismatches(scene.nodes, true, false);
+    if (failure.empty() && scene.CountsChecked()) {
+        if (idle.owed != 1) failure = "the storing draw did not leave its shadow owed: " + Describe(idle);
+        else if (!outstanding) failure = "the flush waited for the copy-back";
+    }
+    scene.Release();
+    const auto counts = delta.Now();
+    return Join({failure, TargetMismatches(scene.targetA), SwitchOffChecks(scene, counts), NothingLeftOwed()});
+}
+
+std::string RefreshReadsOwedBuffer(const Scene& scene) {
+    constexpr std::uint32_t Side = 256;
+    static_assert(Side * Side * 4u == NodeBytes);
+    constexpr std::uint32_t Format32Uint = 20;
+    constexpr std::uint32_t Type2D = 9;
+    scene.Reset();
+    const auto address = scene.nodes.Address();
+    const std::array<std::uint32_t, 8> words{
+        static_cast<std::uint32_t>(address >> 8u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Uint << 20u) | (((Side - 1u) & 3u) << 30u),
+        ((Side - 1u) >> 2u) | ((Side - 1u) << 14u),
+        0xfacu | (Type2D << 28u),
+    };
+    const auto device = AgcDriver::DriverDetail::DriverTestAccess::Device();
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+    std::shared_ptr<AgcDriver::Graphics::StorageTexture> image;
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        image = AgcDriver::Graphics::StorageTexture::Create(context, *context.detiler, AgcDriver::Graphics::DecodeTextureResource(words), 0);
+    }
+    Require(image != nullptr && image->GuestBytes() == NodeBytes, "the storage image over the node buffer was not created");
+    const Delta delta;
+    std::vector<std::uint32_t> draw;
+    AppendDraw(draw, scene.targetA.Address(), address, StorePixelCode.data());
+    Submit(draw);
+    scene.Settle(delta);
+    const auto idle = delta.Now();
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        image->Refresh();
+        image->MarkWholeWritten();
+        AgcDriver::Graphics::StorageTexture::FlushPending(address, NodeBytes, nullptr, "test release");
+    }
+    AgcDriver::GuestMemory::FlushGpuWrites(address, NodeBytes);
+    std::string failure = NodeMismatches(scene.nodes, true, false);
+    if (failure.empty() && scene.CountsChecked() && idle.owed != 1) failure = "the storing draw did not leave its shadow owed: " + Describe(idle);
+    scene.Release();
+    const auto counts = delta.Now();
+    return Join({failure, TargetMismatches(scene.targetA), SwitchOffChecks(scene, counts), NothingLeftOwed()});
+}
+
 void RunAll(const Scene& scene, std::vector<std::string>& failures) {
     const bool configured = RuntimeSwitches::Set(RuntimeSwitch::ResidentStaging);
     const bool configuredPass = RuntimeSwitches::Set(RuntimeSwitch::PassStaging);
@@ -1369,6 +1436,8 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
         {"a draw after a store through a second view into a copied-back range", LandedShadowWithSecondView},
         {"a label after the device lock's holder read a trapped page", LockHolderReadBeforeLabel},
 #endif
+        {"a flush over an owed buffer read by the CPU afterwards", FlushLeavesCopyBackToItsReader},
+        {"a storage image refresh over an owed buffer", RefreshReadsOwedBuffer},
         {"work scoped to a second device", OtherDeviceLeavesShadowOwed},
         {"a flush for the CPU after the batch holding the copy-back was discarded", DiscardedCopyBackStaysOwed},
         {"a flush for the CPU after a copy-back that could not copy its ranges", [](const Scene& scene) { return FailedLandingRetries(scene, false); }},
