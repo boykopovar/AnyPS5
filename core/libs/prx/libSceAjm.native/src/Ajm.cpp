@@ -600,7 +600,11 @@ std::int32_t InitializeInstance(Instance& instance, const std::uint8_t* paramete
     }
     if (instance.codec == CODEC_M4AAC) return InitializeAac(instance, parameters, size);
     if (instance.codec != CODEC_AT9) {
+        if (instance.mp3) avcodec_flush_buffers(instance.mp3);
         instance.initialized = true;
+        instance.totalDecodedSamples = 0;
+        instance.segmentSamples = 0;
+        instance.gapless.skippedSamples = 0;
         return 0;
     }
     if (size < ATRAC9_CONFIG_DATA_SIZE) return AJM_RESULT_INVALID_PARAMETER;
