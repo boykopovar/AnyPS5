@@ -14,6 +14,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <type_traits>
 #include <utility>
 
 namespace ShaderRecompiler::Detail {
@@ -350,10 +351,15 @@ struct SrtTape::Frame {
     std::uint8_t* states;
     bool nullRoot = false;
     std::uint32_t addressDepth = 0;
+    std::uint32_t operandDepth = 0;
     std::size_t descriptorBytes = 0;
 };
 
 bool SrtTape::evaluate(Frame& frame, std::uint32_t index, std::uint64_t& result) const {
+    const auto& node = nodes[index];
+    if (frame.operandDepth > 0 && frame.runtime.userDataUse != nullptr && (node.op == Op::Read || node.op == Op::ReadConstBuffer)) {
+        frame.runtime.userDataUse->operandReads.push_back(node.source);
+    }
     const auto state = frame.states[index];
     if (state == 1) {
         result = frame.values[index];
@@ -361,7 +367,10 @@ bool SrtTape::evaluate(Frame& frame, std::uint32_t index, std::uint64_t& result)
     }
     if (state == 2) return false;
     std::uint64_t value = 0;
-    if (!compute(frame, nodes[index], value)) {
+    ++frame.operandDepth;
+    const bool computed = compute(frame, node, value);
+    --frame.operandDepth;
+    if (!computed) {
         frame.states[index] = 2;
         return false;
     }
@@ -463,7 +472,10 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
                 frame.nullRoot = true;
                 return false;
             }
-            if (frame.runtime.userDataUse != nullptr) frame.runtime.userDataUse->reads.emplace_back(address, origin);
+            if (frame.runtime.userDataUse != nullptr) {
+                frame.runtime.userDataUse->reads.emplace_back(address, origin);
+                frame.runtime.userDataUse->readInstructions.push_back(node.source);
+            }
             if (node.loaded && frame.runtime.accessible != nullptr && !frame.runtime.accessible(frame.runtime.userContext, address, sizeof(std::uint32_t))) return false;
             if (auto* trace = frame.runtime.readTrace; trace != nullptr) {
                 if (node.source == trace->leaf) trace->leaves.emplace_back(trace->leafSlot, address);
@@ -592,6 +604,9 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
     const auto baseBefore = use != nullptr ? use->asBase : 0;
     const auto valueBefore = use != nullptr ? use->asValue : 0;
     const auto useReadsBefore = use != nullptr ? use->reads.size() : 0;
+    const auto useReadInstructionsBefore = use != nullptr ? use->readInstructions.size() : 0;
+    const auto useOperandReadsBefore = use != nullptr ? use->operandReads.size() : 0;
+    const auto useSourceLeadsBefore = use != nullptr ? use->sourceLeads.size() : 0;
     const auto refuse = [&] {
         if (trace != nullptr) {
             trace->leaves.resize(leavesBefore);
@@ -602,6 +617,9 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
             use->asBase = baseBefore;
             use->asValue = valueBefore;
             use->reads.resize(useReadsBefore);
+            use->readInstructions.resize(useReadInstructionsBefore);
+            use->operandReads.resize(useOperandReadsBefore);
+            use->sourceLeads.resize(useSourceLeadsBefore);
         }
         return false;
     };
@@ -621,6 +639,25 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
         std::fill_n(states, nodes.size(), std::uint8_t {0});
     }
     Frame frame {runtime, values, states};
+    const auto noteErasedOperand = [&](const auto& expression, std::uint32_t root) {
+        using TNode = std::remove_cvref_t<decltype(expression)>;
+        if (use == nullptr || root == NoNode || (nodes[root].op != Op::Read && nodes[root].op != Op::ReadConstBuffer) || nodes[root].source == nullptr || !expression.Valid()) return;
+        TNode value = expression;
+        for (;;) {
+            if ((value.Opcode() == IrOpcode::BitCastU32F32 || value.Opcode() == IrOpcode::BitCastF32U32) && value.ArgumentCount() == 1) {
+                value = value.Argument(0);
+            } else if (value.Opcode() == IrOpcode::ReadConst && value.ArgumentCount() == 2) {
+                const TNode slot = value.Argument(1);
+                if (!slot.Valid() || !slot.HasImmediate() || slot.Type() != IrType::U32) break;
+                const auto index = static_cast<std::uint32_t>(slot.ImmediateBits());
+                if (index >= plan.srtReads.size()) break;
+                const TNode resolved = TNode::SrtRead(plan, index);
+                if (!resolved.Valid()) break;
+                value = resolved;
+            } else break;
+        }
+        if (value.Valid() && value.Identity() != nodes[root].source) use->operandReads.push_back(nodes[root].source);
+    };
 
     struct Scratch {
         std::uint32_t attempt = 0;
@@ -679,6 +716,10 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
             {
                 const SrtBranchScope branch;
                 const bool hasCondition = !plan.compact.values.empty() ? plan.compact.conditions[index] != CompactResourcePlan::NoValue : block.condition != nullptr;
+                if (hasCondition && runtime.readSpecializationMemory != nullptr) {
+                    if (!plan.compact.values.empty()) noteErasedOperand(CompactNode(plan, plan.compact.conditions[index]), conditionRoots[index]);
+                    else noteErasedOperand(IrNode(block.condition), conditionRoots[index]);
+                }
                 cleanEvaluable = hasCondition && runtime.readSpecializationMemory != nullptr && conditionRoots[index] != NoNode && evaluate(frame, conditionRoots[index], condition);
             }
             if (frame.nullRoot) return refuse();
@@ -703,10 +744,35 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
             for (std::uint32_t dword = 0; dword < source.dwordCount; ++dword) {
                 std::uint64_t word = 0;
                 frame.descriptorBytes = source.dwordCount > 1u ? static_cast<std::size_t>(source.dwordCount - dword) * sizeof(std::uint32_t) : 0u;
+                if (!plan.compact.values.empty()) noteErasedOperand(CompactNode::SourceDword(plan, sourceIndex, dword), sourceDwords[sourceIndex][dword]);
+                else noteErasedOperand(IrNode::SourceDword(plan, sourceIndex, dword), sourceDwords[sourceIndex][dword]);
                 const bool ok = evaluate(frame, sourceDwords[sourceIndex][dword], word);
                 frame.descriptorBytes = 0u;
                 if (!ok) return refuse();
                 value.dwords[dword] = static_cast<std::uint32_t>(word);
+            }
+        }
+        if (use != nullptr && source.dwordCount != 0) {
+            if (!plan.compact.values.empty()) {
+                auto node = CompactNode::SourceDword(plan, sourceIndex, 0);
+                if (node.Valid() && !node.HasImmediate() && node.Opcode() == IrOpcode::ReadConst && node.ArgumentCount() == 2) {
+                    const auto slot = node.Argument(1);
+                    if (slot.Valid() && slot.HasImmediate() && slot.Type() == IrType::U32 && slot.ImmediateBits() < plan.srtReads.size()) {
+                        const auto resolved = CompactNode::SrtRead(plan, static_cast<std::uint32_t>(slot.ImmediateBits()));
+                        if (resolved.Valid()) node = resolved;
+                    }
+                }
+                if (node.Valid() && !node.HasImmediate() && IsRawRead(plan, node.Opcode(), node.Flags<MemoryFlags>().index)) use->sourceLeads.emplace_back(sourceIndex, node.Identity());
+            } else {
+                auto node = IrNode::SourceDword(plan, sourceIndex, 0);
+                if (node.Valid() && !node.HasImmediate() && node.Opcode() == IrOpcode::ReadConst && node.ArgumentCount() == 2) {
+                    const auto slot = node.Argument(1);
+                    if (slot.Valid() && slot.HasImmediate() && slot.Type() == IrType::U32 && slot.ImmediateBits() < plan.srtReads.size()) {
+                        const auto resolved = IrNode::SrtRead(plan, static_cast<std::uint32_t>(slot.ImmediateBits()));
+                        if (resolved.Valid()) node = resolved;
+                    }
+                }
+                if (node.Valid() && !node.HasImmediate() && IsRawRead(plan, node.Opcode(), node.Flags<MemoryFlags>().index)) use->sourceLeads.emplace_back(sourceIndex, node.Identity());
             }
         }
         evaluated.push_back(value);
@@ -723,6 +789,8 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
             trace->leafSlot = read.flatOffset;
         }
         std::uint64_t word = 0;
+        if (!plan.compact.values.empty()) noteErasedOperand(CompactNode::SrtRead(plan, static_cast<std::uint32_t>(slot)), flatRoots[slot]);
+        else noteErasedOperand(IrNode::SrtRead(plan, static_cast<std::uint32_t>(slot)), flatRoots[slot]);
         const bool ok = read.flatOffset < flattened.size() && evaluate(frame, flatRoots[slot], word);
         if (pure) trace->leaf = nullptr;
         if (!ok) return refuse();
