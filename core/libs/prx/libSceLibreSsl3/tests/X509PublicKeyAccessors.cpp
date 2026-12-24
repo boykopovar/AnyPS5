@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/Objects.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -439,24 +440,24 @@ int main() {
 
     {
         auto* heapCert = X509_new_nid_postfix();
-        Require(heapCert != nullptr);
-        auto* heapPubkey = static_cast<LibreSsl3X509Pubkey*>(calloc_nid_postfix(1, sizeof(LibreSsl3X509Pubkey)));
-        auto* heapAlgor = static_cast<LibreSsl3X509Algor*>(calloc_nid_postfix(1, sizeof(LibreSsl3X509Algor)));
+        Require(heapCert != nullptr && heapCert->certInfo != nullptr);
+        auto* heapPubkey = heapCert->certInfo->key;
+        Require(heapPubkey != nullptr && heapPubkey->algor != nullptr && heapPubkey->publicKey != nullptr && heapPubkey->pkey == nullptr);
+        auto* heapAlgor = heapPubkey->algor;
+        auto* heapPoint = heapPubkey->publicKey;
+        const auto* undefinedObject = LibreSsl3::ObjectByNid(0);
+        Require(undefinedObject != nullptr && heapAlgor->algorithm == undefinedObject && heapAlgor->parameter == nullptr);
+        Require(heapPoint->length == 0 && heapPoint->type == 3 && heapPoint->data == nullptr && heapPoint->flags == 0);
         auto* heapParam = static_cast<LibreSsl3Asn1Type*>(calloc_nid_postfix(1, sizeof(LibreSsl3Asn1Type)));
-        auto* heapPoint = static_cast<LibreSsl3Asn1String*>(calloc_nid_postfix(1, sizeof(LibreSsl3Asn1String)));
         auto* heapPointBytes = static_cast<unsigned char*>(malloc_nid_postfix(point.size()));
-        Require(heapPubkey != nullptr && heapAlgor != nullptr && heapParam != nullptr && heapPoint != nullptr && heapPointBytes != nullptr);
+        Require(heapParam != nullptr && heapPointBytes != nullptr);
         std::memcpy(heapPointBytes, point.data(), point.size());
         heapParam->type = 6;
         heapParam->value = &curveObject;
         heapAlgor->algorithm = &ecObject;
         heapAlgor->parameter = heapParam;
         heapPoint->length = static_cast<int>(point.size());
-        heapPoint->type = 3;
         heapPoint->data = heapPointBytes;
-        heapPubkey->algor = heapAlgor;
-        heapPubkey->publicKey = heapPoint;
-        const_cast<LibreSsl3CertificateInfo*>(heapCert->certInfo)->key = heapPubkey;
         auto* cached = static_cast<LibreSsl3EvpPkey*>(X509_get0_pubkey_nid_postfix(heapCert));
         Require(cached != nullptr && cached->type == 408 && cached->references == 1 && heapPubkey->pkey == cached);
         X509_free_nid_disambig1_nid_postfix(reinterpret_cast<LibreSslX509*>(heapCert));
