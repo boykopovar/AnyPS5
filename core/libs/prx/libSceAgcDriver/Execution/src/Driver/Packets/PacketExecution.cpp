@@ -78,6 +78,7 @@ bool keepsDrawPipeline(std::span<const std::uint32_t> packet, std::uint32_t head
     switch (opcode) {
         case 0x11: case 0x12: case 0x13: case 0x20: case 0x26: case 0x2a: case 0x2f: case 0x3f: case 0x42: case 0x58: case 0x59: case 0x69: case 0x76: case 0x79: case 0x7a: case 0x81: case 0x8e: return true;
         case 0x46: return packet.size() >= 2 && (packet[1] & 0x3fu) != 0x39u;
+        case 0x37: return Pm4::WriteDataToRegister(packet);
         case 0x15: return orderedFills();
         case 0x40:
             return packet.size() >= 6 && !Pm4::CopyDataToRegister(packet) && Pm4::CopyDataSource(packet) == Pm4::CopyDataGpuClockSource &&
@@ -162,6 +163,7 @@ std::uint64_t StatePackets() {
 }
 
 void Driver::deliverGuestEopInterrupt(std::uint32_t queue, std::uint32_t context) {
+    GuestMemory::NoteGuestSignal();
     AgcDriverDeliverEopInterrupt(queue, context);
 }
 
@@ -192,7 +194,10 @@ void Driver::timed(double WorkerProfile::*bucket, TWork&& work) {
         profile.reported = end;
         AgcDriver::ProfilePrint_nid_no_patch( "[gpu] worker at %.0f s: dispatch %.1f s, draw %.1f s, wait %.1f s\n", std::chrono::duration<double>(end - profile.start).count(), profile.dispatchMs / 1000, profile.drawMs / 1000, profile.waitMs / 1000);
     }
-    if (report && bucket != &WorkerProfile::waitMs) PerformanceCounters::AddDriverNanoseconds(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count()));
+    if (bucket == &WorkerProfile::waitMs) return;
+    const auto nanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count());
+    PerformanceCounters::AddDriverNanoseconds(nanoseconds);
+    PerformanceCounters::AddPacketNanoseconds(bucket == &WorkerProfile::drawMs, nanoseconds);
 }
 
 void Driver::execute(Submission& submission) {
@@ -364,13 +369,22 @@ void Driver::execute(Submission& submission) {
             cursor = nextCursor;
             continue;
         }
+        struct StoreGuard {
+            bool set = false;
+            ~StoreGuard() {
+                if (set) DrawFinisher::UnguardStores();
+            }
+        } storeGuard;
         if (submission.queue == 0 && DrawFinisher::Busy() && !keepsDrawFinisher(header, opcode)) {
             const bool queuesLabel = pipelined && !predicated && header != FlipPacketHeader && header != RenderingWaitPacketHeader && !submission.flips.contains(cursor) && labelPacketQueues(packet, opcode);
             const bool heldLabelWait = pipelined && !predicated && orderedWaits && (opcode == 0x3c || opcode == 0x93) && header != RenderingWaitPacketHeader && waitTakesPendingLabel(packet);
-            const bool beside = DrawFinisher::Overlap() && opcode != 0x15 && (queuesLabel || heldLabelWait || keepsDrawPipeline(packet, header, opcode));
+            const bool beside = DrawFinisher::Overlap() && opcode != 0x15 && opcode != 0x16 && opcode != 0x40 && opcode != 0x50 && (queuesLabel || heldLabelWait || keepsDrawPipeline(packet, header, opcode));
             if (!beside) {
                 PerformanceTimer finisherWait("Driver.FinisherDrain");
                 DrawFinisher::Get().Drain();
+            } else {
+                DrawFinisher::GuardStores();
+                storeGuard.set = true;
             }
             if (DrawFinisher::Overlap()) {
                 DrawFinisher::NoteDrain(DrawFinisher::DrainSite::Packet, !beside);
@@ -401,7 +415,9 @@ void Driver::execute(Submission& submission) {
                 cursor = nextCursor;
                 continue;
             }
-            if (!DrawPipeline::Queue0().Overlaps(awaited, awaitedBytes) && Pm4::WaitSatisfiedUnchecked(packet) && !OwnStoreRejects(packet, awaited, awaitedBytes, submission.queue)) {
+            const bool queuedWrite = DrawPipeline::Queue0().Overlaps(awaited, awaitedBytes);
+            if (!queuedWrite) GuestMemory::CheckRange(reinterpret_cast<const void*>(awaited), awaitedBytes, awaitedBytes);
+            if (!queuedWrite && Pm4::WaitSatisfiedUnchecked(packet) && !OwnStoreRejects(packet, awaited, awaitedBytes, submission.queue)) {
                 bumpWaitEpoch(awaited, awaitedBytes, storeOrderingSince(packet, awaited, awaitedBytes, submission.received, submission.queue));
                 ++waitOutcomes().atEntry;
                 gateOpened() = true;
@@ -496,7 +512,9 @@ void Driver::execute(Submission& submission) {
         NoteWorkerPacket(submission.queue, submission.serial, cursor);
         if (header == RenderingWaitPacketHeader) {
             timed(&WorkerProfile::waitMs, [&] { submission.renderingWaits.at(cursor)->Wait(); });
+            gateOpened() = true;
         } else if (submission.flips.contains(cursor)) {
+            gateOpened() = true;
             if (opcode == 0x49) {
                 if (!wroteOnGpu) {
                     if (const auto label = Pm4::ExecuteReleaseMem(packet)) noteLabelStore(label->address, label->Bytes(), ++eventSerial, submission.queue);
@@ -557,10 +575,9 @@ void Driver::execute(Submission& submission) {
             packetCounters.CountDispatch();
             landPendingWaits(submission.queue);
             currentPacketOffset() = cursor;
-            if (gateOpened()) {
-                gateOpened() = false;
-                if (!pipelineDispatch() || submission.queue != 0) timed(&WorkerProfile::dispatchMs, [&] { resolveGroupAhead(submission, queue, cursor); });
-            }
+            const bool gateOpen = gateOpened();
+            gateOpened() = false;
+            if (gateOpen || submission.queue == 0) timed(&WorkerProfile::dispatchMs, [&] { resolveGroupAhead(submission, queue, cursor, gateOpen); });
             const bool ringOverlap = submission.queue != 0 && Graphics::Recorder::DispatchOverlapEnabled();
             if (ringOverlap) Graphics::Recorder::SetDispatchOrder(submission.queue + 1u, ringOrder.afterDispatch);
             struct ClearOrder {
@@ -716,7 +733,9 @@ void Driver::execute(Submission& submission) {
         PerformanceTimer finisherWait("Driver.FinisherDrain");
         DrawFinisher::Get().Drain();
     }
-    PerformanceContext endContext(submission.queue == 0 ? frameTiming() : FrameTiming::Async());
+    auto* const endTimingFrame = submission.queue == 0 ? frameTiming() : FrameTiming::Async();
+    const auto endTimingOwner = submission.queue == 0 ? pendingFrameTiming : nullptr;
+    PerformanceContext endContext(endTimingFrame);
     PerformanceTimer endTiming("Driver.EndSubmission");
     static const bool submitAtEnd = std::getenv("APS5_SUBMIT_AT_END") != nullptr;
     if (pipelined && orderedCompletion && deferredLabels().labels.empty()) {

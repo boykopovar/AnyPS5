@@ -59,6 +59,16 @@ private:
     std::unordered_set<std::uint32_t> sets;
 };
 
+inline IdOnlyExtInstImports ExtInstImportsOf(std::span<const std::uint32_t> words) {
+    IdOnlyExtInstImports imports;
+    for (std::size_t cursor = 0u; cursor < words.size();) {
+        const auto count = InstructionWordCount(words, cursor);
+        if ((words[cursor] & 0xffffu) == spv::OpExtInstImport) imports.Add(words.subspan(cursor, count));
+        cursor += count;
+    }
+    return imports;
+}
+
 inline bool SpecConstantIdOperation(spv::Op op) {
     switch (op) {
     case spv::OpSConvert:

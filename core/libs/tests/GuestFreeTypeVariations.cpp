@@ -239,14 +239,30 @@ static void TestGetBlend() {
 }
 
 static void TestSetMMBlend() {
-    for (const std::int64_t value : {0LL, 0x4000LL, -0x4000LL, 0x10000LL, 0x20000LL}) {
-        for (const std::uint32_t count : {0u, 1u, 2u}) {
-            FacePair pair(VariableFont());
-            const std::int64_t guestCoordinates[2] = {value, value};
-            FT_Fixed nativeCoordinates[2] = {static_cast<FT_Fixed>(value), static_cast<FT_Fixed>(value)};
-            Require(FT_Set_MM_Blend_Coordinates_nid_postfix(&pair.guest.rec, count, guestCoordinates) == FT_Set_MM_Blend_Coordinates(pair.oracle, count, nativeCoordinates));
-            Require(pair.guest.rec.face_flags == pair.oracle->face_flags);
+    for (const bool type1 : {false, true}) {
+        for (const std::int64_t value : {0LL, 0x4000LL, -0x4000LL, 0x10000LL, 0x20000LL}) {
+            for (const std::uint32_t count : {0u, 1u, 2u}) {
+                FacePair pair(type1 ? Type1Fixture::MultipleMasterFont() : VariableFont());
+                const std::int64_t guestCoordinates[2] = {value, value};
+                FT_Fixed nativeCoordinates[2] = {static_cast<FT_Fixed>(value), static_cast<FT_Fixed>(value)};
+                const int actual = FT_Set_MM_Blend_Coordinates_nid_postfix(&pair.guest.rec, count, guestCoordinates);
+                const int expected = type1 ? FT_Set_MM_Blend_Coordinates(pair.oracle, count, nativeCoordinates) :
+                                             FT_Set_Var_Blend_Coordinates(pair.oracle, count, nativeCoordinates);
+                Require(actual == expected && actual >= 0);
+                Require(pair.guest.rec.face_flags == pair.oracle->face_flags);
+                std::int64_t applied[2] = {7, 7};
+                FT_Fixed nativeApplied[2] = {7, 7};
+                Require(FT_Get_Var_Blend_Coordinates_nid_postfix(&pair.guest.rec, 2, applied) == FT_Get_Var_Blend_Coordinates(pair.oracle, 2, nativeApplied));
+                Require(applied[0] == nativeApplied[0] && applied[1] == nativeApplied[1]);
+            }
         }
+    }
+    {
+        FacePair pair(VariableFont());
+        const std::int64_t moved[1] = {0x4000};
+        Require(FT_Set_MM_Blend_Coordinates_nid_postfix(&pair.guest.rec, 1, moved) == 0 && (pair.guest.rec.face_flags & FT_FACE_FLAG_VARIATION) != 0);
+        const std::int64_t origin[1] = {0};
+        Require(FT_Set_MM_Blend_Coordinates_nid_postfix(&pair.guest.rec, 1, origin) == 0 && (pair.guest.rec.face_flags & FT_FACE_FLAG_VARIATION) == 0);
     }
     FacePair plain(FontFixture::BuildFont(3, {}));
     const std::int64_t one[1] = {0};

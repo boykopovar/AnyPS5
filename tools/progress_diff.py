@@ -79,7 +79,8 @@ def main(argv=None):
         text = json.dumps(compare(*snapshots), ensure_ascii=False, allow_nan=False, indent=2)
     except (OSError, ValueError, RecursionError) as error:
         parser.error(str(error))
-    print(text)
+    with progress.closed_stdout_ignored():
+        print(text)
     return 0
 
 

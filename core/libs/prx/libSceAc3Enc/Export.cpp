@@ -8,6 +8,7 @@
 #include "prx/libSceAjmi/include/Api.hpp"
 #include "prx/libSceAjmi/include/InventoryExports.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/PreciseWait.hpp"
 #include <cerrno>
 #include <limits>
 #include <mutex>
@@ -43,7 +44,11 @@ int32_t RetryAjmi(Operation operation) {
     for (;;) {
         const int32_t result = operation();
         if (result != AJMI_ERROR_RETRY) return result;
+#ifdef _WIN32
+        PreciseSleepUs(1000);
+#else
         std::this_thread::sleep_for(std::chrono::microseconds(1000));
+#endif
     }
 }
 

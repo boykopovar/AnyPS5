@@ -1,6 +1,6 @@
 #include "prx/libSceIcu/DateFormat.hpp"
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
-#include "prx/libSceIcu/FieldPositionIterator.hpp"
+#include "prx/libSceIcu/FieldPositionIteratorInternal.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "unicode/udat.h"
 #include <algorithm>
@@ -199,8 +199,8 @@ std::int32_t APS5_VABI udat_formatForFields_nid_postfix(const void* format, doub
         const auto* fmt = static_cast<const UDateFormat*>(format);
         RequireFormat(fmt, caller);
         auto* fields = static_cast<UFieldPositionIterator*>(iterator);
-        std::unique_lock<std::mutex> lock;
-        if (fields) lock = Icu::LockFieldPositionIterator_nid_no_patch(fields, caller);
+        Icu::FieldPositionIteratorLock lock;
+        if (fields) lock = Icu::AcquireFieldPositionIterator(fields, caller);
         return WriteResult(result, capacity, error, caller, [&](char16_t* out, int size, UErrorCode* ec) {
             return udat_formatForFields(fmt, date, out, size, fields, ec);
         });

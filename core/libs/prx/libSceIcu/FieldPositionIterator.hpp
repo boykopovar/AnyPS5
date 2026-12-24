@@ -2,15 +2,8 @@
 
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cstdint>
-#include <mutex>
 
 struct UFieldPositionIterator;
-
-namespace Icu {
-
-std::unique_lock<std::mutex> LockFieldPositionIterator_nid_no_patch(UFieldPositionIterator* iterator, const char* caller);
-
-}
 
 extern "C" {
 

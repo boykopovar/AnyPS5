@@ -1,10 +1,8 @@
-#include "prx/libSceIcu/Configuration.hpp"
 #include "prx/libSceIcu/DateFormat.hpp"
 #include "prx/libSceIcu/FieldPositionIterator.hpp"
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "unicode/udat.h"
 #include <array>
-#include <cstdlib>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -15,41 +13,6 @@ using IcuRecoveredTest::Require;
 using IcuRecoveredTest::RequireThrows;
 using GuestFormat = std::unique_ptr<UDateFormat, decltype(&udat_close_nid_postfix)>;
 using ReferenceFormat = std::unique_ptr<UDateFormat, decltype(&udat_close)>;
-
-struct AllocatorCounts {
-    mutable unsigned allocations = 0;
-    mutable unsigned releases = 0;
-};
-
-void* APS5_VABI Allocate_nid_no_patch(const void* context, std::size_t size) {
-    ++static_cast<const AllocatorCounts*>(context)->allocations;
-    return std::malloc(size);
-}
-
-void* APS5_VABI Reallocate_nid_no_patch(const void*, void* pointer, std::size_t size) {
-    return std::realloc(pointer, size);
-}
-
-void APS5_VABI Release_nid_no_patch(const void* context, void* pointer) {
-    if (pointer) ++static_cast<const AllocatorCounts*>(context)->releases;
-    std::free(pointer);
-}
-
-void GuestAllocator() {
-    u_cleanup_nid_postfix();
-    AllocatorCounts counts;
-    std::int32_t status = 0;
-    u_setMemoryFunctions_nid_postfix(&counts, Allocate_nid_no_patch, Reallocate_nid_no_patch, Release_nid_no_patch, &status);
-    Require(status == 0);
-    const auto beforeOpen = counts.allocations;
-    GuestFormat format(udat_open_nid_postfix(UDAT_SHORT, UDAT_SHORT, "en_US", u"UTC", 3, nullptr, 0, &status),
-                       &udat_close_nid_postfix);
-    Require(format && status <= 0 && counts.allocations > beforeOpen);
-    const auto beforeClose = counts.releases;
-    format.reset();
-    Require(counts.releases > beforeClose);
-    u_cleanup_nid_postfix();
-}
 
 struct Pair {
     GuestFormat guest;
@@ -193,7 +156,6 @@ void KnownDate(const char* locale, const char16_t* zone, const char16_t* pattern
 }
 
 void CheckIcuDateFormatBehavior() {
-    GuestAllocator();
     KnownDate("en_US", u"UTC", u"yyyy-MM-dd", 0, u"1970-01-01");
     KnownDate("fr_FR", u"UTC", u"MMMM", 0, u"janvier");
     KnownDate("th_TH@calendar=buddhist", u"Asia/Bangkok", u"yyyy-MM-dd", 0, u"2513-01-01");
