@@ -3439,7 +3439,7 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
             struct AdmissionWait {
                 State& state;
                 const ComputePipelineKey& key;
-                AdmissionWait(State& state, const ComputePipelineKey& key) : state(state), key(key) {
+                void Blocked() {
                     std::lock_guard pipelines(state.computePipelinesMutex);
                     state.computePipelinesAdmitting.insert(key);
                 }
@@ -3447,8 +3447,8 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
                     std::lock_guard pipelines(state.computePipelinesMutex);
                     state.computePipelinesAdmitting.erase(key);
                 }
-            } waiting(*state, *key);
-            admission.emplace(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t));
+            } waiting{*state, *key};
+            admission.emplace(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t), [&] { waiting.Blocked(); });
         }
         if (!admission->Admitted() || HasComputePipeline(shader)) {
             settle(false);
@@ -5104,7 +5104,10 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
         static_cast<void>(DisplayBufferSize(*display));
         state->colorTransfer->Upload(display->address, width, height, Graphics::ColorTileMode::RenderTarget, DisplayTexelBytes(display->pixelFormat));
     }
-    if (!pixels.empty()) state->Upload(pixels);
+    if (!pixels.empty()) {
+        state->Upload(pixels);
+        PerformanceTrace::Transferred(TransferReason::PresentUpload, pixels.size());
+    }
     // The frame's recorded work (and a refresh of the resident image) must reach the queue before the
     // presentation's own submission, which reads the image in queue order. No reap first: queue 0
     // reaps at its next packet, so the presenter's hold carries no completions.
