@@ -557,6 +557,44 @@ void testAutoDraw() {
     expectFailure([&] { AgcDriver::Pm4::ResolveDraw(makePacket(0x2d, {1, 2}), state); }, "GE_INDX_OFFSET");
 }
 
+void testGcnIndexOffset() {
+    struct GcnGuest {
+        GcnGuest() { ShaderRecompiler::SetGcnGuestShaders(true); }
+        ~GcnGuest() { ShaderRecompiler::SetGcnGuestShaders(false); }
+    };
+    AgcDriver::QueueState state;
+    alignas(4) std::array<std::uint32_t, 8> indices{};
+    const auto address = reinterpret_cast<std::uintptr_t>(indices.data());
+    state.indexBase = address;
+    state.indexType = 0;
+    state.userConfig[0x24a] = 9;
+    const auto autoDraw = makePacket(0x2d, {3, 2});
+    const auto offsetDraw = makePacket(0x35, {4, 2, 4, 0});
+    const auto explicitDraw = makePacket(0x27, {4, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 4, 0});
+    const auto firstVertices = [&](std::uint32_t expected) {
+        return AgcDriver::Pm4::ResolveDraw(autoDraw, state).firstVertex == expected && AgcDriver::Pm4::ResolveDraw(offsetDraw, state).firstVertex == expected && AgcDriver::Pm4::ResolveDraw(explicitDraw, state).firstVertex == expected;
+    };
+    {
+        const GcnGuest gcn;
+        check(firstVertices(0), "a PS4 draw without VGT_INDX_OFFSET took a base vertex");
+        state.context[0x102] = 80;
+        check(firstVertices(80), "a PS4 draw ignored VGT_INDX_OFFSET");
+        execute(state, makePacket(0x68, {0x8102, 640}));
+        check(firstVertices(640), "a PS4 config packet did not write VGT_INDX_OFFSET");
+        execute(state, makePacket(0x68, {0x83fe, 1, 2}));
+        check(state.context.at(0x3fe) == 1 && state.context.at(0x3ff) == 2, "a PS4 config packet did not write sequential context registers");
+        for (const auto& rejected : {makePacket(0x68, {0x102, 1}), makePacket(0x68, {0x7fff, 1, 2}), makePacket(0x68, {0x83ff, 1, 2}), makePacket(0x68, {0x8400, 1})}) {
+            expectFailure([&] { execute(state, rejected); }, "SET_CONFIG_REG outside the PS4 context registers is not implemented");
+        }
+        execute(state, makePacket(0x2f, {0}));
+        check(AgcDriver::Pm4::ResolveDraw(explicitDraw, state).instanceCount == 1, "a PS4 draw with zero instances was not drawn once");
+    }
+    check(firstVertices(9), "a PS5 draw read the PS4 VGT_INDX_OFFSET");
+    expectFailure([&] { execute(state, makePacket(0x68, {0x8102, 7})); }, "SET_CONFIG_REG outside the PS4 context registers is not implemented");
+    execute(state, makePacket(0x2f, {0}));
+    check(state.instanceCount == 0, "a PS5 draw with zero instances was drawn");
+}
+
 void testIndexedDraw() {
     AgcDriver::QueueState state;
     alignas(4) std::array<std::uint32_t, 8> indices{};
@@ -1388,6 +1426,11 @@ void testWriteChangedChunksOfEveryDensity() {
 }
 
 void testEventWrite() {
+    for (const auto& [eventType, name] : {std::pair{0x06u, "CACHE_FLUSH"}, std::pair{0x0eu, "BREAK_BATCH"}, std::pair{0x35u, "THREAD_TRACE_MARKER"}}) {
+        std::string refusal;
+        try { AgcDriver::Pm4::Validate(makePacket(0x46, {eventType}), 0); } catch (const std::exception& error) { refusal = error.what(); }
+        check(refusal.empty(), ("EVENT_WRITE refused the event " + std::string(name) + ": " + refusal).c_str());
+    }
     for (const auto eventType : {0x07u, 0x0fu, 0x10u}) {
         AgcDriver::Pm4::Validate(makePacket(0x46, {0x400u | eventType}), 0);
         for (std::uint32_t index = 0; index < 8; ++index) {
@@ -1400,7 +1443,7 @@ void testEventWrite() {
             expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x46, {0x400u | eventType}), 0x20); }, "compute queue");
         }
     }
-    for (const auto eventType : {0x16u, 0x31u, 0x2au, 0x2cu, 0x2eu}) {
+    for (const auto eventType : {0x06u, 0x16u, 0x31u, 0x2au, 0x2cu, 0x2eu}) {
         for (const auto index : {0u, 7u}) {
             AgcDriver::Pm4::Validate(makePacket(0x46, {(index << 8u) | eventType}), 0);
         }
@@ -1451,14 +1494,19 @@ void testEventWrite() {
     expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x46, {0x410, 0, 0}), 0); }, "packet size");
     expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x46, {0x13a, 0, 0}), 0); }, "event type 58");
     expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x46, {0x0d}), 0); }, "event type 13");
-    for (const auto eventType : {0x19u, 0x1au, 0x26u}) {
+    for (const auto eventType : {0x19u, 0x1au, 0x26u, 0x35u}) {
         AgcDriver::Pm4::Validate(makePacket(0x46, {eventType}), 0);
         AgcDriver::Pm4::Validate(makePacket(0x46, {eventType}), 0x20);
-        expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x46, {0x100u | eventType}), 0); }, "pipeline statistics or SQ event index");
+        expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x46, {0x100u | eventType}), 0); }, "pipeline statistics, SQ or thread trace marker event index");
     }
-    AgcDriver::Pm4::Validate(makePacket(0x46, {0x24}), 0);
-    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x46, {0x24}), 0x20); }, "compute queue");
-    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x46, {0x424}), 0); }, "VGT_FLUSH event index");
+    for (const auto eventType : {0x0eu, 0x24u}) {
+        AgcDriver::Pm4::Validate(makePacket(0x46, {eventType}), 0);
+        expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x46, {eventType}), 0x20); }, "compute queue");
+        expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x46, {0x400u | eventType}), 0); }, "BREAK_BATCH or VGT_FLUSH event index");
+    }
+    for (const auto eventType : {0x33u, 0x34u, 0x36u, 0x37u}) {
+        expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x46, {eventType}), 0); }, ("event type " + std::to_string(eventType)).c_str());
+    }
     expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x46, {0x1e, 0x1000, 0}), 0); }, "event type 30");
     for (const auto eventType : {0x01u, 0x02u, 0x03u, 0x20u}) {
         AgcDriver::Pm4::Validate(makePacket(0x46, {eventType}), 0);
@@ -1921,9 +1969,11 @@ void testGcnIndirectDrawLocations() {
     AgcDriver::Pm4::Validate(makePacket(0x24, {0, 0x8d, 0x10c, 2}), 0);
     expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x24, {0, 0x0c, 0, 2}), 0); }, "invalid indirect draw register location");
     AgcDriver::QueueState state;
-    state.userConfig[0x24a] = 0;
+    state.userConfig[0x24a] = 9;
+    state.context[0x102] = 80;
     execute(state, makePacket(0x11, {1, 0x5d87fc40, 0x10}));
     const auto draw = AgcDriver::Pm4::ResolveDraw(makePacket(0x24, {0, 0x50, 0xd3, 2}), state);
+    check(draw.firstVertex == 80 && draw.indirect.has_value() && draw.indirect->indxOffset == 80, "a PS4 indirect draw did not take its base vertex from VGT_INDX_OFFSET");
     check(draw.indirect.has_value() && draw.indirect->baseVertexLocation == 0x50 && draw.indirect->startInstanceLocation == 0xd3, "a GCN indirect draw did not keep its VS and ES user-data register locations");
 }
 
@@ -4066,6 +4116,7 @@ int main(int argc, char** argv) {
         testRegisterFile();
         testContextAndBases();
         testIndexedDraw();
+        testGcnIndexOffset();
         testAutoDraw();
         testIndirectDrawRange();
         testIndirectDraw();
