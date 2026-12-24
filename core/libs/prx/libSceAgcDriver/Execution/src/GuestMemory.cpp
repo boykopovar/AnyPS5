@@ -1086,6 +1086,39 @@ bool readTrapped(std::uintptr_t cursor, std::uintptr_t& next) {
     if (runEnd > cursor && runEnd < next) next = runEnd;
     return logical >= 0;
 }
+#elif defined(_WIN32)
+std::pair<std::uintptr_t, std::uintptr_t> firstTrappedRun(std::uintptr_t begin, std::uintptr_t end) {
+    std::pair<std::uintptr_t, std::uintptr_t> first{end, end};
+    GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(begin, end - begin, +[](void* context, std::uintptr_t runBegin, std::uintptr_t runEnd) {
+        auto& run = *static_cast<std::pair<std::uintptr_t, std::uintptr_t>*>(context);
+        if (runBegin < run.first) run = {runBegin, runEnd};
+    }, &first);
+    return first;
+}
+
+bool readTrappedAccessible(std::uintptr_t begin, std::uintptr_t end) {
+    for (auto cursor = begin; cursor < end;) {
+        const auto [runBegin, runEnd] = firstTrappedRun(cursor, end);
+        if (runBegin <= cursor) {
+            cursor = runEnd;
+            continue;
+        }
+        MEMORY_BASIC_INFORMATION memory{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT) return false;
+        if (memory.Protect == PAGE_NOACCESS) {
+            const auto [installedBegin, installedEnd] = firstTrappedRun(cursor, end);
+            if (installedBegin > cursor) return false;
+            cursor = installedEnd;
+            continue;
+        }
+        if (memory.Protect != PAGE_READWRITE) return false;
+        std::uint32_t logical = memory.Protect;
+        GuestArena::GuestArenaProtection_nid_postfix(cursor, &logical);
+        if (logical != PAGE_READWRITE) return false;
+        cursor = (cursor & ~static_cast<std::uintptr_t>(PageBytes - 1)) + PageBytes;
+    }
+    return true;
+}
 #endif
 
 // Calls `emit` with consecutive runs of uniform accessibility covering [address, address + bytes) in
@@ -1138,8 +1171,10 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
         const bool committed = memory.State == MEM_COMMIT && (memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
         const bool readable = committed && readableProtection(protection);
         const bool writable = readable && writableProtection(protection);
-        if ((memory.Protect & PAGE_GUARD) == 0) pages.record(base, regionEnd, readable, writable, generation, access);
         const auto next = std::min(end, regionEnd);
+        if ((memory.Protect & PAGE_GUARD) == 0 && !(memory.State == MEM_COMMIT && memory.Protect == PAGE_NOACCESS)) {
+            pages.record(base, regionEnd, readable, writable, generation, access);
+        }
         if (!emit(PageRun{cursor, next, readable, writable})) return true;
         cursor = next;
 #else
@@ -1310,6 +1345,8 @@ bool checkAccess(std::uintptr_t address, std::size_t bytes, bool writable, std::
     const bool queried = describePages(address, bytes, [&](const PageRun& run) {
 #if defined(__linux__)
         if (!run.readable && readTraps && readTrappedAccessible(run.begin, run.end, writable)) return true;
+#elif defined(_WIN32)
+        if (!run.readable && readTraps && readTrappedAccessible(run.begin, run.end)) return true;
 #endif
         if (!run.readable) {
             accessible = false;
