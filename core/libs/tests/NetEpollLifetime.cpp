@@ -76,6 +76,14 @@ static std::array<std::uint8_t, 16> Bind(int descriptor) {
     return address;
 }
 
+static std::array<std::uint8_t, 16> BindKernel(int descriptor) {
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    Require(bind_nid_postfix(descriptor, address.data(), address.size()) == 0);
+    std::uint32_t size = address.size();
+    Require(getsockname_nid_postfix(descriptor, address.data(), &size) == 0 && size == address.size());
+    return address;
+}
+
 static void Send(int sender, const std::array<std::uint8_t, 16>& address) {
     const char payload[] = "epoll-lifetime";
     Require(sceNetSendto(sender, payload, sizeof(payload), 0, address.data(), address.size()) == sizeof(payload));
@@ -138,6 +146,39 @@ static void CheckControl() {
         }
     }
     Require(sceNetEpollDestroy(epoll) == 0);
+}
+
+static void CheckFairness() {
+    const std::array<int, 2> kernelReceivers{socket_nid_postfix(2, 2, 0), socket_nid_postfix(2, 2, 0)};
+    std::array<int, 4> receivers{Socket(), kernelReceivers[0], Socket(), kernelReceivers[1]};
+    const auto isKernel = [&](int descriptor) { return std::ranges::find(kernelReceivers, descriptor) != kernelReceivers.end(); };
+    const int sender = Socket();
+    const int epoll = sceNetEpollCreate("fairness", 0);
+    Require(epoll >= 0);
+    for (const int receiver : receivers) {
+        Require(receiver >= 0);
+        Send(sender, isKernel(receiver) ? BindKernel(receiver) : Bind(receiver));
+        Register(epoll, receiver, 1, OldData);
+        NetEpollEvent event{};
+        Require(sceNetEpollWait(epoll, &event, 1, 1000000) == 1);
+    }
+    std::sort(receivers.begin(), receivers.end());
+    for (const int capacity : {1, 2, 3, 4}) {
+        std::vector<int> reported;
+        while (reported.size() < receivers.size()) {
+            std::array<NetEpollEvent, 4> events{};
+            Require(sceNetEpollWait(epoll, events.data(), capacity, 1000000) == capacity);
+            for (int index = 0; index < capacity; ++index) {
+                CheckEvent(events[index], static_cast<int>(events[index].ident), OldData);
+                reported.push_back(static_cast<int>(events[index].ident));
+            }
+        }
+        reported.resize(receivers.size());
+        std::sort(reported.begin(), reported.end());
+        Require(std::equal(reported.begin(), reported.end(), receivers.begin(), receivers.end()));
+    }
+    Require(sceNetEpollDestroy(epoll) == 0 && sceNetSocketClose(sender) == 0);
+    for (const int receiver : receivers) Require((isKernel(receiver) ? close_nid_postfix(receiver) : sceNetSocketClose(receiver)) == 0);
 }
 
 struct WaitResult {
@@ -206,6 +247,7 @@ int main(int argc, char** argv) {
     for (int iteration = 0; iteration != 3; ++iteration) {
         if (std::string(argv[1]) == "reuse") CheckReuse();
         else if (std::string(argv[1]) == "control") CheckControl();
+        else if (std::string(argv[1]) == "fairness") CheckFairness();
         else CheckWait(argv[1]);
     }
     std::printf("epoll lifetime %s: 3 rounds passed\n", argv[1]);

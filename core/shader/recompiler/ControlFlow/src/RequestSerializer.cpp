@@ -245,7 +245,7 @@ ConservativeZExport readConservativeZExport(Reader& reader) {
 
 ColorExportPacking readColorExportPacking(Reader& reader) {
     const auto value = reader.ReadU8();
-    if (value > static_cast<std::uint8_t>(ColorExportPacking::Sint)) {
+    if (value > static_cast<std::uint8_t>(ColorExportPacking::Unorm4_4_4_4Truncated)) {
         throw std::runtime_error("RequestSerializer: invalid ColorExportPacking value");
     }
     return static_cast<ColorExportPacking>(value);
@@ -313,7 +313,7 @@ ShaderComputeStageInfo readComputeInfo(Reader& reader) {
     return info;
 }
 
-void writePixelInfo(Writer& writer, const ShaderPixelStageInfo& info) {
+void writePixelInfo(Writer& writer, const ShaderPixelStageInfo& info, bool blendConstants) {
     writer.WriteU32(info.interpolatorCount);
     for (const std::uint32_t value : info.interpolatorSettings) {
         writer.WriteU32(value);
@@ -399,7 +399,7 @@ void writePixelInfo(Writer& writer, const ShaderPixelStageInfo& info) {
         writer.WriteBool(merge.layered);
         writer.WriteU32(merge.firstSlice);
         writer.WriteU32(merge.lastSlice);
-        if (merge.mask != 0u) {
+        if (blendConstants && merge.mask != 0u) {
             for (const std::uint32_t word : merge.blendConstants) writer.WriteU32(word);
         }
     }
@@ -515,7 +515,7 @@ ShaderPixelStageInfo readPixelInfo(Reader& reader, std::uint32_t version) {
             merge.layered = reader.ReadBool();
             merge.firstSlice = reader.ReadU32();
             merge.lastSlice = reader.ReadU32();
-            if (version >= 70u && merge.mask != 0u) {
+            if (version == 91u && merge.mask != 0u) {
                 for (std::uint32_t& word : merge.blendConstants) word = reader.ReadU32();
             }
         } else if (merge.mask != 0u && !merge.blend.enabled) {
@@ -689,7 +689,7 @@ TessellationConfiguration readTessellationConfiguration(Reader& reader, std::uin
     return configuration;
 }
 
-void writeGuestContext(Writer& writer, const GuestContext& context) {
+void writeGuestContext(Writer& writer, const GuestContext& context, bool blendConstants) {
     writer.WriteU32(context.waveSize);
     writer.WriteU32(context.userDataBaseRegister);
     writer.WriteU32Span(context.userData);
@@ -699,7 +699,7 @@ void writeGuestContext(Writer& writer, const GuestContext& context) {
     }
     writer.WriteBool(context.pixel.has_value());
     if (context.pixel.has_value()) {
-        writePixelInfo(writer, *context.pixel);
+        writePixelInfo(writer, *context.pixel, blendConstants);
     }
     writer.WriteBool(context.vertex.has_value());
     if (context.vertex.has_value()) {
@@ -934,9 +934,12 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     std::string buffer;
     Writer writer(buffer);
     writer.WriteU32(0x41505335u);
-    writer.WriteU32(70u);
+    const bool heapOptions = request.target.bindlessImages || !request.target.bindlessFragmentSubgroups;
+    const bool gcnOption = request.gcnGuestShaders.has_value();
+    const bool blendConstantsOption = request.context.pixel.has_value() && std::ranges::any_of(request.context.pixel->targetMerges, [](const TargetMerge& merge) { return merge.mask != 0u && merge.blendConstants != std::array<std::uint32_t, 4>{}; });
+    writer.WriteU32(blendConstantsOption ? 91u : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
     writeShaderBinary(writer, request.shader);
-    writeGuestContext(writer, request.context);
+    writeGuestContext(writer, request.context, blendConstantsOption);
     writeSpirvTarget(writer, request.target);
     writeBindingLayout(writer, request.layout);
     writer.WriteBool(request.graphics.has_value());
@@ -1002,7 +1005,12 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.float16HostNans);
     writer.WriteBool(request.target.meshInlineFunctions);
     writer.WriteBool(request.target.splitWaveGroups);
-    writer.WriteU8(request.gcnGuestShaders.has_value() ? (*request.gcnGuestShaders ? 2u : 1u) : 0u);
+    if (gcnOption) writer.WriteU8(*request.gcnGuestShaders ? 2u : 1u);
+    else if (blendConstantsOption) writer.WriteU8(0u);
+    if (heapOptions || blendConstantsOption) {
+        writer.WriteBool(request.target.bindlessImages);
+        writer.WriteBool(request.target.bindlessFragmentSubgroups);
+    }
     if (request.graphics.has_value() && request.graphics->emulateBarycentrics) writer.WriteBool(true);
     return base64Encode(buffer);
 }
@@ -1012,7 +1020,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || version > 70u || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || (version > 69u && version != 74u && version != 82u && version != 91u) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
@@ -1107,10 +1115,14 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.target.meshInlineFunctions = reader.ReadBool();
     }
     if (version >= 68u) result.request.target.splitWaveGroups = reader.ReadBool();
-    if (version >= 69u) {
+    if (version == 69u || version == 82u || version == 91u) {
         const auto gcnGuestShaders = reader.ReadU8();
         if (gcnGuestShaders > 2u) throw std::runtime_error("RequestSerializer: invalid gcnGuestShaders value");
         if (gcnGuestShaders != 0u) result.request.gcnGuestShaders = gcnGuestShaders == 2u;
+    }
+    if (version == 74u || version == 82u || version == 91u) {
+        result.request.target.bindlessImages = reader.ReadBool();
+        result.request.target.bindlessFragmentSubgroups = reader.ReadBool();
     }
     if (version >= 63u && reader.Remaining() != 0u) {
         if (!reader.ReadBool()) throw std::runtime_error("RequestSerializer: a written emulated barycentrics flag is clear");

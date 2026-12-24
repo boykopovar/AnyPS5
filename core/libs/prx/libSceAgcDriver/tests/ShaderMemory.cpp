@@ -7487,6 +7487,112 @@ void verifyImageTableKeyBounds() {
         require(snapshot.keys == 41u && snapshot.records == 41u && !snapshot.outside && snapshot.codes.size() == 41u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: the sentinel-preserving unsigned max did not enumerate 41 keys");
         require(TableCovered(compiled.regions, heap[40].data(), sizeof(heap[40])), "image table key bounds: the unsigned max key's record was not captured");
     }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 64u);
+        const auto code = wholeWith({0x7e007500u, 0x360000bfu});
+        const auto request = TableRequest(code, userData);
+        const auto plan = GetResourcePlan(request);
+        const auto column = columnOf(*plan);
+        require(column.maxKey == 63u && Abi::KeyRecords(column.maxKey, column.stride) == 64u, "image table key bounds: FindILsb32 masked by 63 must keep key 63 reachable");
+        const auto compiled = CompileTable(request);
+        const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+        require(snapshot.keys == 64u && snapshot.records == 64u && !snapshot.outside && snapshot.codes.size() == 64u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: FindILsb32 masked by 63 did not capture key 63");
+        require(TableCovered(compiled.regions, heap[63].data(), sizeof(heap[63])), "image table key bounds: key 63 record was not captured");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 128u);
+        const auto code = wholeWith({0x7e007500u, 0x260000c0u});
+        const auto request = TableRequest(code, userData);
+        const auto plan = GetResourcePlan(request);
+        const auto column = columnOf(*plan);
+        require(column.maxKey == 64u && Abi::KeyRecords(column.maxKey, column.stride) == 65u, "image table key bounds: UMin32 of FindILsb32 and 64 must keep key 64 reachable");
+        const auto compiled = CompileTable(request);
+        const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+        require(snapshot.keys == 65u && snapshot.records == 65u && !snapshot.outside && snapshot.codes.size() == 65u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: UMin32 of FindILsb32 and 64 did not capture key 64");
+        require(TableCovered(compiled.regions, heap[64].data(), sizeof(heap[64])), "image table key bounds: UMin32 key 64 record was not captured");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 128u);
+        const auto andPlan = GetResourcePlan(TableRequest(wholeWith({0x7e007500u, 0x7e027501u, 0x36000101u}), userData));
+        const auto andColumn = columnOf(*andPlan);
+        require(andColumn.maxKey == 31u && Abi::KeyRecords(andColumn.maxKey, andColumn.stride) == 32u, "image table key bounds: BitwiseAnd32 of two FindILsb32 scans must stay bounded to 31");
+        const auto minPlan = GetResourcePlan(TableRequest(wholeWith({0x7e007500u, 0x7e027501u, 0x26000101u}), userData));
+        const auto minColumn = columnOf(*minPlan);
+        require(minColumn.maxKey == 31u && Abi::KeyRecords(minColumn.maxKey, minColumn.stride) == 32u, "image table key bounds: UMin32 of two FindILsb32 scans must stay bounded to 31");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 64u);
+        const auto code = wholeWith({0x7e007500u, 0x7e027501u, 0x36000101u, 0x360000bfu});
+        const auto request = TableRequest(code, userData);
+        const auto plan = GetResourcePlan(request);
+        const auto column = columnOf(*plan);
+        require(column.maxKey == 63u && Abi::KeyRecords(column.maxKey, column.stride) == 64u, "image table key bounds: masking two ANDed FindILsb32 scans by 63 must keep key 63 reachable");
+        const auto compiled = CompileTable(request);
+        const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+        require(snapshot.keys == 64u && snapshot.records == 64u && !snapshot.outside && snapshot.codes.size() == 64u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: masking two ANDed FindILsb32 scans by 63 did not capture key 63");
+        require(TableCovered(compiled.regions, heap[63].data(), sizeof(heap[63])), "image table key bounds: masked ANDed FindILsb32 key 63 record was not captured");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 64u);
+        const auto code = wholeWith({0x7e007500u, 0x280000a8u, 0x360000bfu});
+        const auto request = TableRequest(code, userData);
+        const auto plan = GetResourcePlan(request);
+        const auto column = columnOf(*plan);
+        require(column.maxKey == 63u && Abi::KeyRecords(column.maxKey, column.stride) == 64u, "image table key bounds: masking UMax32(FindILsb32, 40) by 63 must keep key 63 reachable");
+        const auto compiled = CompileTable(request);
+        const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+        require(snapshot.keys == 64u && snapshot.records == 64u && !snapshot.outside && snapshot.codes.size() == 64u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: masking UMax32(FindILsb32, 40) by 63 did not capture key 63");
+        require(TableCovered(compiled.regions, heap[63].data(), sizeof(heap[63])), "image table key bounds: masked UMax32(FindILsb32, 40) key 63 record was not captured");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 128u);
+        const auto bareOrPlan = GetResourcePlan(TableRequest(wholeWith({0x7e007500u, 0x380000a1u}), userData));
+        const auto bareOrColumn = columnOf(*bareOrPlan);
+        require(bareOrColumn.maxKey == 64u && Abi::KeyRecords(bareOrColumn.maxKey, bareOrColumn.stride) == 65u, "image table key bounds: bare FindILsb32 OR 33 must stay bounded to 64");
+        const auto clampedOrCode = wholeWith({0x7e007500u, 0x380000a1u, 0x260000ffu, 95u});
+        const auto clampedOrRequest = TableRequest(clampedOrCode, userData);
+        const auto clampedOrPlan = GetResourcePlan(clampedOrRequest);
+        const auto clampedOrColumn = columnOf(*clampedOrPlan);
+        require(clampedOrColumn.maxKey == 95u && Abi::KeyRecords(clampedOrColumn.maxKey, clampedOrColumn.stride) == 96u, "image table key bounds: clamping FindILsb32 OR 33 by 95 must keep key 95 reachable");
+        const auto compiledOr = CompileTable(clampedOrRequest);
+        const auto& orSnapshot = compiledOr.capture->snapshot.tables.tables.at(0);
+        require(orSnapshot.keys == 96u && orSnapshot.records == 96u && !orSnapshot.outside && orSnapshot.codes.size() == 96u && std::none_of(orSnapshot.codes.begin(), orSnapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: clamping FindILsb32 OR 33 by 95 did not capture key 95");
+        require(TableCovered(compiledOr.regions, heap[95].data(), sizeof(heap[95])), "image table key bounds: clamped FindILsb32 OR 33 key 95 record was not captured");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 128u);
+        const auto code = wholeWith({0x7d8a0080u, 0x7e007500u, 0x360000c0u, 0x7e027501u, 0x380202a1u, 0x02000300u, 0x260000ffu, 95u});
+        const auto request = TableRequest(code, userData);
+        const auto plan = GetResourcePlan(request);
+        const auto column = columnOf(*plan);
+        require(column.maxKey == 95u && Abi::KeyRecords(column.maxKey, column.stride) == 96u, "image table key bounds: clamping SelectU32(FindILsb32 & 64, FindILsb32 | 33) by 95 must keep key 95 reachable");
+        const auto compiled = CompileTable(request);
+        const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+        require(snapshot.keys == 96u && snapshot.records == 96u && !snapshot.outside && snapshot.codes.size() == 96u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: clamping SelectU32(FindILsb32 & 64, FindILsb32 | 33) by 95 did not capture key 95");
+        require(TableCovered(compiled.regions, heap[95].data(), sizeof(heap[95])), "image table key bounds: clamped SelectU32 key 95 record was not captured");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 128u);
+        const auto checkCaptured = [&](const std::vector<std::uint32_t>& code, std::uint32_t maxKey, const char* boundMessage, const char* captureMessage, const char* coveredMessage) {
+            const auto request = TableRequest(code, userData);
+            const auto plan = GetResourcePlan(request);
+            const auto column = columnOf(*plan);
+            const auto count = maxKey + 1u;
+            require(column.maxKey == maxKey && Abi::KeyRecords(column.maxKey, column.stride) == count, boundMessage);
+            const auto compiled = CompileTable(request);
+            const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+            require(snapshot.keys == count && snapshot.records == count && !snapshot.outside && snapshot.codes.size() == count && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t entry) { return (entry & Abi::PoisonFlag) != 0u; }), captureMessage);
+            for (std::uint32_t key = 0; key < count; ++key) {
+                require(snapshot.words.at(snapshot.codes[key]).dwords == heap[key], (std::string(captureMessage) + " (wrong record binding)").c_str());
+            }
+            require(TableCovered(compiled.regions, heap[maxKey].data(), sizeof(heap[maxKey])), coveredMessage);
+        };
+        checkCaptured(wholeWith({0x7e007500u, 0x34000081u}), 62u, "image table key bounds: bare FindILsb32 shifted left by 1 must stay bounded to 62", "image table key bounds: bare FindILsb32 shifted left by 1 did not capture 63 keys", "image table key bounds: bare FindILsb32 shifted left by 1 key 62 record was not captured");
+        checkCaptured(wholeWith({0x7e007500u, 0x34000081u, 0x260000ffu, 95u}), 95u, "image table key bounds: clamping FindILsb32 << 1 by 95 must keep key 95 reachable", "image table key bounds: clamping FindILsb32 << 1 by 95 did not capture key 95", "image table key bounds: clamped FindILsb32 << 1 key 95 record was not captured");
+        checkCaptured(wholeWith({0x7e007500u, 0x34000081u, 0x4a000081u, 0x260000ffu, 95u}), 95u, "image table key bounds: clamping (FindILsb32 << 1) + 1 by 95 must keep key 95 reachable", "image table key bounds: clamping (FindILsb32 << 1) + 1 by 95 did not capture key 95", "image table key bounds: clamped (FindILsb32 << 1) + 1 key 95 record was not captured");
+        checkCaptured(wholeWith({0x7e007500u, 0x7e027501u, 0x4a000101u, 0x260000ffu, 95u}), 95u, "image table key bounds: clamping FindILsb32 + FindILsb32 by 95 must keep key 95 reachable", "image table key bounds: clamping FindILsb32 + FindILsb32 by 95 did not capture key 95", "image table key bounds: clamped FindILsb32 + FindILsb32 key 95 record was not captured");
+        checkCaptured(wholeWith({0x7e007500u, 0x4a000081u, 0x260000c0u}), 32u, "image table key bounds: clamping FindILsb32 + 1 by 64 must stay bounded to 32", "image table key bounds: clamping FindILsb32 + 1 by 64 did not capture 33 keys", "image table key bounds: clamped FindILsb32 + 1 key 32 record was not captured");
+    }
 }
 
 void verifyImageTableRegistrationResult() {
@@ -8517,7 +8623,7 @@ void verifyBindlessHeapLowering() {
     require(bindless.result->bindlessTables.size() == 1u, "bindless heap lowering: expected 1 bindless table registration");
     const auto& reg = bindless.result->bindlessTables[0];
     require(reg.base == static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap.data())) && reg.records == 4u && reg.stride == 32u, "bindless heap lowering: bindless table registration base, records or stride is wrong");
-    require(!reg.uses.empty() && ResourceMaterializer::FindBindlessInterface(reg.uses[0].interfaceId) != nullptr, "bindless heap lowering: bindless table use interfaceId is missing or unregistered");
+    require(!reg.uses.empty() && ResourceMaterializer::FindBindlessInterface(reg.uses.Values().front().interfaceId) != nullptr, "bindless heap lowering: bindless table use interfaceId is missing or unregistered");
 
     const auto disabledRequest = TableRequest(TableWholeCode, userData);
     const auto disabled = CompileTable(disabledRequest);
@@ -8641,6 +8747,44 @@ void verifyBindlessHeapLowering() {
         refusal = error.what();
     }
     require(refusal.find("its descriptor address is known only at run time") != std::string::npos, ("bindless heap fallback: a runtime T# address paired with a nested sampler table was not refused by the resource analysis: " + refusal).c_str());
+}
+
+void verifyMeshRuntimeImageAddress() {
+    using namespace ShaderRecompiler;
+    static TableTexture texture;
+    alignas(256) static std::array<std::uint32_t, 8> image{};
+    alignas(256) static std::array<std::uint64_t, 2> pointers{};
+    alignas(256) static std::array<std::uint32_t, 4> root{};
+    image = TableT(texture.bytes.data(), TableFormat8888UNorm, TableType2D);
+    pointers.fill(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(image.data())));
+    root = TableV(pointers.data(), 0u, static_cast<std::uint32_t>(sizeof(pointers)));
+    static const std::vector<std::uint32_t> code{
+        0xf4080404u, 0xfa000000u, 0xbf8cc07fu, 0x361c0a81u, 0x341c1c83u, 0xe0341000u, 0x80040c0eu, 0xbf8c0070u, 0x7e28050cu, 0x7e2a050du,
+        0xf40c090au, 0xfa000000u, 0xbf8cc07fu, 0x7e020280u, 0x7e040280u, 0xf0000f08u, 0x00090401u, 0xbf8c3f70u, 0xf80008cfu, 0x07060504u, 0xbf810000u,
+    };
+    std::array<std::uint32_t, 10> userData{};
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(root.data()));
+    userData[8] = static_cast<std::uint32_t>(address);
+    userData[9] = static_cast<std::uint32_t>(address >> 32u);
+    static constexpr std::array<std::uint32_t, 5> capabilities{29u, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityMeshShadingEXT};
+    static constexpr std::array<std::string_view, 3> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage", "SPV_EXT_mesh_shader"};
+    auto request = TableRequest(code, {});
+    request.shader.stage = ShaderStage::Mesh;
+    request.context.userData = userData;
+    request.context.compute.reset();
+    request.context.vertex = ShaderVertexStageInfo{};
+    request.graphics = GraphicsCompileContext{0u, {}, MeshConfiguration{4u, 4u, 12u, 12u, 4u, 64u, 1024u, 0u, 4u}, std::nullopt, {}};
+    request.target.spirvVersion = 0x00010400u;
+    request.target.supportedCapabilities = capabilities;
+    request.target.supportedExtensions = extensions;
+    request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
+    request.target.maxWorkgroupInvocations = 1024u;
+    request.target.maxWorkgroupSharedMemoryBytes = 32768u;
+    request.target.mesh = MeshTargetLimits{{128u, 1u, 1u}, 128u, 32768u, 256u, 256u, 128u, 32768u, 1u, 1u};
+    request.target.bindlessImages = true;
+    const auto compiled = CompileTable(request);
+    require(compiled.result && compiled.result->bindlessHeap, "mesh runtime image address: a T# behind a runtime pointer was not read through the bindless heap");
+    require(compiled.result->bindlessTables.empty() && TableBinding(*compiled.result, DescriptorRole::ImageTable) == nullptr, "mesh runtime image address: a T# without a table registered one or kept an image table binding");
 }
 
 void verifyDescriptorPhis() {
@@ -9490,13 +9634,138 @@ void verifyEntryLaneProofRetry() {
     require(failures.empty(), failures.c_str());
 }
 
+enum class LoopMask : std::uint8_t { Join, JoinLeaking, CarriedBit, CarriedWords };
+
+std::vector<std::uint32_t> emitLoopJoinMask(LoopMask shape, std::uint32_t readLane) {
+    using namespace ShaderRecompiler;
+    const bool leaking = shape == LoopMask::JoinLeaking;
+    const bool carried = shape == LoopMask::CarriedBit || shape == LoopMask::CarriedWords;
+    IrProgram program;
+    IrBuilder builder{program};
+    program.SetWaveSize(64);
+    program.Resources().stage = IrShaderStage::Pixel;
+    program.Resources().srtPlanComplete = true;
+    program.Resources().resourceTrackingComplete = true;
+    program.Metadata().shaderInfoComplete = true;
+    program.Metadata().bindingLayoutComplete = true;
+    auto& entry = program.CreateBlock();
+    auto& header = program.CreateBlock();
+    auto& chosen = program.CreateBlock();
+    auto& other = program.CreateBlock();
+    auto& join = program.CreateBlock();
+    auto& latch = program.CreateBlock();
+    auto& exit = program.CreateBlock();
+    program.SetEntryBlock(entry);
+    for (IrBlock* block : {&entry, &header, &chosen, &other, &join, &latch, &exit}) {
+        program.BlockOrder().push_back(block);
+        program.Metadata().blockInfo.emplace_back().id = block->Id();
+    }
+    const auto branch = [&](IrBlock& from, IrBlock& to) {
+        auto& info = program.Metadata().blockInfo[from.Id()];
+        info.terminator.kind = TerminatorKind::Branch;
+        info.terminator.trueBlock = to.Id();
+        from.AddBranch(&to);
+    };
+    const auto split = [&](IrBlock& from, IrValue& condition, IrBlock& taken, IrBlock& skipped, IrBlock& merge, IrBlock* continueBlock, bool loopHeader) {
+        auto& info = program.Metadata().blockInfo[from.Id()];
+        info.condition = &condition;
+        info.terminator.kind = TerminatorKind::ConditionalBranch;
+        info.terminator.trueBlock = taken.Id();
+        info.terminator.falseBlock = skipped.Id();
+        info.terminator.mergeBlock = merge.Id();
+        if (continueBlock != nullptr) info.terminator.continueBlock = continueBlock->Id();
+        info.terminator.loopHeader = loopHeader;
+        from.AddBranch(&taken);
+        from.AddBranch(&skipped);
+    };
+    builder.SetInsertionPoint(entry);
+    auto& lane = builder.Emit(IrOpcode::LaneId, IrType::U32, {});
+    auto& runtime = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(16u)});
+    auto& helper = builder.Emit(IrOpcode::GetBuiltin, IrOpcodeType(IrOpcode::GetBuiltin), {&builder.Constant(static_cast<std::uint32_t>(StageInputKind::HelperInvocation)), &builder.Constant(0u)});
+    auto& zero = builder.Constant(0u);
+    auto& active = builder.IEqual(helper, zero);
+    auto& yes = builder.ConstantBool(true);
+    auto& no = builder.ConstantBool(false);
+    auto& activeBallot = builder.Emit(IrOpcode::Ballot, IrType::U32x4, {&active});
+    auto& activeLow = builder.CompositeExtract(activeBallot, 0u);
+    auto& activeHigh = builder.CompositeExtract(activeBallot, 1u);
+    auto& fullBallot = builder.Emit(IrOpcode::Ballot, IrType::U32x4, {&yes});
+    auto& fullLow = builder.CompositeExtract(fullBallot, 0u);
+    auto& fullHigh = builder.CompositeExtract(fullBallot, 1u);
+    branch(entry, header);
+    split(header, runtime, chosen, exit, exit, &latch, true);
+    split(chosen, runtime, join, other, join, nullptr, false);
+    branch(other, join);
+    branch(join, latch);
+    branch(latch, header);
+    auto& junction = carried ? header : join;
+    auto* const first = carried ? &entry : &chosen;
+    auto* const second = carried ? &latch : &other;
+    builder.SetInsertionPoint(junction);
+    auto& tag = builder.Emit(IrOpcode::Phi, IrType::Bool, {});
+    auto& copy = builder.Emit(IrOpcode::Phi, IrType::Bool, {});
+    auto& low = builder.Emit(IrOpcode::Phi, IrType::U32, {});
+    auto& high = builder.Emit(IrOpcode::Phi, IrType::U32, {});
+    tag.AddPhiOperand(first, &yes);
+    tag.AddPhiOperand(second, &no);
+    copy.AddPhiOperand(first, &active);
+    copy.AddPhiOperand(second, &yes);
+    const auto carriedFrom = [&](IrType type, IrValue& before, IrValue& after) -> IrValue& {
+        auto& value = builder.Emit(IrOpcode::Phi, type, {});
+        value.AddPhiOperand(first, &before);
+        value.AddPhiOperand(second, &after);
+        return value;
+    };
+    low.AddPhiOperand(first, leaking || carried ? &activeLow : &fullLow);
+    low.AddPhiOperand(second, carried ? &carriedFrom(IrType::U32, fullLow, zero) : leaking ? &fullLow : &activeLow);
+    high.AddPhiOperand(first, leaking || carried ? &activeHigh : &fullHigh);
+    high.AddPhiOperand(second, carried ? &carriedFrom(IrType::U32, fullHigh, zero) : leaking ? &fullHigh : &activeHigh);
+    auto* const carriedBit = shape == LoopMask::CarriedBit ? &carriedFrom(IrType::Bool, active, carriedFrom(IrType::Bool, yes, no)) : nullptr;
+    auto& below = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(32u)});
+    auto& word = builder.Emit(IrOpcode::SelectU32, IrType::U32, {&below, &low, &high});
+    auto& index = builder.Emit(IrOpcode::BitwiseAnd32, IrType::U32, {&lane, &builder.Constant(31u)});
+    auto& shifted = builder.Emit(IrOpcode::ShiftRightLogical32, IrType::U32, {&word, &index});
+    auto& one = builder.Emit(IrOpcode::BitwiseAnd32, IrType::U32, {&shifted, &builder.Constant(1u)});
+    auto& stored = builder.Emit(IrOpcode::INotEqual32, IrType::Bool, {&one, &zero});
+    auto& mask = builder.Emit(IrOpcode::SelectU1, IrType::Bool, {&tag, &copy, carriedBit != nullptr ? carriedBit : &stored});
+    auto& key = builder.Emit(IrOpcode::SelectU32, IrType::U32, {&mask, &lane, &zero});
+    IrValue* scan = &key;
+    for (const auto control : {0x111u, 0x112u, 0x114u, 0x118u}) {
+        DppMoveFlags flags{};
+        flags.control = control;
+        auto& moved = builder.Emit(IrOpcode::DppMoveU32, IrType::U32, {scan, &yes}, flags);
+        auto& combined = builder.Emit(IrOpcode::BitwiseOr32, IrType::U32, {&moved, scan});
+        scan = &builder.Emit(IrOpcode::DppUpdateU32, IrType::U32, {&combined, scan, &yes}, flags);
+    }
+    PermlaneFlags crossing{};
+    crossing.x16 = true;
+    auto& crossed = builder.Emit(IrOpcode::Permlane16U32, IrType::U32, {scan, &builder.Constant(0xffffffffu), &builder.Constant(0xffffffffu), &yes, scan}, crossing);
+    auto& total = builder.Emit(IrOpcode::BitwiseOr32, IrType::U32, {scan, &crossed});
+    auto& read = builder.Emit(IrOpcode::ReadLane, IrType::U32, {&total, &builder.Constant(readLane)});
+    static_cast<void>(builder.Emit(IrOpcode::ReferenceU32, IrType::Void, {&read}));
+    static constexpr std::array<std::uint32_t, 4> capabilities{spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic};
+    ShaderPixelInputInfo pixel;
+    ShaderStageInputInfo inputs;
+    inputs.pixel = &pixel;
+    CompiledBindingLayout bindings;
+    bindings.layout = program.Metadata().bindings;
+    SpirvTargetOptions target{};
+    target.vulkanVersion = 0x00401000u;
+    target.spirvVersion = 0x00010300u;
+    target.subgroupSize = 32u;
+    target.supportedCapabilities = capabilities;
+    return SpirvEmitter().Emit(program, inputs, bindings, target);
+}
+
 void verifyHalfWaveReduction() {
     using namespace ShaderRecompiler;
     verifyEntryLaneProofRetry();
     static constexpr std::array<std::uint32_t, 5> capabilities{spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic, spv::CapabilityClipDistance};
     static constexpr std::array<std::uint32_t, 6> quadCapabilities{spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic, spv::CapabilityGroupNonUniformQuad, spv::CapabilityClipDistance};
-    const auto pixelWith = [](std::span<const std::uint32_t> code, std::uint32_t subgroupSize, std::span<const std::uint32_t> supported) {
+    static constexpr std::array<std::string_view, 1> demoteExtensions{"SPV_EXT_demote_to_helper_invocation"};
+    const auto pixelWith = [](std::span<const std::uint32_t> code, std::uint32_t subgroupSize, std::span<const std::uint32_t> supported, std::uint8_t quadPixelMask = 0xfu) {
         ShaderPixelStageInfo info{};
+        info.quadPixelMask = quadPixelMask;
         info.inputAddr = PixelInputBit(PixelInput::PositionX);
         info.posX = true;
         info.targetOutputMode[0] = 9u;
@@ -9509,6 +9778,7 @@ void verifyHalfWaveReduction() {
         request.target.spirvVersion = 0x00010300u;
         request.target.subgroupSize = subgroupSize;
         request.target.supportedCapabilities = supported;
+        if (quadPixelMask != 0xfu) request.target.supportedExtensions = demoteExtensions;
         request.layout.pushConstantSizeBytes = 128;
         request.useCache = false;
         return Recompile(request).spirv;
@@ -9604,6 +9874,10 @@ void verifyHalfWaveReduction() {
     };
     require(reductions(pixel(retaggedLoop(0xbe860310u, 0xbe870311u), 32u, true), spv::OpGroupNonUniformBitwiseOr) == 1u, "half-wave reduction: a loop OR scan whose mask register holds the entry EXEC copy on entry and its saved words, written by s_mov_b32, on the back edge did not read lane 31 as a subgroup OR on 32 lanes");
     expectFailure([&] { static_cast<void>(pixel(retaggedLoop(0xbe8603c1u, 0xbe8703c1u), 32u, true)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose mask register holds -1, written by s_mov_b32, on the back edge was proven to exclude helper lanes");
+    require(reductions(emitLoopJoinMask(LoopMask::Join, 31u), spv::OpGroupNonUniformBitwiseOr) == 1u, "half-wave reduction: a loop OR scan whose mask joins the saved EXEC bit and the stored mask words on Phis outside the loop header did not read lane 31 as a subgroup OR on 32 lanes");
+    expectFailure([] { static_cast<void>(emitLoopJoinMask(LoopMask::JoinLeaking, 63u)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose stored mask words hold an active lane on the stored-mask edge was proven to exclude helper lanes");
+    expectFailure([] { static_cast<void>(emitLoopJoinMask(LoopMask::CarriedBit, 63u)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose stored mask bit comes from the previous iteration, where it held every lane, was proven to exclude helper lanes");
+    expectFailure([] { static_cast<void>(emitLoopJoinMask(LoopMask::CarriedWords, 63u)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose stored mask words come from the previous iteration, where they held every lane, was proven to exclude helper lanes");
     auto comparedScan = scan(0u, 0x38000000u, 0x88000000u);
     *std::find(comparedScan.begin(), comparedScan.end(), 0xbe98047eu) = 0x8a986a7eu;
     comparedScan.insert(comparedScan.begin(), 0x7c080080u);
@@ -9734,12 +10008,149 @@ void verifyHalfWaveReduction() {
     require(reductions(wqmUmin, spv::OpGroupNonUniformUMin) == 1u && quadBroadcasts(wqmUmin) >= 4u, "half-wave reduction: a UMin scan of keys under an s_wqm_b64 mask was not combined across each quad and reduced on 32 lanes");
     const auto wqmOr = pixelWith(underWqm(scan(0u, 0x38000000u, 0x88000000u)), 32u, quadCapabilities);
     require(reductions(wqmOr, spv::OpGroupNonUniformBitwiseOr) == 1u && quadBroadcasts(wqmOr) >= 4u, "half-wave reduction: an OR scan of keys under an s_wqm_b64 mask was not combined across each quad and reduced on 32 lanes");
-    expectFailure([&] { static_cast<void>(pixelWith(underWqm(scan(0u, 0x4a000000u, 0x80000000u)), 32u, quadCapabilities)); }, lane63, "half-wave reduction: an IAdd scan of keys under an s_wqm_b64 mask, which a quad combine would count more than once, read lane 63");
+    const auto wqmIAdd = pixelWith(underWqm(scan(0u, 0x4a000000u, 0x80000000u)), 32u, quadCapabilities);
+    require(reductions(wqmIAdd, spv::OpGroupNonUniformIAdd) == 1u && quadBroadcasts(wqmIAdd) >= 8u, "half-wave reduction: an IAdd scan of keys under an s_wqm_b64 mask was not combined across each quad and reduced on 32 lanes");
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+    static_cast<void>(ValidateAndOptimizeSpirv(wqmIAdd, 0x00401000u, 0x00010300u));
+#endif
+    const auto reduceValue = [](std::span<const std::uint32_t> spirv, spv::Op opcode) -> std::uint32_t {
+        for (std::size_t cursor = 5; cursor < spirv.size() && (spirv[cursor] >> 16u) != 0u; cursor += spirv[cursor] >> 16u) {
+            if ((spirv[cursor] & 0xffffu) == static_cast<std::uint32_t>(opcode) && (spirv[cursor] >> 16u) == 6u && spirv[cursor + 4u] == spv::GroupOperationReduce) return spirv[cursor + 5u];
+        }
+        return 0u;
+    };
+    const auto definedBy = [](std::span<const std::uint32_t> spirv, std::uint32_t id, spv::Op opcode) -> std::size_t {
+        for (std::size_t cursor = 5; cursor < spirv.size() && (spirv[cursor] >> 16u) != 0u; cursor += spirv[cursor] >> 16u) {
+            if ((spirv[cursor] >> 16u) >= 3u && (spirv[cursor] & 0xffffu) == static_cast<std::uint32_t>(opcode) && spirv[cursor + 2u] == id) return cursor;
+        }
+        return 0u;
+    };
+    require(definedBy(wqmIAdd, reduceValue(wqmIAdd, spv::OpGroupNonUniformIAdd), spv::OpSelect) != 0u, "half-wave reduction: an IAdd scan of keys under an s_wqm_b64 mask did not reduce one invocation's quad sum");
+    std::vector<std::uint32_t> demoteCapabilities(quadCapabilities.begin(), quadCapabilities.end());
+    demoteCapabilities.push_back(spv::CapabilityDemoteToHelperInvocation);
+    const auto maskedIAdd = pixelWith(underWqm(scan(0u, 0x4a000000u, 0x80000000u)), 32u, demoteCapabilities, 0x2u);
+    const auto electsCoveredLanes = [&definedBy](std::span<const std::uint32_t> spirv) {
+        std::uint32_t helperVariable = 0u;
+        std::uint32_t keepers = 0u;
+        for (std::size_t cursor = 5; cursor < spirv.size() && (spirv[cursor] >> 16u) != 0u; cursor += spirv[cursor] >> 16u) {
+            const auto op = spirv[cursor] & 0xffffu;
+            if (op == spv::OpDecorate && (spirv[cursor] >> 16u) >= 4u && spirv[cursor + 2u] == spv::DecorationBuiltIn && spirv[cursor + 3u] == spv::BuiltInHelperInvocation) helperVariable = spirv[cursor + 1u];
+            if (op != spv::OpGroupNonUniformQuadBroadcast) continue;
+            const auto keep = definedBy(spirv, spirv[cursor + 4u], spv::OpLogicalNot);
+            if (keep == 0u) continue;
+            const auto helper = definedBy(spirv, spirv[keep + 3u], spv::OpLogicalOr);
+            if (helper == 0u) return false;
+            const auto load = definedBy(spirv, spirv[helper + 3u], spv::OpLoad);
+            if (load == 0u || helperVariable == 0u || spirv[load + 3u] != helperVariable || definedBy(spirv, spirv[helper + 4u], spv::OpIEqual) == 0u) return false;
+            ++keepers;
+        }
+        return keepers == 4u;
+    };
+    require(reductions(maskedIAdd, spv::OpGroupNonUniformIAdd) == 1u && electsCoveredLanes(maskedIAdd), "half-wave reduction: an IAdd scan under a partial quad pixel mask could elect a demoted lane to add its quad's sum");
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+    static_cast<void>(ValidateAndOptimizeSpirv(maskedIAdd, 0x00401000u, 0x00010300u));
+#endif
     auto wqmUpperAll = underWqm(umin);
     wqmUpperAll.insert(wqmUpperAll.begin() + 7, 0xbe8703c1u);
-    expectFailure([&] { static_cast<void>(pixelWith(wqmUpperAll, 32u, quadCapabilities)); }, lane63, "half-wave reduction: keys under an s_wqm_b64 mask whose upper word was set to every lane read lane 63");
-    expectFailure([&] { static_cast<void>(pixelWith(helperLoop, 32u, quadCapabilities)); }, lane63, "half-wave reduction: a loop initialized with every lane read lane 63 on a device with quad operations");
-    expectFailure([&] { static_cast<void>(pixelWith(compared, 32u, quadCapabilities)); }, lane63, "half-wave reduction: a scan selected by a compare under the all-lanes EXEC read lane 63 on a device with quad operations");
+    const auto wqmUpper = pixelWith(wqmUpperAll, 32u, quadCapabilities);
+    require(reductions(wqmUpper, spv::OpGroupNonUniformUMin) == 1u && quadBroadcasts(wqmUpper) >= 4u, "half-wave reduction: keys under an s_wqm_b64 mask whose upper word was set to every lane were not combined across each quad and reduced on 32 lanes");
+    const auto loopedHelpers = pixelWith(helperLoop, 32u, quadCapabilities);
+    require(reductions(loopedHelpers, spv::OpGroupNonUniformUMin) == 1u && quadBroadcasts(loopedHelpers) >= 4u, "half-wave reduction: a loop initialized with every lane was not combined across each quad and reduced on 32 lanes on a device with quad operations");
+    const auto compareMasked = pixelWith(compared, 32u, quadCapabilities);
+    require(reductions(compareMasked, spv::OpGroupNonUniformUMin) == 1u && quadBroadcasts(compareMasked) >= 4u, "half-wave reduction: a scan selected by a compare under the all-lanes EXEC was not combined across each quad and reduced on 32 lanes on a device with quad operations");
+    expectFailure([&] { static_cast<void>(pixelWith(underWqm(fmax), 32u, quadCapabilities)); }, lane63, "half-wave reduction: a v_max_f32 scan of keys under an s_wqm_b64 mask read lane 63 on a device with quad operations");
+    const auto evaluateQuadIAdd = [](std::span<const std::uint32_t> spirv, std::span<const std::uint32_t, 32> keys, std::uint32_t helpers, bool helpersParticipate) -> std::uint32_t {
+        std::unordered_map<std::uint32_t, std::size_t> definitions;
+        std::unordered_map<std::uint32_t, std::uint32_t> builtins;
+        for (std::size_t cursor = 5; cursor < spirv.size() && (spirv[cursor] >> 16u) != 0u; cursor += spirv[cursor] >> 16u) {
+            const auto op = spirv[cursor] & 0xffffu;
+            const auto words = spirv[cursor] >> 16u;
+            if (op == spv::OpDecorate && words >= 4u && spirv[cursor + 2u] == spv::DecorationBuiltIn) builtins[spirv[cursor + 1u]] = spirv[cursor + 3u];
+            if (op == spv::OpVariable || op == spv::OpConstant || op == spv::OpLoad || op == spv::OpLogicalNot || op == spv::OpSelect || op == spv::OpIAdd || op == spv::OpIEqual || op == spv::OpINotEqual || op == spv::OpBitwiseAnd || op == spv::OpGroupNonUniformQuadBroadcast || op == spv::OpGroupNonUniformIAdd) {
+                definitions[spirv[cursor + 2u]] = cursor;
+            }
+        }
+        std::uint32_t helperVariable = 0u;
+        for (const auto& [variable, builtin] : builtins) {
+            if (builtin == spv::BuiltInHelperInvocation) helperVariable = variable;
+        }
+        std::set<std::uint32_t> helperLoads;
+        for (const auto& [id, at] : definitions) {
+            if ((spirv[at] & 0xffffu) == spv::OpLoad && spirv[at + 3u] == helperVariable) helperLoads.insert(id);
+        }
+        std::uint32_t keepValue = 0u;
+        for (const auto& [id, at] : definitions) {
+            if ((spirv[at] & 0xffffu) == spv::OpLogicalNot && helperLoads.contains(spirv[at + 3u])) keepValue = id;
+        }
+        std::uint32_t keysId = 0u;
+        std::size_t reduce = 0u;
+        for (std::size_t cursor = 5; cursor < spirv.size() && (spirv[cursor] >> 16u) != 0u; cursor += spirv[cursor] >> 16u) {
+            const auto op = spirv[cursor] & 0xffffu;
+            const auto words = spirv[cursor] >> 16u;
+            if (op == spv::OpGroupNonUniformQuadBroadcast && keysId == 0u && spirv[cursor + 4u] != keepValue) keysId = spirv[cursor + 4u];
+            if (op == spv::OpGroupNonUniformIAdd && words == 6u && spirv[cursor + 4u] == spv::GroupOperationReduce) reduce = cursor;
+        }
+        require(!helperLoads.empty() && keepValue != 0u && keysId != 0u && reduce != 0u, "half-wave reduction: the IAdd value check could not find the quad combine, the helper test and the subgroup reduction");
+        const auto constant = [&](std::uint32_t id) {
+            const auto found = definitions.find(id);
+            require(found != definitions.end() && (spirv[found->second] & 0xffffu) == spv::OpConstant, "half-wave reduction: the IAdd value check met a non-constant quad lane");
+            return spirv[found->second + 3u];
+        };
+        std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> memo;
+        std::function<std::uint32_t(std::uint32_t, std::uint32_t)> value;
+        value = [&](std::uint32_t id, std::uint32_t lane) -> std::uint32_t {
+            if (id == keysId) return keys[lane & 31u];
+            const auto key = std::make_pair(id, lane);
+            if (const auto found = memo.find(key); found != memo.end()) return found->second;
+            const auto defined = definitions.find(id);
+            require(defined != definitions.end(), "half-wave reduction: the IAdd value check met a value it cannot follow");
+            const auto at = defined->second;
+            const auto op = spirv[at] & 0xffffu;
+            std::uint32_t result = 0u;
+            if (op == spv::OpConstant) result = spirv[at + 3u];
+            else if (op == spv::OpLoad) {
+                const auto builtin = builtins.find(spirv[at + 3u]);
+                require(builtin != builtins.end(), "half-wave reduction: the IAdd value check met a load that is not a subgroup input");
+                if (builtin->second == spv::BuiltInHelperInvocation) result = (helpers >> lane) & 1u;
+                else {
+                    require(builtin->second == spv::BuiltInSubgroupLocalInvocationId, "half-wave reduction: the IAdd value check met an unexpected subgroup input");
+                    result = lane;
+                }
+            }
+            else if (op == spv::OpLogicalNot) result = value(spirv[at + 3u], lane) == 0u ? 1u : 0u;
+            else if (op == spv::OpSelect) result = value(spirv[at + 3u], lane) != 0u ? value(spirv[at + 4u], lane) : value(spirv[at + 5u], lane);
+            else if (op == spv::OpIAdd) result = value(spirv[at + 3u], lane) + value(spirv[at + 4u], lane);
+            else if (op == spv::OpBitwiseAnd) result = value(spirv[at + 3u], lane) & value(spirv[at + 4u], lane);
+            else if (op == spv::OpIEqual) result = value(spirv[at + 3u], lane) == value(spirv[at + 4u], lane) ? 1u : 0u;
+            else if (op == spv::OpINotEqual) result = value(spirv[at + 3u], lane) != value(spirv[at + 4u], lane) ? 1u : 0u;
+            else if (op == spv::OpGroupNonUniformQuadBroadcast) result = value(spirv[at + 4u], (lane & ~3u) | (constant(spirv[at + 5u]) & 3u));
+            else {
+                require(op == spv::OpGroupNonUniformIAdd && spirv[at + 4u] == spv::GroupOperationReduce, "half-wave reduction: the IAdd value check met an unexpected operation");
+                for (std::uint32_t other = 0; other < 32u; ++other) {
+                    if (!helpersParticipate && ((helpers >> other) & 1u) != 0u) continue;
+                    result += value(spirv[at + 5u], other);
+                }
+            }
+            memo.emplace(key, result);
+            return result;
+        };
+        return value(spirv[reduce + 2u], 31u);
+    };
+    const auto quadIAddTotal = [](std::span<const std::uint32_t, 32> keys, std::uint32_t helpers) {
+        std::uint32_t total = 0u;
+        for (std::uint32_t quad = 0; quad < 8u; ++quad) {
+            if (((helpers >> (quad * 4u)) & 0xfu) == 0xfu) continue;
+            for (std::uint32_t lane = 0; lane < 4u; ++lane) total += keys[quad * 4u + lane];
+        }
+        return total;
+    };
+    std::array<std::uint32_t, 32> iaddKeys{};
+    for (std::uint32_t lane = 0; lane < 32u; ++lane) iaddKeys[lane] = 0x100u + lane * 0x11u;
+    const auto partialHelpers = (1u << 1u) | (1u << 5u) | (1u << 6u) | (1u << 7u) | (0xfu << 8u) | (1u << 20u) | (1u << 30u);
+    for (const bool helpersParticipate : {false, true}) {
+        require(evaluateQuadIAdd(wqmIAdd, iaddKeys, 0u, helpersParticipate) == quadIAddTotal(iaddKeys, 0u), "half-wave reduction: an IAdd scan of keys under an s_wqm_b64 mask did not sum every lane's key once on a covered wave");
+        require(evaluateQuadIAdd(wqmIAdd, iaddKeys, partialHelpers, helpersParticipate) == quadIAddTotal(iaddKeys, partialHelpers), "half-wave reduction: an IAdd scan of keys under an s_wqm_b64 mask counted a key twice or dropped a quad's keys when quads held helper lanes");
+    }
 }
 
 void verifyEntryLaneProofBudget() {
@@ -10824,7 +11235,7 @@ void verifyPixelRequestSerialization() {
     minimal.context.pixel->layerExported = true;
     minimal.context.pixel->ditheredAlphaToCoverage = true;
     const auto encoded = serializer.Serialize(minimal);
-    require(requestPrefix(encoded, 8u) == "NVNQQUYAAAA=", "new requests did not use serialization version 70");
+    require(requestPrefix(encoded, 8u) == "NVNQQUQAAAA=", "new requests did not use serialization version 68");
     auto withBarycentric = minimal;
     withBarycentric.target.fragmentBarycentricBuiltins = true;
     require(serializer.Deserialize(serializer.Serialize(withBarycentric)).request.target.fragmentBarycentricBuiltins && !serializer.Deserialize(encoded).request.target.fragmentBarycentricBuiltins, "barycentric built-ins were lost in serialization");
@@ -10945,7 +11356,7 @@ void verifyPixelRequestSerialization() {
     for (std::size_t bytes = 0; bytes < 45u; ++bytes) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(requestPrefix(encoded, mappingOffset + bytes))); }, "truncated data", "a truncated pixel mapping, packing, dual-source, alpha-to-coverage, stencil reference export flag, primitive class, layer export, dither or front-face flag, quad pixel mask or quad sample mask was accepted");
     }
-    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUcAAAA="}) {
+    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUYAAAA=", "NVNQQUsAAAA=", "NVNQQVMAAAA="}) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(unsupported)); }, "serialization version", "an unsupported request version was accepted");
     }
     static constexpr std::string_view version18Request{
@@ -11003,8 +11414,8 @@ std::vector<std::uint8_t> decodeBase64(std::string_view text) {
 }
 
 std::vector<std::uint8_t> version56Bytes(std::vector<std::uint8_t> bytes) {
-    require(bytes.size() > 36u && bytes[4] == 70u, "a legacy fixture did not start from serialization version 70");
-    bytes.resize(bytes.size() - 28u);
+    require(bytes.size() > 35u && bytes[4] == 68u, "a legacy fixture did not start from serialization version 68");
+    bytes.resize(bytes.size() - 27u);
     bytes[4] = 56u;
     return bytes;
 }
@@ -11065,9 +11476,9 @@ void verifyEmulatedBarycentricRequests() {
     require(replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics && serializer.Serialize(replay.request) == encoded, "emulated barycentrics were lost in serialization");
     auto bytes = decodeBase64(serializer.Serialize(request));
     auto flagged = decodeBase64(encoded);
-    require(bytes[4] == 70u && flagged.size() == bytes.size() + 1u && flagged.back() == 1u && std::equal(bytes.begin(), bytes.end(), flagged.begin()), "emulated barycentrics are not one trailing byte after an otherwise identical request");
+    require(bytes[4] == 68u && flagged.size() == bytes.size() + 1u && flagged.back() == 1u && std::equal(bytes.begin(), bytes.end(), flagged.begin()), "emulated barycentrics are not one trailing byte after an otherwise identical request");
     auto legacyBytes = bytes;
-    legacyBytes.resize(legacyBytes.size() - 22u);
+    legacyBytes.resize(legacyBytes.size() - 21u);
     legacyBytes[4] = 62u;
     const auto legacy = serializer.Deserialize(encodeBase64(legacyBytes));
     require(legacy.request.graphics.has_value() && !legacy.request.graphics->emulateBarycentrics, "a version 62 request emulated barycentrics");
@@ -11076,7 +11487,7 @@ void verifyEmulatedBarycentricRequests() {
     require(legacyKey == native && serializer.Serialize(legacy.request) == serializer.Serialize(request), "a version 62 request changed its cache key or its upgraded bytes");
     flagged[4] = 62u;
     expectFailure([&] { static_cast<void>(serializer.Deserialize(encodeBase64(flagged))); }, "unexpected trailing data", "a version 62 request accepted an emulated barycentrics flag");
-    flagged[4] = 70u;
+    flagged[4] = 68u;
     flagged.back() = 0u;
     expectFailure([&] { static_cast<void>(serializer.Deserialize(encodeBase64(flagged))); }, "flag is clear", "a written but clear emulated barycentrics flag was accepted");
     auto orphanBytes = decodeBase64(serializer.Serialize(unset));
@@ -11326,14 +11737,13 @@ void verifyVertexInfoVersion19() {
     const auto orderOffset = blendOffset + 4u + iterationBytes;
     const auto mergeOffset = static_cast<std::ptrdiff_t>(orderOffset + sampleOrderBytes);
     auto merging = pixel;
-    merging.context.pixel->targetMerges = {{.target = 3u, .mask = 0xf00fu, .samples = 2u, .packing = ColorExportPacking::Float11_11_10, .blendControl = 0x20010001u, .blendConstants = {0x3e800000u, 0x3f000000u, 0x3f400000u, 0x3f200000u}, .layered = true, .firstSlice = 2u, .lastSlice = 0x105u, .descriptor = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 0x89abcdefu}, .depthStencilWrites = true, .depthStencilTests = true}};
+    merging.context.pixel->targetMerges = {{.target = 3u, .mask = 0xf00fu, .samples = 2u, .packing = ColorExportPacking::Float11_11_10, .blendControl = 0x20010001u, .layered = true, .firstSlice = 2u, .lastSlice = 0x105u, .descriptor = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 0x89abcdefu}, .depthStencilWrites = true, .depthStencilTests = true}};
     const auto mergingBytes = decodeBase64(serializer.Serialize(merging));
-    constexpr std::size_t mergeConstantBytes = 16u;
-    require(mergingBytes.size() == plainPixel.size() + mergeConstantBytes && mergingBytes[mergeOffset + 58] == 0x3eu && mergingBytes[mergeOffset + 70] == 0x3fu && std::equal(plainPixel.begin(), plainPixel.begin() + mergeOffset, mergingBytes.begin()) && mergingBytes[mergeOffset] == 3u && mergingBytes[mergeOffset + 1] == 0x0fu && mergingBytes[mergeOffset + 2] == 0xf0u && mergingBytes[mergeOffset + 5] == 2u && mergingBytes[mergeOffset + 6] == 1u && mergingBytes[mergeOffset + 34] == 0xefu && mergingBytes[mergeOffset + 37] == 0x89u && mergingBytes[mergeOffset + 38] == 1u && mergingBytes[mergeOffset + 39] == 1u && mergingBytes[mergeOffset + 40] == 0u && mergingBytes[mergeOffset + 41] == static_cast<std::uint8_t>(ColorExportPacking::Float11_11_10) && mergingBytes[mergeOffset + 42] == 0x01u && mergingBytes[mergeOffset + 45] == 0x20u && mergingBytes[mergeOffset + 46] == 1u && mergingBytes[mergeOffset + 47] == 2u && mergingBytes[mergeOffset + 51] == 0x05u && mergingBytes[mergeOffset + 52] == 0x01u && std::equal(plainPixel.begin() + mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes), plainPixel.end(), mergingBytes.begin() + mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes + mergeConstantBytes)), "the color target merge is not the 55 bytes the version 54 pixel info adds after the sample order, followed by its blend constants");
+    require(mergingBytes.size() == plainPixel.size() && std::equal(plainPixel.begin(), plainPixel.begin() + mergeOffset, mergingBytes.begin()) && mergingBytes[mergeOffset] == 3u && mergingBytes[mergeOffset + 1] == 0x0fu && mergingBytes[mergeOffset + 2] == 0xf0u && mergingBytes[mergeOffset + 5] == 2u && mergingBytes[mergeOffset + 6] == 1u && mergingBytes[mergeOffset + 34] == 0xefu && mergingBytes[mergeOffset + 37] == 0x89u && mergingBytes[mergeOffset + 38] == 1u && mergingBytes[mergeOffset + 39] == 1u && mergingBytes[mergeOffset + 40] == 0u && mergingBytes[mergeOffset + 41] == static_cast<std::uint8_t>(ColorExportPacking::Float11_11_10) && mergingBytes[mergeOffset + 42] == 0x01u && mergingBytes[mergeOffset + 45] == 0x20u && mergingBytes[mergeOffset + 46] == 1u && mergingBytes[mergeOffset + 47] == 2u && mergingBytes[mergeOffset + 51] == 0x05u && mergingBytes[mergeOffset + 52] == 0x01u && std::equal(plainPixel.begin() + mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes), plainPixel.end(), mergingBytes.begin() + mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes)), "the color target merge is not the 55 bytes the version 54 pixel info adds after the sample order");
     require(serializer.Deserialize(serializer.Serialize(merging)).request.context.pixel->targetMerges == merging.context.pixel->targetMerges, "a serialized request lost its color target merge");
     auto version54 = mergingBytes;
-    version54.resize(version54.size() - 28u);
-    version54.erase(version54.begin() + mergeOffset + 40, version54.begin() + mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes + mergeConstantBytes));
+    version54.resize(version54.size() - 27u);
+    version54.erase(version54.begin() + mergeOffset + 40, version54.begin() + mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes));
     version54[4] = 54u;
     auto version53 = version54;
     version53.resize(version53.size() - 2u);
@@ -11344,7 +11754,6 @@ void verifyVertexInfoVersion19() {
     auto mergeAt49 = merging.context.pixel->targetMerges.front();
     mergeAt49.packing = ColorExportPacking::Unorm4_4_4_4;
     mergeAt49.blendControl = 0u;
-    mergeAt49.blendConstants = {};
     mergeAt49.layered = false;
     mergeAt49.firstSlice = 0u;
     mergeAt49.lastSlice = 0u;
@@ -11360,17 +11769,17 @@ void verifyVertexInfoVersion19() {
     blendMerging.context.pixel->targetMerges = {{.target = 1u, .mask = 0xffffu, .samples = 1u, .descriptor = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u}, .depthStencilWrites = true, .depthStencilTests = false, .blend = {true, true, 6u, 7u, 1u, 1u, 0u, 4u, 0xbu, {0x3fc00000u, 0xbe800000u, 0x3f000000u, 0x40000000u}}}};
     const auto blendMergingBytes = decodeBase64(serializer.Serialize(blendMerging));
     constexpr std::size_t blendPayloadBytes = 24u;
-    require(blendMergingBytes.size() == plainPixel.size() + blendPayloadBytes + mergeConstantBytes && std::equal(plainPixel.begin(), plainPixel.begin() + mergeOffset, blendMergingBytes.begin()) && blendMergingBytes[mergeOffset] == 1u && blendMergingBytes[mergeOffset + 1] == 0xffu && blendMergingBytes[mergeOffset + 2] == 0xffu && blendMergingBytes[mergeOffset + 3] == 0u && blendMergingBytes[mergeOffset + 4] == 0u && blendMergingBytes[mergeOffset + 40] == 1u && blendMergingBytes[mergeOffset + 41] == 1u, "a color target blend is not flagged after the merge's depth and stencil flags, or changed the bytes before the merge");
+    require(blendMergingBytes.size() == plainPixel.size() + blendPayloadBytes && std::equal(plainPixel.begin(), plainPixel.begin() + mergeOffset, blendMergingBytes.begin()) && blendMergingBytes[mergeOffset] == 1u && blendMergingBytes[mergeOffset + 1] == 0xffu && blendMergingBytes[mergeOffset + 2] == 0xffu && blendMergingBytes[mergeOffset + 3] == 0u && blendMergingBytes[mergeOffset + 4] == 0u && blendMergingBytes[mergeOffset + 40] == 1u && blendMergingBytes[mergeOffset + 41] == 1u, "a color target blend is not flagged after the merge's depth and stencil flags, or changed the bytes before the merge");
     require(serializer.Deserialize(serializer.Serialize(blendMerging)).request.context.pixel->targetMerges == blendMerging.context.pixel->targetMerges, "a serialized request lost its color target blend");
     const auto blendRecordToVersion49 = [&](std::vector<std::uint8_t>& bytes, std::ptrdiff_t record) {
         const auto at = bytes.begin() + record;
         const auto flags = at[40];
-        bytes.erase(at + 41 + static_cast<std::ptrdiff_t>(blendPayloadBytes), at + static_cast<std::ptrdiff_t>(mergeBytes + blendPayloadBytes + mergeConstantBytes));
+        bytes.erase(at + 41 + static_cast<std::ptrdiff_t>(blendPayloadBytes), at + static_cast<std::ptrdiff_t>(mergeBytes + blendPayloadBytes));
         bytes.erase(at + 40);
         at[3] = flags;
     };
     auto blendVersion49 = blendMergingBytes;
-    blendVersion49.resize(blendVersion49.size() - 28u);
+    blendVersion49.resize(blendVersion49.size() - 27u);
     blendRecordToVersion49(blendVersion49, mergeOffset);
     blendVersion49.resize(blendVersion49.size() - 5u);
     blendVersion49[4] = 49u;
@@ -11379,17 +11788,17 @@ void verifyVertexInfoVersion19() {
     twoMerging.context.pixel->targetMerges.push_back({.target = 3u, .mask = 0xffffu, .samples = 1u, .descriptor = {9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u}, .depthStencilWrites = true, .depthStencilTests = false, .blend = {true, false, 4u, 5u, 0u, 4u, 5u, 0u, 0x3u, {}}});
     const auto twoMergingBytes = decodeBase64(serializer.Serialize(twoMerging));
     const auto twoMergingFlags = mergeOffset + 40;
-    require(twoMergingBytes.size() == blendMergingBytes.size() + mergeBytes + blendPayloadBytes + mergeConstantBytes && twoMergingBytes[static_cast<std::size_t>(twoMergingFlags)] == 0x03u && std::equal(blendMergingBytes.begin() + mergeOffset, blendMergingBytes.begin() + twoMergingFlags, twoMergingBytes.begin() + mergeOffset) && std::equal(blendMergingBytes.begin() + twoMergingFlags + 1, blendMergingBytes.begin() + mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes + blendPayloadBytes), twoMergingBytes.begin() + twoMergingFlags + 1), "a second color target merge did not follow the first, counted in the first merge's flags");
+    require(twoMergingBytes.size() == blendMergingBytes.size() + mergeBytes + blendPayloadBytes && twoMergingBytes[static_cast<std::size_t>(twoMergingFlags)] == 0x03u && std::equal(blendMergingBytes.begin() + mergeOffset, blendMergingBytes.begin() + twoMergingFlags, twoMergingBytes.begin() + mergeOffset) && std::equal(blendMergingBytes.begin() + twoMergingFlags + 1, blendMergingBytes.begin() + mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes + blendPayloadBytes), twoMergingBytes.begin() + twoMergingFlags + 1), "a second color target merge did not follow the first, counted in the first merge's flags");
     require(serializer.Deserialize(serializer.Serialize(twoMerging)).request.context.pixel->targetMerges == twoMerging.context.pixel->targetMerges, "a serialized request lost its second color target merge");
     auto twoVersion49 = twoMergingBytes;
-    twoVersion49.resize(twoVersion49.size() - 28u);
-    blendRecordToVersion49(twoVersion49, mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes + blendPayloadBytes + mergeConstantBytes));
+    twoVersion49.resize(twoVersion49.size() - 27u);
+    blendRecordToVersion49(twoVersion49, mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes + blendPayloadBytes));
     blendRecordToVersion49(twoVersion49, mergeOffset);
     twoVersion49.resize(twoVersion49.size() - 5u);
     twoVersion49[4] = 49u;
     require(serializer.Deserialize(encodeBase64(twoVersion49)).request.context.pixel->targetMerges == twoMerging.context.pixel->targetMerges, "a version 49 request with a second color target merge counted in the first merge word was not read as two unpacked blends");
     auto unmasked = twoMergingBytes;
-    const auto secondMask = mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes + blendPayloadBytes + mergeConstantBytes) + 1;
+    const auto secondMask = mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes + blendPayloadBytes) + 1;
     unmasked[secondMask] = unmasked[secondMask + 1] = 0u;
     expectFailure([&] { static_cast<void>(serializer.Deserialize(encodeBase64(unmasked))); }, "invalid recompile request target merge mask", "a request whose second color target merge has no mask was read");
     auto nine = twoMerging;
@@ -12805,6 +13214,24 @@ void verifyUnnormalizedSamplers() {
     const auto proven = [&](const RecompileResult& result, bool expected) {
         return flags(result, DescriptorRole::GuestSamplers) == std::vector<bool>{expected} && flags(result, DescriptorRole::GuestImages) == std::vector<bool>{expected};
     };
+    const auto scaledFlags = [](const RecompileResult& result, DescriptorRole role) {
+        for (const auto& binding : result.bindings) {
+            if (binding.role == role) return role == DescriptorRole::GuestSamplers ? binding.samplerScaledUnnormalized : binding.imageUnnormalizedScaled;
+        }
+        throw std::runtime_error("unnormalized samplers: the program has no sampler or image binding");
+    };
+    const auto scaledProven = [&](const RecompileResult& result, bool expected) {
+        return scaledFlags(result, DescriptorRole::GuestSamplers) == std::vector<bool>{expected} && scaledFlags(result, DescriptorRole::GuestImages) == std::vector<bool>{expected};
+    };
+    const auto spirvHas = [](std::span<const std::uint32_t> words, std::uint32_t wanted) {
+        for (std::size_t cursor = 5; cursor < words.size();) {
+            const auto count = words[cursor] >> 16u;
+            require(count != 0 && count <= words.size() - cursor, "unnormalized samplers: truncated SPIR-V instruction");
+            if ((words[cursor] & 0xffffu) == wanted) return true;
+            cursor += count;
+        }
+        return false;
+    };
     const auto auditSpirv = [](std::span<const std::uint32_t> words) {
         std::size_t samples = 0;
         for (std::size_t cursor = 5; cursor < words.size();) {
@@ -12833,7 +13260,16 @@ void verifyUnnormalizedSamplers() {
         const auto result = recompile(program(mimg), userData(unnormalized));
         require(proven(result, true), "unnormalized samplers: a compute image_sample_l, image_sample, image_sample_b, image_sample_cl or image_sample_d was not flagged");
         auditSpirv(result.spirv.Words());
+        require(scaledProven(result, mimg != 0xf0880f08u), "unnormalized samplers: the scaled-unormalized flag disagreed with the instruction");
+        require(spirvHas(result.spirv.Words(), spv::OpImageQuerySizeLod) == (mimg != 0xf0880f08u), "unnormalized samplers: an explicit-LOD unnormalized sample did not query the sampled level's extent");
     }
+
+    const std::array<std::uint32_t, 4> scaledSampler{0x00008036u, 0x00fff000u, 0x05000000u, 0u};
+    const auto scaledResult = recompile(program(0xf0900f08u), userData(scaledSampler));
+    require(proven(scaledResult, true), "scaled unnormalized: image_sample_l through an unnormalized point-mip S# was not flagged");
+    require(scaledProven(scaledResult, true), "scaled unnormalized: image_sample_l through an unnormalized point-mip S# was not flagged scaled");
+    require(scaledProven(recompile(program(0xf0880f08u), userData(scaledSampler)), false), "scaled unnormalized: image_sample_d through an unnormalized point-mip S# was flagged scaled");
+    require(scaledProven(recompile(program(0xf0900f08u), userData(normalized)), false), "scaled unnormalized: image_sample_l through a normalized S# was flagged scaled");
 
     const auto reject = [&](std::uint32_t mimg, const std::array<std::uint32_t, 16>& data, const char* reason, const char* what) {
         expectFailure([&] { static_cast<void>(recompile(program(mimg), data)); }, reason, what);
@@ -12879,17 +13315,64 @@ void verifyUnnormalizedSamplers() {
     const auto foldedSamples = [](std::span<const std::uint32_t> words) {
         std::vector<std::uint32_t> exact;
         std::vector<std::uint32_t> sums;
+        std::vector<std::uint32_t> sumInputs;
         std::vector<std::uint32_t> coordinates;
+        std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> producers;
         for (std::size_t cursor = 5; cursor < words.size();) {
             const auto count = words[cursor] >> 16u;
             require(count != 0 && count <= words.size() - cursor, "unnormalized texel offsets: truncated SPIR-V instruction");
             const auto op = words[cursor] & 0xffffu;
             if (op == spv::OpDecorate && count == 3u && words[cursor + 2] == spv::DecorationNoContraction) exact.push_back(words[cursor + 1]);
-            if (op == spv::OpFAdd) sums.push_back(words[cursor + 2]);
-            if (op == spv::OpImageSampleExplicitLod) coordinates.push_back(words[cursor + 4]);
+            if (op == spv::OpFAdd) {
+                sums.push_back(words[cursor + 2]);
+                sumInputs.push_back(words[cursor + 3]);
+                sumInputs.push_back(words[cursor + 4]);
+            }
+            switch (op) {
+                case spv::OpFAdd:
+                case spv::OpFSub:
+                case spv::OpFMul:
+                case spv::OpFDiv:
+                case spv::OpFNegate:
+                case spv::OpVectorTimesScalar:
+                case spv::OpCompositeExtract:
+                case spv::OpCompositeConstruct:
+                case spv::OpConvertFToS:
+                case spv::OpConvertFToU:
+                case spv::OpConvertUToF:
+                case spv::OpConvertSToF:
+                case spv::OpBitcast:
+                    producers[words[cursor + 2]].assign(words.begin() + cursor + 3, words.begin() + cursor + count);
+                    break;
+                case spv::OpSelect:
+                    producers[words[cursor + 2]].assign(words.begin() + cursor + 4, words.begin() + cursor + count);
+                    break;
+                case spv::OpExtInst:
+                    producers[words[cursor + 2]].assign(words.begin() + cursor + 5, words.begin() + cursor + count);
+                    break;
+                default:
+                    break;
+            }
+            if (op == spv::OpImageSampleExplicitLod && (count <= 5u || (words[cursor + 5] & (spv::ImageOperandsConstOffsetMask | spv::ImageOperandsOffsetMask)) == 0u)) coordinates.push_back(words[cursor + 4]);
             cursor += count;
         }
-        return !coordinates.empty() && std::ranges::all_of(coordinates, [&](std::uint32_t id) { return std::ranges::count(sums, id) != 0 && std::ranges::count(exact, id) != 0; });
+        const auto folded = [&](std::uint32_t id) {
+            if (std::ranges::count(sumInputs, id) != 0) return true;
+            std::vector<std::uint32_t> pending{id};
+            std::set<std::uint32_t> visited{id};
+            while (!pending.empty()) {
+                const auto current = pending.back();
+                pending.pop_back();
+                if (std::ranges::count(exact, current) != 0 && std::ranges::count(sums, current) != 0) return true;
+                const auto found = producers.find(current);
+                if (found == producers.end()) continue;
+                for (const auto operand : found->second) {
+                    if (visited.insert(operand).second) pending.push_back(operand);
+                }
+            }
+            return false;
+        };
+        return !coordinates.empty() && std::ranges::all_of(coordinates, folded);
     };
     const auto sampleMasks = [](std::span<const std::uint32_t> words) {
         std::vector<std::uint32_t> masks;
@@ -16831,6 +17314,7 @@ int main(int argc, char** argv) {
             verifyWaterfallImageTable();
             verifySplitWaterfallImageTable();
             verifyBindlessHeapLowering();
+            verifyMeshRuntimeImageAddress();
             std::cout << "Image table keys, maps, records and registration passed\n";
             return 0;
         }
@@ -16969,6 +17453,7 @@ int main(int argc, char** argv) {
         verifyWaterfallImageTable();
         verifySplitWaterfallImageTable();
         verifyBindlessHeapLowering();
+        verifyMeshRuntimeImageAddress();
         verifyDescriptorPhis();
         verifyUniformTableImage();
         verifyUndefinedImageFormats();

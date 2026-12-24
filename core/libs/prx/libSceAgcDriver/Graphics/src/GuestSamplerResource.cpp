@@ -72,7 +72,7 @@ std::uint64_t BorderColorTableEntry(std::uint64_t base, std::uint32_t index) {
 
 namespace {
 
-GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words, bool unnormalizedProven, bool forceDegammaPaired, bool integerBorder, const BorderColor* tableColor) {
+GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words, bool unnormalizedProven, bool forceDegammaPaired, bool integerBorder, const BorderColor* tableColor, bool scaledUnnormalized) {
     Require(words.size() == 4, "guest sampler descriptor must contain 4 dwords");
 
     const auto clampX = (words[0] >> 0u) & 0x7u;
@@ -106,7 +106,7 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
 
     const auto borderColorType = (words[3] >> 30u) & 0x3u;
 
-    Require(!forceUnormCoords || unnormalizedProven, "guest sampler descriptor uses unnormalized coordinates which are not implemented");
+    Require(!forceUnormCoords || unnormalizedProven || scaledUnnormalized, "guest sampler descriptor uses unnormalized coordinates which are not implemented");
     if (forceUnormCoords) {
         Require(!isAnisoFilter(xyMagFilter) && !isAnisoFilter(xyMinFilter), "guest sampler descriptor uses unnormalized coordinates with anisotropic filtering, which is not implemented");
         Require(!mcCoordTrunc, "guest sampler descriptor uses unnormalized coordinates with MC_COORD_TRUNC, which is not implemented");
@@ -183,15 +183,15 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
     result.forceDegamma = forceSrgb;
     result.disableDegamma = disableDegamma;
     result.nonSeamlessCube = disableCubeWrap;
-    if (forceUnormCoords) {
+    const auto unnormalizedAddressMode = [&](std::uint32_t clamp) {
+        const bool border = clamp >= 6u || (clamp >= 4u && result.magFilter == VK_FILTER_LINEAR);
+        return border ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    };
+    if (forceUnormCoords && !scaledUnnormalized) {
         result.unnormalizedCoordinates = true;
         if (minLodRaw != 0u) result.magFilter = result.minFilter;
         else result.minFilter = result.magFilter;
         result.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-        const auto unnormalizedAddressMode = [&](std::uint32_t clamp) {
-            const bool border = clamp >= 6u || (clamp >= 4u && result.magFilter == VK_FILTER_LINEAR);
-            return border ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        };
         result.addressModeU = unnormalizedAddressMode(clampX);
         result.addressModeV = unnormalizedAddressMode(clampY);
         result.minLod = 0.0f;
@@ -199,15 +199,18 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
         result.lodBias = 0.0f;
         result.anisotropyEnable = false;
         result.maxAnisotropy = 1.0f;
+    } else if (forceUnormCoords) {
+        result.addressModeU = unnormalizedAddressMode(clampX);
+        result.addressModeV = unnormalizedAddressMode(clampY);
     }
     return result;
 }
 
 }
 
-GuestSamplerResource DecodeSamplerResource(std::span<const std::uint32_t> words, bool unnormalizedProven, bool forceDegammaPaired, bool integerBorder, const BorderColor* tableColor) {
+GuestSamplerResource DecodeSamplerResource(std::span<const std::uint32_t> words, bool unnormalizedProven, bool forceDegammaPaired, bool integerBorder, const BorderColor* tableColor, bool scaledUnnormalized) {
     try {
-        return decodeSamplerResource(words, unnormalizedProven, forceDegammaPaired, integerBorder, tableColor);
+        return decodeSamplerResource(words, unnormalizedProven, forceDegammaPaired, integerBorder, tableColor, scaledUnnormalized);
     } catch (const std::runtime_error& error) {
         if (words.size() != 4) throw;
         char suffix[48];
