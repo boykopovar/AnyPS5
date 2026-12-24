@@ -3368,6 +3368,8 @@ bool RewatchPrivate(std::uint64_t address, std::size_t bytes) {
         if (!walkWrites(tracker, first, stop, StampKind::Cpu, false, nullptr, true)) return refuse();
     } catch (const std::system_error&) {
         return refuse();
+    } catch (const std::bad_alloc&) {
+        return refuse();
     }
     if (!tracker.coverage.Restore(first, span)) return false;
     if (GuestArena::GuestArenaSharedViewsOverlap_nid_no_patch(blockFirst, blockBytes)) {
