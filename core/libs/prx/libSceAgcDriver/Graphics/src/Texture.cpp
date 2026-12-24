@@ -7171,13 +7171,27 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
 #endif
             const bool writtenOccasionally = texture->writtenOccasionally.exchange(false, std::memory_order_relaxed);
             if (!writtenOccasionally && !completionCandidate) continue;
-            if (writtenOccasionally) occasionalLabelStores.fetch_add(1, std::memory_order_relaxed);
             tiled.push_back({texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes), !writtenOccasionally});
         }
     }
     for (const auto& [address, bytes] : ranges) static_cast<void>(FlushPending(address, bytes, nullptr, reason));
+    const auto rearmRefused = [device](std::uint64_t address, std::size_t bytes) {
+        auto& pending = Pending();
+        std::lock_guard lock(pending.mutex);
+        bool rearmed = false;
+        for (auto* texture : pending.textures) {
+            if (texture->descriptor.baseAddress != address || texture->guestBytes != bytes || texture->descriptor.tileMode == TextureTileMode::kLinear) continue;
+            if ((device != VK_NULL_HANDLE && texture->context.device != device) || !texture->pendingUnitInside(address, bytes)) continue;
+            texture->writtenOccasionally.store(true, std::memory_order_relaxed);
+            rearmed = true;
+        }
+        return rearmed;
+    };
     for (const auto& [address, bytes, completionOnly] : tiled) {
-        if (FlushPending(address, bytes, nullptr, reason, PublishScope::Whole, nullptr, false, device) && completionOnly) {
+        const bool stored = FlushPending(address, bytes, nullptr, reason, PublishScope::Whole, nullptr, false, device);
+        if (!completionOnly) {
+            if (stored || !rearmRefused(address, bytes)) occasionalLabelStores.fetch_add(1, std::memory_order_relaxed);
+        } else if (stored) {
             completionLabelStores.fetch_add(1, std::memory_order_relaxed);
             CaptureTrace::Log("completion-label-storage flip=%llu image=%llx bytes=%zu", static_cast<unsigned long long>(FlipSerial()), static_cast<unsigned long long>(address), bytes);
         }

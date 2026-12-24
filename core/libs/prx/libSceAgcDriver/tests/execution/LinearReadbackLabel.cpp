@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -21,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <semaphore>
 #include <span>
 #include <string>
 #include <thread>
@@ -48,6 +50,7 @@ constexpr std::size_t OccasionalLabelOffset = 0x8200;
 constexpr std::uint32_t LargeSide = 1024;
 constexpr std::size_t LargeOffset = 0x400000;
 constexpr std::size_t LargeLabelOffset = 0x8300;
+constexpr std::size_t ReleasePacketWords = 8;
 constexpr std::uint32_t Format32Uint = 20;
 constexpr std::uint32_t TileR64KBX = 0x1b;
 constexpr std::size_t TiledOffset = 0x10000;
@@ -278,6 +281,35 @@ void ReadLargeFirstAfterLabel(std::uint8_t* block) {
     Require(StorageTexture::OccasionalLabelStores() == stored + 1u, "large readback label: a later write of a large image was chosen for its label");
 }
 
+void StoreAfterHeldRead(std::uint8_t* block) {
+    using AgcDriver::DriverDetail::DrawPipeline;
+    using AgcDriver::Graphics::StorageTexture;
+    auto* texels = reinterpret_cast<std::uint32_t*>(block + LargeOffset);
+    const auto bytes = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(TiledDescriptor(texels, LargeSide))).guestBytes;
+    std::fill(texels, texels + bytes / 4u, Untouched);
+    const auto userData = TiledUserData(texels, LargeSide);
+    auto words = Commands(TiledStoreCode, TiledThreads, userData, block + LargeLabelOffset);
+    words.resize(words.size() - ReleasePacketWords);
+    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    AgcDriver::Submit(&packet, 0);
+    AgcDriverWaitIdle_nid_postfix();
+    const auto stored = StorageTexture::OccasionalLabelStores();
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texels));
+    std::binary_semaphore release{0};
+    DrawPipeline::Queue0().Enqueue([&] { release.acquire(); }, {}, 0, {}, {{address, address + bytes}});
+    const bool held = DrawPipeline::HeldReads(address, bytes);
+    StorageTexture::StoreReadbackBeforeLabel("readback before label");
+    const auto refused = StorageTexture::OccasionalLabelStores();
+    release.release();
+    DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Flush);
+    Require(held, "held readback label: the queued read of the image is not held");
+    Require(CountHolding(texels, bytes, Written) == 0u, "held readback label: the image was stored under a queued read of it");
+    StorageTexture::StoreReadbackBeforeLabel("readback before label");
+    AgcDriverWaitIdle_nid_postfix();
+    Require(CountHolding(texels, bytes, Written) == TiledThreads, "held readback label: a store refused for a queued read was not made before the next label");
+    Require(refused == stored && StorageTexture::OccasionalLabelStores() == stored + 1u, "held readback label: a refused store was counted as a store");
+}
+
 }
 
 int main() {
@@ -291,6 +323,8 @@ int main() {
         ReadTiledAfterLabel(block.Data());
         ReadOccasionalAfterLabel(block.Data());
         ReadLargeFirstAfterLabel(block.Data());
+        GuestBlock heldBlock;
+        StoreAfterHeldRead(heldBlock.Data());
         AgcDriverWaitIdle_nid_postfix();
         AgcDriverShutdown_nid_postfix();
         std::puts("linear readback label tests passed");
