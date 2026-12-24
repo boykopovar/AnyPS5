@@ -6093,7 +6093,9 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
 
 constexpr std::uint64_t MaxCapturedTriangles = 1ull << 20u;
 
-void drawTessellationGeometry(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, const DrawTraceContext* trace) {
+void drawTessellationGeometry(const Context& context, const State& state, const Pm4::DrawParameters& requested, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, const DrawTraceContext* trace) {
+    auto draw = requested;
+    draw.indexCount = requested.GuestIndexCount();
     using Stage = ShaderRecompiler::ShaderStage;
     Require(context.meshShader && context.geometryShader, "tessellation followed by a geometry stage needs mesh and geometry shaders");
     Require(!draw.indirect, "an indirect draw with tessellation and a geometry stage must be resolved by the driver");

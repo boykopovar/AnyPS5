@@ -221,7 +221,7 @@ void DrawReference(AgcDriver::VulkanDevice& device, const ShaderRecompiler::Spir
     if (wait) device.WaitIdle();
 }
 
-void DrawThroughGeometry(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, VkCullModeFlags cull, std::uint32_t wave, const AgcDriver::Graphics::ColorTarget& color, std::span<const std::uint16_t> indices = Indices, float maxLevel = 64.0f, bool wait = true, std::uint32_t registerItems = Subgroup.esgsItemSize) {
+void DrawThroughGeometry(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, VkCullModeFlags cull, std::uint32_t wave, const AgcDriver::Graphics::ColorTarget& color, std::span<const std::uint16_t> indices = Indices, float maxLevel = 64.0f, bool wait = true, std::uint32_t registerItems = Subgroup.esgsItemSize, std::uint32_t requested = 0) {
     std::uint32_t cursor = 0;
     auto subgroup = Subgroup;
     subgroup.esgsItemSize = registerItems;
@@ -244,7 +244,8 @@ void DrawThroughGeometry(AgcDriver::VulkanDevice& device, const ShaderRecompiler
         {ShaderStage::Mesh, &mesh, Offset(mesh, offsets)},
         {ShaderStage::Fragment, &fragment, PixelPushOffset(offsets, target)},
     }};
-    device.Draw(PatchState(AgcDriver::Graphics::ShaderPath::TessellationGeometry, cull, wave, color, maxLevel, subgroup), {reinterpret_cast<std::uintptr_t>(indices.data()), static_cast<std::uint32_t>(indices.size()), 2, 1, 0, true, 0, 0}, shaders);
+    const auto count = static_cast<std::uint32_t>(indices.size());
+    device.Draw(PatchState(AgcDriver::Graphics::ShaderPath::TessellationGeometry, cull, wave, color, maxLevel, subgroup), {reinterpret_cast<std::uintptr_t>(indices.data()), requested == 0u ? count : requested, 2, 1, 0, true, 0, 0, std::nullopt, count}, shaders);
     if (wait) device.WaitIdle();
 }
 
@@ -460,6 +461,12 @@ int main() {
             DrawThroughGeometry(*device, target, VK_CULL_MODE_NONE, wave, LinearTarget(), Indices, 64.0f, true, Subgroup.esgsItemSize / 2u);
             RequireSameImage(reference, Pixels, "wave" + std::to_string(wave) + " patches whose VGT_ESGS_RING_ITEMSIZE is smaller than the domain half's ESGS item");
         }
+        ClearPixels();
+        DrawReference(*device, target, VK_CULL_MODE_NONE, 64u, LinearTarget());
+        const std::vector<std::byte> bounded(Pixels.begin(), Pixels.end());
+        ClearPixels();
+        DrawThroughGeometry(*device, target, VK_CULL_MODE_NONE, 64u, LinearTarget(), Indices, 64.0f, true, Subgroup.esgsItemSize, 48000000u);
+        RequireSameImage(bounded, Pixels, "patches whose INDEX_COUNT passes MAX_SIZE by more zero indices than the driver pads");
         RequireRecordedTarget(*device, target);
         RequireBatchedAfterOrdinaryDraw(*device, target);
         device.reset();
