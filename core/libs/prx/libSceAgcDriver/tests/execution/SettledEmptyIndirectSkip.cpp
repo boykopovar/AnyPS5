@@ -93,7 +93,7 @@ const std::vector<std::pair<std::uint32_t, std::uint32_t>> ContextBaseline{
     {0xb4, 0}, {0xb5, std::bit_cast<std::uint32_t>(1.0f)}, {0x114, 0}, {0x113, std::bit_cast<std::uint32_t>(1.0f)},
 };
 
-enum class Producer { None, Address, Buffer };
+enum class Producer { None, Address, Buffer, Store };
 
 std::byte* AllocateWatched(std::size_t bytes) {
 #ifdef _WIN32
@@ -159,13 +159,17 @@ void Produce(std::vector<std::uint32_t>& words, Producer producer, std::array<st
         Dispatch(words, AddressWriterCode.data(), userData);
         return;
     }
+    if (producer == Producer::Store) {
+        words.insert(words.end(), {0xc0063700u, 0x04100500u, Low(target), High(target), record[0], record[1], record[2], record[3]});
+        return;
+    }
     const std::array<std::uint32_t, 8> userData{Low(target), High(target) & 0xffffu, 16u, 0x31016facu, record[0], record[1], record[2], record[3]};
     Dispatch(words, BufferWriterCode.data(), userData);
 }
 
 std::vector<std::uint32_t> Commands(Producer producer, std::array<std::uint32_t, 4> produced) {
     std::vector<std::uint32_t> words;
-    if (producer != Producer::None) Produce(words, producer, produced);
+    if (producer != Producer::None && producer != Producer::Store) Produce(words, producer, produced);
     const auto colorAddress = reinterpret_cast<std::uintptr_t>(ColorMemory);
     const auto vertexAddress = reinterpret_cast<std::uintptr_t>(VertexCode.data());
     const auto pixelAddress = reinterpret_cast<std::uintptr_t>(PixelCode.data());
@@ -195,6 +199,7 @@ std::vector<std::uint32_t> Commands(Producer producer, std::array<std::uint32_t,
     for (std::uint32_t i = 0; i < descriptor.size(); ++i) SetRegister(words, SetShReg, 0x08c + i, descriptor[i]);
     words.insert(words.end(), {0xc0021100u, 1u, Low(PoolAt(0)), High(PoolAt(0))});
     SetRegister(words, SetUconfigReg, 0x24a, 0u);
+    if (producer == Producer::Store) Produce(words, producer, produced);
     words.insert(words.end(), {0xc0032400u, static_cast<std::uint32_t>(RecordOffset), 0u, 0u, 2u});
     return words;
 }
@@ -278,6 +283,12 @@ std::string LearnedSkipped(const char* name) {
     return {};
 }
 
+std::string StoreEmptied(const char* name) {
+    const auto outcome = Run(Producer::Store, {3u, 1u, 0u, 0u}, {0u, 0u, 0u, 0u});
+    if (outcome.skipped != 1 || outcome.resolved != 0 || outcome.changed != 0) return std::string(name) + ": " + Describe(outcome) + ", expected it skipped before its resource build";
+    return {};
+}
+
 std::string Emptied(const char* name, Producer producer) {
     const auto outcome = Run(producer, {3u, 1u, 0u, 0u}, {0u, 0u, 0u, 0u});
     if (outcome.skipped != 0 || outcome.resolved != 1 || outcome.changed != 0) return std::string(name) + ": " + Describe(outcome) + ", expected one resource build and the target unchanged";
@@ -321,6 +332,8 @@ int main(int argc, char** argv) {
             check(Drawn("a settled indirect draw of one triangle", Producer::None, {3u, 1u, 0u, 0u}, {}, false), "a settled indirect draw of one triangle");
             check(LearnedDrawn("an indirect draw of one triangle whose program read its records on the CPU before"), "an indirect draw of one triangle whose program read its records on the CPU before");
             check(LearnedSkipped("an empty indirect draw whose program read its records on the CPU before"), "an empty indirect draw whose program read its records on the CPU before");
+            check(StoreEmptied("an indirect draw whose record a store of its queue empties"), "an indirect draw whose record a store of its queue empties");
+            check(Drawn("such a draw whose empty record a store of its queue rewrites", Producer::Store, {0u, 0u, 0u, 0u}, {3u, 1u, 0u, 0u}, false), "such a draw whose empty record a store of its queue rewrites");
             check(Drawn("such a draw whose empty record a dispatch rewrites", Producer::Address, {0u, 0u, 0u, 0u}, {3u, 1u, 0u, 0u}, false), "such a draw whose empty record a dispatch rewrites");
             check(Emptied("an indirect draw whose record a dispatch empties", Producer::Address), "an indirect draw whose record a dispatch empties");
         }
