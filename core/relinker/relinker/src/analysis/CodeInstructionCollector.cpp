@@ -58,6 +58,7 @@ bool UsedAsCodeAddress(const std::uint8_t* code, const std::size_t available, co
     constexpr std::array<std::uint8_t, 17> groups{0x80, 0x81, 0x82, 0x83, 0x8f, 0xc0, 0xc1, 0xc6, 0xc7, 0xd0, 0xd1, 0xd2, 0xd3, 0xf6, 0xf7, 0xfe, 0xff};
     const Codegen::X64InstructionDecoder decoder;
     std::vector<std::tuple<std::size_t, std::uint16_t, int>> pending{{begin, RegisterBit(computed), 0}};
+    std::vector<std::tuple<std::size_t, std::uint16_t, int>> deferred;
     std::set<std::pair<std::size_t, std::uint16_t>> visited;
     const auto follow = [&](std::size_t position, std::uint16_t tracked, int count) {
         for (; count < 64 && position < available; ++count) {
@@ -87,6 +88,11 @@ bool UsedAsCodeAddress(const std::uint8_t* code, const std::size_t available, co
                     tracked &= static_cast<std::uint16_t>(~RegisterBit(low));
                     if (tracked == 0) return false;
                     continue;
+                }
+                if (!twoByte && op == 0x90 && low == 0) {
+                    if ((tracked & RegisterBit(0)) == 0) continue;
+                    deferred.emplace_back(position, tracked, count + 1);
+                    return false;
                 }
                 if ((!twoByte && ((op >= 0x90 && op <= 0x97) || (op >= 0xb0 && op <= 0xb7))) || (twoByte && op >= 0xc8 && op <= 0xcf))
                     if (tracked & (RegisterBit(low) | RegisterBit(0))) return false;
@@ -127,7 +133,10 @@ bool UsedAsCodeAddress(const std::uint8_t* code, const std::size_t available, co
                     memory |= RegisterBit(rm);
                 }
             }
-            if (memory & tracked) return false;
+            if (memory & tracked) {
+                if (twoByte && op == 0x1f) deferred.emplace_back(position, tracked, count + 1);
+                return false;
+            }
             if (!twoByte && op == 0xff && (info.ModRmRegField == 2 || info.ModRmRegField == 4)) {
                 if ((mod == 3 && (tracked & RegisterBit(rm))) || (tracked & arguments)) return true;
                 if (info.ModRmRegField == 4) return false;
@@ -135,6 +144,7 @@ bool UsedAsCodeAddress(const std::uint8_t* code, const std::size_t available, co
                 if (tracked == 0) return false;
                 continue;
             }
+            if (twoByte && op >= 0x40 && op <= 0x4f && mod == 3 && (tracked & RegisterBit(rm))) deferred.emplace_back(position, static_cast<std::uint16_t>(tracked | RegisterBit(reg)), count + 1);
             if (twoByte || (op >= 0xd8 && op <= 0xdf)) continue;
             const bool group = std::find(groups.begin(), groups.end(), op) != groups.end();
             const bool reads = op == 0x84 || op == 0x85 || (op >= 0x38 && op <= 0x3b) || ((op == 0x80 || op == 0x81 || op == 0x83) && info.ModRmRegField == 7) || ((op == 0xf6 || op == 0xf7) && info.ModRmRegField < 2);
@@ -162,9 +172,10 @@ bool UsedAsCodeAddress(const std::uint8_t* code, const std::size_t available, co
         }
         return false;
     };
-    while (!pending.empty()) {
-        const auto [position, tracked, count] = pending.back();
-        pending.pop_back();
+    while (!pending.empty() || !deferred.empty()) {
+        auto& next = pending.empty() ? deferred : pending;
+        const auto [position, tracked, count] = next.back();
+        next.pop_back();
         if (follow(position, tracked, count)) return true;
     }
     return false;
