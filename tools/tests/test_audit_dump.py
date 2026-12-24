@@ -240,6 +240,57 @@ class AuditDumpTests(unittest.TestCase):
         self.assertEqual(command[:5], [str(self.relinker), "--registry", "--windows", "--trap-sdk-syscall-stubs", "--function-symbol-roots"])
         self.assertEqual(command[5:7], ["--module-dir", "."])
 
+    def module_checking_relinker(self, commands):
+        def relink(command, **options):
+            commands.append(list(command))
+            source, output = Path(command[-2]).parent, Path(command[-1]).parent
+            located = "--module-dir" in command or any((source / name).exists() for name in audit_dump.STANDARD_DIRECTORIES)
+            if not located and "--skip-sce-module" not in command:
+                return subprocess.CompletedProcess(command, 2, "", f"FAIL: No guest module was found in: {source}. Use --skip-sce-module to disable guest module processing.\n")
+            if located and "--skip-sce-module" in command:
+                return subprocess.CompletedProcess(command, 2, "", "FAIL: --module-dir conflicts with --skip-sce-module\n")
+            payload = source / "lapy.elf"
+            if payload.exists():
+                return subprocess.CompletedProcess(command, 2, "", f"{REFUSAL}\nInput: {payload}\n")
+            (output / "app.registry.json").write_text("[]")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        return relink
+
+    def test_a_dump_without_modules_is_converted_without_module_processing(self):
+        for windows in ((), ("--windows",)):
+            with self.subTest(windows=windows):
+                commands = []
+                with mock.patch.object(subprocess, "run", side_effect=self.module_checking_relinker(commands)), \
+                        mock.patch.object(audit_dump.import_audit, "main", return_value=0) as audit:
+                    code, errors = self.run_main(self.dump, "--relinker", self.relinker, "--libs", "libs", *windows)
+                self.assertEqual((code, errors), (0, ""))
+                self.assertEqual([command.count("--skip-sce-module") for command in commands], [1])
+                self.assertNotIn("--modules", audit.call_args.args[0])
+
+    def test_module_processing_is_skipped_once_the_only_payload_is_refused(self):
+        self.module("lapy.elf", PAYLOAD)
+        commands = []
+        with mock.patch.object(subprocess, "run", side_effect=self.module_checking_relinker(commands)), \
+                mock.patch.object(audit_dump.import_audit, "main", return_value=0), contextlib.redirect_stdout(io.StringIO()):
+            code, errors = self.run_main(self.dump, "--relinker", self.relinker, "--libs", "libs")
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual([command.count("--skip-sce-module") for command in commands], [0, 1])
+        self.assertEqual([command.count("--module-dir") for command in commands], [1, 0])
+
+    def test_module_processing_is_kept_for_every_standard_module_directory(self):
+        for name in audit_dump.STANDARD_DIRECTORIES:
+            with self.subTest(name=name):
+                dump = self.root / ("dump-" + name)
+                (dump / name).mkdir(parents=True)
+                (dump / "eboot.bin").write_bytes(SELF)
+                commands = []
+                with mock.patch.object(subprocess, "run", side_effect=self.module_checking_relinker(commands)), \
+                        mock.patch.object(audit_dump.import_audit, "main", return_value=0):
+                    code, errors = self.run_main(dump, "--relinker", self.relinker, "--libs", "libs")
+                self.assertEqual((code, errors), (0, ""))
+                self.assertNotIn("--skip-sce-module", commands[0])
+
     def test_main_passes_only_the_conversion_flags_it_was_given(self):
         for arguments, expected in (([], []), (["--trap-sdk-syscall-stubs"], ["--trap-sdk-syscall-stubs"]),
                                     (["--function-symbol-roots"], ["--function-symbol-roots"]),
