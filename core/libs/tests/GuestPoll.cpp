@@ -637,7 +637,9 @@ static void WaitsForAReplacementToBeRecorded() {
 static bool RefusesDescriptor(int descriptor, int timeout) {
     GuestPollDescriptor entry{descriptor, In, 0};
     try {
-        do poll_nid_postfix(&entry, 1, timeout); while (entry.revents == Invalid);
+        do {
+            poll_nid_postfix(&entry, 1, timeout);
+        } while (entry.revents == Invalid);
     } catch (const std::runtime_error& error) {
         return std::string(error.what()).find("is neither a socket, a pipe") != std::string::npos;
     }
