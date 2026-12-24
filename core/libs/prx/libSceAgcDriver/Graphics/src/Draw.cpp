@@ -2608,6 +2608,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         requireCompatibleSampleCounting();
         return true;
     };
+    const auto waitForPaddedIndices = [&](std::size_t bytes) { return draw.indexCount <= draw.indexLimit || waitForIndices(bytes); };
     timer.phase(PhaseValidate);
     timing.Mark("validate");
     inputs.maxIndex = draw.indexed ? 0u : draw.firstVertex + draw.indexCount - 1u;
@@ -2625,6 +2626,10 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         const std::uint32_t outputIndexCount = primitives * corners;
         const std::size_t expandedIndexBytes = static_cast<std::size_t>(outputIndexCount) * sizeof(std::uint32_t);
         Require(!draw.indexed || draw.indexCount <= draw.indexLimit || expandedIndexBytes <= MaxZeroPaddedIndexBytes, "an indexed draw past MAX_SIZE needs more zero indices than the driver supports");
+        if (draw.indexed && !waitForPaddedIndices(static_cast<std::size_t>(indexBytes))) {
+            inputs.result = DrawResult::RecorderLost;
+            return inputs;
+        }
         auto indexCopy = std::make_shared<Buffer>(context, expandedIndexBytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
         auto* outIndices = reinterpret_cast<std::uint32_t*>(indexCopy->Bytes().data());
         std::uint32_t maxIdx = 0;
@@ -2709,7 +2714,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
             inputs.nothing = true;
             return inputs;
         }
-        if (!waitForIndices(static_cast<std::size_t>(indexBytes))) {
+        if (!waitForPaddedIndices(static_cast<std::size_t>(indexBytes))) {
             inputs.result = DrawResult::RecorderLost;
             return inputs;
         }

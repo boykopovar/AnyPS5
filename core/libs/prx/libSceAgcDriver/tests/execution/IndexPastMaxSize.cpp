@@ -181,19 +181,29 @@ int main() {
             Draw(*device, test);
             Check(test, columns);
         }
-        {
-            const Case waiting{"pending index write", &Points, Point, 1, 3};
+        const bool listRestart = device->graphicsContext().primitiveListRestart;
+        struct Wait {
+            Case test;
+            std::vector<std::uint32_t> columns;
+            unsigned resumed;
+        };
+        const std::array<Wait, 4> waits{{
+            {{"padded point list behind a pending index write", &Points, Point, 1, 3}, {8, 20}, 1},
+            {{"padded quad list behind a pending index write", &Triangle, List, 1, 4, 0, false, true, true}, {}, 1},
+            {{"in-range quad list behind a pending index write", &Triangle, List, 4, 4, 0, false, true, true}, {}, 0},
+            {{"in-range list restart behind a pending index write", &Points, Point, 1, 1, 0, true}, {20}, listRestart ? 1u : 0u},
+        }};
+        for (const auto& [test, columns, expected] : waits) {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             auto* recorder = AgcDriver::Graphics::Recorder::Active();
             Require(recorder != nullptr, "no recorder");
-            if (recorder->HasTimeline()) {
-                static_cast<void>(recorder->Commands());
-                recorder->NotePendingWrite(reinterpret_cast<std::uintptr_t>(Indices16.data()), sizeof(Indices16));
-                unsigned resumed = 0;
-                Draw(*device, waiting, [&] { ++resumed; return true; });
-                Require(resumed == 1, "the padded draw waited for its indices with the GPU mutex held");
-                Check(waiting, {8, 20});
-            }
+            if (!recorder->HasTimeline()) break;
+            static_cast<void>(recorder->Commands());
+            recorder->NotePendingWrite(reinterpret_cast<std::uintptr_t>(Indices16.data()), sizeof(Indices16));
+            unsigned resumed = 0;
+            Draw(*device, test, [&] { ++resumed; return true; });
+            Require(resumed == expected, std::string(test.name) + ": released the GPU mutex " + std::to_string(resumed) + " times, expected " + std::to_string(expected));
+            if (!test.noColorTarget) Check(test, columns);
         }
         {
             constexpr std::uint32_t Count = 1u << 20u;
