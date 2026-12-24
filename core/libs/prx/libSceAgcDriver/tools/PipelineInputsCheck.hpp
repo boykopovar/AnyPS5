@@ -29,6 +29,7 @@ struct PipelineInputsCheckReport {
     std::size_t graphics = 0;
     std::size_t graphicsMatched = 0;
     std::size_t graphicsSubstituted = 0;
+    std::size_t portable = 0;
 };
 
 [[nodiscard]] PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& options);

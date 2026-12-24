@@ -15,7 +15,6 @@
 #include <cstdio>
 #include <exception>
 #include <fstream>
-#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -211,8 +210,8 @@ VulkanDevice::RetranslatedBuild BuildRecordedGraphics(const Graphics::PipelineIn
 }
 
 bool StoreComplete(const Graphics::PipelineInputsContents& store) {
-    return store.headerValid && store.validBytes == store.bytes && std::ranges::all_of(store.skipped, [](const auto& entry) {
-        return entry.first == "duplicate: record held twice";
+    return store.headerValid && store.validBytes == store.bytes && std::ranges::all_of(store.skipped, [&](const auto& entry) {
+        return entry.first == "duplicate: record held twice" || Graphics::SkipsOnlyPortableInputs(store, entry.first);
     });
 }
 
@@ -220,7 +219,7 @@ bool TargetStoreRecoverable(const Graphics::PipelineInputsContents& store) {
     if (!store.present) return store.skipped.empty();
     if (store.recordErrors || (!store.headerValid && !store.repairableHeader)) return false;
     return std::ranges::all_of(store.skipped, [&](const auto& entry) {
-        return entry.first == "duplicate: record held twice" ||
+        return entry.first == "duplicate: record held twice" || Graphics::SkipsOnlyPortableInputs(store, entry.first) ||
                (store.headerValid && entry.first == "unreadable: torn tail") ||
                (store.repairableHeader && entry.first == "unreadable: file header missing");
     });
@@ -342,8 +341,7 @@ void CarryPipelineInputs(const std::filesystem::path& path, CarryState& state,
     std::ofstream out(path, std::ios::binary | std::ios::app);
     if (!out) throw std::runtime_error("could not open the target pipeline input store");
     try {
-        const auto limit = std::min(Graphics::PipelineSwitch("APS5_PIPELINE_INPUTS_MAX_MIB", 1024u),
-                                    std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
+        const auto limit = Graphics::PipelineInputsMaxBytes();
         const std::uint64_t holdLimit = Graphics::PipelineInputsReadHoldLimit();
         auto bytes = state.validBytes;
         auto held = state.heldBytes;
@@ -414,8 +412,13 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
     if (!StoreComplete(source)) throw std::runtime_error("the source pipeline input store is incomplete or incompatible");
     if (!device.BindPipelineJournal()) throw std::runtime_error("the target pipeline journal could not be bound");
     const auto outputPath = Graphics::PipelineInputsPath();
-    const auto existing = Graphics::ReadPipelineInputs(outputPath, {}, {}, Graphics::PipelineInputReadMode::Metadata);
+    auto existing = Graphics::ReadPipelineInputs(outputPath, {}, {}, Graphics::PipelineInputReadMode::Metadata);
     if (!TargetStoreRecoverable(existing)) throw std::runtime_error("the target pipeline input store is incomplete or incompatible");
+    if (existing.headerValid && existing.format != Graphics::PipelineInputsFormat) {
+        if (existing.validBytes != existing.bytes) std::filesystem::resize_file(outputPath, existing.validBytes);
+        Graphics::UpgradePipelineInputs(outputPath);
+        existing = Graphics::ReadPipelineInputs(outputPath, {}, {}, Graphics::PipelineInputReadMode::Metadata);
+    }
 
     std::map<RecordedRequestKey, std::size_t> uses;
     for (const auto& recipe : source.compute) ++uses[{recipe.request, ShaderStage::Compute, recipe.output}];
@@ -564,6 +567,9 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
         }
     }
     if (report.batches == 0) device.FinishRetranslatedBuilds();
+    const auto portable = Graphics::CarryPortableInputs(sourcePath, outputPath);
+    report.portableCarried = portable.carried + portable.alreadyStored;
+    report.portableLost = portable.lost;
     return report;
 }
 
