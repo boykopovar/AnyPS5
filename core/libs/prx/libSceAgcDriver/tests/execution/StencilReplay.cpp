@@ -357,6 +357,15 @@ int main(int argc, char** argv) {
                     std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
                     device->WaitIdle();
                 };
+                const auto refusesBatch = [&] {
+                    try {
+                        idle();
+                    } catch (const std::runtime_error& error) {
+                        if (std::string_view(error.what()).find("a draw threw while recording") == std::string_view::npos) throw;
+                        return true;
+                    }
+                    return false;
+                };
                 auto begun = RenderingsBegun.load();
                 auto& recordingPool = AgcDriver::Graphics::DeviceRecordingPool(AgcDriver::VulkanDeviceTestAccess::ContextOf(*device));
                 recordingPool.FailNextRecordingsForTest(1);
@@ -369,7 +378,7 @@ int main(int argc, char** argv) {
                 }
                 recordingPool.FailNextRecordingsForTest(0);
                 Require(workerFailed, "the injected recording failure of a pooled draw did not surface");
-                idle();
+                Require(refusesBatch(), "a batch that a pooled draw unwound through was submitted");
                 Require(RenderingsBegun.load() == begun, "a pooled draw whose recording failed began rendering");
                 Require(RenderingsBegun.load() == RenderingsEnded.load(), "a pooled draw whose recording failed left rendering open");
                 begun = RenderingsBegun.load();
@@ -382,7 +391,7 @@ int main(int argc, char** argv) {
                 }
                 AgcDriver::Graphics::Recorder::FailNextSecondaryRetentionsForTest(0);
                 Require(refused, "the injected retention failure of a pooled draw did not surface");
-                idle();
+                Require(refusesBatch(), "a batch that a pooled draw unwound through was submitted");
                 Require(RenderingsBegun.load() > begun, "a pooled draw whose retention failed began no rendering");
                 Require(RenderingsBegun.load() == RenderingsEnded.load(), "a pooled draw whose retention failed left its rendering open");
             }
