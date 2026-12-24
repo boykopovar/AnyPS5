@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <limits>
+#include <functional>
 #include <memory>
 #include <source_location>
 #include <stdexcept>
@@ -3648,14 +3649,29 @@ static void CheckMtypeprotectLeavesAReplacementAllocation() {
     Require(sceKernelReleaseDirectMemory(state.again, page) == 0);
 }
 
+static void RunUntilDoneOrBlocked(std::thread& worker, const std::function<void()>& call) {
+    struct Progress {
+        std::atomic<bool> entered{false};
+        std::atomic<bool> done{false};
+    };
+    const auto progress = std::make_shared<Progress>();
+    worker = std::thread([progress, call] {
+        progress->entered = true;
+        call();
+        progress->done = true;
+    });
+    while (!progress->entered) std::this_thread::yield();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    while (!progress->done && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+}
+
 struct ProtectionDuringMap {
     void* target;
     std::size_t bytes;
     int type;
     int protection;
     std::thread worker;
-    std::atomic<bool> started{false};
-    std::atomic<bool> done{false};
+    bool started = false;
     int result = -1;
 };
 
@@ -3663,13 +3679,8 @@ static ProtectionDuringMap* protectionDuringMap = nullptr;
 
 static void ProtectBeforeTheMapSetsItsType() {
     auto* state = protectionDuringMap;
-    if (state->started.exchange(true)) return;
-    state->worker = std::thread([state] {
-        state->result = sceKernelMtypeprotect(state->target, state->bytes, state->type, state->protection);
-        state->done = true;
-    });
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
-    while (!state->done && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    if (std::exchange(state->started, true)) return;
+    RunUntilDoneOrBlocked(state->worker, [state] { state->result = sceKernelMtypeprotect(state->target, state->bytes, state->type, state->protection); });
 }
 
 static void CheckMapDirectMemory2TypeAgainstMtypeprotect() {
@@ -3697,6 +3708,61 @@ static void CheckMapDirectMemory2TypeAgainstMtypeprotect() {
     Require((info.memory_type == laterType && info.protection == laterProtection) || (info.memory_type == mapType && info.protection == mapProtection));
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(target), page) == 0);
     Require(sceKernelReleaseDirectMemory(phys, page) == 0);
+}
+
+struct MapDuringProtection {
+    void* target;
+    std::size_t bytes;
+    int type;
+    int protection;
+    std::int64_t phys;
+    std::thread worker;
+    bool started = false;
+    int result = -1;
+};
+
+static MapDuringProtection* mapDuringProtection = nullptr;
+
+static void ReplaceTheMapBeforeItsRetype() {
+    constexpr int fixed = 0x10;
+    auto* state = mapDuringProtection;
+    if (std::exchange(state->started, true)) return;
+    RunUntilDoneOrBlocked(state->worker, [state] {
+        void* mapped = state->target;
+        state->result = sceKernelMapDirectMemory2(&mapped, state->bytes, state->type, state->protection, fixed, state->phys, 0);
+    });
+}
+
+static void CheckMtypeprotectLeavesAReplacementMap() {
+    constexpr std::size_t page = 0x4000;
+    constexpr int protectedType = 5;
+    constexpr int protectedProtection = 1;
+    constexpr int mapType = 3;
+    constexpr int mapProtection = 3;
+    std::int64_t before = 0;
+    std::int64_t after = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &before) == 0);
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &after) == 0);
+    void* target = nullptr;
+    Require(sceKernelMapDirectMemory(&target, page, 3, 0, before, 0) == 0);
+    MapDuringProtection state{target, page, mapType, mapProtection, after};
+    mapDuringProtection = &state;
+    DirectMemoryPauseBeforeRetypeForTest(&ReplaceTheMapBeforeItsRetype);
+    const int result = sceKernelMtypeprotect(target, page, protectedType, protectedProtection);
+    if (state.worker.joinable()) state.worker.join();
+    DirectMemoryPauseBeforeRetypeForTest(nullptr);
+    mapDuringProtection = nullptr;
+    Require(state.started && result == 0 && state.result == 0);
+    VirtualQueryInfo info{};
+    Require(sceKernelVirtualQuery(target, 0, &info, sizeof(info)) == 0 && info.is_direct);
+    Require(info.memory_type == mapType && info.protection == mapProtection);
+    int type = -1;
+    std::int64_t start = -1;
+    std::int64_t end = -1;
+    Require(sceKernelGetDirectMemoryType(before, &type, &start, &end) == 0 && type == protectedType);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(target), page) == 0);
+    Require(sceKernelReleaseDirectMemory(before, page) == 0);
+    Require(sceKernelReleaseDirectMemory(after, page) == 0);
 }
 
 static double ReleaseSecondsOfScatteredViews(std::size_t views) {
@@ -6809,6 +6875,7 @@ int main(int argc, char** argv) {
     CheckMtypeprotect();
     CheckMapDirectMemory2Type();
     CheckMapDirectMemory2TypeAgainstMtypeprotect();
+    CheckMtypeprotectLeavesAReplacementMap();
     CheckMapUnallocatedDirectMemory();
     CheckMemoryPoolArguments();
     CheckHeapAlignment();
