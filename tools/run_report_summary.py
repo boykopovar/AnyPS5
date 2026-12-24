@@ -366,6 +366,13 @@ def read_report(path):
     return json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_object)
 
 
+def read_named_report(path):
+    try:
+        return read_report(path)
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"{path}: {error}") from error
+
+
 def triage(paths):
     seen = {}
     groups = defaultdict(list)
@@ -440,8 +447,8 @@ def main():
         if args.triage:
             write_stdout(json.dumps(triage(args.report), indent=2) + "\n")
         else:
-            recipe = read_report(args.recipe) if args.recipe is not None else None
-            write_stdout(render(read_report(args.report[0]), recipe=recipe) + "\n")
+            recipe = read_named_report(args.recipe) if args.recipe is not None else None
+            write_stdout(render(read_named_report(args.report[0]), recipe=recipe) + "\n")
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError, AttributeError, KeyError, RecursionError) as error:
         print(f"run_report_summary: {error}", file=sys.stderr)
         return 2
