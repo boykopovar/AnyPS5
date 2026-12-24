@@ -513,19 +513,21 @@ LibreSsl3SslSession* APS5_VABI d2i_SSL_SESSION_nid_postfix(
 
 void APS5_VABI SSL_SESSION_free_nid_disambig1_nid_postfix(LibreSsl3SslSession* session) {
     if (!session) return;
+    auto* const base = reinterpret_cast<unsigned char*>(session);
     {
-        const GuestArena::HostWrite write(&session->references, sizeof(session->references));
-        if (!write.Open() || !GuestWritable_nid_no_patch(&session->references, sizeof(session->references)))
+        auto* const field = base + offsetof(LibreSsl3SslSession, references);
+        const GuestArena::HostWrite write(field, sizeof(std::int32_t));
+        if (!write.Open() || !GuestWritable_nid_no_patch(field, sizeof(std::int32_t)))
             GuestFault_nid_no_patch(__func__);
-        std::atomic_ref<std::int32_t> references(session->references);
+        std::atomic_ref<std::int32_t> references(*reinterpret_cast<std::int32_t*>(field));
         if (references.fetch_sub(1, std::memory_order_acq_rel) > 1) return;
     }
     void* peerCertificate = nullptr;
     char* tlsextHostname = nullptr;
     unsigned char* tlsextTick = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&peerCertificate, &session->peerCert, sizeof(peerCertificate)) ||
-        !GuestCopyIn_nid_no_patch(&tlsextHostname, &session->tlsextHostname, sizeof(tlsextHostname)) ||
-        !GuestCopyIn_nid_no_patch(&tlsextTick, &session->tlsextTick, sizeof(tlsextTick)))
+    if (!GuestCopyIn_nid_no_patch(&peerCertificate, base + offsetof(LibreSsl3SslSession, peerCert), sizeof(peerCertificate)) ||
+        !GuestCopyIn_nid_no_patch(&tlsextHostname, base + offsetof(LibreSsl3SslSession, tlsextHostname), sizeof(tlsextHostname)) ||
+        !GuestCopyIn_nid_no_patch(&tlsextTick, base + offsetof(LibreSsl3SslSession, tlsextTick), sizeof(tlsextTick)))
         GuestFault_nid_no_patch(__func__);
     ReleaseCertificate(peerCertificate);
     free_nid_postfix(tlsextHostname);
